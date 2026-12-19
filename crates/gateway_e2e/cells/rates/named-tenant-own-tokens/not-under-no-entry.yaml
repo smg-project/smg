@@ -1,0 +1,17 @@
+# The cell's spec with no entry for `gold` under the limit: no tenant
+# has a budget of tokens.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  both:
+    rate_limits:
+      - requests_per_minute: 10
+        mode: enforce
+tenants:
+  "header:gold": {}
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: both

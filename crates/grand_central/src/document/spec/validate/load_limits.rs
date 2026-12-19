@@ -18,7 +18,7 @@
 //! in its own mode. The words of a load limit are asked of an admission that states one: an
 //! admission with no load limit holds no request, reads no pool, and keeps no count of sends.
 
-use std::sync::Arc;
+use std::{array, sync::Arc};
 
 use super::{
     admission::{
@@ -35,11 +35,15 @@ use crate::{
         BindingSpec, PolicySpec, QueueOrder, QueuePreemptible, SpecError,
         MAX_ADMISSION_LOAD_LIMITS, MAX_ADMISSION_QUEUES,
     },
-    engine::framework::{
-        admission::{
-            percent_of, put_out, Admitted, BandEntries, BandTerms, Hold, LoadLimitRule, OwnLimit,
+    engine::{
+        framework::{
+            admission::{
+                percent_of, put_out, Admitted, BandEntries, BandTerms, Hold, LoadLimitRule,
+                OwnLimit,
+            },
+            limits::Limit,
         },
-        limits::Limit,
+        view::fingerprint,
     },
     load::signals::SignalColumn,
     stages::cost_terms::{Coefficients, CostTerm},
@@ -281,14 +285,19 @@ pub(super) fn admitted_of(
         };
         if !admission.rate_limits.is_empty() {
             let built = |limit: &AdmissionRateLimit| {
-                let [(_, requests), (_, tokens), kinds @ ..] = limit.amounts();
-                let kinds = kinds.map(|(_, amount)| amount);
+                let stated = limit.amounts().map(|(_, amount)| amount);
+                let [requests, tokens, kinds @ ..] = stated;
+                let named = limit.tenants.iter().map(|(id, entry)| {
+                    let own = entry.amounts();
+                    let amounts = array::from_fn(|at| own[at].or(stated[at]));
+                    (fingerprint(id.as_bytes()), amounts)
+                });
                 let enforces = limit.mode == AdmissionMode::Enforce;
                 let seconds = limit.burst_s;
                 let limit = Limit::new(limit.by, requests, tokens, share);
                 let limit = limit.with_kinds(kinds, share).bursting(seconds);
                 let limit = if follows { limit.following() } else { limit };
-                limit.enforcing(enforces)
+                limit.naming(named, share).enforcing(enforces)
             };
             admitted.limit(
                 name,

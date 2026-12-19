@@ -1,6 +1,10 @@
 admissions.{}.load_limits.{decode}
 admissions.{}.load_limits.{encode}
 admissions.{}.load_limits.{prefill}
+admissions.{}.rate_limits[].tenants.{}.cached_tokens_per_minute
+admissions.{}.rate_limits[].tenants.{}.input_tokens_per_minute
+admissions.{}.rate_limits[].tenants.{}.output_tokens_per_minute
+admissions.{}.rate_limits[].tenants.{}.uncached_tokens_per_minute
 bindings[].canary.profile.{decode}
 bindings[].canary.profile.{encode}
 bindings[].canary.profile.{prefill}

@@ -1,0 +1,568 @@
+//! A rate limit's `tenants`: the amounts of their own that named tenants state. How a document
+//! reads and writes them, what the validator holds an entry to, and whose amounts judge a request.
+
+use serde_json::json;
+
+use super::*;
+use crate::document::TenantSpec;
+
+/// The path of the map under the one rate limit that [`naming`] writes.
+const OF_LIMIT: &str = "admissions.held.rate_limits[0].tenants";
+
+/// A document whose one binding names the admission `held`, written as `admission`, and whose
+/// `tenants` lists each id of `listed`.
+fn listed_under(admission: Value, listed: &[&str]) -> PolicySpec {
+    let mut document = holding(admission);
+    let entries = listed
+        .iter()
+        .map(|id| ((*id).to_owned(), TenantSpec::default()));
+    document.tenants.extend(entries);
+    document
+}
+
+/// [`listed_under`] an admission of the one rate limit `limit`.
+fn naming(limit: Value, listed: &[&str]) -> PolicySpec {
+    listed_under(json!({ "rate_limits": [limit] }), listed)
+}
+
+/// A limit of 60 requests a minute for each tenant, with `tenants` written as `entries`.
+fn of_sixty(entries: Value) -> Value {
+    json!({ "requests_per_minute": 60, "tenants": entries })
+}
+
+fn stating() -> StageRegistry {
+    StageRegistry::builtin().stating_tenants()
+}
+
+/// A limit is written back as it was written, each of an entry's six amounts too. A map with no
+/// entry reads as one left out, down to the document's bytes and digest.
+#[test]
+fn a_limit_reads_its_tenants_amounts_and_writes_them_back() {
+    let example = json!({
+        "requests_per_minute": 60,
+        "tokens_per_minute": 200_000,
+        "mode": "enforce",
+        "tenants": {
+            "team-a": { "requests_per_minute": 300 },
+            "team-b": {
+                "requests_per_minute": 1,
+                "tokens_per_minute": 2,
+                "uncached_tokens_per_minute": 3,
+                "cached_tokens_per_minute": 4,
+                "output_tokens_per_minute": 5,
+                "input_tokens_per_minute": 6
+            }
+        }
+    });
+    let document = naming(example.clone(), &["team-a", "team-b"]);
+    assert!(taken_where_built(&document, &stating()));
+    let back = serde_json::to_value(&document.admissions["held"]).expect("JSON");
+    assert_eq!(back["rate_limits"][0], example);
+
+    let plain = listing(json!({ "rate_limits": [{ "requests_per_minute": 60 }] }));
+    let empty = listing(json!({ "rate_limits": [of_sixty(json!({}))] }));
+    assert!(empty.validate().is_ok());
+    let bytes = |document: &PolicySpec| serde_json::to_string(document).expect("JSON");
+    assert_eq!(bytes(&empty), bytes(&plain));
+    let digest = |document: &PolicySpec| document.digest().expect("a digest").to_string();
+    assert_eq!(digest(&empty), digest(&plain));
+}
+
+/// A word that an entry does not take, an id written twice and a number that is no amount are
+/// refused where the document is read. An entry takes the six amounts and nothing else.
+#[test]
+fn an_entry_takes_the_six_amounts_alone_where_the_document_is_read() {
+    let read = |entries: &str| {
+        let written = format!(r#"{{ "requests_per_minute": 60, "tenants": {entries} }}"#);
+        serde_json::from_str::<AdmissionRateLimit>(&written)
+    };
+    let taken = read(r#"{ "a": { "requests_per_minute": 10 }, "b": { "tokens_per_minute": 9 } }"#);
+    let taken = serde_json::to_value(taken.expect("two entries")).expect("JSON");
+    assert_eq!(taken["tenants"]["b"], json!({ "tokens_per_minute": 9 }));
+    for entries in [
+        "null",
+        r#"["a"]"#,
+        r#"{ "a": { "requests_per_minute": 10 }, "a": { "requests_per_minute": 20 } }"#,
+        r#"{ "a": { "mode": "enforce" } }"#,
+        r#"{ "a": { "burst_s": 10 } }"#,
+        r#"{ "a": { "shared": false } }"#,
+        r#"{ "a": { "refusal": { "status": 503 } } }"#,
+        r#"{ "a": { "tenants": {} } }"#,
+        r#"{ "a": { "requests_per_minute": -1 } }"#,
+        r#"{ "a": { "requests_per_minute": 4294967296 } }"#,
+        r#"{ "a": { "requests_per_minute": 1.5 } }"#,
+        r#"{ "a": 300 }"#,
+    ] {
+        assert!(read(entries).is_err(), "{entries}");
+    }
+}
+
+/// The validator holds an entry to its form, each refused by its own path: none under a limit
+/// with `shared: true`, none under `"*"`, one amount at least, and each amount from 1.
+#[test]
+fn an_entry_is_held_to_its_form_at_its_path() {
+    let team_a = json!({ "team-a": { "requests_per_minute": 300 } });
+    for (scope, written) in [("shared", json!(true)), ("by", json!("admission"))] {
+        let mut limit = of_sixty(team_a.clone());
+        limit[scope] = written;
+        let shared = naming(limit, &["team-a"]);
+        assert_eq!(refused_field(&shared), bad(OF_LIMIT, "1 entry"), "{scope}");
+    }
+    let every_other = of_sixty(json!({ "*": { "requests_per_minute": 300 } }));
+    for listed in [&[][..], &["*"][..]] {
+        let refused = refused_field(&naming(every_other.clone(), listed));
+        assert_eq!(refused, bad(OF_LIMIT, "\"*\""));
+    }
+    let none = naming(of_sixty(json!({ "team-a": {} })), &["team-a"]);
+    let at = format!("{OF_LIMIT}.team-a");
+    assert_eq!(refused_field(&none), bad(&at, "no amount"));
+    for amount in [
+        "requests_per_minute",
+        "tokens_per_minute",
+        "uncached_tokens_per_minute",
+        "cached_tokens_per_minute",
+        "output_tokens_per_minute",
+        "input_tokens_per_minute",
+    ] {
+        let zero = naming(of_sixty(json!({ "team-a": { amount: 0 } })), &["team-a"]);
+        let at = format!("{OF_LIMIT}.team-a.{amount}");
+        assert_eq!(refused_field(&zero), bad(&at, "0"), "{amount}");
+        let one = naming(of_sixty(json!({ "team-a": { amount: 1 } })), &["team-a"]);
+        assert!(taken_where_built(&one, &stating()), "{amount}");
+    }
+}
+
+/// A tenant that a rate limit names is listed under the document's `tenants` by its own id, as
+/// one that a binding or a canary names is: `"*"` lists nobody.
+#[test]
+fn a_tenant_that_a_limit_names_is_listed_under_tenants() {
+    let limit = of_sixty(json!({ "team-a": { "requests_per_minute": 300 } }));
+    for listed in [&[][..], &["*"][..], &["team-b"][..]] {
+        let unlisted = naming(limit.clone(), listed).validate_in(&stating(), &[]);
+        let told = SpecError::TenantNotListed {
+            path: OF_LIMIT.to_owned(),
+            name: "team-a".to_owned(),
+        };
+        assert_eq!(unlisted.expect_err("an id that is not listed"), told);
+    }
+    // An admission that no binding names is held to the list too.
+    let mut off = listing(json!({ "rate_limits": [limit.clone()] }));
+    assert_eq!(refusal(&off).field_path(), OF_LIMIT);
+    off.tenants
+        .insert("team-a".to_owned(), TenantSpec::default());
+    assert!(off.validate().is_ok());
+    assert!(taken_where_built(&naming(limit, &["team-a"]), &stating()));
+}
+
+/// A limit names 65,536 tenants at the most: as many as the document's `tenants` lists, and as
+/// one limit counts.
+#[test]
+fn a_limit_names_65536_tenants_at_the_most() {
+    let entries = |count: usize| {
+        let entry = |at: usize| (format!("t{at}"), json!({ "requests_per_minute": 300 }));
+        Value::Object((0..count).map(entry).collect())
+    };
+    let over = listing(json!({ "rate_limits": [of_sixty(entries(65_537))] }));
+    assert_eq!(refused_field(&over), bad(OF_LIMIT, "65537 entries"));
+    let mut most = listing(json!({ "rate_limits": [of_sixty(entries(65_536))] }));
+    let listed = (0..65_536).map(|at| (format!("t{at}"), TenantSpec::default()));
+    most.tenants.extend(listed);
+    assert!(most.validate().is_ok());
+}
+
+/// A limit in `enforce` whose amount times a `share` written as a number is under 1 is refused
+/// at its `mode`: an entry's amount counts as the limit's own does.
+#[test]
+fn an_entrys_amount_under_one_request_a_host_is_refused_as_the_limits_is() {
+    let limited = |team_a: u32| {
+        let limit = json!({
+            "requests_per_minute": 100,
+            "mode": "enforce",
+            "tenants": { "team-a": { "requests_per_minute": team_a } }
+        });
+        listed_under(json!({ "share": 0.1, "rate_limits": [limit] }), &["team-a"])
+    };
+    assert!(taken_where_built(&limited(10), &stating()));
+    let told = SpecError::NotInBuild {
+        path: "admissions.held.rate_limits[0].mode".to_owned(),
+        what: ENFORCED_UNDER_ONE,
+    };
+    refused_where_built(&limited(9), &stating(), &told);
+}
+
+/// The limits in `enforce` of one admission that can refuse with one amount answer alike, and
+/// the amounts that a limit's named tenants state count among those it can refuse with.
+#[test]
+fn an_entrys_amount_counts_among_those_its_limit_refuses_with() {
+    let busy = json!({ "status": 529 });
+    let limits = |second: Value| {
+        let first = json!({
+            "requests_per_minute": 60,
+            "mode": "enforce",
+            "tenants": { "team-a": { "tokens_per_minute": 1000 } }
+        });
+        let admission = json!({ "rate_limits": [first, second] });
+        listed_under(admission, &["team-a"])
+    };
+    let apart =
+        json!({ "shared": true, "tokens_per_minute": 6000, "mode": "enforce", "refusal": busy });
+    let told = "another answer than that of rate_limits[0], and both state tokens_per_minute";
+    let at = "admissions.held.rate_limits[1].refusal";
+    assert_eq!(refused_field(&limits(apart)), bad(at, told));
+    let alike = json!({ "shared": true, "tokens_per_minute": 6000, "mode": "enforce" });
+    assert!(taken_where_built(&limits(alike), &stating()));
+    let other = json!({ "shared": true, "output_tokens_per_minute": 6000, "mode": "enforce", "refusal": busy });
+    let host = stating();
+    #[cfg(feature = "in-process")]
+    let host = host.answering_refusal_blocks();
+    assert!(taken_where_built(&limits(other), &host));
+}
+
+/// The standalone controller, a host whose requests are made of frames, refuses a limit that
+/// names tenants in an admission that is on: it copies spending by the limit's own amounts.
+#[cfg(feature = "controller")]
+#[test]
+fn a_host_of_frames_refuses_a_limit_that_names_tenants() {
+    let limit = of_sixty(json!({ "team-a": { "requests_per_minute": 300 } }));
+    let frames = stating().stating_places_by_frames();
+    let refused = naming(limit.clone(), &["team-a"]).validate_in(&frames, &[]);
+    let refused = refused.expect_err("a limit that names tenants");
+    assert!(matches!(refused, SpecError::NotInBuild { .. }), "{refused}");
+    assert_eq!(refused.field_path(), OF_LIMIT);
+    let mut off = listing(json!({ "rate_limits": [limit] }));
+    off.tenants
+        .insert("team-a".to_owned(), TenantSpec::default());
+    assert!(off.validate_in(&frames, &[]).is_ok());
+}
+
+#[cfg(feature = "in-process")]
+mod judged {
+    use super::*;
+    use crate::engine::{
+        decision::LimitAmount,
+        framework::limits::{judge, judge_estimated, Held, Limit, NoRoom},
+        view::fingerprint,
+        Engine,
+    };
+
+    const SECOND: u64 = 1_000_000;
+    const MINUTE: u64 = 60 * SECOND;
+
+    fn engine(limit: Value, listed: &[&str]) -> Engine {
+        let built = naming(limit, listed).validate_in(&stating(), &[]);
+        built.expect("a valid limit")
+    }
+
+    fn limits(engine: &Engine) -> &[Limit] {
+        let admitted = engine.admitted().expect("an active admission");
+        admitted.limits_of(0)
+    }
+
+    /// What the engine's limits answer one request of `tokens` tokens of the tenant `id` at `now`.
+    fn asked(engine: &Engine, id: &str, tokens: u32, now: u64) -> Option<NoRoom> {
+        let limits = limits(engine);
+        let enforces = limits.iter().any(Limit::enforces);
+        judge(
+            limits,
+            enforces,
+            fingerprint(id.as_bytes()),
+            tokens,
+            now,
+            |_| (),
+        )
+    }
+
+    /// How many of `asks` requests with no token the engine's limits pass for the tenant `id`.
+    fn passed(engine: &Engine, id: &str, asks: usize, now: u64) -> usize {
+        let passes = |_: &usize| asked(engine, id, 0, now).is_none();
+        (0..asks).filter(passes).count()
+    }
+
+    /// The amount with no room that such a request's refusal names: `None` where it passes.
+    fn lacked(engine: &Engine, id: &str, tokens: u32, now: u64) -> Option<LimitAmount> {
+        let refused = asked(engine, id, tokens, now)?;
+        Some(refused.amount.expect("a refusal names its amount"))
+    }
+
+    /// The target's example: each tenant may send 2 requests a minute, and `team-a` 5.
+    #[test]
+    fn a_named_tenant_spends_its_own_amount_and_another_tenant_the_limits() {
+        let limit = json!({
+            "requests_per_minute": 2,
+            "mode": "enforce",
+            "tenants": { "team-a": { "requests_per_minute": 5 } }
+        });
+        let engine = engine(limit, &["team-a"]);
+        assert_eq!(passed(&engine, "team-a", 9, MINUTE), 5, "its own five");
+        assert_eq!(passed(&engine, "team-b", 9, MINUTE), 2, "the limit's two");
+        assert_eq!(passed(&engine, "team-c", 9, MINUTE), 2, "the limit's two");
+        let counts = limits(&engine)[0].read();
+        assert_eq!(
+            counts.results[..2],
+            [9, 18],
+            "nine passed, eighteen refused"
+        );
+        assert_eq!(counts.counters, 3, "one counter a tenant, named or not");
+    }
+
+    /// A tenant's bucket and its refill follow its own amount: under `burst_s: 10` a bucket of
+    /// 600 a minute holds 100 and fills by 10 a second, and one of 60 holds 10 and fills by 1.
+    #[test]
+    fn a_named_tenants_bucket_and_refill_follow_its_own_amount() {
+        let limit = json!({
+            "requests_per_minute": 60,
+            "burst_s": 10,
+            "mode": "enforce",
+            "tenants": { "team-a": { "requests_per_minute": 600 } }
+        });
+        let engine = engine(limit, &["team-a"]);
+        let both = |now: u64| {
+            let named = passed(&engine, "team-a", 1_000, now);
+            (named, passed(&engine, "team-b", 1_000, now))
+        };
+        assert_eq!(both(MINUTE), (100, 10), "each full bucket");
+        assert_eq!(
+            both(MINUTE + SECOND / 2),
+            (5, 0),
+            "half a second of each rate"
+        );
+        assert_eq!(both(MINUTE + SECOND), (5, 1));
+        assert_eq!(both(MINUTE + 4 * SECOND), (30, 3));
+        assert_eq!(
+            both(2 * MINUTE),
+            (100, 10),
+            "a bucket fills to its own size"
+        );
+        for id in ["team-a", "team-b"] {
+            let lacks = lacked(&engine, id, 0, 2 * MINUTE);
+            assert_eq!(lacks, Some(LimitAmount::Requests), "{id}");
+        }
+    }
+
+    /// It goes amount by amount: the entry's amount where it states one, and the limit's own
+    /// where it states none.
+    #[test]
+    fn a_named_tenant_keeps_the_limits_amount_where_its_entry_states_none() {
+        let limit = json!({
+            "requests_per_minute": 2,
+            "tokens_per_minute": 1000,
+            "mode": "enforce",
+            "tenants": { "team-a": { "requests_per_minute": 300 } }
+        });
+        let engine = engine(limit, &["team-a"]);
+        let amount = |id: &str, tokens: u32| lacked(&engine, id, tokens, MINUTE);
+        for id in ["team-a", "team-b"] {
+            assert_eq!(amount(id, 1_001), Some(LimitAmount::Tokens), "{id}");
+            assert_eq!(amount(id, 600), None, "{id}");
+            assert_eq!(amount(id, 400), None, "{id}");
+        }
+        // The tokens are spent for both, and a request of no token asks none of them.
+        assert_eq!(amount("team-a", 1), Some(LimitAmount::Tokens));
+        assert_eq!(amount("team-b", 1), Some(LimitAmount::Requests));
+        assert_eq!(
+            passed(&engine, "team-a", 400, MINUTE),
+            298,
+            "of its own 300"
+        );
+        assert_eq!(
+            passed(&engine, "team-b", 400, MINUTE),
+            0,
+            "of the limit's 2"
+        );
+    }
+
+    /// An entry may state an amount that its limit leaves out: it bounds that tenant alone, and
+    /// the limit then counts tokens, in the counters of a limit that states that amount.
+    #[test]
+    fn an_amount_that_the_limit_leaves_out_bounds_its_named_tenant_alone() {
+        let named = |amount: &str| {
+            let limit = json!({
+                "requests_per_minute": 600,
+                "mode": "enforce",
+                "tenants": { "team-a": { amount: 100 } }
+            });
+            engine(limit, &["team-a"])
+        };
+        let tokens = named("tokens_per_minute");
+        let amount = |id: &str, asked: u32| lacked(&tokens, id, asked, MINUTE);
+        assert_eq!(amount("team-a", 101), Some(LimitAmount::Tokens));
+        assert_eq!(amount("team-a", 100), None);
+        assert_eq!(amount("team-a", 1), Some(LimitAmount::Tokens));
+        assert_eq!(amount("team-b", 1_000_000), None, "no budget of tokens");
+        assert_eq!(amount("team-b", 1_000_000), None);
+        let limit = &limits(&tokens)[0];
+        assert!(limit.counts_tokens() && !limit.counts_by_kind());
+        assert_eq!(
+            limit.read().states,
+            [true, true, false, false, false, false]
+        );
+
+        let output = named("output_tokens_per_minute");
+        let limit = &limits(&output)[0];
+        assert!(limit.counts_tokens() && limit.counts_by_kind());
+        assert_eq!(
+            limit.read().states,
+            [true, false, true, false, false, false]
+        );
+        let cached = named("cached_tokens_per_minute");
+        assert!(limits(&cached)[0].takes_estimate(), "a part of the input");
+        assert!(!limits(&output)[0].takes_estimate());
+    }
+
+    /// A limit that only counts judges a named tenant by its own amount too: what it would
+    /// refuse is counted against the entry's amount.
+    #[test]
+    fn a_limit_that_only_counts_judges_a_named_tenant_by_its_own_amount() {
+        let limit = json!({
+            "requests_per_minute": 2,
+            "tenants": { "team-a": { "requests_per_minute": 5 } }
+        });
+        let engine = engine(limit, &["team-a"]);
+        assert_eq!(passed(&engine, "team-a", 7, MINUTE), 7, "it refuses none");
+        assert_eq!(passed(&engine, "team-b", 4, MINUTE), 4);
+        let counts = limits(&engine)[0].read();
+        assert_eq!(counts.results[..3], [7, 0, 4], "five and two passed");
+        assert_eq!(
+            counts.would_refuse[0], 4,
+            "two past its five, and two past the two"
+        );
+    }
+
+    /// The sweep drops a counter once its tenant's own amounts have filled it again: a named
+    /// tenant's by its entry, and another tenant's by the limit's.
+    #[test]
+    fn a_named_tenants_counter_is_swept_by_its_own_refill() {
+        let limit = json!({
+            "requests_per_minute": 60,
+            "mode": "enforce",
+            "tenants": { "team-a": { "requests_per_minute": 600 } }
+        });
+        let engine = engine(limit, &["team-a"]);
+        assert_eq!(passed(&engine, "team-a", 10, MINUTE), 10);
+        assert_eq!(passed(&engine, "team-b", 10, MINUTE), 10);
+        let counters = |now: u64| {
+            limits(&engine)[0].sweep(now);
+            limits(&engine)[0].read().counters
+        };
+        assert_eq!(counters(MINUTE + SECOND / 2), 2, "neither is full again");
+        assert_eq!(
+            counters(MINUTE + 2 * SECOND),
+            1,
+            "ten of 600 a minute fill in a second"
+        );
+        assert_eq!(
+            counters(MINUTE + 9 * SECOND),
+            1,
+            "ten of 60 a minute take ten"
+        );
+        assert_eq!(counters(MINUTE + 11 * SECOND), 0);
+    }
+
+    /// A named tenant's budgets of the input's two parts are charged by the estimate of its
+    /// request, where the limit itself states no part: the limit's list then takes the estimate.
+    #[test]
+    fn a_named_tenants_budget_of_a_part_of_the_input_is_charged_by_the_estimate() {
+        let limit = json!({
+            "requests_per_minute": 600,
+            "mode": "enforce",
+            "tenants": { "team-a": {
+                "uncached_tokens_per_minute": 6, "cached_tokens_per_minute": 5
+            } }
+        });
+        let engine = engine(limit, &["team-a"]);
+        assert!(engine
+            .admitted()
+            .expect("an active admission")
+            .takes_estimates());
+        let charge = |id: &str, tokens: u32, cached: u32| {
+            let tenant = fingerprint(id.as_bytes());
+            judge_estimated(
+                limits(&engine),
+                tenant,
+                Held::of(tokens, cached),
+                MINUTE,
+                |_| (),
+            )
+        };
+        assert_eq!(charge("team-a", 10, 4), Ok(1));
+        assert!(charge("team-a", 1, 0).is_err(), "no uncached token remains");
+        assert_eq!(charge("team-a", 1, 1), Ok(1), "one cached token remains");
+        assert!(charge("team-a", 1, 1).is_err(), "no cached token remains");
+        assert_eq!(charge("team-b", 1_000, 400), Ok(1), "no budget of a part");
+    }
+
+    /// A pushed spec that changes a named tenant's amounts takes force at once, and the tenant
+    /// keeps what it spent: a counter holds what was spent, never what is left.
+    #[test]
+    fn a_pushed_amount_of_a_named_tenant_applies_at_once_and_keeps_its_spending() {
+        let of = |entries: Value| {
+            let limit = json!({ "requests_per_minute": 2, "mode": "enforce", "tenants": entries });
+            engine(limit, &["team-a"])
+        };
+        let five = of(json!({ "team-a": { "requests_per_minute": 5 } }));
+        assert_eq!(passed(&five, "team-a", 4, MINUTE), 4);
+        assert_eq!(passed(&five, "team-b", 1, MINUTE), 1);
+
+        let six = of(json!({ "team-a": { "requests_per_minute": 6 } }));
+        six.succeed(&five);
+        assert_eq!(
+            passed(&six, "team-a", 9, MINUTE),
+            2,
+            "four of the six were spent"
+        );
+        assert_eq!(
+            passed(&six, "team-b", 9, MINUTE),
+            1,
+            "one of the two was spent"
+        );
+
+        // The entry leaves: the tenant is held to the limit's two, with six spent.
+        let none = of(json!({}));
+        none.succeed(&six);
+        assert_eq!(passed(&none, "team-a", 9, MINUTE), 0);
+        assert_eq!(
+            passed(&none, "team-a", 9, 3 * MINUTE),
+            0,
+            "four are paid of the six"
+        );
+        assert_eq!(passed(&none, "team-a", 9, 3 * MINUTE + 30 * SECOND), 1);
+
+        // The entry comes back: the room of its own amount opens at once.
+        let back = of(json!({ "team-a": { "requests_per_minute": 6 } }));
+        back.succeed(&none);
+        assert_eq!(passed(&back, "team-a", 9, 3 * MINUTE + 30 * SECOND), 4);
+    }
+
+    /// Under `share: auto` a named tenant's amounts follow the count of hosts as the limit's do:
+    /// nothing passes until a first count, and then each host hands out its part.
+    #[test]
+    fn a_named_tenants_amounts_follow_the_count_of_hosts() {
+        let limit = json!({
+            "requests_per_minute": 60,
+            "burst_s": 30,
+            "mode": "enforce",
+            "tenants": { "team-a": { "requests_per_minute": 600 } }
+        });
+        let host = stating().stating_hosts();
+        let engine = naming(limit, &["team-a"]).validate_in(&host, &[]);
+        let engine = engine.expect("a valid limit");
+        let both = |now: u64| {
+            let named = passed(&engine, "team-a", 1_000, now);
+            (named, passed(&engine, "team-b", 1_000, now))
+        };
+        assert_eq!(both(MINUTE), (0, 0), "no count of hosts yet");
+        limits(&engine)[0].turn(2, MINUTE);
+        assert_eq!(
+            both(MINUTE),
+            (150, 15),
+            "half of each bucket of thirty seconds"
+        );
+        assert_eq!(both(MINUTE + SECOND), (5, 0), "half of each rate");
+        limits(&engine)[0].turn(1, MINUTE + 2 * SECOND);
+        assert_eq!(
+            both(MINUTE + 2 * SECOND),
+            (155, 16),
+            "the whole bucket, less what stands spent"
+        );
+    }
+}

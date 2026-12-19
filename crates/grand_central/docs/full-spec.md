@@ -477,7 +477,7 @@ No release has shipped that format, so nothing reads the old layout: a spec is r
 | The filter `has-capacity`, with no setting | `has-capacity`, with `limits`, `refuse_when_all_overloaded` and `refusal` | It reads load limits, for each worker by itself. |
 | `admissions.<name>.share` defaults to `auto`. Pushed specs use the controller's count. Local specs count Ready, non-terminating pods under `--router-selector`, otherwise live mesh members by address. With neither, each takes the whole. | `share`, `auto` by default | Under `auto` a gateway takes one part in as many as there are gateways. A number still states the part. |
 | `rate_limits[].shared` or the deprecated `rate_limits[].by` | `rate_limits[].shared` | For one release, a limit can still use `by: tenant` for `shared: false` or `by: admission` for `shared: true`. |
-| No key | `rate_limits[].tenants` | New: amounts of their own for named tenants. |
+| `rate_limits[].tenants`, which a controller refuses | `rate_limits[].tenants` | Amounts of their own for named tenants, under a controller too. |
 | `scheduler.mode` | Removed | A scheduler that is written holds requests. |
 | No key: the status of a refusal is fixed | `refusal`, with `status` and `headers`, in a rate limit, in the scheduler and in `has-capacity` | New. |
 | No `candidate.` name and no `request.` name in a load limit | `candidate.in_flight`, `request.prompt_tokens` and `request.max_output_tokens` | New names of a metric. |

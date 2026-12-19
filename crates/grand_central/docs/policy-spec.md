@@ -578,6 +578,9 @@ admissions:                          # at most 16
         input_tokens_per_minute:
         burst_s: 60                  # 1 to 60; the seconds of each amount that a counter holds
         mode: count-only             # count-only | enforce
+        tenants:                     # amounts of their own for named tenants; at most 65536
+          team-a:                    # an example id, listed under the top-level tenants
+            requests_per_minute:     # any of the six amounts; left out = the limit's own
         refusal:                     # how the limit's refusal is answered
           status: 429                # 400 to 599
           headers: {}                # at most 64, each added to the answer as written
@@ -644,6 +647,7 @@ A limit is a budget for a minute:
 | `input_tokens_per_minute` | The budget in input tokens, cached or not, from 1 to 4294967295. | No budget of its own |
 | `burst_s` | The seconds of each amount that a limit's counter holds, from 1 to 60. | `60` |
 | `mode` | `count-only` judges and counts. `enforce` also refuses. | `count-only` |
+| `tenants` | Amounts of their own for named tenants, by tenant id: [One tenant's own amounts](rate-limit-tenants.md#one-tenants-own-amounts). | None |
 | `refusal` | The answer to a request that the limit refuses: a `status`, and `headers` added as written. | Status 429, no header |
 
 A scheduler holds requests for the limits that count sends.

@@ -65,8 +65,8 @@ struct Amounts(u8);
 
 impl Amounts {
     fn of(limit: &AdmissionRateLimit) -> Self {
-        let stated = limit.amounts().into_iter().enumerate();
-        let bits = stated.filter(|(_, (_, amount))| amount.is_some());
+        let stated = limit.states().into_iter().enumerate();
+        let bits = stated.filter(|(_, states)| *states);
         Self(bits.fold(0, |bits, (at, _)| bits | 1 << at))
     }
 

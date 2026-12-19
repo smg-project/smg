@@ -1,0 +1,45 @@
+shows: A named tenant's entry may state an amount that its limit leaves out, and that budget refuses the tenant alone.
+
+not_under:
+  - file: not-under-no-entry.yaml
+    why: With no entry of its own, `gold` has no budget of tokens, and all five of its requests pass.
+
+gateway:
+  # The tenant is the value of the `x-smg-tenant-id` header.
+  args: [--trust-tenant-header]
+
+workers:
+  # Each answer states 450 output tokens.
+  - name: a
+    args: [--output-tokens, "450"]
+
+script:
+  - send: { as: gold, count: 5, headers: { x-smg-tenant-id: gold } }
+  - send: { as: plain, count: 5, headers: { x-smg-tenant-id: plain } }
+
+expect:
+  # Each good end charges its answer's 450 tokens to its tenant: three
+  # ends take `gold` past its own 1000, while its requests have room.
+  - answers:
+      of: gold
+      status: { 200: 3, 429: 2 }
+      worker: { a: 3 }
+  - answers:
+      of: gold
+      only: 429
+      status: 429
+      code: policy_rate_limit_exceeded
+  # The limit states no budget of tokens: `plain` spends as many.
+  - answers:
+      of: plain
+      status: 200
+      worker: { a: 5 }
+  - received: { a: 8 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: both, rate_limit: "0", result: refused, amount: tokens }
+      is: 2
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: both, rate_limit: "0", result: passed }
+      is: 8

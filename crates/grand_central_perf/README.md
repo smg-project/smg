@@ -121,6 +121,7 @@ Profiles that score `resident-work` get a resident token count for each worker.
 | `filters-16`, `plugins-16-plain-stages` | The filters' share of `plugins-16`, and its stages with no word of their own. |
 | `compose-...` | A profile a user writes, beside the preset it differs from. |
 | `limit-...`, `tenants-...` | Each amount of a rate limit and lookups over 1, 1,000 or 50,000 tenant counters populated before timing. |
+| `listed-tenants-1024`, `named-tenants-1024` | A tenant limit over 1,024 tenants that the spec lists by id, and the same limit naming each with an amount of its own: the lookup of a named tenant's budget. |
 | `canary-half`, `shadow-twin`, `bindings-16`, `bindings-256` | A canary, a shadow, and many bindings of other models, whose match a list keeps from its first request. |
 | `decide-at`, `list-new`, `spec-validate`, `spec-apply` | A plain decision, then the added cost of publishing a list, validating a document and applying it. |
 

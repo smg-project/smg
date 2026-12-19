@@ -923,6 +923,65 @@ fn per_tenant_rate_limit_sliding_window_isolates_tenants_and_respects_uncounted(
 }
 
 #[test]
+fn a_named_tenant_is_held_to_its_own_requests_a_minute() {
+    let spec = json!({
+        "admissions": {
+            "rpm": {
+                "rate_limits": [{
+                    "requests_per_minute": 2,
+                    "mode": "enforce",
+                    "tenants": { "header:red": { "requests_per_minute": 3 } },
+                }],
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "rpm" }],
+    });
+    let fill = |text: &str, _: u32| text.to_string();
+    let routed = |count: u64| -> Vec<script::Answer> {
+        let answer = |at: u64| timed_answer(Some("a"), 10 * at, 10 * at + 10);
+        (0..count).map(answer).collect()
+    };
+    // What the rule finds where `red` routed `red` requests and `blue` routed `blue`.
+    let findings = |red: u64, blue: u64| {
+        let cell = rate_cell(
+            "gateway: { args: [--trust-tenant-header] }",
+            &format!(
+                "  - send: {{ as: red, count: {red}, headers: {{ x-smg-tenant-id: red }} }}\n  - send: {{ as: blue, count: {blue}, headers: {{ x-smg-tenant-id: blue }} }}"
+            ),
+            "  - answers: { of: red, status: 200 }\n  - answers: { of: blue, status: 200 }",
+        );
+        let seen = Seen {
+            answers: BTreeMap::from([
+                ("red".to_string(), routed(red)),
+                ("blue".to_string(), routed(blue)),
+            ]),
+            ..Seen::default()
+        };
+        let mut page = vec![sample("smg_policy_hosts", &[], 0.0)];
+        page.extend(rl_rows("rpm", "0", (red + blue) as f64));
+        let window = Duration::from_millis(100);
+        rate_limit::check(
+            &cell,
+            &spec,
+            &seen,
+            &[("gateway", &page)],
+            window,
+            None,
+            &fill,
+        )
+    };
+
+    // `red` routes its own three a minute, and `blue` the limit's two.
+    assert_eq!(findings(3, 2), Vec::<String>::new());
+    let over = findings(4, 2);
+    assert_eq!(over.len(), 1, "{over:?}");
+    assert!(over[0].contains("tenant `header:red`"), "{over:?}");
+    let over = findings(3, 3);
+    assert_eq!(over.len(), 1, "{over:?}");
+    assert!(over[0].contains("tenant `header:blue`"), "{over:?}");
+}
+
+#[test]
 fn gateway_token_rate_limit_metric_and_sliding_window_catch_excess() {
     let spec = json!({ "bindings": [{ "match": { "model": "*" }, "profile": "default" }] });
     let cell = rate_cell(

@@ -1862,6 +1862,10 @@ struct Run {
     limit_tokens: bool,
     /// Four extra budgets give six values per counter. Correct each kind at settlement.
     limit_kinds: bool,
+    /// Name each tenant of `--listed-tenants` under the tenant limit, with an amount of its own.
+    limit_named: bool,
+    /// List N tenants in the spec by id: a request states one by its fingerprint.
+    listed_tenants: u64,
     /// Move rate limits to another model. Local load limits can still apply.
     limit_elsewhere: bool,
     /// Reserve storage only for `enforced-issue`, `enforced-full` or local rate refusals
@@ -1960,6 +1964,8 @@ fn run() -> Run {
         limit_mode: admitted::Mode::Counted,
         limit_tokens: true,
         limit_kinds: false,
+        limit_named: false,
+        listed_tenants: 0,
         limit_elsewhere: false,
         block: admitted::Block::No,
         line: admitted::Term::Requests,
@@ -2041,6 +2047,14 @@ fn run() -> Run {
             "--limit-mode" => run.limit_mode = admitted::Mode::named(&value),
             "--limit-tokens" => run.limit_tokens = number() != 0,
             "--limit-kinds" => run.limit_kinds = number() != 0,
+            "--limit-named" => run.limit_named = number() != 0,
+            "--listed-tenants" => {
+                run.listed_tenants = number();
+                assert!(
+                    (1..=65_536).contains(&run.listed_tenants),
+                    "--listed-tenants: from 1 to 65,536"
+                );
+            }
             "--limit-elsewhere" => run.limit_elsewhere = number() != 0,
             "--line" => run.line = admitted::Term::named(&value),
             "--lists" => run.lists = number(),
@@ -2125,6 +2139,17 @@ fn run() -> Run {
     assert!(
         run.priority_header.is_none() || run.priority_tenants.is_some(),
         "--priority-header beside --priority-tenants"
+    );
+    if run.listed_tenants != 0 {
+        assert!(
+            run.entry == "place" && admitted::states_tenants(&run) && !admitted::refuses(&run),
+            "--listed-tenants at the entry `place`, under a tenant limit that counts or enforces"
+        );
+        assert!(run.tenants == 0, "--listed-tenants beside no --tenants");
+    }
+    assert!(
+        !run.limit_named || run.listed_tenants != 0,
+        "--limit-named beside --listed-tenants"
     );
     if run.priority_tenants.is_some() {
         assert!(
@@ -2640,6 +2665,14 @@ fn main() {
             measure(&run, &host, publish, converted, |seed| {
                 ask(beside);
                 place::limited(&host, seed, tenants)
+            });
+            return;
+        }
+        if admitted::states_tenants(&run) && run.listed_tenants != 0 {
+            let listed = place::listed(run.listed_tenants);
+            measure(&run, &host, publish, converted, |seed| {
+                ask(beside);
+                place::of_listed(&host, seed, &listed)
             });
             return;
         }

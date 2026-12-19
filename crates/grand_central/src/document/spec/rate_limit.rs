@@ -1,5 +1,7 @@
 //! A rate limit has one scope, whichever key the document uses.
 
+use std::collections::BTreeMap;
+
 use schemars::{JsonSchema, Schema};
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Value};
@@ -9,6 +11,48 @@ use super::{AdmissionMode, AdmissionRateLimit, RefusalSpec};
 #[derive(JsonSchema)]
 #[schemars(with = "Option<u32>", extend("minimum" = 1))]
 pub(super) struct RateLimitAmount;
+
+/// One entry of a rate limit's `tenants`: a named tenant's own amounts for
+/// a minute, each as the limit's amount of that name, from 1 to 4294967295.
+/// The limit's amount stands where the entry states none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(extend("minProperties" = 1))]
+#[non_exhaustive]
+pub struct TenantRateLimit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "RateLimitAmount")]
+    pub requests_per_minute: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "RateLimitAmount")]
+    pub tokens_per_minute: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "RateLimitAmount")]
+    pub uncached_tokens_per_minute: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "RateLimitAmount")]
+    pub cached_tokens_per_minute: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "RateLimitAmount")]
+    pub output_tokens_per_minute: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "RateLimitAmount")]
+    pub input_tokens_per_minute: Option<u32>,
+}
+
+impl TenantRateLimit {
+    /// The entry's six amounts, in the order of [`AdmissionRateLimit::amounts`].
+    pub(crate) const fn amounts(&self) -> [Option<u32>; 6] {
+        [
+            self.requests_per_minute,
+            self.tokens_per_minute,
+            self.output_tokens_per_minute,
+            self.uncached_tokens_per_minute,
+            self.cached_tokens_per_minute,
+            self.input_tokens_per_minute,
+        ]
+    }
+}
 
 /// Whose budget a rate limit of an admission is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -70,6 +114,8 @@ impl<'de> Deserialize<'de> for AdmissionRateLimit {
             burst_s: u32,
             #[serde(default)]
             mode: AdmissionMode,
+            #[serde(default, deserialize_with = "super::keyed_once")]
+            tenants: BTreeMap<String, TenantRateLimit>,
             #[serde(default)]
             refusal: RefusalSpec,
         }
@@ -92,6 +138,7 @@ impl<'de> Deserialize<'de> for AdmissionRateLimit {
             input_tokens_per_minute: fields.input_tokens_per_minute,
             burst_s: fields.burst_s,
             mode: fields.mode,
+            tenants: fields.tenants,
             refusal: fields.refusal,
         })
     }

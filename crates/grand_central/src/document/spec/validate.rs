@@ -480,6 +480,7 @@ fn check_tenants(spec: &PolicySpec, told: bool, deferred: &mut Deferred) -> Resu
 /// ([`SpecError::TenantNotListed`]). The key `"*"` lists nobody: it stands
 /// for the requests that no id of the section names. An empty id is left
 /// to the field's own check.
+/// Each id of a rate limit's `tenants` is held to the section too, by the map's path.
 fn check_tenants_listed(spec: &PolicySpec) -> Result<(), SpecError> {
     let listed = |id: &str| id != super::EVERY_OTHER_TENANT && spec.tenants.contains_key(id);
     for (index, binding) in spec.bindings.iter().enumerate() {
@@ -490,6 +491,15 @@ fn check_tenants_listed(spec: &PolicySpec) -> Result<(), SpecError> {
         let canary = canary.map(|(at, id)| (format!("bindings[{index}].canary.tenants[{at}]"), id));
         for (path, id) in matched.chain(canary) {
             if !id.is_empty() && !listed(id) {
+                let name = id.clone();
+                return Err(SpecError::TenantNotListed { path, name });
+            }
+        }
+    }
+    for (admission, written) in &spec.admissions {
+        for (index, limit) in written.rate_limits.iter().enumerate() {
+            if let Some(id) = limit.tenants.keys().find(|id| !listed(id)) {
+                let path = format!("admissions.{admission}.rate_limits[{index}].tenants");
                 let name = id.clone();
                 return Err(SpecError::TenantNotListed { path, name });
             }
