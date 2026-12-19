@@ -802,6 +802,72 @@ fn a_profile_whose_factory_builds_a_stage_that_says_otherwise_is_built_new() {
     );
 }
 
+/// Reload rebuilds a profile when its factory changes `match_threshold` for unchanged profile text.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_profile_whose_scorer_changes_match_threshold_is_built_new() {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+    #[derive(Debug)]
+    struct Thresholded(f32);
+    impl Lifecycle for Thresholded {}
+    impl Scorer for Thresholded {
+        fn name(&self) -> &'static str {
+            "thresholded"
+        }
+
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+
+        fn needs(&self) -> Needs {
+            Needs {
+                affinity: true,
+                ..Needs::default()
+            }
+        }
+
+        fn match_threshold(&self) -> Option<f32> {
+            Some(self.0)
+        }
+    }
+
+    let threshold = Arc::new(AtomicU32::new(0.3_f32.to_bits()));
+    let reads = Arc::clone(&threshold);
+    let mut own = StageRegistry::builtin();
+    own.scorer("thresholded", move || {
+        Box::new(Thresholded(f32::from_bits(reads.load(Relaxed))))
+    })
+    .expect("a free name");
+    let document = doc(
+        r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"score":["thresholded"],"pick":"best"},"q":{"score":["least-load"],"pick":"best"}},"bindings":[{"match":{"model":"m"},"profile":"p"},{"match":{"model":"*"},"profile":"q"}]}"#,
+    );
+    let validated = || AppliedSpec::validate_in(&document, &own, &[]);
+    let standing = validated().expect("a valid document");
+    threshold.store(0.8_f32.to_bits(), Relaxed);
+    let mut next = validated().expect("a valid document");
+    next.keep_from(&standing);
+    assert_eq!(
+        kept(&next, &standing),
+        ([false, true, false], true),
+        "changed match_threshold must rebuild `p` instead of retaining the old scorer"
+    );
+    let mut third = validated().expect("a valid document");
+    third.keep_from(&next);
+    assert_eq!(
+        kept(&third, &next),
+        ([true, true, false], true),
+        "unchanged match_threshold keeps `p`"
+    );
+}
+
 /// The engine caches `takes_turns` at build time. It must agree with the picker in use.
 #[cfg(feature = "in-process")]
 #[test]

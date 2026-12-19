@@ -1,0 +1,479 @@
+//! Selection classification regressions: per-profile thresholds, >64 profiles,
+//! answers that state nothing, timed accounting, predictor-only hash mode, and second reads.
+
+use super::*;
+use crate::{
+    document::spec::{BestParams, PickStage, ScoreSpec},
+    engine::{
+        decision::Overlap, selection::take_selection, CacheAwareBranch as B, SelectionClass,
+        SelectionOutcome as O,
+    },
+};
+
+/// The class of `decision`, read as its answer reads it: by what its pick states.
+pub(super) fn class_of(decision: &Decision) -> Option<SelectionClass> {
+    take_selection(decision.pick().map_or(Overlap::NONE, |pick| pick.overlap()))
+}
+
+fn with_threshold(mut profile: ProfileSpec, threshold: f32) -> ProfileSpec {
+    for stage in &mut profile.score {
+        if let ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) = stage {
+            prefix.threshold = Some(threshold);
+        }
+    }
+    profile
+}
+
+fn run_decide(
+    bed: &Bed,
+    toks: Option<&[u32]>,
+    hashes: &PromptHashes,
+    seed: u64,
+    run: impl FnMut(&mut RequestFacts<'_>) -> Decision,
+) -> Decision {
+    decide(
+        &bed.affinity,
+        &bed.pool,
+        &bed.spec,
+        &bed.workers,
+        &bed.ids,
+        &mut request(hashes, seed, NOW),
+        None,
+        |_| toks.map(|t| TokenKey::of(Cow::Borrowed(t), 0)),
+        || None,
+        |_| true,
+        run,
+    )
+}
+
+fn decide_real(
+    bed: &Bed,
+    rows: &[Candidate],
+    pool: &PoolFacts<'_>,
+    toks: Option<&[u32]>,
+    hashes: &PromptHashes,
+    seed: u64,
+    excluded: &[WorkerId],
+) -> Decision {
+    let mut scratch = Scratch::new();
+    let cx = Constraints {
+        excluded,
+        ..Constraints::default()
+    };
+    run_decide(bed, toks, hashes, seed, |req| {
+        bed.spec.engine().decide(req, pool, rows, &cx, &mut scratch)
+    })
+}
+
+fn decide_canary(
+    bed: &Bed,
+    rows: &[Candidate],
+    pool: &PoolFacts<'_>,
+    toks: Option<&[u32]>,
+    hashes: &PromptHashes,
+    seed: u64,
+) -> Decision {
+    let mut scratch = Scratch::new();
+    let cx = Constraints::default();
+    run_decide(bed, toks, hashes, seed, |req| {
+        bed.spec
+            .engine()
+            .decide_by_canary(req, pool, rows, &cx, &mut scratch)
+    })
+}
+
+/// Two profiles sharing one holder table use their own deciding threshold.
+#[test]
+fn selection_class_uses_deciding_profile_threshold_on_shared_table() {
+    let mut document = PolicySpec::preset("cache_aware").expect("the preset");
+    document.generation = 1;
+    let base = document.profiles.remove("cache_aware").expect("profile");
+    document
+        .profiles
+        .insert("low".to_owned(), with_threshold(base.clone(), 0.3));
+    document
+        .profiles
+        .insert("high".to_owned(), with_threshold(base, 0.8));
+    let mut second = document.bindings[0].clone();
+    document.bindings[0].profile = Some("low".into());
+    document.bindings[0].matcher.prompt_tokens =
+        serde_json::from_str(&format!(r#"{{"min":{}}}"#, 8 * BLOCK)).ok();
+    second.profile = Some("high".into());
+    document.bindings.push(second);
+    let spec = AppliedSpec::validate(&document).expect("the document validates");
+    assert_eq!(
+        spec.engine().most_rows(),
+        1,
+        "profiles differing only in threshold share one table"
+    );
+
+    let (affinity, _index, _tree) = lending_whenever();
+    let bed = Bed::new(affinity, spec, 3);
+    let rows = records(&bed.ids);
+    let pool = PoolFacts {
+        pool_size: 3,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+
+    // Seed two blocks on one worker, then query four blocks sharing those two (0.5 share).
+    let head = tokens(1_000, 2);
+    let tail = tokens(500_000, 2);
+    let mut four = head.clone();
+    four.extend_from_slice(&tail);
+    let head_h = hashed(&head);
+    let four_h = hashed(&four);
+    let first = decide_real(&bed, &rows, &pool, Some(&head), &head_h, 1, &[])
+        .pick()
+        .expect("seeded pick")
+        .targets
+        .first()
+        .expect("target")
+        .id;
+
+    // `high` (threshold 0.8) decides the 4-block request: 0.5 <= 0.8 -> ExpectedWaitFallback.
+    let others: Vec<WorkerId> = bed.ids.iter().copied().filter(|&id| id != first).collect();
+    let by_high = decide_real(&bed, &rows, &pool, Some(&four), &four_h, 2, &others);
+    assert_eq!(
+        class_of(&by_high),
+        Some(SelectionClass::new(
+            B::ExpectedWaitFallback,
+            O::DeepestHolder
+        ))
+    );
+
+    // Reverse: holder profile has threshold 0.8, deciding profile has threshold 0.2.
+    let mut rev_doc = PolicySpec::preset("cache_aware").expect("the preset");
+    rev_doc.generation = 1;
+    let base = rev_doc.profiles.remove("cache_aware").expect("profile");
+    rev_doc
+        .profiles
+        .insert("high".to_owned(), with_threshold(base.clone(), 0.8));
+    rev_doc
+        .profiles
+        .insert("low".to_owned(), with_threshold(base, 0.2));
+    let mut second = rev_doc.bindings[0].clone();
+    rev_doc.bindings[0].profile = Some("high".into());
+    rev_doc.bindings[0].matcher.prompt_tokens =
+        serde_json::from_str(&format!(r#"{{"min":{}}}"#, 8 * BLOCK)).ok();
+    second.profile = Some("low".into());
+    rev_doc.bindings.push(second);
+    let rev_spec = AppliedSpec::validate(&rev_doc).expect("the document validates");
+    assert_eq!(rev_spec.engine().most_rows(), 1);
+
+    let (rev_affinity, _rev_index, _rev_tree) = lending_whenever();
+    let rev_bed = Bed::new(rev_affinity, rev_spec, 3);
+    let rev_rows = records(&rev_bed.ids);
+    let _ = decide_real(&rev_bed, &rev_rows, &pool, Some(&head), &head_h, 3, &[]);
+    let by_low = decide_real(&rev_bed, &rev_rows, &pool, Some(&four), &four_h, 4, &[]);
+    assert_eq!(
+        class_of(&by_low),
+        Some(SelectionClass::new(B::TreeMatch, O::DeepestHolder))
+    );
+}
+
+/// A shed and a pick that states no overlap read no class, whatever an undrained pick left, and
+/// the next pick that states one reads its own.
+#[test]
+fn a_shed_and_a_pick_that_states_nothing_read_no_selection_class() {
+    let (affinity, _index, _tree) = lending_whenever();
+    let bed = Bed::new(affinity, preset("cache_aware"), 3);
+    let rows = records(&bed.ids);
+    let pool = PoolFacts {
+        pool_size: 3,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+    let toks = tokens(2_000, 4);
+    let hashes = hashed(&toks);
+
+    // Seed and hit without draining, then shed with all workers unhealthy.
+    let _ = decide_real(&bed, &rows, &pool, Some(&toks), &hashes, 1, &[]);
+    let _ = decide_real(&bed, &rows, &pool, Some(&toks), &hashes, 2, &[]);
+    let mut unhealthy = rows.clone();
+    for row in &mut unhealthy {
+        row.health.healthy = false;
+    }
+    let shed = decide_real(&bed, &unhealthy, &pool, Some(&toks), &hashes, 3, &[]);
+    assert!(shed.pick().is_none());
+    assert_eq!(class_of(&shed), None, "a shed reads no class");
+
+    // The hit's class is still undrained: a round-robin pick states nothing and reads none.
+    let (rr_affinity, _rr_index, _rr_tree) = lending_whenever();
+    let rr_bed = Bed::new(rr_affinity, preset("round_robin"), 3);
+    let rr_rows = records(&rr_bed.ids);
+    let rr = decide_real(&rr_bed, &rr_rows, &pool, None, &hashes, 4, &[]);
+    assert_eq!(rr.pick().expect("a pick").overlap(), Overlap::NONE);
+    assert_eq!(class_of(&rr), None, "a pick that states nothing reads none");
+
+    // The next pick that states an overlap reads its own class, not the undrained hit's.
+    let fresh = hashed(&tokens(2_500, 4));
+    let missed = decide_real(&bed, &rows, &pool, None, &fresh, 5, &[]);
+    assert_eq!(
+        class_of(&missed),
+        Some(SelectionClass::new(B::ExpectedWaitFallback, O::Miss))
+    );
+}
+
+/// Affinity profiles at index >= 64 are classified, and non-affinity at index 64 stays silent.
+#[test]
+fn selection_class_classifies_affinity_profile_past_index_63() {
+    let plain: ProfileSpec =
+        serde_json::from_str(r#"{"filter":["healthy"],"pick":"round-robin"}"#).expect("plain");
+    let aware = PolicySpec::preset("cache_aware")
+        .expect("preset")
+        .profiles
+        .remove("cache_aware")
+        .expect("profile");
+
+    // 64 non-affinity profiles (0..63) + 1 cache-aware profile at index 64 ("z_aware").
+    let mut doc = PolicySpec::preset("cache_aware").expect("preset");
+    doc.generation = 1;
+    let tmpl = doc.bindings[0].clone();
+    doc.profiles.clear();
+    doc.bindings.clear();
+    for i in 0..64 {
+        let name = format!("p{i:02}");
+        doc.profiles.insert(name.clone(), plain.clone());
+        let mut b = tmpl.clone();
+        b.matcher.model = format!("other-{i}");
+        b.profile = Some(name.as_str().into());
+        doc.bindings.push(b);
+    }
+    doc.profiles.insert("z_aware".to_owned(), aware.clone());
+    let mut b = tmpl.clone();
+    b.matcher.model = "*".to_owned();
+    b.profile = Some("z_aware".into());
+    doc.bindings.push(b);
+    let spec = AppliedSpec::validate(&doc).expect("65-profile spec validates");
+    let (affinity, _index, _tree) = lending_whenever();
+    let bed = Bed::new(affinity, spec, 3);
+    let rows = records(&bed.ids);
+    let pool = PoolFacts {
+        pool_size: 3,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+    let toks = tokens(3_000, 4);
+    let hashes = hashed(&toks);
+    let miss_hashes = hashed(&tokens(3_500, 4));
+
+    // `None` token key with empty holders hits `state_miss_inline` (`tree == None`) and must fall
+    // through to the full-profile cold path for profile index 64.
+    let inline = decide_real(&bed, &rows, &pool, None, &miss_hashes, 0, &[]);
+    assert_eq!(
+        class_of(&inline),
+        Some(SelectionClass::new(B::ExpectedWaitFallback, O::Miss))
+    );
+
+    let missed = decide_real(&bed, &rows, &pool, Some(&toks), &hashes, 1, &[]);
+    assert_eq!(
+        class_of(&missed),
+        Some(SelectionClass::new(B::ExpectedWaitFallback, O::Miss))
+    );
+    let hit = decide_real(&bed, &rows, &pool, Some(&toks), &hashes, 2, &[]);
+    assert_eq!(
+        class_of(&hit),
+        Some(SelectionClass::new(B::TreeMatch, O::DeepestHolder))
+    );
+
+    // Mirror: 64 affinity profiles (0..63) + non-affinity canary "z_plain" (index 64) on "a00".
+    let mut mirror = PolicySpec::preset("cache_aware").expect("preset");
+    mirror.generation = 1;
+    mirror.profiles.clear();
+    mirror.bindings.clear();
+    for i in 0..64 {
+        let name = format!("a{i:02}");
+        mirror.profiles.insert(name.clone(), aware.clone());
+        let mut b = tmpl.clone();
+        b.matcher.model = format!("other-{i}");
+        b.profile = Some(name.as_str().into());
+        mirror.bindings.push(b);
+    }
+    mirror.profiles.insert("z_plain".to_owned(), plain);
+    let mut b = tmpl;
+    b.matcher.model = "*".to_owned();
+    b.profile = Some("a00".into());
+    b.canary =
+        serde_json::from_value(serde_json::json!({ "profile": "z_plain", "percent": 100 })).ok();
+    assert!(b.canary.is_some());
+    mirror.bindings.push(b);
+    let mspec = AppliedSpec::validate(&mirror).expect("mirror 65-profile spec validates");
+    let (maffinity, _mindex, _mtree) = lending_whenever();
+    let mbed = Bed::new(maffinity, mspec, 3);
+    let mrows = records(&mbed.ids);
+    let _ = decide_real(&bed, &rows, &pool, Some(&toks), &hashes, 3, &[]);
+    let d_tree = decide_canary(&mbed, &mrows, &pool, Some(&toks), &hashes, 4);
+    assert_eq!(
+        d_tree.pick().expect("canary pick").trace.made_under(),
+        Some(64),
+        "canary must decide under profile index 64"
+    );
+    assert_eq!(
+        class_of(&d_tree),
+        None,
+        "non-affinity profile at index 64 must not be treated as affinity"
+    );
+    let _ = decide_real(&bed, &rows, &pool, Some(&toks), &hashes, 5, &[]);
+    let d_miss = decide_canary(&mbed, &mrows, &pool, None, &miss_hashes, 6);
+    assert_eq!(
+        d_miss.pick().expect("canary pick").trace.made_under(),
+        Some(64),
+        "canary must decide under profile index 64 on inline-miss path"
+    );
+    assert_eq!(
+        class_of(&d_miss),
+        None,
+        "non-affinity profile at index 64 must state no class on inline-miss fallback"
+    );
+}
+
+/// Timed accounting reads every indexed holder, so spilling to a non-holder reports NonHolder.
+#[test]
+fn selection_class_reports_non_holder_under_timed_accounting() {
+    let (affinity, index, _tree) = lending_whenever();
+    let asked = prompt(4_000, 4);
+    let all = hashes_of(&asked);
+    store(&index, 0, &all);
+    store(&index, 1, &all[..2]);
+    let bed = Bed::new(affinity, accounted(Some(200)), 3);
+    let rows = records(&bed.ids);
+    let pool = PoolFacts {
+        pool_size: 3,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+
+    let spilled = decide_real(
+        &bed,
+        &rows,
+        &pool,
+        None,
+        &asked,
+        1,
+        &[bed.ids[0], bed.ids[1]],
+    );
+    assert_eq!(
+        class_of(&spilled),
+        Some(SelectionClass::new(B::EventSpill, O::NonHolder))
+    );
+}
+
+/// Predictor-only hash profiles classify by predicted depth and tree/predictor branch rules.
+#[test]
+fn selection_class_classifies_predictor_only_hash_profile_by_predicted_depth() {
+    let (affinity, _, index) = hosted(true);
+    let index = index.expect("the index");
+    let other = hashes_of(&prompt(9_000, 1));
+    store(&index, 0, &other);
+    store(&index, 1, &other);
+    let bed = Bed::new(affinity, alone_sampled_as(2, keyed_by_block), 2);
+    let rows = records(&bed.ids);
+    let pool = PoolFacts {
+        pool_size: 2,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+    let asked = prompt(5_000, 4);
+
+    // Miss under predictor-only hash mode reports ExpectedWaitFallback/Miss, not EventMiss.
+    let missed = decide_real(&bed, &rows, &pool, None, &asked, 1, &[]);
+    assert_eq!(
+        class_of(&missed),
+        Some(SelectionClass::new(B::ExpectedWaitFallback, O::Miss))
+    );
+
+    // Predicted hit `(overlap: 0, predicted: 4)` reports TreeMatch/DeepestHolder.
+    let predicted = decide_real(&bed, &rows, &pool, None, &asked, 2, &[]);
+    assert_eq!(
+        class_of(&predicted),
+        Some(SelectionClass::new(B::TreeMatch, O::DeepestHolder))
+    );
+
+    // Index-only overlap without any predicted placement is ignored by predictor-only profiles.
+    let indexed_only = prompt(6_000, 4);
+    store(&index, 0, &hashes_of(&indexed_only));
+    let indexed = decide_real(&bed, &rows, &pool, None, &indexed_only, 3, &[]);
+    assert_eq!(
+        class_of(&indexed),
+        Some(SelectionClass::new(B::ExpectedWaitFallback, O::Miss))
+    );
+}
+
+/// Second-read (`name_kept`) updates the carried deepest depth without rescanning holders.
+#[test]
+fn selection_class_tracks_deepest_depth_across_second_read() {
+    let mut doc = PolicySpec::preset("cache_aware").expect("the preset");
+    doc.generation = 1;
+    doc.profiles.get_mut("cache_aware").expect("profile").pick =
+        PickStage::Best(BestParams { sample: 1 }).into();
+    let spec = AppliedSpec::validate(&doc).expect("validates");
+    let (affinity, index, _tree) = lending_whenever();
+    let asked = prompt(7_000, 4);
+    let all = hashes_of(&asked);
+    store(&index, 0, &all);
+    store(&index, 1, &all[..2]);
+    let bed = Bed::new(affinity, spec, 3);
+    let mut rows = records(&bed.ids);
+    rows[0].health.healthy = false;
+    let pool = PoolFacts {
+        pool_size: 3,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+
+    // Refuse row 0 so name_kept runs a second read and keeps row 1 (depth 2).
+    let mut scratch = Scratch::new();
+    let cx = Constraints::default();
+    let kept = decide_hashed::<Never>(
+        &bed.affinity,
+        &bed.pool,
+        &bed.spec,
+        &bed.workers,
+        &bed.ids,
+        &mut request(&asked, 1, NOW),
+        None,
+        |_| None,
+        || None,
+        |_| true,
+        || None,
+        &|_, holders, _| Some(holders.iter().position(|h| h.row != 0)),
+        Instant::now,
+        |req, _| {
+            bed.spec
+                .engine()
+                .decide(req, &pool, &rows, &cx, &mut scratch)
+        },
+    );
+    assert_eq!(
+        class_of(&kept),
+        Some(SelectionClass::new(B::EventHit, O::DeepestHolder))
+    );
+
+    // Spilling past a full/second-read sample reports NotDeepest.
+    rows[1].health.healthy = false;
+    let spilled = decide_hashed::<Never>(
+        &bed.affinity,
+        &bed.pool,
+        &bed.spec,
+        &bed.workers,
+        &bed.ids,
+        &mut request(&asked, 2, NOW),
+        None,
+        |_| None,
+        || None,
+        |_| true,
+        || None,
+        &|_, holders, _| Some(holders.iter().position(|h| h.row != 0)),
+        Instant::now,
+        |req, _| {
+            bed.spec
+                .engine()
+                .decide(req, &pool, &rows, &cx, &mut scratch)
+        },
+    );
+    assert_eq!(
+        class_of(&spilled),
+        Some(SelectionClass::new(B::EventSpill, O::NotDeepest))
+    );
+}

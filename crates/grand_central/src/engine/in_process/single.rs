@@ -1828,7 +1828,10 @@ fn leased_by<const KEPT: bool>(
         // Asked after the spec's own word, so a spec whose stages take no
         // issue reads nothing of the pick here.
         if lease_events::stages_hear(decision, Side::Single) {
-            own.word_caught(|| document.spec.engine().on_decision_issued(lease, decision));
+            let stages = document.spec.engine();
+            own.issue_word_caught(stages, decision, || {
+                stages.on_decision_issued(lease, decision);
+            });
         }
     }
     lease.map(|lease| Leased {

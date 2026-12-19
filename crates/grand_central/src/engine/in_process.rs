@@ -119,6 +119,7 @@ use super::{
     lease_events,
     prompt_hashes::{HashSeeds, PromptHashes},
     records::{DecisionClock, PoolRecords},
+    selection::swap_selection,
     sticky_sessions::{shards_for_this_host, SessionTable, SessionVerdict},
     view::{session_of_key, Candidate, FixedFacts, ModelFingerprint, Phase, WireModes, WorkerId},
 };
@@ -938,6 +939,31 @@ impl InProcess {
                 None
             }
         }
+    }
+
+    /// [`Self::word_caught`] for the issue of `decision`, which its stages hear inside the call
+    /// that decides: a request a stage places there leaves the selection class of `decision` as it
+    /// stood. A pick states an overlap, and with it a class, only under an engine one of whose
+    /// profiles reads affinity: any other engine pays one test.
+    #[inline(always)]
+    fn issue_word_caught<R>(
+        &self,
+        stages: &Engine,
+        decision: &super::decision::Decision,
+        tell: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let keeps = stages.needs().affinity;
+        debug_assert!(
+            keeps || decision.pick().is_none_or(|pick| pick.overlap().of == 0),
+            "a pick states an overlap only under an engine one of whose profiles reads affinity"
+        );
+        let saved = if keeps { swap_selection(0) } else { 0 };
+        // `tell` is called at one place: a second call of it cost a whole decision 14 instructions.
+        let told = self.word_caught(tell);
+        if keeps {
+            let _ = swap_selection(saved);
+        }
+        told
     }
 
     /// `issuing` represents the lease's generation, including retained stages for older leases

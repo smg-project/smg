@@ -21,6 +21,7 @@ use crate::{
         in_process::single::tests::{
             handed_whole_of, keyed_under_sessions, lending, lending_text, lent, lent_with, Also,
         },
+        CacheAwareBranch as B, SelectionClass, SelectionOutcome as O,
     },
 };
 
@@ -1066,4 +1067,275 @@ fn a_prompt_is_hashed_where_a_pins_answer_is_recorded() {
     let unkeyed = stating(&members, &fresh, None);
     let again = engine.place(&unkeyed).expect("a placement");
     assert_eq!((again.id(), again.overlap), (pin, WHOLE));
+}
+
+thread_local! {
+    /// What [`NestedIssuePicker`] runs once: at the next issue, dispatch and release it hears.
+    static NESTED_AT_ISSUE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static NESTED_AT_DISPATCH: RefCell<Option<Box<dyn FnOnce()>>> =
+        const { RefCell::new(None) };
+    static NESTED_AT_RELEASE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+/// The class of a prompt nobody holds, under a host that lends its token tree.
+const MISS: SelectionClass = SelectionClass::new(B::ExpectedWaitFallback, O::Miss);
+/// The class of a prompt whose deepest holder in that tree is picked.
+const HIT: SelectionClass = SelectionClass::new(B::TreeMatch, O::DeepestHolder);
+
+/// Picks the first row its filters kept. At a lease's words it runs what a case left for them:
+/// a stage that places a request of its own inside another's.
+#[derive(Debug)]
+struct NestedIssuePicker;
+
+impl Lifecycle for NestedIssuePicker {
+    fn hears(&self) -> EventSet {
+        EventSet::LEASE
+    }
+
+    fn on_decision_issued(&self, _: &Lease, _: &Decision) {
+        if let Some(run) = NESTED_AT_ISSUE.take() {
+            run();
+        }
+    }
+
+    fn on_dispatched(&self, _: &Lease, _: &Target, _: Side, _: u32) {
+        if let Some(run) = NESTED_AT_DISPATCH.take() {
+            run();
+        }
+    }
+
+    fn on_released(&self, _: &Lease, _: ReleaseReason) {
+        if let Some(run) = NESTED_AT_RELEASE.take() {
+            run();
+        }
+    }
+}
+
+impl Picker for NestedIssuePicker {
+    fn name(&self) -> &'static str {
+        "nested-at-issue"
+    }
+
+    fn pick(
+        &self,
+        _: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        _: &[f32],
+        _: TieBand,
+        out: &mut Targets,
+    ) {
+        if let Some(&at) = kept.first() {
+            let row = &candidates[at as usize];
+            out.push(Target {
+                id: row.id,
+                position: at,
+                dp_rank: row.dp_rank,
+                pair: None,
+            });
+        }
+    }
+}
+
+/// The built-in stages and [`NestedIssuePicker`].
+fn nesting_stages() -> StageRegistry {
+    let mut stages = StageRegistry::builtin();
+    stages
+        .picker("nested-at-issue", || Box::new(NestedIssuePicker))
+        .expect("a free name");
+    stages
+}
+
+/// Two engines for a placement made inside another engine's: the `round_robin` preset with
+/// [`NestedIssuePicker`] in its pick's place and no `healthy` filter, none of whose profiles reads
+/// affinity, and the `cache_aware` preset under a host that lends its token tree. `nested` places
+/// a prompt nobody holds on the second and leaves its class ([`MISS`]) in the thread's slot.
+fn plain_and_nested() -> (&'static InProcess, impl Fn() + Copy + 'static) {
+    let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
+    document.generation = 1;
+    let profile = document.profiles.get_mut("round_robin");
+    let profile = profile.expect("the preset's profile");
+    profile.pick = "nested-at-issue".into();
+    profile
+        .filter
+        .retain(|filter| *filter != FilterSpec::Name("healthy".to_owned()));
+    let spec = AppliedSpec::validate_in(&document, &nesting_stages(), &[]);
+    let spec = spec.expect("the stages hold the picker");
+    assert!(!spec.engine().needs().affinity, "no profile reads affinity");
+    let plain = hosted(InProcess::new(spec));
+    let (aware, _) = lent("cache_aware", Also::Nothing);
+    let aware = hosted(aware);
+    let members: &'static PublishedList = Box::leak(Box::new(PublishedList::new(pool(4))));
+    let nested = move || {
+        let tokens: Vec<u32> = (20_000..20_064).collect();
+        let entry = Entry::of(&tokens);
+        let inner = aware.place(&stating(members, &entry, None));
+        assert_ne!(inner.expect("a nested placement").overlap, Overlap::NONE);
+    };
+    (plain, nested)
+}
+
+/// Nested placements inside `on_decision_issued` keep the outer pick's selection class intact,
+/// and a placement that states no overlap reads no class and leaves the slot as it stood.
+#[test]
+fn nested_placement_at_issue_preserves_outer_selection_class() {
+    let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    document.generation = 1;
+    let rr = PolicySpec::preset("round_robin")
+        .expect("round_robin preset")
+        .profiles
+        .remove("round_robin")
+        .expect("round_robin profile");
+    document.profiles.insert("rr".to_owned(), rr);
+    document
+        .profiles
+        .get_mut("cache_aware")
+        .expect("cache_aware profile")
+        .pick = "nested-at-issue".into();
+    let mut rr_binding = document.bindings[0].clone();
+    rr_binding.matcher.model = "other-model".to_owned();
+    rr_binding.profile = Some("rr".into());
+    document.bindings.insert(0, rr_binding);
+    let spec = AppliedSpec::validate_in(&document, &nesting_stages(), &[]).expect("spec validates");
+    let (engine, _tree) = lending(spec);
+    let engine = hosted(engine);
+    let members: &'static PublishedList = Box::leak(Box::new(PublishedList::new(pool(4))));
+    let round_robin = || PlaceRequest::of("other-model", WorkerLists::Single(members.lent()));
+
+    // Seed a 4-page prompt so subsequent requests hit the lent token tree.
+    let seeded: &'static [u32] = Box::leak((0..64).collect::<Vec<u32>>().into_boxed_slice());
+    let fresh: &'static [u32] =
+        Box::leak((10_000..10_128).collect::<Vec<u32>>().into_boxed_slice());
+    let seeded_entry = Entry::of(seeded);
+    let seed = engine
+        .place(&stating(members, &seeded_entry, None))
+        .expect("seed placement");
+    assert_eq!(seed.selection(), Some(MISS));
+
+    // Case 1: a nested round-robin placement in `on_decision_issued` states nothing, reads none.
+    let inner_rr: &'static Cell<Option<SelectionClass>> = Box::leak(Box::new(Cell::new(Some(HIT))));
+    NESTED_AT_ISSUE.set(Some(Box::new(move || {
+        let inner = engine.place(&round_robin()).expect("inner rr placement");
+        inner_rr.set(inner.selection());
+    })));
+    let outer = engine
+        .place(&stating(members, &seeded_entry, None))
+        .expect("outer hit with nested rr");
+    assert_eq!(inner_rr.get(), None, "inner rr sees no selection class");
+    assert_eq!(
+        outer.selection(),
+        Some(HIT),
+        "outer cache-aware class must survive nested round-robin at issue"
+    );
+
+    // Case 2: two nested cache-aware misses in `on_decision_issued`, the first read there and the
+    // second left in the slot, preserve the outer TreeMatch.
+    let inner_ca: &'static Cell<Option<SelectionClass>> = Box::leak(Box::new(Cell::new(None)));
+    NESTED_AT_ISSUE.set(Some(Box::new(move || {
+        let (read, left) = (Entry::of(&fresh[..64]), Entry::of(&fresh[64..]));
+        let inner = engine.place(&stating(members, &read, None));
+        let class = inner.expect("inner ca miss").selection();
+        let unread = engine.place(&stating(members, &left, None));
+        assert_ne!(unread.expect("inner ca miss").overlap, Overlap::NONE);
+        inner_ca.set(class);
+    })));
+    let outer = engine
+        .place(&stating(members, &seeded_entry, None))
+        .expect("outer hit with nested ca");
+    assert_eq!(
+        inner_ca.get(),
+        Some(MISS),
+        "inner cache-aware placement keeps its own class"
+    );
+    assert_eq!(
+        outer.selection(),
+        Some(HIT),
+        "outer cache-aware class must survive nested cache-aware placements at issue"
+    );
+
+    // Case 3: admit the four pre-decision checks so one decision states a class, then reject all.
+    // No placement is made to read it, and the next one that states nothing reads none.
+    let calls = Cell::new(0);
+    let turns = |_: &dyn Worker| {
+        calls.set(calls.get() + 1);
+        calls.get() <= 4
+    };
+    let asked_before = seeded_entry.asked.get();
+    assert!(engine
+        .place(&stating(members, &seeded_entry, Some(&turns)))
+        .is_err());
+    assert_eq!(
+        seeded_entry.asked.get(),
+        asked_before + 1,
+        "must run one decision before shedding"
+    );
+    let after = engine.place(&round_robin()).expect("rr placement");
+    assert_eq!(
+        after.selection(),
+        None,
+        "the class of an unplaced request reaches no placement that states nothing"
+    );
+
+    // Case 4: a round-robin placement a stage makes at the dispatch, behind the placing call,
+    // states nothing: it reads no class and leaves the one the outer placement has yet to read.
+    let mut sent = engine
+        .place(&stating(members, &seeded_entry, None))
+        .expect("outer hit, sent");
+    let at_dispatch: &'static Cell<Option<Option<SelectionClass>>> =
+        Box::leak(Box::new(Cell::new(None)));
+    NESTED_AT_DISPATCH.set(Some(Box::new(move || {
+        let inner = engine.place(&round_robin()).expect("rr at the dispatch");
+        at_dispatch.set(Some(inner.selection()));
+    })));
+    sent.sent(Side::Single);
+    assert_eq!(
+        at_dispatch.get(),
+        Some(None),
+        "the placement at the dispatch is made, and reads no class"
+    );
+    assert_eq!(
+        sent.selection(),
+        Some(HIT),
+        "a round-robin placement at the dispatch leaves the outer class"
+    );
+}
+
+/// A placement under an engine none of whose profiles reads affinity states no overlap, so it
+/// reads no class: not the one a stage's cache-aware placement on another engine left at its issue.
+#[test]
+fn a_placement_that_states_nothing_reads_no_class_left_at_its_issue() {
+    let (plain, nested) = plain_and_nested();
+    let members = PublishedList::new(pool(4));
+    let made: &'static Cell<bool> = Box::leak(Box::new(Cell::new(false)));
+    NESTED_AT_ISSUE.set(Some(Box::new(move || {
+        nested();
+        made.set(true);
+    })));
+    let request = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+    let placed = plain.place(&request).expect("a placement");
+    assert!(made.get(), "the stage placed its request at the issue");
+    assert_eq!(placed.overlap, Overlap::NONE);
+    assert_eq!(placed.selection(), None);
+}
+
+/// A retry whose pick states no overlap reads no class: not the one a stage's cache-aware
+/// placement left at the release of the decision the call gave up. The first worker's breaker is
+/// open, so the first decision's one target cannot be sent to.
+#[test]
+fn a_retry_that_states_nothing_reads_no_class_left_at_a_release() {
+    let (plain, nested) = plain_and_nested();
+    let list = pool(4);
+    trip(&list[0]);
+    let members = PublishedList::new(Arc::clone(&list));
+    let made: &'static Cell<bool> = Box::leak(Box::new(Cell::new(false)));
+    NESTED_AT_RELEASE.set(Some(Box::new(move || {
+        nested();
+        made.set(true);
+    })));
+    let request = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+    let placed = plain.place(&request).expect("the retry's placement");
+    assert!(made.get(), "the stage placed its request at the release");
+    assert_eq!(placed.id(), worker_id(list[1].as_ref()));
+    assert_eq!(placed.overlap, Overlap::NONE);
+    assert_eq!(placed.selection(), None);
 }

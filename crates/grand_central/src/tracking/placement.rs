@@ -45,8 +45,9 @@ use crate::{
         framework::admission::booked,
         in_process::{InFlightDrop, InProcess, Loaded},
         records::{stated_rank, worker_id},
+        selection::take_selection,
         view::{Session, WorkerId},
-        Overlap, PlaceRequest, Unplaced,
+        Overlap, PlaceRequest, SelectionClass, Unplaced,
     },
     store::GatewayId,
 };
@@ -1098,6 +1099,17 @@ impl Placement<'_> {
             Some(held) => held.was_told().key_read(held.decision()),
             None => [KeyRead::NONE; 2],
         }
+    }
+
+    /// The cache-aware branch and outcome of the placement's pick: the class written where the
+    /// pick's overlap was stated ([`Self::overlap`]). `None` where it was stated with no class, and
+    /// for a placement that states no overlap, which reads nothing. Asked once, where the call
+    /// that placed the request returns and on its thread: the class stands in that thread's slot
+    /// until a later pick there states an overlap. Single named-holder picks are classified
+    /// (warm-up, column, host-fed, and pair/encode paths are wired in later parts).
+    #[must_use]
+    pub fn selection(&self) -> Option<SelectionClass> {
+        take_selection(self.overlap)
     }
 
     /// The placement without what it borrowed of its request, the routing
