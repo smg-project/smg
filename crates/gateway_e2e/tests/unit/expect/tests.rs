@@ -483,11 +483,62 @@ fn a_pairs_prefill_workers_are_held_to_their_turns_by_each_requests_receipts() {
 }
 
 #[test]
-fn a_pairs_prefill_turns_are_not_read_from_an_ambiguous_request_id() {
+fn a_pairs_prefill_worker_is_counted_for_the_answers_whose_requests_it_received() {
+    let found = |workers: &str, served: &[(&[&str], &str)], rule: &str| {
+        findings_among(
+            workers,
+            &seen_of_pair(served),
+            &format!("  - answers: {{ of: burst, status: 200, {rule} }}"),
+        )
+    };
+    let (p1, p2): (&[&str], &[&str]) = (&["p1"], &["p2"]);
+    let off = |worker: &str, count: u64, want: u64| {
+        format!(
+            "`burst`: `{worker}` received the request of {count} of the 4 answers, where the \
+             cell expects {want}"
+        )
+    };
+    let both = "worker: { p1: 2, p2: 2, d1: 2, d2: 2 }";
+    let shared = [(p1, "d1"), (p2, "d2"), (p1, "d1"), (p2, "d2")];
+    assert_eq!(found(PAIR, &shared, both), Vec::<String>::new());
+    // One prefill worker receives every request, and the decode workers share the answers.
+    let alone = [(p1, "d1"), (p1, "d2"), (p1, "d1"), (p1, "d2")];
+    assert_eq!(
+        found(PAIR, &alone, both),
+        [off("p1", 4, 2), off("p2", 0, 2)]
+    );
+    // A request counts once for each prefill worker that received it, however often.
+    let retried = [
+        (&["p2", "p1"][..], "d1"),
+        (&["p1", "p1"][..], "d2"),
+        (&[][..], "d1"),
+        (p1, "d2"),
+    ];
+    let held = found(PAIR, &retried, "worker: { p1: 3, p2: 1 }");
+    assert_eq!(held, Vec::<String>::new());
+    assert_eq!(
+        found(PAIR, &retried, "worker: { p2: 0 }"),
+        [off("p2", 1, 0)]
+    );
+    // A decode worker is counted by the answers that name it, whatever the receipts
+    // say, and `one_worker` reads the decode workers alone.
+    let decode = [(p1, "d1"), (&["p2", "d2"][..], "d1")];
+    let by_answer = found(PAIR, &decode, "worker: { d1: 2, d2: 0 }, one_worker: true");
+    assert_eq!(by_answer, Vec::<String>::new());
+    // In a cell with no prefill worker a count is of the answers that name the worker.
+    let single = "[{ name: p1 }, { name: p2 }, { name: d1 }, { name: d2 }]";
+    assert_eq!(
+        found(single, &shared, "worker: { p1: 2 }"),
+        ["`burst`: `p1` served 0 of the 4 answers, where the cell expects 2 (by worker: d1 2, d2 2)"]
+    );
+}
+
+#[test]
+fn a_pairs_prefill_side_is_not_read_from_an_ambiguous_request_id() {
     use crate::receipts::{Receipt, Receipts};
 
     // Each request's send and ID, and each receipt's worker, header ID and gRPC wire ID.
-    let found = |sent: &[(&str, &str)], received: &[(&str, Option<&str>, &str)]| {
+    let found = |rule: &str, sent: &[(&str, &str)], received: &[(&str, Option<&str>, &str)]| {
         let mut receipts = Receipts::default();
         for (number, (send, id)) in (0..).zip(sent) {
             receipts.issue(send, number, None, false, Some(id), None);
@@ -517,12 +568,12 @@ fn a_pairs_prefill_turns_are_not_read_from_an_ambiguous_request_id() {
                 receipts,
                 ..seen_of(burst)
             },
-            "  - answers: { of: burst, status: 200, in_turn: true }",
+            &format!("  - answers: {{ of: burst, status: 200, {rule} }}"),
         )
     };
-    let unread = |id: &str, why: &str| {
+    let unread = |word: &str, id: &str, why: &str| {
         vec![format!(
-            "`burst`: answer 1 has an ambiguous request id, so `in_turn` cannot tell its prefill \
+            "`burst`: answer 1 has an ambiguous request id, so `{word}` cannot tell its prefill \
              receipts apart (id `{id}`: {why})"
         )]
     };
@@ -530,20 +581,32 @@ fn a_pairs_prefill_turns_are_not_read_from_an_ambiguous_request_id() {
     // request too and is set aside, which leaves it the one receipt of its second prompt.
     let first = "job-p0-01945a2b-1234-7def-89ab-cdef01234567";
     let second = "job-p1-01945a2b-1234-7def-89ab-cdef01234567";
+    let sent = [("burst", "job"), ("other", "job-p0")];
+    let received = [("p1", None, first), ("p2", None, second)];
+    let why = format!("receipt `{first}` matches multiple requests (job, job-p0)");
     assert_eq!(
-        found(
-            &[("burst", "job"), ("other", "job-p0")],
-            &[("p1", None, first), ("p2", None, second)]
-        ),
-        unread(
-            "job",
-            &format!("receipt `{first}` matches multiple requests (job, job-p0)")
-        )
+        found("in_turn: true", &sent, &received),
+        unread("in_turn", "job", &why)
+    );
+    // The receipt that is left would count p2 once and p1 never.
+    assert_eq!(
+        found("worker: { p1: 0, p2: 1 }", &sent, &received),
+        unread("worker", "job", &why)
+    );
+    // An entry of both words has one finding, and a decode worker's count reads no receipt.
+    assert_eq!(
+        found("worker: { p2: 1 }, in_turn: true", &sent, &received),
+        unread("worker", "job", &why)
+    );
+    assert_eq!(
+        found("worker: { d1: 1 }", &sent, &received),
+        Vec::<String>::new()
     );
     // Two requests of one ID, whose prefill workers p1 and p2 served in turn.
     let same = Some("same");
     assert_eq!(
         found(
+            "in_turn: true",
             &[("burst", "same"), ("burst", "same")],
             &[
                 ("p1", same, ""),
@@ -553,6 +616,7 @@ fn a_pairs_prefill_turns_are_not_read_from_an_ambiguous_request_id() {
             ]
         ),
         unread(
+            "in_turn",
             "same",
             "request id `same` is shared by 2 requests (same, same)"
         )

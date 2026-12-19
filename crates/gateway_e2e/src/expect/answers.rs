@@ -71,6 +71,11 @@ pub(super) fn answers(
             },
         ));
     }
+    let prefill: BTreeSet<&str> = workers
+        .iter()
+        .filter(|worker| worker.role() == Role::Prefill)
+        .map(|worker| worker.name.as_str())
+        .collect();
     let served = tally(got.iter().map(|answer| answer.worker.as_deref()));
     let by_worker = || {
         let parts: Vec<String> = served
@@ -80,6 +85,9 @@ pub(super) fn answers(
         parts.join(", ")
     };
     for (worker, bound) in &want.worker {
+        if prefill.contains(worker.as_str()) {
+            continue;
+        }
         let count = served.get(&Some(worker.as_str())).copied().unwrap_or(0);
         if !bound.holds(count) {
             findings.push(format!(
@@ -104,7 +112,6 @@ pub(super) fn answers(
                     "`{of}`: the workers did not serve in turn from answer {answer}"
                 ));
             }
-            findings.extend(prefill_out_of_turn(of, got, workers, &seen.receipts));
         }
         Some(false) => {
             if let Some(missing) = got.iter().position(|answer| answer.worker.is_none()) {
@@ -120,6 +127,7 @@ pub(super) fn answers(
         }
         None => {}
     }
+    prefill_side(of, want, got, &prefill, &seen.receipts, findings);
     if let Some(bound) = &want.took_ms {
         findings.extend(broken(
             of,
@@ -270,31 +278,38 @@ fn end_times(target: &EndOrder, seen: &Seen) -> Result<Vec<Option<Duration>>, St
     }
 }
 
-/// The finding where a pair's prefill workers did not serve in turn, or where
-/// an ambiguous request ID leaves their turns unread. A request with no
-/// prefill receipt, or more than one, breaks the turns there.
-fn prefill_out_of_turn(
+/// A pair's prefill side, read from each request's receipts: `worker` counts a
+/// prefill worker for the answers whose request it received, and `in_turn: true`
+/// holds the prefill workers to their turns, which a request with no prefill
+/// receipt, or more than one, breaks. An ambiguous request ID leaves both unread.
+fn prefill_side(
     of: &str,
+    want: &Answers,
     got: &[Answer],
-    workers: &[Worker],
+    prefill: &BTreeSet<&str>,
     receipts: &Receipts,
-) -> Option<String> {
-    let prefill: BTreeSet<&str> = workers
+    findings: &mut Vec<String>,
+) {
+    let counted: Vec<_> = want
+        .worker
         .iter()
-        .filter(|worker| worker.role() == Role::Prefill)
-        .map(|worker| worker.name.as_str())
+        .filter(|(worker, _)| prefill.contains(worker.as_str()))
         .collect();
-    if prefill.is_empty() {
-        return None;
-    }
+    let in_turn = want.in_turn == Some(Some(true)) && !prefill.is_empty();
+    let word = match counted.first() {
+        Some(_) => "worker",
+        None if in_turn => "in_turn",
+        None => return,
+    };
     for (index, answer) in got.iter().enumerate() {
         if let Some(why) = receipts.ambiguity(&answer.id) {
-            return Some(format!(
-                "`{of}`: answer {} has an ambiguous request id, so `in_turn` cannot tell its \
+            findings.push(format!(
+                "`{of}`: answer {} has an ambiguous request id, so `{word}` cannot tell its \
                  prefill receipts apart (id `{}`: {why})",
                 index + 1,
                 answer.id
             ));
+            return;
         }
     }
     let received = |answer: &Answer| {
@@ -302,6 +317,20 @@ fn prefill_out_of_turn(
         by.retain(|worker| prefill.contains(worker));
         by
     };
+    for (worker, bound) in counted {
+        let by = |answer: &&Answer| received(answer).contains(&worker.as_str());
+        let count = got.iter().filter(by).count() as u64;
+        if !bound.holds(count) {
+            findings.push(format!(
+                "`{of}`: `{worker}` received the request of {count} of the {} answers, where \
+                 the cell expects {bound}",
+                got.len()
+            ));
+        }
+    }
+    if !in_turn {
+        return;
+    }
     let served: Vec<Option<&str>> = got
         .iter()
         .map(|answer| match received(answer)[..] {
@@ -309,14 +338,16 @@ fn prefill_out_of_turn(
             _ => None,
         })
         .collect();
-    let at = out_of_turn(&served)?;
+    let Some(at) = out_of_turn(&served) else {
+        return;
+    };
     let first = &got[at - 1];
-    Some(format!(
+    findings.push(format!(
         "`{of}`: the prefill workers did not serve in turn from answer {at} (request `{}`, \
          prefill receipts of {:?})",
         first.id,
         received(first)
-    ))
+    ));
 }
 
 /// The first answer, counted from 1, that breaks the turns, in request
