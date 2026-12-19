@@ -859,6 +859,7 @@ fn a_staged_not_tried_pass_allocates_nothing_when_rows_cross_index_threshold() {
         allocations_during(|| engine.decide(&facts(2), &pool(16), &view, &cx, &mut scratch));
     let pick = decision.pick().expect("rows 0..8 survive");
     assert!(pick.targets.first().expect("a target").position < 8);
+    assert_eq!(pick.trace.survivors.get(), Some(8), "`not-tried` ran");
     assert_eq!(
         allocations, 0,
         "staged not-tried allocated exclusion storage when kept rows crossed index threshold"
@@ -896,6 +897,11 @@ fn a_staged_not_tried_pass_allocates_nothing_after_an_emptied_hard_filter() {
         .validate_in(&stages, &[])
         .expect("staged profile validates");
 
+    // A thread's first `least-load` read allocates its reader slot: make it on another scratch.
+    let (ready, open) = (fleet(16), Constraints::default());
+    let warm = engine.decide(&facts(3), &pool(16), &ready, &open, &mut Scratch::new());
+    assert!(warm.pick().is_some(), "the fleet routes");
+
     let mut view = fleet(16);
     for row in &mut view {
         row.health.healthy = false;
@@ -917,6 +923,7 @@ fn a_staged_not_tried_pass_allocates_nothing_after_an_emptied_hard_filter() {
         allocations_during(|| engine.decide(&facts(2), &pool(16), &view, &cx, &mut scratch));
     let pick = decision.pick().expect("rows 0..8 survive");
     assert!(pick.targets.first().expect("a target").position < 8);
+    assert_eq!(pick.trace.survivors.get(), Some(8), "`not-tried` ran");
     assert_eq!(
         allocations, 0,
         "staged not-tried allocated exclusion storage after an emptied hard filter"
