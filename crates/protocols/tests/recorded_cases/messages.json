@@ -6,16 +6,16 @@
     "https://docs.anthropic.com/en/api/messages",
     "https://docs.anthropic.com/en/api/messages-count-tokens"
   ],
-  "note": "Request refusal cases drive ValidatedJson directly and assert its extractor rejection envelope (status, error.type, error.code, error.param). In the gateway, MessagesErrorEnvelopeLayer rewrites /v1/messages and /v1/messages/count_tokens error bodies into Anthropic's {\"type\":\"error\",\"error\":{\"type\",\"message\"},\"request_id\"} shape (omitting code and param from JSON), while the outer HTTP metrics layer exposes the extractor's rejection code in the x-smg-error-code header. The extractor's accept and refuse outcomes can also differ from the gateway's: the /v1/messages handler applies validate_with_betas after the extractor, and a /v1/messages body the HTTP router streams reaches no extractor and is forwarded without body validation.",
+  "note": "Request refusal cases drive ValidatedJson directly and assert its extractor rejection envelope (status, error.type, error.code, error.param). In the gateway, MessagesErrorEnvelopeLayer rewrites /v1/messages and /v1/messages/count_tokens error bodies into Anthropic's {\"type\":\"error\",\"error\":{\"type\",\"message\"},\"request_id\"} shape, omitting code and param from JSON. The outer HTTP metrics layer exposes the extractor's rejection code in the x-smg-error-code header. Gateway outcomes can also differ because the /v1/messages handler applies validate_with_betas after the extractor. A /v1/messages body the HTTP router streams reaches no extractor and is forwarded without body validation.",
   "departures": [
     {
       "id": "top_p_zero_refused",
       "field": "top_p",
       "today": "top_p 0.0 is refused with invalid_request_error.",
-      "documented": "In API version 2023-06-01, top_p is a number from 0 to 1 (API version 2026-10-21 removes top_p; see https://docs.anthropic.com/en/api/versioning).",
+      "documented": "API version 2026-10-21 removes top_p and returns 400 on every model (see https://platform.claude.com/docs/en/api/versioning and https://platform.claude.com/docs/en/api/migration-2026-10-21). API version 2023-06-01 accepted top_p on models supporting it, but the live Messages page no longer lists top_p or its numeric bounds.",
       "kind": "by_design",
       "source": "https://docs.anthropic.com/en/api/messages",
-      "reason": "Tighter than the 2023-06-01 reference by design (see crates/protocols/src/messages_validation.rs): refuses top_p at 0 with the lower bound judged at f32 wire precision like Chat and Responses (because engines reject top_p 0.0 and wire protocols cannot distinguish 0.0 from an omitted field), while judging the upper bound v <= 1.0 in f64 as given.",
+      "reason": "Refuses top_p at 0 by design (see crates/protocols/src/messages_validation.rs). Engines reject top_p 0.0, and wire protocols cannot distinguish 0.0 from an omitted field. Like Chat and Responses, the lower bound uses f32 wire precision, while the upper bound v <= 1.0 is judged in f64.",
       "case_ids": [
         "request_top_p_zero_refused"
       ]
@@ -24,10 +24,10 @@
       "id": "top_k_zero_refused",
       "field": "top_k",
       "today": "top_k 0 is refused with invalid_request_error.",
-      "documented": "In API version 2023-06-01, top_k is an integer of 0 or more (API version 2026-10-21 removes top_k; see https://docs.anthropic.com/en/api/versioning).",
+      "documented": "API version 2026-10-21 removes top_k and returns 400 on every model (see https://platform.claude.com/docs/en/api/versioning and https://platform.claude.com/docs/en/api/migration-2026-10-21). API version 2023-06-01 accepted top_k on models supporting it, but the live Messages page no longer lists top_k or its numeric bounds.",
       "kind": "by_design",
       "source": "https://docs.anthropic.com/en/api/messages",
-      "reason": "Tighter than the 2023-06-01 reference by design (see crates/protocols/src/messages_validation.rs): enforces 1..=i32::MAX (the positive bound shared with Chat and Responses, where signed top_k also accepts -1 as disabled, whereas Messages top_k is unsigned u32 so -1 is refused at deserialization with integer_below_min_value) because engines interpret 0 inconsistently and wire protocols cannot distinguish 0 from an omitted field.",
+      "reason": "Enforces 1..=i32::MAX by design (see crates/protocols/src/messages_validation.rs). Engines interpret 0 inconsistently, and wire protocols cannot distinguish 0 from an omitted field. Chat and Responses share this positive bound and accept signed -1 as disabled. Messages top_k is unsigned u32, so -1 fails deserialization with integer_below_min_value.",
       "case_ids": [
         "request_top_k_zero_refused"
       ]
@@ -35,11 +35,11 @@
     {
       "id": "system_role_in_messages_kept",
       "field": "messages[].role",
-      "today": "A system role inside messages is accepted.",
-      "documented": "The messages prose documents user and assistant turns with system prompts in the top-level system field (API version 2023-06-01 allowed only user and assistant roles; API version 2026-10-21 added SystemMessageParam restricted to text content).",
+      "today": "A system role inside messages is accepted in any position (including first) and with any content.",
+      "documented": "The messages prose describes user and assistant turns with top-level system prompts, while MessageParam includes SystemMessageParam (string or text blocks) for mid-conversation system messages. Per https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages, a system message carrying content cannot be the first entry and returns 400 if placement rules fail. It must directly follow a user turn or an assistant turn ending in a server tool result. It must also precede an assistant turn or end the array, and not sit between a tool_use block and its tool_result.",
       "kind": "by_design",
       "source": "https://docs.anthropic.com/en/api/messages",
-      "reason": "Looser than the 2023-06-01 reference by design (see crates/protocols/src/messages.rs and crates/protocols/src/messages_validation.rs, where validate_message_contents skips Role::System) for compatibility with clients that send a system role message inside messages.",
+      "reason": "Accepted by design for clients that send a system role inside messages. The entry check accepts Role::System in any position (including first) with any content. InputMessage shares InputContent across roles in crates/protocols/src/messages.rs, and validate_message_contents and validate_tool_pairing skip Role::System in crates/protocols/src/messages_validation.rs.",
       "case_ids": [
         "request_system_role_in_messages_kept"
       ]
@@ -48,7 +48,7 @@
       "id": "unknown_fields_forwarded",
       "field": "*",
       "today": "Unknown top-level request fields are accepted and preserved in the passthrough map.",
-      "documented": "Only documented top-level request fields are accepted (POST /v1/messages/count_tokens documents no max_tokens; see https://docs.anthropic.com/en/api/messages-count-tokens).",
+      "documented": "The Messages page lists only its documented top-level body parameters with no extension fields, and POST /v1/messages/count_tokens lists no max_tokens (see https://platform.claude.com/docs/en/api/messages/count_tokens). Neither page states a general rule for unknown top-level fields.",
       "kind": "by_design",
       "source": "https://docs.anthropic.com/en/api/messages",
       "reason": "Accepted by design so callers can pass provider- and backend-specific extension fields through the gateway.",
@@ -171,7 +171,7 @@
         "code": "value_out_of_range",
         "param": null
       },
-      "note": "In API version 2023-06-01, temperature is bounded to [0, 1]; API version 2026-10-21 removes temperature altogether (https://docs.anthropic.com/en/api/versioning)."
+      "note": "API version 2026-10-21 removes temperature and returns 400 on every model (see https://platform.claude.com/docs/en/api/versioning and https://platform.claude.com/docs/en/api/migration-2026-10-21). API version 2023-06-01 accepted temperature on models supporting it, but the live Messages page no longer lists it. The entry check enforces 0.0..=1.0 (crates/protocols/src/messages_validation.rs)."
     },
     {
       "id": "request_temperature_negative_refused",
@@ -196,7 +196,7 @@
         "code": "value_out_of_range",
         "param": null
       },
-      "note": "In API version 2023-06-01, temperature is bounded to [0, 1]; API version 2026-10-21 removes temperature altogether (https://docs.anthropic.com/en/api/versioning)."
+      "note": "API version 2026-10-21 removes temperature and returns 400 on every model (see https://platform.claude.com/docs/en/api/versioning and https://platform.claude.com/docs/en/api/migration-2026-10-21). API version 2023-06-01 accepted temperature on models supporting it, but the live Messages page no longer lists it. The entry check enforces 0.0..=1.0 (crates/protocols/src/messages_validation.rs)."
     },
     {
       "id": "request_top_p_zero_refused",
@@ -518,7 +518,7 @@
           "/messages/0/content": "Hi"
         }
       },
-      "note": "POST /v1/messages/count_tokens requires model and messages; max_tokens is not required (a supplied max_tokens is forwarded in other; see count_tokens_max_tokens_forwarded)."
+      "note": "POST /v1/messages/count_tokens requires model and messages; max_tokens is not listed (a supplied max_tokens is forwarded in other; see count_tokens_max_tokens_forwarded)."
     },
     {
       "id": "count_tokens_max_tokens_forwarded",
