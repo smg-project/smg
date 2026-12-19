@@ -662,7 +662,8 @@ Under `enforce` they work with a hold like this:
 | The priority scheduler, `--priority-scheduler-enabled` | The gateway refuses the two together. |
 | The request queue, `--queue-size` and `--queue-timeout-secs` | It stays, ahead of the hold; the time a request is held does not count toward its timeout. |
 | The tenant rate limiter, `--tenant-rate-limit-enabled` | It stays, ahead of the hold: a request is charged, then held. |
-| The limit of prefill requests in flight, `--prefill-max-inflight-requests-per-worker` | It stays, after the hold: a request whose turn has come waits for a prefill slot like any other. |
+| The limit of prefill requests in flight, `--prefill-max-inflight-requests-per-worker` | Beside `--policy-spec` the gateway refuses it, with its two queue flags. Under a controller it stays, after the hold. |
+| The decode admission, `--pd-admission-wait-secs` and `--disable-pd-admission` | It stays, after the hold: over gRPC or ZMQ a pair can wait a second time, for a free place on its decode worker. |
 
 A gateway alone refuses a spec whose `enforce` schedulers' caps add up to `--max-concurrent-requests` or more, where that bound is on.
 That bound is on by default: 1,024 requests for each core that the gateway can use, 4,096 at the least; a value of 0 switches it off.
@@ -670,7 +671,11 @@ Under a controller a scheduler's cap counts for all the gateways, so no gateway 
 Each gateway there keeps fewer held requests than `--max-concurrent-requests`.
 It refuses the next one with a 429 `policy_hold_full`, and a `Retry-After` of 1 second.
 
-A request whose turn has come can wait a second time, for a prefill slot under `--prefill-max-inflight-requests-per-worker`.
+Beside `--policy-spec` a request waits for no prefill slot: the start refuses `--prefill-max-inflight-requests-per-worker`, `--prefill-queue-size` and `--prefill-queue-timeout-secs`.
+Write the cap as a load limit of the `prefill` role on `sent.requests` there, and the wait as a queue of that admission's scheduler.
+That metric counts a send until its request ends or its worker's report states it.
+
+Under a controller a request whose turn has come can still wait a second time, for a prefill slot under `--prefill-max-inflight-requests-per-worker`.
 That limit is off unless its flag is above zero, and it counts the requests in flight on each prefill worker.
 
 ## Several gateways
