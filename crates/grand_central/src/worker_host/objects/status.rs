@@ -20,7 +20,7 @@
 //! reconcile the status. An in-place row write calls [`Objects::tell_row`]. A replicated
 //! put or cut applies the table's status.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use smg_worker::{
     identity::basic::Worker,
@@ -28,9 +28,10 @@ use smg_worker::{
     worker::WorkerStatus as ObjectStatus,
 };
 
-#[cfg(feature = "controller")]
-use super::RowRevision;
-use super::{super::object::row_status, Objects, Since};
+use super::{
+    super::object::{row_status, status},
+    host_count, Laid, Objects, RowRevision, Since,
+};
 #[cfg(feature = "controller")]
 use crate::worker_host::Lead;
 use crate::{
@@ -40,6 +41,10 @@ use crate::{
 
 /// An object's move: the status it left, then the one that stands.
 type Moved = Option<(ObjectStatus, ObjectStatus)>;
+
+/// How a status write dates its row's [`Since`]: [`Since::follow`] after a
+/// write of one status, [`Since::anew`] after a cut laid whole.
+type Dating = fn(&Since, ObjectStatus, Instant);
 
 /// A status log entry shares model IDs in card order and carries no row. For status writes,
 /// read them under the object lock before taking the store lock, only for a journal.
@@ -57,7 +62,7 @@ pub(super) fn served(object: &dyn Worker) -> Arc<[String]> {
 enum Write {
     Tell((ObjectStatus, ObjectStatus)),
     /// A row or policy rebuild of the same worker. The flag marks changed overload thresholds.
-    Rebuilt(bool),
+    Rebuilt(#[cfg(feature = "controller")] bool),
     Connect,
     Drain,
 }
@@ -65,7 +70,7 @@ enum Write {
 impl Write {
     fn next(self, from: ObjectStatus) -> Option<ObjectStatus> {
         let to = match self {
-            Self::Tell(_) | Self::Rebuilt(_) => return None,
+            Self::Tell(_) | Self::Rebuilt(..) => return None,
             Self::Connect if from == ObjectStatus::Draining => return None,
             Self::Connect => ObjectStatus::Ready,
             Self::Drain => ObjectStatus::Draining,
@@ -265,13 +270,17 @@ impl<G: Generation> Objects<G> {
         row: WorkerId,
         revision: u64,
         term: Option<u64>,
-        rethresholded: bool,
+        #[cfg(feature = "controller")] rethresholded: bool,
     ) {
         let word = LeadWord {
             term,
             ..LeadWord::FREE
         };
-        self.row_status(store, row, revision, word, Write::Rebuilt(rethresholded));
+        let write = Write::Rebuilt(
+            #[cfg(feature = "controller")]
+            rethresholded,
+        );
+        self.row_status(store, row, revision, word, write);
     }
 
     /// A replacement after a threshold change outside a row write can inherit an
@@ -286,7 +295,11 @@ impl<G: Generation> Objects<G> {
         leads: &dyn Fn() -> bool,
     ) {
         let word = LeadWord::of(leads);
-        self.row_status(store, row, revision, word, Write::Rebuilt(true));
+        let write = Write::Rebuilt(
+            #[cfg(feature = "controller")]
+            true,
+        );
+        self.row_status(store, row, revision, word, write);
     }
 
     fn row_status(
@@ -350,7 +363,7 @@ impl<G: Generation> Objects<G> {
             };
             if told.stands().is_none() {
                 let back = match write {
-                    Write::Tell(_) | Write::Rebuilt(_) => {
+                    Write::Tell(_) | Write::Rebuilt(..) => {
                         Self::table_status(store, standing).or(left)
                     }
                     Write::Connect | Write::Drain => None,
@@ -372,6 +385,107 @@ impl<G: Generation> Objects<G> {
             self.date_status(id, revision, Since::follow);
         }
         written.unwrap_or((HealthWrite::Stale, None))
+    }
+
+    /// The status the table holds for the row an object was built from,
+    /// where the row is still at that revision
+    /// ([`MemoryStore::told_status`]); no row is copied. Read under the
+    /// object's mutation lock, so of two such reads the later one's status
+    /// stays on the object.
+    fn table_status(store: &MemoryStore, standing: RowRevision) -> Option<ObjectStatus> {
+        store
+            .told_status(standing.row, standing.revision)
+            .map(status)
+    }
+
+    /// Copy the row's told status onto its object under the lock the
+    /// health adapter writes under, where the object's entry still names
+    /// that row at its current revision. The registry writes the status and
+    /// tells it. Dated as a move ([`Since::follow`]).
+    pub(super) fn copy_status(&self, store: &MemoryStore, row: WorkerId) {
+        self.copy_status_dated(store, row, Since::follow);
+    }
+
+    /// [`Self::copy_status`], with how the status is dated after the
+    /// write: [`Since::follow`] for one told status, [`Since::anew`] for a
+    /// row of a cut laid whole.
+    #[inline(never)]
+    pub(super) fn copy_status_dated(&self, store: &MemoryStore, row: WorkerId, dating: Dating) {
+        let Some(id) = self.object(row) else {
+            return;
+        };
+        let Some(object) = self.registry.get(&id) else {
+            self.copy_status_alone(store, row, &id);
+            return;
+        };
+        let write = |object: &Arc<dyn Worker>| {
+            let next = self
+                .standing_of(&id, object)
+                .and_then(|standing| Self::table_status(store, standing));
+            // The registry writes it, as it writes the adapter's: one
+            // status event to its subscribers, and what goes with a
+            // promotion. A status that stands writes nothing.
+            ((), next)
+        };
+        let revision = object.revision();
+        // A status the copy moved stands from here: the word is dated
+        // behind the registry's write.
+        if self
+            .registry
+            .apply_if_revision(&id, revision, write)
+            .is_some()
+        {
+            self.date_status(&id, revision, dating);
+        }
+    }
+
+    /// [`Self::copy_status`] for an entry that stands alone: the registry holds
+    /// no object under `id`. A status written on the entry's object would
+    /// publish its worker's series, so where the table's status differs the
+    /// entry takes an object built again from its row in that status. Nothing
+    /// is registered or told.
+    fn copy_status_alone(&self, store: &MemoryStore, row: WorkerId, id: &ObjectId) {
+        let standing = { self.held.read().rows.get(id).cloned() };
+        let Some(standing) = standing else {
+            return;
+        };
+        let at = standing.remainder.standing;
+        let Some(told) = store.told_status(at.row, at.revision) else {
+            return;
+        };
+        if status(told) == standing.object.status() {
+            return;
+        }
+        let mut read = standing.remainder.row(standing.object.as_ref());
+        read.status = told;
+        let object = self.build_again(&read);
+        let laid = Laid {
+            count: host_count::of(&object),
+            since: Arc::new(Since::new(object.status(), Instant::now())),
+            object,
+            ..standing
+        };
+        self.held.write().replace(row, Some((id.clone(), laid)));
+    }
+
+    /// Date the status of the object under `id` behind a status write of the
+    /// holder's, under the object's mutation lock, with the status it holds
+    /// there ([`mod@super::since`] states the rules). The registry is told no status
+    /// and sends no event. Every status the holder writes or tells is dated
+    /// here, by [`Self::status_under`] or [`Self::copy_status`].
+    pub(super) fn date_status(&self, id: &ObjectId, revision: u64, dating: Dating) {
+        let since = {
+            let held = self.held.read();
+            held.rows.get(id).map(|laid| Arc::clone(&laid.since))
+        };
+        let Some(since) = since else {
+            return;
+        };
+        let date = |object: &Arc<dyn Worker>| {
+            dating(&since, object.status(), Instant::now());
+            ((), None)
+        };
+        self.registry.apply_if_revision(id, revision, date);
     }
 }
 

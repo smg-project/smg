@@ -887,9 +887,9 @@ fn credit(document: &mut PolicySpec, credits: bool) {
 /// host that lends its placement map. Where `credits`, its
 /// `prefix-affinity` writes the uncached credit, as [`cache_aware`]'s.
 ///
-/// [`hashed_document`]: crate::engine::in_process::single::tests::hashed_document
+/// [`hashed_document`]: crate::engine::in_process::single::tests::placement_map::hashed_document
 fn cache_aware_hashed(credits: bool) -> &'static InProcess {
-    use crate::engine::in_process::single::tests::{hashed_document, lending_under};
+    use crate::engine::in_process::single::tests::placement_map::{hashed_document, lending_under};
     let mut document = hashed_document(None);
     credit(&mut document, credits);
     hosted(lending_under(&document).0)
@@ -1017,7 +1017,7 @@ fn a_send_under_no_lease_counts_whole_in_the_count_beside_one_that_credits() {
 /// ([`cache_aware_hashed`]'s spec). Where `credits`, its `prefix-affinity` writes the uncached
 /// credit. Where `sample`, the spec keeps a sample of its decisions, so every pick of it is leased.
 fn cache_aware_of(generation: u64, hashed: bool, credits: bool, sample: bool) -> AppliedSpec {
-    use crate::engine::in_process::single::tests::hashed_document;
+    use crate::engine::in_process::single::tests::placement_map::hashed_document;
     let preset = || PolicySpec::preset("cache_aware").expect("a built-in preset");
     let mut document = if hashed {
         hashed_document(None)
@@ -1042,7 +1042,7 @@ fn cache_aware_of(generation: u64, hashed: bool, credits: bool, sample: bool) ->
 fn said_behind_a_reload(hashed: bool, credits: [bool; 2], sample: bool, other: bool) -> u64 {
     use super::prompt_entry::{stating, Entry};
     use crate::engine::{
-        in_process::single::tests::{lending, lending_map_of},
+        in_process::single::tests::{lending, placement_map::lending_map_of},
         Overlap,
     };
     let tokens: Vec<u32> = (0..PROMPT).collect();
@@ -1279,7 +1279,7 @@ fn a_pick_inside_a_lent_placement_map_states_the_head_for_any_count_that_credits
         document::spec::{CanarySpec, ScoreSpec},
         engine::{
             decision::{Overlap, OverlapSource},
-            in_process::single::tests::{hashed_document, lending_under},
+            in_process::single::tests::placement_map::{hashed_document, lending_under},
         },
     };
     const PROMPT: u64 = 4_096;

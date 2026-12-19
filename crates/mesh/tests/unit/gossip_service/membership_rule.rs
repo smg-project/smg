@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
 use super::super::{ClusterState, GossipService, NodeState, NodeStatus, NodeUpdate};
 use crate::{
     gossip_controller::GossipController,
-    service::{restart_targets, write_member, MemberTable, Probe, Write, DISCOVERED},
+    membership::{restart_targets, write_member, MemberTable, Probe, Write, DISCOVERED},
     MeshServerBuilder,
 };
 

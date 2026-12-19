@@ -56,6 +56,18 @@ impl StreamProgress {
         self.waiting_since_ms.store(NOT_WAITING, Ordering::Relaxed);
     }
 
+    fn over_limit(&self) {
+        self.limit_exceeded.store(true, Ordering::Relaxed);
+    }
+
+    fn inbound_failed(&self) {
+        self.inbound_error.store(true, Ordering::Relaxed);
+    }
+
+    fn body_completed(&self) {
+        self.body_complete.store(true, Ordering::Relaxed);
+    }
+
     pub(crate) fn limit_exceeded(&self) -> bool {
         self.limit_exceeded.load(Ordering::Relaxed)
     }
@@ -140,7 +152,7 @@ where
                 this.forwarded = this.forwarded.saturating_add(chunk.len());
                 if this.forwarded > this.limit {
                     this.done = true;
-                    this.progress.limit_exceeded.store(true, Ordering::Relaxed);
+                    this.progress.over_limit();
                     return Poll::Ready(Some(Err(io::Error::other(
                         "request body exceeded the payload limit",
                     ))));
@@ -151,16 +163,16 @@ where
                 this.done = true;
                 this.progress.client_progress();
                 if is_length_limit_error(&e) {
-                    this.progress.limit_exceeded.store(true, Ordering::Relaxed);
+                    this.progress.over_limit();
                 } else {
-                    this.progress.inbound_error.store(true, Ordering::Relaxed);
+                    this.progress.inbound_failed();
                 }
                 Poll::Ready(Some(Err(io::Error::other(e))))
             }
             Poll::Ready(None) => {
                 this.done = true;
                 this.progress.client_progress();
-                this.progress.body_complete.store(true, Ordering::Relaxed);
+                this.progress.body_completed();
                 Poll::Ready(None)
             }
             Poll::Pending => {
