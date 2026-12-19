@@ -520,7 +520,7 @@ impl Drop for PendingSummary {
     fn drop(&mut self) {
         let mut next = self.next.take();
         while let Some(node) = next {
-            next = Arc::try_unwrap(node).ok().and_then(|mut n| n.next.take());
+            next = Arc::into_inner(node).and_then(|mut n| n.next.take());
         }
     }
 }
