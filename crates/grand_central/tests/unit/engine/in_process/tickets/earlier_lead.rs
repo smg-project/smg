@@ -633,6 +633,10 @@ fn a_ticket_a_take_drops_ends_once_by_how_its_request_goes_on() {
     let given_up_as_expired: GoesOn = |tickets, spec, id, at| {
         assert!(tickets.give_up_of(NORTH, id, TicketEnd::Waited, spec, at));
     };
+    let given_up_as_expired_late: GoesOn = |tickets, spec, id, at| {
+        let late = at + TERMS.queue_timeout;
+        assert!(tickets.give_up_of(NORTH, id, TicketEnd::Waited, spec, late));
+    };
     let let_go: GoesOn = |tickets, spec, _, at| {
         assert!(tickets.let_go(NORTH, spec, at));
     };
@@ -641,7 +645,7 @@ fn a_ticket_a_take_drops_ends_once_by_how_its_request_goes_on() {
     };
     let nothing: GoesOn = |_, _, _, _| {};
     let later = Duration::from_millis(30);
-    let cases: [Case; 11] = [
+    let cases: [Case; 12] = [
         ("fits", fits, Some((TicketEnd::Turn, later))),
         (
             "full",
@@ -672,6 +676,11 @@ fn a_ticket_a_take_drops_ends_once_by_how_its_request_goes_on() {
         (
             "given up as expired",
             given_up_as_expired,
+            Some((TicketEnd::Waited, later)),
+        ),
+        (
+            "given up as expired, behind its deadline",
+            given_up_as_expired_late,
             Some((TicketEnd::Waited, TERMS.queue_timeout)),
         ),
         ("let go", let_go, Some((TicketEnd::Client, later))),
@@ -697,6 +706,29 @@ fn a_ticket_a_take_drops_ends_once_by_how_its_request_goes_on() {
         let ends: Vec<_> = named.chain(on_file).collect();
         assert_eq!(ends, want.as_slice(), "{case}");
     }
+}
+
+/// A dropped ticket whose turn came before the take counts its wait to that turn, also where
+/// its gateway gives it up as expired: its client was refused for a wait that ran out.
+#[cfg(feature = "controller")]
+#[test]
+fn a_dropped_ticket_whose_turn_came_before_the_take_ends_expired_with_its_wait_to_the_turn() {
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+    let id = held(tickets.admit(&under(1, NORTH, 1), spec.pool(), &spec, now));
+    let turn = now + Duration::from_millis(20);
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), turn);
+    assert!(tickets.lead_taken(&spec, led(3), turn));
+
+    let word = turn + Duration::from_secs(1);
+    assert!(tickets.give_up_of(NORTH, id, TicketEnd::Waited, &spec, word));
+    let named = by_name(&spec).into_iter();
+    let ends: Vec<_> = named.map(|(.., end, waited)| (end, waited)).collect();
+    assert_eq!(ends, [(TicketEnd::Waited, turn - now)]);
+    assert!(
+        ended(spec.pool()).is_empty(),
+        "counted once, under its name"
+    );
 }
 
 /// A turn that came starved before a take keeps its request off the eviction list and ends aged.

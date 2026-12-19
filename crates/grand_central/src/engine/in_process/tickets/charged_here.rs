@@ -160,7 +160,7 @@ impl ChargedHere {
         }
         if let Some(mut paid) = self.0.remove(&id) {
             let until = if end == TicketEnd::Waited {
-                paid.deadline
+                paid.deadline.min(now)
             } else {
                 now
             };

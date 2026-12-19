@@ -215,7 +215,7 @@ fn read_row(store: &MemoryStore, row: &str) -> String {
 
 /// A held request's longest wait runs on its gateway's clock. So the release's reason alone tells
 /// the controller a wait that ran out from a wait its gateway dropped, as when its client left.
-/// A wait that ran out counts the queue's whole second, as a ticket that the upkeep ends.
+/// A ticket that its gateway expires ahead of the deadline on file counts the time it stood here.
 #[test]
 fn a_released_ticket_counts_as_waited_under_expired_and_as_client_under_any_other_reason() {
     let bed = holding();
@@ -238,9 +238,12 @@ fn a_released_ticket_counts_as_waited_under_expired_and_as_client_under_any_othe
         lifecycle::released(&bed.0, &hand, &frame).expect("the frame reads");
         (ended("waited"), ended("client"))
     };
+    let began = Instant::now();
     assert_eq!(released(Reason::Expired), (1, 0), "its wait ran out");
     let waited = r#"smg_policy_admission_wait_seconds_sum{admission="batch"}"#;
-    assert_eq!(read_row(&bed.0, waited), "1", "the queue's whole wait");
+    let stood: f64 = read_row(&bed.0, waited).parse().expect("a sum");
+    let passed = began.elapsed().as_secs_f64();
+    assert!(stood <= passed, "{stood} s counted, {passed} s old");
     assert_eq!(released(Reason::ClientGone), (1, 1), "its client left");
     assert_eq!(released(Reason::Abandoned), (1, 2), "its wait was dropped");
 }

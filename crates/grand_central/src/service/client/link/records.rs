@@ -519,6 +519,15 @@ pub(super) fn ended(frame: &gateway_frame::Frame) -> Option<(u64, Side)> {
     }
 }
 
+/// Whether `frame` gives up a ticket whose wait ran out.
+pub(super) fn expires_ticket(frame: &gateway_frame::Frame) -> bool {
+    let gateway_frame::Frame::Released(released) = frame else {
+        return false;
+    };
+    let ticket = matches!(released.what, Some(released::What::Ticket(_)));
+    ticket && released.reason() == released::Reason::Expired
+}
+
 /// The ids of the asks a session's end left with no answer read, for the
 /// word of an ask sent again (`DecideRequest.again`). It holds
 /// [`UNANSWERED`] ids at most, and drops the one it kept first for a new

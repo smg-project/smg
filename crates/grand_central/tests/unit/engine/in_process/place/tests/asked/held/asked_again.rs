@@ -274,6 +274,28 @@ async fn a_hello_states_all_only_where_no_request_waits_on_a_ticket() {
     assert!(says_all(&mut peer).await, "the host gave the ticket up");
 }
 
+/// A wait that runs out with no session leaves its word in the line. A hello that stated all
+/// ahead of that word would have the controller drop the ticket as given up, and count the
+/// wait that ran out nowhere.
+#[tokio::test(start_paused = true)]
+async fn a_hello_states_all_only_once_an_expired_tickets_word_left_the_line() {
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let host = Host::of(holding(false), 2, &peer);
+    let ticket = held(&host, &mut peer, &host.request(), queued(TICKET)).await;
+
+    peer.end_session().await;
+    let ended = host.engine.turn(ticket).await;
+    assert!(matches!(ended, Turn::Waited { .. }), "{ended:?}");
+    drop(peer.redial_speaking(8, 3));
+    assert!(!says_all(&mut peer).await, "its word waits in the line");
+    assert_eq!(report(&mut peer).await, given_up(TICKET, Reason::Expired));
+
+    peer.end_session().await;
+    drop(peer.redial_speaking(8, 3));
+    assert!(says_all(&mut peer).await, "the word left the link");
+}
+
 /// The ticket counts as held from receipt of the queue, before the second half files a waiter.
 #[tokio::test(start_paused = true)]
 async fn a_hello_between_the_two_halves_of_an_ask_says_no_word_over_its_queue() {

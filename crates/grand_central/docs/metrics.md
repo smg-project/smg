@@ -598,6 +598,12 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 - Under a controller a ticket's longest wait runs on its gateway's clock.
   Where that wait runs out, the gateway gives the ticket up as expired, and the controller counts `waited`.
 
+- A wait that runs out with no session open is said at the gateway's next session.
+  Its `Hello` there does not say that it holds nothing: at that word the controller would count the ticket as `client`.
+
+- A release that a session took and then lost with its connection is not sent again.
+  The controller then ends that ticket by its own rules, and counts `client` where the gateway's next `Hello` says that it holds nothing.
+
 - The controller counts `client` for a ticket that its gateway gives up for any other cause, and at that gateway's shutdown too.
   A gateway of an earlier release names no wait that ran out, so its controller counts `client` there too.
 

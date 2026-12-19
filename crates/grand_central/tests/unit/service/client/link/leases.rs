@@ -671,6 +671,24 @@ async fn a_ticket_that_left_the_links_list_holds_the_word_to_its_waits_end() {
     assert!(states_all(&link, PAGED), "behind it no such ticket stands");
 }
 
+/// Of the releases that wait in the line, only an expired ticket's holds the word back. At the
+/// word its controller counts the ticket as given up, which is what any other reason says.
+#[test]
+fn only_an_expired_tickets_release_in_the_line_holds_the_word_back() {
+    let link = Link::idle();
+    let given_up = |reason: released::Reason| {
+        gateway_frame::Frame::Released(Released {
+            what: Some(released::What::Ticket(9)),
+            reason: reason.into(),
+            side: Side::Unspecified.into(),
+        })
+    };
+    link.queue_frame(given_up(released::Reason::ClientGone));
+    assert!(states_all(&link, PAGED), "its client left");
+    link.queue_frame(given_up(released::Reason::Expired));
+    assert!(!states_all(&link, PAGED), "its wait ran out");
+}
+
 /// A session's queue follows its hello's last page: a veto said ahead of the welcome is numbered
 /// behind the pages, so no frame stands between two of them.
 #[tokio::test]

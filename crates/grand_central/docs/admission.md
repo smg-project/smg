@@ -1485,7 +1485,7 @@ A send leaves the controller's load limits where its lease ends, as at its gatew
 
 - The controller drops a gateway's tickets when it lets the gateway go, one grace period after its session ends.
   It drops them sooner at a `Hello` that sends no page and says it states all its gateway holds.
-  A gateway says so only where it holds no ticket.
+  A gateway says so only where it holds no ticket, and no release of a ticket whose wait ran out waits for a session.
 
 - The controller releases a gateway's leases there too, and a dispatched lease that the pages of the gateway's `Hello` do not list.
   No `Completed` frame follows such a release, so a lease that it finds dispatched ends its send there.

@@ -252,6 +252,48 @@ fn a_gateways_tickets_stay_where_a_call_is_lent_an_earlier_document() {
     assert_eq!(after.pool().booked.get(), 0, "no part stays booked");
 }
 
+/// A gateway's word that a wait ran out counts the wait the ticket stood here. The word can
+/// come ahead of the deadline on file: a ticket that took the place of one its gateway held
+/// before waits there to the earlier deadline. A ticket whose turn came counts to that turn,
+/// as `waited` all the same since its client was refused so, and its turn goes to the next.
+#[cfg(feature = "controller")]
+#[test]
+fn an_expired_ticket_counts_the_wait_it_stood_to_its_deadline_at_most_or_to_its_turn() {
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+    let north = GatewayId(7);
+    let theirs = |seed| Asked {
+        gateway: north,
+        ..asked(-100, seed)
+    };
+    let waits = |seed, at| held(tickets.admit(&theirs(seed), spec.pool(), &spec, at));
+    let [turned, early, next] = [1, 2, 3].map(|seed| waits(seed, now));
+    let turn = now + Duration::from_millis(50);
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), turn);
+    assert_eq!(stands(&tickets, turned), Some(Wait::Now), "its turn came");
+    let late = waits(4, turn);
+    let expired = |id, at| tickets.give_up_of(north, id, TicketEnd::Waited, &spec, at);
+
+    let stood = Duration::from_millis(200);
+    assert!(expired(early, now + stood), "ahead of its deadline");
+    assert!(expired(turned, now + stood), "behind its turn");
+    let held_turn = (stands(&tickets, next), spec.pool().booked.get());
+    assert_eq!(
+        held_turn,
+        (Some(Wait::Now), 1),
+        "the next holds the booking"
+    );
+    let past = turn + TERMS.queue_timeout + Duration::from_secs(1);
+    assert!(expired(late, past), "behind its deadline");
+    let waited =
+        [stood, turn - now, TERMS.queue_timeout].map(|wait| (-100, TicketEnd::Waited, wait));
+    assert_eq!(
+        ended(spec.pool()),
+        waited,
+        "to the word, the turn, the deadline"
+    );
+}
+
 #[cfg(feature = "controller")]
 #[test]
 fn a_door_asks_once_more_where_its_ask_was_not_taken() {

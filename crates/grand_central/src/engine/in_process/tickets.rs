@@ -3430,9 +3430,10 @@ impl Tickets {
     }
 
     /// [`Self::give_up`] for the gateway `by`, under a controller, counted as `end`: another
-    /// gateway's ticket stays. A wait that ran out is counted to the ticket's deadline, as the
-    /// upkeep counts it. `false` if the call was lent an older spec: it removes nothing, and the
-    /// caller asks once more under the spec in force.
+    /// gateway's ticket stays. A wait that ran out counts to this call, or to the ticket's
+    /// deadline where that came first; a ticket whose turn came counts as `end` too, its wait to
+    /// that turn. `false` if the call was lent an older spec: it removes nothing, and the caller
+    /// asks once more under the spec in force.
     #[cfg(feature = "controller")]
     pub(crate) fn give_up_of(
         &self,
@@ -3451,7 +3452,7 @@ impl Tickets {
             if file.tickets.get(&id).is_some_and(own) {
                 file.leave(id).and_then(|(ticket, emptied)| {
                     let until = if end == TicketEnd::Waited {
-                        ticket.waiter.deadline
+                        ticket.waiter.deadline.min(now)
                     } else {
                         now
                     };
