@@ -1074,7 +1074,9 @@ pub trait Tokenizer: Encoder + Decoder {
     /// answers in the last `tool_calls` list ahead of the run; one that
     /// answers no call of that list ranks with its first call, and equal
     /// ranks keep their request order. A run behind an empty list, or behind
-    /// no list, stays as it is. Every other message keeps its place.
+    /// no list, stays as it is. Every other message keeps its place. Renderers
+    /// with their own rule (such as DeepSeek V3.2's consecutive-run prefix
+    /// multiset match) follow that rule instead.
     ///
     /// This is the move [`Self::rendered_message_order`] leaves out: a caller
     /// that pairs the media of a request with the placeholders of its prompt
