@@ -59,7 +59,8 @@ pub trait KvEventHost: Send + Sync + 'static {
 
     /// The task opens the worker's place in the sink ahead of its first round,
     /// and again behind each later [`Self::enroll`] (a reopen, or a refusal
-    /// asked again). Through the default [`Self::open_stream`], `None` ends the
+    /// asked again), unless the collector was stopped or dropped by then.
+    /// Through the default [`Self::open_stream`], `None` ends the
     /// task: the host has said why and counted it, and the slot stays taken
     /// until removal or re-registration.
     fn open(
@@ -130,7 +131,9 @@ pub struct KvEventCollector<H: KvEventHost> {
     /// Set by [`Self::stop`] and never cleared: a stopped collector starts
     /// no subscription. Written and read under the slot lock, so an add
     /// finds it on the turn that would have started its task.
-    stopped: AtomicBool,
+    /// The drop sets it too, ahead of its try of that lock, and a task reads
+    /// it behind the turn of its enroll: set, the task opens no stream.
+    stopped: Arc<AtomicBool>,
     /// Says each place the sink has let go: its model, and a mark. A task
     /// whose open the host answered `LoadsOnly` listens, and the one that
     /// sets the mark of a place of its model asks the host again.
@@ -229,7 +232,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             worker_handles: Arc::new(Mutex::new(Slots::default())),
             load_sink: OnceLock::new(),
             worker_registry: OnceLock::new(),
-            stopped: AtomicBool::new(false),
+            stopped: Arc::default(),
             freed_places: broadcast::channel(FREED_PLACES_KEPT).0,
         }
     }
@@ -379,6 +382,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             &self.host,
             self.load_sink.get().cloned(),
             &self.freed_places,
+            &self.stopped,
             &url,
         );
     }
@@ -393,6 +397,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         host: &Arc<H>,
         load_sink: Option<Weak<dyn PushedLoadSink>>,
         freed_places: &broadcast::Sender<(Arc<str>, Arc<AtomicBool>)>,
+        stopped: &Arc<AtomicBool>,
         key: &str,
     ) {
         debug_assert!(handles.get(key).is_none(), "the slot has a task already");
@@ -431,6 +436,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         let loop_model_id = model_id.clone();
         let slots = Arc::downgrade(slots);
         let freed_places = freed_places.clone();
+        let stopped = Arc::clone(stopped);
 
         #[expect(
             clippy::disallowed_methods,
@@ -464,6 +470,9 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     let mut refused = None;
                     if let Some(ticket) = next_ticket.take() {
                         let freed = freed_places.subscribe();
+                        if stopped.load(Ordering::SeqCst) {
+                            return;
+                        }
                         match opener.open_stream(ticket, &worker, &loop_model_id) {
                             KvEventOpen::Feed(opened) => feed = Some(opened),
                             KvEventOpen::LoadsOnly => refused = Some(freed),
@@ -486,6 +495,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                             &mut freed,
                             say_freed,
                             task_slots,
+                            &stopped,
                             opener,
                             &worker,
                             &loop_model_id,
@@ -585,11 +595,13 @@ impl<H: KvEventHost> KvEventCollector<H> {
     /// again under the slot lock, as a reopen does, and asks the host to
     /// open: the feed, once the host opens one. Refused again it waits on.
     /// Skipped, it says the place again and returns `None`: the task ends.
-    /// Once the slot is no longer the task's it waits for the shutdown.
+    /// With the collector stopped or its slot gone it waits for the shutdown.
+    #[expect(clippy::too_many_arguments, reason = "what the task's loop holds")]
     async fn open_at_a_freed_place(
         freed: &mut broadcast::Receiver<(Arc<str>, Arc<AtomicBool>)>,
         say_freed: impl FnOnce(),
         slots: &Weak<Mutex<Slots<Slot>>>,
+        stopped: &AtomicBool,
         host: &H,
         worker: &Arc<dyn Worker>,
         model: &str,
@@ -615,8 +627,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 }
                 host.enroll(worker, model)
             };
-            // The collector was dropped under the enroll: open nothing.
-            if slots.strong_count() == 0 {
+            // The collector was stopped or dropped under the enroll: open nothing.
+            if stopped.load(Ordering::SeqCst) {
                 break;
             }
             match host.open_stream(ticket, worker, model) {
@@ -982,6 +994,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
 
 impl<H: KvEventHost> Drop for KvEventCollector<H> {
     fn drop(&mut self) {
+        // `SeqCst` keeps the try behind the store: the lock's holder reads it after its turn.
+        self.stopped.store(true, Ordering::SeqCst);
         if let Ok(mut handles) = self.worker_handles.try_lock() {
             for (_, slot) in handles.drain() {
                 if let Slot::Active(sub) = slot {
@@ -2198,9 +2212,9 @@ mod tests {
 
     /// The one place that starts a slot's task reads the slot's member for
     /// what to stream, and takes nothing of the collector but what a task
-    /// holds: the slots, the host, the load sink and the channel of freed
-    /// places. A slot with no member, or with one whose object is gone,
-    /// starts nothing.
+    /// holds: the slots, the host, the load sink, the channel of freed places
+    /// and the stopped flag. A slot with no member, or with one whose object
+    /// is gone, starts nothing.
     #[tokio::test]
     async fn a_slots_task_starts_from_its_member_alone() {
         let host = Arc::new(RecordingHost::default());
@@ -2214,6 +2228,7 @@ mod tests {
                 &host,
                 None,
                 &collector.freed_places,
+                &collector.stopped,
                 url,
             );
         };
@@ -2935,19 +2950,6 @@ mod tests {
     /// down the task instead of letting it retain the map and reopen streams forever.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn dropping_collector_during_re_enroll_stops_the_task_without_reopening() {
-        collector_dropped_during_re_enroll(false).await;
-    }
-
-    /// The same where the task re-enrolls for a freed place, behind an open the host
-    /// answered `LoadsOnly`: it opens no place once the collector is gone.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn dropping_collector_during_a_retrys_enroll_stops_the_task_without_opening() {
-        collector_dropped_during_re_enroll(true).await;
-    }
-
-    /// The collector dropped inside the task's second `enroll`: that of a reopen after a
-    /// relay failure, or with `refused_first` that of a retry at a freed place.
-    async fn collector_dropped_during_re_enroll(refused_first: bool) {
         use std::{
             sync::{
                 atomic::{AtomicUsize, Ordering},
@@ -2979,8 +2981,6 @@ mod tests {
         }
 
         struct BlockingReEnrollHost {
-            /// Whether the host answers its first open `LoadsOnly`.
-            refuses_first: bool,
             enroll_calls: AtomicUsize,
             open_calls: Arc<AtomicUsize>,
             re_enroll_entered: parking_lot::Mutex<Option<oneshot::Sender<()>>>,
@@ -3012,43 +3012,20 @@ mod tests {
                 self.open_calls.fetch_add(1, Ordering::SeqCst);
                 Some((Arc::new(NullSink), ()))
             }
-
-            fn open_stream(
-                &self,
-                (): (),
-                worker: &Arc<dyn Worker>,
-                model: &str,
-            ) -> KvEventOpen<NullSink> {
-                if self.refuses_first && self.open_calls.load(Ordering::SeqCst) == 0 {
-                    self.open_calls.fetch_add(1, Ordering::SeqCst);
-                    return KvEventOpen::LoadsOnly;
-                }
-                self.open((), worker, model)
-                    .map_or(KvEventOpen::Skip, KvEventOpen::Feed)
-            }
         }
 
-        // A relay failure, then a loads stream that breaks: the task reopens. Or one
-        // loads stream that stays open, beside which a refused task waits for a place.
-        let (script, url, subscribe_calls) = if refused_first {
-            (Script::Open, "grpc://127.0.0.1:64", 1)
-        } else {
-            let relay_down = Script::Sequence(vec![
-                Script::Refuse(Status::failed_precondition("relay down")),
-                Script::Stream(vec![Err(Status::unavailable("servicer restarting"))]),
-                Script::StreamOpen(Vec::new()),
-            ]);
-            (relay_down, "grpc://127.0.0.1:30", 2)
-        };
-        let engine = Arc::new(ScriptedEngine::new(script));
-        let worker = engine.worker(url);
+        let engine = Arc::new(ScriptedEngine::new(Script::Sequence(vec![
+            Script::Refuse(Status::failed_precondition("relay down")),
+            Script::Stream(vec![Err(Status::unavailable("servicer restarting"))]),
+            Script::StreamOpen(Vec::new()),
+        ])));
+        let worker = engine.worker("grpc://127.0.0.1:30");
 
         let (entered_tx, entered_rx) = oneshot::channel();
         let (release_tx, release_rx) = std_mpsc::channel();
         let (dropped_tx, mut dropped_rx) = watch::channel(());
         let open_calls = Arc::new(AtomicUsize::new(0));
         let host = Arc::new(BlockingReEnrollHost {
-            refuses_first: refused_first,
             enroll_calls: AtomicUsize::new(0),
             open_calls: Arc::clone(&open_calls),
             re_enroll_entered: parking_lot::Mutex::new(Some(entered_tx)),
@@ -3061,15 +3038,6 @@ mod tests {
         collector
             .on_worker_added(&worker, SubscriptionKind::Events)
             .await;
-        if refused_first {
-            // The refused task listens once it streams its loads: a place of its model
-            // is said, and it enrolls again for it.
-            tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(1))
-                .await
-                .expect("the refused task subscribes for its loads");
-            let place = (Arc::from(UNKNOWN_MODEL_ID), Arc::default());
-            let _ = collector.freed_places.send(place);
-        }
 
         tokio::time::timeout(Duration::from_secs(5), entered_rx)
             .await
@@ -3092,8 +3060,8 @@ mod tests {
         );
         assert_eq!(
             engine.calls().len(),
-            subscribe_calls,
-            "task must not open another stream after collector drop"
+            2,
+            "task must not reopen a third stream after collector drop"
         );
         drop(load_sink);
     }

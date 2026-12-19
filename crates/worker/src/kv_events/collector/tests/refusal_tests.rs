@@ -88,6 +88,9 @@ struct PlacesHost {
     refusal_held: parking_lot::Mutex<Option<mpsc::Receiver<()>>>,
     /// Told once the host has given no place and holds its answer.
     refusing: Notify,
+    /// The collector, once a case hands it over: the host's next `enroll`
+    /// drops it, under the turn of the slot lock its caller holds.
+    drops_at_enroll: parking_lot::Mutex<Option<Arc<KvEventCollector<PlacesHost>>>>,
 }
 
 impl PlacesHost {
@@ -121,6 +124,10 @@ impl KvEventHost for PlacesHost {
     fn enroll(&self, worker: &Arc<dyn Worker>, model: &str) {
         let call = format!("enroll {model} {}", worker.url());
         self.calls.lock().push(call);
+        let dropped = self.drops_at_enroll.lock().take();
+        if dropped.is_some() {
+            self.calls.lock().push("drop".to_string());
+        }
     }
 
     fn open(&self, (): (), worker: &Arc<dyn Worker>, model: &str) -> Option<KvEventFeed<Places>> {
@@ -175,6 +182,7 @@ fn one_place_a_model() -> (Arc<PlacesHost>, Arc<KvEventCollector<PlacesHost>>) {
         skips: parking_lot::Mutex::default(),
         refusal_held: parking_lot::Mutex::default(),
         refusing: Notify::new(),
+        drops_at_enroll: parking_lot::Mutex::default(),
     });
     let collector = Arc::new(KvEventCollector::new(Arc::clone(&host)));
     (host, collector)
@@ -409,10 +417,14 @@ async fn a_refused_worker_whose_engine_streams_no_loads_alone_takes_a_freed_plac
     let waiting = engine.worker("grpc://127.0.0.1:63");
     placed(&host, &collector, &holder).await;
     refused(&host, &collector, &waiting).await;
-    assert_eq!(loads_only_calls(&engine, 1).await, [true]);
-    // On the paused clock this sleep ends once no task has work left: the
-    // engine's refusal has ended the worker's loads stream by then.
-    tokio::time::sleep(Duration::from_millis(1)).await;
+    // The paused clock runs past every reconnect delay: a worker that asked
+    // its engine again for its loads would have asked by now.
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(
+        loads_only_calls(&engine, 1).await,
+        [true],
+        "its loads asked for once, and not again while it waits"
+    );
 
     collector.on_worker_removed(holder.url()).await;
     wait_until("the worker with no stream takes the freed place", || {
@@ -466,6 +478,128 @@ async fn a_retry_the_host_skips_ends_the_subscription_and_says_the_place_again()
     }
     assert!(ended, "the skipped retry ends the worker's subscription");
     collector.stop().await;
+}
+
+/// Hand the collector to the host and let go of the slot lock, for which
+/// tasks wait: the first of them enrolls, and the host drops the collector
+/// under that turn of the lock. What the host is asked to open behind the
+/// drop, read once every task has ended.
+async fn asked_to_open_behind_a_drop_at_the_next_enroll(
+    host: &Arc<PlacesHost>,
+    collector: Arc<KvEventCollector<PlacesHost>>,
+    turn: tokio::sync::OwnedMutexGuard<Slots<Slot>>,
+) -> Vec<String> {
+    *host.drops_at_enroll.lock() = Some(collector);
+    drop(turn);
+    wait_until("the tasks of the dropped collector end", || {
+        Arc::strong_count(host) == 1
+    })
+    .await;
+    let calls = host.calls.lock();
+    let dropped = calls.iter().position(|call| call == "drop");
+    let behind = &calls[dropped.expect("an enroll dropped the collector") + 1..];
+    let opens = behind.iter().filter(|call| !call.starts_with("enroll"));
+    opens.cloned().collect()
+}
+
+/// Dropping the collector while a task holds the slot lock to enroll again
+/// for a freed place stops that task without opening. A second listener
+/// waits for the lock behind it with the slot map in hand, so the map still
+/// lives when the first lets the lock go: what stops the first is the
+/// stopped flag, not the map's end. On this runtime's one thread the second
+/// cannot run between the first's turn and its open.
+#[tokio::test]
+async fn dropping_collector_during_a_retrys_enroll_stops_the_task_without_opening() {
+    let (host, collector) = one_place_a_model();
+    let listeners = [
+        unconnected_grpc_worker_at("grpc://127.0.0.1:68"),
+        unconnected_grpc_worker_at("grpc://127.0.0.1:69"),
+    ];
+    for listener in &listeners {
+        host.refuses_next.store(true, Ordering::Relaxed);
+        refused(&host, &collector, listener).await;
+    }
+
+    let turn = Arc::clone(&collector.worker_handles).lock_owned().await;
+    let place = (Arc::from(UNKNOWN_MODEL_ID), Arc::default());
+    let _ = collector.freed_places.send(place);
+    // The map is held by the collector, by this case and by each waiting task.
+    wait_until("both listeners wait for the slot lock", || {
+        Arc::strong_count(&collector.worker_handles) == 4
+    })
+    .await;
+
+    let asked = asked_to_open_behind_a_drop_at_the_next_enroll(&host, collector, turn).await;
+    assert_eq!(
+        asked,
+        Vec::<String>::new(),
+        "the retry asks the host for no place behind the drop"
+    );
+}
+
+/// The same for a task that enrolls again to reopen, a backoff behind its
+/// relay's failure: it comes to the lock first, and a listener of another
+/// model waits behind it with the slot map in hand.
+#[tokio::test]
+async fn dropping_collector_during_a_reopens_enroll_stops_the_task_behind_a_listener() {
+    let (host, collector) = one_place_a_model();
+    let listener = worker_of("other", "grpc://127.0.0.1:70");
+    host.refuses_next.store(true, Ordering::Relaxed);
+    refused(&host, &collector, &listener).await;
+    let relay_down = Script::Refuse(Status::failed_precondition("the relay is down"));
+    let reopening = ScriptedEngine::new(relay_down).worker("grpc://127.0.0.1:71");
+
+    // The relay's failure gives the worker's place up. That removal can wait
+    // on the process-wide permits, so it is awaited here with no bound: the
+    // timed waits below are for the reopen's backoff alone.
+    let release = host.sink.hold_removal();
+    collector
+        .on_worker_added(&reopening, SubscriptionKind::Events)
+        .await;
+    host.sink.removing.notified().await;
+    let turn = Arc::clone(&collector.worker_handles).lock_owned().await;
+    release.send(()).expect("the sink waits for the release");
+    wait_until("the reopen waits for the slot lock", || {
+        Arc::strong_count(&collector.worker_handles) == 3
+    })
+    .await;
+    let place = (Arc::from("other"), Arc::default());
+    let _ = collector.freed_places.send(place);
+    wait_until("the listener waits behind the reopen", || {
+        Arc::strong_count(&collector.worker_handles) == 4
+    })
+    .await;
+
+    let asked = asked_to_open_behind_a_drop_at_the_next_enroll(&host, collector, turn).await;
+    assert_eq!(
+        asked,
+        Vec::<String>::new(),
+        "the reopen asks the host for no place behind the drop"
+    );
+}
+
+/// Dropping the collector ahead of a task's first open stops the task
+/// without opening. This case holds the slot lock as a task holds it to
+/// enroll, so the drop cannot take the lock and stops no task itself.
+#[tokio::test]
+async fn dropping_collector_ahead_of_a_first_open_stops_the_task_without_opening() {
+    let (host, collector) = one_place_a_model();
+    let worker = unconnected_grpc_worker_at("grpc://127.0.0.1:72");
+    collector
+        .on_worker_added(&worker, SubscriptionKind::Events)
+        .await;
+    let turn = Arc::clone(&collector.worker_handles)
+        .try_lock_owned()
+        .expect("no task holds the slot lock");
+    drop(collector);
+    drop(turn);
+
+    wait_until("the task ends", || Arc::strong_count(&host) == 1).await;
+    assert_eq!(
+        host.said("open"),
+        0,
+        "the task asks the host for no place behind the drop"
+    );
 }
 
 /// A load sink that drops its records: with one, a worker whose engine serves
