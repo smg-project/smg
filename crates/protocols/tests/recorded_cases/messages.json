@@ -38,7 +38,7 @@
     {
       "id": "unknown_fields_forwarded",
       "field": "*",
-      "today": "The entry check accepts unknown top-level request fields and preserves them in the flattened other map; HTTP relays forward other in outbound JSON.",
+      "today": "The entry check accepts unknown top-level request fields and preserves them in the flattened other map.",
       "documented": "The Messages page lists only its documented top-level body parameters with no extension fields, and POST /v1/messages/count_tokens lists no max_tokens (see https://platform.claude.com/docs/en/api/messages/count_tokens). Neither page states a general rule for unknown top-level fields.",
       "kind": "by_design",
       "source": "https://docs.anthropic.com/en/api/messages",
@@ -74,12 +74,12 @@
     },
     {
       "id": "unused_nullable_response_keys_omitted",
-      "field": "content[].citations, usage.server_tool_use, usage.output_tokens_details",
-      "today": "Message and messages::Usage serialization omits content[].citations, usage.server_tool_use, and usage.output_tokens_details when None.",
-      "documented": "The Messages Returns section lists each as a non-optional nullable key (citations: array of TextCitation or null, server_tool_use: ServerToolUsage or null, output_tokens_details: OutputTokensDetails or null), and its 200 example writes citations: null and both usage objects.",
+      "field": "content[].citations, usage.server_tool_use, usage.output_tokens_details, diagnostics, usage.speed",
+      "today": "Message and messages::Usage serialization omits content[].citations, usage.server_tool_use, and usage.output_tokens_details when None, and neither type defines diagnostics or usage.speed.",
+      "documented": "The Messages Returns section lists each as a non-optional nullable key (citations: array of TextCitation or null, server_tool_use: ServerToolUsage or null, output_tokens_details: OutputTokensDetails or null, diagnostics: Diagnostics or null, speed: \"standard\" or \"fast\" or null), and its 200 example writes all five.",
       "kind": "undecided",
       "source": "https://docs.anthropic.com/en/api/messages",
-      "reason": "Usage documents omitting None server_tool_use and output_tokens_details by design in crates/protocols/src/messages.rs so those objects appear only with server tools or thinking, while ContentBlock::Text skips None citations without a recorded rationale; kept undecided until whether to serialize null citations is decided.",
+      "reason": "Usage documents omitting None server_tool_use and output_tokens_details by design in crates/protocols/src/messages.rs; ContentBlock::Text skips None citations, and Message and Usage do not define diagnostics or speed. Kept undecided until whether to serialize those keys is decided.",
       "case_ids": [
         "response_unary_text_shape"
       ]
@@ -454,6 +454,38 @@
       }
     },
     {
+      "id": "request_tool_custom_typed_accepted",
+      "page": "https://docs.anthropic.com/en/api/messages",
+      "read_on": "2026-12-19",
+      "field": "tools[].type, tools[].name",
+      "body": {
+        "model": "m",
+        "max_tokens": 16,
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "tools": [
+          {
+            "type": "custom",
+            "name": "get_weather",
+            "input_schema": {
+              "type": "object"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "accept",
+        "re_serialized": {
+          "/tools/0/type": "custom",
+          "/tools/0/name": "get_weather"
+        }
+      }
+    },
+    {
       "id": "request_tool_choice_without_tools_refused",
       "page": "https://docs.anthropic.com/en/api/messages",
       "read_on": "2026-12-18",
@@ -755,10 +787,12 @@
       },
       "absent_pointers": [
         "/content/0/citations",
+        "/diagnostics",
         "/usage/server_tool_use",
-        "/usage/output_tokens_details"
+        "/usage/output_tokens_details",
+        "/usage/speed"
       ],
-      "note": "Pins how Message and messages::Usage::from_counts serialize a unary text response (always-written null stop_sequence, stop_details, and container; exact input_tokens and output_tokens counts; zero cache counters; standard service_tier; not_available inference_geo; citations, server_tool_use, and output_tokens_details omitted when None under unused_nullable_response_keys_omitted)."
+      "note": "Pins how Message and messages::Usage::from_counts serialize a unary text response (always-written null stop_sequence, stop_details, and container; exact input_tokens and output_tokens counts; zero cache counters; standard service_tier; not_available inference_geo; citations, server_tool_use, output_tokens_details, diagnostics, and usage.speed absent under unused_nullable_response_keys_omitted)."
     }
   ],
   "stream_cases": []
