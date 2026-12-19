@@ -56,14 +56,15 @@ pub(super) enum Named {
     ByRule,
 }
 
-/// Pair holds travel with both lists. A call can borrow single-request places for
-/// the list's lifetime `'l`. A rule normally sets [`Self::admitted`] after the first
-/// decision with no sendable target. Holds before the first ask include these cases.
-/// - A target that reaches a worker fixes one place. Do not rerun the rule on the list.
-/// - For turn-taking pickers or row-ordering scorers, keep the rule's places
-///   when the rule accepts some workers and refuses others.
-/// - Without a rule, the crate's rotation can hold a first attempt to places
-///   meeting a hard demand when a worker fails it (`held_to_demand`).
+/// One placing call's state. Pair holds travel with both lists; the call can borrow
+/// single-request places for the list's lifetime `'l`. A rule normally sets [`Self::admitted`]
+/// after the first decision with no sendable target. Holds before the first ask include these
+/// cases:
+/// - A target that reaches a worker fixes one place: the rule is not rerun on the list.
+/// - For turn-taking pickers or row-ordering scorers, the rule's places are kept when the
+///   rule accepts some workers and refuses others.
+/// - Without a rule, the crate's rotation can hold a first attempt to places meeting a hard
+///   demand when a worker fails it (`held_to_demand`).
 #[derive(Default)]
 pub(super) struct Call<'l> {
     /// Distinct missed IDs from the list records, recording each side of a pair
@@ -91,15 +92,15 @@ pub(super) struct Call<'l> {
     /// plain first ask. Host rotations and row-ordering scorers need whole decisions.
     pub(super) held_by_rotation: bool,
     /// When a single request names a worker but none can be sent to, omit routing and
-    /// client keys. The named worker takes priority, so no routing key overrides a veto.
+    /// client keys: the named worker has priority, so no routing key overrides a veto.
     pub(super) unkeyed: bool,
     /// Set once before the first ask. See [`Named`] for the retry rules.
     pub(super) named: Named,
     /// The last ask could send to both sides but failed on an item's encoder alone.
     /// The number names no encoder, so an encoder failure is no miss of the pair.
     pub(super) past_encoder: bool,
-    /// Only for a decode named alone. On each ask, count among the chosen prefill's
-    /// partners. Nonnumeric text reaches no decode. All other calls leave this unset.
+    /// Only for a decode named alone: on each ask, the count among the chosen prefill's
+    /// partners. Nonnumeric text reaches no decode.
     pub(super) named_decode: Option<u32>,
     pub(super) began: Option<Instant>,
 }
@@ -115,8 +116,8 @@ impl Call<'_> {
     }
 
     /// The first decision gets the full budget in microseconds unless timing started
-    /// earlier, as in [`Self::begin`]. Later decisions get the remainder. A zero request
-    /// budget means no limit and requires no budget clock read.
+    /// earlier ([`Self::begin`]); later ones get the remainder. A zero request budget means no
+    /// limit and reads no clock.
     ///
     /// # Errors
     ///
