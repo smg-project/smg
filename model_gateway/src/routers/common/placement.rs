@@ -2075,6 +2075,7 @@ fn veto_fallback(
 
 /// Classify a failed single-worker placement from what it said of placing
 /// nobody (`miss`) and the same pool it drew from ([`miss_failure`]).
+#[cfg(test)]
 pub(crate) fn single_failure(
     registry: &WorkerRegistry,
     model_id: &str,
@@ -2844,6 +2845,8 @@ pub(crate) struct RefusalSite<'a> {
     pub mode: &'static str,
     /// The pools the router draws from for the model, named per role.
     pub pools: &'a [(&'static str, RoutingPool)],
+    /// Read `model_index` only (never aliases), matching pre-resolved gRPC selection.
+    pub canonical: bool,
 }
 
 /// A refusal the gateway answers on its own, with the line it gets and the
@@ -3027,8 +3030,13 @@ fn report_refusal_with_counts(
     };
     let message = kind.message();
     refusal.extensions_mut().insert(ReportedRefusal);
+    let snapshot = if site.canonical {
+        registry.get_canonical_routing_snapshot(model_id)
+    } else {
+        registry.get_routing_snapshot(model_id)
+    };
     // Whether some role has workers for the model (see `Refusal::key`): one
-    // pool lookup per role, no walk over the workers; the 404 needs none.
+    // snapshot lookup per refusal, no walk over the workers; the 404 needs none.
     let registered = matches!(
         kind,
         Refusal::NoAvailableWorkers
@@ -3038,7 +3046,7 @@ fn report_refusal_with_counts(
     ) && site
         .pools
         .iter()
-        .any(|(_, pool)| !registry.get_routing_pool(model_id, *pool).is_empty());
+        .any(|(_, pool)| !snapshot.pool(*pool).is_empty());
     if let Some(admitted) = throttle.admit(kind.key(model_id, registered)) {
         let reason = refusal_reason(&refusal);
         // The request's span carries the id too; the field is for a line
@@ -3055,7 +3063,7 @@ fn report_refusal_with_counts(
                         roles: vec![(role, candidates)],
                     }
                 }
-                None => ShedPoolState::of(registry, model_id, site.pools),
+                None => ShedPoolState::of(&snapshot, site.pools),
             };
             warn!(
                 function = site.function,
@@ -3069,7 +3077,7 @@ fn report_refusal_with_counts(
                 "{message}"
             );
         } else {
-            let pool = PoolState::of(registry, model_id, site.pools);
+            let pool = PoolState::of(&snapshot, site.pools);
             warn!(
                 function = site.function,
                 request_id = request_id,
@@ -3094,15 +3102,11 @@ struct ShedPoolState {
 }
 
 impl ShedPoolState {
-    fn of(
-        registry: &WorkerRegistry,
-        model_id: &str,
-        pools: &[(&'static str, RoutingPool)],
-    ) -> Self {
+    fn of(snapshot: &ModelWorkerSnapshot, pools: &[(&'static str, RoutingPool)]) -> Self {
         Self {
             roles: pools
                 .iter()
-                .map(|(role, pool)| (*role, registry.get_routing_pool(model_id, *pool).len()))
+                .map(|(role, pool)| (*role, snapshot.pool(*pool).len()))
                 .collect(),
         }
     }
@@ -3139,16 +3143,12 @@ struct RoleState {
 }
 
 impl PoolState {
-    fn of(
-        registry: &WorkerRegistry,
-        model_id: &str,
-        pools: &[(&'static str, RoutingPool)],
-    ) -> Self {
+    fn of(snapshot: &ModelWorkerSnapshot, pools: &[(&'static str, RoutingPool)]) -> Self {
         PoolState {
             roles: pools
                 .iter()
                 .map(|(role, pool)| {
-                    let workers = registry.get_routing_pool(model_id, *pool);
+                    let workers = snapshot.pool(*pool);
                     RoleState {
                         role,
                         workers: workers.len(),
