@@ -143,7 +143,7 @@ A spec source adds the four spec series.
 | `smg_kv_event_missed_batches_total` | KV event batches skipped without replay, by `worker`. Active event streams seed this counter at zero. |
 | `smg_kv_event_stream_errors_total` | KV event streams that failed after connecting, by `worker` and gRPC status code `error`. |
 | `smg_kv_event_degraded_ranks` | Degraded KV event ranks per indexed `worker`: 1 while the index may be stale after a kept unreplayed gap or partial relay snapshot (`unknown_before`), 0 otherwise. |
-| `smg_kv_events_unavailable` | 1 while a worker answers `UNIMPLEMENTED` to `SubscribeKvEvents`, 0 on active event streams. Leaves with the worker. |
+| `smg_kv_events_unavailable` | 1 while a worker answers `UNIMPLEMENTED` or `FAILED_PRECONDITION` to `SubscribeKvEvents`, 0 on active event streams. Leaves with the worker. |
 
 After a failed poll, the engine load gauges disappear if every rank last reported zero running and waiting requests.
 If any rank reported work, they keep their last values.

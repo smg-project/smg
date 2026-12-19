@@ -50,7 +50,9 @@ use index_sink::{IndexSink, OpenRow};
 // Kept at this path for the submodules' `event_monitor::port` imports.
 use smg_worker::kv_events::port;
 pub use smg_worker::kv_events::SubscriptionKind;
-use smg_worker::kv_events::{port::KvEventSink, KvEventCollector, KvEventFeed, KvEventHost};
+use smg_worker::kv_events::{
+    port::KvEventSink, KvEventCollector, KvEventFeed, KvEventHost, KvEventOpen,
+};
 
 /// Seconds between publications of each model's index size and, for the chain index, its
 /// shape and memory (`smg_kv_index_*` gauges by model).
@@ -148,6 +150,16 @@ impl KvEventHost for IndexHost {
                 None
             }
         }
+    }
+
+    fn open_stream(
+        &self,
+        ticket: Arc<KvIndex>,
+        worker: &Arc<dyn Worker>,
+        model: &str,
+    ) -> KvEventOpen<OpenRow> {
+        self.open(ticket, worker, model)
+            .map_or(KvEventOpen::LoadsOnly, KvEventOpen::Feed)
     }
 
     fn enroll_member(&self, engine: &str, worker: &Arc<dyn Worker>, model: &str) -> bool {

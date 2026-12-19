@@ -366,7 +366,7 @@ The other scorers and two pickers have the settings below, as on main.
 | Stage | Setting | Default | What it is |
 |---|---|---|---|
 | `least-load` | `kv_pressure_weight` | `0.15` | The weight of the penalty that grows as active KV usage nears full. |
-| `least-load` | `mean_prefill_tokens` | `1024` | The token work assumed for a request whose count is unknown. |
+| `least-load` | `mean_prefill_tokens` | `1024` | The token work assumed for a request of unknown size; `single` workers charge a quarter per reported running or unreported in-flight request when a peer reports. |
 | `least-load` | `default_throughput` | `2000` | The drain rate assumed where no worker reports one, in tokens a second. |
 | `prefix-affinity` | `threshold` | `0.3` | A match from the record of sent prefixes must cover more than this share of the request. |
 | `prefix-affinity` | `decay` | `0` | How much a holder's waiting backlog lowers its match; 0 is off. |
