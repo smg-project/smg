@@ -5293,6 +5293,64 @@ fn a_namespace_members_parameters_must_be_an_object() {
     );
 }
 
+/// An unnamed top-level function with invalid parameters or invalid tool keys
+/// is refused for its empty name first, matching a namespace member.
+#[test]
+fn a_top_level_function_tools_empty_name_is_refused_before_its_parameters_or_tool_keys() {
+    for tool in [
+        json!({"type": "function", "name": "", "parameters": "not-an-object"}),
+        json!({"type": "function", "name": "", "parameters": {"type": "object"}, "async": "yes"}),
+    ] {
+        let request = plain_request(json!({
+            "model": "m", "input": "hi", "tools": [tool.clone()]
+        }))
+        .unwrap();
+        let errors = request.validate().unwrap_err();
+        let error = &errors.field_errors()["tools"][0];
+        assert_eq!(error.code, "empty_string", "{tool}");
+        assert_eq!(
+            error.message.as_deref(),
+            Some(
+                "Invalid 'tools[0].name': empty string. Expected a string with minimum length 1, \
+                 but got an empty string instead."
+            ),
+            "{tool}"
+        );
+    }
+}
+
+/// An unnamed namespace function member with invalid tool keys is refused for
+/// its empty name first, matching its precedence over invalid parameters.
+#[test]
+fn a_namespace_members_empty_name_is_refused_before_its_tool_keys() {
+    let request = plain_request(json!({
+        "model": "m",
+        "input": "hi",
+        "tools": [{
+            "type": "namespace",
+            "name": "ns",
+            "description": "d",
+            "tools": [{
+                "type": "function",
+                "name": "",
+                "parameters": {"type": "object"},
+                "async": "yes"
+            }]
+        }]
+    }))
+    .unwrap();
+    let errors = request.validate().unwrap_err();
+    let error = &errors.field_errors()["tools"][0];
+    assert_eq!(error.code, "empty_string");
+    assert_eq!(
+        error.message.as_deref(),
+        Some(
+            "Invalid 'tools[0].tools[0].name': empty string. Expected a string with minimum \
+             length 1, but got an empty string instead."
+        )
+    );
+}
+
 /// One of OpenAI's own models: the public API's structured-output rules apply.
 const OPENAI_MODEL: &str = "gpt-4.1";
 /// A self-hosted model: those rules are the engine's business, not the gateway's.
@@ -5404,6 +5462,106 @@ fn strict_namespace_member_schema_needs_additional_properties_false_for_openai_m
     );
 }
 
+/// Inline (`additional_tools`) and discovered (`tool_search_output`) strict
+/// function and namespace-member schemas are held to the same
+/// `additionalProperties: false` rule as top-level `tools` for OpenAI's own
+/// models, and pass through for self-hosted models.
+#[test]
+fn inline_and_discovered_strict_function_and_namespace_member_schemas_need_additional_properties_false_for_openai_models(
+) {
+    let loose = json!({"type": "object", "properties": {"x": {"type": "string"}}});
+    let pinned = json!({
+        "type": "object", "properties": {"x": {"type": "string"}}, "additionalProperties": false
+    });
+    let strict = |name: &str, parameters: &serde_json::Value| json!({"type": "function", "name": name, "strict": true, "parameters": parameters});
+    let namespace = |tools: serde_json::Value| json!({"type": "namespace", "name": "ns", "description": "d", "tools": tools});
+
+    for (item, expected_fn) in [
+        (
+            json!({
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": [strict("f", &loose)]
+            }),
+            "f",
+        ),
+        (
+            json!({
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": [namespace(json!([strict("g", &loose)]))]
+            }),
+            "g",
+        ),
+        (
+            json!({
+                "type": "tool_search_output",
+                "call_id": "ts_1",
+                "execution": "client",
+                "tools": [strict("h", &loose)]
+            }),
+            "h",
+        ),
+    ] {
+        let request = plain_request(json!({
+            "model": OPENAI_MODEL,
+            "input": [item.clone()]
+        }))
+        .unwrap();
+        let Err(errors) = request.validate() else {
+            panic!("{item} is accepted");
+        };
+        let error = &errors.field_errors()["__all__"][0];
+        assert_eq!(error.code, "invalid_function_parameters", "{item}");
+        assert!(!error.params.contains_key("field"), "{item}");
+        assert_eq!(
+            error.message.as_deref(),
+            Some(
+                format!(
+                    "Invalid schema for function '{expected_fn}': In context=(), \
+                     'additionalProperties' is required to be supplied and to be false."
+                )
+                .as_str()
+            ),
+            "{item}"
+        );
+    }
+
+    let pinned_inline = plain_request(json!({
+        "model": OPENAI_MODEL,
+        "input": [{
+            "type": "additional_tools",
+            "role": "developer",
+            "tools": [
+                strict("f", &pinned),
+                namespace(json!([strict("g", &pinned)]))
+            ]
+        }]
+    }))
+    .unwrap();
+    assert!(
+        pinned_inline.validate().is_ok(),
+        "pinned inline strict schemas pass"
+    );
+
+    let self_hosted = plain_request(json!({
+        "model": SELF_HOSTED_MODEL,
+        "input": [{
+            "type": "additional_tools",
+            "role": "developer",
+            "tools": [
+                strict("f", &loose),
+                namespace(json!([strict("g", &loose)]))
+            ]
+        }]
+    }))
+    .unwrap();
+    assert!(
+        self_hosted.validate().is_ok(),
+        "the engine's grammar compiler decides a self-hosted model's inline strict schema"
+    );
+}
+
 #[test]
 fn strict_json_schema_text_format_needs_additional_properties_false_for_openai_models() {
     let body = |model: &str| {
@@ -5461,6 +5619,61 @@ fn local_shell_tool_is_rejected() {
     }))
     .unwrap();
     assert!(validation_code(&request).contains("tool_not_supported"));
+}
+
+/// An MCP tool with an empty `server_label` is refused with
+/// `missing_required_parameter` naming its place in `tools` or in inline
+/// `additional_tools`, rather than falling through to `invalid_server_label`.
+#[test]
+fn an_mcp_tool_requires_a_non_empty_server_label() {
+    let empty_mcp = json!({
+        "type": "mcp",
+        "server_label": "",
+        "server_url": "https://mcp.deepwiki.example"
+    });
+
+    let top_level = plain_request(json!({
+        "model": "m",
+        "input": "hi",
+        "tools": [function_tool("f"), empty_mcp.clone()]
+    }))
+    .unwrap();
+    let errors = top_level.validate().unwrap_err();
+    let error = &errors.field_errors()["tools"][0];
+    assert_eq!(error.code, "missing_required_parameter");
+    assert_eq!(
+        error.message.as_deref(),
+        Some("Missing required parameter: 'tools[1].server_label'.")
+    );
+
+    let inline = plain_request(json!({
+        "model": "m",
+        "input": [{
+            "type": "additional_tools",
+            "role": "developer",
+            "tools": [empty_mcp]
+        }]
+    }))
+    .unwrap();
+    let errors = inline.validate().unwrap_err();
+    let error = &errors.field_errors()["input"][0];
+    assert_eq!(error.code, "missing_required_parameter");
+    assert_eq!(
+        error.message.as_deref(),
+        Some("Missing required parameter: 'input[0].tools[0].server_label'.")
+    );
+
+    let valid = plain_request(json!({
+        "model": "m",
+        "input": "hi",
+        "tools": [{
+            "type": "mcp",
+            "server_label": "deepwiki",
+            "server_url": "https://mcp.deepwiki.example"
+        }]
+    }))
+    .unwrap();
+    assert!(valid.validate().is_ok());
 }
 
 #[test]

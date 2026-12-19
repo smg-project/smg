@@ -460,3 +460,64 @@ fn deprecated_tool_fields_normalize_as_their_replacements_under_every_profile() 
         }
     }
 }
+
+/// A function declared with both an empty name and non-object parameters is
+/// refused for its empty name first; once named, the parameters rule refuses
+/// the non-object schema, and an object schema passes.
+#[test]
+fn an_unnamed_function_is_refused_for_its_name_before_its_parameters() {
+    let tool = |name: &str, parameters: Value| json!({"type": "function", "function": {"name": name, "parameters": parameters}});
+    let valid_params = json!({"type": "object", "properties": {}});
+    for (tools, at) in [
+        (json!([tool("", json!("not-an-object"))]), 0),
+        (
+            json!([
+                tool("f", valid_params.clone()),
+                tool("", json!("not-an-object"))
+            ]),
+            1,
+        ),
+    ] {
+        let req: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": tools
+        }))
+        .unwrap();
+        let errors = req.validate().unwrap_err();
+        let error = &errors.field_errors()["__all__"][0];
+        let field = format!("tools[{at}].function.name");
+        assert_eq!(error.code, "empty_string", "{field}");
+        assert_eq!(error.params["field"], field.as_str(), "{field}");
+        assert_eq!(
+            error.message.as_deref(),
+            Some(
+                format!(
+                    "Invalid '{field}': empty string. Expected a string with minimum length 1, \
+                     but got an empty string instead."
+                )
+                .as_str()
+            ),
+            "{field}"
+        );
+    }
+
+    let named_bad_params: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [tool("f", json!("not-an-object"))]
+    }))
+    .unwrap();
+    let errors = named_bad_params.validate().unwrap_err();
+    let error = &errors.field_errors()["__all__"][0];
+    assert_eq!(error.code, "invalid_type");
+    assert_eq!(error.params["field"], "tools[0].function.parameters");
+
+    let valid: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [tool("f", valid_params)]
+    }))
+    .unwrap();
+    assert!(valid.validate().is_ok());
+}
