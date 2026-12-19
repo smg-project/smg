@@ -119,7 +119,10 @@ impl<G: Generation> KvFeed<G> {
 
     async fn reconcile(&self, told: &mut HashSet<String>, removals: &mut JoinSet<()>) {
         let mut present = HashSet::new();
-        for (id, worker) in self.registry.get_all_with_ids() {
+        let mut workers = self.registry.get_all_with_ids();
+        // Order lower ranks first so an engine-shared collector opens rank 0's Events stream before upper ranks join.
+        workers.sort_by_key(|(_, worker)| worker.dp_rank());
+        for (id, worker) in workers {
             self.tell(&id, &worker).await;
             present.insert(worker.url().to_owned());
         }

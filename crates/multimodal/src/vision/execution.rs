@@ -12,12 +12,12 @@
 //! is sub-millisecond, so on a large host the wake-ups cost several times the work itself.
 //!
 //! Under load the pool is shared by every request. A split is bounded by the pool's free
-//! share, counted from the tasks spawned and not yet returned, so one image on an idle host
-//! spreads across the pool while eight concurrent images each keep their caller's thread
+//! share, counted from the tasks spawned and not yet returned: one image on an idle host
+//! spreads across the pool, while eight concurrent images each keep their caller's thread
 //! instead of queueing behind one another's bands. The bytes do not depend on the split.
-//! The pool's size therefore bounds one image's split, not the total: an operation that finds
-//! the pool busy runs on its caller's thread, so preprocessing under load uses about the
-//! pool's threads plus one per concurrent request.
+//! The pool's size bounds one image's split, not the total: an operation that finds the pool
+//! busy runs on its caller's thread, so preprocessing under load uses about the pool's threads
+//! plus one per concurrent request.
 
 use std::{
     cell::Cell,
@@ -244,9 +244,8 @@ pub(crate) fn task_count(
         .clamp(1, MAX_TASKS_PER_OPERATION)
 }
 
-/// Whole tasks that operations asked of the pool and that have not ended:
-/// the queue ahead of the next one. [`BUSY_TASKS`] does not see it: a task
-/// is counted there at its spawn, which itself waits for a pool thread.
+/// Whole tasks asked of the pool and not yet ended: the queue ahead of the next one, which
+/// [`BUSY_TASKS`] does not see (it counts at spawn, and a spawn itself waits for a pool thread).
 static WHOLE_TASKS: AtomicUsize = AtomicUsize::new(0);
 
 /// The whole tasks of one operation, counted in [`WHOLE_TASKS`] until this
@@ -309,9 +308,8 @@ pub(crate) fn scopes_entered() -> usize {
     SCOPES_ENTERED.get()
 }
 
-/// The tests that hold the shared pool take this, so none holds it under
-/// another; tests elsewhere in the binary spawn on the pool too, which is
-/// why their counts are read with slack.
+/// Taken by the tests that hold the shared pool, so none holds it under another. Tests elsewhere
+/// in the binary spawn on it too, so their counts are read with slack.
 #[cfg(test)]
 pub(crate) static POOL_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -427,10 +425,8 @@ mod tests {
             split, 1,
             "a pool held by {threads} tasks splits a new operation no further"
         );
-        // The count returns once the held tasks do. Other tests of the binary
-        // spawn on the pool as well, so the count is not exact at an instant:
-        // what holds is that it comes back down to, or below, its reading
-        // before the holds, within the time their tasks take.
+        // Other tests spawn on the pool too, so the count is not exact at an instant: it comes
+        // back down to, or below, its reading before the holds, within the time their tasks take.
         let deadline = Instant::now() + Duration::from_secs(5);
         while BUSY_TASKS.load(Ordering::Relaxed) > before && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(1));

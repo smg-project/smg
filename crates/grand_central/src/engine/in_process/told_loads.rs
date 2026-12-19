@@ -120,7 +120,7 @@
 //! document with more signals. After that, one rank costs no allocation
 //! for its values. Several ranks cost one list of the document's columns.
 
-use std::sync::Arc;
+use std::{mem, sync::Arc};
 
 use smg_worker::load::state::LoadSnapshot;
 
@@ -171,17 +171,49 @@ impl InProcess {
             return;
         }
         self.follow_so_far(members);
-        let Some(follow) = members.as_ref() else {
+        let Some(follow) = members.as_mut() else {
             return;
         };
-        for (id, worker) in follow.joined() {
-            let Some(report) = self.new_report(&document, id, worker, newest, cells) else {
-                continue;
-            };
-            engine.tell_loads(|tell| {
-                self.held(|| tell(&report));
-            });
+        let cursor = newest.cursor();
+        if !follow.tell_all {
+            if let Some(changed) = newest.changed_since(follow.told_cursor) {
+                let pending = mem::take(&mut follow.untold);
+                for object in &pending {
+                    if let Some((id, worker)) = follow.joined_object(object) {
+                        self.tell_one(&document, id, worker, newest, cells);
+                    }
+                }
+                for url in changed {
+                    for (id, worker) in follow.joined_at(url) {
+                        self.tell_one(&document, id, worker, newest, cells);
+                    }
+                }
+                follow.told_cursor = cursor;
+                return;
+            }
         }
+        follow.tell_all = false;
+        follow.untold.clear();
+        for (id, worker) in follow.joined() {
+            self.tell_one(&document, id, worker, newest, cells);
+        }
+        follow.told_cursor = cursor;
+    }
+
+    fn tell_one(
+        &self,
+        document: &InForce,
+        id: WorkerId,
+        worker: &Joined,
+        newest: &LoadSnapshot,
+        cells: &mut SignalCells,
+    ) {
+        let Some(report) = self.new_report(document, id, worker, newest, cells) else {
+            return;
+        };
+        document.spec.engine().tell_loads(|tell| {
+            self.held(|| tell(&report));
+        });
     }
 
     /// The new report of `worker`, known to the stages as `id`. Only a

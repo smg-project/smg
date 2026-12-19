@@ -1,6 +1,8 @@
+use openai_protocol::worker::{ProviderType, WorkerSpec};
+use smg_external_router::{known, ExternalRouterSpec};
 use smg_worker::test_support::RefusedAddress;
 
-use super::fetch_models;
+use super::{fetch_models, group_models_into_cards, provider_support, ModelInfo};
 use crate::workflow::steps::local::test_support::serve_json_routes;
 
 /// A model id the provider lists is refused like one a request carries:
@@ -66,4 +68,60 @@ async fn an_unparsed_answer_goes_without_the_clients_url() {
         "{err}"
     );
     assert!(!err.contains("s3cret"), "{err}");
+}
+
+#[test]
+fn group_models_into_cards_keeps_provider_prefixes_before_vendor_fallback() {
+    let cases = [
+        ("gemini/text-embedding-004", Some(ProviderType::Gemini)),
+        ("claude/text-embedding-004", Some(ProviderType::Anthropic)),
+        ("grok/text-embedding-004", Some(ProviderType::XAI)),
+        ("o4-mini", Some(ProviderType::OpenAI)),
+        ("openai/gpt-4.1", Some(ProviderType::OpenAI)),
+        ("chatgpt-4o-latest", Some(ProviderType::OpenAI)),
+        ("codex-mini-latest", Some(ProviderType::OpenAI)),
+        ("azure/gpt-4o", Some(ProviderType::OpenAI)),
+        ("openai/gpt-oss-120b", None),
+        ("custom-local-model", None),
+    ];
+    let cards = group_models_into_cards(
+        cases
+            .iter()
+            .map(|(id, _)| ModelInfo {
+                id: (*id).to_owned(),
+                object: "model".to_owned(),
+                created: None,
+                owned_by: None,
+            })
+            .collect(),
+    );
+
+    for (id, expected) in cases {
+        let card = cards
+            .iter()
+            .find(|c| c.id == id)
+            .unwrap_or_else(|| panic!("missing card {id}"));
+        assert_eq!(card.provider, expected, "unexpected provider for {id}");
+    }
+
+    let spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+        "url": "https://proxy.internal:8443",
+        "runtime_type": "external",
+    }))
+    .expect("worker spec");
+    let gemini_only: Vec<ExternalRouterSpec> = known::all()
+        .into_iter()
+        .map(|mut router| {
+            router.compiled = router.backend == "gemini";
+            router
+        })
+        .collect();
+    let gemini_card = cards
+        .into_iter()
+        .find(|c| c.id == "gemini/text-embedding-004")
+        .expect("gemini embedding card");
+    let (routable, unroutable) =
+        provider_support::partition_routable_among(&spec, vec![gemini_card], &gemini_only);
+    assert_eq!(routable.len(), 1);
+    assert!(unroutable.is_empty());
 }
