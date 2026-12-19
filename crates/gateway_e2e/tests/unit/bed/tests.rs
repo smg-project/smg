@@ -163,6 +163,24 @@ pub(crate) fn hanging_up(answer: &'static str) -> String {
     writing(move |_| answer.to_string())
 }
 
+/// The error of a wait that ended at its deadline, behind its first answer. An error that holds
+/// `unanswered` is of a wait cut ahead of any answer, as a loaded machine cuts it: `run` then
+/// waits again with twice the time, up to the time a call to a program's own route may take.
+pub(crate) async fn timed_out_behind_an_answer(
+    unanswered: &str,
+    mut run: impl AsyncFnMut(Instant) -> Result<()>,
+) -> String {
+    let mut within = Duration::from_millis(200);
+    loop {
+        let cut = run(Instant::now() + within).await.unwrap_err();
+        let cut = format!("{cut:#}");
+        if !cut.contains(unanswered) || within > http::CONTROL_TIMEOUT {
+            return cut;
+        }
+        within *= 2;
+    }
+}
+
 #[tokio::test]
 async fn idle_admin_answers_received_and_receipts() {
     let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);

@@ -220,6 +220,34 @@ impl Drop for EveryLine {
     }
 }
 
+/// `traced_test`'s `logs_assert`, with the judge outside the lock of the log every test's lines wait
+/// for: that call filters each line the whole test process wrote while it holds the lock.
+pub(crate) fn traced_lines_assert(judge: impl Fn(&[&str]) -> Result<(), String>) {
+    let scope = tracing::Span::current().metadata();
+    let scope = scope.expect("a traced test's span").name();
+    let log = tracing_test::internal::global_buf().lock();
+    let log = log.expect("the traced tests' log").clone();
+    let log = String::from_utf8(log).expect("utf-8 lines");
+    let scoped = format!(" {scope}:");
+    let lines: Vec<&str> = log.lines().filter(|line| line.contains(&scoped)).collect();
+    if let Err(why) = judge(&lines) {
+        panic!("the judge of the lines: {why}");
+    }
+}
+
+#[tracing_test::traced_test]
+#[test]
+#[should_panic(expected = "the judge of the lines: its own test's one line")]
+fn traced_lines_assert_fails_the_test_whose_judge_refuses_its_own_lines() {
+    tracing::warn!("a line of this test");
+    traced_lines_assert(|lines: &[&str]| match lines {
+        [line] if line.contains("WARN") && line.contains("a line of this test") => {
+            Err("its own test's one line".to_owned())
+        }
+        _ => Ok(()),
+    });
+}
+
 #[test]
 fn every_line_holds_a_trace_line_of_another_crates_target() {
     let logs = every_line();
