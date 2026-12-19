@@ -620,10 +620,14 @@ fn holders_checked(
 /// on a free core, so it stops here.
 const FLEET_REQUESTS: usize = 25_000;
 /// Blocks the workers hold after the fill, of the 1,048,576 their caches take. The generator
-/// is seeded, so another figure is another fleet.
+/// is seeded, so another figure is another fleet. A change to what `kv_index::churn` draws can
+/// move it, and so can an arena cap that refuses a store; none does in this fill. No test runs
+/// the fill: such a change passes the tests and is first seen here, by the set-up's assert.
 const FLEET_BLOCKS_HELD: usize = 372_534;
-/// Requests the fleet row looks up in turn. The harness doubles its batches, so one of as many
-/// iterations or more holds whole rounds of the list.
+/// Requests the fleet row looks up in turn. The harness doubles the batches of its warm-up,
+/// which a count reads, so one of as many iterations or more holds whole rounds of the list.
+/// A default run sizes its timed batches from the warm-up's time instead: each holds whole
+/// rounds and fewer than `FLEET_LIST` lookups more.
 const FLEET_LIST: usize = 64;
 /// The churn bench's seed.
 const FLEET_SEED: u64 = 20_261_006;
