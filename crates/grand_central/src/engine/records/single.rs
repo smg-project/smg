@@ -218,15 +218,9 @@ impl PoolRecords {
         cx: &Constraints<'_>,
         buffers: &mut Buffers,
     ) -> Decision {
-        let Buffers {
-            whole,
-            stands,
-            scratch,
-            ..
-        } = buffers;
-        let (rows, pool_facts) = match cx.places {
-            Some(places) => self.write_held(workers, live, whole, stands, places),
-            None => self.write_over::<true, false>(workers, live, whole, stands),
+        let (rows, pool_facts, scratch) = match cx.places {
+            Some(places) => buffers.write_held(self, workers, live, places),
+            None => buffers.write_whole(self, workers, live),
         };
         self.pass::<ASKED>(engine, facts, &pool_facts, rows, cx, scratch)
     }
@@ -460,21 +454,7 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
     // borrow of `cx` would be the address of this body's own copy of it:
     // one more write a decision in each entry.
     let decide = move |buffers: &mut Buffers| {
-        if live.unread {
-            buffers.scratch.unread(true);
-            // A caller that reads the first target alone reads no best row
-            // of the trace either: the word is asked under that one.
-            if live.first_alone {
-                buffers.scratch.first_alone(true);
-            }
-        }
-        let Buffers {
-            rows,
-            whole,
-            stands,
-            scratch,
-            ..
-        } = buffers;
+        let (rows, scratch) = buffers.ready::<true>(live);
         // No record says yet whether it carries a report: a draw reads that
         // fact of no pool.
         let unsaid = pool.facts(live, false);
@@ -536,7 +516,7 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
         }) {
             return decision;
         }
-        let (rows, pool_facts) = pool.write_over::<true, false>(workers, live, whole, stands);
+        let (rows, pool_facts, scratch) = buffers.write_whole(pool, workers, live);
         pool.pass::<ASKED>(engine, facts, &pool_facts, rows, cx, scratch)
     };
     with_buffers(decide)
@@ -600,9 +580,7 @@ fn by_canary_as<const VETOED: bool>(
     // The closure takes its captures by value, as [`decide`]'s does: a
     // borrow of `cx` would be the address of this body's own copy of it.
     with_buffers(move |buffers: &mut Buffers| {
-        if live.unread {
-            buffers.scratch.unread(true);
-        }
+        let (rows, scratch) = buffers.ready::<false>(live);
         if !VETOED && pool.len() >= DRAW_FROM {
             let unsaid = pool.facts(live, false);
             if let Some((drawn, unnamed)) = engine.drawn_for_canary(facts, &unsaid, pool.len()) {
@@ -637,24 +615,15 @@ fn by_canary_as<const VETOED: bool>(
                         return decision;
                     }
                 } else if let Some(decision) = pool.claim(
-                    engine,
-                    drawn,
-                    workers,
-                    live,
-                    facts,
-                    &unsaid,
-                    cx,
-                    &mut buffers.rows,
-                    &mut buffers.scratch,
+                    engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
                 ) {
                     return decision;
                 }
             }
         }
-        let (whole, stands) = (&mut buffers.whole, &mut buffers.stands);
-        let (rows, pool_facts) = pool.write_over::<true, false>(workers, live, whole, stands);
+        let (rows, pool_facts, scratch) = buffers.write_whole(pool, workers, live);
         if engine.turns_a_set() {
-            pool.say_whole(rows, &mut buffers.scratch);
+            pool.say_whole(rows, scratch);
         }
         let written;
         let cx = if VETOED {
@@ -663,6 +632,6 @@ fn by_canary_as<const VETOED: bool>(
         } else {
             cx
         };
-        engine.decide_by_canary(facts, &pool_facts, rows, cx, &mut buffers.scratch)
+        engine.decide_by_canary(facts, &pool_facts, rows, cx, scratch)
     })
 }
