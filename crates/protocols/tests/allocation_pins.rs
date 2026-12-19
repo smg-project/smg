@@ -306,10 +306,16 @@ enum EntryCheckOutcome<T> {
 }
 
 /// Reads `body` as `T` through the entry check twice on one thread (once to
-/// warm, once counted) and returns the extraction outcome alongside its
-/// allocation counts.
+/// warm, once counted), verifies that the warm-up read matches
+/// `expect_accepted` (and for refusals matches the counted refusal) outside
+/// the counted region, and returns the counted extraction outcome alongside
+/// its allocation counts.
 #[cfg(feature = "axum")]
-fn run_entry_check<T>(body: &'static str) -> Result<(EntryCheckOutcome<T>, usize, usize), String>
+fn run_entry_check<T>(
+    family: &str,
+    body: &'static str,
+    expect_accepted: bool,
+) -> Result<(EntryCheckOutcome<T>, usize, usize), String>
 where
     T: serde::de::DeserializeOwned + validator::Validate + Normalizable + Send + 'static,
 {
@@ -317,6 +323,7 @@ where
         body::{to_bytes, Body},
         extract::FromRequest,
         http::Request,
+        response::Response,
     };
     use openai_protocol::validated::ValidatedJson;
 
@@ -332,20 +339,44 @@ where
     };
     let read =
         |request: Request<Body>| runtime.block_on(ValidatedJson::<T>::from_request(request, &()));
+    let to_outcome =
+        |result: Result<ValidatedJson<T>, Response>| -> Result<EntryCheckOutcome<T>, String> {
+            match result {
+                Ok(ValidatedJson(value)) => Ok(EntryCheckOutcome::Accepted(value)),
+                Err(response) => {
+                    let status = response.status();
+                    let answer = runtime
+                        .block_on(to_bytes(response.into_body(), usize::MAX))
+                        .map_err(|err| err.to_string())?;
+                    Ok(EntryCheckOutcome::Refused(
+                        status,
+                        String::from_utf8_lossy(&answer).into_owned(),
+                    ))
+                }
+            }
+        };
     // Warm: what the first read of a thread sets up is not the count's.
-    let _ = read(posted()?);
+    let warm = to_outcome(read(posted()?))?;
+    let warm_refusal = match (expect_accepted, warm) {
+        (true, EntryCheckOutcome::Accepted(_)) => None,
+        (true, EntryCheckOutcome::Refused(_, answer)) => return Err(answer),
+        (false, EntryCheckOutcome::Accepted(_)) => {
+            return Err(format!("{family} warm-up read was unexpectedly accepted"))
+        }
+        (false, EntryCheckOutcome::Refused(status, answer)) => Some((status, answer)),
+    };
     let request = posted()?;
     let (result, calls, bytes) = calls_and_bytes_during(|| read(request));
-    let outcome = match result {
-        Ok(ValidatedJson(value)) => EntryCheckOutcome::Accepted(value),
-        Err(response) => {
-            let status = response.status();
-            let answer = runtime
-                .block_on(to_bytes(response.into_body(), usize::MAX))
-                .map_err(|err| err.to_string())?;
-            EntryCheckOutcome::Refused(status, String::from_utf8_lossy(&answer).into_owned())
+    let outcome = to_outcome(result)?;
+    if let (Some((warm_status, warm_answer)), EntryCheckOutcome::Refused(status, answer)) =
+        (&warm_refusal, &outcome)
+    {
+        if (warm_status, warm_answer) != (status, answer) {
+            return Err(format!(
+                "{family} warm-up refusal ({warm_status}: {warm_answer}) differed from counted refusal ({status}: {answer})"
+            ));
         }
-    };
+    }
     Ok((outcome, calls, bytes))
 }
 
@@ -363,7 +394,7 @@ fn read_through_entry_check<T>(
 where
     T: serde::de::DeserializeOwned + validator::Validate + Normalizable + Send + 'static,
 {
-    let (outcome, calls, bytes) = run_entry_check::<T>(body)?;
+    let (outcome, calls, bytes) = run_entry_check::<T>(family, body, true)?;
     let value = match outcome {
         EntryCheckOutcome::Accepted(value) => value,
         EntryCheckOutcome::Refused(_, answer) => return Err(answer),
@@ -382,7 +413,7 @@ fn read_refusal_through_entry_check<T>(
 where
     T: serde::de::DeserializeOwned + validator::Validate + Normalizable + Send + 'static,
 {
-    let (outcome, calls, bytes) = run_entry_check::<T>(body)?;
+    let (outcome, calls, bytes) = run_entry_check::<T>(family, body, false)?;
     let (status, answer) = match outcome {
         EntryCheckOutcome::Accepted(_) => {
             return Err(format!("{family} was unexpectedly accepted"))

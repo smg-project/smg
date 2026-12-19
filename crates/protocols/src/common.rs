@@ -777,8 +777,9 @@ macro_rules! dispatch_known_part {
 
 /// Converts an already-buffered strict field map into a [`ContentPart`] inside
 /// `kind_read::direct` without the second `KnownContentPart` buffering pass.
-// Kept out of line (over 16 KiB in `allocation_pins --release`) so the six
-// typed `from_value` paths are not duplicated into each `DirectContentPart` caller.
+// Kept out of line (over 16 KiB in `cargo test --release -p openai-protocol
+// --features axum --test allocation_pins` on x86-64) so the six typed
+// `from_value` paths are not duplicated into each `DirectContentPart` caller.
 #[inline(never)]
 fn from_fields_direct<E: de::Error>(mut m: Map<String, Value>) -> Result<ContentPart, E> {
     let kind = m.get("type").and_then(Value::as_str);
@@ -876,7 +877,8 @@ impl ContentPart {
     /// an empty [`ContentPart::Unknown`]. Any other part object is buffered
     /// once into a strict field map and converted without `KnownContentPart`.
     // Kept out of line so `MessageContent::deserialize` stays ~3.2 KiB on
-    // `StrRead` (~8.8 KiB if inlined in `allocation_pins --release`).
+    // `StrRead` (~8.9 KiB if inlined; same x86-64 `--features axum` release
+    // `allocation_pins` build as `from_fields_direct`).
     #[inline(never)]
     pub(crate) fn read_direct_list<'de, A: SeqAccess<'de>>(
         mut seq: A,
@@ -2949,8 +2951,10 @@ mod tests {
     /// or nested field does not compile until covered here. A kind missing from
     /// `KnownPartType::from_name` reads back as `ContentPart::Unknown` and fails
     /// the round-trip assertion; one missing from `KnownContentPart` fails to
-    /// deserialize with serde's unknown-variant error. A non-scalar field added
-    /// to a nested struct must also be checked against `UniqueStruct`. Any
+    /// deserialize with serde's unknown-variant error. Injecting a repeated
+    /// unknown key into each serialized object verifies mechanically that
+    /// `DirectContentPart` refuses duplicates at every object depth (catching
+    /// any nested struct field that `UniqueStruct` would not check). Any
     /// future `#[serde(alias = ...)]` on a `KnownContentPart` variant must be
     /// added to `KnownPartType::from_name`, and any field alias must be
     /// mirrored in `dispatch_known_part!`, `read_single_field`, and
@@ -3041,6 +3045,34 @@ mod tests {
             let mut de = serde_json::Deserializer::from_str(&json);
             let direct = DirectContentPart.deserialize(&mut de).unwrap();
             assert_eq!(direct, part);
+            // Guard `UniqueStruct`'s flat-struct assumption: inject a repeated
+            // unknown key before every `}` (keeping `"type"` first) and require
+            // `DirectContentPart` to refuse each as a duplicate field. Parsing
+            // `mutated` as `Value` guarantees every `}` closed a JSON object
+            // rather than appearing inside a sample string.
+            let mut objects_checked = 0;
+            for (idx, _) in json.match_indices('}') {
+                let sep = if json[..idx].ends_with('{') { "" } else { "," };
+                let mutated = format!(
+                    r#"{}{sep}"__dup":1,"__dup":2{}"#,
+                    &json[..idx],
+                    &json[idx..]
+                );
+                assert!(
+                    serde_json::from_str::<Value>(&mutated).is_ok(),
+                    "mutated sample must remain valid JSON: {mutated}"
+                );
+                let mut de = serde_json::Deserializer::from_str(&mutated);
+                let Err(err) = DirectContentPart.deserialize(&mut de) else {
+                    panic!("DirectContentPart accepted duplicate key in {mutated}");
+                };
+                assert!(
+                    err.to_string().contains("duplicate field"),
+                    "expected duplicate-field error for {mutated}, got: {err}"
+                );
+                objects_checked += 1;
+            }
+            assert!(objects_checked >= 1);
             // Reverse object keys so `"type"` is not first, exercising `from_fields_direct`.
             let Value::Object(map) = serde_json::to_value(&part).unwrap() else {
                 panic!("a typed sample serializes as an object");

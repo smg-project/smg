@@ -19,7 +19,8 @@ use serde_json::{map::Entry, Map, Number, Value};
 // Inlined along with `entries_with`, `extend_entries_with`, `visit_seq`, and
 // `visit_map` so `StrictValue::visit_seq` folds into `deserialize_any` on the
 // `StrRead` and non-`Strict` `SliceRead` paths (avoiding three 445-592 B stubs
-// in `allocation_pins --release`).
+// in `cargo test --release -p openai-protocol --features axum --test
+// allocation_pins` on x86-64).
 #[inline]
 pub(crate) fn strict_entries<'de, A: MapAccess<'de>>(
     entries: &mut A,
