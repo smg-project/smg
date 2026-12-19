@@ -606,7 +606,8 @@ fn an_order_keeps_rings_from_the_first_ticket_that_joins_a_line() {
 }
 
 /// A ticket joins its tenant's line at its filing, under the filing's own hold of the file's lock:
-/// no turn comes between. A ticket of a band whose entry says another order joins none.
+/// no turn comes between the two. A ticket of a band whose entry says another order joins none,
+/// whatever tenant its request states, and an order that no such ticket joined keeps no rings.
 #[test]
 fn a_ticket_joins_its_line_at_its_filing_under_tenant_fair_alone() {
     let entries = [
