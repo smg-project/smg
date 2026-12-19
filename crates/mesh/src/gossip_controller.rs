@@ -148,6 +148,13 @@ impl GossipController {
         dialer: Arc<Dialer>,
         peers_sought: Arc<AtomicBool>,
     ) -> Self {
+        // A join peer is compared with addresses parsed from text, which have no IPv6 flow label.
+        let mut init_peers = init_peers;
+        for peer in &mut init_peers {
+            if let SocketAddr::V6(peer) = peer {
+                peer.set_flowinfo(0);
+            }
+        }
         Self {
             state,
             self_name: self_name.to_string(),
@@ -212,8 +219,7 @@ impl GossipController {
                 () = tokio::time::sleep(ROUND_PERIOD) => {
                     // Pick the peer after the round wait so a member marked
                     // Down or Leaving during the sleep is not treated as live.
-                    let targets = self.probe_targets();
-                    self.drop_held(&mut unprobed);
+                    let targets = self.round_targets(&mut unprobed);
                     let Some(target) = self.peer_to_dial(&targets, probe_round, &unprobed) else {
                         log::debug!("No peer address available to connect");
                         continue;
@@ -283,7 +289,8 @@ impl GossipController {
     }
 
     /// No join dial for an entry at a live member's probe socket, the table's or a ready pod's.
-    fn drop_held(&self, unprobed: &mut HashSet<usize>) {
+    /// Returns the round's targets, read under the same guard.
+    fn round_targets(&self, unprobed: &mut HashSet<usize>) -> BTreeMap<String, NodeState> {
         let table = self.state.read();
         unprobed.retain(|&index| {
             let peer = self.init_peers.get(index);
@@ -291,6 +298,7 @@ impl GossipController {
                 self.is_live_peer(&held.name, held) && address.parse().ok().as_ref() == peer
             })
         });
+        self.targets_in(&table)
     }
 
     /// Drop the handles of sync-stream tasks that have ended, so a peer whose
@@ -321,9 +329,9 @@ impl GossipController {
         restart_targets(state, &self.self_name).chain(live)
     }
 
-    fn probe_targets(&self) -> BTreeMap<String, NodeState> {
+    fn targets_in(&self, table: &BTreeMap<String, NodeState>) -> BTreeMap<String, NodeState> {
         let mut targets = BTreeMap::new();
-        for (held, address) in self.probe_sockets(&self.state.read()) {
+        for (held, address) in self.probe_sockets(table) {
             targets.entry(held.name.clone()).or_insert_with(|| {
                 let mut target = held.clone();
                 if address != target.address {

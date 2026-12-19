@@ -52,6 +52,13 @@ fn at(name: &str, port: u16) -> NodeState {
     }
 }
 
+impl GossipController {
+    /// The table's targets, as a round reads them with no join entry left to seek.
+    fn probe_targets(&self) -> BTreeMap<String, NodeState> {
+        self.round_targets(&mut HashSet::new())
+    }
+}
+
 /// The round's peer among `targets`, as `event_loop` picks it.
 fn round_peer(
     node: &GossipController,
@@ -59,7 +66,7 @@ fn round_peer(
     round: u64,
     unprobed: &mut HashSet<usize>,
 ) -> Option<DialTarget> {
-    node.drop_held(unprobed);
+    node.round_targets(unprobed);
     node.peer_to_dial(targets, round, unprobed)
 }
 
@@ -511,6 +518,76 @@ fn a_join_entry_a_restart_probe_reached_is_not_dialed_in_a_members_place() {
         [first.node.name, next.node.name],
         ["gone", "N"],
         "B's dials"
+    );
+}
+
+/// The text a join peer is dialed by has no IPv6 flow label, and neither has a member's address.
+#[test]
+fn a_join_peer_typed_with_a_flow_label_is_the_socket_its_text_names() {
+    use std::net::{Ipv6Addr, SocketAddrV6};
+
+    let seed = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 9, 7, 3);
+    let table = Arc::new(RwLock::new(BTreeMap::from([("N".to_string(), at("N", 7))])));
+    let b = GossipController::new(
+        Arc::clone(&table),
+        "127.0.0.1:1".parse().unwrap(),
+        "self",
+        vec![seed.into()],
+        Dialer::new(None),
+        Arc::default(),
+    );
+    let mut unprobed = HashSet::from([0]);
+    let join = round_peer(&b, &b.probe_targets(), 0, &mut unprobed).expect("the join peer");
+    assert_eq!(join.node.address, "[::1%3]:9");
+    b.seek(&mut unprobed, &join, &DialOutcome::Connected);
+    let next = round_peer(&b, &b.probe_targets(), 1, &mut unprobed).expect("a peer");
+
+    let held = NodeState {
+        address: join.node.address,
+        ..node("L")
+    };
+    *table.write() = BTreeMap::from([(held.name.clone(), held)]);
+    let member = round_peer(&b, &b.probe_targets(), 0, &mut HashSet::from([0])).expect("a peer");
+    assert_eq!(
+        [join.node.name, next.node.name, member.node.name],
+        ["init_peer", "N", "L"],
+        "B's dials: the join peer, then N; and L where B holds it at the join peer"
+    );
+}
+
+/// One write of another thread moves the table between two states. A round reads one of them:
+/// the join entry is out of `unprobed` exactly when the member at its socket is a target.
+#[test]
+fn a_round_reads_its_targets_and_its_join_entries_from_one_table() {
+    use NodeStatus::{Alive, Down};
+
+    let (b, table, _) = controller_with_peer(at("C", 7));
+    let stop = AtomicBool::new(false);
+    let mixed = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !stop.load(Ordering::Relaxed) {
+                for (a, c) in [(Some(at("A", 3)), Down), (None, Alive)] {
+                    let mut table = table.write();
+                    table.get_mut("C").expect("C").status = c as i32;
+                    match a {
+                        Some(a) => table.insert("A".into(), a),
+                        None => table.remove("A"),
+                    };
+                }
+            }
+        });
+        let mixed = (0..20_000).find_map(|_| {
+            let mut unprobed = HashSet::from([0]);
+            let targets = b.round_targets(&mut unprobed);
+            let names: Vec<_> = targets.keys().cloned().collect();
+            (unprobed.is_empty() != targets.contains_key("A")).then_some((names, unprobed))
+        });
+        stop.store(true, Ordering::Relaxed);
+        mixed
+    });
+    assert_eq!(
+        mixed, None,
+        "a round's targets, beside its join entries left to seek"
     );
 }
 
