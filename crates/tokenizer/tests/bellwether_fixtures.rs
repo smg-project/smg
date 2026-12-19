@@ -20,9 +20,8 @@
 //!   table lists that the tree lacks or the reverse: it cannot pass on part of the fixtures.
 //! - Every known difference is in [`KNOWN_DIFFERENCES`]; the run fails on any other, on a listed
 //!   case that starts matching, and on one the fixtures no longer contain.
-//! - A cold cache downloads ([`tokenizer_dir`]), which needs the TLS backend a workspace build
-//!   enables: under `cargo test -p llm-tokenizer` alone the crate's `reqwest` dev-dependency has
-//!   none, so run from the workspace or fill `.tokenizer_cache/bellwether` first.
+//! - A cold cache downloads ([`tokenizer_dir`]) into `.tokenizer_cache/bellwether` under the crate
+//!   directory; later runs read the files there.
 
 use std::{
     cell::OnceCell,
