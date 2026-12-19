@@ -800,18 +800,14 @@ fn a_completions_answer_is_read_as_chats_and_the_metrics_routes_stay_three() {
     assert_eq!(tracker.finish_clean(), UsageOutcome::Reported(usage));
 }
 
-/// Under a spec that limits tokens, a whole answer states its tokens on its
-/// request's end where a stage hears that end, on the four routes the
-/// reader reads. The cached tokens of a Messages answer are part of its
-/// prompt's. An answer to a route nobody reads and one that carries no
-/// usage state none: zero stays the word for a count nobody stated.
+/// Under a spec that limits tokens, a whole answer states its tokens on its request's end where a
+/// stage hears that end, on the four routes the reader reads. An answer to a route nobody reads
+/// and one that carries no usage state none: zero stays the word for a count nobody stated.
 ///
-/// The cached part an answer states goes beside the two: the details'
-/// `cached_tokens` of a chat, a completions and a responses answer, and
-/// the tokens a Messages answer read from its cache. The tokens a Messages
-/// answer wrote to its cache are part of its prompt and no cached part. An
-/// answer that states a cached part of zero, or none, states no third
-/// count.
+/// The cached part goes beside the two: the details' `cached_tokens` of a chat, completions or
+/// responses answer, the tokens a Messages answer read from its cache. A Messages prompt includes
+/// the tokens read from and written to its cache; only the read ones are a cached part. An answer
+/// that states a cached part of zero, or none, states no third count.
 #[test]
 fn a_whole_answer_states_its_tokens_on_a_heard_end() {
     let limited = limiting_tokens();
@@ -873,11 +869,9 @@ const CHAT_HIT: &[u8] = br#"{"usage":{"prompt_tokens":7,"completion_tokens":9,"p
 /// cache and one written to it.
 const MESSAGES_HIT: &[u8] = br#"{"usage":{"input_tokens":4,"cache_read_input_tokens":2,"cache_creation_input_tokens":1,"output_tokens":6}}"#;
 
-/// The answer of a pair's decode states the prefix its engine was handed
-/// as cached, whatever the prefill's cache held. So a pair's readers take
-/// the two counts alone ([`CachedPart::NotRead`]): a whole answer and a
-/// stream state no cached part on the decode's end, though each carries
-/// one.
+/// The answer of a pair's decode states the prefix its engine was handed as cached, whatever the
+/// prefill's cache held. So a pair's readers take the two counts alone ([`CachedPart::NotRead`]):
+/// a whole answer and a stream state no cached part on the decode's end, though each carries one.
 #[test]
 fn a_pairs_decode_answer_states_no_cached_part() {
     let limited = limiting_tokens();
@@ -923,14 +917,12 @@ fn a_pairs_decode_answer_states_no_cached_part() {
     }
 }
 
-/// Under a spec that limits tokens a whole `/generate` answer states its
-/// tokens on its request's end, read by the tenant rate limiter's reader,
-/// which a reservation settles by: one answer's counts, a batch's sums, and
-/// a prompt of several samples counted once. An answer that is short of its
-/// samples states none, and so does one in another shape. The answer of a
-/// request that went unread states none: nobody knows its samples. That
-/// reader takes the two counts, so a `/generate` answer states no cached
-/// part, though its `meta_info` carries one.
+/// Under a spec that limits tokens a whole `/generate` answer states its tokens on its request's
+/// end, read by the tenant rate limiter's reader, which a reservation settles by: one answer's
+/// counts, a batch's sums, a prompt of several samples counted once. An answer short of its
+/// samples, one in another shape, and that of a request that went unread (nobody knows its
+/// samples) state none. That reader takes the two counts, so no cached part, though `meta_info`
+/// carries one.
 #[test]
 fn a_whole_generate_answer_states_its_tokens_by_the_limiters_reader() {
     let limited = limiting_tokens();
@@ -964,11 +956,9 @@ fn a_whole_generate_answer_states_its_tokens_by_the_limiters_reader() {
     assert_eq!(counts, (7, 13));
 }
 
-/// A request's end takes an answer's tokens under a spec that limits tokens
-/// and under no other. Under a spec with no such limit a handle that a
-/// stage hears through states none, whole or streamed, and no observer
-/// stands to scan its stream. A tenant's stream is scanned for the tenant
-/// alone there.
+/// A request's end takes an answer's tokens under a spec that limits tokens and under no other:
+/// with no such limit a handle that a stage hears through states none, whole or streamed, and no
+/// observer stands to scan its stream. A tenant's stream is scanned for the tenant alone there.
 #[test]
 fn a_heard_end_under_no_limit_of_tokens_states_none() {
     let unlimited = PolicyRegistry::new(PolicyConfig::RoundRobin);
@@ -1030,13 +1020,11 @@ fn a_count_past_the_room_of_a_requests_end_saturates() {
     }
 }
 
-/// The test a route makes ahead of a reader ([`end_takes`]): an end takes
-/// an answer's tokens where a stage hears it and the spec in force limits
-/// tokens, whatever the route. An empty handle takes none under such a
-/// spec, and a heard end takes none under a spec that limits no tokens: a
-/// route builds no reader's arguments for either. The readers' one test
-/// stands on it, with the routes they read: `/generate` among them, for a
-/// whole answer and for a stream.
+/// The test a route makes ahead of a reader ([`end_takes`]): an end takes an answer's tokens
+/// where a stage hears it and the spec in force limits tokens, whatever the route. An empty
+/// handle takes none under such a spec, and a heard end takes none under a spec that limits no
+/// tokens: a route builds no reader's arguments for either. The readers' one test stands on it,
+/// with the routes they read: `/generate` among them, for a whole answer and for a stream.
 #[test]
 fn a_route_asks_its_end_before_it_builds_a_reading() {
     let limited = limiting_tokens();
@@ -1055,10 +1043,8 @@ fn a_route_asks_its_end_before_it_builds_a_reading() {
     drop((end, guard));
 }
 
-/// The option off: an empty handle asks for no reading of its own, under a
-/// limit of tokens too. A whole answer with a tenant's target is recorded
-/// for that tenant as it was before a request's end read it too, reported
-/// or not.
+/// The option off: an empty handle asks for no reading of its own, under a limit of tokens too.
+/// A whole answer with a tenant's target is recorded for that tenant, reported or not.
 #[test]
 fn a_whole_answer_under_an_empty_handle_is_read_for_its_tenant_alone() {
     let limited = limiting_tokens();
@@ -1121,9 +1107,8 @@ fn a_whole_answer_under_an_empty_handle_is_read_for_its_tenant_alone() {
     );
 }
 
-/// One reading of a whole answer feeds both readers: under a spec that
-/// limits tokens the tenant's series and the request's end hold the same
-/// counts, the cached part among them.
+/// One reading of a whole answer feeds both readers: under a spec that limits tokens the tenant's
+/// series and the request's end hold the same counts, the cached part among them.
 #[test]
 fn one_reading_of_a_whole_answer_feeds_its_tenant_and_its_end() {
     let limited = limiting_tokens();
@@ -1161,10 +1146,9 @@ fn one_reading_of_a_whole_answer_feeds_its_tenant_and_its_end() {
     }
 }
 
-/// A stream no tenant reads is scanned for its request's end alone: only
-/// under a spec that limits tokens, where a stage hears that end, on a
-/// route the reader reads. What its events reported is stated ahead of the
-/// end's report.
+/// A stream no tenant reads is scanned for its request's end alone: only under a spec that
+/// limits tokens, where a stage hears that end, on a route the reader reads. What its events
+/// reported is stated ahead of the end's report.
 #[test]
 fn a_streams_observer_for_its_end_stands_under_a_heard_end_on_a_read_route() {
     let limited = limiting_tokens();
@@ -1204,17 +1188,14 @@ fn generate_stream(frames: &[&str]) -> String {
     frames.chain(["data: [DONE]\n\n".to_owned()]).collect()
 }
 
-/// Every frame of a `/generate` stream carries its sample's counts so far
-/// in `meta_info`, and a sample's last frame a finish reason. The tracker
-/// reads the two counts of a frame that ends its sample, and no other
-/// frame's. One prompt with one sample names no place in its frames, and
-/// reports its prompt and its output. A frame of a batch or of several
-/// samples names its place: such a stream reports its outputs' sum and no
-/// prompt, whichever of its samples end, since nobody here knows how many
-/// of them share a prompt. So does a stream whose second sample ends with
-/// no place named. A sample that never ended reports nothing, and neither
-/// does one whose last frame lacks a count. However a chunk end cuts the
-/// stream, it reads the same.
+/// Every frame of a `/generate` stream carries its sample's counts so far in `meta_info`, and a
+/// sample's last frame a finish reason. The tracker reads the two counts of a frame that ends its
+/// sample, and no other frame's. One prompt with one sample names no place in its frames and
+/// reports its prompt and its output. A frame of a batch or of several samples names its place:
+/// such a stream reports its outputs' sum and no prompt, whichever samples end, since nobody here
+/// knows how many share a prompt; so does a stream whose second sample ends with no place named.
+/// A sample that never ended, or whose last frame lacks a count, reports nothing. However a chunk
+/// end cuts the stream, it reads the same.
 #[test]
 fn a_generate_stream_reports_the_counts_of_each_samples_last_frame() {
     // The null written with a space: the frame is parsed, and ends nothing.
@@ -1263,11 +1244,10 @@ fn a_generate_stream_reports_the_counts_of_each_samples_last_frame() {
     }
 }
 
-/// A sample's last frame past the tracker's bound is read as it passes,
-/// however its chunks cut it and on however many `data:` lines it comes,
-/// and reports as a frame under the bound does: one prompt with one sample
-/// reports its prompt and its output, a frame that names its place its
-/// output alone. A running frame of that size reports nothing.
+/// A sample's last frame past the tracker's bound is read as it passes, however its chunks cut it
+/// and on however many `data:` lines it comes, and reports as a frame under the bound does: one
+/// prompt with one sample reports prompt and output, a frame that names its place its output
+/// alone. A running frame of that size reports nothing.
 #[test]
 fn a_generate_sample_whose_last_frame_is_over_the_bound_reports_its_counts() {
     let text = "x".repeat(MAX_SSE_USAGE_EVENT_BYTES + 64);
@@ -1323,11 +1303,10 @@ fn a_generate_sample_whose_last_frame_is_over_the_bound_reports_its_counts() {
     }
 }
 
-/// The scan of a frame past the bound reads what the parse of a frame under
-/// it reads, fed whole or a byte at a time: the keys it reads, the values it
-/// passes over and each shape that states nothing. A frame that writes a key
-/// of its own or of its `meta_info` with an escape states nothing to the
-/// scan alone.
+/// The scan of a frame past the bound reads what the parse of a frame under it reads, fed whole
+/// or a byte at a time: the keys it reads, the values it passes over and each shape that states
+/// nothing. A frame that writes a key of its own or of its `meta_info` with an escape states
+/// nothing to the scan alone.
 #[test]
 fn a_generate_frame_scan_reads_as_the_frame_parse() {
     fn readers(frame: &str) -> [Option<ReportedUsage>; 3] {
@@ -1393,12 +1372,11 @@ fn a_generate_frame_scan_reads_as_the_frame_parse() {
     }
 }
 
-/// Under a spec that limits tokens a `/generate` stream states its tokens
-/// on its request's end, ahead of the end's report: an observer stands for
-/// it where a stage hears that end, and under no other spec. A stream of
-/// one prompt with one sample states its prompt and its output. A stream
-/// of a batch states its output alone. A stream none of whose samples
-/// ended states none: zero stays the word for a count nobody stated.
+/// Under a spec that limits tokens a `/generate` stream states its tokens on its request's end,
+/// ahead of the end's report: an observer stands for it where a stage hears that end, and under
+/// no other spec. One prompt with one sample states its prompt and its output; a batch, its
+/// output alone; a stream none of whose samples ended, none: zero stays the word for a count
+/// nobody stated.
 #[test]
 fn a_generate_stream_states_its_tokens_on_a_heard_end() {
     let limited = limiting_tokens();
@@ -1482,11 +1460,9 @@ fn read_through<C: AsRef<[u8]>>(
     read
 }
 
-/// The gateway asked the worker for the stream's usage frame, and the
-/// client did not. The client reads every chunk as the worker wrote it, the
-/// worker's own bytes, but that frame, and the frame's counts are stated on
-/// the request's end. One shape of worker a round: one that writes no
-/// `usage` member on its other chunks, and one that writes it as `null` on
+/// The gateway asked the worker for the stream's usage frame, and the client did not. The client
+/// reads every chunk as the worker wrote it but that frame, whose counts are stated on the
+/// request's end. One worker shape a round: no `usage` member on its other chunks, and `null` on
 /// every chunk.
 #[test]
 fn a_client_that_asked_no_usage_frame_reads_its_stream_without_it() {
@@ -1518,10 +1494,9 @@ fn a_client_that_asked_no_usage_frame_reads_its_stream_without_it() {
     }
 }
 
-/// A chunk end may fall anywhere. An event goes on at its blank line, and
-/// the frame is kept whole wherever its bytes were parted: the stream's
-/// other bytes reach the client as they were written, in two parts at
-/// every place and byte by byte.
+/// A chunk end may fall anywhere. An event goes on at its blank line, and the frame is kept whole
+/// wherever its bytes were parted: the stream's other bytes reach the client as written, in two
+/// parts at every place and byte by byte.
 #[test]
 fn a_usage_frame_is_kept_wherever_a_chunk_end_falls() {
     for stream in [KEYLESS_STREAM, NULL_STREAM] {
@@ -1538,11 +1513,9 @@ fn a_usage_frame_is_kept_wherever_a_chunk_end_falls() {
     }
 }
 
-/// A stream whose lines end in a carriage return and a line feed is read
-/// alike. Where a chunk end parts the two beside the kept frame one line
-/// feed moves, and the client reads the same events: the line feed ahead
-/// of the frame goes with it, and the frame's own last one goes on with
-/// the next event.
+/// A stream whose lines end in CRLF is read alike. Where a chunk end parts the two beside the
+/// kept frame one line feed moves, and the client reads the same events: the line feed ahead of
+/// the frame goes with it, and the frame's own last one goes on with the next event.
 #[test]
 fn a_chunk_end_inside_a_line_end_beside_the_kept_frame_moves_one_line_feed() {
     let whole = KEYLESS_STREAM.concat().replace('\n', "\r\n");
@@ -1614,10 +1587,8 @@ fn only_an_event_of_usage_alone_is_kept() {
     }
 }
 
-/// An event the worker leaves open where its stream ends is the client's,
-/// as it was before the gateway asked for the frame. Its bytes wait for
-/// their blank line, and go on behind the stream's tail where none comes.
-/// They are handed once.
+/// An event the worker leaves open where its stream ends is the client's. Its bytes wait for
+/// their blank line and go on behind the stream's tail where none comes, handed once.
 #[test]
 fn an_event_left_open_goes_on_where_the_stream_ends() {
     let mut observer = keeping(CHAT_COMPLETIONS_ROUTE);
@@ -1633,10 +1604,8 @@ fn an_event_left_open_goes_on_where_the_stream_ends() {
     assert!(observer.behind(Bytes::new()).is_empty());
 }
 
-/// An event that outgrows the scan's bound is never read. Its bytes wait
-/// up to the bound, and from there go on as they come, a frame of usage
-/// inside it too. Its counts are not taken: the client reads what its
-/// worker wrote.
+/// An event that outgrows the scan's bound is never read: its bytes wait up to the bound and go
+/// on as they come from there, a frame of usage inside it too. Its counts are not taken.
 #[test]
 fn an_event_over_the_scans_bound_goes_on_unread() {
     let mut event = Vec::new();
