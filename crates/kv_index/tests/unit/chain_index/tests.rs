@@ -1581,6 +1581,36 @@ fn a_child_insert_planned_before_a_split_gives_up() {
     assert_eq!(scores(&index, &longer), vec![(w, 3)]);
 }
 
+/// A split cuts its run under one version step and only then makes the prefix holders that
+/// reach the cut whole holders of the prefix. A lookup between the two must follow such a
+/// holder past the run's new end, into its child. Replayed deterministically: the cut alone.
+#[test]
+fn a_lookup_follows_a_prefix_holder_past_the_cut_of_a_split_in_progress() {
+    let index = ChainIndex::with_max_workers(8);
+    let first = index.intern_worker("first").expect("id");
+    let leaver = index.intern_worker("leaver").expect("id");
+    let (mut first_map, mut leaver_map) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let run: Vec<ContentHash> = (0..10).map(|p| content(1, p)).collect();
+    let blocks = blocks_of(&run);
+    index
+        .apply_stored(first, &blocks, None, &mut first_map)
+        .expect("first");
+    let mut left = run[..4].to_vec();
+    left.extend((0..6).map(|p| content(2, p)));
+    index
+        .apply_stored(leaver, &blocks_of(&left), None, &mut leaver_map)
+        .expect("leaver");
+    let told = vec![(first, 4), (leaver, 10)];
+    assert_eq!(scores(&index, &left), told);
+    let cut = first_map.get(blocks[0].seq_hash).expect("mapped").run;
+    let cut = index.slab.run(cut);
+    cut.begin_update();
+    cut.len.store(4, Ordering::Relaxed);
+    cut.end_update();
+    assert_eq!(scores(&index, &left), told, "beside the cut");
+    assert_eq!(deepest(&index, &left, &EVERY, 1, 1).0, vec![(leaver, 10)]);
+}
+
 /// Interning and releasing worker slots from many threads at once: an intern holds a name-map
 /// shard and then the registry, a release must not hold the registry while it takes a shard,
 /// or the two deadlock (this test hung within seconds before the order was fixed).
