@@ -18,7 +18,8 @@
 //! any character, the empty text among them. The token tree's are built of whole pages and of
 //! loose tokens and cut at any token, so that they can end off a page's edge and under one
 //! page; that tree runs at its default page and at a page of four. Every match's answer is
-//! compared with the reference's; the entries and the sizes are after every eviction and
+//! compared with the reference's, and a selector passed to the fused walk must run with that
+//! answer; the entries and the sizes are compared before and after every eviction, after every
 //! removal, every 32 calls and at a sequence's end.
 //!
 //! Which entry an eviction takes follows the trees' clocks, which the reference does not keep.
@@ -169,13 +170,14 @@ impl Reference {
 
     /// A tenant removed whole: it leaves every entry, the empty text too. An entry it leaves
     /// with no tenant and no entry below goes, and so does each entry above that is then in
-    /// that state; the empty text stays.
-    fn remove_tenant(&mut self, tenant: &str) {
+    /// that state; the empty text stays. Reports whether the tenant stood on any entry.
+    fn remove_tenant(&mut self, tenant: &str) -> bool {
         let stood: Vec<Text> = self
             .entries
             .iter_mut()
             .filter_map(|(path, tenants)| tenants.remove(tenant).then(|| path.clone()))
             .collect();
+        let removed = !stood.is_empty();
         // The map's order reversed: an entry below is asked ahead of the one above it.
         for mut path in stood.into_iter().rev() {
             while !path.is_empty()
@@ -189,6 +191,7 @@ impl Reference {
                 path = self.above(&path).to_vec();
             }
         }
+        removed
     }
 
     /// The size of every tenant that holds something: for each entry it stands on past the
@@ -231,6 +234,7 @@ impl Reference {
 }
 
 /// A match as either tree answers it.
+#[derive(Debug, PartialEq, Eq)]
 struct Answer {
     tenant: String,
     matched: usize,
@@ -316,17 +320,17 @@ impl Production {
     fn match_and_insert_with<'t>(
         &self,
         text: &[u32],
-        select: impl FnOnce(&Answer) -> Option<&'t str>,
+        select: impl FnOnce(Answer) -> Option<&'t str>,
     ) -> Answer {
         match self {
             Self::Text(tree) => {
                 (&tree.match_and_insert_with_hash(&string_of(text), None, |result| {
-                    select(&result.into())
+                    select(result.into())
                 }))
                     .into()
             }
             Self::Tokens(tree) => (&tree
-                .match_and_insert_with_hash(text, None, |result| select(&result.into())))
+                .match_and_insert_with_hash(text, None, |result| select(result.into())))
                 .into(),
         }
     }
@@ -610,9 +614,12 @@ fn run(production: &Production, seed: u64, calls: usize, label: &str, met: &mut 
         let at = format!("{label}, seed {seed}, call {call}");
         let text = production.text(&stems, &mut rng);
         let tenant = names[rng.below(names.len())].as_str();
-        met.empty_texts += usize::from(text.is_empty());
+        let op = rng.below(100);
+        if op <= 87 {
+            met.empty_texts += usize::from(text.is_empty());
+        }
         // The tenant this call inserts the text for, if it inserts.
-        let inserted: Option<&str> = match rng.below(100) {
+        let inserted: Option<&str> = match op {
             0..=29 => {
                 let answer = production.match_and_insert(&text, tenant);
                 assert_answer(&at, production, &reference, &text, &answer, met);
@@ -623,6 +630,7 @@ fn run(production: &Production, seed: u64, calls: usize, label: &str, met: &mut 
                 // the run's tenants; one that matched nothing goes to `tenant`, or one time in
                 // four nowhere.
                 let nowhere = rng.chance(1, 4);
+                let mut seen: Option<Answer> = None;
                 let mut routed = None;
                 let answer = production.match_and_insert_with(&text, |answer| {
                     routed = if answer.matched > 0 {
@@ -631,8 +639,14 @@ fn run(production: &Production, seed: u64, calls: usize, label: &str, met: &mut 
                     } else {
                         (!nowhere).then_some(tenant)
                     };
+                    seen = Some(answer);
                     routed
                 });
+                assert_eq!(
+                    seen.as_ref(),
+                    Some(&answer),
+                    "{at}: the selector did not run with the answer returned"
+                );
                 assert_answer(&at, production, &reference, &text, &answer, met);
                 routed
             }
@@ -654,6 +668,9 @@ fn run(production: &Production, seed: u64, calls: usize, label: &str, met: &mut 
                 Some(tenant)
             }
             88..=95 => {
+                // The tree must equal the reference here, so that `take` below adopts only what
+                // this eviction changed.
+                assert_state(&at, production, &reference);
                 // An eviction, of one tenant or of the tree, to nothing, a quarter, a half or
                 // three quarters of its size, rounded down.
                 let of = rng.chance(1, 2).then_some(tenant);
@@ -684,8 +701,9 @@ fn run(production: &Production, seed: u64, calls: usize, label: &str, met: &mut 
             }
             _ => {
                 production.remove_tenant(tenant);
-                reference.remove_tenant(tenant);
-                removed.insert(tenant);
+                if reference.remove_tenant(tenant) {
+                    removed.insert(tenant);
+                }
                 assert_state(&at, production, &reference);
                 None
             }
