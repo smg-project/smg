@@ -431,7 +431,7 @@ impl HeldKv {
             ),
             (
                 KV_EVENTS_UNAVAILABLE,
-                "1 while a worker's backend serves no KV events (SubscribeKvEvents answered UNIMPLEMENTED: the engine's publisher is off), 0 once the worker leaves, by worker. Cache-aware routing is blind to such a worker's cache",
+                "1 while a worker's backend serves no KV events (SubscribeKvEvents answered UNIMPLEMENTED or FAILED_PRECONDITION: the engine's publisher is off or its relay failed to connect), 0 once events connect again or the worker leaves, by worker. Cache-aware routing is blind to such a worker's cache",
             ),
         ];
         for (name, description) in gauges {
