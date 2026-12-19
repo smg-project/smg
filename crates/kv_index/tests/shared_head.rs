@@ -389,6 +389,7 @@ fn lanes_that_store_behind_one_head_at_once_end_with_the_head_a_run_of_its_own()
         let index = &fleet.index;
         let (start, done) = (AtomicBool::new(false), AtomicBool::new(false));
         let stored: Vec<AtomicUsize> = (0..LANES).map(|_| AtomicUsize::new(0)).collect();
+        let looked = AtomicUsize::new(0);
         thread::scope(|scope| {
             let _ends = Ends(&done);
             let reader = scope.spawn(|| {
@@ -411,6 +412,7 @@ fn lanes_that_store_behind_one_head_at_once_end_with_the_head_a_run_of_its_own()
                     assert!(fits(&every), "conversation {c}, stored {held}: {every:?}");
                     let (kept, _) = told(index, &request, &EVERY, 16, c as u64);
                     assert!(fits(&kept), "conversation {c}, stored {held}: {kept:?}");
+                    looked.fetch_add(1, Ordering::Relaxed);
                     if ended {
                         return;
                     }
@@ -440,6 +442,8 @@ fn lanes_that_store_behind_one_head_at_once_end_with_the_head_a_run_of_its_own()
             start.store(true, Ordering::Release);
             join_all(lanes, &done, vec![reader]);
         });
+        let looked = looked.load(Ordering::Relaxed);
+        assert!(looked > 0, "round {round}: the reader looked nothing up");
         for c in 0..shape.lens.len() {
             let chain = blocks_of(&shape.conversation(c));
             fleet
@@ -475,11 +479,12 @@ impl Drop for Ends<'_> {
 }
 
 /// Holds a thread until `start` is set, so that a scope's threads begin together. False where
-/// `done` is set first: a later spawn failed, and the thread ends without a step.
+/// `done` is set and `start` is not: a later spawn failed, and the thread ends without a step.
+/// `start` is read again behind `done`: a round that ended while the thread was held did begin.
 fn begins(start: &AtomicBool, done: &AtomicBool) -> bool {
     while !start.load(Ordering::Acquire) {
         if done.load(Ordering::Acquire) {
-            return false;
+            return start.load(Ordering::Acquire);
         }
         thread::yield_now();
     }
