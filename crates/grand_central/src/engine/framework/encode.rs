@@ -30,7 +30,7 @@ use super::{
     carries_a_column, column_fits, debug_assert_cells, debug_assert_indexed,
     encode_classes::{number, DecodeClasses, EncoderClasses, EncoderFacts},
     reason_of, run_profile, shed, undecided, written, AllVetoed, Buffers, Engine, Filter as _,
-    PairPools, PairSide, Plan, Planned, Scratch, SessionPinsGuard, Set, ShedOver, UNWRITTEN_ROOM,
+    PairPools, PairSide, Plan, Planned, Scratch, Set, ShedOver, UNWRITTEN_ROOM,
 };
 use crate::{
     engine::{
@@ -1355,10 +1355,6 @@ impl Engine {
         every_key.signal_cells = offered_cells;
         // One room for every key's decision: each key's run writes it whole.
         let mut of_key = undecided();
-        let _pins = self.marks[usize::from(index)]
-            .session_affinity()
-            .then(|| SessionPinsGuard::enter([WorkerId(0); 2]))
-            .flatten();
         'runs: loop {
             // The run's keys, and the encoders they may take where the
             // request is spread: the light ones no earlier chunk took.

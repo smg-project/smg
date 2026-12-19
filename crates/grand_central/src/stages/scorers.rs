@@ -411,12 +411,7 @@ impl Scorer for SessionAffinity {
         kept: &[u32],
         out: &mut [f32],
     ) -> TieBand {
-        let pins = if facts.session_key.is_none() {
-            [WorkerId(0); 2]
-        } else {
-            active_session_pins()
-        };
-        score_session_affinity(pins, candidates, kept, out)
+        score_session_affinity(active_session_pins(facts), candidates, kept, out)
     }
 
     fn needs(&self) -> Needs {

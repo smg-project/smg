@@ -796,7 +796,7 @@ fn nested_epd_encode_decisions_do_not_inherit_outer_session_pins() {
     struct ReenterEncode {
         inner: Arc<AppliedSpec>,
         picked_decide: Arc<Mutex<Option<WorkerId>>>,
-        picked_pair: Arc<Mutex<Option<WorkerId>>>,
+        picked_pair: Arc<Mutex<[Option<WorkerId>; 3]>>,
     }
     impl Lifecycle for ReenterEncode {}
     impl Filter for ReenterEncode {
@@ -847,14 +847,16 @@ fn nested_epd_encode_decisions_do_not_inherit_outer_session_pins() {
                 .map(|target| target.id);
             *self.picked_decide.lock().expect("lock") = direct;
 
-            let prefills = [Candidate {
-                pair_class: 1,
-                ..Candidate::ready(0, WorkerId(100), Role::Prefill)
-            }];
-            let decodes = [Candidate {
-                pair_class: 1,
-                ..Candidate::ready(0, WorkerId(200), Role::Decode)
-            }];
+            // Each side lists the outer pin's worker, busy, ahead of an idle one.
+            let side = |role| {
+                let mut rows = [(0, 10), (1, 20)].map(|(position, id)| Candidate {
+                    pair_class: 1,
+                    ..Candidate::ready(position, WorkerId(id), role)
+                });
+                rows[0].in_flight = 5;
+                rows
+            };
+            let (prefills, decodes) = (side(Role::Prefill), side(Role::Decode));
             let pair_facts = RequestFacts {
                 model: "model-a",
                 phase: Phase::Prefill,
@@ -883,7 +885,7 @@ fn nested_epd_encode_decisions_do_not_inherit_outer_session_pins() {
             let encode = EncodePool {
                 encoders: &encoders,
                 facts: &enc_facts,
-                prefill_classes: &[1],
+                prefill_classes: &[1, 1],
                 ..EncodePool::default()
             };
             let keys = [Identity::plain("item-a")];
@@ -892,7 +894,7 @@ fn nested_epd_encode_decisions_do_not_inherit_outer_session_pins() {
                 ..EncodeItems::default()
             };
             let mut placed = EncodePlaced::new();
-            let _ = inner.decide_encode_pair(
+            let pair = inner.decide_encode_pair(
                 &pair_facts,
                 &pool_facts,
                 pools,
@@ -904,8 +906,14 @@ fn nested_epd_encode_decisions_do_not_inherit_outer_session_pins() {
                 &mut scratch,
                 &mut placed,
             );
-            let pair_enc = placed.encoders().first().map(|target| target.id);
-            *self.picked_pair.lock().expect("lock") = pair_enc;
+            let prefill = pair.pick().and_then(|pick| pick.targets.first().copied());
+            *self.picked_pair.lock().expect("lock") = [
+                prefill.map(|target| target.id),
+                prefill
+                    .and_then(|target| target.pair)
+                    .map(|pair| pair.decode_id),
+                placed.encoders().first().map(|target| target.id),
+            ];
             true
         }
     }
@@ -940,7 +948,7 @@ fn nested_epd_encode_decisions_do_not_inherit_outer_session_pins() {
     let inner = Arc::new(AppliedSpec::validate(&inner_doc).expect("inner spec validates"));
 
     let picked_decide = Arc::new(Mutex::new(None));
-    let picked_pair = Arc::new(Mutex::new(None));
+    let picked_pair = Arc::new(Mutex::new([None; 3]));
     let mut catalog = StageRegistry::builtin();
     let (inner_clone, decide_clone, pair_clone) = (
         Arc::clone(&inner),
@@ -1016,8 +1024,8 @@ fn nested_epd_encode_decisions_do_not_inherit_outer_session_pins() {
             *picked_decide.lock().expect("lock"),
             *picked_pair.lock().expect("lock"),
         ),
-        (Some(WorkerId(20)), Some(WorkerId(20))),
-        "nested EPD encode paths must ignore outer session pins"
+        (Some(WorkerId(20)), [Some(WorkerId(20)); 3]),
+        "a nested encode decision, and a nested pair's prefill, decode and encoder, must ignore outer session pins"
     );
     assert_eq!(
         picked(&decision).0,

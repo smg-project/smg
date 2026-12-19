@@ -1627,24 +1627,27 @@ impl Drop for ShadowRun {
 
 thread_local! {
     /// Session-table pins armed on the deciding thread while a profile that
-    /// weighs `session-affinity` runs.
-    static ACTIVE_SESSION_PINS: std::cell::Cell<SessionPins> =
-        const { std::cell::Cell::new([WorkerId(0); 2]) };
+    /// weighs `session-affinity` runs, with the session they were read for.
+    static ACTIVE_SESSION_PINS: std::cell::Cell<(Session, SessionPins)> =
+        const { std::cell::Cell::new((Session::NONE, [WorkerId(0); 2])) };
 }
 
-/// Arms `pins` on the deciding thread until dropped.
+/// Arms `pins`, read for `session`, on the deciding thread until dropped.
 pub(super) struct SessionPinsGuard {
-    was: SessionPins,
+    was: (Session, SessionPins),
 }
 
 impl SessionPinsGuard {
     #[inline]
-    pub(super) fn enter(pins: SessionPins) -> Option<Self> {
+    pub(super) fn enter(session: Session, pins: SessionPins) -> Option<Self> {
+        // No pin arms no session: a scorer then hashes no request to find none.
+        let empty = pins == [WorkerId(0); 2];
+        let armed = (if empty { Session::NONE } else { session }, pins);
         let was = ACTIVE_SESSION_PINS.get();
-        if was == pins {
+        if was == armed {
             return None;
         }
-        ACTIVE_SESSION_PINS.set(pins);
+        ACTIVE_SESSION_PINS.set(armed);
         Some(Self { was })
     }
 }
@@ -1656,11 +1659,15 @@ impl Drop for SessionPinsGuard {
     }
 }
 
-/// The session-table pins armed for the active decision on this thread, or
-/// empty outside a decision that armed them.
+/// The session-table pins armed on this thread for `facts`' own session, or
+/// empty: a decision made inside another reads no pin of the outer request.
 #[inline]
-pub(crate) fn active_session_pins() -> SessionPins {
-    ACTIVE_SESSION_PINS.get()
+pub(crate) fn active_session_pins(facts: &RequestFacts<'_>) -> SessionPins {
+    let (session, pins) = ACTIVE_SESSION_PINS.get();
+    if session.is_none() || session != facts.session() {
+        return [WorkerId(0); 2];
+    }
+    pins
 }
 
 /// The open scopes of a pair side's shadow profile for that side's run,
@@ -15574,7 +15581,7 @@ impl Engine {
                 scratch.kept_last = true;
             }
         }
-        SessionPinsGuard::enter(pins)
+        SessionPinsGuard::enter(key, pins)
     }
 
     /// Arms a shadow decision's session pins from the live decision's saved
@@ -15598,7 +15605,7 @@ impl Engine {
         } else {
             self.sessions.pins_at(key, facts.now_micros)
         };
-        SessionPinsGuard::enter(pins)
+        SessionPinsGuard::enter(key, pins)
     }
 
     /// [`Self::decide_as`] for a keyed profile that weighs `session-affinity`.
@@ -15643,7 +15650,6 @@ impl Engine {
             (binding.plan, facts.phase),
             (Plan::Epd { .. }, Phase::Encode)
         ) {
-            let _pins = SessionPinsGuard::enter([WorkerId(0); 2]);
             let planned = self.planned_at(index);
             return run_encode(planned, index, facts, pool, set, cx, &mut scratch.single);
         }
@@ -15842,7 +15848,7 @@ impl Engine {
             if Self::at_cap(rule, c) {
                 let _pins = self.marks[usize::from(index)]
                     .session_affinity()
-                    .then(|| SessionPinsGuard::enter(pins))
+                    .then(|| SessionPinsGuard::enter(key, pins))
                     .flatten();
                 // At the cap: the stages place the request again, over every
                 // candidate the filters kept.
@@ -15893,7 +15899,7 @@ impl Engine {
         }
         let session_affinity = self.marks[usize::from(index)].session_affinity();
         let _pins = session_affinity
-            .then(|| SessionPinsGuard::enter(pins))
+            .then(|| SessionPinsGuard::enter(key, pins))
             .flatten();
         let mut decision = self.place(profile, index, placing, facts, pool, set, cx, buf);
         if let Decision::Pick(pick) = &mut decision {
@@ -16004,7 +16010,7 @@ impl Engine {
                             Self::drop_alternates_at_cap(rule, candidates, &mut pick.targets);
                             if Self::at_cap(rule, c) {
                                 let _standing_pins = session_affinity
-                                    .then(|| SessionPinsGuard::enter(held))
+                                    .then(|| SessionPinsGuard::enter(key, held))
                                     .flatten();
                                 if let Some(handed) = self.hand_on::<KEPT>(
                                     profile, index, rule, placing, facts, pool, set, cx, buf,
