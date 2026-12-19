@@ -7,7 +7,12 @@ use std::{sync::Arc, time::Instant};
 use smg_worker::load::state::{LoadReceiver, LoadSnapshot};
 use tokio::sync::watch;
 
-use crate::store::MemoryStore;
+use crate::{
+    engine::{records::stated_rank, view::Role},
+    load::load_report::sampled_row,
+    store::{MemoryStore, StoreSnapshot},
+    worker_host::{Members, Objects},
+};
 
 /// Reuse the thread's snapshot while the channel is open and unchanged.
 /// After closure, reads still return the last published snapshot.
@@ -42,6 +47,7 @@ impl FrameLoads {
 /// followers or after the monitor exits.
 pub(crate) async fn tell_engine(
     store: Arc<MemoryStore>,
+    objects: Arc<Objects<Members>>,
     mut channel: LoadReceiver,
     mut stop: watch::Receiver<bool>,
 ) {
@@ -49,11 +55,38 @@ pub(crate) async fn tell_engine(
         tokio::select! {
             Ok(()) = channel.changed() => {
                 let newest = Arc::clone(&channel.borrow_and_update());
-                store.deciding(|world| world.applied().reported(&newest, Instant::now()));
+                store.deciding(|world| tell(world, &objects, &newest, Instant::now()));
             }
             _ = stop.wait_for(|stop| *stop) => break,
         }
     }
+}
+
+/// One snapshot's telling: a count of ended requests is told the report a decision scores of
+/// each worker object. A row moves on to a later publication alone: one told again is no change.
+pub(crate) fn tell(
+    world: &StoreSnapshot,
+    objects: &Objects<Members>,
+    newest: &Arc<LoadSnapshot>,
+    now: Instant,
+) {
+    world.applied().reported(newest, now);
+    let counts = || world.spec().engine().counting_ended();
+    if counts().next().is_none() {
+        return;
+    }
+    let told = world.micros(now);
+    objects.each_object(|id, worker| {
+        let Some((sample, _)) = newest.scored_for(worker) else {
+            return;
+        };
+        let (report, at) = (sample.load, sample.sampled_at);
+        let oldest = || sampled_row(report, Role::Single, at, report.source.into()).1;
+        let rank = (id, stated_rank(&worker.metadata().spec));
+        for count in counts() {
+            count.reported(rank, sample.publication, || world.micros(oldest()), told);
+        }
+    });
 }
 
 #[cfg(test)]

@@ -15,6 +15,9 @@ use crate::{
     tracking::rank_credit::{tests::take_lane, HeldCredit, RANK_CREDIT_KEPT},
 };
 
+#[cfg(feature = "controller")]
+mod ended;
+
 impl LeastLoad {
     /// One rank's held work as a decision reads it: token-work, a send of
     /// no stated size at the mean prefill, and requests.

@@ -26,7 +26,7 @@ use crate::{
         view::WorkerId,
     },
     store::{DecodeSide, LeaseState, MemoryStore, Sides, StoreSnapshot},
-    tracking::lease::{Dispatch, Lease, LeaseId, Said, Side},
+    tracking::lease::{Dispatch, Lease, LeaseId, Outcome, Said, Side, TransportClass},
 };
 
 /// Tells the engine what was said of a lease, from the record found on file and the report,
@@ -122,6 +122,9 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
         // to the pick's first target then counts nothing. A pair's record never says so.
         single_issued: found.decode.is_none() && found.record.picked.issue_counted(),
     };
+    if let Said::Completed(outcome) = &said {
+        count_ended(world, found, outcome);
+    }
     // A request that booked its part on an admission's load limits: its booking
     // ends behind the word, at the drop of the value made below.
     let booked = found.record.picked.booked();
@@ -272,6 +275,31 @@ fn stood_on(found: &Sides) -> Target {
         dp_rank,
         pair,
         ..Target::default()
+    }
+}
+
+/// Counts a good end of a single or a decode on the rank its dispatch named among its pick's
+/// targets, dated by the read of that dispatch's frame plus the span its gateway states: later
+/// than the true end by that frame's lag. A prefill's end and an encode's are left out: no stage
+/// prices one yet.
+fn count_ended(world: &StoreSnapshot, found: &Sides, outcome: &Outcome) {
+    let priced = matches!(outcome.side, Side::Single | Side::Decode);
+    if outcome.class != TransportClass::Ok || !priced {
+        return;
+    }
+    let on = stood_on(found);
+    let (untaken, went) = match (found.decode, on.pair) {
+        (Some(decode), Some(pair)) if outcome.side == Side::Decode => (
+            decode.picked.untaken(),
+            (pair.decode_id, pair.decode_dp_rank),
+        ),
+        _ => (found.record.picked.untaken(), (on.id, on.dp_rank)),
+    };
+    if let (Some((_, LeaseState::Dispatched { at })), false) = (found.side(outcome.side), untaken) {
+        let sent = world.micros(at);
+        for count in world.spec().engine().counting_ended() {
+            count.completed(went, sent, sent + u64::from(outcome.duration_micros));
+        }
     }
 }
 

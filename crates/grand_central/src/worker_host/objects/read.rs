@@ -178,6 +178,14 @@ impl<G: Generation> Objects<G> {
         }
     }
 
+    /// Every row's id and worker object, under the entries' lock: `each` must not ask the holder.
+    #[cfg(feature = "controller")]
+    pub(crate) fn each_object(&self, mut each: impl FnMut(WorkerId, &dyn Worker)) {
+        for (&id, (_, laid)) in &self.held.read().objects {
+            each(id, laid.object.as_ref());
+        }
+    }
+
     /// What `read` reads off the worker object that stands for the row
     /// `row`: an operator's read of what a decision reads of the object.
     /// `None` where no object stands for the row. Under the entries' lock

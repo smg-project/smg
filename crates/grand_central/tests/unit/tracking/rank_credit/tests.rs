@@ -4,6 +4,8 @@ use super::*;
 
 #[cfg(feature = "in-process")]
 mod ended;
+#[cfg(feature = "controller")]
+mod ended_requests;
 
 /// Pins this thread's lane, so a test owns one lane per thread. A lane
 /// that a row does not have is refused here, not at the next dispatch.

@@ -553,6 +553,19 @@ impl LoadSnapshot {
             .then_some((sample.load.as_ref(), sample.sampled_at))
     }
 
+    /// The report available for scoring ([`Self::decode_report`]) with its
+    /// publication number, which a report retained after a failed fetch keeps.
+    #[inline]
+    pub fn scored_for(&self, worker: &dyn Worker) -> Option<(LoadSample<'_>, Option<NonZeroU32>)> {
+        let entry = self.entries.get(worker.url())?;
+        let scored = entry.sample.as_ref().filter(|s| s.scored())?;
+        let sample = entry
+            .update()
+            .sample()
+            .filter(|_| entry.matches_worker(worker))?;
+        Some((sample, scored.decode_slot))
+    }
+
     /// [`Self::report_for`] with the report's publication number and whether
     /// it is a starting record.
     pub fn sample_for(&self, worker: &Arc<dyn Worker>) -> Option<LoadSample<'_>> {
@@ -1408,6 +1421,38 @@ mod tests {
             state.publish(vec![(Arc::clone(&worker), Empty)]);
             assert!(state.snapshot().report_for(&worker).is_none());
         }
+    }
+
+    /// A busy report kept after a failed fetch scores on under its number and instant, for its
+    /// own worker alone. An idle one scores no more, and the next report takes a later number.
+    #[test]
+    fn a_report_kept_for_scoring_keeps_its_publication_number() {
+        let (registry, state) = setup();
+        let worker = ready_worker("http://w1:8080", "m");
+        registry.register(Arc::clone(&worker)).expect("registered");
+        let report = |running| {
+            let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
+            report.loads[0].num_running_reqs = running;
+            LoadOutcome::report(Arc::new(report))
+        };
+        let scored = |snapshot: &LoadSnapshot| {
+            let (sample, _) = snapshot.scored_for(worker.as_ref())?;
+            Some((sample.publication, sample.sampled_at))
+        };
+        state.publish(vec![(Arc::clone(&worker), report(1))]);
+        let published = scored(&state.snapshot()).expect("a live report");
+        state.publish(vec![(Arc::clone(&worker), Failed)]);
+        let kept = state.snapshot();
+        assert!(kept.report(worker.url()).is_none(), "no live report");
+        assert_eq!(scored(&kept), Some(published));
+        let replacement = ready_worker(worker.url(), "m");
+        assert!(kept.scored_for(replacement.as_ref()).is_none());
+
+        state.publish(vec![(Arc::clone(&worker), report(0))]);
+        let idle = scored(&state.snapshot()).expect("a live report");
+        assert!(idle.0 > published.0, "a later publication");
+        state.publish(vec![(Arc::clone(&worker), Failed)]);
+        assert_eq!(scored(&state.snapshot()), None, "an idle report retained");
     }
 
     #[test]

@@ -34,8 +34,8 @@ use super::{Engine, StagePlace, Tells};
 use crate::engine::decision_engine::HeldDecision;
 #[cfg(feature = "in-process")]
 use crate::engine::view::Session;
-// `DispatchCredit` is named only by doc links of this module.
-#[cfg(doc)]
+// `DispatchCredit` is named by doc links of this module, and by a controller's read.
+#[cfg(any(doc, feature = "controller"))]
 use crate::tracking::dispatch_credit::DispatchCredit;
 #[cfg(feature = "in-process")]
 use crate::tracking::rank_credit::RankSend;
@@ -600,6 +600,13 @@ impl Engine {
         for credit in &self.sent_credits {
             credit.sent_ended(self.generation, sent, held);
         }
+    }
+
+    /// The counts of sends that count ended requests ([`DispatchCredit::count_ended`]).
+    #[cfg(feature = "controller")]
+    pub(crate) fn counting_ended(&self) -> impl Iterator<Item = &DispatchCredit> {
+        let counts = self.sent_credits.iter().map(|count| &**count);
+        counts.filter(|count| count.counts_ended())
     }
 
     /// Records a send that no lease states in each profile tally that

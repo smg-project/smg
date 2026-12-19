@@ -17,11 +17,13 @@ use parking_lot::Mutex;
 #[cfg(feature = "in-process")]
 use crate::engine::view::WorkerId;
 #[cfg(feature = "in-process")]
-use crate::tracking::rank_credit::{RankCredit, RankSend};
+use crate::tracking::rank_credit::RankSend;
 use crate::{
     engine::{Candidate, RequestFacts, Target},
     tracking::{
-        rank_credit::{Credits, DispatchCounts, RankRows, RankTable, SendSize, SentCredit},
+        rank_credit::{
+            Credits, DispatchCounts, RankCredit, RankRows, RankTable, SendSize, SentCredit,
+        },
         Lease, Membership, Side,
     },
 };
@@ -112,6 +114,8 @@ pub struct DispatchCredit {
     /// The settings as the document writes them: a later profile of the document under equal ones
     /// reads this count, and a later document's count under them takes its entries over.
     pub(crate) settings: SentSettings,
+    /// Set where a stage prices the requests that ended since a row's report.
+    counts_ended: OnceLock<()>,
     /// The first generation whose leases' ends the count takes ([`Self::send_ended`]): zero for a
     /// count that took the end of every send it holds ([`Self::ends_from`] moves it).
     #[cfg(feature = "in-process")]
@@ -142,6 +146,7 @@ impl DispatchCredit {
             limited: settings.ttl_ms.is_some() || settings.report_delay_ms.is_some(),
             floor: settings.uncached_floor.map_or(0, |floor| floor.max(1)),
             settings,
+            counts_ended: OnceLock::new(),
             #[cfg(feature = "in-process")]
             ends_since: AtomicU64::new(0),
             #[cfg(feature = "in-process")]
@@ -198,6 +203,40 @@ impl DispatchCredit {
         debug_assert!(self.credits.tally.load().is_empty(), "no word yet");
         let set = self.follows.set(Arc::clone(leader));
         debug_assert!(set.is_ok(), "a count follows one count");
+        if self.counts_ended() {
+            leader.count_ended();
+        }
+    }
+
+    pub(crate) fn count_ended(&self) {
+        self.counts_ended.get_or_init(|| ());
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn counts_ended(&self) -> bool {
+        self.counts_ended.get().is_some()
+    }
+
+    /// The count's host holds a report of `rank`, numbered and sampled as a decision's record is.
+    #[cfg(feature = "controller")]
+    pub(crate) fn reported(
+        &self,
+        rank: (WorkerId, u16),
+        publication: u64,
+        sampled: impl FnOnce() -> u64,
+        told_micros: u64,
+    ) {
+        if let Some(row) = self.credits().tally.load().get(&rank) {
+            let through = || released_through(sampled(), self.report_delay_micros, 0);
+            row.count_behind(publication, through, told_micros);
+        }
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn completed(&self, rank: (WorkerId, u16), sent_micros: u64, ended_micros: u64) {
+        if let Some(row) = self.credits().tally.load().get(&rank) {
+            row.completed(sent_micros, ended_micros);
+        }
     }
 
     /// The count whose entries this one reads and writes: the count it
@@ -857,6 +896,9 @@ pub(crate) struct UnlimitedPass<'a> {
 /// between the reads.
 pub(crate) trait ReportedSends {
     fn reported(&self, row: &Candidate) -> SentCredit;
+
+    /// The row's entry and the instant a read of it releases through, for a stage's own read.
+    fn entry(&self, row: &Candidate) -> Option<(&RankCredit, u64)>;
 }
 
 impl DispatchCreditPass<'_> {
@@ -901,6 +943,12 @@ impl<T: Fn(u64) -> u64> ReportedSends for RowReads<'_, T> {
             .map_or_else(SentCredit::default, |since| {
                 since.sent_through((self.through)(row.load_sampled_at_micros))
             })
+    }
+
+    #[inline(always)]
+    fn entry(&self, row: &Candidate) -> Option<(&RankCredit, u64)> {
+        let since = self.ranks.get(&(row.id, row.dp_rank))?;
+        Some((since, (self.through)(row.load_sampled_at_micros)))
     }
 }
 

@@ -169,6 +169,10 @@ So where requests end sooner than reports come, the count still includes request
 A shorter poll interval narrows that gap for HTTP workers.
 `sent_ttl_ms` bounds it for both transports.
 
+The standalone service narrows a second gap for `least-load`: a request that has ended, and that the worker's last report still counts as running.
+`least-load` takes such a request out of that running count, on `single` workers and on `decode` workers it prices by their counts.
+The gateway's own engine does not do this.
+
 Two profile fields tune the count:
 
 | Field | What it does |
