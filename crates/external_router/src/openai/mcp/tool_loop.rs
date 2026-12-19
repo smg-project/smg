@@ -34,14 +34,14 @@ use crate::{
 /// State of one multi-turn tool-calling loop.
 pub(crate) struct ToolLoopState {
     /// Starts at 0; increments once per batch of tool calls the loop runs, not per call.
-    pub iteration: usize,
-    pub total_calls: usize,
+    iteration: usize,
+    total_calls: usize,
     /// The calls this loop executed, each with its output, in order
-    pub conversation_history: Vec<Value>,
+    conversation_history: Vec<Value>,
     /// MCP bindings already represented by historical `mcp_list_tools` items.
-    pub existing_mcp_list_tools_labels: HashSet<String>,
+    existing_mcp_list_tools_labels: HashSet<String>,
     /// Transformed output items (`mcp_call`, `web_search_call`, ...), kept so they are not rebuilt.
-    pub mcp_call_items: Vec<Value>,
+    mcp_call_items: Vec<Value>,
     /// The output index the client read for each of `mcp_call_items`, kept
     /// by the streamed loop alone (see [`Self::retain_streamed_item`]).
     streamed_item_indices: Vec<usize>,
@@ -71,6 +71,16 @@ impl ToolLoopState {
         }
     }
 
+    pub fn begin_iteration(&mut self) {
+        self.iteration += 1;
+    }
+
+    /// Counts `calls` more calls and returns how many of all counted are over `limit`.
+    pub fn count_calls(&mut self, calls: usize, limit: usize) -> usize {
+        self.total_calls += calls;
+        self.total_calls.saturating_sub(limit)
+    }
+
     /// The `mcp_list_tools` items of the bindings this loop announces: every session server without
     /// an item in the history the request continues, internal servers' left out (the stream
     /// announces what the final response and the stored record carry). Built once, each tool's
@@ -98,12 +108,40 @@ impl ToolLoopState {
         self.mcp_list_tools_items.take().unwrap_or_default()
     }
 
+    /// The prefix of a response's last render: the kept `mcp_list_tools` items (moved, not
+    /// copied), then the calls the loop executed (the stored transformed items, no
+    /// reconstruction), internal servers' left out; with room for `extra` items the caller
+    /// appends. Nothing reads the moved items afterwards.
+    fn take_output_prefix(&mut self, session: &McpToolSession<'_>, extra: usize) -> Vec<Value> {
+        let list_tools_items = self.take_mcp_list_tools_items(session);
+        let mut prefix =
+            Vec::with_capacity(list_tools_items.len() + self.mcp_call_items.len() + extra);
+        prefix.extend(list_tools_items);
+        prefix.extend(
+            self.mcp_call_items
+                .iter()
+                .filter(|item| !is_internal_mcp_response_item(item, session))
+                .cloned(),
+        );
+        prefix
+    }
+
     /// The calls recorded since the loop's payload last took them, each with
     /// its output: the next resume payload appends them.
     pub fn history_to_append(&mut self) -> &[Value] {
         let from = self.history_in_payload.min(self.conversation_history.len());
         self.history_in_payload = self.conversation_history.len();
         &self.conversation_history[from..]
+    }
+
+    fn executed_call_ids(&self) -> HashSet<&str> {
+        self.conversation_history
+            .iter()
+            .filter(|item| {
+                item.get("type").and_then(Value::as_str) == Some(ItemType::FUNCTION_CALL_OUTPUT)
+            })
+            .filter_map(|item| item.get("call_id").and_then(Value::as_str))
+            .collect()
     }
 
     /// Records a call: its entries for resume payloads and its transformed output item, so it is
@@ -929,7 +967,7 @@ pub(crate) fn inject_mcp_metadata_last(
     state: &mut ToolLoopState,
     session: &McpToolSession<'_>,
 ) {
-    let prefix = mcp_output_prefix_last(state, session, 0);
+    let prefix = state.take_output_prefix(session, 0);
     inject_mcp_output_prefix(response, prefix);
 }
 
@@ -942,40 +980,6 @@ fn inject_mcp_output_prefix(response: &mut Value, prefix: Vec<Value>) {
     } else if let Some(obj) = response.as_object_mut() {
         obj.insert("output".to_string(), Value::Array(prefix));
     }
-}
-
-/// The prefix of a response's last render: the kept `mcp_list_tools` items (moved, not copied),
-/// then the calls the loop executed (the stored transformed items, no reconstruction), internal
-/// servers' left out; with room for `extra` items the caller appends. Nothing reads the moved items
-/// afterwards.
-fn mcp_output_prefix_last(
-    state: &mut ToolLoopState,
-    session: &McpToolSession<'_>,
-    extra: usize,
-) -> Vec<Value> {
-    let list_tools_items = state.take_mcp_list_tools_items(session);
-    mcp_output_prefix_with(list_tools_items, state, session, extra)
-}
-
-/// The prefix around the `mcp_list_tools` items the caller took, then the
-/// executed calls.
-fn mcp_output_prefix_with(
-    list_tools_items: Vec<Value>,
-    state: &ToolLoopState,
-    session: &McpToolSession<'_>,
-    extra: usize,
-) -> Vec<Value> {
-    let mut prefix =
-        Vec::with_capacity(list_tools_items.len() + state.mcp_call_items.len() + extra);
-    prefix.extend(list_tools_items);
-    prefix.extend(
-        state
-            .mcp_call_items
-            .iter()
-            .filter(|item| !is_internal_mcp_response_item(item, session))
-            .cloned(),
-    );
-    prefix
 }
 
 fn build_approval_response(
@@ -1107,7 +1111,7 @@ fn approval_prefix_items(
     session: &McpToolSession<'_>,
     approval_item: Value,
 ) -> Vec<Value> {
-    let mut prefix = mcp_output_prefix_last(state, session, 1);
+    let mut prefix = state.take_output_prefix(session, 1);
     if !is_internal_mcp_response_item(&approval_item, session) {
         prefix.push(approval_item);
     }
@@ -1195,7 +1199,7 @@ pub(crate) async fn execute_tool_loop(
             ));
         }
 
-        state.iteration += 1;
+        state.begin_iteration();
         Metrics::record_mcp_tool_iteration(&original_body.model);
 
         info!(
@@ -1210,9 +1214,7 @@ pub(crate) async fn execute_tool_loop(
         };
 
         for call in function_calls {
-            state.total_calls += 1;
-
-            if state.total_calls > effective_limit {
+            if state.count_calls(1, effective_limit) > 0 {
                 warn!(
                     "Reached tool call limit ({}) after {} calls",
                     effective_limit, state.total_calls
@@ -1522,14 +1524,7 @@ fn build_incomplete_response(
 
     // The calls this loop ran, each already among the executed items: a turn
     // the allowance cut in two renders them once.
-    let executed_call_ids: HashSet<&str> = state
-        .conversation_history
-        .iter()
-        .filter(|item| {
-            item.get("type").and_then(Value::as_str) == Some(ItemType::FUNCTION_CALL_OUTPUT)
-        })
-        .filter_map(|item| item.get("call_id").and_then(Value::as_str))
-        .collect();
+    let executed_call_ids = state.executed_call_ids();
 
     // Convert MCP function_call items in output to mcp_call format.
     if let Some(output_array) = obj.get_mut("output").and_then(|v| v.as_array_mut()) {
@@ -1582,7 +1577,7 @@ fn build_incomplete_response(
         output_array.extend(retained);
 
         if state.total_calls > 0 || !incomplete_items.is_empty() {
-            let mut prefix = mcp_output_prefix_last(&mut state, session, incomplete_items.len());
+            let mut prefix = state.take_output_prefix(session, incomplete_items.len());
             prefix.extend(
                 incomplete_items
                     .into_iter()
