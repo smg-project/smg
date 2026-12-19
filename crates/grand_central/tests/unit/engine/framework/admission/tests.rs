@@ -45,7 +45,7 @@ use crate::{
 mod charged;
 mod drift;
 mod follows;
-mod interleaved;
+pub(crate) mod interleaved;
 mod limited;
 mod load_gates;
 pub(super) mod look;

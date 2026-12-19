@@ -220,6 +220,7 @@ This is the family an embedded gateway publishes.
   So does one at the release of a lease a decision gives up.
 
 - `upkeep` is a run of the engine's upkeep that panicked at the controller's sweep, or the engine's read of a load report that panicked.
+  It also counts the worker reads that [faults of the engine](#faults-of-the-engine) names.
 
 **`smg_policy_shadow_decisions_total`.**
 This is the family an embedded gateway publishes, with its labels and their values.
@@ -498,6 +499,9 @@ It is read from the engine at each scrape.
 - `event` is a stage that panicked at a lease event or a change of membership (`InProcess::unheard`).
 
 - `upkeep` is a step of the engine's upkeep that panicked: its sweep, the registry's follow, a load report or a fill of worker lists (`InProcess::upkeep_faults`).
+
+- `upkeep` also counts a read of a worker object that panics when an admission takes that object in place of one that no list names any more.
+  It counts once a read, at the sweep or at the request that brings a worker list to the admission.
 
 - A classic gateway publishes no such family.
 

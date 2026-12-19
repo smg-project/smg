@@ -5,12 +5,22 @@ use std::{
     cell::{Cell, RefCell},
     panic::{catch_unwind, AssertUnwindSafe},
     rc::Rc,
-    sync::{atomic::Ordering::SeqCst, Arc, Weak},
+    sync::{
+        atomic::{
+            AtomicUsize,
+            Ordering::{Relaxed, SeqCst},
+        },
+        Arc, Weak,
+    },
     thread,
     time::{Duration, Instant},
 };
 
-use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot, test_support::ready_worker};
+use smg_worker::{
+    identity::basic::Worker,
+    load::state::LoadSnapshot,
+    test_support::{counting_url_reads, ready_worker},
+};
 
 use super::{
     between, load_limit, look, measure, room, worker_id, Admitted, DecisionClock, DispatchCredit,
@@ -61,7 +71,7 @@ fn at_the_runtime_state(step: impl FnOnce() + 'static) {
     AT_THE_RUNTIME_STATE.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
 }
 
-fn at_the_url(step: impl FnOnce() + 'static) {
+pub(crate) fn at_the_url(step: impl FnOnce() + 'static) {
     AT_THE_URL.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
 }
 
@@ -331,12 +341,22 @@ impl TwoLimits {
         id: WorkerId,
         worker: &Arc<dyn Worker>,
     ) -> Arc<[Arc<dyn Worker>]> {
+        self.joined(limits, id, worker).0
+    }
+
+    /// [`Self::staffed`], and how many restoring reads the join's pass held.
+    fn joined(
+        &self,
+        limits: &Arc<LoadLimits>,
+        id: WorkerId,
+        worker: &Arc<dyn Worker>,
+    ) -> (Arc<[Arc<dyn Worker>]>, u64) {
         let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(worker)]);
         let loads = LoadSnapshot::from_loads_for_test(Default::default());
         let asked = (&list, &[id][..], None);
         let (admitted, clock) = (&self.admitted, &self.clock);
-        admitted.staffed(limits, 0, asked, Some(&loads), clock, self.now);
-        list
+        let (_, faults) = admitted.staffed(limits, 0, asked, Some(&loads), clock, self.now);
+        (list, faults)
     }
 
     /// [`Self::staffed`] with a step set that panics with `injected` inside it, caught as the
@@ -550,10 +570,11 @@ fn sweep_retires_leaving_members_before_a_rebind_can_panic() {
         !two.plain.open(),
         "the pool whose last member left must close"
     );
-    let faulted = swept.expect("a restoration's panic must not end the sweep");
-    assert!(faulted, "the sweep must say that a restoration faulted");
-    assert!(
-        !two.admitted.swept(&two.clock, later),
+    let faults = swept.expect("a restoration's panic must not end the sweep");
+    assert_eq!(faults, 1, "the sweep must count the read that it held");
+    assert_eq!(
+        two.admitted.swept(&two.clock, later),
+        0,
         "the next sweep meets no panic"
     );
     let kept = two.admitted.kept.lock();
@@ -561,6 +582,93 @@ fn sweep_retires_leaving_members_before_a_rebind_can_panic() {
     assert!(
         held.holds(&first),
         "the next sweep restores the registration"
+    );
+}
+
+#[test]
+fn a_sweep_counts_each_restoring_read_that_panics() {
+    let two = two_limits();
+    let urls = ["http://worker-count-a:8000", "http://worker-count-b:8000"];
+    let standing = urls.map(|url| ready_worker(url, "model-a"));
+    let ids = [worker_id(&*standing[0]), worker_id(&*standing[1])];
+    // Each standing registration's list stays: a whole pass restores both keys.
+    let _standing = [0, 1].map(|at| two.staffed(&two.plain, ids[at], &standing[at]));
+    let replaced = [0, 1].map(|at| {
+        let second = ready_worker(urls[at], "model-a");
+        two.staffed(&two.plain, ids[at], &second)
+    });
+    drop(replaced);
+
+    at_the_url(|| {
+        at_the_url(|| panic!("the second key's URL"));
+        panic!("the first key's URL");
+    });
+    let later = two.now + Duration::from_secs(1);
+    assert_eq!(
+        two.admitted.swept(&two.clock, later),
+        2,
+        "each restoring read that panics must count"
+    );
+    assert_eq!(
+        two.admitted.swept(&two.clock, later),
+        0,
+        "the next sweep meets no panic"
+    );
+    let kept = two.admitted.kept.lock();
+    for (id, standing) in ids.iter().zip(&standing) {
+        let held = kept.workers.get(&(*id, 0)).expect("held survives");
+        assert!(
+            held.holds(standing),
+            "the next sweep restores both registrations"
+        );
+    }
+}
+
+#[test]
+fn a_sweep_asks_no_held_worker_its_url() {
+    let two = two_limits();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let worker = ready_worker("http://worker-swept:8000", "model-a");
+    let worker = counting_url_reads(worker, Arc::clone(&reads));
+    let _list = two.staffed(&two.plain, worker_id(&*worker), &worker);
+    let asked = reads.load(Relaxed);
+
+    // A worker whose `url()` panics from here on must not end a sweep: nothing calls it.
+    let later = two.now + Duration::from_secs(1);
+    assert_eq!(two.admitted.swept(&two.clock, later), 0);
+    assert_eq!(
+        reads.load(Relaxed) - asked,
+        0,
+        "a sweep must ask no held worker its URL: the index holds it"
+    );
+}
+
+#[test]
+fn a_rebind_at_one_address_asks_the_outgoing_registration_nothing() {
+    let two = two_limits();
+    let url = "http://worker-outgoing:8000";
+    let standing = ready_worker(url, "model-a");
+    let id = worker_id(&*standing);
+    // The standing registration's list stays: a whole pass restores the key to it.
+    let _standing = two.staffed(&two.plain, id, &standing);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let outgoing = counting_url_reads(ready_worker(url, "model-a"), Arc::clone(&reads));
+    drop(two.staffed(&two.plain, id, &outgoing));
+    let asked = reads.load(Relaxed);
+
+    // An outgoing registration whose `url()` panics must not keep the key: nothing calls it.
+    let later = two.now + Duration::from_secs(1);
+    assert_eq!(two.admitted.swept(&two.clock, later), 0);
+    assert_eq!(
+        reads.load(Relaxed) - asked,
+        0,
+        "a registration that is replaced at its address must not be asked its URL"
+    );
+    let kept = two.admitted.kept.lock();
+    let held = kept.workers.get(&(id, 0)).expect("held survives");
+    assert!(
+        held.holds(&standing),
+        "the sweep restores the standing registration"
     );
 }
 
@@ -579,9 +687,11 @@ fn restore_read_panic_ends_no_join_of_another_list() {
     let other = ready_worker("http://worker-restore-other:8000", "model-a");
     let other_id = worker_id(&*other);
     at_the_runtime_state(|| panic!("runtime_state in a join's restoration"));
-    let joined = || two.staffed(&two.plain, other_id, &other);
+    let joined = || two.joined(&two.plain, other_id, &other);
     let joined = catch_unwind(AssertUnwindSafe(joined));
-    let _joined = joined.expect("a restoration's panic must not end the join of another list");
+    let (_joined, faults) =
+        joined.expect("a restoration's panic must not end the join of another list");
+    assert_eq!(faults, 1, "the join must count the read that it held");
     assert_eq!(with_room(&two.plain), 1, "the pass counts the joiner");
     assert!(two.plain.open());
     assert_eq!(with_room(&two.sized), 1, "the key's member still counts");
@@ -638,6 +748,13 @@ fn read_panic_in_rebind_keeps_live_membership_and_url_index() {
             "{read}: the published verdict must stay"
         );
     }
+    // With no read that panics, the key moves and the index follows it.
+    let _moved = two.staffed(&two.sized, id, &new);
+    let kept = two.admitted.kept.lock();
+    assert!(
+        !kept.by_url.contains_key(old_url) && kept.by_url.contains_key(new_url),
+        "a rebind to another address must move the key's index entry"
+    );
 }
 
 #[test]

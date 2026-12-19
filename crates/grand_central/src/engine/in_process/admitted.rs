@@ -224,7 +224,11 @@ impl PoolMembers {
         let records = self.records(spec, &own.clock);
         let cut = records.carrying(labels);
         let list = (&self.workers, records.ids(), (labels != 0).then_some(cut));
-        let reopened = admitted.staffed(&load_limits, pool, list, loads, &own.clock, now);
+        let (reopened, faults) = admitted.staffed(&load_limits, pool, list, loads, &own.clock, now);
+        // A restoring read that the join's pass held counts as the sweep's does.
+        if faults != 0 {
+            own.held.upkeep.fetch_add(faults, Relaxed);
+        }
         (Some((load_limits, every)), reopened)
     }
 
@@ -1365,9 +1369,8 @@ impl InProcess {
         let document = self.in_force();
         self.follow_hosts(&document, now);
         if let Some(admitted) = document.spec.engine().admitted() {
-            if admitted.swept(&self.clock, now) {
-                self.held.upkeep.fetch_add(1, Relaxed);
-            }
+            let faults = admitted.swept(&self.clock, now);
+            self.held.upkeep.fetch_add(faults, Relaxed);
         }
     }
 

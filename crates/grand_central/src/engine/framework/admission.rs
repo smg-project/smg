@@ -2056,11 +2056,13 @@ fn rebind_held(
     expiries: &mut BTreeSet<(u64, Key)>,
 ) -> Option<Option<Arc<WorkerRuntime>>> {
     let old_valid = held.valid_through;
-    let old_worker = Arc::clone(&held.worker);
-    let old_url = url_of(&*old_worker);
     let new_url = url_of(&**worker);
+    // The index says whether the key moves: only then is the outgoing registration asked.
+    let stays = by_url.get(new_url).is_some_and(|keys| keys.contains(&key));
+    let outgoing = (!stays).then(|| Arc::clone(&held.worker));
+    let old_url = outgoing.as_deref().map(url_of);
     let runtime = held.stand_as(worker, key, wake, also_reads_in_flight);
-    if old_url != new_url {
+    if let Some(old_url) = old_url {
         unindex_url(by_url, old_url, key);
         index_url(by_url, new_url, key);
     }
@@ -2074,7 +2076,7 @@ enum Update<'a> {
     Publication,
     /// A report or a named value aged out: restate those workers alone.
     Refresh,
-    Sweep(&'a mut bool),
+    Sweep,
 }
 
 /// Each rank maps to all its object's pools. Writes through an old table can still reach
@@ -2597,7 +2599,7 @@ impl Admitted {
         loads: Option<&LoadSnapshot>,
         clock: &DecisionClock,
         now: Instant,
-    ) -> bool {
+    ) -> (bool, u64) {
         let mut kept = self.kept.lock();
         let Kept {
             known,
@@ -2610,7 +2612,7 @@ impl Admitted {
             .iter_mut()
             .find(|known| Arc::ptr_eq(&known.load_limits, load_limits))
         else {
-            return false;
+            return (false, 0);
         };
         let ranks = workers
             .iter()
@@ -2697,16 +2699,16 @@ impl Admitted {
     /// Once a second, refresh health, report age and list membership. Sweep ended eviction
     /// entries after restating, even for lists nobody visits. Outside the restate lock,
     /// drop refilled rate counters and report once why a request passed uncounted.
-    /// Answers whether a registration's restoring read panicked, for upkeep to count.
-    pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) -> bool {
-        let mut faulted = false;
-        {
+    /// Answers how many restoring reads panicked, for upkeep to count.
+    pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) -> u64 {
+        let faults = {
             let mut kept = self.kept.lock();
-            let _ = self.restated(&mut kept, Update::Sweep(&mut faulted), clock, now);
+            let (_, faults) = self.restated(&mut kept, Update::Sweep, clock, now);
             for known in &kept.known {
                 known.load_limits.sweep_put_out();
             }
-        }
+            faults
+        };
         let now_micros = clock.micros(now);
         for limited in &self.limited {
             for (place, limit) in limited.limits.iter().enumerate() {
@@ -2714,7 +2716,7 @@ impl Admitted {
                 limit.say(&limited.name, place);
             }
         }
-        faulted
+        faults
     }
 
     /// Set during validation when an automatic share gets the whole amount because the
@@ -2812,13 +2814,14 @@ impl Admitted {
     /// A whole pass settles membership first. Other passes apply updates and expiries.
     /// Returns whether any worker reopened for waiting tickets (including deferred
     /// guard-release rechecks drained during restate).
+    /// Also returns how many keys a whole pass could not restore because a worker read panicked.
     fn restated(
         &self,
         kept: &mut Kept,
         update: Update<'_>,
         clock: &DecisionClock,
         now: Instant,
-    ) -> bool {
+    ) -> (bool, u64) {
         let now_micros = clock.micros(now);
         let Kept {
             latest,
@@ -2831,13 +2834,13 @@ impl Admitted {
         } = kept;
         let latest = latest.as_deref();
         let refresh = matches!(update, Update::Refresh);
-        let (whole, given, published, mut faulted) = match update {
-            Update::Join(loads) => (true, loads, latest, None),
-            Update::Publication => (false, None, latest, None),
-            Update::Refresh => (false, None, None, None),
-            Update::Sweep(faulted) => (true, None, None, Some(faulted)),
+        let (whole, given, published, is_sweep) = match update {
+            Update::Join(loads) => (true, loads, latest, false),
+            Update::Publication => (false, None, latest, false),
+            Update::Refresh => (false, None, None, false),
+            Update::Sweep => (true, None, None, true),
         };
-        let is_sweep = faulted.is_some();
+        let mut faults = 0;
         if whole {
             let mut standing = FxHashSet::default();
             for (at, known) in known.iter_mut().enumerate() {
@@ -2894,9 +2897,7 @@ impl Admitted {
                             Ok(_) => {}
                             Err(payload) => {
                                 release(payload);
-                                if let Some(faulted) = faulted.as_deref_mut() {
-                                    *faulted = true;
-                                }
+                                faults += 1;
                             }
                         }
                     }
@@ -2904,8 +2905,9 @@ impl Admitted {
             }
             workers.retain(|_, held| held.in_a_pool());
             if is_sweep {
-                by_url.retain(|url, keys| {
-                    keys.retain(|key| workers.get(key).is_some_and(|h| h.worker.url() == &**url));
+                // A key is indexed where it registered: no held worker is asked its URL again.
+                by_url.retain(|_, keys| {
+                    keys.retain(|key| workers.contains_key(key));
                     !keys.is_empty()
                 });
                 expiries
@@ -3016,7 +3018,7 @@ impl Admitted {
         }
         self.latched(known);
         self.valid_through.store(through, Release);
-        reopened | self.takes_owed()
+        (reopened | self.takes_owed(), faults)
     }
 
     fn restate_expired(
@@ -3735,4 +3737,4 @@ pub struct AdmissionLoadLimitUse<'a> {
 
 #[cfg(test)]
 #[path = "../../../tests/unit/engine/framework/admission/tests.rs"]
-mod tests;
+pub(crate) mod tests;
