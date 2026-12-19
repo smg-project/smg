@@ -64,7 +64,7 @@ pub struct MeshServerHandler {
 
 impl MeshServerHandler {
     /// Whether the gossip loop has sought its peers: the first dial of every
-    /// join peer has ended, answered or failed, or the table holds another
+    /// join peer's socket has ended, answered or failed, or the table holds another
     /// live member. True from the start with no join peer.
     pub fn peers_sought(&self) -> bool {
         self.peers_sought.load(Ordering::Acquire)

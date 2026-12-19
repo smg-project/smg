@@ -213,6 +213,7 @@ impl GossipController {
                     // Pick the peer after the round wait so a member marked
                     // Down or Leaving during the sleep is not treated as live.
                     let targets = self.probe_targets();
+                    self.drop_held(&mut unprobed);
                     let Some(target) = self.peer_to_dial(&targets, probe_round, &unprobed) else {
                         log::debug!("No peer address available to connect");
                         continue;
@@ -224,7 +225,7 @@ impl GossipController {
                         || self.has_another_member(),
                     )
                     .await;
-                    self.seek(&mut unprobed, &target.key, &outcome);
+                    self.seek(&mut unprobed, &target, &outcome);
                     let peer = &target.node;
                     match outcome {
                         DialOutcome::Connected => {
@@ -265,11 +266,13 @@ impl GossipController {
 
     // ---- The round's phases ----
 
+    /// `unprobed` holds the join entries this node has still to seek: no dial of its to their
+    /// socket has ended, and it has held no live member there.
     /// One live member can supply the whole table even before the last join peer answers.
-    fn seek(&self, unprobed: &mut HashSet<usize>, peer: &PeerKey, outcome: &DialOutcome) {
-        if let PeerKey::Join(index) = peer {
+    fn seek(&self, unprobed: &mut HashSet<usize>, peer: &DialTarget, outcome: &DialOutcome) {
+        if let Ok(socket) = peer.node.address.parse::<SocketAddr>() {
             if !matches!(outcome, DialOutcome::BackingOff { .. }) {
-                unprobed.remove(index);
+                unprobed.retain(|&index| self.init_peers.get(index) != Some(&socket));
             }
         }
         if (unprobed.is_empty() || self.has_another_member())
@@ -277,6 +280,17 @@ impl GossipController {
         {
             self.notify_membership_change();
         }
+    }
+
+    /// No join dial for an entry at a live member's probe socket, the table's or a ready pod's.
+    fn drop_held(&self, unprobed: &mut HashSet<usize>) {
+        let table = self.state.read();
+        unprobed.retain(|&index| {
+            let peer = self.init_peers.get(index);
+            !self.probe_sockets(&table).any(|(held, address)| {
+                self.is_live_peer(&held.name, held) && address.parse().ok().as_ref() == peer
+            })
+        });
     }
 
     /// Drop the handles of sync-stream tasks that have ended, so a peer whose
@@ -322,8 +336,7 @@ impl GossipController {
     }
 
     /// Alternate with join peers so a stalled restart cannot prevent joining.
-    /// A join peer in `unprobed` comes first, since a live member may hold nobody
-    /// of its mesh; one at a live member's address is left to that member's probe.
+    /// A join peer in `unprobed` comes first: a live member may hold nobody of its mesh.
     fn peer_to_dial(
         &self,
         targets: &BTreeMap<String, NodeState>,
@@ -336,22 +349,12 @@ impl GossipController {
                 .iter()
                 .all(|(name, node)| !self.is_live_peer(name, node));
         let join_turn = targets.is_empty() || (alternate && round.is_multiple_of(2));
-        let undialed = self.init_peers.iter().enumerate().find(|(index, peer)| {
-            unprobed.contains(index)
-                && !targets.iter().any(|(name, held)| {
-                    self.is_live_peer(name, held) && held.address.parse() == Ok(**peer)
-                })
-        });
-        let index = if let Some((index, _)) = undialed.filter(|_| join_turn || !alternate) {
-            Some(index)
-        } else if join_turn {
+        let undialed = unprobed.iter().min().filter(|_| join_turn || !alternate);
+        if undialed.is_some() || join_turn {
             let round = if alternate { round / 2 } else { round };
             let count = u64::try_from(self.init_peers.len()).ok()?;
-            Some(usize::try_from(round.checked_rem(count)?).ok()?)
-        } else {
-            None
-        };
-        if let Some(index) = index {
+            let index = usize::try_from(round.checked_rem(count)?).ok()?;
+            let index = undialed.copied().unwrap_or(index);
             return self.init_peers.get(index).map(|init_peer| DialTarget {
                 key: PeerKey::Join(index),
                 node: NodeState {
