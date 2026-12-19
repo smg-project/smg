@@ -85,6 +85,7 @@ pub fn chat_function_tools(session: &McpToolSession<'_>) -> Vec<Tool> {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         })
         .collect()
 }

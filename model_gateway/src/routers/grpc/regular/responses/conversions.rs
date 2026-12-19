@@ -208,6 +208,7 @@ fn push_instructions(messages: &mut Vec<ChatMessage>, req: &ResponsesRequest) {
             content: MessageContent::Text(instructions.clone()),
             name: None,
             ext: Default::default(),
+            extra: Default::default(),
         });
     }
 }
@@ -229,6 +230,7 @@ fn responses_to_chat_with_tools(
                 ext: Default::default(),
                 content: MessageContent::Text(text.clone()),
                 name: None,
+                extra: Default::default(),
             });
         }
         ResponseInput::Items(items) => {
@@ -357,6 +359,7 @@ fn push_item(
                         text: Some(reasoning_text),
                     },
                     ext: Default::default(),
+                    extra: Default::default(),
                 };
                 push_chat_message(messages, assistant);
             }
@@ -489,6 +492,7 @@ fn tool_result(call_id: &str, content: String) -> ChatMessage {
     ChatMessage::Tool {
         content: MessageContent::Text(content),
         tool_call_id: call_id.to_string(),
+        extra: Default::default(),
     }
 }
 
@@ -657,11 +661,15 @@ fn response_parts_to_message_content(
         match part {
             ResponseContentPart::InputText { text }
             | ResponseContentPart::OutputText { text, .. } => {
-                parts.push(ContentPart::Text { text: text.clone() });
+                parts.push(ContentPart::Text {
+                    text: text.clone(),
+                    extra: Default::default(),
+                });
             }
             ResponseContentPart::Refusal { refusal } => {
                 parts.push(ContentPart::Text {
                     text: refusal.clone(),
+                    extra: Default::default(),
                 });
             }
             ResponseContentPart::InputImage {
@@ -673,7 +681,9 @@ fn response_parts_to_message_content(
                         url: url.clone().into(),
                         detail: None,
                         max_long_side_pixel: None,
+                        extra: Default::default(),
                     },
+                    extra: Default::default(),
                 });
             }
             ResponseContentPart::InputImage {
@@ -696,7 +706,7 @@ fn response_parts_to_message_content(
     // the one text part moves out of the list instead of being copied again.
     Ok(match parts.pop() {
         None => MessageContent::Text(String::new()),
-        Some(ContentPart::Text { text }) if parts.is_empty() => MessageContent::Text(text),
+        Some(ContentPart::Text { text, .. }) if parts.is_empty() => MessageContent::Text(text),
         Some(last) => {
             parts.push(last);
             MessageContent::Parts(parts)
@@ -742,6 +752,7 @@ fn push_role_message(
                 content: MessageContent::Text(format!("Developer instructions:\n{text}")),
                 name: None,
                 ext: Default::default(),
+                extra: Default::default(),
             },
         ),
     }
@@ -789,6 +800,7 @@ fn assistant_tool_call(
         }]),
         reasoning: Default::default(),
         ext: Default::default(),
+        extra: Default::default(),
     }
 }
 
@@ -848,11 +860,17 @@ fn merge_message_content(a: MessageContent, b: MessageContent) -> MessageContent
         // list grows, not at every merge of a turn of many items.
         (a, b) => {
             let mut parts = match a {
-                MessageContent::Text(text) => vec![ContentPart::Text { text }],
+                MessageContent::Text(text) => vec![ContentPart::Text {
+                    text,
+                    extra: Default::default(),
+                }],
                 MessageContent::Parts(parts) => parts,
             };
             match b {
-                MessageContent::Text(text) => parts.push(ContentPart::Text { text }),
+                MessageContent::Text(text) => parts.push(ContentPart::Text {
+                    text,
+                    extra: Default::default(),
+                }),
                 MessageContent::Parts(more) => parts.extend(more),
             }
             MessageContent::Parts(parts)
@@ -867,6 +885,7 @@ fn role_to_chat_message(role: &str, content: MessageContent) -> ChatMessage {
             content,
             name: None,
             ext: Default::default(),
+            extra: Default::default(),
         },
         "assistant" => ChatMessage::Assistant {
             content: Some(content),
@@ -877,11 +896,13 @@ fn role_to_chat_message(role: &str, content: MessageContent) -> ChatMessage {
             tool_calls: None,
             reasoning: Default::default(),
             ext: Default::default(),
+            extra: Default::default(),
         },
         "system" => ChatMessage::System {
             content,
             name: None,
             ext: Default::default(),
+            extra: Default::default(),
         },
         _ => {
             // Unknown role, treat as user message
@@ -889,6 +910,7 @@ fn role_to_chat_message(role: &str, content: MessageContent) -> ChatMessage {
                 content,
                 name: None,
                 ext: Default::default(),
+                extra: Default::default(),
             }
         }
     }

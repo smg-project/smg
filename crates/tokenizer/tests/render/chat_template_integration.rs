@@ -24,6 +24,7 @@ fn test_simple_chat_template() {
         ext: Default::default(),
         content: MessageContent::Text("Test".to_string()),
         name: None,
+        extra: Default::default(),
     }];
 
     // Convert to JSON values like the router does
@@ -59,6 +60,7 @@ fn test_chat_template_with_tokens() {
         ext: Default::default(),
         content: MessageContent::Text("Test".to_string()),
         name: None,
+        extra: Default::default(),
     }];
 
     // Convert to JSON values like the router does
@@ -121,11 +123,13 @@ fn test_llama_style_template() {
             content: MessageContent::Text("You are a helpful assistant".to_string()),
             name: None,
             ext: Default::default(),
+            extra: Default::default(),
         },
         ChatMessage::User {
             ext: Default::default(),
             content: MessageContent::Text("What is 2+2?".to_string()),
             name: None,
+            extra: Default::default(),
         },
     ];
 
@@ -178,6 +182,7 @@ fn test_chatml_template() {
             ext: Default::default(),
             content: MessageContent::Text("Hello".to_string()),
             name: None,
+            extra: Default::default(),
         },
         ChatMessage::Assistant {
             ext: Default::default(),
@@ -188,11 +193,13 @@ fn test_chatml_template() {
             function_call: None,
             tool_calls: None,
             reasoning: Default::default(),
+            extra: Default::default(),
         },
         ChatMessage::User {
             ext: Default::default(),
             content: MessageContent::Text("How are you?".to_string()),
             name: None,
+            extra: Default::default(),
         },
     ];
 
@@ -236,6 +243,7 @@ assistant:
         ext: Default::default(),
         content: MessageContent::Text("Test".to_string()),
         name: None,
+        extra: Default::default(),
     }];
 
     // Convert to JSON values
@@ -294,6 +302,7 @@ Tools: {{ message.tool_calls|tojson(ensure_ascii=False) }}
         ext: Default::default(),
         content: MessageContent::Text("Test with Unicode: 日本語".to_string()),
         name: None,
+        extra: Default::default(),
     }];
 
     // Convert to JSON values
@@ -483,16 +492,20 @@ fn test_template_with_multimodal_content() {
         content: MessageContent::Parts(vec![
             ContentPart::Text {
                 text: "Look at this:".to_string(),
+                extra: Default::default(),
             },
             ContentPart::ImageUrl {
                 image_url: ImageUrl {
                     url: "https://example.com/image.jpg".to_string().into(),
                     detail: None,
                     max_long_side_pixel: None,
+                    extra: Default::default(),
                 },
+                extra: Default::default(),
             },
         ]),
         name: None,
+        extra: Default::default(),
     }];
 
     // Convert to JSON values

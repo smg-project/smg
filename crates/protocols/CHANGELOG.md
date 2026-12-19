@@ -6,6 +6,18 @@ All notable changes to `openai-protocol` are recorded here, newest first.
 
 ### Changed
 
+- A chat request written back keeps the keys its nested objects carry that their types do not
+  model (#10949): the keys of a message of every role, of a content part of every known kind, of
+  its `image_url`, `audio_url`, `input_audio` and `video_url` (`min_pixels`, `max_frames`,
+  `sample_rate`, ...), of a tool and of a named tool choice's `function`. The HTTP router writes a
+  buffered request back from its types, so a worker got none of them; a provider backend now gets
+  them as it gets the request's top-level keys. The chat template the gRPC router renders gets no
+  key of a message or a part. A tool's keys and a named tool choice's reach it, as a function's
+  already do. A message of role `tool`, `function` or `root`, an `image_url`, `audio_url`,
+  `input_audio` or `video_url` object, a tool, and a named tool choice's or a nested allowed-tools
+  reference's `function` written as a JSON array of their fields are refused, as the other roles
+  were. Breaking: `ChatMessage` (every role), `ContentPart` (every known kind), `ImageUrl`,
+  `AudioUrl`, `InputAudio`, `VideoUrl`, `Tool` and `FunctionChoice` carry an `extra` field.
 - A GLM-5.3-Flash chat request's `max_tokens` or `max_completion_tokens` above 131,072 is no
   longer refused under `max_tokens_out_of_range`: 131,072 is z.ai's hosted API maximum, a limit
   of that service rather than of the model, whose window is 1,048,576 tokens. A self-hosted

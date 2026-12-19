@@ -65,6 +65,7 @@ mod tests {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         }])
     }
 
@@ -89,6 +90,7 @@ mod tests {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         };
         Declared::of(&[
             tool(
@@ -278,6 +280,7 @@ mod tests {
                     strict: None,
                     extra: Default::default(),
                 },
+                extra: Default::default(),
             })
             .collect();
         let output = concat!(
@@ -542,6 +545,7 @@ mod tests {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         };
         let schema =
             |properties: serde_json::Value| value!({"type": "object", "properties": properties});
@@ -776,6 +780,7 @@ mod tests {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         };
         let schema =
             |properties: serde_json::Value| value!({"type": "object", "properties": properties});

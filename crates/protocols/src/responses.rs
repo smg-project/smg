@@ -329,6 +329,7 @@ impl ResponsesToolChoice {
                         Some(namespace) => format!("{namespace}.{}", payload.name),
                         None => payload.name.clone(),
                     },
+                    extra: Default::default(),
                 },
             },
             Self::AllowedTools { mode, tools, .. } => ChatToolChoice::AllowedTools {
@@ -341,7 +342,10 @@ impl ResponsesToolChoice {
             // tool_choice by name preserves the forcing semantics.
             Self::Custom { name, .. } => ChatToolChoice::Function {
                 tool_type: "function".to_string(),
-                function: FunctionChoice { name: name.clone() },
+                function: FunctionChoice {
+                    name: name.clone(),
+                    extra: Default::default(),
+                },
             },
             // No matching Chat spec variant — fall through to `auto` so
             // downstream Chat backends still see tool-calling enabled.

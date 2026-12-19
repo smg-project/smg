@@ -135,6 +135,7 @@ fn tools() -> Vec<Tool> {
             strict: None,
             extra: Default::default(),
         },
+        extra: Default::default(),
     };
     vec![
         tool(

@@ -284,6 +284,7 @@ pub fn declared() -> Declared {
             strict: None,
             extra: Default::default(),
         },
+        extra: Default::default(),
     };
     Declared::of(&[
         tool(

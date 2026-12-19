@@ -207,6 +207,19 @@ fn a_tool_without_a_schema_reaches_the_template_with_a_null_schema_in_its_place(
     );
 }
 
+/// A key beside a tool's `function` reaches the template, as a key beside a
+/// function's schema does.
+#[test]
+fn a_key_beside_a_tools_function_reaches_the_template() {
+    let _serial = SERIAL.lock().unwrap();
+    let tool: Tool = serde_json::from_value(json!({
+        "type": "function", "function": {"name": "f", "parameters": {}}, "custom_tool": 1
+    }))
+    .unwrap();
+    let prepared = prepare_tools(&[tool]).unwrap();
+    assert_eq!(prepared.tools()[0]["custom_tool"], json!(1));
+}
+
 fn key_of(tools: &[Tool]) -> Vec<u8> {
     let mut key = Vec::new();
     write_key(&mut key, tools).unwrap();
@@ -256,7 +269,8 @@ fn a_tool_without_a_schema_is_charged_the_null_schema_its_texts_hold() {
 /// The key stands for the serialized tools: two sets share a key exactly
 /// when they serialize to the same bytes. Each function below differs from
 /// every other in one field, one value, one order or the place of one
-/// boundary; a set is one of them, or two in a row.
+/// boundary; a set is one of them, or two in a row, or one tool that differs
+/// in its type or in a key beside its function.
 #[test]
 fn two_tool_sets_share_a_key_exactly_when_they_serialize_alike() {
     let functions = [
@@ -326,10 +340,16 @@ fn two_tool_sets_share_a_key_exactly_when_they_serialize_alike() {
         vec![a.clone(), a],
         vec![b.clone(), b],
     ]);
-    sets.push(vec![serde_json::from_value(
-        json!({"type": "custom", "function": {"name": "a"}}),
-    )
-    .unwrap()]);
+    sets.extend(
+        [
+            json!({"type": "custom", "function": {"name": "a"}}),
+            json!({"type": "function", "function": {"name": "a"}, "x": 1}),
+            json!({"type": "function", "function": {"name": "a"}, "x": 2}),
+            json!({"type": "function", "function": {"name": "a", "x": 1}}),
+            json!({"type": "function", "function": {"name": "a", "x": 1}, "x": 1}),
+        ]
+        .map(|tool| vec![serde_json::from_value(tool).unwrap()]),
+    );
 
     let texts: Vec<Vec<u8>> = sets
         .iter()

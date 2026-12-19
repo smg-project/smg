@@ -308,10 +308,12 @@ pub(crate) fn extract_tools_from_response_tools(
             ResponseTool::Function(ft) => vec![Tool {
                 tool_type: "function".to_string(),
                 function: ft.chat_function(),
+                extra: Default::default(),
             }],
             ResponseTool::Custom(ct) => vec![Tool {
                 tool_type: "function".to_string(),
                 function: custom_tool_as_function(ct),
+                extra: Default::default(),
             }],
             ResponseTool::Namespace(namespace) => namespace
                 .tools
@@ -325,6 +327,7 @@ pub(crate) fn extract_tools_from_response_tools(
                     Tool {
                         tool_type: "function".to_string(),
                         function,
+                        extra: Default::default(),
                     }
                 })
                 .collect(),

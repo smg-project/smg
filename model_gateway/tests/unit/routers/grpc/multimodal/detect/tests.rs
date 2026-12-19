@@ -11,16 +11,20 @@ fn media_plan_detects_image() {
         content: MessageContent::Parts(vec![
             ContentPart::Text {
                 text: "What is this?".to_string(),
+                extra: Default::default(),
             },
             ContentPart::ImageUrl {
                 image_url: ImageUrl {
                     url: "https://example.com/cat.jpg".to_string().into(),
                     detail: None,
                     max_long_side_pixel: None,
+                    extra: Default::default(),
                 },
+                extra: Default::default(),
             },
         ]),
         name: None,
+        extra: Default::default(),
     }];
 
     assert_eq!(
@@ -39,9 +43,12 @@ fn media_plan_detects_video() {
                 detail: None,
                 fps: None,
                 max_long_side_pixel: None,
+                extra: Default::default(),
             },
+            extra: Default::default(),
         }]),
         name: None,
+        extra: Default::default(),
     }];
 
     assert_eq!(
@@ -57,9 +64,12 @@ fn media_plan_detects_audio() {
         content: MessageContent::Parts(vec![ContentPart::AudioUrl {
             audio_url: AudioUrl {
                 url: "https://example.com/clip.wav".to_string().into(),
+                extra: Default::default(),
             },
+            extra: Default::default(),
         }]),
         name: None,
+        extra: Default::default(),
     }];
 
     assert_eq!(
@@ -74,6 +84,7 @@ fn media_plan_is_empty_for_string_text() {
         ext: Default::default(),
         content: MessageContent::Text("Hello".to_string()),
         name: None,
+        extra: Default::default(),
     }];
 
     assert!(media_plan_chat(&messages, &Map::new()).is_empty());
@@ -85,8 +96,10 @@ fn media_plan_is_empty_for_text_parts() {
         ext: Default::default(),
         content: MessageContent::Parts(vec![ContentPart::Text {
             text: "Just text".to_string(),
+            extra: Default::default(),
         }]),
         name: None,
+        extra: Default::default(),
     }];
 
     assert!(media_plan_chat(&messages, &Map::new()).is_empty());
@@ -99,22 +112,27 @@ fn extracts_image_media_part() {
             ext: Default::default(),
             content: MessageContent::Text("You are helpful".to_string()),
             name: None,
+            extra: Default::default(),
         },
         ChatMessage::User {
             ext: Default::default(),
             content: MessageContent::Parts(vec![
                 ContentPart::Text {
                     text: "Describe this:".to_string(),
+                    extra: Default::default(),
                 },
                 ContentPart::ImageUrl {
                     image_url: ImageUrl {
                         url: "https://example.com/image.jpg".to_string().into(),
                         detail: Some("high".to_string()),
                         max_long_side_pixel: None,
+                        extra: Default::default(),
                     },
+                    extra: Default::default(),
                 },
             ]),
             name: None,
+            extra: Default::default(),
         },
     ];
 
@@ -141,9 +159,12 @@ fn extracts_video_media_part() {
                 detail: Some("high".to_string()),
                 fps: None,
                 max_long_side_pixel: None,
+                extra: Default::default(),
             },
+            extra: Default::default(),
         }]),
         name: None,
+        extra: Default::default(),
     }];
 
     let parts = extract_media_parts(&messages);
@@ -164,9 +185,12 @@ fn extracts_audio_url_media_part() {
         content: MessageContent::Parts(vec![ContentPart::AudioUrl {
             audio_url: AudioUrl {
                 url: "https://example.com/audio.wav".to_string().into(),
+                extra: Default::default(),
             },
+            extra: Default::default(),
         }]),
         name: None,
+        extra: Default::default(),
     }];
 
     let parts = extract_media_parts(&messages);
@@ -187,9 +211,12 @@ fn extracts_inline_audio_as_a_shared_base64_source() {
             input_audio: InputAudio {
                 data: "UklGRg==".to_string().into(),
                 format: "wav".to_string(),
+                extra: Default::default(),
             },
+            extra: Default::default(),
         }]),
         name: None,
+        extra: Default::default(),
     }];
     let request_data = request_text(&messages);
 
@@ -226,8 +253,8 @@ fn request_text(messages: &[ChatMessage]) -> *const u8 {
         panic!("a user message with parts")
     };
     match &parts[0] {
-        ContentPart::ImageUrl { image_url } => image_url.url.as_ptr(),
-        ContentPart::InputAudio { input_audio } => input_audio.data.as_ptr(),
+        ContentPart::ImageUrl { image_url, .. } => image_url.url.as_ptr(),
+        ContentPart::InputAudio { input_audio, .. } => input_audio.data.as_ptr(),
         _ => panic!("an image or audio part"),
     }
 }
@@ -242,9 +269,12 @@ fn the_plan_shares_the_request_image_text() {
                 url: data_url.into(),
                 detail: None,
                 max_long_side_pixel: None,
+                extra: Default::default(),
             },
+            extra: Default::default(),
         }]),
         name: None,
+        extra: Default::default(),
     }];
     let request_url = request_text(&messages);
 
@@ -426,9 +456,12 @@ fn a_media_type_with_a_comma_keeps_the_data_url_form() {
             input_audio: InputAudio {
                 data: "UklGRg==".to_string().into(),
                 format: "wav,x".to_string(),
+                extra: Default::default(),
             },
+            extra: Default::default(),
         }]),
         name: None,
+        extra: Default::default(),
     }];
     match &extract_media_parts(&messages)[0] {
         MediaContentPart::AudioUrl { url, .. } => {
