@@ -44,12 +44,13 @@ pub(crate) use metrics::{
     error_reason_for_response, error_type_for_response, error_type_from_status, mark_error_reason,
     route_to_endpoint,
 };
+/// The gateway's chat thinking switch for a rendered prompt, for the bellwether harness.
+#[cfg(any(test, feature = "test-util"))]
+pub use parsers::chat_reasoning_starts_in_rendered_prefill;
+#[cfg(test)]
+pub(crate) use parsers::messages_reasoning_starts_in_prefill;
 /// The format names of the worker cards and the configured gateway.
 pub(crate) use parsers::ParserResolver;
-#[cfg(test)]
-pub(crate) use parsers::{
-    chat_reasoning_starts_in_rendered_prefill, messages_reasoning_starts_in_prefill,
-};
 pub(crate) use parsers::{
     chat_reasoning_starts_in_rendered_prefill_for, messages_reasoning_starts_in_prefill_for,
     messages_user_thinking_for, resolve_user_thinking, ModelNames, Names, TagVocabulary,
