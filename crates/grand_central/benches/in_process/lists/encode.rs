@@ -390,7 +390,11 @@ pub(super) fn runs(run: &Run) -> bool {
     let sides = Sides {
         classes: PartnerClasses::number(decodes.len(), every),
         decodes: published(&decodes),
-        encoders: PublishedList::with_facts(Arc::clone(&encoders), |_| sees),
+        encoders: PublishedList::stating_with_summary(
+            Arc::clone(&encoders),
+            vec![sees; encoders.len()].into(),
+            smg_worker::runtime::PoolRoutingSummary::from_workers(&encoders),
+        ),
         facts: vec![class; encoders.len()],
         prefill_classes: vec![class.class; prefills.len()],
         prepared_input: prepared,

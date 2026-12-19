@@ -521,6 +521,7 @@ pub struct RouterConfig {
     pub queue_timeout_secs: u64,
     /// Maximum in-flight Prefill requests per worker in PD or EPD mode.
     /// A non-positive value disables the limit.
+    /// Refused beside a supplied `policy_spec`, with the two queue settings below.
     #[serde(default = "default_disabled_limit")]
     pub prefill_max_inflight_requests_per_worker: i32,
     /// Maximum number of PD requests waiting for Prefill admission.
