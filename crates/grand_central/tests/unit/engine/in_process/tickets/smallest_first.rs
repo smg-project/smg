@@ -799,3 +799,46 @@ fn a_filing_counts_its_wait_from_no_earlier_than_the_ticket_ahead() {
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
     assert_eq!(stands(&tickets, small), Some(Wait::Now), "none is starved");
 }
+
+/// A ticket that waits again keeps its issue. A request that was put out is filed ahead of it
+/// while its turn is out, with a later issue: the ticket's wait still runs from its own filing,
+/// and it stands by its size again.
+#[test]
+fn a_ticket_that_waits_again_keeps_its_issue_behind_a_later_put_back() {
+    let (tickets, spec, now) = (Tickets::default(), smallest_first(), Instant::now());
+    let pool = spec.pool();
+    let id = held(tickets.admit(&of_size(-100, 1, 8), pool, &spec, now));
+    pool.free.set(1);
+    wake(&tickets, ADMISSION, MODEL, pool, now);
+    assert_eq!(stands(&tickets, id), Some(Wait::Now));
+
+    let later = now + Duration::from_secs(1);
+    let put_back = Asked {
+        minted_under: PUT_BACK,
+        wait_left: Some(Duration::from_secs(5)),
+        ..of_size(-100, 2, 8)
+    };
+    let ahead = held(tickets.admit(&put_back, pool, &spec, later));
+    assert!(
+        ahead < id,
+        "a put-back's number stands ahead of an arrival's"
+    );
+
+    pool.stands.set(false);
+    let returns = Asked {
+        ticket: Some(id),
+        ..of_size(-100, 1, 8)
+    };
+    assert_eq!(held_again(tickets.admit(&returns, pool, &spec, later)), id);
+    let file = tickets.file.lock();
+    assert_eq!(
+        file.tickets[&id].issued, now,
+        "its wait runs from its filing"
+    );
+    let order = &file.held[ADMISSION].orders[MODEL];
+    let key = (Reverse(-100), id);
+    assert!(
+        order.aside(&key, file.tickets[&id].part),
+        "by its size again"
+    );
+}

@@ -384,6 +384,56 @@ async fn a_request_put_out_ahead_of_its_first_byte_is_put_back_first_in_its_queu
     drop((first, first_wait, again));
 }
 
+/// A put-back's turn comes back to a worker that is full again: its ticket waits again, first in
+/// its queue. Its host took the turn once, so the ticket is that host's: the wait of the run that
+/// was put out, let go behind the answer, gives it up no more.
+#[tokio::test]
+async fn a_put_back_that_waits_again_outlasts_the_wait_of_its_first_run() {
+    let engine = engine_of_two(4);
+    let members = PublishedList::new(pool(2));
+    let place = |priority: i32, ticket: Option<Ticket>| {
+        let request = request(priority, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.preemptible(|| engine.place(&request))
+    };
+    let [(first, first_wait), (second, second_wait)] = two_listed(engine, &members);
+    let (arrival, _) = place(-5, None);
+    let Err(Unplaced::Held(ticket)) = arrival.map(|_| ()) else {
+        panic!("the load limit is full: the arrival takes a ticket");
+    };
+    let back = put_out(&second_wait).expect("the request placed last is put out");
+    let Unplaced::Held(back) = back else {
+        panic!("put back, and not refused: {back:?}");
+    };
+    drop(second);
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    let placed = single_on(engine, &members, 1, -5, Some(ticket));
+    drop(placed.expect("its turn came"));
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(back).await, Turn::Now);
+
+    // A send of a band that is not held fills the worker ahead of the put-back's next ask.
+    let mut sent = single_on(engine, &members, 1, 0, None).expect("no admission holds its band");
+    sent.sent(Side::Single);
+    let (again, _) = place(-100, Some(back));
+    let Err(Unplaced::Held(again)) = again.map(|_| ()) else {
+        panic!("no worker has room again: the put-back waits");
+    };
+    assert_eq!(again.id, back.id, "its own ticket");
+    drop(second_wait);
+    assert_eq!(
+        waiting(engine),
+        1,
+        "its host took its turn: the ticket stands"
+    );
+
+    drop(first);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(again).await, Turn::Now);
+    let (placed, _) = place(-100, Some(again));
+    drop(placed.expect("its turn came"));
+    drop((first_wait, sent));
+}
+
 /// The upper queue's four-ticket limit also caps both queues together.
 fn engine_over(under: &Value) -> &'static InProcess {
     let document = holding(stock("round_robin"), 1, one_per_worker(), 4);

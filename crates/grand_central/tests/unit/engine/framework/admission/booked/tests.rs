@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering::SeqCst;
 
 use rustc_hash::FxHashMap;
 
-use super::{Admitted, Standing, SHARDS};
+use super::{Admitted, LoadLimits, Standing, SHARDS};
 
 /// Bookings that still hold a pool must end by the request's last word.
 pub(crate) fn booked(admitted: &Admitted) -> usize {
@@ -47,6 +47,12 @@ pub(crate) fn on_workers(admitted: &Admitted) -> (Vec<Vec<f64>>, u32) {
         }
     }
     (loads, turns)
+}
+
+/// The first pool's workers with room, and those open to a returning turn, at the whole mark.
+pub(crate) fn rooms_of(load_limits: &LoadLimits) -> (i32, i32) {
+    let pool = &load_limits.pools[0];
+    (pool.free[0].load(SeqCst), pool.open[0].load(SeqCst))
 }
 
 /// A decode call may leave a pair's record with no pool booked until its next event.

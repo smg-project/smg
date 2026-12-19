@@ -15,9 +15,9 @@ use arc_swap::Guard;
 use tracing::warn;
 
 use super::{
-    fits, has_room, member_among, over_bit, reaches, uncounted_bit, under, Admitted, BandEntries,
-    Held, Key, LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, Since, Stated, Tally, Update,
-    NOT_READY, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED,
+    fits, has_room, member_among, open_to_turn, over_bit, reaches, uncounted_bit, under, Admitted,
+    BandEntries, Held, Key, LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, Since, Stated,
+    Tally, Update, NOT_READY, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED,
 };
 use crate::{
     engine::{
@@ -300,6 +300,7 @@ impl LoadLimits {
                 if had != has {
                     free.fetch_add(i32::from(has) - i32::from(had), SeqCst);
                 }
+                self.add_open(pool, level, self.opens(was, is, level));
             }
         }
         self.moved_counted(pool, was, is);
@@ -307,6 +308,17 @@ impl LoadLimits {
 
     fn add_free(&self, pool: usize, level: usize, by: i32) {
         self.pools[pool].free[level].fetch_add(by, SeqCst);
+    }
+
+    fn opens(&self, was: u64, is: u64, level: usize) -> i32 {
+        let open = |word| i32::from(open_to_turn(word, self.queue_rules, level));
+        open(is) - open(was)
+    }
+
+    fn add_open(&self, pool: usize, level: usize, by: i32) {
+        if by != 0 {
+            self.pools[pool].open[level].fetch_add(by, SeqCst);
+        }
     }
 
     fn moved_counted(&self, pool: usize, was: u64, is: u64) {
@@ -336,6 +348,7 @@ struct PendingFree<'a> {
     load_limits: &'a LoadLimits,
     pool: usize,
     deltas: [i32; BandEntries::LEVELS],
+    open: [i32; BandEntries::LEVELS],
     any: bool,
 }
 
@@ -346,6 +359,7 @@ impl<'a> PendingFree<'a> {
             load_limits,
             pool,
             deltas: [0; BandEntries::LEVELS],
+            open: [0; BandEntries::LEVELS],
             any: false,
         }
     }
@@ -365,6 +379,9 @@ impl<'a> PendingFree<'a> {
                 self.deltas[level] += delta;
                 self.any = true;
             }
+            let gain = self.load_limits.opens(mid, next, level);
+            self.open[level] += gain;
+            self.any |= gain != 0;
         }
     }
 
@@ -395,6 +412,11 @@ impl<'a> PendingFree<'a> {
                     *deferred += delta;
                     self.any = true;
                 }
+                // A mark set opens no worker: the loss cancels what waits first.
+                let lost = self.load_limits.opens(was, is, level);
+                let cancel = self.open[level].min(-lost);
+                self.open[level] -= cancel;
+                self.load_limits.add_open(self.pool, level, lost + cancel);
             }
         }
         self.load_limits.moved_counted(self.pool, was, is);
@@ -424,6 +446,8 @@ impl<'a> PendingFree<'a> {
                     restored = true;
                 }
             }
+            let open = std::mem::take(&mut self.open[level]);
+            self.load_limits.add_open(self.pool, level, open);
         }
         restored
     }
@@ -797,6 +821,10 @@ impl Since {
                     let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
                     if was != next {
                         self.load_limits.moved(self.pool, was, next);
+                        // A mark set here may take the pool's last worker with room.
+                        if next & !was != 0 {
+                            self.load_limits.close(self.pool);
+                        }
                         if cleared {
                             // A send may have seen a mark that the restate just cleared.
                             self.judged();

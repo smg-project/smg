@@ -32,7 +32,8 @@ use crate::{
         decision::LimitAmount,
         framework::admission::{
             at_the_ahead_join, at_the_ahead_release, at_the_in_flight_read, at_the_put_out_look,
-            at_the_unobservable_recheck, booked::tests::charged as kept_charged_words,
+            at_the_unobservable_recheck,
+            booked::tests::{charged as kept_charged_words, rooms_of},
         },
         in_process::{
             single::tests::lending,
@@ -5023,6 +5024,12 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
         let mid_ticket: Arc<parking_lot::Mutex<Option<Ticket>>> =
             Arc::new(parking_lot::Mutex::new(None));
         let mid_ticket_hook = Arc::clone(&mid_ticket);
+        // The room's two counts at Step 4: neither may show the worker.
+        let admitted = engine.in_force();
+        let admitted = admitted.spec.engine().admitted().expect("an admission");
+        let limits = admitted.load_limits(0, MODEL).expect("its load limits");
+        let mid_rooms = Arc::new(parking_lot::Mutex::new(None));
+        let mid_rooms_hook = Arc::clone(&mid_rooms);
         let g1b_slot = RefCell::new(Some(g1b));
         at_the_in_flight_read(move || {
             // Step 1 (`in_flight_past_near`): arm Step 2 inside `crossed()`.
@@ -5041,6 +5048,7 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                         // Step 4: after clearing CAS and before re-cross/flush,
                         // `PoolRoom::free` must still stay <= 0 so `Tickets::admit`
                         // (`room.arrives`) cannot admit at 2/2.
+                        *mid_rooms_hook.lock() = Some(rooms_of(&limits));
                         match engine.place(&request(
                             -100,
                             0,
@@ -5061,6 +5069,11 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
         assert!(
             !mid_admitted.load(Ordering::SeqCst),
             "deferred +free must prevent room.arrives from admitting between clearing CAS and re-cross"
+        );
+        assert_eq!(
+            mid_rooms.lock().take(),
+            Some((0, 0)),
+            "a turn that comes back between clearing CAS and re-cross must find no worker open"
         );
         let t_mid = mid_ticket
             .lock()

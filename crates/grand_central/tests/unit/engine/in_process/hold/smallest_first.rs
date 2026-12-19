@@ -76,3 +76,51 @@ async fn the_smaller_waiting_request_takes_the_room_under_smallest_first_alone()
         drop((stays, placed));
     }
 }
+
+/// A ticket that waits again kept its issue, so it is filed by size again though a ticket was
+/// filed behind it while its turn was out: the smaller request takes the room that opens.
+#[tokio::test]
+async fn a_ticket_that_waits_again_leaves_its_band_ordered_by_size() {
+    let ids = [7_u32; 150];
+    let engine = ordered("smallest-first");
+    let members = PublishedList::new(pool(2));
+    let place = |priority: i32, tokens: usize, ticket: Option<Ticket>| {
+        let prompt = Prompt {
+            tokens: Some(&ids[..tokens]),
+            ..Prompt::NONE
+        };
+        let lists = WorkerLists::Single(members.lent());
+        engine.place(&PlaceRequest {
+            prompt,
+            ..request(priority, 0, ticket, lists)
+        })
+    };
+    let waits = |answer: Result<_, Unplaced>| match answer.map(|_| ()) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("no worker has room for it: {other:?}"),
+    };
+    let stays = place(-100, 100, None).expect("room");
+    let ends = place(-100, 100, None).expect("room");
+    let large = waits(place(-100, 130, None));
+    drop(ends);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(large).await, Turn::Now);
+    // A smaller request is filed while the larger one's turn is out.
+    let small = waits(place(-100, 80, None));
+
+    let mut sent = place(0, 100, None).expect("no admission holds its band");
+    sent.sent(Side::Single);
+    let again = waits(place(-100, 130, Some(large)));
+    assert_eq!(again.id, large.id, "its own ticket");
+    assert_eq!(counted(engine, AdmissionResult::Held), 2, "each held once");
+
+    // The other worker has room again: the smaller request takes it.
+    drop(stays);
+    engine.sweep(Instant::now());
+    let within = core::time::Duration::from_secs(10);
+    let turn = tokio::time::timeout(within, engine.turn(small)).await;
+    assert_eq!(turn.ok(), Some(Turn::Now), "the smallest first");
+    assert!(!engine.tickets.turned_for(again.id, MODEL, FIRST));
+    drop(place(-100, 80, Some(small)).expect("its turn came"));
+    drop(sent);
+}

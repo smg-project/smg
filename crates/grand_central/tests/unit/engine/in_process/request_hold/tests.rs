@@ -21,7 +21,10 @@ use crate::{
         DecisionEngine, PlaceRequest, Ticket, Turn, Unplaced,
     },
     stages::registry::StageRegistry,
-    tracking::{lease::DISPATCH_TTL, Placement},
+    tracking::{
+        lease::{Outcome, Side, TransportClass, DISPATCH_TTL},
+        Placement,
+    },
 };
 
 /// The queue covers all negative priorities. The load limit allows one send per worker.
@@ -157,6 +160,45 @@ async fn a_request_that_is_held_again_states_no_longer_wait() {
     let twice = hold.stated().expect("the second ticket is stated");
     assert_eq!(twice.id, again.id);
     assert!(twice.max_wait_micros <= once.max_wait_micros, "{twice:?}");
+}
+
+/// A turn that comes back to a worker full again is held again under its own number: the hold
+/// keeps that ticket for a second wait, of no longer a wait, and states it at the second turn.
+#[tokio::test]
+async fn a_hold_waits_again_on_the_ticket_of_a_turn_that_stands_no_more() {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Waker},
+    };
+    let engine = holding(1, 60_000);
+    let members = one_worker();
+    let first = ask(engine, &members, None).expect("the load limit has room");
+    let hold = RequestHold::default();
+    held(ask(engine, &members, Some(&hold)));
+    let wait = hold.turn().expect("the request waits");
+    drop(first);
+    engine.sweep(Instant::now());
+    let hold = wait.await.expect("the turn comes");
+    let once = hold.stated().expect("the ticket is stated");
+
+    // A send of a band that no queue holds fills the worker ahead of the next ask.
+    let unheld = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+    let mut sent = engine.place(&unheld).expect("its band is not held");
+    sent.sent(Side::Single);
+    let again = held(ask(engine, &members, Some(&hold)));
+    assert_eq!(again.id, once.id, "its own ticket");
+    assert!(again.max_wait_micros <= once.max_wait_micros, "{again:?}");
+    // Its wait stands open again: it reads no turn ahead of room.
+    let mut wait = pin!(hold.turn().expect("the request waits again"));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(wait.as_mut().poll(&mut cx).is_pending(), "it waits again");
+    sent.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    engine.sweep(Instant::now());
+    let hold = wait.await.expect("the second turn comes");
+    assert_eq!(hold.stated().map(|ticket| ticket.id), Some(once.id));
+    let placed = ask(engine, &members, Some(&hold));
+    assert!(placed.is_ok(), "the request is placed at its second turn");
 }
 
 #[tokio::test(start_paused = true)]

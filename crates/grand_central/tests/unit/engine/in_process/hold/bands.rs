@@ -307,6 +307,43 @@ async fn a_band_under_a_reserve_waits_while_the_reserve_takes_the_band_over_it()
     drop((placed, low));
 }
 
+/// A turn of the band under a reserve comes back to a worker at that band's mark again: its ticket
+/// waits again, and the room that its turn kept goes to the ticket of the band over it.
+#[tokio::test]
+async fn a_turn_given_back_under_a_reserve_goes_to_the_band_over_it() {
+    // The worker holds two sends. The half reserve leaves one for band -100.
+    let load_limits =
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
+    let engine = hosted(&reserving(holding(stock("round_robin"), 1, load_limits, 3)));
+    let members = PublishedList::new(pool(1));
+    let place = |priority: i32, ticket: Option<Ticket>| {
+        let request = request(priority, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.place(&request)
+    };
+    let waits = |answer: Result<_, Unplaced>| match answer.map(|_| ()) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("the worker has no room for its band: {other:?}"),
+    };
+    let stays = place(-100, None).expect("room under the lower mark");
+    let low = waits(place(-100, None));
+    drop(stays);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(low).await, Turn::Now);
+    // The one worker with room is kept for the turn that is out.
+    let high = waits(place(-5, None));
+
+    // A send of a band that is not held takes the worker to the lower mark.
+    let mut sent = place(0, None).expect("no admission holds its band");
+    sent.sent(Side::Single);
+    let again = waits(place(-100, Some(low)));
+    assert_eq!(again.id, low.id, "its own ticket");
+    assert!(!engine.tickets.turned_for(again.id, MODEL, FIRST));
+    assert_eq!(engine.turn(high).await, Turn::Now, "the reserve's band");
+    let placed = place(-5, Some(high)).expect("its turn came");
+    assert_eq!(held(engine).0, [2.0], "the send and the reserve's pick");
+    drop((placed, sent));
+}
+
 #[tokio::test]
 async fn a_starved_ticket_takes_the_room_a_reserve_keeps_from_its_band() {
     // The worker holds two sends. A three-quarter reserve leaves a mark

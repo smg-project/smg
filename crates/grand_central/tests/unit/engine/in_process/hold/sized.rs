@@ -932,6 +932,46 @@ async fn a_ticket_keeps_the_part_it_was_issued_for() {
     );
 }
 
+/// The step that a sized request takes inside its decision judges its turn again as every step
+/// does: sends fill the worker ahead of the request's next ask, and it waits on its own ticket.
+#[tokio::test]
+async fn a_sized_requests_turn_that_comes_back_to_a_full_worker_waits_on_its_own_ticket() {
+    let (engine, _tree) = lending(sized(stock("cache_aware")));
+    let engine = kept(engine);
+    let members = PublishedList::new(pool(1));
+    let place = |priority: i32, ticket: Option<Ticket>, first: u32| {
+        let tokens = prompt(first);
+        let entry = Entry(&tokens);
+        let placed = engine.place(&stating(priority, ticket, &members, &entry, &()));
+        placed.map(Placement::kept)
+    };
+    // Three whole prompts take the one worker over its limit.
+    let booked = [1_000_000, 2_000_000, 3_000_000].map(|other| place(-100, None, other));
+    let waits = place(-100, None, 0).map(|_| ());
+    let Err(Unplaced::Held(ticket)) = waits else {
+        panic!("the worker has no room: {waits:?}");
+    };
+    drop(booked);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    assert_eq!(stood(engine).1, 1, "the turn is out");
+
+    // Three sends of a band that is not held take it over its limit again.
+    let sent = [4_000_000, 5_000_000, 6_000_000].map(|other| {
+        let mut sent = place(0, None, other).expect("no admission holds its band");
+        sent.sent(Side::Single);
+        sent
+    });
+    let again = place(-100, Some(ticket), 0).map(|_| ());
+    let Err(Unplaced::Held(again)) = again else {
+        panic!("the worker has no room again: {again:?}");
+    };
+    assert_eq!(again.id, ticket.id, "its own ticket");
+    assert_eq!(stood(engine).1, 0, "the turn is given back");
+    assert_eq!(counted(engine, AdmissionResult::Held), 1, "held once");
+    drop(sent);
+}
+
 #[tokio::test]
 async fn a_send_that_states_more_than_its_pick_booked_overloads_its_worker_at_its_count() {
     let document = holding(stock("cache_aware"), 1, limit_of(5_000), 8);

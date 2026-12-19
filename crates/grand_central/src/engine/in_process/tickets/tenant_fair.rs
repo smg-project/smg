@@ -131,6 +131,11 @@ pub(super) struct Rings {
 }
 
 impl Rings {
+    /// Whether ticket `id` stands in a line.
+    pub(super) fn holds(&self, id: u64) -> bool {
+        self.tenants.contains_key(&id)
+    }
+
     /// How many waiting tickets the rings hold.
     pub(super) fn len(&self) -> usize {
         self.tenants.len()

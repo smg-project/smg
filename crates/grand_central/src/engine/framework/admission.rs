@@ -138,6 +138,17 @@ const fn has_room(word: u64, level: usize) -> bool {
     word & (UNCOUNTED | OVER << level) == 0
 }
 
+/// Whether a worker of marks `word` is open to a turn at `level`: ready, and over that level's
+/// mark under no limit of `rules` that counts it. No turn waits on a report: missing or too old.
+fn open_to_turn(word: u64, rules: u64, level: usize) -> bool {
+    if word & UNCOUNTED & !NOT_READY == 0 {
+        return has_room(word & rules, level);
+    }
+    let counted = |rule: &usize| word & uncounted_bit(*rule) == 0;
+    let over = |rule| word & rules & over_bit(rule, level) != 0;
+    word & NOT_READY == 0 && !(0..put_out::RULES).filter(counted).any(over)
+}
+
 static MADE: AtomicU64 = AtomicU64::new(0);
 
 /// Contract order. All other bands share a final cell.
@@ -486,6 +497,8 @@ struct PoolRoom {
     /// Workers with room per level. Signed because a mark may land before the preceding
     /// clear, briefly giving -1 instead of wrapping to a large positive count.
     free: [AtomicI32; BandEntries::LEVELS],
+    /// Workers per level that are open to a turn that comes back ([`open_to_turn`]).
+    open: [AtomicI32; BandEntries::LEVELS],
     /// A waiting ticket reserves room from its turn until pick or cancellation. Arrivals
     /// reserve none. Room requires more free workers at the band's level than turns out.
     turns_out: AtomicU32,

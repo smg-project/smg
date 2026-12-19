@@ -20,6 +20,7 @@ use crate::{
     tracking::lease::{LeaseId, ReleaseReason},
 };
 
+mod again;
 mod aged;
 mod bands;
 mod best_fit;
@@ -190,6 +191,10 @@ struct Pool {
     sought: Cell<(bool, bool)>,
     /// Whether an unbook hold or stale refresh is active on this mock room.
     unbooking: Cell<bool>,
+    /// What [`Room::turn_stands`] answers: yes, but in the cases of a turn back at full workers.
+    stands: Cell<bool>,
+    /// The band that the last [`Room::turn_stands`] named: none for a starved turn, or before one.
+    judged: Cell<Option<i32>>,
 }
 
 impl Pool {
@@ -199,6 +204,8 @@ impl Pool {
             turns: RefCell::default(),
             sought: Cell::new((true, true)),
             unbooking: Cell::new(false),
+            stands: Cell::new(true),
+            judged: Cell::new(None),
             free: Cell::new(free),
             booked: Cell::new(0),
             by_tokens: Cell::new(false),
@@ -274,6 +281,11 @@ impl Room for Pool {
     /// turn's.
     fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
         self.book(part, pools, Some(band))
+    }
+
+    fn turn_stands(&self, _: u8, band: Option<i32>) -> bool {
+        self.judged.set(band);
+        self.stands.get()
     }
 
     /// The room's one load limit: its ceiling for the band less what is
@@ -458,6 +470,24 @@ fn held(admitted: Admitted) -> u64 {
     }
 }
 
+/// The ticket a request waits on again: its turn stood no more.
+fn held_again(admitted: Admitted) -> u64 {
+    match admitted {
+        Admitted::Held {
+            id,
+            filed: false,
+            again: true,
+            ..
+        } => id,
+        other => panic!("no second wait: {other:?}"),
+    }
+}
+
+/// The file's caller ends the turn of a ticket that waits again, behind the file's lock.
+fn caller_ends_the_turn(pool: &Pool) {
+    pool.unbook(PART, 1);
+}
+
 /// How the wait of `id` stands, with no timer run.
 fn stands(tickets: &Tickets, id: u64) -> Option<Wait> {
     tickets.waiter(id).and_then(|waiter| waiter.read())
@@ -487,6 +517,7 @@ fn a_request_passes_where_it_fits_and_takes_a_ticket_where_it_does_not() {
         id,
         max_wait_micros,
         filed: true,
+        again: false,
     } = second
     else {
         panic!("{second:?}");
@@ -607,6 +638,7 @@ fn a_ticket_that_still_waits_is_answered_again_with_the_wait_it_has_left() {
         id: first,
         max_wait_micros: 6_000_000,
         filed: false,
+        again: false,
     };
     assert_eq!(answered, waits, "the same ticket, six seconds on");
     let third = tickets.admit(&asked(-100, 3), spec.pool(), &spec, now);
@@ -618,6 +650,7 @@ fn a_ticket_that_still_waits_is_answered_again_with_the_wait_it_has_left() {
         id: later,
         max_wait_micros: 0,
         filed: false,
+        again: false,
     };
     assert_eq!(again(later, now + Duration::from_secs(11)), spent);
 

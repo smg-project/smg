@@ -1797,3 +1797,176 @@ fn a_close_is_said_under_an_admission_and_is_silent_with_none() {
     let engine = hosted(&stock("round_robin"));
     assert_eq!(logged(|| engine.close_admission()), "");
 }
+
+/// The caps bound the tickets that are filed, and a ticket that waits again was filed once: it
+/// stands over a queue that filled while its turn was out, and a new arrival is refused.
+#[tokio::test]
+async fn a_turn_that_waits_again_stands_over_its_queues_size() {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Waker},
+    };
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+    let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 1));
+    let members = PublishedList::new(pool(2));
+    let place = |priority: i32, ticket: Option<Ticket>| {
+        let request = request(priority, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.place(&request)
+    };
+    let waits = |answer: Result<_, Unplaced>| match answer.map(|_| ()) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("no worker has room for it: {other:?}"),
+    };
+    let waiting = || {
+        let waiting = engine.tickets.waiting();
+        waiting.iter().map(|(_, tickets)| tickets).sum::<u32>()
+    };
+    let stays = place(-100, None).expect("room");
+    let ends = place(-100, None).expect("room");
+    let first = waits(place(-100, None));
+    drop(ends);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(first).await, Turn::Now);
+    // The queue of one ticket has room while the first ticket's turn is out.
+    let second = waits(place(-100, None));
+    assert_eq!(waiting(), 1);
+
+    let mut sent = place(0, None).expect("no admission holds its band");
+    sent.sent(Side::Single);
+    assert_eq!(stood(engine).0, [[1.0, 1.0]], "each worker at its limit");
+    let again = waits(place(-100, Some(first)));
+    assert_eq!(again.id, first.id, "its own ticket");
+    assert_eq!(waiting(), 2, "over the queue's size of one");
+    let full = place(-100, None).map(|_| ());
+    assert!(
+        matches!(
+            full,
+            Err(Unplaced::Shed {
+                reason: ShedReason::FlowLimit,
+                emptied_by: ADMISSION,
+                ..
+            })
+        ),
+        "the queue takes no new ticket: {full:?}"
+    );
+    assert_eq!(counted(engine, AdmissionResult::Held), 2, "each held once");
+
+    // Its host's wait stands open again: it reads no turn ahead of room.
+    let mut next = pin!(engine.turn(again));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(next.as_mut().poll(&mut cx).is_pending(), "it waits again");
+    drop(stays);
+    engine.sweep(Instant::now());
+    assert_eq!(next.await, Turn::Now);
+    assert!(!engine.tickets.turned_for(second.id, MODEL, FIRST));
+    drop(place(-100, Some(again)).expect("its turn came"));
+    drop(sent);
+}
+
+/// A controller's ask at its ticket's turn finds the worker full again: the ticket waits again
+/// under its number. A take of the lead drops it as any ticket; the older term's ask brings none.
+#[test]
+fn a_ticket_that_waits_again_is_dropped_at_a_take_of_the_lead_as_any_ticket() {
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+    let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 8));
+    let members = PublishedList::new(pool(1));
+    let term = 3 << LeaseId::MINTED_UNDER;
+    let ask = |ticket: Option<u64>| {
+        let asker = Asker {
+            ticket,
+            wait_left: None,
+            minted_under: term,
+            holds: true,
+            gateway: GatewayId(7),
+            body_tokens: 0,
+        };
+        let mut asks = Asks::of(stated(), Some(&members));
+        asks.request.facts.priority = -100;
+        asks.request.facts.seed = 1;
+        let document = engine.in_force();
+        let front = engine.under(&document);
+        let decided = front.decide_without_lease_beside(&asks, Some(&asker), Instant::now(), None);
+        decided.expect("a decision").0
+    };
+    let place = |priority: i32| {
+        let request = request(priority, 0, None, WorkerLists::Single(members.lent()));
+        engine.place(&request).expect("a placement")
+    };
+    let stays = place(-100);
+    let waits = ask(None);
+    let Decision::Queue(queue) = &waits else {
+        panic!("the worker has no room: {waits:?}");
+    };
+    let ticket = queue.ticket;
+    drop(stays);
+    engine.sweep(Instant::now());
+    assert_eq!(stood(engine).1, 1, "the ticket's turn is out");
+
+    // A send of a band that is not held fills the worker ahead of the gateway's next ask.
+    let mut sent = place(0);
+    sent.sent(Side::Single);
+    let again = ask(Some(ticket));
+    let Decision::Queue(queue) = &again else {
+        panic!("the worker is full again: {again:?}");
+    };
+    assert_eq!(queue.ticket, ticket, "the same ticket");
+    assert_eq!(stood(engine).1, 0, "the turn is given back");
+    assert_eq!(counted(engine, AdmissionResult::Held), 1, "held once");
+
+    let later = 4 << LeaseId::MINTED_UNDER;
+    assert!(engine
+        .tickets
+        .lead_taken(&*engine.in_force(), later, Instant::now()));
+    let late = ask(Some(ticket));
+    assert!(
+        !matches!(late, Decision::Queue(_)),
+        "an ask of the older term files no ticket: {late:?}"
+    );
+    assert!(engine.tickets.waiter(ticket).is_none(), "none stands");
+    assert_eq!(stood(engine).1, 0);
+    drop(sent);
+}
+
+/// A pair's turn counts on both pools: one that comes back to prefills that
+/// are full again waits on its own ticket, and its turn ends on both.
+#[tokio::test]
+async fn a_pairs_turn_that_comes_back_to_full_prefills_waits_on_its_own_ticket() {
+    let load_limits = json!({
+        "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }],
+    });
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let engine = hosted(&holding(presets, 1, load_limits, 8));
+    let sides = Sides::two();
+    let place = |priority: i32, ticket: Option<Ticket>| {
+        engine.place(&PlaceRequest {
+            priority,
+            ticket,
+            ..sides.request(false)
+        })
+    };
+    let mut fitted: Vec<_> = (0..2).map(|_| place(-100, None).expect("room")).collect();
+    let waits = place(-100, None).map(|_| ());
+    let Err(Unplaced::Held(ticket)) = waits else {
+        panic!("no prefill has room: {waits:?}");
+    };
+    drop(fitted.pop());
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    assert_eq!(stood(engine).1, 2, "the turn counts on both pools");
+
+    // A pair of a band that is not held is sent to the prefill that had room.
+    let mut sent = place(0, None).expect("no admission holds its band");
+    sent.sent(Side::Prefill);
+    let again = place(-100, Some(ticket)).map(|_| ());
+    let Err(Unplaced::Held(again)) = again else {
+        panic!("no prefill has room again: {again:?}");
+    };
+    assert_eq!(again.id, ticket.id, "its own ticket");
+    assert_eq!(stood(engine).1, 0, "the turn is given back on both pools");
+    assert_eq!(counted(engine, AdmissionResult::Held), 1, "held once");
+    drop((fitted, sent));
+}

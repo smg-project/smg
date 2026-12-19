@@ -380,6 +380,21 @@ impl Order {
         self.arrivals.range(behind).next().is_some()
     }
 
+    /// The ticket of its band that stands just behind the ticket of `key`: one search.
+    pub(super) fn behind_of(&self, key: &Key) -> Option<&Key> {
+        let behind = (Bound::Excluded(*key), Bound::Included((key.0, u64::MAX)));
+        self.arrivals.range(behind).next()
+    }
+
+    /// Whether the ticket of `key` and `part` stands in a tenant's line or among those by size.
+    pub(super) fn aside(&self, key: &Key, part: Part) -> bool {
+        let lined = |rings: &Rings| rings.holds(key.1);
+        self.tenants.as_deref().is_some_and(lined)
+            || self
+                .by_size()
+                .is_some_and(|sized| sized.holds(key.0, part, key.1))
+    }
+
     /// The ticket of its band that stands just ahead of the ticket of
     /// `key`: one search.
     pub(super) fn ahead_of(&self, key: &Key) -> Option<&Key> {
