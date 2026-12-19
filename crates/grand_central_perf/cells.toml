@@ -272,8 +272,22 @@ part = "The `consistent_hashing` preset with a request that carries no routing k
 program = "in_process"
 args = "--cell consistent_hashing_no_key --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0"
 
+[[cell]]
+name = "consistent-hashing-by-header"
+part = "A keyed decision under `consistent_hashing` behind a binding matching the session-key header, placed on the host's lent ring."
+program = "in_process"
+args = "--cell consistent_hashing_by_header --workers {workers} --callers 1 --decisions {count} --entry decide_at --upkeep-thread 0"
+control = "consistent-hashing"
+
+[[cell]]
+name = "consistent-hashing-by-header-no-key"
+part = "That header-matched `consistent_hashing` spec with no routing key: `place` misses the header binding and takes the short path."
+program = "in_process"
+args = "--cell consistent_hashing_by_header_no_key --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0"
+control = "consistent-hashing-no-key"
+
 # The other shipped presets, each as its own document by the placing call: `plain` is
-# `power_of_two`'s cell, and the two above are `consistent_hashing`'s.
+# `power_of_two`'s cell, and `consistent-hashing` and its `-no-key` cell are `consistent_hashing`'s.
 [[cell]]
 name = "random"
 part = "A plain decision under the `random` preset: its three standard filters and one pick of its picker."

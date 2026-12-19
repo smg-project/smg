@@ -169,8 +169,10 @@ pub struct WorkerDescriptor {
 /// must take no registry lock and call nothing of the registry.
 pub trait Generation: std::fmt::Debug + Send + Sync + 'static {
     /// Build the value under the model index or fleet publication guard.
-    /// Only the worker crate's routing projection reads members here.
-    /// Take no lock and call nothing of the registry.
+    /// Only the worker crate's routing projection reads members here and
+    /// attaches each pool's `PoolRoutingSummary` without blocking (using a
+    /// nonblocking `try_lock` with a lock-free pending handoff). Take no
+    /// blocking lock and call nothing of the registry.
     fn of(members: Arc<[Arc<dyn Worker>]>) -> Self;
 
     /// Build a replacement for [`WorkerRegistry::publish_again`] over unchanged members and cards.
