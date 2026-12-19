@@ -51,7 +51,7 @@ fn would_refuse_naming(gateway: &Gateway, amount: &str) -> u64 {
     rows.map(count).sum()
 }
 
-/// A clean end refunds cached tokens only to the tenant charged for the full prompt.
+/// A clean end refunds the cached part only to the tenant whose request it answered.
 #[tokio::test]
 async fn a_cached_part_gives_its_own_tenants_budget_of_uncached_input_back() {
     const OTHER: &str = "auth:other";

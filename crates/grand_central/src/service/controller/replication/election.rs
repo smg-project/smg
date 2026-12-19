@@ -12,7 +12,10 @@ use std::{
     fmt, io,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
-    sync::{mpsc, Arc, Weak},
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        mpsc, Arc, Weak,
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -268,6 +271,36 @@ pub(crate) struct ElectionObservation {
     pub(crate) takeovers: [u64; 2],
 }
 
+/// A step of the election that failed, as the loop counts it ([`StepFailures`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FailedStep {
+    /// The lease's holder got an error: at a step, or at a release.
+    Renew,
+    /// A renewal landed on a fence that had closed.
+    RenewLate,
+    /// A replica that holds no lease got an error: at a step, or writing a term it was told.
+    Take,
+}
+
+impl FailedStep {
+    /// The `kind` label of each step, in the order of [`StepFailures::read`].
+    pub(crate) const KINDS: [&str; 3] = ["renew", "renew_late", "take"];
+}
+
+/// How many steps failed, each one counted: the election thread writes, a scrape reads.
+#[derive(Debug, Default)]
+pub(crate) struct StepFailures([AtomicU64; FailedStep::KINDS.len()]);
+
+impl StepFailures {
+    fn count(&self, step: FailedStep) {
+        self.0[step as usize].fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn read(&self) -> [u64; FailedStep::KINDS.len()] {
+        self.0.each_ref().map(|count| count.load(Relaxed))
+    }
+}
+
 pub(crate) struct Leader {
     /// The leader's id; empty when nobody is named.
     pub(crate) controller_id: String,
@@ -428,6 +461,7 @@ pub(crate) struct Running {
     words: Arc<mpsc::Sender<Word>>,
     floor_clock: Option<Pace>,
     end: Option<oneshot::Receiver<()>>,
+    failures: Arc<StepFailures>,
 }
 
 impl Running {
@@ -441,6 +475,10 @@ impl Running {
             words: Arc::downgrade(&self.words),
             floor_clock: self.floor_clock.clone(),
         }
+    }
+
+    pub(crate) fn failed_steps(&self) -> Arc<StepFailures> {
+        Arc::clone(&self.failures)
     }
 
     /// Resolves after cleanup on normal exit or a caught loop panic, then at once on later calls.
@@ -547,15 +585,17 @@ pub(crate) fn start(
     let (words, heard) = mpsc::channel();
     let (end, ended) = oneshot::channel();
     let floor_clock = elector.begin_serving().map_err(io::Error::other)?;
+    let failures = Arc::new(StepFailures::default());
+    let counted = Arc::clone(&failures);
     thread::Builder::new()
         .name("election".to_owned())
         .spawn(move || {
             let result = catch_unwind(AssertUnwindSafe(|| {
-                run_loop(&mut elector, &store, &standing, &heard)
+                run_loop(&mut elector, &store, &standing, &heard, &counted)
             }));
             // Cleanup after unwind is safe. Release closes the fence before I/O, a stale
             // held record only fails the compare-and-swap, and the elector's locks do not poison.
-            give_up(&mut elector);
+            give_up(&mut elector, &counted);
             let failure = match result {
                 Ok(seen) => {
                     publish_end(&elector, &standing, seen);
@@ -573,6 +613,7 @@ pub(crate) fn start(
         words: Arc::new(words),
         floor_clock,
         end: Some(ended),
+        failures,
     })
 }
 
@@ -631,6 +672,7 @@ fn run_loop(
     store: &Arc<MemoryStore>,
     standing: &watch::Sender<ElectionObservation>,
     words: &mpsc::Receiver<Word>,
+    failures: &StepFailures,
 ) -> ElectionObservation {
     let period = elector.settings().renew_period;
     let deadline = elector.settings().renew_deadline;
@@ -648,6 +690,7 @@ fn run_loop(
         // Schedule renewals from the step's start to preserve the fence margin.
         // A step that takes a full period or more leaves no scheduled delay.
         let began = Instant::now();
+        let held = elector.is_holder();
         let ticked =
             elector.tick_with_readiness(began, ready, |term, synced| taken(store, term, synced));
         // Before naming a holder, count our own term and every record read, even
@@ -670,6 +713,9 @@ fn run_loop(
                         // The gap since the previous stamp includes store delays and failed steps.
                         let since = stamped.map(|last| last.elapsed());
                         let closed = since.is_some_and(|since| since > deadline);
+                        if closed {
+                            failures.count(FailedStep::RenewLate);
+                        }
                         if closed && !late {
                             warn!(
                                 identity = elector.identity(),
@@ -728,7 +774,7 @@ fn run_loop(
                     let above = (followed > *term).then_some(followed);
                     // Even at equality, keep the lease with a closed fence if no successor fits.
                     let left = match term_said(Some(followed)) {
-                        Ok(()) => leaves(elector, above, &mut leading, &mut seen),
+                        Ok(()) => leaves(elector, above, &mut leading, &mut seen, failures),
                         Err(_) => None,
                     };
                     match left {
@@ -743,6 +789,11 @@ fn run_loop(
                 }
             }
             Err(error) => {
+                failures.count(if held {
+                    FailedStep::Renew
+                } else {
+                    FailedStep::Take
+                });
                 if !failing {
                     warn!(
                         identity = elector.identity(),
@@ -806,7 +857,7 @@ fn run_loop(
                     continue;
                 }
             };
-            let Some(left) = leaves(elector, above, &mut leading, &mut seen) else {
+            let Some(left) = leaves(elector, above, &mut leading, &mut seen, failures) else {
                 continue;
             };
             if left.moved {
@@ -1013,8 +1064,9 @@ fn leaves(
     above: Option<u64>,
     leading: &mut bool,
     seen: &mut ElectionObservation,
+    failures: &StepFailures,
 ) -> Option<Left> {
-    let left = step_down(elector, above)?;
+    let left = step_down(elector, above, failures)?;
     if left {
         *leading = false;
     }
@@ -1039,7 +1091,7 @@ fn holds_under(elector: &Elector, under: u64) -> bool {
 /// `Some(false)` means no leave. `Some(true)` includes a holder's failed release.
 /// On leaving a shared lease, defer takes for one lease duration and retry failed releases each
 /// step in place of renewal. A lone controller skips the hold but waits out the next term's second.
-fn step_down(elector: &mut Elector, above: Option<u64>) -> Option<bool> {
+fn step_down(elector: &mut Elector, above: Option<u64>, failures: &StepFailures) -> Option<bool> {
     // Judged by the word alone: a release can also fail on a stored term.
     if let Err(error) = term_said(above) {
         warn!(
@@ -1069,6 +1121,7 @@ fn step_down(elector: &mut Elector, above: Option<u64>) -> Option<bool> {
         }
         Ok(false) => Some(false),
         Err(error) if elector.is_holder() => {
+            failures.count(FailedStep::Renew);
             warn!(
                 identity = elector.identity(),
                 above,
@@ -1078,6 +1131,7 @@ fn step_down(elector: &mut Elector, above: Option<u64>) -> Option<bool> {
             Some(true)
         }
         Err(error) => {
+            failures.count(FailedStep::Take);
             warn!(
                 identity = elector.identity(),
                 above,
@@ -1092,7 +1146,7 @@ fn step_down(elector: &mut Elector, above: Option<u64>) -> Option<bool> {
 /// Try release immediately on shutdown. Space attempt starts at least one renew period apart,
 /// with no extra delay if an attempt took that long. The fence stays closed even on failure.
 /// A release can allow an immediate take but must pass on any wait the take still owed.
-fn give_up(elector: &mut Elector) {
+fn give_up(elector: &mut Elector, failures: &StepFailures) {
     let period = elector.settings().renew_period;
     // The lease may have moved since the last step. A previous release may also have
     // landed despite a lost reply, allowing another candidate to take the lease.
@@ -1114,6 +1168,7 @@ fn give_up(elector: &mut Elector) {
                 return;
             }
             Err(error) => {
+                failures.count(FailedStep::Renew);
                 warn!(identity = elector.identity(), attempt, %error, "the release failed");
             }
         }

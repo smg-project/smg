@@ -115,7 +115,8 @@ fn one_step(store: &Arc<MemoryStore>, elector: &mut Elector) -> ElectionObservat
     let (standing, _) = watch::channel(ElectionObservation::default());
     let (stop, words) = mpsc::channel();
     stop.send(Word::Stop).expect("stop after one step");
-    let seen = run_loop(elector, store, &standing, &words);
+    let failed = StepFailures::default();
+    let seen = run_loop(elector, store, &standing, &words, &failed);
     assert_eq!(*standing.borrow(), seen, "each step publishes its read");
     seen
 }
@@ -363,7 +364,7 @@ fn a_take_whose_step_unwinds_is_released_by_the_election() {
         elector.tick_taking(Instant::now(), |_, _| panic!("the take's step unwinds"))
     }));
     assert!(unwound.is_err());
-    give_up(&mut elector);
+    give_up(&mut elector, &StepFailures::default());
     let record = lease.read().expect("a read").expect("a record");
     assert_eq!((record.is_released(), record.term), (true, 2));
 }

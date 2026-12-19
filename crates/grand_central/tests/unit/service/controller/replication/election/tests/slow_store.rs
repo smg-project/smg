@@ -8,6 +8,8 @@ struct Slow {
     closed: u32,
     unnamed: u32,
     began: Vec<Instant>,
+    /// The failed steps the loop counted up to the stop.
+    failed: [u64; 3],
 }
 
 /// The fence margin is the smaller of half the deadline and the deadline minus the period.
@@ -45,6 +47,7 @@ fn led_over_a_slow_store(period: Duration, takes: Duration, renewals: u32) -> Sl
     }
     // Exclude the release, which can follow the last step immediately at stop.
     let began = began.lock().clone();
+    let failed = running.failed_steps().read();
     running.stop();
     ended(running);
     Slow {
@@ -52,6 +55,7 @@ fn led_over_a_slow_store(period: Duration, takes: Duration, renewals: u32) -> Sl
         closed,
         unnamed,
         began,
+        failed,
     }
 }
 
@@ -84,6 +88,11 @@ fn renewals_under_the_margin() {
     bound!(
         (closed, unnamed) == (0, 0),
         "{closed} closed and {unnamed} unnamed of {samples} samples"
+    );
+    bound!(
+        slow.failed == [0; 3],
+        "a renewal on time counted as a failed step: {:?}",
+        slow.failed
     );
     bound!(slow.began.len() >= 4, "the take and three renewals");
 }
