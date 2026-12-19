@@ -20,14 +20,15 @@
 //!   yet is held until it lands ([`Log::behind`]), or told to start again where the log cannot come
 //!   to it.
 //! - A leader whose list is unproven ([`MemoryStore::lead_taken`]: a first lead over no row, or an
-//!   unsynced take even over rows) holds a watcher that resumes from a place of another run. It
-//!   keeps the proven list it holds while its stream stays open and silent, and is told to start
-//!   again once this list is proven (a row stands, none reads pending, no row or status was written
-//!   for [`SETTLE`]) or at the word's bound, whatever the rows read. A watch that asks for a
-//!   snapshot is never held (its watcher may hold nothing); one that resumes behind the proof, or
+//!   unsynced take even over rows) holds a watcher that resumes from a place of another run. The
+//!   watcher keeps the proven list it holds while its stream stays open and silent, and is told to
+//!   start again once this list is proven (a row stands, none reads pending, no row or status was
+//!   written for [`SETTLE`]) or at the word's bound, whatever the rows read. A watch that asks for
+//!   a snapshot is never held (its watcher may hold nothing); one that resumes behind the proof, or
 //!   from a place this log's own line passed ([`Log::passed`]), is told to start again at once.
-//!   From the first watch held so until then the leader decides nothing
-//!   ([`MemoryStore::decides_nothing`]), so the watcher's host decides over the list it kept.
+//!   From the first watch held so until the list is proven or the word's bound, the leader
+//!   decides nothing ([`MemoryStore::decides_nothing`]), so the watcher's host decides over the
+//!   list it kept.
 
 use std::{
     pin::Pin,
@@ -80,8 +81,8 @@ const STALL: Duration = Duration::from_secs(30);
 
 /// How long the rows must read proven at one epoch before a leader's unproven list is proven
 /// ([`Looks::settled`]). The leader has no word of registrations still to come, so the list is
-/// whole once no row and no status was written for this long. Too short: the workers that register
-/// later arrive as events. Too long: a held watcher waits longer. No option sets it.
+/// read as whole once no row and no status was written for this long. Too short: the workers that
+/// register later arrive as events. Too long: a held watcher waits longer. No option sets it.
 const SETTLE: Duration = Duration::from_secs(5);
 
 /// How often the feed's task looks at an unproven list.
@@ -218,8 +219,8 @@ impl Feed {
         });
     }
 
-    /// A slot for one more stream among the parked ones; the next stream's once this one lets it go
-    /// ([`Slot::park`]).
+    /// A slot for one more stream among the parked ones ([`Slot::park`]); the slot is the next
+    /// stream's once this one lets it go.
     fn slot(&self) -> Slot {
         let parked = Arc::clone(&self.parked);
         let at = parked.lock().slot();
@@ -441,8 +442,8 @@ pub(crate) struct Source {
     pub(crate) fence: Arc<Fence>,
     /// The term this replica leads, if any. A term is told at its start; "leads none" is told again
     /// at every move of the serve, since the word a stream found at its start may be the one before
-    /// the lead it was admitted under. A stream under a term ends at the word that it leads none,
-    /// whatever the word before it was; every stream ends where the word's teller is gone.
+    /// the lead it was admitted under. A stream under a term ends at "leads none", whatever the
+    /// word before it was; every stream ends where the word's teller is gone.
     pub(crate) role: watch::Receiver<Option<u64>>,
     /// The term the watch stands under: its admission's on a replica that led, or the first its
     /// stream found this replica to lead. `None` for a standby's watch until then.
@@ -473,11 +474,11 @@ impl Source {
 
     /// The refusal that ends a watch still under no term: none while its replica follows its leader
     /// in sync. It is the open's own test and refusal ([`Follows::at`]), asked behind the fence
-    /// ([`Self::stands`]). A watch under a term reads no lag. A change of leader ends it at the
-    /// step that reads no frame of the new leader; the serve tells the role's word at the sync's
-    /// lapse and at each turn of the lag, which wakes a parked stream for that step. A step between
-    /// the replica's take and its fence opening ends the watch: the take's write tells the lag the
-    /// replica's own take, for which no frame of the last leader counts.
+    /// ([`Self::stands`]). A watch under a term reads no lag. A change of leader ends a standby's
+    /// watch at the step that reads no frame of the new leader; the serve tells the role's word at
+    /// the sync's lapse and at each turn of the lag, which wakes a parked stream for that step. A
+    /// step between the replica's take and its fence opening ends the watch: the take's write tells
+    /// the lag the replica's own take, for which no frame of the last leader counts.
     fn unsynced(&self) -> Option<Status> {
         match self.term {
             Some(_) => None,
@@ -732,7 +733,8 @@ impl Readers {
 
     /// Lets the feed's kept cut go where no watch is open: what the last snapshot call out does,
     /// once no other call is let in to share it. The last seat given back does the same
-    /// ([`WatchPlace`]).
+    /// ([`WatchPlace`]). The table's lock is given back first, as there: a watch that opens now
+    /// takes a cut of its own at worst.
     fn unshared(&self) {
         if !self.open() {
             self.feed.keep_none();
