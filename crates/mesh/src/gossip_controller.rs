@@ -1,29 +1,21 @@
 //! Node-wide gossip event loop and outbound stream management.
 //!
-//! Despite the name, this file does more than outbound gossip. It owns the
-//! single per-node tick (1 Hz) that drives several responsibilities:
+//! One per-node tick (1 Hz, `ROUND_PERIOD`) drives:
 //!
-//! 1. **SWIM-style peer probing.** Picks a peer from cluster state, sends a
-//!    `Ping` (with `ping_req` indirect-probe fallback), updates membership.
-//! 2. **Outbound `sync_stream` lifecycle.** Dials peers that need a stream,
-//!    spawns the per-peer outbound sender task, retries with exponential
-//!    backoff on failure, garbage-collects finished connections.
-//! 3. **Round collection (node-wide housekeeping).** Drains the local
-//!    [`MeshKV`](crate::kv::MeshKV) into a fresh [`RoundBatch`](crate::kv::RoundBatch)
-//!    and publishes it into a shared `Arc<RwLock<Arc<RoundBatch>>>` slot
-//!    that is read by BOTH the outbound senders here AND the inbound
-//!    senders in [`gossip_service`](crate::gossip_service). This step is
-//!    not outbound-specific — it produces the shared per-round data that
-//!    every outgoing stream (in either direction) consumes.
-//! 4. **Periodic housekeeping**: chunk-assembler GC, retry-manager pruning.
+//! 1. **SWIM-style peer probing.** Picks a peer from cluster state, sends a `Ping` (with
+//!    `ping_req` indirect-probe fallback), updates membership.
+//! 2. **Outbound `sync_stream` lifecycle.** Dials peers that need a stream, spawns the per-peer
+//!    sender task, retries with exponential backoff on failure, garbage-collects finished
+//!    connections.
+//! 3. **Round collection.** Drains the local [`MeshKV`](crate::kv::MeshKV) into a fresh
+//!    [`RoundBatch`](crate::kv::RoundBatch) and publishes it into a shared
+//!    `Arc<RwLock<Arc<RoundBatch>>>` slot, read by these outbound senders and by the inbound
+//!    senders in [`gossip_service`](crate::gossip_service).
+//! 4. **Housekeeping**: chunk-assembler GC, retry-manager pruning.
 //!
-//! Per-peer outbound stream tasks also live here. They are spawned by
-//! [`GossipController::event_loop`] when this node initiates a stream to a
-//! peer. The peer's name is captured as a `String` at task-spawn time, so
-//! these senders never need to learn peer identity at runtime — contrast
-//! with the inbound senders in `gossip_service.rs`, which must learn the
-//! counterparty from the first inbound frame. What both ends do with an open
-//! stream (the sender's round, the inbound frames) is
+//! The per-peer outbound stream tasks are spawned by [`GossipController::event_loop`] when this
+//! node initiates a stream. They know the peer's name from spawn time; the inbound senders in
+//! `gossip_service.rs` learn it from the first frame. What both ends do with an open stream is in
 //! [`transport::peer_stream`](crate::transport::peer_stream).
 
 use std::{
@@ -110,12 +102,8 @@ impl DialTarget {
 /// member and one collection of the stream round.
 pub(crate) const ROUND_PERIOD: Duration = Duration::from_secs(1);
 
-/// The per-node event loop driver. Holds the cluster-state reference,
-/// self-identity, init-peer address, mTLS config, the live set of
-/// outbound sync_stream task handles, and the shared `RoundBatch` slot.
-///
-/// One instance per mesh node. See module docs for the full set of
-/// responsibilities driven by [`event_loop`](Self::event_loop).
+/// The per-node event loop driver, one per mesh node. See the module doc for what
+/// [`event_loop`](Self::event_loop) drives.
 pub struct GossipController {
     state: ClusterState,
     self_name: String,
@@ -126,15 +114,12 @@ pub struct GossipController {
     dialer: Arc<Dialer>,
     /// Whether this node has sought its peers: see [`Self::seek`].
     peers_sought: Arc<AtomicBool>,
-    // Track active sync_stream connections
     sync_connections: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
-    /// Current stream round batch, drained once per round from MeshKV.
-    /// Per-peer senders read this and filter targeted entries to their
-    /// own peer; drain_entries are broadcast to every peer.
+    /// Current stream round, drained once per round from MeshKV. Per-peer senders filter its
+    /// targeted entries to their own peer; drain_entries go to every peer.
     current_stream_batch: Arc<RwLock<Arc<RoundBatch>>>,
-    /// Node-wide MeshKV handle. Owns the stream buffers, subscriber
-    /// registry, and chunk assembler shared with the server-side
-    /// SyncStream handlers.
+    /// Node-wide MeshKV handle: owns the stream buffers, subscriber registry and chunk
+    /// assembler, shared with the server-side SyncStream handlers.
     mesh_kv: Option<Arc<MeshKV>>,
     membership: Option<Arc<watch::Sender<u64>>>,
 }
@@ -162,10 +147,6 @@ impl GossipController {
         }
     }
 
-    /// Attach the node-wide MeshKV handle. Plumbed from the server
-    /// builder so stream buffers, subscribers, and the chunk assembler
-    /// are shared between client-side (outbound) and server-side
-    /// (inbound) SyncStream handlers.
     pub fn with_mesh_kv(mut self, mesh_kv: Arc<MeshKV>) -> Self {
         self.mesh_kv = Some(mesh_kv);
         self
@@ -182,9 +163,7 @@ impl GossipController {
         }
     }
 
-    /// Get a handle to the shared stream RoundBatch. Used by GossipService
-    /// so server-side sync_stream handlers see the same drained stream
-    /// entries as client-side handlers.
+    /// The shared stream `RoundBatch` slot, so server-side handlers see the same drained entries.
     pub fn current_stream_batch(&self) -> Arc<RwLock<Arc<RoundBatch>>> {
         self.current_stream_batch.clone()
     }
@@ -383,11 +362,9 @@ impl GossipController {
         }
     }
 
-    /// Stream round collection: drain the stream namespace buffers and the
-    /// drain callbacks exactly once per round (destructive) into the slot
-    /// the per-peer senders read. Per-peer senders filter the targeted
-    /// entries by their own peer id and broadcast the drained entries to all
-    /// peers. Nothing is collected without a MeshKV attached.
+    /// Stream round collection: drains the stream namespace buffers and the drain callbacks
+    /// exactly once per round (destructive) into the slot the per-peer senders read. Nothing is
+    /// collected without a MeshKV attached.
     fn collect_stream_batch(&self) {
         if let Some(mesh_kv) = &self.mesh_kv {
             let stream_batch = mesh_kv.collect_round_batch();
@@ -547,7 +524,6 @@ impl GossipController {
             return;
         };
 
-        // If node is Alive, establish sync_stream connection with freshest address.
         if node_update.status == NodeStatus::Alive as i32 {
             if let Err(e) = self
                 .start_sync_stream_connection(updated_peer.clone())
@@ -749,13 +725,12 @@ impl GossipController {
             .any(|(name, node)| self.is_live_peer(name, node))
     }
 
-    /// Determine if this node should initiate sync_stream connection
-    /// Use lexicographic ordering to avoid duplicate connections
+    /// Whether this node dials the stream: the lexicographically lower name does, which avoids
+    /// duplicate connections.
     fn should_initiate_connection(&self, peer_name: &str) -> bool {
         self.self_name.as_str() < peer_name
     }
 
-    /// Spawn a task to handle sync_stream messages
     fn spawn_sync_stream_handler(
         &self,
         mut incoming_stream: tonic::Streaming<StreamMessage>,
@@ -767,13 +742,11 @@ impl GossipController {
         let current_stream_batch = self.current_stream_batch.clone();
         let mesh_kv = self.mesh_kv.clone();
 
-        // Log connection lifecycle: spawn
         log::debug!(
             peer = %peer_name,
             "spawn_sync_stream_handler called — spawning handler task"
         );
 
-        // Create a span for the spawned task
         let span = tracing::info_span!(
             "sync_stream_handler",
             peer = %peer_name
@@ -782,7 +755,6 @@ impl GossipController {
         #[expect(clippy::disallowed_methods, reason = "handle is returned to caller (spawn_sync_stream_handler) and stored in sync_connections map for lifecycle tracking")]
         tokio::spawn(
             async move {
-                // Log active connection count at handler start
                 let active_connections = sync_connections.lock().await.len();
                 log::debug!(
                     peer = %peer_name,
@@ -790,8 +762,7 @@ impl GossipController {
                     "Sync stream handler started"
                 );
 
-                // This end's frame counter: every frame sent or received
-                // advances it.
+                // This end's frame counter, advanced by every frame sent or received.
                 let sequence = Arc::new(AtomicU64::new(0));
 
                 // Per-peer CRDT send watermark (per-key acked versions). The
@@ -799,7 +770,6 @@ impl GossipController {
                 let acked: Arc<RwLock<CrdtWatermark>> =
                     Arc::new(RwLock::new(CrdtWatermark::new()));
 
-                // Send initial heartbeat
                 let heartbeat =
                     build_heartbeat(sequence.fetch_add(1, Ordering::Relaxed), &self_name);
                 if tx.send(heartbeat).await.is_err() {
@@ -807,12 +777,11 @@ impl GossipController {
                     return;
                 }
 
-                // The periodic sender: the shared round every second, with
-                // this end's round metrics around it. The peer is known from
-                // the start, so every round can carry its targeted entries.
-                // It also sends a heartbeat every
-                // `STREAM_HEARTBEAT_INTERVAL`, which the acceptor answers, so
-                // an idle stream is not closed by either end's idle timeout.
+                // The periodic sender: the shared round every second, with this end's round
+                // metrics around it. The peer is known from the start, so every round can carry
+                // its targeted entries. It also sends a heartbeat every
+                // `STREAM_HEARTBEAT_INTERVAL`, which the acceptor answers, so neither end's idle
+                // timeout closes an idle stream.
                 let incremental_sender_handle = {
                     let tx_incremental = tx.clone();
                     let self_name_incremental = self_name.clone();
@@ -876,7 +845,6 @@ impl GossipController {
                     })
                 };
 
-                // Handle incoming messages
                 let peer_arc: Arc<str> = Arc::from(peer_name.as_str());
                 while let Some(msg) = next_frame(&mut incoming_stream, &peer_name).await {
                     sequence.fetch_add(1, Ordering::Relaxed);
@@ -913,12 +881,10 @@ impl GossipController {
         )
     }
 
-    /// Start a sync_stream connection to a peer
     async fn start_sync_stream_connection(&self, peer: NodeState) -> Result<()> {
         let peer_name = peer.name.clone();
         let peer_addr = peer.address.clone();
 
-        // Check if connection already exists
         {
             let connections = self.sync_connections.lock().await;
             if connections.contains_key(&peer_name) {
@@ -927,7 +893,6 @@ impl GossipController {
             }
         }
 
-        // Check if we should initiate connection (avoid duplicates)
         if !self.should_initiate_connection(&peer_name) {
             log::debug!(
                 "Skipping sync_stream to {} (peer should initiate)",
@@ -942,10 +907,9 @@ impl GossipController {
             peer_addr
         );
 
-        // The stream runs on the channel the probes keep for the peer's
-        // address, with the node's TLS identity when the mesh has one: one
-        // connection per direction of a pair, reconnected by the channel
-        // itself after a loss (see `dialer`).
+        // The stream runs on the channel the probes keep for the peer's address, with the
+        // node's TLS identity when the mesh has one: one connection per direction of a pair,
+        // reconnected by the channel itself after a loss (see `dialer`).
         let addr = peer_addr.parse::<SocketAddr>().map_err(|e| {
             anyhow::anyhow!("Invalid peer address {peer_addr} for the sync stream: {e}")
         })?;
@@ -963,7 +927,6 @@ impl GossipController {
             .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
             .send_compressed(tonic::codec::CompressionEncoding::Gzip);
 
-        // Create bidirectional stream
         let (tx, rx) = mpsc::channel::<StreamMessage>(128);
         let outgoing_stream = tokio_stream::wrappers::ReceiverStream::new(rx);
 
@@ -974,14 +937,12 @@ impl GossipController {
 
         let incoming_stream = response.into_inner();
 
-        // Spawn task to handle the bidirectional stream
         let self_name = self.self_name.clone();
         let peer_name_clone = peer_name.clone();
 
         let handle =
             self.spawn_sync_stream_handler(incoming_stream, tx, self_name, peer_name_clone);
 
-        // Store the task handle
         {
             let mut connections = self.sync_connections.lock().await;
             connections.insert(peer_name.clone(), handle);
@@ -1066,10 +1027,8 @@ impl Default for ExponentialBackoff {
     }
 }
 
-/// Per-peer reconnect state tracker with exponential backoff. Owned
-/// by the controller's `HashMap<PeerKey, RetryManager>` and only
-/// touched on the controller's task, so plain `&mut self` mutation
-/// is sufficient — no interior mutability needed.
+/// Per-peer reconnect state with exponential backoff. Owned by the controller's
+/// `HashMap<PeerKey, RetryManager>` and touched only on its task, so `&mut self` suffices.
 #[derive(Debug, Default)]
 struct RetryManager {
     backoff: ExponentialBackoff,
@@ -1079,8 +1038,6 @@ struct RetryManager {
 
 impl RetryManager {
     /// Whether enough time has elapsed since the last attempt to retry.
-    /// `attempt_count` counts *completed* attempts; the next retry's
-    /// delay slot is therefore the zero-indexed `attempt_count - 1`.
     fn should_retry(&self) -> bool {
         match self.last_attempt {
             Some(last_attempt) => last_attempt.elapsed() >= self.next_delay(),
