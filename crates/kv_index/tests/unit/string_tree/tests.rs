@@ -3077,13 +3077,10 @@ fn the_match_counts_the_input_on_every_way_a_walk_stops() {
 
 #[test]
 fn the_fused_walk_counts_whole_nodes_of_wide_characters_in_characters() {
-    // The fused walk takes a node's cached character count where the input
-    // runs through the node's whole text, and scans only a prefix that ends
-    // inside one. Nodes of two-, three- and four-byte characters, each
-    // crossed whole by an input that then ends, runs past a leaf, finds no
-    // child, or stops inside the next node: the matched count is the longest
-    // common prefix with an inserted text, in characters, and the input's
-    // count is its own. A whole node counted in bytes overstates both.
+    // Full-node matches reuse cached `char_count()` rather than rescanning.
+    // Every probe crosses a whole node with 2-, 3-, or 4-byte characters before
+    // ending, running past a leaf, missing a child, or stopping in the next
+    // node; counting a whole node in bytes overstates both character counts.
     let tree = Tree::new();
     let texts = [
         "héllo wörld",
@@ -3132,16 +3129,11 @@ fn the_fused_walk_counts_whole_nodes_of_wide_characters_in_characters() {
 
 #[test]
 fn the_fused_walk_counts_a_stop_inside_a_node_in_characters() {
-    // Where the input stops inside a node's text, the fused walk scans the
-    // shared prefix for its count. The stop is put in the first node the
-    // walk enters and in a node under a whole one: the input ends there,
-    // differs at a character's first byte, or differs inside a character of
-    // two, three or four bytes (`near` shares every byte of `wide` but the
-    // last). A lead of up to a word of ASCII moves the stop across the
-    // eight-byte edges. The matched count is the longest common prefix with
-    // an inserted text, in characters, and the input's count is its own; an
-    // empty text matches nothing. A stop counted in bytes overstates the
-    // match.
+    // Partial matches count only the shared byte prefix in `counted_prefix`.
+    // For multi-byte pairs, `near` differs from `wide` only in the last UTF-8
+    // byte so byte mismatches land mid-character; `lead` shifts stops across
+    // 8-byte word boundaries in the first node and below a full match.
+    // Counting a stop in bytes overstates `matched_char_count`.
     for (wide, near) in [('a', 'b'), ('é', 'è'), ('中', '丮'), ('😀', '😁')] {
         for lead in 0..=8 {
             let tree = Tree::new();
