@@ -1647,7 +1647,7 @@ impl ChainIndex {
                         }
                         InRun::ContinueAt(rest, at) => {
                             remaining = rest;
-                            self.store_at(
+                            let next = self.store_at(
                                 worker,
                                 run_id,
                                 &meta,
@@ -1655,7 +1655,11 @@ impl ChainIndex {
                                 remaining,
                                 blocks.len() - remaining.len(),
                                 pending,
-                            )
+                            );
+                            // The worker may have joined the run's prefix holders. Its child is
+                            // placed by now, so a split at their cap takes it as any other child.
+                            self.cap_prefix_holders(run_id, &mut meta);
+                            next
                         }
                         InRun::MoveTo(child, generation) => Ok(Some((child, generation))),
                         InRun::AtCap => Err(AtCap),
