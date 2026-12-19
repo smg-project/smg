@@ -77,8 +77,9 @@ use crate::{
         grpc::{
             common::{
                 responses::{
-                    await_stream_startup, build_sse_response, persist_response_if_needed,
-                    signal_stream_startup, stored_foreground, stream_startup_channel,
+                    await_stream_startup, background, build_sse_response,
+                    persist_response_if_needed, signal_stream_startup, stored_foreground,
+                    stream_startup_channel,
                     streaming::{
                         attach_mcp_server_label, with_issued_session, ChatChunkParts,
                         ResponseStreamEventEmitter, StreamStartupSender, ToolCallParts,
@@ -645,13 +646,9 @@ pub(super) async fn execute_tool_loop_streaming(
         {
             Ok(()) => Ok(()),
             Err(e) => {
-                if e.reported_refusal {
-                    debug!("Streaming tool loop error: {}", e.message);
-                } else {
-                    warn!("Streaming tool loop error: {}", e.message);
-                }
-                utils::send_error_sse(&tx, &e.message, "tool_loop_error").await;
-                Err(json!({ "code": "tool_loop_error", "message": e.message }))
+                warn!("Streaming tool loop error: {}", e);
+                utils::send_error_sse(&tx, &e, "tool_loop_error").await;
+                Err(json!({ "code": "tool_loop_error", "message": e }))
             }
         }
     };
@@ -844,20 +841,6 @@ impl Turns {
     }
 }
 
-struct ToolLoopError {
-    message: String,
-    reported_refusal: bool,
-}
-
-impl From<String> for ToolLoopError {
-    fn from(message: String) -> Self {
-        Self {
-            message,
-            reported_refusal: false,
-        }
-    }
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "the streamed loop needs the request state, the channel, the startup barrier and the entry stamp"
@@ -871,7 +854,7 @@ async fn execute_tool_loop_streaming_internal(
     tx: SseSender,
     mut startup: Option<StreamStartupSender>,
     entered: Option<RequestStarted>,
-) -> Result<(), ToolLoopError> {
+) -> Result<(), String> {
     let mut state = ToolLoopState::default();
     let max_tool_calls = original_request.max_tool_calls.map(|n| n as usize);
 
@@ -951,7 +934,7 @@ async fn execute_tool_loop_streaming_internal(
                     let _ = signal_stream_startup(&mut startup, Err(response));
                     return Ok(());
                 }
-                return Err(message.into());
+                return Err(message);
             }
         };
 
@@ -985,13 +968,18 @@ async fn execute_tool_loop_streaming_internal(
             if startup_pending {
                 return Ok(());
             }
-            return Err(ToolLoopError {
-                message: format!(
-                    "Pipeline execution failed with status {}",
+            if response.extensions().get::<ReportedRefusal>().is_some() {
+                debug!(
+                    "Streaming tool loop error: Pipeline execution failed with status {}",
                     response.status()
-                ),
-                reported_refusal: response.extensions().get::<ReportedRefusal>().is_some(),
-            });
+                );
+            } else {
+                warn!(
+                    "Streaming tool loop error: Pipeline execution failed with status {}",
+                    response.status()
+                );
+            }
+            break Turns::Failed(background::error_object(response).await);
         }
 
         // Until this generation reports a finish, never reuse the previous turn's finish reason.
@@ -1102,8 +1090,7 @@ async fn execute_tool_loop_streaming_internal(
                 ctx.request_context.clone(),
                 &tx,
             )
-            .await
-            .map_err(ToolLoopError::from);
+            .await;
         }
     };
     let terminal_usage = state.usage.as_ref().map(|usage| json!(usage));
