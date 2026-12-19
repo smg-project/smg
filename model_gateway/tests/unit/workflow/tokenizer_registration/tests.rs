@@ -1,5 +1,5 @@
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc,
 };
 
@@ -509,31 +509,62 @@ async fn a_failed_fetch_names_its_first_failure_alone() {
     assert!(!error.contains("grpc://127.0.0.1:9 (runtime"), "{error}");
 }
 
-/// A worker whose `GetTokenizer` call never answers: the call ends at its 120 s timeout.
-const STALLED: (u64, bool) = (120, false);
+/// A download or a parse: the seconds it takes, and whether it ends well.
+type Timed = (u64, bool);
 
-/// `first_success` over workers that each answer after their seconds, well (`true`) or not.
-/// Gives the result (the worker that answered well), the seconds it took, and the second
-/// each worker was asked.
-async fn hedged(answers: &[(u64, bool)]) -> (Result<usize, String>, u64, Vec<u64>) {
+/// A worker whose `GetTokenizer` call never answers: the call ends at its 120 s timeout.
+const STALLED: Timed = (120, false);
+
+/// A bundle that parses at once.
+const PARSES: Timed = (0, true);
+
+/// `first_success` over workers given as a download and the parse of its bundle. Gives the
+/// result (the worker whose bundle parsed), the seconds it took, and three lists of seconds:
+/// when each worker was asked, when each bundle arrived, and when each parse began.
+async fn raced(workers: &[(Timed, Timed)]) -> (Result<usize, String>, u64, [Vec<u64>; 3]) {
     let began = tokio::time::Instant::now();
-    let asked = std::sync::Mutex::new(Vec::new());
-    let workers: Vec<usize> = (0..answers.len()).collect();
-    let result = first_success("m", &workers, |&worker| {
-        asked.lock().unwrap().push(began.elapsed().as_secs());
-        let (after, well) = answers[worker];
-        async move {
-            tokio::time::sleep(Duration::from_secs(after)).await;
-            well.then_some(worker)
-                .ok_or_else(|| format!("worker {worker}"))
-        }
-    })
+    let seconds = std::sync::Mutex::new([vec![], vec![], vec![]]);
+    let note = |list: usize| seconds.lock().unwrap()[list].push(began.elapsed().as_secs());
+    let (note, ordinals) = (&note, (0..workers.len()).collect::<Vec<_>>());
+    let result = first_success(
+        "m",
+        &ordinals,
+        |&worker| {
+            note(0);
+            let ((after, arrives), _) = workers[worker];
+            async move {
+                tokio::time::sleep(Duration::from_secs(after)).await;
+                if !arrives {
+                    return Err(format!("worker {worker}"));
+                }
+                note(1);
+                Ok(worker)
+            }
+        },
+        |_, worker: usize| async move {
+            note(2);
+            let (_, (takes, parses)) = workers[worker];
+            tokio::time::sleep(Duration::from_secs(takes)).await;
+            parses
+                .then_some(worker)
+                .ok_or_else(|| format!("bundle {worker}"))
+        },
+    )
     .await;
     (
         result,
         began.elapsed().as_secs(),
-        asked.into_inner().unwrap(),
+        seconds.into_inner().unwrap(),
     )
+}
+
+/// [`raced`] over workers that each answer after their seconds, well (`true`) or not, where a
+/// bundle parses at once. Gives the result, the seconds it took, and the second each worker
+/// was asked.
+async fn hedged(answers: &[(u64, bool)]) -> (Result<usize, String>, u64, Vec<u64>) {
+    let workers: Vec<_> = answers.iter().map(|&download| (download, PARSES)).collect();
+    let (result, took, [asked, ..]) = raced(&workers).await;
+    (result, took, asked)
 }
 
 /// In sequence the second worker is asked at 120 s and answers at 130 s.
@@ -581,6 +612,53 @@ async fn no_more_than_three_workers_run_at_once() {
     assert_eq!((result, took), (Err("worker 0".to_string()), 375));
 }
 
+/// The delay covers the download alone: while a bundle is in hand, no further worker is asked.
+/// The first worker's bundle arrives at 16 s and takes 40 s to parse. The delay of the second
+/// worker, asked at 15 s, runs out at 30 s, and the third worker is still not asked.
+#[tokio::test(start_paused = true)]
+async fn a_bundle_in_hand_has_no_further_worker_asked() {
+    let workers = [
+        ((16, true), (40, true)),
+        (STALLED, PARSES),
+        (STALLED, PARSES),
+    ];
+    let (result, took, [asked, ..]) = raced(&workers).await;
+    assert_eq!((result, took, asked), (Ok(0), 56, vec![0, 15]));
+}
+
+/// A bundle that fails to parse is its worker's failure: the second worker's fails at 15 s,
+/// and the third worker is asked then, not at 30 s.
+#[tokio::test(start_paused = true)]
+async fn a_bundle_that_fails_to_parse_has_the_next_worker_asked_at_once() {
+    let workers = [
+        (STALLED, PARSES),
+        ((0, true), (0, false)),
+        ((10, true), PARSES),
+    ];
+    let (result, took, [asked, ..]) = raced(&workers).await;
+    assert_eq!((result, took, asked), (Ok(2), 25, vec![0, 15, 15]));
+}
+
+/// Bundles are parsed one at a time, in the order they arrive. The second bundle arrives at
+/// 20 s, while the first is parsed: its own parse begins when that one has failed, at 26 s.
+#[tokio::test(start_paused = true)]
+async fn a_bundle_that_fails_to_parse_gives_way_to_the_next_that_arrived() {
+    let workers = [((16, true), (10, false)), ((5, true), (1, true))];
+    let (result, took, seconds) = raced(&workers).await;
+    assert_eq!((result, took), (Ok(1), 27));
+    assert_eq!(seconds, [vec![0, 15], vec![16, 20], vec![16, 26]]);
+}
+
+/// The first bundle that parses ends the fetch: a bundle that arrived behind it is dropped
+/// as it is, so no parse runs on behind the tokenizer returned.
+#[tokio::test(start_paused = true)]
+async fn a_bundle_behind_the_one_that_parses_is_never_parsed() {
+    let workers = [((16, true), (10, true)), ((5, true), (1, true))];
+    let (result, took, seconds) = raced(&workers).await;
+    assert_eq!((result, took), (Ok(0), 26));
+    assert_eq!(seconds, [vec![0, 15], vec![16, 20], vec![16]]);
+}
+
 /// The bundle that registers the tokenizer registers its multimodal configuration too,
 /// under the tokenizer's ID.
 #[tokio::test]
@@ -620,59 +698,59 @@ async fn a_workers_bundle_registers_its_multimodal_configuration_under_the_token
     assert!(app_context.multimodal_config_registry.get("m").is_none());
 }
 
-/// A worker's bundle of a tokenizer with `vocabulary` tokens, whose `config.json` names
-/// that count.
-fn bundle_naming_its_vocabulary(vocabulary: usize) -> StreamBundle {
-    let vocab: serde_json::Map<_, _> = (0..vocabulary)
-        .map(|id| (format!("t{id}"), id.into()))
-        .collect();
-    bundle_of([
-        (
+/// A bundle that does not parse registers nothing and gives way: the first worker's bundle
+/// carries a multimodal configuration beside a tokenizer file that does not load, the second
+/// worker's a tokenizer alone. The second worker's tokenizer is returned, and no
+/// configuration is registered.
+#[tokio::test]
+async fn a_bundle_that_does_not_parse_registers_nothing_and_gives_way_to_the_next_worker() {
+    let dir = test_support::tokenizer_dir();
+    let bundles = [
+        bundle_of([
+            ("tokenizer.json", "not a tokenizer".to_string()),
+            (
+                "config.json",
+                r#"{"model_type": "of-the-bundle-that-does-not-parse"}"#.to_string(),
+            ),
+        ]),
+        bundle_of([(
             "tokenizer.json",
-            serde_json::json!({
-                "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
-                "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
-                "post_processor": null, "decoder": null,
-                "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "t0"}
-            })
-            .to_string(),
-        ),
-        (
-            "config.json",
-            serde_json::json!({"vocab_size": vocabulary}).to_string(),
-        ),
-    ])
-}
+            std::fs::read_to_string(dir.path().join("tokenizer.json")).unwrap(),
+        )]),
+    ];
+    let calls = Arc::new(AtomicUsize::new(0));
+    let workers = WorkerRegistry::new();
+    let mut servers = Vec::new();
+    // The ready worker is asked before the pending one.
+    for (bundle, status) in bundles
+        .into_iter()
+        .zip([WorkerStatus::Ready, WorkerStatus::Pending])
+    {
+        let (addr, server) =
+            spawn_tokenizer_engine(Arc::clone(&calls), Some(Arc::new(bundle)), None).await;
+        servers.push(server);
+        let worker = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .status(status)
+            .build();
+        workers.register(Arc::new(worker)).unwrap();
+    }
+    let app_context = app_context(workers);
 
-/// Two workers deliver different bundles at the same second, and both are parsed at once.
-/// The tokenizer of the smaller bundle is returned while the larger one still parses. When
-/// that parse has ended too, the configuration registered is the returned tokenizer's own.
-#[tokio::test(start_paused = true)]
-async fn a_bundle_parsed_behind_the_winner_leaves_the_winners_configuration() {
-    let workers = ["grpc://127.0.0.1:9", "grpc://127.0.0.1:11"]
-        .map(|url| Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>);
-    let app_context = app_context(WorkerRegistry::new());
-    let began = tokio::time::Instant::now();
-    let asked = std::sync::Mutex::new(Vec::new());
+    let tokenizer = fetch_tokenizer_from_worker(&app_context, "t", "m", None)
+        .await
+        .expect("the second worker serves its tokenizer");
+    for server in servers {
+        server.abort();
+    }
 
-    // The second worker is asked at 15 s and answers in 1 s: both bundles arrive at 16 s.
-    let tokenizer = fetch_tokenizer_among(&app_context, "t", "m", None, &workers, |worker| {
-        asked.lock().unwrap().push(began.elapsed().as_secs());
-        let first = Arc::ptr_eq(worker, &workers[0]);
-        let bundle = bundle_naming_its_vocabulary(if first { 100_000 } else { 10_000 });
-        async move {
-            tokio::time::sleep(Duration::from_secs(if first { 16 } else { 1 })).await;
-            Ok(bundle)
-        }
-    })
-    .await
-    .expect("a worker serves its tokenizer");
-    assert_eq!(asked.into_inner().unwrap(), [0, 15]);
-
-    // A paused clock moves on only when no job is left on the pool: both parses have ended.
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let registered = app_context.multimodal_config_registry.get("t").unwrap();
-    assert_eq!(registered.config["vocab_size"], tokenizer.vocab_size());
+    assert_eq!(tokenizer.token_to_id("hello"), Some(0));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(app_context.multimodal_config_registry.get("t").is_none());
 }
 
 /// A request for the tokenizer of `source` under `name`, nothing set
@@ -780,7 +858,9 @@ async fn a_load_from_a_workers_bundle_parses_off_the_runtime_thread() {
     load_tokenizer_from_bundle(&bundle, None, false).unwrap();
     assert!(lines.swap(0, Ordering::SeqCst) > 0);
 
-    parse_bundle(&app_context, bundle, None).await.unwrap();
+    install_bundle(&app_context, "t", "m", bundle, None)
+        .await
+        .unwrap();
     assert_eq!(lines.load(Ordering::SeqCst), 0);
 }
 
@@ -823,90 +903,35 @@ async fn a_deepseek_v41_checkpoint_with_a_chat_template_loads_with_its_encoder()
 #[tokio::test]
 #[should_panic(expected = "the load panicked")]
 async fn a_load_that_panics_on_the_pool_unwinds_its_step() {
-    static PLACES: Semaphore = Semaphore::const_new(1);
-    on_the_pool(&PLACES, || panic!("the load panicked")).await;
+    on_the_pool(|| panic!("the load panicked")).await;
 }
 
-/// A runtime whose blocking pool has one thread: the pool runs its jobs one at a time, in
-/// the order it got them.
-fn runtime_with_one_pool_thread() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
-        .max_blocking_threads(1)
-        .build()
-        .unwrap()
-}
-
-/// Waits until the one-thread pool has ended or dropped every job it got before this call.
-async fn the_pool_has_caught_up() {
-    tokio::task::spawn_blocking(|| ()).await.unwrap();
-}
-
-/// A job that says when it has begun and then runs until it is told to end.
-fn job_held_open() -> (
-    impl FnOnce() + Send + 'static,
-    oneshot::Receiver<()>,
-    mpsc::Sender<()>,
-) {
-    let (began, has_begun) = oneshot::channel();
-    let (end, ends) = mpsc::channel::<()>();
-    let job = move || {
-        let _ = began.send(());
-        let _ = ends.recv();
-    };
-    (job, has_begun, end)
-}
-
-/// A job whose caller is dropped while it runs holds its place until it ends: a parse left
-/// behind by a dropped attempt still counts against the bound.
-#[test]
-fn a_job_whose_caller_is_dropped_holds_its_place_until_it_ends() {
-    static PLACES: Semaphore = Semaphore::const_new(1);
-    runtime_with_one_pool_thread().block_on(async {
-        let (job, has_begun, end) = job_held_open();
-        let mut caller = Box::pin(on_the_pool(&PLACES, job));
-        assert!(futures::poll!(&mut caller).is_pending());
-        has_begun.await.unwrap();
-
-        drop(caller);
-        assert_eq!(
-            PLACES.available_permits(),
-            0,
-            "the running job holds its place"
-        );
-
-        end.send(()).unwrap();
-        the_pool_has_caught_up().await;
-        assert_eq!(
-            PLACES.available_permits(),
-            1,
-            "the ended job gave its place back"
-        );
-    });
-}
-
-/// A job the pool has not begun when its caller is dropped never runs, and gives its place
-/// back when the pool reaches it.
+/// A job the pool has not begun when its caller is dropped never runs. The pool has one
+/// thread here, and another job holds it until the caller is gone.
 #[test]
 fn a_job_still_queued_when_its_caller_is_dropped_never_runs() {
-    static PLACES: Semaphore = Semaphore::const_new(1);
     static RAN: AtomicBool = AtomicBool::new(false);
-    runtime_with_one_pool_thread().block_on(async {
-        let (holds_the_thread, has_begun, end) = job_held_open();
-        tokio::task::spawn_blocking(holds_the_thread);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (began, has_begun) = oneshot::channel();
+        let (end, ends) = mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || {
+            let _ = began.send(());
+            let _ = ends.recv();
+        });
         has_begun.await.unwrap();
 
-        let mut caller = Box::pin(on_the_pool(&PLACES, || RAN.store(true, Ordering::SeqCst)));
+        let mut caller = Box::pin(on_the_pool(|| RAN.store(true, Ordering::SeqCst)));
         assert!(futures::poll!(&mut caller).is_pending());
         drop(caller);
 
         end.send(()).unwrap();
-        the_pool_has_caught_up().await;
+        // The thread reaches this job when it has ended the first and dropped the second.
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
         assert!(!RAN.load(Ordering::SeqCst), "the queued job never runs");
-        assert_eq!(
-            PLACES.available_permits(),
-            1,
-            "the dropped job gave its place back"
-        );
     });
 }
 
