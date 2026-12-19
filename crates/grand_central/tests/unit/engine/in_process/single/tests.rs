@@ -165,6 +165,15 @@ pub(crate) enum Also {
 /// page of sixteen tokens, and the host's tree. `also` is what the
 /// document holds beyond the preset.
 pub(crate) fn lent(name: &str, also: Also) -> (InProcess, Arc<TokenTree>) {
+    lent_with(name, also, |_| {})
+}
+
+/// Like [`lent`], applying `tune` to the preset document before validation.
+pub(crate) fn lent_with(
+    name: &str,
+    also: Also,
+    tune: impl FnOnce(&mut PolicySpec),
+) -> (InProcess, Arc<TokenTree>) {
     let mut document = PolicySpec::preset(name).expect("a built-in preset");
     document.generation = 1;
     let live = document.bindings[0]
@@ -191,6 +200,7 @@ pub(crate) fn lent(name: &str, also: Also) -> (InProcess, Arc<TokenTree>) {
                 .push(serde_json::from_str(cost).expect("a scorer"));
         }
     }
+    tune(&mut document);
     let spec = AppliedSpec::validate(&document).expect("the document validates");
     lending(spec)
 }
@@ -1282,17 +1292,19 @@ fn a_request_its_sessions_rule_places_alone_is_recorded_by_the_rules_word() {
 /// A conversation whose host lends its token tree and names its entry
 /// there goes back to its worker however long it grows, whatever a
 /// turn's seed: the tree matches the whole prompt. The record of hashed
-/// prefixes holds a prompt's first 256 blocks, under the share a match
-/// needs once the prompt is past 13,653 tokens. The host is asked for
-/// the entry once a decision, and a worker its host took out of the tree
-/// holds no prompt. A binding that names a shadow is answered the same:
-/// its live decision is made inside the tree as well. So is a request
-/// whose profile reads a named signal: the copy that carries its list's
-/// signal cells is decided inside the tree too.
+/// prefixes holds a prompt's first `view.max_block_hashes` blocks (pinned
+/// to 256 here so 1,000 blocks already fall below the 30% match share).
+/// The host is asked for the entry once a decision, and a worker its host
+/// took out of the tree holds no prompt. A binding that names a shadow is
+/// answered the same: its live decision is made inside the tree as well.
+/// So is a request whose profile reads a named signal: the copy that
+/// carries its list's signal cells is decided inside the tree too.
 #[test]
 fn a_long_conversation_goes_back_to_its_worker_by_the_token_tree() {
     for also in [Also::Nothing, Also::Shadow, Also::Signal] {
-        let (engine, tree) = lent("cache_aware", also);
+        let (engine, tree) = lent_with("cache_aware", also, |doc| {
+            doc.view.max_block_hashes = 256;
+        });
         let list = pool(8);
         let members = PublishedList::new(Arc::clone(&list));
         let sent = |tokens: &[u32], seed: u64| {
@@ -2464,6 +2476,7 @@ fn two_holders_of_a_head_under_a_hash_index_are_told_apart_by_wait_under_any_dec
 fn a_long_conversation_of_text_goes_back_to_its_worker_by_the_string_tree() {
     let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
     document.generation = 1;
+    document.view.max_block_hashes = 256;
     let spec = AppliedSpec::validate(&document).expect("the document validates");
     let (engine, tree) = lending_text(spec);
     let list = pool(8);
@@ -2483,7 +2496,7 @@ fn a_long_conversation_of_text_goes_back_to_its_worker_by_the_string_tree() {
         let pick = decided.decision.pick().expect("a pick");
         pick.targets.first().expect("a target").position
     };
-    // A thousand windows of text, past what a host hashes of a prompt.
+    // A thousand windows of text, past the 256-block cap pinned above.
     let mut said = "a system prompt of some length. ".repeat(2_000);
     let first = sent(&said, 0);
     for turn in 1..32_u64 {

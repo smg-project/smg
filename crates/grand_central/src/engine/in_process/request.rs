@@ -19,9 +19,11 @@ use crate::{
         decision::{LiftedVeto, LimitAmount},
         decision_engine::{Plain, TextKey, TokenKey},
         demands::Demands,
-        framework::EncodeItems,
+        framework::{EncodeItems, MatchedTaker, SingleTakers},
         prompt_hashes::{prompt_bytes_of, prompt_tokens_of, HashSeeds},
-        view::{Header, Identity, MediaCounts, Phase, RequestFacts, WireModes, WorkerId},
+        view::{
+            tokens_or_text, Header, Identity, MediaCounts, Phase, RequestFacts, WireModes, WorkerId,
+        },
     },
     policies::consistent_hashing::LentRing,
 };
@@ -95,6 +97,38 @@ impl<'a> SourceRead<'a> for ByKeptName<'a> {
     }
 }
 
+/// Reads view headers from a `ShownHeaders` snapshot, falling back to `ByKeptName` for others.
+pub(super) struct ShownRead<'r, 'a>(
+    pub(super) &'r AppliedSpec,
+    pub(super) Option<&'r ShownHeaders<'a>>,
+    pub(super) ByKeptName<'a>,
+);
+
+impl<'a> ShownRead<'_, 'a> {
+    #[inline]
+    fn shown(&self, name: &str) -> Option<Option<&'a [u8]>> {
+        let shown = self.1?;
+        let at = u8::try_from(self.0.view_headers().position(|n| n == name)?).ok()?;
+        let found = shown.as_slice().iter().find(|h| h.name == at);
+        Some(found.map(|h| h.value.as_bytes()).or_else(|| {
+            ((shown.1[(at >> 6) as usize] & (1 << (at & 63))) != 0).then_some(&[0xFF][..])
+        }))
+    }
+}
+
+impl<'a> SourceRead<'a> for ShownRead<'_, 'a> {
+    #[inline]
+    fn by_name(&self, name: &str) -> Option<&'a [u8]> {
+        self.shown(name).unwrap_or_else(|| self.2.by_name(name))
+    }
+
+    #[inline]
+    fn by_parsed(&self, name: &http::HeaderName) -> Option<&'a [u8]> {
+        self.shown(name.as_str())
+            .unwrap_or_else(|| self.2.by_parsed(name))
+    }
+}
+
 /// A view lists real headers only, so it needs no issued-id lookup.
 impl<'a> SourceRead<'a> for &'a dyn HeaderRead {
     fn by_name(&self, name: &str) -> Option<&'a [u8]> {
@@ -107,22 +141,30 @@ impl<'a> SourceRead<'a> for &'a dyn HeaderRead {
 }
 
 /// Index headers by position in the view (at most 256). Use `own` first,
-/// falling back to the request header only if its value is UTF-8.
+/// falling back to the request header only if its value is UTF-8; non-UTF-8
+/// presence is tracked in the bitset so [`ShownRead`] distinguishes invalid
+/// UTF-8 from absence.
 #[inline]
 pub(super) fn shown<'a>(
     spec: &AppliedSpec,
     read: &'a dyn HeaderRead,
     own: impl Fn(&str) -> Option<&'a str>,
 ) -> ShownHeaders<'a> {
+    let mut bad = [0u64; 4];
     let stated = |((name, kept), at): ((&str, &KeptName), u8)| {
         let value = match own(name) {
             Some(text) => text,
-            None => std::str::from_utf8(kept.read(name, &read)?).ok()?,
+            None => std::str::from_utf8(kept.read(name, &read)?)
+                .ok()
+                .or_else(|| {
+                    bad[usize::from(at >> 6)] |= 1 << (at & 63);
+                    None
+                })?,
         };
         Some(Header { name: at, value })
     };
     let listed = spec.view_headers_kept().zip(0..=u8::MAX);
-    listed.filter_map(stated).collect()
+    ShownHeaders(listed.filter_map(stated).collect(), bad)
 }
 
 const HEADERS_KEPT_INLINE: usize = 4;
@@ -130,7 +172,10 @@ const HEADERS_KEPT_INLINE: usize = 4;
 /// Keep view order. A spill moves all headers to the heap, with room for
 /// twice [`HEADERS_KEPT_INLINE`] in the first allocation.
 #[derive(Debug)]
-pub(super) enum ShownHeaders<'a> {
+pub(super) struct ShownHeaders<'a>(ShownList<'a>, [u64; 4]);
+
+#[derive(Debug)]
+enum ShownList<'a> {
     Inline {
         len: usize,
         headers: [Header<'a>; HEADERS_KEPT_INLINE],
@@ -140,14 +185,14 @@ pub(super) enum ShownHeaders<'a> {
 
 impl<'a> ShownHeaders<'a> {
     pub(super) fn as_slice(&self) -> &[Header<'a>] {
-        match self {
-            Self::Inline { len, headers } => &headers[..*len],
-            Self::Spilled(headers) => headers,
+        match &self.0 {
+            ShownList::Inline { len, headers } => &headers[..*len],
+            ShownList::Spilled(headers) => headers,
         }
     }
 }
 
-impl<'a> FromIterator<Header<'a>> for ShownHeaders<'a> {
+impl<'a> FromIterator<Header<'a>> for ShownList<'a> {
     fn from_iter<I: IntoIterator<Item = Header<'a>>>(found: I) -> Self {
         let mut found = found.into_iter();
         let mut headers = [Header::default(); HEADERS_KEPT_INLINE];
@@ -598,6 +643,22 @@ impl PlaceRequest<'_> {
         spec.engine()
             .asked_and_cut_band(tenant, self.priority, &self.headers)
     }
+
+    #[inline]
+    pub(super) fn match_single(
+        &self,
+        spec: &AppliedSpec,
+        takers: &SingleTakers,
+        headers: &[Header<'_>],
+    ) -> (Option<MatchedTaker>, usize) {
+        let (tokens, text) = (self.prompt.tokens, self.prompt.text);
+        let size = || tokens_or_text(prompt_tokens_of(tokens), prompt_bytes_of(tokens, text));
+        let band = || {
+            spec.engine()
+                .cut_band(tenant_of(self), self.stated_band(spec))
+        };
+        takers.find(size, band, || tenant_of(self), headers)
+    }
 }
 
 /// A lookup using these facts must agree with the made request. Measure prompt
@@ -605,8 +666,8 @@ impl PlaceRequest<'_> {
 /// are needed for that size.
 ///
 /// [`super::made::Made::matched`] adds view headers and, for uncached-token estimates,
-/// inputs from the hashed prompt. Early draws and picks relying on these facts
-/// alone require a view without headers and a spec without estimate matches.
+/// inputs from the hashed prompt. Early draws and picks require a spec without estimate
+/// matches; models whose bindings read view headers attach them on demand.
 /// When priorities apply and no call made a band, substitute [`PlaceRequest::stated_band`].
 /// Binding lookup applies the tenant cap.
 #[inline]

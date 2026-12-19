@@ -1968,6 +1968,166 @@ fn test_remove_workers_from_model_does_not_mutate_other_models() {
 }
 
 #[test]
+fn clear_worker_cache_purges_trees_and_hash_placements_without_dropping_load_tally() {
+    let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+        eviction_interval_secs: 0,
+        block_size: 16,
+        cache_boundaries: vec![16],
+        ..Default::default()
+    });
+    let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+    let model = normalize_model_key(workers[0].model_id());
+    let tokens_a: Vec<u32> = (0..32).collect();
+    let tokens_b: Vec<u32> = (1000..1032).collect();
+
+    policy.select_worker(
+        &workers[..1],
+        &SelectWorkerInfo {
+            tokens: Some(&tokens_a),
+            ..Default::default()
+        },
+    );
+    policy.select_worker(
+        &workers[..1],
+        &SelectWorkerInfo {
+            request_text: Some("flushed worker text"),
+            ..Default::default()
+        },
+    );
+    policy.select_worker(
+        &workers[1..],
+        &SelectWorkerInfo {
+            tokens: Some(&tokens_b),
+            ..Default::default()
+        },
+    );
+    policy.select_worker(
+        &workers[1..],
+        &SelectWorkerInfo {
+            request_text: Some("kept worker text"),
+            ..Default::default()
+        },
+    );
+    policy.record_placement(
+        model,
+        None,
+        &tokens_a,
+        &[16],
+        workers[0].url(),
+        Instant::now(),
+    );
+    policy.record_placement(
+        model,
+        None,
+        &tokens_b,
+        &[16],
+        workers[1].url(),
+        Instant::now(),
+    );
+    let w1_tally_before = policy.load_scorer.load_state_for_test(workers[0].url());
+    assert!(w1_tally_before.2 > 0, "precondition: dispatch credited");
+
+    policy.clear_worker_cache(workers[0].url());
+
+    let string_tree = policy.trees.string_tree(model).unwrap();
+    let token_tree = policy.trees.token_tree(model).unwrap();
+    assert!(!string_tree
+        .get_tenant_char_count()
+        .contains_key(workers[0].url()));
+    assert!(string_tree
+        .get_tenant_char_count()
+        .contains_key(workers[1].url()));
+    assert!(!token_tree
+        .get_tenant_token_counts()
+        .contains_key(workers[0].url()));
+    assert!(token_tree
+        .get_tenant_token_counts()
+        .contains_key(workers[1].url()));
+    let placements = policy.placement_index.get(model).unwrap();
+    assert_eq!(placements.len(), 1);
+    assert!(placements.iter().all(|entry| entry
+        .value()
+        .iter()
+        .all(|h| h.worker_url == workers[1].url())));
+    assert_eq!(
+        policy.load_scorer.load_state_for_test(workers[0].url()),
+        w1_tally_before,
+        "flush must preserve load-scorer tallies for live workers"
+    );
+}
+
+#[test]
+fn clear_worker_cache_drops_optimistic_predictions_without_dropping_bookings_or_load() {
+    let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+        eviction_interval_secs: 0,
+        block_size: 4,
+        selection_accounting_ttl_ms: 60_000,
+        balance_abs_threshold: 32,
+        ..Default::default()
+    });
+    let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+    policy.init_workers(&workers);
+    // Keep the event index non-empty via w2 so selection stays on the event path.
+    let monitor = Arc::new(KvEventMonitor::new());
+    let indexer = setup_indexer_with_blocks("http://w2:8000", &[&[90, 91, 92, 93]]);
+    monitor.indexers.insert("unknown".to_string(), indexer);
+    policy.set_kv_event_monitor(Some(monitor));
+    let accounting = policy.accounting.as_ref().expect("accounting enabled");
+
+    let tokens_w1 = [1, 2, 3, 4, 5, 6, 7, 8];
+    let tokens_w2 = [11, 12, 13, 14, 15, 16, 17, 18];
+    assert_eq!(route_tokens(&policy, &workers[..1], &tokens_w1), 0);
+    assert_eq!(route_tokens(&policy, &workers[1..], &tokens_w2), 0);
+
+    let hashes_w1: Vec<u64> = request_prefix_hashes(&compute_request_content_hashes(&tokens_w1, 4))
+        .into_iter()
+        .map(|hash| hash.0)
+        .collect();
+    let hashes_w2: Vec<u64> = request_prefix_hashes(&compute_request_content_hashes(&tokens_w2, 4))
+        .into_iter()
+        .map(|hash| hash.0)
+        .collect();
+
+    // Mild load under the spill gate: stale prediction overrides zero KV overlap on w1.
+    workers[0].increment_load();
+    workers[0].increment_load();
+    assert_eq!(
+        route_tokens(&policy, &workers, &tokens_w1),
+        0,
+        "precondition: unexpired prediction steers to loaded w1"
+    );
+    let w1_booked_before = accounting.pending_prefill_tokens(workers[0].url());
+    let w1_tally_before = policy.load_scorer.load_state_for_test(workers[0].url());
+    assert!(w1_booked_before > 0, "precondition: prefill booked");
+    assert!(w1_tally_before.2 > 0, "precondition: dispatch credited");
+
+    policy.clear_worker_cache(workers[0].url());
+
+    assert!(
+        accounting.predicted_overlaps(&hashes_w1).is_empty(),
+        "flushed worker's optimistic predictions must be cleared"
+    );
+    assert_eq!(
+        accounting.pending_prefill_tokens(workers[0].url()),
+        w1_booked_before,
+        "flush must preserve in-flight prefill bookings"
+    );
+    assert_eq!(
+        policy.load_scorer.load_state_for_test(workers[0].url()),
+        w1_tally_before,
+        "flush must preserve load-scorer tallies"
+    );
+    let kept = accounting.predicted_overlaps(&hashes_w2);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(&*kept[0].0, workers[1].url());
+    assert_eq!(
+        route_tokens(&policy, &workers, &tokens_w1),
+        1,
+        "post-flush request must not prefer loaded w1 via stale prediction"
+    );
+}
+
+#[test]
 fn test_apply_known_remote_insert_round_trip() {
     // Seed both kinds via `apply_repair_page` (the cold-start path,
     // which inserts every path with its hash), then verify

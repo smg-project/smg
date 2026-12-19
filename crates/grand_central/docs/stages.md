@@ -160,7 +160,7 @@ A fraction's range includes its ends unless its line says otherwise.
 
 A host can state a rule with a request: which workers the request may be sent to.
 Six scorers compare a worker with the others they are handed.
-`prefix-affinity` and `warmup-slice` read the mean of the requests in flight at their spill gate, and `consistent-hash` for its bound where it sets `bounded_load`.
+`prefix-affinity` and `consistent-hash` (under `bounded_load`) read the mean requests in flight, and `warmup-slice` reads the fewest requests in flight.
 `least-load`, `resident-work` and `least-cost` cost a worker with no report over the least cost among the workers that report.
 `least-cost` does so where its `unreported` says `over-least`, and it ties the workers within its `margin` of the least cost.
 
@@ -214,6 +214,8 @@ The two are drawn among every worker the filters keep, so one of them can be a w
 
 `default_throughput` is always used for `single` and `decode` workers, whose reports do not contribute to the peer mean.
 Other roles without a live rate drain at the eligible compared peers' mean rate, falling back to `default_throughput` when none reports one.
+On `single` workers, each reported running request, and each in-flight request when unreported beside reporting peers, counts at a quarter of `mean_prefill_tokens`.
+Queued requests of unknown size, unsized sends, unaccounted in-flight requests and the other roles count all of `mean_prefill_tokens`.
 
 ### `prefix-affinity`
 
@@ -395,16 +397,13 @@ The classic policy draws from a generator of its thread, so its picks do not rep
 
 - It can divert shallow hits to refill a thin cache.
 
-- It favors a warming worker on a miss only while that worker is under the profile's spill gate.
-
-- The gate is the `spill.rel` and `spill.abs` of the profile's `prefix-affinity` entries: the defaults for a bare name.
-
-- Beside a `warmup-slice` those entries write the same two limits, or the document is refused.
+- It favors a warming worker on a miss only while no eligible peer has fewer requests in flight.
+  The classic policy holds a warming worker to the spill gate instead.
 
 | Parameter | Default | Meaning |
 |---|---|---|
 | `secs` | 60 | The age rule. Zero switches it off. |
-| `share` | 0.25 | The share of the misses, 0 to 1. |
+| `share` | 0.25 | The share of eligible misses, 0 to 1. |
 | `blocks` | 1024 | The growth rule. |
 | `thin_ratio` | 0.5 | A share of the median index size, 0 to 1. Zero switches the thin-cache rule off. |
 | `divert_every` | 8 | At most one hit in this many is diverted to a thin worker. Zero switches the diversion off. |
@@ -550,7 +549,7 @@ These rules hold for the reports:
 
 - A `least-cost` that names a `sent.` term asks the host for load reports even where no term reads one, because a report ends sends.
 
-- A profile that sets `sent_ttl_ms` needs a stage that reads sends, and a `least-cost` with a `sent.` term is one.
+- A profile that sets `sent_ttl_ms` needs a stage or bound admission load limit that reads sends, and a `least-cost` with a `sent.` term is one.
 
 **A worker that lacks a value.**
 With `unreported: { over-least: { request_cost: 13 } }`, a row missing a named value costs 13 for each request in flight above the least reported cost.
@@ -698,7 +697,8 @@ The gateway's `--selection-temperature` is therefore written on [`prefix-affinit
 
 ### `best` with a sample
 
-- The sampled path needs a host that names prefix holders and warming rows, and stages that can work on a draw.
+- The sampled path needs stages that can work on a draw.
+  When a stage reads affinity, it also needs a host that names prefix holders and warming rows.
 
 - A scorer works on a draw when it scores each drawn row from that row alone.
   These do: `least-load`, `least-requests`, `fewest-sessions`, `resident-work`, `least-cost` and `kv-pressure`.
@@ -729,7 +729,7 @@ The gateway's `--selection-temperature` is therefore written on [`prefix-affinit
 
 - The named lists join the draw.
 
-- Small pools, an empty draw, a missing named view, or stages that need the whole pool use the full path.
+- Small pools, an empty draw, a missing named view for an affinity profile, or stages that need the whole pool use the full path.
 
 Two more rules hold for scores:
 

@@ -98,14 +98,14 @@ fn a_limit_by_kind_charges_corrects_and_names_its_kinds() {
     }
     assert!(!page.contains(r#"amount="requests""#), "{page}");
     assert!(!page.contains(r#"amount="tokens""#), "{page}");
-    // Three limit families, one for sheds, two for hosts and two for the spec.
+    // Three limit families, one for sheds, two for hosts, one for the session table and two for the spec.
     let shed = r#"smg_policy_sheds_total{reason="flow-limit",name="admission-limit"} 2"#;
     assert_eq!(
         page.lines().filter(|line| *line == shed).count(),
         1,
         "{page}"
     );
-    assert_eq!(page.matches("# TYPE ").count(), 8, "{page}");
+    assert_eq!(page.matches("# TYPE ").count(), 9, "{page}");
 }
 
 #[test]
@@ -175,6 +175,6 @@ fn a_limit_with_no_kind_tells_no_tokens_by_kind() {
         !page.contains("smg_policy_admission_rate_limit_tokens_total"),
         "{page}"
     );
-    // The limit's two, then the hosts' two and the spec's two.
-    assert_eq!(page.matches("# TYPE ").count(), 6, "{page}");
+    // The limit's two, then the hosts' two, the session table counter and the spec's two.
+    assert_eq!(page.matches("# TYPE ").count(), 7, "{page}");
 }

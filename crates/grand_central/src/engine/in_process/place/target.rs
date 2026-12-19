@@ -28,7 +28,7 @@ use std::{cell::Cell, convert::Infallible, iter, slice, sync::Arc};
 
 use smg_worker::identity::basic::Worker;
 
-use super::{admitted, hold_to_rule, Call, Made, PlaceRequest, Unplaced};
+use super::{super::request::shown, admitted, hold_to_rule, Call, Made, PlaceRequest, Unplaced};
 #[cfg(feature = "controller")]
 use crate::engine::decision::{Decision, Shed};
 use crate::{
@@ -284,7 +284,12 @@ pub(super) fn single<'a>(
 ) -> Result<Placement<'a>, Unplaced> {
     let mut call = Call::default();
     let spec = &engine.document.spec;
-    let Some((named, _)) = number(engine, request).map_err(Unplaced::Refused)? else {
+    let named = if let Some(at) = engine.document.first_ask.every_single_target {
+        carried(spec, at, request)
+    } else {
+        number_on(engine, request, list).map_err(Unplaced::Refused)?
+    };
+    let Some(named) = named else {
         return super::single(engine, request, Some(list), &mut call);
     };
     // The ascending places of the workers that meet the request's hard
@@ -345,6 +350,29 @@ pub(super) fn number(
         taken_ahead(engine, request, canary)
     })?;
     Ok(named.map(|number| (number, taken)))
+}
+
+fn number_on(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'_>,
+    list: LentList<'_>,
+) -> Result<Option<Option<u32>>, DecisionRefused> {
+    let spec = &engine.document.spec;
+    let matched = engine.caught(|| {
+        let takers = engine.members_of(list).single_takers(spec, request.model);
+        Ok(takers.map(|takers| {
+            let headers = takers
+                .reads_headers()
+                .then(|| shown(spec, request.headers, |_| None));
+            let slice = headers.as_ref().map_or(&[][..], |h| h.as_slice());
+            request.match_single(spec, takers, slice).0
+        }))
+    })?;
+    match matched {
+        Some(Some((at, ..))) => named_under(spec, at, request, |c| taken_ahead(engine, request, c)),
+        Some(None) => Ok(None),
+        None => Ok(number(engine, request)?.map(|(named, _)| named)),
+    }
 }
 
 /// Whether `canary`, the canary of the binding that takes `request`, takes it

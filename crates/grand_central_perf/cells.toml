@@ -249,6 +249,18 @@ args = "--cell round_robin_sessions --workers {workers} --callers 1 --decisions 
 counts = [20000, 60000]
 
 [[cell]]
+name = "sessions-held"
+part = "A returning session on a labelled binding: places defer the keyed path, so the full path finds the pin among the matching half of the pool."
+program = "in_process"
+args = "--cell round_robin_sessions --workers {workers} --callers 1 --decisions {count} --entry place_keyed --upkeep-thread 0 --labels 2"
+
+[[cell]]
+name = "sessions-ruled"
+part = "A returning sticky session under a row-ordering profile (`session-affinity` and `least-load`, `best` picker) carrying a route `admits` rule."
+program = "in_process"
+args = "--cell session_affinity_sessions --workers {workers} --callers 1 --decisions {count} --entry place_keyed_ruled --upkeep-thread 0"
+
+[[cell]]
 name = "consistent-hashing"
 part = "A keyed decision under the `consistent_hashing` preset at the engine's own entry, placed on the host's lent ring."
 program = "in_process"
@@ -259,6 +271,20 @@ name = "consistent-hashing-no-key"
 part = "The `consistent_hashing` preset with a request that carries no routing key: `place` checks headers and places it on the short path."
 program = "in_process"
 args = "--cell consistent_hashing_no_key --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0"
+
+[[cell]]
+name = "consistent-hashing-by-header"
+part = "A keyed decision under `consistent_hashing` behind a binding matching the session-key header, placed on the host's lent ring."
+program = "in_process"
+args = "--cell consistent_hashing_by_header --workers {workers} --callers 1 --decisions {count} --entry decide_at --upkeep-thread 0"
+control = "consistent-hashing"
+
+[[cell]]
+name = "consistent-hashing-by-header-no-key"
+part = "That header-matched `consistent_hashing` spec with no routing key: `place` misses the header binding and takes the short path."
+program = "in_process"
+args = "--cell consistent_hashing_by_header_no_key --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0"
+control = "consistent-hashing-no-key"
 
 # The cost map: what a profile a user composes costs, stage by stage. Each cell of the
 # `composed` cell's line states its profile as a document writes it; its control is the
@@ -292,7 +318,7 @@ control = "pick-random"
 
 [[cell]]
 name = "pick-best-sample"
-part = "The `best` picker with a sample of 16, over no scorer, for a request whose host names no holder: it draws no sample and decides as `best` does."
+part = "The `best` picker with a sample of 16, over no filter, no scorer and no affinity stage: over a pool above twice the sample it draws the whole pass's four rows directly."
 program = "in_process"
 args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"pick":{"best":{"sample":16}}}'
 control = "pick-best"
@@ -480,6 +506,13 @@ args = '--cell composed --workers {workers} --callers 1 --decisions {count} --en
 control = "plain"
 
 [[cell]]
+name = "compose-least-load-sample"
+part = "The two standard filters, `least-load` with no affinity stage, and `best` with a sample of 16: draws its sample on every request."
+program = "in_process"
+args = '--cell composed --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --profile {"filter":["healthy","not-overloaded"],"score":["least-load"],"pick":{"best":{"sample":16}}}'
+control = "plain"
+
+[[cell]]
 name = "limit-requests"
 part = "A limit by admission in `enforce` that counts requests alone."
 program = "in_process"
@@ -580,7 +613,7 @@ counts = [5000, 15000]
 
 [[cell]]
 name = "spec-apply"
-part = "Validate and apply the next generation with an unchanged profile, then decide on a fresh list. Subtract `spec-validate` for application, including registry reads without new worker joins."
+part = "Validate and apply the next generation with an unchanged profile, then publish the list again with a fresh cell before deciding, as the gateway does. Subtract `spec-validate` for application, including registry reads without new worker joins."
 program = "in_process"
 args = '--cell power_of_two --workers {workers} --callers 1 --decisions {count} --upkeep-thread 0 --rebuild apply'
 control = "spec-validate"

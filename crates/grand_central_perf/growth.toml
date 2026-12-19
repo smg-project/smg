@@ -13,7 +13,7 @@ full_pass = [
   "all-full",
   "all-overloaded",
   "has-capacity-all",
-  "pick-best-sample",
+  "sessions-held",
   "pick-best-with-temperature",
   "pick-count-first",
   "filter-healthy",

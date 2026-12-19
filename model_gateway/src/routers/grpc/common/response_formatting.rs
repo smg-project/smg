@@ -1,8 +1,4 @@
-//! Shared response formatting logic
-//!
-//! This module contains common logic for formatting responses, including:
-//! - Usage calculation from gRPC responses
-//! - ChatCompletionResponse construction
+//! Usage calculation from gRPC responses.
 
 use openai_protocol::{common::Usage, generate::GenerateResponse};
 
@@ -11,20 +7,14 @@ use crate::{
     routers::grpc::proto_wrapper::{ProtoGenerateComplete, ProtoGenerateStreamChunk},
 };
 
-/// The token counters of one request, aggregated over its choices the way
-/// the engines report them. The `n>1` choices of a chat/generate request
-/// share exactly one prompt, and `cached_tokens` is a property of that same
-/// prompt (how much of it hit the KV cache), so `prompt` and `cached` take
-/// the max over the choices: summing would charge the prompt once per choice
-/// instead of once per request. Each choice is its own generation, so
-/// `completion`, `reasoning` (each choice's own reasoning trace) and the
-/// accepted counts sum; drafted counts sum only if all choices supply
-/// consistent positive proposals (otherwise unavailable). (Completion's own batched usage computation does
-/// this per prompt and sums across prompts.)
-///
-/// Every path that aggregates the engine's frames itself builds its usage
-/// from these counters, so the streamed and the non-streamed answer of a
-/// request carry one and the same usage object.
+/// The token counters of one request, aggregated over its choices the way the engines report
+/// them. The `n>1` choices of a chat/generate request share one prompt, and `cached_tokens` is a
+/// property of that prompt (how much of it hit the KV cache), so `prompt` and `cached` take the
+/// max over the choices: summing would charge the prompt once per choice. Each choice is its own
+/// generation, so `completion`, `reasoning` and the accepted counts sum; drafted counts sum only
+/// if all choices supply consistent positive proposals (otherwise unavailable). Completion's own
+/// batched usage computation does this per prompt and sums across prompts. Every path that
+/// aggregates the engine's frames itself builds its usage from these counters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TokenCounts {
     pub prompt: u32,
@@ -146,22 +136,19 @@ impl TokenCounts {
         }
     }
 
-    /// The engine's reasoning count as the usage and the settlement take it:
-    /// no higher than the completion count. A speculative step that lands
-    /// past the token limit can be counted whole as reasoning while the
-    /// completion count stops at the limit, and a part above the whole is
-    /// no count a client can meter by. Each choice's count arrives here
-    /// already within its own completion count: the frame's where it is
-    /// read, the ids a generate stream delivered where that stream keeps
-    /// it. This bound is the guard on the request's sum.
+    /// The engine's reasoning count as the usage and the settlement take it: no higher than the
+    /// completion count. A speculative step that lands past the token limit can be counted whole
+    /// as reasoning while the completion count stops at the limit, and a part above the whole is
+    /// no count a client can meter by. Each choice's count arrives already within its own
+    /// completion count (the frame's, or the ids a generate stream delivered); this bound guards
+    /// the request's sum.
     fn reasoning_within_completion(self) -> u32 {
         self.reasoning.min(self.completion)
     }
 
-    /// The usage object the counters make: the counts with the cached,
-    /// reasoning and speculative details the engine reported, the reasoning
-    /// count as `reasoning_within_completion` reads it. The usage of
-    /// a legacy completion, streamed or not, is this object.
+    /// The usage object the counters make: the counts with the cached, reasoning and speculative
+    /// details the engine reported, the reasoning count as `reasoning_within_completion` reads
+    /// it. The usage of a legacy completion, streamed or not, is this object.
     pub(crate) fn usage(self) -> Usage {
         let mut usage = Usage::from_counts(self.prompt, self.completion)
             .with_cached_tokens(self.cached)
@@ -199,9 +186,8 @@ impl TokenCounts {
 /// image tokens the gateway's own expansion wrote into the prompt are
 /// reported (`image_tokens`, `None` for a request without one), and default
 /// counters are present, except unavailable speculative rejections remain
-/// absent even when accepted is zero. The streamed answer's usage chunk and
-/// the non-streamed answer both build their usage here, so a request's two
-/// usage objects are the same.
+/// absent even when accepted is zero. The streamed usage chunk and the non-streamed answer both
+/// build their usage here, so a request's two usage objects are the same.
 pub(crate) fn chat_usage(
     engine_usage: Usage,
     parsed_reasoning: Option<u32>,
@@ -259,10 +245,8 @@ pub(crate) fn effective_weight_version<'a>(
 /// - cumulative streams send the count in the Complete message, and the
 ///   running count in every chunk before it
 pub(crate) struct CompletionTokenTracker {
-    /// One entry per choice index, grown as the indices come (the engines
-    /// send them dense from zero): the count known for the choice, and the
-    /// running count a cumulative stream reported in its latest chunk (how
-    /// far it had come, for a stream that ends before its Complete).
+    /// One entry per choice index, grown as indices arrive (dense from zero): the known count,
+    /// and the running count a cumulative stream's latest chunk reported.
     choices: Vec<TrackedChoice>,
 }
 
@@ -296,10 +280,9 @@ impl CompletionTokenTracker {
         self.choices.get_mut(index)
     }
 
-    /// Record tokens from a streaming chunk; the choice's count through it.
-    /// Delta streams accumulate the chunk's token count; cumulative streams
-    /// report it in Complete instead, so a chunk of theirs only notes the
-    /// running count it carries.
+    /// Record tokens from a streaming chunk; the choice's count through it. Delta streams
+    /// accumulate the chunk's token count; a cumulative stream's chunk only notes the running
+    /// count it carries, its count coming in Complete.
     pub fn record_chunk(&mut self, chunk: &ProtoGenerateStreamChunk) -> u32 {
         let Some(choice) = self.choice(chunk.index()) else {
             return 0;
@@ -312,9 +295,8 @@ impl CompletionTokenTracker {
         choice.tokens.max(choice.reported)
     }
 
-    /// Record the final count from a Complete message.
-    /// Delta streams keep the count accumulated from their chunks; cumulative
-    /// streams take the value from Complete.
+    /// Record the final count from a Complete message: delta streams keep what their chunks
+    /// accumulated; cumulative streams take the value from Complete.
     pub fn record_complete(&mut self, complete: &ProtoGenerateComplete) {
         let Some(choice) = self.choice(complete.index()) else {
             return;
@@ -329,9 +311,8 @@ impl CompletionTokenTracker {
     /// stream takes the running count its latest chunk reported. The choice
     /// is counted through the step in which the stop matched, as the engine's
     /// own server counts a stopped request. An engine that ends the choice on
-    /// that same step still sends its Complete, recorded as usual (the same
-    /// step, in the engine's own count); the Complete of a choice the engine
-    /// generated past the stop carries the tail's count, and the stream does
+    /// that same step still sends its Complete, recorded as usual; the Complete of a choice the
+    /// engine generated past the stop carries the tail's count, and the stream does
     /// not pass it on. A stop only the gateway matched settles at `through`,
     /// the count through the chunk that held it, leaving out later chunks and
     /// a Complete that counts them.
@@ -347,10 +328,9 @@ impl CompletionTokenTracker {
         self.choices.iter().map(|choice| choice.tokens).sum()
     }
 
-    /// Completion tokens delivered so far across all indices: the count
-    /// [`total`](Self::total) knows, else the running count a cumulative
-    /// stream last reported. How far a stream that ends before its Complete
-    /// had come.
+    /// Completion tokens delivered so far across all indices: the count [`total`](Self::total)
+    /// knows, else the running count a cumulative stream last reported. How far a stream that ends
+    /// before its Complete had come.
     pub fn delivered(&self) -> u32 {
         self.choices
             .iter()

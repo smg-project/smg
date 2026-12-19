@@ -281,6 +281,7 @@ pub(crate) async fn process_multimodal_plan(
     components: &MultimodalComponents,
     tokenizer_id: &str,
     tokenizer_source: &str,
+    model_config: Option<Arc<MultimodalModelConfig>>,
     image_wire_dtype: Option<EncoderDtype>,
     image_wire_cap: Option<usize>,
     transparency: TransparencyPolicy,
@@ -295,6 +296,7 @@ pub(crate) async fn process_multimodal_plan(
         components,
         tokenizer_id,
         tokenizer_source,
+        model_config,
         image_wire_dtype,
         image_wire_cap,
         transparency,
@@ -315,6 +317,7 @@ pub(super) async fn process_multimodal_plan_with_admission(
     components: &MultimodalComponents,
     tokenizer_id: &str,
     tokenizer_source: &str,
+    model_config: Option<Arc<MultimodalModelConfig>>,
     image_wire_dtype: Option<EncoderDtype>,
     image_wire_cap: Option<usize>,
     transparency: TransparencyPolicy,
@@ -335,10 +338,15 @@ pub(super) async fn process_multimodal_plan_with_admission(
 
     // Step 1: Resolve the model spec; it decides how media is fetched.
     let config_started = Instant::now();
-    let model_config = components
-        .config_registry
-        .get_or_load(tokenizer_id, tokenizer_source)
-        .await?;
+    let model_config = match model_config {
+        Some(config) => config,
+        None => {
+            components
+                .config_registry
+                .get_or_load(tokenizer_id, tokenizer_source)
+                .await?
+        }
+    };
     let model_type = model_config
         .config
         .get("model_type")
