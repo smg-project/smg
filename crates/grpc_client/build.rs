@@ -53,9 +53,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build_server(true)
         .build_client(true)
         .extern_path(".smg.grpc.common", "crate::common_proto")
-        // The inline tensor payloads are `Bytes`: every clone of the request (a retry attempt's,
-        // a disaggregated side's) shares a multi-megabyte pixel tensor instead of copying it.
-        // The wire encoding is the same `bytes` field.
+        // The inline tensor payloads are `Bytes`: every clone of a request that carries a
+        // multi-megabyte pixel tensor (a retry attempt's, a disaggregated side's) shares it
+        // instead of copying it. The wire encoding is the same `bytes` field.
         .bytes(".tokenspeed.grpc.scheduler.TensorData.inline")
         .bytes(".vllm.grpc.engine.TensorData.inline")
         .bytes(".sglang.grpc.scheduler.TensorData.data")
