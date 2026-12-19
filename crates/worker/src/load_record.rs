@@ -181,6 +181,11 @@ impl LoadRecord for common::EngineLoad {
     fn dp_rank_count(&self) -> Option<u32> {
         self.dp_rank_count
     }
+
+    #[inline]
+    fn dp_rank_mask(&self) -> Option<u64> {
+        self.dp_rank_mask
+    }
 }
 
 #[cfg(test)]

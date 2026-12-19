@@ -824,3 +824,63 @@ async fn pushed_grpc_complete_rank_set_satisfies_queue_complete_and_backlog_spil
     assert_eq!(full_peer.complete_queue_tokens(), Some(0));
     assert_eq!(full_scores, [0.0, 0.5]);
 }
+
+#[tokio::test]
+async fn disjoint_same_width_remap_reports_superseded_running_and_window_in_load_row() {
+    use smg_worker::{
+        common_proto::EngineLoad,
+        identity::basic::Worker,
+        load::monitor::WorkerMonitor,
+        test_support::{BasicWorkerBuilder, LoadReaders, WorkerRegistry},
+        worker::{ConnectionMode, RuntimeType, WorkerStatus},
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://remap-load-row.invalid:50051")
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .build(),
+    );
+    worker.set_status(WorkerStatus::Ready);
+    registry.register(Arc::clone(&worker)).unwrap();
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
+    let now = Instant::now();
+    let pushed = |mask| EngineLoad {
+        running_requests: 40,
+        max_running_requests: 64,
+        dp_rank_count: Some(2),
+        dp_rank_mask: Some(mask),
+        ..Default::default()
+    };
+    let old = pushed(0b1100);
+    for rank in [2, 3] {
+        monitor.apply_pushed_load(&worker, rank, &old, now);
+    }
+    monitor.flush_pushed_for_test();
+    let remapped = pushed(0b0011);
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&worker, rank, &remapped, now + Duration::from_secs(1));
+    }
+    monitor.flush_pushed_for_test();
+
+    let snap = monitor.subscribe().borrow().clone();
+    let (report, at) = snap.report(worker.url()).expect("remapped report");
+    let row = load_row(
+        report,
+        Role::Single,
+        now + Duration::from_secs(1),
+        at,
+        report.source.into(),
+    );
+    assert_eq!(row.running, 80);
+    assert_eq!(row.max_running, 128);
+    assert_eq!(worker.max_running_requests(), Some(128));
+    assert!(row.queue_complete);
+}

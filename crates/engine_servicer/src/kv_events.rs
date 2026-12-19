@@ -814,6 +814,14 @@ where
 /// wire.
 pub(crate) struct LoadFromState<S>(pub(crate) Weak<S>);
 
+fn dp_rank_mask(count: usize) -> Option<u64> {
+    match count {
+        1..=63 => Some((1_u64 << count) - 1),
+        64 => Some(u64::MAX),
+        _ => None,
+    }
+}
+
 impl<S: RankLoads> LoadSource for LoadFromState<S> {
     fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
         let state = self.0.upgrade()?;
@@ -822,13 +830,15 @@ impl<S: RankLoads> LoadSource for LoadFromState<S> {
         record.engine_silence_ms = engine.output_silence_ms();
         record.engine_reports_steps = engine.reports_steps();
         record.prefill_pending_tokens = engine.prefill_pending_tokens();
+        let count = state.rank_count();
         record.dp_rank_count = if reported {
-            u32::try_from(state.rank_count()).ok()
+            u32::try_from(count).ok()
         } else {
             // 0 marks a zero-filled placeholder for an unreported rank so the
             // gateway never certifies it as verified active KV.
             Some(0)
         };
+        record.dp_rank_mask = dp_rank_mask(count);
         Some(record)
     }
 
@@ -958,6 +968,7 @@ pub(crate) fn load_changed(last: &common::EngineLoad, current: &common::EngineLo
         || last.engine_reports_steps != current.engine_reports_steps
         || last.prefill_pending_tokens != current.prefill_pending_tokens
         || last.dp_rank_count != current.dp_rank_count
+        || last.dp_rank_mask != current.dp_rank_mask
 }
 
 /// Ignore rate noise while publishing meaningful absolute or relative movement.
