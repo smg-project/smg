@@ -1,9 +1,7 @@
-//! Checkpoint-specific GLM rendering and media behavior. A GLM MoE DSA
-//! checkpoint (`model_type`
-//! `glm_moe_dsa` with the `GlmMoeDsaForCausalLM` architecture, which the
-//! text-only GLM-5.2 and GLM-5.3 releases carry) opts out of media processing
-//! while its active template renders every media part as the official
-//! `<reminder>` text; serving aliases, vision labels and the vision
+//! Checkpoint-specific GLM rendering and media behavior. A GLM MoE DSA checkpoint (`model_type`
+//! `glm_moe_dsa` with the `GlmMoeDsaForCausalLM` architecture, which the text-only GLM-5.2 and
+//! GLM-5.3 releases carry) opts out of media processing while its active template renders every
+//! media part as the official `<reminder>` text; serving aliases, vision labels and the vision
 //! checkpoints (`glm5_next`, `glm4v_moe`) do not.
 
 use std::path::Path;
@@ -16,9 +14,9 @@ use crate::{
     traits::{MediaHandling, SpecialTokens},
 };
 
-/// Presence identifies the GLM text or vision checkpoint family. Media reminders
-/// additionally require the active template to render them: the family's own
-/// templates do, a replacement template may not.
+/// Presence identifies the GLM text or vision checkpoint family. Media reminders additionally
+/// require the active template to render them: the family's own templates do, a replacement
+/// template may not.
 pub(super) enum Checkpoint {
     Text,
     Flash,
@@ -50,11 +48,10 @@ impl Checkpoint {
         }
     }
 
-    /// Opt out of preprocessing only when the active template preserves
-    /// reminders: the one a request without tools renders through and the
-    /// one a request that declares tools does (a named `tool_use` template),
-    /// since the gateway decides media handling once for both. The probes
-    /// render with the tokenizer's `special_tokens`, as a request does.
+    /// Opt out of preprocessing only when the active template preserves reminders: the one a
+    /// request without tools renders through and the one a request that declares tools does (a
+    /// named `tool_use` template), since the gateway decides media handling once for both. The
+    /// probes render with the tokenizer's `special_tokens`, as a request does.
     pub(super) fn media_handling(
         &self,
         template: &ChatTemplateState,
@@ -73,18 +70,15 @@ impl Checkpoint {
     }
 }
 
-/// Compare actual renders with the official text substitution. No template
-/// source matching and no probes on the request path. Reject media anchors,
-/// dropped media, or lost surrounding text, even within the same model family.
+/// Compares actual renders with the official text substitution. No template source matching and
+/// no probes on the request path. Rejects media anchors, dropped media, or lost surrounding text,
+/// even within the same model family.
 ///
-/// The probes carry the part kinds a template is handed: the gateway rewrites
-/// a request's media parts (`image_url`, `video_url`, `audio_url`,
-/// `input_audio`) to the bare `image`, `video` and `audio` kinds before it
-/// renders, so how a template treats the request spellings never decides.
-/// They render without tools, with an empty tools list and with one tool:
-/// a declared list selects the template a request with tools renders
-/// through, and only a nonempty one reaches a template's branch for them.
-/// A tool result is probed both answering an assistant's call by its id and
+/// The probes carry the bare `image`, `video` and `audio` kinds, to which the gateway rewrites a
+/// request's media parts (`image_url`, `video_url`, `audio_url`, `input_audio`) before it renders.
+/// They render without tools, with an empty tools list and with one tool: a declared list selects
+/// the template a request with tools renders through, and only a nonempty one reaches a template's
+/// branch for them. A tool result is probed both answering an assistant's call by its id and
 /// answering none in the history, which the family's templates also render.
 fn renders_media_reminders(template: &ChatTemplateState, special_tokens: &SpecialTokens) -> bool {
     let one_tool = [serde_json::json!({"type": "function", "function": {
@@ -120,10 +114,9 @@ fn renders_media_reminders(template: &ChatTemplateState, special_tokens: &Specia
                 "before<reminder>You are unable to process this {modality} because you don't \
                  have multi-modal input ability. Try different methods.</reminder>after"
             );
-            // A user turn; a tool result that answers the call; and one that
-            // answers no call in the history, which a template may refuse
-            // outright (no request renders it then) but must not render
-            // without its media.
+            // A user turn; a tool result that answers the call; and one that answers no call in
+            // the history, which a template may refuse outright (no request renders it then) but
+            // must not render without its media.
             let conversations = |content: serde_json::Value| {
                 let result = serde_json::json!({
                     "role": "tool", "tool_call_id": "call_0", "content": content
@@ -253,8 +246,8 @@ mod tests {
         }
     }
 
-    /// The probes ask about the bare `image` / `video` / `audio` parts a template
-    /// is handed, not about the request spellings the gateway rewrites.
+    /// The probes ask about the bare `image` / `video` / `audio` parts a template is handed, not
+    /// about the request spellings the gateway rewrites.
     #[test]
     fn media_policy_follows_the_part_kinds_a_template_is_handed() {
         use MediaHandling::{Preprocess, TemplateText};
@@ -283,11 +276,8 @@ mod tests {
         assert_eq!(tokenizer.renderer_capabilities().media_handling, Preprocess);
     }
 
-    /// The gateway decides media handling once for a checkpoint, and a
-    /// request that declares tools renders through the `tool_use` template of
-    /// a named pair (or of a processor template taken as the default): media
-    /// stays text only when that template keeps the reminder too. One that
-    /// takes a message as one string would drop a tool request's media.
+    /// A request that declares tools renders through the `tool_use` template of a named pair (or
+    /// of a processor default): media stays text only when that template keeps the reminder too.
     #[test]
     fn media_policy_requires_every_template_a_request_renders_through() {
         use MediaHandling::{Preprocess, TemplateText};
@@ -313,11 +303,8 @@ mod tests {
         );
     }
 
-    /// The probes render as a request does: a request with tools declares a
-    /// nonempty list, which a template's branch for declared tools reads
-    /// where an empty one is falsy; a tool message answers the assistant's
-    /// call by its id; and every render has the tokenizer's special tokens
-    /// and one instant for both renders compared.
+    /// The probes render as a request does: a nonempty tools list (an empty one is falsy), a tool
+    /// message answering the call by id, the special tokens, and one instant for both renders.
     #[test]
     fn media_probes_render_with_tools_and_special_tokens_as_a_request_does() {
         use MediaHandling::{Preprocess, TemplateText};

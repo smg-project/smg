@@ -1,17 +1,14 @@
-//! The control tokens a renderer writes itself, told apart from the same
-//! spellings in request text.
+//! The control tokens a renderer writes itself, told apart from the same spellings in request text.
 //!
-//! A renderer with an encoder of its own builds the prompt as text, and the
-//! text alone cannot say which `</think>` the renderer wrote and which one a
-//! user typed: a flat encode matches every spelling in the added vocabulary.
-//! The renderer therefore writes each control token between two marks, the
-//! Unicode noncharacters U+FDD0 and U+FDD1 (reserved for internal use and
-//! never meaningful in interchange), and strips both code points from every
-//! request string before it renders, so no request can forge a mark. The
-//! tokenizer wrapper splits the marked prompt into control segments (one id
-//! each) and plain segments (encoded without the added vocabulary, as the
-//! family's reference library encodes them), and hands out the flat prompt
-//! (the marks removed) for logs, routing and parity.
+//! A renderer with an encoder of its own builds the prompt as text, and the text alone cannot say
+//! which `</think>` the renderer wrote and which one a user typed: a flat encode matches every
+//! spelling in the added vocabulary. The renderer therefore writes each control token between two
+//! marks, the Unicode noncharacters U+FDD0 and U+FDD1 (reserved for internal use and never
+//! meaningful in interchange), and strips both code points from every request string before it
+//! renders, so no request can forge a mark. The tokenizer wrapper splits the marked prompt into
+//! control segments (one id each) and plain segments (encoded without the added vocabulary, as the
+//! family's reference library encodes them), and hands out the flat prompt (the marks removed) for
+//! logs, routing and parity.
 
 use std::{borrow::Cow, collections::HashMap, ops::Range};
 
@@ -36,7 +33,7 @@ pub(crate) use control;
 
 /// Lead byte shared by both marks (`EF B7 90` and `EF B7 91`).
 const LEAD: u8 = 0xEF;
-/// Middle byte shared by both marks (`EF B7 90` and `EF B7 91`).
+/// Middle byte of both marks.
 const MIDDLE: u8 = 0xB7;
 // Tunable thresholds selected by an instruction-count sweep across string lengths and densities.
 /// Minimum byte length before `has_marks` dispatches to rotating SIMD.
@@ -138,8 +135,8 @@ fn next_mark_long(bytes: &[u8], mut cur: usize) -> Option<(usize, bool)> {
     None
 }
 
-/// `text` without the marks: the flat prompt a marked rendering spells, or
-/// a request string a client wrote marks into. Borrowed when there is none.
+/// `text` without the marks: the flat prompt a marked rendering spells, or a request string a
+/// client wrote marks into. Borrowed when there is none.
 pub(crate) fn strip(text: &str) -> Cow<'_, str> {
     if has_marks(text) {
         Cow::Owned(
@@ -161,9 +158,8 @@ pub(crate) fn mark(spelling: &str) -> String {
     marked
 }
 
-/// The request messages (or tools, or documents) with the marks removed
-/// from every string in them (keys included), however deep; borrowed when
-/// no string carries one.
+/// The request messages (or tools, or documents) with the marks removed from every string in them
+/// (keys included), however deep; borrowed when no string carries one.
 pub(crate) fn without_marks(messages: &[Value]) -> Cow<'_, [Value]> {
     if messages.iter().any(carries_marks) {
         Cow::Owned(messages.iter().map(stripped).collect())
@@ -172,8 +168,7 @@ pub(crate) fn without_marks(messages: &[Value]) -> Cow<'_, [Value]> {
     }
 }
 
-/// [`without_marks`] of an owned conversation: moved as it is when no string
-/// carries a mark.
+/// [`without_marks`] of an owned conversation: moved as it is when no string carries a mark.
 pub(crate) fn into_without_marks(messages: Vec<Value>) -> Vec<Value> {
     if messages.iter().any(carries_marks) {
         messages.iter().map(stripped).collect()
@@ -182,8 +177,8 @@ pub(crate) fn into_without_marks(messages: Vec<Value>) -> Vec<Value> {
     }
 }
 
-/// The request's template keyword arguments with the marks removed the
-/// same way; borrowed when no string carries one.
+/// The request's template keyword arguments with the marks removed the same way; borrowed when no
+/// string carries one.
 pub(crate) fn kwargs_without_marks(
     kwargs: &HashMap<String, Value>,
 ) -> Cow<'_, HashMap<String, Value>> {
@@ -224,9 +219,9 @@ fn stripped(value: &Value) -> Value {
     }
 }
 
-/// The first place of [`MIDDLE`] in `bytes`, read eight bytes a step: with
-/// every [`MIDDLE`] of a step turned to zero, the step holds a zero byte
-/// exactly when taking one from each byte sets a high bit that was clear.
+/// The first place of [`MIDDLE`] in `bytes`, read eight bytes a step: with every [`MIDDLE`] of a
+/// step turned to zero, the step holds a zero byte exactly when taking one from each byte sets a
+/// high bit that was clear.
 #[inline]
 fn middle_swar(bytes: &[u8]) -> Option<usize> {
     const ONES: u64 = u64::from_ne_bytes([0x01; 8]);
@@ -256,8 +251,8 @@ fn middle(bytes: &[u8]) -> Option<usize> {
     middle_swar(bytes)
 }
 
-/// Where the stretch being read begins; whether a mark stands open, and
-/// whether another opened behind it.
+/// Where the stretch being read begins; whether a mark stands open, and whether another opened
+/// behind it.
 struct PieceState {
     cursor: usize,
     open: bool,
@@ -358,9 +353,8 @@ fn pieces_long<'a>(marked: &'a str, piece: &mut impl FnMut(bool, &'a str)) -> Re
     state.finish(marked, piece)
 }
 
-/// Calls `piece` with each stretch of a marked prompt, in order: the
-/// spelling between two marks (`true`) and the text outside them (`false`,
-/// never empty). One scan of the bytes. An error when the marks do not pair
+/// Calls `piece` with each stretch of a marked prompt, in order: the spelling between two marks
+/// (`true`) and the text outside them (`false`, never empty). An error when the marks do not pair
 /// up, which a renderer never produces.
 fn pieces<'a>(marked: &'a str, mut piece: impl FnMut(bool, &'a str)) -> Result<()> {
     let bytes = marked.as_bytes();
@@ -385,9 +379,8 @@ fn pieces<'a>(marked: &'a str, mut piece: impl FnMut(bool, &'a str)) -> Result<(
     state.finish(marked, &mut piece)
 }
 
-/// The segments of a marked prompt, in order: each marked control token as a
-/// control segment, the text between as a plain segment (never empty). An
-/// error when the marks do not pair up, which a renderer never produces.
+/// The segments of a marked prompt, in order: each marked control token as a control segment, the
+/// text between as a plain segment (never empty). An error when the marks do not pair up.
 pub(crate) fn segments(marked: &str) -> Result<Vec<PromptSegment>> {
     let mut segments = Vec::new();
     pieces(marked, |control, piece| {
@@ -400,13 +393,12 @@ pub(crate) fn segments(marked: &str) -> Result<Vec<PromptSegment>> {
     Ok(segments)
 }
 
-/// The flat prompt a marked prompt spells (the marks removed) and the byte
-/// ranges of the control tokens in it, in order: what [`segments`] would
-/// yield, in one pass and one copy, for the common case where the flat text
-/// is what gets encoded. An error when the marks do not pair up.
+/// The flat prompt a marked prompt spells (the marks removed) and the byte ranges of the control
+/// tokens in it, in order: what [`segments`] would yield, in one pass and one copy. An error when
+/// the marks do not pair up.
 pub(crate) fn flatten(marked: &str) -> Result<(String, Vec<Range<usize>>)> {
     let mut text = String::with_capacity(marked.len());
-    // The controls of a few turns stand in the first allocation.
+    // Room for the controls of a few turns.
     let mut controls = Vec::with_capacity(32);
     pieces(marked, |control, piece| {
         if control {
@@ -417,13 +409,12 @@ pub(crate) fn flatten(marked: &str) -> Result<(String, Vec<Range<usize>>)> {
     Ok((text, controls))
 }
 
-/// Whether the flat encode of `text`, a prompt whose control tokens stand at
-/// `controls`, reads what the segment encode of that prompt reads under
-/// `kept`, the ids, in order, of the added tokens that keep their id where a
-/// request types them: every added token `added` finds in the text is the
-/// next control or a token of `kept`, and no control is left over. An added
-/// token of any other kind is a control spelling a request typed, which the
-/// segment encode reads as text ([`with_kept`]).
+/// Whether the flat encode of `text`, a prompt whose control tokens stand at `controls`, reads
+/// what the segment encode of that prompt reads under `kept`: the ids, in order, of the added
+/// tokens that keep their id where a request types them. That holds when every added token `added`
+/// finds in the text is the next control or a token of `kept`, and no control is left over. Any
+/// other added token is a control spelling a request typed, which the segment encode reads as text
+/// ([`with_kept`]).
 pub(crate) fn flat_encode_keeps(
     added: &AddedTokens,
     kept: &[u32],
@@ -436,12 +427,11 @@ pub(crate) fn flat_encode_keeps(
     }) && controls.next().is_none()
 }
 
-/// `segments` with each token of `kept` that a plain segment holds as a
-/// control segment of its own, which the segment encode reads as its id.
-/// The added tokens of a plain segment are found as the flat encode finds
-/// them (`added`: leftmost, and the longest at one place). One that is not
-/// of `kept` is a control spelling a request typed: it stays text, whole,
-/// with the text around it, and no token is read inside it.
+/// `segments` with each token of `kept` that a plain segment holds as a control segment of its
+/// own, which the segment encode reads as its id. The added tokens of a plain segment are found as
+/// the flat encode finds them (`added`: leftmost, and the longest at one place). One that is not
+/// of `kept` is a control spelling a request typed: it stays text, whole, with the text around it,
+/// and no token is read inside it.
 pub(crate) fn with_kept(
     segments: Vec<PromptSegment>,
     added: &AddedTokens,
@@ -471,11 +461,10 @@ pub(crate) fn with_kept(
     cut
 }
 
-/// `source`, a chat template, with every control spelling `controls` knows
-/// written between the marks: compiled so, the template writes control
-/// tokens where it writes the spellings, while the same spellings in request
-/// text (stripped of marks before the render) stay text. Borrowed when the
-/// template writes none.
+/// `source`, a chat template, with every control spelling `controls` knows written between the
+/// marks: compiled so, the template writes control tokens where it writes the spellings, while the
+/// same spellings in request text (stripped of marks before the render) stay text. Borrowed when
+/// the template writes none.
 pub(crate) fn mark_controls<'a>(source: &'a str, controls: &AddedTokens) -> Cow<'a, str> {
     let mut out = String::new();
     let mut cursor = 0;
@@ -513,14 +502,12 @@ pub(crate) fn marked_special_tokens(tokens: &SpecialTokens) -> SpecialTokens {
     }
 }
 
-/// The messages and parameters a template renders. For a marked template
-/// (see `ChatTemplateState::mark_controls`), every request string (the
-/// messages, the tools, the documents, the template keyword arguments) with
-/// the marks removed, so no request can forge a control token, and the
-/// special tokens the template reads between the marks; for any other
-/// template, the request as given, the tokenizer's special tokens standing
-/// in when the caller passed none. Owns the copies it had to make, borrows
-/// the rest; the messages go back to the caller beside it, so a vector the
+/// The messages and parameters a template renders. For a marked template (see
+/// `ChatTemplateState::mark_controls`): every request string (messages, tools, documents, template
+/// keyword arguments) with the marks removed, so no request can forge a control token, and the
+/// special tokens the template reads between the marks. For any other template: the request as
+/// given, the tokenizer's special tokens standing in when the caller passed none. Owns the copies
+/// it had to make, borrows the rest; the messages go back to the caller beside it, so a vector the
 /// caller handed over stays its own when no mark was removed.
 pub(crate) struct TemplateInputs<'a> {
     tools: Option<Cow<'a, [Value]>>,
@@ -530,12 +517,10 @@ pub(crate) struct TemplateInputs<'a> {
 }
 
 impl<'a> TemplateInputs<'a> {
-    /// The inputs of `messages` under `params`: unmarked when `marked_tokens`
-    /// is given (the tokenizer's special tokens between the marks, read when
-    /// the caller passed none; the caller's own are marked here), else as
-    /// given, with `special_tokens` standing in for the caller's. The
-    /// messages come back first: a copy when a mark was removed, else the
-    /// caller's own.
+    /// The inputs of `messages` under `params`: unmarked when `marked_tokens` is given (the
+    /// tokenizer's special tokens between the marks, read when the caller passed none; the
+    /// caller's own are marked here), else as given, with `special_tokens` standing in for the
+    /// caller's. The messages come back first: a copy when a mark was removed, else the caller's.
     pub(crate) fn new(
         messages: Cow<'a, [Value]>,
         params: &ChatTemplateParams<'a>,
@@ -673,13 +658,12 @@ mod tests {
         assert_eq!(flatten("plain").unwrap(), ("plain".to_owned(), vec![]));
     }
 
-    /// The one scan of a marked prompt, held to the reading by two searches a
-    /// mark that it took the place of.
+    /// The one scan of a marked prompt, held to the reading by two searches a mark that it
+    /// replaced.
     mod one_scan {
         use super::*;
 
-        /// `marked` read by two searches a mark, as both readers read it before
-        /// the one scan: the reading the scan is held to.
+        /// `marked` read by two searches a mark: the reading the one scan is held to.
         fn segments_by_searches(marked: &str) -> Result<Vec<PromptSegment>> {
             let mut segments = Vec::new();
             let mut rest = marked;
@@ -742,9 +726,9 @@ mod tests {
 
         #[test]
         fn the_one_scan_reads_what_two_searches_a_mark_read() {
-            // Both marks, their two neighbours in the code space, a character
-            // that ends as the opening mark does behind another lead byte, one
-            // that holds the marks' middle byte, and a letter.
+            // Both marks, their two neighbours in the code space, a character that ends as the
+            // opening mark does behind another lead byte, one that holds the marks' middle byte,
+            // and a letter.
             const SYMBOLS: [&str; 7] = [
                 "\u{FDD0}", "\u{FDD1}", "\u{FDCF}", "\u{FDD2}", "\u{0DD0}", "\u{B7}", "a",
             ];
@@ -775,8 +759,7 @@ mod tests {
                     "{marked:?}"
                 );
             };
-            // Behind zero to seven plain bytes, so that a mark stands at every
-            // place of a step.
+            // Behind zero to seven plain bytes, so that a mark stands at every place of a step.
             for string in &strings {
                 for pad in 0..8 {
                     read(&format!("{}{string}", &"xxxxxxx"[..pad]));
@@ -1066,8 +1049,6 @@ mod tests {
                 bump(&mut ge2048);
             }
         }
-        // Of the 1M strings (unmarked / marked): >=64 202,950 / 76,634, >=80 178,497 / 59,515,
-        // >=256 23,442 / 7,814, >=2048 2,930 / 977.
         assert!(ge64.0 > 100_000 && ge64.1 > 40_000, "ge64={ge64:?}");
         assert!(ge80.0 > 100_000 && ge80.1 > 40_000, "ge80={ge80:?}");
         assert!(ge256.0 > 20_000 && ge256.1 > 5_000, "ge256={ge256:?}");

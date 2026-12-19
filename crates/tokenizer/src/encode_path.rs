@@ -1,22 +1,19 @@
 //! Which encoder serves a Hugging Face tokenizer's encodes.
 //!
-//! The choice is made once per load, in order of preference: the opt-in
-//! `tokenizers` v1 pipeline (feature `tokenizers-v1`), one of the crate's
-//! direct encoders (`native` for byte-level BPE, `wordpiece` for
-//! WordPiece), and `tokenizers` 0.23 itself. Each path before the last
-//! takes the tokenizers whose configuration it reproduces and declines the
-//! rest with a reason (`Declined`); the load logs the path it ended on and
-//! those reasons, once. After the choice an input can still leave the
-//! direct byte-level encoder for `tokenizers` (`Fallback`), which costs the
-//! work done up to that point; the direct WordPiece encoder gives up no
-//! input. A tiktoken vocabulary takes the direct byte-level encoder too
-//! when its ranks and pattern fit it (`tiktoken`), and counts as a load of
-//! that path; one that does not keeps its own encoder.
+//! The choice is made once per load, in order of preference: the opt-in `tokenizers` v1 pipeline
+//! (feature `tokenizers-v1`), one of the crate's direct encoders (`native` for byte-level BPE,
+//! `wordpiece` for WordPiece), and `tokenizers` 0.23 itself. Each path before the last takes the
+//! tokenizers whose configuration it reproduces and declines the rest with a reason (`Declined`);
+//! the load logs the path it ended on and those reasons, once.
 //!
-//! The process-lifetime totals here have the shape of `cache::activity`:
-//! fixed-size snapshots, no locks, never reset, read through
-//! [`encode_path_loads`] and [`encode_fallbacks`] whether or not a metrics
-//! recorder exists.
+//! After the choice an input can still leave the direct byte-level encoder for `tokenizers`
+//! (`Fallback`), which costs the work done up to that point; the direct WordPiece encoder gives up
+//! no input. A tiktoken vocabulary whose ranks and pattern fit the direct byte-level encoder takes
+//! it too (`tiktoken`) and counts as a load of that path; one that does not fit keeps its own
+//! encoder.
+//!
+//! The process-lifetime totals are fixed-size snapshots, no locks, never reset, read through
+//! [`encode_path_loads`] and [`encode_fallbacks`] whether or not a metrics recorder exists.
 
 use std::{
     borrow::Cow,
@@ -29,8 +26,7 @@ use std::{
 pub enum EncodePath {
     /// The opt-in `tokenizers` v1 pipeline.
     V1,
-    /// One of the crate's direct encoders: the byte-level one or the
-    /// WordPiece one.
+    /// One of the crate's direct encoders: the byte-level one or the WordPiece one.
     Native,
     /// `tokenizers` 0.23, the reference implementation.
     Tokenizers,
@@ -64,8 +60,8 @@ impl fmt::Display for EncodePath {
     }
 }
 
-/// Why a path did not take a tokenizer at load: the configuration it found
-/// outside what it reproduces, in the words the load's log line carries.
+/// Why a path did not take a tokenizer at load: the configuration it found outside what it
+/// reproduces, as the load's log line words it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Declined(Cow<'static, str>);
 
@@ -87,13 +83,11 @@ impl fmt::Display for Declined {
     }
 }
 
-/// Why one input left the direct byte-level encoder for `tokenizers` after
-/// the load's choice.
+/// Why one input left the direct byte-level encoder for `tokenizers` after the load's choice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Fallback {
-    /// The model declined a piece (a vocabulary whose `unk_token` is not in
-    /// it, in `tokenizers` 0.23); found after the pieces before it were
-    /// tokenized, so that the error surfaces from the `tokenizers` encode.
+    /// The model declined a piece (a vocabulary whose `unk_token` is not in it, in `tokenizers`
+    /// 0.23); the error then surfaces from the `tokenizers` encode.
     PieceDeclined,
 }
 
@@ -129,20 +123,17 @@ pub(crate) fn note_fallback(fallback: Fallback) {
 #[derive(Debug, Clone, Copy)]
 pub struct EncodePathLoads {
     pub path: EncodePath,
-    /// Hugging Face tokenizers loaded whose encodes take `path` (and, for
-    /// the direct encoder, the tiktoken vocabularies that take it); a
-    /// tokenizer loaded twice counts twice.
+    /// Hugging Face tokenizers (and, for the direct encoder, tiktoken vocabularies) whose encodes
+    /// take `path`; a tokenizer loaded twice counts twice.
     pub loads: u64,
 }
 
-/// Cumulative inputs that left the direct encoder for one reason across all
-/// tokenizer instances.
+/// Cumulative inputs that left the direct encoder for one reason across all tokenizer instances.
 #[derive(Debug, Clone, Copy)]
 pub struct EncodeFallbacks {
     /// `piece_declined`, see `Fallback`.
     pub reason: &'static str,
-    /// Inputs encoded by `tokenizers` after the direct encoder gave them
-    /// up; one per input, a batch counting each of its inputs.
+    /// Inputs `tokenizers` encoded after the direct encoder gave them up; a batch counts each.
     pub encodes: u64,
 }
 
