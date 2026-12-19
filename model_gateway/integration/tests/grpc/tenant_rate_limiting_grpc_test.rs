@@ -5,9 +5,11 @@
 //! leaves one, too little for a second reservation. The estimate alone would leave four.
 //! Generate and transcription settle both prompt and completion tokens, as chat does.
 //!
-//! Generate and Completion cover the impossible-budget case for the `RateLimitReserveStage`
-//! they share with Chat and Messages. PD dispatch uses the same reservation and settlement
-//! rules but needs separate prefill and decode workers.
+//! Generate, Completion, embeddings, classification and transcription each meet an impossible
+//! budget at the `RateLimitReserveStage`, which Chat and Messages run too. PD dispatch uses the
+//! same reservation and settlement rules but is not covered here: it needs separate prefill and
+//! decode workers. `model_gateway/src/routers/grpc/pipeline/tests/rate_limit_reserve.rs` drives
+//! the stage alone.
 
 use std::{
     collections::{HashMap, HashSet},
