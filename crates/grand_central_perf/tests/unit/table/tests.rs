@@ -71,6 +71,11 @@ fn the_harness_own_table_names_its_cells_and_what_each_is_read_beside() {
             ("sessions-ruled", None),
             ("consistent-hashing", None),
             ("consistent-hashing-no-key", None),
+            ("consistent-hashing-by-header", Some("consistent-hashing")),
+            (
+                "consistent-hashing-by-header-no-key",
+                Some("consistent-hashing-no-key"),
+            ),
             ("pick-random", None),
             ("pick-round-robin", Some("pick-random")),
             ("pick-passthrough", Some("pick-random")),
@@ -234,17 +239,35 @@ fn consistent_hashing_cells_cover_keyed_and_unkeyed_ring_decisions() {
     let table = Table::current().expect("the current table");
     assert_eq!(table.sizes, [8, 64, 512]);
     let cases = [
-        ("consistent-hashing", "consistent_hashing", "decide_at"),
+        (
+            "consistent-hashing",
+            "consistent_hashing",
+            "decide_at",
+            None,
+        ),
         (
             "consistent-hashing-no-key",
             "consistent_hashing_no_key",
             "place",
+            None,
+        ),
+        (
+            "consistent-hashing-by-header",
+            "consistent_hashing_by_header",
+            "decide_at",
+            Some("consistent-hashing"),
+        ),
+        (
+            "consistent-hashing-by-header-no-key",
+            "consistent_hashing_by_header_no_key",
+            "place",
+            Some("consistent-hashing-no-key"),
         ),
     ];
-    for (name, bench_cell, entry) in cases {
+    for (name, bench_cell, entry, control) in cases {
         let cell = table.cell(name).expect("a consistent-hashing cell");
         assert_eq!(cell.set, CellSet::PullRequest, "{name}");
-        assert_eq!(cell.control, None, "{name}");
+        assert_eq!(cell.control.as_deref(), control, "{name}");
         assert_eq!(cell.program, "in_process", "{name}");
         assert_eq!(
             cell.line(64, 20_000),

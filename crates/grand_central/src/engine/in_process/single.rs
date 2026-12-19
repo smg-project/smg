@@ -202,6 +202,53 @@ pub(super) fn alone_by(
     })
 }
 
+/// Short path for a plain single request when bindings match on request facts.
+/// Snapshots view headers into `made.headers` once when bindings read headers.
+#[inline(never)]
+pub(super) fn alone_by_request(
+    own: Loaded<'_, '_>,
+    made: &Made<'_, '_>,
+    plain: Plain,
+    members: &PoolMembers,
+) -> (Option<AlonePick>, Option<usize>) {
+    if !plain.wires.is_empty() && !plain.wires.contains(members.wires()) {
+        return (None, None);
+    }
+    let spec = &own.document.spec;
+    let Some(takers) = members.single_takers(spec, made.model()) else {
+        return (None, None);
+    };
+    let headers = takers.reads_headers().then(|| made.shown_unkeyed(spec));
+    let (matched, lent) = made
+        .request
+        .match_single(spec, takers, headers.unwrap_or(&[]));
+    let Some((at, Some((profile, asks)))) = matched else {
+        return (None, Some(lent));
+    };
+    let eligible = |state: RoutingState| state.eligible();
+    let pos = match asks {
+        AloneAsks::Nothing | AloneAsks::SessionKeyByPicker
+            if asks == AloneAsks::Nothing || !made.states_key_at(spec, at, false) =>
+        {
+            own.pick_direct(profile, members, eligible)
+        }
+        AloneAsks::SessionKey | AloneAsks::RingKey
+            if !made.states_key_at(spec, at, asks == AloneAsks::RingKey) =>
+        {
+            own.pick_assigned(members, eligible)
+        }
+        _ => None,
+    };
+    let pick = pos
+        .and_then(|p| u32::try_from(p).ok())
+        .map(|place| AlonePick {
+            place,
+            profile: profile.0,
+            generation: spec.generation(),
+        });
+    (pick, Some(lent))
+}
+
 impl PoolMembers {
     /// One pick for a retry that is plain but for its attempt, the workers it tried, what it demands
     /// and its route's rule ([`Made::retried`]), at a place of `model` that one pick decides and that
