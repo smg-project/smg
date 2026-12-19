@@ -2168,7 +2168,8 @@ struct IntegrationArgs {
     /// available to the process starts with a warning, since a worker thread
     /// beyond the CPUs only waits for one. Leave unset to use tokio's default
     /// (`available_parallelism()`), which already honors the cgroup CPU quota
-    /// on Rust 1.95+ and is therefore container-aware.
+    /// on Rust 1.95+ and is therefore container-aware. The rayon pool starts
+    /// with that count, at most the CPUs, unless `RAYON_NUM_THREADS` sets one.
     #[arg(long, help_heading = "Runtime")]
     runtime_worker_threads: Option<usize>,
 }
