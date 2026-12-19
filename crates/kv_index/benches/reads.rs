@@ -1,40 +1,25 @@
-//! Reads a second from 1 to 64 threads: whether the reads a routed request makes hold up as
-//! threads are added.
+//! Read-scaling benchmark from 1 to `--threads` (default 64) for three gateway read calls:
+//! `find_matches` on a 1-shard, 1,024-slot event index (20 workers holding an 88-block chain)
+//! and `match_and_insert_with` hits on warmed token and string trees (workload copied from
+//! `match_insert`; no check holds the two files equal). Measures warmed-hit routing calls only,
+//! not cold misses, event-index stores, or evictions.
 //!
-//! Three rows, each one call the gateway makes for a request: `find_matches` on an event index
-//! of one shard and 1,024 worker slots in which twenty workers hold the 88-block chain asked
-//! for, and the fused match-and-insert of the token tree and of the string tree on trees
-//! warmed as `match_insert` warms its own ("hit": a known prompt routed to the tenant it
-//! matched). That workload is copied here, and no check holds the two files equal.
+//! Each thread counts in a local so the bench shares no memory a read writes. The ladder runs
+//! twice, up and then down with rows reversed, and divides both runs by the row's higher
+//! 1-thread reading so a slowed 1-thread point cannot inflate % linear. On a quiet machine a
+//! wide gap on a scaling row indicates interference; a contending row can still read two states
+//! at low thread counts.
 //!
-//! For each thread count (1, 2, 4 and so on up to `--threads`, and no more than the CPUs the
-//! process may run on, affinity and cgroup quota both) that many threads start behind one gate,
-//! read through a warm-up, then count their reads for `--millis`. Each thread counts in a local,
-//! so the bench shares no memory that a read writes; the main thread times the counting window
-//! once and divides the sum of the threads' counts by it. The ladder runs twice, up and then down
-//! with the rows turned, and the two runs are printed side by side. The percent of linear at N
-//! threads is a run's sum over N times the row's one-thread figure. That figure is the higher of
-//! the row's two one-thread readings, one from each run, and both runs are divided by it: a
-//! one-thread reading that other work on the machine slowed would, as the divisor, show the row
-//! nearer to linear than it is. So at one thread the table shows 100.0 for the higher reading and
-//! the other reading's percent of it. On a quiet machine a row that scales reads about the same
-//! in both runs, so a wide gap in such a row points to a machine that was not quiet. A row whose
-//! readers contend can read two states at a few threads on a quiet machine too, one run well
-//! above the other: that gap is the row's own, and no reason to throw the run away.
+//! Give the process one idle CPU per thread (`taskset -c`): scheduler sharing reads as false
+//! scaling loss. Because the workspace denies unsafe code, `pin` invokes `taskset` on
+//! `/proc/thread-self`.
 //!
-//! Thread `t` is pinned to the `t`-th CPU the process may run on, so give the process one CPU
-//! of an idle core for every thread (`taskset -c`): a thread left to the scheduler can share a
-//! CPU with another for part of a point, and the row then reads a loss of scaling that is not
-//! its own. The workspace denies unsafe code, so `taskset` pins a thread by its id; where that
-//! fails (no `/proc`, no `taskset`) the first line says the threads are not pinned.
-//!
-//! The last line, `RESULT metric=reads_scale value=<v> unit=percent_of_linear spread=<s>
-//! threads=<n>`, reports the lowest percent of linear at the highest thread count over the three
-//! rows (the mean of its two runs), how far those two runs are apart, and the capped thread
-//! count; the line before it says the same gap. `--lock` takes one mutex around every read, a
-//! check of the bench itself: its figures must then fall far below linear. Without `--bench`, as
-//! under `cargo test -p kv-index --bench reads`, each thread runs 64 reads a point without a
-//! warm-up and no result is printed: a check that the rows run, not a measure.
+//! `RESULT metric=reads_scale` reports the lowest top-thread mean % linear across the three
+//! rows and the gap (`spread`) between its two runs. `--lock` serializes reads behind one mutex
+//! to verify lost scaling is reported. Without `--bench` (as under `cargo test`), smoke mode
+//! runs 64 reads per thread with no warm-up and no `RESULT`: a check that the rows run, not a
+//! measure. Spawn errors, pre-gate aborts, reader panics, non-positive/non-finite intervals,
+//! and zero-read points exit non-zero without printing `RESULT`.
 #![expect(
     clippy::expect_used,
     reason = "a bench: a set-up step or a poisoned --lock mutex ends the run; no request runs it"
@@ -68,8 +53,8 @@ use kv_index::{
     StoredBlock, TokenTree, Tree,
 };
 
-// The workload of `match_insert`, copied: these five constants, `tenant`, `mix` and the two
-// prompt builders. A change of it there is made here too, or the tree rows stop being its hit.
+// Copied from `match_insert` (`TENANTS`..`TURN_CHARS`, `tenant`, `mix`, prompt builders):
+// keep in sync or the tree rows stop measuring its hit workload.
 const TENANTS: usize = 64;
 const SYSTEM_TOKENS: usize = 512;
 const TURN_TOKENS: usize = 64;
@@ -110,15 +95,13 @@ fn tenant(i: usize) -> String {
 }
 
 fn mix(seed: u64) -> u64 {
-    // splitmix64 step: cheap, deterministic, well spread.
+    // splitmix64 step: deterministic, well-spread prompt keys.
     let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
 }
 
-// The prompts of `match_insert`: 64 tenants share a 512-token (2 KiB) system prompt, each with
-// its own 64-token (256-char) user turn.
 fn token_prompt(turn: u64) -> Vec<u32> {
     let mut tokens: Vec<u32> = (0..SYSTEM_TOKENS as u64)
         .map(|i| (mix(i) % 150_000) as u32)
@@ -149,8 +132,6 @@ fn text_prompt(turn: u64) -> String {
     text
 }
 
-/// The event index as the gateway holds it, one shard of 1,024 worker slots, in which twenty
-/// workers hold one 88-block chain; and the request that asks for that chain.
 fn shared_chain() -> (ShardedChainIndex, Vec<ContentHash>) {
     let index = ShardedChainIndex::new(1, 1024);
     let request: Vec<ContentHash> = (0..88u32)
@@ -176,8 +157,6 @@ fn shared_chain() -> (ShardedChainIndex, Vec<ContentHash>) {
     (index, request)
 }
 
-/// The CPUs the process may run on, as `/proc/self/status` lists them; empty where it has no
-/// such list.
 fn allowed_cpus() -> Vec<usize> {
     let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
     let list = status
@@ -194,8 +173,6 @@ fn allowed_cpus() -> Vec<usize> {
         .collect()
 }
 
-/// Pin the calling thread to `cpu`, and say whether it was: `taskset` sets the affinity of the
-/// thread whose id `/proc/thread-self` names.
 fn pin(cpu: usize) -> bool {
     let Ok(task) = fs::read_link("/proc/thread-self") else {
         return false;
@@ -209,8 +186,7 @@ fn pin(cpu: usize) -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
-/// Cancellable start gate that holds readers until every reader has pinned and arrived, and
-/// releases already-spawned readers at once if a later spawn or pre-gate step fails.
+/// Holds readers until all arrive; `abort` wakes waiting readers at once on failure.
 struct StartGate {
     state: Mutex<GateState>,
     changed: Condvar,
@@ -244,7 +220,6 @@ impl StartGate {
         self.changed.notify_all();
     }
 
-    /// Register this reader's arrival and wait until main releases or aborts the point.
     fn reader_wait(&self, target: usize) -> bool {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.aborted {
@@ -263,8 +238,6 @@ impl StartGate {
         state.released && !state.aborted
     }
 
-    /// Wait for `target` readers to arrive, then release them; returns the release instant, or
-    /// `None` if aborted.
     fn wait_and_release(&self, target: usize) -> Option<Instant> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         while state.arrived < target && !state.aborted {
@@ -297,17 +270,16 @@ impl Drop for AbortOnDrop<'_> {
     }
 }
 
-/// How a point decides when a reader stops: timed mode uses one shared counting window after a
-/// warm-up; smoke mode (without `--bench`) runs a fixed count of reads per thread so scheduler
-/// preemption cannot produce an empty sample.
+/// Timed mode shares one counting window after warm-up; smoke mode runs a fixed read count per
+/// thread so scheduler preemption cannot produce a zero-read sample.
 #[derive(Clone, Copy)]
 enum Mode {
     Timed(Duration),
     Smoke(usize),
 }
 
-/// Join every scoped reader before returning so `thread::scope` never panics during an implicit
-/// join and hides the error returned to `main`. Returns `None` if any reader panicked.
+/// Explicitly join every scoped reader so `thread::scope` never panics implicitly and masks
+/// the error returned to `main`. Returns `None` if any reader panicked.
 fn join_readers(readers: Vec<thread::ScopedJoinHandle<'_, u64>>) -> Option<u64> {
     let mut total = 0u64;
     let mut panicked = false;
@@ -320,8 +292,6 @@ fn join_readers(readers: Vec<thread::ScopedJoinHandle<'_, u64>>) -> Option<u64> 
     (!panicked).then_some(total)
 }
 
-/// What every point of a run shares: its counting mode, the lock of `--lock`, the CPUs its
-/// threads are pinned to, and whether a thread was left unpinned.
 struct Run<'a> {
     mode: Mode,
     lock: Option<&'a Mutex<()>>,
@@ -330,8 +300,6 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
-    /// Call `read` until `flag` is set, under the lock where one is given; `i` numbers the
-    /// reads.
     fn read_until<R: Fn(usize)>(&self, flag: &AtomicBool, read: &R, mut i: usize) -> usize {
         if let Some(lock) = self.lock {
             while !flag.load(Ordering::Relaxed) {
@@ -351,7 +319,6 @@ impl Run<'_> {
         i
     }
 
-    /// Call `read` `count` times, under the lock where one is given; `i` numbers the reads.
     fn read_n<R: Fn(usize)>(&self, count: usize, read: &R, mut i: usize) -> u64 {
         if let Some(lock) = self.lock {
             for _ in 0..count {
@@ -368,10 +335,7 @@ impl Run<'_> {
         count as u64
     }
 
-    /// Reads a second of `threads` threads that call `read` in a loop. Thread `t` starts at
-    /// read `t`, so the threads walk the prompts out of step. In timed mode the two flags are
-    /// written once each and the main thread times the counting window once for all threads; in
-    /// smoke mode each thread runs a fixed count of reads.
+    /// Measure reads/s for `threads` readers; starting at index `t` staggers tree prompts.
     fn point<R: Fn(usize) + Sync>(&self, threads: usize, read: &R) -> Result<f64, String> {
         let (counting, stop) = (AtomicBool::new(false), AtomicBool::new(false));
         let gate = StartGate::new();
@@ -405,8 +369,7 @@ impl Run<'_> {
                     Ok(reader) => readers.push(reader),
                     Err(err) => {
                         gate.abort();
-                        // Join already-spawned readers before leaving the scope so a secondary
-                        // panic cannot trigger a scope panic that hides the spawn error.
+                        // Join spawned readers so a secondary panic cannot mask the spawn error.
                         let _ = join_readers(readers);
                         return Err(format!("failed to spawn reader {t} of {threads}: {err}"));
                     }
@@ -423,8 +386,7 @@ impl Run<'_> {
                     ))
                 };
             };
-            // Timed mode reads its clock before the join; smoke readers stop on their own, so
-            // smoke mode reads its clock from release after the join.
+            // Timed reads elapsed before join to exclude teardown; smoke measures release to join.
             let timed = match self.mode {
                 Mode::Timed(time) => {
                     thread::sleep(time / 4);
@@ -454,8 +416,6 @@ impl Run<'_> {
         })
     }
 
-    /// One row's reads a second at each thread count, measured up the ladder or down it and
-    /// returned in the ladder's order.
     fn ladder<R: Fn(usize) + Sync>(
         &self,
         counts: &[usize],
@@ -487,9 +447,8 @@ fn run_bench() -> Result<(), String> {
         cpus: allowed_cpus(),
         unpinned: AtomicBool::new(false),
     };
-    // On Linux, `available_parallelism` returns the smaller of the affinity count and the cgroup
-    // CPU quota; intersecting with `run.cpus.len()` keeps every thread `t < cap` within the
-    // affinity list.
+    // `available_parallelism` reflects affinity and Linux cgroup quota; capping by non-empty
+    // `run.cpus.len()` keeps every thread index `t < cap` inside the affinity list.
     let avail = thread::available_parallelism().ok().map(usize::from);
     let cpus = match (run.cpus.len(), avail) {
         (0, Some(n)) => n,
@@ -537,7 +496,6 @@ fn run_bench() -> Result<(), String> {
         run.ladder(&counts, false, &token_hit)?,
         run.ladder(&counts, false, &string_hit)?,
     ];
-    // The second run in turned order: the rows last to first, each down the ladder.
     let string_down = run.ladder(&counts, true, &string_hit)?;
     let token_down = run.ladder(&counts, true, &token_hit)?;
     let down = [run.ladder(&counts, true, &lookup)?, token_down, string_down];
@@ -568,7 +526,6 @@ fn run_bench() -> Result<(), String> {
     let top = counts.len() - 1;
     let (mut lowest, mut apart) = (f64::INFINITY, 0.0);
     for (name, (up, down)) in ROWS.iter().zip(up.iter().zip(&down)) {
-        // The row's one-thread figure: the higher of its two readings divides both runs.
         let one = up[0].max(down[0]);
         let percent = |rates: &[f64], k: usize| 100.0 * rates[k] / (counts[k] as f64 * one);
         println!("{name}");
