@@ -1137,3 +1137,119 @@ fn a_url_past_its_rules_is_refused_before_its_row_is_looked_up() {
     assert!(registration(&named(text(URL_BYTES)), lookup).is_ok());
     assert_eq!(looked.get(), 1);
 }
+
+#[test]
+fn an_events_only_override_keeps_other_signals_and_rejects_alongside_signals() {
+    let standing = WorkerFacts {
+        signals: Signals {
+            events: true,
+            loads: true,
+            scrape_interval_ms: 2_500,
+        },
+        ..facts(&spec(), None).expect("standing row")
+    };
+    let cleared = facts(
+        &proto::WorkerSpec {
+            wire: proto::WireMode::Http as i32,
+            kv_events: Some(false),
+            ..spec()
+        },
+        Some(&standing),
+    )
+    .expect("events-only off");
+    assert_eq!(
+        cleared.signals,
+        Signals {
+            events: false,
+            loads: true,
+            scrape_interval_ms: 2_500,
+        }
+    );
+    let enabled = facts(
+        &proto::WorkerSpec {
+            kv_events: Some(true),
+            ..spec()
+        },
+        Some(&cleared),
+    )
+    .expect("events-only on");
+    assert_eq!(
+        enabled.signals,
+        Signals {
+            events: true,
+            loads: true,
+            scrape_interval_ms: 2_500,
+        }
+    );
+    let fresh = facts(
+        &proto::WorkerSpec {
+            kv_events: Some(true),
+            ..spec()
+        },
+        None,
+    )
+    .expect("new row with kv_events");
+    assert_eq!(
+        fresh.signals,
+        Signals {
+            events: true,
+            loads: false,
+            scrape_interval_ms: 0,
+        }
+    );
+    let conflict = proto::WorkerSpec {
+        wire: 0,
+        role: 0,
+        signals: Some(proto::Signals::default()),
+        kv_events: Some(false),
+        ..spec()
+    };
+    for existing in [Some(&standing), None] {
+        assert_eq!(
+            facts(&conflict, existing),
+            Err(refused(
+                "spec.kv_events",
+                "kv_events cannot be set alongside signals"
+            ))
+        );
+    }
+}
+
+#[test]
+fn a_wire_round_trip_with_omitted_signals_keeps_events_and_other_signals() {
+    let standing = WorkerFacts {
+        signals: Signals {
+            events: true,
+            loads: true,
+            scrape_interval_ms: 2_500,
+        },
+        ..facts(&spec(), None).expect("standing row")
+    };
+    let on_http = facts(
+        &proto::WorkerSpec {
+            wire: proto::WireMode::Http as i32,
+            ..spec()
+        },
+        Some(&standing),
+    )
+    .expect("grpc to http");
+    assert_eq!(on_http.signals, standing.signals);
+    let back_to_grpc = facts(
+        &proto::WorkerSpec {
+            wire: proto::WireMode::Grpc as i32,
+            ..spec()
+        },
+        Some(&on_http),
+    )
+    .expect("http to grpc");
+    assert_eq!(back_to_grpc.signals, standing.signals);
+    let replaced = facts(
+        &proto::WorkerSpec {
+            signals: Some(proto::Signals::default()),
+            ..spec()
+        },
+        Some(&standing),
+    )
+    .expect("explicit signals block replaces whole");
+    assert_eq!(replaced.signals, Signals::default());
+}

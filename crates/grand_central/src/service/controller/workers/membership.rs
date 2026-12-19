@@ -457,15 +457,36 @@ impl MembershipCalls {
                 }));
             }
         };
+        if let Some(expected) = request.expected_revision {
+            if expected == 0 {
+                return Err(invalid(Refused {
+                    path: "expected_revision",
+                    why: "a revision is at least 1",
+                }));
+            }
+            if mode == Mode::Add {
+                return Err(invalid(Refused {
+                    path: "expected_revision",
+                    why: "a revision precondition applies only to replace and upsert",
+                }));
+            }
+            if spec.dp_size > 1 {
+                return Err(invalid(Refused {
+                    path: "expected_revision",
+                    why: "a revision precondition applies to one row, not ranks",
+                }));
+            }
+        }
         if spec.dp_size > 1 {
             return self.upsert_ranks(by, maker, admitted, request, spec, mode);
         }
         // The standing row is read once the URL holds its own rules, and a new row's names are
-        // checked after every field's own rule. A REPLACE of a URL that does not stand is not
-        // found, whatever it leaves unsaid.
+        // checked after every field's own rule. A REPLACE or revision-guarded UPSERT of an absent
+        // URL is not found, whatever it leaves unsaid.
+        let expects_row = mode == Mode::Replace || request.expected_revision.is_some();
         let read = worker_wire::registration(spec, |url| self.row_under(url));
         let (mut facts, standing) = match read {
-            Err(unnamed) if mode == Mode::Replace && worker_wire::of_a_new_row(&unnamed) => {
+            Err(unnamed) if expects_row && worker_wire::of_a_new_row(&unnamed) => {
                 return Err(absent());
             }
             read => read.map_err(invalid)?,
@@ -496,11 +517,21 @@ impl MembershipCalls {
             // refusal is the same whoever made the row.
             (Mode::Add, Some(row)) => return Err(stands(&row)),
             (Mode::Replace, None) => return Err(absent()),
+            (_, None) if request.expected_revision.is_some() => return Err(absent()),
             (_, None) => true,
             (mode, Some(row)) => {
-                // Ahead of the test of equal facts: a caller that did not
-                // make the row is told so, and never that it stands unmoved.
+                // Ahead of the revision and equal-facts tests: a caller that did not
+                // make the row is told so, whatever revision it read.
                 made_by(&row, maker)?;
+                if request
+                    .expected_revision
+                    .is_some_and(|expected| row.revision != expected)
+                {
+                    return Err(Status::failed_precondition(format!(
+                        "the row is at revision {}",
+                        row.revision
+                    )));
+                }
                 let laid = if mode == Mode::Replace {
                     WorkerFactsChange::Another
                 } else {

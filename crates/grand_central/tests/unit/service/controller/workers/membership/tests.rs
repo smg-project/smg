@@ -118,6 +118,7 @@ fn ask(spec: proto::WorkerSpec, mode: Mode) -> proto::RegisterWorkerRequest {
         spec: Some(spec),
         mode: mode as i32,
         wait_ready: false,
+        ..Default::default()
     }
 }
 

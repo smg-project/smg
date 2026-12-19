@@ -744,3 +744,84 @@ async fn a_control_listener_its_operator_did_not_name_takes_no_registration() {
     .expect("the case and the drain end within 120 s");
     served.expect("a clean drain");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_register_call_honors_events_only_override_and_expected_revision() {
+    let mut controller = Controller::bind(config()).await.expect("bind");
+    controller
+        .identity_as_told("control")
+        .expect("a listener of the configuration");
+    let addresses = controller.addresses();
+    let workers = controller.workers();
+    let mut readiness = controller.readiness();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let case = async {
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(30), readiness.wait_for(State::Leader)).await,
+            Ok(Some(State::Leader)),
+            "the lone replica leads within 30 s"
+        );
+        let control = addresses.of(Scope::Control).expect("the control listener");
+        let mut operator = client(control).await;
+        let url = "http://user:pw@127.0.0.1:9/events";
+        let mut initial = unchecked(url);
+        let mut signals = proto::Signals::default();
+        signals.events = true;
+        signals.loads = true;
+        signals.scrape = true;
+        signals.scrape_interval_ms = 2_500;
+        initial.signals = Some(signals);
+        let added = row_of(
+            &operator
+                .register_worker(stated(ask(initial, Mode::Add)))
+                .await
+                .expect("added")
+                .into_inner(),
+        );
+        assert_eq!(added.revision, 1);
+
+        // Events-only update on a credentialed URL switches wire and keeps loads/scrape.
+        let mut to_http = proto::WorkerSpec::default();
+        url.clone_into(&mut to_http.url);
+        to_http.wire = proto::WireMode::Http as i32;
+        to_http.kv_events = Some(false);
+        let mut req = ask(to_http, Mode::Upsert);
+        req.expected_revision = Some(1);
+        let switched = row_of(
+            &operator
+                .register_worker(stated(req))
+                .await
+                .expect("switched")
+                .into_inner(),
+        );
+        let sig = switched.signals.expect("signals");
+        assert!(!sig.events && sig.loads && sig.scrape_interval_ms == 2_500);
+        let stored = workers.read_row_under(url).expect("stored row");
+        assert!(!stored.facts.signals.events);
+        assert!(stored.facts.signals.loads);
+        assert_eq!(stored.facts.signals.scrape_interval_ms, 2_500);
+
+        // Stale revision is refused with FAILED_PRECONDITION.
+        let mut stale_spec = proto::WorkerSpec::default();
+        url.clone_into(&mut stale_spec.url);
+        stale_spec.kv_events = Some(true);
+        let mut stale = ask(stale_spec, Mode::Upsert);
+        stale.expected_revision = Some(switched.revision + 1);
+        let err = operator
+            .register_worker(stated(stale))
+            .await
+            .expect_err("stale revision refused");
+        assert_eq!(err.code(), Code::FailedPrecondition);
+
+        stop.send(()).expect("the serve still runs");
+    };
+    let (served, ()) = Box::pin(tokio::time::timeout(Duration::from_secs(120), async {
+        tokio::join!(serve, case)
+    }))
+    .await
+    .expect("the case and the drain end within 120 s");
+    served.expect("a clean drain");
+}
