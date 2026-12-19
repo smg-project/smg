@@ -599,7 +599,7 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
   Where that wait runs out, the gateway gives the ticket up as expired, and the controller counts `waited`.
 
 - A wait that runs out with no session open is said at the gateway's next session.
-  Its `Hello` there does not say that it holds nothing: at that word the controller would count the ticket as `client`.
+  Where that session's `Hello` says that the gateway holds nothing, the controller drops the ticket at that word and counts `client`.
 
 - A release that a session took and then lost with its connection is not sent again.
   The controller then ends that ticket by its own rules, and counts `client` where the gateway's next `Hello` says that it holds nothing.

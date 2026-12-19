@@ -213,6 +213,13 @@ fn read_row(store: &MemoryStore, row: &str) -> String {
     found.unwrap_or_else(|| panic!("no row {row}: {page}"))
 }
 
+/// What the controller's page counts of the admission's tickets under `end`, in the cases' band.
+fn ended_as(store: &MemoryStore, end: &str) -> u64 {
+    let labels = format!(r#"{{admission="batch",band="-100",end="{end}"}}"#);
+    let row = format!("smg_policy_admission_tickets_total{labels}");
+    read_row(store, &row).parse().expect("a count")
+}
+
 /// A held request's longest wait runs on its gateway's clock. So the release's reason alone tells
 /// the controller a wait that ran out from a wait its gateway dropped, as when its client left.
 /// A ticket that its gateway expires ahead of the deadline on file counts the time it stood here.
@@ -223,11 +230,6 @@ fn a_released_ticket_counts_as_waited_under_expired_and_as_client_under_any_othe
         asked(&bed, (id, GATEWAY), None, false);
     }
     let hand = open(&bed.0, GATEWAY);
-    let ended = |end: &str| -> u64 {
-        let labels = format!(r#"{{admission="batch",band="-100",end="{end}"}}"#);
-        let row = format!("smg_policy_admission_tickets_total{labels}");
-        read_row(&bed.0, &row).parse().expect("a count")
-    };
     let released = |reason: Reason| {
         let ticket = ticket_of(&asked(&bed, (3, GATEWAY), None, false));
         let frame = proto::Released {
@@ -236,7 +238,7 @@ fn a_released_ticket_counts_as_waited_under_expired_and_as_client_under_any_othe
             side: proto::Side::Unspecified.into(),
         };
         lifecycle::released(&bed.0, &hand, &frame).expect("the frame reads");
-        (ended("waited"), ended("client"))
+        (ended_as(&bed.0, "waited"), ended_as(&bed.0, "client"))
     };
     let began = Instant::now();
     assert_eq!(released(Reason::Expired), (1, 0), "its wait ran out");

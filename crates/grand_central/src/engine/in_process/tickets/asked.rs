@@ -606,12 +606,11 @@ impl InProcess {
         let held = self.tickets.asked.file.lock().leave(id);
         let follows_own = held.as_ref().is_some_and(|held| held.follows_own);
         if let Some(held) = held {
+            let_go(&held.link, id);
             let closed = matches!(held.waiter.read(), Some(Wait::Closed { .. }));
-            // Queued ahead of the leave, so no hello between the two states all the link holds.
             if let Some(reason) = said.filter(|_| !closed && wired(id)) {
                 held.link.queue_frame(wire::ticket_released(id, reason));
             }
-            let_go(&held.link, id);
             if let Some(mine) = &held.own {
                 let at = if end == TicketEnd::Waited {
                     held.until

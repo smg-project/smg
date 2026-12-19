@@ -809,9 +809,6 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - A link that holds a ticket says no word: said over a held request, the word would cost that request its place.
   It holds a ticket from the read of the answer that names it.
 
-- A link whose ticket's wait ran out with no session open says no word either, until a session takes that ticket's release.
-  Said first, the word would have its controller count that ticket as `client`, where the release counts `waited`.
-
 - A link that holds more than 65,536 sides lists none, and no pin.
   Its `Hello` does not say that it states all it holds, so its controller releases nothing.
 

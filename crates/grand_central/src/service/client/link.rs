@@ -17,7 +17,7 @@ use tonic::{transport::Endpoint, Code};
 use tracing::warn;
 
 use self::{
-    records::{ended, expires_ticket, Decode, Held, Id, Pins, Unanswered},
+    records::{ended, Decode, Held, Id, Pins, Unanswered},
     session::{Pending, Shared},
 };
 use super::{
@@ -850,8 +850,7 @@ impl State {
 
     /// The sides and pins a hello lists, and whether it states all the link holds
     /// (`Hello.resume`). It lists nothing rather than a list cut short, which would have the
-    /// controller free the sides left out; it states all only with no ticket filed or handed out,
-    /// and no expired one's release in the line: the word would end that ticket as given up.
+    /// controller free the sides left out; it states all only with no ticket filed or handed out.
     fn listed(&mut self, offered: u32, now: Instant) -> (Vec<Held>, Vec<Pin>, bool) {
         self.leases.retain(|_, held| !held.lapsed(now));
         let own = &self.leases;
@@ -874,8 +873,7 @@ impl State {
         self.unfiled_until = self.unfiled_until.filter(|end| *end > now);
         let none_unfiled = self.unfiled.is_empty() && self.unfiled_until.is_none();
         let no_ticket = self.tickets.is_empty() && none_unfiled;
-        let expired = || self.line.iter().any(|(_, frame, _)| expires_ticket(frame));
-        (leases, pins, whole && no_ticket && !expired())
+        (leases, pins, whole && no_ticket)
     }
 }
 

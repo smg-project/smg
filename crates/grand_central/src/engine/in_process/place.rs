@@ -1422,8 +1422,7 @@ impl InProcess {
     ///
     /// A ticket a controller issued waits here too. Its controller notifies the turn on the host's
     /// session, and its longest wait runs on the host's clock, from the request's first answer.
-    /// Where that wait passes, the ticket is given up at its controller by name, as expired
-    /// ([`ReleaseReason::Expired`]): that controller counts its end as `waited`. Its wait ends as a
+    /// Where that wait passes, the ticket is given up at its controller by name. Its wait ends as a
     /// turn does, with no turn notified, where its host is to ask again: where a session stands on
     /// the host's link, and behind the pause of an ask that had no answer (`Asked::place`, under
     /// the feature `follower`).
