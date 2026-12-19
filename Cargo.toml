@@ -94,7 +94,7 @@ uuid = { version = "1.23", features = ["v7", "serde"] }
 # comes to make such a call names the feature on its own dependency line. A wasmtime bump
 # re-reads the `default` list in its Cargo.toml and adds a new default here on purpose, not by
 # inheritance.
-wasmtime = { version = "48.0.11", default-features = false, features = [
+wasmtime = { version = "48.0.12", default-features = false, features = [
     "anyhow",
     "async",
     "backtrace",
@@ -120,7 +120,7 @@ wasmtime = { version = "48.0.11", default-features = false, features = [
     "compile-time-builtins",
     "wit-parser",
 ] }
-wasmtime-wasi = "48.0.11"
+wasmtime-wasi = "48.0.12"
 tokio-util = { version = "0.7", features = ["rt"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 webpki-roots = "1.0"

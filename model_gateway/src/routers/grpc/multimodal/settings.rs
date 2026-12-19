@@ -374,7 +374,7 @@ fn process_env(name: &str) -> Result<Option<String>> {
 }
 
 /// Invalid UTF-8 is an error naming the variable for `STRICT_ENV`. For other names,
-/// warn and treat it as unset so a flag can still win.
+/// warn and treat it as unset, as these settings treat an unparsable value.
 fn env_text(name: &str, read: Result<String, std::env::VarError>) -> Result<Option<String>> {
     match read {
         Ok(value) => Ok(Some(value)),
