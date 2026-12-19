@@ -713,3 +713,44 @@ fn three_seconds_with_no_loop_make_up_one_row_in_twenty_of_a_minutes_grid() {
     };
     assert_eq!((0..60).filter(at_once).count(), 3);
 }
+
+/// Initial admission readies on the first pass; recovery from NotReady still needs `success_threshold`.
+#[tokio::test(start_paused = true)]
+async fn a_default_policy_pending_row_readies_on_its_first_pass_while_recovery_keeps_its_threshold()
+{
+    let mut replica = Replica::new().expect("a replica");
+    replica.lead().expect("a term");
+    let stated = WorkerFacts {
+        key: A.to_owned(),
+        engine: A.to_owned(),
+        incarnation: 1,
+        models: vec!["m".to_owned()],
+        dp_size: 1,
+        wire_modes: WireModes::GRPC,
+        health: HealthPolicy::default(),
+        ..WorkerFacts::default()
+    };
+    let row = replica.register(stated);
+    assert_eq!(replica.status(row), Some(WorkerStatus::Pending));
+
+    assert!(
+        comes(|| replica.status(row) == Some(WorkerStatus::Ready)).await,
+        "a default-policy pending row readies on its first passing probe without waiting 60 s"
+    );
+    assert_eq!(replica.counted(WorkerType::Regular), [0, 1]);
+
+    replica.engine.set_health(Ok(says(false)));
+    time::sleep(MINUTE * 3 + Duration::from_secs(1)).await;
+    assert_eq!(replica.status(row), Some(WorkerStatus::NotReady));
+
+    replica.engine.set_health(Ok(says(true)));
+    time::sleep(MINUTE).await;
+    assert_eq!(
+        replica.status(row),
+        Some(WorkerStatus::NotReady),
+        "first passing probe of a demoted worker is short of success_threshold"
+    );
+    time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(replica.status(row), Some(WorkerStatus::Ready));
+    assert!(replica.stopped().await, "the task ends at the stop");
+}
