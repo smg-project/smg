@@ -9,10 +9,10 @@ The [README](../README.md) shows a whole cell, and how to write and run one.
 |---|---|
 | `shows` | What the cell shows, in one sentence. |
 | `gateway.args` | Words added to the gateway's command line, starting with a flag. A flag the harness sets itself is refused. `--epd-disaggregation` and `--encode`, the gateway's words of an encode worker, are not supported yet. |
-| `workers` | The mock workers, each a process of its own that speaks HTTP. |
+| `workers` | The mock workers, each a process of its own that speaks HTTP or gRPC. |
 | `workers[].name` | The cell's own name of the worker: small letters, digits and dashes. No worker is named `n`, which is the placeholder of a request's number. Nor is one named `since`, `until`, `each` or `fleet`, the words a map of counts by worker holds beside the names. |
 | `workers[].args` | Words added to that mock worker's command line: how the worker behaves. The mock worker's README lists them. A flag of an address, a port or a count of listeners is the harness's and refused. |
-| `workers[].wire` | `http` or `grpc`: the wire the worker speaks. Unwritten, `http`. |
+| `workers[].wire` | `http` or `grpc`: the wire the worker speaks. Unwritten, `http`. Every worker in a cell speaks one wire. Over `grpc`, a send `to` a worker and an open send with a `body` are not supported yet. |
 | `workers[].role` | `single`, `prefill`, `decode` or `encode`: the part of a request the worker serves. Unwritten, `single`. A cell with `prefill` and `decode` workers starts each mock worker with `--worker-type` (and a bootstrap port on `prefill`) and starts the gateway with `--pd-disaggregation`, `--prefill` and `--decode`; mixing `single` with pair sides, `encode`, and disaggregated roles under `controller` are refused. |
 | `workers[].ranks` | The worker's data-parallel ranks, 2 and up. Not supported yet. |
 | `workers[].provider` | `openai`: the worker is registered as an external provider. Not supported yet. |
