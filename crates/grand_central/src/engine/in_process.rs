@@ -79,7 +79,7 @@ use std::{
     ptr,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
-        Arc, OnceLock,
+        Arc, OnceLock, Weak,
     },
     time::Instant,
 };
@@ -112,7 +112,7 @@ use super::{
     },
     explain::shadow::Shadowed,
     framework::{
-        admission::{booked, AheadState, FirstPass},
+        admission::{booked, Admitted, AheadState, FirstPass},
         release, AloneAsks, AloneProfile, Apart, Canary, Engine, Issuing, ModelTakers, NotAlone,
         OwnPicker, Picker, Place, PoolWord, ShadowRows, SingleTakers,
     },
@@ -203,6 +203,9 @@ impl fmt::Debug for InFlightWakeFn {
     }
 }
 
+/// A document's generation beside its admissions, which the engine keeps no document alive by.
+type KeptAdmitted = (u64, Weak<Admitted>);
+
 /// Built once at gateway startup. The engine keeps stage state such as rotations and sent
 /// prefixes. Worker lists stay with the host. Health, vetoes and live in-flight counts stay on
 /// workers.
@@ -237,6 +240,8 @@ pub struct InProcess {
     /// The count and the single pass before it survive changes of document.
     hosts: AtomicU32,
     first: FirstPass,
+    /// What [`Self::keep_admitted`] keeps. Unset until a document keeps a booking.
+    admitted_under: OnceLock<Mutex<Vec<KeptAdmitted>>>,
     /// Pairs reserve one ID each. Threads reserve 64 at a time for singles. The gateway bit
     /// [`LeaseId::OWN`] lasts until the counter advances by 2^63 (at least 2^57 runs of 64).
     leases: OwnWord,
@@ -827,7 +832,7 @@ impl InProcess {
         let digest = Arc::new(DigestInForce(Mutex::new(document.load().spec.digest())));
         let applied = document.load().applied;
         let words = document.load().words();
-        Self {
+        let engine = Self {
             applied: AtomicU64::new(applied),
             reads_in_flight: AtomicBool::new(reads_in_flight),
             words: AtomicU8::new(words),
@@ -844,6 +849,7 @@ impl InProcess {
             asks: AtomicBool::new(false),
             hosts: AtomicU32::new(0),
             first,
+            admitted_under: OnceLock::new(),
             leases: OwnWord(AtomicU64::new(LeaseId::OWN)),
             sessions,
             affinity: Affinity::default(),
@@ -855,7 +861,31 @@ impl InProcess {
             #[cfg(feature = "follower")]
             digest,
             sheds: sheds::Sheds::new(),
+        };
+        engine.keep_admitted(&engine.document.load());
+        engine
+    }
+
+    /// Keeps `document`'s admissions, where they keep a booking, for the words of its leases
+    /// told behind a later document, and lets go of each document that is gone.
+    fn keep_admitted(&self, document: &InForce) {
+        let admitted = document.spec.engine().admitted();
+        let admitted = admitted.filter(|admitted| admitted.holds());
+        if admitted.is_none() && self.admitted_under.get().is_none() {
+            return;
         }
+        let mut kept = self.admitted_under.get_or_init(Mutex::default).lock();
+        kept.retain(|(_, of)| of.strong_count() != 0);
+        let generation = document.spec.generation();
+        kept.extend(admitted.map(|admitted| (generation, Arc::downgrade(admitted))));
+    }
+
+    /// The admissions of the document of `generation` while that document lives: `None` where
+    /// it kept no booking, and where it is gone and its bookings with it.
+    fn admitted_of(&self, generation: u64) -> Option<Arc<Admitted>> {
+        let kept = self.admitted_under.get()?.lock();
+        let found = kept.iter().find(|(of, _)| *of == generation)?;
+        found.1.upgrade()
     }
 
     /// Use the host's origin so stages read host-dated leases on the clock that wrote them.
@@ -1149,6 +1179,10 @@ impl InProcess {
                 {
                     self.listings.mark_sent(held.lease.id.0, dispatch.side);
                 }
+            }
+            // The lease's own document keeps its booking: it ends there, ahead of the stages.
+            if let Some(admitted) = self.admitted_of(held.lease.generation) {
+                self.word_caught(|| lease_events::unbooked_behind(&admitted, held, said));
             }
             let stood = document.stood_at(held.lease.generation);
             self.told_of(stood, document.spec.engine(), held, said);

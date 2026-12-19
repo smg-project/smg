@@ -418,7 +418,7 @@ pub(crate) fn issue_pair(
                     // The counts of sends hold the decode from here, so its part of the booking
                     // ends behind them: a load limit reads it twice for an instant, never in
                     // neither.
-                    decode_taken(stages, lease.id);
+                    decode_taken(front, lease);
                 }
             }
         }
@@ -561,12 +561,12 @@ pub(crate) fn issue_decode(
     // A count of sends took the side here where its stages hear of it, and there alone the
     // decodes' part ends behind it; a side its sessions rule keeps books on to its dispatch
     // ([`decode_taken`]).
+    if let (true, Ok((decode, _))) = (hears, &issued) {
+        decode_taken(front, decode);
+    }
     if let Some(admitted) = stages.admitted().filter(|_| issued.is_ok()) {
-        if hears {
-            decode_taken(stages, lease);
-            if stages.puts_out() {
-                admitted.counted_side(lease.0, Side::Decode, Some((tokens, 0)));
-            }
+        if hears && stages.puts_out() {
+            admitted.counted_side(lease.0, Side::Decode, Some((tokens, 0)));
         }
         // Under a limit of tokens the charge waits for the pair's next word.
         // No word of the lease is told between the issue and this move: a decode call runs on its
@@ -584,7 +584,7 @@ pub(crate) fn issue_decode(
 /// admission: the booking the pair's lease keeps ends on the decodes' load limits, since a count of
 /// sends takes the decode at that issue. A lease that keeps no booking ends nothing. It runs behind
 /// the counts at a pair's filing for a decode issued with its prefill ([`issue_pair`]), at a decode
-/// call's issue for a later decode ([`issue_decode`]).
+/// call's issue for a later decode ([`issue_decode`]), in the document of `lease`'s generation.
 ///
 /// [`lease_words`]: super::super::lease_words
 ///
@@ -600,10 +600,12 @@ pub(crate) fn issue_decode(
 ///   too few until that side's dispatch, or the pair's end.
 #[cold]
 #[inline(never)]
-fn decode_taken(stages: &Engine, lease: LeaseId) {
-    if let Some(admitted) = stages.admitted().filter(|admitted| admitted.holds()) {
-        admitted.unbook(Key::Lease(lease.0), lease_events::DECODE_POOL);
-    }
+fn decode_taken(front: Loaded<'_, '_>, lease: &Lease) {
+    front.booked_under(lease.generation, |on| {
+        if on.holds() {
+            on.unbook(Key::Lease(lease.id.0), lease_events::DECODE_POOL);
+        }
+    });
 }
 
 /// Behind the filing of a pair whose decode stands chosen, under a limit of tokens: the word of

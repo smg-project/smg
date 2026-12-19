@@ -12,7 +12,7 @@ use std::{
 
 use smg_worker::{identity::basic::Worker, test_support::ready_worker};
 
-use super::holding;
+use super::{holding, released_pools, DECODE_POOL, FIRST_POOL};
 use crate::{
     document::spec::{AppliedSpec, Assignment, PolicySpec, ProfileNames, RulePlaced},
     engine::{
@@ -297,6 +297,23 @@ fn the_end_of_a_request_kept_from_the_profile_moves_no_count_of_a_stock_stage() 
             assert_eq!(counts(), standing, "{name}: end {nth}");
         }
     }
+}
+
+/// The prefill's release alone ends the prefills' part, and the decodes' leaves as at the
+/// prefill's end. A decode that stood chosen leaves with its prefill by name.
+#[test]
+fn a_pairs_release_ends_a_pool_for_each_side_it_ends() {
+    const BOTH: u8 = FIRST_POOL | DECODE_POOL;
+    for chosen in [false, true] {
+        assert_eq!(released_pools(None, chosen), (BOTH, false));
+        let named = |side| released_pools(Some(side), chosen);
+        assert_eq!(named(Side::Decode), (DECODE_POOL, false));
+        assert_eq!(named(Side::Single), (0, false));
+        assert_eq!(named(Side::Encode), (0, false));
+    }
+    let prefill = Some(Side::Prefill);
+    assert_eq!(released_pools(prefill, false), (FIRST_POOL, true));
+    assert_eq!(released_pools(prefill, true), (BOTH, false));
 }
 
 fn stating(blocks: u16, of: u16) -> Decision {

@@ -1252,6 +1252,7 @@ impl InProcess {
         if reads_in_flight {
             self.reads_in_flight.store(true, Ordering::Release);
         }
+        self.keep_admitted(&next);
         self.document.store(next);
         // A case's step runs here, behind the store.
         #[cfg(test)]
