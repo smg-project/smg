@@ -159,13 +159,11 @@ pub(crate) fn build(
             .state
             .provider
             .unwrap_or_else(|| ProviderProfile::for_model(model));
-        let key = ctx
-            .state
-            .tokenizer
-            .as_ref()
-            .and_then(|t| t.thinking_key_name());
+        let tokenizer = ctx.state.tokenizer.as_ref();
+        let key = tokenizer.and_then(|t| t.thinking_key_name());
+        let off = tokenizer.and_then(|t| t.thinking_mode_off());
         request.chat_template_kwargs_json =
-            thinking_mode_kwargs(&ctx.input.request_type, provider, key);
+            thinking_mode_kwargs(&ctx.input.request_type, provider, key, off);
     }
 
     let sampling_baseline = helpers::apply_sampling_defaults(
@@ -218,10 +216,13 @@ fn own_format(request: &RequestType, set_aside: FormatSetAside) -> Option<&Respo
 
 /// Match the template's tri-state switch, including explicit kwargs precedence.
 /// A missing mode stays absent so the engine retains its adaptive default.
+/// Thinking off is the template's own off word where it has one (`off`,
+/// Kanana 2's `no_think`), the word its prompt was rendered with.
 fn thinking_mode_kwargs(
     request: &RequestType,
     provider: ProviderProfile,
     key: Option<ThinkingKeyName>,
+    off: Option<&str>,
 ) -> Option<String> {
     if key != Some(ThinkingKeyName::ThinkingMode) {
         return None;
@@ -241,7 +242,7 @@ fn thinking_mode_kwargs(
         _ => None,
     }?;
     Some(
-        serde_json::json!({"thinking_mode": if thinking { "enabled" } else { "disabled" }})
+        serde_json::json!({"thinking_mode": if thinking { "enabled" } else { off.unwrap_or("disabled") }})
             .to_string(),
     )
 }
