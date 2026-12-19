@@ -5,22 +5,25 @@
 use std::{collections::HashSet, sync::Arc};
 
 use smg_worker::{
-    identity::basic::Worker,
     registry::{event::WorkerEvent, WorkerId, WorkerOrigin},
     worker::WorkerStatus,
 };
 use tokio::sync::broadcast::error::RecvError;
 
-use super::steps::local::{
-    submit_tokenizer_job::{submit_tokenizer_job, tokenizer_source},
-    ReleaseTokenizerStep, RemoveFromPolicyRegistryStep,
+use super::{
+    steps::local::{
+        submit_tokenizer_job::submit_tokenizer_job, ReleaseTokenizerStep,
+        RemoveFromPolicyRegistryStep,
+    },
+    tokenizer_registration::{live_grpc_workers, resolve_chat_template, worker_source},
 };
 use crate::app_context::AppContext;
 
-pub(crate) enum ReconcileMode<'a> {
+#[derive(Clone, Copy)]
+pub(crate) enum ReconcileMode {
     Import,
-    ReadyPromotion(Option<&'a WorkerId>),
-    PostLoadRecheck(Option<&'a WorkerId>, Option<(&'a str, Option<&'a str>)>),
+    ReadyPromotion,
+    PostLoadRecheck,
 }
 
 /// Spawns the task that follows the registry's events. With tokenizer
@@ -65,8 +68,12 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
                         }
                     }
                     for model_id in local_ready {
-                        let mode = ReconcileMode::ReadyPromotion(None);
-                        reconcile_model_tokenizer(&context, &model_id, mode).await;
+                        reconcile_model_tokenizer(
+                            &context,
+                            &model_id,
+                            ReconcileMode::ReadyPromotion,
+                        )
+                        .await;
                     }
                     // A removal that had no reader left its model's tokenizer or failure state.
                     for entry in context.tokenizer_registry.list() {
@@ -91,7 +98,6 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
                     ReleaseTokenizerStep::release_if_unserved(&context, worker.model_id());
                 }
                 Some(WorkerEvent::StatusChanged {
-                    worker_id,
                     worker,
                     old_status,
                     new_status,
@@ -100,8 +106,12 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
                     && old_status != WorkerStatus::Ready
                     && new_status == WorkerStatus::Ready =>
                 {
-                    let mode = ReconcileMode::ReadyPromotion(Some(&worker_id));
-                    reconcile_model_tokenizer(&context, worker.model_id(), mode).await;
+                    reconcile_model_tokenizer(
+                        &context,
+                        worker.model_id(),
+                        ReconcileMode::ReadyPromotion,
+                    )
+                    .await;
                 }
                 Some(WorkerEvent::StatusChanged { .. }) => {}
             }
@@ -127,41 +137,15 @@ fn registered_by_no_workflow(context: &AppContext, worker_id: &WorkerId) -> bool
 /// no workflow registered here. Any other worker is left to that step, which
 /// runs right after its event.
 async fn load_tokenizer_of_import(context: &AppContext, worker_id: &WorkerId) {
-    let reg = &context.worker_registry;
-    let Some(worker) = reg.get(worker_id) else {
+    let Some(worker) = context.worker_registry.get(worker_id) else {
         return;
     };
-    let model_id = worker.model_id();
-    let skip = || {
-        !registered_by_no_workflow(context, worker_id)
-            || context.tokenizer_registry.contains(model_id)
-            || context.tokenizer_load_failures.is_removed(model_id)
-    };
-    if !worker.connection_mode().uses_grpc_pipeline() || skip() {
+    if !worker.connection_mode().uses_grpc_pipeline()
+        || !registered_by_no_workflow(context, worker_id)
+    {
         return;
     }
-    let Some(job_queue) = context.worker_job_queue.get() else {
-        return;
-    };
-    if worker_source(context, worker.as_ref()).is_none() {
-        reconcile_model_tokenizer(context, model_id, ReconcileMode::Import).await;
-        return;
-    }
-    let chat_template = resolve_chat_template(context, worker.as_ref(), model_id, true).await;
-    if !reg.get(worker_id).is_some_and(|c| Arc::ptr_eq(&worker, &c)) || skip() {
-        return;
-    }
-    let spec = &worker.metadata().spec;
-    submit_tokenizer_job(context, job_queue, model_id, &spec.labels, chat_template).await;
-}
-
-fn worker_source<'a>(context: &'a AppContext, worker: &'a dyn Worker) -> Option<&'a str> {
-    let cfg = &context.router_config;
-    tokenizer_source(
-        &worker.metadata().spec.labels,
-        cfg.tokenizer_path.as_deref(),
-        cfg.model_path.as_deref(),
-    )
+    reconcile_model_tokenizer(context, worker.model_id(), ReconcileMode::Import).await;
 }
 
 /// Reconciles the autoloaded tokenizer of `model_id` from its live canonical
@@ -169,7 +153,7 @@ fn worker_source<'a>(context: &'a AppContext, worker: &'a dyn Worker) -> Option<
 pub(crate) async fn reconcile_model_tokenizer(
     context: &AppContext,
     model_id: &str,
-    mode: ReconcileMode<'_>,
+    mode: ReconcileMode,
 ) {
     let failures = &context.tokenizer_load_failures;
     if context.router_config.disable_tokenizer_autoload
@@ -185,80 +169,32 @@ pub(crate) async fn reconcile_model_tokenizer(
         return;
     };
     let live = live_grpc_workers(context, model_id);
-    let (allow_initial, arm_recheck, require_ready, preferred, failed) = match mode {
-        ReconcileMode::Import => (true, true, false, None, None),
-        ReconcileMode::ReadyPromotion(id) => (false, true, true, id, None),
-        ReconcileMode::PostLoadRecheck(id, failed) => (true, false, false, id, failed),
+    let (allow_initial, arm_recheck, require_ready) = match mode {
+        ReconcileMode::Import => (true, true, false),
+        ReconcileMode::ReadyPromotion => (false, true, true),
+        ReconcileMode::PostLoadRecheck => (true, false, false),
     };
-    let has_ready = !require_ready || live.iter().any(|x| x.1.status() == WorkerStatus::Ready);
-    let has_src = live
+    let has_ready = !require_ready || live.iter().any(|(w, _)| w.status() == WorkerStatus::Ready);
+    let sourced = live
         .iter()
-        .any(|x| worker_source(context, x.1.as_ref()).is_some());
+        .find(|(w, _)| worker_source(context, w.as_ref()).is_some());
     if live.is_empty()
         || !has_ready
-        || !failures.begin_reconcile(model_id, allow_initial, arm_recheck, preferred, has_src)
+        || !failures.begin_reconcile(model_id, allow_initial, arm_recheck, sourced.is_some())
     {
         return;
     }
-    let mut best = None;
-    for (id, w, imported) in &live {
-        if let Some(src) = worker_source(context, w.as_ref()) {
-            let tpl = resolve_chat_template(context, w.as_ref(), model_id, *imported).await;
-            let rank = match w.status() {
-                WorkerStatus::Ready => 0u8,
-                WorkerStatus::Pending => 1,
-                _ => 2,
-            };
-            let key = (
-                rank,
-                preferred.is_some_and(|p| p != id),
-                failed.is_some_and(|(fs, ft)| src == fs && tpl.as_deref() == ft),
-                *imported,
-            );
-            if best.as_ref().is_none_or(|(k, _, _)| key < *k) {
-                best = Some((key, w, tpl));
-            }
-        }
-    }
+    let (w, tpl) = match sourced {
+        Some((w, imported)) => (
+            w,
+            resolve_chat_template(context, w.as_ref(), model_id, *imported).await,
+        ),
+        None => (&live[0].0, None),
+    };
     if context.tokenizer_registry.contains(model_id) || failures.is_removed(model_id) {
         return;
     }
-    let (w, tpl) = best.map_or((&live[0].1, None), |(_, w, tpl)| (w, tpl));
     submit_tokenizer_job(context, job_queue, model_id, &w.metadata().spec.labels, tpl).await;
-}
-
-fn live_grpc_workers(
-    context: &AppContext,
-    model_id: &str,
-) -> Vec<(WorkerId, Arc<dyn Worker>, bool)> {
-    let (reg, follows) = (&context.worker_registry, context.follows_controller());
-    reg.get_by_model(model_id)
-        .iter()
-        .filter_map(|entry| {
-            let id = reg.get_id_by_url(entry.url())?;
-            let w = reg.get(&id)?;
-            let canonical = w.model_id() == model_id || w.any_model(&mut |c| c.id == model_id);
-            let imported = follows || reg.origin_of(&id)? == WorkerOrigin::Mesh;
-            (canonical && w.connection_mode().uses_grpc_pipeline()).then_some((id, w, imported))
-        })
-        .collect()
-}
-
-async fn resolve_chat_template(
-    context: &AppContext,
-    worker: &dyn Worker,
-    model_id: &str,
-    imported: bool,
-) -> Option<String> {
-    let models = &worker.metadata().spec.models;
-    let card = models
-        .iter()
-        .find(|c| c.id == model_id)
-        .and_then(|c| c.chat_template.clone());
-    match card {
-        Some(p) if !imported || tokio::fs::try_exists(&p).await.unwrap_or(false) => Some(p),
-        card => context.router_config.chat_template.clone().or(card),
-    }
 }
 
 #[cfg(test)]

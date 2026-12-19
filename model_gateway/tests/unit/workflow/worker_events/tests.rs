@@ -958,16 +958,24 @@ async fn mixed_local_and_imported_ready_workers_prefer_local_template_precedence
     );
 }
 
-/// A later Ready import with a valid source is tried even after an earlier Ready worker failed.
+/// A later Ready import with a valid source loads even after an earlier Ready worker failed.
 #[tokio::test]
 async fn later_ready_import_with_valid_source_loads_after_earlier_ready_worker_failed() {
+    use smg_worker::test_support::RefusedAddress;
+
     let mut h = Harness::new(default_config()).await;
     let dir = tokenizer_dir();
     let valid_source = dir.path().to_str().expect("utf8").to_owned();
+    h.app
+        .workflow_engines
+        .set(WorkflowEngines::new(&h.app.router_config))
+        .ok();
+    let addr_a = RefusedAddress::reserve();
+    let addr_b = RefusedAddress::reserve();
 
     h.import_mesh_worker(
         "mesh-bad",
-        "grpc://127.0.0.1:31080",
+        &format!("grpc://{}", addr_a.addr()),
         "fallback-model",
         Some("/missing/worker-a"),
         None,
@@ -986,7 +994,7 @@ async fn later_ready_import_with_valid_source_loads_after_earlier_ready_worker_f
 
     h.import_mesh_worker(
         "mesh-good",
-        "grpc://127.0.0.1:31081",
+        &format!("grpc://{}", addr_b.addr()),
         "fallback-model",
         Some(&valid_source),
         None,
@@ -994,22 +1002,35 @@ async fn later_ready_import_with_valid_source_loads_after_earlier_ready_worker_f
     );
     let retry = h.drain_tokenizer_jobs().await;
     assert_eq!(retry.len(), 1);
-    assert_eq!(
-        retry[0].source, valid_source,
-        "later Ready import must select its usable source instead of repeating failed worker A"
+    assert!(
+        h.execute_tokenizer_job(retry.into_iter().next().expect("retry job"))
+            .await
+            .is_ok(),
+        "later Ready import's autoload job must load from the live peer's usable source"
     );
+    let entry = h
+        .app
+        .tokenizer_registry
+        .get_by_name("fallback-model")
+        .expect("tokenizer loaded from worker B");
+    assert_eq!(entry.source, valid_source);
+    assert_eq!(h.app.tokenizer_load_failures.get("fallback-model"), None);
 }
 
-/// A Ready promotion arriving during an in-flight failure avoids the failed pair on recheck.
+/// A Ready promotion arriving during an in-flight failure loads its valid source on recheck.
 #[tokio::test]
 async fn in_flight_promotion_with_valid_source_is_picked_on_post_failure_recheck() {
+    use smg_worker::test_support::RefusedAddress;
+
     let mut h = Harness::new(default_config()).await;
     let dir = tokenizer_dir();
     let valid_source = dir.path().to_str().expect("utf8").to_owned();
+    let addr_a = RefusedAddress::reserve();
+    let addr_b = RefusedAddress::reserve();
 
-    // Register local Ready worker A first (so registry order favors A on ties) with an in-flight load.
+    // Register local Ready worker A first (so registry order tries A first) with an in-flight load.
     let local_bad: Arc<dyn Worker> = Arc::new(
-        BasicWorkerBuilder::new("grpc://127.0.0.1:31082")
+        BasicWorkerBuilder::new(format!("grpc://{}", addr_a.addr()))
             .model(ModelCard::new("flight-fallback"))
             .label("tokenizer_path", "/missing/worker-a")
             .connection_mode(ConnectionMode::Grpc)
@@ -1035,7 +1056,7 @@ async fn in_flight_promotion_with_valid_source_is_picked_on_post_failure_recheck
 
     // Local worker B promotes to Ready while worker A's load is still in flight.
     let local_good: Arc<dyn Worker> = Arc::new(
-        BasicWorkerBuilder::new("grpc://127.0.0.1:31083")
+        BasicWorkerBuilder::new(format!("grpc://{}", addr_b.addr()))
             .model(ModelCard::new("flight-fallback"))
             .label("tokenizer_path", &valid_source)
             .connection_mode(ConnectionMode::Grpc)
@@ -1055,10 +1076,23 @@ async fn in_flight_promotion_with_valid_source_is_picked_on_post_failure_recheck
     assert!(h.execute_tokenizer_job(job1).await.is_err());
     let rechecked = h.drain_tokenizer_jobs().await;
     assert_eq!(rechecked.len(), 1);
-    assert_eq!(
-        rechecked[0].source, valid_source,
-        "post-failure recheck must avoid the source that just failed"
+    h.app
+        .workflow_engines
+        .set(WorkflowEngines::new(&h.app.router_config))
+        .ok();
+    assert!(
+        h.execute_tokenizer_job(rechecked.into_iter().next().expect("recheck job"))
+            .await
+            .is_ok(),
+        "post-failure recheck must load from the newly Ready peer's live source"
     );
+    let entry = h
+        .app
+        .tokenizer_registry
+        .get_by_name("flight-fallback")
+        .expect("tokenizer loaded on recheck");
+    assert_eq!(entry.source, valid_source);
+    assert_eq!(h.app.tokenizer_load_failures.get("flight-fallback"), None);
 }
 
 /// Removing or replacing a multi-model import clears stale Removed on secondary models.
@@ -1257,23 +1291,16 @@ async fn auto_released_ok_load_reconciles_deferred_promotion() {
         "promotion while in_flight == 1 must defer and arm recheck_on_end"
     );
 
-    let preferred = h
-        .app
-        .tokenizer_load_failures
-        .finish_load(
+    assert!(
+        h.app.tokenizer_load_failures.finish_load(
             &h.app.tokenizer_registry,
             &h.app.worker_registry,
             "auto-rel",
             &Ok("loaded then auto-released".to_owned()),
-        )
-        .expect("final Ok completion with no registered tokenizer must trigger post-load recheck");
-    assert_eq!(preferred, Some(id_v2));
-    reconcile_model_tokenizer(
-        &h.app,
-        "auto-rel",
-        ReconcileMode::PostLoadRecheck(preferred.as_ref(), None),
-    )
-    .await;
+        ),
+        "final Ok completion with no registered tokenizer must trigger post-load recheck"
+    );
+    reconcile_model_tokenizer(&h.app, "auto-rel", ReconcileMode::PostLoadRecheck).await;
 
     let retried = h.drain_tokenizer_jobs().await;
     assert_eq!(retried.len(), 1);
@@ -1298,7 +1325,7 @@ async fn post_load_recheck_prefers_ready_worker_over_not_ready_peer() {
     let job1 = initial.into_iter().next().expect("job1");
 
     // A NotReady peer with a missing template joins while job1 is in flight,
-    // and worker A promotes to Ready.
+    // and worker A promotes to Ready; both coalesce into the single recheck bit.
     h.import_mesh_worker(
         "mesh-b",
         "grpc://127.0.0.1:31092",
@@ -1307,9 +1334,10 @@ async fn post_load_recheck_prefers_ready_worker_over_not_ready_peer() {
         Some("/peer-only/missing.jinja"),
         false,
     );
-    let peer_jobs = h.drain_tokenizer_jobs().await;
-    assert_eq!(peer_jobs.len(), 1);
-    let job2 = peer_jobs.into_iter().next().expect("job2");
+    assert!(
+        h.drain_tokenizer_jobs().await.is_empty(),
+        "overlapping import while a load is in flight must coalesce behind recheck_on_end"
+    );
 
     h.import_mesh_worker(
         "mesh-a",
@@ -1324,9 +1352,6 @@ async fn post_load_recheck_prefers_ready_worker_over_not_ready_peer() {
         "Ready promotion during in-flight loads must arm recheck instead of queueing a duplicate"
     );
 
-    // Finish peer job2 first so job1 (worker A) is the final failure penalizing A's pair.
-    assert!(h.execute_tokenizer_job(job2).await.is_err());
-    assert!(h.drain_tokenizer_jobs().await.is_empty());
     assert!(h.execute_tokenizer_job(job1).await.is_err());
     let rechecked = h.drain_tokenizer_jobs().await;
     assert_eq!(rechecked.len(), 1);
@@ -1343,8 +1368,6 @@ async fn post_load_recheck_prefers_ready_worker_over_not_ready_peer() {
 /// Overlapping Ready imports (bad B, valid C) during A's failing load still load C's valid source.
 #[tokio::test]
 async fn overlapping_ready_imports_load_third_workers_valid_source() {
-    use std::collections::VecDeque;
-
     use smg_worker::test_support::RefusedAddress;
 
     let mut h = Harness::new(default_config()).await;
@@ -1371,7 +1394,7 @@ async fn overlapping_ready_imports_load_third_workers_valid_source() {
     assert_eq!(initial.len(), 1);
     let job_a = initial.into_iter().next().expect("job_a");
 
-    // Ready workers B (bad path) and C (valid path) join in order during A's failing load.
+    // Ready workers B (bad path) and C (valid path) join in order while job_a is in flight.
     h.import_mesh_worker(
         "mesh-3w-b",
         &format!("grpc://{}", addr_b.addr()),
@@ -1388,18 +1411,16 @@ async fn overlapping_ready_imports_load_third_workers_valid_source() {
         None,
         true,
     );
-    let mut pending: VecDeque<_> = h.drain_tokenizer_jobs().await.into();
+    assert!(
+        h.drain_tokenizer_jobs().await.is_empty(),
+        "overlapping imports coalesce while a worker autoload is already in flight"
+    );
 
-    assert!(h.execute_tokenizer_job(job_a).await.is_err());
-    pending.extend(h.drain_tokenizer_jobs().await);
-
-    for _ in 0..8 {
-        let Some(job) = pending.pop_front() else {
-            break;
-        };
-        let _ = h.execute_tokenizer_job(job).await;
-        pending.extend(h.drain_tokenizer_jobs().await);
-    }
+    assert!(
+        h.execute_tokenizer_job(job_a).await.is_ok(),
+        "worker autoload resolves all live workers under lock and loads C's valid source"
+    );
+    assert!(h.drain_tokenizer_jobs().await.is_empty());
 
     let entry = h
         .app
@@ -1416,9 +1437,13 @@ async fn overlapping_ready_imports_load_third_workers_valid_source() {
     );
 }
 
-/// An overlapping import queued before DELETE does not reload the removed tokenizer.
+/// An overlapping worker autoload queued before DELETE does not reload the removed tokenizer.
 #[tokio::test]
 async fn queued_overlapping_import_skips_after_explicit_delete() {
+    use std::collections::HashMap;
+
+    use crate::workflow::steps::local::submit_tokenizer_job::submit_tokenizer_job;
+
     let mut h = Harness::new(default_config()).await;
     let dir = tokenizer_dir();
     let valid_source = dir.path().to_str().expect("utf8").to_owned();
@@ -1435,6 +1460,14 @@ async fn queued_overlapping_import_skips_after_explicit_delete() {
         None,
         true,
     );
+    let job_a = h
+        .drain_tokenizer_jobs()
+        .await
+        .into_iter()
+        .next()
+        .expect("job_a");
+
+    // Overlapping mesh import coalesces; a concurrent local registration queues a second job.
     h.import_mesh_worker(
         "mesh-del-b",
         "grpc://127.0.0.1:31097",
@@ -1443,9 +1476,22 @@ async fn queued_overlapping_import_skips_after_explicit_delete() {
         None,
         true,
     );
-    let mut jobs = h.drain_tokenizer_jobs().await.into_iter();
-    let job_a = jobs.next().expect("job_a");
-    let job_b = jobs.next().expect("job_b");
+    assert!(h.drain_tokenizer_jobs().await.is_empty());
+    let labels = HashMap::from([("tokenizer_path".to_owned(), valid_source.clone())]);
+    submit_tokenizer_job(
+        &h.app,
+        h.app.worker_job_queue.get().expect("queue"),
+        "del-overlap-model",
+        &labels,
+        None,
+    )
+    .await;
+    let job_b = h
+        .drain_tokenizer_jobs()
+        .await
+        .into_iter()
+        .next()
+        .expect("job_b");
 
     assert!(h.execute_tokenizer_job(job_a).await.is_ok());
     let entry = h
@@ -1461,6 +1507,7 @@ async fn queued_overlapping_import_skips_after_explicit_delete() {
     );
 
     assert!(h.execute_tokenizer_job(job_b).await.is_err());
+    assert!(h.drain_tokenizer_jobs().await.is_empty());
     assert!(
         !h.app.tokenizer_registry.contains("del-overlap-model"),
         "queued worker autoload must not resurrect an explicitly deleted tokenizer"
@@ -1571,14 +1618,20 @@ async fn queued_worker_autoload_waiting_for_slot_preserves_explicit_delete() {
     );
 }
 
-/// A deferred Ready promotion retains its worker ID and prefers that worker on PostLoadRecheck.
+/// A deferred Ready promotion loads from the promoted worker even when an earlier peer has a missing template.
 #[tokio::test]
-async fn deferred_promotion_prefers_promoted_ready_worker_over_failed_peer() {
+async fn deferred_promotion_loads_promoted_ready_worker_despite_failed_peer_template() {
+    use smg_worker::test_support::RefusedAddress;
+
     let mut h = Harness::new(default_config()).await;
+    let dir = tokenizer_dir();
+    let valid_source = dir.path().to_str().expect("utf8").to_owned();
+    let addr_a = RefusedAddress::reserve();
+    let addr_b = RefusedAddress::reserve();
 
     h.import_mesh_worker(
         "mesh-def-a",
-        "grpc://127.0.0.1:31101",
+        &format!("grpc://{}", addr_a.addr()),
         "deferred-promo-model",
         Some("/worker-only/a"),
         Some("/peer-only/missing.jinja"),
@@ -1588,43 +1641,141 @@ async fn deferred_promotion_prefers_promoted_ready_worker_over_failed_peer() {
     assert_eq!(initial.len(), 1);
     let job_a = initial.into_iter().next().expect("job_a");
 
-    // NotReady worker B starts its own load while Ready worker A is in flight.
+    // NotReady worker B joins while Ready worker A is in flight, then promotes to Ready.
     h.import_mesh_worker(
         "mesh-def-b",
-        "grpc://127.0.0.1:31102",
+        &format!("grpc://{}", addr_b.addr()),
         "deferred-promo-model",
-        Some("/worker-only/b"),
+        Some(&valid_source),
         None,
         false,
     );
-    let peer = h.drain_tokenizer_jobs().await;
-    assert_eq!(peer.len(), 1);
-    let job_b = peer.into_iter().next().expect("job_b");
-
-    assert!(h.execute_tokenizer_job(job_a).await.is_err());
     assert!(h.drain_tokenizer_jobs().await.is_empty());
 
-    // B promotes to Ready while its own load is still ending, arming a deferred recheck.
     h.import_mesh_worker(
         "mesh-def-b",
-        "grpc://127.0.0.1:31102",
+        &format!("grpc://{}", addr_b.addr()),
         "deferred-promo-model",
-        Some("/worker-only/b"),
+        Some(&valid_source),
         None,
         true,
     );
     assert!(h.drain_tokenizer_jobs().await.is_empty());
 
-    // B fails last: the recheck must still prefer newly Ready B over A's missing template.
-    assert!(h.execute_tokenizer_job(job_b).await.is_err());
+    // A's in-flight load fails before engines run; the single recheck resolves both live workers and loads B.
+    assert!(h.execute_tokenizer_job(job_a).await.is_err());
     let rechecked = h.drain_tokenizer_jobs().await;
     assert_eq!(rechecked.len(), 1);
-    assert_eq!(
-        (
-            rechecked[0].source.as_str(),
-            rechecked[0].chat_template_path.as_deref()
-        ),
-        ("/worker-only/b", None),
-        "deferred promotion must prefer the newly Ready worker over an earlier failed peer"
+    h.app
+        .workflow_engines
+        .set(WorkflowEngines::new(&h.app.router_config))
+        .ok();
+    assert!(
+        h.execute_tokenizer_job(rechecked.into_iter().next().expect("recheck"))
+            .await
+            .is_ok(),
+        "recheck must load newly Ready worker B without A's missing template blocking it"
     );
+    let entry = h
+        .app
+        .tokenizer_registry
+        .get_by_name("deferred-promo-model")
+        .expect("tokenizer loaded from B");
+    assert_eq!(entry.source, valid_source);
+    assert_eq!(
+        h.app.tokenizer_load_failures.get("deferred-promo-model"),
+        None
+    );
+}
+
+/// A later Ready promotion during a failing load must not starve an earlier Ready peer's source.
+#[tokio::test]
+async fn later_ready_promotion_does_not_starve_earlier_promoted_ready_worker() {
+    use std::collections::VecDeque;
+
+    use smg_worker::test_support::RefusedAddress;
+
+    let mut h = Harness::new(default_config()).await;
+    let valid_dir = tokenizer_dir();
+    let staged_dir = tempfile::tempdir().expect("tempdir");
+    let staged_source = staged_dir.path().to_str().expect("utf8").to_owned();
+    h.app
+        .workflow_engines
+        .set(WorkflowEngines::new(&h.app.router_config))
+        .ok();
+
+    let addr_a = RefusedAddress::reserve();
+    let addr_b = RefusedAddress::reserve();
+    const MODEL: &str = "overwrite-promo-model";
+
+    h.import_mesh_worker(
+        "mesh-ow-a",
+        &format!("grpc://{}", addr_a.addr()),
+        MODEL,
+        Some("/missing/worker-a"),
+        None,
+        false,
+    );
+    let job_a = h
+        .drain_tokenizer_jobs()
+        .await
+        .into_iter()
+        .next()
+        .expect("job_a");
+
+    h.import_mesh_worker(
+        "mesh-ow-b",
+        &format!("grpc://{}", addr_b.addr()),
+        MODEL,
+        Some(&staged_source),
+        None,
+        false,
+    );
+    for job in h.drain_tokenizer_jobs().await {
+        assert!(h.execute_tokenizer_job(job).await.is_err());
+    }
+
+    // B promotes to Ready first, then A promotes to Ready while A's load is still in flight.
+    h.import_mesh_worker(
+        "mesh-ow-b",
+        &format!("grpc://{}", addr_b.addr()),
+        MODEL,
+        Some(&staged_source),
+        None,
+        true,
+    );
+    assert!(h.drain_tokenizer_jobs().await.is_empty());
+    h.import_mesh_worker(
+        "mesh-ow-a",
+        &format!("grpc://{}", addr_a.addr()),
+        MODEL,
+        Some("/missing/worker-a"),
+        None,
+        true,
+    );
+    assert!(h.drain_tokenizer_jobs().await.is_empty());
+
+    // A's slow load finishes with an error and schedules the post-load recheck.
+    assert!(h.execute_tokenizer_job(job_a).await.is_err());
+    std::fs::copy(
+        valid_dir.path().join("tokenizer.json"),
+        staged_dir.path().join("tokenizer.json"),
+    )
+    .expect("stage tokenizer.json");
+
+    let mut pending: VecDeque<_> = h.drain_tokenizer_jobs().await.into();
+    assert_eq!(pending.len(), 1, "post-load recheck must queue one job");
+    for _ in 0..8 {
+        let Some(job) = pending.pop_front() else {
+            break;
+        };
+        let _ = h.execute_tokenizer_job(job).await;
+        pending.extend(h.drain_tokenizer_jobs().await);
+    }
+
+    let entry = h.app.tokenizer_registry.get_by_name(MODEL).expect(
+        "earlier promoted Ready worker's valid source must load after later Ready promotion",
+    );
+    assert_eq!(entry.source, staged_source);
+    assert_eq!(h.app.tokenizer_load_failures.get(MODEL), None);
 }

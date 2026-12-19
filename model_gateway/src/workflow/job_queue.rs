@@ -1083,17 +1083,18 @@ impl JobHost for AppContext {
                     .await
                 }
                 .await;
-                if let Some(preferred) = context.tokenizer_load_failures.finish_load(
+                if context.tokenizer_load_failures.finish_load(
                     &context.tokenizer_registry,
                     &context.worker_registry,
                     &config.name,
                     &result,
                 ) {
-                    let failed = result
-                        .is_err()
-                        .then_some((config.source.as_str(), config.chat_template_path.as_deref()));
-                    let mode = ReconcileMode::PostLoadRecheck(preferred.as_ref(), failed);
-                    reconcile_model_tokenizer(context, &config.name, mode).await;
+                    reconcile_model_tokenizer(
+                        context,
+                        &config.name,
+                        ReconcileMode::PostLoadRecheck,
+                    )
+                    .await;
                 }
                 result
             }

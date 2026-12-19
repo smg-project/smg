@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use smg_grpc_client::{tokenizer_bundle, tokenizer_bundle::StreamBundle};
 use smg_worker::{
     identity::basic::{is_tls_policy_current, ConnectionMode, RuntimeType, Worker},
-    registry::{event::WorkerEvent, WorkerId, WorkerOrigin},
+    registry::{event::WorkerEvent, WorkerOrigin},
     worker::{EngineDial, WorkerStatus},
 };
 use tokio::sync::broadcast::error::RecvError;
@@ -109,7 +109,7 @@ const REMOVED_SKIP_MSG: &str = "Tokenizer was removed; skipping worker autoload"
 struct ModelLoadState {
     in_flight: u32,
     failure: Option<TokenizerLoadFailure>,
-    recheck_on_end: Option<Option<WorkerId>>,
+    recheck_on_end: bool,
 }
 
 /// A model is pending while any accepted load is in flight, regardless of earlier failures.
@@ -133,9 +133,7 @@ impl TokenizerLoadFailures {
 
     pub(crate) fn start_load(&self, model: &str, keep_removed: bool) {
         let mut state = self.by_model.entry(model.to_string()).or_default();
-        if state.in_flight == 0 {
-            state.recheck_on_end = None;
-        }
+        state.recheck_on_end &= state.in_flight > 0;
         state.in_flight += 1;
         if !keep_removed || state.failure != Some(TokenizerLoadFailure::Removed) {
             state.failure = None;
@@ -151,7 +149,7 @@ impl TokenizerLoadFailures {
         state.in_flight = state.in_flight.saturating_sub(1);
         let last = state.in_flight == 0;
         if last {
-            state.recheck_on_end = None;
+            state.recheck_on_end = false;
         }
         drop(state);
         self.forget_if_blank(model);
@@ -188,7 +186,7 @@ impl TokenizerLoadFailures {
 
     pub(crate) fn mark_removed(&self, model: &str) -> bool {
         let mut state = self.by_model.entry(model.to_string()).or_default();
-        state.recheck_on_end = None;
+        state.recheck_on_end = false;
         state.failure.replace(TokenizerLoadFailure::Removed) != Some(TokenizerLoadFailure::Removed)
     }
 
@@ -203,7 +201,6 @@ impl TokenizerLoadFailures {
         model: &str,
         allow_initial: bool,
         arm_recheck: bool,
-        preferred: Option<&WorkerId>,
         has_source: bool,
     ) -> bool {
         let Some(mut state) = self.by_model.get_mut(model) else {
@@ -211,8 +208,7 @@ impl TokenizerLoadFailures {
         };
         if state.in_flight > 0 {
             if arm_recheck && state.failure != Some(TokenizerLoadFailure::Removed) {
-                let prev = state.recheck_on_end.take().flatten();
-                state.recheck_on_end = Some(preferred.cloned().or(prev));
+                state.recheck_on_end = true;
             }
             return false;
         }
@@ -231,16 +227,16 @@ impl TokenizerLoadFailures {
         workers: &WorkerRegistry,
         model: &str,
         result: &Result<String, String>,
-    ) -> Option<Option<WorkerId>> {
+    ) -> bool {
         let mut state = self.by_model.entry(model.to_string()).or_default();
         state.in_flight = state.in_flight.saturating_sub(1);
         if state.in_flight > 0 {
-            return None;
+            return false;
         }
-        let recheck = state.recheck_on_end.take();
+        let recheck = std::mem::take(&mut state.recheck_on_end);
         let (loaded, served) = (registry.contains(model), workers.model_has_workers(model));
         if !loaded && served && state.failure == Some(TokenizerLoadFailure::Removed) {
-            return None;
+            return false;
         }
         let newly_failed = match result {
             Err(error) if !loaded && served => {
@@ -263,7 +259,7 @@ impl TokenizerLoadFailures {
                 warn!(model = %model, error = %error, "Tokenizer load failed for a served model; its requests answer 503 tokenizer_load_failed until a tokenizer is registered");
             }
         }
-        (!loaded && served).then_some(recheck).flatten()
+        recheck && !loaded && served
     }
 
     /// The model's recorded failure, unless a load is in flight.
@@ -276,7 +272,7 @@ impl TokenizerLoadFailures {
 
     fn forget_if_blank(&self, model: &str) {
         self.by_model.remove_if(model, |_, state| {
-            state.in_flight == 0 && state.failure.is_none() && state.recheck_on_end.is_none()
+            state.in_flight == 0 && state.failure.is_none() && !state.recheck_on_end
         });
     }
 }
@@ -485,7 +481,7 @@ async fn load_worker_tokenizer(
     outcome.map(Some)
 }
 
-fn live_grpc_workers(ctx: &AppContext, model_id: &str) -> Vec<(Arc<dyn Worker>, bool)> {
+pub(crate) fn live_grpc_workers(ctx: &AppContext, model_id: &str) -> Vec<(Arc<dyn Worker>, bool)> {
     let (reg, follows) = (&ctx.worker_registry, ctx.follows_controller());
     let mut out: Vec<_> = reg
         .get_by_model(model_id)
@@ -511,7 +507,7 @@ fn live_grpc_workers(ctx: &AppContext, model_id: &str) -> Vec<(Arc<dyn Worker>, 
     out
 }
 
-fn worker_source<'a>(ctx: &'a AppContext, worker: &'a dyn Worker) -> Option<&'a str> {
+pub(crate) fn worker_source<'a>(ctx: &'a AppContext, worker: &'a dyn Worker) -> Option<&'a str> {
     let cfg = &ctx.router_config;
     tokenizer_source(
         &worker.metadata().spec.labels,
@@ -520,7 +516,7 @@ fn worker_source<'a>(ctx: &'a AppContext, worker: &'a dyn Worker) -> Option<&'a 
     )
 }
 
-async fn resolve_chat_template(
+pub(crate) async fn resolve_chat_template(
     ctx: &AppContext,
     worker: &dyn Worker,
     model_id: &str,
