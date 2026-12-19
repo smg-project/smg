@@ -431,6 +431,32 @@ fn a_run_is_refused_before_its_first_process_by_what_is_wrong_with_it() {
     assert!(refused(twice).contains("a pool size stands twice"));
     assert!(!out.exists());
 
+    // A size outside the pools a cell's bench runs, by the table of either side.
+    let cells = cell("plain", "", "smallest_size = 4\nlargest_size = 4");
+    let bounded = side(
+        "pr",
+        &dir.path().join("bounded"),
+        &cells,
+        &stand_in("1.0000"),
+    );
+    let past = Settings {
+        sizes: vec![4, 5],
+        ..settings(&out, whole.clone(), bounded.clone())
+    };
+    let said = "cell plain runs at 4 workers at the most, not at 5";
+    assert!(refused(past).contains(said));
+    let under = Settings {
+        sizes: vec![3],
+        ..settings(
+            &out,
+            Side::open("base", &bounded.dir).unwrap(),
+            head.clone(),
+        )
+    };
+    let said = "cell plain runs at 4 workers at the least, not at 3";
+    assert!(refused(under).contains(said));
+    assert!(!out.exists());
+
     let bad_growth = dir.path().join("bad-growth.toml");
     fs::write(&bad_growth, "flat_under = 0\n").unwrap();
     let error = format!(

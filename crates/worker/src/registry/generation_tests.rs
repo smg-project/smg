@@ -1296,6 +1296,28 @@ fn held_aliases_wait_until_after_fleet_swap_during_publish() {
 }
 
 #[test]
+fn canonical_generation_ignores_model_aliases() {
+    let registry = WorkerRegistry::<Counted>::new();
+    let worker = crate::test_support::BasicWorkerBuilder::new("http://backup:8000")
+        .worker_type(WorkerType::Regular)
+        .model(ModelCard::new("backup").with_alias("prod"))
+        .build();
+    worker.set_status(WorkerStatus::Ready);
+    registry.register(Arc::new(worker)).expect("registered");
+
+    assert!(registry.model_generation("prod").is_some());
+    assert!(registry.canonical_model_generation("prod").is_none());
+    assert!(registry.canonical_generation("prod").members().is_empty());
+    assert!(registry.get_canonical_by_model("prod").is_empty());
+    assert!(!registry.contains_canonical_model("prod"));
+
+    assert!(registry.canonical_model_generation("backup").is_some());
+    assert_eq!(registry.canonical_generation("backup").members().len(), 1);
+    assert_eq!(registry.get_canonical_by_model("backup").len(), 1);
+    assert!(registry.contains_canonical_model("backup"));
+}
+
+#[test]
 fn publish_again_uses_generation_again_while_membership_and_card_refreshes_use_of() {
     thread_local! {
         static OF: Cell<usize> = const { Cell::new(0) };
