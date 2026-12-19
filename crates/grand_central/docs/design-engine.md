@@ -274,7 +274,7 @@ A scorer on a side the decision does not run, or under another binding, costs it
 A stage that reads a count of a session's requests holds every binding of its document.
 The first decision behind a change of any published state asks each worker of its lists once, and a host's admission reads its workers as it did.
 A list its host published with its routing summary (`PublishedList::with_summary` or `PublishedList::stating_with_summary`) asks no worker: that decision reads the summary once.
-The summary must be the one built over that list's workers: the engine checks its length alone.
+The summary must be the one built over that list's workers: a build with debug assertions checks its length, and no build checks more.
 
 An encode request that states several items is read from the worker objects all the same where an encoder of its list hands a prepared input on.
 The spread takes the encoders by their count of requests under every profile, and a record written ready states no count.
