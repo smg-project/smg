@@ -11,7 +11,7 @@ use crate::{
     bed::Bed,
     cell::{Entry, Expectation, Loaded},
     http,
-    metrics::{Sample, EACH_GATEWAY},
+    metrics::{Metric, Sample, EACH_GATEWAY},
     receipts::{Receipts, Sent},
 };
 
@@ -43,7 +43,7 @@ pub struct Trace {
 
 impl Trace {
     /// Reads controller and local-fallback counts from a gateway's metrics page.
-    pub fn from_metrics(page: &[Sample]) -> Self {
+    pub fn from_metrics<'a>(page: impl IntoIterator<Item = &'a Sample>) -> Self {
         let mut trace = Self::default();
         for sample in page {
             if sample.value == 0.0 {
@@ -122,30 +122,48 @@ pub fn spec_explain_sample(spec_text: &[u8]) -> Option<u64> {
         .filter(|sample| *sample > 0)
 }
 
-/// Whether `expected` explicitly expects positive local placements without a controller
-/// on `gateway` (`is_first` marks the cell's first gateway for entries that omit `of`).
-pub fn expects_local_placement_for(expected: &[Entry], gateway: &str, is_first: bool) -> bool {
-    expected.iter().any(|entry| {
+/// The `metric` entries of `expected` that read the page of `gateway` (`is_first` marks the
+/// cell's first gateway for entries that omit `of`).
+fn read_on<'a>(
+    expected: &'a [Entry],
+    gateway: &'a str,
+    is_first: bool,
+) -> impl Iterator<Item = &'a Metric> {
+    expected.iter().filter_map(move |entry| {
         let Expectation::Metric(metric) = &entry.expectation else {
-            return false;
+            return None;
         };
         let applies = match &metric.of {
             None => is_first,
             Some(None) => false,
             Some(Some(of)) => of == EACH_GATEWAY || of == gateway,
         };
-        applies
-            && metric.name == PLACED_WITHOUT_CONTROLLER
+        applies.then_some(metric)
+    })
+}
+
+/// Whether `expected` explicitly expects positive local placements without a controller
+/// on `gateway`.
+pub fn expects_local_placement_for(expected: &[Entry], gateway: &str, is_first: bool) -> bool {
+    read_on(expected, gateway, is_first).any(|metric| {
+        metric.name == PLACED_WITHOUT_CONTROLLER
             && (metric.is.is_some_and(|value| value > 0.0)
                 || metric.min.is_some_and(|value| value > 0.0))
     })
 }
 
-/// Checks decision origin for a controller cell.
-pub fn check_controller(trace: &Trace, allow_local: bool) -> Vec<String> {
-    if allow_local {
-        return Vec::new();
-    }
+/// Whether `expected` states a count of `sample` on `gateway`: an entry reads the sample's
+/// series there under labels the sample carries, so the entry holds its value.
+fn states(expected: &[Entry], gateway: &str, is_first: bool, sample: &Sample) -> bool {
+    read_on(expected, gateway, is_first).any(|metric| {
+        let mut labels = metric.labels.iter();
+        metric.name == sample.name
+            && labels.all(|(name, value)| sample.labels.get(name) == Some(value))
+    })
+}
+
+/// Checks decision origin for a controller cell, over what its entries state no count of.
+pub fn check_controller(trace: &Trace) -> Vec<String> {
     let mut findings = Vec::new();
     let placed = trace.placed_locally();
     if placed > 0 {
@@ -337,8 +355,17 @@ pub async fn check(
             }
         }
         if under_controller {
-            let allow_local = expects_local_placement_for(&cell.cell.expect, name, is_first);
-            for finding in check_controller(&gw_trace, allow_local) {
+            let expected = &cell.cell.expect;
+            let unstated = (page.iter()).filter(|sample| !states(expected, name, is_first, sample));
+            let mut rest = Trace::from_metrics(unstated);
+            // Local decisions that the cell expects leave their explain records.
+            if !expects_local_placement_for(expected, name, is_first) {
+                rest.explained_locally
+                    .clone_from(&gw_trace.explained_locally);
+                rest.explained_ambiguous
+                    .clone_from(&gw_trace.explained_ambiguous);
+            }
+            for finding in check_controller(&rest) {
                 findings.push(label(name, finding));
             }
         }

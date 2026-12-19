@@ -1,0 +1,15 @@
+# As spec.yaml, but the first binding takes the value bronze alone.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-tier]
+  labels: [max_model_len=65536, max_model_len=32768]
+profiles:
+  rr:
+    pick: round-robin
+bindings:
+  - match: { model: "*", header: { name: x-tier, values: [bronze] } }
+    labels: [max_model_len=65536]
+    profile: rr
+  - match: { model: "*" }
+    labels: [max_model_len=32768]
+    profile: rr

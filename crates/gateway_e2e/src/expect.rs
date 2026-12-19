@@ -11,14 +11,14 @@ use std::collections::BTreeMap;
 
 use self::{answers::answers, received::received};
 use crate::{
-    cell::{Entry, Expectation},
+    cell::{Cell, Expectation},
     metrics::{self, Metric, Sample},
     script::{Answer, Seen},
 };
 
-/// The findings of a run: empty where every expectation holds. `fill` fills
-/// the placeholders of a label's value.
-pub fn check(expected: &[Entry], seen: &Seen, fill: &dyn Fn(&str) -> String) -> Vec<String> {
+/// The findings of a run of `cell`: empty where every expectation holds.
+/// `fill` fills the placeholders of a label's value.
+pub fn check(cell: &Cell, seen: &Seen, fill: &dyn Fn(&str) -> String) -> Vec<String> {
     let mut findings = Vec::new();
     // A request that got no answer fails the cell whatever the entries of
     // its send expect. It is named once, here: the entries read the answers
@@ -26,7 +26,7 @@ pub fn check(expected: &[Entry], seen: &Seen, fill: &dyn Fn(&str) -> String) -> 
     for (of, got) in &seen.answers {
         findings.extend(broken(of, got, "did not come", |answer| !answer.came()));
     }
-    for entry in expected {
+    for entry in &cell.expect {
         if let Some(word) = entry.unsupported() {
             findings.push(format!("{word} is not supported yet"));
             continue;
@@ -42,7 +42,7 @@ pub fn check(expected: &[Entry], seen: &Seen, fill: &dyn Fn(&str) -> String) -> 
                             "`{}`: no answer carries status {only}, which the entry reads alone",
                             want.of
                         )),
-                        _ => answers(want, &got, seen, &mut findings),
+                        _ => answers(want, &got, &cell.workers, seen, &mut findings),
                     }
                 }
                 None => findings.push(format!("`{}`: the send did not run", want.of)),
@@ -126,4 +126,4 @@ fn tally<T: Ord>(values: impl Iterator<Item = T>) -> BTreeMap<T, u64> {
 
 #[cfg(test)]
 #[path = "../tests/unit/expect/tests.rs"]
-pub(crate) mod tests;
+mod tests;

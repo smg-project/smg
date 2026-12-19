@@ -1272,7 +1272,8 @@ impl AppContextBuilder {
     /// document's read. Beside a pair that this gateway's flags make wait
     /// it is refused by the validator's rule, for a configuration that was
     /// never validated too
-    /// (`ConfigValidator::validate_scheduler_beside_a_waiting_pair`).
+    /// (`ConfigValidator::validate_scheduler_beside_a_waiting_pair`). So is
+    /// the gateway's own prefill admission beside a supplied document.
     ///
     /// A document makes a request's priority by its own table
     /// (`view.priority`) and its own `tenants`, so no fault of the priority
@@ -1330,6 +1331,7 @@ impl AppContextBuilder {
             return Ok(None);
         }
         ConfigValidator::validate_scheduler_beside_a_waiting_pair(config)
+            .and_then(|()| ConfigValidator::validate_prefill_admission_beside_a_spec(config))
             .map_err(|refused| format!("Grand Central: {refused}"))?;
         if !config.engine_decides() {
             info!(

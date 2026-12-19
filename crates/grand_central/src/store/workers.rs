@@ -1,6 +1,5 @@
-//! The membership store: the worker row the handshake produces, the writes
-//! that change it and the watch the gateways' pools derive from (design 10.1,
-//! the worker records row and `WatchWorkers`).
+//! The membership store: the worker row the handshake produces, the writes that change it and
+//! the watch (`WatchWorkers`) the gateways' pools derive from.
 
 #![expect(
     clippy::exhaustive_enums,
@@ -19,24 +18,21 @@ use crate::{
     tracking::lease::Membership,
 };
 
-/// The stable identity of a registration: the key (the URL today) and the
-/// incarnation the store numbered, so a same-key replacement is a new id and
-/// every replica derives the same id from the same facts. Never `0`, which
-/// reads as absent wherever an id travels.
+/// The stable identity of a registration: the key (the URL today) and the incarnation the
+/// store numbered, so a same-key replacement is a new id and every replica derives the same id
+/// from the same facts. Never `0`, which reads as absent wherever an id travels.
 pub fn identity(key: &str, incarnation: u64) -> WorkerId {
     identity_of(fingerprint(key.as_bytes()), incarnation)
 }
 
-/// [`identity`] from the key's fingerprint, for a caller that holds it
-/// already: a host building a candidate row takes one pass over the URL for
-/// the id and the row's placement key both.
+/// [`identity`] from the key's fingerprint, for a caller that holds it already (one pass over
+/// the URL gives the id and the row's placement key).
 pub fn identity_of(fingerprint: u64, incarnation: u64) -> WorkerId {
     let id = fingerprint ^ incarnation.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     WorkerId(if id == 0 { 1 } else { id })
 }
 
-/// The lifecycle state of a row, as the prober drives it: the registry's
-/// status machine. Only `Ready` is routable.
+/// The lifecycle state of a row, as the prober drives it. Only `Ready` is routable.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum WorkerStatus {
     /// Registered, not yet proven healthy; probed until the first pass.
@@ -80,10 +76,9 @@ impl Default for HealthPolicy {
     }
 }
 
-/// The overload thresholds a worker's registration names for itself. A
-/// field it names stands over the value of the binding that matches the
-/// worker's pool, whether that binding's block is switched on or off; a
-/// field left `None` takes the binding's. The store holds no default of
+/// The overload thresholds a worker's registration names for itself. A named field overrides
+/// the value of the binding that matches the worker's pool, whether that binding's block is
+/// switched on or off; a field left `None` takes the binding's. The store holds no default of
 /// its own: the spec's is the only one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Overload {
@@ -131,8 +126,7 @@ pub enum HttpVersion {
     Http2,
 }
 
-/// What the registration handshake learned about a worker before its row
-/// exists: the workers row of the design, in the host's own words.
+/// What the registration handshake learned about a worker before its row exists.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WorkerFacts {
     /// The registration key: the URL a gateway dials, unique per row.
@@ -194,13 +188,10 @@ const URL_BYTES: usize = 2_048;
 const LABEL_KEY_BYTES: usize = 128;
 
 impl WorkerFacts {
-    /// A URL's bytes.
     pub const URL_BYTES: usize = URL_BYTES;
     /// The bytes of a name: a runtime, a zone, a model id.
     pub const NAME_BYTES: usize = 256;
-    /// A label's key, in bytes.
     pub const LABEL_KEY_BYTES: usize = LABEL_KEY_BYTES;
-    /// A label's value, in bytes.
     pub const LABEL_VALUE_BYTES: usize = 4_096;
     /// The labels of one row.
     pub const LABELS: usize = 128;
@@ -319,19 +310,17 @@ impl WorkerFacts {
     }
 }
 
-/// Whether `new` registers the worker `old` was: its role, its models and
-/// its wires. A registration that differs in one is another worker.
+/// Whether `new` registers the worker `old` was: the same role, wires and models
+/// ([`WorkerFacts::same_models`]).
 pub(super) fn same_worker(old: &WorkerFacts, new: &WorkerFacts) -> bool {
     old.role == new.role && old.same_models(new) && old.wire_modes == new.wire_modes
 }
 
-/// Who made a row: the caller whose registration put it there. A row has
-/// one maker while its registration stands, through every refresh and every
-/// new incarnation of its key. It is what the membership door knows of a
-/// row and no fact a registrant states: it moves no revision and is no part
-/// of the facts. The door writes it, and a caller that is not a row's maker
-/// changes nothing of the row there. Two makers are one where they agree
-/// whole.
+/// Who made a row: the caller whose registration put it there. A row has one maker while its
+/// registration stands, through every refresh and every new incarnation of its key. It is what
+/// the membership door knows of a row and no fact a registrant states: it moves no revision and
+/// is no part of the facts. The door writes it, and a caller that is not a row's maker changes
+/// nothing of the row there.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Registrant {
     /// A control call. Any caller of the control scope changes the row.
@@ -352,14 +341,13 @@ impl Registrant {
     /// that breaks its rule. The rules are checked here and nowhere else, so
     /// a leader makes no maker its follower refuses.
     ///
-    /// The name is one [`token`] of at most [`Self::NAME_BYTES`] bytes, the
-    /// form of a principal's stated name: the step that registers for a
-    /// provider acts as a principal of that name. A refusal says it as it
-    /// stands.
-    /// The key is not empty and is at most [`Self::KEY_BYTES`] bytes. It is
-    /// the provider's own text and may hold an address with a credential:
-    /// no refusal, log line or metric label carries it. A key past its bound
-    /// is refused and never shortened, since two shortened keys can meet.
+    /// The name is one [`token`] of at most [`Self::NAME_BYTES`] bytes, the form of a principal's
+    /// stated name: the step that registers for a provider acts as a principal of that name. A
+    /// refusal says it as it stands.
+    /// The key is not empty and is at most [`Self::KEY_BYTES`] bytes. It is the provider's own
+    /// text and may hold an address with a credential: no refusal, log line or metric label
+    /// carries it. A key past its bound is refused and never shortened, since two shortened keys
+    /// can meet.
     pub fn provider(
         provider: impl Into<String>,
         key: impl Into<String>,
@@ -394,11 +382,10 @@ impl Registrant {
     }
 }
 
-/// Whether `name` is one token: not empty, every byte visible ASCII (0x21 to
-/// 0x7E) and none a comma. A principal's stated name and a provider's name
-/// take this form, so one name reads the same in both; each holds its own
-/// bound. The wire lets a hop join a key's entries into one value with a
-/// comma between them, so a comma is two names.
+/// Whether `name` is one token: not empty, every byte visible ASCII (0x21 to 0x7E) and none a
+/// comma. A principal's stated name and a provider's name take this form, each with its own
+/// bound. The wire lets a hop join a key's entries into one value with a comma between them,
+/// so a comma is two names.
 #[inline]
 pub fn token(name: &str) -> bool {
     !name.is_empty()
@@ -428,12 +415,10 @@ pub struct ProviderKey {
 }
 
 impl ProviderKey {
-    /// The provider's name.
     pub fn provider(&self) -> &str {
         &self.provider
     }
 
-    /// The provider's own key for the worker.
     pub fn key(&self) -> &str {
         &self.key
     }
@@ -451,12 +436,10 @@ pub struct WorkerRow {
     pub revision: u64,
     /// When the row was created on the host's clock.
     pub admitted_at: Instant,
-    /// Who made the row.
     pub maker: Registrant,
 }
 
-/// The mutable facts of a row a patch may change (`PatchWorker`; today the
-/// replace of a worker's properties); a field left `None` is kept.
+/// The facts of a row a patch (`PatchWorker`) may change; a field left `None` is kept.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WorkerPatch {
     pub labels: Option<BTreeMap<String, String>>,
