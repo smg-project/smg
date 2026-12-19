@@ -1018,6 +1018,8 @@ fn the_engines_own_refusal_names_are_spelled_in_their_list_alone() {
             ": the constant PRINCIPAL_ENTRY spells \"x-smg-principal\"",
         ),
     ];
+    const HINT: &str = "A name the engine refuses under goes in `KEPT` (src/engine/decision.rs); \
+                        a word that is no refusal goes in `OTHER_WORDS` above.";
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     read_sources(&src, &src.join("engine"), &mut files);
@@ -1035,12 +1037,7 @@ fn the_engines_own_refusal_names_are_spelled_in_their_list_alone() {
             .any(|(file, said)| fault.starts_with(file) && fault.ends_with(said))
     };
     faults.retain(|fault| !other_word(fault));
-    assert!(
-        faults.is_empty(),
-        "{}\nA name the engine refuses under goes in `KEPT` (src/engine/decision.rs); \
-         a word that is no refusal goes in `OTHER_WORDS` above.",
-        faults.join("\n")
-    );
+    assert!(faults.is_empty(), "{}\n{HINT}", faults.join("\n"));
     // The name files spell each of the list's names once, as a constant.
     let mut spelled = Vec::new();
     for file in NAME_FILES {
@@ -1056,7 +1053,7 @@ fn the_engines_own_refusal_names_are_spelled_in_their_list_alone() {
             .count();
         assert_eq!(times, 1, "{name}: {spelled:?}");
     }
-    assert_eq!(spelled.len(), KEPT.len(), "{spelled:?}");
+    assert_eq!(spelled.len(), KEPT.len(), "{spelled:?}\n{HINT}");
 }
 
 /// The guard reads a name at each place it reads for one, over the lines
