@@ -1343,6 +1343,23 @@ fn index_keys_that_pass_add_no_allocation_to_a_validation() {
     assert_eq!(allocations(2_000), allocations(1_000));
 }
 
+/// A digest builds no default to compare the view's priority table with, view written or not.
+#[test]
+fn a_digest_allocates_nothing() {
+    let preset = |name: &str| PolicySpec::preset(name).expect("a preset of this build");
+    let mut left_out = preset("power_of_two");
+    left_out.view.max_block_hashes = 256;
+    let mut stated = preset("power_of_two");
+    stated.view.priority.default = 1;
+    let documents = PRESETS.iter().map(|name| (*name, preset(name)));
+    let documents = documents.chain([("a view left out", left_out), ("a table stated", stated)]);
+    for (name, document) in documents {
+        let (digest, allocations) = allocations_during(|| document.digest());
+        assert!(digest.is_ok(), "{name}");
+        assert_eq!(allocations, 0, "{name}");
+    }
+}
+
 /// Returning `None` keeps the tree empty, so the measured walk is also a miss.
 #[test]
 fn a_fused_walk_of_one_page_allocates_one_list_for_its_path() {

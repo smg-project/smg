@@ -119,7 +119,7 @@ fn a_request_made_with_no_block_hashed_is_sized_as_the_one_hashed() {
         (54, 3, 3),
         (64, 4, 4),
         (1_600, 100, 100),
-        (100_000, 256, 6_250),
+        (100_000, 4_096, 6_250),
     ];
     for (tokens, hashes, blocks) in prompts {
         let prompt: Vec<u32> = (0..tokens).collect();
@@ -186,7 +186,7 @@ fn a_text_made_with_no_window_hashed_is_sized_as_the_one_hashed() {
         (varied.clone(), 5, 5),
         ("é".repeat(100), 3, 3),
         ("a".repeat(6_400), 100, 100),
-        ("a".repeat(400_000), 256, 6_250),
+        ("a".repeat(400_000), 4_096, 6_250),
     ];
     for (text, hashes, blocks) in texts {
         let bytes = u32::try_from(text.len()).expect("a short text");

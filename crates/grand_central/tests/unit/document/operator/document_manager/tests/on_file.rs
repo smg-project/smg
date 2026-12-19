@@ -1002,3 +1002,48 @@ fn the_standing_document_again_is_no_change_under_a_store() {
     assert_eq!(names(dir.path()).len(), 1);
     assert_eq!(generations.apply_counts(), applied(1, 0));
 }
+
+/// Before the default hash cap rose from 256 to 4,096, a view with
+/// `max_block_hashes: 256` and all other fields default was omitted from the
+/// canonical JSON. After restoring a persisted `max_block_hashes: 4096`
+/// document on the upgraded build, a stale unnumbered enforce carrying the
+/// pre-upgrade `256` digest must be rejected by the guard rather than
+/// overwriting 4,096 with 256.
+#[test]
+fn a_stale_pre_upgrade_256_digest_does_not_overwrite_a_restored_4096_cap() {
+    use sha2::{Digest as _, Sha256};
+
+    let canonical_v1_256 = r#"{"apiVersion":"smg.policy/v1","generation":0,"profiles":{"default":{"filter":["healthy"],"score":["least-load"],"pick":"best"}},"bindings":[]}"#;
+    let hex: String = Sha256::digest(canonical_v1_256.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let pre_upgrade_digest = format!("sha256:{hex}");
+
+    let with_256 = format!("{LEAST_LOAD}view:\n  max_block_hashes: 256\n");
+    let with_4096 = format!("{LEAST_LOAD}view:\n  max_block_hashes: 4096\n");
+
+    let dir = tempfile::tempdir().expect("a temp dir");
+    std::fs::write(dir.path().join(name_of(1, "yaml")), &with_256).expect("gen 1 written");
+    std::fs::write(dir.path().join(name_of(2, "yaml")), &with_4096).expect("gen 2 written");
+
+    let (store, generations) = generations();
+    bind(&generations, dir.path());
+    let (gen_number, restored_digest) = standing(&store);
+    assert_eq!(gen_number, 2);
+    let restored_digest = restored_digest.expect("restored digest");
+    assert_ne!(
+        restored_digest.to_string(),
+        pre_upgrade_digest,
+        "4,096 must not collide with the pre-upgrade 256 digest"
+    );
+
+    let stale = generations.enforce(&pre_upgrade_digest, with_256.into_bytes(), Format::Yaml);
+    assert!(
+        matches!(stale, Err(EnforceRefused::Guarded(2, Some(stands))) if stands == restored_digest),
+        "stale 256 expected_digest must be guarded: {stale:?}"
+    );
+    assert_eq!(standing(&store), (2, Some(restored_digest)));
+    assert_eq!(store.snapshot().spec().max_block_hashes(), 4_096);
+    assert_eq!(names(dir.path()).len(), 2);
+}

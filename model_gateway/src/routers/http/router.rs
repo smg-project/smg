@@ -773,6 +773,7 @@ impl Router {
                 function,
                 mode: "Regular",
                 pools: &[("regular", RoutingPool::HttpRegular)],
+                canonical: false,
             },
             // The line is written inside the request's span, which carries
             // the id.
