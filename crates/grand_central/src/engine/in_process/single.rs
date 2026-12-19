@@ -202,6 +202,53 @@ pub(super) fn alone_by(
     })
 }
 
+/// Short path for a plain single request when bindings match on request facts.
+/// Snapshots view headers into `made.headers` once when bindings read headers.
+#[inline(never)]
+pub(super) fn alone_by_request(
+    own: Loaded<'_, '_>,
+    made: &Made<'_, '_>,
+    plain: Plain,
+    members: &PoolMembers,
+) -> (Option<AlonePick>, Option<usize>) {
+    if !plain.wires.is_empty() && !plain.wires.contains(members.wires()) {
+        return (None, None);
+    }
+    let spec = &own.document.spec;
+    let Some(takers) = members.single_takers(spec, made.model()) else {
+        return (None, None);
+    };
+    let headers = takers.reads_headers().then(|| made.shown_unkeyed(spec));
+    let (matched, lent) = made
+        .request
+        .match_single(spec, takers, headers.unwrap_or(&[]));
+    let Some((at, Some((profile, asks)))) = matched else {
+        return (None, Some(lent));
+    };
+    let eligible = |state: RoutingState| state.eligible();
+    let pos = match asks {
+        AloneAsks::Nothing | AloneAsks::SessionKeyByPicker
+            if asks == AloneAsks::Nothing || !made.states_key_at(spec, at, false) =>
+        {
+            own.pick_direct(profile, members, eligible)
+        }
+        AloneAsks::SessionKey | AloneAsks::RingKey
+            if !made.states_key_at(spec, at, asks == AloneAsks::RingKey) =>
+        {
+            own.pick_assigned(members, eligible)
+        }
+        _ => None,
+    };
+    let pick = pos
+        .and_then(|p| u32::try_from(p).ok())
+        .map(|place| AlonePick {
+            place,
+            profile: profile.0,
+            generation: spec.generation(),
+        });
+    (pick, Some(lent))
+}
+
 impl PoolMembers {
     /// One pick for a retry that is plain but for its attempt, the workers it tried, what it demands
     /// and its route's rule ([`Made::retried`]), at a place of `model` that one pick decides and that
@@ -993,6 +1040,93 @@ pub(super) fn decide_lent(
         MEETING.set(meeting);
     }
     decision
+}
+
+/// Try only the indexed sticky-pin path for a made single request, never falling through
+/// to a full scan or `whole.decide`.
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a made request, its list, its maker and call request, loads, instant and holder rows"
+)]
+pub(super) fn decide_pin(
+    own: Loaded<'_, '_>,
+    request: &mut Request<'_>,
+    members: &PoolMembers,
+    maker: &(impl RequestMaker + ?Sized),
+    late: Option<&Made<'_, '_>>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+    rows: u16,
+) -> Option<Decision> {
+    let cx = &request.constraints;
+    if cx.subset_hint.is_some()
+        || cx.places.is_some()
+        || (!cx.wire_modes.is_empty() && !cx.wire_modes.contains(members.wires()))
+        || request.facts.session_key.is_none()
+    {
+        return None;
+    }
+    let spec = &own.document.spec;
+    let records = members.records(spec, &own.clock);
+    let demands = cx.demands.held_by(request.facts.phase.role());
+    if !demands.is_none() && !records.all_meet(demands) {
+        return None;
+    }
+    let facts = &mut request.facts;
+    let mut name = [0; Session::TEXT_LEN];
+    let key = if spec.engine().needs().session_in_flight {
+        maker.session_counted_under().name(facts, &mut name)
+    } else {
+        None
+    };
+    // `placed_pin` bails when admissions apply (`worker_verdicts` is `None`), and ruled requests
+    // never read the first target alone (`first_alone` is false).
+    debug_assert!(!(own.document.admits && members.admits_ahead(spec, facts.model, facts.phase)));
+    debug_assert!(late.is_none_or(|m| !m.reads_first_target_alone()));
+    let unread = late.is_some() && !own.document.reads_best_rows();
+    let live = records::Live::of_front(spec.engine(), &own.clock, now, loads, key)
+        .turning(&members.rotation.0)
+        .unread(unread);
+    let leaves = own.affinity.leaves();
+    let (engine, workers) = (spec.engine(), members.workers());
+    let keyed = if !facts.tried.is_empty() && records.has_ranks() {
+        let tried = PoolRecords::tried_engines([records], facts.tried, || TRIED.take());
+        let mut widened = RequestFacts {
+            tried: tried.as_deref().unwrap_or(facts.tried),
+            ..*facts
+        };
+        let _lending = engine.lend_on(facts, &widened);
+        let keyed = keys::decide_pin(engine, records, workers, &live, &mut widened, cx);
+        facts.now_micros = widened.now_micros;
+        if let Some(tried) = tried {
+            TRIED.set(tried);
+        }
+        keyed
+    } else {
+        keys::decide_pin(engine, records, workers, &live, facts, cx)
+    }?;
+    Some(
+        if rows == 0 || !lease_events::stages_hear(&keyed, Side::Single) {
+            keyed
+        } else {
+            overlap::decide_behind(
+                &own.affinity,
+                members.affinity().of_rows(rows, spec),
+                spec,
+                workers,
+                records.ids(),
+                facts,
+                |page| maker.token_key(page),
+                || maker.text_key(),
+                |target| maker.sends_to(target),
+                || late?.hashed_whole(spec),
+                || now,
+                leaves,
+                keyed,
+            )
+        },
+    )
 }
 
 /// [`decide`]'s decision by the facts handed, the request's own or a retry's ([`retried`]): by the

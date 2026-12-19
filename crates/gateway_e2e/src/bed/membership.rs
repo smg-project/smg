@@ -62,7 +62,10 @@ impl Bed {
         name: &str,
         old_ids: Option<&[(String, String)]>,
     ) -> Result<()> {
-        let url = self.worker(name)?.url.clone();
+        let worker = self.worker(name)?;
+        let url = worker.url.clone();
+        let role = worker.role();
+        let bootstrap_port = worker.place.bootstrap_port;
         if self.controller.is_some() {
             let urls: Vec<String> = self
                 .workers
@@ -72,15 +75,18 @@ impl Bed {
                 .collect();
             self.publish_controller_workers(&urls)?;
         } else {
+            let mut body = json!({ "url": url });
+            if role != crate::cell::Role::Single {
+                body["worker_type"] = json!(role.as_str());
+            }
+            if let Some(port) = bootstrap_port {
+                body["bootstrap_port"] = json!(port);
+            }
             let client = self.client.clone();
             for gateway in self.gateway_urls() {
-                http::post_json(
-                    &client,
-                    &format!("{gateway}/workers"),
-                    &json!({ "url": url }),
-                )
-                .await
-                .with_context(|| format!("registering `{name}` on {gateway}"))?;
+                http::post_json(&client, &format!("{gateway}/workers"), &body)
+                    .await
+                    .with_context(|| format!("registering `{name}` on {gateway}"))?;
             }
         }
         let kind = if old_ids.is_some() {
@@ -149,12 +155,13 @@ impl Bed {
             prior_receipts.len()
         );
         let program = worker.place.program();
-        self.stop_program(&program).await?;
+        let (at, running) = self.signal_program(&program)?;
+        // Commit before awaiting reap so cancelling beside an open request keeps the snapshot.
         let entry = self.worker_mut(name)?;
         entry.prior_received = total;
         entry.prior_receipts = prior_receipts;
         entry.alive = false;
-        Ok(())
+        self.reap_program(at, running).await
     }
 
     async fn spawn_worker_process(&mut self, name: &str) -> Result<()> {
@@ -168,6 +175,7 @@ impl Bed {
                 &self.paths.mock_worker,
                 &worker.place.spec,
                 worker.place.ports,
+                worker.place.bootstrap_port,
             );
             self.spawn(program.clone(), command, &dir).await?;
             match self.wait_worker(&worker, deadline).await {

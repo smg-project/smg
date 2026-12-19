@@ -1,10 +1,15 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use smg_external_router::retry::REQUEST_TIMEOUT_CODE;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
 use super::*;
-use crate::routers::grpc::common::responses::utils::{
-    assert_responses_api_usage, namespace_test_request, responses_api_test_usage,
+use crate::routers::{
+    common::snapshot::WorkerRegistry,
+    grpc::common::responses::utils::{
+        assert_responses_api_usage, namespace_test_request, responses_api_test_usage,
+    },
 };
 
 /// Runs chat SSE frames through the Responses transform as an unstored
@@ -1762,5 +1767,343 @@ async fn a_stored_streamed_turn_gives_its_text_to_the_record_not_a_copy() {
     assert!(
         cost < 2 * text,
         "storing the turn allocated {cost} B above the unstored turn; its text is {text} B"
+    );
+}
+
+struct TurnOneToolCallTokenizer {
+    base: llm_tokenizer::MockTokenizer,
+    fired: AtomicBool,
+    on_first_decode: Box<dyn Fn() + Send + Sync>,
+}
+
+impl llm_tokenizer::traits::Encoder for TurnOneToolCallTokenizer {
+    fn encode(
+        &self,
+        text: &str,
+        add_special: bool,
+    ) -> anyhow::Result<llm_tokenizer::traits::Encoding> {
+        self.base.encode(text, add_special)
+    }
+
+    fn encode_batch(
+        &self,
+        texts: &[&str],
+        add_special: bool,
+    ) -> anyhow::Result<Vec<llm_tokenizer::traits::Encoding>> {
+        self.base.encode_batch(texts, add_special)
+    }
+}
+
+impl llm_tokenizer::traits::Decoder for TurnOneToolCallTokenizer {
+    fn decode(&self, ids: &[u32], _skip_special: bool) -> anyhow::Result<String> {
+        if ids.is_empty() {
+            return Ok(String::new());
+        }
+        if !self.fired.swap(true, Ordering::SeqCst) {
+            (self.on_first_decode)();
+        }
+        Ok(r#"<tool_call>{"name":"echo","arguments":{}}</tool_call>"#.to_string())
+    }
+}
+
+impl llm_tokenizer::traits::Tokenizer for TurnOneToolCallTokenizer {
+    fn vocab_size(&self) -> usize {
+        self.base.vocab_size()
+    }
+
+    fn get_special_tokens(&self) -> &llm_tokenizer::traits::SpecialTokens {
+        self.base.get_special_tokens()
+    }
+
+    fn token_to_id(&self, token: &str) -> Option<u32> {
+        self.base.token_to_id(token)
+    }
+
+    fn id_to_token(&self, id: u32) -> Option<String> {
+        self.base.id_to_token(id)
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn apply_chat_template(
+        &self,
+        messages: &[Value],
+        params: llm_tokenizer::chat_template::ChatTemplateParams,
+    ) -> anyhow::Result<String> {
+        self.base.apply_chat_template(messages, params)
+    }
+}
+
+async fn run_two_turn_streaming_mcp_loop(
+    model: &str,
+    break_turn_two: impl FnOnce(
+        Arc<WorkerRegistry>,
+        smg_worker::registry::WorkerId,
+        Arc<llm_tokenizer::TokenizerRegistry>,
+    ) -> Box<dyn Fn() + Send + Sync>,
+) -> (http::StatusCode, String) {
+    use std::time::Duration;
+
+    use llm_tokenizer::{traits::Tokenizer, MockTokenizer, TokenizerRegistry};
+    use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
+    use smg_mcp::{McpConfig, McpOrchestrator, Tool};
+    use smg_worker::identity::basic::{ConnectionMode, RuntimeType, WorkerType};
+
+    use crate::{
+        config::PolicyConfig,
+        middleware::TenantRequestMeta,
+        policies::PolicyRegistry,
+        routers::grpc::{
+            backend_client::BasicWorkerBuilder,
+            common::responses::BackgroundResponses,
+            context::SharedComponents,
+            mode::Mode,
+            pipeline::{Endpoint, PipelineDeps, RequestPipeline},
+            regular::symphony::template::Templates,
+            utils::ParserResolver,
+        },
+        tenant::TenantKey,
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock worker");
+    let port = listener.local_addr().expect("mock worker address").port();
+    let mock_cfg = Arc::new(mock_worker::config::Config {
+        grpc_base_port: port,
+        grpc_count: 1,
+        grpc_wire: mock_worker::config::SchedulerWire::TokenSpeed,
+        model_id: model.to_string(),
+        tokenizer_path: model.to_string(),
+        gen_delay: Duration::ZERO,
+        output_tokens: 1,
+        realistic: false,
+        ..mock_worker::config::Config::default()
+    });
+    mock_worker::overrides::fresh_for_port(port);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "bounded test fixture; server task is explicitly aborted"
+    )]
+    let server = tokio::spawn(mock_worker::grpc::serve_with_listener(mock_cfg, listener));
+    let url = format!("http://127.0.0.1:{port}");
+    let worker_registry = Arc::new(WorkerRegistry::new());
+    let worker = Arc::new(
+        BasicWorkerBuilder::new(&url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new(model))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    let worker_id = worker_registry
+        .register(worker)
+        .expect("register test worker");
+
+    let tokenizer_registry = Arc::new(TokenizerRegistry::new());
+    let on_first_decode = break_turn_two(
+        Arc::clone(&worker_registry),
+        worker_id,
+        Arc::clone(&tokenizer_registry),
+    );
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(TurnOneToolCallTokenizer {
+        base: MockTokenizer::new(),
+        fired: AtomicBool::new(false),
+        on_first_decode,
+    });
+    tokenizer_registry
+        .load("tok", model, "test", || async move { Ok(tokenizer) })
+        .await
+        .expect("load test tokenizer");
+
+    let deps = PipelineDeps::new(
+        Arc::clone(&worker_registry),
+        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        None,
+        None,
+        Duration::from_secs(60),
+    );
+    let pipeline = Arc::new(
+        RequestPipeline::build(Endpoint::Chat, Mode::Regular, &deps).expect("chat pipeline"),
+    );
+    let components = Arc::new(SharedComponents {
+        templates: Arc::new(Templates::new(Arc::clone(&tokenizer_registry))),
+        tokenizer_registry,
+        worker_registry: Arc::clone(&worker_registry),
+        parser_resolver: ParserResolver::with_flags(
+            worker_registry,
+            Some("qwen3".to_string()),
+            None,
+        ),
+        multimodal: None,
+        tokenizer_autoload: false,
+        tokenizer_load_failures: Arc::default(),
+    });
+
+    let mcp_orchestrator = Arc::new(
+        McpOrchestrator::new(McpConfig::default())
+            .await
+            .expect("mcp orchestrator"),
+    );
+    mcp_orchestrator.tool_inventory().insert_tool(
+        "echo".to_string(),
+        "test-mcp".to_string(),
+        Tool::new(
+            Cow::Borrowed("echo"),
+            Cow::Borrowed("test tool"),
+            Arc::new(serde_json::Map::new()),
+        ),
+    );
+
+    let ctx = ResponsesContext::new(
+        pipeline,
+        components,
+        Arc::new(smg_data_connector::MemoryResponseStorage::new()),
+        Arc::new(smg_data_connector::MemoryConversationStorage::new()),
+        Arc::new(smg_data_connector::MemoryConversationItemStorage::new()),
+        mcp_orchestrator,
+        FormatRegistry::new(),
+        None,
+        Arc::new(BackgroundResponses::new(0)),
+    );
+    let request: ResponsesRequest = serde_json::from_value(json!({
+        "model": model,
+        "input": "hi",
+        "stream": true,
+        "store": false,
+        "max_output_tokens": 2,
+    }))
+    .expect("responses request");
+    let original = Arc::new(request.clone());
+    let params = ResponsesCallContext {
+        headers: None,
+        model_id: model.to_string(),
+        response_id: None,
+        tenant_request_meta: TenantRequestMeta::new(TenantKey::new("test-tenant")),
+    };
+    let bindings = vec![McpServerBinding {
+        label: "test".to_string(),
+        server_key: "test-mcp".to_string(),
+        allowed_tools: None,
+        list_error: None,
+        pool_key: None,
+    }];
+
+    let response =
+        execute_tool_loop_streaming(&ctx, request, &original, params, bindings, None).await;
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("read stream body");
+    server.abort();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[tokio::test]
+async fn later_turn_reported_refusal_logs_at_debug_not_warn() {
+    use smg_worker::worker::WorkerStatus;
+    use tracing::Level;
+
+    use crate::observability::logging::test_support::{
+        every_line, test_subscriber, LinesAtWarnOrAbove,
+    };
+
+    const MODEL: &str = "streaming-mcp-later-turn-refusal-model";
+
+    let lines = LinesAtWarnOrAbove::default();
+    let subscriber = test_subscriber(lines.clone());
+    let (status, body) = run_two_turn_streaming_mcp_loop(MODEL, |registry, worker_id, _| {
+        Box::new(move || {
+            registry.transition_status(&worker_id, WorkerStatus::NotReady);
+        })
+    })
+    .await;
+    drop(subscriber);
+
+    assert_eq!(status, http::StatusCode::OK, "{body}");
+    assert!(
+        body.contains("event: response.failed")
+            && body.contains("\"code\":\"no_available_workers\""),
+        "expected terminal response.failed event for refused second turn, got: {body}"
+    );
+    let loop_warns: Vec<_> = lines
+        .lines()
+        .into_iter()
+        .filter(|(level, msg)| {
+            *level == Level::ERROR || msg.starts_with("Streaming tool loop error:")
+        })
+        .collect();
+    assert!(
+        loop_warns.is_empty(),
+        "reported refusal on a later streaming MCP turn must not emit WARN/ERROR: {loop_warns:?}"
+    );
+
+    let all_lines = every_line();
+    let (status, body) = run_two_turn_streaming_mcp_loop(MODEL, |registry, worker_id, _| {
+        Box::new(move || {
+            registry.transition_status(&worker_id, WorkerStatus::NotReady);
+        })
+    })
+    .await;
+    assert_eq!(status, http::StatusCode::OK);
+    assert!(
+        body.contains("event: response.failed")
+            && body.contains("\"code\":\"no_available_workers\""),
+        "{body}"
+    );
+    all_lines.assert(|captured| {
+        let has_debug = captured.iter().any(|line| {
+            line.contains("DEBUG")
+                && line.contains(
+                    "Streaming tool loop error: Pipeline execution failed with status 503 Service Unavailable",
+                )
+        });
+        let has_warn = captured.iter().any(|line| {
+            line.contains("WARN") && line.contains("Streaming tool loop error:")
+        });
+        if has_debug && !has_warn {
+            Ok(())
+        } else {
+            Err(format!("expected DEBUG and no WARN for Streaming tool loop error; got {captured:?}"))
+        }
+    });
+}
+
+#[tokio::test]
+async fn later_turn_unreported_error_keeps_warn_line() {
+    use tracing::Level;
+
+    use crate::observability::logging::test_support::{test_subscriber, LinesAtWarnOrAbove};
+
+    const MODEL: &str = "streaming-mcp-later-turn-unreported-error-model";
+
+    let lines = LinesAtWarnOrAbove::default();
+    let _subscriber = test_subscriber(lines.clone());
+    let (status, body) = run_two_turn_streaming_mcp_loop(MODEL, |_, _, tokenizers| {
+        Box::new(move || {
+            tokenizers.clear();
+        })
+    })
+    .await;
+
+    assert_eq!(status, http::StatusCode::OK, "{body}");
+    assert!(
+        body.contains("event: response.failed")
+            && body.contains("\"code\":\"tokenizer_not_found\""),
+        "expected terminal response.failed event for failed second turn, got: {body}"
+    );
+    assert!(
+        lines.lines().iter().any(|(level, msg)| {
+            *level == Level::WARN
+                && msg == "Streaming tool loop error: Pipeline execution failed with status 500 Internal Server Error"
+        }),
+        "unreported error on a later streaming MCP turn must keep WARN: {:?}",
+        lines.lines()
     );
 }

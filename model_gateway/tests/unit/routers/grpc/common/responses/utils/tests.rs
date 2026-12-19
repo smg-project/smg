@@ -1,9 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::http::StatusCode;
-use openai_protocol::{
-    model_card::ModelCard, responses::ResponseStatus, worker::HealthCheckConfig, UNKNOWN_MODEL_ID,
-};
+use openai_protocol::responses::ResponseStatus;
 use serde_json::json;
 use smg_data_connector::{
     ConditionalStore, ListParams, MemoryConversationItemStorage, MemoryConversationStorage,
@@ -12,9 +10,8 @@ use smg_data_connector::{
 };
 
 use super::*;
-use crate::routers::grpc::{
-    backend_client::BasicWorkerBuilder,
-    common::responses::test_support::{completed_response, response_storage_over},
+use crate::routers::grpc::common::responses::test_support::{
+    completed_response, response_storage_over,
 };
 
 /// A chain ending in a record its client asked not to store is no
@@ -558,42 +555,6 @@ async fn a_retried_terminal_persist_whose_first_write_landed_links_its_items() {
         2,
         "the input and the output are linked into the conversation: {items:?}"
     );
-}
-
-fn registry_with_aliased_worker() -> Arc<WorkerRegistry> {
-    let registry = Arc::new(WorkerRegistry::new());
-    let worker = BasicWorkerBuilder::new("http://worker:8080")
-        .model(ModelCard::new("canonical-model").with_alias("model-alias"))
-        .health_config(HealthCheckConfig {
-            disable_health_check: true,
-            ..Default::default()
-        })
-        .build();
-    registry.register_or_replace(Arc::new(worker));
-    registry
-}
-
-#[test]
-fn worker_availability_accepts_alias_and_preserves_unknown_rejection() {
-    let registry = registry_with_aliased_worker();
-
-    assert!(validate_worker_availability(&registry, "canonical-model").is_none());
-    assert!(validate_worker_availability(&registry, "model-alias").is_none());
-
-    let response = validate_worker_availability(&registry, UNKNOWN_MODEL_ID)
-        .expect("unknown model should remain rejected for Responses");
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-}
-
-#[test]
-fn worker_availability_rejects_alias_once_its_worker_is_gone() {
-    let registry = registry_with_aliased_worker();
-    let worker_id = registry.get_id_by_url("http://worker:8080").unwrap();
-    assert!(registry.remove(&worker_id).is_some());
-
-    let response = validate_worker_availability(&registry, "model-alias")
-        .expect("alias must stop resolving with no workers behind it");
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
 /// The public API's function-tool keys say how the API calls a tool, not

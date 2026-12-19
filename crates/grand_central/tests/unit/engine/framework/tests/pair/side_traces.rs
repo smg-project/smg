@@ -48,9 +48,11 @@ fn a_joined_sides_pick_names_no_best_row_and_its_shed_names_them() {
         let mut buf = Buffers::default();
         // The run writes the room it is lent, whatever the room held.
         let mut decision = undecided();
+        let plan = StagePlan::of(profile);
+        let planned = Planned::new(profile, &plan);
         if joined {
             run_profile_joined(
-                profile,
+                planned,
                 0,
                 &facts,
                 &said,
@@ -61,7 +63,7 @@ fn a_joined_sides_pick_names_no_best_row_and_its_shed_names_them() {
                 &mut decision,
             );
         } else {
-            run_profile(profile, 0, &facts, &said, set, &cx, &mut buf, &mut decision);
+            run_profile(planned, 0, &facts, &said, set, &cx, &mut buf, &mut decision);
         }
         assert!(written(&decision), "{UNWRITTEN_ROOM}");
         decision
@@ -133,9 +135,11 @@ fn a_joined_sides_pick_under_the_fronts_word_names_no_best_row_either() {
             ..Buffers::default()
         };
         let mut decision = undecided();
+        let plan = StagePlan::of(&profile);
+        let planned = Planned::new(&profile, &plan);
         if joined {
             run_profile_joined(
-                &profile,
+                planned,
                 0,
                 &facts,
                 &said,
@@ -147,7 +151,7 @@ fn a_joined_sides_pick_under_the_fronts_word_names_no_best_row_either() {
             );
         } else {
             run_pair_side(
-                &profile,
+                planned,
                 0,
                 &facts,
                 &said,
