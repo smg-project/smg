@@ -230,6 +230,7 @@ impl TrtllmServicerServer {
                 matches_string_stops: false,
                 // Images cross as the caller's bytes; the engine decodes them.
                 processes_media: false,
+                reports_cache_hits: false,
             },
             config.servicer.metrics_bind_address.is_some(),
         )?;

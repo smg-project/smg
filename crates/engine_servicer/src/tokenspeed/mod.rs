@@ -409,6 +409,7 @@ impl TokenSpeedServicerServer {
                 // Media reach this wire as the router's preprocessed tensors: the
                 // router-side families are their measurement.
                 processes_media: false,
+                reports_cache_hits: false,
             },
             config.servicer.metrics_bind_address.is_some(),
         )?;

@@ -476,6 +476,7 @@ impl SglangServicerServer {
                 matches_string_stops: false,
                 // Native SGLang stage timing is emitted by its processor.
                 processes_media: false,
+                reports_cache_hits: false,
             },
             config.servicer.metrics_bind_address.is_some(),
         )?;

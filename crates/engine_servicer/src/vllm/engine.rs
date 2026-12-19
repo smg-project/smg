@@ -73,6 +73,11 @@ pub(super) async fn connect_engine(state: Arc<State>, inputs: ConnectInputs) {
             // (`info::log_engine_stats`): keep the samples from the first
             // batch on.
             client.keep_kv_transfer();
+            // Each metrics scrape takes the cached prompt tokens by source
+            // (`Shared::take_cache_hits`): sum them only when there is one.
+            if state.shared.metrics.enabled() {
+                client.keep_cache_hits();
+            }
             // Over `tcp://` (multi-node DP), the boot-time relay is deferred
             // because each node binds and reports its own per-rank publisher
             // address and topic at handshake. On same-host `ipc://`, keep the

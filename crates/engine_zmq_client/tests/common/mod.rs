@@ -50,6 +50,7 @@ pub fn one_token_five_candidates() -> Vec<Bytes> {
         }],
         scheduler_stats: None,
         kv_transfer: None,
+        cache_hits: None,
         timestamp: 0.0,
         finished_requests: None,
     });
@@ -75,6 +76,7 @@ pub fn plain_step(outputs: usize) -> Vec<Bytes> {
             .collect(),
         scheduler_stats: None,
         kv_transfer: None,
+        cache_hits: None,
         timestamp: 0.0,
         finished_requests: None,
     });

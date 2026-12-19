@@ -687,6 +687,7 @@ pub(crate) fn decode_slim_batch(frames: &[Bytes]) -> Result<EngineBatch<SglangOu
         finished_request_ids,
         load,
         kv_transfer: None,
+        cache_hits: None,
         wave: None,
         utility: None,
     })
