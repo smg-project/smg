@@ -16,7 +16,7 @@ use crate::{
     engine::{
         decision::{PairSide, ShedReason, Target, PREFILL_GONE, PROFILE_OVERRIDE},
         decision_engine::{DecideOutcome, DecisionRefused, DecodeRefused, HeldDecision},
-        framework::admission::booked::Key,
+        framework::admission::booked::BookingKey,
         in_process::{
             encode::EncodeLists, hold, lists::LentList, single, InProcess, LendsLists, WorkerLists,
         },
@@ -130,10 +130,10 @@ impl InProcess {
         }
     }
 
-    /// Restore the booking under the document in force.
+    /// Restore the booking in the engine's shared live bookings.
     #[cold]
     #[inline(never)]
-    fn decode_stands_again(&self, key: Key) {
+    fn decode_stands_again(&self, key: BookingKey) {
         let document = self.in_force();
         hold::decode_stands_again(self.under(&document), key);
     }

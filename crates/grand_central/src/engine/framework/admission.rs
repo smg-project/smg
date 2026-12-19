@@ -649,6 +649,7 @@ pub(crate) struct LoadLimits {
     share: AtomicU64,
     /// The admission's name in its document: a ticket stays with it.
     name: Box<str>,
+    model: Box<str>,
     /// Process-unique identifier for the limits a ticket booked on.
     number: u64,
     counts: Arc<Counts>,
@@ -724,6 +725,7 @@ impl LoadLimits {
             hold,
             share: AtomicU64::new(hold.share.to_bits()),
             name: name.into(),
+            model: of.0.into(),
             number: MADE.fetch_add(1, Relaxed) + 1,
             counts: Arc::clone(counts),
             hears_no_report: AtomicBool::new(false),
@@ -1250,6 +1252,9 @@ impl WorkerLoad {
 
     #[inline(always)]
     pub(super) fn add_unsent(&self, by: i64) {
+        if self.live_worker.is_none() {
+            return;
+        }
         let _tx = self.begin_in_flight_tx();
         self.unsent_in_flight.fetch_add(by, SeqCst);
     }
@@ -1389,7 +1394,7 @@ pub(crate) struct AheadState(Arc<AheadInner>);
 
 #[derive(Debug)]
 struct AheadInner {
-    member: Arc<Since>,
+    member: Mutex<Arc<Since>>,
     state: AtomicU8,
     outstanding: AtomicU32,
 }
@@ -1397,10 +1402,21 @@ struct AheadInner {
 impl AheadState {
     pub(super) fn new(member: Arc<Since>) -> Self {
         Self(Arc::new(AheadInner {
-            member,
+            member: Mutex::new(member),
             state: AtomicU8::new(AHEAD_ACTIVE),
             outstanding: AtomicU32::new(1),
         }))
+    }
+
+    pub(super) fn rebind(&self, new: Arc<Since>) {
+        let mut guard = self.0.member.lock();
+        let old = std::mem::replace(&mut *guard, Arc::clone(&new));
+        if self.0.state.load(SeqCst) == AHEAD_GUARD_RELEASED {
+            old.load.add_unsent(-1);
+            new.load.add_unsent(1);
+        }
+        drop(guard);
+        old.rejudged();
     }
 
     /// Join only while a guard still carries the booking's unit.
@@ -1444,9 +1460,12 @@ impl AheadState {
     /// Decrement before any completion sink. Restore the unit when due in the same transfer
     /// so readers cannot miss it (see [`AheadState`]).
     pub(crate) fn release_guard(&self, decrement: &mut dyn FnMut()) {
-        let load = &self.0.member.load;
+        let member;
         let ended = {
             let _defer = defer_in_flight_observers();
+            let guard = self.0.member.lock();
+            member = Arc::clone(&guard);
+            let load = &member.load;
             let _tx = load.begin_in_flight_tx();
             let last = self.0.outstanding.fetch_sub(1, SeqCst) == 1;
             if last
@@ -1466,6 +1485,7 @@ impl AheadState {
                     == AHEAD_BOOKING_ENDING_DURING_RELEASE;
                 if ended {
                     // The booking ended inside the release: its unit leaves.
+                    self.0.state.store(AHEAD_BOOKING_CANCELLED, SeqCst);
                     load.unsent_in_flight.fetch_sub(1, SeqCst);
                 }
                 ended
@@ -1475,7 +1495,7 @@ impl AheadState {
             }
         };
         if ended {
-            self.0.member.rejudged();
+            member.rejudged();
         }
     }
 }
@@ -1822,7 +1842,7 @@ impl Held {
         pool: usize,
         (id, first): Key,
         wake: Option<&InFlightWake>,
-    ) {
+    ) -> bool {
         let stands =
             |member: &Member| member.pool == pool && Arc::ptr_eq(&member.load_limits, load_limits);
         if !self.of.iter().any(stands) {
@@ -1874,7 +1894,16 @@ impl Held {
                 unobservable,
                 _observer: observer,
             });
+            return true;
         }
+        false
+    }
+
+    pub(super) fn since_in(&self, limits: &Arc<LoadLimits>, pool: usize) -> Option<&Arc<Since>> {
+        self.of
+            .iter()
+            .find(|m| m.since.stands_in(limits, pool))
+            .map(|m| &m.since)
     }
 
     fn leaving(&mut self, stands: impl FnMut(&Member) -> bool) -> Vec<Member> {
@@ -2078,6 +2107,8 @@ pub(crate) struct Admitted {
     valid_through: AtomicU64,
     senders: ArcSwap<Senders>,
     kept: Mutex<Kept>,
+    generation: u64,
+    active: OnceLock<Arc<booked::ActiveBookings>>,
     /// By request key until lease end, keep the booked part and the amount charged.
     bookings: booked::Bookings,
     columns: Box<[SignalColumn]>,
@@ -2125,6 +2156,8 @@ impl Admitted {
             valid_through: AtomicU64::new(u64::MAX),
             senders: ArcSwap::default(),
             kept: Mutex::default(),
+            generation: 0,
+            active: OnceLock::new(),
             bookings: booked::Bookings::default(),
             columns: Box::default(),
             untold: Vec::new(),
@@ -2145,6 +2178,14 @@ impl Admitted {
             owes: Arc::default(),
             in_flight_wake: OnceLock::new(),
         }
+    }
+
+    pub(crate) fn set_generation(&mut self, generation: u64) {
+        self.generation = generation;
+    }
+
+    pub(crate) fn share_bookings(&self, bookings: Arc<booked::ActiveBookings>) {
+        let _ = self.active.set(bookings);
     }
 
     pub(crate) fn share_in_flight_wake(&self, id: usize, wake: Arc<dyn Fn() + Send + Sync>) {
@@ -2579,6 +2620,7 @@ impl Admitted {
         let members: Vec<_> = listed.filter(|((place, _), _)| of_the_cut(place)).collect();
         let keys: Box<[(u32, Key)]> = members.iter().map(|(key, _)| *key).collect();
         let wake = self.in_flight_wake.get();
+        let mut joined = false;
         for ((_, key), worker) in members {
             let held = match held.entry(key) {
                 Entry::Occupied(entry) => {
@@ -2596,7 +2638,10 @@ impl Admitted {
                     entry.insert(Held::of(worker))
                 }
             };
-            held.join(load_limits, pool, key, wake);
+            joined |= held.join(load_limits, pool, key, wake);
+        }
+        if joined && load_limits.hold().keeps() {
+            self.active().attach(load_limits, pool, held, &self.owes);
         }
         // From the new generation on, placements whose lists include these IDs owe sends.
         self.list(keys.iter().map(|(_, (id, _))| *id));
