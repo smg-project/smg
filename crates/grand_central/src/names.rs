@@ -22,8 +22,8 @@ pub const PRESETS: [&str; 10] = [
     "bucket",
 ];
 
-/// Client fallback for controller stages except demand names, `BINDING`, `TARGET_WORKER`,
-/// `DECODE_LATER`, `ADMISSION`, `PROFILE_OVERRIDE` and `ADMISSION_LIMIT` (`wire::emptied_by`).
+/// The profile label of a placement the controller decided, and the stage a client reads for
+/// a controller's shed under a stage `service::client::wire::emptied_by` does not keep.
 pub(crate) const CONTROLLER: &str = "controller";
 
 /// `name` as a string that lives as long as the process. A trace, a shed
