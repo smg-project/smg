@@ -52,9 +52,8 @@ use crate::{
     stated_load,
 };
 
-/// The bootstrap port a scheduler takes without being told one, and the
-/// one the gateway probes for a prefill worker registered without a port:
-/// what a missing or null `bootstrap_port` in a request means.
+/// The bootstrap port a scheduler takes unasked, and the gateway probes for a prefill worker
+/// registered without one; what a missing or null `bootstrap_port` in a request means.
 const DEFAULT_BOOTSTRAP_PORT: u16 = 8998;
 
 /// Per-listener HTTP state: shared config plus an optional engine simulator.
@@ -63,9 +62,8 @@ struct AppState {
     engine: Option<Engine>,
     concurrency: Arc<HttpConcurrency>,
     ops: Arc<AdminOps>,
-    /// The bootstrap port a prefill worker bound and advertises: where its
-    /// decode partner's engine would rendezvous, the port the gateway tells
-    /// both sides of (`None` on every other worker).
+    /// The bootstrap port a prefill worker bound and advertises, where its decode partner's engine
+    /// rendezvouses and the gateway tells both sides (`None` on every other worker).
     bootstrap_port: Option<u16>,
 }
 
@@ -77,10 +75,9 @@ fn router(state: Arc<AppState>, overrides: Arc<WorkerOverrides>) -> Router {
         .route("/v1/completions", post(completions))
         .route("/generate", post(generate))
         .route("/v1/messages", post(messages));
-    // Where media parts count, the generate routes take a body of any size:
-    // a chat with inline media passes the 2 MiB of axum's `Bytes` extractor,
-    // which the other routes that read a body keep, as the gRPC wires take a
-    // message of any size. Unset, they keep that bound and add no layer.
+    // Where media parts count, the generate routes take a body of any size, past the 2 MiB of
+    // axum's `Bytes` extractor that the other body routes keep, as the gRPC wires take any message
+    // size. Unset, they keep that bound and add no layer.
     let generate_routes = if state.cfg.media_tokens_per_item > 0 {
         generate_routes.layer(DefaultBodyLimit::disable())
     } else {
@@ -308,10 +305,8 @@ enum Route {
 }
 
 impl Route {
-    /// The shape of the scripted, realistic and prompt-side answers on the
-    /// route: `/generate` takes the chat completion's until something reads
-    /// the generate shape there (the gateway's generate tests drive the gRPC
-    /// wire).
+    /// The shape of the scripted, realistic and prompt-side answers on the route: `/generate` takes
+    /// the chat completion's until something reads the generate shape there.
     fn endpoint(self) -> Endpoint {
         match self {
             Route::Chat | Route::Generate => Endpoint::Chat,
@@ -409,12 +404,10 @@ async fn model_info(State(state): State<Arc<AppState>>) -> Response {
     Json(json!({ "model_path": state.cfg.model_id, "is_generation": true })).into_response()
 }
 
-/// What a disaggregated worker reads of the rendezvous the gateway injected
-/// into the request: a `bootstrap_room` (one, or one per prompt of a batch)
-/// on either side, as the engines' disaggregated servers require of every
-/// request; on a prefill side that bound its port, a `bootstrap_port` naming
-/// that port, the one its decode partner would come to for the handoff this
-/// mock stands in for.
+/// What a disaggregated worker reads of the rendezvous the gateway injected into the request: a
+/// `bootstrap_room` (one, or one per prompt of a batch) on either side, as the engines'
+/// disaggregated servers require; on a prefill side that bound its port, a `bootstrap_port` naming
+/// that port, the one its decode partner would come to for the handoff this mock stands in for.
 fn bootstrap_of(request: &Value, own_port: Option<u16>) -> Result<(), String> {
     match request.get("bootstrap_room") {
         Some(room) if !room.is_null() => {}
@@ -456,10 +449,9 @@ fn bad_request(why: String) -> Response {
         .into_response()
 }
 
-/// The prompt side's completion: no output, the prompt's tokens and the
-/// finish reason, in the endpoint's shape; one body, or a stream of its
-/// finish frame and `[DONE]` when the request asked for one (what the
-/// gateway drains on the prefill side).
+/// The prompt side's completion: no output, the prompt's tokens and the finish reason, in the
+/// endpoint's shape; one body, or a stream of its finish frame and `[DONE]` when the request asked
+/// for one.
 fn prompt_side_response(
     endpoint: Endpoint,
     model: &str,
@@ -510,9 +502,8 @@ fn prompt_side_response(
     Json(body).into_response()
 }
 
-/// A request as every completion route and the Messages route read it: the
-/// body, whether it asked for a stream, and the prompt's text and synthetic
-/// ids.
+/// A request as every completion route and the Messages route read it: the body, whether it asked
+/// for a stream, and the prompt's text and synthetic ids.
 struct Incoming {
     parsed: Value,
     stream_requested: bool,
@@ -638,10 +629,9 @@ fn incoming(state: &AppState, parsed: Value) -> Result<Incoming, Response> {
         .get("stream")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    // The prompt as this wire knows it: its text, and synthetic ids, one per
-    // whitespace word and `media_tokens_per_item` for each media part where
-    // the part stands, the realistic engine's prompt and the script's key
-    // alike (and the prompt side's count). The canned path does without them
+    // The prompt as this wire knows it: its text and synthetic ids (one per whitespace word,
+    // `media_tokens_per_item` for each media part where it stands), the realistic engine's prompt
+    // and the script's key alike (and the prompt side's count). The canned path does without them
     // until something is scripted.
     let (prompt_text, prompt_ids) =
         if script::active() || state.engine.is_some() || state.cfg.role == Some(Role::Prefill) {
@@ -740,12 +730,10 @@ async fn completion_response(
         prompt_ids,
     } = input;
 
-    // A prefill worker's answer: the prompt side's completion alone, ahead
-    // of the script and of either engine mode. The decode side of the pair
-    // has the prompt and generates the output, so nothing is scripted here
-    // and nothing counts as a miss; the realistic engine's fault and
-    // admission hooks apply as to any request, and the canned delay paces
-    // it as it paces a canned answer.
+    // A prefill worker's answer: the prompt side's completion alone, ahead of the script and of
+    // either engine mode. The decode side generates the output, so nothing is scripted and nothing
+    // counts as a miss; the realistic engine's fault and admission hooks apply as to any request,
+    // and the canned delay paces it as it paces a canned answer.
     if state.cfg.role == Some(Role::Prefill) {
         let finish_reason = match request.admit_prefill().await {
             Ok(finish_reason) => finish_reason,
@@ -824,14 +812,12 @@ async fn completion_response(
 
 // ── Messages responses ─────────────────────────────────────────────────────
 
-/// The Messages route's answer: the decisions of [`handle`] (the prompt side,
-/// a scripted answer, the engine simulator, the canned answer) in the
-/// Messages shape. One JSON message, or the event stream `message_start`,
-/// `content_block_start`, one `content_block_delta` per text piece,
-/// `content_block_stop`, `message_delta` with the stop reason and the output
-/// tokens, then `message_stop`; no `[DONE]`. The stop reason comes from the
-/// answer's finish reason ([`stop_reason`]); logprobs and `n` have no
-/// Messages form, so one answer is taken and none are read.
+/// The Messages route's answer: the decisions of [`handle`] in the Messages shape. One JSON
+/// message, or the event stream `message_start`, `content_block_start`, one `content_block_delta`
+/// per text piece, `content_block_stop`, `message_delta` with the stop reason and the output
+/// tokens, then `message_stop`; no `[DONE]`. The stop reason comes from the answer's finish reason
+/// ([`stop_reason`]); logprobs and `n` have no Messages form, so one answer is taken and none are
+/// read.
 async fn handle_messages(
     state: Arc<AppState>,
     input: Incoming,
@@ -913,10 +899,9 @@ async fn handle_messages(
     answer.response(&model, stream_requested).await
 }
 
-/// One Messages answer, however it was decided: the text pieces its stream
-/// carries as one delta each and the text its JSON body carries, the finish
-/// reason and matched stop that become its stop reason, the token counts
-/// its usage reports, and the pause between two deltas.
+/// One Messages answer, however it was decided: the text pieces its stream carries as one delta
+/// each and the text its JSON body carries, the finish reason and matched stop behind its stop
+/// reason, its usage's token counts, and the pause between deltas.
 struct MessageAnswer {
     text: String,
     pieces: Vec<String>,
@@ -1146,10 +1131,9 @@ async fn messages_realistic_body(
     Json(answer.json(model)).into_response()
 }
 
-/// The engine simulator's answer as the Messages event stream: one delta per
-/// generated token, the stop events after the engine's `Done`, and a cut
-/// armed after some output ending the stream with an error, as the chat
-/// stream does.
+/// The engine simulator's answer as the Messages event stream: one delta per generated token, the
+/// stop events after the engine's `Done`, and a cut armed after some output ending the stream with
+/// an error, as the chat stream does.
 fn messages_realistic_frames(
     rx: mpsc::UnboundedReceiver<engine::GenEvent>,
     model: String,
@@ -1237,9 +1221,8 @@ fn messages_realistic_frames(
 
 // ── Canned responses ───────────────────────────────────────────────────────
 
-/// The canned answer in the route's own shape: a chat completion, a text
-/// completion, or the generate body (`text` and `meta_info`, as the engines
-/// answer it).
+/// The canned answer in the route's own shape: a chat completion, a text completion, or the
+/// generate body (`text` and `meta_info`, as the engines answer it).
 fn canned_answer(route: Route, cfg: &Config) -> Value {
     let usage = json!({
         "prompt_tokens": 1,
@@ -1289,10 +1272,9 @@ fn canned_answer(route: Route, cfg: &Config) -> Value {
     }
 }
 
-/// The canned stream in the route's own shape: one frame per output token
-/// and the finish frame on the chat and text completion routes; one frame
-/// with the whole answer on the generate route, as the engines' last frame
-/// carries it. `[DONE]` ends each.
+/// The canned stream in the route's own shape: one frame per output token and the finish frame on
+/// the chat and text completion routes; one frame with the whole answer on the generate route, as
+/// the engines' last frame carries it. `[DONE]` ends each.
 fn canned_stream(route: Route, cfg: &Config) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let mut events: Vec<Result<Event, Infallible>> = Vec::new();
     match route {
@@ -1317,9 +1299,8 @@ fn canned_stream(route: Route, cfg: &Config) -> Sse<impl Stream<Item = Result<Ev
 
 // ── Scripted responses ──────────────────────────────────────────────────────
 
-/// Whether the request asked for logprobs: chat's `logprobs: true`, a
-/// completion's `logprobs: <n>` (`0` included: the sampled token's logprob
-/// with no alternatives, as the engines read it).
+/// Whether the request asked for logprobs: chat's `logprobs: true`, a completion's `logprobs: <n>`
+/// (`0` included: the sampled token's logprob, no alternatives).
 fn wants_logprobs(endpoint: Endpoint, request: &Value) -> bool {
     match (endpoint, request.get("logprobs")) {
         (Endpoint::Chat, Some(value)) => value.as_bool().unwrap_or(false),
@@ -1328,9 +1309,8 @@ fn wants_logprobs(endpoint: Endpoint, request: &Value) -> bool {
     }
 }
 
-/// How many top alternatives the request asked for per token: chat's
-/// `top_logprobs`, a completion's `logprobs: <n>` (the sampled token counts
-/// as one of them).
+/// How many top alternatives the request asked for per token: chat's `top_logprobs`, a completion's
+/// `logprobs: <n>` (the sampled token counts as one).
 fn wants_top(endpoint: Endpoint, request: &Value) -> usize {
     let key = match endpoint {
         Endpoint::Chat => "top_logprobs",
@@ -1356,10 +1336,9 @@ fn scripted_usage(answers: &[Answer], prompt_len: usize) -> Value {
     })
 }
 
-/// The logprobs of some text pieces in the endpoint's shape: chat's
-/// `content` entries, a completion's parallel `tokens` and `token_logprobs`,
-/// with the answer's `top` alternatives per piece where the request asked for
-/// them (chat's entry list, a completion's piece-to-logprob map).
+/// The logprobs of some text pieces in the endpoint's shape: chat's `content` entries, a
+/// completion's parallel `tokens` and `token_logprobs`, with the answer's `top` alternatives per
+/// piece where the request asked for them (chat's entry list, a completion's piece-to-logprob map).
 fn scripted_logprobs(
     endpoint: Endpoint,
     answer: &Answer,
@@ -1397,12 +1376,11 @@ fn scripted_logprobs(
     }
 }
 
-/// The scripted answer in the endpoint's shape: one JSON body after the
-/// answer's pauses, or an SSE stream of one frame per cut of the text, the
-/// finish frame, the usage chunk when the request asked for it in its
-/// stream (a chunk of its own with no choices, as the engines send it) and
-/// `[DONE]`, with the pause before every frame but the first. The finish
-/// carries `matched_stop` when the answer names one.
+/// The scripted answer in the endpoint's shape: one JSON body after the answer's pauses, or an SSE
+/// stream of one frame per cut of the text, the finish frame, the usage chunk when the request
+/// asked for it in its stream (a chunk of its own with no choices, as the engines send it) and
+/// `[DONE]`, with the pause before every frame but the first. The finish carries `matched_stop`
+/// when the answer names one.
 async fn scripted_response(
     endpoint: Endpoint,
     cfg: &Config,
@@ -1509,9 +1487,8 @@ async fn scripted_response(
     Json(body).into_response()
 }
 
-/// The frames of a scripted stream, choice by choice in order: each choice's
-/// text frames and its finish frame, then the usage chunk when asked for,
-/// then `[DONE]`.
+/// The frames of a scripted stream, choice by choice: each choice's text frames and finish frame,
+/// then the usage chunk when asked for, then `[DONE]`.
 fn scripted_frames(
     endpoint: Endpoint,
     model: String,
@@ -1735,11 +1712,10 @@ async fn realistic_completion(
     Json(body).into_response()
 }
 
-/// Streaming: map the engine's events to SSE chunks, ending with a finish frame
-/// and `[DONE]`. Frame shape follows `endpoint` (chat delta vs completion text).
-/// With `cut`, the body ends in an error instead (no finish frame, no `[DONE]`:
-/// the connection is cut) once the engine has produced more than the given
-/// number of tokens (the fault hook's `after_tokens`).
+/// Streaming: map the engine's events to SSE chunks, ending with a finish frame and `[DONE]`; frame
+/// shape follows `endpoint`. With `cut`, the body ends in an error instead (no finish frame, no
+/// `[DONE]`: the connection is cut) once the engine has produced more than the given number of
+/// tokens (the fault hook's `after_tokens`).
 fn realistic_frames(
     rx: mpsc::UnboundedReceiver<engine::GenEvent>,
     model: String,
@@ -1898,14 +1874,12 @@ fn text_of_part(part: &Value) -> Option<&str> {
         .or_else(|| part.get("text").and_then(Value::as_str))
 }
 
-/// The synthetic ids of a prompt whose text is `text`: one per whitespace
-/// word ([`synth_token_ids`]) and, with `per_item` above zero, `per_item` for
-/// each image, audio or video part of a message where the part stands among
-/// the words, as an engine lays out the tokens of an item: each a stable
-/// hash of the strings the part holds (its URL or its inline data) and of
-/// its place in the item, so the same item yields the same ids whatever the
-/// order of its members. The words
-/// are the ones [`extract_prompt_text`] reads, in its order.
+/// The synthetic ids of a prompt whose text is `text`: one per whitespace word
+/// ([`synth_token_ids`]) and, with `per_item` above zero, `per_item` for each image, audio or video
+/// part of a message where the part stands among the words: each a stable hash of the strings the
+/// part holds (its URL or its inline data) and of its place in the item, so the same item yields
+/// the same ids whatever the order of its members. The words are the ones [`extract_prompt_text`]
+/// reads, in its order.
 fn prompt_token_ids(v: &Value, text: &str, per_item: u32) -> Vec<u32> {
     let messages = match v.get("messages").and_then(Value::as_array) {
         Some(messages) if per_item > 0 => messages,
@@ -2063,9 +2037,8 @@ mod tests {
         assert_eq!(extract_prompt_text(&json!({"prompt": [1, 2, 3]})), "");
     }
 
-    /// The worker `--worker-load-values` names states its list on its one
-    /// `/v1/loads` entry, each value with its unit and the age it has. A
-    /// worker the flag does not name states no `values` key.
+    /// The worker `--worker-load-values` names states its list on its one `/v1/loads` entry, each
+    /// value with its unit and age; a worker the flag does not name states no `values` key.
     #[tokio::test]
     async fn a_worker_states_its_named_values_on_the_loads_list() {
         use smg_grpc_client::common_proto::NamedValue;
@@ -2164,10 +2137,8 @@ mod tests {
         );
     }
 
-    /// The admin fan-out's three routes on a canned worker, through their
-    /// handlers: the flush is a 200, a profiling run ends with one trace file
-    /// in the requested directory, a second start and a stop with no run are
-    /// 409s, a body that is not the options is a 400.
+    /// The admin fan-out's routes on a canned worker: flush is 200; profiling ends with one trace
+    /// file; a second start and a stop with no run are 409s; a non-options body is 400.
     #[tokio::test]
     async fn the_admin_fan_out_routes_answer_on_a_canned_worker() {
         let state = Arc::new(AppState::new(Arc::default(), "http:test", None));
@@ -2381,10 +2352,8 @@ mod tests {
             .expect("the server task");
     }
 
-    /// A chat body of 3 MiB, an inline image past axum's 2 MiB default,
-    /// reaches the chat route and is answered where media parts count
-    /// (`media_tokens_per_item` set); at the default 0 the route keeps that
-    /// bound and reads 413.
+    /// A 3 MiB chat body, an inline image past axum's 2 MiB default, is answered where
+    /// `media_tokens_per_item` is set; at the default 0 the route keeps that bound and reads 413.
     #[tokio::test]
     async fn a_generate_route_takes_a_body_past_two_mebibytes_where_media_count() {
         crate::tls::install_crypto_provider();
@@ -2470,10 +2439,8 @@ mod tests {
         }
     }
 
-    /// With a charge per item, the ids of a media part stand where the part
-    /// stands among the words, as an engine lays out the tokens of an item:
-    /// two chats that differ only in their leading image share no leading
-    /// id, and the same words follow.
+    /// With a charge per item, a media part's ids stand where it stands among the words: two chats
+    /// differing only in their leading image share no leading id; the same words follow.
     #[test]
     fn media_ids_stand_where_their_part_stands() {
         let chat = |url: &str| {
@@ -2492,10 +2459,8 @@ mod tests {
         assert_eq!(b[2..], words[..], "the words follow the image: {b:?}");
     }
 
-    /// The ids of a media part follow what it holds, not the order of its
-    /// members: a client may write the members of a part, or of the object
-    /// inside it, in any order, and the same image keeps its ids, so its
-    /// prefix cache hits and its scripted answer.
+    /// A media part's ids follow what it holds, not the order of its members (or of the object
+    /// inside it): the same image keeps its ids, so its prefix cache hits and its scripted answer.
     #[test]
     fn media_ids_do_not_follow_the_order_of_the_members_of_a_part() {
         let ids = |part: Value| {
@@ -2512,10 +2477,8 @@ mod tests {
         assert_eq!(written, reordered);
     }
 
-    /// The Messages stop reason follows the finish reason: a realistic answer
-    /// that hit its token limit says `max_tokens` in the body and in the
-    /// `message_delta`, a scripted text stop is the `stop_sequence`, and a
-    /// scripted token-id stop is no sequence at all.
+    /// The Messages stop reason follows the finish reason: a realistic answer at its token limit
+    /// says `max_tokens`; a text stop is `stop_sequence`, a token-id stop none.
     #[tokio::test]
     async fn the_messages_stop_reason_follows_the_finish_reason() {
         let limit = || {
@@ -2655,9 +2618,8 @@ mod tests {
         );
     }
 
-    /// The Messages route's answers in the Messages shape: one message, or the
-    /// event stream between `message_start` and `message_stop` with no `[DONE]`,
-    /// for the canned, scripted and prompt-side answers.
+    /// The Messages route's answers, canned, scripted and prompt-side: one message, or the event
+    /// stream from `message_start` to `message_stop`, no `[DONE]`.
     #[tokio::test]
     async fn the_messages_route_answers_in_the_messages_shape() {
         let state = state_of(None, None, "http:messages-test");
@@ -2777,10 +2739,8 @@ mod tests {
         );
     }
 
-    /// The canned answers in each route's own shape: a chat completion, a
-    /// text completion (`choices[].text`, no logprobs, a `cmpl-` id) and the
-    /// generate body (`text`, `meta_info`); as a stream, the route's frames
-    /// and `[DONE]`.
+    /// The canned answers in each route's shape: chat, text completion (`choices[].text`, no
+    /// logprobs, `cmpl-` id), generate (`text`, `meta_info`); streamed, frames and `[DONE]`.
     #[tokio::test]
     async fn the_canned_answers_take_the_shape_of_their_route() {
         let state = state_of(None, None, "http:canned-shape-test");
@@ -2877,10 +2837,8 @@ mod tests {
         );
     }
 
-    /// A prefill worker that bound its port takes requests naming that port
-    /// alone (one, or one per prompt of a batch). A missing or null port is
-    /// the engines' default, 8998: the worker on that port takes it, one on
-    /// another refuses it. One that bound none is told nothing to check.
+    /// A prefill worker that bound its port takes requests naming it alone; a missing or null port
+    /// means 8998, refused by a worker bound elsewhere; one bound to none checks nothing.
     #[tokio::test]
     async fn a_prefill_worker_takes_the_bootstrap_port_it_bound_alone() {
         let bound = state_of(Some(Role::Prefill), Some(8998), "http:port-test");
