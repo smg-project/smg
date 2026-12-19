@@ -429,8 +429,8 @@ pub struct Elector {
     /// First sight of loss per `gone`. A held record or a release at or above the last
     /// held term resets it.
     gone_since: Option<Instant>,
-    /// When the window opens: the take's instant, or one renew deadline after the confirmed
-    /// write if a previous holder may still lead. `None` without a lease.
+    /// When the window opens: the take's instant, a renew deadline after the confirmed write if a
+    /// previous holder may still lead, or a late renewal's instant. `None` without a lease.
     opens: Option<Instant>,
     /// The end of the last stamped window. A renewal by this deadline preserves the opening.
     until: Option<Instant>,

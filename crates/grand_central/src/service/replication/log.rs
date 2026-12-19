@@ -515,10 +515,9 @@ impl Log {
     /// contract's rejoin rule), and every event after it is retained. The log has a place while
     /// the ring retains its event, and as the place before the ring's oldest event. Refused:
     /// another term at the position, a position past the head or one the log let go, and a
-    /// position that names no term
-    /// (nobody led term `0`: two stores may each hold a write of their own there, and so may one
-    /// store before and after its process restarts, since a number under no term lives as long as
-    /// the log and no longer).
+    /// position that names no term (nobody led term `0`: two stores may each hold a write of
+    /// their own there, and so may one store before and after its process restarts, since a
+    /// number under no term lives as long as the log and no longer).
     pub fn holds(&self, at: Position) -> bool {
         (at.term != 0 || at.seq == 0) && self.ring.lock().continues(at)
     }

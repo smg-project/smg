@@ -196,7 +196,8 @@ impl Kept {
         self.0.len()
     }
 
-    /// The vetoes that stand at `now`, as [`GatewayVetoes::standing_among`] hands them.
+    /// The vetoes that stand at `now`, each as [`GatewayVetoes::standing_among`] hands it, in
+    /// rising order of place.
     pub(crate) fn standing(&self, now: Instant) -> impl Iterator<Item = StandingVeto> + '_ {
         let kept = self.0.iter();
         kept.filter_map(move |&(place, ends)| ends.standing(place, now))
