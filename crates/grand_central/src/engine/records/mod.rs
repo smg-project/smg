@@ -77,7 +77,7 @@ use super::{
 use crate::{
     document::spec::AppliedSpec,
     load::{load_report::sampled_row, signal_values, ReportSignals, SignalCells, SignalColumn},
-    policies::round_robin::RoundRobin,
+    policies::{least_load::reserve_decode_waits, round_robin::RoundRobin},
 };
 
 /// A worker's id in the engine's own state (a load stage's credit of
@@ -261,10 +261,14 @@ thread_local! {
 
 impl<'a> Live<'a> {
     /// Lend the worker column for the decode side of a PD placement.
-    pub(crate) fn decode_kv(&self, engine: &Engine) -> Option<DecodeKv<'a>> {
+    pub(crate) fn decode_kv(&self, engine: &Engine, rows: usize) -> Option<DecodeKv<'a>> {
+        if !engine.needs_for_phase(Phase::Decode).loads {
+            return None;
+        }
+        reserve_decode_waits(rows);
         let loads = self.loads?;
         let pages = loads.decode_pages();
-        (!pages.is_empty() && engine.needs_for_phase(Phase::Decode).loads).then(|| DecodeKv {
+        (!pages.is_empty()).then(|| DecodeKv {
             pages,
             covered: loads.all_decodes_measured(),
         })

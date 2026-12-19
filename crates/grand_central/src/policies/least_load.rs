@@ -63,6 +63,15 @@ thread_local! {
     static COUNT_WAITS: Cell<Vec<(u32, f32)>> = const { Cell::new(Vec::new()) };
 }
 
+/// Size the fallback for the original decode pool before a draw or filter
+/// narrows it. The same pool can have mixed coverage on the next report.
+#[cfg(feature = "in-process")]
+pub(crate) fn reserve_decode_waits(rows: usize) {
+    let mut waits = COUNT_WAITS.take();
+    waits.reserve(rows);
+    COUNT_WAITS.set(waits);
+}
+
 /// The rows that wait which a walk lists by their places ([`Walked`]): the
 /// stage costs those with no scan of the rows between them.
 const LISTED: usize = 32;
@@ -433,11 +442,7 @@ impl LeastLoad {
                     };
                     let owed = price(Self::decode_tokens(c, kv));
                     if mixed && kv.is_some() && c.role == Role::Decode {
-                        let waits = fallback.get_or_insert_with(|| {
-                            let mut waits = COUNT_WAITS.take();
-                            waits.reserve(rows.len());
-                            waits
-                        });
+                        let waits = fallback.get_or_insert_with(|| COUNT_WAITS.take());
                         if c.decode_slot.is_none() {
                             kv = None;
                         } else {

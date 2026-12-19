@@ -129,7 +129,9 @@ fn decode_prices_active_kv_after_credit_release() {
     let workers = ["http://a:1", "http://b:2", "http://c:3"]
         .map(|url| worker_with_model_aliases(url, "model", &[], WorkerType::Decode));
     let at = Instant::now() + Duration::from_millis(2);
-    for third in [None, Some(0), Some(128_000)] {
+    COUNT_WAITS.set(Vec::new());
+    let mut storage = None;
+    for third in [Some(128_000), Some(0), None] {
         let records = PoolRecords::new(&workers, &spec, &clock);
         let reports = [
             (3, 0.65, Some(128_000)),
@@ -152,12 +154,12 @@ fn decode_prices_active_kv_after_credit_release() {
             |url| workers.iter().find(|w| w.url() == url).cloned(),
         );
         let live = Live::at(spec.engine(), &clock, at, Some(&loads), None);
-        assert!(live.decode_kv(rr.engine()).is_none());
+        assert!(live.decode_kv(rr.engine(), workers.len()).is_none());
         let mut rows = Vec::new();
         for contended in [true, false] {
             let _claim = contended.then(|| records.hold_conversion());
             let (pool, _) = records.write(&workers, &live, &mut rows);
-            let view = live.decode_kv(spec.engine());
+            let view = live.decode_kv(spec.engine(), workers.len());
             let facts = RequestFacts {
                 decode_kv: view.as_ref(),
                 ..Default::default()
@@ -185,6 +187,11 @@ fn decode_prices_active_kv_after_credit_release() {
                 row.load.as_ref()
             });
             assert_eq!(reads.get(), 3);
+            // Switching from complete to mixed coverage must reuse the same allocation.
+            let waits = COUNT_WAITS.take();
+            assert!(waits.capacity() >= workers.len());
+            assert_eq!(*storage.get_or_insert(waits.as_ptr()), waits.as_ptr());
+            COUNT_WAITS.set(waits);
             assert_eq!(all[0] > all[1], third == Some(0));
             if third.is_none() {
                 assert_eq!(
