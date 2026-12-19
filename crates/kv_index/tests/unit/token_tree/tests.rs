@@ -36,6 +36,56 @@ fn branching_paths() -> (Vec<TokenId>, Vec<TokenId>, Vec<TokenId>) {
 }
 
 #[test]
+fn repair_does_not_make_old_token_paths_hot() {
+    let tree = TokenTree::new();
+    let old = make_tokens(1, 1);
+    let hot = make_tokens(100, 1);
+    tree.insert_tokens_with_hash(&old, "w", 1);
+    tree.insert_tokens_with_hash(&hot, "w", 2);
+    tree.insert_tokens_with_hash_unless_named(&old, "w", 3);
+    tree.evict_tenant_by_size(PAGE_SIZE);
+    assert!(!tree.insert_tenant_by_hash(1, "w"));
+    assert!(tree.insert_tenant_by_hash(2, "w"));
+}
+
+#[test]
+fn token_repair_attaches_cold_without_changing_ancestor_age_or_lfu() {
+    let tree = TokenTree::with_policy(EvictionPolicy::Lfu);
+    let (a, b, _) = branching_paths();
+    tree.insert_tokens_with_hash(&a, "local", 1);
+    let age = |node: &NodeRef, tenant: &str| *node.tenant_last_access_time.get(tenant).unwrap();
+    let leaf = path_nodes(&tree, &a).pop().unwrap();
+    let old = age(&leaf, "local");
+    let hits = leaf.hit_count.load(Ordering::Relaxed);
+
+    // Repair splits a local edge and attaches a different tenant at its prefix.
+    tree.insert_tokens_with_hash_unless_named(&b, "remote", 2);
+    let nodes = path_nodes(&tree, &a);
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(hit_counts(&nodes), [hits, hits]);
+    tree.insert_tokens_with_hash_unless_named(&a, "local", 3);
+    tree.insert_tokens_with_hash_unless_named(&a, "remote", 3);
+    tree.insert_tokens_with_hash_unless_named(&a, "remote", 3);
+    for node in &nodes {
+        assert_eq!(age(node, "local"), old);
+        assert_eq!(age(node, "remote"), 0);
+    }
+    assert_eq!(hit_counts(&nodes), [hits, hits]);
+    assert_eq!(tree.total_token_size(), 5 * PAGE_SIZE);
+    let branch = path_nodes(&tree, &b).pop().unwrap();
+    assert_eq!(age(&branch, "remote"), 0);
+    assert_eq!(branch.hit_count.load(Ordering::Relaxed), 0);
+
+    // Real traffic still refreshes every traversed node and credits one LFU hit.
+    tree.insert_tokens(&a, "remote");
+    for node in &nodes {
+        assert!(age(node, "remote") > old);
+    }
+    assert_eq!(hit_counts(&nodes), [hits + 1, hits + 1]);
+    assert_eq!(tree.total_token_size(), 5 * PAGE_SIZE);
+}
+
+#[test]
 fn test_basic_insert_match() {
     let tree = TokenTree::new();
 
