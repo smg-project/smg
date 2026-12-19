@@ -13,13 +13,10 @@ the old block it keeps lines of: the old block of its kind that git's diff of th
 unchanged lines to, the longest one when they lie in several. Only a line that counts towards a
 length on both sides links two blocks. A line whose whitespace alone changed is kept. So a block
 the change leaves alone, shortens or splits is never reported, and one that was over its cap
-before is reported only when it grows, with both lengths. A block that keeps no line of an old
-block of its kind is compared with the most counted lines that the hunks adding it removed from
-one old block of its kind that no block keeps a line of, so a rewording that shortens a block is
-not reported, yet old lines moved to a part that does not count lend no length. A block with no
-such old block (new or moved) is compared with 0: over its cap, it is shortened or the pull
-request takes the `comments-ok` label. Cases such as a split block that grows again later are not
-chased; the amount rule bounds the total.
+before is reported only when it grows, with both lengths. A block that keeps no counted line of an
+old block of its kind (new, moved or rewritten whole) is compared with 0, so it is held to its
+cap: over it, it is shortened or the pull request takes the `comments-ok` label. Cases such as a
+split block that grows again later are not chased; the amount rule bounds the total.
 
 The lines of a fenced code block inside a doc comment are tests and count for neither rule. A
 `// SAFETY:` comment, to the end of its block, and the `# Safety`, `# Errors` and `# Panics`
@@ -46,7 +43,6 @@ import os
 import re
 import subprocess
 import sys
-from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -409,38 +405,14 @@ class Side:
 
     def grown_blocks(self) -> list[Block]:
         """The new blocks over their cap that are longer than the longest old block of their kind
-        they keep a counted line of or, keeping none, than the most counted lines the hunks adding
-        them removed from one old block of their kind that no new block keeps such a line of; 0
-        when there is none. An old block lends a rewrite only what it lost, so its lines moved to
-        a part that does not count, such as a fenced example, carry no length."""
-        olds, news = blocks(self.old), blocks(self.new)
-        owner = {at: index for index, b in enumerate(olds) for at in b.counted}
-        kept_from = [
-            {owner[self.kept[n]] for n in b.counted if self.kept[n] in owner} for b in news
-        ]
-        kept = set().union(*kept_from)
-        lost = [Counter(owner[o] for o in h.removed if o in owner) for h in self.hunks]
-        hunk_of_new = {
-            n: i
-            for i, h in enumerate(self.hunks)
-            for n in range(h.new_start, h.new_start + h.new_count)
-        }
+        they keep a counted line of. A block that keeps none is compared with 0."""
+        owner = {at: b for b in blocks(self.old) for at in b.counted}
         found = []
-        for b, sources in zip(news, kept_from):
+        for b in blocks(self.new):
+            sources = [owner[self.kept[n]] for n in b.counted if self.kept[n] in owner]
+            was = max((len(o.counted) for o in sources if o.style == b.style), default=0)
             length = len(b.counted)
-            if length <= BLOCK_CAPS[b.style]:
-                continue
-            ours = [len(olds[i].counted) for i in sources if olds[i].style == b.style]
-            if not ours:
-                added = {hunk_of_new[n] for n in b.counted if n in hunk_of_new}
-                removed = sum((lost[i] for i in added), Counter())
-                ours = [
-                    count
-                    for i, count in removed.items()
-                    if i not in kept and olds[i].style == b.style
-                ]
-            was = max(ours, default=0)
-            if length > was:
+            if length > max(was, BLOCK_CAPS[b.style]):
                 found.append(Block(self.path, b.first + 1, b.style, length, was))
         return found
 
