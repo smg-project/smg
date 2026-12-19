@@ -332,7 +332,7 @@ fn no_column_is_a_miss_for_every_row_and_slices_nothing() {
     // The warm-up stage: a thin worker takes a miss beside its column,
     // and nothing is sliced without one.
     let slice = warmup(1.0, 0);
-    let thin = [sized(0, 3, 0, 64), sized(1, 2, 0, 64), sized(2, 5, 0, 0)];
+    let thin = [sized(0, 3, 0, 64), sized(1, 2, 0, 64), sized(2, 2, 0, 0)];
     let (thin_rows, thin_column) = (rows(&thin), column(&thin));
     assert_eq!(
         scores_beside(&slice, &facts(16), &thin_rows, &[]),
@@ -447,10 +447,10 @@ fn a_narrowed_pool_finds_the_thin_worker_by_its_own_entry() {
     let slice = WarmupSlice::new(&params, Gates::of(None, None, Some(16)));
     // Thin at the first and at the last index; the first is dropped.
     let pool = [
-        sized(0, 5, 0, 0),
+        sized(0, 0, 0, 0),
         sized(1, 3, 0, 64),
         sized(2, 2, 0, 64),
-        sized(3, 4, 0, 0),
+        sized(3, 2, 0, 0),
     ];
     let column = column(&pool);
     let facts = RequestFacts {
@@ -744,7 +744,7 @@ fn rows_a_host_named_score_as_the_column_they_were_derived_from() {
         by_column
     );
     // One thin worker: a miss in a period goes to it on either feed.
-    let thin = [sized(0, 3, 0, 64), sized(1, 2, 0, 64), sized(2, 5, 0, 0)];
+    let thin = [sized(0, 3, 0, 64), sized(1, 2, 0, 64), sized(2, 2, 0, 0)];
     let (by_column, by_named) = (warmup(0.25, 0), warmup(0.25, 0));
     for turn in 0..8 {
         assert_eq!(
@@ -893,19 +893,18 @@ fn the_spill_gate_reads_the_drawn_rows_mean_where_the_engine_set_one() {
         scores_named(&stage, &facts(16), &pool, behind_a_draw),
         vec![0.0, 0.5, 0.5]
     );
-    // The slice's gate reads the same mean: a warming row that busy
-    // takes a miss by the mean of the rows handed, and none by the
-    // drawn rows'.
+    // A warming row busier than its peers takes no miss either whole or behind
+    // a draw, and leaves the miss counter untouched.
     let warming = named(&[], &[0], true);
+    let slice = warmup(1.0, 0);
     assert_eq!(
-        scores_named(&warmup(1.0, 0), &facts(16), &pool, warming),
-        vec![1.0, 0.0, 0.0]
+        scores_named(&slice, &facts(16), &pool, warming),
+        vec![1.0, 1.0, 1.0]
     );
     let behind_a_draw = AffinityRows {
         mean_in_flight: Some(2.0),
         ..warming
     };
-    let slice = warmup(1.0, 0);
     assert_eq!(
         scores_named(&slice, &facts(16), &pool, behind_a_draw),
         vec![1.0, 1.0, 1.0]

@@ -59,13 +59,11 @@ fn bundle_of<const N: usize>(files: [(&str, String); N]) -> StreamBundle {
         archive.write_all(data.as_bytes()).unwrap();
     }
     let compressed_data = archive.finish().unwrap().into_inner();
-    StreamBundle {
-        sha256: Sha256::digest(&compressed_data)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect(),
-        compressed_data,
-    }
+    let sha256 = Sha256::digest(&compressed_data)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    StreamBundle::from_bytes(&compressed_data, sha256).unwrap()
 }
 
 #[test]
@@ -1151,7 +1149,9 @@ impl TokenSpeedScheduler for CountingTokenizerEngine {
             return Err(Status::unimplemented("no tokenizer bundle"));
         };
         let chunk = common::GetTokenizerChunk {
-            data: bundle.compressed_data.clone(),
+            data: bundle
+                .read_bytes()
+                .map_err(|err| Status::internal(err.to_string()))?,
             sha256: bundle.sha256.clone(),
         };
         Ok(Response::new(Box::pin(futures::stream::once(async move {

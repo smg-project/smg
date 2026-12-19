@@ -2058,6 +2058,24 @@ impl PolicyRegistry {
         self.each_policy(|policy| policy.remove_worker(worker_url));
     }
 
+    /// Drop flushed workers from every classic `cache_aware` policy's approximate state.
+    pub(crate) fn clear_cache_for_workers(&self, worker_urls: &[String]) {
+        if !self.classic || worker_urls.is_empty() {
+            return;
+        }
+        let mut policies = Vec::new();
+        self.each_policy(|policy| {
+            if as_cache_aware(policy.as_ref()).is_some() {
+                policies.push(Arc::clone(policy));
+            }
+        });
+        for cache_aware in policies.iter().filter_map(|p| as_cache_aware(p.as_ref())) {
+            for url in worker_urls {
+                cache_aware.clear_worker_cache(url);
+            }
+        }
+    }
+
     /// Whether the prefill and the decode side's policy read their side's
     /// workers at [`Self::init_pd_cache_aware_policies`] and
     /// [`Self::init_pd_bucket_policies`]. A side's policy is set once, so
@@ -4112,6 +4130,55 @@ mod tests {
         let urls: HashSet<String> = workers.iter().map(|w| w.url().to_string()).collect();
         registry.remove_workers_from_cache_aware("llama-3", &urls);
         assert!(tree_of(&policy, "llama-3").is_empty());
+    }
+
+    #[test]
+    fn clear_cache_for_workers_prunes_flushed_workers_across_models_and_pd() {
+        let registry = PolicyRegistry::new(cache_aware_config());
+        let default_policy = registry.get_default_policy();
+        let model_policy = registry.on_worker_added("model-b", Some("cache_aware"));
+        let prefill_policy = cache_aware_policy();
+        let decode_policy = cache_aware_policy();
+        let encode_policy = cache_aware_policy();
+        registry.set_prefill_policy(Arc::clone(&prefill_policy));
+        registry.set_decode_policy(Arc::clone(&decode_policy));
+        registry.set_encode_policy(Arc::clone(&encode_policy));
+
+        let workers = vec![
+            worker_of("http://w1:8000", WorkerType::Regular),
+            worker_of("http://w2:8000", WorkerType::Regular),
+        ];
+        for policy in [
+            &default_policy,
+            &model_policy,
+            &prefill_policy,
+            &decode_policy,
+            &encode_policy,
+        ] {
+            as_cache_aware(policy.as_ref())
+                .unwrap()
+                .init_workers(&workers);
+        }
+
+        registry.clear_cache_for_workers(&["http://w1:8000".to_string()]);
+
+        let model_id = workers[0].model_id();
+        for policy in [
+            &default_policy,
+            &model_policy,
+            &prefill_policy,
+            &decode_policy,
+            &encode_policy,
+        ] {
+            assert_eq!(tree_of(policy, model_id), ["http://w2:8000"]);
+        }
+
+        let engine = PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        );
+        engine.clear_cache_for_workers(&["http://w1:8000".to_string()]);
+        assert_eq!(engine.classic_made_or_asked(), 0);
     }
 
     /// A registry made for Grand Central keeps the token trees the

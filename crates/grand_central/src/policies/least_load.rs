@@ -8,14 +8,14 @@
 //! last report. That credit is shared code in `tracking`: `RankCredit` and
 //! the sent record.
 
-use std::sync::Arc;
+use std::{cell::Cell, sync::Arc};
 
 use crate::{
     document::spec::{Needs, ProfileSpec},
     engine::{
         decision::Target,
         framework::{ScoreFront, Scorer, TieBand},
-        view::{Candidate, LoadRow, RequestFacts, Role, WorkerId},
+        view::{Candidate, DecodeKv, LoadRow, RequestFacts, Role, WorkerId, DECODE_PAGE},
     },
     policies::standard_filters,
     stages::{
@@ -55,6 +55,21 @@ pub struct LeastLoad {
     /// Whether the count is the stage's own. The stage's hooks feed its
     /// own count. The engine feeds a profile's.
     feeds: bool,
+}
+
+thread_local! {
+    /// Positions and count-based waits only. Reuse the deciding thread's
+    /// scratch when a later report could turn off the floor.
+    static COUNT_WAITS: Cell<Vec<(u32, f32)>> = const { Cell::new(Vec::new()) };
+}
+
+/// Size the fallback for the original decode pool before a draw or filter
+/// narrows it. The same pool can have mixed coverage on the next report.
+#[cfg(feature = "in-process")]
+pub(crate) fn reserve_decode_waits(rows: usize) {
+    let mut waits = COUNT_WAITS.take();
+    waits.reserve(rows);
+    COUNT_WAITS.set(waits);
 }
 
 /// The rows that wait which a walk lists by their places ([`Walked`]): the
@@ -181,10 +196,29 @@ impl LeastLoad {
     /// The token-work a reporting candidate owes from its report, host
     /// in-flight count and since-report sends.
     #[inline(always)]
-    fn owed_row(&self, r: &LoadRow, in_flight: u32, sent: SentCredit, running_mean: f32) -> f32 {
+    fn owed_row(
+        &self,
+        r: &LoadRow,
+        in_flight: u32,
+        sent: SentCredit,
+        running_mean: f32,
+        active: Option<u32>,
+    ) -> f32 {
         let reported = u64::from(r.running) + u64::from(r.queued);
         let unaccounted = u64::from(in_flight).saturating_sub(reported + u64::from(sent.requests));
         let mean_reqs = unaccounted + u64::from(sent.unsized_requests);
+        // A waiting transfer can already occupy KV. Round only after adding
+        // credit so a large estimate cannot reverse the order of small queues.
+        if let Some(active) = active {
+            let mean = f64::from(self.mean_prefill_tokens);
+            let queued = if r.waiting_uncached_tokens > 0 {
+                f64::from(r.waiting_uncached_tokens)
+            } else {
+                f64::from(r.queued) * mean
+            };
+            let work = (queued + f64::from(r.running) * mean).max(f64::from(active));
+            return (work + sent.tokens as f64 + mean_reqs as f64 * mean) as f32;
+        }
         let (mean_reqs, exact_tokens) = if r.waiting_uncached_tokens > 0 {
             (
                 mean_reqs,
@@ -340,9 +374,26 @@ impl LeastLoad {
         c: &Candidate,
         r: &LoadRow,
         sends: &impl ReportedSends,
+        kv: Option<&DecodeKv<'_>>,
     ) -> f32 {
         let running_mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
-        self.owed_row(r, facts.in_flight(c), sends.reported(c), running_mean)
+        self.owed_row(
+            r,
+            facts.in_flight(c),
+            sends.reported(c),
+            running_mean,
+            Self::decode_tokens(c, kv),
+        )
+    }
+
+    #[inline(always)]
+    fn decode_tokens(c: &Candidate, kv: Option<&DecodeKv<'_>>) -> Option<u32> {
+        let view = kv?;
+        if c.role != Role::Decode {
+            return None;
+        }
+        let i = (c.decode_slot?.get() - 1) as usize;
+        Some(view.pages.get(i / DECODE_PAGE)?[i % DECODE_PAGE])
     }
 
     /// Costs each reporting row: a decode row at `default_throughput`, any
@@ -357,7 +408,7 @@ impl LeastLoad {
         clippy::too_many_arguments,
         reason = "the walk writes what it met in place, and its answer is the one word more"
     )]
-    fn walk<const SUMS: bool>(
+    fn walk<const SUMS: bool, const KV: bool>(
         &self,
         facts: &RequestFacts<'_>,
         candidates: &[Candidate],
@@ -369,6 +420,13 @@ impl LeastLoad {
     ) {
         let prefill_mean = self.mean_prefill_tokens as f32;
         let single_mean = prefill_mean * SINGLE_RUNNING_SHARE;
+        // Keep the ordinary loop free of per-row KV and fallback checks.
+        let mut kv = if KV { facts.decode_kv } else { None };
+        // A reporting pair took the shortcut. A smaller whole comparison
+        // here has at most one report, so it needs no alternative price.
+        let mixed =
+            (!SUMS || rows.len() > 2) && kv.is_some_and(|v| !v.covered && !v.pages.is_empty());
+        let mut fallback = None;
         for (at, (slot, &i)) in out.iter_mut().zip(rows).enumerate() {
             let c = &candidates[i as usize];
             *slot = match load(c) {
@@ -378,8 +436,23 @@ impl LeastLoad {
                     } else {
                         prefill_mean
                     };
-                    let owed =
-                        self.owed_row(report, facts.in_flight(c), sends.reported(c), running_mean);
+                    let sent = sends.reported(c);
+                    let price = |active| {
+                        self.owed_row(report, facts.in_flight(c), sent, running_mean, active)
+                    };
+                    let owed = price(Self::decode_tokens(c, kv));
+                    if mixed && kv.is_some() && c.role == Role::Decode {
+                        let waits = fallback.get_or_insert_with(|| COUNT_WAITS.take());
+                        if c.decode_slot.is_none() {
+                            kv = None;
+                        } else {
+                            let base = price(None);
+                            if base != owed {
+                                let wait = self.wait_of(report, base, self.default_throughput);
+                                waits.push((at as u32, wait));
+                            }
+                        }
+                    }
                     // Decode and aggregated (`Single`) `gen_throughput` grows with
                     // the batch (and dips during prefill stalls on aggregated
                     // servers), so draining at it cancels `running` and routes
@@ -408,6 +481,15 @@ impl LeastLoad {
                     PENDING
                 }
             };
+        }
+        if let Some(mut waits) = fallback {
+            if kv.is_none() {
+                for &(at, wait) in &waits {
+                    out[at as usize] = wait;
+                }
+            }
+            waits.clear();
+            COUNT_WAITS.set(waits);
         }
     }
 
@@ -458,9 +540,13 @@ impl LeastLoad {
                 self.default_throughput
             }
         };
+        let kv = facts
+            .decode_kv
+            .filter(|_| c0.decode_comparable() && c1.decode_comparable());
+        let owed = |c, r| self.owed_of(facts, c, r, sends, kv);
         Self::normalize_pair(
-            self.wait_of(r0, self.owed_of(facts, c0, r0, sends), drain(c0, s0, s1)),
-            self.wait_of(r1, self.owed_of(facts, c1, r1, sends), drain(c1, s1, s0)),
+            self.wait_of(r0, owed(c0, r0), drain(c0, s0, s1)),
+            self.wait_of(r1, owed(c1, r1), drain(c1, s1, s0)),
             o0,
             o1,
         )
@@ -482,17 +568,25 @@ impl LeastLoad {
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> TieBand {
         // One load of the tally, read once ahead of the walk; no writer
-        // waits on it. No allocation. Rows that wait for the mean rate or the
+        // waits on it. Rows that wait for the mean rate or the
         // peer baseline are costed after the walk, once that is known.
         let mut walked = Walked::default();
         if self.sent.limited() {
             let pass = self.sent.pass(facts);
             let sends = pass.rows();
-            self.walk::<WHOLE>(facts, candidates, rows, out, load, &sends, &mut walked);
+            if facts.decode_kv.is_some() {
+                self.walk::<WHOLE, true>(facts, candidates, rows, out, load, &sends, &mut walked);
+            } else {
+                self.walk::<WHOLE, false>(facts, candidates, rows, out, load, &sends, &mut walked);
+            }
         } else {
             let pass = self.sent.reads_unlimited();
             let sends = pass.rows();
-            self.walk::<WHOLE>(facts, candidates, rows, out, load, &sends, &mut walked);
+            if facts.decode_kv.is_some() {
+                self.walk::<WHOLE, true>(facts, candidates, rows, out, load, &sends, &mut walked);
+            } else {
+                self.walk::<WHOLE, false>(facts, candidates, rows, out, load, &sends, &mut walked);
+            }
         }
         // The mean rate a row drains at that states none or holds no
         // report: the walk's own sum over the kept rows, in their order, or
@@ -688,8 +782,8 @@ impl ReadsLoad for LeastLoad {
     }
 
     /// As [`Self::score`], for the rows asked. If a row asked holds no report,
-    /// answers [`ScoreFront::Whole`] before costing any: its cost needs every
-    /// kept row. A report without a rate drains at the kept rows' mean rate, so
+    /// asks for the whole set, as for a mixed snapshot where a report
+    /// behind the front could disable the KV floor. A missing rate uses the kept rows' mean, so
     /// a row asked costs what it costs among every kept row. Costs spread over
     /// the front's own span, so it can tell apart rows the whole pass cannot.
     fn score_front_with(
@@ -701,8 +795,14 @@ impl ReadsLoad for LeastLoad {
         out: &mut [f32],
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> (TieBand, ScoreFront) {
+        // The front must preserve the whole ordering. A mixed snapshot
+        // cannot certify the reports behind a measured decoder in front.
+        let mixed = asked.len() < kept.len() && facts.decode_kv.is_some_and(|v| !v.covered);
         for &i in asked {
-            if load(&candidates[i as usize]).is_none() {
+            let row = &candidates[i as usize];
+            if load(row).is_none()
+                || (mixed && row.role == Role::Decode && row.decode_slot.is_some())
+            {
                 return (TieBand::NORMALIZED, ScoreFront::Whole);
             }
         }

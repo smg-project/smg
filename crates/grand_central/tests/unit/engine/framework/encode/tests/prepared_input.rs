@@ -270,6 +270,7 @@ fn a_chunk_that_is_turned_away_leaves_the_request_to_one_encoder() {
         for profile in engine.profiles.iter_mut().map(own) {
             profile.filters.push(Box::new(RefusesTheKey));
         }
+        refold(&mut engine);
         let mut bed = fleet([0; 4], [None; 4], "unread");
         bed.ring = None;
         bed.keys = vec![Identity::hashed(11), Identity::hashed(12)];
