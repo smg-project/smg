@@ -169,11 +169,10 @@ fn the_served_bench_says_the_starts_word_on_the_recorder() {
     );
 }
 
-/// A thread that decides before it names its seeds draws at random again, and the perf gate
-/// compares two runs' allocator calls, which follow the draws.
+/// A thread that decides before it names its stream draws at random, and the perf gate compares
+/// two runs' allocator calls, which follow the draws. Threads on one stream draw the same seeds.
 #[test]
 fn the_in_process_bench_names_each_threads_seeds_before_it_decides() {
-    const WORD: &str = "smg_grand_central::same_seeds_each_run(";
     let bench = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/benches/in_process.rs"
@@ -182,10 +181,10 @@ fn the_in_process_bench_names_each_threads_seeds_before_it_decides() {
         env!("CARGO_MANIFEST_DIR"),
         "/benches/in_process/runs/threads.rs"
     ));
-    for (source, opens) in [
-        (bench, "\nfn main()"),
-        (bench, "let one_caller = |caller: u64|"),
-        (clock_runs, "\nfn one<"),
+    for (source, opens, stream) in [
+        (bench, "\nfn main()", "0"),
+        (bench, "let one_caller = |caller: u64|", "caller + 1"),
+        (clock_runs, "\nfn one<", "caller + 1"),
     ] {
         let first = source
             .split_once(opens)
@@ -194,9 +193,11 @@ fn the_in_process_bench_names_each_threads_seeds_before_it_decides() {
                 let mut lines = body.lines().map(str::trim);
                 lines.find(|line| !line.is_empty() && !line.starts_with("//"))
             });
-        assert!(
-            first.is_some_and(|first| first.starts_with(WORD)),
-            "after {opens:?} the bench first says {first:?}"
+        let call = format!("smg_grand_central::same_seeds_each_run({stream});");
+        assert_eq!(
+            first,
+            Some(call.as_str()),
+            "the bench's first statement after {opens:?}"
         );
     }
 }
