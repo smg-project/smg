@@ -9,6 +9,7 @@ use std::{
 };
 
 use axum::http::StatusCode;
+use tokio::sync::oneshot;
 
 use super::*;
 
@@ -125,6 +126,37 @@ async fn a_preempted_request_is_answered_preempted_without_a_poll_of_its_work() 
             !ran.load(Ordering::Acquire),
             "a preempted request's work ran"
         );
+    }
+}
+
+/// Both land while the work waits; with no preemption, the answer is returned.
+#[test]
+fn an_answer_that_lands_with_the_preemption_is_not_returned() {
+    for preempt in [true, false] {
+        let token = CancellationToken::new();
+        let (answer, receiver) = oneshot::channel::<Response>();
+        let work = async move {
+            receiver
+                .await
+                .unwrap_or_else(|_| StatusCode::GONE.into_response())
+        };
+        let mut guarded = pin!(PreemptionGuard(Some(token.clone())).guard(work));
+        let mut cx = Context::from_waker(Waker::noop());
+
+        assert!(guarded.as_mut().poll(&mut cx).is_pending());
+        assert!(answer.send(StatusCode::OK.into_response()).is_ok());
+        if preempt {
+            token.cancel();
+        }
+        let Poll::Ready(resp) = guarded.as_mut().poll(&mut cx) else {
+            panic!("the guard still waits");
+        };
+        let expected = if preempt {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::OK
+        };
+        assert_eq!(resp.status(), expected);
     }
 }
 

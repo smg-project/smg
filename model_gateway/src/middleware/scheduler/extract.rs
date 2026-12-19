@@ -9,9 +9,9 @@
 //! returned instead.
 //!
 //! Once a streaming response has been produced, preemption is handled by the
-//! response body wrapper (see `body.rs`), not here — so `guard` only needs to
-//! cover the pre-response window, which is exactly the pre-TTFT window a
-//! preemption victim sits in.
+//! response body wrapper (see `middleware/edge_body.rs`), not here — so `guard`
+//! only needs to cover the pre-response window, which is exactly the pre-TTFT
+//! window a preemption victim sits in.
 
 use std::{
     convert::Infallible,
@@ -59,7 +59,8 @@ impl PreemptionGuard {
 
     /// Run `fut`, returning its response — unless the request is preempted
     /// first, in which case `fut` is dropped (cancelling the upstream call)
-    /// and a `Preempted` response is returned. Not an `async fn`: its future holds `fut` twice.
+    /// and a `Preempted` response is returned. Not an `async fn`, whose
+    /// future would hold `fut` twice: the argument and the copy it polls.
     pub fn guard<F>(self, fut: F) -> impl Future<Output = Response>
     where
         F: Future<Output = Response>,
