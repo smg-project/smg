@@ -399,7 +399,9 @@ impl PublishedList {
     }
 
     /// `workers` published with a pre-built routing summary and default facts.
-    /// Reads no worker and takes no lock.
+    /// Reads no worker and takes no lock. The engine reads `summary` in place
+    /// of asking each worker whether its published state is available, so it
+    /// must be the summary of these workers. With `None` it asks the workers.
     #[must_use]
     pub fn with_summary(
         workers: Arc<[Arc<dyn Worker>]>,
