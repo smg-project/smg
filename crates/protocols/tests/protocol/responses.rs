@@ -5469,6 +5469,9 @@ fn strict_namespace_member_schema_needs_additional_properties_false_for_openai_m
 #[test]
 fn inline_and_discovered_strict_schemas_need_additional_properties_false_for_openai_models() {
     let loose = json!({"type": "object", "properties": {"x": {"type": "string"}}});
+    let open = json!({
+        "type": "object", "properties": {"x": {"type": "string"}}, "additionalProperties": true
+    });
     let pinned = json!({
         "type": "object", "properties": {"x": {"type": "string"}}, "additionalProperties": false
     });
@@ -5509,6 +5512,14 @@ fn inline_and_discovered_strict_schemas_need_additional_properties_false_for_ope
                 "tools": [namespace(json!([strict("i", &loose)]))]
             }),
             "i",
+        ),
+        (
+            json!({
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": [strict("j", &open)]
+            }),
+            "j",
         ),
     ] {
         let request = plain_request(json!({
