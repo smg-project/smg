@@ -736,8 +736,8 @@ fn test_partial_cleanup_shared_nodes() {
 
 #[test]
 fn test_leaf_first_eviction() {
-    // Leaf-first LRU like SGLang's radix cache: of root -> A -> B -> C (a page each) for
-    // tenant1, C goes first, then B, so shared prefixes near the root survive longer.
+    // Leaf-first LRU like SGLang's radix cache: the second insert splits tenant1's path into
+    // root -> A -> BC, eviction takes the leaf BC whole, and the shared prefix A survives.
 
     let tree = TokenTree::new();
 
@@ -1623,8 +1623,9 @@ fn clear_advances_epoch_after_wiping_root_so_concurrent_iter_sees_no_stale_root(
 }
 
 /// Runs `ops` through `match_prefix_with_counts` + `insert_tokens` and through the fused
-/// `match_and_insert`, and asserts the match results and per-tenant token counts agree step
-/// by step. Timestamps are not compared: the fused path may use a different number of ticks.
+/// `match_and_insert`, and asserts the match results agree step by step and the per-tenant
+/// token counts agree at the end. Timestamps are not compared: the fused path may use a
+/// different number of ticks.
 fn assert_fused_matches_pair(ops: &[(Vec<TokenId>, &str)]) {
     let pair = TokenTree::new();
     let fused = TokenTree::new();
@@ -2608,8 +2609,8 @@ fn test_touch_any_tenant_reports_only_a_stamped_tenant() {
 }
 
 /// A miss of the `last_tenant` cache writes it, so the next lookup takes the fast path and
-/// does not walk the tenant map's shards (that allocates once per shard; a node whose touches
-/// never land on a multiple of sixteen never cached before).
+/// does not walk the tenant map's shards (that allocates once per shard it enters; a node
+/// whose touches never land on a multiple of sixteen never cached before).
 #[test]
 fn test_any_tenant_lookups_write_the_cache_on_a_miss() {
     let node = Node::new(make_tokens(1, 1));
