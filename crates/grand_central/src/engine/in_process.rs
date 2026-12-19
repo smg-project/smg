@@ -1588,8 +1588,9 @@ impl Loaded<'_, '_> {
     }
 
     /// Strictly O(1) pick for [`single::alone_by_request`]: catalog pickers probe at most
-    /// [`super::framework::DRAW_BOUND`] workers or one CAS-committed turn; misses, contention,
-    /// and custom pickers defer to the whole decision.
+    /// [`super::framework::DRAW_BOUND`] workers or one turn (CAS-committed when the fallback draws
+    /// a list turn, fetched directly otherwise); misses and custom pickers defer to the whole
+    /// decision.
     #[inline]
     pub(super) fn pick_direct(
         self,
@@ -1597,14 +1598,22 @@ impl Loaded<'_, '_> {
         members: &PoolMembers,
         admits: impl Fn(RoutingState) -> bool + Copy,
     ) -> Option<usize> {
+        let engine = self.document.spec.engine();
         let workers = &members.workers;
         let admit = |at: usize| workers.get(at).is_some_and(|w| admits(w.routing_state()));
-        match self.document.spec.engine().own_picker(profile.0)? {
+        match engine.own_picker(profile.0)? {
             OwnPicker::InOrder => pick_in_order_by(
                 workers.len().min(super::framework::DRAW_BOUND as usize),
                 admit,
             ),
             OwnPicker::Draws => draw_alone_by(workers.len(), admit),
+            OwnPicker::Turns if !engine.draws_turn(profile) => {
+                let pool = PoolWord {
+                    rows: workers.len(),
+                    word: &members.rotation.0,
+                };
+                turn_alone_by(&pool, admit)
+            }
             OwnPicker::Turns => {
                 let word = &members.rotation.0;
                 let cur = (!workers.is_empty()).then(|| word.load(Ordering::Relaxed))?;

@@ -1752,16 +1752,29 @@ fn pick_direct_bounds_turns_draws_and_defers_custom_pickers_without_scanning_poo
         "refused round-robin turn must not modify rotation word"
     );
 
-    // End-to-end fallback places on a ready worker and advances the rotation word by exactly one.
+    // Direct-to-whole handoff places on a ready worker and advances the rotation word once.
     let turns_hdr = [("x-tier", "turns")];
-    let placed = engine
-        .place(&PlaceRequest {
-            headers: &turns_hdr,
-            ..PlaceRequest::of(MODEL, WorkerLists::Single(published.lent()))
-        })
-        .expect("whole-decision fallback picks a ready worker");
-    assert_eq!(placed.profile, "turns");
-    assert!(!Arc::ptr_eq(&placed.worker, &workers[0]));
+    let turns_req = PlaceRequest {
+        headers: &turns_hdr,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(published.lent()))
+    };
+    let call = Call::default();
+    let made = Made::asked(loaded, &turns_req, &call);
+    let mut whole = None;
+    let (pick, _) = decide(loaded, &made, made.plain(), &mut whole).expect("decided");
+    assert!(
+        pick.is_none(),
+        "refused direct turn must hand off to whole decision"
+    );
+    let (outcome, _) = whole.expect("whole-decision fallback must run");
+    let decided =
+        super::picked(&outcome.decision).expect("whole-decision fallback picks a ready worker");
+    assert_eq!(loaded.label_at(decided.trace.profile), "turns");
+    assert_ne!(
+        decided.targets.first().expect("target").position,
+        0,
+        "fallback must pick a ready worker rather than overloaded worker 0"
+    );
     assert_eq!(
         pool_members.rotation.0.load(atomic::Ordering::Relaxed),
         1,
@@ -2091,16 +2104,22 @@ fn bounded_round_robin_miss_does_not_replay_concurrent_turn() {
         "refused bounded round-robin turn must not rewind B's committed turn"
     );
 
-    // Fallback takes turn 2 (worker 2), never replaying B's turn 1 (worker 1).
+    // Forced whole-decision fallback takes turn 2 (worker 2), never replaying B's turn 1.
     let turns_hdr = [("x-tier", "turns")];
-    let placed = engine
-        .place(&PlaceRequest {
-            headers: &turns_hdr,
-            ..PlaceRequest::of(MODEL, WorkerLists::Single(published.lent()))
-        })
-        .expect("fallback places on worker 2");
-    assert!(
-        Arc::ptr_eq(&placed.worker, &workers[2]),
+    let turns_req = PlaceRequest {
+        headers: &turns_hdr,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(published.lent()))
+    };
+    let call = Call::default();
+    let made = Made::asked(loaded, &turns_req, &call);
+    let mut whole = None;
+    let (pick, _) = decide(loaded, &made, None, &mut whole).expect("decided");
+    assert!(pick.is_none());
+    let (outcome, _) = whole.expect("whole-decision fallback must run");
+    let decided = picked(&outcome.decision).expect("fallback places on worker 2");
+    assert_eq!(
+        decided.targets.first().expect("target").position,
+        2,
         "fallback must pick worker 2 rather than replaying B's worker 1"
     );
     assert_eq!(pool_members.rotation.0.load(atomic::Ordering::Relaxed), 3);
@@ -2122,4 +2141,114 @@ fn bounded_round_robin_miss_does_not_replay_concurrent_turn() {
         1,
         "contended CAS failure must leave the winner's committed turn intact"
     );
+}
+
+/// A header-matched round-robin profile whose whole decision does not draw the list turn
+/// (`!engine.draws_turn(profile)`, such as `round-robin` with the prefill-only `bucket` scorer)
+/// must advance `rotation.0` directly in `pick_direct` so a refused turn does not pin later
+/// requests to the unavailable worker and concurrent callers receive distinct turns.
+#[test]
+fn pick_direct_round_robin_without_draws_turn_advances_on_refusal_and_contention() {
+    let spec_json = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"headers":["x-tier"]},
+        "profiles":{
+          "turns_bucket":{
+            "filter":["healthy","not-overloaded","not-tried"],
+            "score":["bucket"],
+            "pick":"round-robin"},
+          "base":{"filter":["healthy","not-overloaded","not-tried"],"pick":"passthrough"}},
+        "bindings":[
+          {"match":{"model":"*","header":{"name":"x-tier","values":["turns"]}},"profile":"turns_bucket"},
+          {"match":{"model":"*"},"profile":"base"}]}"#;
+    let doc: PolicySpec = serde_json::from_str(spec_json).expect("valid spec");
+    let engine = hosted(engine_of(&doc));
+    let loaded = engine.loaded();
+
+    let hdr = shown(&loaded.document.spec, &[("x-tier", "turns")], |_| None);
+    let facts = RequestFacts {
+        model: MODEL,
+        phase: Phase::Single,
+        headers: hdr.as_slice(),
+        ..RequestFacts::default()
+    };
+    let turns_profile = loaded
+        .document
+        .spec
+        .engine()
+        .drawn_profile_of(&facts)
+        .0
+        .expect("turns_bucket profile");
+    assert!(
+        !loaded.document.spec.engine().draws_turn(turns_profile),
+        "bucket scorer prevents draws_turn so whole decisions do not touch rotation.0"
+    );
+
+    let workers = pool(3);
+    workers[0].set_overloaded(true);
+    let published = PublishedList::new(Arc::clone(&workers));
+    let pool_members = loaded.members_of(published.lent());
+    pool_members.rotation.0.store(0, atomic::Ordering::Relaxed);
+
+    let turns_hdr = [("x-tier", "turns")];
+    let req = PlaceRequest {
+        headers: &turns_hdr,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(published.lent()))
+    };
+    let call = Call::default();
+
+    // First request probes overloaded worker 0, falls back to whole decision, and advances rotation.
+    let made1 = Made::asked(loaded, &req, &call);
+    let mut whole1 = None;
+    let (pick1, _) = decide(loaded, &made1, made1.plain(), &mut whole1).expect("decided");
+    assert!(pick1.is_none());
+    let (outcome1, _) = whole1.expect("refused turn falls back to whole decision");
+    let decided1 = picked(&outcome1.decision).expect("fallback picks a ready worker");
+    assert_eq!(loaded.label_at(decided1.trace.profile), "turns_bucket");
+    assert_eq!(
+        decided1.trace.survivors.get(),
+        Some(2),
+        "refused turn must run the whole-decision filter pass over the two ready workers"
+    );
+    assert_ne!(decided1.targets.first().expect("target").position, 0);
+    assert_eq!(
+        pool_members.rotation.0.load(atomic::Ordering::Relaxed),
+        1,
+        "refused !draws_turn pick must advance rotation.0"
+    );
+
+    // Next request probes worker 1 and stays on the noted direct short path (no pool scan).
+    let made2 = Made::asked(loaded, &req, &call);
+    let mut whole2 = None;
+    let (pick2, _) = decide(loaded, &made2, made2.plain(), &mut whole2).expect("decided");
+    assert!(
+        pick2.is_none(),
+        "bucket listens to leases so direct picks note into whole"
+    );
+    let (outcome2, _) = whole2.expect("noted direct pick writes outcome");
+    let decided2 = picked(&outcome2.decision).expect("direct pick names worker 1");
+    assert_eq!(decided2.targets.first().expect("target").position, 1);
+    assert_eq!(
+        decided2.trace.survivors.get(),
+        None,
+        "next request must stay on the direct short path without scanning survivors"
+    );
+    assert_eq!(pool_members.rotation.0.load(atomic::Ordering::Relaxed), 2);
+
+    // Contended eligible turns claim distinct slots without deferring or repeating the winner.
+    workers[0].set_overloaded(false);
+    pool_members.rotation.0.store(0, atomic::Ordering::Relaxed);
+    let interleaved = Cell::new(false);
+    let b_pick = Cell::new(None);
+    let a_pick = loaded.pick_direct(turns_profile, pool_members, |state| {
+        if !interleaved.replace(true) {
+            b_pick.set(loaded.pick_direct(turns_profile, pool_members, |s| s.eligible()));
+        }
+        state.eligible()
+    });
+    assert_eq!(
+        (a_pick, b_pick.get()),
+        (Some(0), Some(1)),
+        "contended !draws_turn calls must take distinct turns directly"
+    );
+    assert_eq!(pool_members.rotation.0.load(atomic::Ordering::Relaxed), 2);
 }
