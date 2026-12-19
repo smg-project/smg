@@ -699,15 +699,17 @@ mod tests {
         let events = run("", &[output]);
         assert_eq!(bytes(&events), output);
         assert_eq!(names(&events), ["f"]);
-        // The leaf never written is refused, so no close is made up for the call: the open object
-        // stands as the fragments wrote it, and the arguments are no whole value.
-        assert_eq!(arguments_of(&events, 0), r#"{"opts": {"a": 1"#);
-        assert_eq!(ends(&events), 1);
+        // The block's close is the model's own end of the call: the leaf it found open is
+        // written with its text, the object around it and the arguments close, and nothing is
+        // refused.
+        assert_eq!(arguments(&events), value!({"opts": {"a": 1, "b": "tex"}}));
+        assert_eq!(
+            malformed(&events),
+            [(String::new(), MalformedReason::OpenAtTheParentsClose)]
+        );
+        assert_eq!(endings(&events), [(0, CallEnd::Closed)]);
         assert_eq!(content(&events), "The weather is sunny.");
-        assert!(events.iter().any(|event| matches!(
-            event,
-            Event::Dropped { text, why: DropReason::MalformedCall } if text.text == "<b>tex"
-        )));
+        assert!(refused_bytes(&events).is_empty(), "{events:#?}");
     }
 
     #[test]
@@ -2111,8 +2113,9 @@ mod tests {
     /// arguments, in an object that is a list's item, and for a nullable string. A tag that names
     /// nothing declared there, a tag with no separator before it, a string with no text yet and a
     /// string that is a list's item keep the tag as the string's text, as before. A sibling the
-    /// call's end finds begun and empty is refused, and the call gets no close. Read whole, one
-    /// character at a time and at every two-way cut, each output says the same.
+    /// call's end finds begun and empty reads as after a string the model closed: refused at the
+    /// stop, closed empty by the invoke's close. Read whole, one character at a time and at every
+    /// two-way cut, each output says the same.
     #[test]
     fn a_declared_parameters_tag_ends_a_string_left_open_before_it() {
         let sep = SEPARATOR;
@@ -2209,36 +2212,41 @@ mod tests {
                 malformed(&events) == [(String::new(), MalformedReason::OpenAtASiblingsTag)];
             assert_eq!(read_at_a_sibling, ended_at_a_sibling, "{body}: {events:?}");
         }
-        // A sibling's tag the call's end finds with nothing after it: the model began the
-        // parameter and wrote none of it, so it is refused as a tag cut short and the call gets
-        // no close, at the invoke's close and at the stop alike.
+        // A sibling's tag the call's end finds with nothing after it reads as it does where the
+        // model closed the string itself: at the stop the begun parameter is refused as a tag
+        // cut short and the call gets no close; at the invoke's close the parameter is closed
+        // empty, as the parent's close closes any element left open.
         let head = format!(
-            "</mm:think>{sep}<tool_call>\n{sep}<invoke name=\"write_file\">{sep}<path>a.txt{sep}\
-             <content>"
+            "</mm:think>{sep}<tool_call>\n{sep}<invoke name=\"write_file\">{sep}<path>a.txt"
         );
-        for output in [
-            head.clone(),
-            format!("{head}{sep}</invoke>\n{sep}</tool_call>"),
+        for (end, arguments) in [
+            (String::new(), r#"{"path": "a.txt""#),
+            (
+                format!("{sep}</invoke>\n{sep}</tool_call>"),
+                r#"{"path": "a.txt", "content": ""}"#,
+            ),
         ] {
+            let output = format!("{head}{sep}<content>{end}");
+            let closed = format!("{head}{sep}</path>{sep}<content>{end}");
             let said = crate::testing::the_same_at_every_cut(read, &output);
             let events = read(&[&output]);
             assert_eq!(bytes(&events), output, "{output}: every byte in one event");
             assert_eq!(
                 said.calls,
-                [("write_file".to_string(), r#"{"path": "a.txt""#.to_string())],
+                [("write_file".to_string(), arguments.to_string())],
                 "{output}"
             );
-            assert_eq!(
-                malformed(&events)
+            let reasons = |events: &[Event]| {
+                malformed(events)
                     .into_iter()
                     .map(|(_, why)| why)
-                    .collect::<Vec<_>>(),
-                [
-                    MalformedReason::OpenAtASiblingsTag,
-                    MalformedReason::TagCutShort
-                ],
-                "{output}"
-            );
+                    .filter(|why| *why != MalformedReason::OpenAtASiblingsTag)
+                    .collect::<Vec<_>>()
+            };
+            let as_closed = read(&[&closed]);
+            assert_eq!(arguments_of(&as_closed, 0), arguments, "{closed}");
+            assert_eq!(reasons(&events), reasons(&as_closed), "{output}");
+            assert_eq!(endings(&events), endings(&as_closed), "{output}");
         }
         // The path's bytes streamed as they came; the content's tag added its close after them.
         let events = read(&[&call(&format!(
@@ -2312,7 +2320,8 @@ mod tests {
     /// A parameter the tool declares a list or an object, opened, left empty and never closed:
     /// the closing tag of the element directly around it follows. A closing tag is no value of
     /// a list or an object, so the element is written empty, as its own close would write it;
-    /// one `Malformed { TagCutShort }` event of no bytes stands before its fragment, nothing is
+    /// one `Malformed { OpenAtTheParentsClose }` event of no bytes stands before its fragment,
+    /// nothing is
     /// refused and the call closes whole: at every cut, for an object, with whitespace held in
     /// the element, and in the deepest element the reader takes an empty list in.
     #[test]
@@ -2332,7 +2341,7 @@ mod tests {
         assert_eq!(said.content, "");
         let events = read(&[&output]);
         assert_eq!(bytes(&events), output);
-        assert_eq!(reported(&events), [MalformedReason::TagCutShort]);
+        assert_eq!(reported(&events), [MalformedReason::OpenAtTheParentsClose]);
         assert_eq!(refused(&events), "");
         assert_eq!(ends(&events), 1);
         let counted = events
@@ -2362,7 +2371,11 @@ mod tests {
             let events = read(&[&output]);
             assert_eq!(bytes(&events), output, "{body}");
             assert_eq!(arguments(&events), written, "{body}");
-            assert_eq!(reported(&events), [MalformedReason::TagCutShort], "{body}");
+            assert_eq!(
+                reported(&events),
+                [MalformedReason::OpenAtTheParentsClose],
+                "{body}"
+            );
             assert_eq!(refused(&events), "", "{body}");
         }
 
@@ -2372,60 +2385,90 @@ mod tests {
             arguments(&events),
             value!({ "d": wrapped(value!({"e": []}), deepest - 3) })
         );
-        assert_eq!(reported(&events), [MalformedReason::TagCutShort]);
+        assert_eq!(reported(&events), [MalformedReason::OpenAtTheParentsClose]);
         assert_eq!(refused(&events), "");
     }
 
-    /// The close of the element around an open element is that element's text everywhere else:
-    /// under a declared string, a declared integer and an element the tool does not declare,
-    /// under a declared list that holds text, when it names an element further out than the one
-    /// directly around the list, and one element deeper than the reader takes an empty list in.
-    /// A string streams it, and the invoke's close closes the string; the others are held for a
-    /// close that never comes and refused at the call's end, as a list the call's own end finds
-    /// open is.
+    /// The closing tag of an element around an open one, behind the template's separator,
+    /// closes the open one with what it holds, then every element up to the one it names: a
+    /// declared string with nothing in it is the empty string, a declared integer and an
+    /// element the tool does not declare likewise, a declared list that holds text is written
+    /// as its own close would write it, and a tag that names an element further out than the
+    /// one directly around closes through all of them. One `Malformed { OpenAtTheParentsClose }`
+    /// event of no bytes counts each slip; nothing is refused, and every call closes whole. The
+    /// call's own closing tag closes an element left open the same way. One element deeper
+    /// than the reader takes an empty list in, the element is refused as at its own close.
     #[test]
-    fn the_close_around_any_other_open_element_is_that_elements_text() {
+    fn the_close_around_an_open_element_closes_it_with_what_it_holds() {
         use crate::json::PartialJson;
         let read = |body: &str| run_with(plan(), "", &[&plan_call(body)]);
 
-        let events = read("<days><item><day></item></days>");
-        assert_eq!(
-            arguments(&events),
-            value!({"days": [{"day": "</item></days>"}]})
-        );
-        assert_eq!(reported(&events), [MalformedReason::OpenAtTheMarker]);
-
-        for (body, written, lost) in [
+        for (body, written) in [
+            (
+                "<days><item><day></item></days>",
+                value!({"days": [{"day": ""}]}),
+            ),
+            (
+                "<days><item><day>Sun</item></days>",
+                value!({"days": [{"day": "Sun"}]}),
+            ),
             (
                 "<days><item><minutes></item></days>",
-                r#"{"days": [{"#,
-                "<minutes></item></days>",
+                value!({"days": [{"minutes": ""}]}),
+            ),
+            (
+                "<days><item><minutes>5</item></days>",
+                value!({"days": [{"minutes": 5}]}),
             ),
             (
                 "<days><item><extra></item></days>",
-                r#"{"days": [{"#,
-                "<extra></item></days>",
+                value!({"days": [{"extra": ""}]}),
             ),
             (
                 "<days><item><blocks>x</item></days>",
-                r#"{"days": [{"#,
-                "<blocks>x</item></days>",
+                value!({"days": [{"blocks": "x"}]}),
             ),
             (
                 "<days><item><blocks><item><marks></blocks></item></days>",
-                r#"{"days": [{"blocks": [{"#,
-                "<marks></blocks></item></days>",
+                value!({"days": [{"blocks": [{"marks": []}]}]}),
             ),
+            (
+                "<days><item><day>Sun</days>",
+                value!({"days": [{"day": "Sun"}]}),
+            ),
+            ("<tags>", value!({"tags": []})),
+            ("<days><item><minutes>5", value!({"days": [{"minutes": 5}]})),
         ] {
             let events = read(body);
-            assert_eq!(arguments_of(&events, 0), written, "{body}");
-            assert_eq!(reported(&events), [MalformedReason::TagCutShort], "{body}");
-            assert_eq!(refused(&events), lost, "{body}");
+            assert_eq!(bytes(&events), plan_call(body), "{body}");
+            assert_eq!(arguments(&events), written, "{body}");
+            assert_eq!(
+                reported(&events),
+                [MalformedReason::OpenAtTheParentsClose],
+                "{body}"
+            );
+            assert_eq!(refused(&events), "", "{body}");
+            assert_eq!(endings(&events), [(0, CallEnd::Closed)], "{body}");
         }
 
-        let events = read("<tags>");
-        assert_eq!(arguments_of(&events, 0), "");
-        assert_eq!(reported(&events), [MalformedReason::TagCutShort]);
+        // The tag's bytes stand behind the first fragment it causes, a streamed string's
+        // closing quote: no quote is written with nothing of the output behind it.
+        let events = read("<days><item><day>Sun</item></days>");
+        let at = events
+            .iter()
+            .position(|event| matches!(event, Event::Malformed { .. }))
+            .expect("the slip is counted");
+        assert!(
+            matches!(
+                &events[at..at + 3],
+                [
+                    Event::Malformed { text, why: MalformedReason::OpenAtTheParentsClose },
+                    Event::ToolCallArguments { json: quote, source, .. },
+                    Event::ToolCallArguments { json: brace, .. },
+                ] if text.text.is_empty() && quote == "\"" && source.text == "</item>" && brace == "}"
+            ),
+            "{events:#?}"
+        );
 
         let deepest = PartialJson::DEFAULT_MAX_DEPTH;
         let events = an_empty_list_under(deepest - 1);
@@ -2433,20 +2476,530 @@ mod tests {
             arguments_of(&events, 0),
             format!("{{{}", "\"d\": {".repeat(deepest - 1))
         );
-        assert_eq!(reported(&events), [MalformedReason::TagCutShort]);
+        assert_eq!(reported(&events), [MalformedReason::InvalidArguments]);
         assert_eq!(
             refused(&events),
             format!("<e>{}", "</d>".repeat(deepest - 1))
         );
     }
 
-    /// A closing tag that names an open element further out, an inner close left out (`</range>`
-    /// missing), closes it out of order: the members after it would land in the wrong container
-    /// (`limit` inside `range`), so it is refused as any tag out of its place and the call is no
-    /// whole call. A closing tag that names nothing open costs the call nothing inside a
-    /// container as at the top.
+    /// Without the separator a closing tag inside an element that holds text, or nothing yet,
+    /// is that element's text: the template writes the separator before every tag it writes
+    /// and never inside a value. A string streams it, and the invoke's close closes the
+    /// string; a value held for its close takes it, and with the start of a tag in its text
+    /// only its own closing tag closes it, so the call's end refuses it. And a closing tag
+    /// behind a separator stays the value's text when it pairs with an opening tag the value
+    /// took as its text behind one: tags the model writes inside the value.
     #[test]
-    fn a_close_that_skips_an_inner_one_is_refused_and_one_that_names_nothing_open_is_free() {
+    fn without_the_separator_a_closing_tag_inside_an_element_is_its_text() {
+        let unseparated = |body: &str| {
+            format!(
+                "</mm:think>]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"plan\">{body}\
+                 ]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>"
+            )
+        };
+        let events = run_with(
+            plan(),
+            "",
+            &[&unseparated("<days><item><day></item></days>")],
+        );
+        assert_eq!(
+            arguments(&events),
+            value!({"days": [{"day": "</item></days>"}]})
+        );
+        assert_eq!(reported(&events), [MalformedReason::OpenAtTheMarker]);
+
+        let events = run_with(
+            plan(),
+            "",
+            &[&unseparated("<days><item><minutes>5</item></days>")],
+        );
+        assert_eq!(arguments_of(&events, 0), r#"{"days": [{"#);
+        assert_eq!(reported(&events), [MalformedReason::TagCutShort]);
+        assert_eq!(refused(&events), "<minutes>5</item></days>");
+
+        let nested = plan_call("<days><item><day><b>Sun</b> or <i>Mon</i></day></item></days>");
+        let events = run_with(plan(), "", &[&nested]);
+        assert_eq!(
+            arguments(&events),
+            value!({"days": [{"day": "<b>Sun</b> or <i>Mon</i>"}]})
+        );
+        assert!(reported(&events).is_empty(), "{events:#?}");
+    }
+
+    /// Two functions for the tests of what the table reads past a slip: `get_weather` with a
+    /// string and an integer, and `typed` with an object, a list and scalars.
+    fn weather_and_typed() -> Declared {
+        use crate::testing::tool;
+        Declared::of(&[
+            tool(
+                "get_weather",
+                value!({"type": "object", "properties": {
+                    "city": {"type": "string"}, "days": {"type": "integer"}}}),
+            ),
+            tool(
+                "typed",
+                value!({"type": "object", "properties": {
+                    "i": {"type": "integer"}, "n": {"type": "number"},
+                    "b": {"type": "boolean"},
+                    "o": {"type": "object", "properties": {
+                        "k": {"type": "string"}, "q": {"type": "integer"}}},
+                    "list": {"type": "array", "items": {"type": "string"}}}}),
+            ),
+        ])
+    }
+
+    /// One block with one invoke of `function` whose elements are `body`, the separator before
+    /// every tag.
+    fn block_of(function: &str, body: &str) -> String {
+        separated(&format!(
+            "<tool_call>\n<invoke name=\"{function}\">{body}</invoke>\n</tool_call>"
+        ))
+    }
+
+    /// What the table said of `output`, the same at every cut of it: the events of the output
+    /// in one piece, every byte accounted for.
+    fn read_past_a_slip(output: &str) -> Vec<Event<'static>> {
+        use crate::testing::the_same_at_every_cut;
+        let read = |pieces: &[&str]| run_with(weather_and_typed(), "", pieces);
+        the_same_at_every_cut(|pieces| read(pieces), output);
+        let events = read(&[output]);
+        assert_eq!(bytes(&events), output);
+        events
+    }
+
+    /// The end of an invoke closes what the model left open in it, whichever end it is: the
+    /// invoke's closing tag, the block's, or the next invoke's opening. A streamed string is
+    /// closed where it stands (`OpenAtTheMarker`); a value held for its close is written with
+    /// its text, an element with nothing in it as the empty value of its type, and the
+    /// elements around them close with the members they have (`OpenAtTheParentsClose`). Nothing
+    /// is refused, and every call closes whole.
+    #[test]
+    fn the_end_of_an_invoke_closes_what_the_model_left_open_in_it() {
+        let open_string = MalformedReason::OpenAtTheMarker;
+        let open_element = MalformedReason::OpenAtTheParentsClose;
+        let invoke = "<invoke name=\"get_weather\">";
+        let next = "<invoke name=\"get_weather\"><city>NYC</city></invoke>";
+        for (output, written, slips) in [
+            // The invoke's closing tag.
+            (
+                block_of("get_weather", "<city>Paris"),
+                vec![value!({"city": "Paris"})],
+                vec![open_string],
+            ),
+            (
+                block_of("get_weather", "<days>3"),
+                vec![value!({"days": 3})],
+                vec![open_element],
+            ),
+            (
+                block_of("get_weather", "<meta><text>7</text><flag>on"),
+                vec![value!({"meta": {"text": 7, "flag": "on"}})],
+                vec![open_element],
+            ),
+            (
+                block_of("get_weather", "<meta><text>7</text><flag>"),
+                vec![value!({"meta": {"text": 7, "flag": ""}})],
+                vec![open_element],
+            ),
+            (
+                block_of("get_weather", "<meta><text>7</text><flag></meta>"),
+                vec![value!({"meta": {"text": 7, "flag": ""}})],
+                vec![open_element],
+            ),
+            (
+                block_of("typed", "<i>5</x><b>true</b><n>2.5"),
+                vec![value!({"i": 5, "b": true, "n": 2.5})],
+                vec![MalformedReason::MisnamedClosingTag, open_element],
+            ),
+            // The block's closing tag.
+            (
+                separated(&format!(
+                    "<tool_call>\n{invoke}<city>Seattle</city></tool_call>"
+                )),
+                vec![value!({"city": "Seattle"})],
+                vec![],
+            ),
+            (
+                separated(&format!("<tool_call>\n{invoke}<city>Seattle</tool_call>")),
+                vec![value!({"city": "Seattle"})],
+                vec![open_string],
+            ),
+            (
+                separated(&format!("<tool_call>\n{invoke}<days>5</tool_call>")),
+                vec![value!({"days": 5})],
+                vec![open_element],
+            ),
+            // The next invoke's opening.
+            (
+                separated(&format!(
+                    "<tool_call>\n{invoke}<city>Seattle</city>\n{next}\n</tool_call>"
+                )),
+                vec![value!({"city": "Seattle"}), value!({"city": "NYC"})],
+                vec![],
+            ),
+            (
+                separated(&format!(
+                    "<tool_call>\n{invoke}<city>Seattle{next}\n</tool_call>"
+                )),
+                vec![value!({"city": "Seattle"}), value!({"city": "NYC"})],
+                vec![open_string],
+            ),
+            (
+                separated(&format!("<tool_call>\n{invoke}<days>5{next}\n</tool_call>")),
+                vec![value!({"days": 5}), value!({"city": "NYC"})],
+                vec![open_element],
+            ),
+        ] {
+            let events = read_past_a_slip(&output);
+            let read: Vec<serde_json::Value> = (0..written.len() as u32)
+                .map(|call| {
+                    serde_json::from_str(&arguments_of(&events, call)).expect("whole arguments")
+                })
+                .collect();
+            assert_eq!(read, written, "{output}");
+            assert_eq!(reported(&events), slips, "{output}");
+            assert_eq!(refused(&events), "", "{output}");
+            assert!(
+                endings(&events)
+                    .iter()
+                    .all(|(_, ended)| *ended == CallEnd::Closed),
+                "{output}"
+            );
+        }
+    }
+
+    /// The end of the output closes nothing the model left open. An invoke the output ends
+    /// inside, with an element open in it, the start of a tag, or no parameter yet, is a call
+    /// the model did not end: its end says so (`stop` at the model's stop, `cut` at a cut),
+    /// where the same bytes before the invoke's closing tag are a whole call. And what the
+    /// syntax has no reading for still costs the call its close: text between elements, the
+    /// start of a tag the separator cut short there, and a value held for its close with the
+    /// start of a tag in its text, which only its own closing tag closes.
+    #[test]
+    fn the_end_of_the_output_closes_nothing_the_model_left_open() {
+        let invoke = "<tool_call>\n<invoke name=\"get_weather\">";
+        for body in [
+            "",
+            "<city>Seattle",
+            "<city>Seattle</ci",
+            "<days>5",
+            "<meta><text>7</text>",
+        ] {
+            let open = separated(&format!("{invoke}{body}"));
+            for (finish, ended) in [
+                (EngineFinish::Stop, CallEnd::Stop),
+                (EngineFinish::Length, CallEnd::Cut),
+            ] {
+                let events = drive_to(
+                    &mut Engine::new(minimax_m3(), weather_and_typed()),
+                    "",
+                    &[&open],
+                    finish,
+                );
+                assert_eq!(bytes(&events), open, "{body}");
+                assert_eq!(endings(&events), [(0, ended)], "{body}");
+            }
+        }
+        for (body, lost) in [
+            (
+                "<city>Seattle</city> and <days>5</days>",
+                MalformedReason::TextBetweenTags,
+            ),
+            ("<city>Seattle</city><da", MalformedReason::TextBetweenTags),
+            ("<days>5</da", MalformedReason::TagCutShort),
+            ("<days>5<b</day>", MalformedReason::TagCutShort),
+        ] {
+            let events = run_with(weather_and_typed(), "", &[&block_of("get_weather", body)]);
+            assert_eq!(reported(&events), [lost], "{body}");
+            assert!(
+                serde_json::from_str::<serde_json::Value>(&arguments_of(&events, 0)).is_err(),
+                "{body}: no close for the call"
+            );
+        }
+    }
+
+    /// A pair of tags the model writes inside a declared string, the separator before the
+    /// opening tag alone: the closing tag pairs with it all the same, so the separator-led
+    /// close of the element around the string closes through, and the next parameter stands.
+    /// Tags inside such a pair count too, separator or not, so markup nested in the value
+    /// pairs tag for tag and the separator-led close of the pair stays the value's text.
+    #[test]
+    fn a_tag_inside_a_string_pairs_with_its_close_with_or_without_the_separator() {
+        let sep = SEPARATOR;
+        let output = format!(
+            "</mm:think>{sep}<tool_call>\n{sep}<invoke name=\"typed\">{sep}<o>{sep}<k>{sep}<b>x</b>\
+             {sep}</o>{sep}<i>5{sep}</i>{sep}</invoke>\n{sep}</tool_call>"
+        );
+        let events = read_past_a_slip(&output);
+        assert_eq!(arguments(&events), value!({"o": {"k": "<b>x</b>"}, "i": 5}));
+        assert_eq!(reported(&events), [MalformedReason::OpenAtTheParentsClose]);
+        assert_eq!(endings(&events), [(0, CallEnd::Closed)]);
+
+        let output = format!(
+            "</mm:think>{sep}<tool_call>\n{sep}<invoke name=\"typed\">{sep}<o>{sep}<k>{sep}<o><b>x</b>\
+             {sep}</o>{sep}</k>{sep}<q>1{sep}</q>{sep}</o>{sep}</invoke>\n{sep}</tool_call>"
+        );
+        let events = read_past_a_slip(&output);
+        assert_eq!(
+            arguments(&events),
+            value!({"o": {"k": "<o><b>x</b></o>", "q": 1}})
+        );
+        assert!(reported(&events).is_empty(), "{:?}", reported(&events));
+        assert_eq!(endings(&events), [(0, CallEnd::Closed)]);
+
+        // The count is no match of names: an opening tag inside the markup that never closes
+        // (a generic's `<String>`) holds it up, so the separator-led close of the element
+        // around the string after it is the string's text, as every such close was before
+        // closes behind a separator were read; the invoke's close then ends the string.
+        let output = format!(
+            "</mm:think>{sep}<tool_call>\n{sep}<invoke name=\"typed\">{sep}<o>{sep}<k>{sep}<pre>\
+             Vec<String>{sep}</pre>{sep}</o>{sep}<i>5{sep}</i>{sep}</invoke>\n{sep}</tool_call>"
+        );
+        let events = read_past_a_slip(&output);
+        assert_eq!(
+            arguments(&events),
+            value!({"o": {"k": "<pre>Vec<String></pre></o><i>5</i>"}})
+        );
+        assert_eq!(reported(&events), [MalformedReason::OpenAtTheMarker]);
+    }
+
+    /// Whether a held value's text has the start of a tag in it is asked of each byte once: a
+    /// long value with a `<` in it, then as many separator-led closing tags of the element
+    /// around it (each the value's text, since the `<` leaves what the model meant unknown),
+    /// reads in work in proportion to its length, where asking the text before each tag would
+    /// cost the square of it. The call's end refuses the value, as any with a tag cut short.
+    #[test]
+    fn a_held_values_text_is_looked_at_for_a_tag_once() {
+        let n = 2_000;
+        let sep = SEPARATOR;
+        let output = format!(
+            "</mm:think>{sep}<tool_call>\n{sep}<invoke name=\"typed\">{sep}<o>{sep}<q>{}<b{}\
+             {sep}</invoke>\n{sep}</tool_call>",
+            "1".repeat(n),
+            format!("{sep}</o>").repeat(n)
+        );
+        xml::HELD_ASKED.with(|asked| asked.set(0));
+        let events = run_with(weather_and_typed(), "", &[&output]);
+        let asked = xml::HELD_ASKED.with(|asked| asked.get());
+        assert!(
+            asked <= 2 * output.len(),
+            "{asked} bytes asked of a {}-byte output",
+            output.len()
+        );
+        assert_eq!(bytes(&events), output);
+        assert_eq!(reported(&events), [MalformedReason::TagCutShort]);
+    }
+
+    /// A closing tag behind the separator that names nothing open, inside an element that
+    /// holds text: the table reads it as the element's own close under another name, and the
+    /// value is the text before it, typed as the tool declares it
+    /// (`Malformed { MisnamedClosingTag }`, of no bytes). The element's own close after it,
+    /// and any closing tag that names nothing open between elements, is ignored
+    /// (`Malformed { StrayClosingTag }`, its bytes refused). Nothing else is refused, and the
+    /// call closes whole.
+    #[test]
+    fn a_closing_tag_that_names_nothing_open_closes_a_value_and_is_ignored_between_elements() {
+        let misnamed = MalformedReason::MisnamedClosingTag;
+        let stray = MalformedReason::StrayClosingTag;
+        for (function, body, written, slips, ignored) in [
+            (
+                "get_weather",
+                "<city>Paris</town>",
+                value!({"city": "Paris"}),
+                vec![misnamed],
+                "",
+            ),
+            (
+                "get_weather",
+                "<city>Paris</town></city>",
+                value!({"city": "Paris"}),
+                vec![misnamed, stray],
+                "</city>",
+            ),
+            (
+                "get_weather",
+                "<city>Paris</city></town>",
+                value!({"city": "Paris"}),
+                vec![stray],
+                "</town>",
+            ),
+            (
+                "get_weather",
+                "<days>3</day>",
+                value!({"days": 3}),
+                vec![misnamed],
+                "",
+            ),
+            (
+                "get_weather",
+                "<days>3</day></days>",
+                value!({"days": 3}),
+                vec![misnamed, stray],
+                "</days>",
+            ),
+            (
+                "get_weather",
+                "<days>3</days></day>",
+                value!({"days": 3}),
+                vec![stray],
+                "</day>",
+            ),
+            (
+                "typed",
+                "<o><k>v</key><q>7</q></o>",
+                value!({"o": {"k": "v", "q": 7}}),
+                vec![misnamed],
+                "",
+            ),
+            (
+                "typed",
+                "<o><k>v</k></k></o>",
+                value!({"o": {"k": "v"}}),
+                vec![stray],
+                "</k>",
+            ),
+            (
+                "typed",
+                "<list><item>x</item></item><item>y</item></list>",
+                value!({"list": ["x", "y"]}),
+                vec![stray],
+                "</item>",
+            ),
+            (
+                "get_weather",
+                "<city>Paris</city></call>\n",
+                value!({"city": "Paris"}),
+                vec![stray],
+                "</call>",
+            ),
+        ] {
+            let events = read_past_a_slip(&block_of(function, body));
+            assert_eq!(arguments(&events), written, "{body}");
+            assert_eq!(reported(&events), slips, "{body}");
+            assert_eq!(refused(&events), ignored, "{body}");
+            assert_eq!(endings(&events), [(0, CallEnd::Closed)], "{body}");
+        }
+        // The value's close, misnamed, closes a streamed string where it stands: the closing
+        // quote goes out with the tag as its source, behind the one event.
+        let events = read_past_a_slip(&block_of("get_weather", "<city>Paris</town>"));
+        let at = events
+            .iter()
+            .position(|event| matches!(event, Event::Malformed { .. }))
+            .expect("the slip is counted");
+        assert!(
+            matches!(
+                &events[at..at + 2],
+                [
+                    Event::Malformed { text, why: MalformedReason::MisnamedClosingTag },
+                    Event::ToolCallArguments { json, source, .. }
+                ] if text.text.is_empty() && json == "\"" && source.text == "</town>"
+            ),
+            "{events:#?}"
+        );
+    }
+
+    /// The reading has a cost, written down here. The table takes a closing tag behind the
+    /// separator for structure, because the template writes the separator before every tag it
+    /// writes and never inside a value. A model that writes the separator before a closing tag
+    /// inside a value, as the value's own text, has the value end there. Where text follows,
+    /// it is text between elements: refused, and the call gets no close, so its arguments are
+    /// no whole value. Where only closing tags follow, they are ignored and the call
+    /// closes whole with the shorter value, under `MisnamedClosingTag` alone: the one shape
+    /// this reading delivers changed. Without the separator the same tags are the value's
+    /// text, and so is a pair of tags the value opened and closed behind separators. A tag a
+    /// string took as its text without the separator does not keep a separator-led close from
+    /// this reading, as the start of a tag in a held value does: a string's text streamed as it
+    /// came, and a `<` in it is as often the value's own (code, markup) as a tag left open.
+    #[test]
+    fn a_closing_tag_behind_the_separator_inside_a_value_ends_the_value_there() {
+        let edit = || {
+            declared(
+                "edit",
+                value!({"type": "object", "properties": {
+                    "content": {"type": "string"}, "old_string": {"type": "string"}}}),
+            )
+        };
+        let call = |body: &str| {
+            format!(
+                "]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"edit\">{}\
+                 ]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>",
+                body.replace('^', SEPARATOR)
+            )
+        };
+        let read = |body: &str| run_with(edit(), "", &[&call(body)]);
+
+        // Text after the tag: the value ends at the tag, the text is refused, no close.
+        let events = read("^<content>line one^</p>line two^</content>");
+        assert_eq!(
+            bytes(&events),
+            call("^<content>line one^</p>line two^</content>")
+        );
+        assert_eq!(arguments_of(&events, 0), r#"{"content": "line one""#);
+        assert_eq!(
+            reported(&events),
+            [
+                MalformedReason::MisnamedClosingTag,
+                MalformedReason::TextBetweenTags,
+                MalformedReason::TextBetweenTags,
+                MalformedReason::StrayClosingTag,
+            ]
+        );
+        assert_eq!(refused(&events), "line two</content>");
+
+        // Only closing tags after it: the call closes whole, with the value cut to nothing.
+        let events = read("^<old_string>^</ul>\n^</nav>^</old_string>");
+        assert_eq!(arguments(&events), value!({"old_string": ""}));
+        assert_eq!(
+            reported(&events),
+            [
+                MalformedReason::MisnamedClosingTag,
+                MalformedReason::StrayClosingTag,
+                MalformedReason::StrayClosingTag,
+            ]
+        );
+        assert_eq!(refused(&events), "</nav></old_string>");
+        assert_eq!(endings(&events), [(0, CallEnd::Closed)]);
+
+        // A string's own `<b>`, without the separator, leaves the separator-led `</b>` the
+        // misnamed close of the string all the same.
+        let events = read("^<content>a <b>x^</b> y^</content>");
+        assert_eq!(arguments_of(&events, 0), r#"{"content": "a <b>x""#);
+        assert_eq!(
+            reported(&events),
+            [
+                MalformedReason::MisnamedClosingTag,
+                MalformedReason::TextBetweenTags,
+                MalformedReason::StrayClosingTag,
+            ]
+        );
+
+        // The same bytes without the separator before the inner tags are the value, whole.
+        let events = read("^<old_string></ul>\n</nav>^</old_string>");
+        assert_eq!(arguments(&events), value!({"old_string": "</ul>\n</nav>"}));
+        assert!(reported(&events).is_empty(), "{events:#?}");
+        let events = read("^<content>line one</p>line two^</content>");
+        assert_eq!(
+            arguments(&events),
+            value!({"content": "line one</p>line two"})
+        );
+        // And a pair the value opened and closed behind separators is its text too.
+        let events = read("^<content>^<p>line one^</p>line two^</content>");
+        assert_eq!(
+            arguments(&events),
+            value!({"content": "<p>line one</p>line two"})
+        );
+        assert!(reported(&events).is_empty(), "{events:#?}");
+    }
+
+    /// A closing tag that names an open element further out, an inner close left out (`</range>`
+    /// missing), closes the elements inside it first and then the one it names: the tag says
+    /// where the model is, so the members after it land where the model wrote them (`limit` at
+    /// the top, not inside `range`), and the call closes whole behind one
+    /// `Malformed { OpenAtTheParentsClose }` event of no bytes. A closing tag that names
+    /// nothing open costs the call nothing, inside a container as at the top.
+    #[test]
+    fn a_close_that_skips_an_inner_one_closes_through_it_and_one_that_names_nothing_open_is_free() {
         use crate::testing::the_same_at_every_cut;
         let search = || {
             declared(
@@ -2473,19 +3026,14 @@ mod tests {
             said.calls,
             [(
                 "search".to_string(),
-                r#"{"filter": {"range": {"gte": 5, "limit": 10"#.to_string()
+                r#"{"filter": {"range": {"gte": 5}}, "limit": 10}"#.to_string()
             )]
         );
         assert_eq!(said.content, "");
         let events = read(&[&misnested]);
         assert_eq!(bytes(&events), misnested);
-        let written = arguments_of(&events, 0);
-        assert!(
-            serde_json::from_str::<serde_json::Value>(&written).is_err(),
-            "{written:?} reads as a whole value"
-        );
-        assert_eq!(reported(&events), [MalformedReason::TagOutOfPlace]);
-        assert_eq!(refused(&events), "</filter>");
+        assert_eq!(reported(&events), [MalformedReason::OpenAtTheParentsClose]);
+        assert_eq!(refused(&events), "");
         assert_eq!(ends(&events), 1);
 
         let stray = invoke("<filter><range><gte>5</gte></range></bogus></filter><limit>10</limit>");
@@ -2924,11 +3472,12 @@ mod tests {
     }
 
     /// Where the reading of a key written again meets the call's end or a close out of its place.
-    /// Each reads as the same bytes do without the repeat: the end refuses a value held for its
-    /// close that it finds open, the repeated one or one inside it, and the cut cuts; a nesting
-    /// past the bound inside it, and a close that leaves it with an inner close left out, refuse
-    /// the rest of the call. The arguments then get no close, so the members after them are not
-    /// silently lost.
+    /// Each reads as the same bytes do without the repeat: the stop refuses a value held for its
+    /// close that it finds open, the invoke's close drops one with plain text and refuses one
+    /// whose text has a tag in it, and the cut cuts; a nesting past the bound inside it refuses
+    /// the rest of the call. A close that names the second value or an element around it, with
+    /// an inner close left out, closes through to that element, so the skip ends there and the
+    /// members after it are written.
     #[test]
     fn the_end_or_a_close_left_out_inside_a_key_written_again() {
         let sep = SEPARATOR;
@@ -2943,6 +3492,25 @@ mod tests {
                 EngineFinish::Stop,
                 CallEnd::Stop,
                 r#"{"city": "A""#,
+                vec![
+                    ("", MalformedReason::KeyWrittenTwice),
+                    ("", MalformedReason::TagCutShort),
+                ],
+            ),
+            // At the invoke's close the repeated value with plain text drops; with the tags after
+            // it read as its text, it is refused, as without the repeat.
+            (
+                closed("<days>3</days><days>4"),
+                EngineFinish::Stop,
+                CallEnd::Closed,
+                r#"{"days": 3}"#,
+                vec![("", MalformedReason::KeyWrittenTwice)],
+            ),
+            (
+                closed("<days>3</days><days>4<units>metric</units>"),
+                EngineFinish::Stop,
+                CallEnd::Closed,
+                r#"{"days": 3"#,
                 vec![
                     ("", MalformedReason::KeyWrittenTwice),
                     ("", MalformedReason::TagCutShort),
@@ -2968,32 +3536,38 @@ mod tests {
                     ("", MalformedReason::InvalidArguments),
                 ],
             ),
-            // `</o>` leaves the second `<k>` with `<x>` open: `days` would land in it.
+            // `</o>` closes the second `<k>`, `<x>` closed, and `<o>` around it: `days` stands.
             (
                 closed("<o><k>a</k><k><x>1</x></o><days>3</days>"),
                 EngineFinish::Stop,
                 CallEnd::Closed,
-                r#"{"o": {"k": "a""#,
-                vec![
-                    ("", MalformedReason::KeyWrittenTwice),
-                    ("", MalformedReason::TagOutOfPlace),
-                ],
+                r#"{"o": {"k": "a"}, "days": 3}"#,
+                vec![("", MalformedReason::KeyWrittenTwice)],
             ),
             // `</o>` names the second `<o>` itself, with `<p>` left open in it.
             (
                 closed("<o><p><q>1</q></p></o><o><p><q>2</q></o><days>3</days>"),
                 EngineFinish::Stop,
                 CallEnd::Closed,
-                r#"{"o": {"p": {"q": 1}}"#,
-                vec![
-                    ("", MalformedReason::KeyWrittenTwice),
-                    ("", MalformedReason::TagOutOfPlace),
-                ],
+                r#"{"o": {"p": {"q": 1}}, "days": 3}"#,
+                vec![("", MalformedReason::KeyWrittenTwice)],
             ),
-            // `</loc>` inside the second value's `<lat>` is the leaf's text, and the end finds
-            // the leaf open: refused, so `units`, read as its text, is not silently lost.
+            // `</loc>` behind the separator inside the second value's `<lat>` closes through it,
+            // so the skip ends and `units` stands.
             (
                 closed("<loc><lat>1</lat></loc><loc><lat>2</loc><units>metric</units>"),
+                EngineFinish::Stop,
+                CallEnd::Closed,
+                r#"{"loc": {"lat": 1}, "units": "metric"}"#,
+                vec![("", MalformedReason::KeyWrittenTwice)],
+            ),
+            // Without the separator the tags are the leaf's text, and the end finds the leaf
+            // open: refused, as without the repeat, so `units` is not silently lost.
+            (
+                format!(
+                    "{head}{}2</loc><units>metric</units>{sep}</invoke>\n{sep}</tool_call>",
+                    separated("<loc><lat>1</lat></loc><loc><lat>")
+                ),
                 EngineFinish::Stop,
                 CallEnd::Closed,
                 r#"{"loc": {"lat": 1}"#,
@@ -3002,52 +3576,7 @@ mod tests {
                     ("", MalformedReason::TagCutShort),
                 ],
             ),
-            // The repeated value itself held for its close, its close left out: the tags after
-            // it are its text, and the end refuses it, as without the repeat.
-            (
-                closed("<days>3</days><days>4<units>metric</units>"),
-                EngineFinish::Stop,
-                CallEnd::Closed,
-                r#"{"days": 3"#,
-                vec![
-                    ("", MalformedReason::KeyWrittenTwice),
-                    ("", MalformedReason::TagCutShort),
-                ],
-            ),
-            // The same with a stray close in its text, and with the repeat nested in an object.
-            (
-                closed("<city>A</city><city>B</city2><units>metric</units>"),
-                EngineFinish::Stop,
-                CallEnd::Closed,
-                r#"{"city": "A""#,
-                vec![
-                    ("", MalformedReason::KeyWrittenTwice),
-                    ("", MalformedReason::TagCutShort),
-                ],
-            ),
-            (
-                closed("<loc><lat>1</lat><lat>2</loc><units>metric</units>"),
-                EngineFinish::Stop,
-                CallEnd::Closed,
-                r#"{"loc": {"lat": 1"#,
-                vec![
-                    ("", MalformedReason::KeyWrittenTwice),
-                    ("", MalformedReason::TagCutShort),
-                ],
-            ),
-            // `</a>` crosses `<b>` inside the second value and nothing closes `<a>` after it: the
-            // end refuses the call, as the close is refused without the repeat.
-            (
-                closed("<o>1</o><o><a><b><c>1</c></a><days>3</days>"),
-                EngineFinish::Stop,
-                CallEnd::Closed,
-                r#"{"o": 1"#,
-                vec![
-                    ("", MalformedReason::KeyWrittenTwice),
-                    ("", MalformedReason::TagOutOfPlace),
-                ],
-            ),
-            // A tag the end cut short between elements inside the second value: refused, as
+            // A tag the stop cut short between elements inside the second value: refused, as
             // without the repeat.
             (
                 format!("{head}{}", separated("<o>1</o><o><x>2</x><uni")),
@@ -3059,14 +3588,62 @@ mod tests {
                     ("", MalformedReason::TagCutShort),
                 ],
             ),
-            // A close out of place under the second value (`</a>` with `<b>` open) is its own
-            // and costs nothing: the model closes `<b>`, `<a>` and `<o>` after it.
+            // A misnamed close behind the separator ends the repeated value, and a close naming
+            // the object around a repeat nested in it closes through: `units` stands.
+            (
+                closed("<city>A</city><city>B</city2><units>metric</units>"),
+                EngineFinish::Stop,
+                CallEnd::Closed,
+                r#"{"city": "A", "units": "metric"}"#,
+                vec![("", MalformedReason::KeyWrittenTwice)],
+            ),
+            (
+                closed("<loc><lat>1</lat><lat>2</loc><units>metric</units>"),
+                EngineFinish::Stop,
+                CallEnd::Closed,
+                r#"{"loc": {"lat": 1}, "units": "metric"}"#,
+                vec![("", MalformedReason::KeyWrittenTwice)],
+            ),
+            // `</a>` closes `<b>` through inside the second value, and `<days>` stands inside it,
+            // as without the repeat: dropped with it, at no cost.
+            (
+                closed("<o>1</o><o><a><b><c>1</c></a><days>3</days>"),
+                EngineFinish::Stop,
+                CallEnd::Closed,
+                r#"{"o": 1}"#,
+                vec![("", MalformedReason::KeyWrittenTwice)],
+            ),
+            // A close out of place under the second value (`</a>` with `<b>` open) closes
+            // through, and the closes after it name nothing open: all its own, at no cost.
             (
                 closed("<o><a>1</a></o><o><a><b><c>1</c></a></b></a></o><days>3</days>"),
                 EngineFinish::Stop,
                 CallEnd::Closed,
                 r#"{"o": {"a": 1}, "days": 3}"#,
                 vec![("", MalformedReason::KeyWrittenTwice)],
+            ),
+            // `</o>` closes through the second `<a>` and `<p>` around it: `<p>` stands outside
+            // the repeat, and its close left out is counted as without it, after a value or a
+            // child.
+            (
+                closed("<o><p><a>1</a><a>2</o><days>3</days>"),
+                EngineFinish::Stop,
+                CallEnd::Closed,
+                r#"{"o": {"p": {"a": 1}}, "days": 3}"#,
+                vec![
+                    ("", MalformedReason::KeyWrittenTwice),
+                    ("", MalformedReason::OpenAtTheParentsClose),
+                ],
+            ),
+            (
+                closed("<o><p><a>1</a><a><x>2</x></o><days>3</days>"),
+                EngineFinish::Stop,
+                CallEnd::Closed,
+                r#"{"o": {"p": {"a": 1}}, "days": 3}"#,
+                vec![
+                    ("", MalformedReason::KeyWrittenTwice),
+                    ("", MalformedReason::OpenAtTheParentsClose),
+                ],
             ),
         ] {
             let read = |pieces: &[&str]| {
