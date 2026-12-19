@@ -33,8 +33,10 @@ worker that holds it) and, per run, a coverage bitset with one bit per worker sl
 partial holders, `(worker, cutoff)` entries for workers that hold a prefix of the run. A worker is
 in the bitset or in the table, never both. A tail eviction lowers a cutoff or turns a full holder
 into a partial one; a prefix join adds a partial entry; a decode that extends a prefix to the end
-of the run promotes the worker back to the bitset. None of those split the run, so a popular
-prompt prefix stays one run however many workers hold different lengths of it.
+of the run promotes the worker back to the bitset. None of those splits the run by itself. Past
+16 partial holders a run is split at their median cutoff (where the arena has room for the split),
+and the holders at or past the cut hold the prefix whole. So the table a lookup reads stays small,
+and a prompt head a whole fleet shares becomes a run of its own, whose holders are coverage bits.
 
 **Children at any offset.** A chain that diverges from a run becomes a child keyed by the offset
 and the next block hash in the run's child table (an open-addressing table in the arena, so the
