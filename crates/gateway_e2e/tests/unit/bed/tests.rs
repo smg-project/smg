@@ -38,6 +38,7 @@ pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
                         joins: None,
                     },
                     ports: (0, 0),
+                    bootstrap_port: None,
                 },
                 listed: true,
                 alive: true,
@@ -1468,6 +1469,7 @@ fn bed_with_a_later_worker(root: &Path, does: &str) -> (Bed, (u16, u16)) {
     bed.later = vec![WorkerPlace {
         spec: serde_yaml::from_str("{ name: c, joins: later }").unwrap(),
         ports,
+        bootstrap_port: None,
     }];
     (bed, ports)
 }
@@ -1638,6 +1640,7 @@ async fn a_worker_is_up_once_its_admin_api_lists_its_listener() {
         let place = WorkerPlace {
             spec: serde_yaml::from_str("{ name: a }").unwrap(),
             ports: (port, port_of(&admin)),
+            bootstrap_port: None,
         };
         let mut bed = bed_of(&[]);
         bed.dir = root.path().to_path_buf();

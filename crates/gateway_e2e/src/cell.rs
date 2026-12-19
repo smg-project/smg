@@ -618,6 +618,7 @@ impl Cell {
         for worker in &self.workers {
             worker.check(&mut workers, self.harness_flags())?;
         }
+        worker::check_roles(&self.workers, controller.is_some())?;
         self.programs()?;
         let gateways = self.gateway_names();
         let leader = self.leader();
@@ -842,12 +843,20 @@ impl Cell {
                          for `in_turn`",
                         at()
                     );
+                    let answer_workers = if self.workers.iter().any(Worker::is_pair_side) {
+                        self.workers
+                            .iter()
+                            .filter(|worker| worker.role() == Role::Decode)
+                            .count()
+                    } else {
+                        self.workers.len()
+                    };
                     ensure!(
                         answers.in_turn != Some(Some(false))
                             || (send.count >= 3
                                 && send.to.is_none()
                                 && !answers.one_worker
-                                && self.workers.len() >= 2),
+                                && answer_workers >= 2),
                         "{}: no order of the answers of `{of}` breaks the turns",
                         at()
                     );

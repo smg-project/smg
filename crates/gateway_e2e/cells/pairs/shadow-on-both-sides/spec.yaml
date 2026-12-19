@@ -1,0 +1,27 @@
+# The live profiles filter out overloaded workers on each side; per-side shadows read no load and take both workers in turn.
+apiVersion: smg.policy/v1
+view: { max_report_age_ms: 30000 }
+admissions:
+  worker_load:
+    load_limits:
+      prefill:
+        - { limit: 8, metrics: [{ name: load.queued }] }
+      decode:
+        - { limit: 8, metrics: [{ name: load.queued }] }
+profiles:
+  live_p:
+    filter: [not-overloaded]
+    pick: round-robin
+  live_d:
+    filter: [not-overloaded]
+    pick: round-robin
+  shadow_p:
+    pick: round-robin
+  shadow_d:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    plan: pd-pair
+    profile: { prefill: live_p, decode: live_d }
+    admission: worker_load
+    shadow: { prefill: shadow_p, decode: shadow_d }

@@ -1,0 +1,52 @@
+shows: A pd-pair binding's per-side shadow records shadow decisions for both prefill and decode without sending traffic to the shadow's picks.
+
+workers:
+  - name: p1
+    role: prefill
+  - name: p2
+    role: prefill
+  - name: d1
+    role: decode
+  - name: d2
+    role: decode
+
+script:
+  - state_load: { worker: p2, load: { num_waiting_reqs: 8 } }
+  - state_load: { worker: d2, load: { num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: p2, waiting: 8 }
+  - until:
+      report_read: { worker: d2, waiting: 8 }
+  - send: { as: chats, count: 6 }
+
+expect:
+  - answers:
+      of: chats
+      status: 200
+      worker: { d1: 6 }
+      attempts: 2
+  - received: { p1: 6, p2: 0, d1: 6, d2: 0 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: live_p }
+      is: 6
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: live_d }
+      is: 6
+  - metric:
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "0", side: prefill, kind: agreed }
+      is: 3
+  - metric:
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "0", side: prefill, kind: other-target }
+      is: 3
+  - metric:
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "0", side: decode, kind: agreed }
+      is: 3
+  - metric:
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "0", side: decode, kind: other-target }
+      is: 3

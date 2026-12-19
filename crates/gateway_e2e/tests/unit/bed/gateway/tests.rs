@@ -207,6 +207,7 @@ fn a_gateways_command_names_no_worker_that_starts_later() {
     bed.later = vec![WorkerPlace {
         spec: serde_yaml::from_str("{ name: c, joins: later }").unwrap(),
         ports: (7003, 7004),
+        bootstrap_port: None,
     }];
     let cell = cell::parse(
         "
@@ -444,5 +445,66 @@ expect: [{ answers: { of: read, status: 200 } }]
             let refused = format!("{:#}", cell::parse(&text).expect_err(&flag));
             assert!(refused.contains(&flag), "{flag}: {refused}");
         }
+    }
+}
+
+#[test]
+fn a_pair_gateway_launches_in_pd_disaggregation_mode_with_role_urls_and_bootstrap_ports() {
+    let mut bed = bed_of(&[
+        ("p1", "http://127.0.0.1:7001"),
+        ("p2", "http://127.0.0.1:7004"),
+        ("d1", "http://127.0.0.1:7007"),
+    ]);
+    bed.workers[0].place.spec.role = Some(Some(cell::Role::Prefill));
+    bed.workers[0].place.bootstrap_port = Some(7003);
+    bed.workers[1].place.spec.role = Some(Some(cell::Role::Prefill));
+    bed.workers[1].place.bootstrap_port = Some(7006);
+    bed.workers[2].place.spec.role = Some(Some(cell::Role::Decode));
+    let cell = cell::parse(
+        "
+shows: A pair cell.
+workers:
+  - { name: p1, role: prefill }
+  - { name: p2, role: prefill }
+  - { name: d1, role: decode }
+script: [{ send: { as: read } }]
+expect: [{ answers: { of: read, status: 200 } }]
+",
+    )
+    .unwrap();
+    let command = bed.launch(Path::new("gateway"), &cell, Path::new("run"), (7000, 7100));
+    let words: Vec<String> = command
+        .as_std()
+        .get_args()
+        .map(|word| word.to_string_lossy().into_owned())
+        .collect();
+    let fixed = words.iter().position(|word| word == LOAD_READ_MS).unwrap();
+    assert_eq!(
+        words[fixed + 1..],
+        [
+            "--pd-disaggregation",
+            "--prefill",
+            "http://127.0.0.1:7001",
+            "7003",
+            "--prefill",
+            "http://127.0.0.1:7004",
+            "7006",
+            "--decode",
+            "http://127.0.0.1:7007",
+        ]
+    );
+    for flag in [
+        "--pd-disaggregation",
+        "--epd-disaggregation",
+        "--prefill",
+        "--decode",
+        "--encode",
+    ] {
+        let text = format!(
+            "shows: A cell.\ngateway: {{ args: [{flag}] }}\nworkers: [{{ name: a }}]\n\
+             script: [{{ send: {{ as: read }} }}]\nexpect: [{{ answers: {{ of: read, status: 200 }} }}]\n"
+        );
+        let refused = format!("{:#}", cell::parse(&text).expect_err(flag));
+        assert!(refused.contains(flag), "{flag}: {refused}");
     }
 }
