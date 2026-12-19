@@ -22,7 +22,7 @@
 //!   case that starts matching, and on one the fixtures no longer contain.
 //! - A cold cache downloads ([`tokenizer_dir`]), which needs the TLS backend a workspace build
 //!   enables: under `cargo test -p llm-tokenizer` alone the crate's `reqwest` dev-dependency has
-//!   none, so run from the workspace or fill the Hugging Face cache first.
+//!   none, so run from the workspace or fill `.tokenizer_cache/bellwether` first.
 
 use std::{
     cell::OnceCell,
@@ -1496,16 +1496,14 @@ const VOCABULARIES: [&[&str]; 4] = [
     &["vocab.json", "merges.txt"],
 ];
 
-/// The checkpoint's tokenizer files at the manifest's revision: the Hugging Face cache snapshot
-/// when it is there, else a one-time download of `tokenizer_config.json` and the first of
-/// [`VOCABULARIES`] served whole (or a self-contained `tekken.json` when there is no
-/// `tokenizer_config.json`), plus the files [`download_beside`] names when it serves them.
-/// A download is written beside its name and renamed into place, so an interrupted write never
-/// leaves a short file the next run would trust.
+/// The checkpoint's tokenizer files at the manifest's revision, from a one-time download of
+/// `tokenizer_config.json` and the first of [`VOCABULARIES`] served whole (or a self-contained
+/// `tekken.json` when there is no `tokenizer_config.json`), plus the files [`download_beside`]
+/// names when it serves them. A download is written beside its name and renamed into place, so an
+/// interrupted write never leaves a short file the next run would trust. The Hugging Face cache is
+/// not read: it holds only what some loader asked for, so a snapshot can lack a template,
+/// `config.json` or the vocabulary the download would pick, and load differently from it.
 fn tokenizer_dir(model: &str, revision: &str, slug: &str) -> Result<PathBuf, String> {
-    if let Some(snapshot) = hf_cache_snapshot(model, revision) {
-        return Ok(snapshot);
-    }
     let dir = PathBuf::from(CACHE_DIR).join(slug).join(revision);
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let client = common::http_client();
@@ -1620,44 +1618,6 @@ fn download(
     fs::rename(&part, &path)
         .map_err(|e| format!("cannot rename {} into place: {e}", part.display()))?;
     Ok(Some(path))
-}
-
-/// `<hub cache>/models--<org>--<name>/snapshots/<revision>`, the layout
-/// `huggingface_hub` keeps, under `HF_HUB_CACHE`, `HF_HOME/hub` or the default
-/// `~/.cache/huggingface/hub`.
-fn hf_cache_snapshot(model: &str, revision: &str) -> Option<PathBuf> {
-    let hub = std::env::var_os("HF_HUB_CACHE")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HF_HOME").map(|home| PathBuf::from(home).join("hub")))
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache/huggingface/hub"))
-        })?;
-    snapshot_under(&hub, model, revision)
-}
-
-/// The snapshot of `model` at `revision` under the hub cache `hub`, when it
-/// holds `tokenizer_config.json` and one of [`VOCABULARIES`] whole. One that
-/// holds only `tekken.json` is not taken: a Mistral loader's cache holds it
-/// without `tokenizer_config.json` even for a checkpoint that serves one, so
-/// the download asks the Hub instead.
-/// A template or `config.json` it neither holds nor records under `.no_exist/<revision>/` (where
-/// `huggingface_hub` notes a file the Hub answered 404 for) is not settled, so the snapshot is not
-/// taken either: the cache holds only what some loader asked for, a template outranks
-/// `tokenizer_config.json`'s and keeps a v15 `tekken.json` off the native renderer, and
-/// `config.json` selects the renderer and the Llama-class pipeline.
-fn snapshot_under(hub: &Path, model: &str, revision: &str) -> Option<PathBuf> {
-    let repo = hub.join(format!("models--{}", model.replace('/', "--")));
-    let dir = repo.join("snapshots").join(revision);
-    let absent = repo.join(".no_exist").join(revision);
-    (dir.join("tokenizer_config.json").is_file()
-        && TEMPLATES
-            .iter()
-            .chain(&["config.json"])
-            .all(|file| dir.join(file).is_file() || absent.join(file).is_file())
-        && VOCABULARIES
-            .iter()
-            .any(|files| files.iter().all(|file| dir.join(file).is_file())))
-    .then_some(dir)
 }
 
 // The run's own checks, on fixture trees the tests below write.
@@ -1967,112 +1927,6 @@ fn sets_without_a_sets_toml_stop_the_run() {
         .err()
         .expect("sets with no sets.toml to check them against should stop the run");
     assert!(error.contains("sets.toml"), "{error}");
-}
-
-#[test]
-fn a_cache_snapshot_with_any_whole_vocabulary_and_settled_templates_is_the_tokenizer_dir() {
-    let revision = "0123456789abcdef0123456789abcdef01234567";
-    // `snapshot` writes files into the snapshot; `absent` records them as 404s under `.no_exist`.
-    let under = |model: &str, kind: &str, files: &[&str]| -> Vec<(String, String)> {
-        files
-            .iter()
-            .map(|file| {
-                (
-                    format!(
-                        "models--{}/{kind}/{revision}/{file}",
-                        model.replace('/', "--")
-                    ),
-                    String::from("{}"),
-                )
-            })
-            .collect()
-    };
-    let snapshot = |model: &str, files: &[&str]| under(model, "snapshots", files);
-    let absent = |model: &str, files: &[&str]| under(model, ".no_exist", files);
-    let unserved = [TEMPLATES[0], TEMPLATES[1], "config.json"];
-    let files = [
-        snapshot("org/json", &["tokenizer_config.json", "tokenizer.json"]),
-        absent("org/json", &unserved),
-        snapshot("org/tiktoken", &["tokenizer_config.json", "tiktoken.model"]),
-        absent("org/tiktoken", &unserved),
-        snapshot(
-            "org/pair",
-            &["tokenizer_config.json", "vocab.json", "merges.txt"],
-        ),
-        absent("org/pair", &unserved),
-        snapshot("org/tekken", &["tekken.json"]),
-        absent("org/tekken", &unserved),
-        snapshot("org/half-pair", &["tokenizer_config.json", "vocab.json"]),
-        absent("org/half-pair", &unserved),
-        snapshot("org/no-config", &["vocab.json", "merges.txt"]),
-        absent("org/no-config", &unserved),
-        snapshot(
-            "org/unsettled",
-            &["tokenizer_config.json", "tokenizer.json"],
-        ),
-        snapshot(
-            "org/both-templates",
-            &[
-                "tokenizer_config.json",
-                "tekken.json",
-                "chat_template.jinja",
-                "chat_template.json",
-                "config.json",
-            ],
-        ),
-        snapshot(
-            "org/jinja-template",
-            &[
-                "tokenizer_config.json",
-                "tekken.json",
-                "chat_template.jinja",
-            ],
-        ),
-        absent("org/jinja-template", &["chat_template.json", "config.json"]),
-        snapshot(
-            "org/json-template",
-            &["tokenizer_config.json", "tekken.json", "chat_template.json"],
-        ),
-        absent("org/json-template", &["chat_template.jinja", "config.json"]),
-        snapshot(
-            "org/one-template-unsettled",
-            &[
-                "tokenizer_config.json",
-                "tekken.json",
-                "chat_template.jinja",
-            ],
-        ),
-        absent("org/one-template-unsettled", &["config.json"]),
-        snapshot(
-            "org/config-unsettled",
-            &["tokenizer_config.json", "tokenizer.json"],
-        ),
-        absent("org/config-unsettled", &TEMPLATES),
-    ]
-    .concat();
-    let files: Vec<(&str, &str)> = files
-        .iter()
-        .map(|(path, contents)| (path.as_str(), contents.as_str()))
-        .collect();
-    let hub = tree(&files).unwrap();
-    for (model, found) in [
-        ("org/json", true),
-        ("org/tiktoken", true),
-        ("org/pair", true),
-        ("org/tekken", false),
-        ("org/half-pair", false),
-        ("org/no-config", false),
-        ("org/absent", false),
-        ("org/unsettled", false),
-        ("org/both-templates", true),
-        ("org/jinja-template", true),
-        ("org/json-template", true),
-        ("org/one-template-unsettled", false),
-        ("org/config-unsettled", false),
-    ] {
-        let snapshot = snapshot_under(hub.path(), model, revision);
-        assert_eq!(snapshot.is_some(), found, "{model}: {snapshot:?}");
-    }
 }
 
 #[test]
