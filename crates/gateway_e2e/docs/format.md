@@ -17,7 +17,7 @@ The [README](../README.md) shows a whole cell, and how to write and run one.
 | `workers[].ranks` | The worker's data-parallel ranks, 2 and up. Not supported yet. |
 | `workers[].provider` | `openai`: the worker is registered as an external provider. Not supported yet. |
 | `workers[].joins` | `at-start` or `later`: `later` starts and registers the worker at a `join` step. Unwritten, `at-start`. |
-| `controller.replicas` | The names of the controller's replicas, the first one leading at the start. One replica runs: the leader, a process of its own. A second is not supported yet. See [the controller bed](deployment.md). |
+| `controller.replicas` | The names of the controller's replicas, the first one leading at the start. One replica runs: the leader, a process of its own. A second is not supported yet. No worker bears a replica's name: a step that names a process reaches the replica of that name. See [the controller bed](deployment.md). |
 | `controller.copies` | `false`: the standbys copy nothing of the leader. Unwritten, they do. Not supported yet. |
 | `controller.dial` | The replica the gateways dial. Unwritten, the last one. Not supported yet. |
 | `gateways` | The gateways' names, each a process of its own. Unwritten, one gateway named `gateway`. No gateway or controller replica is named `each`. |
@@ -39,7 +39,7 @@ The harness reads the gateway's worker list with no credential, so such a gatewa
 
 ## The steps of `script`
 
-Each step is a map of one key: `send`, `wait`, `until`, `state_load`, `mark`, `join`, `leave`, `restart`, `replace`, `kill` or `spec`, or one of the keys of the last table of this section, which are not supported yet.
+Each step is a map of one key: `send`, `wait`, `until`, `state_load`, `mark`, `join`, `leave`, `restart`, `replace`, `kill`, `pause`, `resume` or `spec`, or one of the keys of the last table of this section, which are not supported yet.
 
 **`send`** sends requests.
 
@@ -96,7 +96,7 @@ A cell reads the refusals it expects with a send that is not open.
 **`wait`** pauses the script: `wait: { ms: 200 }`.
 
 **`until`** pauses the script until a condition holds, and fails the cell when it does not hold in time.
-The condition is one of `report_read`, a load report the gateway has read, and `metric`, a series of a program's metrics page.
+The condition is one of `report_read`, a load report the gateway has read, `metric`, a series of a program's metrics page, and `ready`, a gateway that answers ready.
 
 | Word | What it is | Unwritten |
 |---|---|---|
@@ -109,6 +109,7 @@ The condition is one of `report_read`, a load report the gateway has read, and `
 | `answered` | `{ of, count }`: how many requests of a load have their answer. Not supported yet. | |
 | `ended` | `{ of, count }`: how many requests of an open send have ended by themselves. Not supported yet. | |
 | `metric` | A series, written as an entry `metric` of `expect` is: `{ name: smg_policy_admission_held, labels: { admission: gate }, is: 8 }`. | Not asked |
+| `ready` | A gateway's name, or `each`: the gateway's `/readiness` answers 200. Under `each`, every gateway answers 200 in one round of reads. | Not asked |
 | `within_ms` | How long the script waits. | `10000` |
 
 A `report_read` of one worker names `running`, `waiting` or both, and is refused under `controller` or with more than one gateway.
@@ -129,7 +130,10 @@ A worker leaves once, and no later `until.report_read` may name it.
 
 **`restart`** ends a running worker process (or starts a killed one again) on the same ports, preserving its earlier received count and receipts: `restart: a`.
 If the worker is listed, the step waits until every gateway lists it as healthy (and ready over gRPC).
-Restarting a gateway or controller replica is not supported yet.
+On the controller replica, `restart: lead` ends its process where one still runs, frozen or not, and starts a new one on the same ports.
+The step waits until the new process answers ready, and no longer.
+The new process keeps nothing of the one before, and answers `Busy` until its worker list is proven: [the controller bed](deployment.md#a-controller-that-fails) says what a script waits for.
+Restarting a gateway is not supported yet.
 
 **`replace`** removes a listed worker, ends its process if running, starts a fresh process on the same ports, and registers it again, waiting until every gateway lists it as healthy under a new worker ID: `replace: a`.
 Its earlier received count and receipts are preserved.
@@ -137,7 +141,17 @@ Replacing a gateway or controller replica is not supported yet.
 
 **`kill`** ends a running worker process abruptly without removing it from the gateways, preserving its earlier received count and receipts: `kill: b`.
 A killed worker cannot take direct sends (`send.to`) or `state_load` until a later `restart` or `replace` starts it again.
-Killing a gateway, a controller replica, or `{ process, at }` at a lease point is not supported yet.
+On the controller replica, `kill: lead` ends its process abruptly, frozen or not: its gateways keep the worker list they had.
+Killing a gateway, or `{ process, at }` at a lease point, is not supported yet.
+
+**`pause`** freezes the controller replica's process, which keeps its state and its connections and answers nothing: `pause: lead`.
+The step ends once the process stands stopped.
+**`resume`** wakes it, and waits until it answers ready again: `resume: lead`.
+Freezing a worker or a gateway is not supported yet.
+
+A script ends with its controller running, since the rules read the controller's page then: a `restart` follows the last `kill`, and a `resume` or a `restart` the last `pause`.
+While the controller is killed or frozen, no `until` reads its page.
+Nor does a `join`, a `leave`, a `replace` or a worker's `restart` run then: no gateway learns of a worker's change until the controller runs.
 
 **`spec`** replaces the gateway's watched `spec.yaml` with another file of the cell's folder, and waits for the gateway to take or refuse it: `spec: { file: spec-2.yaml }`.
 `file` is a plain file name in the cell's folder (not `cell.yaml`), read when the cell loads, up to 128 KiB.
@@ -156,7 +170,6 @@ A header's `less_seconds_since` reads elapsed time from a mark that stands befor
 
 | Step | What it is |
 |---|---|
-| `pause`, `resume` | A process, by name, stopped and let go on. |
 | `health` | `{ worker, serving }`: the worker's health route answers as stated. |
 | `reports` | `{ worker, muted }`: whether the worker sends load reports. |
 | `load` | `{ as, rate }` and a send's `via`, `path`, `headers`, `prompt_tokens` and `body`: requests at `rate` a second, in the background. |
