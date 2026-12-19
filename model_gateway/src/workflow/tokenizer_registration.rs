@@ -1,10 +1,16 @@
 //! Startup, worker registration and API requests should use this workflow so validation,
 //! deduplication and caching agree.
 
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::{HashSet, VecDeque},
+    future::Future,
+    sync::{Arc, Once},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use dashmap::DashMap;
+use futures::stream::{FuturesUnordered, StreamExt};
 use llm_tokenizer::{
     cache::{CacheConfig, CachedTokenizer},
     chat_template::ChatTemplateLoadError,
@@ -18,6 +24,7 @@ use smg_worker::{
     identity::basic::{is_tls_policy_current, ConnectionMode, RuntimeType, Worker},
     worker::{EngineDial, WorkerStatus},
 };
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, error, info, warn};
 use wfaas::{
     BackoffStrategy, FailureAction, RetryPolicy, StepDefinition, StepExecutor, StepId, StepResult,
@@ -558,6 +565,82 @@ fn tokenizer_workers(registry: &WorkerRegistry, model_id: &str) -> Vec<Arc<dyn W
     ready
 }
 
+/// How long the latest download may take before the next worker is asked beside it.
+const HEDGE_DELAY: Duration = Duration::from_secs(15);
+
+/// Bundles in download or in hand at once for one tokenizer.
+const MAX_CONCURRENT_FETCHES: usize = 3;
+
+/// Returns what `parse` makes of the first bundle it accepts, or the first failure once every
+/// worker failed. The next worker is asked when the latest fails, or `HEDGE_DELAY` after it was
+/// asked, though never while a bundle is in hand. None is asked later than in sequence. Bundles
+/// are parsed one at a time, in arrival order. Only a parsed bundle ends a download early.
+async fn first_success<'a, W, B, T, F, P>(
+    model_id: &str,
+    workers: &'a [W],
+    fetch: impl Fn(&'a W) -> F,
+    parse: impl Fn(&'a W, B) -> P,
+) -> Result<T, String>
+where
+    F: Future<Output = Result<B, String>>,
+    P: Future<Output = Result<T, String>>,
+{
+    let mut fetching = FuturesUnordered::new();
+    // The bundles in hand: those that wait, in the order they arrived, and the one in parsing.
+    let mut arrived = VecDeque::new();
+    let mut parsing = FuturesUnordered::new();
+    let mut asked = 0;
+    // A failed job retains its error. Keep just the first failure to bound its size.
+    let mut first_failure = None;
+    // Set once the next worker may be asked as soon as no bundle is in hand and one more fits.
+    let mut due = true;
+    let hedge = tokio::time::sleep(HEDGE_DELAY);
+    tokio::pin!(hedge);
+    loop {
+        if parsing.is_empty() {
+            if let Some((ordinal, bundle)) = arrived.pop_front() {
+                let parse = parse(&workers[ordinal], bundle);
+                parsing.push(async move { (ordinal, parse.await) });
+            }
+        }
+        if due && parsing.is_empty() && fetching.len() < MAX_CONCURRENT_FETCHES {
+            if let Some(worker) = workers.get(asked) {
+                let (ordinal, fetch) = (asked, fetch(worker));
+                fetching.push(async move { (ordinal, fetch.await) });
+                asked += 1;
+                due = false;
+                hedge
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + HEDGE_DELAY);
+            }
+        }
+        let (ordinal, failure) = tokio::select! {
+            Some((ordinal, parsed)) = parsing.next() => match parsed {
+                Ok(value) => return Ok(value),
+                Err(failure) => (ordinal, failure),
+            },
+            Some((ordinal, fetched)) = fetching.next() => match fetched {
+                Ok(bundle) => {
+                    arrived.push_back((ordinal, bundle));
+                    continue;
+                }
+                Err(failure) => (ordinal, failure),
+            },
+            () = &mut hedge, if !due && asked < workers.len() => {
+                due = true;
+                continue;
+            }
+            else => return Err(first_failure.unwrap_or_default()),
+        };
+        due |= ordinal + 1 == asked;
+        if first_failure.is_none() {
+            first_failure = Some(failure);
+        } else {
+            debug!("Tokenizer fetch for model '{model_id}' failed on a further worker: {failure}");
+        }
+    }
+}
+
 async fn fetch_tokenizer_from_worker(
     app_context: &AppContext,
     tokenizer_id: &str,
@@ -572,60 +655,43 @@ async fn fetch_tokenizer_from_worker(
         ));
     }
 
-    // A failed job retains its error. Keep just the first failure to bound its size.
-    // For bundle installation errors, warn only on the first per fetch for the same reason.
-    let mut first_failure: Option<String> = None;
-    let mut load_warned = false;
-    let mut keep_first = |failure: String| {
-        if first_failure.is_none() {
-            first_failure = Some(failure);
-        } else {
-            debug!("Tokenizer fetch for model '{model_id}' failed on a further worker: {failure}");
-        }
-    };
-    let worker_count = workers.len();
-
-    for worker in workers {
-        let runtime = worker.metadata().spec.runtime_type;
-        info!(
-            "Fetching tokenizer from worker: {} (runtime: {})",
-            worker.redacted_url(),
-            runtime
-        );
-
-        let bundle = match fetch_bundle(worker.as_ref()).await {
-            Ok(bundle) => bundle,
-            Err(failure) => {
-                keep_first(failure);
-                continue;
-            }
-        };
-
-        match install_bundle(
-            app_context,
-            tokenizer_id,
-            model_id,
-            bundle,
-            chat_template_path,
-        )
-        .await
-        {
-            Ok(tokenizer) => return Ok(tokenizer),
-            Err(e) => {
+    let load_warned = &Once::new();
+    let fetched = first_success(
+        model_id,
+        &workers,
+        |worker| {
+            info!(
+                "Fetching tokenizer from worker: {} (runtime: {})",
+                worker.redacted_url(),
+                worker.metadata().spec.runtime_type
+            );
+            fetch_bundle(worker.as_ref())
+        },
+        |worker, bundle| async move {
+            install_bundle(
+                app_context,
+                tokenizer_id,
+                model_id,
+                bundle,
+                chat_template_path,
+            )
+            .await
+            .map_err(|e| {
+                let runtime = worker.metadata().spec.runtime_type;
                 let failure = format!("worker {} (runtime: {runtime}) {e}", worker.redacted_url());
-                if !load_warned {
-                    load_warned = true;
-                    warn!("Tokenizer fetch for model '{model_id}': {failure}");
-                }
-                keep_first(failure);
-            }
-        };
-    }
-
-    let first_failure = first_failure.unwrap_or_default();
-    Err(format!(
-        "Failed to fetch tokenizer for model '{model_id}' from {worker_count} ready or pending gRPC worker(s), first failure: {first_failure}"
-    ))
+                load_warned
+                    .call_once(|| warn!("Tokenizer fetch for model '{model_id}': {failure}"));
+                failure
+            })
+        },
+    )
+    .await;
+    fetched.map_err(|first_failure| {
+        format!(
+            "Failed to fetch tokenizer for model '{model_id}' from {} ready or pending gRPC worker(s), first failure: {first_failure}",
+            workers.len()
+        )
+    })
 }
 
 async fn fetch_bundle(worker: &dyn Worker) -> Result<StreamBundle, String> {
@@ -706,9 +772,10 @@ async fn install_bundle(
     Ok(tokenizer)
 }
 
-/// Propagate a panic to the caller so the engine ends the attempt without retrying.
+/// Propagate a panic to the caller so the engine ends the attempt without retrying. A job the
+/// pool has not begun when its caller is dropped never runs.
 async fn on_the_pool<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
-    tokio::task::spawn_blocking(work)
+    AbortOnDropHandle::new(tokio::task::spawn_blocking(work))
         .await
         .unwrap_or_else(|ended| std::panic::resume_unwind(ended.into_panic()))
 }
