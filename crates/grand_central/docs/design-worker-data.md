@@ -104,8 +104,11 @@ A decision reads a worker's routing state in one read: `Worker::routing_state()`
 ```rust
 // crates/worker/src/load/state.rs
 pub struct LoadSnapshot {
-    entries: HashMap<Arc<str>, LoadEntry>, // worker URL -> its last load report and when it was taken
-    kept: FxHashMap<Arc<str>, LoadEntry>,  // worker URL -> the last report of one whose load call fails
+    entries: PersistentMap<LoadEntry>, // worker URL -> live, retained or starting load reading
+    stream: u64,
+    sequence: u64,
+    delta_len: u8,
+    deltas: [ChangedKeys; DELTA_HISTORY],
 }
 pub type LoadReceiver = watch::Receiver<Arc<LoadSnapshot>>; // how a reader follows new snapshots
 ```

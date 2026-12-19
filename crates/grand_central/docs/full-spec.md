@@ -1,6 +1,7 @@
 # The full policy spec in one file
 
-**This page states the target design of the policy spec, which is not built yet; [What changed against the spec on main](#what-changed-against-the-spec-on-main) lists each difference.**
+**Main reads 158 of this target spec's 165 keys; [What changed against the spec on main](#what-changed-against-the-spec-on-main) lists each remaining difference.**
+**Unread on main: `has-capacity.limits`, `has-capacity.refusal`, `rate_limits[].tenants`, `queues[].limit_percent`, and the load-limit names `candidate.in_flight`, `request.prompt_tokens` and `request.max_output_tokens`.**
 
 The page shows every key of the target spec at once, as one annotated file.
 Each key is shown with its default, and a comment says what the key is for.
@@ -200,7 +201,7 @@ admissions:                        # at most 16
         max:
       size:                        # the most requests held over all queues; default the sum of the queues' sizes
       refusal:                     # how a request is answered that a full queue refuses, or that waited its queue's timeout_ms
-        status: 503                # the answer's status
+        status: 429                # the answer's status
         headers: {}                # headers added to the answer; Retry-After is computed
       queues:                      # required; 1 to 8; the queue of the higher priority goes first
         - priority:                # one priority value, and no two queues share one; unset = the top queue, one at most

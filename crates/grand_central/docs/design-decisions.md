@@ -648,7 +648,7 @@ Where classic decides by events over more than 32 workers with its gate off, it 
 | Option | Cost |
 |---|---|
 | (a) The engine reads the drawn workers and the named ones. | Over more than 32 workers the engine's pick can differ from classic's, by this decision. A decision made from a draw scores at most 48 workers, however long the list. How far the two picks differ in load on a real fleet is not measured. |
-| (b) The engine reads every worker, as classic's tree decision does. | The two read the same workers. A decision then reads one record for each worker, 512 at 512 workers, and that cost is not measured. |
+| (b) The engine reads every worker, as classic's tree decision does. | The two read the same workers. A decision then reads one record for each worker, 512 at 512 workers; the full-pass cells of [`grand-central-perf`](../../grand_central_perf/README.md) measure that cost. |
 
 **Decided: (a).**
 The engine's draw stays.

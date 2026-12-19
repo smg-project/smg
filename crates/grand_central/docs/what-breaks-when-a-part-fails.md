@@ -54,6 +54,7 @@ This table says what each section of this page means for such a gateway:
   Set `--grand-central-answer-wait-ms` to choose a wait from 1 to 50 ms.
 - With no answer in time, the gateway's own copy of Grand Central, its *own engine*, decides, over the worker list it follows.
 - The same happens while the gateway has no link to the controller.
+- A gateway is not ready until its first worker list arrives from the controller, so a gateway started during an outage adds no capacity.
 - It also happens where an answer gives only workers that the gateway cannot send to: ones its own [circuit breaker](#a-worker-fails) shuts out, or ones it does not know yet.
 - It decides under the spec the controller last sent it.
 - Before the first one arrives, it runs the spec that its own flags imply.
@@ -66,8 +67,8 @@ This table says what each section of this page means for such a gateway:
 - A spec can set rate limits: each allows a *budget* of requests or tokens, for each *tenant* (the caller that a request belongs to) or for all together.
 - A budget refills evenly, the whole amount in a minute.
 - For the requests it decides by itself, each gateway counts those limits by itself, and may hand out only its `share` of each budget.
-- `share` is a field of the spec's admission, `admissions.NAME.share`, and `auto` by default: in this build each gateway then hands out a whole budget.
-- So set it to one over the number of gateways: [Several gateways](rate-limit-tenants.md#several-gateways) has the rule.
+- `share` is a field of the spec's admission, `admissions.NAME.share`, and `auto` by default: under a controller each gateway divides each budget by the controller's count of gateways.
+- Before the first count arrives, or with no count from the controller, it assumes one gateway; set a number to fix the part: [Several gateways](rate-limit-tenants.md#several-gateways) has the rule.
 - An answer `Busy` means the same: decide this one yourself.
 - `smg_grand_central_decide_busy_total` counts the controller's `Busy` answers, and `smg_grand_central_decide_budget_outlasted_total` the decisions it dropped because too little time was left.
 - A controller that is down raises neither counter: its `/readiness` no longer answers 200.
