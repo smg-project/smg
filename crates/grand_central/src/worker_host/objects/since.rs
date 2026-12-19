@@ -1,6 +1,7 @@
 //! For the operator's health view, the holder keeps a word beside each object recording
 //! when this replica observed its status. Decisions never read it. Neither the store
-//! nor its journal keeps it.
+//! nor its journal keeps it. [`Since::follow`], [`Since::anew`] and `Since::of` state the
+//! dating rules.
 
 #[cfg(any(test, feature = "controller"))]
 use std::time::Duration;
