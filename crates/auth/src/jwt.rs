@@ -16,7 +16,8 @@ use tracing::{debug, warn};
 
 use crate::{
     config::{JwtConfig, Role},
-    jwks::{self, JwksError, JwksProvider},
+    error::JwtValidatorError,
+    jwks::{self, JwksProvider},
 };
 
 /// Default size for JTI cache (number of tokens to track)
@@ -30,42 +31,6 @@ const SUPPORTED_ALGORITHMS: [Algorithm; 5] = [
     Algorithm::ES256,
     Algorithm::ES384,
 ];
-
-#[derive(Debug, thiserror::Error)]
-pub enum JwtValidatorError {
-    #[error("Invalid token format")]
-    InvalidFormat,
-
-    #[error("Token header missing 'kid' claim")]
-    MissingKid,
-
-    #[error("Failed to get signing key: {0}")]
-    KeyError(#[from] JwksError),
-
-    #[error("Unsupported algorithm: {0:?}")]
-    UnsupportedAlgorithm(Algorithm),
-
-    #[error("Token validation failed: {0}")]
-    ValidationFailed(String),
-
-    #[error("Failed to decode token: {0}")]
-    DecodeFailed(#[from] jsonwebtoken::errors::Error),
-
-    #[error("Failed to extract role from claims")]
-    RoleExtractionFailed,
-
-    #[error("No role mapping found for: {0}")]
-    NoRoleMapping(String),
-
-    #[error("Algorithm mismatch: token uses {token_alg:?} but key requires {key_alg:?}")]
-    AlgorithmMismatch {
-        token_alg: Algorithm,
-        key_alg: Algorithm,
-    },
-
-    #[error("Token replay detected: JTI '{0}' has already been used")]
-    TokenReplay(String),
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct StandardClaims {
