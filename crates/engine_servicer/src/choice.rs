@@ -28,10 +28,9 @@ use tonic::Status;
 use crate::{
     load_tracker::ChoiceLoad,
     metrics::{complete_finish_reason, ChoiceMetrics},
-    requests::HeldTerminal,
     servicer::WireState,
     stop_match::StopMatcher,
-    stream::{poll_engine_item, Choice},
+    stream::{poll_engine_item, Choice, HeldTerminal},
 };
 
 /// A choice's engine stream: it yields proto responses and parks the engine's terminal
@@ -126,6 +125,13 @@ impl<S: Shape> Plain<S> {
             load,
             shape,
         }
+    }
+
+    fn poll_engine(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> ControlFlow<Poll<Option<<Self as Stream>::Item>>, vllm::GenerateResponse> {
+        poll_engine_item(&mut self.inner, &mut self.metrics, cx)
     }
 
     /// Feeds `item` to the metrics and the load tracker (with the engine-timed prefill, if the
@@ -278,7 +284,7 @@ impl<S: Shape> Stream for Plain<S> {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
         loop {
-            let item = match poll_engine_item(&mut this.inner, &mut this.metrics, cx) {
+            let item = match this.poll_engine(cx) {
                 ControlFlow::Continue(item) => item,
                 ControlFlow::Break(poll) => return poll,
             };
@@ -369,7 +375,7 @@ where
                 return Poll::Ready(Some(Ok(response)));
             }
             let choice = &mut this.choice;
-            let item = match poll_engine_item(&mut choice.inner, &mut choice.metrics, cx) {
+            let item = match choice.poll_engine(cx) {
                 ControlFlow::Continue(item) => item,
                 ControlFlow::Break(poll) => return poll,
             };
