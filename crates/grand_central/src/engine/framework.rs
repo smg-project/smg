@@ -1777,6 +1777,8 @@ pub struct Scratch {
     /// this scratch shed its request over, where it says one
     /// ([`Self::shed_over`]).
     shed_over: Option<ShedOver>,
+    /// The place of the decode the next pair decision keeps (`Self::keep_decode`).
+    kept_decode: Option<u32>,
 }
 
 /// The list a decision shed its request over, by the decision's own word
@@ -3028,6 +3030,13 @@ impl Scratch {
     pub(crate) fn turnless(&mut self, sides: [bool; 2]) {
         self.single.turnless = sides[0];
         self.decode.turnless = sides[1];
+    }
+
+    /// Says the decode the next pair decision keeps, by its place, and answers the one that stood.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn keep_decode(&mut self, place: Option<u32>) -> Option<u32> {
+        std::mem::replace(&mut self.kept_decode, place)
     }
 
     /// Whether the last decision of a pair made with this scratch kept a
