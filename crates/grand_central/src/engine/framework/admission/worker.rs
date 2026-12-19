@@ -337,6 +337,8 @@ struct PendingFree<'a> {
     pool: usize,
     deltas: [i32; BandEntries::LEVELS],
     any: bool,
+    /// Marks this recheck cleared, judged by the reopen mark: a pick that found one set wrote none.
+    cleared: u64,
 }
 
 impl<'a> PendingFree<'a> {
@@ -347,6 +349,7 @@ impl<'a> PendingFree<'a> {
             pool,
             deltas: [0; BandEntries::LEVELS],
             any: false,
+            cleared: 0,
         }
     }
 
@@ -671,16 +674,15 @@ impl Since {
                 break;
             }
             net_cleared = (net_cleared | step.cleared) & !step.added;
-            let mut recrossed = 0u64;
             if step.cleared != 0
                 && (self.load.on.past(&self.load.near) || self.load.in_flight_past_near())
             {
-                recrossed = self.crossed_with_pending(Some(&mut pending));
-                net_cleared &= !recrossed;
+                net_cleared &= !self.crossed_with_pending(Some(&mut pending));
             }
-            if recrossed == 0 && step.added == 0 {
+            if step.cleared == 0 && step.added == 0 {
                 break;
             }
+            pending.cleared = net_cleared;
         }
         let flushed = pending.flush();
         if flushed || net_cleared != 0 {
@@ -720,7 +722,7 @@ impl Since {
                 for level in 0..entries.levels() {
                     let (over, back) = rule.marks(entries, level, cap);
                     let bit = over_bit(at, level);
-                    let overloaded = if was & bit != 0 {
+                    let overloaded = if (was | pending.cleared) & bit != 0 {
                         !load_limits.is_back((over, back), held, added, 0.0)
                     } else {
                         load_limits.reaches(over, held, added)

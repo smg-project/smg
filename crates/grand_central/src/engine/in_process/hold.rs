@@ -1935,6 +1935,8 @@ pub(super) fn decode_kept(own: Loaded<'_, '_>, first: &Decision, lease: &Lease) 
 pub(super) fn decode_stands_again(own: Loaded<'_, '_>, key: Key) {
     if let Some(admitted) = own.document.spec.engine().admitted() {
         admitted.books_again(key);
+        // The part's own recheck may owe a wake, as a pick's may (`Booking::end`).
+        own.wake_owed(own.document);
     }
 }
 

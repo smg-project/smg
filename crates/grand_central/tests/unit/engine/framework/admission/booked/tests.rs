@@ -89,11 +89,13 @@ pub(crate) fn at_the_rejudge(step: impl FnOnce() + 'static) {
     super::super::tests::at_the_rejudge(step);
 }
 
-/// A request of no tokens comes off each member, as at its release but under no booking's lock:
-/// a host's case runs it inside another request's pick, which holds its own.
-pub(crate) fn released(admitted: &Admitted) {
+/// A request of no tokens comes off each member of `pool` that holds one, as at its release but
+/// under no booking's lock: a host's case runs it inside another request's pick, which holds its
+/// own.
+pub(crate) fn released(admitted: &Admitted, pool: usize) {
     for members in admitted.senders.load().values() {
-        for member in &**members {
+        let of_pool = members.iter().filter(|member| member.pool == pool);
+        for member in of_pool.filter(|member| member.load.on.read().0 > 0) {
             member.unpicked(Part::default(), 0, true);
         }
     }

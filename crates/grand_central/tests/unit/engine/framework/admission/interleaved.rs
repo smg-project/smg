@@ -269,12 +269,21 @@ fn a_recross_that_marks_its_worker_behind_a_release_judges_the_worker_again() {
     // The first pick's release clears the whole mark at two, and judges again by the test of
     // the bound: two is over the other bands' 1.5. Inside that judgment a fourth pick lands
     // ahead of the first rule's tally read and is released behind it.
-    let release = move || room.admitted.unbook(Key::Seed(4), FIRST);
+    let ran = Rc::new(Cell::new(false));
+    let released = Rc::clone(&ran);
     at_the_crossing(move || {
         assert!(room.pick(4, 0, Part::default()));
-        at_the_crossing(release);
+        let released = Rc::clone(&released);
+        at_the_crossing(move || {
+            room.admitted.unbook(Key::Seed(4), FIRST);
+            released.set(true);
+        });
     });
     room.admitted.unbook(Key::Seed(1), FIRST);
+    assert!(
+        ran.get(),
+        "the release judged again by the test of the bound"
+    );
     assert_eq!(
         member.load.on.read(),
         (2, 0, 0),
@@ -291,6 +300,44 @@ fn a_recross_that_marks_its_worker_behind_a_release_judges_the_worker_again() {
         "two requests of three, under the reopen mark of 2.4"
     );
     assert!(room.load_limits.open_at(0), "a reserved band has room");
+}
+
+#[test]
+fn a_clear_that_lands_behind_a_crossing_is_judged_again_by_the_reopen_mark() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 4.0, Some(&tally));
+    let (room, _) = leaked(vec![rule]);
+    let named = (room.ids[0], 0);
+    let member = room.admitted.member_of(&room.load_limits, 0, named);
+    let member = member.expect("a load limit counts the worker");
+    let mark = over_bit(0, 0);
+    for seed in 1..=4 {
+        assert!(room.pick(seed, 0, Part::default()));
+    }
+    room.admitted.unbook(Key::Seed(1), FIRST);
+    assert_ne!(member.load.over.load(SeqCst) & mark, 0, "marked at four");
+    // The second release reads two, the reopen mark, and computes a clear. Ahead of its exchange
+    // two picks raise the worker to four, where the mark is found set, and a release leaves three.
+    let ran = Rc::new(Cell::new(false));
+    let crossed = Rc::clone(&ran);
+    super::at_the_rejudge(move || {
+        assert!(room.pick(5, 0, Part::default()) && room.pick(6, 0, Part::default()));
+        room.admitted.unbook(Key::Seed(3), FIRST);
+        crossed.set(true);
+    });
+    room.admitted.unbook(Key::Seed(2), FIRST);
+    assert!(ran.get(), "the second release computed a clear");
+    assert_eq!(
+        member.load.on.read(),
+        (3, 0, 0),
+        "two, then four, then three"
+    );
+    assert_ne!(
+        member.load.over.load(SeqCst) & mark,
+        0,
+        "three requests of four, above the reopen mark of two"
+    );
+    assert!(!room.load_limits.open(), "the worker has no room");
 }
 
 #[test]
