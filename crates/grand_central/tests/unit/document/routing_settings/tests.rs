@@ -247,7 +247,8 @@ fn the_manual_policy_writes_the_bindings_session_rule() {
     );
 
     // One manual side of a pair: the same rule with that side named, covering it alone; the other
-    // side is placed by its own policy. The view lists the rule's header whichever side is manual.
+    // side is placed by its own policy, as the gateway's own routing places each side by its own.
+    // The view lists the rule's header whichever side is manual.
     let other = || Some(PolicySettings::RoundRobin);
     for (prefill, decode, presets, side) in [
         (None, other(), ("manual", "round_robin"), "prefill"),
@@ -276,7 +277,8 @@ fn the_manual_policy_writes_the_bindings_session_rule() {
 }
 
 /// Policies under which the sticky override lands as a session rule, each placing a single request
-/// by nothing its key hands it; the gateway's answers with it are recorded under the first two.
+/// by nothing its key hands it; the gateway's answers with the override are recorded under the
+/// first two.
 const PLACED: [&str; 7] = [
     "random",
     "power_of_two",
@@ -661,6 +663,10 @@ fn many_routers_keep_the_plan_they_had_where_three_sides_have_no_document() {
         assert!(checked.validate().is_err());
     }
 
+    // One kind of setting that falls back is held here: a main policy the controller's check
+    // refuses leaves the plan as it leaves the encode mode's. Two more have cases of their own: a
+    // value the document holds once for every side, as a block size, where the main policy names
+    // another than the pair's sides, and a main policy that reads a setting no document says.
     for (setting, settings) in [
         ("a main ring past the blocks a request carries", &unchecked),
         ("that ring behind one manual side of a pair", &manual_side),

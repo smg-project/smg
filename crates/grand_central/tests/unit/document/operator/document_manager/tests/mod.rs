@@ -636,7 +636,7 @@ fn an_invalid_document_is_rejected_whole_and_the_running_generation_stays() {
 }
 
 /// The bytes do not bound what a YAML document reads as: an alias reads as its anchor's value at
-/// each use. Each case is refused by what a size-bound document may build or read as, before built.
+/// each use. Each case is refused unbuilt, by what a size-bound document may build or read as.
 #[test]
 fn a_yaml_document_builds_no_more_than_the_size_bound_may() {
     let refused = |document: String, bound: &str| {
