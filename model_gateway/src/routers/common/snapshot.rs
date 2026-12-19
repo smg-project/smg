@@ -158,8 +158,12 @@ pub struct ModelWorkerSnapshot {
 
 impl ModelWorkerSnapshot {
     fn new(all: WorkerSnapshot) -> Self {
+        Self::from_routing(Arc::new(RoutingSnapshot::of(all)))
+    }
+
+    fn from_routing(routing: Arc<RoutingSnapshot>) -> Self {
         Self {
-            routing: Arc::new(RoutingSnapshot::of(all)),
+            routing,
             lent: std::array::from_fn(|_| OnceLock::new()),
             pd_pairs: std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new())),
             window_floors: std::array::from_fn(|_| OnceLock::new()),
@@ -422,7 +426,8 @@ impl ModelWorkerSnapshot {
             .get_or_init(|| {
                 let workers = Arc::clone(self.pool(pool));
                 let facts = stated_facts(&workers);
-                PublishedList::stating(workers, facts)
+                let summary = self.routing.pool_summary(pool).cloned();
+                PublishedList::stating_with_summary(workers, facts, summary)
             })
             .lent()
     }
@@ -450,6 +455,10 @@ impl Deref for ModelWorkerSnapshot {
 impl Generation for ModelWorkerSnapshot {
     fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
         Self::new(members)
+    }
+
+    fn again(&self) -> Self {
+        Self::from_routing(Arc::clone(&self.routing))
     }
 
     fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
@@ -487,6 +496,10 @@ pub(crate) trait WorkerRegistryExt {
     /// empty one.
     fn get_routing_snapshot(&self, model_id: &str) -> Arc<ModelWorkerSnapshot>;
 
+    /// Like [`Self::get_routing_snapshot`], consulting `model_index` only so a
+    /// pre-resolved request fails explicitly if its canonical model disappears.
+    fn get_canonical_routing_snapshot(&self, model_id: &str) -> Arc<ModelWorkerSnapshot>;
+
     /// The fleet list for dynamic filtering and readiness, already published
     /// even on the first read after a membership change.
     fn get_routing_workers(&self) -> Arc<[Arc<dyn Worker>]>;
@@ -516,6 +529,10 @@ impl WorkerRegistryExt for WorkerRegistry {
 
     fn get_routing_snapshot(&self, model_id: &str) -> Arc<ModelWorkerSnapshot> {
         self.generation(model_id)
+    }
+
+    fn get_canonical_routing_snapshot(&self, model_id: &str) -> Arc<ModelWorkerSnapshot> {
+        self.canonical_generation(model_id)
     }
 
     fn get_routing_workers(&self) -> Arc<[Arc<dyn Worker>]> {

@@ -15,7 +15,7 @@
 //! Use a quiet machine for timings. For instructions per decision, run Callgrind twice
 //! with one caller and `--upkeep-thread 0` to avoid allocator lock variation. Divide
 //! the instruction difference by the `--decisions` difference to cancel fixed setup
-//! and warm-up. For conversations, count by function as setup grows with the run.
+//! and warm-up. Conversations' setup grows with the run: state one `--prepared` in both.
 //! For fresh keys, both counts must exceed the list warm-up (see `measure`).
 //!
 //! For `--cold-kb N`, use one caller and Callgrind caches smaller than N KiB.
@@ -91,11 +91,11 @@ use parking_lot::{Condvar, Mutex};
 use smg_grand_central::{
     document::{
         AppliedSpec, Bounds, IndexKind, PolicySpec, ProfileNames, RulePlaced, ScoreSpec,
-        ShadowSpec, TenantSpec,
+        ShadowSpec, TenantSpec, MANUAL_SESSION_HEADER,
     },
     engine::{
-        Decided, FixedFacts, Identity, InProcess, InTheWay, LendsLists, Phase, Place, Plain,
-        PromptEntry, PublishedList, Request, RequestFacts, RequestMaker, TokenKey, WorkerId,
+        Decided, FixedFacts, Header, Identity, InProcess, InTheWay, LendsLists, Phase, Place,
+        Plain, PromptEntry, PublishedList, Request, RequestFacts, RequestMaker, TokenKey, WorkerId,
         WorkerLists,
     },
     policies::{
@@ -109,6 +109,7 @@ use smg_grand_central::{
 use smg_worker::{
     identity::basic::Worker,
     load::state::{one_rank_load, TestFeed},
+    runtime::PoolRoutingSummary,
     test_support::ready_worker,
     worker::{WorkerLoadResponse, WorkerStatus},
 };
@@ -434,11 +435,22 @@ const CELLS: &[Cell] = &[
         request: keyed,
         ..Cell::PLAIN
     },
+    Cell {
+        name: "consistent_hashing_by_header",
+        document: consistent_hashing_by_header,
+        request: keyed_with_header,
+        ..Cell::PLAIN
+    },
     // Of the two single-request cells using this preset, only the unkeyed one takes
     // `place`, which checks headers for a worker the request may name.
     Cell {
         name: "consistent_hashing_no_key",
         document: || preset("consistent_hashing"),
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "consistent_hashing_by_header_no_key",
+        document: consistent_hashing_by_header,
         ..Cell::PLAIN
     },
     // Encoders rotate. Prefill and decode each get their own list's column.
@@ -603,6 +615,12 @@ const CELLS: &[Cell] = &[
     Cell {
         name: "least_load",
         document: || preset("least_load"),
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "least_load_excluded",
+        document: || preset("least_load"),
+        request: excluded_quarter,
         ..Cell::PLAIN
     },
     Cell {
@@ -1273,6 +1291,22 @@ fn sized(name: &str) -> PolicySpec {
     document
 }
 
+/// The `consistent_hashing` preset behind a binding matching the presence of the
+/// session-key header. Both bindings use the same ring profile.
+fn consistent_hashing_by_header() -> PolicySpec {
+    let mut document = preset("consistent_hashing");
+    document.view.headers.push(MANUAL_SESSION_HEADER.to_owned());
+    let ring = document.profiles["consistent_hashing"].clone();
+    document.profiles.insert("session".to_owned(), ring);
+    let mut keyed = document.bindings[0].clone();
+    keyed.profile = Some("session".into());
+    keyed.matcher.header =
+        serde_json::from_str(&format!(r#"{{"name":"{MANUAL_SESSION_HEADER}"}}"#))
+            .expect("a header match");
+    document.bindings.insert(0, keyed);
+    document
+}
+
 /// No turn names the tenant. Unlike size and priority, a tenant match prevents
 /// the list from keeping model bindings, so each turn uses the full binding lookup.
 fn by_tenant(name: &str) -> PolicySpec {
@@ -1704,6 +1738,18 @@ fn retried(seed: u64) -> Request<'static> {
     request
 }
 
+fn excluded_quarter(seed: u64) -> Request<'static> {
+    let mut request = plain(seed);
+    if let Some(ListOrder(_, ids)) = RING.get() {
+        if !ids.is_empty() {
+            let count = (ids.len() / 4).max(1);
+            let start = seed as usize % (ids.len() - count + 1);
+            request.constraints.excluded = &ids[start..start + count];
+        }
+    }
+    request
+}
+
 fn stalled_half(seed: u64) -> Request<'static> {
     let mut request = plain(seed);
     if let Some(stalled) = STALLED.get() {
@@ -1789,6 +1835,19 @@ fn keyed(seed: u64) -> Request<'static> {
         request.facts.ring = Some(ring);
     }
     request.facts.ring_positions = std::slice::from_ref(&PLACES[key as usize]);
+    request
+}
+
+fn keyed_with_header(seed: u64) -> Request<'static> {
+    static HEADERS: OnceLock<[Header<'static>; 1]> = OnceLock::new();
+    let headers = HEADERS.get_or_init(|| {
+        let mut header = Header::default();
+        header.name = 0;
+        header.value = "session";
+        [header]
+    });
+    let mut request = keyed(seed);
+    request.facts.headers = headers;
     request
 }
 
@@ -2072,6 +2131,7 @@ fn run() -> Run {
             "--runtimes" => RUNTIMES.store(number() as u32, Ordering::Relaxed),
             "--overloaded" => run.overloaded = number() != 0,
             "--priority-header" => run.priority_header = Some(priority::Header::named(&value)),
+            "--prepared" => conversations::prepare(number()),
             "--priority-tenants" => {
                 let tenants = number();
                 assert!(tenants <= 65_536, "--priority-tenants: at most 65,536");
@@ -2265,12 +2325,20 @@ fn states_realtime(_: &InProcess) {
     REALTIME.store(2, Ordering::Relaxed);
 }
 
-/// Number runtimes from one to match the demand in `on_runtime`.
+/// Publish with the list's routing summary, as the gateway's snapshot does.
 fn published(workers: &Arc<[Arc<dyn Worker>]>) -> PublishedList {
+    published_with(workers, PoolRoutingSummary::from_workers(workers))
+}
+
+/// Number runtimes from one to match the demand in `on_runtime`.
+fn published_with(
+    workers: &Arc<[Arc<dyn Worker>]>,
+    summary: Option<Arc<PoolRoutingSummary>>,
+) -> PublishedList {
     let runtimes = RUNTIMES.load(Ordering::Relaxed);
     let sessions = REALTIME.load(Ordering::Relaxed);
     if runtimes == 0 && sessions == 0 {
-        return PublishedList::new(Arc::clone(workers));
+        return PublishedList::with_summary(Arc::clone(workers), summary);
     }
     let stated = |place: u32| {
         let mut facts = FixedFacts::default();
@@ -2281,7 +2349,7 @@ fn published(workers: &Arc<[Arc<dyn Worker>]>) -> PublishedList {
         facts
     };
     let facts = (0..workers.len() as u32).map(stated).collect();
-    PublishedList::stating(Arc::clone(workers), facts)
+    PublishedList::stating_with_summary(Arc::clone(workers), facts, summary)
 }
 
 struct Host {
@@ -2378,6 +2446,9 @@ fn warm_stack() {
 }
 
 fn main() {
+    // Main draws stream 0 and caller `c` stream `c + 1`, so two runs draw alike: the perf gate
+    // compares their allocator calls and instructions.
+    smg_grand_central::same_seeds_each_run(0);
     let run = run();
     admitted::fits(&run);
     waited::fits(&run);
@@ -2398,6 +2469,10 @@ fn main() {
     assert!(
         run.priority_tenants.is_none() || run.cell.single_request(),
         "--priority-tenants on a single request's cell alone"
+    );
+    assert!(
+        run.cell.caller.is_some() || !conversations::prepares(),
+        "--prepared on a conversation's cell alone"
     );
     if pair::runs(&run) || encode::runs(&run) {
         return;
@@ -2766,6 +2841,7 @@ fn measure(
     let cold = vec![1_u8; run.cold_kb * 1024];
     let wall = thread::scope(|scope| {
         let one_caller = |caller: u64| {
+            smg_grand_central::same_seeds_each_run(caller + 1);
             let seed = |turn: u64| mix(caller << 40 | turn);
             let (took, nanos, allocated) = match run.cell.caller {
                 Some(turns) => turns(host, &start, run.decisions, caller),

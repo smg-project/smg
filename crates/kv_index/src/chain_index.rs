@@ -53,11 +53,10 @@
 //! no read into the index per block.
 //!
 //! Memory: a chain's content and engine hashes sit in two arrays of 8-byte words shared by every
-//! worker holding the chain, each rounded up to a size class (`array_class`), the pair behind
-//! two header words where it fits one chunk, with about 12% slack: 16 bytes per distinct block
-//! when a run fills its class, about 23 at runs a dozen blocks long; plus a 64-byte run header,
-//! the coverage words and a child table per branching run, against the 16-byte lane-map slot
-//! each lane keeps per held block.
+//! worker holding the chain, each rounded up to a size class (`array_class`), behind one
+//! two-word header if the pair fits a chunk, else two (~12% slack): 16 bytes/block full, about
+//! 23 at runs a dozen blocks long; plus a 48-byte run header, the coverage words and a child
+//! table per branching run, against the 16-byte lane-map slot each lane keeps per held block.
 //! The arena takes whole 8 MiB chunks from the process allocator and keeps every chunk once
 //! taken: `arena_chunk_bytes` moves in chunk steps, `arena_bytes` with the blocks.
 //!
@@ -66,17 +65,16 @@
 //! than a chunk); it cannot grow, so it takes live children up to the three-quarters load and is
 //! rebuilt at its size once an eighth of it is tombstones: a run holds at most 196,608 children,
 //! and a probe for an absent one still ends at an empty slot. A run holds at most 815,559 blocks
-//! (a 917,504-word array; a pair too long for one chunk is laid as two arrays, each with its
-//! header). A store that would pass either cap, or meets the end of the arena or of the run
-//! slab, is declined from the block that would pass it: `ApplyError::ArenaCapReached` carries
-//! the leading blocks placed before it (held as any store's), and `cap_refusals` counts it. The
-//! engine keeps the rest; the index does not route by them.
+//! (a 917,504-word array). A store that would pass either cap, or meets the end of the arena or
+//! of the run slab, is declined from the block that would pass it: `ApplyError::ArenaCapReached`
+//! carries the leading blocks placed before it (held as any store's), and `cap_refusals` counts
+//! it. The engine keeps the rest; the index does not route by them.
 
 use std::{
     collections::BTreeSet,
     hash::{BuildHasher, RandomState},
     sync::{
-        atomic::{fence, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{fence, AtomicIsize, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         Arc, OnceLock,
     },
 };
@@ -1539,9 +1537,8 @@ impl ChainIndex {
                         return Walk::AtCap(0);
                     }
                     let head = remaining[0].content_hash.0;
-                    // Nothing is published before the pair and the run are taken: at the end of
-                    // the arena or the slab the store is declined as at a cap, with what it took
-                    // given back.
+                    // Nothing is published until pair and run are taken: at the end of the arena
+                    // or the slab the store is declined as at a cap, with what it took given back.
                     let Some((block, engine)) = self.arena.alloc_pair(
                         remaining.iter().map(|stored| stored.content_hash.0),
                         remaining.iter().map(|stored| stored.seq_hash.0),

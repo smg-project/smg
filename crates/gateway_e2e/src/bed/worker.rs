@@ -44,7 +44,6 @@ pub struct Worker {
     pub(super) place: WorkerPlace,
     /// Whether the worker is currently listed on the gateways.
     pub(super) listed: bool,
-    /// Whether the worker's process is running.
     pub(super) alive: bool,
     /// Generation requests counted before earlier stops of this worker.
     pub(super) prior_received: u64,
@@ -55,9 +54,13 @@ pub struct Worker {
 }
 
 impl Worker {
-    /// Whether the worker is currently listed on the gateways.
     pub(crate) fn is_listed(&self) -> bool {
         self.listed
+    }
+
+    /// The part of a request this worker serves.
+    pub(crate) fn role(&self) -> cell::Role {
+        self.place.spec.role()
     }
 
     /// Generation requests counted before the worker's current registration.
@@ -86,7 +89,12 @@ impl Bed {
         let dir = self.dir.clone();
         let mut started = Vec::with_capacity(places.len());
         for place in places {
-            let command = mock_worker(&self.paths.mock_worker, &place.spec, place.ports);
+            let command = mock_worker(
+                &self.paths.mock_worker,
+                &place.spec,
+                place.ports,
+                place.bootstrap_port,
+            );
             self.spawn(place.program(), command, &dir).await?;
             let (worker_port, admin_port) = place.ports;
             let scheme = scheme(&place.spec);
@@ -110,7 +118,8 @@ impl Bed {
         Ok(())
     }
 
-    /// Waits by `deadline` until `worker`'s admin API lists its listener and its HTTP health route answers.
+    /// Waits by `deadline` until `worker`'s admin API lists its listener and its HTTP health
+    /// route answers.
     pub(super) async fn wait_worker(&mut self, worker: &Worker, deadline: Instant) -> Result<()> {
         let client = self.client.clone();
         // A mock worker lists a listener only once it has bound the worker's port.
@@ -265,9 +274,14 @@ fn scheme(worker: &cell::Worker) -> &'static str {
 }
 
 /// The command of the mock worker `program` for a worker of a cell, on
-/// loopback, a port of its wire and an admin port: the harness's own words,
-/// then the worker's.
-pub(super) fn mock_worker(program: &Path, worker: &cell::Worker, ports: (u16, u16)) -> Command {
+/// loopback, a port of its wire, an admin port, and (for prefill) a bootstrap
+/// port: the harness's own words, then the worker's.
+pub(super) fn mock_worker(
+    program: &Path,
+    worker: &cell::Worker,
+    ports: (u16, u16),
+    bootstrap_port: Option<u16>,
+) -> Command {
     let port = ports.0.to_string();
     let mut command = Command::new(program);
     command.args(["--host", HOST]);
@@ -284,6 +298,12 @@ pub(super) fn mock_worker(program: &Path, worker: &cell::Worker, ports: (u16, u1
         ]);
     } else {
         command.args(["--http-base-port", &port, "--http-count", "1"]);
+    }
+    if worker.is_pair_side() {
+        command.args(["--worker-type", worker.role().as_str()]);
+    }
+    if let Some(bootstrap) = bootstrap_port {
+        command.args(["--bootstrap-base-port", &bootstrap.to_string()]);
     }
     command
         .args(["--admin-port", &ports.1.to_string()])

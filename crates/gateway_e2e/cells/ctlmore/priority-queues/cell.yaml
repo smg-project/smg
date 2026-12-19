@@ -1,0 +1,115 @@
+shows: Under a controller, of two requests held together the one in the higher queue takes the worker's next room, and the other waits out its queue's timeout and is refused with 429 policy_hold_timeout.
+
+not_under:
+  - file: not-under-swapped-values.yaml
+    why: With the two header values swapped, request 0 stands in the higher queue and takes the room.
+
+controller: { replicas: [lead] }
+
+gateway:
+  # The gateway takes the hold on a ticket of its own when the controller's
+  # answer takes longer than this wait (5 ms unwritten): the cell waits the
+  # most the flag allows.
+  args: [--grand-central-answer-wait-ms, "50"]
+
+workers:
+  # One decode pass every 250 ms: a request of N output tokens runs N passes.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Until the controller's load limit counts the worker: see the README
+  # (#11676). It names no band, so it goes in band 0, which no count of the
+  # cell reads.
+  - send:
+      as: prime
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  # 12 passes of 250 ms: `ahead` runs 3 seconds and fills the limit.
+  - send:
+      as: ahead
+      open: true
+      body: { model: mock-model, max_tokens: 12, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 1
+  # Request 0 asks band -100 and request 1 band 100. Both are held. Each
+  # runs 7 seconds once placed: the one placed first outlasts the other's 5
+  # seconds in its queue.
+  - send:
+      as: pair
+      count: 2
+      at_once: true
+      headers: { x-smg-priority: "${n}", x-request-id: "request-${n}" }
+      body: { model: mock-model, max_tokens: 28, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers: { of: prime, status: 200 }
+  - answers:
+      of: pair
+      status: { 200: 1, 429: 1 }
+  # The one placed is request 1, of band 100, though request 0 left with it.
+  - answers:
+      of: pair
+      only: 200
+      status: 200
+      worker: { a: 1 }
+      headers: { x-request-id: request-1 }
+  # Request 0 waited its 5 seconds out while request 1 ran.
+  - answers:
+      of: pair
+      only: 429
+      status: 429
+      code: policy_hold_timeout
+      headers: { x-request-id: request-0, retry-after: "1" }
+      took_ms: { min: 5000 }
+      ended_before: { of: pair, status: 200 }
+  - received: { a: 3 }
+  # The controller held both, and gave band 100 the turn.
+  - metric:
+      of: lead
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "100", result: held }
+      is: 1
+  - metric:
+      of: lead
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "-100", result: held }
+      is: 1
+  - metric:
+      of: lead
+      name: smg_policy_admission_tickets_total
+      labels: { admission: gate, band: "100", end: turn }
+      is: 1
+  # Band -100's ticket ended once, and by no turn. Its `end` label is not
+  # read: until #13275 is fixed a controller counts a wait that ran out at
+  # its gateway as `client`, where a gateway alone counts `waited`.
+  - metric:
+      of: lead
+      name: smg_policy_admission_tickets_total
+      labels: { admission: gate, band: "-100" }
+      is: 1
+  - metric:
+      of: lead
+      name: smg_policy_admission_tickets_total
+      labels: { admission: gate, band: "-100", end: turn }
+      is: 0
+  # Every placement is the controller's answer.
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: controller }
+      is: 3

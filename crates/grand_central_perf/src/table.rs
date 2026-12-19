@@ -78,6 +78,10 @@ pub struct Cell {
     /// The set the cell runs in: the whole run's, or the nightly set's alone.
     #[serde(default)]
     pub set: CellSet,
+    /// The smallest pool the cell's bench runs, where it refuses a smaller one.
+    pub smallest_size: Option<u32>,
+    /// The largest pool the cell's bench runs, where it refuses a larger one.
+    pub largest_size: Option<u32>,
 }
 
 /// The set a cell runs in (`set` in the table, `--set` on a run).
@@ -102,6 +106,21 @@ impl Cell {
                     .replace("{count}", &count.to_string())
             })
             .collect()
+    }
+
+    /// An error for the first of `sizes` outside the pools the cell's bench runs.
+    pub fn runs_at(&self, sizes: &[u32]) -> Result<()> {
+        for &size in sizes {
+            let least = self.smallest_size.filter(|&least| size < least);
+            let most = self.largest_size.filter(|&most| size > most);
+            let bound = match (least, most) {
+                (Some(least), _) => format!("{least} workers at the least"),
+                (_, Some(most)) => format!("{most} workers at the most"),
+                _ => continue,
+            };
+            bail!("cell {} runs at {bound}, not at {size}", self.name);
+        }
+        Ok(())
     }
 }
 
@@ -275,10 +294,10 @@ fn required_on_head<'a>(
 }
 
 impl Table {
-    /// The table of a text, checked: an unknown key, a pool size that stands twice, a
-    /// cell of an unknown program, a line that names a place holder otherwise than once
-    /// or a switch twice, or a control that names no other cell is an error, never a
-    /// cell skipped.
+    /// The table of a text, checked: an unknown key, a pool size that stands twice or
+    /// that a cell does not run at, a cell of an unknown program, a line that names a
+    /// place holder otherwise than once or a switch twice, or a control that names no
+    /// other cell is an error, never a cell skipped.
     pub fn parse(text: &str) -> Result<Self> {
         let table: Self = toml::from_str(text).map_err(|err| anyhow!("not a cell table: {err}"))?;
         table.check()?;
@@ -471,6 +490,7 @@ impl Table {
             if let Some(counts) = cell.counts {
                 ordered(&format!("cell {name:?}: counts"), counts)?;
             }
+            cell.runs_at(&self.sizes)?;
             if let Some(control) = &cell.control {
                 if control == name || self.cell(control).is_none() {
                     bail!("cell {name:?}: its control {control:?} is no other cell");

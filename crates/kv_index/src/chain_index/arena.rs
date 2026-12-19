@@ -53,16 +53,16 @@ pub(super) fn slots_for(needed: usize) -> usize {
 }
 
 /// Append-only storage of 64-bit words in fixed chunks with free lists per size class. Holds
-/// hash arrays (`used | capacity << 32`, `refs`, then the hashes; `pair.rs` for a run's two)
-/// and child tables (`slots | used << 32`, `live`, then `(head hash, run id | generation << 32)`
-/// slots). An allocation never crosses a chunk, so any array is one slice.
+/// hash arrays (`used | capacity << 32`, `refs`, then the hashes) and child tables
+/// (`slots | used << 32`, `live`, then `(head hash, run id | generation << 32)` slots). An
+/// allocation never crosses a chunk, so any array is one slice.
 pub(super) struct WordArena {
     pub(super) dir: Box<[OnceLock<Box<[AtomicU64]>>]>,
     pub(super) next: AtomicU64,
     /// Words one allocation may take (a chunk); a larger table or array is refused, which the grow
     /// paths ask first (`largest_table_slots`, `array_fits`). Tests lower it to reach the caps.
     pub(super) cap_words: usize,
-    /// Freed arrays by class, then freed pairs (`free_pairs`) by the class of their two arrays.
+    /// Single-array free lists `[..ARRAY_CLASSES]`, pair lists `[ARRAY_CLASSES..]` (`pair.rs`).
     pub(super) free_arrays: Vec<SegQueue<u32>>,
     pub(super) free_tables: Vec<SegQueue<u32>>,
     pub(super) free_partials: Vec<SegQueue<u32>>,
@@ -245,7 +245,7 @@ impl WordArena {
         unpack(self.array_header(data).load(Ordering::Relaxed)).1 as usize
     }
 
-    /// One more run shares this array, and the engine array of its pair with it.
+    /// One more run shares this array (and its pair's engine array).
     pub(super) fn array_retain(&self, data: u32) {
         self.word(data - 1).fetch_add(1, Ordering::Relaxed);
     }

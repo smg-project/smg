@@ -270,6 +270,7 @@ impl<'a> WorkerSelector<'a> {
                     function: "WorkerSelector::select_worker",
                     mode: "Regular",
                     pools,
+                    canonical: false,
                 },
                 req.model_id,
                 candidates.len(),

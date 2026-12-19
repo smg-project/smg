@@ -28,7 +28,7 @@
 
 use tokio_postgres::GenericClient;
 
-use crate::{common::describe_error, schema::SchemaConfig};
+use crate::{core::describe_error, schema::SchemaConfig};
 
 /// A single forward-only schema migration. `up` is a function, not a SQL string, so it can use
 /// [`SchemaConfig`] for table and column names; it returns a `Vec<String>` for migrations that

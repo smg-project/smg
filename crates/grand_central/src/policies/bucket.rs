@@ -13,13 +13,11 @@
 //! ([`Lifecycle::on_decision_issued`]), and a first dispatch on another worker books them there too
 //! ([`Lifecycle::on_dispatched`]). A booking leaves the window once older than `adjust_interval_s`.
 //! No timer runs: at each interval of the decision's clock ([`RequestFacts::now_micros`]) the
-//! ranges are cut again so each carries an equal share of the window's tokens, where a worker's
-//! share moved by more than a factor of two since the last cut or the listing changed.
+//! ranges may be cut again to carry an equal share of the window's tokens (`Pool::cut`).
 //!
 //! The listing follows the view: an unlisted survivor joins at its first decision with the view's
-//! other rows, and a changed listing splits [`SPAN`] evenly until the next cut. A removed worker's
-//! range goes to the range below; a replaced handle keeps its predecessor's place; a worker that
-//! left a model keeps its place there (`Pool::keep_place`). A pruned worker is fenced for a while
+//! other rows (`Pool::list`). A feed event removes a worker, renames its handle or keeps its place
+//! (`Pool::remove`, `Pool::rename`, `Pool::keep_place`). A pruned worker is fenced for a while
 //! ([`RETIRED_WORKER_TTL`](crate::stages::retired_workers::RETIRED_WORKER_TTL)): a decision over a
 //! view from before its leave lists and seats it nowhere and places the others. All of it is soft
 //! state, learned again within one window by a new process or a newly applied spec's scorer.
@@ -51,11 +49,7 @@ use crate::{
     tracking::lease::{EventKind, EventSet, Lease, Membership, Side},
 };
 
-/// How the `bucket` policy is composed: its filters, its scorers and its
-/// picker.
 pub(crate) fn profile() -> ProfileSpec {
-    // Prefill by request size: the range's owner, or the least booked survivor when the balance
-    // rule spills, at the stage's defaults; any other phase is the picker's draw.
     ProfileSpec {
         filter: standard_filters(),
         score: vec!["bucket".into()],
@@ -89,10 +83,8 @@ const KEEPS: u8 = 1 << 1;
 /// kept places by its view.
 const SETTLES: u8 = 1 << 2;
 
-/// The size the policy places and books a request by: the count of its
-/// token ids, and where it states none the length of its text in
-/// characters. The classic `bucket` sizes a request so
-/// (`model_gateway/src/policies/bucket.rs:106-110`).
+/// A request's size: its token-id count, else its text length in characters. The classic `bucket`
+/// sizes a request so (the `char_count` match in `model_gateway/src/policies/bucket.rs`).
 const fn sized_by(tokens: u32, chars: u32) -> u32 {
     if tokens == 0 {
         chars
@@ -101,21 +93,18 @@ const fn sized_by(tokens: u32, chars: u32) -> u32 {
     }
 }
 
-/// The absolute part of the balance rule, in booked tokens, when the
-/// document names none.
+/// The absolute part of the balance rule, in booked tokens, when the document names none.
 pub(crate) const DEFAULT_ABS_THRESHOLD: u32 = 64;
 
 /// The relative part of the balance rule when the document names none.
 pub(crate) const DEFAULT_REL_THRESHOLD: f32 = 1.5;
 
-/// The bookings' window and the cut's cadence, in seconds, when the document
-/// names none.
+/// The window's length and the cut's cadence, in seconds, when the document names none.
 pub(crate) const DEFAULT_ADJUST_INTERVAL_S: u32 = 5;
 
 /// The bucket scorer: the owner of the request's size first and every other survivor at zero, or
-/// the least booked survivor first when the balance rule spills. See the module's notes for the
-/// partition and its window. Of a row it reads the id and the position alone: its loads are its own
-/// bookings, never counts a worker object holds
+/// the least booked survivor first when the balance rule spills. Of a row it reads the id and the
+/// position alone: its loads are its own bookings, never counts a worker object holds
 /// ([`Engine::rows_stand_under`](crate::engine::framework::Engine)).
 ///
 /// # Invariants
@@ -144,8 +133,7 @@ pub struct Bucket {
     /// Whether `listed` lists a worker. A booking at an issue reads it first, so a stage that lists
     /// nobody (as under a profile that places no prefill) books nothing.
     lists: AtomicBool,
-    /// One writer of `listed` at a time. It is taken under a partition's
-    /// guard and takes none itself.
+    /// One writer of `listed` at a time.
     relisting: Mutex<()>,
     /// Workers pruned a moment ago, fenced from a listing by a view older than that. One serves the
     /// stage: the feed names an id, not its pool, and a partition made after a leave must see it.
@@ -158,7 +146,6 @@ pub struct Bucket {
 /// One model's partition behind its guard, shared with the workers' index.
 type Partition = Arc<Mutex<Pool>>;
 
-/// The partitions kept for models that list nobody.
 #[derive(Debug, Default)]
 struct Emptied {
     /// The last stamp given.
@@ -168,8 +155,6 @@ struct Emptied {
     kept: VecDeque<KeptEmptied>,
 }
 
-/// A partition kept for a model that lists nobody, by the model's name and
-/// the stamp of its emptying.
 #[derive(Debug)]
 struct KeptEmptied {
     model: Box<str>,
@@ -333,10 +318,9 @@ impl Bucket {
         });
     }
 
-    /// Retire a partition that never listed a worker, under its guard, which the caller holds as
-    /// `pool`: mark it as one that left ([`Pool::leave_if_empty`]) and take it out of the table
-    /// ([`Self::forget`]). One that lists a worker, or is kept for its model's next worker
-    /// ([`Self::keep_emptied`]), stays.
+    /// Take a partition that never listed a worker out of the table, marking it as one that left
+    /// ([`Pool::leave_if_empty`]). `pool` is its own, held by the caller's guard. One that lists a
+    /// worker, or is kept for its model's next worker ([`Self::keep_emptied`]), stays.
     fn retire_if_empty(&self, model: &str, partition: &Partition, pool: &mut Pool) {
         if pool.leave_if_empty() {
             self.forget(model, partition);
@@ -374,11 +358,9 @@ impl Bucket {
         }
     }
 
-    /// Retire the partition that left the kept ones for the cap, where it
-    /// still bears the stamp of that emptying: it is marked as one that
-    /// left and taken out of the table. One that listed a worker before
-    /// this step took its guard bears that stamp no longer and stays. The
-    /// caller holds no partition's guard.
+    /// Retire the partition the cap pushed out of the kept ones, where it still bears the stamp of
+    /// that emptying: mark it as one that left and take it out of the table. One that listed a
+    /// worker since bears that stamp no longer and stays. The caller holds no partition's guard.
     fn retire_emptied(&self, over: &KeptEmptied) {
         let mut pool = over.partition.lock();
         if pool.leave_if_stamped(over.stamp) {
@@ -412,9 +394,7 @@ impl Bucket {
         for id in pool.booked_workers() {
             listed.entry(id).or_default().push(Arc::clone(partition));
         }
-        // The word stands true around an index that lists a worker: set
-        // ahead of its store, cleared behind the store of one that lists
-        // nobody.
+        // See the type's invariants for the order of `lists`.
         let lists = !listed.is_empty();
         if lists {
             self.lists.store(true, atomic::Ordering::SeqCst);
@@ -447,20 +427,16 @@ impl Pool {
         }
     }
 
-    /// The workers of the listing: those a row can take in the order they
-    /// were listed, then those a place is kept for.
     fn workers(&self) -> impl Iterator<Item = WorkerId> + '_ {
         self.members.iter().map(|member| member.id)
     }
 
-    /// How many members a row can take: the listing's, but for those a
-    /// place is kept for, which stand behind them.
+    /// How many members a row can take: all but those a place is kept for, which stand behind.
     fn shown(&self) -> usize {
         self.members.len().saturating_sub(self.away.len())
     }
 
-    /// The workers a booking may land on: the listing's, but for those a
-    /// place is kept for.
+    /// The workers a booking may land on: the first `shown()` members.
     fn booked_workers(&self) -> impl Iterator<Item = WorkerId> + '_ {
         self.members
             .iter()
@@ -468,18 +444,15 @@ impl Pool {
             .map(|member| member.id)
     }
 
-    /// The worker a member is.
     fn worker(&self, member: usize) -> Option<WorkerId> {
         self.members.get(member).map(|member| member.id)
     }
 
-    /// Whether `member` is one a place is kept for.
     fn is_away(&self, member: usize) -> bool {
         member >= self.shown()
     }
 
-    /// Whether a booking may land on a worker here: the partition lists a
-    /// worker that has not left the model.
+    /// Whether a booking may land on a worker here: the partition lists one that has not left.
     fn lists_somebody(&self) -> bool {
         self.members.len() > self.away.len()
     }
@@ -558,16 +531,13 @@ impl Pool {
         self.state == 0
     }
 
-    /// Whether the partition left the table. The decision that still holds
-    /// it takes the model's next one.
     fn has_left(&self) -> bool {
         self.state & LEFT != 0
     }
 
-    /// Mark the partition as one that left the table, where it never
-    /// listed a worker. Whether it did: its caller takes it out of the
-    /// table under the same guard ([`Bucket::retire_if_empty`]). One kept
-    /// for its model's next worker stays.
+    /// Mark the partition as one that left the table, where it never listed a worker; returns
+    /// whether it did. The caller takes it out of the table under the same guard
+    /// ([`Bucket::retire_if_empty`]). One kept for its model's next worker stays.
     fn leave_if_empty(&mut self) -> bool {
         let empty = self.members.is_empty() && self.emptied == 0;
         if empty {
@@ -576,25 +546,20 @@ impl Pool {
         empty
     }
 
-    /// The window keeps what it holds and gives back the room it grew to.
     fn shrink_window(&mut self) {
         self.window.shrink_to_fit();
     }
 
-    /// Take `stamp`, the stamp of the emptying that left the partition
-    /// listing nobody: the table's newest, which the table raised for it
-    /// and keeps the partition by ([`Bucket::keep_emptied`]). No emptying
-    /// is stamped zero, which says that the partition bears no stamp.
+    /// Record `stamp`, the table's newest, as the stamp of the emptying that left the partition
+    /// listing nobody ([`Bucket::keep_emptied`]). Zero means the partition bears no stamp.
     fn stamp_emptying(&mut self, stamp: u64) {
         debug_assert!(stamp != 0, "zero says that it bears no stamp");
         self.emptied = stamp;
     }
 
-    /// Mark the partition as one that left the table, where it still bears
-    /// `stamp`, the stamp of the emptying it was kept by. Whether it does:
-    /// its caller takes it out of the table under the same guard
-    /// ([`Bucket::retire_emptied`]). One that listed a worker since bears
-    /// that stamp no longer and stays.
+    /// Mark the partition as one that left the table, where it still bears `stamp`, the stamp of
+    /// the emptying it was kept by; returns whether it did. The caller takes it out of the table
+    /// under the same guard ([`Bucket::retire_emptied`]). One that listed a worker since stays.
     fn leave_if_stamped(&mut self, stamp: u64) -> bool {
         let same = self.emptied == stamp;
         if same {
@@ -603,9 +568,8 @@ impl Pool {
         same
     }
 
-    /// The partition lists a worker again: the stamp of its emptying goes.
-    /// The stamp it bore, where it bore one: the table drops its entry among
-    /// the kept ones by it ([`Bucket::listed_again`]).
+    /// The partition lists a worker again: clear its emptying stamp and return the one it bore, if
+    /// any, so the table can drop its kept entry ([`Bucket::listed_again`]).
     fn drop_emptying_stamp(&mut self) -> Option<u64> {
         let stamp = mem::take(&mut self.emptied);
         (stamp != 0).then_some(stamp)
@@ -624,8 +588,7 @@ impl Pool {
             return false;
         }
         let place = self.place_of(member);
-        // The kept places stand in the listing's order, and so do their
-        // members.
+        // The kept places, and so their members, stand in the listing's order.
         let rank = self.away.partition_point(|&kept| kept < place);
         self.away.insert(rank, place);
         self.move_member(member, self.shown() + rank);
@@ -664,11 +627,10 @@ impl Pool {
         }
     }
 
-    /// Write the ranges a size is looked up in again, from the ranges and
-    /// the kept places: a kept place's range joins the range below it, and
-    /// the one above where none stands below, as a removed worker's does
-    /// ([`Self::remove`]). So a size of a kept place goes to the seated
-    /// owner below, else above, and a kept place costs no lookup a step.
+    /// Write `open`, the ranges a size is looked up in, again from the ranges and the kept places:
+    /// a kept place's range joins the range below it, or the one above where none stands below, as
+    /// a removed worker's does ([`Self::remove`]). So a size of a kept place goes to the seated
+    /// owner below, else above, and costs no extra lookup step.
     fn open_ranges(&mut self) {
         let shown = self.shown() as u32;
         self.open.clear();
@@ -688,9 +650,8 @@ impl Pool {
         }
     }
 
-    /// A worker joined somewhere: where the partition keeps a place, its
-    /// next decision settles the kept places by its view
-    /// ([`Self::settle`]).
+    /// A worker joined somewhere: where the partition keeps a place, its next decision settles the
+    /// kept places by its view ([`Self::settle`]).
     fn join_came(&mut self) {
         if !self.away.is_empty() {
             self.state |= SETTLES;
@@ -769,8 +730,7 @@ impl Pool {
         by_id.get(&id).copied()
     }
 
-    /// Write every member's place under its id again, after the places
-    /// moved.
+    /// Write every member's place under its id again, after the places moved.
     fn place_members(&mut self) {
         self.by_id.clear();
         for (at, member) in self.members.iter().enumerate() {
@@ -908,9 +868,8 @@ impl Pool {
                     seat: 0,
                 });
                 if !self.away.is_empty() {
-                    // The row is the listing's last, and it stands behind
-                    // the members a row can take, ahead of the workers a
-                    // place is kept for.
+                    // The row is the listing's last: it stands behind the members a row can take,
+                    // ahead of the workers a place is kept for.
                     self.move_member(self.members.len() - 1, self.shown() - 1);
                 }
             }
@@ -1012,11 +971,9 @@ impl Pool {
         true
     }
 
-    /// Move the window's bookings of `from`'s member, and their tokens,
-    /// onto `to`'s: one worker's load, under the handle that stays. Each
-    /// booking then ages off that handle. `from`'s member keeps its count
-    /// of the load: the caller removes the member next, and the count with
-    /// it.
+    /// Move the window's bookings of `from`'s member, and their tokens, onto `to`'s: one worker's
+    /// load, under the handle that stays. Each booking then ages off that handle. `from`'s member
+    /// keeps its count: the caller removes the member next, and the count with it.
     fn rebook(&mut self, from: WorkerId, to: WorkerId) {
         let (Some(&from), Some(&to)) = (self.by_id.get(&from), self.by_id.get(&to)) else {
             return;
@@ -1083,8 +1040,7 @@ impl Pool {
                 break;
             }
             let left = u64::from(oldest.tokens);
-            // A booking whose worker left names no member: `NONE` is past
-            // every index.
+            // A booking whose worker left names no member: `NONE` is past every index.
             if let Some(member) = self.members.get_mut(oldest.member as usize) {
                 member.load = member.load.saturating_sub(left);
             }
@@ -1148,8 +1104,7 @@ impl Pool {
         });
         self.ranges.clear();
         let mut lower = 0u32;
-        // The listing's order: a kept place takes its share where its
-        // worker was listed.
+        // The listing's order: a kept place takes its share where its worker was listed.
         let order = Self::in_order(&self.away, workers);
         for (place, member) in (0..workers).zip(order) {
             if place + 1 == workers {
@@ -1183,11 +1138,10 @@ impl Pool {
         self.open_ranges();
     }
 
-    /// The member a size goes to among the seated: the owner of the size's
-    /// range, else the nearest seated owner below it in the partition, else
-    /// the nearest above; by its position in `members`. The lookup is over
-    /// the open ranges, where a kept place's sizes stand under the range
-    /// that serves them.
+    /// The member a size goes to among the seated, by its position in `members`: the owner of the
+    /// size's range, else the nearest seated owner below it in the partition, else the nearest
+    /// above. The lookup is over `open`, where a kept place's sizes stand under the range that
+    /// serves them.
     fn owner(&self, tokens: u32) -> Option<usize> {
         let at = self
             .open
@@ -1218,8 +1172,6 @@ impl Lifecycle for Bucket {
     /// partition that lists it, at the lease's instant: a decode-side lease
     /// names its pair's decode, any other the target itself.
     fn on_decision_issued(&self, lease: &Lease, decision: &Decision) {
-        // Every issue of the engine is told to the stage. One that lists
-        // nobody returns ahead of the index's read.
         if !self.lists.load(atomic::Ordering::SeqCst) {
             return;
         }
@@ -1268,7 +1220,6 @@ impl Lifecycle for Bucket {
             (Side::Decode, Some(pair)) => (pair.decode_position, pair.decode_id),
             _ => (target.position, target.id),
         };
-        // Another target of the worker the issue booked.
         if id == lease.booked {
             return;
         }
@@ -1341,11 +1292,9 @@ impl Lifecycle for Bucket {
             Membership::Relabelled(_) | Membership::Resized(_) | Membership::Left { .. } => {}
         }
         for (model, partition) in self.partitions.load().iter() {
-            // The partition that leaves the kept ones for the cap, where the
-            // word emptied this one.
+            // The entry the cap pushes out of the kept ones, where the word emptied this partition.
             let over = {
                 let mut pool = partition.lock();
-                // Whether the word changed this partition's listing.
                 let changed = match *change {
                     Membership::Removed(id) => pool.remove(id),
                     Membership::Replaced { old, new } => pool.rename(old, new),
@@ -1371,9 +1320,8 @@ impl Lifecycle for Bucket {
                     Membership::Left { id, models } => {
                         models.iter().any(|left| **left == **model) && pool.keep_place(id)
                     }
-                    // A worker joins from a view of its pool: the feed names
-                    // an id and not the pool it serves. Its word settles the
-                    // places this partition keeps, at its next decision.
+                    // A worker joins from a view of its pool: the feed names an id, not a pool. Its
+                    // word settles the places this partition keeps, at its next decision.
                     Membership::Added(_) => {
                         pool.join_came();
                         false
@@ -1381,9 +1329,8 @@ impl Lifecycle for Bucket {
                     Membership::Relabelled(_) | Membership::Resized(_) => false,
                 };
                 if changed {
-                    // The index follows a listing that changed, under its
-                    // guard. A model whose last worker left keeps its
-                    // partition for its next one.
+                    // The index follows a changed listing, under the guard; a model whose last
+                    // worker left keeps its partition.
                     self.relist(partition, &pool);
                     self.keep_emptied(model, partition, &mut pool)
                 } else {
@@ -1515,9 +1462,8 @@ impl Scorer for Bucket {
             pool.cut_if_due(facts.now_micros, self.interval_micros);
             let spills = loads.most - loads.least > self.abs_threshold
                 && loads.most as f64 > f64::from(self.rel_threshold) * loads.least as f64;
-            // The lead by the place among the survivors of the row that
-            // took its member: the lightest member's where the loads
-            // spill, else the owner's of the request's size.
+            // The lead's place among the survivors: the lightest member's where the loads spill,
+            // else the owner's of the request's size.
             let leads = if spills {
                 Some(loads.lightest)
             } else {
@@ -1528,8 +1474,6 @@ impl Scorer for Bucket {
                 return TieBand::NORMALIZED;
             };
             if !loads.twice {
-                // Each worker stands in one row: the lead's is the row
-                // that took its member.
                 if let Some(score) = out.get_mut(at) {
                     *score = 1.0;
                 }

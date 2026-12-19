@@ -257,7 +257,7 @@ Rows written ready stand as they are for the next decision that writes them read
 A draw, the one held prefill of a decode decided again and a decode its host counts the request on leave no rows standing.
 The load report comes from the load snapshot, a kept report included (decision 12), and is as old as its sample.
 A snapshot's reports are converted once for a list and cached.
-Until the list holds them, a record written alone takes its report by one read of the snapshot, which looks among the kept reports too where it holds no entry of the worker: a drawn worker's, a worker's that a routing key names, and the held prefill's of a decode decided again.
+Until the list holds them, a record written alone takes its report by one read of the snapshot, which gives a kept report too: a drawn worker's, a worker's that a routing key names, and the held prefill's of a decode decided again.
 A record's `report_age_ms` is its report's age at the decision: a plugin's view shows it, and a stage of a host's own reads its row whole.
 The stock stages read the sample's instant, so a decision of `InProcess` under the stock stage table stamps no age on a row it takes from the list's reported rows.
 A table that holds a stage of a host's own or a plugin keeps the stamp, and so do a caller's own write (`PoolRecords::write`) and a record looked up alone.
@@ -273,6 +273,8 @@ A `bucket` profile on an encode side is held to a read with it.
 A scorer on a side the decision does not run, or under another binding, costs it no read.
 A stage that reads a count of a session's requests holds every binding of its document.
 The first decision behind a change of any published state asks each worker of its lists once, and a host's admission reads its workers as it did.
+A list its host published with its routing summary (`PublishedList::with_summary` or `PublishedList::stating_with_summary`) asks no worker: that decision reads the summary once.
+The summary must be the one built over that list's workers: a build with debug assertions checks its length, and no build checks more.
 
 An encode request that states several items is read from the worker objects all the same where an encoder of its list hands a prepared input on.
 The spread takes the encoders by their count of requests under every profile, and a record written ready states no count.
@@ -655,6 +657,7 @@ Only a session key can use `session_key_keeps_overloaded_owner`.
    A list with a worker that publishes a veto or no state keeps the read of each.
 
    A rule of that share asks the list whether it rests: one load where no published state moved, and one question of every worker behind a state that did.
+   Behind a state that moved, a list published with its routing summary reads the summary once and asks no worker.
    From that share on the question costs a request less than the reads it saves.
    A rule that takes fewer asks the list nothing and reads its own workers, as before.
    It takes no answer another decision left either: the look costs every such request, and it pays only where an answer stands.

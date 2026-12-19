@@ -2200,6 +2200,20 @@ fn slab_chunk_bytes(words: usize) -> usize {
         + size_of::<OnceLock<Box<[AtomicU64]>>>()
 }
 
+/// A run's header is its fields with no padding, 48 bytes: the first chunk of the slab, at one
+/// coverage word a run, is 1,024 slots of 56 bytes and its 24-byte cell.
+#[test]
+fn a_run_header_is_48_bytes() {
+    assert_eq!(size_of::<Run>(), 48);
+    let index = ChainIndex::new();
+    let worker = index.intern_worker("w0").expect("id");
+    let mut map = ChainBlockMap::default();
+    index
+        .apply_stored(worker, &blocks_of(&[content(43, 0)]), None, &mut map)
+        .expect("stored");
+    assert_eq!(index.stats().slab_bytes, 1024 * 56 + 24);
+}
+
 /// A fleet that fits the first coverage word holds one word a run, however high the index's
 /// ceiling of workers is.
 #[test]

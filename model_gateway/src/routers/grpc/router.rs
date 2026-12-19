@@ -26,11 +26,9 @@ use uuid::Uuid;
 use super::{
     common::{
         responses::{
-            background,
-            handlers::cancel_response_impl,
-            streaming::build_sse_response_from_stream,
-            utils::{refuse_tools_without_a_direct_caller, validate_worker_availability},
-            BackgroundResponses, BackgroundStream, ResponsesContext,
+            background, handlers::cancel_response_impl, streaming::build_sse_response_from_stream,
+            utils::refuse_tools_without_a_direct_caller, BackgroundResponses, BackgroundStream,
+            ResponsesContext,
         },
         stages::{
             context_length_exceeded, helpers::resolve_request_id_stamp, smallest_context_length,
@@ -444,20 +442,19 @@ impl GrpcRouter {
             );
         };
 
+        let canonical_model_id =
+            canonicalize_responses_request(&self.worker_registry, &mut body, model_id);
+        let model_id = canonical_model_id.as_ref();
+
         // 0. Fast worker validation (fail-fast before expensive operations)
-        if let Some(error_response) = validate_worker_availability(&self.worker_registry, model_id)
-        {
-            return error_response;
+        if !self.worker_registry.contains_canonical_model(model_id) {
+            return error::model_not_found(model_id);
         }
         // A tool only code may call has no caller on this router, which runs
         // no programmatic tool calls.
         if let Some(error_response) = refuse_tools_without_a_direct_caller(body.tools.as_deref()) {
             return error_response;
         }
-
-        let canonical_model_id =
-            canonicalize_responses_request(&self.worker_registry, &mut body, model_id);
-        let model_id = canonical_model_id.as_ref();
 
         // `background: true` answers the queued object at once and runs the
         // work behind the response id; with the mode switched off such a
