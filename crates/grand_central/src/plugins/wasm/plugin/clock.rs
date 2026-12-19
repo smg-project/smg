@@ -5,7 +5,8 @@ use wasmtime::{Trap, UpdateDeadline};
 use super::super::bindings::Watch;
 use crate::plugins::shared::breaker::{Latency, Recorded};
 
-/// One fuel unit per operator, and per byte for bulk memory copies, fills and initializations.
+/// Most operators cost one fuel unit; bulk memory copies, fills and initializations also cost
+/// fuel per byte.
 /// Ticks catch work that fuel underprices and CPU time spent in host calls.
 pub(super) const EPOCH_TICK_MICROS: u64 = 1_000;
 

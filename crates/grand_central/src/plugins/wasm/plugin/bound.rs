@@ -484,7 +484,8 @@ impl PluginBinding {
             if let Some(resource) = open.resource.take() {
                 let mut guard = plugin.slot().borrow_mut();
                 // A resource whose store went with a fault (another binding's close of this
-                // decision may have rebuilt the slot) has nothing to drop: the handle is refused.
+                // decision may have rebuilt the slot) has nothing to drop: a rebuilt instance
+                // would refuse the handle.
                 let same_store = guard
                     .as_ref()
                     .is_some_and(|i| i.generation == open.generation);

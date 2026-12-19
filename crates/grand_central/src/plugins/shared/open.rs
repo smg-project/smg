@@ -212,7 +212,8 @@ impl<S: DecisionScope> Drop for HalfOpen<'_, S> {
 
 /// One part per plugin and thread, kept alongside the plugin's time. It identifies decisions by
 /// number alone, so its numbers must come from the same [`OpenDecisions`]. Match each
-/// [`Budget::open`]. After a failure, later opens of that decision bypass it, both sides of a pair.
+/// [`Budget::open`] for this plugin. After the plugin fails, later opens of that decision
+/// bypass it on both sides of a pair.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Part {
     number: u64,
