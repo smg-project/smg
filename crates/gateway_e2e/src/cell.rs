@@ -914,10 +914,6 @@ impl Cell {
                     );
                     if answers.attempts.is_some() {
                         self.check_receipt_ids(of, "attempts", &at)?;
-                    } else if self.workers.iter().any(|worker| {
-                        worker.role() == Role::Prefill && answers.worker.contains_key(&worker.name)
-                    }) {
-                        self.check_receipt_ids(of, "worker", &at)?;
                     } else if answers.in_turn == Some(Some(true))
                         && self.workers.iter().any(Worker::is_pair_side)
                     {

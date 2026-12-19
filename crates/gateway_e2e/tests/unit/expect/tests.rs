@@ -492,10 +492,10 @@ fn a_pairs_prefill_worker_is_counted_for_the_answers_whose_requests_it_received(
         )
     };
     let (p1, p2): (&[&str], &[&str]) = (&["p1"], &["p2"]);
-    let off = |worker: &str, count: u64, want: u64| {
+    let off = |worker: &str, count: u64, want: u64, tally: &str| {
         format!(
             "`burst`: `{worker}` received the request of {count} of the 4 answers, where the \
-             cell expects {want}"
+             cell expects {want} (by prefill worker: {tally})"
         )
     };
     let both = "worker: { p1: 2, p2: 2, d1: 2, d2: 2 }";
@@ -503,9 +503,10 @@ fn a_pairs_prefill_worker_is_counted_for_the_answers_whose_requests_it_received(
     assert_eq!(found(PAIR, &shared, both), Vec::<String>::new());
     // One prefill worker receives every request, and the decode workers share the answers.
     let alone = [(p1, "d1"), (p1, "d2"), (p1, "d1"), (p1, "d2")];
+    let all_p1 = "p1 4, p2 0, none 0";
     assert_eq!(
         found(PAIR, &alone, both),
-        [off("p1", 4, 2), off("p2", 0, 2)]
+        [off("p1", 4, 2, all_p1), off("p2", 0, 2, all_p1)]
     );
     // A request counts once for each prefill worker that received it, however often.
     let retried = [
@@ -518,7 +519,7 @@ fn a_pairs_prefill_worker_is_counted_for_the_answers_whose_requests_it_received(
     assert_eq!(held, Vec::<String>::new());
     assert_eq!(
         found(PAIR, &retried, "worker: { p2: 0 }"),
-        [off("p2", 1, 0)]
+        [off("p2", 1, 0, "p1 3, p2 1, none 1")]
     );
     // A decode worker is counted by the answers that name it, whatever the receipts
     // say, and `one_worker` reads the decode workers alone.
@@ -531,6 +532,102 @@ fn a_pairs_prefill_worker_is_counted_for_the_answers_whose_requests_it_received(
         found(single, &shared, "worker: { p1: 2 }"),
         ["`burst`: `p1` served 0 of the 4 answers, where the cell expects 2 (by worker: d1 2, d2 2)"]
     );
+}
+
+#[test]
+fn an_answer_that_names_a_prefill_worker_is_read_by_its_header_alone() {
+    use crate::receipts::Receipts;
+
+    // A route that takes one worker of a pair, as `/v1/messages/count_tokens`: each
+    // answer names the prefill worker that gave it, and the workers file no receipt.
+    let found = |named: &[&str], id: Option<&str>, rule: &str| {
+        let mut receipts = Receipts::default();
+        let burst = (0..)
+            .zip(named)
+            .map(|(number, worker)| Answer {
+                id: receipts.issue("burst", number, None, false, id, None),
+                ..answer(404, Some(*worker), 2)
+            })
+            .collect();
+        receipts.ingest([]);
+        findings_among(
+            PAIR,
+            &Seen {
+                receipts,
+                ..seen_of(burst)
+            },
+            &format!("  - answers: {{ of: burst, status: 404, {rule} }}"),
+        )
+    };
+    assert_eq!(
+        found(&["p1", "p1"], None, "worker: { p1: 0 }"),
+        [
+            "`burst`: `p1` received the request of 2 of the 2 answers, where the cell expects 0 \
+          (by prefill worker: p1 2, p2 0, none 0)"
+        ]
+    );
+    let held = "worker: { p1: 2, p2: 1, d1: 0 }, in_turn: true";
+    assert_eq!(found(&["p1", "p2", "p1"], None, held), Vec::<String>::new());
+    // The answers' own order is the prefill workers' turns, in one finding.
+    assert_eq!(
+        found(&["p1", "p1", "p2"], None, "in_turn: true"),
+        ["`burst`: the workers did not serve in turn from answer 2"]
+    );
+    // No receipt is read, so the requests may share an ID.
+    let both = "worker: { p1: 1, p2: 1 }, in_turn: true";
+    assert_eq!(
+        found(&["p1", "p2"], Some("same"), both),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_prefill_receipt_that_matches_no_request_leaves_a_pairs_prefill_side_unread() {
+    use crate::receipts::{Receipt, Receipts};
+
+    // One request, the worker its answer names, and the workers that filed a receipt
+    // with no ID a request carries.
+    let found = |rule: &str, named: &str, received: &[&str]| {
+        let mut receipts = Receipts::default();
+        let id = receipts.issue("burst", 0, None, false, None, None);
+        let records = (1..).zip(received).map(|(arrived, worker)| Receipt {
+            worker: (*worker).to_string(),
+            role: None,
+            seq: arrived,
+            arrived_unix_ns: arrived,
+            request_id: String::new(),
+            x_request_id: None,
+        });
+        receipts.ingest(records);
+        let burst = vec![Answer {
+            id,
+            ..answer(200, Some(named), 2)
+        }];
+        findings_among(
+            PAIR,
+            &Seen {
+                receipts,
+                ..seen_of(burst)
+            },
+            &format!("  - answers: {{ of: burst, status: 200, {rule} }}"),
+        )
+    };
+    let unread = |word: &str| {
+        vec![format!(
+            "`burst`: a receipt of `p1` matches no one request (x-request-id None, id \"\"), \
+             so `{word}` cannot tell the prefill receipts apart"
+        )]
+    };
+    // p1 received the request, and nothing ties its receipt to it.
+    let lost = ["p1", "d1"];
+    assert_eq!(found("worker: { p1: 0 }", "d1", &lost), unread("worker"));
+    assert_eq!(found("worker: { p2: 0 }", "d1", &lost), unread("worker"));
+    assert_eq!(found("in_turn: true", "d1", &lost), unread("in_turn"));
+    // A decode worker's receipt is no prefill worker's, and an answer that names a
+    // prefill worker reads none.
+    let none = Vec::<String>::new();
+    assert_eq!(found("worker: { p1: 0 }", "d1", &["d1"]), none);
+    assert_eq!(found("worker: { p1: 1 }", "p1", &lost), none);
 }
 
 #[test]

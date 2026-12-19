@@ -278,10 +278,11 @@ fn end_times(target: &EndOrder, seen: &Seen) -> Result<Vec<Option<Duration>>, St
     }
 }
 
-/// A pair's prefill side, read from each request's receipts: `worker` counts a
-/// prefill worker for the answers whose request it received, and `in_turn: true`
-/// holds the prefill workers to their turns, which a request with no prefill
-/// receipt, or more than one, breaks. An ambiguous request ID leaves both unread.
+/// A pair's prefill side. An answer that names a prefill worker is that worker's
+/// alone, by a route that takes one worker; any other answer is of the prefill
+/// workers in its receipts. `worker` counts by these, and `in_turn: true` holds
+/// their turns, which a request of no prefill receipt, or of several, breaks.
+/// An ID or a prefill receipt of no one request leaves both unread.
 fn prefill_side(
     of: &str,
     want: &Answers,
@@ -301,8 +302,9 @@ fn prefill_side(
         None if in_turn => "in_turn",
         None => return,
     };
+    let named = |answer: &Answer| prefill.get(answer.worker.as_deref()?).copied();
     for (index, answer) in got.iter().enumerate() {
-        if let Some(why) = receipts.ambiguity(&answer.id) {
+        if let (None, Some(why)) = (named(answer), receipts.ambiguity(&answer.id)) {
             findings.push(format!(
                 "`{of}`: answer {} has an ambiguous request id, so `{word}` cannot tell its \
                  prefill receipts apart (id `{}`: {why})",
@@ -312,23 +314,39 @@ fn prefill_side(
             return;
         }
     }
+    let by_receipt = got.iter().any(|answer| named(answer).is_none());
+    for lost in &receipts.unmatched {
+        if by_receipt && prefill.contains(lost.worker.as_str()) {
+            findings.push(format!(
+                "`{of}`: a receipt of `{}` matches no one request (x-request-id {:?}, id {:?}), \
+                 so `{word}` cannot tell the prefill receipts apart",
+                lost.worker, lost.x_request_id, lost.request_id
+            ));
+            return;
+        }
+    }
     let received = |answer: &Answer| {
         let mut by = receipts.workers_of(&answer.id);
         by.retain(|worker| prefill.contains(worker));
-        by
+        named(answer).map_or(by, |name| vec![name])
     };
+    let by_answer: Vec<Vec<&str>> = got.iter().map(&received).collect();
+    let share = |name: &str| by_answer.iter().filter(|by| by.contains(&name)).count();
     for (worker, bound) in counted {
-        let by = |answer: &&Answer| received(answer).contains(&worker.as_str());
-        let count = got.iter().filter(by).count() as u64;
+        let count = share(worker) as u64;
         if !bound.holds(count) {
+            let none = by_answer.iter().filter(|by| by.is_empty()).count();
+            let each = prefill.iter().map(|name| format!("{name} {}", share(name)));
+            let parts = each.chain([format!("none {none}")]).collect::<Vec<_>>();
             findings.push(format!(
                 "`{of}`: `{worker}` received the request of {count} of the {} answers, where \
-                 the cell expects {bound}",
-                got.len()
+                 the cell expects {bound} (by prefill worker: {})",
+                got.len(),
+                parts.join(", ")
             ));
         }
     }
-    if !in_turn {
+    if !in_turn || !by_receipt {
         return;
     }
     let served: Vec<Option<&str>> = got

@@ -211,8 +211,10 @@ For a pair that is the decode worker: `one_worker` and `in_turn: false` read the
 A request counts once for a prefill worker, however often that worker received it.
 `in_turn: true` holds of each side of a pair: the decode workers by that header, and the prefill workers by each request's receipts, in the order sent.
 A request with no prefill receipt, or more than one, even two from the same worker, breaks the prefill workers' turns at its own place.
-Those receipts are matched by request ID: a prefill worker's count and `in_turn: true` on a pair are refused for the request IDs that `attempts` refuses, and fail where a request's ID turns out ambiguous in the run.
-An answer that names none, as a refusal the gateway gives itself, counts for no worker.
+Those receipts are matched by request ID: `in_turn: true` on a pair is refused for the request IDs that `attempts` refuses.
+It and a prefill worker's count fail in the run where a receipt cannot be tied to one request: a request's ID turns out ambiguous, or a prefill worker's receipt matches no one request.
+An answer that names a prefill worker comes from a route that takes one worker and no pair, as `/v1/messages/count_tokens` does: `worker` and `in_turn` read it by that header alone, and read no receipt of it.
+An answer that names none, as a refusal the gateway gives itself, counts for no worker but a prefill worker that received its request.
 A request that got no answer at all fails the cell.
 
 **`received`** holds each worker's own count of the requests the gateway sent it: `received: { idle: 20, busy: 0 }`.

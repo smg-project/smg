@@ -2287,7 +2287,7 @@ expect:
 }
 
 #[test]
-fn a_pairs_prefill_count_and_in_turn_hold_request_ids_to_the_rules_of_attempts() {
+fn in_turn_on_a_pair_holds_request_ids_to_the_rules_of_attempts() {
     let pair = "
 shows: A pair whose prefill turns are read from each request's receipts.
 workers:
@@ -2310,14 +2310,10 @@ expect:
         refusal(&pair.replace("in_turn: true", "in_turn: true, attempts: 2")),
         format!("{shared}, so `attempts` cannot tell their requests apart")
     );
-    for counted in ["worker: { p1: 1 }", "worker: { p1: 1 }, in_turn: true"] {
-        assert_eq!(
-            refusal(&pair.replace("in_turn: true", counted)),
-            format!("{shared}, so `worker` cannot tell their requests apart")
-        );
-    }
-    // Without either, as for a decode worker's count, or with single workers, no receipt is read.
-    parse(&pair.replace("in_turn: true", "worker: { d1: 1 }")).unwrap();
+    // A prefill worker's count is held to its request IDs in the run alone: only the
+    // run tells a route that takes one worker, whose answers read no receipt.
+    parse(&pair.replace("in_turn: true", "worker: { p1: 1 }")).unwrap();
+    // Without `in_turn: true`, or with single workers, no receipt is read.
     parse(&pair.replace(", in_turn: true", "")).unwrap();
     parse(
         &pair
