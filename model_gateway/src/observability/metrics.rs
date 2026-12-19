@@ -194,7 +194,9 @@ mod handles {
 
     /// `smg_worker_selection_total` handles by static labels, then model. Profile names come
     /// from the spec: a thread keeps at most [`MAX_KEPT_PER_MAP`] label sets, and drops them
-    /// all where it meets a new one behind a later spec.
+    /// all where it meets a new one behind a later spec. A thread whose first count under a new
+    /// name lands between the apply and the bump of [`SPECS_APPLIED`] drops the retired names one
+    /// spec late.
     #[derive(Default)]
     pub(super) struct SelectionCache {
         by_labels: ByLabels<SelectionLabels, Counter>,

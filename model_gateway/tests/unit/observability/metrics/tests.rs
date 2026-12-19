@@ -2286,36 +2286,79 @@ fn a_selection_counted_behind_a_reload_lands_in_its_profiles_series() {
     assert_eq!(kept, [1; 2], "each reload dropped the handle kept before");
 }
 
-/// A thread keeps the handles of no more label sets than the cap, whatever number of profiles it
-/// counts under, and a selection past the cap is counted all the same.
+/// A reload drops no handle of labels the thread already holds.
 #[test]
-fn a_thread_keeps_the_handles_of_no_more_label_sets_than_the_cap() {
-    let model = "m_handles_capped";
-    let profiles = handles::MAX_KEPT_PER_MAP + 5;
-    let specs = || handles::SPECS_APPLIED.load(Ordering::Relaxed);
-    let (mut kept, mut undisturbed) = (0, false);
-    let rendered = render_with_recorder(|| {
+fn a_reload_leaves_a_thread_the_handles_of_labels_it_holds() {
+    let selected = |model| {
+        Metrics::record_worker_selection(
+            metrics_labels::WORKER_REGULAR,
+            metrics_labels::CONNECTION_HTTP,
+            model,
+            "held_profile",
+        );
+    };
+    let mut kept = 0;
+    render_with_recorder(|| {
         handles::force_on_this_thread(Some(true));
-        let before = specs();
-        for at in 0..profiles {
-            let profile: &'static str = Box::leak(format!("capped_profile_{at}").into_boxed_str());
-            Metrics::record_worker_selection(
-                metrics_labels::WORKER_REGULAR,
-                metrics_labels::CONNECTION_HTTP,
-                model,
-                profile,
-            );
-        }
+        selected("m_held_a");
+        selected("m_held_b");
+        Metrics::policy_spec_applied();
+        selected("m_held_a");
         kept = selection_handles();
-        undisturbed = before == specs();
         handles::reset();
     });
-    // A spec that another test put in force meanwhile emptied the cache on the way.
-    if undisturbed {
-        assert_eq!(kept, handles::MAX_KEPT_PER_MAP);
-    } else {
-        assert!(kept <= handles::MAX_KEPT_PER_MAP, "{kept} handles kept");
+    assert_eq!(kept, 2);
+}
+
+/// A thread keeps the handles of no more label sets than the cap (one model a set here) and
+/// counts a selection past it all the same; a later spec empties the full cache ahead of the
+/// room check. Runs in a process of its own: another test's spec would empty the cache midway.
+#[test]
+fn a_thread_keeps_the_handles_of_no_more_label_sets_than_the_cap() {
+    use std::{env, process::Command};
+
+    const NAME: &str = "observability::metrics::tests::\
+                        a_thread_keeps_the_handles_of_no_more_label_sets_than_the_cap";
+    const ALONE: &str = "SMG_GATEWAY_SELECTION_CAP_ALONE";
+
+    if env::var_os(ALONE).is_none() {
+        let child = Command::new(env::current_exe().expect("this test binary"))
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(ALONE, "1")
+            .output()
+            .expect("the case's own process");
+        let mut said = String::from_utf8_lossy(&child.stdout).into_owned();
+        said.push_str(&String::from_utf8_lossy(&child.stderr));
+        assert!(
+            child.status.success() && said.contains("1 passed"),
+            "{said}"
+        );
+        return;
     }
+    let model = "m_handles_capped";
+    let profiles = handles::MAX_KEPT_PER_MAP + 5;
+    let selected = |profile: &'static str| {
+        Metrics::record_worker_selection(
+            metrics_labels::WORKER_REGULAR,
+            metrics_labels::CONNECTION_HTTP,
+            model,
+            profile,
+        );
+    };
+    let (mut kept, mut left) = (0, 0);
+    let rendered = render_with_recorder(|| {
+        handles::force_on_this_thread(Some(true));
+        for at in 0..profiles {
+            selected(Box::leak(format!("capped_profile_{at}").into_boxed_str()));
+        }
+        kept = selection_handles();
+        Metrics::policy_spec_applied();
+        selected("capped_profile_next");
+        left = selection_handles();
+        handles::reset();
+    });
+    assert_eq!(kept, handles::MAX_KEPT_PER_MAP);
+    assert_eq!(left, 1, "the handles left behind a later spec");
     for at in 0..profiles {
         let expected = selections_line(model, &format!("capped_profile_{at}"), 1);
         assert!(
