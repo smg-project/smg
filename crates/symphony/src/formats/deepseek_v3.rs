@@ -717,4 +717,58 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn auto_triggers_only_on_the_blocks_opener() {
+        let tool = Tool {
+            tool_type: "function".to_string(),
+            function: Function {
+                name: "get_weather".to_string(),
+                description: None,
+                parameters: Some(
+                    value!({"type": "object", "properties": {"city": {"type": "string"}}}),
+                ),
+                strict: None,
+                extra: Default::default(),
+            },
+        };
+        for (reasoning_open, one_call, start) in [
+            (false, false, GrammarStart::Unknown),
+            (true, false, GrammarStart::Unknown),
+            (false, true, GrammarStart::AfterReasoning),
+            (true, true, GrammarStart::AfterReasoning),
+        ] {
+            let auto = deepseek_v3()
+                .grammar_for(
+                    std::slice::from_ref(&tool),
+                    Options {
+                        at_least_one: false,
+                        reasoning_open,
+                        thought_closed: false,
+                        one_call,
+                        start,
+                    },
+                )
+                .expect("a tag")
+                .payload();
+            let triggered = if reasoning_open && start == GrammarStart::Unknown {
+                assert_eq!(auto["format"]["type"], "sequence");
+                &auto["format"]["elements"][1]
+            } else {
+                &auto["format"]
+            };
+            assert_eq!(triggered["at_least_one"], false);
+            assert_eq!(
+                triggered["stop_after_first"],
+                if one_call {
+                    value!(true)
+                } else {
+                    serde_json::Value::Null
+                }
+            );
+            assert_eq!(triggered["triggers"], value!(["<｜tool▁calls▁begin｜>"]));
+            assert_eq!(triggered["tags"].as_array().map(Vec::len), Some(1));
+            assert_eq!(triggered["tags"][0]["begin"], "<｜tool▁calls▁begin｜>");
+        }
+    }
 }
