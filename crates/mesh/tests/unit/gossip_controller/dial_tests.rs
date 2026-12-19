@@ -19,8 +19,8 @@ use super::{
 /// A watch's ready pod `name` at `address`, written as the rule lets it.
 fn ready_pod(state: &RwLock<BTreeMap<String, NodeState>>, name: &str, address: &str) -> bool {
     let address = address.to_string();
-    let pod = crate::service::Write::Ready { name, address };
-    crate::service::write_member(&mut state.write(), "self", pod).is_some()
+    let pod = crate::membership::Write::Ready { name, address };
+    crate::membership::write_member(&mut state.write(), "self", pod).is_some()
 }
 
 /// This node's own entry without its marks of what it saw of pods, which

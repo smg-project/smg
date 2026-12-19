@@ -1279,8 +1279,20 @@ impl TokenTree {
             },
         }
 
+        // The digest of a default page. Its count is known at compile time,
+        // so it runs as straight-line code; any other page size keeps the
+        // counted loop, and both give the same key. Out of line on purpose:
+        // inlined, it cost the walk more instructions at page sizes 16 and 2.
+        #[inline(never)]
+        fn default_page_key(page: &[TokenId; PAGE_SIZE]) -> TokenPageKey {
+            page_key_of(page, PAGE_SIZE)
+        }
+
         while remaining.len() >= page_size {
-            let page_key = page_key_of(remaining, page_size);
+            let page_key = match remaining.first_chunk::<PAGE_SIZE>() {
+                Some(page) if page_size == PAGE_SIZE => default_page_key(page),
+                _ => page_key_of(remaining, page_size),
+            };
             let current_node = match current {
                 Some(i) => &path[i].node,
                 None => &self.root,

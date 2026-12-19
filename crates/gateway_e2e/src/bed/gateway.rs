@@ -33,9 +33,8 @@ const UNKNOWN_MODEL: &str = "unknown";
 /// escapes into the gateway's text log file.
 const LOG_OVERRIDES: [&str; 3] = ["RUST_LOG", "FORCE_COLOR", "CLICOLOR_FORCE"];
 
-/// How often the gateway, or the controller above it, reads the workers'
-/// load reports, in milliseconds: a cell waits for a report to be read, so
-/// the read is frequent.
+/// How often the gateway, or the controller above it, reads the workers' load reports, in
+/// milliseconds. Short, because a cell waits for a report to be read.
 pub(crate) const LOAD_READ_MS: &str = "100";
 
 /// One gateway of a bed.
@@ -221,12 +220,11 @@ impl Bed {
         })
     }
 
-    /// The command of the gateway `program` for a cell, on a port and a
-    /// metrics port: the harness's own words, then the cell's. Under the
-    /// bed's controller it follows the controller's workers, and else it
-    /// is given this bed's workers and reads their load itself. The flags
-    /// the harness sets for the cell stand among its own words, ahead of
-    /// the cell's: none of those can take one for a value.
+    /// The command of the gateway `program` for a cell, on a port and a metrics port: the
+    /// harness's own words, then the cell's. Under the bed's controller it follows the
+    /// controller's workers; else it is given this bed's workers and reads their load itself.
+    /// The flags the harness sets for the cell stand among its own words, ahead of the cell's:
+    /// none of those can take one for a value.
     fn launch(&self, program: &Path, cell: &cell::Cell, dir: &Path, ports: (u16, u16)) -> Command {
         let harness: Vec<_> = cell
             .harness_flags()
@@ -239,11 +237,38 @@ impl Bed {
             })
             .collect();
         let spec = dir.join(SPEC_FILE);
-        let workers: Vec<&str> = self
+        let disaggregated = self
             .workers
             .iter()
-            .map(|worker| worker.url.as_str())
-            .collect();
+            .any(|worker| worker.role() != cell::Role::Single);
+        let regular: Vec<&str>;
+        let prefills: Vec<(&str, Option<u16>)>;
+        let decodes: Vec<&str>;
+        let bed_workers = if disaggregated {
+            prefills = self
+                .workers
+                .iter()
+                .filter(|worker| worker.role() == cell::Role::Prefill)
+                .map(|worker| (worker.url.as_str(), worker.place.bootstrap_port))
+                .collect();
+            decodes = self
+                .workers
+                .iter()
+                .filter(|worker| worker.role() == cell::Role::Decode)
+                .map(|worker| worker.url.as_str())
+                .collect();
+            BedWorkers::Pairs {
+                prefills: &prefills,
+                decodes: &decodes,
+            }
+        } else {
+            regular = self
+                .workers
+                .iter()
+                .map(|worker| worker.url.as_str())
+                .collect();
+            BedWorkers::Regular(&regular)
+        };
         let mut command = Command::new(program);
         command.arg("launch");
         if self.controller.is_none() && debug_ring_logs(&cell.gateway.args) {
@@ -257,7 +282,7 @@ impl Bed {
             self.controller
                 .as_ref()
                 .map(|controller| controller.address.as_str()),
-            &workers,
+            bed_workers,
             &harness,
             |flag, _, values| {
                 command.arg(flag).args(values);
@@ -275,6 +300,17 @@ impl Bed {
     }
 }
 
+/// The worker flags a standalone gateway receives at start: one regular list
+/// or disaggregated prefill and decode lists.
+#[derive(Clone, Copy)]
+enum BedWorkers<'a> {
+    Regular(&'a [&'a str]),
+    Pairs {
+        prefills: &'a [(&'a str, Option<u16>)],
+        decodes: &'a [&'a str],
+    },
+}
+
 /// Emits every gateway flag the bed sets itself, in command order: the flag,
 /// any other CLI word the gateway reads as the same setting, and its values.
 /// Both `Bed::launch` and `owned_flags` read from here so they cannot drift.
@@ -284,7 +320,7 @@ fn each_bed_flag<'a>(
     spec: &'a Path,
     ports: (u16, u16),
     controller: Option<&'a str>,
-    workers: &[&'a str],
+    workers: BedWorkers<'a>,
     harness: &[(&'static str, &'static str)],
     mut emit: impl FnMut(&'static str, &'static [&'static str], &[&OsStr]),
 ) {
@@ -311,8 +347,26 @@ fn each_bed_flag<'a>(
             for &(flag, value) in harness {
                 emit(flag, &[], &[value.as_ref()]);
             }
-            let urls: Vec<&OsStr> = workers.iter().map(OsStr::new).collect();
-            emit("--worker-urls", &[], &urls);
+            match workers {
+                BedWorkers::Regular(urls) => {
+                    let urls: Vec<&OsStr> = urls.iter().map(OsStr::new).collect();
+                    emit("--worker-urls", &[], &urls);
+                }
+                BedWorkers::Pairs { prefills, decodes } => {
+                    emit("--pd-disaggregation", &[], &[]);
+                    for &(url, bootstrap_port) in prefills {
+                        if let Some(port) = bootstrap_port {
+                            let port = port.to_string();
+                            emit("--prefill", &[], &[OsStr::new(url), port.as_ref()]);
+                        } else {
+                            emit("--prefill", &[], &[OsStr::new(url)]);
+                        }
+                    }
+                    for &url in decodes {
+                        emit("--decode", &[], &[OsStr::new(url)]);
+                    }
+                }
+            }
         }
         Some(address) => {
             for &(flag, value) in harness {
@@ -327,12 +381,20 @@ fn each_bed_flag<'a>(
 /// paired with any other CLI word the gateway reads as the same setting.
 pub(crate) fn owned_flags() -> Vec<(&'static str, &'static [&'static str])> {
     let mut flags = Vec::new();
-    for controller in [None, Some("")] {
+    let sample_pairs = BedWorkers::Pairs {
+        prefills: &[("", Some(1))],
+        decodes: &[""],
+    };
+    for (controller, workers) in [
+        (None, BedWorkers::Regular(&[])),
+        (None, sample_pairs),
+        (Some(""), BedWorkers::Regular(&[])),
+    ] {
         each_bed_flag(
             Path::new(""),
             (0, 0),
             controller,
-            &[],
+            workers,
             &[],
             |flag, aliases, _| {
                 if !flags.iter().any(|&(seen, _)| seen == flag) {

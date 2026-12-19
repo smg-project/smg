@@ -453,12 +453,7 @@ fn shared_prefix_count(a: &str, b: &str) -> usize {
     shared_prefix_len(a, b).0
 }
 
-/// Common prefix of `a` and `b` as (chars, bytes), so the caller can slice
-/// past it without a second walk over the matched text. Inlined explicitly
-/// into its callers (`Tree::insert_from`, `Tree::match_prefix_with_counts`,
-/// `Tree::prefix_match_tenant`, and `shared_prefix_count`): left to
-/// `#[inline]`, the inliner outlines it to a call per node compared in each
-/// walk.
+/// Common prefix of `a` and `b` as (chars, bytes); `#[inline]` outlines it across callers.
 #[inline(always)]
 fn shared_prefix_len(a: &str, b: &str) -> (usize, usize) {
     let a_bytes = a.as_bytes();
@@ -466,10 +461,7 @@ fn shared_prefix_len(a: &str, b: &str) -> (usize, usize) {
     counted_prefix(a, &a_bytes[..common_byte_len])
 }
 
-/// `shared`, the first bytes of `a` and the ones it shares with another
-/// string from the start, as (chars, bytes). Inlined explicitly into
-/// `shared_prefix_len` and `Tree::match_and_insert_dyn`: left to `#[inline]`,
-/// the inliner outlines it across those callers.
+/// `shared` (a byte prefix of `a`) as (chars, bytes); `#[inline]` outlines it across callers.
 #[inline(always)]
 fn counted_prefix(a: &str, shared: &[u8]) -> (usize, usize) {
     let common_byte_len = shared.len();
@@ -484,14 +476,7 @@ fn counted_prefix(a: &str, shared: &[u8]) -> (usize, usize) {
     (a[..bytes].chars().count(), bytes)
 }
 
-/// The bytes of `input` that `text` shares from the start, where they are
-/// not all of `text`: `input` ends inside `text` or departs from it. `None`
-/// where `input` runs through the whole of `text`. The length is the count
-/// [`common_byte_prefix`] gives, by the same compare of one slice; the two
-/// lengths are compared first, so that each outcome has its own branch and
-/// no caller tells a whole match from a count afterwards. Inlined into
-/// `Tree::match_and_insert_dyn`'s match loop so the full- and partial-match
-/// arms fold directly into the per-node descent.
+/// `None` if `input` starts with `text`, else the shared byte prefix; inlined in the fused walk.
 #[inline(always)]
 fn partial_shared_prefix<'a>(input: &'a [u8], text: &[u8]) -> Option<&'a [u8]> {
     match input.split_at_checked(text.len()) {
@@ -1219,10 +1204,7 @@ impl Tree {
             let matched_node_text = matched_text_guard.as_str().as_bytes();
             match partial_shared_prefix(remaining.as_bytes(), matched_node_text) {
                 None => {
-                    // Full match -> continue. Record for ancestor re-attach.
-                    // The node's cached count is the shared count: the
-                    // bytes the compare just read are not read a second
-                    // time to count them.
+                    // Full match: record for ancestor re-attach.
                     let matched_node_text_count = matched_text_guard.char_count();
                     let matched_node_text_len = matched_node_text.len();
                     drop(matched_text_guard);
@@ -1234,14 +1216,10 @@ impl Tree {
                     current = Some(path.len() - 1);
                 }
                 Some(shared) => {
-                    // Partial match: match stops, resolving on this child
-                    // node. Only a prefix that ends inside the text is
-                    // scanned, and in the input, which needs no lock.
                     drop(matched_text_guard);
                     matched_chars += counted_prefix(remaining, shared).0;
                     partial = Some(matched_node);
-                    // `current` stays the parent — the splice re-probes it and
-                    // splits the partial child exactly like `insert_text`.
+                    // `current` stays the parent: splice re-probes and splits `partial`.
                     break;
                 }
             }

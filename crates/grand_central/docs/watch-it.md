@@ -83,6 +83,8 @@ These are new with Grand Central:
 | `smg_policy_admission_*` | What a spec's admissions count: [the metrics page](metrics.md#admissions) has the ten families. |
 | `smg_policy_sheds_total{reason,name}` | Requests that Grand Central refused, by the reason and by the stage or check that stopped the decision: [the metrics page](metrics.md#refusals-by-reason-and-name) has the five reasons. |
 | `smg_policy_placed_without_controller_total{reason}` | On a gateway under a controller: the requests it placed by itself, by why: [the metrics page](metrics.md#requests-a-gateway-placed-by-itself) has the nine reasons. |
+| `smg_policy_without_controller_seconds` | On a gateway under a controller: how long it has had no session with one, and 0 while a session stands. |
+| `smg_policy_worker_list_age_seconds` | On a gateway under a controller: how long ago it last wrote its worker list, whole or by one change. [The metrics page](metrics.md#a-gateway-without-its-controller) has both gauges. |
 | `smg_policy_spec_generation` | This gateway's spec number: 1 at start when none or 0 is stated, then the next for each spec taken after, whatever it states. Not compared with a controller's. |
 | `smg_policy_spec_apply_total{result}` | The specs this gateway's engine was handed: `applied` where it took one, its start's spec among them, and `rejected` where it refused one and kept the spec it ran. |
 | `smg_policy_hosts` | The count of hosts that an admission's `share: auto` divides by: the gateways that its mesh or its Ready pods under `--router-selector` count, or its controller's count, and 0 with neither. |
@@ -135,6 +137,7 @@ These alerts follow from what the series mean; set the thresholds for your fleet
 | `smg_grand_central_replication_synced` stays at 0 on a standby. Check `smg_grand_central_replication_off` and the standby's log. | That standby cannot serve gateways their worker list, and a planned hand-over waits for a standby in sync. |
 | On a gateway under a controller, the share of `smg_worker_selection_total` under `policy="controller"` falls, leaving out `worker_type="encode"`. | That gateway decides by itself: its controller is late or away, or has no spec. An encoder never counts under `controller`. |
 | On a gateway under a controller, `smg_policy_placed_without_controller_total` rises under `no-session`, `late`, `no-credit` or `unsent`. | The link to the controller fails: the controller is away or slow. Leave out `no-target-held`, which rises with prefill queueing. |
+| On a gateway under a controller, `smg_policy_without_controller_seconds` stays above 0. | That gateway has no session with a controller: it decides by itself, and nothing updates its worker list. `smg_policy_worker_list_age_seconds` is the age of that list's last write. |
 | `smg_grand_central_decide_busy_total` rises fast. | Gateways are deciding by themselves, without the controller's fleet-wide counts, or keeping held requests waiting and asking again. |
 | `smg_grand_central_decide_no_decision_total{cause="document_awaited"}` rises. | The controller has no spec. |
 | `smg_policy_spec_apply_total{result="rejected"}` rises. | A spec was refused, and the old spec still runs. A gateway under a controller counts a refused spec again at each reconnect. |

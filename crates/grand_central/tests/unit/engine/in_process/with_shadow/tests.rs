@@ -32,8 +32,9 @@ use smg_worker::{
 use super::super::single::{
     self,
     tests::{
-        answered, decided, hashed_document, lending, lending_map_of, lending_under, pool, Asks,
-        MODEL,
+        answered, decided, lending,
+        placement_map::{hashed_document, lending_map_of, lending_under},
+        pool, Asks, MODEL,
     },
 };
 use crate::{

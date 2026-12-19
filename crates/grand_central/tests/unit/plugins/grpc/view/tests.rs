@@ -730,7 +730,7 @@ fn the_plugin_decision_carries_the_amount_with_no_room() {
 /// built from the view (the deciding thread's share), its encoding (the
 /// I/O thread's) and its size on the wire. The row declares the
 /// request's hashes, and the last two frames carry a prompt's: the
-/// view's default of 256 and the contract's most.
+/// view's default of 4,096 and the contract's most.
 #[test]
 #[ignore = "a measurement for the Numbers table; run in release with --nocapture"]
 #[expect(
@@ -766,7 +766,7 @@ fn measure_the_frame_built_and_encoded() {
         (64, 0),
         (128, 0),
         (512, 0),
-        (64, 256),
+        (64, 4_096),
         (64, prompt.len()),
     ];
     for (n, hashes) in frames {

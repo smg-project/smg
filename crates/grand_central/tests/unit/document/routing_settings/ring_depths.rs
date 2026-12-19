@@ -172,9 +172,9 @@ fn a_named_size_holds_every_depth_a_gateways_check_reads() {
         // A boundary is held as the depth is.
         (256, &[64, 128], 32, true),
         (256, &[64, 100], 32, false),
-        // A request carries 256 blocks at most.
-        (2048, &[], 8, true),
-        (4096, &[], 8, false),
+        // A request carries 4,096 blocks at most.
+        (32_768, &[], 8, true),
+        (65_536, &[], 8, false),
         (8, &[], 8, true),
     ];
     for (depth, boundaries, blocks, bound) in rows {

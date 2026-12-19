@@ -1,12 +1,11 @@
-//! The records a link keeps behind its locks: the session pins a link lists
-//! ([`Pins`], [`Pinned`]), the registration key of each worker a page can
-//! name ([`Keys`]), a request's id as the link keeps it ([`Id`]), the sides
-//! of the leases the link holds for its host ([`Held`], [`Decode`]) with the
-//! lease a frame ends ([`ended`]), and the ids of the asks a session's end
+//! The records a link keeps behind its locks: the session pins a link lists ([`Pins`],
+//! [`Pinned`]), the registration key of each worker a page can name ([`Keys`]), a request's id as
+//! the link keeps it ([`Id`]), the sides of the leases the link holds for its host ([`Held`],
+//! [`Decode`]) with the lease a frame ends ([`ended`]), and the ids of the asks a session's end
 //! left unanswered ([`Unanswered`]).
 //!
-//! The state that holds them, and its operations, stand in the parent. So
-//! does an asker's record of an ask that outlived its wait ([`Kept`]).
+//! The state that holds them, and its operations, stand in the parent. So does an asker's record
+//! of an ask that outlived its wait ([`Kept`]).
 //!
 //! [`Kept`]: super::Kept
 
@@ -31,9 +30,8 @@ use crate::{
     tracking::lease::REMEMBERED_FOR,
 };
 
-/// Where a keyed request, or a keyed side of a pair, was sent last: the
-/// worker and the rank its `Dispatched` named, and the instant of that
-/// report.
+/// Where a keyed request, or a keyed side of a pair, was sent last: the worker and the rank its
+/// `Dispatched` named, and the instant of that report.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Pinned {
     worker: u64,
@@ -222,15 +220,13 @@ pub(super) struct Held {
     targets: [(u64, u32); MAX_TARGETS],
     // The index its `Dispatched` named, once that report was made.
     pub(super) sent: Option<u32>,
-    // When its asker took the side's answer. A pair's decode no dispatch
-    // was reported of is dated anew as its prefill leaves: the span it
-    // lapses by counts from there. A dispatched side keeps its date.
+    // When its asker took the side's answer. A pair's decode with no dispatch reported is dated
+    // anew as its prefill leaves ([`Held::dated_anew`]); a dispatched side keeps its date.
     pub(super) made: Instant,
     // A pair's decode that its first decision named and no call issued.
     chosen: bool,
-    // The mark of the wait that its host took for the request being put
-    // out, where it took one ([`Held::waits`]): the frame by which its
-    // controller names the lease takes it.
+    // The mark of the wait its host took for the request being put out, where it took one
+    // ([`Held::waits`]): the frame by which its controller names the lease takes it.
     wait: Option<Arc<Mark>>,
 }
 
@@ -252,11 +248,10 @@ impl Decode {
         Self { side, named }
     }
 
-    /// A decode call's answer takes the side's place, where the side
-    /// stands chosen ([`Held::still_chosen`]). A side that a call issued
-    /// or a dispatch booked stays, and `called` is let go. The side that
-    /// takes the place keeps the mark of the wait that the pair's host
-    /// took ([`Held::replaced_by`]): the pair is one request.
+    /// A decode call's answer takes the side's place, where the side stands chosen
+    /// ([`Held::still_chosen`]). A side that a call issued or a dispatch booked stays, and
+    /// `called` is let go. The side that takes the place keeps the mark of the wait that the
+    /// pair's host took ([`Held::replaced_by`]): the pair is one request.
     #[inline]
     pub(super) fn called(&mut self, called: Held) {
         if self.side.still_chosen() {
@@ -264,16 +259,15 @@ impl Decode {
         }
     }
 
-    /// The pair's host takes the wait for its request being put out, as
-    /// its decode side bears it ([`Held::waits_as`]): `prefill` is the
-    /// mark that the pair's prefill bears, where the link holds that side.
+    /// The pair's host takes the wait for its request being put out, as its decode side bears it
+    /// ([`Held::waits_as`]): `prefill` is the mark that the pair's prefill bears, where the link
+    /// holds that side.
     #[inline]
     pub(super) fn waits_as(&mut self, prefill: Option<Arc<Mark>>) -> Arc<Mark> {
         self.side.waits_as(prefill)
     }
 
-    /// The mark of the wait that the pair's host took, where the side
-    /// bears one ([`Held::wait`]).
+    /// [`Held::wait`] of the side.
     #[inline]
     pub(super) fn wait(&self) -> Option<Arc<Mark>> {
         self.side.wait()
@@ -293,8 +287,7 @@ impl Decode {
         true
     }
 
-    /// Whether a controller can file nothing of the side at `now`
-    /// ([`Held::lapsed`]).
+    /// [`Held::lapsed`] of the side.
     #[inline]
     pub(super) fn lapsed(&self, now: Instant) -> bool {
         self.side.lapsed(now)
@@ -306,8 +299,7 @@ impl Decode {
         self.side.clone()
     }
 
-    /// A `Dispatched` names the target at `index` of the side's pick
-    /// ([`Held::dispatched`]).
+    /// [`Held::dispatched`] of the side.
     #[inline]
     pub(super) fn dispatched(&mut self, index: u32) -> Option<(u64, (u64, u32))> {
         self.side.dispatched(index)
@@ -324,14 +316,11 @@ impl Decode {
 }
 
 impl Held {
-    /// The sides `decision` books for the request `request`, by their
-    /// lease's id: the lease's own side, then a pair's decode side. A
-    /// single's lease is its own side alone. A pair's pick is its prefill
-    /// and its decode: issued beside it, or chosen where the pick issues
-    /// the prefill alone and names a decode beside its first target. A
-    /// decode call's answer is the decode side alone. `None` for a
-    /// decision a page lists nothing of: a shed, an encode's lease, and one
-    /// whose pick holds no first target.
+    /// The sides `decision` books for the request `request`, by their lease's id: the lease's own
+    /// side, then a pair's decode side. A pair's pick is its prefill and its decode: issued beside
+    /// it, or chosen where the pick issues the prefill alone and names a decode beside its first
+    /// target. A decode call's answer is the decode side alone. `None` for a decision a page lists
+    /// nothing of: a shed, an encode's lease, and one whose pick holds no first target.
     pub(super) fn of(
         decision: &Decision,
         request: &Id,
@@ -411,12 +400,11 @@ impl Held {
         self.sent.is_none() && now.saturating_duration_since(self.made) > span
     }
 
-    /// What a page says of the side at `now`: dispatched on the worker
-    /// its report named, or waiting on the first target of its pick. That
-    /// is the one a `Dispatched` names by index 0, where a controller that
-    /// did not issue the lease files it. A decode no call issued is stated
-    /// chosen until its dispatch. The worker's key is stated where the
-    /// hello is made, off the link's keys ([`Shared::hello`]).
+    /// What a page says of the side at `now`: dispatched on the worker its report named, or
+    /// waiting on the first target of its pick, the one a `Dispatched` names by index 0 where a
+    /// controller that did not issue the lease files it. A decode no call issued is stated chosen
+    /// until its dispatch. The worker's key is stated where the hello is made, off the link's keys
+    /// ([`Shared::hello`]).
     ///
     /// [`Shared::hello`]: super::session::Shared::hello
     pub(super) fn asserted(&self, now: Instant) -> LeaseAssertion {
@@ -487,7 +475,6 @@ impl Held {
         }
     }
 
-    /// Whether the side is a single's lease.
     pub(super) fn single(&self) -> bool {
         self.lease.side() == Side::Single
     }

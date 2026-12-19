@@ -23,10 +23,11 @@ use common::counting_alloc::{calls, Counting};
 use smg_grand_central::{
     document::{AppliedSpec, PolicySpec, PRESETS},
     engine::{
-        AffinityFacts, AffinityHolder, AffinityRows, Candidate, Constraints, Engine, LiftedVeto,
-        LoadRow, PairPools, PoolFacts, RequestFacts, Scratch, SignalSource, Target, WorkerId,
+        AffinityFacts, AffinityHolder, AffinityRows, Candidate, Constraints, Engine, Engines,
+        Filter, Identity, LiftedVeto, LoadRow, PairPools, PoolFacts, RequestFacts, Scratch,
+        SignalSource, Target, WorkerId,
     },
-    stages::Lifecycle,
+    stages::{Lifecycle, NotTried, StageRegistry},
     store::{
         identity, GatewayId, Hand, LeaseRecord, LeaseState, MembershipChange, MemoryStore,
         PickRecord, Position, Registrant, WorkerFacts, WorkerRow, WorkerStatus,
@@ -528,6 +529,408 @@ fn a_decision_after_a_soft_filter_fallback_allocates_nothing() {
 }
 
 #[test]
+fn a_decision_with_large_exclusions_allocates_nothing_after_the_first() {
+    let engine = engine_of("least_load");
+    let view = fleet(512);
+    let mut excluded: Vec<WorkerId> = view.iter().take(128).map(|c| c.id).collect();
+    let mut tried: Vec<WorkerId> = view.iter().skip(128).take(64).map(|c| c.id).collect();
+    let mut scratch = Scratch::new();
+
+    // Warm the scratch buffers and both exclusion tables on the folded path
+    // (row 0 unexcluded) so `buf.reserve(512)` sizes every scratch vector once.
+    {
+        let mut req = facts(1);
+        req.tried = &tried;
+        let mut cx = Constraints::default();
+        cx.excluded = &excluded[4..];
+        engine
+            .decide(&req, &pool(512), &view, &cx, &mut scratch)
+            .pick()
+            .expect("untried survivors remain");
+    }
+    // Also warm `before_soft` via lead fallback (first 4 rows excluded).
+    {
+        let mut req = facts(1);
+        req.tried = &tried;
+        let mut cx = Constraints::default();
+        cx.excluded = &excluded;
+        engine
+            .decide(&req, &pool(512), &view, &cx, &mut scratch)
+            .pick()
+            .expect("untried survivors remain");
+    }
+
+    // Mutate both slices in place so subsequent decisions refill both tables
+    // without allocating across folded, fallback, smaller, and peak sizes.
+    for (slot, row) in excluded.iter_mut().zip(view.iter().skip(64)) {
+        *slot = row.id;
+    }
+    for (slot, row) in tried.iter_mut().zip(view.iter().skip(256)) {
+        *slot = row.id;
+    }
+    for (seed, ex_len, tr_len) in [(2, 128, 64), (3, 16, 8), (4, 128, 64)] {
+        let mut req = facts(seed);
+        req.tried = &tried[..tr_len];
+        let mut cx = Constraints::default();
+        cx.excluded = &excluded[..ex_len];
+        let (decision, allocations) =
+            allocations_during(|| engine.decide(&req, &pool(512), &view, &cx, &mut scratch));
+        assert!(decision.pick().is_some());
+        assert_eq!(
+            allocations, 0,
+            "decision seed={seed} ex={ex_len} tr={tr_len} allocated"
+        );
+    }
+}
+
+#[test]
+fn a_veto_lift_and_shed_with_large_exclusions_allocate_nothing_after_the_first() {
+    let spec: PolicySpec = serde_yaml::from_str(
+        r#"apiVersion: smg.policy/v1
+generation: 1
+profiles:
+  main:
+    filter: [healthy, not-overloaded, has-capacity, not-tried]
+    score: [least-load]
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: main
+    overload: { shed_when_all_vetoed: true }
+"#,
+    )
+    .expect("spec parses");
+    let applied = AppliedSpec::validate(&spec).expect("spec validates");
+    let mut view = fleet(64);
+    for row in &mut view {
+        row.health.overloaded = true;
+        row.health.stalled = true;
+        row.has_capacity = false;
+    }
+    let places: Vec<u32> = (0..32).collect();
+    let tried: Vec<WorkerId> = view.iter().take(16).map(|c| c.id).collect();
+    let excluded: Vec<WorkerId> = view.iter().skip(16).take(16).map(|c| c.id).collect();
+    let mut scratch = Scratch::new();
+    let mut cx = Constraints::default();
+    cx.places = Some(&places);
+    cx.excluded = &excluded;
+
+    let mut first = facts(1);
+    first.tried = &tried;
+    assert!(applied
+        .engine()
+        .decide(&first, &pool(64), &view, &cx, &mut scratch)
+        .pick()
+        .is_none());
+
+    let mut next = facts(2);
+    next.tried = &tried;
+    let (decision, allocations) = allocations_during(|| {
+        applied
+            .engine()
+            .decide(&next, &pool(64), &view, &cx, &mut scratch)
+    });
+    assert!(decision.pick().is_none());
+    assert_eq!(allocations, 0, "shed judgment with exclusions allocated");
+}
+
+#[test]
+fn not_tried_retain_direct_allocates_nothing() {
+    let view = fleet(64);
+    let tried: Vec<WorkerId> = view.iter().take(8).map(|c| c.id).collect();
+    let excluded: Vec<WorkerId> = view.iter().skip(8).take(8).map(|c| c.id).collect();
+    let mut req = facts(1);
+    req.tried = &tried;
+    let mut cx = Constraints::default();
+    cx.excluded = &excluded;
+    let mut kept: Vec<u32> = (0..64).collect();
+    let expected: Vec<u32> = (0..64)
+        .filter(|&i| NotTried.keep(&req, &view[i as usize], &cx))
+        .collect();
+
+    let ((), allocations) = allocations_during(|| NotTried.retain(&req, &view, &cx, &mut kept));
+    assert_eq!(kept, expected);
+    assert_eq!(allocations, 0, "direct NotTried::retain allocated");
+}
+
+#[test]
+fn a_draw_fallback_with_large_exclusions_allocates_nothing_after_draw_warmup() {
+    let engine = engine_of("passthrough");
+    let view = fleet(64);
+    let ids: Vec<WorkerId> = view.iter().map(|c| c.id).collect();
+    let mut scratch = Scratch::new();
+
+    // First decision succeeds on the draw path (rows 0..4 are unexcluded and untried).
+    {
+        let mut req = facts(1);
+        req.tried = &ids[48..56];
+        let mut cx = Constraints::default();
+        cx.excluded = &ids[56..64];
+        let first = engine.decide(&req, &pool(64), &view, &cx, &mut scratch);
+        let pick = first.pick().expect("draw picks leading ready rows");
+        assert_eq!(pick.targets.first().expect("a target").position, 0);
+    }
+
+    // Second decision excludes rows 0..8, hitting DRAW_BOUND and widening to the whole pass.
+    let mut req = facts(2);
+    req.tried = &ids[8..16];
+    let mut cx = Constraints::default();
+    cx.excluded = &ids[0..8];
+    let (decision, allocations) =
+        allocations_during(|| engine.decide(&req, &pool(64), &view, &cx, &mut scratch));
+    let pick = decision.pick().expect("widened pass picks row 16");
+    assert_eq!(pick.targets.first().expect("a target").position, 16);
+    assert_eq!(
+        allocations, 0,
+        "draw fallback to whole pass allocated exclusion storage"
+    );
+}
+
+#[test]
+fn an_engine_draw_fallback_with_large_exclusions_allocates_nothing_after_draw_warmup() {
+    let engine = engine_of("power_of_two");
+    let mut view = fleet(64);
+    for row in &mut view {
+        row.health.healthy = true;
+    }
+    let ids: Vec<WorkerId> = view.iter().map(|c| c.id).collect();
+    let listed: Vec<u32> = (0..64).collect();
+    let ends: Vec<u32> = (1..=32).map(|e| e * 2).collect();
+    let mut engine_pool = pool(64);
+    engine_pool.engines = Engines::new(0, &listed, &ends);
+    let mut scratch = Scratch::new();
+
+    // First decision succeeds on the engine-draw path (`run_engines` / `by_engines`).
+    {
+        let mut req = facts(1);
+        req.tried = &ids[48..56];
+        let mut cx = Constraints::default();
+        cx.excluded = &ids[56..64];
+        let first = engine.decide(&req, &engine_pool, &view, &cx, &mut scratch);
+        assert!(first.pick().is_some(), "engine draw warms up");
+    }
+
+    // Leave one surviving engine so `by_engines` exhausts `DRAW_BOUND` and widens.
+    let mut degraded = view.clone();
+    for row in &mut degraded[18..] {
+        row.health.healthy = false;
+    }
+    let mut req = facts(2);
+    req.tried = &ids[8..16];
+    let mut cx = Constraints::default();
+    cx.excluded = &ids[0..8];
+    let (decision, allocations) =
+        allocations_during(|| engine.decide(&req, &engine_pool, &degraded, &cx, &mut scratch));
+    let picked = decision
+        .pick()
+        .expect("widened engine pass picks surviving engine")
+        .targets
+        .first()
+        .expect("a target")
+        .position;
+    assert!((16..18).contains(&picked));
+    assert_eq!(
+        allocations, 0,
+        "engine draw fallback allocated exclusion storage"
+    );
+}
+
+#[test]
+fn a_draw_without_not_tried_does_not_allocate_exclusion_storage() {
+    let profile = serde_yaml::from_str("filter: [healthy]\npick: passthrough")
+        .expect("healthy-only passthrough profile");
+    let engine = PolicySpec::new([("p".to_string(), profile)].into())
+        .validate()
+        .expect("the profile validates");
+    let view = fleet(64);
+    let ids: Vec<WorkerId> = view.iter().map(|c| c.id).collect();
+    let mut scratch = Scratch::new();
+
+    // Warm up the row buffers with empty exclusions.
+    let first = engine.decide(
+        &facts(1),
+        &pool(64),
+        &view,
+        &Constraints::default(),
+        &mut scratch,
+    );
+    assert!(first.pick().is_some());
+
+    // Supplying large exclusion slices on a profile without `not-tried` must not allocate.
+    let mut req = facts(2);
+    req.tried = &ids[48..56];
+    let mut cx = Constraints::default();
+    cx.excluded = &ids[56..64];
+    let (decision, allocations) =
+        allocations_during(|| engine.decide(&req, &pool(64), &view, &cx, &mut scratch));
+    assert!(decision.pick().is_some());
+    assert_eq!(
+        allocations, 0,
+        "draw without not-tried allocated exclusion storage"
+    );
+}
+
+#[test]
+fn a_lead_miss_to_lead_hit_with_large_exclusions_allocates_nothing_after_warmup() {
+    for (preset, keyed) in [("manual", true), ("least_load", false)] {
+        let engine = engine_of(preset);
+        let mut view = fleet(8);
+        for row in &mut view {
+            row.health.healthy = false;
+        }
+        view[4].health.healthy = true;
+        view[7].health.healthy = true;
+        let ids: Vec<WorkerId> = view.iter().map(|c| c.id).collect();
+        let mut req = facts(1);
+        if keyed {
+            req.session_key = Identity::hashed(1);
+        }
+        let mut cx = Constraints::default();
+        cx.excluded = &ids[0..5];
+        let mut scratch = Scratch::new();
+
+        // Lead rows 0..4 are all unhealthy, so `leads_indexed` misses and the
+        // staged pass filters `{4, 7}` linearly without filling the table.
+        let first = engine.decide(&req, &pool(8), &view, &cx, &mut scratch);
+        let pick = first.pick().expect("row 7 survives");
+        assert_eq!(pick.targets.first().expect("a target").position, 7);
+
+        // Next decision: row 0 becomes healthy (still excluded), reaching `prepare`.
+        view[4].health.healthy = false;
+        view[0].health.healthy = true;
+        let (decision, allocations) =
+            allocations_during(|| engine.decide(&req, &pool(8), &view, &cx, &mut scratch));
+        let pick = decision.pick().expect("row 7 survives");
+        assert_eq!(pick.targets.first().expect("a target").position, 7);
+        assert_eq!(
+            allocations, 0,
+            "{preset} (keyed={keyed}): lead miss to lead hit allocated exclusion storage"
+        );
+    }
+}
+
+#[test]
+fn a_staged_not_tried_pass_allocates_nothing_when_rows_cross_index_threshold() {
+    #[derive(Debug)]
+    struct NarrowOnFirst;
+
+    impl Filter for NarrowOnFirst {
+        fn name(&self) -> &'static str {
+            "narrow-on-first"
+        }
+
+        fn soft(&self) -> bool {
+            true
+        }
+
+        fn keep(&self, facts: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
+            facts.seed != 1 || c.position < 8
+        }
+    }
+
+    let mut stages = StageRegistry::builtin();
+    stages
+        .filter("narrow-on-first", || Box::new(NarrowOnFirst))
+        .expect("a free filter name");
+    let profile = serde_yaml::from_str(
+        "filter: [healthy, narrow-on-first, not-tried]\nscore: [least-load]\npick: best",
+    )
+    .expect("staged profile");
+    let engine = PolicySpec::new([("p".to_string(), profile)].into())
+        .validate_in(&stages, &[])
+        .expect("staged profile validates");
+
+    let mut view = fleet(16);
+    for row in &mut view {
+        row.health.healthy = true;
+    }
+    let ids: Vec<WorkerId> = view.iter().map(|c| c.id).collect();
+    let mut cx = Constraints::default();
+    cx.excluded = &ids[8..16];
+    let mut scratch = Scratch::new();
+
+    // First decision: soft host filter keeps 8 rows, so `not-tried` scans linearly.
+    let first = engine.decide(&facts(1), &pool(16), &view, &cx, &mut scratch);
+    let pick = first.pick().expect("rows 0..8 survive");
+    assert!(pick.targets.first().expect("a target").position < 8);
+
+    // Second decision: soft host filter keeps all 16 rows, crossing the index threshold.
+    let (decision, allocations) =
+        allocations_during(|| engine.decide(&facts(2), &pool(16), &view, &cx, &mut scratch));
+    let pick = decision.pick().expect("rows 0..8 survive");
+    assert!(pick.targets.first().expect("a target").position < 8);
+    assert_eq!(pick.trace.survivors.get(), Some(8), "`not-tried` ran");
+    assert_eq!(
+        allocations, 0,
+        "staged not-tried allocated exclusion storage when kept rows crossed index threshold"
+    );
+}
+
+#[test]
+fn a_staged_not_tried_pass_allocates_nothing_after_an_emptied_hard_filter() {
+    #[derive(Debug)]
+    struct NarrowOnFirst;
+
+    impl Filter for NarrowOnFirst {
+        fn name(&self) -> &'static str {
+            "narrow-on-first"
+        }
+
+        fn soft(&self) -> bool {
+            true
+        }
+
+        fn keep(&self, facts: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
+            facts.seed != 1 || c.position < 8
+        }
+    }
+
+    let mut stages = StageRegistry::builtin();
+    stages
+        .filter("narrow-on-first", || Box::new(NarrowOnFirst))
+        .expect("a free filter name");
+    let profile = serde_yaml::from_str(
+        "filter: [healthy, narrow-on-first, not-tried]\nscore: [least-load]\npick: best",
+    )
+    .expect("staged profile");
+    let engine = PolicySpec::new([("p".to_string(), profile)].into())
+        .validate_in(&stages, &[])
+        .expect("staged profile validates");
+
+    // A thread's first `least-load` read allocates its reader slot: make it on another scratch.
+    let (ready, open) = (fleet(16), Constraints::default());
+    let warm = engine.decide(&facts(3), &pool(16), &ready, &open, &mut Scratch::new());
+    assert!(warm.pick().is_some(), "the fleet routes");
+
+    let mut view = fleet(16);
+    for row in &mut view {
+        row.health.healthy = false;
+    }
+    let ids: Vec<WorkerId> = view.iter().map(|c| c.id).collect();
+    let mut cx = Constraints::default();
+    cx.excluded = &ids[8..16];
+    let mut scratch = Scratch::new();
+
+    // First decision: hard filter empties the pool before any soft stage runs.
+    let first = engine.decide(&facts(1), &pool(16), &view, &cx, &mut scratch);
+    assert!(first.pick().is_none(), "every row is unhealthy");
+
+    // Second decision: rows recover and reach indexed `not-tried` with the same pool size.
+    for row in &mut view {
+        row.health.healthy = true;
+    }
+    let (decision, allocations) =
+        allocations_during(|| engine.decide(&facts(2), &pool(16), &view, &cx, &mut scratch));
+    let pick = decision.pick().expect("rows 0..8 survive");
+    assert!(pick.targets.first().expect("a target").position < 8);
+    assert_eq!(pick.trace.survivors.get(), Some(8), "`not-tried` ran");
+    assert_eq!(
+        allocations, 0,
+        "staged not-tried allocated exclusion storage after an emptied hard filter"
+    );
+}
+
+#[test]
 fn a_decision_over_a_doubted_pool_allocates_nothing_after_the_first() {
     // When all ready rows stall, the pass that lifts the liveness veto reads them
     // from scratch with the doubt cleared. The first such pass sizes that buffer.
@@ -945,6 +1348,23 @@ fn index_keys_that_pass_add_no_allocation_to_a_validation() {
         allocations
     };
     assert_eq!(allocations(2_000), allocations(1_000));
+}
+
+/// A digest builds no default to compare the view's priority table with, view written or not.
+#[test]
+fn a_digest_allocates_nothing() {
+    let preset = |name: &str| PolicySpec::preset(name).expect("a preset of this build");
+    let mut left_out = preset("power_of_two");
+    left_out.view.max_block_hashes = 256;
+    let mut stated = preset("power_of_two");
+    stated.view.priority.default = 1;
+    let documents = PRESETS.iter().map(|name| (*name, preset(name)));
+    let documents = documents.chain([("a view left out", left_out), ("a table stated", stated)]);
+    for (name, document) in documents {
+        let (digest, allocations) = allocations_during(|| document.digest());
+        assert!(digest.is_ok(), "{name}");
+        assert_eq!(allocations, 0, "{name}");
+    }
 }
 
 /// Returning `None` keeps the tree empty, so the measured walk is also a miss.
