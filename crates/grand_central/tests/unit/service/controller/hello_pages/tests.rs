@@ -815,7 +815,7 @@ fn the_counts_of_welcomed_hellos_add_up_for_each_clone() {
     let counts = RestoreCounts::default();
     let scraped = counts.clone();
     assert_eq!(scraped.read(), [[0; 2]; 2]);
-    counts.welcomed([3, 2], [2, 2]);
-    counts.welcomed([1, 4], [0, 1]);
-    assert_eq!(scraped.read(), [[2, 2], [3, 3]]);
+    counts.welcomed([3, 2], [1, 2]);
+    counts.welcomed([1, 4], [0, 2]);
+    assert_eq!(scraped.read(), [[1, 3], [4, 2]]);
 }

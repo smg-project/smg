@@ -31,7 +31,6 @@ use metrics::{Counter, Gauge, Key, KeyName, Label, Level, Metadata, Recorder};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle, PrometheusRecorder};
 use parking_lot::Mutex;
 use smg_worker::{
-    health::circuit_breaker::CircuitState,
     identity::basic::{BasicWorker, Worker},
     kv_events::{
         port::ResyncReason, KvBatchDisposition, KvGapOutcome, KV_RESYNC_REASONS, KV_STREAM_ERRORS,
@@ -262,8 +261,8 @@ pub(crate) const ENGINE_CACHE_HIT_RATE: &str = "smg_engine_cache_hit_rate";
 pub(crate) const ENGINE_KV_CAPACITY_TOKENS: &str = "smg_engine_kv_capacity_tokens";
 /// Overloaded workers per model label, including zero, even without a load report.
 pub(crate) const WORKERS_OVERLOADED: &str = "smg_workers_overloaded";
-/// Workers a circuit breaker of this controller holds back: it is open and
-/// inside its timeout, so a decision picks none of them.
+/// Workers whose circuit breaker on this controller is open and inside its
+/// timeout: a filter that reads it, such as `healthy`, keeps them out.
 pub(crate) const CIRCUIT_BREAKERS_OPEN: &str = "smg_grand_central_circuit_breakers_open";
 /// Blocks the controller's KV index holds for each indexed worker.
 pub(crate) const KV_INDEX_BLOCKS: &str = "smg_kv_index_blocks";
@@ -304,7 +303,7 @@ pub(crate) struct Metrics {
     /// The lease's takeovers, `synced="false"` first, from that sample too.
     takeovers: [Counter; 2],
     /// In the order of [`FailedStep::KINDS`], once the election runs.
-    step_failures: [Counter; 3],
+    step_failures: [Counter; FailedStep::KINDS.len()],
     election: OnceLock<Arc<StepFailures>>,
     list_unproven: Gauge,
     /// The leases restored and not restored, then the pins.
@@ -372,31 +371,31 @@ impl HeldLoads {
             ),
             (
                 CIRCUIT_BREAKERS_OPEN,
-                "Workers whose circuit breaker on this controller is open and inside its timeout: a decision picks none of them",
+                "Workers whose circuit breaker on this controller is open and inside its timeout: a filter that reads the breaker, such as healthy, keeps them out of a decision",
             ),
         ];
         for (name, description) in descriptions {
             recorder.describe_gauge(KeyName::from_const_str(name), None, description.into());
         }
         let metadata = Metadata::new(module_path!(), Level::INFO, Some(module_path!()));
-        self.for_each_sample(|key, value| {
+        let open = self.for_each_sample(|key, value| {
             recorder.register_gauge(&key, &metadata).set(value);
         });
-        let workers = self.registry.get_all();
-        let open = workers.iter().filter(|held| held_back(held)).count();
         recorder
             .register_gauge(&Key::from_name(CIRCUIT_BREAKERS_OPEN), &metadata)
-            .set(open as f64);
+            .set(f64::from(open));
         page.push_str(&recorder.handle().render());
     }
 
     /// Count each worker once per model label. Aggregate backends sharing a gateway rank,
-    /// skipping ranks the report excludes.
-    fn for_each_sample(&self, mut sample: impl FnMut(Key, f64)) {
+    /// skipping ranks the report excludes. Returns the count of open breakers ([`breaker_open`]).
+    fn for_each_sample(&self, mut sample: impl FnMut(Key, f64)) -> u32 {
         let workers = self.registry.get_all_with_ids();
         let loads = Arc::clone(&self.loads.borrow());
         let mut overloaded = BTreeMap::<Label, u32>::new();
+        let mut open = 0;
         for (id, worker) in workers {
+            open += u32::from(breaker_open(worker.as_ref()));
             let models = model_labels(worker.as_ref());
             let flagged = u32::from(worker.is_overloaded());
             for model in &models {
@@ -443,6 +442,7 @@ impl HeldLoads {
                 f64::from(count),
             );
         }
+        open
     }
 }
 
@@ -607,15 +607,11 @@ impl HeldKv {
     }
 }
 
-/// Whether the circuit breaker of `worker` holds it back now: open, inside its timeout. The
-/// read moves no breaker. An object that is not a [`BasicWorker`] states no breaker.
-fn held_back(worker: &Arc<dyn Worker>) -> bool {
-    let Some(object) = worker.as_any().downcast_ref::<BasicWorker>() else {
-        return false;
-    };
-    let breaker = object.circuit_breaker.load();
-    matches!(breaker.peek_state(), CircuitState::Open)
-        && breaker.time_since_last_state_change() < breaker.config().timeout_duration
+/// Whether the circuit breaker of `worker` reads open inside its timeout, by a read that
+/// moves no breaker. An object that is not a [`BasicWorker`] states no breaker.
+fn breaker_open(worker: &dyn Worker) -> bool {
+    let object = worker.as_any().downcast_ref::<BasicWorker>();
+    object.is_some_and(|object| object.circuit_breaker.load().open_window_left().is_some())
 }
 
 fn worker_label(id: &ObjectId, worker: &dyn Worker) -> Label {
@@ -833,7 +829,7 @@ impl Metrics {
         recorder.describe_counter(
             KeyName::from_const_str(ELECTION_STEP_FAILURES_TOTAL),
             None,
-            "Steps of this replica's election that failed, by kind: renew (a step of the lease's holder returned an error), renew_late (a renewal landed on a fence that had closed), take (a step of a replica that held no lease returned an error)".into(),
+            "Steps of this replica's election that failed, by kind: renew (a step or a release of the lease's holder returned an error), renew_late (a renewal landed on a fence that had closed), take (a step of a replica that held no lease, or its write of a term it was told, returned an error)".into(),
         );
         recorder.describe_gauge(
             KeyName::from_const_str(WORKER_LIST_UNPROVEN),
@@ -1184,7 +1180,7 @@ impl Metrics {
                 .set(spec.generations.refused_above_standing() as f64);
         }
         self.observe_decides(decides);
-        self.observe_store(store().into(), sample.state == State::Leader, &mut one);
+        self.observe_store(store().into(), sample.leads, &mut one);
         let mut page = self.handle.render();
         write_decide_seconds(decides, &mut page);
         write_match_ratio(decides, &mut page);

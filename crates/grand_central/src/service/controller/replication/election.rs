@@ -274,11 +274,11 @@ pub(crate) struct ElectionObservation {
 /// A step of the election that failed, as the loop counts it ([`StepFailures`]).
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum FailedStep {
-    /// The holder's step returned an error: a renewal, or the release it retries in one's place.
+    /// The lease's holder got an error: at a step, or at a release.
     Renew,
     /// A renewal landed on a fence that had closed.
     RenewLate,
-    /// A step of a replica that holds no lease returned an error: its look, or its take.
+    /// A replica that holds no lease got an error: at a step, or writing a term it was told.
     Take,
 }
 
@@ -289,14 +289,14 @@ impl FailedStep {
 
 /// How many steps failed, each one counted: the election thread writes, a scrape reads.
 #[derive(Debug, Default)]
-pub(crate) struct StepFailures([AtomicU64; 3]);
+pub(crate) struct StepFailures([AtomicU64; FailedStep::KINDS.len()]);
 
 impl StepFailures {
     fn count(&self, step: FailedStep) {
         self.0[step as usize].fetch_add(1, Relaxed);
     }
 
-    pub(crate) fn read(&self) -> [u64; 3] {
+    pub(crate) fn read(&self) -> [u64; FailedStep::KINDS.len()] {
         self.0.each_ref().map(|count| count.load(Relaxed))
     }
 }
@@ -595,7 +595,7 @@ pub(crate) fn start(
             }));
             // Cleanup after unwind is safe. Release closes the fence before I/O, a stale
             // held record only fails the compare-and-swap, and the elector's locks do not poison.
-            give_up(&mut elector);
+            give_up(&mut elector, &counted);
             let failure = match result {
                 Ok(seen) => {
                     publish_end(&elector, &standing, seen);
@@ -774,7 +774,7 @@ fn run_loop(
                     let above = (followed > *term).then_some(followed);
                     // Even at equality, keep the lease with a closed fence if no successor fits.
                     let left = match term_said(Some(followed)) {
-                        Ok(()) => leaves(elector, above, &mut leading, &mut seen),
+                        Ok(()) => leaves(elector, above, &mut leading, &mut seen, failures),
                         Err(_) => None,
                     };
                     match left {
@@ -857,7 +857,7 @@ fn run_loop(
                     continue;
                 }
             };
-            let Some(left) = leaves(elector, above, &mut leading, &mut seen) else {
+            let Some(left) = leaves(elector, above, &mut leading, &mut seen, failures) else {
                 continue;
             };
             if left.moved {
@@ -1064,8 +1064,9 @@ fn leaves(
     above: Option<u64>,
     leading: &mut bool,
     seen: &mut ElectionObservation,
+    failures: &StepFailures,
 ) -> Option<Left> {
-    let left = step_down(elector, above)?;
+    let left = step_down(elector, above, failures)?;
     if left {
         *leading = false;
     }
@@ -1090,7 +1091,7 @@ fn holds_under(elector: &Elector, under: u64) -> bool {
 /// `Some(false)` means no leave. `Some(true)` includes a holder's failed release.
 /// On leaving a shared lease, defer takes for one lease duration and retry failed releases each
 /// step in place of renewal. A lone controller skips the hold but waits out the next term's second.
-fn step_down(elector: &mut Elector, above: Option<u64>) -> Option<bool> {
+fn step_down(elector: &mut Elector, above: Option<u64>, failures: &StepFailures) -> Option<bool> {
     // Judged by the word alone: a release can also fail on a stored term.
     if let Err(error) = term_said(above) {
         warn!(
@@ -1120,6 +1121,7 @@ fn step_down(elector: &mut Elector, above: Option<u64>) -> Option<bool> {
         }
         Ok(false) => Some(false),
         Err(error) if elector.is_holder() => {
+            failures.count(FailedStep::Renew);
             warn!(
                 identity = elector.identity(),
                 above,
@@ -1129,6 +1131,7 @@ fn step_down(elector: &mut Elector, above: Option<u64>) -> Option<bool> {
             Some(true)
         }
         Err(error) => {
+            failures.count(FailedStep::Take);
             warn!(
                 identity = elector.identity(),
                 above,
@@ -1143,7 +1146,7 @@ fn step_down(elector: &mut Elector, above: Option<u64>) -> Option<bool> {
 /// Try release immediately on shutdown. Space attempt starts at least one renew period apart,
 /// with no extra delay if an attempt took that long. The fence stays closed even on failure.
 /// A release can allow an immediate take but must pass on any wait the take still owed.
-fn give_up(elector: &mut Elector) {
+fn give_up(elector: &mut Elector, failures: &StepFailures) {
     let period = elector.settings().renew_period;
     // The lease may have moved since the last step. A previous release may also have
     // landed despite a lost reply, allowing another candidate to take the lease.
@@ -1165,6 +1168,7 @@ fn give_up(elector: &mut Elector) {
                 return;
             }
             Err(error) => {
+                failures.count(FailedStep::Renew);
                 warn!(identity = elector.identity(), attempt, %error, "the release failed");
             }
         }

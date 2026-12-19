@@ -1,5 +1,5 @@
-//! The failed steps the loop counts: each step that returned an error, by whether this replica
-//! held the lease, and each renewal that landed on a fence that had closed.
+//! The failed steps the election's thread counts: each step, release or write of a told term
+//! that returned an error, by whether this replica held the lease, and each late renewal.
 
 use super::*;
 use crate::{
@@ -62,14 +62,22 @@ impl LeaseBackend for Scripted {
 
 /// What one run of the loop counts over a lease that follows `script`.
 fn counted(script: &[Answer]) -> Arc<StepFailures> {
+    counted_behind(MemoryLease::new(), script, Vec::new())
+}
+
+/// [`counted`] over a `lease` that holds a record, with `ahead` queued before the first step.
+fn counted_behind(lease: MemoryLease, script: &[Answer], ahead: Vec<Word>) -> Arc<StepFailures> {
     let settings = ElectionSettings {
         duration: Duration::from_millis(90),
         renew_period: Duration::from_millis(10),
         renew_deadline: Duration::from_millis(30),
     };
     let (stop, words) = mpsc::channel();
+    for word in ahead {
+        stop.send(word).expect("the loop's channel");
+    }
     let lease = Scripted {
-        lease: MemoryLease::new(),
+        lease,
         script: script.iter().copied().collect(),
         late: settings.renew_deadline * 2,
         stop,
@@ -91,6 +99,58 @@ fn each_failed_step_of_a_streak_counts_by_whether_this_replica_held_the_lease() 
     assert_eq!(counted(&[Fails, Fails, Fails]).read(), [0, 0, 3]);
     assert_eq!(counted(&[Lands, Fails, Fails]).read(), [2, 0, 0]);
     assert_eq!(counted(&[Lands, LandsLate]).read(), [0, 1, 0]);
+    assert_eq!(counted(&[Lands, LandsLate, LandsLate]).read(), [0, 2, 0]);
+}
+
+/// The release fails at the word and lands at the next step, in a renewal's place.
+#[test]
+fn a_release_that_fails_on_a_word_counts_as_the_holders() {
+    use Answer::{Fails, Lands};
+
+    let told = vec![Word::StepDown(None)];
+    let failed = counted_behind(MemoryLease::new(), &[Lands, Fails, Lands], told);
+    assert_eq!(failed.read(), [1, 0, 0]);
+}
+
+/// The lease stands released under a term below the one said. The replica waits the release's
+/// duration out, so its one write is the term's.
+#[test]
+fn a_term_a_word_says_that_fails_to_be_written_counts_as_a_take() {
+    let mut lease = MemoryLease::new();
+    let released = LeaseRecord {
+        term: 5,
+        duration_ms: 60_000,
+        ..LeaseRecord::default()
+    };
+    assert_eq!(
+        lease.write(None, &released).expect("a write"),
+        ConditionalWriteOutcome::Done
+    );
+    let told = vec![Word::StepDown(Some(9))];
+    let failed = counted_behind(lease, &[Answer::Fails], told);
+    assert_eq!(failed.read(), [0, 0, 1]);
+}
+
+/// The stop's first two releases fail and its third lands. No renewal fails here, so the
+/// count is the releases' alone.
+#[test]
+fn each_release_that_fails_at_the_stop_counts_as_the_holders() {
+    let identity = "a@127.0.0.1:1";
+    let lease = FailsReleases {
+        lease: MemoryLease::new(),
+        failing: 2,
+        stalled: Duration::ZERO,
+        releases: Arc::default(),
+    };
+    let elector =
+        Elector::new(Box::new(lease), identity, brisk()).expect("the settings are in order");
+    let (standing, stood) = watch::channel(ElectionObservation::default());
+    let running = start(elector, Arc::new(MemoryStore::new()), standing).expect("a thread");
+    until("the take", || stood.borrow().holder == identity);
+    let failed = running.failed_steps();
+    running.stop();
+    ended(running);
+    assert_eq!(failed.read()[0], 2);
 }
 
 #[test]

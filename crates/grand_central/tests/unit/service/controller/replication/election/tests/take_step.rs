@@ -364,7 +364,7 @@ fn a_take_whose_step_unwinds_is_released_by_the_election() {
         elector.tick_taking(Instant::now(), |_, _| panic!("the take's step unwinds"))
     }));
     assert!(unwound.is_err());
-    give_up(&mut elector);
+    give_up(&mut elector, &StepFailures::default());
     let record = lease.read().expect("a read").expect("a record");
     assert_eq!((record.is_released(), record.term), (true, 2));
 }

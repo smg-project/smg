@@ -139,7 +139,7 @@ A spec source adds the four spec series.
 | `smg_engine_cache_hit_rate` | Prefix cache hit rate (0.0–1.0) with the same labels. Averages across downstream rows sharing a rank. |
 | `smg_engine_kv_capacity_tokens` | KV cache capacity in tokens with the same labels. Absent until every row of the rank reports a positive token capacity. |
 | `smg_workers_overloaded` | Overloaded workers by `model`. Each worker counts once per distinct label. A label with no overloaded workers shows 0 until its last worker leaves. |
-| `smg_grand_central_circuit_breakers_open` | Workers that a circuit breaker of this controller holds back: it is open and inside its timeout, so the controller picks none of them. |
+| `smg_grand_central_circuit_breakers_open` | Workers whose circuit breaker on this controller is open and inside its timeout. A filter that reads the breaker, such as `healthy`, keeps them out of a decision. |
 | `smg_kv_index_blocks` | Blocks the controller's KV index holds, by `worker`. Present for each registered worker with an indexed lane. |
 | `smg_kv_index_entries` | Distinct blocks held by the controller's KV index, by `model`. Shares the process model label limit. |
 | `smg_kv_event_batches_total` | KV event batches by `worker` and `disposition` (`applied`, `snapshot`, `stale`, `load_only`, `not_indexed`). |
@@ -181,13 +181,14 @@ This is the series a gateway publishes for its own probes, under the same name, 
 **`smg_grand_central_election_step_failures_total`.**
 The election's thread counts each failed step, where its log writes one line for a run of them.
 
-- `renew` is a step of the replica that holds the lease that returned an error: a renewal, or a release it tries again in a renewal's place.
+- `renew` is an error while this replica holds the lease: at a look, at a renewal or at a release.
 
 - `renew_late` is a renewal that landed more than the renew deadline after the take or renewal before it began.
   This replica led nothing from that deadline until a renewal landed in time.
   A take that returned past the deadline shows here too, at its first renewal.
 
-- `take` is a step of a replica that holds no lease that returned an error: its look at the lease, or its take.
+- `take` is an error while this replica holds no lease: at a look or at a take.
+  It also counts a failed write that raises a release's term to a term this replica was told.
 
 - All three stand at 0 from the start.
 

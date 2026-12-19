@@ -109,7 +109,7 @@ The series to watch first:
 | `smg_grand_central_state{state}` | 1 for the current state: `starting`, `leader`, `syncing`, `follower` or `draining`. |
 | `smg_grand_central_replication_synced` | 1 on a standby that is in sync with its leader. On a leader it is 0. |
 | `smg_grand_central_replication_lag_seconds` | Seconds since a standby was last in sync with its leader. It is 0 on a leader, and on a standby that has not been in sync yet. |
-| `smg_grand_central_election_step_failures_total{kind}` | Election steps that failed: an error at a renewal (`renew`) or at a look or a take (`take`), or a renewal past its deadline (`renew_late`). |
+| `smg_grand_central_election_step_failures_total{kind}` | Election steps that failed: an error while this controller held the lease (`renew`) or held none (`take`), or a renewal past its deadline (`renew_late`). |
 | `smg_grand_central_worker_list_unproven` | 1 while this controller leads and its worker list is unproven: [The controller restarts](what-breaks-when-a-part-fails.md#the-controller-restarts) says what its gateways see. |
 | `smg_grand_central_hello_leases_total{result}` | The requests in flight that gateways listed to this controller when they connected, `restored` or `not_restored`. |
 | `smg_grand_central_hello_pins_total{result}` | The session pins that they listed, `restored` or `not_restored`. |
@@ -122,7 +122,7 @@ The series to watch first:
 | `smg_policy_spec_generation` | The running spec's number. |
 | `smg_policy_spec_apply_total{result}` | Spec changes, `applied` or `rejected`. |
 | `smg_worker_health_checks_total{worker_type,result}` | The controller's health checks of its workers. |
-| `smg_grand_central_circuit_breakers_open` | The workers that the controller's own circuit breakers hold back: it picks none of them. |
+| `smg_grand_central_circuit_breakers_open` | The workers whose circuit breaker on the controller is open. A filter that reads it, such as `healthy`, keeps them out of a decision. |
 
 The two spec series appear once the controller has applied its first spec.
 The controller also serves `smg_policy_faults_total`, `smg_policy_shadow_decisions_total`, `smg_policy_sheds_total`, `smg_policy_session_table_full_total`, the admission series and `smg_policy_hosts`, the count of gateways that its frames stated last.
@@ -148,7 +148,7 @@ These alerts follow from what the series mean; set the thresholds for your fleet
 | `smg_grand_central_spec_store_refused` is above 0. | A controller's start refused stored specs newer than the one it runs: a counter's rate misses these, counted before the first scrape. Read and fix them, then apply. |
 | On a gateway under a controller, `smg_policy_spec_apply_total{result="applied"}` does not rise after a spec change that the controller applied. | That gateway did not take the pushed spec, unless it ran that spec already. Its `rejected` count tells a refusal. |
 | `smg_grand_central_load_poll_failures_total` or `smg_grand_central_load_scrape_failures_total` rises. | Load reports stop arriving: [the section below](#when-load-reports-stop) says what follows. |
-| `smg_grand_central_circuit_breakers_open` is above 0. | The controller picks none of those workers: their requests failed in a row, as its gateways reported. Each breaker tries its worker again after its timeout. |
+| `smg_grand_central_circuit_breakers_open` is above 0. | Requests to those workers failed in a row, as the gateways reported. A filter that reads the breaker, such as `healthy`, keeps each out until its timeout ends. |
 | `smg_policy_admission_load_limit_workers` is 0 while `smg_policy_admission_load_limit_use_ratio` is 1: the controller's series, where there is one. An `encode` load limit that knows no encode worker reads 0 in both, and holds nothing. | A *load limit*, one check of an admission's `load_limits`, counts no worker, so no worker has capacity: under `enforce`, the admission holds its low-priority requests. |
 | `smg_policy_admission_rate_limit_requests_total{result="refused"}` rises. | A rate limit refuses requests. The label `amount` says which amount had no room. |
 | `smg_policy_sheds_total{reason="no-endpoints"}` rises. | Requests find no worker. The label `name` says which stage or check left none. |

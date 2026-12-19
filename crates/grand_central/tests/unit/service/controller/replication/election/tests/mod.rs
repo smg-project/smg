@@ -124,7 +124,7 @@ fn run(
 ) {
     let failed = StepFailures::default();
     let seen = run_loop(&mut elector, store, standing, words, &failed);
-    give_up(&mut elector);
+    give_up(&mut elector, &failed);
     publish_end(&elector, standing, seen);
 }
 

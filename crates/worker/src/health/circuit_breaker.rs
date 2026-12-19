@@ -312,6 +312,19 @@ impl CircuitBreaker {
         state
     }
 
+    /// What is left of an open circuit's timeout, by one load that moves
+    /// nothing: `None` if the circuit is not open or its timeout has passed.
+    pub fn open_window_left(&self) -> Option<Duration> {
+        let (state, entered_ms) = from_routing_word(self.routing.load(Ordering::Acquire));
+        if state != CircuitState::Open {
+            return None;
+        }
+        let timeout = self.config.timeout_duration;
+        timeout
+            .checked_sub(elapsed(entered_ms, now_ms()))
+            .filter(|left| !left.is_zero())
+    }
+
     /// Record the outcome of a request
     pub fn record_outcome(&self, success: bool) {
         if success {
@@ -748,6 +761,35 @@ mod tests {
 
         assert_eq!(cb.state(), CircuitState::HalfOpen);
         assert!(cb.can_execute());
+    }
+
+    /// An open circuit has a window left exactly while the routing read
+    /// keeps it open, and reading the window moves nothing.
+    #[test]
+    fn the_open_window_left_agrees_with_the_routing_read_and_moves_nothing() {
+        let opened = |timeout_duration| {
+            let config = CircuitBreakerConfig {
+                failure_threshold: 1,
+                timeout_duration,
+                ..Default::default()
+            };
+            let cb = CircuitBreaker::with_config_and_label(config, String::new());
+            assert_eq!(cb.open_window_left(), None, "a closed circuit");
+            cb.record_failure();
+            cb
+        };
+        let hour = Duration::from_secs(3600);
+        let cb = opened(hour);
+        let left = cb.open_window_left().expect("an open circuit's window");
+        assert!(left <= hour && left > hour / 2, "{left:?}");
+        assert_eq!(cb.state(), CircuitState::Open, "the routing read");
+
+        // Past its timeout: no window, and open as stored until a routing read.
+        let cb = opened(Duration::ZERO);
+        assert_eq!(cb.open_window_left(), None);
+        assert_eq!(cb.peek_state(), CircuitState::Open);
+        assert_eq!(cb.state(), CircuitState::HalfOpen);
+        assert_eq!(cb.open_window_left(), None, "a circuit on trial");
     }
 
     #[test]

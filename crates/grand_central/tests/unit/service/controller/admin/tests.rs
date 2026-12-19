@@ -397,3 +397,42 @@ async fn the_scrape_tells_an_unproven_list_of_workers_while_this_replica_leads()
     elector.tick(Instant::now()).expect("a renewal");
     assert_eq!(scraped(app).await, read(0), "it leads a proven list");
 }
+
+/// A take lands ahead of the serve's turn to serving: a replica that is
+/// still starting leads its unproven list. One that drains leads nothing,
+/// though its fence is still open.
+#[tokio::test]
+async fn the_scrape_tells_an_unproven_list_from_the_take_until_the_drain() {
+    let (mut elector, phase, _steps, reader) = fenced();
+    let store = Arc::new(MemoryStore::new());
+    let app = router(Admin {
+        readiness: reader,
+        metrics: Arc::new(Metrics::new()),
+        loads: Arc::new(LoadTotals::default),
+        decides: Arc::default(),
+        store: Arc::clone(&store),
+        outside: Arc::new(|| [0; 2]),
+    });
+    let series = "smg_grand_central_worker_list_unproven";
+    let scraped = |app: axum::Router| async move {
+        let (_, _, scrape) = get(app, "/metrics").await;
+        let line = scrape.lines().find(|line| line.starts_with(series));
+        line.map(str::to_owned)
+    };
+    let read = |unproven: u8| Some(format!("{series} {unproven}"));
+    let now = Instant::now();
+    store.lead_taken(1, true);
+    elector.lead_at(now);
+    store.lead_opened(now);
+    assert_eq!(
+        scraped(app.clone()).await,
+        read(1),
+        "it leads while starting"
+    );
+    phase.send_replace(Phase::Draining);
+    assert!(
+        elector.fence().leader_term(Instant::now()).is_some(),
+        "the fence is still open"
+    );
+    assert_eq!(scraped(app).await, read(0), "it drains");
+}

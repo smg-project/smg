@@ -771,6 +771,7 @@ fn a_scrape_tells_whether_this_replicas_spec_file_differs_from_its_leaders() {
     let scraped = |metrics: &Metrics, state: State| {
         let sample = || Sample {
             state,
+            leads: state == State::Leader,
             lag: None,
             synced: state == State::Follower,
             restores: 0,
@@ -847,6 +848,7 @@ fn a_standby_at_the_last_number_tells_a_file_that_differs() {
     let rendered = metrics.render(
         || Sample {
             state: State::Follower,
+            leads: false,
             lag: None,
             synced: true,
             restores: 0,
@@ -867,6 +869,7 @@ fn a_scrape_tells_the_standbys_sync_and_its_lag_from_one_sample() {
         let rendered = metrics.render(
             || Sample {
                 state,
+                leads: state == State::Leader,
                 lag,
                 synced,
                 restores: 0,
@@ -2024,10 +2027,10 @@ mod worker_loads {
         }
     }
 
-    /// The gauge counts the workers a breaker holds back: open, inside its timeout. One past
-    /// its timeout is not counted, and a scrape leaves it open for a decision's read to try.
+    /// The gauge counts the workers whose breaker is open inside its timeout. One past its
+    /// timeout is not counted, and a scrape leaves it open for a decision's read to try.
     #[test]
-    fn the_page_counts_the_workers_whose_circuit_breaker_holds_them_back() {
+    fn the_page_counts_the_workers_whose_circuit_breaker_is_open_inside_its_timeout() {
         use smg_worker::{
             health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
             identity::basic::BasicWorker,
