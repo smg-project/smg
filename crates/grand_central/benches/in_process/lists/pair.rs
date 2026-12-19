@@ -41,8 +41,8 @@ use smg_grand_central::{
         prefills_full, CacheIndex, CacheIndexes, Candidate, Constraints, Decided, Decision,
         DecodeVerdict, Demands, HashKind, Identity, InProcess, LendsLists, LiftedVeto,
         PairAdmission, PairLists, PairPools, PartnerClasses, Phase, PlaceRequest, Plain, PoolFacts,
-        PublishedList, RefusedPlaces, Request, RequestFacts, RequestMaker, Role, Scratch,
-        ShedReason, TokenKey, Unplaced, WorkerId, WorkerLists,
+        PublishedList, RefusedPlaces, RefusedSet, Request, RequestFacts, RequestMaker, Role,
+        Scratch, ShedReason, TokenKey, Unplaced, WorkerId, WorkerLists,
     },
     policies::consistent_hashing::LentRing,
     store::GatewayId,
@@ -310,10 +310,6 @@ impl PairAdmission for Gates {
             })
     }
 }
-
-#[path = "../refused_places.rs"]
-mod refused_places;
-use refused_places::RefusedSet;
 
 /// [`Gates`] with a draw hint for each list.
 #[derive(Debug)]
