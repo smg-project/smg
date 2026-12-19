@@ -45,6 +45,7 @@ from smg_grpc_servicer.load_record import (
     LoadSource,
     SnapshotLoadSource,
     engine_load_from,
+    stamp_dp_ranks,
     stream_load_records,
 )
 from smg_grpc_servicer.tokenizer_bundle import tokenizer_bundle, tokenizer_chunks
@@ -1224,8 +1225,7 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
         if not response.loads:
             return None
         record = engine_load_from(response.loads[0], queued_token_work=self._loads is not None)
-        if "dp_rank_count" in record.DESCRIPTOR.fields_by_name:
-            record.dp_rank_count = len(ranks)
+        stamp_dp_ranks(record, ranks)
         return record
 
     def _load_snapshot(self) -> LoadSource:

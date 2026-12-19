@@ -2659,6 +2659,7 @@ fn load_changed(last: &common::EngineLoad, current: &common::EngineLoad) -> bool
             != current.engine_silence_ms.map(|ms| ms / 1000)
         || last.prefill_pending_tokens != current.prefill_pending_tokens
         || last.dp_rank_count != current.dp_rank_count
+        || last.dp_rank_mask != current.dp_rank_mask
 }
 
 /// Rate noise is no change; a move of 5 % or 50 tokens per second is.
@@ -2765,6 +2766,11 @@ impl RankLoadSource {
             record.prefill_pending_tokens = Some(pending_u32(&rank.prefill_pending));
         }
         record.dp_rank_count = Some(self.dp_rank_count);
+        record.dp_rank_mask = match self.dp_rank_count {
+            1..=63 => Some((1_u64 << self.dp_rank_count) - 1),
+            64 => Some(u64::MAX),
+            _ => None,
+        };
         Some(LoadSample {
             record,
             values: fields.values.unwrap_or_else(|| Arc::clone(&self.values)),

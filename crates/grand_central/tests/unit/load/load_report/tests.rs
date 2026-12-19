@@ -852,18 +852,21 @@ async fn disjoint_same_width_remap_reports_superseded_running_and_window_in_load
         false,
     ));
     let now = Instant::now();
-    let rec = EngineLoad {
+    let pushed = |mask| EngineLoad {
         running_requests: 40,
         max_running_requests: 64,
         dp_rank_count: Some(2),
+        dp_rank_mask: Some(mask),
         ..Default::default()
     };
+    let old = pushed(0b1100);
     for rank in [2, 3] {
-        monitor.apply_pushed_load(&worker, rank, &rec, now);
+        monitor.apply_pushed_load(&worker, rank, &old, now);
     }
     monitor.flush_pushed_for_test();
+    let remapped = pushed(0b0011);
     for rank in [0, 1] {
-        monitor.apply_pushed_load(&worker, rank, &rec, now + Duration::from_secs(1));
+        monitor.apply_pushed_load(&worker, rank, &remapped, now + Duration::from_secs(1));
     }
     monitor.flush_pushed_for_test();
 
@@ -879,5 +882,5 @@ async fn disjoint_same_width_remap_reports_superseded_running_and_window_in_load
     assert_eq!(row.running, 80);
     assert_eq!(row.max_running, 128);
     assert_eq!(worker.max_running_requests(), Some(128));
-    assert!(!row.queue_complete);
+    assert!(row.queue_complete);
 }
