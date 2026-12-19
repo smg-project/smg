@@ -27,6 +27,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{hash_map::Entry, BTreeSet},
     fmt, hint,
+    panic::{catch_unwind, AssertUnwindSafe},
     sync::{
         atomic::{
             fence, AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize,
@@ -49,7 +50,7 @@ use smg_worker::{
 
 use super::{
     limits::{self, Limit, SLACK},
-    Engine, ADMISSIONS, PUTS_OUT,
+    release, Engine, ADMISSIONS, PUTS_OUT,
 };
 use crate::{
     document::spec::{RateLimitBy, LOAD_LIMIT_MAX, LOAD_LIMIT_MIN},
@@ -2073,7 +2074,7 @@ enum Update<'a> {
     Publication,
     /// A report or a named value aged out: restate those workers alone.
     Refresh,
-    Sweep,
+    Sweep(&'a mut bool),
 }
 
 /// Each rank maps to all its object's pools. Writes through an old table can still reach
@@ -2696,10 +2697,12 @@ impl Admitted {
     /// Once a second, refresh health, report age and list membership. Sweep ended eviction
     /// entries after restating, even for lists nobody visits. Outside the restate lock,
     /// drop refilled rate counters and report once why a request passed uncounted.
-    pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) {
+    /// Answers whether a registration's restoring read panicked, for upkeep to count.
+    pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) -> bool {
+        let mut faulted = false;
         {
             let mut kept = self.kept.lock();
-            let _ = self.restated(&mut kept, Update::Sweep, clock, now);
+            let _ = self.restated(&mut kept, Update::Sweep(&mut faulted), clock, now);
             for known in &kept.known {
                 known.load_limits.sweep_put_out();
             }
@@ -2711,6 +2714,7 @@ impl Admitted {
                 limit.say(&limited.name, place);
             }
         }
+        faulted
     }
 
     /// Set during validation when an automatic share gets the whole amount because the
@@ -2827,12 +2831,13 @@ impl Admitted {
         } = kept;
         let latest = latest.as_deref();
         let refresh = matches!(update, Update::Refresh);
-        let (whole, given, published, is_sweep) = match update {
-            Update::Join(loads) => (true, loads, latest, false),
-            Update::Publication => (false, None, latest, false),
-            Update::Refresh => (false, None, None, false),
-            Update::Sweep => (true, None, None, true),
+        let (whole, given, published, mut faulted) = match update {
+            Update::Join(loads) => (true, loads, latest, None),
+            Update::Publication => (false, None, latest, None),
+            Update::Refresh => (false, None, None, None),
+            Update::Sweep(faulted) => (true, None, None, Some(faulted)),
         };
+        let is_sweep = faulted.is_some();
         if whole {
             let mut standing = FxHashSet::default();
             for (at, known) in known.iter_mut().enumerate() {
@@ -2880,17 +2885,19 @@ impl Admitted {
                         list.get(*at as usize)
                     });
                     if let Some(stands) = stands {
-                        let _ = rebind_held(
-                            held,
-                            stands,
-                            *key,
-                            self.in_flight_wake.get(),
-                            false,
-                            by_url,
-                            expiries,
-                        );
-                        if published.is_none() {
-                            *last_cursor = LoadCursor::default();
+                        let wake = self.in_flight_wake.get();
+                        let rebind =
+                            || rebind_held(held, stands, *key, wake, false, by_url, expiries);
+                        // A read that panics changed nothing: the pass goes on without this key.
+                        match catch_unwind(AssertUnwindSafe(rebind)) {
+                            Ok(_) if published.is_none() => *last_cursor = LoadCursor::default(),
+                            Ok(_) => {}
+                            Err(payload) => {
+                                release(payload);
+                                if let Some(faulted) = faulted.as_deref_mut() {
+                                    *faulted = true;
+                                }
+                            }
                         }
                     }
                 }

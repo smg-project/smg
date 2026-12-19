@@ -477,7 +477,7 @@ fn stand_as_and_the_join_behind_it_read_the_runtime_state_once() {
     );
     assert!(
         two.plain.open() && two.sized.open(),
-        "the pass counts the replacement and opens the latch its retirement closed"
+        "the pass counts the replacement, and both pools stand open"
     );
 }
 
@@ -539,10 +539,7 @@ fn sweep_retires_leaving_members_before_a_rebind_can_panic() {
     at_the_runtime_state(|| panic!("runtime_state in the sweep's rebind"));
     let later = two.now + Duration::from_secs(1);
     let swept = || two.admitted.swept(&two.clock, later);
-    assert_injected_panic(
-        catch_unwind(AssertUnwindSafe(swept)),
-        "runtime_state in the sweep's rebind",
-    );
+    let swept = catch_unwind(AssertUnwindSafe(swept));
     assert_eq!(
         leaves.memberships(key),
         0,
@@ -553,6 +550,44 @@ fn sweep_retires_leaving_members_before_a_rebind_can_panic() {
         !two.plain.open(),
         "the pool whose last member left must close"
     );
+    let faulted = swept.expect("a restoration's panic must not end the sweep");
+    assert!(faulted, "the sweep must say that a restoration faulted");
+    assert!(
+        !two.admitted.swept(&two.clock, later),
+        "the next sweep meets no panic"
+    );
+    let kept = two.admitted.kept.lock();
+    let held = kept.workers.get(&key).expect("held survives");
+    assert!(
+        held.holds(&first),
+        "the next sweep restores the registration"
+    );
+}
+
+#[test]
+fn restore_read_panic_ends_no_join_of_another_list() {
+    let two = two_limits();
+    let url = "http://worker-restore-unwind:8000";
+    let first = ready_worker(url, "model-a");
+    let id = worker_id(&*first);
+    let key = (id, 0);
+    // The first registration's list stands throughout: each whole pass restores the key to it.
+    let _standing = two.staffed(&two.sized, id, &first);
+    let second = ready_worker(url, "model-a");
+    drop(two.staffed(&two.sized, id, &second));
+
+    let other = ready_worker("http://worker-restore-other:8000", "model-a");
+    let other_id = worker_id(&*other);
+    at_the_runtime_state(|| panic!("runtime_state in a join's restoration"));
+    let joined = || two.staffed(&two.plain, other_id, &other);
+    let joined = catch_unwind(AssertUnwindSafe(joined));
+    let _joined = joined.expect("a restoration's panic must not end the join of another list");
+    assert_eq!(with_room(&two.plain), 1, "the pass counts the joiner");
+    assert!(two.plain.open());
+    assert_eq!(with_room(&two.sized), 1, "the key's member still counts");
+    let kept = two.admitted.kept.lock();
+    let held = kept.workers.get(&key).expect("held survives");
+    assert!(held.holds(&second), "the key keeps its registration");
 }
 
 #[test]
@@ -635,21 +670,50 @@ fn read_panic_in_vacant_staffed_leaves_no_registration() {
     }
 }
 
+/// Reads the latch of `limits` inside the next restate, as an arrival beside the pass reads it.
+fn latch_inside_the_next_restate(limits: &Arc<LoadLimits>) -> Rc<Cell<Option<bool>>> {
+    let read = Rc::new(Cell::new(None));
+    let (inside, limits) = (Rc::clone(&read), Arc::clone(limits));
+    look::at_the_look(move || inside.set(Some(limits.open())));
+    read
+}
+
 #[test]
-fn gone_closes_the_latch_when_the_last_worker_with_room_leaves() {
-    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
-    let room = room(vec![rule], 2);
-    let start = Instant::now();
-    room.staffed(&room.loads(&[(0, 0), (1, 0)], start), start);
-    let member = |worker: usize| {
-        let named = (room.ids[worker], 0);
-        let member = room.admitted.member_of(&room.load_limits, 0, named);
-        member.expect("a load limit counts the worker")
-    };
-    assert!(room.load_limits.open());
-    member(0).gone();
-    assert!(room.load_limits.open(), "the second worker has room");
-    member(1).gone();
-    assert!(!room.load_limits.open(), "no worker with room is left");
+fn rebind_closes_no_latch_before_the_pass_counts_the_replacement() {
+    let two = two_limits();
+    let url = "http://worker-rebind-latch:8000";
+    let old = ready_worker(url, "model-a");
+    let id = worker_id(&*old);
+    let _old = two.staffed(&two.plain, id, &old);
+    assert!(two.plain.open());
+
+    // An arrival that read the latch closed here would wait, and no wake follows the pass.
+    let new = ready_worker(url, "model-a");
+    let read = latch_inside_the_next_restate(&two.plain);
+    let _new = two.staffed(&two.plain, id, &new);
+    assert_eq!(
+        read.get(),
+        Some(true),
+        "the latch must stand open inside the replacement's first restate"
+    );
+    assert!(two.plain.open());
+}
+
+#[test]
+fn leave_and_join_in_one_pass_close_no_latch_between_them() {
+    let two = two_limits();
+    let leaves = ready_worker("http://worker-leaves:8000", "model-a");
+    let left = two.staffed(&two.plain, worker_id(&*leaves), &leaves);
+    assert!(two.plain.open());
+    drop(left);
+
+    let joins = ready_worker("http://worker-joins:8000", "model-a");
+    let read = latch_inside_the_next_restate(&two.plain);
+    let _joined = two.staffed(&two.plain, worker_id(&*joins), &joins);
+    assert_eq!(
+        read.get(),
+        Some(true),
+        "the latch must stand open inside the joiner's first restate"
+    );
+    assert!(two.plain.open());
 }

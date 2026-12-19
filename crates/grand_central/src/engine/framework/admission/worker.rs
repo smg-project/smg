@@ -814,16 +814,12 @@ impl Since {
     }
 
     /// A booking can outlive the worker. A retired member never counts again.
-    /// Its pool's latch closes here: the pass may unwind before it publishes the latch.
     pub(super) fn gone(&self) {
         self.memberships.store(0, SeqCst);
         let (id, first, _) = self.worker;
         self.load_limits.size_on(self.pool, (id, first), None);
         let was = self.load.over.fetch_or(UNCOUNTED, SeqCst);
         self.load_limits.moved(self.pool, was, was | UNCOUNTED);
-        if self.load_limits.enforced_queue_pools() & (1 << self.pool) != 0 {
-            self.load_limits.close(self.pool);
-        }
     }
 }
 
