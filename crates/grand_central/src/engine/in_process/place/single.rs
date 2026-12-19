@@ -509,7 +509,7 @@ fn behind_pick<'a>(
             let _ = made.headers.set(headers);
         }
     };
-    ask_seeded::<false, true, _>(engine, request, Some(list), &mut call, seed)
+    ask_seeded::<false, true, true, _>(engine, request, Some(list), &mut call, seed)
 }
 
 /// What [`charged_ahead`] answers of a call's plain request.
@@ -923,6 +923,8 @@ type KeyAhead<'a> = Option<Option<(DerivedKey<'a>, &'a str)>>;
 enum KeyAnswer {
     /// The short path's own answer ([`super::super::single::alone_by`]).
     Ahead(Ahead),
+    /// The model has no model-only short-path word under a document that matches request facts.
+    Unmatched,
     /// The pin a request that states a key follows with no request made
     /// ([`Loaded::follow_ahead`](super::super::Loaded::follow_ahead)), and what its send tells the table.
     Followed(AlonePick, Followed),
@@ -957,6 +959,10 @@ pub(super) fn key_ahead<'a>(
     let mut said: KeyAhead<'a> = None;
     let asked = engine.caught(|| {
         let members = engine.members_of(list);
+        let spec = &engine.document.spec;
+        if engine.document.matches_requests && members.alone(spec, request.model).is_none() {
+            return Ok(KeyAnswer::Unmatched);
+        }
         let states_key = |spec: &AppliedSpec, at: Option<u32>, _| {
             let sources = match at {
                 Some(at) => spec.key_sources_at(at),
@@ -997,16 +1003,17 @@ pub(super) fn key_ahead<'a>(
             placement.routing_key = key.and_then(|(derived, _)| derived.key.plain);
             Ok(placement)
         }
-        KeyAnswer::Ahead(_) => behind_key(engine, request, list, began, said),
+        KeyAnswer::Unmatched => behind_key::<false>(engine, request, list, began, None),
+        KeyAnswer::Ahead(_) => behind_key::<true>(engine, request, list, began, said),
     }
 }
 
 /// The first decision behind [`key_ahead`]'s word, over `list`: the request states a key of its
 /// place's rule, or its pick kept nobody. It is given the whole budget, counted from `began`, and
-/// asks no pick again ([`ask`]); its making takes what the word found (`said`) and derives no key
-/// again.
+/// under `ASKED_AHEAD` asks no pick again ([`ask`]); its making takes what the word found (`said`)
+/// and derives no key again.
 #[inline(never)]
-fn behind_key<'a>(
+fn behind_key<'a, const ASKED_AHEAD: bool>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
     list: LentList<'_>,
@@ -1024,7 +1031,7 @@ fn behind_key<'a>(
             made.said_under.set(Some(generation));
         }
     };
-    ask_seeded::<false, true, _>(engine, request, Some(list), &mut call, seed)
+    ask_seeded::<false, true, ASKED_AHEAD, _>(engine, request, Some(list), &mut call, seed)
 }
 
 /// One ask for a single request over `list`: one decision, and the first of its targets that is
@@ -1043,9 +1050,9 @@ fn behind_key<'a>(
 ///   takes no target tests once whether a rule is stated, in both `RULE` instances. So is the
 ///   ask behind a shed as saturated, as a pair's is, where the rule refuses a worker: its
 ///   decision judged the whole list.
-/// - `ASKED_AHEAD` (behind [`behind_pick`], [`behind_key`], [`behind_word`]): the decision is
-///   given the whole budget and asks no pick for the place again ([`decide`]).
-fn ask_seeded<'a, const RULE: bool, const ASKED_AHEAD: bool, S>(
+/// - `FULL_BUDGET` gives the decision the whole budget; `ASKED_AHEAD` skips asking a pick again
+///   ([`decide`]).
+fn ask_seeded<'a, const RULE: bool, const FULL_BUDGET: bool, const ASKED_AHEAD: bool, S>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
     list: Option<LentList<'_>>,
@@ -1056,7 +1063,7 @@ where
     S: FnOnce(&Made<'_, 'a>),
 {
     let mut made = Made {
-        budget_micros: if ASKED_AHEAD {
+        budget_micros: if FULL_BUDGET {
             request.budget_micros
         } else {
             call.left(request)?
@@ -1213,7 +1220,7 @@ pub(super) fn ask<'a, const RULE: bool, const ASKED_AHEAD: bool>(
     list: Option<LentList<'_>>,
     call: &mut Call,
 ) -> Result<Placement<'a>, Unplaced> {
-    ask_seeded::<RULE, ASKED_AHEAD, _>(engine, request, list, call, |_| ())
+    ask_seeded::<RULE, ASKED_AHEAD, ASKED_AHEAD, _>(engine, request, list, call, |_| ())
 }
 
 /// The decision of a call's single request with no route's rule that an ask ahead of its maker did
@@ -1273,12 +1280,16 @@ pub(super) fn single<'a>(
 ///
 /// # Invariants
 ///
+/// - When live sticky pins exist on the phase, [`try_pin_ahead`] tries the indexed pin path
+///   before [`hold_ahead`], checking the rule once on a hit and falling back to [`hold_ahead`]
+///   without spending one of the call's three held asks on a miss, ineligibility, cap, shadow,
+///   scope, or refusal.
 /// - Where the rule refuses a worker and takes another, every ask is held to those it takes: a
 ///   turn under a rotation goes by theirs, none of the whole list's; a scorer counts no other.
 /// - The first ask of a request plain but for the hold, under the crate's own rotation, is one
 ///   pick among them ([`Made::held`]); every other ask is decided whole among them.
 /// - The profiles are those of the binding that takes the model's every request, and its canary's;
-///   a model whose first binding asks a fact of the request is held by [`hold_by_request`].
+///   a model whose first binding asks a fact of the request is checked by [`turns_by_request`].
 /// - The hold is none of the call's asks ([`ASKS`](super::super::call::ASKS)); its time is the
 ///   request's, so the budget's count starts ahead of it ([`Call::begin`]).
 /// - The rule is still asked of a pick, and its answer there decides. A call that holds places
@@ -1296,44 +1307,116 @@ fn ruled<'a>(
             // The request's own hold is its own function's, with its own
             // copy of the hold: this one's loop over the list is entered
             // from the model's answer alone.
-            match spec.turns_for(request.model, request.phase()) {
+            let held = match spec.turns_for(request.model, request.phase()) {
                 HeldAhead::Yes(rotation) => {
                     call.begin(request);
-                    hold_ahead(engine, request, list, call, rotation)?;
+                    Some(rotation)
                 }
-                HeldAhead::ByRequest => hold_by_request(engine, request, list, call)?,
-                HeldAhead::No => {}
+                HeldAhead::ByRequest => turns_by_request(engine, request, call)?,
+                HeldAhead::No => None,
+            };
+            if let Some(rotation) = held {
+                if !call.unkeyed && !list.workers.is_empty() && spec.pins_at(request.phase()) {
+                    if let Some(placement) = try_pin_ahead(engine, request, list, call)? {
+                        return Ok(placement);
+                    }
+                }
+                hold_ahead(engine, request, list, call, rotation)?;
             }
         }
     }
     ask::<true, false>(engine, request, list, call)
 }
 
-/// [`hold_ahead`] for a request whose model has no one profile ([`HeldAhead::ByRequest`]): its
-/// facts, stated as `call`'s own ([`Made::asked`]) as the decision behind states them, with no
-/// request made, find the profiles that may decide it ([`Engine::turns_by`](crate::engine::framework::Engine::turns_by)). Stating them
+/// Try the indexed sticky-pin path (`follow_pin`) before scanning the worker list in
+/// [`hold_ahead`], without ever falling through to an unfiltered full decision or spending an ask
+/// when the pinned worker is missed or refused.
+#[inline(never)]
+fn try_pin_ahead<'a>(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'a>,
+    list: LentList<'_>,
+    call: &mut Call,
+) -> Result<Option<Placement<'a>>, Unplaced> {
+    let mut made = Made {
+        budget_micros: call.left(request)?,
+        ..Made::asked(engine, request, call)
+    };
+    let mut whole = None;
+    let decided = engine.decide_pin_into(&made, list, &mut whole);
+    if let Some(panic) = made.panicked.take() {
+        raise(
+            engine.object,
+            panic,
+            whole,
+            decided.map(|dated| (None, dated)),
+        );
+    }
+    let Some(now) = decided.map_err(Unplaced::Refused)? else {
+        return Ok(None);
+    };
+    let Some((decided, later)) = &whole else {
+        return Err(Unplaced::Refused(DecisionRefused::Faulted));
+    };
+    let from = &made.key_from;
+    let states = |held: &mut DecisionGuard<_>| held.tell_key_from(from.get());
+    let (key, sent) = (made.key(), made.sent.get());
+    let owes = |rank| {
+        if engine.document.first_ask.owes_sends_unadmitted {
+            owing(engine, request, now, made.dated.micros_at(now), rank)
+        } else {
+            Encoders::default()
+        }
+    };
+    let taken = walk(
+        engine,
+        decided,
+        *later,
+        now,
+        &mut call.missed,
+        owes,
+        states,
+        |target| {
+            let worker = list.workers.get(target.position as usize);
+            let sendable = sent
+                .answer(target.position)
+                .unwrap_or_else(|| worker.is_some_and(|worker| sendable(request, worker.as_ref())));
+            match worker {
+                Some(worker) if sendable => Ok((Arc::clone(worker), None)),
+                _ => Err([Some(target.id), None]),
+            }
+        },
+    );
+    match taken? {
+        Some(mut placement) => {
+            request.note_lifted(decided.decision.trace().lifted);
+            placement.routing_key = key;
+            Ok(Some(placement))
+        }
+        None => Ok(None),
+    }
+}
+
+/// [`Engine::turns_by`](crate::engine::framework::Engine::turns_by) for a request whose model
+/// has no one profile ([`HeldAhead::ByRequest`]): its facts, stated as `call`'s own
+/// ([`Made::asked`]) with no request made, find the profiles that may decide it. Stating them
 /// reads its headers and, under a match by estimate, hashes its prompt: the budget counts first.
 ///
 /// # Errors
 ///
-/// [`DecisionRefused::Faulted`] where stating the facts panics, and what [`hold_ahead`] answers
-/// for a rule that takes no worker of the list.
+/// [`DecisionRefused::Faulted`] where stating the facts panics.
 #[cold]
 #[inline(never)]
-fn hold_by_request(
+fn turns_by_request(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'_>,
-    list: LentList<'_>,
     call: &mut Call,
-) -> Result<(), Unplaced> {
+) -> Result<Option<bool>, Unplaced> {
     call.begin(request);
     let held = engine.caught(|| {
         let spec = &engine.document.spec;
         let asked = Made::asked(engine, request, call);
         Ok(spec.engine().turns_by(&asked.matched(spec)))
     });
-    match held.map_err(Unplaced::Refused)? {
-        Some(rotation) => hold_ahead(engine, request, list, call, rotation),
-        None => Ok(()),
-    }
+    held.map_err(Unplaced::Refused)
 }

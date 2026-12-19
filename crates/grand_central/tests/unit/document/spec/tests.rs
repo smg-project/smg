@@ -1493,52 +1493,27 @@ fn a_document_built_in_code_is_this_version_and_validates() {
     assert!(!text.contains("kind"), "{text}");
 }
 
-/// A warm-up slice follows the profile's one spill gate. Beside a slice
-/// a `prefix-affinity` entry that writes another `rel` or `abs` than the
-/// profile's first is refused by that limit, wherever the slice stands,
-/// and a bare name writes the defaults. Entries of one gate load, and
-/// so do two gates with no slice: each scorer spills by its own.
+/// A warm-up slice reads no spill gate, so `prefix-affinity` entries beside one may write distinct limits.
 #[test]
-fn a_warmup_slice_beside_two_spill_gates_is_refused() {
-    let refused = |score: &str| match spec_with_score(score).validate() {
-        Err(SpecError::BadField { path, .. }) => path,
-        Err(other) => panic!("{score}: {other:?}"),
-        Ok(_) => panic!("{score}: the document loads"),
-    };
+fn a_warmup_slice_loads_beside_two_spill_gates() {
     let (wide, tight) = (
         r#"{"prefix-affinity":{"spill":{"rel":4.0}}}"#,
         r#"{"prefix-affinity":{"spill":{"rel":1.0}}}"#,
     );
-    for (score, path) in [
-        (
-            format!(r#"{wide},{tight},"warmup-slice""#),
-            "profiles.p.score[1].prefix-affinity.spill.rel",
-        ),
-        (
-            format!(r#"{tight},"warmup-slice",{wide}"#),
-            "profiles.p.score[2].prefix-affinity.spill.rel",
-        ),
-        (
-            format!(r#""warmup-slice",{wide},"prefix-affinity""#),
-            "profiles.p.score[2].prefix-affinity.spill.rel",
-        ),
-        (
-            r#"{"prefix-affinity":{"spill":{"abs":8}}},"prefix-affinity","warmup-slice""#
-                .to_owned(),
-            "profiles.p.score[1].prefix-affinity.spill.abs",
-        ),
-    ] {
-        assert_eq!(refused(&score), path, "{score}");
-    }
     for loads in [
         format!("{wide},{tight}"),
+        format!(r#"{wide},{tight},"warmup-slice""#),
+        format!(r#"{tight},"warmup-slice",{wide}"#),
+        format!(r#""warmup-slice",{wide},"prefix-affinity""#),
+        r#"{"prefix-affinity":{"spill":{"abs":8}}},"prefix-affinity","warmup-slice""#.to_owned(),
         format!(r#"{wide},{wide},"warmup-slice""#),
         r#"{"prefix-affinity":{"spill":{"rel":1.5,"abs":64}}},"prefix-affinity","warmup-slice""#
             .to_owned(),
         r#"{"prefix-affinity":{"spill":{"prefix_margin_tokens":512}}},"prefix-affinity","warmup-slice""#
             .to_owned(),
     ] {
-        assert!(spec_with_score(&loads).validate().is_ok(), "{loads}");
+        let result = spec_with_score(&loads).validate();
+        assert!(result.is_ok(), "{loads}: {result:?}");
     }
 }
 

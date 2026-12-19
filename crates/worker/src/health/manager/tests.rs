@@ -1043,7 +1043,7 @@ async fn a_failed_mesh_import_under_removal_keeps_its_probe_slot() {
     worker.set_status(WorkerStatus::Failed);
     let config = config_removing(UnhealthyRemovalScope::AllLocal);
 
-    let mut next_check = HashMap::new();
+    let mut next_check = DeadlineSchedule::new();
     reconcile_from_registry(&registry, &mut next_check, &config);
     assert!(
         next_check.contains_key(&worker_id),
@@ -1104,7 +1104,7 @@ fn apply_connect_signal_promotes_pending_worker() {
     let revision = worker.revision();
     registry.register(worker.clone()).unwrap();
 
-    let mut next_check = HashMap::new();
+    let mut next_check = DeadlineSchedule::new();
     apply_connect_signal(
         &registry,
         &*registry,
@@ -1142,7 +1142,7 @@ fn a_contact_from_a_demoted_probed_worker_moves_its_probe_to_now_and_promotes_no
         let revision = worker.revision();
         let worker_id = registry.register(worker.clone()).unwrap();
 
-        let mut next_check = HashMap::new();
+        let mut next_check = DeadlineSchedule::new();
         let before = tokio::time::Instant::now();
         let moved = apply_connect_signal(
             &registry,
@@ -1187,7 +1187,7 @@ fn a_stale_contact_moves_no_probe_of_the_replacement() {
     let replacement = probed_worker("http://w:1", ConnectionMode::Http);
     assert!(registry.replace(&worker_id, replacement));
 
-    let mut next_check = HashMap::new();
+    let mut next_check = DeadlineSchedule::new();
     apply_connect_signal(
         &registry,
         &*registry,
@@ -1220,7 +1220,7 @@ fn a_contact_promotes_a_worker_without_health_checks_outright() {
     let revision = worker.revision();
     let worker_id = registry.register(worker.clone()).unwrap();
 
-    let mut next_check = HashMap::new();
+    let mut next_check = DeadlineSchedule::new();
     let moved = apply_connect_signal(
         &registry,
         &*registry,
@@ -1579,7 +1579,7 @@ fn a_deadline_past_the_clock_is_put_at_the_schedules_bound() {
         ))
         .unwrap();
     let now = tokio::time::Instant::now();
-    let mut next_check = HashMap::new();
+    let mut next_check = DeadlineSchedule::new();
 
     schedule_at(
         &mut next_check,
@@ -1606,7 +1606,7 @@ fn apply_connect_signal_reschedules_a_promoted_worker() {
     let revision = worker.revision();
     let worker_id = registry.register(worker.clone()).unwrap();
 
-    let mut next_check = HashMap::new();
+    let mut next_check = DeadlineSchedule::new();
     apply_connect_signal(
         &registry,
         &*registry,
@@ -1633,12 +1633,12 @@ fn a_worker_activated_over_a_draining_registration_is_probed_at_once() {
     let registry = Arc::new(WorkerRegistry::new());
     let config = test_config();
     let mut events = registry.subscribe_events();
-    let mut apply_events = |next_check: &mut HashMap<WorkerId, tokio::time::Instant>| {
+    let mut apply_events = |next_check: &mut DeadlineSchedule| {
         while let Ok(event) = events.try_recv() {
             assert!(apply_registry_event(Ok(event), &registry, next_check, &config).is_continue());
         }
     };
-    let mut next_check = HashMap::new();
+    let mut next_check = DeadlineSchedule::new();
     let url = "http://relisted:8000";
     let worker_id = registry
         .register(probed_worker(url, ConnectionMode::Http))
@@ -1664,7 +1664,7 @@ fn apply_connect_signal_reports_the_promoted_worker() {
     worker.set_status(WorkerStatus::NotReady);
     let revision = worker.revision();
     let worker_id = registry.register(worker.clone()).unwrap();
-    let mut next_check = HashMap::new();
+    let mut next_check = DeadlineSchedule::new();
     let signal = || WorkerConnected {
         url: "http://w:1".to_string(),
         revision,
@@ -1724,7 +1724,7 @@ async fn a_connect_signal_promotion_submits_a_label_refresh() {
     worker.set_status(WorkerStatus::NotReady);
     let revision = worker.revision();
     registry.register(worker.clone()).unwrap();
-    let mut next_check = HashMap::new();
+    let mut next_check = DeadlineSchedule::new();
     apply_connect_signal_and_refresh(
         &registry,
         &*registry,
@@ -1775,7 +1775,7 @@ async fn a_connect_signal_during_the_registration_job_keeps_the_refresh() {
             url: "http://local:12".to_string(),
             revision,
         },
-        &mut HashMap::new(),
+        &mut DeadlineSchedule::new(),
         &test_config(),
         Some(&*job_queue),
     )
@@ -1818,7 +1818,7 @@ fn apply_connect_signal_ignores_stale_revision() {
             url: "ipc:///tmp/w.ipc".to_string(),
             revision: stale_revision,
         },
-        &mut HashMap::new(),
+        &mut DeadlineSchedule::new(),
         &test_config(),
     );
 
@@ -1841,7 +1841,7 @@ fn apply_connect_signal_ignores_unknown_url() {
             url: "http://ghost:1".to_string(),
             revision: 0,
         },
-        &mut HashMap::new(),
+        &mut DeadlineSchedule::new(),
         &test_config(),
     );
 }
@@ -2655,7 +2655,7 @@ async fn test_removal_candidate_strips_dp_rank_suffix() {
     worker.set_status(WorkerStatus::Failed);
     let worker_id = registry.register(worker).unwrap();
 
-    let mut next_check = HashMap::new();
+    let mut next_check = DeadlineSchedule::new();
     next_check.insert(worker_id, tokio::time::Instant::now());
     let mut in_flight = HashSet::new();
     let mut probes: ProbeFutures = FuturesUnordered::new();
@@ -2682,7 +2682,7 @@ async fn a_worker_left_out_of_a_full_probe_round_is_probed_in_the_next() {
     let registry = Arc::new(WorkerRegistry::new());
     let start = tokio::time::Instant::now();
     let left_out = 16;
-    let mut next_check = HashMap::new();
+    let mut next_check = DeadlineSchedule::new();
     for i in 0..MAX_CONCURRENT_HEALTH_PROBES + left_out {
         let worker_id = registry
             .register(make_worker(&format!("http://worker-{i}:1"), 2, 3))
@@ -2749,7 +2749,7 @@ async fn the_discovery_default_removes_only_the_discovered_failed_worker() {
     let discovered_id = registry.register(discovered).unwrap();
 
     let now = tokio::time::Instant::now();
-    let mut next_check = HashMap::from([(static_id.clone(), now), (discovered_id, now)]);
+    let mut next_check = DeadlineSchedule::from([(static_id.clone(), now), (discovered_id, now)]);
     let mut in_flight = HashSet::new();
     let mut probes: ProbeFutures = FuturesUnordered::new();
     let removals = queue_due_probes(
@@ -2776,7 +2776,7 @@ async fn the_discovery_default_removes_only_the_discovered_failed_worker() {
 fn test_reconcile_from_registry_skips_failed_workers_on_bootstrap() {
     let (registry, failed_id) = registry_with_a_failed_worker();
 
-    let mut next_check = HashMap::new();
+    let mut next_check = DeadlineSchedule::new();
     reconcile_from_registry(
         &registry,
         &mut next_check,
@@ -2794,7 +2794,7 @@ fn test_reconcile_from_registry_keeps_failed_workers_probed_without_removal() {
     // Without --remove-unhealthy-workers a Failed worker is kept on the
     // schedule: the probe is how a restart on the same address rejoins.
     let (registry, failed_id) = registry_with_a_failed_worker();
-    let mut next_check = HashMap::new();
+    let mut next_check = DeadlineSchedule::new();
     reconcile_from_registry(&registry, &mut next_check, &test_config());
     assert!(
         next_check.contains_key(&failed_id),
@@ -2820,7 +2820,7 @@ fn test_reconcile_from_registry_captures_pending_and_ready_workers() {
     ready_worker.set_status(WorkerStatus::Ready);
     let ready_id = registry.register(ready_worker).unwrap();
 
-    let mut next_check = HashMap::new();
+    let mut next_check = DeadlineSchedule::new();
     reconcile_from_registry(
         &registry,
         &mut next_check,
@@ -2851,7 +2851,7 @@ fn the_bootstrap_schedules_a_pending_worker_now_and_a_ready_one_an_interval_out(
     let ready_id = registry.register(ready_worker).unwrap();
 
     let before = tokio::time::Instant::now();
-    let mut next_check = HashMap::new();
+    let mut next_check = DeadlineSchedule::new();
     reconcile_from_registry(&registry, &mut next_check, &test_config());
     let after = tokio::time::Instant::now();
 
@@ -2986,17 +2986,17 @@ async fn the_standing_seed_arms_every_worker_at_the_instant_it_did() {
 
     let now = tokio::time::Instant::now();
     let after = |secs| now + Duration::from_secs(secs);
-    let mut standing = HashMap::from([
+    let mut standing = DeadlineSchedule::from([
         (pending, now),
         (ready, after(7)),
         (demoted, after(5)),
         (failed.clone(), after(9)),
     ]);
 
-    let mut seeded = HashMap::new();
+    let mut seeded = DeadlineSchedule::new();
     reconcile_from_registry(&registry, &mut seeded, &test_config());
     assert_eq!(seeded, standing, "the standing seed moved");
-    let mut unstated = HashMap::new();
+    let mut unstated = DeadlineSchedule::new();
     reconcile_with_first_due(&registry, &mut unstated, &test_config(), |_| None);
     assert_eq!(
         unstated, standing,
@@ -3004,7 +3004,7 @@ async fn the_standing_seed_arms_every_worker_at_the_instant_it_did() {
     );
 
     standing.remove(&failed);
-    let mut removing = HashMap::new();
+    let mut removing = DeadlineSchedule::new();
     reconcile_from_registry(
         &registry,
         &mut removing,
@@ -3089,13 +3089,13 @@ async fn a_hosts_first_due_time_arms_a_worker_that_carries_a_verdict() {
     let asked = parking_lot::Mutex::new(HashSet::new());
     let now = tokio::time::Instant::now();
     let after = |secs| now + Duration::from_secs(secs);
-    let mut seeded = HashMap::new();
+    let mut seeded = DeadlineSchedule::new();
     reconcile_with_first_due(&registry, &mut seeded, &test_config(), |id| {
         asked.lock().insert(id.clone());
         stated.get(id).copied()
     });
 
-    let armed = HashMap::from([
+    let armed = DeadlineSchedule::from([
         (waits.clone(), after(20)),
         (due.clone(), now),
         (far.clone(), after(60)),
@@ -3332,6 +3332,119 @@ async fn test_flush_cache_all_no_workers() {
     assert!(result.successful.is_empty());
     assert!(result.failed.is_empty());
     assert_eq!(result.message, "No workers available for cache flush");
+}
+
+#[tokio::test]
+async fn test_flush_cache_all_redacts_credentialed_urls() {
+    let ok_base = spawn_admin_stub(StatusCode::OK).await;
+    let fail_base = spawn_admin_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
+    let ok_addr = ok_base.strip_prefix("http://").unwrap();
+    let fail_addr = fail_base.strip_prefix("http://").unwrap();
+    let ok_url = format!("http://user:oksecret@{ok_addr}?token=qok");
+    let fail_url = format!("http://admin:failsecret@{fail_addr}?token=qfail");
+
+    let registry = WorkerRegistry::new();
+    registry.register(make_worker(&ok_url, 1, 1)).unwrap();
+    registry.register(make_worker(&fail_url, 1, 1)).unwrap();
+
+    let result = WorkerManager::flush_cache_all(&registry).await;
+    assert_eq!(result.successful, vec![format!("http://***@{ok_addr}")]);
+    assert_eq!(result.failed.len(), 1);
+    assert_eq!(result.failed[0].0, format!("http://***@{fail_addr}"));
+
+    let (result, raw_keys) = WorkerManager::flush_cache_all_with_keys(&registry).await;
+    assert_eq!(result.successful, vec![format!("http://***@{ok_addr}")]);
+    assert_eq!(result.failed.len(), 1);
+    assert_eq!(result.failed[0].0, format!("http://***@{fail_addr}"));
+    assert_eq!(raw_keys, vec![ok_url]);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test stubs and concurrent flush task live for the duration of the test"
+)]
+async fn test_flush_cache_all_drops_completed_worker_before_slow_peer_finishes() {
+    use tokio::sync::watch;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let (fast_done_tx, mut fast_done_rx) = watch::channel(false);
+    let (slow_started_tx, mut slow_started_rx) = watch::channel(false);
+    let (release_slow_tx, release_slow_rx) = watch::channel(false);
+
+    let fast_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fast_url = format!("http://{}", fast_listener.local_addr().unwrap());
+    let fast_url_for_stub = fast_url.clone();
+    let registry_for_stub = Arc::clone(&registry);
+    let fast_app = axum::Router::new().route(
+        "/flush_cache",
+        axum::routing::post(move || {
+            let registry = Arc::clone(&registry_for_stub);
+            let url = fast_url_for_stub.clone();
+            let done_tx = fast_done_tx.clone();
+            async move {
+                assert!(registry.remove_by_url(&url).is_some());
+                let _ = done_tx.send(true);
+                StatusCode::OK
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        axum::serve(fast_listener, fast_app).await.unwrap();
+    });
+
+    let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow_url = format!("http://{}", slow_listener.local_addr().unwrap());
+    let slow_app = axum::Router::new().route(
+        "/flush_cache",
+        axum::routing::post(move || {
+            let started_tx = slow_started_tx.clone();
+            let mut release_rx = release_slow_rx.clone();
+            async move {
+                let _ = started_tx.send(true);
+                let _ = release_rx.wait_for(|&go| go).await;
+                StatusCode::OK
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        axum::serve(slow_listener, slow_app).await.unwrap();
+    });
+
+    let fast_worker = make_worker(&fast_url, 1, 1);
+    let fast_weak = Arc::downgrade(&fast_worker);
+    registry.register(fast_worker).unwrap();
+    registry.register(make_worker(&slow_url, 1, 1)).unwrap();
+
+    let registry_for_flush = Arc::clone(&registry);
+    let flush_task =
+        tokio::spawn(
+            async move { WorkerManager::flush_cache_all_with_keys(&registry_for_flush).await },
+        );
+
+    fast_done_rx.wait_for(|&done| done).await.unwrap();
+    slow_started_rx.wait_for(|&started| started).await.unwrap();
+
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while fast_weak.strong_count() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let strong_count_while_slow_in_flight = fast_weak.strong_count();
+
+    let _ = release_slow_tx.send(true);
+    let (result, mut raw_keys) = flush_task.await.unwrap();
+
+    assert_eq!(
+        strong_count_while_slow_in_flight, 0,
+        "completed worker Arc must drop before slow peer finishes"
+    );
+    raw_keys.sort();
+    let mut expected = vec![fast_url, slow_url];
+    expected.sort();
+    assert_eq!(raw_keys, expected);
+    assert!(result.failed.is_empty());
 }
 
 #[tokio::test]
@@ -3870,7 +3983,7 @@ async fn the_collectors_facts_cross_the_port_and_it_writes_no_status_itself() {
             url: "http://unprobed:1".to_string(),
             revision: unprobed.revision(),
         },
-        &mut HashMap::new(),
+        &mut DeadlineSchedule::new(),
         &test_config(),
     );
     assert!(moved.is_none(), "the sink moved nothing");
@@ -3986,7 +4099,7 @@ fn a_promoted_workers_next_check_follows_the_status_it_took() {
     };
     let worker = probed_worker("ipc:///tmp/promoted.ipc", ConnectionMode::Zmq);
     let worker_id = registry.register(worker.clone()).unwrap();
-    let mut next_check = HashMap::new();
+    let mut next_check = DeadlineSchedule::new();
     let before = tokio::time::Instant::now();
 
     let (promoted_id, _) = apply_connect_signal(
@@ -4173,7 +4286,7 @@ async fn a_loop_with_held_probes(
     Vec<tokio::net::TcpListener>,
 ) {
     let registry = Arc::new(WorkerRegistry::new());
-    let mut next_check = HashMap::new();
+    let mut next_check = DeadlineSchedule::new();
     // Nothing accepts or answers: the host takes each connection, and the
     // probe waits for its answer until its own timeout.
     let mut listeners = Vec::new();
@@ -4554,5 +4667,266 @@ async fn a_hand_over_without_a_slot_keeps_its_place_in_the_line() {
         jobs.asked.load(Ordering::SeqCst),
         2,
         "each removal was asked once"
+    );
+}
+
+impl DeadlineSchedule {
+    fn get(&self, worker_id: &WorkerId) -> Option<&tokio::time::Instant> {
+        self.deadlines.get(worker_id)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.deadlines.is_empty()
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &WorkerId> {
+        self.deadlines.keys()
+    }
+}
+
+impl<const N: usize> From<[(WorkerId, tokio::time::Instant); N]> for DeadlineSchedule {
+    fn from(entries: [(WorkerId, tokio::time::Instant); N]) -> Self {
+        let mut schedule = Self::new();
+        for (worker_id, deadline) in entries {
+            schedule.insert(worker_id, deadline);
+        }
+        schedule
+    }
+}
+
+impl std::ops::Index<&WorkerId> for DeadlineSchedule {
+    type Output = tokio::time::Instant;
+
+    fn index(&self, worker_id: &WorkerId) -> &Self::Output {
+        &self.deadlines[worker_id]
+    }
+}
+
+fn count_schedule_visits<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let before = SCHEDULE_VISITS.with(std::cell::Cell::get);
+    let out = f();
+    let after = SCHEDULE_VISITS.with(std::cell::Cell::get);
+    (out, after - before)
+}
+
+/// Join, leave, and overdue-backlog lookups stay constant-work across fleet sizes.
+#[tokio::test(start_paused = true)]
+async fn health_schedule_due_and_sleep_do_not_scan_whole_fleet() {
+    let config = test_config();
+    let default_interval = Duration::from_secs(config.default_check_interval_secs);
+    let mut counts = Vec::new();
+
+    for fleet_size in [8usize, 64, 512] {
+        let registry = Arc::new(WorkerRegistry::new());
+        let mut next_check = DeadlineSchedule::new();
+        let now = tokio::time::Instant::now();
+        let mut ids = Vec::with_capacity(fleet_size);
+        for index in 0..fleet_size {
+            let worker: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(format!("http://127.0.0.1:{}", 30_000 + index))
+                    .worker_type(WorkerType::Regular)
+                    .build(),
+            );
+            worker.set_status(WorkerStatus::Ready);
+            let id = registry.register(worker).expect("worker registers");
+            next_check.insert(
+                id.clone(),
+                now + Duration::from_secs(30) + Duration::from_millis(index as u64),
+            );
+            ids.push(id);
+        }
+
+        let joining: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(format!("http://127.0.0.1:{}", 40_000 + fleet_size))
+                .worker_type(WorkerType::Regular)
+                .build(),
+        );
+        let joining_id = registry.register(Arc::clone(&joining)).expect("join");
+        assert!(apply_registry_event(
+            Ok(WorkerEvent::Registered {
+                worker_id: joining_id.clone(),
+                worker: Arc::clone(&joining),
+            }),
+            &registry,
+            &mut next_check,
+            &config,
+        )
+        .is_continue());
+
+        let mut in_flight = HashSet::new();
+        let mut probes = FuturesUnordered::new();
+        let (_, join_due_visits) = count_schedule_visits(|| {
+            queue_due_probes(
+                &registry,
+                &config,
+                &mut next_check,
+                &mut in_flight,
+                &mut probes,
+                now,
+            )
+        });
+        assert_eq!(in_flight.len(), 1);
+        let (_, join_sleep_free) = count_schedule_visits(|| {
+            next_check.next_sleep_until(now, &in_flight, true, default_interval)
+        });
+        let (_, join_sleep_full) = count_schedule_visits(|| {
+            next_check.next_sleep_until(now, &in_flight, false, default_interval)
+        });
+
+        in_flight.remove(&joining_id);
+        drop(probes);
+        let removed = registry.remove(&joining_id).expect("leave");
+        assert!(apply_registry_event(
+            Ok(WorkerEvent::Removed {
+                worker_id: joining_id,
+                worker: removed,
+            }),
+            &registry,
+            &mut next_check,
+            &config,
+        )
+        .is_continue());
+
+        let mut probes = FuturesUnordered::new();
+        let (_, leave_due_visits) = count_schedule_visits(|| {
+            queue_due_probes(
+                &registry,
+                &config,
+                &mut next_check,
+                &mut in_flight,
+                &mut probes,
+                now,
+            )
+        });
+        let (_, leave_sleep_visits) = count_schedule_visits(|| {
+            next_check.next_sleep_until(now, &in_flight, true, default_interval)
+        });
+
+        // Put `fleet_size - 1` workers overdue and keep one strictly in the future.
+        let future_deadline = now + Duration::from_secs(60);
+        next_check.insert(ids[fleet_size - 1].clone(), future_deadline);
+        let backlog_now = now + Duration::from_secs(31);
+        let backlog_in_flight: HashSet<WorkerId> = ids[..3].iter().cloned().collect();
+        let (backlog_due, backlog_due_visits) =
+            count_schedule_visits(|| next_check.take_due(backlog_now, &backlog_in_flight, 4));
+        assert_eq!(backlog_due, ids[3..7].to_vec());
+        let (backlog_wake, backlog_sleep_full) = count_schedule_visits(|| {
+            next_check.next_sleep_until(backlog_now, &backlog_in_flight, false, default_interval)
+        });
+        assert_eq!(backlog_wake, future_deadline);
+
+        counts.push((
+            join_due_visits,
+            join_sleep_free,
+            join_sleep_full,
+            leave_due_visits,
+            leave_sleep_visits,
+            backlog_due_visits,
+            backlog_sleep_full,
+        ));
+    }
+
+    assert_eq!(
+        counts[1], counts[0],
+        "visit counts grew between 8 and 64 workers"
+    );
+    assert_eq!(
+        counts[2], counts[0],
+        "visit counts grew between 8 and 512 workers"
+    );
+    assert_eq!(counts[2], (1, 1, 1, 0, 1, 7, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn deadline_schedule_handles_ties_in_flight_full_slots_and_bring_forward() {
+    let now = tokio::time::Instant::now();
+    let default_interval = Duration::from_secs(60);
+    let a = WorkerId::from_string("w-a".to_string());
+    let b = WorkerId::from_string("w-b".to_string());
+    let c = WorkerId::from_string("w-c".to_string());
+
+    let mut schedule = DeadlineSchedule::new();
+    schedule.insert(a.clone(), now);
+    schedule.insert(b.clone(), now);
+    schedule.insert(c.clone(), now + Duration::from_secs(15));
+
+    // With `a` in flight and a slot free, `b` is still due at `now`.
+    let in_flight = HashSet::from([a.clone()]);
+    assert_eq!(
+        schedule.next_sleep_until(now, &in_flight, true, default_interval),
+        now
+    );
+    assert!(schedule.take_due(now, &in_flight, 0).is_empty());
+    assert_eq!(schedule.take_due(now, &in_flight, 1), vec![b.clone()]);
+    assert_eq!(schedule.take_due(now, &in_flight, 4), vec![b.clone()]);
+
+    // With no slot free, all `<= now` entries are skipped in favor of `c`.
+    assert_eq!(
+        schedule.next_sleep_until(now, &in_flight, false, default_interval),
+        now + Duration::from_secs(15)
+    );
+
+    // Removing one tied entry leaves the other intact.
+    schedule.remove(&b);
+    assert_eq!(schedule.get(&a), Some(&now), "the other tied entry stays");
+    assert_eq!(
+        schedule.take_due(now, &HashSet::new(), 4),
+        vec![a.clone()],
+        "the other tied entry is still due"
+    );
+    assert_eq!(
+        schedule.next_sleep_until(now, &in_flight, true, default_interval),
+        now + Duration::from_secs(15)
+    );
+
+    // `bring_forward` moves `c` earlier, never later.
+    schedule.bring_forward(c.clone(), now + Duration::from_secs(20));
+    assert_eq!(schedule[&c], now + Duration::from_secs(15));
+    schedule.bring_forward(c.clone(), now + Duration::from_secs(5));
+    assert_eq!(schedule[&c], now + Duration::from_secs(5));
+
+    // When no strictly future deadline exists and no slot is free, fall back.
+    schedule.remove(&c);
+    assert_eq!(
+        schedule.next_sleep_until(now, &in_flight, false, default_interval),
+        now + default_interval
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn lagged_registry_event_clears_stale_schedule_and_rebuilds() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let pending = registered_at(&registry, "http://pending:1", WorkerStatus::Pending, 7);
+    let ready = registered_at(&registry, "http://ready:1", WorkerStatus::Ready, 7);
+    let stale = WorkerId::from_string("stale-worker".to_string());
+
+    let now = tokio::time::Instant::now();
+    let mut next_check = DeadlineSchedule::from([(stale.clone(), now), (ready.clone(), now)]);
+
+    assert!(apply_registry_event(
+        Err(broadcast::error::RecvError::Lagged(4)),
+        &registry,
+        &mut next_check,
+        &test_config(),
+    )
+    .is_continue());
+
+    assert!(!next_check.contains_key(&stale));
+    assert_eq!(
+        next_check.take_due(now, &HashSet::new(), 4),
+        vec![pending.clone()]
+    );
+    assert_eq!(
+        next_check.next_sleep_until(
+            now,
+            &HashSet::from([pending.clone()]),
+            true,
+            Duration::from_secs(60)
+        ),
+        now + Duration::from_secs(7)
+    );
+    assert_eq!(
+        next_check,
+        DeadlineSchedule::from([(pending, now), (ready, now + Duration::from_secs(7))])
     );
 }
