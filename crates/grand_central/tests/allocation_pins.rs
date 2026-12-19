@@ -23,8 +23,9 @@ use common::counting_alloc::{calls, Counting};
 use smg_grand_central::{
     document::{AppliedSpec, PolicySpec, PRESETS},
     engine::{
-        AffinityFacts, AffinityHolder, AffinityRows, Candidate, Constraints, Engine, LiftedVeto,
-        LoadRow, PairPools, PoolFacts, RequestFacts, Scratch, SignalSource, Target, WorkerId,
+        AffinityFacts, AffinityHolder, AffinityRows, Candidate, Constraints, Engine, Identity,
+        LiftedVeto, LoadRow, PairPools, PoolFacts, RequestFacts, Scratch, SignalSource, Target,
+        WorkerId,
     },
     stages::Lifecycle,
     store::{
@@ -1927,4 +1928,82 @@ mod pair_derivations {
         let behind = [again, later, quiet, still];
         assert_eq!(behind, [0; 4], "an ask behind the first");
     }
+}
+
+#[test]
+fn a_session_affinity_decision_after_the_first_allocates_nothing() {
+    let doc: PolicySpec = serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": {
+            "headers": ["x-pin"],
+            "routing_key": { "sources": [{ "header": "x-session-id" }] }
+        },
+        "profiles": {
+            "pin": { "filter": ["healthy"], "pick": "passthrough" },
+            "weighted": {
+                "filter": ["healthy"],
+                "score": [
+                    { "session-affinity": { "weight": 3.0 } },
+                    { "least-requests": { "weight": 1.0 } }
+                ],
+                "pick": "best"
+            }
+        },
+        "sessions": { "sticky": {} },
+        "bindings": [
+            {
+                "match": { "model": "*", "header": { "name": "x-pin", "values": ["1"] } },
+                "profile": "pin",
+                "sessions": "sticky"
+            },
+            { "match": { "model": "*" }, "profile": "weighted" }
+        ]
+    }))
+    .expect("session-affinity spec parses");
+    let engine = doc.validate().expect("session-affinity spec validates");
+    let n = 512u32;
+    let view = fleet(n);
+    let pool = pool(n);
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+
+    // Pin the session key onto worker 1.
+    let mut pin_header = smg_grand_central::engine::Header::default();
+    pin_header.name = 0;
+    pin_header.value = "1";
+    let pin_headers = [pin_header];
+    let places = [1u32];
+    let mut pin_cx = Constraints::default();
+    pin_cx.places = Some(&places);
+    let mut pin_facts = facts(1);
+    pin_facts.headers = &pin_headers;
+    pin_facts.session_key = Identity::plain("talk-1");
+    let pin_decision = engine.decide(&pin_facts, &pool, &view, &pin_cx, &mut scratch);
+    let pin_pick = pin_decision.pick().expect("pin pick");
+    let target = *pin_pick.targets.first().expect("pin target");
+    let mut lease = Lease::default();
+    lease.session = pin_facts.session();
+    lease.session_verdict = pin_pick.session_verdict;
+    lease.issued_micros = pin_facts.now_micros;
+    engine.on_dispatched(&lease, &target, Side::Single, 0);
+
+    let mut keyed = facts(2);
+    keyed.session_key = Identity::plain("talk-1");
+    assert!(engine
+        .decide(&keyed, &pool, &view, &cx, &mut scratch)
+        .pick()
+        .is_some());
+    let mut next = facts(3);
+    next.session_key = Identity::plain("talk-1");
+    let (decision, allocations) =
+        allocations_during(|| engine.decide(&next, &pool, &view, &cx, &mut scratch));
+    assert_eq!(
+        decision
+            .pick()
+            .and_then(|p| p.targets.first())
+            .map(|t| t.position),
+        Some(1)
+    );
+    assert_eq!(allocations, 0, "a session-affinity decision allocated");
 }
