@@ -396,10 +396,11 @@ impl Rounds {
     /// alone. Returns `true` when a failed-relay fallback disconnected and the
     /// caller should reopen events. A panic inside a round is an exit too: the
     /// sink hears that the worker left, then the panic goes on to the task that
-    /// runs the loop.
+    /// runs the loop. `freed` runs once the sink has heard it, ahead of a
+    /// loads fallback, which can outlast the feed by long.
     #[expect(
         clippy::too_many_arguments,
-        reason = "subscription loop takes carrier, roster, feed, shutdown, load sink, and backoff"
+        reason = "subscription loop takes carrier, roster, feed, shutdown, load sink, backoff, and the freed call"
     )]
     pub(super) async fn subscription_loop<S>(
         worker: Arc<dyn Worker>,
@@ -410,6 +411,7 @@ impl Rounds {
         shutdown_rx: &mut oneshot::Receiver<()>,
         load_sink: Option<Weak<dyn PushedLoadSink>>,
         backoff: &mut Backoff,
+        freed: impl FnOnce(),
     ) -> bool
     where
         S: KvEventSink<Batch = KvEventBatch> + 'static,
@@ -449,6 +451,7 @@ impl Rounds {
         let events = feed.is_some();
         if let Some((sink, id)) = feed {
             Self::remove_from_sink(sink, id, &worker_url).await;
+            freed();
         }
         let end = match ended {
             Ok(end) => end,
@@ -1210,6 +1213,7 @@ mod tests {
                 &mut leaving,
                 None,
                 &mut backoff,
+                || {},
             )
             .await;
         });
@@ -1926,6 +1930,7 @@ mod tests {
                 &mut leaving,
                 None,
                 &mut backoff,
+                || {},
             )
             .await;
         });
