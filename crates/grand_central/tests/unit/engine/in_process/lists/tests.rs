@@ -793,6 +793,10 @@ fn a_list_published_with_a_summary_stands_with_no_worker_asked() {
     assert!(records.stood(moved), "not yet asked under the moved word");
     assert!(stands(), "a worker of another pool overloaded");
     assert!(workers[63].set_overloaded(true));
+    assert!(
+        !records.stood(published_word()),
+        "`stood` reads the summary too"
+    );
     assert!(!stands(), "a worker of the list overloaded");
     assert!(workers[63].set_overloaded(false));
     assert!(stands(), "the worker recovered");
