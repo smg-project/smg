@@ -2725,9 +2725,9 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 9, 11, 12 and 13 are 
     It also refuses a profile that reads a ring on that binding.
 
     A frame that hashes text matches no block of that index.
-    A gateway under a controller hears no cache event, so it hashes a prompt by `view.block_size`, or by 16 tokens where the spec states none.
+    With `view.block_size` unset, a gateway hashes by the size its controller told last, or 16 tokens where it told none; an explicit `view.block_size` wins.
     Where a model's workers publish another size, no block of a frame matches the controller's index.
-    The controller's leader writes one warning for a model whose recorded size is another, with both sizes.
+    Under an explicit `view.block_size`, the leader warns once per model whose recorded size differs, with both sizes.
     A request that its gateway decides by itself is matched by its whole prompt, and can take another binding there than at its controller.
     So is a frame that names its worker, and one that is decided over no list.
 

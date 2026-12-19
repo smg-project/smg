@@ -64,6 +64,7 @@ pub async fn apply_pushes(
     mut put: impl FnMut(PolicySpec, AppliedSpec) -> Result<(), StaleGeneration>,
 ) {
     engine.asks_a_controller();
+    engine.affinity().set_told_block_sizes(link.hashing());
     let mut pushes = link.spec_pushes();
     let mut counts = link.gateways();
     state_hosts(engine, *counts.borrow_and_update());

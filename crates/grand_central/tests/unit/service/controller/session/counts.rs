@@ -36,15 +36,6 @@ async fn let_go(bed: &Bed, gone: usize) {
         .expect("the sweep lets the gateway go");
 }
 
-/// Model a link that reads counts but has taken no document, so it states no generation.
-fn reading(name: &str) -> proto::GatewayFrame {
-    let mut said = hello(name);
-    if let Some(Frame::Hello(hello)) = said.frame.as_mut() {
-        hello.reads_counts = true;
-    }
-    said
-}
-
 async fn counted_in(bed: &Bed, name: &'static str, count: u32) -> Opened {
     let mut session = open_as(bed.addr, name).await;
     session.send(reading(name)).await;

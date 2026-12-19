@@ -445,6 +445,13 @@ impl AppliedSpec {
         self.block_size
     }
 
+    /// Explicit `view.block_size` from the spec, or `None` when omitted.
+    #[cfg(any(feature = "follower", feature = "controller"))]
+    #[inline]
+    pub(crate) const fn view_block_size(&self) -> Option<u32> {
+        self.built_from.view.block_size
+    }
+
     /// The most specific matching index settings, or the default.
     #[cfg(feature = "in-process")]
     pub(crate) fn index_for(&self, model: &str) -> IndexSpec {
