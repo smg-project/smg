@@ -251,12 +251,13 @@ fn a_thin_worker_among_the_deepest_holders_takes_a_due_hit_however_busy() {
 /// warming worker over the load gate takes no miss.
 ///
 /// A column says nothing of its model's index. A list whose model's index holds no block is on the
-/// classic policy's tree roads, which warms on cache events alone: the roads part in
-/// `select_worker_scanned`, and `warmup_slice` is called in `select_worker_event_driven` alone
-/// (`model_gateway/src/policies/cache_aware.rs`). A pair's side reads such a column. The same young
-/// worker beside one worker that holds a block takes every miss. The corner: a list whose workers
-/// hold no block while workers outside it do reads as the column of no size; the classic policy
-/// slices a miss to the young worker there, the stage's pass does not.
+/// classic policy's tree roads, and that policy warms on its road of cache events alone: the roads
+/// part in `select_worker_scanned`, and `warmup_slice` is called in `select_worker_event_driven`
+/// alone (`model_gateway/src/policies/cache_aware.rs`). A pair's side reads such a column. The same
+/// young worker beside one worker that holds a block takes every miss. The corner: a list whose
+/// workers hold no block while workers outside it do reads as the column of no size; the classic
+/// policy is on its road of cache events there and slices a miss to the young worker, the stage's
+/// pass over a column does not.
 #[test]
 fn no_worker_warms_over_a_column_of_no_size_and_none_over_the_load_gate_takes_a_miss() {
     let (row, held) = sized(2, 0, 0, 0);
@@ -314,13 +315,14 @@ fn no_warming_row_named_slices_nothing_and_moves_no_counter() {
     );
 }
 
-/// A request that gives no token ids (hashed by its text, or stating no prompt) takes no turn and
-/// moves no counter: it states neither a size nor a block, so the stage would tell a miss whatever
-/// was sent. Token ids under one block state their size and keep their turn. A column and the rows
-/// a host named answer alike. The classic policy sends such a request to its string tree, with an
-/// empty text where it states no prompt, and calls its warm-up on its road of cache events alone;
-/// token ids under one block are a miss it slices there (`select_worker_scanned` and
-/// `select_worker_event_driven` in `model_gateway/src/policies/cache_aware.rs`).
+/// A request that gives no token ids takes no turn and moves no counter: one hashed by its text,
+/// and one that states neither a prompt size nor a block. The index's events state no block of
+/// such a request on any row, so it would be a miss whatever was sent. Token ids under one block
+/// state their size and keep their turn. A column and the rows a host named answer alike. The
+/// classic policy sends such a request to its string tree, with an empty text where it states no
+/// prompt, and calls its warm-up on its road of cache events alone; token ids under one block are a
+/// miss it slices there (`select_worker_scanned` and `select_worker_event_driven` in
+/// `model_gateway/src/policies/cache_aware.rs`).
 #[test]
 fn a_request_with_no_token_ids_takes_no_turn_and_moves_no_counter() {
     // Level 64: the empty worker is thin, and nobody holds the request.
