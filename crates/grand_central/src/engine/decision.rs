@@ -1232,9 +1232,7 @@ pub(crate) const BUDGET: &str = "budget";
 /// A matching registration can serve the next request.
 pub(crate) const BINDING_LABELS: &str = "binding-labels";
 
-/// Client fallback for controller stages except demand names, `BINDING`, `TARGET_WORKER`,
-/// `DECODE_LATER`, `ADMISSION`, `PROFILE_OVERRIDE` and `ADMISSION_LIMIT` (`wire::emptied_by`).
-pub(crate) const CONTROLLER: &str = "controller";
+pub(crate) use crate::names::CONTROLLER;
 
 /// Use these constants at every engine refusal site. See [`refuses_under`] for
 /// stage naming restrictions and [`CONTROLLER`] for client mapping.
