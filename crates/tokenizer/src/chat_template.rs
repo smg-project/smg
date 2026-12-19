@@ -40,6 +40,8 @@ use crate::{
     encoders::marks, native::AddedTokens, python_chat::PythonChatRenderer, traits::SpecialTokens,
 };
 
+mod emit_split;
+
 /// Chat template content format
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ChatTemplateContentFormat {
@@ -309,6 +311,10 @@ struct Nodes<'a> {
     /// `extends`, `import`, `from`), as the expression that names it (see
     /// `spells_its_templates`).
     templates: Vec<&'a Expr<'a>>,
+    /// Single-statement `~` concatenation `EmitExpr` nodes collected during the AST walk.
+    concat_emits: Vec<(usize, &'a Expr<'a>)>,
+    /// Whether any disallowed block or dynamic filter/test lookup blocks emit-split lowering.
+    emit_split_blocked: bool,
 }
 
 impl<'a> Nodes<'a> {
@@ -327,9 +333,21 @@ impl<'a> Nodes<'a> {
     fn stmt(&mut self, stmt: &'a Stmt<'a>, macros: &mut Vec<&'a Macro<'a>>) {
         match stmt {
             Stmt::Template(t) => self.stmts(&t.children, macros),
-            Stmt::EmitExpr(e) => self.expr(&e.expr),
+            Stmt::EmitExpr(e) => {
+                if matches!(
+                    &e.expr,
+                    Expr::BinOp(binop) if matches!(binop.op, BinOpKind::Concat)
+                ) {
+                    self.concat_emits
+                        .push((e.span().start_offset as usize, &e.expr));
+                }
+                self.expr(&e.expr);
+            }
             Stmt::EmitRaw(_) | Stmt::Continue(_) | Stmt::Break(_) => {}
             Stmt::ForLoop(fl) => {
+                if fl.recursive {
+                    self.emit_split_blocked = true;
+                }
                 self.loops.push((fl, macros.clone()));
                 self.expr(&fl.target);
                 self.expr(&fl.iter);
@@ -345,6 +363,7 @@ impl<'a> Nodes<'a> {
                 self.stmts(&ic.false_body, macros);
             }
             Stmt::WithBlock(w) => {
+                self.emit_split_blocked = true;
                 for (target, value) in &w.assignments {
                     self.expr(target);
                     self.expr(value);
@@ -364,6 +383,7 @@ impl<'a> Nodes<'a> {
                 self.stmts(&s.body, macros);
             }
             Stmt::AutoEscape(a) => {
+                self.emit_split_blocked = true;
                 self.expr(&a.enabled);
                 self.stmts(&a.body, macros);
             }
@@ -371,12 +391,17 @@ impl<'a> Nodes<'a> {
                 self.expr(&f.filter);
                 self.stmts(&f.body, macros);
             }
-            Stmt::Block(b) => self.stmts(&b.body, macros),
+            Stmt::Block(b) => {
+                self.emit_split_blocked = true;
+                self.stmts(&b.body, macros);
+            }
             Stmt::Import(i) => {
+                self.emit_split_blocked = true;
                 self.template(&i.expr);
                 self.expr(&i.name);
             }
             Stmt::FromImport(f) => {
+                self.emit_split_blocked = true;
                 self.template(&f.expr);
                 for (name, alias) in &f.names {
                     self.expr(name);
@@ -385,8 +410,14 @@ impl<'a> Nodes<'a> {
                     }
                 }
             }
-            Stmt::Extends(e) => self.template(&e.name),
-            Stmt::Include(i) => self.template(&i.name),
+            Stmt::Extends(e) => {
+                self.emit_split_blocked = true;
+                self.template(&e.name);
+            }
+            Stmt::Include(i) => {
+                self.emit_split_blocked = true;
+                self.template(&i.name);
+            }
             Stmt::Macro(m) => {
                 self.macros.push(m);
                 for default in &m.defaults {
@@ -400,13 +431,17 @@ impl<'a> Nodes<'a> {
             // template (jinja2 keeps the two apart); its parameter defaults
             // are expressions of the template, as a macro's are.
             Stmt::CallBlock(cb) => {
+                self.emit_split_blocked = true;
                 self.call(&cb.call);
                 for default in &cb.macro_decl.defaults {
                     self.expr(default);
                 }
                 self.stmts(&cb.macro_decl.body, macros);
             }
-            Stmt::Do(d) => self.call(&d.call),
+            Stmt::Do(d) => {
+                self.emit_split_blocked = true;
+                self.call(&d.call);
+            }
         }
     }
 
@@ -465,12 +500,23 @@ impl<'a> Nodes<'a> {
                 }
             }
             Expr::Filter(f) => {
+                // Intentionally wider than dynamic `get_filter` lookups (`map(attribute=...)` and
+                // static non-`filter` `select*`/`reject*` tests also fail closed to stay simple).
+                if matches!(
+                    f.name,
+                    "map" | "select" | "reject" | "selectattr" | "rejectattr"
+                ) {
+                    self.emit_split_blocked = true;
+                }
                 if let Some(e) = &f.expr {
                     self.expr(e);
                 }
                 self.args(&f.args);
             }
             Expr::Test(t) => {
+                if t.name == "filter" {
+                    self.emit_split_blocked = true;
+                }
                 self.expr(&t.expr);
                 self.args(&t.args);
             }
@@ -919,6 +965,8 @@ struct Detected {
     /// Whether the root `set` statements build values and the template only
     /// writes them ([`built_values_read_plainly`]).
     writes_built_constants: bool,
+    /// Pre-lowered template source from the single detection AST parse, when rewritten.
+    lowered: Option<String>,
 }
 
 /// Single-pass detection of content format, think-in-prefill, thinking toggle,
@@ -936,6 +984,7 @@ fn detect_all(template: &str) -> Detected {
         prefill_opens_think_block,
         names_read,
         writes_built_constants,
+        lowered,
     ) = detect_all_with_ast(template);
     Detected {
         content_format,
@@ -946,6 +995,7 @@ fn detect_all(template: &str) -> Detected {
         prefill_opens_think_block,
         names_read,
         writes_built_constants,
+        lowered,
     }
 }
 
@@ -961,6 +1011,7 @@ fn detect_all_with_ast(
     bool,
     Option<HashSet<String>>,
     bool,
+    Option<String>,
 ) {
     let template = plain_generation_blocks(template);
     let ast = match parse(
@@ -970,7 +1021,7 @@ fn detect_all_with_ast(
         WhitespaceConfig::default(),
     ) {
         Ok(ast) => ast,
-        Err(_) => return (ChatTemplateContentFormat::String, false, false, None, false),
+        Err(_) => return Default::default(),
     };
 
     let nodes = Nodes::of(&ast);
@@ -985,12 +1036,14 @@ fn detect_all_with_ast(
     let namespaces = namespaces(&sets);
     let writes_built_constants =
         built_values_read_plainly(&ast, &computed_statements(sets).0, &namespaces);
+    let lowered = emit_split::split_emit_concats_from_nodes(&template, &nodes).0;
     (
         content_format,
         think_in_prefill,
         prefill_opens_think_block,
         names_read,
         writes_built_constants,
+        lowered,
     )
 }
 
@@ -3371,6 +3424,16 @@ fn probes(raw_tool_call_arguments: bool) -> [Probe; 5] {
 /// The template is stored under the name `"chat"` using owned storage so the
 /// environment carries no borrows.
 fn build_environment(template: String) -> Result<Environment<'static>> {
+    let lowered = emit_split::split_emit_concats(&plain_generation_blocks(&template));
+    build_environment_with_lowered(template, lowered)
+}
+
+/// Builds an `Environment<'static>` using a pre-lowered template when available, falling back to
+/// the original template if compiling the rewritten source fails.
+fn build_environment_with_lowered(
+    template: String,
+    lowered: Option<String>,
+) -> Result<Environment<'static>> {
     let template = match plain_generation_blocks(&template) {
         Cow::Borrowed(_) => template,
         Cow::Owned(rewritten) => rewritten,
@@ -3389,8 +3452,20 @@ fn build_environment(template: String) -> Result<Environment<'static>> {
     env.set_formatter(python_formatter);
 
     // Register the template with owned storage (no lifetime dependency on caller)
-    env.add_template_owned("chat".to_owned(), template)
-        .map_err(|e| ChatTemplateLoadError::new(format!("Failed to add template: {e}")))?;
+    let (compiled, was_lowered) = match lowered {
+        Some(rewritten) => match env.add_template_owned("chat".to_owned(), rewritten) {
+            Ok(()) => (Ok(()), true),
+            Err(error) => {
+                tracing::debug!(
+                    error = %error,
+                    "emit_split rewrite did not compile; using the template as written"
+                );
+                (env.add_template_owned("chat".to_owned(), template), false)
+            }
+        },
+        None => (env.add_template_owned("chat".to_owned(), template), false),
+    };
+    compiled.map_err(|e| ChatTemplateLoadError::new(format!("Failed to add template: {e}")))?;
 
     // Enable Python method compatibility (e.g., str.startswith, str.endswith)
     env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
@@ -3399,6 +3474,9 @@ fn build_environment(template: String) -> Result<Environment<'static>> {
     // This overrides minijinja's built-in tojson to support additional kwargs
     // like ensure_ascii, separators, and sort_keys that HuggingFace templates use
     env.add_filter("tojson", tojson_filter);
+    if was_lowered {
+        emit_split::register_filters(&mut env);
+    }
     // Jinja2's `string` and `trim` filters start with `str(value)` too: a
     // value `spelled_by_python` (a sequence, a map, a float) is written as
     // Python spells it.
@@ -5251,6 +5329,9 @@ pub struct ChatTemplateState {
     /// control spellings marked, and the load reads no other for one (see
     /// [`Self::control_bindings`]).
     writes_built_constants: bool,
+    /// Unlowered source kept when `emit_split` rewrote `env`; all post-load analyses read this so
+    /// every observable of a loaded template other than render speed equals the unlowered build.
+    original_source: Option<String>,
 }
 
 impl std::fmt::Debug for ChatTemplateState {
@@ -5277,12 +5358,19 @@ impl ChatTemplateState {
             prefill_opens_think_block,
             names_read,
             writes_built_constants,
+            lowered,
         } = template.as_ref().map(|t| detect_all(t)).unwrap_or_default();
         let developer_role_supported = template
             .as_deref()
             .is_none_or(detect_developer_role_support);
         let root_role_supported = template.as_deref().is_none_or(detect_root_role_support);
-        let env = template.map(build_environment).transpose()?;
+        let original_source = template
+            .as_deref()
+            .filter(|_| lowered.is_some())
+            .map(|t| plain_generation_blocks(t).into_owned());
+        let env = template
+            .map(|t| build_environment_with_lowered(t, lowered))
+            .transpose()?;
         let mut state = Self {
             env,
             python_fallback: OnceLock::new(),
@@ -5302,6 +5390,7 @@ impl ChatTemplateState {
             marked: false,
             names_read,
             writes_built_constants,
+            original_source,
         };
         state.settle_by_behaviour(boolean_toggle);
         Ok(state)
@@ -5519,6 +5608,7 @@ impl ChatTemplateState {
             marked: false,
             names_read: None,
             writes_built_constants: false,
+            original_source: None,
         }
     }
 
@@ -5723,6 +5813,14 @@ impl ChatTemplateState {
         render_chat_template(env, messages, params, &self.output_len)
     }
 
+    /// Returns the unlowered source when `emit_split` rewrote `env`, so every post-load analysis
+    /// sees the original template and all observables other than render speed stay unchanged.
+    fn source_of<'a>(&'a self, tmpl: &'a Template<'_, '_>) -> &'a str {
+        self.original_source
+            .as_deref()
+            .unwrap_or_else(|| tmpl.source())
+    }
+
     /// Compiles the templates (this one, the `tool_use` one, the processor's)
     /// with every control spelling `controls` knows between the marks of
     /// `encoders::marks`, so a render tells the control tokens the template
@@ -5734,9 +5832,11 @@ impl ChatTemplateState {
     /// templates of such a family write their spellings only.
     pub(crate) fn mark_controls(&mut self, controls: &AddedTokens) -> Result<()> {
         if let Some(env) = &self.env {
-            let source = env.get_template("chat")?.source().to_owned();
+            let tmpl = env.get_template("chat")?;
+            let source = self.source_of(&tmpl).to_owned();
             if let Cow::Owned(marked) = marks::mark_controls(&source, controls) {
                 self.env = Some(build_environment(marked)?);
+                self.original_source = None;
             }
         }
         self.marked = true;
@@ -5877,6 +5977,7 @@ impl ChatTemplateState {
             envs.push(state.built_controls_marked(bindings, controls, &added, special_tokens)?);
         }
         self.env = Some(own);
+        self.original_source = None;
         self.marked = true;
         for (state, env) in [&mut self.tool_use, &mut self.processor]
             .into_iter()
@@ -5884,6 +5985,7 @@ impl ChatTemplateState {
             .zip(envs)
         {
             state.env = Some(env);
+            state.original_source = None;
             state.marked = true;
         }
         tracing::info!(
@@ -5918,6 +6020,7 @@ impl ChatTemplateState {
             marked: false,
             names_read: None,
             writes_built_constants: false,
+            original_source: None,
         }
     }
 
@@ -5972,7 +6075,7 @@ impl ChatTemplateState {
         let Ok(template) = plain.get_template("chat") else {
             return Vec::new();
         };
-        let source = template.source();
+        let source = self.source_of(&template);
         let sets = root_sets(source);
         let namespaces = namespaces(&sets);
         let (mut computed, unsettled) = computed_statements(sets);
@@ -6119,7 +6222,7 @@ impl ChatTemplateState {
     ) -> Option<Environment<'static>> {
         let plain = self.env.as_ref()?;
         let template = plain.get_template("chat").ok()?;
-        let source = template.source();
+        let source = self.source_of(&template);
         if bindings.is_empty() {
             return None;
         }
@@ -6272,10 +6375,14 @@ impl ChatTemplateState {
             prefill_opens_think_block,
             names_read,
             writes_built_constants,
+            lowered,
         } = detect_all(&template);
         let developer_role_supported = detect_developer_role_support(&template);
         let root_role_supported = detect_root_role_support(&template);
-        let env = build_environment(template)?;
+        let original_source = lowered
+            .as_ref()
+            .map(|_| plain_generation_blocks(&template).into_owned());
+        let env = build_environment_with_lowered(template, lowered)?;
         self.developer_role_supported = developer_role_supported;
         self.root_role_supported = root_role_supported;
         self.content_format = content_format;
@@ -6286,6 +6393,7 @@ impl ChatTemplateState {
         self.names_read = names_read;
         self.writes_built_constants = writes_built_constants;
         self.env = Some(env);
+        self.original_source = original_source;
         self.python_fallback = OnceLock::new();
         // A replacement template stands alone, as a template file does.
         self.tool_use = None;
