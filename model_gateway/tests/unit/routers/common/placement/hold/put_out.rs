@@ -477,6 +477,38 @@ async fn a_stream_put_out_behind_its_head_ends_with_no_frame() {
     placed_at_its_turn(turning, &registry, &policies).await;
 }
 
+/// The head of a path that may hand its request back (`watched_result`)
+/// bears the wait to the edge as a route's own head does.
+#[tokio::test(start_paused = true)]
+async fn a_stream_put_out_behind_the_head_of_a_fallible_path_ends_with_no_frame() {
+    let (registry, policies) = with_the_right();
+    let mut worker = None;
+    let work = async {
+        let hold = RequestHold::default();
+        let placed = ask_as(&registry, &policies, ("", UNDER), &hold);
+        let (frames, head) = stream_over(placed.expect("the load limit has room"));
+        worker = Some(frames);
+        Ok::<Response, &'static str>(head)
+    };
+    let head = watched_result(&policies, work)
+        .await
+        .expect("the path answers");
+    assert_eq!(head.status(), StatusCode::OK);
+    let mut body = at_the_edge(head).into_body();
+    let mut frame = pin!(body.frame());
+    let (parked, wake) = poll_noting(frame.as_mut());
+    assert!(parked.is_pending(), "the worker sent no frame");
+    let turning = arrival(&registry, &policies);
+    until("the put-out's own wake", || wake.woken()).await;
+    let (ended, _) = poll_noting(frame.as_mut());
+    assert!(
+        matches!(ended, Poll::Ready(None)),
+        "the body ends with no frame"
+    );
+    assert!(worker.is_some(), "the worker's end stood open throughout");
+    placed_at_its_turn(turning, &registry, &policies).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_stream_put_out_ahead_of_a_ready_first_frame_sends_no_frame() {
     let (registry, policies) = under_always();
