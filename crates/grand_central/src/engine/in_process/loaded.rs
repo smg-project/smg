@@ -205,6 +205,12 @@ impl InProcess {
             lent.facts.is_none_or(ids_stand),
             "a list's facts state an id for every worker or for none, and no id twice"
         );
+        debug_assert!(
+            lent.cell
+                .summary()
+                .is_none_or(|summary| summary.len() == lent.workers.len()),
+            "a list's summary must match its worker count"
+        );
         // `pool_members_with_fixed_facts` must ask once per worker in list order.
         let mut stated = lent.facts.unwrap_or_default().iter();
         let facts_of = |_: &Arc<dyn Worker>| stated.next().copied().unwrap_or_default();
