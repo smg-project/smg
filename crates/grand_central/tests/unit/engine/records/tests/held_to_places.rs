@@ -4,13 +4,10 @@
 use smg_worker::runtime::StallReason;
 
 use super::{
-    draws::{mixed_fleet, pair_filtered_by, targets},
+    draws::{answer, mixed_fleet, pair_filtered_by, targets},
     *,
 };
-use crate::{
-    document::spec::{OverloadSpec, ProfileNames},
-    engine::decision::{LiftedVeto, ShedReason},
-};
+use crate::document::spec::{OverloadSpec, ProfileNames};
 
 /// The presets whose profile draws first.
 const DRAWING: [&str; 4] = ["round_robin", "passthrough", "random", "power_of_two"];
@@ -351,33 +348,6 @@ enum Refused {
     NotReady,
     Over,
     Doubted,
-}
-
-/// What a case reads of a decision ([`answer`]): its kind, a shed's reason
-/// and the stage that emptied the list, its targets and the veto lifted
-/// for them.
-type Answer = (
-    u8,
-    Option<ShedReason>,
-    &'static str,
-    Vec<(u32, WorkerId)>,
-    LiftedVeto,
-);
-
-/// What a case reads of `decision`.
-fn answer(decision: &Decision) -> Answer {
-    let (kind, reason, stage) = match decision {
-        Decision::Pick(_) => (0, None, ""),
-        Decision::Shed(shed) => (1, Some(shed.reason), shed.emptied_by),
-        Decision::Queue(_) => (2, None, ""),
-    };
-    (
-        kind,
-        reason,
-        stage,
-        targets(decision),
-        decision.trace().lifted,
-    )
 }
 
 /// Eight requests held to three places of sixteen workers under the preset

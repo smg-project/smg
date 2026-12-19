@@ -35,6 +35,7 @@ mod draw_reads;
 mod draws;
 mod held_to_places;
 mod kinds;
+mod refused_draws;
 mod retries;
 mod standing_rows;
 mod taken_up;
