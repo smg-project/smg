@@ -6,7 +6,7 @@ use std::{
     future::Future,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, LazyLock,
     },
     time::Duration,
 };
@@ -27,6 +27,8 @@ use smg_worker::{
     identity::basic::{is_tls_policy_current, ConnectionMode, RuntimeType, Worker},
     worker::{EngineDial, WorkerStatus},
 };
+use tokio::sync::Semaphore;
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, error, info, warn};
 use wfaas::{
     BackoffStrategy, FailureAction, RetryPolicy, StepDefinition, StepExecutor, StepId, StepResult,
@@ -636,16 +638,40 @@ async fn fetch_tokenizer_from_worker(
         ));
     }
 
+    fetch_tokenizer_among(
+        app_context,
+        tokenizer_id,
+        model_id,
+        chat_template_path,
+        &workers,
+        |worker| fetch_bundle(worker.as_ref()),
+    )
+    .await
+}
+
+/// [`fetch_tokenizer_from_worker`] over `workers`, each one's bundle got by `fetch`.
+async fn fetch_tokenizer_among<'a, F>(
+    app_context: &AppContext,
+    tokenizer_id: &str,
+    model_id: &str,
+    chat_template_path: Option<&str>,
+    workers: &'a [Arc<dyn Worker>],
+    fetch: impl Fn(&'a Arc<dyn Worker>) -> F,
+) -> Result<Arc<dyn Tokenizer>, String>
+where
+    F: Future<Output = Result<StreamBundle, String>>,
+{
     // For bundle parsing errors, warn only on the first per fetch to bound the log.
     let load_warned = &AtomicBool::new(false);
-    let fetched = first_success(model_id, &workers, |worker| async move {
+    let fetch = &fetch;
+    let fetched = first_success(model_id, workers, |worker| async move {
         let runtime = worker.metadata().spec.runtime_type;
         info!(
             "Fetching tokenizer from worker: {} (runtime: {})",
             worker.redacted_url(),
             runtime
         );
-        let bundle = fetch_bundle(worker.as_ref()).await?;
+        let bundle = fetch(worker).await?;
         parse_bundle(app_context, bundle, chat_template_path)
             .await
             .map_err(|e| {
@@ -727,6 +753,15 @@ async fn fetch_bundle(worker: &dyn Worker) -> Result<StreamBundle, String> {
     Ok(bundle)
 }
 
+const MIN_BUNDLE_PARSES: usize = MAX_CONCURRENT_FETCHES;
+
+/// Bundles unpacked and parsed at once in the whole process, the parses that dropped attempts
+/// left running among them: one for each core, and no fewer than one tokenizer's attempts.
+static BUNDLE_PARSES: LazyLock<Semaphore> = LazyLock::new(|| {
+    let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
+    Semaphore::new(cores.max(MIN_BUNDLE_PARSES))
+});
+
 /// Unpack and parse on the blocking pool, as for local sources.
 async fn parse_bundle(
     app_context: &AppContext,
@@ -735,15 +770,25 @@ async fn parse_bundle(
 ) -> Result<(Arc<dyn Tokenizer>, Option<MultimodalModelConfig>), String> {
     let chat_template_path = chat_template_path.map(str::to_owned);
     let trust_remote_code = app_context.router_config.trust_remote_code;
-    on_the_pool(move || {
+    on_the_pool(&BUNDLE_PARSES, move || {
         load_tokenizer_from_bundle(&bundle, chat_template_path.as_deref(), trust_remote_code)
     })
     .await
 }
 
+/// Runs `work` on the blocking pool once `places` has one free. The work holds its place until
+/// it ends, also where its caller was dropped. A job still queued at that drop never runs.
 /// Propagate a panic to the caller so the engine ends the attempt without retrying.
-async fn on_the_pool<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
-    tokio::task::spawn_blocking(work)
+async fn on_the_pool<T: Send + 'static>(
+    places: &'static Semaphore,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let place = places.acquire().await.ok();
+    let job = tokio::task::spawn_blocking(move || {
+        let _place = place;
+        work()
+    });
+    AbortOnDropHandle::new(job)
         .await
         .unwrap_or_else(|ended| std::panic::resume_unwind(ended.into_panic()))
 }

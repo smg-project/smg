@@ -1,4 +1,7 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    mpsc,
+};
 
 use openai_protocol::{
     model_card::ModelCard,
@@ -12,6 +15,7 @@ use smg_grpc_client::{
     },
 };
 use smg_worker::test_support::no_health_check;
+use tokio::sync::oneshot;
 use tonic::{Request, Response, Status};
 use wfaas::WorkflowInstanceId;
 
@@ -616,6 +620,61 @@ async fn a_workers_bundle_registers_its_multimodal_configuration_under_the_token
     assert!(app_context.multimodal_config_registry.get("m").is_none());
 }
 
+/// A worker's bundle of a tokenizer with `vocabulary` tokens, whose `config.json` names
+/// that count.
+fn bundle_naming_its_vocabulary(vocabulary: usize) -> StreamBundle {
+    let vocab: serde_json::Map<_, _> = (0..vocabulary)
+        .map(|id| (format!("t{id}"), id.into()))
+        .collect();
+    bundle_of([
+        (
+            "tokenizer.json",
+            serde_json::json!({
+                "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+                "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
+                "post_processor": null, "decoder": null,
+                "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "t0"}
+            })
+            .to_string(),
+        ),
+        (
+            "config.json",
+            serde_json::json!({"vocab_size": vocabulary}).to_string(),
+        ),
+    ])
+}
+
+/// Two workers deliver different bundles at the same second, and both are parsed at once.
+/// The tokenizer of the smaller bundle is returned while the larger one still parses. When
+/// that parse has ended too, the configuration registered is the returned tokenizer's own.
+#[tokio::test(start_paused = true)]
+async fn a_bundle_parsed_behind_the_winner_leaves_the_winners_configuration() {
+    let workers = ["grpc://127.0.0.1:9", "grpc://127.0.0.1:11"]
+        .map(|url| Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>);
+    let app_context = app_context(WorkerRegistry::new());
+    let began = tokio::time::Instant::now();
+    let asked = std::sync::Mutex::new(Vec::new());
+
+    // The second worker is asked at 15 s and answers in 1 s: both bundles arrive at 16 s.
+    let tokenizer = fetch_tokenizer_among(&app_context, "t", "m", None, &workers, |worker| {
+        asked.lock().unwrap().push(began.elapsed().as_secs());
+        let first = Arc::ptr_eq(worker, &workers[0]);
+        let bundle = bundle_naming_its_vocabulary(if first { 100_000 } else { 10_000 });
+        async move {
+            tokio::time::sleep(Duration::from_secs(if first { 16 } else { 1 })).await;
+            Ok(bundle)
+        }
+    })
+    .await
+    .expect("a worker serves its tokenizer");
+    assert_eq!(asked.into_inner().unwrap(), [0, 15]);
+
+    // A paused clock moves on only when no job is left on the pool: both parses have ended.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let registered = app_context.multimodal_config_registry.get("t").unwrap();
+    assert_eq!(registered.config["vocab_size"], tokenizer.vocab_size());
+}
+
 /// A request for the tokenizer of `source` under `name`, nothing set
 /// beside it.
 fn request(name: &str, source: &std::path::Path) -> TokenizerConfigRequest {
@@ -764,7 +823,91 @@ async fn a_deepseek_v41_checkpoint_with_a_chat_template_loads_with_its_encoder()
 #[tokio::test]
 #[should_panic(expected = "the load panicked")]
 async fn a_load_that_panics_on_the_pool_unwinds_its_step() {
-    on_the_pool(|| panic!("the load panicked")).await;
+    static PLACES: Semaphore = Semaphore::const_new(1);
+    on_the_pool(&PLACES, || panic!("the load panicked")).await;
+}
+
+/// A runtime whose blocking pool has one thread: the pool runs its jobs one at a time, in
+/// the order it got them.
+fn runtime_with_one_pool_thread() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+}
+
+/// Waits until the one-thread pool has ended or dropped every job it got before this call.
+async fn the_pool_has_caught_up() {
+    tokio::task::spawn_blocking(|| ()).await.unwrap();
+}
+
+/// A job that says when it has begun and then runs until it is told to end.
+fn job_held_open() -> (
+    impl FnOnce() + Send + 'static,
+    oneshot::Receiver<()>,
+    mpsc::Sender<()>,
+) {
+    let (began, has_begun) = oneshot::channel();
+    let (end, ends) = mpsc::channel::<()>();
+    let job = move || {
+        let _ = began.send(());
+        let _ = ends.recv();
+    };
+    (job, has_begun, end)
+}
+
+/// A job whose caller is dropped while it runs holds its place until it ends: a parse left
+/// behind by a dropped attempt still counts against the bound.
+#[test]
+fn a_job_whose_caller_is_dropped_holds_its_place_until_it_ends() {
+    static PLACES: Semaphore = Semaphore::const_new(1);
+    runtime_with_one_pool_thread().block_on(async {
+        let (job, has_begun, end) = job_held_open();
+        let mut caller = Box::pin(on_the_pool(&PLACES, job));
+        assert!(futures::poll!(&mut caller).is_pending());
+        has_begun.await.unwrap();
+
+        drop(caller);
+        assert_eq!(
+            PLACES.available_permits(),
+            0,
+            "the running job holds its place"
+        );
+
+        end.send(()).unwrap();
+        the_pool_has_caught_up().await;
+        assert_eq!(
+            PLACES.available_permits(),
+            1,
+            "the ended job gave its place back"
+        );
+    });
+}
+
+/// A job the pool has not begun when its caller is dropped never runs, and gives its place
+/// back when the pool reaches it.
+#[test]
+fn a_job_still_queued_when_its_caller_is_dropped_never_runs() {
+    static PLACES: Semaphore = Semaphore::const_new(1);
+    static RAN: AtomicBool = AtomicBool::new(false);
+    runtime_with_one_pool_thread().block_on(async {
+        let (holds_the_thread, has_begun, end) = job_held_open();
+        tokio::task::spawn_blocking(holds_the_thread);
+        has_begun.await.unwrap();
+
+        let mut caller = Box::pin(on_the_pool(&PLACES, || RAN.store(true, Ordering::SeqCst)));
+        assert!(futures::poll!(&mut caller).is_pending());
+        drop(caller);
+
+        end.send(()).unwrap();
+        the_pool_has_caught_up().await;
+        assert!(!RAN.load(Ordering::SeqCst), "the queued job never runs");
+        assert_eq!(
+            PLACES.available_permits(),
+            1,
+            "the dropped job gave its place back"
+        );
+    });
 }
 
 /// A path that is not on this host fails in the factory's words, as it
