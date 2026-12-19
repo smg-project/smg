@@ -94,10 +94,11 @@ pub(super) fn fits(run: &Run) {
         && run.labels == 0
         && run.lists == 1
         && run.unready == 0
-        && !run.overloaded;
+        && !run.overloaded
+        && super::PLANTED.load(Ordering::Relaxed) == 0;
     assert!(
         plain,
-        "--seconds: a single request's cell whose callers ask the run's turn, with none of --cold-kb, --publish-ms, --new-keys, --key-body, --other-models, --labels, --lists, --unready and --overloaded"
+        "--seconds: a single request's cell whose callers ask the run's turn, with none of --cold-kb, --publish-ms, --new-keys, --key-body, --other-models, --labels, --lists, --unready, --overloaded and --planted"
     );
     assert!(
         run.engines == 1 || !run.ticketed.by_many(),

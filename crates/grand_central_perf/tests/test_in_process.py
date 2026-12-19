@@ -394,6 +394,15 @@ class InProcess(unittest.TestCase):
                     "--tenants", "1", "--entry", "place", "--limit", "tenant", "--cell", name
                 )
 
+    def test_planted_strings_leave_a_counted_run_as_it_is_and_a_clock_run_refuses_them(self):
+        for name in ("power_of_two", *CUSTOM_LOOPS):
+            with self.subTest(cell=name):
+                run = self.bench("--planted", "13", "--cell", name)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertIn("planted=13", run.stdout.split())
+                self.assertIn("decisions=2", run.stdout.split())
+        self.refuses("--planted", "13", "--cell", "power_of_two", "--seconds", "1")
+
     def test_pair_decode_later_rejects_unexercised_switches(self):
         for switch, value, extra in [
             ("--admission", "held", ""),

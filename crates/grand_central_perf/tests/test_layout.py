@@ -1,0 +1,103 @@
+"""A layout change outside every decision's path moves no decision's count.
+
+Set IN_PROCESS to the executable from a grand-central-perf build, with valgrind and nm on the path.
+CELLS names cells in the place of every gated one, and JOBS the counted runs at a time.
+"""
+
+import os
+import re
+import shutil
+import statistics
+import subprocess
+import tempfile
+import tomllib
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+PERF = Path(__file__).resolve().parents[1]
+# `--planted N` makes N strings of 1 to N bytes where the run starts and where each caller
+# starts: the strings a decision compares then lie at other places.
+PLANTS = (0, 13, 64)
+REPEATS = 2
+# Two counts of one line agree within this many instructions where the cell is steady, and a
+# compare that follows its operands' places moves a count by four or more.
+STEADY, MOVED = 1.0, 2.0
+
+
+def gated_cells():
+    """The pull-request cells of `in_process` whose instruction count the gate judges."""
+    table = tomllib.loads((PERF / "cells.toml").read_text())
+    gates = tomllib.loads((PERF / "gates.toml").read_text())["gate"]
+    counted = next(gate for gate in gates if "valgrind_instructions" in gate["pattern"])
+    size = min(table["sizes"])
+    named = set(filter(None, os.environ.get("CELLS", "").split(",")))
+    for cell in table["cell"]:
+        id_ = f"{cell['name']}/{size}/valgrind_instructions_per_decision"
+        chosen = cell["name"] in named if named else re.search(counted["pattern"], id_)
+        if chosen and cell["program"] == "in_process" and cell.get("set") != "nightly":
+            yield cell, size, cell.get("counts", table["counts"])
+
+
+def instructions(line):
+    """The instructions of one run of the bench, counted as a run of the harness counts them."""
+    with tempfile.NamedTemporaryFile(suffix=".log") as log:
+        counter = "valgrind --tool=cachegrind --cache-sim=no --cachegrind-out-file=/dev/null"
+        command = [*counter.split(), f"--log-file={log.name}", os.environ["IN_PROCESS"], *line]
+        run = subprocess.run(command, capture_output=True, text=True)
+        said = re.search(r"I\s+refs:\s+([\d,]+)", Path(log.name).read_text())
+    if run.returncode != 0 or said is None:
+        raise AssertionError(f"{' '.join(line)}: {run.stderr[-400:]}")
+    return int(said.group(1).replace(",", ""))
+
+
+@unittest.skipUnless("IN_PROCESS" in os.environ, "requires the in_process benchmark")
+class Layout(unittest.TestCase):
+    def test_the_bench_defines_the_short_compare_of_its_own(self):
+        symbols = subprocess.run(
+            ["nm", "--defined-only", os.environ["IN_PROCESS"]],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        defined = set(re.findall(r"(?m) T (\w+)$", symbols))
+        self.assertEqual({"memcmp", "bcmp"} - defined, set(), "the bench links the library's")
+
+    @unittest.skipUnless(shutil.which("valgrind"), "requires valgrind")
+    def test_strings_planted_outside_a_decisions_path_move_no_gated_count(self):
+        cells = list(gated_cells())
+        lines = {}
+        for cell, size, counts in cells:
+            line = cell["args"].replace("{workers}", str(size))
+            for plant in PLANTS:
+                planted = f" --planted {plant}" if plant else ""
+                for repeat in range(REPEATS):
+                    for count in counts:
+                        key = (cell["name"], plant, repeat, count)
+                        lines[key] = (line.replace("{count}", str(count)) + planted).split()
+        with ThreadPoolExecutor(int(os.environ.get("JOBS", os.cpu_count() or 1))) as pool:
+            totals = dict(zip(lines, pool.map(instructions, lines.values())))
+        steady, moved = [], []
+        for cell, _, (short, long) in cells:
+            name = cell["name"]
+            # A decision's count under each plant, once a repeat: the long run less the short.
+            groups = []
+            for plant in PLANTS:
+                keys = [(name, plant, repeat) for repeat in range(REPEATS)]
+                more = [totals[*key, long] - totals[*key, short] for key in keys]
+                groups.append([extra / (long - short) for extra in more])
+            if any(max(group) - min(group) > STEADY for group in groups):
+                continue
+            steady.append(name)
+            middles = [round(statistics.median(group), 1) for group in groups]
+            if max(middles) - min(middles) > MOVED:
+                moved.append(f"{name}: {middles}")
+        unread = sorted({cell["name"] for cell, _, _ in cells} - set(steady))
+        print(f"\n{len(steady)} of {len(cells)} cells are steady and read; the others: {unread}")
+        self.assertFalse(moved, f"counts under plants {PLANTS} of:\n" + "\n".join(moved))
+        # A run that reads few cells shows nothing.
+        self.assertGreaterEqual(2 * len(steady), len(cells))
+
+
+if __name__ == "__main__":
+    unittest.main()
