@@ -85,7 +85,7 @@ async fn create_test_orchestrator_no_builtin() -> (Arc<McpOrchestrator>, FormatR
 
 /// What the local server answers to `tools/list`: `tools` (each with an empty schema), or a
 /// JSON-RPC error when `tools` is `None`, the request carries `refused_bearer`, or `refusing` is
-/// set. `arrived` signals each arrival, after the refusal is decided; a listing arriving while
+/// set. `arrived` signals each `tools/list`, after the refusal is decided; a listing arriving while
 /// `hold` is holding waits for its release; the answer comes after `list_delay`. `changed`: the
 /// server opens a session whose stream sends `notifications/tools/list_changed` at each signal.
 /// `numbered`: tools list as name plus the number held (`echo-1`), so a listing shows its moment.
@@ -496,8 +496,8 @@ async fn a_hit_during_anothers_listing_lists_for_itself() {
 /// A listing's record is the listing connection's. With a pool of one, the first connection is
 /// evicted while its listing is held at the server, and a second is pooled under the same key with
 /// its listing refused; the first's late success does not stand for the second, so the next caller
-/// lists again and carries the refusal, not a hit's silence. The server's signals order the steps,
-/// no timer.
+/// under the key lists again and carries the refusal, not a hit's silence. The server's signals
+/// order the steps, no timer.
 #[tokio::test]
 async fn an_evicted_connections_late_listing_is_not_its_successors() {
     let mut config = McpConfig::default();
