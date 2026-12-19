@@ -49,6 +49,7 @@ jobs:
 
           info = {'status': 'HOLD', 'configured_cpu_limit': 8,
                   'configured_memory_limit_bytes': 16 * 1024**3,
+                  'minimum_available_disk_bytes': 16 * 1024**3,
                   'administrative_runner_group': 'not observable in process'}
           try:
               info['runner_name'] = os.environ['RUNNER_NAME']
@@ -88,8 +89,9 @@ jobs:
               info['per_process_address_space_kib'] = 2 * memory // 1024
               space = os.statvfs(os.environ['RUNNER_TEMP'])
               info['available_bytes_before_materials'] = space.f_bavail * space.f_frsize
-              if info['available_bytes_before_materials'] <= 0:
-                  raise RuntimeError('no writable filesystem space reported; quota unknown')
+              # New CPU engineering floor, not a quota or a measured cold-build upper bound.
+              if info['available_bytes_before_materials'] < info['minimum_available_disk_bytes']:
+                  raise RuntimeError('less than the 16GiB CPU-build free-space minimum; quota unknown')
               if (read('/proc/self/cgroup', 4096) != membership
                       or read('/sys/fs/cgroup/cpu.max', 128) != cpu
                       or read('/sys/fs/cgroup/memory.max', 128) != str(memory)):
