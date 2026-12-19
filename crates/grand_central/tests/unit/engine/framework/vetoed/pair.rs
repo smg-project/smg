@@ -1212,8 +1212,10 @@ fn every_alternate_prefill_starts_with_the_same_usable_decodes() {
         classed(free(1, 3), 1),
         classed(over(2, 1), 2),
     ];
+    use crate::engine::framework::{stage_plan::StagePlan, Planned};
     let (req, pool, cx) = (facts(1), PoolFacts::default(), Constraints::default());
-    let decode = Half::new(&profile, 0, &req, &rows, &cx);
+    let plan = StagePlan::of(&profile);
+    let decode = Half::new(Planned::new(&profile, &plan), 0, &req, &rows, &cx);
     let mut buf = Buffers::default();
     buf.reserve(rows.len());
     for (tier, first) in [(LiftedVeto::Overload, 1), (LiftedVeto::Liveness, 0)] {

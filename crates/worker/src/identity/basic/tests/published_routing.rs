@@ -1,7 +1,7 @@
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Barrier, Condvar, Mutex,
     },
     thread,
     time::Duration,
@@ -953,4 +953,281 @@ fn all_available_rejects_in_flight_two_writer_interleaving() {
 
     assert!(worker_a.set_stall(None));
     assert!(summary.all_available());
+}
+
+#[test]
+fn from_workers_builds_summary_for_basic_workers_and_rejects_empty_or_custom() {
+    use crate::test_support::without_runtime_state;
+
+    assert!(PoolRoutingSummary::from_workers(&[]).is_none());
+
+    let w1: Arc<dyn Worker> = test_worker("http://fw-1:8000");
+    let w2: Arc<dyn Worker> = test_worker("http://fw-2:8000");
+    w1.set_status(WorkerStatus::Ready);
+    w2.set_status(WorkerStatus::Ready);
+    let rt1 = w1.runtime_state().expect("basic worker runtime");
+    let rt2 = w2.runtime_state().expect("basic worker runtime");
+
+    // Any custom Worker in the slice returns None without partially attaching to BasicWorkers.
+    let wrapped = without_runtime_state(Arc::clone(&w2));
+    assert!(PoolRoutingSummary::from_workers(&[Arc::clone(&w1), wrapped]).is_none());
+    assert_eq!(rt1.live_routing_summary_count(), 0);
+    assert_eq!(rt2.live_routing_summary_count(), 0);
+
+    // Pure BasicWorker slice (including duplicates) attaches once per runtime with coalesced weight.
+    let summary =
+        PoolRoutingSummary::from_workers(&[Arc::clone(&w1), Arc::clone(&w2), Arc::clone(&w1)])
+            .expect("basic workers yield a summary");
+    assert_eq!(summary.len(), 3);
+    assert!(!summary.is_empty());
+    assert!(summary.all_available());
+    assert_eq!(rt1.live_routing_summary_count(), 1);
+    assert_eq!(rt2.live_routing_summary_count(), 1);
+
+    assert!(w1.set_overloaded(true));
+    assert!(!summary.all_available());
+    let snap = summary.try_snapshot().expect("quiescent snapshot");
+    assert_eq!(snap.count(PublishedRouting::Available), 1);
+    assert_eq!(snap.count(PublishedRouting::Overloaded), 2);
+
+    assert!(w1.set_overloaded(false));
+    assert!(summary.all_available());
+    drop(summary);
+    assert_eq!(rt1.live_routing_summary_count(), 0);
+    assert_eq!(rt2.live_routing_summary_count(), 0);
+}
+
+#[test]
+fn snapshot_attachment_does_not_block_behind_routing_state_update() {
+    use std::sync::mpsc;
+
+    use crate::{
+        model_card::ModelCard,
+        registry::{RoutingPool, RoutingSnapshot, WorkerRegistry},
+    };
+
+    let make = |url: &str| -> Arc<dyn Worker> {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new("m1"))
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .health_config(no_health_check())
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w
+    };
+
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let w1 = make("grpc://nb-1:8000");
+    let w2 = make("grpc://nb-2:8000");
+    registry.register(Arc::clone(&w1)).expect("register w1");
+
+    let entered = Arc::new(Signal::default());
+    let release = Arc::new(Signal::default());
+    let (model_sum, dup_sum) = thread::scope(|scope| {
+        let _release_on_drop = FireOnDrop(Arc::clone(&release));
+        let w1_writer = Arc::clone(&w1);
+        let entered_w = Arc::clone(&entered);
+        let release_w = Arc::clone(&release);
+        let mut fired = false;
+        let writer = scope.spawn(move || {
+            let _entered_on_drop = FireOnDrop(Arc::clone(&entered_w));
+            let _hook = set_hook(move |point| {
+                if point == HOOK_MID_COUNT_MOVE && !fired {
+                    fired = true;
+                    entered_w.fire();
+                    release_w.wait();
+                }
+            });
+            assert!(w1_writer.set_overloaded(true));
+        });
+
+        entered.wait();
+
+        let (tx, rx) = mpsc::channel();
+        let reg_ref = &registry;
+        let w1_reg = Arc::clone(&w1);
+        let w2_reg = Arc::clone(&w2);
+        let registrar = scope.spawn(move || {
+            reg_ref
+                .register(Arc::clone(&w2_reg))
+                .expect("register w2 while w1 notify holds routing_summaries");
+            let gen = reg_ref.generation("m1");
+            let model_sum = Arc::clone(
+                gen.pool_summary(RoutingPool::GrpcPipelineRegular)
+                    .expect("model summary"),
+            );
+            let dup_sum = PoolRoutingSummary::from_workers(&[
+                Arc::clone(&w1_reg),
+                Arc::clone(&w2_reg),
+                w1_reg,
+            ])
+            .expect("dup summary");
+            let _ = tx.send((model_sum, dup_sum));
+        });
+
+        let result = rx.recv_timeout(Duration::from_secs(1));
+        if let Ok((ref model_sum, ref dup_sum)) = result {
+            assert!(
+                model_sum.try_snapshot().is_none(),
+                "summary with deferred attach must stay in-flight until writer releases"
+            );
+            assert!(
+                dup_sum.try_snapshot().is_none(),
+                "duplicate summary with deferred attach must stay in-flight until writer releases"
+            );
+        }
+        release.fire();
+        writer.join().expect("writer finished");
+        registrar.join().expect("registrar finished");
+        result.expect("snapshot registration must not block behind routing-state update")
+    });
+
+    let snap = model_sum.try_snapshot().expect("quiescent model summary");
+    assert_eq!(snap.count(PublishedRouting::Available), 1);
+    assert_eq!(snap.count(PublishedRouting::Overloaded), 1);
+
+    let dup_snap = dup_sum.try_snapshot().expect("quiescent dup summary");
+    assert_eq!(dup_snap.count(PublishedRouting::Available), 1);
+    assert_eq!(dup_snap.count(PublishedRouting::Overloaded), 2);
+
+    assert!(w1.set_overloaded(false));
+    assert!(model_sum.all_available());
+    assert!(dup_sum.all_available());
+}
+
+#[test]
+fn concurrent_nonblocking_attach_and_state_updates_converge_without_torn_counts() {
+    use crate::{
+        model_card::ModelCard,
+        registry::{Generation, RoutingPool, RoutingSnapshot},
+    };
+
+    let make = |url: &str| -> Arc<dyn Worker> {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new("m"))
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .health_config(no_health_check())
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w
+    };
+    let w1 = make("grpc://stress-1:8000");
+    let w2 = make("grpc://stress-2:8000");
+    let members: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w1), Arc::clone(&w2)]);
+    let dup_slice = [Arc::clone(&w1), Arc::clone(&w2), Arc::clone(&w1)];
+
+    struct FinishReader<'a>(&'a AtomicUsize);
+    impl Drop for FinishReader<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    const READERS: usize = 2;
+    const ITERS_PER_READER: usize = 512;
+    const KEPT_PER_READER: usize = 32;
+
+    let start = Barrier::new(READERS + 1);
+    let readers_left = AtomicUsize::new(READERS);
+    let kept: Mutex<Vec<(Arc<PoolRoutingSummary>, Arc<PoolRoutingSummary>)>> =
+        Mutex::new(Vec::new());
+    thread::scope(|scope| {
+        let w1_ref = &w1;
+        let start_ref = &start;
+        let readers_left_ref = &readers_left;
+        scope.spawn(move || {
+            start_ref.wait();
+            while readers_left_ref.load(Ordering::Acquire) > 0 {
+                let _ = w1_ref.set_overloaded(true);
+                let _ = w1_ref.set_overloaded(false);
+            }
+        });
+        for _ in 0..READERS {
+            let members = Arc::clone(&members);
+            let dup = dup_slice.clone();
+            let kept = &kept;
+            scope.spawn(move || {
+                let _finish = FinishReader(readers_left_ref);
+                start_ref.wait();
+                let mut local = Vec::with_capacity(KEPT_PER_READER);
+                for iter in 0..ITERS_PER_READER {
+                    let snap = RoutingSnapshot::of(Arc::clone(&members));
+                    let s1 = Arc::clone(
+                        snap.pool_summary(RoutingPool::GrpcPipelineRegular)
+                            .expect("summary"),
+                    );
+                    let s2 = PoolRoutingSummary::from_workers(&dup).expect("dup");
+                    if let Some(p) = s1.try_snapshot() {
+                        let avail = p.count(PublishedRouting::Available);
+                        let over = p.count(PublishedRouting::Overloaded);
+                        assert!(
+                            (avail == 2 && over == 0) || (avail == 1 && over == 1),
+                            "torn pool summary: avail={avail} over={over}"
+                        );
+                    }
+                    if let Some(p) = s2.try_snapshot() {
+                        let avail = p.count(PublishedRouting::Available);
+                        let over = p.count(PublishedRouting::Overloaded);
+                        assert!(
+                            (avail == 3 && over == 0) || (avail == 1 && over == 2),
+                            "torn dup summary: avail={avail} over={over}"
+                        );
+                    }
+                    if iter % (ITERS_PER_READER / KEPT_PER_READER) == 0 {
+                        local.push((s1, s2));
+                    }
+                }
+                kept.lock().expect("kept").extend(local);
+            });
+        }
+    });
+
+    let _ = w1.set_overloaded(false);
+    let kept = kept.into_inner().expect("kept");
+    assert_eq!(kept.len(), READERS * KEPT_PER_READER);
+    for (s1, s2) in kept {
+        let p1 = s1.try_snapshot().expect("settled s1");
+        assert_eq!(p1.count(PublishedRouting::Available), 2);
+        assert_eq!(p1.count(PublishedRouting::Overloaded), 0);
+        let p2 = s2.try_snapshot().expect("settled s2");
+        assert_eq!(p2.count(PublishedRouting::Available), 3);
+        assert_eq!(p2.count(PublishedRouting::Overloaded), 0);
+    }
+}
+
+#[test]
+fn deferred_attachments_past_in_flight_bit_width_stay_in_flight_until_drained() {
+    let rt = Arc::new(WorkerRuntime::new(
+        "http://overflow-attach:8000",
+        WorkerStatus::Ready,
+    ));
+    rt.swap_published_state(AVAILABLE_CODE);
+
+    let guard = rt.lock_routing_summaries_for_test();
+    let count = 1usize << 20;
+    let runtimes = vec![Arc::clone(&rt); count];
+    let summary = PoolRoutingSummary::from_runtimes(&runtimes);
+    assert!(
+        summary.try_snapshot().is_none(),
+        "summary with 2^20 deferred attachments must stay in-flight until drained"
+    );
+    drop(guard);
+
+    let snap = summary
+        .try_snapshot()
+        .expect("summary settles after lock release");
+    assert_eq!(summary.len(), count);
+    assert_eq!(snap.count(PublishedRouting::Available), count);
+    assert!(summary.all_available());
+
+    rt.swap_published_state(6); // Overloaded
+    let snap = summary.try_snapshot().expect("post-transition snapshot");
+    assert_eq!(snap.count(PublishedRouting::Available), 0);
+    assert_eq!(snap.count(PublishedRouting::Overloaded), count);
 }
