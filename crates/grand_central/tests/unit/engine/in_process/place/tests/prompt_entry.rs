@@ -1065,7 +1065,8 @@ fn a_prompt_is_hashed_where_a_pins_answer_is_recorded() {
     assert_eq!((again.id(), again.overlap), (pin, WHOLE));
 }
 
-/// Nested placements inside `on_decision_issued` keep the outer pick's selection class intact.
+/// Nested placements inside `on_decision_issued` keep the outer pick's selection class intact;
+/// one made at the dispatch, behind the placing call, is the thread's last decision.
 #[test]
 fn nested_placement_at_issue_preserves_outer_selection_class() {
     use crate::{
@@ -1079,6 +1080,8 @@ fn nested_placement_at_issue_preserves_outer_selection_class() {
 
     thread_local! {
         static NESTED_AT_ISSUE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+        static NESTED_AT_DISPATCH: RefCell<Option<Box<dyn FnOnce()>>> =
+            const { RefCell::new(None) };
     }
 
     #[derive(Debug)]
@@ -1090,6 +1093,12 @@ fn nested_placement_at_issue_preserves_outer_selection_class() {
 
         fn on_decision_issued(&self, _: &Lease, _: &Decision) {
             if let Some(run) = NESTED_AT_ISSUE.take() {
+                run();
+            }
+        }
+
+        fn on_dispatched(&self, _: &Lease, _: &Target, _: Side, _: u32) {
+            if let Some(run) = NESTED_AT_DISPATCH.take() {
                 run();
             }
         }
@@ -1219,5 +1228,21 @@ fn nested_placement_at_issue_preserves_outer_selection_class() {
         take_selection(),
         None,
         "unplaced request rejected by admits must leave no selection class"
+    );
+
+    // Case 4: the dispatch is told behind the placing call, so a round-robin placement a stage
+    // makes there is the thread's last decision. A host takes the class where the call returns.
+    let mut sent = engine
+        .place(&stating(members, &seeded_entry, None))
+        .expect("outer hit, sent");
+    NESTED_AT_DISPATCH.set(Some(Box::new(move || {
+        let req = PlaceRequest::of("other-model", WorkerLists::Single(members.lent()));
+        let _ = engine.place(&req).expect("rr placement at the dispatch");
+    })));
+    sent.sent(Side::Single);
+    assert_eq!(
+        take_selection(),
+        None,
+        "a round-robin placement at the dispatch is the last decision"
     );
 }

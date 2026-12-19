@@ -1524,7 +1524,9 @@ fn issue_caught(
     let (lease, decode, session) = first_sides(facts, decision, id)?;
     let engine = own.document.spec.engine();
     let told = first_told(decision, later);
-    own.word_caught(|| tell_first(engine, &lease, &decode, decision, told));
+    own.issue_word_caught(engine, || {
+        tell_first(engine, &lease, &decode, decision, told);
+    });
     Some((lease, session))
 }
 
@@ -1733,7 +1735,9 @@ fn issue_decode_caught(
     prefill: &Lease,
 ) -> Option<Lease> {
     let (counts, now) = (own.document.spec.engine(), facts.now_micros);
-    let told = own.word_caught(|| issue_decode(counts, engine, facts, decision, prefill, now));
+    let told = own.issue_word_caught(counts, || {
+        issue_decode(counts, engine, facts, decision, prefill, now)
+    });
     told.unwrap_or_else(|| decode_side(facts, decision, prefill))
 }
 

@@ -915,17 +915,29 @@ impl InProcess {
     /// `None` so the request, registration, removal or apply can continue.
     #[inline]
     fn word_caught<R>(&self, tell: impl FnOnce() -> R) -> Option<R> {
-        let saved = swap_selection(0);
-        let out = match catch_unwind(AssertUnwindSafe(tell)) {
+        match catch_unwind(AssertUnwindSafe(tell)) {
             Ok(answered) => Some(answered),
             Err(payload) => {
                 release(payload);
                 self.held.words.fetch_add(1, Ordering::Relaxed);
                 None
             }
-        };
-        let _ = swap_selection(saved);
-        out
+        }
+    }
+
+    /// [`Self::word_caught`] for a decision's issue, which its stages hear inside the decision: a
+    /// request a stage places there leaves the decision's selection class as it stood. Only an
+    /// engine one of whose profiles reads affinity leaves a class: any other pays one test.
+    #[inline(always)]
+    fn issue_word_caught<R>(&self, stages: &Engine, tell: impl FnOnce() -> R) -> Option<R> {
+        let keeps = stages.needs().affinity;
+        let saved = if keeps { swap_selection(0) } else { 0 };
+        // `tell` is called at one place: a second call of it cost a whole decision 14 instructions.
+        let told = self.word_caught(tell);
+        if keeps {
+            let _ = swap_selection(saved);
+        }
+        told
     }
 
     /// `issuing` represents the lease's generation, including retained stages for older leases

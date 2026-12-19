@@ -167,6 +167,18 @@ mod rt {
         LAST_SELECTION.set(0);
     }
 
+    /// [`clear_selection`] where it is dropped: behind an answer that is handed on first.
+    pub(crate) struct ClearSelection;
+
+    impl Drop for ClearSelection {
+        // Out of line: an answer that places its request runs none of it.
+        #[cold]
+        #[inline(never)]
+        fn drop(&mut self) {
+            clear_selection();
+        }
+    }
+
     /// Replaces the thread-local selection slot and returns its previous raw value.
     #[inline(always)]
     pub(crate) fn swap_selection(code: u16) -> u16 {
@@ -339,5 +351,5 @@ mod rt {
 pub use rt::take_selection;
 #[cfg(feature = "in-process")]
 pub(crate) use rt::{
-    clear_selection, state_miss_inline, state_named_slow, swap_selection, TableMeta,
+    clear_selection, state_miss_inline, state_named_slow, swap_selection, ClearSelection, TableMeta,
 };

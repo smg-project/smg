@@ -362,7 +362,7 @@ pub fn decide(
     cx: &Constraints<'_>,
 ) -> Decision {
     clear_selection();
-    decide_as::<false, false, false>(engine, pool, workers, live, facts, cx)
+    decide_plain(engine, pool, workers, live, facts, cx)
 }
 
 /// Internal [`decide`] for callers that manage the selection slot themselves.

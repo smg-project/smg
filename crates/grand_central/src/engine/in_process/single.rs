@@ -532,7 +532,9 @@ pub(super) fn noted(
     let (decided, _) = whole.insert((decided, false));
     if document.takes(EventKind::Issued) {
         let stages = document.spec.engine();
-        own.word_caught(|| stages.on_decision_issued(&lease, &decided.decision));
+        own.issue_word_caught(stages, || {
+            stages.on_decision_issued(&lease, &decided.decision);
+        });
     }
     true
 }
@@ -1694,7 +1696,8 @@ fn leased_by<const KEPT: bool>(
         // Asked after the spec's own word, so a spec whose stages take no
         // issue reads nothing of the pick here.
         if lease_events::stages_hear(decision, Side::Single) {
-            own.word_caught(|| document.spec.engine().on_decision_issued(lease, decision));
+            let stages = document.spec.engine();
+            own.issue_word_caught(stages, || stages.on_decision_issued(lease, decision));
         }
     }
     lease.map(|lease| Leased {
