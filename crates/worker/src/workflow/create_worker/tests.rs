@@ -1553,6 +1553,74 @@ fn a_card_keeps_its_own_aliases_and_takes_each_alias_of_the_map_once() {
     assert_eq!(card.aliases, ["second", "first", "third"]);
 }
 
+/// The context window of a card built from `labels` alone.
+fn context_window_from(labels: &[(&str, &str)]) -> Option<u32> {
+    let spec = WorkerSpec::new("http://worker:8080");
+    build_model_card("m", &spec, &labels_of(labels), &HashMap::new()).context_length
+}
+
+/// A context-window label that holds no number gives way to the next label
+/// that holds one, as a running-window label does.
+#[test]
+fn a_context_window_label_with_no_number_gives_way_to_the_next_label() {
+    assert_eq!(
+        context_window_from(&[("context_length", "abc"), ("max_model_len", "4096")]),
+        Some(4096)
+    );
+}
+
+/// A label of 0 states no window, and gives way to the next label as well.
+#[test]
+fn a_context_window_label_of_zero_gives_way_to_the_next_label() {
+    assert_eq!(
+        context_window_from(&[("context_length", "0"), ("max_model_len", "4096")]),
+        Some(4096)
+    );
+}
+
+/// Between two labels that hold a number the labels' order still decides, a
+/// number wider than the card's type is no number, and labels that hold no
+/// number give no window.
+#[test]
+fn the_first_context_window_label_that_holds_a_number_decides() {
+    for (first, second, window) in [
+        ("8192", "4096", Some(8192)),
+        ("4294967296", "4096", Some(4096)),
+        ("abc", "0", None),
+    ] {
+        let labels = [("context_length", first), ("max_model_len", second)];
+        assert_eq!(context_window_from(&labels), window, "{labels:?}");
+    }
+}
+
+/// A registration warns once of a context-window label it skips, naming the
+/// worker through the mask as the running-window warning does. The cards a
+/// label update derives to compare read by the same rule and warn of nothing.
+#[tracing_test::traced_test]
+#[test]
+fn a_registration_warns_of_a_skipped_context_window_label_and_a_label_update_does_not() {
+    let labels = labels_of(&[("context_length", "abc"), ("max_model_len", "4096")]);
+    let spec = WorkerSpec::new("http://user:secret@worker:8080");
+    let card = build_model_card("m", &spec, &labels, &HashMap::new());
+    assert!(logs_contain(
+        "worker=http://***@worker:8080 label=context_length value=abc bytes=3"
+    ));
+    let (followed, changed) = model_card_for_labels(&card, &labels, &labels);
+    assert_eq!((followed.context_length, changed), (Some(4096), Vec::new()));
+    logs_assert(|lines: &[&str]| {
+        let logged = lines
+            .iter()
+            .filter(|line| line.contains("label=context_length"))
+            .count();
+        if logged == 1 {
+            Ok(())
+        } else {
+            Err(format!("logged {logged} times"))
+        }
+    });
+    assert!(!logs_contain("secret"));
+}
+
 #[tokio::test]
 async fn prefill_and_encode_adopt_discovered_bootstrap_port_unless_configured() {
     for (worker_type, configured, discovered, expected) in [

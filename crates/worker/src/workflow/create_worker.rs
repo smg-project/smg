@@ -24,6 +24,7 @@ use crate::{
         builder::BasicWorkerBuilder,
         endpoint::Endpoint,
         metadata::{parse_bootstrap_port_label, DISAGGREGATION_BOOTSTRAP_PORT_LABEL},
+        running_window::first_count,
     },
     jobs::WorkerRegistrationMode,
     labels::{has_control_character, SUPPORTS_VISION_LABEL},
@@ -553,7 +554,8 @@ pub fn build_model_card(
     labels: &HashMap<String, String>,
     model_aliases: &HashMap<String, String>,
 ) -> ModelCard {
-    let mut card = card_from_labels(config.models.find(model_id), model_id, labels);
+    let name = Endpoint::redacted_str(&config.url);
+    let mut card = card_from_labels(config.models.find(model_id), model_id, labels, Some(&name));
 
     // Keep the card's own aliases and attach each new alias once. The map
     // names an alias once, so it can only repeat one the card came with:
@@ -579,8 +581,8 @@ pub fn model_card_for_labels(
     labels_before: &HashMap<String, String>,
     labels_now: &HashMap<String, String>,
 ) -> (ModelCard, Vec<&'static str>) {
-    let before = card_from_labels(None, &card.id, labels_before);
-    let now = card_from_labels(None, &card.id, labels_now);
+    let before = card_from_labels(None, &card.id, labels_before, None);
+    let now = card_from_labels(None, &card.id, labels_now, None);
     let mut next = card.clone();
     let mut changed = Vec::new();
     macro_rules! follow {
@@ -610,6 +612,7 @@ fn card_from_labels(
     operator_card: Option<&ModelCard>,
     model_id: &str,
     labels: &HashMap<String, String>,
+    worker: Option<&str>,
 ) -> ModelCard {
     let user_provided = operator_card.is_some();
     let mut card = operator_card
@@ -647,11 +650,7 @@ fn card_from_labels(
 
     // Fill context_length from whichever backend key is available
     if card.context_length.is_none() {
-        card.context_length = CONTEXT_WINDOW_LABELS
-            .iter()
-            .find_map(|k| labels.get(*k))
-            .and_then(|s| s.parse::<u32>().ok())
-            .filter(|&n| n > 0);
+        card.context_length = first_count(labels, &CONTEXT_WINDOW_LABELS, worker);
     }
 
     // Fill tokenizer_path
