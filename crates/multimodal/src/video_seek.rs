@@ -2,12 +2,11 @@
 //!
 //! The media connector pins the exact source frames a family's rule picks and has the decoder
 //! run through the stream from its first frame to the last pick, keeping only those. A clip
-//! then costs its whole length however few frames the model takes: half an hour of video is
-//! tens of thousands of decoded frames for a few dozen picks.
+//! costs its whole length however few frames the model takes: half an hour of video is tens of
+//! thousands of decoded frames for a few dozen picks.
 //!
-//! This module plans the decode the other way round. Each pick is decoded from the
-//! random-access frame (keyframe) before it, in one decoder run per keyframe that owns picks,
-//! so the work is the picks' own neighbourhoods.
+//! This module plans one decoder run per keyframe that owns picks: each pick is decoded from the
+//! random-access frame (keyframe) before it.
 //! - The plan is built from the stream's packet listing as the probe tool prints it without
 //!   decoding anything (presentation timestamps and keyframe flags), and used only where it
 //!   clearly beats the run through the stream.
@@ -119,10 +118,9 @@ impl FrameTable {
         self.frames.len()
     }
 
-    /// The seek position of the frame at `index`, in seconds from the
-    /// container's start with six decimals, as the decoder tool's input seek
-    /// option reads it: the frame's own timestamp to the nearest microsecond,
-    /// which the tool resolves back to the frame's own tick.
+    /// The seek position of the frame at `index`: seconds from the container's start, six
+    /// decimals, the frame's own timestamp to the nearest microsecond. The decoder tool's input
+    /// seek option resolves it back to the frame's own tick.
     fn seek_seconds(&self, index: usize) -> String {
         let (num, den) = self.time_base;
         let ticks = i128::from(self.frames[index].0);
@@ -155,8 +153,8 @@ pub(crate) struct SeekSegment {
 impl SeekSegment {
     /// The run's frame filter: the stream trimmed right after the last pick, then the picks
     /// named by timestamp. The trim ends the filter graph, and the run, once the decoder is
-    /// past the last pick, so a pick the seek missed costs the run its segment and no more;
-    /// `select` alone would run to the end of the stream looking for it.
+    /// past the last pick; `select` alone would run to the end of the stream looking for a
+    /// pick the seek missed.
     pub(crate) fn frame_filter(&self) -> String {
         format!("trim=end_pts={},{}", self.end_pts(), self.select_filter())
     }
@@ -408,8 +406,7 @@ mod tests {
             plan.segments[1].select_filter(),
             r"select='eq(pts\,24576)+eq(pts\,25088)'"
         );
-        // The run ends right after its last pick: a pick the seek missed
-        // costs the run its segment, not the rest of the stream.
+        // The run ends right after its last pick: a missed pick costs its segment only.
         assert_eq!(plan.segments[1].end_pts(), 25089);
         assert_eq!(
             plan.segments[1].frame_filter(),
