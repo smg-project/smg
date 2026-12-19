@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use llm_tokenizer::TokenizerProvenance;
 use smg_worker::{
     identity::basic::Worker,
     registry::{event::WorkerEvent, WorkerId, WorkerOrigin},
@@ -11,7 +12,8 @@ use smg_worker::{
 use tokio::sync::broadcast::error::RecvError;
 
 use super::steps::local::{
-    submit_tokenizer_job::submit_tokenizer_job, ReleaseTokenizerStep, RemoveFromPolicyRegistryStep,
+    submit_tokenizer_job::{submit_tokenizer_job, tokenizer_source},
+    ReleaseTokenizerStep, RemoveFromPolicyRegistryStep,
 };
 use crate::app_context::AppContext;
 
@@ -47,7 +49,7 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
                 _ if !manages_tokenizers => {}
                 None => {
                     for (worker_id, worker) in context.worker_registry.get_all_with_ids() {
-                        load_tokenizer_of_import(&context, &worker_id, &worker).await;
+                        load_tokenizer_of_import(&context, &worker_id, &worker, false).await;
                     }
                     // A removal that had no reader left its model's tokenizer.
                     for entry in context.tokenizer_registry.list() {
@@ -55,14 +57,14 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
                     }
                 }
                 Some(WorkerEvent::Registered { worker_id, worker }) => {
-                    load_tokenizer_of_import(&context, &worker_id, &worker).await;
+                    load_tokenizer_of_import(&context, &worker_id, &worker, true).await;
                 }
                 Some(WorkerEvent::Replaced {
                     worker_id,
                     old,
                     new,
                 }) => {
-                    load_tokenizer_of_import(&context, &worker_id, &new).await;
+                    load_tokenizer_of_import(&context, &worker_id, &new, false).await;
                     ReleaseTokenizerStep::release_if_unserved(&context, old.model_id());
                 }
                 // A peer's tombstone runs no removal workflow, and the origin
@@ -97,18 +99,32 @@ async fn load_tokenizer_of_import(
     context: &AppContext,
     worker_id: &WorkerId,
     worker: &Arc<dyn Worker>,
+    allow_supersede: bool,
 ) {
     let model_id = worker.model_id();
     if !worker.connection_mode().uses_grpc_pipeline()
         || !registered_by_no_workflow(context, worker_id)
-        || context.tokenizer_registry.contains(model_id)
     {
         return;
+    }
+    let spec = &worker.metadata().spec;
+    let is_explicit = || {
+        let cfg = &context.router_config;
+        tokenizer_source(
+            &spec.labels,
+            cfg.tokenizer_path.as_deref(),
+            cfg.model_path.as_deref(),
+        )
+        .is_some_and(|r| !r.inferred_from_model_id)
+    };
+    match context.tokenizer_registry.provenance_of(model_id) {
+        Some(TokenizerProvenance::WorkerInferred) if !allow_supersede || !is_explicit() => return,
+        Some(TokenizerProvenance::WorkerInferred) | None => {}
+        Some(_) => return,
     }
     let Some(job_queue) = context.worker_job_queue.get() else {
         return;
     };
-    let spec = &worker.metadata().spec;
     // The card's template is a path on the owner's node: it is the model's own
     // where the file stands here too; where not, this node's template is first.
     let card = spec
@@ -119,5 +135,17 @@ async fn load_tokenizer_of_import(
         Some(path) if tokio::fs::try_exists(&path).await.unwrap_or(false) => Some(path),
         card => context.router_config.chat_template.clone().or(card),
     };
-    submit_tokenizer_job(context, job_queue, model_id, &spec.labels, chat_template).await;
+    submit_tokenizer_job(
+        context,
+        job_queue,
+        model_id,
+        &spec.labels,
+        chat_template,
+        allow_supersede,
+    )
+    .await;
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/workflow/worker_events/tests.rs"]
+mod tests;
