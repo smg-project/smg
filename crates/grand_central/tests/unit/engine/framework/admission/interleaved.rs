@@ -56,9 +56,12 @@ fn a_send_of_another_size_than_its_pick_moves_the_tally_by_the_difference() {
         inside.borrow_mut().push(judged.load.on.read().1);
         judged.crossed();
     });
-    let moved = room
-        .admitted
-        .sent_booked(Key::Seed(1), FIRST, named, (of(61), None));
+    let moved = room.admitted.sent_booked(
+        (room.admitted.generation, Key::Seed(1)),
+        FIRST,
+        named,
+        (of(61), None),
+    );
     drop(BETWEEN.with(RefCell::take));
     assert!(moved, "the part stood on the worker it went to");
     let most = seen.borrow().iter().copied().max();

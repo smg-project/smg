@@ -243,7 +243,7 @@ fn rebooked(stages: &Engine, seed: u64, filed: Option<&Lease>) {
         return;
     };
     match filed {
-        Some(lease) => admitted.rekey(seed, lease.id.0),
+        Some(lease) => admitted.active().rekey(lease.generation, seed, lease.id.0),
         None => {
             let both = lease_events::FIRST_POOL | lease_events::DECODE_POOL;
             admitted.unbook(Key::Seed(seed), both);
@@ -561,12 +561,15 @@ pub(crate) fn issue_decode(
     // A count of sends took the side here where its stages hear of it, and there alone the
     // decodes' part ends behind it; a side its sessions rule keeps books on to its dispatch
     // ([`decode_taken`]).
-    if let Some(admitted) = stages.admitted().filter(|_| issued.is_ok()) {
+    if let Ok((issued_lease, _)) = &issued {
         if hears {
-            decode_taken(stages, lease);
-            if stages.puts_out() {
-                admitted.counted_side(lease.0, Side::Decode, Some((tokens, 0)));
-            }
+            let key = (issued_lease.generation, Key::Lease(lease.0));
+            front.unbook(key, lease_events::DECODE_POOL);
+        }
+    }
+    if let Some(admitted) = stages.admitted().filter(|_| issued.is_ok()) {
+        if hears && stages.puts_out() {
+            admitted.counted_side(lease.0, Side::Decode, Some((tokens, 0)));
         }
         // Under a limit of tokens the charge waits for the pair's next word.
         // No word of the lease is told between the issue and this move: a decode call runs on its

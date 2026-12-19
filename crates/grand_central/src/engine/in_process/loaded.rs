@@ -13,7 +13,7 @@ use super::{
     InProcess, PoolMembers,
 };
 #[cfg(feature = "controller")]
-use crate::engine::{decision_engine::RequestMaker, view::Phase};
+use crate::engine::{decision_engine::RequestMaker, lease_events::BookingKey, view::Phase};
 use crate::{
     document::spec::AppliedSpec,
     engine::view::{FixedFacts, WorkerId},
@@ -82,6 +82,12 @@ impl<'d> Loaded<'_, 'd> {
     #[inline]
     pub(crate) fn wake_owed_orders(self) {
         self.object.wake_owed(self.document);
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn unbook(self, key: BookingKey, pools: u8) {
+        self.object.bookings.unbook(key, pools);
+        self.wake_owed_orders();
     }
 
     /// Check a document kept with published state before reporting an event that must
