@@ -20,9 +20,9 @@
 //! further down, is the state machine.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     future::Future,
-    ops::ControlFlow,
+    ops::{Bound, ControlFlow},
     pin::Pin,
     sync::Arc,
     task::Poll,
@@ -34,6 +34,7 @@ use axum::response::{IntoResponse, Response};
 use chrono::Utc;
 use futures::stream::{self, FuturesUnordered, StreamExt};
 use reqwest::StatusCode;
+use rustc_hash::FxHashMap;
 use tokio::{
     sync::{broadcast, mpsc, Notify},
     task::JoinHandle,
@@ -336,7 +337,7 @@ impl WorkerManager {
         // running (e.g. the gateway's mesh replay loop, which runs
         // synchronously right after start()) would otherwise race the
         // task's own reconcile call.
-        let mut next_check: HashMap<WorkerId, tokio::time::Instant> = HashMap::new();
+        let mut next_check = DeadlineSchedule::new();
         reconcile_from_registry(&registry, &mut next_check, &config);
 
         // Drain the connect-readiness signal (workers wake us the instant
@@ -394,7 +395,7 @@ impl WorkerManager {
         // caller's thread, then the connect signals and the loop. The
         // bootstrap alone differs: the host's word follows the standing one.
         let events_rx = registry.subscribe_events();
-        let mut next_check: HashMap<WorkerId, tokio::time::Instant> = HashMap::new();
+        let mut next_check = DeadlineSchedule::new();
         reconcile_with_first_due(&registry, &mut next_check, &config, first_due);
         let signals = HeldSignals::take(&registry);
 
@@ -533,6 +534,181 @@ impl ProbeSlot {
     }
 }
 
+/// Schedule entry ordered by `(deadline, worker_id)`; `After` is a range bound only.
+#[derive(Clone, Eq, PartialEq)]
+#[cfg_attr(test, derive(Debug))]
+enum DeadlineKey {
+    Entry(tokio::time::Instant, WorkerId),
+    /// Range-bound sentinel that sorts strictly after every `Entry(at, _)`.
+    After(tokio::time::Instant),
+}
+
+impl DeadlineKey {
+    fn sort_key(&self) -> (tokio::time::Instant, bool, &str) {
+        match self {
+            Self::Entry(at, id) => (*at, false, id.as_str()),
+            Self::After(at) => (*at, true, ""),
+        }
+    }
+}
+
+impl Ord for DeadlineKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.sort_key().cmp(&other.sort_key())
+    }
+}
+
+impl PartialOrd for DeadlineKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Indexed health-probe deadline schedule (`deadlines` and `ordered` hold
+/// the same `(worker_id, deadline)` entries; `After` is never stored).
+#[derive(Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+struct DeadlineSchedule {
+    deadlines: FxHashMap<WorkerId, tokio::time::Instant>,
+    ordered: BTreeSet<DeadlineKey>,
+}
+
+impl DeadlineSchedule {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn insert(&mut self, worker_id: WorkerId, deadline: tokio::time::Instant) {
+        if let Some(old) = self.deadlines.insert(worker_id.clone(), deadline) {
+            if old == deadline {
+                return;
+            }
+            let removed = self
+                .ordered
+                .remove(&DeadlineKey::Entry(old, worker_id.clone()));
+            debug_assert!(removed, "ordered index out of sync with deadlines");
+        }
+        self.ordered.insert(DeadlineKey::Entry(deadline, worker_id));
+    }
+
+    fn bring_forward(&mut self, worker_id: WorkerId, deadline: tokio::time::Instant) {
+        if self
+            .deadlines
+            .get(&worker_id)
+            .is_some_and(|&old| old <= deadline)
+        {
+            return;
+        }
+        self.insert(worker_id, deadline);
+    }
+
+    fn remove(&mut self, worker_id: &WorkerId) {
+        if let Some(old) = self.deadlines.remove(worker_id) {
+            let removed = self
+                .ordered
+                .remove(&DeadlineKey::Entry(old, worker_id.clone()));
+            debug_assert!(removed, "ordered index out of sync with deadlines");
+        }
+    }
+
+    fn contains_key(&self, worker_id: &WorkerId) -> bool {
+        self.deadlines.contains_key(worker_id)
+    }
+
+    fn clear(&mut self) {
+        self.deadlines.clear();
+        self.ordered.clear();
+    }
+
+    fn clamp_after(
+        &mut self,
+        now: tokio::time::Instant,
+        mut first_due: impl FnMut(&WorkerId) -> Option<Duration>,
+    ) {
+        let updates: Vec<(WorkerId, tokio::time::Instant)> = self
+            .ordered
+            .range((Bound::Excluded(DeadlineKey::After(now)), Bound::Unbounded))
+            .filter_map(|key| match key {
+                DeadlineKey::Entry(deadline, worker_id) => {
+                    let clamped = (*deadline).min(deadline_after(now, first_due(worker_id)?));
+                    (clamped < *deadline).then(|| (worker_id.clone(), clamped))
+                }
+                DeadlineKey::After(_) => None,
+            })
+            .collect();
+        for (worker_id, deadline) in updates {
+            self.insert(worker_id, deadline);
+        }
+    }
+
+    fn next_sleep_until(
+        &self,
+        now: tokio::time::Instant,
+        in_flight: &HashSet<WorkerId>,
+        slot_free: bool,
+        default_interval: Duration,
+    ) -> tokio::time::Instant {
+        let earliest = if slot_free {
+            self.ordered.iter().find_map(|key| {
+                #[cfg(test)]
+                note_schedule_visit();
+                match key {
+                    DeadlineKey::Entry(deadline, id)
+                        if *deadline > now || !in_flight.contains(id) =>
+                    {
+                        Some(*deadline)
+                    }
+                    _ => None,
+                }
+            })
+        } else {
+            self.ordered
+                .range((Bound::Excluded(DeadlineKey::After(now)), Bound::Unbounded))
+                .find_map(|key| {
+                    #[cfg(test)]
+                    note_schedule_visit();
+                    match key {
+                        DeadlineKey::Entry(deadline, _) => Some(*deadline),
+                        DeadlineKey::After(_) => None,
+                    }
+                })
+        };
+        earliest.unwrap_or_else(|| deadline_after(now, default_interval))
+    }
+
+    fn take_due(
+        &self,
+        now: tokio::time::Instant,
+        in_flight: &HashSet<WorkerId>,
+        capacity: usize,
+    ) -> Vec<WorkerId> {
+        self.ordered
+            .range(..DeadlineKey::After(now))
+            .filter_map(|key| {
+                #[cfg(test)]
+                note_schedule_visit();
+                match key {
+                    DeadlineKey::Entry(_, worker_id) if !in_flight.contains(worker_id) => {
+                        Some(worker_id.clone())
+                    }
+                    _ => None,
+                }
+            })
+            .take(capacity)
+            .collect()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static SCHEDULE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_schedule_visit() {
+    SCHEDULE_VISITS.with(|c| c.set(c.get() + 1));
+}
+
 /// Writes `worker_id`'s slot. A probed worker is due at once (`immediate`: a
 /// registration or replacement is probed without waiting an interval, so is
 /// a demoted worker a contact brings forward, a worker the bootstrap finds
@@ -542,7 +718,7 @@ impl ProbeSlot {
 /// its success threshold brings the next read to a probe timeout away, or
 /// leaves an earlier deadline standing; that write is the health loop's own.)
 fn schedule_at(
-    next_check: &mut HashMap<WorkerId, tokio::time::Instant>,
+    next_check: &mut DeadlineSchedule,
     worker_id: WorkerId,
     slot: ProbeSlot,
     now: tokio::time::Instant,
@@ -736,7 +912,7 @@ async fn run_health_loop<G: Generation>(
     sink: Arc<dyn HealthSink>,
     mut events_rx: broadcast::Receiver<WorkerEvent>,
     mut signals: HeldSignals<G>,
-    mut next_check: HashMap<WorkerId, tokio::time::Instant>,
+    mut next_check: DeadlineSchedule,
     config: WorkerManagerConfig,
     job_queue: Option<Arc<dyn WorkerJobs>>,
     shutdown: Arc<Notify>,
@@ -792,16 +968,12 @@ async fn run_health_loop<G: Generation>(
         // until such a deadline returns at once, and the loop turned without
         // a wait for as long as the probe ran.
         let slot_free = in_flight.len() < MAX_CONCURRENT_HEALTH_PROBES;
-        let sleep_until = next_check
-            .iter()
-            .filter(|(worker_id, deadline)| {
-                **deadline > now || (slot_free && !in_flight.contains(*worker_id))
-            })
-            .map(|(_, deadline)| *deadline)
-            .min()
-            .unwrap_or_else(|| {
-                deadline_after(now, Duration::from_secs(config.default_check_interval_secs))
-            });
+        let sleep_until = next_check.next_sleep_until(
+            now,
+            &in_flight,
+            slot_free,
+            Duration::from_secs(config.default_check_interval_secs),
+        );
 
         tokio::select! {
             Some(completion) = probes.next(), if !probes.is_empty() => {
@@ -880,10 +1052,7 @@ async fn run_health_loop<G: Generation>(
                                 worker.metadata().health_config.timeout_secs.max(1),
                             );
                             let due = deadline_after(tokio::time::Instant::now(), gap);
-                            next_check
-                                .entry(worker_id)
-                                .and_modify(|deadline| *deadline = (*deadline).min(due))
-                                .or_insert(due);
+                            next_check.bring_forward(worker_id, due);
                         }
                     }
                     ProbeAnswer::Stood(_) | ProbeAnswer::Stale => {}
@@ -940,7 +1109,7 @@ async fn run_health_loop<G: Generation>(
 fn apply_registry_event<G: Generation>(
     event: Result<WorkerEvent, broadcast::error::RecvError>,
     registry: &Arc<WorkerRegistry<G>>,
-    next_check: &mut HashMap<WorkerId, tokio::time::Instant>,
+    next_check: &mut DeadlineSchedule,
     config: &WorkerManagerConfig,
 ) -> ControlFlow<()> {
     match event {
@@ -1021,7 +1190,7 @@ fn apply_registry_event<G: Generation>(
 /// events the lag lost would have been.
 fn reconcile_from_registry<G: Generation>(
     registry: &Arc<WorkerRegistry<G>>,
-    next_check: &mut HashMap<WorkerId, tokio::time::Instant>,
+    next_check: &mut DeadlineSchedule,
     config: &WorkerManagerConfig,
 ) {
     let now = tokio::time::Instant::now();
@@ -1049,26 +1218,18 @@ fn reconcile_from_registry<G: Generation>(
 /// one that holds no time.
 fn reconcile_with_first_due<G: Generation>(
     registry: &Arc<WorkerRegistry<G>>,
-    next_check: &mut HashMap<WorkerId, tokio::time::Instant>,
+    next_check: &mut DeadlineSchedule,
     config: &WorkerManagerConfig,
     first_due: impl Fn(&WorkerId) -> Option<Duration>,
 ) {
     reconcile_from_registry(registry, next_check, config);
-    let now = tokio::time::Instant::now();
-    let armed_out = next_check
-        .iter_mut()
-        .filter(|(_, deadline)| **deadline > now);
-    for (worker_id, deadline) in armed_out {
-        if let Some(wait) = first_due(worker_id) {
-            *deadline = (*deadline).min(deadline_after(now, wait));
-        }
-    }
+    next_check.clamp_after(tokio::time::Instant::now(), first_due);
 }
 
 fn queue_due_probes<G: Generation>(
     registry: &Arc<WorkerRegistry<G>>,
     config: &WorkerManagerConfig,
-    next_check: &mut HashMap<WorkerId, tokio::time::Instant>,
+    next_check: &mut DeadlineSchedule,
     in_flight: &mut HashSet<WorkerId>,
     probes: &mut ProbeFutures,
     now: tokio::time::Instant,
@@ -1078,22 +1239,8 @@ fn queue_due_probes<G: Generation>(
         return Vec::new();
     }
 
-    // The free slots go to the workers that have been due longest. Taken in
-    // map order, the same workers filled the slots of every round whose
-    // probes outlasted their interval, and the rest were never probed.
-    let mut due: Vec<(tokio::time::Instant, &WorkerId)> = next_check
-        .iter()
-        .filter(|(worker_id, deadline)| now >= **deadline && !in_flight.contains(*worker_id))
-        .map(|(worker_id, deadline)| (*deadline, worker_id))
-        .collect();
-    if due.len() > capacity {
-        due.select_nth_unstable_by_key(capacity, |(deadline, _)| *deadline);
-        due.truncate(capacity);
-    }
-    let due_ids: Vec<WorkerId> = due
-        .into_iter()
-        .map(|(_, worker_id)| worker_id.clone())
-        .collect();
+    // The free slots go to the workers that have been due longest.
+    let due_ids = next_check.take_due(now, in_flight, capacity);
 
     let mut removals = Vec::new();
     for worker_id in due_ids {
@@ -1364,7 +1511,7 @@ async fn apply_connect_signal_and_refresh<G: Generation>(
     registry: &Arc<WorkerRegistry<G>>,
     sink: &dyn HealthSink,
     connected: WorkerConnected,
-    next_check: &mut HashMap<WorkerId, tokio::time::Instant>,
+    next_check: &mut DeadlineSchedule,
     config: &WorkerManagerConfig,
     job_queue: Option<&dyn WorkerJobs>,
 ) {
@@ -1422,7 +1569,7 @@ fn apply_connect_signal<G: Generation>(
     registry: &Arc<WorkerRegistry<G>>,
     sink: &dyn HealthSink,
     connected: WorkerConnected,
-    next_check: &mut HashMap<WorkerId, tokio::time::Instant>,
+    next_check: &mut DeadlineSchedule,
     config: &WorkerManagerConfig,
 ) -> Option<(WorkerId, Arc<dyn Worker>)> {
     let WorkerConnected { url, revision } = connected;
@@ -1922,38 +2069,42 @@ impl WorkerManager {
     }
 
     /// Fan an admin operation out to workers in parallel, collecting
-    /// successful worker URLs and per-worker failure messages.
+    /// successful worker keys and per-worker failure messages.
     ///
-    /// The connection-mode dispatch (HTTP endpoint vs gRPC RPC) lives in
-    /// the [`Worker`] admin methods, so the fan-out is uniform.
-    async fn admin_fan_out<F, Fut>(
+    /// `name` runs before `op` takes ownership of each worker so the `Arc`
+    /// drops as soon as its own future completes. The connection-mode dispatch
+    /// (HTTP endpoint vs gRPC RPC) lives in the [`Worker`] admin methods, so
+    /// the fan-out is uniform.
+    async fn admin_fan_out<K, N, F, Fut>(
         workers: Vec<Arc<dyn Worker>>,
+        name: N,
         op: F,
-    ) -> (Vec<String>, Vec<(String, String)>)
+    ) -> (Vec<K>, Vec<(K, String)>)
     where
+        N: Fn(&dyn Worker) -> K,
         F: Fn(Arc<dyn Worker>) -> Fut,
         Fut: Future<Output = WorkerResult<()>>,
     {
         let futures: Vec<_> = workers
             .into_iter()
             .map(|worker| {
-                let url = worker.url().to_string();
+                let key = name(worker.as_ref());
                 let fut = op(worker);
-                async move { (url, fut.await) }
+                async move { (key, fut.await) }
             })
             .collect();
 
-        let results: Vec<(String, WorkerResult<()>)> = stream::iter(futures)
+        let results: Vec<(K, WorkerResult<()>)> = stream::iter(futures)
             .buffer_unordered(MAX_CONCURRENT)
             .collect()
             .await;
 
         let mut successful = Vec::new();
         let mut failed = Vec::new();
-        for (url, result) in results {
+        for (key, result) in results {
             match result {
-                Ok(()) => successful.push(url),
-                Err(e) => failed.push((url, e.to_string())),
+                Ok(()) => successful.push(key),
+                Err(e) => failed.push((key, e.to_string())),
             }
         }
         (successful, failed)
@@ -1972,9 +2123,21 @@ impl WorkerManager {
         }
     }
 
+    /// Flush caches on all capable workers. The outcome names each worker by
+    /// its `redacted_url()`, a display string and not a registry key; a caller
+    /// that looks workers up or clears per-worker state by URL takes the raw
+    /// URLs from [`Self::flush_cache_all_with_keys`].
     pub async fn flush_cache_all<G: Generation>(
         worker_registry: &WorkerRegistry<G>,
     ) -> FlushCacheResult {
+        Self::flush_cache_all_with_keys(worker_registry).await.0
+    }
+
+    /// Flush caches on all capable workers, returning the redacted outcome
+    /// alongside the raw URLs of workers that succeeded for cache-key cleanup.
+    pub async fn flush_cache_all_with_keys<G: Generation>(
+        worker_registry: &WorkerRegistry<G>,
+    ) -> (FlushCacheResult, Vec<String>) {
         let all_workers = worker_registry.get_all();
         let total_workers = all_workers.len();
         let http_workers = all_workers
@@ -2010,7 +2173,7 @@ impl WorkerManager {
                 "No workers available for cache flush".to_string()
             };
             info!("{}", message);
-            return FlushCacheResult {
+            let result = FlushCacheResult {
                 successful: vec![],
                 failed: vec![],
                 total_workers,
@@ -2019,6 +2182,7 @@ impl WorkerManager {
                 zmq_workers: zmq_skipped,
                 message,
             };
+            return (result, Vec::new());
         }
 
         info!(
@@ -2029,8 +2193,18 @@ impl WorkerManager {
             zmq_skipped
         );
 
-        let (successful, failed) =
-            Self::admin_fan_out(workers, |w| async move { w.flush_cache().await }).await;
+        let (ok_pairs, failed_pairs) = Self::admin_fan_out(
+            workers,
+            |w| (w.redacted_url().to_string(), w.url().to_string()),
+            |w| async move { w.flush_cache().await },
+        )
+        .await;
+        let (successful, successful_keys): (Vec<String>, Vec<String>) =
+            ok_pairs.into_iter().unzip();
+        let failed: Vec<(String, String)> = failed_pairs
+            .into_iter()
+            .map(|((redacted, _raw), err)| (redacted, err))
+            .collect();
 
         let mut message = if failed.is_empty() {
             format!(
@@ -2052,7 +2226,7 @@ impl WorkerManager {
 
         info!("{}", message);
 
-        FlushCacheResult {
+        let result = FlushCacheResult {
             successful,
             failed,
             total_workers,
@@ -2060,7 +2234,8 @@ impl WorkerManager {
             grpc_workers,
             zmq_workers: zmq_skipped,
             message,
-        }
+        };
+        (result, successful_keys)
     }
 
     /// Start a profiling run on all workers, or on the single worker
@@ -2123,7 +2298,7 @@ impl WorkerManager {
 
         info!("{} profiling on {} workers", verb.doing, total_workers);
 
-        let (successful, failed) = Self::admin_fan_out(workers, op).await;
+        let (successful, failed) = Self::admin_fan_out(workers, |w| w.url().to_string(), op).await;
 
         let message = if failed.is_empty() {
             format!(

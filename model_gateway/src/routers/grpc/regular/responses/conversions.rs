@@ -117,7 +117,10 @@ pub(crate) fn responses_to_chat(
 /// What a tool loop has folded of its request so far: the chat messages of
 /// the instructions and of the first `items` input items. The loop grows its
 /// request at the end alone (`build_next_request`), so a later turn folds the
-/// items behind those and copies no earlier item again.
+/// items behind those and copies no earlier item again; incremental parity
+/// requires each carry to start at a flush boundary (`!keeps_pending_results`)
+/// and hold no `McpCall` before closing an open assistant turn (upheld by
+/// `record_call`).
 #[derive(Default)]
 pub(super) struct FoldedInput {
     messages: Vec<ChatMessage>,
@@ -151,8 +154,8 @@ impl FoldedInput {
 /// built, so the request holds one list, wrapped once, and no iteration copies
 /// the schemas again; the list is present even when both are empty, as the
 /// loop has always sent it. The input is folded over what the turns before
-/// this one folded: the fold is a left fold over the input items, so the
-/// messages kept from the last turn are the fold of the items that turn saw,
+/// this one folded: each carry starts at a flush boundary (`FoldedInput`), so
+/// the messages kept from the last turn are the fold of the items that turn saw,
 /// and this turn folds the items behind them alone. The request holds a
 /// copy of the kept messages; an image's text is shared between the two, so
 /// it is copied once a request, not once a turn. A plain text input converts
@@ -176,10 +179,11 @@ pub(super) fn responses_to_chat_in_tool_loop(
         folded.started = true;
         push_instructions(&mut folded.messages, req);
     }
-    for item in items.iter().skip(folded.items) {
-        push_item(&mut folded.messages, item)?;
-        folded.items += 1;
+    if let Err(err) = fold_items(&mut folded.messages, &items[folded.items..]) {
+        folded.started = false;
+        return Err(err);
     }
+    folded.items = items.len();
     if folded.lent || !folded.messages.iter().any(holds_image) {
         folded.lent = true;
         folded.started = false;
@@ -235,9 +239,7 @@ fn responses_to_chat_with_tools(
             // Structured items → convert each to appropriate chat message.
             // Assistant-side items are merged into one assistant turn by
             // `push_chat_message`; see its doc comment.
-            for item in items {
-                push_item(&mut messages, item)?;
-            }
+            fold_items(&mut messages, items)?;
         }
     }
 
@@ -283,6 +285,45 @@ fn chat_request_over(
     Ok(chat_request(req, model, messages, tools, tool_choice))
 }
 
+/// Defer `McpCall` results while an unanswered client call is open in the
+/// current assistant turn; flush them before tool outputs or later turns.
+fn fold_items(
+    messages: &mut Vec<ChatMessage>,
+    items: &[ResponseInputOutputItem],
+) -> Result<(), ConversionError> {
+    let mut pending_results = Vec::new();
+    let mut client_call_open = false;
+    for item in items {
+        push_item(messages, &mut pending_results, &mut client_call_open, item)?;
+    }
+    messages.append(&mut pending_results);
+    Ok(())
+}
+
+fn keeps_pending_results(item: &ResponseInputOutputItem) -> bool {
+    matches!(
+        item,
+        ResponseInputOutputItem::AdditionalTools { .. }
+            | ResponseInputOutputItem::ToolSearchCall { .. }
+            | ResponseInputOutputItem::ToolSearchOutput { .. }
+            | ResponseInputOutputItem::WebSearchCall { .. }
+            | ResponseInputOutputItem::McpListTools { .. }
+            | ResponseInputOutputItem::McpApprovalRequest { .. }
+            | ResponseInputOutputItem::McpCall { .. }
+            | ResponseInputOutputItem::FunctionToolCall { output: None, .. }
+            | ResponseInputOutputItem::CustomToolCall { .. }
+    )
+}
+
+fn continues_assistant_turn(item: &ResponseInputOutputItem) -> bool {
+    match item {
+        ResponseInputOutputItem::Reasoning { .. } => true,
+        ResponseInputOutputItem::Message { role, .. }
+        | ResponseInputOutputItem::SimpleInputMessage { role, .. } => role == "assistant",
+        _ => false,
+    }
+}
+
 /// Fold one Responses input item into the chat messages: a message for its
 /// role, a tool call of the history (and its result, once it ran), a
 /// reasoning item as the assistant's thought, a tool output as a tool
@@ -290,8 +331,17 @@ fn chat_request_over(
 /// and the item kinds this path does not carry are refused.
 fn push_item(
     messages: &mut Vec<ChatMessage>,
+    pending_results: &mut Vec<ChatMessage>,
+    client_call_open: &mut bool,
     item: &ResponseInputOutputItem,
 ) -> Result<(), ConversionError> {
+    if !keeps_pending_results(item) {
+        let flushed = !pending_results.is_empty();
+        messages.append(pending_results);
+        if flushed || !continues_assistant_turn(item) {
+            *client_call_open = false;
+        }
+    }
     match item {
         ResponseInputOutputItem::AdditionalTools { .. }
         | ResponseInputOutputItem::ToolSearchCall { .. }
@@ -337,6 +387,8 @@ fn push_item(
             );
             if let Some(output_text) = output {
                 messages.push(tool_result(call_id, output_text.clone()));
+            } else {
+                *client_call_open = true;
             }
         }
         ResponseInputOutputItem::Reasoning {
@@ -406,7 +458,12 @@ fn push_item(
             if let Some(result) =
                 hosted_call_result(output.as_deref(), error.as_ref(), status.as_deref())
             {
-                messages.push(tool_result(id, result));
+                let result = tool_result(id, result);
+                if *client_call_open {
+                    pending_results.push(result);
+                } else {
+                    messages.push(result);
+                }
             }
         }
         // The gateway's own record of a hosted tool session (the
@@ -447,6 +504,7 @@ fn push_item(
                     serde_json::json!({ "input": input }).to_string(),
                 ),
             );
+            *client_call_open = true;
         }
         ResponseInputOutputItem::CustomToolCallOutput {
             call_id, output, ..

@@ -156,6 +156,7 @@ fn encoders_the_veto_left_none_of_shed_as_saturation_under_a_binding_that_sheds(
             .filters
             .push(Box::new(RefusesOne(bed.encoders[1].id)));
     }
+    refold(&mut behind);
     assert_eq!(shed_of(&bed.decide_with(&behind).0), missing);
 
     // The overloaded encoder must meet the media, handoff, wire and runtime requirements to count.
@@ -246,6 +247,7 @@ fn encoders_the_veto_left_none_of_take_the_items_under_a_binding_that_steers() {
             .filters
             .push(Box::new(RefusesOne(bed.encoders[0].id)));
     }
+    refold(&mut behind);
     assert_eq!(shed_of(&bed.decide_with(&behind).0), missing);
     assert_eq!(taken(&bed, LiftedVeto::Overload), [0]);
 }
