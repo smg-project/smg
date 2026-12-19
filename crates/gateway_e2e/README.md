@@ -155,7 +155,7 @@ Its first request still goes in that band: the idle record can reach the engine 
 
 ## What is not here yet
 
-- A worker speaks HTTP. The gRPC wires follow.
 - A controller runs one replica; a standby follows.
-- A cell uses one plan: a request that one worker answers alone. Pairs follow.
+- A cell runs single workers or prefill/decode pairs; `encode` workers (EPD), disaggregated roles under `controller` and a send `to` a pair worker follow.
+- No word reads the order in which a pair's prefill workers serve: `in_turn` reads the decode worker an answer names (#13259).
 - No check yet holds the cells against the spec's schema, word by word.

@@ -244,19 +244,19 @@ fn every_other_request_of_such_a_profile_keeps_the_records_road() {
     assert_eq!(read(&bed, &asked, Ask::SHED), on_record(&sent, &[]));
 }
 
-/// The record stops at 256 hashes here. The tree matches the full prompt as the gateway does.
+/// The record stops at 4,096 hashes here. The tree matches the full prompt as the gateway does.
 #[test]
 fn a_prompt_longer_than_its_hashes_is_handed_whole_inside_the_tree() {
-    let long = tokens(1_000, 1_024);
-    let whole = [(0, 0), (0, 1_024), (0, 0), (0, 0)];
-    let quarter = [(0, 0), (0, 256), (0, 0), (0, 0)];
+    let long = tokens(1_000, 5_000);
+    let whole = [(0, 0), (0, 5_000), (0, 0), (0, 0)];
+    let capped = [(0, 0), (0, 4_096), (0, 0), (0, 0)];
     let (affinity, _tree) = lending(false);
     let bed = Bed::new(affinity, handed_whole(), 4);
     read(&bed, &long, Ask::to(1));
     assert_eq!(read(&bed, &long, Ask::SHED).column, whole);
     let bed = Bed::new(hosted(false).0, handed_whole(), 4);
     read(&bed, &long, Ask::to(1));
-    assert_eq!(read(&bed, &long, Ask::SHED).column, quarter);
+    assert_eq!(read(&bed, &long, Ask::SHED).column, capped);
 }
 
 /// A nonempty prompt under one block yields one hash when listed, but neither path records it.

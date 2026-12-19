@@ -340,7 +340,7 @@ fn fuel_exhausted(c: &mut Criterion) {
 }
 
 /// One decision at 64 candidates whose request carries a prompt's block
-/// hashes, 256 and the range's 8,190, for a row that declares them and for
+/// hashes, 4,096 and the range's 8,190, for a row that declares them and for
 /// one that does not: the view of the second holds none of them.
 fn prompt(c: &mut Criterion) {
     const CANDIDATES: usize = 64;
@@ -361,7 +361,7 @@ fn prompt(c: &mut Criterion) {
             let plugin = Plugin::load(&runtime, row).expect("the guest loads");
             let engine = plugin_engine(&plugin);
             let mut scratch = Scratch::new();
-            for carried in [256, hashes.len()] {
+            for carried in [4_096, hashes.len()] {
                 let id = BenchmarkId::new(format!("{declares}/{world}"), carried);
                 group.bench_function(id, |b| {
                     let mut seed = 0u64;

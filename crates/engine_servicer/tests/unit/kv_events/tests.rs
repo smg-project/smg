@@ -10,11 +10,7 @@ use tokio::time::timeout;
 use zeromq::{PubSocket, RouterSocket, SocketEvent};
 
 use super::{golden, *};
-use crate::{
-    kv_state::CHUNK_BLOCKS,
-    kv_wire::WireBatch,
-    testing::{self, captured_logs},
-};
+use crate::{kv_state::CHUNK_BLOCKS, kv_wire::WireBatch, testing};
 
 /// A state the relay reads loads from: one rank's fixed record and a
 /// fresh engine link (nothing reported yet).
@@ -3753,7 +3749,7 @@ async fn live_batches_queued_while_the_start_replay_pages_are_not_a_restart() {
 /// one's end instead of reading as a regression under a cursor past them.
 #[tokio::test]
 async fn a_buffer_that_rolls_between_start_replay_pages_ends_the_start_replay_before_the_roll() {
-    let logs = captured_logs();
+    let (logs, _subscribed) = testing::thread_logs(tracing::Level::WARN);
     let mut lab = start_lab_unanswered(100, true).await;
     let batch2 = golden::bytes(golden::BATCH2);
     let request = lab.replay_requested(0).await;
@@ -4264,7 +4260,7 @@ async fn gap_pages_after_a_skip(from: u64, until: u64, first: &[u64], again: u64
 /// but the engine answered, so no early-end warning blames its silence.
 #[tokio::test]
 async fn a_gap_the_buffer_rolled_past_ends_the_replay_without_a_silence_warning() {
-    let logs = captured_logs();
+    let (logs, _subscribed) = testing::thread_logs(tracing::Level::WARN);
     let (mut router, endpoint) = bare_replay_router().await;
     let engine = async {
         let request = router.recv().await.expect("request");
@@ -4303,7 +4299,7 @@ async fn a_gap_the_buffer_rolled_past_ends_the_replay_without_a_silence_warning(
 
 #[tokio::test]
 async fn a_page_that_fails_after_the_first_keeps_what_the_first_brought() {
-    let logs = captured_logs();
+    let (logs, _subscribed) = testing::thread_logs(tracing::Level::WARN);
     let (mut router, endpoint) = bare_replay_router().await;
     let engine = async {
         let request = router.recv().await.expect("request");
