@@ -1,0 +1,13 @@
+# As spec.yaml, but every request is held to `b` by the context length it
+# alone serves.
+apiVersion: smg.policy/v1
+view:
+  labels: [max_context_length=65536]
+profiles:
+  default:
+    filter: [healthy]
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    labels: [max_context_length=65536]
+    profile: default
