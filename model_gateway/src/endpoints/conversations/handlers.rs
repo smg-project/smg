@@ -545,9 +545,9 @@ struct Adoption {
     own: Option<Box<OwnContent>>,
 }
 
-/// Checks the whole batch against the stores, in order, before any write: every refusal is
-/// found here, so a refused batch stores nothing on either route. `conversation_id` is
-/// `None` on the create route, where nothing can be linked yet.
+/// Checks the whole batch against the stores, in order, before any write: every refusal
+/// known before the writes is found here, so a batch refused here stores nothing on either
+/// route. `conversation_id` is `None` on the create route, where nothing can be linked yet.
 async fn prepare_items(
     item_storage: &Arc<dyn ConversationItemStorage>,
     conversation_id: Option<&ConversationId>,
@@ -680,9 +680,9 @@ async fn refuse_an_item_the_conversation_has(
 /// Writes the prepared items and links them into `conversation_id` in order; returns each
 /// item as the public API lists it and the warnings of accepted-but-unimplemented types.
 /// `prepare_items` found every refusal known before the writes; what fails the batch here
-/// is a store fault, or an item the batch's own writes evicted (a bounded store drops its
-/// oldest records on a write). After a batch that wrote a new item, every reference and
-/// adoption is read again before the link:
+/// is a store fault, an id taken since the prepare by an item `tenant` may not see, or an item
+/// the batch's own writes evicted (a bounded store drops its oldest records on a write). After a
+/// batch that wrote a new item, every reference and adoption is read again before the link:
 /// - a gone reference fails the batch with nothing linked (new records stay, unlinked: the
 ///   store's delete only unlinks, and a retry under the same id adopts them);
 /// - a gone adopted id takes the request's own content (a bare id with none answers as
@@ -749,7 +749,9 @@ async fn store_items(
     }
 
     // A bounded store may have dropped a resolved reference or adoption to make room for
-    // this batch's new items; adoptions are re-checked before references.
+    // this batch's new items. Adoptions go first: a gone one with its own content is
+    // re-written, and that write must precede the reference reads (a reference may name its
+    // id, or be what that write evicts).
     if wrote {
         for Adoption { id: item_id, own } in adopted {
             match item_storage.get_item(&item_id).await {
