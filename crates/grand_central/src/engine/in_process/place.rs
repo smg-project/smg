@@ -111,7 +111,6 @@ use crate::{
         in_process::lists::LentList,
         prompt_hashes::{prompt_bytes_of, prompt_chars_of, PromptHashes},
         records::worker_id,
-        selection::{clear_selection, ClearSelection},
         sticky_sessions::SessionVerdict,
         view::{Constraints, Header, Identity, Phase, RequestFacts, WorkerId},
     },
@@ -1365,17 +1364,12 @@ impl InProcess {
     /// [`KeySourceSpec::target`]: crate::document::spec::KeySourceSpec::target
     /// [`FixedFacts::id`]: crate::engine::FixedFacts::id
     pub fn place<'a>(&'static self, request: &PlaceRequest<'a>) -> Result<Placement<'a>, Unplaced> {
-        clear_selection();
         let placed = self.placed(request);
         #[cfg(feature = "follower")]
         let placed = self.marked(request.without_controller, placed);
         // The answer is final here. A shed's reason and name are copied out of it, and its count
         // is owed until the answer is handed on. No address of the answer is taken and no call
         // stands between its making and its hand-over, so it is written once, into the host's room.
-        let _cleared = match placed {
-            Err(_) => Some(ClearSelection),
-            Ok(_) => None,
-        };
         let _owed = if let Err(Unplaced::Shed {
             reason, emptied_by, ..
         }) = placed

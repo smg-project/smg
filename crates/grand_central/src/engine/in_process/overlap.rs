@@ -2986,14 +2986,12 @@ pub fn decide<'p>(
     if engine.matches_requests() {
         let rows = engine.names_holders(facts);
         if rows == 0 {
-            clear_selection();
             return decide(facts);
         }
         pool = pool.of_rows(rows, spec);
     } else if engine.canary_holds_alone_for(facts.model, facts.phase) {
         // Only the canary reads holders, and this decision asks no canary:
         // the binding's own profile, which reads none, decides.
-        clear_selection();
         return decide(facts);
     }
     let hashed = || None;
@@ -3254,13 +3252,11 @@ pub(super) fn decide_hashed_lent<'p, 'h, 'r, A: Again>(
         "a phase's needs hold the needs of each of its decisions"
     );
     if unread {
-        clear_selection();
         return decide(facts, false);
     }
     if !facts.affinity.is_empty() || facts.named.is_some() {
         // Its host fed the decision itself. The pick states what that feed
         // says, where the request's own profile reads it.
-        clear_selection();
         let mut decision = decide(facts, false);
         if spec
             .engine()
@@ -3737,7 +3733,9 @@ pub(super) fn decide_by_columns<'a, S>(
 /// ([`told_target`]), as a gateway's sticky map hands a request it places to no policy. `feed` is
 /// handed, not the decision's facts, so a decision that reads none (a pin's answer) copies none.
 /// `facts` give the request's size; `block` is the spec's block size, for a host that counted with
-/// none. The one place a pick's overlap is stated; callers ask it where the own profile reads it.
+/// none. Callers ask it where the own profile reads it. It states the overlap with no selection
+/// class ([`clear_selection`]); a single named-holder pick is stated with its class by
+/// [`state_miss_inline`] and [`state_named_slow`].
 pub(super) fn state(decision: &mut Decision, feed: Feed<'_>, facts: &RequestFacts<'_>, block: u32) {
     let Some(row) = told_target(decision).map(|target| target.position) else {
         return;
@@ -3753,6 +3751,7 @@ pub(super) fn state(decision: &mut Decision, feed: Feed<'_>, facts: &RequestFact
     };
     if let Decision::Pick(pick) = decision {
         pick.targets.state(stated);
+        clear_selection();
     }
 }
 
@@ -3806,6 +3805,7 @@ fn state_head(decision: &mut Decision, named: AffinityRows<'_>) {
     };
     if let Decision::Pick(pick) = decision {
         pick.targets.state(Overlap::in_map(head.matched, head.of));
+        clear_selection();
     }
 }
 
@@ -4118,11 +4118,9 @@ impl Table {
         mut decide: impl FnMut(&mut RequestFacts<'_>, bool) -> Decision,
     ) -> Decision {
         if !self.reads {
-            clear_selection();
             return decide(facts, false);
         }
         if self.cap == 0 {
-            clear_selection();
             // Inside the lent token tree where the request carries no list
             // and names its entry there: nothing is hashed. One that carries
             // its list pays these tests only; the tree path is out of line.
@@ -4143,7 +4141,6 @@ impl Table {
             return self.decide_by_column(facts, buffers, sends_to, decide);
         }
         if let Some(placed) = self.placed.as_ref() {
-            clear_selection();
             // A lent map: the entry is asked for once, at a page of one
             // token (the map keys the ids themselves), and no list of hashes.
             // A head's holders are tested ahead of the decision; no cap.
@@ -4413,7 +4410,6 @@ impl Table {
         every_holder: bool,
     ) {
         if !self.states {
-            clear_selection();
             return;
         }
         if buffers.holders.is_empty()

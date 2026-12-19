@@ -1,11 +1,19 @@
 //! Selection classification regressions: per-profile thresholds, >64 profiles,
-//! slot clearing, timed accounting, predictor-only hash mode, and second reads.
+//! answers that state nothing, timed accounting, predictor-only hash mode, and second reads.
 
 use super::*;
 use crate::{
     document::spec::{BestParams, PickStage, ScoreSpec},
-    engine::{take_selection, CacheAwareBranch as B, SelectionClass, SelectionOutcome as O},
+    engine::{
+        decision::Overlap, selection::take_selection, CacheAwareBranch as B, SelectionClass,
+        SelectionOutcome as O,
+    },
 };
+
+/// The class of `decision`, read as its answer reads it: by what its pick states.
+pub(super) fn class_of(decision: &Decision) -> Option<SelectionClass> {
+    take_selection(decision.pick().map_or(Overlap::NONE, |pick| pick.overlap()))
+}
 
 fn with_threshold(mut profile: ProfileSpec, threshold: f32) -> ProfileSpec {
     for stage in &mut profile.score {
@@ -122,13 +130,12 @@ fn selection_class_uses_deciding_profile_threshold_on_shared_table() {
         .first()
         .expect("target")
         .id;
-    let _ = take_selection();
 
     // `high` (threshold 0.8) decides the 4-block request: 0.5 <= 0.8 -> ExpectedWaitFallback.
     let others: Vec<WorkerId> = bed.ids.iter().copied().filter(|&id| id != first).collect();
-    let _ = decide_real(&bed, &rows, &pool, Some(&four), &four_h, 2, &others);
+    let by_high = decide_real(&bed, &rows, &pool, Some(&four), &four_h, 2, &others);
     assert_eq!(
-        take_selection(),
+        class_of(&by_high),
         Some(SelectionClass::new(
             B::ExpectedWaitFallback,
             O::DeepestHolder
@@ -158,17 +165,17 @@ fn selection_class_uses_deciding_profile_threshold_on_shared_table() {
     let rev_bed = Bed::new(rev_affinity, rev_spec, 3);
     let rev_rows = records(&rev_bed.ids);
     let _ = decide_real(&rev_bed, &rev_rows, &pool, Some(&head), &head_h, 3, &[]);
-    let _ = take_selection();
-    let _ = decide_real(&rev_bed, &rev_rows, &pool, Some(&four), &four_h, 4, &[]);
+    let by_low = decide_real(&rev_bed, &rev_rows, &pool, Some(&four), &four_h, 4, &[]);
     assert_eq!(
-        take_selection(),
+        class_of(&by_low),
         Some(SelectionClass::new(B::TreeMatch, O::DeepestHolder))
     );
 }
 
-/// Non-affinity, shed, and unstated decisions clear an undrained selection class.
+/// A shed and a pick that states no overlap read no class, whatever an undrained pick left, and
+/// the next pick that states one reads its own.
 #[test]
-fn selection_class_clears_slot_on_non_affinity_shed_and_unstated_decisions() {
+fn a_shed_and_a_pick_that_states_nothing_read_no_selection_class() {
     let (affinity, _index, _tree) = lending_whenever();
     let bed = Bed::new(affinity, preset("cache_aware"), 3);
     let rows = records(&bed.ids);
@@ -182,7 +189,6 @@ fn selection_class_clears_slot_on_non_affinity_shed_and_unstated_decisions() {
 
     // Seed and hit without draining, then shed with all workers unhealthy.
     let _ = decide_real(&bed, &rows, &pool, Some(&toks), &hashes, 1, &[]);
-    let _ = take_selection();
     let _ = decide_real(&bed, &rows, &pool, Some(&toks), &hashes, 2, &[]);
     let mut unhealthy = rows.clone();
     for row in &mut unhealthy {
@@ -190,18 +196,22 @@ fn selection_class_clears_slot_on_non_affinity_shed_and_unstated_decisions() {
     }
     let shed = decide_real(&bed, &unhealthy, &pool, Some(&toks), &hashes, 3, &[]);
     assert!(shed.pick().is_none());
-    assert_eq!(take_selection(), None, "shed must clear prior selection");
+    assert_eq!(class_of(&shed), None, "a shed reads no class");
 
-    // Undrained hit followed by a non-affinity decision must return None.
-    let _ = decide_real(&bed, &rows, &pool, Some(&toks), &hashes, 4, &[]);
+    // The hit's class is still undrained: a round-robin pick states nothing and reads none.
     let (rr_affinity, _rr_index, _rr_tree) = lending_whenever();
     let rr_bed = Bed::new(rr_affinity, preset("round_robin"), 3);
     let rr_rows = records(&rr_bed.ids);
-    let _ = decide_real(&rr_bed, &rr_rows, &pool, None, &hashes, 5, &[]);
+    let rr = decide_real(&rr_bed, &rr_rows, &pool, None, &hashes, 4, &[]);
+    assert_eq!(rr.pick().expect("a pick").overlap(), Overlap::NONE);
+    assert_eq!(class_of(&rr), None, "a pick that states nothing reads none");
+
+    // The next pick that states an overlap reads its own class, not the undrained hit's.
+    let fresh = hashed(&tokens(2_500, 4));
+    let missed = decide_real(&bed, &rows, &pool, None, &fresh, 5, &[]);
     assert_eq!(
-        take_selection(),
-        None,
-        "round-robin must clear prior selection"
+        class_of(&missed),
+        Some(SelectionClass::new(B::ExpectedWaitFallback, O::Miss))
     );
 }
 
@@ -250,20 +260,20 @@ fn selection_class_classifies_affinity_profile_past_index_63() {
 
     // `None` token key with empty holders hits `state_miss_inline` (`tree == None`) and must fall
     // through to the full-profile cold path for profile index 64.
-    let _ = decide_real(&bed, &rows, &pool, None, &miss_hashes, 0, &[]);
+    let inline = decide_real(&bed, &rows, &pool, None, &miss_hashes, 0, &[]);
     assert_eq!(
-        take_selection(),
+        class_of(&inline),
         Some(SelectionClass::new(B::ExpectedWaitFallback, O::Miss))
     );
 
-    let _ = decide_real(&bed, &rows, &pool, Some(&toks), &hashes, 1, &[]);
+    let missed = decide_real(&bed, &rows, &pool, Some(&toks), &hashes, 1, &[]);
     assert_eq!(
-        take_selection(),
+        class_of(&missed),
         Some(SelectionClass::new(B::ExpectedWaitFallback, O::Miss))
     );
-    let _ = decide_real(&bed, &rows, &pool, Some(&toks), &hashes, 2, &[]);
+    let hit = decide_real(&bed, &rows, &pool, Some(&toks), &hashes, 2, &[]);
     assert_eq!(
-        take_selection(),
+        class_of(&hit),
         Some(SelectionClass::new(B::TreeMatch, O::DeepestHolder))
     );
 
@@ -300,7 +310,7 @@ fn selection_class_classifies_affinity_profile_past_index_63() {
         "canary must decide under profile index 64"
     );
     assert_eq!(
-        take_selection(),
+        class_of(&d_tree),
         None,
         "non-affinity profile at index 64 must not be treated as affinity"
     );
@@ -312,9 +322,9 @@ fn selection_class_classifies_affinity_profile_past_index_63() {
         "canary must decide under profile index 64 on inline-miss path"
     );
     assert_eq!(
-        take_selection(),
+        class_of(&d_miss),
         None,
-        "non-affinity profile at index 64 must clear slot on inline-miss fallback"
+        "non-affinity profile at index 64 must state no class on inline-miss fallback"
     );
 }
 
@@ -334,7 +344,7 @@ fn selection_class_reports_non_holder_under_timed_accounting() {
         ..PoolFacts::default()
     };
 
-    let _ = decide_real(
+    let spilled = decide_real(
         &bed,
         &rows,
         &pool,
@@ -344,7 +354,7 @@ fn selection_class_reports_non_holder_under_timed_accounting() {
         &[bed.ids[0], bed.ids[1]],
     );
     assert_eq!(
-        take_selection(),
+        class_of(&spilled),
         Some(SelectionClass::new(B::EventSpill, O::NonHolder))
     );
 }
@@ -367,25 +377,25 @@ fn selection_class_classifies_predictor_only_hash_profile_by_predicted_depth() {
     let asked = prompt(5_000, 4);
 
     // Miss under predictor-only hash mode reports ExpectedWaitFallback/Miss, not EventMiss.
-    let _ = decide_real(&bed, &rows, &pool, None, &asked, 1, &[]);
+    let missed = decide_real(&bed, &rows, &pool, None, &asked, 1, &[]);
     assert_eq!(
-        take_selection(),
+        class_of(&missed),
         Some(SelectionClass::new(B::ExpectedWaitFallback, O::Miss))
     );
 
     // Predicted hit `(overlap: 0, predicted: 4)` reports TreeMatch/DeepestHolder.
-    let _ = decide_real(&bed, &rows, &pool, None, &asked, 2, &[]);
+    let predicted = decide_real(&bed, &rows, &pool, None, &asked, 2, &[]);
     assert_eq!(
-        take_selection(),
+        class_of(&predicted),
         Some(SelectionClass::new(B::TreeMatch, O::DeepestHolder))
     );
 
     // Index-only overlap without any predicted placement is ignored by predictor-only profiles.
     let indexed_only = prompt(6_000, 4);
     store(&index, 0, &hashes_of(&indexed_only));
-    let _ = decide_real(&bed, &rows, &pool, None, &indexed_only, 3, &[]);
+    let indexed = decide_real(&bed, &rows, &pool, None, &indexed_only, 3, &[]);
     assert_eq!(
-        take_selection(),
+        class_of(&indexed),
         Some(SelectionClass::new(B::ExpectedWaitFallback, O::Miss))
     );
 }
@@ -415,7 +425,7 @@ fn selection_class_tracks_deepest_depth_across_second_read() {
     // Refuse row 0 so name_kept runs a second read and keeps row 1 (depth 2).
     let mut scratch = Scratch::new();
     let cx = Constraints::default();
-    let _ = decide_hashed::<Never>(
+    let kept = decide_hashed::<Never>(
         &bed.affinity,
         &bed.pool,
         &bed.spec,
@@ -436,13 +446,13 @@ fn selection_class_tracks_deepest_depth_across_second_read() {
         },
     );
     assert_eq!(
-        take_selection(),
+        class_of(&kept),
         Some(SelectionClass::new(B::EventHit, O::DeepestHolder))
     );
 
     // Spilling past a full/second-read sample reports NotDeepest.
     rows[1].health.healthy = false;
-    let _ = decide_hashed::<Never>(
+    let spilled = decide_hashed::<Never>(
         &bed.affinity,
         &bed.pool,
         &bed.spec,
@@ -463,7 +473,7 @@ fn selection_class_tracks_deepest_depth_across_second_read() {
         },
     );
     assert_eq!(
-        take_selection(),
+        class_of(&spilled),
         Some(SelectionClass::new(B::EventSpill, O::NotDeepest))
     );
 }

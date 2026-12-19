@@ -112,8 +112,6 @@ pub use prompt_hashes::{HashSeeds, PromptHashes};
 #[cfg(feature = "in-process")]
 pub use records::{decide, worker_id, worker_rank, DecisionClock, Live, PoolRecords};
 pub use refused_places::RefusedSet;
-#[cfg(feature = "in-process")]
-pub use selection::take_selection;
 pub use selection::{CacheAwareBranch, SelectionClass, SelectionOutcome};
 pub use sticky_sessions::{
     DecodeVerdict, SessionExpiry, SessionPins, SessionRule, SessionSides, SessionTable,

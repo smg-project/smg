@@ -161,22 +161,10 @@ mod rt {
         static LAST_SELECTION: Cell<u16> = const { Cell::new(0) };
     }
 
-    /// Clears the thread-local selection slot at a decision boundary.
+    /// Writes no class, where a pick's overlap is stated and nothing classifies it.
     #[inline(always)]
     pub(crate) fn clear_selection() {
         LAST_SELECTION.set(0);
-    }
-
-    /// [`clear_selection`] where it is dropped: behind an answer that is handed on first.
-    pub(crate) struct ClearSelection;
-
-    impl Drop for ClearSelection {
-        // Out of line: an answer that places its request runs none of it.
-        #[cold]
-        #[inline(never)]
-        fn drop(&mut self) {
-            clear_selection();
-        }
     }
 
     /// Replaces the thread-local selection slot and returns its previous raw value.
@@ -185,11 +173,14 @@ mod rt {
         LAST_SELECTION.replace(code)
     }
 
-    /// Takes the cache-aware branch and outcome left by the last single named-holder decision on
-    /// this thread (warm-up, column, host-fed, and pair/encode paths are wired in later parts).
+    /// Takes the cache-aware branch and outcome of the answer whose pick states `stated`. The slot
+    /// is written only where a pick's overlap is stated, so an answer that states none reads none.
     #[inline]
     #[must_use]
-    pub fn take_selection() -> Option<SelectionClass> {
+    pub(crate) fn take_selection(stated: Overlap) -> Option<SelectionClass> {
+        if stated.of == 0 {
+            return None;
+        }
         let code = LAST_SELECTION.replace(0);
         if code & PRESENT == 0 {
             return None;
@@ -246,7 +237,6 @@ mod rt {
         table: TableMeta,
     ) -> bool {
         let Some((pick, _)) = pick_row(decision) else {
-            LAST_SELECTION.set(0);
             return true;
         };
         let code = match deciding_profile(pick) {
@@ -279,7 +269,6 @@ mod rt {
         (deepest_blocks, flags): ((u32, u32), u8),
     ) {
         let Some((pick, row)) = pick_row(decision) else {
-            LAST_SELECTION.set(0);
             return;
         };
         let entry = Feed::Named(named).entry_or_default(row);
@@ -348,8 +337,6 @@ mod rt {
 }
 
 #[cfg(feature = "in-process")]
-pub use rt::take_selection;
-#[cfg(feature = "in-process")]
 pub(crate) use rt::{
-    clear_selection, state_miss_inline, state_named_slow, swap_selection, ClearSelection, TableMeta,
+    clear_selection, state_miss_inline, state_named_slow, swap_selection, take_selection, TableMeta,
 };

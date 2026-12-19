@@ -1517,12 +1517,13 @@ fn numbers(index: &ChainIndex, count: usize) -> Vec<u32> {
 }
 
 /// Single cache-aware decisions record their tree/predictor and event branches
-/// and prefix outcomes via `take_selection`, while non-affinity profiles stay silent.
+/// and prefix outcomes for the answer that states the pick's overlap, while a pick
+/// of a non-affinity profile states nothing and reads no class.
 #[test]
 fn selection_class_records_tree_and_event_branches_and_outcomes() {
-    use crate::engine::{
-        take_selection, CacheAwareBranch as B, SelectionClass, SelectionOutcome as O,
-    };
+    use selection::class_of;
+
+    use crate::engine::{CacheAwareBranch as B, SelectionClass, SelectionOutcome as O};
 
     let (affinity, _index, _tree) = lending_whenever();
     let bed = Bed::new(affinity, preset("cache_aware"), 3);
@@ -1562,25 +1563,18 @@ fn selection_class_records_tree_and_event_branches_and_outcomes() {
     };
 
     // Before KV events: tree mode miss -> hit -> spill.
-    let first = ask(&prompt_tokens, &prompt, 1, &[])
-        .pick()
-        .unwrap()
-        .targets
-        .first()
-        .unwrap()
-        .id;
+    let missed = ask(&prompt_tokens, &prompt, 1, &[]);
+    let first = missed.pick().unwrap().targets.first().unwrap().id;
     assert_eq!(
-        take_selection(),
+        class_of(&missed),
         Some(SelectionClass::new(B::ExpectedWaitFallback, O::Miss))
     );
-    let _ = ask(&prompt_tokens, &prompt, 2, &[]);
     assert_eq!(
-        take_selection(),
+        class_of(&ask(&prompt_tokens, &prompt, 2, &[])),
         Some(SelectionClass::new(B::TreeMatch, O::DeepestHolder))
     );
-    let _ = ask(&prompt_tokens, &prompt, 3, &[first]);
     assert_eq!(
-        take_selection(),
+        class_of(&ask(&prompt_tokens, &prompt, 3, &[first])),
         Some(SelectionClass::new(B::Spill, O::NotDeepest))
     );
 
@@ -1616,34 +1610,30 @@ fn selection_class_records_tree_and_event_branches_and_outcomes() {
             },
         )
     };
-    let _ = ask_ev(&other, 4, &[]);
     assert_eq!(
-        take_selection(),
+        class_of(&ask_ev(&other, 4, &[])),
         Some(SelectionClass::new(B::EventMiss, O::Miss))
     );
-    let _ = ask_ev(&prompt, 5, &[]);
     assert_eq!(
-        take_selection(),
+        class_of(&ask_ev(&prompt, 5, &[])),
         Some(SelectionClass::new(B::EventHit, O::DeepestHolder))
     );
-    let _ = ask_ev(&prompt, 6, &[ev_bed.ids[0]]);
     assert_eq!(
-        take_selection(),
+        class_of(&ask_ev(&prompt, 6, &[ev_bed.ids[0]])),
         Some(SelectionClass::new(B::EventHit, O::ShallowerHolder))
     );
-    let _ = ask_ev(&prompt, 7, &[ev_bed.ids[0], ev_bed.ids[1]]);
     assert_eq!(
-        take_selection(),
+        class_of(&ask_ev(&prompt, 7, &[ev_bed.ids[0], ev_bed.ids[1]])),
         Some(SelectionClass::new(B::EventSpill, O::NonHolder))
     );
 
-    // Non-affinity profile clears an undrained cache-aware selection.
+    // A pick of a non-affinity profile reads no class, whatever an undrained pick left.
     let _ = ask_ev(&prompt, 8, &[]);
     let (rr_affinity, _rr_index, _rr_tree) = lending_whenever();
     let rr_bed = Bed::new(rr_affinity, preset("round_robin"), 3);
     let rr_rows = records(&rr_bed.ids);
     let mut scratch = Scratch::new();
-    let _ = decide(
+    let rr = decide(
         &rr_bed.affinity,
         &rr_bed.pool,
         &rr_bed.spec,
@@ -1661,5 +1651,5 @@ fn selection_class_records_tree_and_event_branches_and_outcomes() {
                 .decide(req, &pool, &rr_rows, &Constraints::default(), &mut scratch)
         },
     );
-    assert_eq!(take_selection(), None);
+    assert_eq!(class_of(&rr), None);
 }

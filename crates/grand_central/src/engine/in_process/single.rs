@@ -532,9 +532,7 @@ pub(super) fn noted(
     let (decided, _) = whole.insert((decided, false));
     if document.takes(EventKind::Issued) {
         let stages = document.spec.engine();
-        own.issue_word_caught(stages, || {
-            stages.on_decision_issued(&lease, &decided.decision);
-        });
+        own.word_caught(|| stages.on_decision_issued(&lease, &decided.decision));
     }
     true
 }
@@ -643,7 +641,7 @@ impl WholeDecision for WithoutShadow {
         facts: &mut RequestFacts<'_>,
         cx: &Constraints<'_>,
     ) -> Decision {
-        records::decide_plain(engine, records, workers, live, facts, cx)
+        records::decide(engine, records, workers, live, facts, cx)
     }
 }
 
@@ -675,7 +673,7 @@ impl WholeDecision for ByRequest {
         facts: &mut RequestFacts<'_>,
         cx: &Constraints<'_>,
     ) -> Decision {
-        records::decide_plain(engine, records, workers, live, facts, cx)
+        records::decide(engine, records, workers, live, facts, cx)
     }
 }
 
@@ -732,7 +730,7 @@ impl WholeDecision for Unmade {
         facts: &mut RequestFacts<'_>,
         cx: &Constraints<'_>,
     ) -> Decision {
-        records::decide_plain(engine, records, workers, live, facts, cx)
+        records::decide(engine, records, workers, live, facts, cx)
     }
 }
 
@@ -1697,7 +1695,9 @@ fn leased_by<const KEPT: bool>(
         // issue reads nothing of the pick here.
         if lease_events::stages_hear(decision, Side::Single) {
             let stages = document.spec.engine();
-            own.issue_word_caught(stages, || stages.on_decision_issued(lease, decision));
+            own.issue_word_caught(stages, decision, || {
+                stages.on_decision_issued(lease, decision);
+            });
         }
     }
     lease.map(|lease| Leased {

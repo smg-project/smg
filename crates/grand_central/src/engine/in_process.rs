@@ -119,7 +119,7 @@ use super::{
     lease_events,
     prompt_hashes::{HashSeeds, PromptHashes},
     records::{DecisionClock, PoolRecords},
-    selection::{clear_selection, swap_selection},
+    selection::swap_selection,
     sticky_sessions::{shards_for_this_host, SessionTable, SessionVerdict},
     view::{session_of_key, Candidate, FixedFacts, ModelFingerprint, Phase, WireModes, WorkerId},
 };
@@ -925,12 +925,22 @@ impl InProcess {
         }
     }
 
-    /// [`Self::word_caught`] for a decision's issue, which its stages hear inside the decision: a
-    /// request a stage places there leaves the decision's selection class as it stood. Only an
-    /// engine one of whose profiles reads affinity leaves a class: any other pays one test.
+    /// [`Self::word_caught`] for the issue of `decision`, which its stages hear inside the call
+    /// that decides: a request a stage places there leaves the selection class of `decision` as it
+    /// stood. A pick states an overlap, and with it a class, only under an engine one of whose
+    /// profiles reads affinity: any other engine pays one test.
     #[inline(always)]
-    fn issue_word_caught<R>(&self, stages: &Engine, tell: impl FnOnce() -> R) -> Option<R> {
+    fn issue_word_caught<R>(
+        &self,
+        stages: &Engine,
+        decision: &super::decision::Decision,
+        tell: impl FnOnce() -> R,
+    ) -> Option<R> {
         let keeps = stages.needs().affinity;
+        debug_assert!(
+            keeps || decision.pick().is_none_or(|pick| pick.overlap().of == 0),
+            "a pick states an overlap only under an engine one of whose profiles reads affinity"
+        );
         let saved = if keeps { swap_selection(0) } else { 0 };
         // `tell` is called at one place: a second call of it cost a whole decision 14 instructions.
         let told = self.word_caught(tell);
@@ -1542,7 +1552,6 @@ impl InProcess {
         list: LentList<'_>,
         admits: impl Fn(RoutingState) -> bool + Copy,
     ) -> Option<usize> {
-        clear_selection();
         let own = self.under(&document.0);
         own.pick_over(profile, own.members_of(list), admits)
     }
@@ -1871,7 +1880,6 @@ impl InProcess {
         workers: &[Arc<dyn Worker>],
         admits: impl Fn(RoutingState) -> bool + Copy,
     ) -> Option<usize> {
-        clear_selection();
         among(self.under(&document.0).picker_of(profile)?, workers, admits)
     }
 }
@@ -1950,7 +1958,6 @@ impl InProcess {
         #[cfg(test)] maker: &dyn LendsLists,
         clock: impl FnOnce() -> Instant,
     ) -> Result<Decided, DecisionRefused> {
-        clear_selection();
         #[cfg(test)]
         let maker = &Handed(maker);
         let mut whole = None;
@@ -2077,7 +2084,6 @@ impl Loaded<'_, '_> {
         now: Instant,
         sides: Option<&mut [Option<Shadowed>; 2]>,
     ) -> Result<(super::decision::Decision, Option<Shadowed>), DecisionRefused> {
-        clear_selection();
         #[cfg(test)]
         let maker = &Handed(maker);
         let own = self;
@@ -2267,7 +2273,6 @@ impl Loaded<'_, '_> {
         now: Instant,
         sides: Option<&mut [Option<Shadowed>; 2]>,
     ) -> Result<super::decision::Decision, DecisionRefused> {
-        clear_selection();
         #[cfg(test)]
         let maker = &Handed(maker);
         let own = self;
