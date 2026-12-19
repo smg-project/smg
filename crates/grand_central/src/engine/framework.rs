@@ -8498,7 +8498,6 @@ pub struct Engine {
     /// any other list, a dispatch tells the tallies out of line, which is
     /// right for every list.
     one_whole_count: bool,
-    pub(crate) completion_credits: u8,
     /// How a send told out of line reaches the tallies ([`Tells`]), said
     /// where [`Self::one_whole_count`] is: a dispatch told out of line
     /// reads it in the place of a walk of the tallies, and so does a send
@@ -10713,7 +10712,6 @@ impl Engine {
             takers,
             sent_credits: Vec::new(),
             one_whole_count: false,
-            completion_credits: 0,
             tells: Tells::Whole,
             #[cfg(feature = "in-process")]
             admitted: None,
@@ -11968,10 +11966,6 @@ impl Engine {
             }
         };
         self.one_whole_count = self.sent_credits.len() == 1 && !holding && !load_limits;
-        self.completion_credits = self
-            .sent_credits
-            .iter()
-            .fold(0u8, |n, c| (n + u8::from(c.tracks_completions())).min(2));
     }
 
     /// `hears` with the dispatch a count of sends takes. A count takes a
@@ -12016,10 +12010,7 @@ impl Engine {
         if self.sent_credits.is_empty() && !self.admitted_reads_sends() {
             return hears;
         }
-        let mut hears = hears.with(EventKind::Dispatched);
-        if self.completion_credits > 1 {
-            hears = hears.with(EventKind::Completed);
-        }
+        let hears = hears.with(EventKind::Dispatched);
         #[cfg(feature = "in-process")]
         if let Some(admitted) = &self.admitted {
             let hears = if admitted.has_load_limits() {

@@ -180,10 +180,12 @@ impl<G: Generation> Objects<G> {
         }
     }
 
+    /// Hands `each` the id, the stated rank and the address of every worker object that stands.
     #[cfg(feature = "controller")]
-    pub(crate) fn each_rank(&self, mut f: impl FnMut(WorkerId, u16, &str)) {
-        for (&id, (_, l)) in &self.held.read().objects {
-            f(id, stated_rank(&l.object.metadata().spec), l.object.url());
+    pub(crate) fn each_rank(&self, mut each: impl FnMut(WorkerId, u16, &str)) {
+        for (&id, (_, laid)) in &self.held.read().objects {
+            let object = &laid.object;
+            each(id, stated_rank(&object.metadata().spec), object.url());
         }
     }
 

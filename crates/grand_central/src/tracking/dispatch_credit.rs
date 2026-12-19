@@ -18,8 +18,6 @@ use parking_lot::Mutex;
 
 #[cfg(feature = "in-process")]
 use crate::engine::view::WorkerId;
-#[cfg(not(feature = "in-process"))]
-use crate::tracking::rank_credit::RankCredit;
 #[cfg(feature = "in-process")]
 use crate::tracking::rank_credit::{RankCredit, RankSend};
 use crate::{
@@ -113,7 +111,8 @@ pub struct DispatchCredit {
     /// The least a send to a holder counts where the count credits a remainder (one token at the
     /// least); zero where it counts every send whole.
     floor: u32,
-    pub(crate) tracks_completions: AtomicBool,
+    /// Whether a reader prices the requests that ended since a report ([`Self::reported`]).
+    tracks_completions: AtomicBool,
     /// The settings as the document writes them: a later profile of the document under equal ones
     /// reads this count, and a later document's count under them takes its entries over.
     pub(crate) settings: SentSettings,
@@ -204,6 +203,10 @@ impl DispatchCredit {
         debug_assert!(self.credits.tally.load().is_empty(), "no word yet");
         let set = self.follows.set(Arc::clone(leader));
         debug_assert!(set.is_ok(), "a count follows one count");
+        // The engine goes on with the leader alone: it tracks what this count's readers price.
+        if self.tracks_completions() {
+            leader.track_completions();
+        }
     }
 
     /// The count whose entries this one reads and writes: the count it
@@ -249,15 +252,34 @@ impl DispatchCredit {
         self.credits.copy_fullest(rows);
     }
 
+    pub(crate) fn track_completions(&self) {
+        self.tracks_completions.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "in-process")]
     pub(crate) fn tracks_completions(&self) -> bool {
         self.tracks_completions.load(Ordering::Relaxed)
     }
-    #[inline(always)]
-    fn record_into(&self, r: &RankCredit, at: u64, sz: SendSize) {
-        if self.tracks_completions() {
-            r.record_tracked(at, sz);
-        } else {
-            r.record(at, sz);
+
+    /// A host holds a report of `rank` sampled at `sampled_micros`: its row counts anew behind it.
+    #[cfg(feature = "controller")]
+    pub(crate) fn reported(&self, rank: (WorkerId, u16), sampled_micros: u64) {
+        let tally = self.credits().tally.load();
+        if let Some(row) = tally.get(&rank).filter(|_| self.tracks_completions()) {
+            row.count_behind(released_through(
+                sampled_micros,
+                self.report_delay_micros,
+                0,
+            ));
+        }
+    }
+
+    /// A send to `rank` at `sent_micros` ended, told by a host that finds the row by its rank.
+    #[cfg(feature = "controller")]
+    pub(crate) fn completed(&self, rank: (WorkerId, u16), sent_micros: u64) {
+        let tally = self.credits().tally.load();
+        if let Some(row) = tally.get(&rank).filter(|_| self.tracks_completions()) {
+            row.completed(sent_micros);
         }
     }
 
@@ -279,7 +301,7 @@ impl DispatchCredit {
             side,
             since_decision_micros,
             present,
-            |since, at_micros, size| self.record_into(since, at_micros, size),
+            |since, at_micros, size| since.record(at_micros, size),
         );
     }
 
@@ -292,7 +314,7 @@ impl DispatchCredit {
     pub(crate) fn sent(&self, sent: RankSend, present: impl FnOnce() -> bool) {
         self.credits()
             .sent(sent, present, |since, at_micros, size| {
-                self.record_into(since, at_micros, size);
+                since.record(at_micros, size);
             });
     }
 
@@ -308,7 +330,7 @@ impl DispatchCredit {
         let held = sent.held();
         self.credits()
             .sent(sent, present, |since, at_micros, size| {
-                self.record_into(since, at_micros, self.remainder(Side::Single, size, held));
+                since.record(at_micros, self.remainder(Side::Single, size, held));
             });
     }
 
@@ -333,7 +355,7 @@ impl DispatchCredit {
             side,
             since_decision_micros,
             present,
-            |s, at, sz| self.record_into(s, at, self.remainder(side, sz, held)),
+            |since, at_micros, size| since.record(at_micros, self.remainder(side, size, held)),
         );
     }
 
@@ -507,9 +529,6 @@ impl DispatchCredit {
                 credits.record_marked(row, at_micros, size)
             };
             laid = Some((copied, at_micros, size));
-            if self.tracks_completions() {
-                row.note_last_slot();
-            }
         };
         let since = since_decision_micros;
         let rank = credits.dispatched(lease, target, side, since, present, credit);
@@ -877,7 +896,8 @@ pub(crate) struct UnlimitedPass<'a> {
 /// [`UnlimitedPass::rows`]). The count of sends of no stated size may differ by a send that lands
 /// between the reads.
 pub(crate) trait ReportedSends {
-    fn reported(&self, row: &Candidate) -> SentCredit;
+    /// `ended` is handed the requests the row counts as ended behind its report, and the read.
+    fn reported(&self, row: &Candidate, ended: impl FnOnce(u32, &SentCredit)) -> SentCredit;
 }
 
 impl DispatchCreditPass<'_> {
@@ -915,12 +935,12 @@ struct RowReads<'a, T> {
 
 impl<T: Fn(u64) -> u64> ReportedSends for RowReads<'_, T> {
     #[inline(always)]
-    fn reported(&self, row: &Candidate) -> SentCredit {
+    fn reported(&self, row: &Candidate, ended: impl FnOnce(u32, &SentCredit)) -> SentCredit {
         debug_assert!(row.load.is_some(), "the row holds a report");
         self.ranks
             .get(&(row.id, row.dp_rank))
             .map_or_else(SentCredit::default, |since| {
-                since.sent_through((self.through)(row.load_sampled_at_micros))
+                since.sent_through((self.through)(row.load_sampled_at_micros), ended)
             })
     }
 }

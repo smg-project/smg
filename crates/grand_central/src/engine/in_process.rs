@@ -139,7 +139,7 @@ use crate::{
     tracking::{
         lease::{EventKind, LeaseId, Membership, Said, Side},
         placement::Followed,
-        rank_credit::{CompletionSlot, RankSend},
+        rank_credit::RankSend,
     },
 };
 
@@ -917,7 +917,6 @@ impl InProcess {
         match catch_unwind(AssertUnwindSafe(tell)) {
             Ok(answered) => Some(answered),
             Err(payload) => {
-                let _ = CompletionSlot::swap_last(0);
                 release(payload);
                 self.held.words.fetch_add(1, Ordering::Relaxed);
                 None

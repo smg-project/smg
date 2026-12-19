@@ -24,7 +24,9 @@ use crate::{
         decision::{Decision, Pair, Target, Targets},
         framework::{Picker, TieBand},
         sticky_sessions::{Claim, SessionRule, SessionSides, SessionVerdict},
-        view::{Candidate, Health, Phase, RequestFacts, Role, Session, WireModes, WorkerId},
+        view::{
+            Candidate, Health, LoadRow, Phase, RequestFacts, Role, Session, WireModes, WorkerId,
+        },
         Constraints, PoolFacts, Scratch,
     },
     policies::random::Random,
@@ -45,6 +47,7 @@ use crate::{
         PickRecord, WorkerFacts,
     },
     tracking::{
+        dispatch_credit::ReportedSends,
         lease::{
             Dispatch, EventKind, EventSet, Lease, LeaseId, Outcome, ReleaseReason, Side,
             TransportClass,
@@ -1608,4 +1611,91 @@ fn a_hosts_word_of_a_request_it_placed_itself_reads_whole() {
         }
     }
     assert_eq!(state(&store, A, own.0), None, "no lease is found");
+}
+
+/// The requests `count` takes as ended on `worker`'s first rank under a report sampled at
+/// `sampled`: what a decision reads of the row under that report.
+fn ended(count: &DispatchCredit, worker: WorkerId, sampled: u64) -> u32 {
+    let row = Candidate {
+        id: worker,
+        load: Some(LoadRow::default()),
+        load_sampled_at_micros: sampled,
+        ..Candidate::default()
+    };
+    let mut ended = 0;
+    let read = count.reads_unlimited();
+    read.rows().reported(&row, |count, _| ended = count);
+    ended
+}
+
+/// A completion a gateway reports is counted on the worker its send went to, behind the instant
+/// the file heard that send. A lease completed with no dispatch, and one released, count nothing.
+#[test]
+fn a_completion_on_file_is_counted_behind_its_dispatch_alone() {
+    let store = Arc::new(MemoryStore::new());
+    let (t0, served) = (Instant::now() + Duration::from_millis(1), WorkerId(5));
+    let count = counting(&store, 1);
+    let hand = open(&store, A);
+    for id in 1..=3 {
+        issued_on(&store, id, 1, served, t0);
+    }
+    dispatched(&store, &hand, &a_dispatched(1), t0).expect("the frame reads");
+    // The worker's report, sampled where the file heard the send, as the count is told it.
+    let sampled = store.micros(t0);
+    count.reported((served, 0), sampled);
+    completed(&store, &hand, &a_completed(2, served)).expect("the frame reads");
+    released(&store, &hand, &a_released(3)).expect("the frame reads");
+    assert_eq!(ended(&count, served, sampled), 0, "neither was sent");
+    completed(&store, &hand, &a_completed(1, served)).expect("the frame reads");
+    assert_eq!(ended(&count, served, sampled), 1);
+}
+
+/// A pair's decode that was issued and never sent ends. A count took the side's send where its
+/// issue was told, and its completion counts nothing: no report states a request that never
+/// went out. The prefill, which was sent, is counted.
+#[test]
+fn a_decode_issued_and_never_sent_counts_no_completion() {
+    let store = Arc::new(MemoryStore::new());
+    let later = Instant::now() + Duration::from_millis(1);
+    let (t0, prefill, decode) = (later, WorkerId(3), WorkerId(7));
+    let count = counting(&store, 1);
+    let hand = open(&store, A);
+    issued_pair(&store, (1, 1), (prefill, decode), LeaseState::ISSUED, t0);
+    let sampled = store.micros(t0);
+    let issue = Lease {
+        side: Side::Decode,
+        issued_micros: sampled,
+        generation: 1,
+        ..Lease::default()
+    };
+    let pair = Pair {
+        decode_id: decode,
+        ..Pair::default()
+    };
+    let on = Target {
+        id: prefill,
+        pair: Some(pair),
+        ..Target::default()
+    };
+    store.deciding(|world| world.spec().engine().decode_issued(&issue, &on, || true));
+    let sent = proto::Dispatched {
+        side: proto::Side::Prefill.into(),
+        ..a_dispatched(1)
+    };
+    dispatched(&store, &hand, &sent, t0).expect("the frame reads");
+    for worker in [prefill, decode] {
+        count.reported((worker, 0), sampled);
+    }
+    for (side, served) in [
+        (proto::Side::Prefill, prefill),
+        (proto::Side::Decode, decode),
+    ] {
+        let ends = proto::Completed {
+            side: side.into(),
+            ..a_completed(1, served)
+        };
+        completed(&store, &hand, &ends).expect("the frame reads");
+    }
+    assert_eq!(ended(&count, prefill, sampled), 1, "the prefill was sent");
+    assert_eq!(ended(&count, decode, sampled), 0, "the decode was not");
 }

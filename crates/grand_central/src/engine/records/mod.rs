@@ -771,7 +771,7 @@ pub(super) fn stated_ranks(spec: &WorkerSpec) -> usize {
 /// Records, admission and stages share the row at rest and its oldest
 /// rank's sample on `clock`. Only a decision fills in the row's age.
 #[inline]
-pub(super) fn stated_report(
+pub(crate) fn stated_report(
     report: &WorkerLoadResponse,
     sampled_at: Instant,
     role: Role,

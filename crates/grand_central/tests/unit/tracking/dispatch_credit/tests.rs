@@ -917,7 +917,8 @@ fn every_word_of_a_count_that_follows_goes_to_the_entries_of_the_count_it_follow
     followed.dispatched(&lease, &target(&b), Side::Single, DELAY, || true);
     assert_eq!(follows.read(&facts, &b), one(TOKENS));
     assert_eq!(follows.pass(&facts).counts(&b).requests, 1);
-    assert_eq!(follows.reads_unlimited().rows().reported(&b).requests, 1);
+    let read = follows.reads_unlimited().rows().reported(&b, |_, _| {});
+    assert_eq!(read.requests, 1);
     assert_eq!(follows.credits().held(b.id), 1);
     assert_eq!(follows.credits().held_at(b.id, b.dp_rank), 1);
 

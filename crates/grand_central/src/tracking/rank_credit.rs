@@ -25,25 +25,6 @@ pub(crate) use self::{
     table::{RankRows, RankTable},
 };
 
-pub(crate) const COMPLETION_TAG: u32 = 1 << 31;
-static SLOTS: [AtomicU32; 16_384] = [const { AtomicU32::new(0) }; 16_384];
-static FREE_SLOTS: Mutex<(VecDeque<u32>, u32)> = Mutex::new((VecDeque::new(), 0));
-thread_local! { static LAST_SLOT: Cell<u32> = const { Cell::new(0) }; }
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct CompletionSlot(pub(crate) u32);
-impl CompletionSlot {
-    #[inline(always)]
-    pub(crate) fn swap_last(v: u32) -> Self {
-        Self(LAST_SLOT.replace(v))
-    }
-    #[inline(always)]
-    pub(crate) fn record_completed(self) {
-        let i = (self.0 & 16_383) as usize;
-        if i != 0 {
-            SLOTS[i].fetch_add(1, Ordering::Relaxed);
-        }
-    }
-}
 /// The dispatches credited to one rank since its last load report, oldest first within each
 /// lane. The held token-work and requests ride one atomic word, so deciding threads read a row
 /// without a lock. The dispatches sit in [`DISPATCH_LANES`] lanes, each behind its own lock and
@@ -68,12 +49,12 @@ pub(crate) struct RankCredit {
     /// The held dispatches of no stated size, as wide as the held word's count, which bounds it.
     /// Raised behind the held word and lowered ahead of it ([`Self::held_word`]).
     unsized_held: AtomicU16,
-    completion_slot: AtomicU32,
     /// The estimates of the held dispatches of no stated size, summed ([`Self::counts_through`]).
     /// Raised and lowered as [`Self::unsized_held`] is.
     estimated_held: AtomicU64,
     /// The lowest of the lanes' front instants and the folds', `u64::MAX` for none: never above
-    /// a lane's front, and at most [`READ_CALLED_FOR`] where a read is called for.
+    /// a lane's front, at most [`READ_CALLED_FOR`] where a read is called for, and at most the
+    /// instant the row's ended requests stand behind while it counts any ([`Self::completed`]).
     oldest_micros: AtomicU64,
     /// The dispatches the folds hold, for a reader without the folds' lock. Stored under every
     /// lane's lock, so a reader under one finds it as the last settle or release left it.
@@ -431,7 +412,6 @@ pub(crate) struct SentCredit {
     pub(crate) tokens: u64,
     /// How many of the held dispatches stated no size.
     pub(crate) unsized_requests: u32,
-    pub(crate) completed: u32,
 }
 
 /// The sends a row holds and their prompt tokens: the two numbers a document's `sent.` terms
@@ -474,7 +454,6 @@ impl Default for RankCredit {
         Self {
             held: AtomicU64::new(0),
             unsized_held: AtomicU16::new(0),
-            completion_slot: AtomicU32::new(0),
             estimated_held: AtomicU64::new(0),
             oldest_micros: AtomicU64::new(u64::MAX),
             folded: AtomicU32::new(0),
@@ -484,15 +463,6 @@ impl Default for RankCredit {
     }
 }
 
-impl Drop for RankCredit {
-    fn drop(&mut self) {
-        let i = *self.completion_slot.get_mut() & 16_383;
-        if i != 0 {
-            SLOTS[i as usize].store(0, Ordering::Release);
-            FREE_SLOTS.lock().0.push_back(i);
-        }
-    }
-}
 /// A dispatch on its way out of a row: the held word still counts it, and its price is out of
 /// the other two words ([`RankCredit::unprice`]: its estimate, and its mark in the count of no
 /// stated size). One that stated its size has no price ([`RankCredit::unpriced_stated`]). The
@@ -518,51 +488,6 @@ impl RankCredit {
         self.record_with(at_micros, size, |_| {});
     }
 
-    pub(crate) fn record_tracked(&self, at_micros: u64, size: SendSize) {
-        self.record_with(at_micros, size, |_| {});
-        self.note_last_slot();
-    }
-    #[inline(always)]
-    pub(crate) fn note_last_slot(&self) {
-        let s = self.completion_slot.load(Ordering::Relaxed);
-        let s = if s != 0 { s } else { self.claim_slot() };
-        if s != 0 {
-            LAST_SLOT.set(s);
-        }
-    }
-    #[cold]
-    fn claim_slot(&self) -> u32 {
-        let mut f = FREE_SLOTS.lock();
-        let next = if f.0.len() >= 256 || f.1 >= 16_383 {
-            f.0.pop_front()
-        } else {
-            f.1 += 1;
-            Some(f.1)
-        };
-        let Some(i) = next else { return 0 };
-        SLOTS[(i & 16_383) as usize].store(0, Ordering::Release);
-        let (c, t) = (&self.completion_slot, i | COMPLETION_TAG);
-        if let Err(old) = c.compare_exchange(0, t, Ordering::AcqRel, Ordering::Acquire) {
-            f.0.push_back(i);
-            return old;
-        }
-        t
-    }
-    #[inline(always)]
-    pub(crate) fn completed_count(&self) -> u32 {
-        SLOTS[(self.completion_slot.load(Ordering::Relaxed) & 16_383) as usize]
-            .load(Ordering::Relaxed)
-    }
-    pub(crate) fn record_completed(&self) {
-        let s = self.completion_slot.load(Ordering::Relaxed);
-        CompletionSlot(if s != 0 { s } else { self.claim_slot() }).record_completed();
-    }
-    pub(crate) fn reset_completed(&self) {
-        let i = (self.completion_slot.load(Ordering::Relaxed) & 16_383) as usize;
-        if i != 0 {
-            SLOTS[i].swap(0, Ordering::AcqRel);
-        }
-    }
     /// Like [`Self::record`], marking the send born ended under the lane's lock when `ended` holds.
     #[cfg(feature = "controller")]
     #[inline(always)]
@@ -910,14 +835,35 @@ impl RankCredit {
     }
 
     /// The held requests and stated token-work of [`Self::counts_through`], with the count of
-    /// the held dispatches of no tokens in the estimates' place ([`Self::held_word`]).
+    /// the held dispatches of no tokens in the estimates' place ([`Self::held_word`]). A read
+    /// that reaches the row hands `ended` the requests it counts as ended behind `through_micros`
+    /// ([`Self::completed`]) and its sends: a row that counts any is reached by each such read.
     #[inline(always)]
-    pub(crate) fn sent_through(&self, through_micros: u64) -> SentCredit {
+    pub(crate) fn sent_through(
+        &self,
+        through_micros: u64,
+        ended: impl FnOnce(u32, &SentCredit),
+    ) -> SentCredit {
         if self.reaches(through_micros) {
-            self.release_through(through_micros);
+            if let Some((count, sent)) = self.release_counting(through_micros) {
+                ended(count, &sent);
+            }
         }
         let held = self.held_word();
         self.sent_behind(&held)
+    }
+
+    /// [`Self::release_through`], then the count behind `through_micros` and the row's sends.
+    #[cold]
+    #[inline(never)]
+    fn release_counting(&self, through_micros: u64) -> Option<(u32, SentCredit)> {
+        self.release_through(through_micros);
+        let done = self.done();
+        let since = done.since.load(Ordering::Acquire);
+        let count = done.sends[0].load(Ordering::Relaxed);
+        // The instant never goes back: read again unchanged, the count stood behind it.
+        let stood = since == through_micros && done.since.load(Ordering::Acquire) == since;
+        (stood && count != 0).then(|| (count as u32, self.sent_behind(&self.held_word())))
     }
 
     /// The three numbers of [`Self::sent_through`] and the summed estimates of the held
@@ -971,7 +917,6 @@ impl RankCredit {
             requests: (held.0 & REQUEST_MASK) as u32,
             tokens: held.0 >> REQUEST_BITS,
             unsized_requests: u32::from(self.unsized_held.load(Ordering::Relaxed)),
-            completed: self.completed_count(),
         }
     }
 
@@ -1079,6 +1024,57 @@ impl RankCredit {
         &self.lanes[1].ended
     }
 
+    /// The requests that ended since the row's newest report, of the sends it reflects, in the
+    /// fourth lane's spare room: their count, the instant a read under that report releases
+    /// through, and the note the row was made behind. Written under the first lane's lock.
+    #[inline(always)]
+    fn done(&self) -> &Ended {
+        &self.lanes[3].ended
+    }
+
+    /// The instant the row's ended requests stand behind while it counts any, `u64::MAX` for none.
+    #[inline(always)]
+    fn counted_behind(&self) -> u64 {
+        let done = self.done();
+        if done.sends[0].load(Ordering::Relaxed) == 0 {
+            return u64::MAX;
+        }
+        done.since.load(Ordering::Acquire)
+    }
+
+    /// Counts the row's ended requests anew behind `through_micros` where that is a later
+    /// instant. Cleared ahead of the instant's store: a read that finds it finds no older count.
+    fn count_anew(&self, through_micros: u64) {
+        let done = self.done();
+        if through_micros > done.since.load(Ordering::Relaxed) {
+            done.sends[0].store(0, Ordering::Relaxed);
+            done.since.store(through_micros, Ordering::Release);
+        }
+    }
+
+    /// [`Self::count_anew`] for a host that holds a report of the row for decisions.
+    #[cfg(feature = "controller")]
+    pub(crate) fn count_behind(&self, through_micros: u64) {
+        let _first = self.lanes[0].dispatches.lock();
+        self.count_anew(through_micros);
+    }
+
+    /// A request sent at `sent_micros` ended. Counted where the count stands behind that instant
+    /// or a later one, a report that reflects the send, and the send is behind the row's note
+    /// (an earlier one went to the worker's last registration). The row's oldest instant goes
+    /// down to the count's: each read under that report is a reached one.
+    #[cfg(feature = "controller")]
+    pub(crate) fn completed(&self, sent_micros: u64) {
+        let _first = self.lanes[0].dispatches.lock();
+        let done = self.done();
+        let since = done.since.load(Ordering::Relaxed);
+        let note = done.sends[1].load(Ordering::Relaxed) as u64;
+        if note < sent_micros && sent_micros <= since {
+            done.sends[0].fetch_add(1, Ordering::Relaxed);
+            self.oldest_micros.fetch_min(since, Ordering::AcqRel);
+        }
+    }
+
     /// Keeps `requests` and `tokens`, what the far bound just took out
     /// of the row and of its ended sends ([`Self::settle_held`]), for
     /// the row's next starts ([`Self::gone_behind`]): sends the newest
@@ -1170,6 +1166,7 @@ impl RankCredit {
     fn behind(since: u64) -> Self {
         let row = Self::default();
         row.ended().since.store(since, Ordering::SeqCst);
+        row.done().sends[1].store(since as i64, Ordering::Relaxed);
         row
     }
 
@@ -1355,6 +1352,12 @@ impl RankCredit {
     #[cold]
     #[inline(never)]
     pub(crate) fn release_through(&self, sampled_at_micros: u64) -> u64 {
+        // The row's oldest instant is the one its ended requests stand behind: no lane holds a
+        // dispatch ahead of it, and one made at that very instant goes at the next report.
+        let oldest = self.oldest_micros.load(Ordering::Acquire);
+        if oldest == sampled_at_micros && self.counted_behind() == oldest {
+            return self.held.load(Ordering::Relaxed);
+        }
         let mut held_lanes = self.lock_lanes();
         self.release_held(&mut held_lanes, sampled_at_micros);
         // Loaded behind the locks, as a reader's own load is: under them
@@ -1377,6 +1380,7 @@ impl RankCredit {
         if sampled_at_micros > self.ended().since.load(Ordering::Relaxed) {
             self.start_ended(sampled_at_micros);
         }
+        self.count_anew(sampled_at_micros);
         let folds_oldest = if self.folds_idle() {
             u64::MAX
         } else {
@@ -1395,7 +1399,7 @@ impl RankCredit {
             }
         }
         let fronts = held_lanes.iter().filter_map(|lane| lane.oldest());
-        let oldest = fronts.min().unwrap_or(u64::MAX);
+        let oldest = fronts.min().unwrap_or(u64::MAX).min(self.counted_behind());
         self.oldest_micros
             .store(oldest.min(folds_oldest), Ordering::Release);
     }

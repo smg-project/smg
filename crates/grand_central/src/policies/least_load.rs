@@ -8,10 +8,7 @@
 //! last report. That credit is shared code in `tracking`: `RankCredit` and
 //! the sent record.
 
-use std::{
-    cell::Cell,
-    sync::{atomic::Ordering, Arc},
-};
+use std::{cell::Cell, sync::Arc};
 
 use crate::{
     document::spec::{Needs, ProfileSpec},
@@ -27,7 +24,7 @@ use crate::{
     },
     tracking::{
         dispatch_credit::{DispatchCredit, ReportedSends, SentSettings},
-        lease::{EventKind, EventSet, Lease, Membership, Outcome, Side, Signal},
+        lease::{EventKind, EventSet, Lease, Membership, Side},
         rank_credit::SentCredit,
     },
 };
@@ -64,6 +61,8 @@ thread_local! {
     /// Positions and count-based waits only. Reuse the deciding thread's
     /// scratch when a later report could turn off the floor.
     static COUNT_WAITS: Cell<Vec<(u32, f32)>> = const { Cell::new(Vec::new()) };
+    /// The rows a walk met that count ended requests ([`Walked::note_ended`]): scratch too.
+    static ENDED: Cell<Vec<(u32, u32, SentCredit)>> = const { Cell::new(Vec::new()) };
 }
 
 /// Size the fallback for the original decode pool before a draw or filter
@@ -109,6 +108,8 @@ struct Walked {
     /// plain entry's walk keeps them, the front entry's leaves both at zero.
     sum: f32,
     stated: u32,
+    /// Whether a row counts ended requests: the walk prices each such row again behind its loop.
+    ended: bool,
 }
 
 impl Walked {
@@ -130,6 +131,18 @@ impl Walked {
     #[cold]
     fn note_pending(&mut self) {
         self.pending += 1;
+    }
+
+    /// Notes the row at `at`, which counts `ended` requests as ended, and the sends read of it.
+    #[cold]
+    fn note_ended(&mut self, at: usize, ended: u32, sent: &SentCredit) {
+        let mut noted = ENDED.take();
+        // A walk's first note starts the list: one that unwound ahead of its pricing left some.
+        if !std::mem::replace(&mut self.ended, true) {
+            noted.clear();
+        }
+        noted.push((at as u32, ended, *sent));
+        ENDED.set(noted);
     }
 }
 
@@ -159,7 +172,7 @@ impl LeastLoad {
         default_throughput: f32,
         sent: Arc<DispatchCredit>,
     ) -> Self {
-        sent.tracks_completions.store(true, Ordering::Relaxed);
+        sent.track_completions();
         Self {
             kv_pressure_weight,
             mean_prefill_tokens: mean_prefill_tokens.max(1),
@@ -234,6 +247,54 @@ impl LeastLoad {
         exact_tokens as f32
             + mean_reqs as f32 * self.mean_prefill_tokens as f32
             + r.running as f32 * running_mean
+    }
+
+    /// `r` less the `ended` requests its host sent that finished since its sample: they leave the
+    /// running count behind the queued ones, which may have taken their places, and the active
+    /// KV share in proportion. A row that waits for the mean rate keeps the share it reports.
+    #[cold]
+    fn less_ended(r: &LoadRow, ended: u32, role: Role) -> LoadRow {
+        let gone = ended.saturating_sub(r.queued).min(r.running);
+        let mut row = *r;
+        row.running -= gone;
+        if gone != 0 && (Self::uses_default_rate(role) || r.live_rate > 0) {
+            let kept = u64::from(r.active_kv_permille) * u64::from(row.running);
+            row.active_kv_permille = (kept / u64::from(r.running)) as u16;
+        }
+        row
+    }
+
+    /// Prices again each row the walk noted ([`Walked::note_ended`]), by its report less the
+    /// requests that ended since: at the walk's rate, or as owed work where it waits for the mean.
+    #[cold]
+    #[inline(never)]
+    fn price_ended(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        rows: &[u32],
+        out: &mut [f32],
+        load: impl Fn(&Candidate) -> Option<&LoadRow>,
+        kv: Option<&DecodeKv<'_>>,
+    ) {
+        let mut noted = ENDED.take();
+        for &(at, ended, sent) in &noted {
+            let c = &candidates[rows[at as usize] as usize];
+            let Some(report) = load(c) else { continue };
+            let report = Self::less_ended(report, ended, c.role);
+            let running_mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
+            let active = Self::decode_tokens(c, kv);
+            let owed = self.owed_row(&report, facts.in_flight(c), sent, running_mean, active);
+            out[at as usize] = if Self::uses_default_rate(c.role) {
+                self.wait_of(&report, owed, self.default_throughput)
+            } else if report.live_rate > 0 {
+                self.wait_of(&report, owed, report.live_rate as f32)
+            } else {
+                owed
+            };
+        }
+        noted.clear();
+        ENDED.set(noted);
     }
 
     /// The expected wait of a reporting candidate that owes `owed`
@@ -369,24 +430,28 @@ impl LeastLoad {
         }
     }
 
-    /// The token-work a reporting row owes: its report's queued and running
-    /// work plus the credit of the sends since that report.
+    /// The expected wait of a reporting row that drains at `drain`: by its report less the
+    /// requests that ended since ([`Self::less_ended`]), plus the credit of the sends since it.
     #[inline(always)]
-    fn owed_of(
+    fn wait_at(
         &self,
         facts: &RequestFacts<'_>,
         c: &Candidate,
         r: &LoadRow,
         sends: &impl ReportedSends,
         kv: Option<&DecodeKv<'_>>,
+        drain: f32,
     ) -> f32 {
+        let mut ended = 0;
+        let sent = sends.reported(c, |count, _| ended = count);
+        let less = (ended != 0).then(|| Self::less_ended(r, ended, c.role));
+        let r = less.as_ref().unwrap_or(r);
         let running_mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
-        self.owed_row(
+        let active = Self::decode_tokens(c, kv);
+        self.wait_of(
             r,
-            facts.in_flight(c),
-            sends.reported(c),
-            running_mean,
-            Self::decode_tokens(c, kv),
+            self.owed_row(r, facts.in_flight(c), sent, running_mean, active),
+            drain,
         )
     }
 
@@ -440,7 +505,7 @@ impl LeastLoad {
                     } else {
                         prefill_mean
                     };
-                    let sent = sends.reported(c);
+                    let sent = sends.reported(c, |ended, sent| walked.note_ended(at, ended, sent));
                     let price = |active| {
                         self.owed_row(report, facts.in_flight(c), sent, running_mean, active)
                     };
@@ -485,6 +550,10 @@ impl LeastLoad {
                     PENDING
                 }
             };
+        }
+        if walked.ended {
+            walked.ended = false;
+            self.price_ended(facts, candidates, rows, out, load, kv);
         }
         if let Some(mut waits) = fallback {
             if kv.is_none() {
@@ -547,10 +616,10 @@ impl LeastLoad {
         let kv = facts
             .decode_kv
             .filter(|_| c0.decode_comparable() && c1.decode_comparable());
-        let owed = |c, r| self.owed_of(facts, c, r, sends, kv);
+        let wait = |c, r, drain| self.wait_at(facts, c, r, sends, kv, drain);
         Self::normalize_pair(
-            self.wait_of(r0, owed(c0, r0), drain(c0, s0, s1)),
-            self.wait_of(r1, owed(c1, r1), drain(c1, s1, s0)),
+            wait(c0, r0, drain(c0, s0, s1)),
+            wait(c1, r1, drain(c1, s1, s0)),
             o0,
             o1,
         )
@@ -667,34 +736,16 @@ impl Lifecycle for LeastLoad {
         }
     }
 
-    fn on_completed(&self, l: &Lease, o: &Outcome) {
-        let w = if o.served.0 != 0 { o.served } else { l.booked };
-        if self.feeds {
-            let t = self.sent.credits().tally.load();
-            t.get(&(w, 0)).inspect(|r| r.record_completed());
-        }
-    }
-    fn on_signal(&self, sig: &Signal<'_>) {
-        match *sig {
-            Signal::Load {
-                worker, dp_rank, ..
-            } if self.feeds => {
-                let t = self.sent.credits().tally.load();
-                t.get(&(worker, dp_rank)).inspect(|r| r.reset_completed());
-            }
-            _ => {}
-        }
-    }
     fn on_membership(&self, change: &Membership<'_>) {
         if self.feeds {
             self.sent.membership(change);
         }
     }
 
-    /// The dispatch and completion, where the stage feeds its own count of sends.
+    /// The dispatch, where the stage feeds its own count of sends.
     fn hears(&self) -> EventSet {
         if self.feeds {
-            EventSet::of([EventKind::Dispatched, EventKind::Completed])
+            EventSet::NONE.with(EventKind::Dispatched)
         } else {
             EventSet::NONE
         }

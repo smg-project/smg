@@ -37,7 +37,7 @@ use super::{
 };
 use crate::tracking::{
     lease::{Lease, ReleaseReason, Said, Side},
-    rank_credit::{RankCredit, RankSend},
+    rank_credit::RankSend,
 };
 
 /// Whether the stages hear the issue and the dispatch of `side` of
@@ -171,7 +171,6 @@ pub(crate) struct Hearers<'a, I, L, D> {
     /// (`PickRecord::issue_counted`). A host that holds its decisions says no: its guard tells the
     /// dispatch where the guard is made.
     pub single_issued: bool,
-    pub count_completions: bool,
 }
 
 /// The hearers of a host that holds its decisions. `issuing` is what stood
@@ -194,7 +193,6 @@ pub(crate) fn of_host<I: Issuing>(
         listed: |_, _| true,
         dispatched: |_| true,
         single_issued: false,
-        count_completions: sends.completion_credits > 1,
     }
 }
 
@@ -329,15 +327,6 @@ pub(crate) fn single<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side
                     index,
                 };
                 send_ended(hearers.sends, held.decision, sent);
-            }
-            let s = hearers.sends;
-            if hearers.count_completions
-                && s.completion_credits != 0
-                && stages_hear(held.decision, SINGLE_SEND)
-                && ends_a_send(&hearers.dispatched, held.decision, SINGLE_SEND)
-            {
-                let r = (held.target.id, held.target.dp_rank);
-                s.on_tracked_rank(r, RankCredit::record_completed);
             }
             let Some(engine) = hearers.issuing else {
                 return;
@@ -543,9 +532,6 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
                         stated,
                     );
                 }
-            } else if hearers.sends.completion_credits == 1 {
-                let s = hearers.sends;
-                s.on_tracked_rank((target.id, target.dp_rank), RankCredit::note_last_slot);
             }
             let Some(engine) = hearers.issuing else {
                 return;
@@ -573,14 +559,11 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
             // first, behind one test of its byte. A side that no count took
             // ends none (`ends_a_send`).
             let counts = hearers.sends.ends_sends();
-            let tracks = hearers.count_completions
-                && hearers.sends.completion_credits != 0
-                && stages_hear(held.decision, outcome.side);
             // The stages hear the end where one of the issuing engine takes
             // completions. An end that no count and no stage takes stops here,
             // ahead of building the decode's lent lease.
             let stages = hearers.issuing.filter(|engine| engine.takes_completed());
-            if !counts && !tracks && stages.is_none() {
+            if !counts && stages.is_none() {
                 return;
             }
             // The decode's lent lease is read at a decode's end alone, by
@@ -602,17 +585,6 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
                     if let Some(engine) = hearers.issuing {
                         engine.left(held);
                     }
-                }
-            }
-            if tracks && ends_a_send(&hearers.dispatched, held.decision, outcome.side) {
-                let rank = match (outcome.side, held.target.pair) {
-                    (Side::Prefill, _) => Some((held.target.id, held.target.dp_rank)),
-                    (Side::Decode, Some(p)) if !chosen => Some((p.decode_id, p.decode_dp_rank)),
-                    _ => None,
-                };
-                if let Some(r) = rank {
-                    let s = hearers.sends;
-                    s.on_tracked_rank(r, RankCredit::record_completed);
                 }
             }
             match (stages, outcome.side) {

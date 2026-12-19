@@ -36,7 +36,7 @@ use super::{
     ahead_guard::AheadGuard,
     decision_guard::{micros, DecisionGuard},
     lease::{Outcome, Side},
-    rank_credit::{CompletionSlot, RankSend, SendSize},
+    rank_credit::{RankSend, SendSize},
 };
 use crate::{
     engine::{
@@ -271,10 +271,6 @@ impl SendOwed {
             self.ends = ends;
             sent
         });
-        let slot = CompletionSlot::swap_last(0).0;
-        if self.ends == 0 {
-            self.ends = slot;
-        }
     }
 
     /// The side ended with an outcome. A send never said is said first, at the end's instant (a
@@ -297,11 +293,7 @@ impl SendOwed {
     #[inline]
     fn let_go(&mut self) {
         if self.ends != 0 {
-            if (self.ends as i32) < 0 {
-                CompletionSlot(std::mem::take(&mut self.ends)).record_completed();
-            } else {
-                self.end_said();
-            }
+            self.end_said();
         }
     }
 
@@ -593,7 +585,7 @@ impl Encoders {
     fn sends_end(&self) -> bool {
         matches!(
             self.0.as_deref().and_then(|named| named.send.as_ref()),
-            Some(Owed::Counts(send)) if (send.ends as i32) > 0
+            Some(Owed::Counts(send)) if send.ends != 0
         )
     }
 

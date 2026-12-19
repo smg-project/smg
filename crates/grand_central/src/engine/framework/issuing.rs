@@ -37,8 +37,6 @@ use crate::engine::view::Session;
 // `DispatchCredit` is named only by doc links of this module.
 #[cfg(doc)]
 use crate::tracking::dispatch_credit::DispatchCredit;
-#[cfg(any(feature = "in-process", feature = "controller"))]
-use crate::tracking::rank_credit::RankCredit;
 #[cfg(feature = "in-process")]
 use crate::tracking::rank_credit::RankSend;
 // `Needs` and `SessionTable` are named only by doc links of this module,
@@ -52,9 +50,8 @@ use crate::{
         view::WorkerId,
     },
     stages::lifecycle::Lifecycle,
-    tracking::{
-        lease::{EventKind, EventSet, Lease, Membership, Outcome, ReleaseReason, Side, Signal},
-        rank_credit::CompletionSlot,
+    tracking::lease::{
+        EventKind, EventSet, Lease, Membership, Outcome, ReleaseReason, Side, Signal,
     },
 };
 
@@ -165,7 +162,6 @@ impl Engine {
         present: impl Fn() -> bool,
     ) {
         self.dispatched_held(lease, target, side, since_decision_micros, present, || 0);
-        let _ = CompletionSlot::swap_last(0);
     }
 
     /// [`Self::dispatched_sent`] for a host that holds the send's
@@ -228,7 +224,6 @@ impl Engine {
         present: impl Fn() -> bool,
     ) {
         self.dispatched_held(decode, target, Side::Decode, 0, present, || 0);
-        let _ = CompletionSlot::swap_last(0);
     }
 
     /// Whether a controller's counts of sends take a single lease's send where its issue is told
@@ -335,9 +330,6 @@ impl Engine {
                 &present,
                 &stated,
             );
-        }
-        if self.completion_credits > 1 {
-            let _ = CompletionSlot::swap_last(0);
         }
     }
 
@@ -599,12 +591,7 @@ impl Engine {
     #[cfg(feature = "in-process")]
     #[inline(never)]
     pub(crate) fn sent_ended(&self, sent: RankSend) {
-        if self.completion_credits != 0 {
-            self.on_tracked_rank(sent.counted().0, RankCredit::record_completed);
-        }
-        if !self.ends_sends() {
-            return;
-        }
+        debug_assert!(self.ends_sends(), "an end is told under a load limit alone");
         let held = if self.ends_by_holding() {
             sent.held()
         } else {
@@ -615,12 +602,25 @@ impl Engine {
         }
     }
 
-    #[cfg(any(feature = "in-process", feature = "controller"))]
-    pub(crate) fn on_tracked_rank(&self, rank: (WorkerId, u16), f: fn(&RankCredit)) {
-        for c in self.sent_credits.iter().filter(|c| c.tracks_completions()) {
-            if let Some(row) = c.credits().tally.load().get(&rank) {
-                f(row);
-            }
+    /// Whether the engine's host tells its counts each rank's report ([`Self::rank_reported`]).
+    #[cfg(feature = "controller")]
+    pub(crate) fn tracks_completions(&self) -> bool {
+        self.sent_credits.iter().any(|c| c.tracks_completions())
+    }
+
+    /// [`DispatchCredit::reported`] of each count, the sample as a decision's record states it.
+    #[cfg(feature = "controller")]
+    pub(crate) fn rank_reported(&self, rank: (WorkerId, u16), sampled_micros: u64) {
+        for count in &self.sent_credits {
+            count.reported(rank, sampled_micros);
+        }
+    }
+
+    /// [`DispatchCredit::completed`] of each count.
+    #[cfg(feature = "controller")]
+    pub(crate) fn send_completed(&self, rank: (WorkerId, u16), sent_micros: u64) {
+        for count in &self.sent_credits {
+            count.completed(rank, sent_micros);
         }
     }
 
@@ -665,9 +665,6 @@ impl Engine {
             }
         } else {
             self.sent_admitted(sent, &present);
-        }
-        if self.completion_credits > 1 {
-            let _ = CompletionSlot::swap_last(0);
         }
     }
 

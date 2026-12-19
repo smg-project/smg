@@ -16,8 +16,10 @@ use crate::{
         decision_engine::{Decides, Leased},
         framework::AloneAsks,
         in_process::single::tests::{request, Asks},
+        LoadRow,
     },
-    tracking::{lease::TransportClass, rank_credit::RankCredit, Placed},
+    policies::least_load::LeastLoad,
+    tracking::lease::TransportClass,
 };
 
 /// The two requests the cases place: a first attempt, which the call decides over its bare facts
@@ -1358,116 +1360,172 @@ fn a_pick_inside_a_lent_placement_map_states_the_head_for_any_count_that_credits
     }
 }
 
+/// A host that decides in its own process tells no count a request's end: only a controller
+/// counts one, by the rank its file heard the send go to. A lease sent under one count and
+/// ended under a document that keeps that count beside a second one counts nothing in it.
+#[cfg(feature = "controller")]
 #[test]
-fn issue_13000_counter_handle_exclusions_dp_rank_and_build_gate() {
-    // 1. Build-time gate: non-least-load policies do not track completions.
-    let random = PolicySpec::preset("random")
-        .expect("preset")
-        .validate()
-        .expect("valid");
-    assert_eq!(random.completion_credits, 0);
-    let pot = PolicySpec::preset("power_of_two")
-        .expect("preset")
-        .validate()
-        .expect("valid");
-    assert_eq!(pot.completion_credits, 1);
-
-    // 2. Unleased placement: unsent drop and Placed::ahead do NOT increment;
-    //    sent + ended and Placed::guard drop DO increment; DP rank 1 stays isolated.
-    let engine = stock();
-    let list = pool(2);
-    let members = PublishedList::new(Arc::clone(&list));
-    let req = attempted(&members, Prompt::NONE, 0);
-
-    let completed_of = |eng: &'static InProcess, id: WorkerId, dp: u16| {
-        eng.standing_spec().engine().sent_credits[0]
-            .credits()
-            .tally
-            .load()
-            .get(&(id, dp))
-            .map_or(0, |r| r.completed_count())
+fn a_host_in_process_counts_no_end_under_one_count_or_two() {
+    use crate::{
+        document::spec::{BindingSpec, Match},
+        tracking::dispatch_credit::ReportedSends,
     };
+    // The preset keeping a sample of its decisions, so every pick of it is leased.
+    let sampling = |generation, late: bool| {
+        let mut document = PolicySpec::preset("power_of_two").expect("a built-in preset");
+        document.generation = generation;
+        document.explain.sample = 1;
+        if late {
+            let mut profile = document.profiles["power_of_two"].clone();
+            profile.sent_ttl_ms = Some(60_000);
+            document.profiles.insert("late".into(), profile);
+            let elsewhere = BindingSpec {
+                matcher: Match {
+                    model: "elsewhere".into(),
+                    ..Match::default()
+                },
+                profile: Some("late".into()),
+                ..BindingSpec::default()
+            };
+            document.bindings.insert(0, elsewhere);
+        }
+        AppliedSpec::validate(&document).expect("the document validates")
+    };
+    let engine = hosted(InProcess::new(sampling(1, false)));
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let request = attempted(&members, Prompt::NONE, 0);
+    let worker = worker_id(list[0].as_ref());
+    let mut sent = engine.place(&request).expect("a placement").kept();
+    sent.sent(Side::Single);
+    // The worker's report, sampled where the count dated the send: it reflects the request.
+    let sampled = *counted(engine, worker).1.last().expect("a send");
+    let standing = Arc::clone(&engine.standing_spec().engine().sent_credits[0]);
+    standing.reported((worker, 0), sampled);
 
-    let unsent = engine.place(&req).expect("placement").kept();
-    let target_id = unsent.id();
-    drop(unsent);
-    assert_eq!(
-        completed_of(engine, target_id, 0),
-        0,
-        "unsent drop must not count"
-    );
+    let pushed = engine.apply(sampling(2, true));
+    pushed.expect("a later generation");
+    let counts = &engine.standing_spec().engine().sent_credits;
+    assert_eq!(counts.len(), 2, "a count a time limit");
+    let kept = counts.iter().any(|count| Arc::ptr_eq(count, &standing));
+    assert!(kept, "the engine goes on with the standing count");
+    sent.ended(Side::Single, ok());
+    // What a decision reads of the worker's row under that report.
+    let row = Candidate {
+        id: worker,
+        load: Some(LoadRow::default()),
+        load_sampled_at_micros: sampled,
+        ..Candidate::default()
+    };
+    let mut ended = 0;
+    let read = standing.reads_unlimited();
+    read.rows().reported(&row, |count, _| ended = count);
+    assert_eq!(ended, 0);
+}
 
-    let ahead = Placed::try_from(engine.place(&req).expect("placement")).expect("single");
-    let ahead_id = worker_id(ahead.worker().as_ref());
-    drop(ahead.ahead(None));
-    drop(ahead);
-    assert_eq!(
-        completed_of(engine, ahead_id, 0),
-        0,
-        "Placed::ahead unsent drop must not count"
-    );
+/// A `least-load` stage made in code feeds a count of its own, which no host tells a report or
+/// a request's end: a leased request sent to a worker and ended there takes nothing out of the
+/// work that worker reports.
+#[test]
+fn a_stage_over_its_own_count_counts_no_completion() {
+    #[derive(Debug)]
+    struct Own(Arc<LeastLoad>);
 
-    let mut sent_and_ended = engine.place(&req).expect("placement").kept();
-    let id = sent_and_ended.id();
-    sent_and_ended.sent(Side::Single);
-    assert_eq!(
-        completed_of(engine, id, 0),
-        0,
-        "in-flight send must not count yet"
-    );
-    sent_and_ended.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
-    assert_eq!(
-        completed_of(engine, id, 0),
-        1,
-        "ended send must increment counter"
-    );
-    assert_eq!(
-        completed_of(engine, id, 1),
-        0,
-        "DP rank 1 must stay isolated"
-    );
+    impl Lifecycle for Own {
+        fn on_dispatched(&self, lease: &Lease, target: &Target, side: Side, since: u32) {
+            self.0.on_dispatched(lease, target, side, since);
+        }
 
-    let guarded = Placed::try_from(engine.place(&req).expect("placement")).expect("single");
-    let gid = worker_id(guarded.worker().as_ref());
-    let before = completed_of(engine, gid, 0);
-    drop(guarded.guard(None));
-    assert_eq!(
-        completed_of(engine, gid, 0),
-        before + 1,
-        "Placed::guard drop must increment counter"
-    );
+        fn on_completed(&self, lease: &Lease, outcome: &Outcome) {
+            self.0.on_completed(lease, outcome);
+        }
 
-    // 3. Leased DecisionGuard (`heard()`): unsent release does NOT increment;
-    //    dispatched + completed DOES increment.
-    let (leased_eng, _) = heard();
-    let unsent_leased = leased_eng.place(&req).expect("placement").kept();
-    let lid = unsent_leased.id();
-    drop(unsent_leased);
-    assert_eq!(
-        completed_of(leased_eng, lid, 0),
-        0,
-        "unsent leased release must not count"
-    );
+        fn hears(&self) -> EventSet {
+            self.0.hears()
+        }
+    }
 
-    let mut sent_leased = leased_eng.place(&req).expect("placement").kept();
-    let sid = sent_leased.id();
-    sent_leased.sent(Side::Single);
-    assert_eq!(completed_of(leased_eng, sid, 0), 0);
-    sent_leased.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
-    assert_eq!(
-        completed_of(leased_eng, sid, 0),
-        1,
-        "leased completion must increment counter"
-    );
+    impl Scorer for Own {
+        fn name(&self) -> &'static str {
+            "own"
+        }
 
-    // 4. Reset clears rank 0 counter cleanly.
-    leased_eng
-        .standing_spec()
-        .engine()
-        .on_tracked_rank((sid, 0), RankCredit::reset_completed);
+        fn score(
+            &self,
+            facts: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            self.0.score(facts, candidates, kept, out)
+        }
+    }
+
+    let stage = Arc::new(LeastLoad::new(0.15, 1_024, 1_000.0));
+    let mut stages = StageRegistry::builtin();
+    let shared = Arc::clone(&stage);
+    let added = stages.scorer("own", move || Box::new(Own(Arc::clone(&shared))));
+    added.expect("a free name");
+    let mut document = PolicySpec::preset("power_of_two").expect("a built-in preset");
+    document.generation = 1;
+    let profile = document.profiles.get_mut("power_of_two");
+    profile.expect("the preset's profile").score = vec!["own".into()];
+    let spec = AppliedSpec::validate_in(&document, &stages, &[]);
+    let engine = hosted(InProcess::new(spec.expect("the stages hold the scorer")));
+
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let request = attempted(&members, Prompt::NONE, 0);
+    let mut placement = engine.place(&request).expect("a placement").kept();
+    placement.sent(Side::Single);
+    placement.ended(Side::Single, ok());
+
+    // The worker's row beside a peer's, each under a report of two running requests that was
+    // sampled behind the send: the report releases the send's credit.
+    let row = |id| Candidate {
+        id,
+        load: Some(LoadRow {
+            running: 2,
+            ..LoadRow::default()
+        }),
+        load_sampled_at_micros: u64::MAX >> 16,
+        ..Candidate::default()
+    };
+    let worker = worker_id(list[0].as_ref());
+    let rows = [row(worker), row(WorkerId(1))];
+    let mut scores = [0.0; 2];
+    stage.score(&RequestFacts::default(), &rows, &[0, 1], &mut scores);
+    assert_eq!(scores, [1.0, 1.0]);
     assert_eq!(
-        completed_of(leased_eng, sid, 0),
-        0,
-        "reset clears rank counter"
+        stage.ended_on(worker, u64::MAX >> 16),
+        [0, 0],
+        "at either rank"
     );
+}
+
+/// A push puts a `least-load` profile over the count a standing `least-cost` stage read under
+/// the same settings: the engine goes on with that count, which tracks completions from there.
+#[cfg(feature = "controller")]
+#[test]
+fn a_count_kept_across_a_push_tracks_completions_for_its_new_reader() {
+    let engine = stock_under(|document| {
+        let profile = document.profiles.get_mut("power_of_two");
+        let reads_sends = r#"{"least-cost":{"terms":{"sent.requests":1}}}"#;
+        let scorer = serde_json::from_str(reads_sends).expect("a scorer");
+        profile.expect("the preset's profile").score = vec![scorer];
+    });
+    let stood = engine.standing_spec().engine();
+    assert!(!stood.tracks_completions(), "no reader prices completions");
+    let standing = Arc::clone(&stood.sent_credits[0]);
+
+    let mut next = PolicySpec::preset("power_of_two").expect("a built-in preset");
+    next.generation = 2;
+    let applied = engine.apply(AppliedSpec::validate(&next).expect("the document validates"));
+    applied.expect("a later generation");
+    let pushed = engine.standing_spec().engine();
+    assert!(
+        Arc::ptr_eq(&standing, &pushed.sent_credits[0]),
+        "the engine goes on with the standing count"
+    );
+    assert!(pushed.tracks_completions());
 }

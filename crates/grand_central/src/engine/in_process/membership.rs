@@ -831,9 +831,7 @@ impl InProcess {
         if self.lists.get().is_some() {
             follow.owed.extend(models.iter().flatten().cloned());
         }
-        let doc = self.document.load();
-        let keeps_loads =
-            doc.spec.engine().keeps_loads() || doc.spec.engine().completion_credits != 0;
+        let keeps_loads = self.document.load().spec.engine().keeps_loads();
         let first = self.held(|| Box::from(worker.model_id()));
         // Built before the count: a panic of the object's code here
         // leaves the follow's count as it was.
