@@ -1597,8 +1597,14 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             worker("provider: openai"),
             "the worker `idle`: `workers[].provider`",
         ),
-        (step("pause: idle"), "step 3 of the script: `pause`"),
-        (step("resume: idle"), "step 3 of the script: `resume`"),
+        (
+            step("pause: idle"),
+            "step 3 of the script: `pause` of a worker",
+        ),
+        (
+            step("resume: idle"),
+            "step 3 of the script: `resume` of a worker",
+        ),
         (
             step("kill: { process: idle, at: before-renewal }"),
             "step 3 of the script: `kill` at a lease point",
@@ -1770,8 +1776,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
         check(text, key);
     }
     for word in [
-        "pause",
-        "resume",
         "health",
         "reports",
         "load",
@@ -2283,6 +2287,40 @@ expect:
 }
 
 #[test]
+fn in_turn_on_a_pair_holds_request_ids_to_the_rules_of_attempts() {
+    let pair = "
+shows: A pair whose prefill turns are read from each request's receipts.
+workers:
+  - { name: p1, role: prefill, wire: grpc }
+  - { name: d1, role: decode, wire: grpc }
+script:
+  - send: { as: batch, headers: { x-request-id: job } }
+  - send: { as: other, headers: { x-request-id: job-p0 } }
+expect:
+  - answers: { of: batch, status: 200, in_turn: true }
+  - answers: { of: other, status: 200 }
+";
+    let shared = "entry 1 of the expected answers: the send `batch` shares \
+                  `job-p0 (derived from `job`)` (`x-request-id`) with send `other` (`x-request-id`)";
+    assert_eq!(
+        refusal(pair),
+        format!("{shared}, so `in_turn` cannot tell their requests apart")
+    );
+    assert_eq!(
+        refusal(&pair.replace("in_turn: true", "in_turn: true, attempts: 2")),
+        format!("{shared}, so `attempts` cannot tell their requests apart")
+    );
+    // Without `in_turn: true`, or with single workers, no receipt is read.
+    parse(&pair.replace(", in_turn: true", "")).unwrap();
+    parse(
+        &pair
+            .replace("role: prefill, ", "")
+            .replace("role: decode, ", ""),
+    )
+    .unwrap();
+}
+
+#[test]
 fn membership_steps_and_joins_check_worker_lifecycle_and_mode() {
     let valid = "
 shows: A cell with join, kill, restart, replace and leave.
@@ -2424,14 +2462,6 @@ expect:
         (
             "shows: Kill gateway.\nworkers: [{ name: a }]\nscript: [{ kill: gateway }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
             "step 1 of the script: `kill` of a gateway is not supported yet",
-        ),
-        (
-            "shows: Kill controller.\ncontroller: { replicas: [lead] }\nworkers: [{ name: a }]\nscript: [{ kill: lead }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
-            "step 1 of the script: `kill` of a controller replica is not supported yet",
-        ),
-        (
-            "shows: Restart controller.\ncontroller: { replicas: [lead] }\nworkers: [{ name: a }]\nscript: [{ restart: lead }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
-            "step 1 of the script: `restart` of a controller replica is not supported yet",
         ),
         (
             "shows: Replace controller.\ncontroller: { replicas: [lead] }\nworkers: [{ name: a }]\nscript: [{ replace: lead }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",

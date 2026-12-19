@@ -39,8 +39,9 @@ use crate::{
         framework::admission::booked::tests::charged as kept_words,
         in_process::{
             single::tests::{
-                handed_whole_of, hashed_document, keyed_by_block, lending, lending_map_of,
-                lending_text, recorded, recorded_at, under_sessions, Words,
+                handed_whole_of, keyed_by_block, lending, lending_text,
+                placement_map::{hashed_document, lending_map_of},
+                recorded, recorded_at, under_sessions, Words,
             },
             task::tests::publish_reports,
         },

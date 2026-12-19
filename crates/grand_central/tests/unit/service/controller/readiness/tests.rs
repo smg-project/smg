@@ -392,6 +392,7 @@ fn a_follower_that_runs_a_standby_is_ready_only_while_it_is_synced() {
     let read = |at| readiness.sample_at(at).0;
     let sample = |state, lag, synced| Sample {
         state,
+        leads: state == State::Leader,
         lag,
         synced,
         restores: 0,
@@ -487,6 +488,7 @@ fn a_standby_under_a_bound_its_clock_cannot_add_stays_ready_with_no_lapse_to_wak
     for behind in [day, 60 * day] {
         let ready = Sample {
             state: State::Follower,
+            leads: false,
             lag: Some(behind),
             synced: true,
             restores: 0,

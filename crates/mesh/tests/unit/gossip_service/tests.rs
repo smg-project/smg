@@ -490,7 +490,7 @@ fn a_peers_watch_takes_no_members_word_at_its_address() {
     use std::{collections::BTreeMap, sync::Arc};
 
     use super::{ClusterState, GossipService, NodeState, NodeStatus};
-    use crate::service::{write_member, Write};
+    use crate::membership::{write_member, Write};
 
     let address: SocketAddr = "127.0.0.1:39534".parse().unwrap();
     let word = NodeState {
@@ -531,7 +531,7 @@ fn a_gateway_is_one_member_by_its_own_word_whoever_wrote_it_first() {
     use super::{ClusterState, GossipService, NodeState, NodeStatus};
     use crate::{
         is_discovered,
-        service::{write_member, Write},
+        membership::{write_member, Write},
     };
 
     let address: SocketAddr = "127.0.0.1:39533".parse().unwrap();
