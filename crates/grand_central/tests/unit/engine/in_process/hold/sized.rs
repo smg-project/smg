@@ -55,8 +55,7 @@ use crate::{
 mod encode;
 mod order;
 
-/// A prompt's tokens in these cases: 256 blocks, as many as a request
-/// carries hashes for.
+/// A prompt's tokens in these cases: 256 blocks.
 const PROMPT: u32 = 4_096;
 
 /// What a send counts on its worker where that worker holds its prompt
@@ -1231,35 +1230,44 @@ fn a_spec_whose_load_limit_reads_the_term_is_warned_of_its_read_depth() {
         let of_depth = |load_limit: &&str| load_limit.contains("estimated uncached tokens");
         said.lines().filter(of_depth).count()
     };
+    let shallow = |generation: u64| {
+        let mut spec = holding(stock("round_robin"), generation, load_limits(), 8);
+        spec.view.max_block_hashes = 256;
+        spec
+    };
     let mut engine = None;
-    let said =
-        logged(|| engine = Some(hosted(&holding(stock("round_robin"), 1, load_limits(), 8))));
+    let said = logged(|| engine = Some(hosted(&shallow(1))));
     assert_eq!(warned(&said), 1, "once: {said}");
     for stated in ["WARN", "depth_blocks=256", "by_match=false", "by_line=true"] {
         assert!(said.contains(stated), "{stated}: {said}");
     }
     let engine = engine.expect("the engine started");
-    let again = validated(&holding(stock("round_robin"), 2, load_limits(), 8));
+    let again = validated(&shallow(2));
     let said = logged(|| engine.apply(again).expect("a number above the standing"));
     assert_eq!(warned(&said), 1, "a pushed spec: {said}");
 
+    let default_depth = holding(stock("round_robin"), 1, load_limits(), 8);
+    let said = logged(|| _ = hosted(&default_depth));
+    assert_eq!(warned(&said), 0, "the default depth: {said}");
     let mut deep = holding(stock("round_robin"), 1, load_limits(), 8);
     deep.view.max_block_hashes = 257;
     let said = logged(|| _ = hosted(&deep));
     assert_eq!(warned(&said), 0, "a deeper view: {said}");
     let whole = json!({ "single": [{ "limit": 6144, "metrics": [{ "name": "sent.tokens" }] }] });
-    let plain = holding(stock("round_robin"), 1, whole, 8);
+    let mut plain = holding(stock("round_robin"), 1, whole, 8);
+    plain.view.max_block_hashes = 256;
     let said = logged(|| _ = hosted(&plain));
     assert_eq!(warned(&said), 0, "a load limit of whole tokens: {said}");
 
     // The engine's door reads a checked spec as a start reads the one it
     // takes ([`InProcess::warn_of_start`]): whether an admission's load
     // limit is sized stands in the checked spec.
-    let sized = holding(stock("round_robin"), 1, load_limits(), 8);
-    let counted = logging(stock("round_robin"), 1, load_limits(), 0.5);
+    let sized = shallow(1);
+    let mut counted = logging(stock("round_robin"), 1, load_limits(), 0.5);
+    counted.view.max_block_hashes = 256;
     let at_door = logged(|| InProcess::warn_of_start(&validated(&sized)));
     assert!(at_door.contains("by_match=false by_line=true"), "{at_door}");
-    for spec in [&sized, &counted, &deep, &plain] {
+    for spec in [&sized, &counted, &default_depth, &deep, &plain] {
         let at_door = logged(|| InProcess::warn_of_start(&validated(spec)));
         let at_start = logged(|| _ = hosted(spec));
         assert_eq!(warned(&at_door), warned(&at_start), "{at_door}");

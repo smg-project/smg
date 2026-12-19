@@ -1413,11 +1413,12 @@ fn a_canary_that_reads_holders_is_refused_beside_a_request_match_behind_a_profil
 /// ruling, the binding's own profile's: it names the warming rows of a
 /// decision that is named its rows, and none is named here.
 ///
-/// The index holds eight blocks for three workers and none for the fourth,
-/// which has two requests in flight. The canary's warm-up stage calls four
-/// blocks a cache worth catching up to: the fourth worker is thin by it and
-/// takes every miss. The binding's own profile rules by the stock numbers,
-/// by which nobody is thin, and sends none of the same misses there.
+/// The index holds eight blocks for three workers (the first four shared with
+/// each ten-block request) and none for the fourth, all idle. The canary's
+/// warm-up stage calls four blocks a cache worth catching up to: the fourth
+/// worker is thin by it and takes every miss. The binding's own profile rules
+/// by the stock numbers, by which nobody is thin, so prefix affinity sends
+/// every request to the three holders instead.
 ///
 /// A canary that shows no row itself decides the same behind that profile,
 /// where its two warm-up stages rule by different numbers. It is named no
@@ -1428,7 +1429,7 @@ fn a_canary_that_reads_holders_is_refused_beside_a_request_match_behind_a_profil
 /// filled there too.
 #[test]
 fn a_canary_that_shows_its_rows_rules_its_warming_rows_by_its_own_numbers() {
-    use kv_index::{request_prefix_hashes, ChainBlockMap, ChainIndex, ContentHash, StoredBlock};
+    use kv_index::{ChainBlockMap, ChainIndex, ContentHash, StoredBlock};
 
     /// A host that hands one index of cache events, for every model.
     struct Events(Arc<ChainIndex>);
@@ -1499,24 +1500,28 @@ fn a_canary_that_shows_its_rows_rules_its_warming_rows_by_its_own_numbers() {
     as_own.profiles = [("next".to_owned(), next)].into();
     as_own.bindings[0].profile = Some("next".into());
 
-    // Eight blocks of another prompt for the worker at `address`, as its
-    // stream of cache events would store them.
-    let store = |index: &ChainIndex, address: &str| {
+    // Eight blocks (the first four shared with each request) for the worker
+    // at `address`, as its stream of cache events would store them.
+    let store = |engine: &InProcess, index: &ChainIndex, address: &str| {
         let number = index.intern_worker(address).expect("a number");
-        let contents: Vec<ContentHash> = (1..=8).map(ContentHash).collect();
-        let blocks: Vec<StoredBlock> = contents
+        let cached: Vec<u32> = (0..128).collect();
+        let hashes = engine.prompt_hashes(MODEL, Some(&cached), None, HashSeeds::PLAIN);
+        let mut stated = RequestFacts::default();
+        hashes.write_to(&mut stated);
+        let blocks: Vec<StoredBlock> = stated
+            .block_hashes
             .iter()
-            .zip(request_prefix_hashes(&contents))
-            .map(|(&content_hash, seq_hash)| StoredBlock {
-                seq_hash,
-                content_hash,
+            .map(|&hash| StoredBlock {
+                seq_hash: hash.into(),
+                content_hash: ContentHash(hash),
             })
             .collect();
         let stored = index.apply_stored(number, &blocks, None, &mut ChainBlockMap::new());
         stored.expect("the blocks are stored");
     };
-    // Sixteen misses under `document`, each a prompt of its own, sent and
-    // served: the profile each was decided under and the place it went to.
+    // Sixteen ten-block requests under `document`, each sharing the four-block
+    // head (a miss for the slice, above prefix-affinity's threshold): the
+    // profile each was decided under and the place it went to.
     let sent = |document: &PolicySpec| -> Vec<(Option<u16>, u32)> {
         let spec = AppliedSpec::validate_in(document, &stages, &[]);
         let spec = spec.expect("the document validates");
@@ -1525,13 +1530,13 @@ fn a_canary_that_shows_its_rows_rules_its_warming_rows_by_its_own_numbers() {
         let index = Arc::new(ChainIndex::new());
         let list = pool(4);
         for worker in &list[..THIN as usize] {
-            store(&index, worker.url());
+            store(&engine, &index, worker.url());
         }
-        (0..2).for_each(|_| list[THIN as usize].increment_load());
         engine.affinity().set_indexes(Arc::new(Events(index)));
         let members = PublishedList::new(list);
         let miss = |at: u32| {
-            let tokens: Vec<u32> = (4_096 * at..4_096 * at + 1_024).collect();
+            let mut tokens: Vec<u32> = (0..64).collect();
+            tokens.extend(4_096 * (at + 1)..4_096 * (at + 1) + 96);
             let hashes = engine.prompt_hashes(MODEL, Some(&tokens), None, HashSeeds::PLAIN);
             let mut asked = stated(u64::from(at), None);
             hashes.write_to(&mut asked.facts);
