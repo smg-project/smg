@@ -687,3 +687,68 @@ async fn every_other_model_hands_its_template_the_effort_as_sent() {
         assert_eq!(effort_prompt_of(chat, model_type).await, "", "{model_type}");
     }
 }
+
+#[tokio::test]
+async fn resolved_chat_preparation_rejects_repointed_alias_even_with_cached_tokenizer() {
+    use std::sync::Arc;
+
+    use axum::http::StatusCode;
+    use llm_tokenizer::{chat_template::ChatTemplateContentFormat, mock::MockTokenizer};
+    use openai_protocol::{
+        model_card::ModelCard,
+        worker::{HealthCheckConfig, RuntimeType},
+    };
+    use smg_worker::{
+        identity::basic::{ConnectionMode, WorkerType},
+        labels::SUPPORTS_VISION_LABEL,
+    };
+
+    use crate::routers::{
+        error,
+        grpc::{
+            backend_client::BasicWorkerBuilder,
+            regular::stages::testing::components_forwarding_media_of,
+        },
+    };
+
+    const PROD: &str = "prod-vision";
+    const BACKUP: &str = "backup-text";
+
+    let tokenizer = MockTokenizer::new()
+        .with_deferred_chat_ids(vec![1, 2, 3])
+        .with_content_format(ChatTemplateContentFormat::OpenAI);
+    let (_dir, components) = components_forwarding_media_of(PROD, Arc::new(tokenizer)).await;
+    let backup = BasicWorkerBuilder::new("grpc://127.0.0.1:41000")
+        .model(ModelCard::new(BACKUP).with_alias(PROD))
+        .worker_type(WorkerType::Regular)
+        .runtime_type(RuntimeType::Vllm)
+        .connection_mode(ConnectionMode::Grpc)
+        .label(SUPPORTS_VISION_LABEL, "false")
+        .health_config(HealthCheckConfig {
+            disable_health_check: true,
+            ..Default::default()
+        })
+        .build();
+    components
+        .worker_registry
+        .register(Arc::new(backup))
+        .expect("register backup");
+
+    let body = request(json!({
+        "model": PROD,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "What is this?"},
+            {"type": "image_url", "image_url": {"url": "https://a/1.png"}}
+        ]}]
+    }));
+    let mut ctx = RequestContext::for_resolved_chat(Arc::new(body), None, PROD.into(), components);
+    let err = ChatPreparationStage::new(&[])
+        .prepare(&mut ctx)
+        .await
+        .expect_err("repointed canonical model must fail in preparation");
+    assert_eq!(err.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        error::extract_error_code_from_response(&err),
+        "model_not_found"
+    );
+}

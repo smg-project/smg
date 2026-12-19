@@ -749,6 +749,7 @@ impl Gateway {
                         ("http", RoutingPool::HttpRegular),
                         ("grpc", RoutingPool::GrpcPipelineRegular),
                     ],
+                    canonical: false,
                 },
                 None,
                 UNKNOWN_MODEL_ID,

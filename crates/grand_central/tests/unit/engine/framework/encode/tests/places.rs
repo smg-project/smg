@@ -303,6 +303,7 @@ fn a_request_held_off_every_worker_that_takes_it_is_shed_under_the_places_name()
             .filters
             .push(Box::new(RefusesOne(bed.encoders[1].id)));
     }
+    refold(&mut behind);
     let under = |sides: [&Constraints<'_>; 3]| {
         shed_of(&decide_under(&bed, &behind, &facts, bed.pools(), sides).0)
     };

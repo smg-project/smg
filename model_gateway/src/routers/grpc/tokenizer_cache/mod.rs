@@ -1,26 +1,21 @@
-//! The tokenizer files the gRPC router's tests pin: public checkpoints fetched
-//! once through [`hub_fetch`] into the package's `.tokenizer_cache/`, or read
-//! from the directory an environment variable names. Compiled for the crate's
-//! test targets only; the test harness re-exports the fetcher.
+//! The tokenizer files the gRPC router's tests pin: public checkpoints fetched once through
+//! [`hub_fetch`] into the package's `.tokenizer_cache/`, or read from the directory an
+//! environment variable names. Compiled for the crate's test targets only.
 
-/// A test binary's downloads from the model hub: the file the tokenizer crate's
-/// tests carry too, byte for byte (a parity test checks).
+/// The tokenizer crate's tests carry this file too, byte for byte (a parity test checks).
 pub mod hub_fetch;
 
 use std::{fs, path::PathBuf};
 
 use crate::server::blocking_http_client;
 
-/// Names a directory that holds the DeepSeek-V4.1 tokenizer files; set,
-/// nothing is fetched.
+/// Names a directory with the DeepSeek-V4.1 tokenizer files; when set, nothing is fetched.
 pub const DEEPSEEK_V41_MODEL_DIR_ENV: &str = "DEEPSEEK_V41_MODEL_DIR";
-/// Names a directory that holds the Kimi-K3 tokenizer files; set, nothing is
-/// fetched.
+/// Names a directory with the Kimi-K3 tokenizer files; when set, nothing is fetched.
 pub const KIMI_K3_TOKENIZER_DIR_ENV: &str = "SMG_KIMI_K3_TOKENIZER_DIR";
 
 /// The tokenizer files of a public checkpoint, fetched once into the package's `.tokenizer_cache/`
-/// for the tests that render through the real tokenizer: the cases run wherever the hub is
-/// reachable instead of passing without running.
+/// for the tests that render through the real tokenizer.
 struct CheckpointTokenizer {
     /// The checkpoint, as the log names it.
     label: &'static str,
@@ -28,13 +23,12 @@ struct CheckpointTokenizer {
     override_env: &'static str,
     /// The public repository the files are fetched from.
     repo: &'static str,
-    /// Where the files are cached, under the package directory the tests
-    /// run in.
+    /// Where the files are cached, under the package directory.
     cache_dir: &'static str,
     /// The files fetched, each with the least size a whole one has.
     files: &'static [(&'static str, usize)],
-    /// The `config.json` written beside them: renderer detection reads the
-    /// architecture from it, the multimodal registry the image token.
+    /// The `config.json` written beside them: renderer detection reads the architecture from
+    /// it, the multimodal registry the image token.
     config_json: &'static str,
 }
 
@@ -62,22 +56,18 @@ const KIMI_K3: CheckpointTokenizer = CheckpointTokenizer {
     config_json: r#"{"architectures":["KimiK3ForConditionalGeneration"],"model_type":"kimi_k3"}"#,
 };
 
-/// The DeepSeek-V4.1 tokenizer directory: `DEEPSEEK_V41_MODEL_DIR`, else
-/// `tokenizer.json` and `tokenizer_config.json` fetched once from the public
-/// checkpoint, with a `config.json` naming the architecture and the image
-/// token. `None` only when the hub never answered and no override is set; a
-/// hub that answers wrongly or a cache that cannot be written panics, so the
-/// cases cannot be skipped silently.
+/// The DeepSeek-V4.1 tokenizer directory: `DEEPSEEK_V41_MODEL_DIR`, else `tokenizer.json` and
+/// `tokenizer_config.json` fetched once, with a `config.json` naming the architecture and the
+/// image token. `None` only when the hub never answered and no override is set; a hub that
+/// answers wrongly or a cache that cannot be written panics.
 pub fn ensure_deepseek_v41_cached() -> Option<PathBuf> {
     DEEPSEEK_V41.ensure_cached()
 }
 
-/// The Kimi-K3 tokenizer directory: `SMG_KIMI_K3_TOKENIZER_DIR`, else
-/// `tiktoken.model` and `tokenizer_config.json` fetched once from the public
-/// checkpoint, with a `config.json` naming the architecture. `None` only
-/// when the hub never answered and no override is set; a hub that answers
-/// wrongly or a cache that cannot be written panics, so the case cannot be
-/// skipped silently.
+/// The Kimi-K3 tokenizer directory: `SMG_KIMI_K3_TOKENIZER_DIR`, else `tiktoken.model` and
+/// `tokenizer_config.json` fetched once, with a `config.json` naming the architecture. `None`
+/// only when the hub never answered and no override is set; a hub that answers wrongly or a
+/// cache that cannot be written panics.
 pub fn ensure_kimi_k3_cached() -> Option<PathBuf> {
     KIMI_K3.ensure_cached()
 }
@@ -130,9 +120,7 @@ impl CheckpointTokenizer {
                 "GET {url}: {} bytes, expected at least {min_bytes}",
                 answer.body.len()
             );
-            // Named for this process, as `hub_fetch::cached_download` names its
-            // part file: a second process fetching into the same directory
-            // renames its own whole file into place.
+            // Named for this process, as in `hub_fetch::cached_download`.
             let mut part = path.clone().into_os_string();
             part.push(format!(".{}.part", std::process::id()));
             let part = PathBuf::from(part);
