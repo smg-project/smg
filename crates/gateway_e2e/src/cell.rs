@@ -24,6 +24,7 @@ mod axes;
 mod bound;
 mod expectations;
 mod membership;
+mod mutants;
 mod spec_change;
 mod spec_yaml;
 mod step;
@@ -49,6 +50,7 @@ pub use self::{
     expectations::{
         Answers, EndOrder, Entry, Expectation, HeaderRule, LooseHeader, StreamRead, WorkerCounts,
     },
+    mutants::Mutant,
     spec_change::SpecChange,
     step::{
         AtOnce, Cancel, Condition, Ending, Health, Kill, KillAtLease, LoadRate, LoadRead, LoadStep,
@@ -148,7 +150,7 @@ pub struct Cell {
     /// The gateways' names.
     #[serde(default, deserialize_with = "key_written")]
     pub gateways: Written<Vec<String>>,
-    /// The cases the cell is not run in.
+    /// Neighbouring specs the cell must fail under (or axis cases, not supported yet).
     #[serde(default, deserialize_with = "key_written")]
     pub not_under: Written<Vec<NotUnder>>,
     /// The mock workers the gateway is started with, in order.
@@ -157,6 +159,9 @@ pub struct Cell {
     pub script: Vec<Step>,
     /// The expected answers.
     pub expect: Vec<Entry>,
+    /// Deliberate breaks under which the cell must fail.
+    #[serde(default, deserialize_with = "key_written")]
+    pub mutants: Written<Vec<Mutant>>,
 }
 
 /// The gateway of a cell that names none.
@@ -233,7 +238,7 @@ pub struct Loaded {
     pub cell: Cell,
     /// The policy spec's text, which the gateway runs.
     pub spec_text: Vec<u8>,
-    /// Policy specs named by `spec` steps, by file name.
+    /// Policy specs named by `spec` steps or `not_under` entries, by file name.
     pub specs: BTreeMap<String, Vec<u8>>,
 }
 
@@ -244,7 +249,7 @@ impl Loaded {
     }
 
     /// Every file read from the cell's folder: `cell.yaml`, `spec.yaml`, and
-    /// each other file named by a `spec` step.
+    /// each other file named by a `spec` step or `not_under` entry.
     pub fn files(&self) -> Vec<PathBuf> {
         let mut paths = vec![self.dir.join(CELL_FILE), self.spec()];
         for name in self.specs.keys() {
@@ -269,8 +274,8 @@ impl Loaded {
         }
     }
 
-    /// Checks the cell and that every `spec` step names a loaded file that
-    /// differs from the spec in force.
+    /// Checks the cell and that every `spec` step or `not_under` entry names a
+    /// loaded file that differs from the spec in force.
     pub fn check(&self) -> Result<()> {
         self.cell.check()?;
         spec_change::check_loaded(&self.cell, &self.spec_text, &self.specs)
@@ -444,6 +449,14 @@ impl Cell {
         self.controller.is_some()
     }
 
+    /// The deliberate breaks the cell names.
+    pub fn mutants(&self) -> &[Mutant] {
+        self.mutants
+            .as_ref()
+            .and_then(Option::as_deref)
+            .unwrap_or(&[])
+    }
+
     /// The replica that leads at the start: the first the cell names.
     pub(crate) fn leader(&self) -> Option<&str> {
         let controller = self.controller.as_ref()?.as_ref()?;
@@ -485,6 +498,16 @@ impl Cell {
         Ok(programs)
     }
 
+    /// The neighbouring spec files named in `not_under`, in written order.
+    pub fn not_under_files(&self) -> impl Iterator<Item = &str> {
+        self.not_under
+            .as_ref()
+            .and_then(Option::as_deref)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.file.as_ref().and_then(Option::as_deref))
+    }
+
     /// The cell held against itself: every name it uses is one it defines.
     pub fn check(&self) -> Result<()> {
         ensure!(!self.shows.trim().is_empty(), "`shows` says nothing");
@@ -498,6 +521,11 @@ impl Cell {
             self.gateways != Some(None),
             "`gateways` is null: name the gateways, or leave the key out"
         );
+        mutants::check(self.mutants.as_ref().map(Option::as_deref))?;
+        ensure!(
+            self.not_under != Some(None),
+            "`not_under` is null: name neighbouring specs, or leave the key out"
+        );
         let unsupported = first_written([
             (replicas > 1, "`controller.replicas` beyond one"),
             (
@@ -508,10 +536,45 @@ impl Cell {
                 controller.as_ref().is_some_and(|c| c.dial.is_some()),
                 "`controller.dial`",
             ),
-            (self.not_under.is_some(), "`not_under`"),
         ]);
         if let Some(word) = unsupported {
             return Err(not_supported_yet(word));
+        }
+        if let Some(Some(entries)) = &self.not_under {
+            ensure!(!entries.is_empty(), "`not_under` names no spec");
+            let mut seen = BTreeSet::new();
+            for (index, entry) in entries.iter().enumerate() {
+                let at = || format!("entry {} of `not_under`", index + 1);
+                if entry.has_axes() {
+                    ensure!(
+                        entry.file.is_none(),
+                        "{}: cannot combine `file` with axis keys (`mode`, `wire`, `gateways`)",
+                        at()
+                    );
+                    return Err(not_supported_yet("`not_under` with axis keys")).with_context(at);
+                }
+                let file = match &entry.file {
+                    Some(Some(file)) => file.as_str(),
+                    Some(None) => bail!("{}: `file` is null", at()),
+                    None => bail!("{}: `not_under` entry must name `file`", at()),
+                };
+                spec_change::check_not_under_file(file).with_context(at)?;
+                ensure!(
+                    seen.insert(file),
+                    "{}: `{file}` is listed twice in `not_under`",
+                    at()
+                );
+                match &entry.why {
+                    Some(None) => bail!("{}: `why` is null", at()),
+                    Some(Some(why)) => {
+                        ensure!(!why.trim().is_empty(), "{}: `why` says nothing", at());
+                    }
+                    None => {}
+                }
+            }
+            if self.script.iter().any(|step| matches!(step, Step::Spec(_))) {
+                bail!("`not_under` cannot be combined with `spec` steps");
+            }
         }
         ensure!(
             controller.is_none() || replicas == 1,
@@ -587,9 +650,8 @@ impl Cell {
         };
         // The sends whose answers are read, the ones that stay open, and the
         // step indices of sends and marks.
-        let mut read = BTreeSet::new();
+        let mut read: BTreeMap<&str, &SendStep> = BTreeMap::new();
         let mut open = BTreeSet::new();
-        let mut at_once = BTreeSet::new();
         let mut send_at: BTreeMap<&str, usize> = BTreeMap::new();
         let mut marks: BTreeMap<&str, usize> = BTreeMap::new();
         // The first held send: its requests may reach a worker at any step
@@ -617,7 +679,7 @@ impl Cell {
                         held_at = Some(index + 1);
                     }
                     ensure!(
-                        !read.contains(name) && !open.contains(name),
+                        !read.contains_key(name) && !open.contains(name),
                         "{}: two sends are named `{name}`",
                         at()
                     );
@@ -625,10 +687,7 @@ impl Cell {
                     if send.open {
                         open.insert(name);
                     } else {
-                        read.insert(name);
-                    }
-                    if send.at_once.together() {
-                        at_once.insert(name);
+                        read.insert(name, send);
                     }
                     // Nothing else waits for held requests: without such a
                     // step they could still be on their way.
@@ -693,6 +752,10 @@ impl Cell {
                         return Err(not_supported_yet("`spec` with more than one gateway"))
                             .with_context(at);
                     }
+                    if self.mutants.is_some() {
+                        return Err(not_supported_yet("`mutants` with a `spec` step"))
+                            .with_context(at);
+                    }
                     spec.check().with_context(at)?;
                 }
                 Step::Wait(_) => {}
@@ -720,6 +783,26 @@ impl Cell {
                         );
                     }
                 }
+                Step::Replace(worker) => {
+                    membership.replace(worker, &known).with_context(at)?;
+                    if let Some(held) = held_at {
+                        bail!(
+                            "{}: `replace` reads the worker's count and ends it, and the held \
+                             requests of step {held} may arrive at any time",
+                            at()
+                        );
+                    }
+                }
+                Step::Kill(kill) => {
+                    membership.kill(kill, &known).with_context(at)?;
+                    if let Some(held) = held_at {
+                        bail!(
+                            "{}: `kill` reads the worker's count and ends it, and the held \
+                             requests of step {held} may arrive at any time",
+                            at()
+                        );
+                    }
+                }
                 unbuilt => {
                     let word = format!("`{}`", unbuilt.word());
                     return Err(not_supported_yet(&word)).with_context(at);
@@ -731,7 +814,7 @@ impl Cell {
         ensure!(!self.expect.is_empty(), "`expect` expects nothing");
         // The read sends that no entry reads. An open request is read by
         // the script itself: it stands open, or the cell fails.
-        let mut unread = read.clone();
+        let mut unread: BTreeSet<&str> = read.keys().copied().collect();
         for (index, entry) in self.expect.iter().enumerate() {
             let at = || format!("entry {} of the expected answers", index + 1);
             if let Some(word) = entry.unsupported() {
@@ -745,11 +828,27 @@ impl Cell {
                         "{}: the send `{of}` stays open, and no answer of it is read",
                         at()
                     );
-                    ensure!(read.contains(of), "{}: no send is named `{of}`", at());
+                    let Some(send) = read.get(of).copied() else {
+                        bail!("{}: no send is named `{of}`", at());
+                    };
                     ensure!(
-                        !(answers.in_turn && at_once.contains(of)),
+                        answers.in_turn != Some(None),
+                        "{}: `in_turn` is null: write `true` or `false`, or leave the key out",
+                        at()
+                    );
+                    ensure!(
+                        !(answers.in_turn.is_some() && send.at_once.together()),
                         "{}: the send `{of}` goes at once, so its answers are in no order \
                          for `in_turn`",
+                        at()
+                    );
+                    ensure!(
+                        answers.in_turn != Some(Some(false))
+                            || (send.count >= 3
+                                && send.to.is_none()
+                                && !answers.one_worker
+                                && self.workers.len() >= 2),
+                        "{}: no order of the answers of `{of}` breaks the turns",
                         at()
                     );
                     // An entry of one status leaves the send's other answers
@@ -805,7 +904,7 @@ impl Cell {
                         };
                         let other = target.send();
                         ensure!(
-                            read.contains(other) || open.contains(other),
+                            read.contains_key(other) || open.contains(other),
                             "{}: `answers.{word}` names no send `{other}`",
                             at()
                         );

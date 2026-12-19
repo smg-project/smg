@@ -7,7 +7,6 @@ use std::{cell::Cell, sync::atomic::AtomicBool, task::Wake};
 use super::*;
 use crate::engine::framework::admission::BandTerms;
 
-/// One entry, of the bands `lowest` to `highest`.
 fn entry(lowest: i32, highest: i32) -> BandTerms {
     BandTerms {
         bands: (lowest, highest),
@@ -15,10 +14,8 @@ fn entry(lowest: i32, highest: i32) -> BandTerms {
     }
 }
 
-/// A list under three entries, written the highest first: the bands of 100
-/// and over, the bands 0 to 99, and the bands -100 to -1. The first two
-/// may put a request out. The lower two let their requests be put out as
-/// far as `reach` says.
+/// Three entries, highest first: the bands 100 and over, 0 to 99, and -100 to -1. The first two
+/// may put a request out. The lower two let theirs be put out as far as `reach` says.
 fn list_reaching(reach: QueuePreemptible) -> Box<List> {
     let entries = BandEntries::of([entry(100, i32::MAX), entry(0, 99), entry(-100, -1)]);
     let entries = entries.putting_out([
@@ -29,21 +26,18 @@ fn list_reaching(reach: QueuePreemptible) -> Box<List> {
     List::of(&entries, "model").expect("an entry states the right")
 }
 
-/// [`list_reaching`] ahead of the first byte: a request leaves the list
-/// where its first byte goes.
+/// [`list_reaching`] with `BeforeFirstByte`: a request leaves the list at its first byte.
 fn list() -> Box<List> {
     list_reaching(QueuePreemptible::BeforeFirstByte)
 }
 
-/// A part of ten tokens.
 const PART: Part = Part {
     tokens: 10,
     uncached: 0,
 };
 
 impl List {
-    /// Lists a request that stands on no member: the list's own rules
-    /// read none.
+    /// Lists a request that stands on no member: the list's own rules read none.
     fn list(&self, part: Part, pools: u8, band: i32, carried: Carried) -> Option<Arc<Listed>> {
         self.list_as(
             (part, pools, band),
@@ -55,7 +49,6 @@ impl List {
     }
 }
 
-/// A waker that says whether it was woken.
 #[derive(Default)]
 struct Woken(AtomicBool);
 
@@ -74,9 +67,8 @@ fn entries_that_state_no_right_keep_no_list() {
     assert!(List::of(&entries, "model").is_none());
 }
 
-/// A queue's own word says how far a put-out reaches into its requests.
-/// Under `never` none of them is listed, whatever right stands over them,
-/// and an arrival finds nobody.
+/// Under `never` none of a queue's requests is listed, whatever right stands over them, and an
+/// arrival finds nobody.
 #[test]
 fn a_queue_that_says_never_has_no_request_listed() {
     let list = list_reaching(QueuePreemptible::Never);
@@ -89,10 +81,8 @@ fn a_queue_that_says_never_has_no_request_listed() {
     assert!(list.put_out(100, 150, |_| true).is_none());
 }
 
-/// Under `always` a request stays listed behind its first byte. An arrival
-/// that puts it out there takes another mark than ahead of the byte: the
-/// request ends, and is not put back. Its room is handed on once, as that
-/// of any request put out.
+/// Under `always` a request stays listed behind its first byte. An arrival that puts it out there
+/// ends it instead of putting it back, and its room is handed on once.
 #[test]
 fn under_always_a_request_is_put_out_behind_its_first_byte_to_end() {
     let list = list_reaching(QueuePreemptible::Always);
@@ -165,9 +155,8 @@ fn a_host_that_commits_leaves_no_request_to_evict_even_under_always() {
     }
 }
 
-/// An arrival takes a request that has sent nothing ahead of one that has
-/// sent a byte, though the second is of a lower class: the walk goes on
-/// past a class whose requests all sent a byte.
+/// A request that sent nothing goes ahead of one that sent a byte, though the second is of a lower
+/// class: the walk goes on past a class whose requests all sent a byte.
 #[test]
 fn a_request_that_sent_nothing_goes_ahead_of_one_that_sent_a_byte() {
     let list = list_reaching(QueuePreemptible::Always);
@@ -193,8 +182,7 @@ fn a_band_is_listed_under_an_entry_with_the_right_alone() {
     // the bands over it lie under no such entry.
     assert!(list.list(PART, 1, 100, Carried::default()).is_none());
     assert!(list.list(PART, 1, i32::MAX, Carried::default()).is_none());
-    // A band of the middle entry lies under the highest, though its own
-    // entry states the right too.
+    // The middle entry's bands lie under the highest, though it states the right too.
     let middle = list.list(PART, 1, 99, Carried::default());
     assert_eq!(middle.map(|listed| listed.band), Some(99));
     // A band that no entry names is of a queue that states no word of a
@@ -231,9 +219,8 @@ fn the_lowest_class_goes_first_and_in_it_the_request_placed_last() {
     assert!(list.put_out(100, 0, |_| true).is_none());
 }
 
-/// Inside a queue the number of a request's band plays no part: it only
-/// picked the queue. Of two requests of one queue the one placed last
-/// goes, though the other's number is the lower.
+/// Inside a queue the band number plays no part (it only picked the queue): of two requests of one
+/// queue the one placed last goes, though the other's number is lower.
 #[test]
 fn inside_a_queue_the_request_placed_last_goes_whatever_its_number() {
     let list = list();
@@ -274,9 +261,7 @@ fn the_first_byte_and_a_put_out_take_one_mark() {
     assert!(list.put_out(100, 0, |_| true).is_none());
     assert!(list.first_byte(&sent), "told again, the same answer");
     assert!(!list.ended(&sent));
-    // The put-out first: the first byte may not go. The wait let go finds
-    // the request put out with its placement still to end, and that end
-    // hands the room on, once.
+    // The put-out first: the first byte may not go.
     let out = list.list(PART, 1, 0, Carried::default()).expect("listed");
     assert!(list.put_out(100, 0, |_| true).is_some());
     assert!(!list.first_byte(&out));
@@ -285,8 +270,7 @@ fn the_first_byte_and_a_put_out_take_one_mark() {
     assert!(!list.ended(&out), "one room, once");
     assert!(!list.let_go(&out), "nothing is left to hand on");
     assert!(!list.first_byte(&out), "it was put out all the same");
-    // An end ahead of both: the request leaves the list, put out by
-    // nobody, and its first byte may go.
+    // An end ahead of both: nobody put it out, and its first byte may go.
     let ended = list.list(PART, 1, 0, Carried::default()).expect("listed");
     assert!(!list.ended(&ended));
     assert!(list.put_out(100, 0, |_| true).is_none());
@@ -331,7 +315,7 @@ fn an_arrival_that_finds_every_count_at_zero_reads_no_entry() {
     let list = list();
     let ended = list.list(PART, 1, -50, Carried::default()).expect("listed");
     assert!(!list.ended(&ended));
-    // The entry stands in its shard, ended. The counts read zero.
+    // The entry stays in its shard, ended; the counts read zero.
     assert_eq!(list.held(), (1, 0));
     let serves = |_: &Listed| panic!("no entry is read");
     assert!(list.put_out(100, 0, serves).is_none());
@@ -389,14 +373,8 @@ fn a_room_that_is_owed_is_taken_once_and_forgiven_whole() {
     assert!(!list.take_owed(), "no ticket waits: nothing is owed more");
 }
 
-/// One arrival names a lease that a controller listed. The walk of a
-/// put-out ends under no lock, so two arrivals may choose one entry: the
-/// one whose band the entry takes first tries the mark, and the other
-/// gives up there. Here an arrival of the band 150 took the entry's band
-/// and has not taken its mark yet. An arrival of the band 120 that chooses
-/// the same entry puts nobody out: the entry stands, under the first band.
-/// The first arrival's swap of the mark then puts the request out, and its
-/// end reads that arrival's band.
+/// A lease that one arrival named is put out by no other: the second arrival to choose the entry
+/// gives up, and the first arrival's swap of the mark ends the request under its band.
 #[cfg(feature = "controller")]
 #[test]
 fn a_lease_that_one_arrival_named_is_put_out_by_no_other() {
@@ -421,7 +399,8 @@ fn a_lease_that_one_arrival_named_is_put_out_by_no_other() {
     let refused = list.put_out_held(100, 120, |_| true, |_| false);
     assert!(refused.is_none(), "the credit no longer covers the arrival");
     assert_eq!(listed.named_by(), None, "nobody named it yet");
-    // The first arrival took the entry's band, and not its mark yet.
+    // The walk ends under no lock, so two arrivals may choose one entry: the one whose band the
+    // entry takes first tries the mark. The first arrival took the band, and not its mark yet.
     let named = listed.named.as_ref().expect("a lease's entry");
     let first = named.compare_exchange(UNNAMED, 150, Relaxed, Relaxed);
     assert!(first.is_ok(), "the entry takes one band");

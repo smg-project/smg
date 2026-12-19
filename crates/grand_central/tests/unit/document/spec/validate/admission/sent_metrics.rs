@@ -4,32 +4,25 @@ use serde_json::json;
 
 use super::*;
 
-/// A load limit takes one name more than a stage's rule does,
-/// `sent.uncached_tokens`: the tokens of the role's sends that their
-/// workers still have to prefill. It is a `sent.` metric: a load limit that
-/// names it alone counts the engine's own sends, and its multiplier is
-/// held as theirs. The name is taken where the host's engine sizes a held
-/// request by its estimate, the engine over worker lists: on a load limit
-/// of the `single` role, in a host's own process and in a host that reads
-/// no `share`, as the standalone service is, and on one of either role of
-/// a pair where bindings of the plans `pd-pair` and `epd` alone name its
-/// admission and the host's requests are not made of frames: a request
-/// with an item to encode is sized as its pair is. Everywhere else it is
-/// refused as any name that a load limit does not know, at the same path
-/// and in the same kind: on a load limit of the encoders, on one of a
-/// pair's role in an admission that a binding of the plan `single` names
-/// or in a host whose requests are made of frames, as the standalone
-/// service's are, and in a build without that engine. The reason says
-/// which load limit takes the name.
+/// A load limit takes one name more than a stage's rule: `sent.uncached_tokens`, the role's sends
+/// still to prefill. Named alone it counts the engine's own sends, its multiplier held as theirs.
 #[test]
 fn a_load_limit_of_the_single_role_or_of_a_pairs_names_the_tokens_left_to_prefill() {
+    // Taken only where the host's engine sizes a held request by its estimate (the engine over
+    // worker lists): on the `single` role, in a host's own process or in a host that reads no
+    // `share` (as the standalone service does); and on a pair's prefill or decode role where only
+    // `pd-pair` and `epd` bindings name the admission and the host's requests are not made of
+    // frames (an item to encode is sized as its pair is). Everywhere else it is refused like any
+    // name a load limit does not know, at the same path and in the same kind: the encode role, a
+    // pair's role in an admission that a `single` binding names, a host whose requests are made of
+    // frames (the standalone service's are), a build without that engine. The reason says which
+    // load limit takes the name.
     // The least admission, its one load limit under `role` naming it alone at `multiplier`.
     let named = |role: &str, multiplier: f64| {
         let metrics = json!([{ "name": "sent.uncached_tokens", "multiplier": multiplier }]);
         under_role(role, load_limit(json!({ "metrics": metrics })))
     };
     let single = |role: &str, multiplier: f64| holding(named(role, multiplier));
-    // One binding of `plan` that names the admission `held`.
     let binding = |plan: &str| {
         let mut binding = json!({
             "plan": plan,
@@ -41,12 +34,10 @@ fn a_load_limit_of_the_single_role_or_of_a_pairs_names_the_tokens_left_to_prefil
         }
         binding
     };
-    // The bindings `bindings`, whose admission's one load limit stands under `role`.
     let bound =
         |role: &str, bindings: Value| document(json!({ "held": named(role, 1.0) }), bindings);
     let paired = |plan: &str, role: &str| bound(role, json!([binding(plan)]));
-    // The admission of a binding of `plan` that a binding of the plan
-    // `single` names too, for another model.
+    // The admission of a `plan` binding that a `single` binding names too, for another model.
     let mixed = |plan: &str, role: &str| {
         let alone = json!({ "match": { "model": "solo" }, "profile": "p", "admission": "held" });
         bound(role, json!([alone, binding(plan)]))
@@ -94,18 +85,15 @@ fn a_load_limit_of_the_single_role_or_of_a_pairs_names_the_tokens_left_to_prefil
                 let taken = paired(plan, role).validate_in(&host, &[]);
                 assert!(taken.is_ok(), "{plan}, {role}: {:?}", taken.err());
             }
-            // The admission of a `pd-pair` binding that an `epd` binding
-            // names too, for another model.
+            // A `pd-pair` binding's admission that an `epd` binding names too, for another model.
             let mut encode = binding("epd");
             encode["match"] = json!({ "model": "seen" });
             let both = bound(role, json!([encode, binding("pd-pair")]));
             let taken = both.validate_in(&host, &[]);
             assert!(taken.is_ok(), "{role}, both plans: {:?}", taken.err());
         }
-        // A load limit of the `single` role reads no role of a pair's plan
-        // or of an encode request's, and such a binding refuses its
-        // admission: the name reaches their requests by their own roles
-        // alone.
+        // A `single`-role limit reads no role of a pair's plan or an encode request's, so such a
+        // binding refuses its admission: the name reaches those requests by their own roles alone.
         for plan in ["pd-pair", "epd"] {
             let written = json!({ "held": named("single", 1.0) });
             let (path, _) = refused_field(&document(written, json!([binding(plan)])));
@@ -135,10 +123,9 @@ fn a_load_limit_of_the_single_role_or_of_a_pairs_names_the_tokens_left_to_prefil
                 "{role} under a host that reads no share"
             );
         }
-        // A host whose requests are made of frames, as the standalone
-        // service's are, sizes no pair and no request with an item to
-        // encode: it refuses the name in a pair's roles too, where bindings
-        // of the plans `pd-pair` and `epd` alone name the admission.
+        // A host whose requests are made of frames sizes no pair and no request with an item to
+        // encode: it refuses the name in a pair's roles too, where `pd-pair` and `epd` bindings
+        // alone name the admission.
         #[cfg(feature = "controller")]
         for (plan, role) in [
             ("pd-pair", "prefill"),
@@ -159,10 +146,8 @@ fn a_load_limit_of_the_single_role_or_of_a_pairs_names_the_tokens_left_to_prefil
     }
 }
 
-/// `sent.in_flight` is valid on the `single` role alone, and an admission
-/// that a binding names asks its host for `counting_worker_load`. An unused
-/// `single` admission passes shape validation on any catalog; non-`single`
-/// roles fail shape validation everywhere, even when unused.
+/// `sent.in_flight` is valid on the `single` role alone; an admission a binding names asks its host
+/// for `counting_worker_load`. Unused, a `single` one passes shape validation; other roles fail.
 #[test]
 fn sent_in_flight_is_validated_by_role_and_host_capability() {
     let metric = |role: &str, multiplier: f64| {

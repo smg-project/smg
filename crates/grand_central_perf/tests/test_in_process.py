@@ -383,6 +383,21 @@ class InProcess(unittest.TestCase):
                     "--tenants", "1", "--entry", "place", "--limit", "tenant", "--cell", name
                 )
 
+    def test_pair_decode_later_rejects_unexercised_switches(self):
+        for switch, value, extra in [
+            ("--admission", "held", ""),
+            ("--limit", "admission", ""),
+            ("--publish-ms", "10", "--upkeep-thread 1"),
+            ("--hosts", "2", ""),
+            ("--engines", "2", ""),
+            ("--no-capacity", "half", ""),
+        ]:
+            with self.subTest(switch=switch, value=value):
+                self.refuses(switch, value, "--cell", "pair_decode_later", *extra.split())
+        run = self.bench("--cell", "pair_decode_later")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("entry=decide_decode", run.stdout.split())
+
     def test_pair_capacity_and_room_shares_run_and_reject_out_of_range_or_conflicting_flags(self):
         for share in ("none", "one-in-eight", "half", "all-but-one", "all"):
             for line in [

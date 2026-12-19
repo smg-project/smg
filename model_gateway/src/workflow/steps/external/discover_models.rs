@@ -19,7 +19,6 @@ use crate::{
     workflow::data::WorkerWorkflowData,
 };
 
-// HTTP client for API calls
 #[expect(
     clippy::expect_used,
     reason = "Lazy static initialization — reqwest::Client::build() only fails on TLS backend misconfiguration which is unrecoverable"
@@ -62,25 +61,23 @@ pub struct ModelInfo {
 /// Group models by base name (stripping date suffixes) and create ModelCards with aliases.
 ///
 /// # Example
-/// Input:  `["gpt-4o", "gpt-4o-2024-05-13", "gpt-4o-2024-08-06", "gpt-4o-2024-11-20"]`
-/// Output: `ModelCard { id: "gpt-4o", aliases: ["gpt-4o-2024-05-13", "gpt-4o-2024-08-06", "gpt-4o-2024-11-20"] }`
+/// Input:  `["gpt-4o", "gpt-4o-2024-05-13", "gpt-4o-2024-08-06"]`
+/// Output: `ModelCard { id: "gpt-4o", aliases: ["gpt-4o-2024-05-13", "gpt-4o-2024-08-06"] }`
 pub fn group_models_into_cards(models: Vec<ModelInfo>) -> Vec<ModelCard> {
-    // Group model IDs by base name (with date stripped)
     let mut groups: HashMap<String, Vec<String>> = HashMap::new();
     for model in &models {
         let base = DATE_SUFFIX_PATTERN.replace(&model.id, "").to_string();
         groups.entry(base).or_default().push(model.id.clone());
     }
 
-    // Create ModelCard for each group
     groups
         .into_values()
         .map(|mut variants| {
-            // Sort: shortest first (base name), then alphabetically
+            // Shortest first (the base name becomes the primary id), then alphabetical.
             variants.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
 
-            let primary_id = variants.remove(0); // shortest = primary ID
-            let aliases = variants; // rest = aliases
+            let primary_id = variants.remove(0);
+            let aliases = variants;
 
             let model_type = infer_model_type_from_id(&primary_id);
             let provider = infer_provider_from_id(&primary_id);
@@ -98,21 +95,18 @@ pub fn group_models_into_cards(models: Vec<ModelInfo>) -> Vec<ModelCard> {
         .collect()
 }
 
-/// Infer ModelType from model ID string.
+/// Infers the type from the id by pattern rules; the first match wins.
 pub fn infer_model_type_from_id(id: &str) -> ModelType {
     let id_lower = id.to_lowercase();
 
-    // Embedding models
     if id_lower.contains("embed") || id_lower.contains("ada-002") {
         return ModelType::EMBED_MODEL;
     }
 
-    // Rerank models
     if id_lower.contains("rerank") {
         return ModelType::RERANK_MODEL;
     }
 
-    // Image generation models
     if id_lower.starts_with("dall-e")
         || id_lower.starts_with("sora")
         || (id_lower.contains("image") && !id_lower.contains("vision"))
@@ -120,7 +114,6 @@ pub fn infer_model_type_from_id(id: &str) -> ModelType {
         return ModelType::IMAGE_MODEL;
     }
 
-    // Audio models
     if id_lower.starts_with("tts")
         || id_lower.starts_with("whisper")
         || id_lower.contains("audio")
@@ -130,30 +123,24 @@ pub fn infer_model_type_from_id(id: &str) -> ModelType {
         return ModelType::AUDIO_MODEL;
     }
 
-    // Moderation models
     if id_lower.contains("moderation") {
         return ModelType::MODERATION_MODEL;
     }
 
-    // Vision LLM
     if id_lower.contains("vision") || id_lower.contains("4o") {
         return ModelType::VISION_LLM;
     }
 
-    // Reasoning models
     if id_lower.starts_with("o1") || id_lower.starts_with("o3") {
         return ModelType::REASONING_LLM;
     }
 
-    // Default to standard LLM
     ModelType::LLM
 }
 
-/// Infer provider type from model ID string.
-fn infer_provider_from_id(id: &str) -> Option<ProviderType> {
+pub(crate) fn infer_provider_from_id(id: &str) -> Option<ProviderType> {
     let id_lower = id.to_lowercase();
 
-    // OpenAI models
     if id_lower.starts_with("gpt")
         || id_lower.starts_with("o1")
         || id_lower.starts_with("o3")
@@ -168,19 +155,20 @@ fn infer_provider_from_id(id: &str) -> Option<ProviderType> {
         return Some(ProviderType::OpenAI);
     }
 
-    // xAI/Grok models
     if id_lower.starts_with("grok") {
         return Some(ProviderType::XAI);
     }
 
-    // Anthropic Claude models
     if id_lower.starts_with("claude") {
         return Some(ProviderType::Anthropic);
     }
 
-    // Google Gemini models
     if id_lower.starts_with("gemini") {
         return Some(ProviderType::Gemini);
+    }
+
+    if openai_protocol::profile::is_openai_vendor_model(id) {
+        return Some(ProviderType::OpenAI);
     }
 
     None
@@ -194,7 +182,6 @@ fn resolve_discovery_api_key(
     url: &str,
     config_api_key: Option<&str>,
 ) -> Option<String> {
-    // 1. Try per-provider admin key from env var
     if let Some(env_name) = provider.and_then(|p| p.admin_key_env_var()) {
         if let Some(key) = std::env::var(env_name).ok().filter(|k| !k.is_empty()) {
             debug!(
@@ -206,7 +193,6 @@ fn resolve_discovery_api_key(
         }
     }
 
-    // 2. Fall back to config api_key (from --api-key)
     if let Some(key) = config_api_key {
         debug!(
             "Using --api-key for model discovery on {}",
@@ -277,7 +263,7 @@ async fn fetch_models(
     Ok(model_cards)
 }
 
-/// Step 1: Discover models from external /v1/models endpoint.
+/// Discovers models from the external `/v1/models` endpoint.
 pub struct DiscoverModelsStep;
 
 #[async_trait]
@@ -293,7 +279,6 @@ impl StepExecutor<WorkerWorkflowData> for DiscoverModelsStep {
         let config = &context.data.config;
         let provider = ProviderType::from_url(&config.url);
 
-        // Resolve discovery API key: env var admin key > config.api_key > None (wildcard)
         let discovery_key =
             resolve_discovery_api_key(provider.as_ref(), &config.url, config.api_key.as_deref());
 

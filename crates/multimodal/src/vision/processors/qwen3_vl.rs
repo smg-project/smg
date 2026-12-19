@@ -152,6 +152,7 @@ impl Qwen3VLProcessor {
     ///
     /// Shared image-only configs retain the model family's separate video
     /// pixel budgets, matching the defaults supplied by the HF processor.
+    /// Configs overriding default normalization validate the `float16` formula twice.
     pub fn from_config_for(config: &PreProcessorConfig, modality: Modality) -> Self {
         if modality == Modality::Video && !config.is_image_only_processor_type() {
             Self::from_video_preprocessor_config(config)
@@ -166,6 +167,7 @@ impl Qwen3VLProcessor {
     }
 
     /// Create a processor from preprocessor config.
+    /// Configs overriding default normalization validate the `float16` formula twice.
     pub fn from_preprocessor_config(config: &PreProcessorConfig) -> Self {
         let configured_min = config.min_pixels.or_else(|| config.get_shortest_edge());
         let configured_max = config.max_pixels.or_else(|| config.get_longest_edge());

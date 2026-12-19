@@ -6,7 +6,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, LazyLock},
     time::Duration,
 };
@@ -2375,6 +2375,40 @@ impl WorkerLoadResponse {
         self.sum_active_kv_tokens()
     }
 
+    /// Active KV comparable at a single decode worker's configured drain rate.
+    /// Grouped and pinned ranks may share capacity. TokenSpeed measures allocator
+    /// blocks whose token equivalents depend on packing and state reservations.
+    ///
+    /// Returns `None` for those workers, unverified or incomplete reports,
+    /// excluded ranks, negative running counts, missing capacity and ratios
+    /// outside [0, 1] or non-finite. Native HTTP polls lack verified coverage
+    /// and metrics scrapes lack capacity. A push needs verified rank coverage.
+    /// Legacy usage must agree with running work. Both zero means `Some(0)`.
+    /// Explicit active usage can measure zero or a transfer before decode.
+    pub fn decode_active_kv_tokens(&self, spec: &WorkerSpec) -> Option<u32> {
+        let [rank] = self.loads.as_slice() else {
+            return None;
+        };
+        if spec.runtime_type == RuntimeType::TokenSpeed
+            || spec.dp_rank.is_some()
+            || spec.dp_size.unwrap_or(1) != 1
+            || rank.verdict_excluded
+            || rank.num_running_reqs < 0
+        {
+            return None;
+        }
+        // Active usage includes transfers before decode starts. Legacy usage
+        // can include reclaimable cache when idle or default to zero when
+        // omitted, so require it to agree with the running count.
+        let ratio = rank.active_token_usage.unwrap_or(rank.token_usage);
+        if !(0.0..=1.0).contains(&ratio)
+            || (rank.active_token_usage.is_none() && (ratio == 0.0) != (rank.num_running_reqs == 0))
+        {
+            return None;
+        }
+        u32::try_from(self.total_active_kv_tokens()?).ok()
+    }
+
     /// Whether this response carries real absolute per-rank token counts
     /// (as opposed to a ratio-only snapshot synthesized from Prometheus
     /// `/metrics`, which knows KV *usage* but not token capacity).
@@ -2489,6 +2523,149 @@ impl WorkerLoadResponse {
         }
         map
     }
+
+    /// Aggregate current rows (`!verdict_excluded`) by `dp_rank` for per-rank
+    /// `smg_engine_*` gauge export.
+    pub fn rank_load_metrics(&self) -> BTreeMap<i32, RankLoadMetrics<'_>> {
+        #[derive(Default)]
+        struct PdAcc {
+            latency: (f64, usize),
+            speed: (f64, usize),
+            prefill_queue: Option<i64>,
+            decode_queue: Option<i64>,
+        }
+
+        #[derive(Default)]
+        struct RankAcc<'a> {
+            running: i64,
+            waiting: i64,
+            token_usage: f64,
+            weighted_usage: f64,
+            gen_throughput: f64,
+            cache_hit_rate: f64,
+            kv_capacity_tokens: i64,
+            sized_rows: usize,
+            rows: usize,
+            pd: Vec<(&'a str, PdAcc)>,
+        }
+
+        let add_mean = |acc: &mut (f64, usize), value: Option<f64>| {
+            if let Some(v) = value {
+                acc.0 += v;
+                acc.1 += 1;
+            }
+        };
+        let add_sum = |acc: &mut Option<i64>, value: Option<i32>| {
+            if let Some(v) = value {
+                *acc = Some(acc.unwrap_or(0) + i64::from(v));
+            }
+        };
+
+        let mut ranks = BTreeMap::<i32, RankAcc<'_>>::new();
+        for row in self.current_ranks() {
+            let agg = ranks.entry(row.dp_rank).or_default();
+            agg.running += i64::from(row.num_running_reqs);
+            agg.waiting += i64::from(row.num_waiting_reqs);
+            agg.token_usage += row.token_usage;
+            agg.gen_throughput += row.gen_throughput;
+            agg.cache_hit_rate += row.cache_hit_rate;
+            if row.max_total_num_tokens > 0 {
+                agg.kv_capacity_tokens += i64::from(row.max_total_num_tokens);
+                agg.weighted_usage += row.token_usage * f64::from(row.max_total_num_tokens);
+                agg.sized_rows += 1;
+            }
+            agg.rows += 1;
+
+            if let Some(role) = row.disagg_mode.as_deref().filter(|_| {
+                row.kv_transfer_latency_ms.is_some()
+                    || row.kv_transfer_speed_gb_s.is_some()
+                    || row.prefill_queue_reqs.is_some()
+                    || row.decode_queue_reqs.is_some()
+            }) {
+                let idx = match agg.pd.binary_search_by_key(&role, |(r, _)| *r) {
+                    Ok(i) => i,
+                    Err(i) => {
+                        agg.pd.insert(i, (role, PdAcc::default()));
+                        i
+                    }
+                };
+                let pd = &mut agg.pd[idx].1;
+                add_mean(&mut pd.latency, row.kv_transfer_latency_ms);
+                add_mean(&mut pd.speed, row.kv_transfer_speed_gb_s);
+                add_sum(&mut pd.prefill_queue, row.prefill_queue_reqs);
+                add_sum(&mut pd.decode_queue, row.decode_queue_reqs);
+            }
+        }
+
+        let mean = |(sum, count): (f64, usize)| match count {
+            0 => None,
+            1 => Some(sum),
+            n => Some(sum / n as f64),
+        };
+
+        ranks
+            .into_iter()
+            .map(|(rank, agg)| {
+                let all_sized = agg.sized_rows == agg.rows;
+                let (token_usage, cache_hit_rate) = if agg.rows == 1 {
+                    (agg.token_usage, agg.cache_hit_rate)
+                } else {
+                    let rows = agg.rows as f64;
+                    let usage = if all_sized {
+                        agg.weighted_usage / agg.kv_capacity_tokens as f64
+                    } else {
+                        agg.token_usage / rows
+                    };
+                    (usage, agg.cache_hit_rate / rows)
+                };
+                let pd = agg
+                    .pd
+                    .into_iter()
+                    .map(|(role, pd)| RankPdLoad {
+                        role,
+                        kv_transfer_latency_ms: mean(pd.latency),
+                        kv_transfer_speed_gb_s: mean(pd.speed),
+                        prefill_queue_reqs: pd.prefill_queue,
+                        decode_queue_reqs: pd.decode_queue,
+                    })
+                    .collect();
+                (
+                    rank,
+                    RankLoadMetrics {
+                        num_running_reqs: agg.running,
+                        num_waiting_reqs: agg.waiting,
+                        token_usage,
+                        gen_throughput: agg.gen_throughput,
+                        cache_hit_rate,
+                        kv_capacity_tokens: all_sized.then_some(agg.kv_capacity_tokens),
+                        pd,
+                    },
+                )
+            })
+            .collect()
+    }
+}
+
+/// Aggregated disaggregation gauges for one `(dp_rank, disagg_mode)` pair.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RankPdLoad<'a> {
+    pub role: &'a str,
+    pub kv_transfer_latency_ms: Option<f64>,
+    pub kv_transfer_speed_gb_s: Option<f64>,
+    pub prefill_queue_reqs: Option<i64>,
+    pub decode_queue_reqs: Option<i64>,
+}
+
+/// Per-rank engine load gauges aggregated across current rows sharing a rank.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RankLoadMetrics<'a> {
+    pub num_running_reqs: i64,
+    pub num_waiting_reqs: i64,
+    pub token_usage: f64,
+    pub gen_throughput: f64,
+    pub cache_hit_rate: f64,
+    pub kv_capacity_tokens: Option<i64>,
+    pub pd: Vec<RankPdLoad<'a>>,
 }
 
 #[cfg(feature = "axum")]
@@ -3435,7 +3612,50 @@ mod debug_tests {
 
 #[cfg(test)]
 mod active_kv_and_rank_coverage_tests {
-    use super::{SchedulerLoadSnapshot, WorkerLoadResponse};
+    use super::{RuntimeType, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerSpec};
+
+    /// The decode floor needs one comparable report, including a measured zero.
+    #[test]
+    fn decode_active_kv_requires_a_verified_single_worker_measurement() {
+        let mut spec = WorkerSpec::new("http://decode:1");
+        let mut load = WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![rank(0, 100_000, 75_000, 0.75, Some(0.25))],
+            ..Default::default()
+        };
+        assert_eq!(load.decode_active_kv_tokens(&spec), Some(25_000));
+        load.loads[0].active_token_usage = None;
+        assert_eq!(load.decode_active_kv_tokens(&spec), None);
+        load.loads[0].token_usage = 0.0;
+        assert_eq!(load.decode_active_kv_tokens(&spec), Some(0));
+        load.loads[0].token_usage = 0.75;
+        load.loads[0].active_token_usage = Some(0.25);
+        load.loads[0].num_running_reqs = 3;
+        assert_eq!(load.decode_active_kv_tokens(&spec), Some(25_000));
+        load.loads[0].active_token_usage = Some(0.0);
+        assert_eq!(load.decode_active_kv_tokens(&spec), Some(0));
+        load.loads[0].active_token_usage = None;
+        assert_eq!(load.decode_active_kv_tokens(&spec), Some(75_000));
+        for ratio in [0.0, -0.1, 1.1, f64::NAN, f64::INFINITY] {
+            load.loads[0].token_usage = ratio;
+            assert_eq!(load.decode_active_kv_tokens(&spec), None);
+        }
+        load.loads[0].token_usage = 0.75;
+        load.dp_rank_count_unverified = true;
+        assert_eq!(load.decode_active_kv_tokens(&spec), None);
+        load.dp_rank_count_unverified = false;
+        load.loads[0].verdict_excluded = true;
+        assert_eq!(load.decode_active_kv_tokens(&spec), None);
+        load.loads[0].verdict_excluded = false;
+        spec.runtime_type = RuntimeType::TokenSpeed;
+        assert_eq!(load.decode_active_kv_tokens(&spec), None);
+        spec.runtime_type = RuntimeType::Vllm;
+        spec.dp_rank = Some(0);
+        assert_eq!(load.decode_active_kv_tokens(&spec), None);
+        spec.dp_rank = None;
+        spec.dp_size = Some(2);
+        assert_eq!(load.decode_active_kv_tokens(&spec), None);
+    }
 
     fn rank(
         dp_rank: i32,

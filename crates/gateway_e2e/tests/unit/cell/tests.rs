@@ -1064,17 +1064,56 @@ fn a_spec_that_is_a_pipe_is_refused_without_a_wait() {
 }
 
 /// `in_turn` reads the order of answers sent one after another: answers of
-/// a send at once come in no order, and the rule is refused there.
+/// a send at once come in no order, and the rule is refused there, whether
+/// `true` or `false`; a `null` value is refused too.
 #[test]
 fn in_turn_of_a_send_at_once_is_refused() {
-    let text = edited("      one_worker: true\n", "      in_turn: true\n");
+    for value in ["true", "false"] {
+        let text = edited(
+            "      one_worker: true\n",
+            &format!("      in_turn: {value}\n"),
+        );
+        assert_eq!(
+            refusal(&text),
+            "entry 1 of the expected answers: the send `burst` goes at once, so its answers are \
+             in no order for `in_turn`"
+        );
+        let one_by_one = text.replace("      at_once: true\n", "");
+        parse(&one_by_one).unwrap();
+    }
+    let null = edited("      one_worker: true\n", "      in_turn: null\n")
+        .replace("      at_once: true\n", "");
     assert_eq!(
-        refusal(&text),
-        "entry 1 of the expected answers: the send `burst` goes at once, so its answers are in \
-         no order for `in_turn`"
+        refusal(&null),
+        "entry 1 of the expected answers: `in_turn` is null: write `true` or `false`, or leave \
+         the key out"
     );
-    let one_by_one = text.replace("      at_once: true\n", "");
-    parse(&one_by_one).unwrap();
+}
+
+/// `in_turn: false` can never hold when fewer than three requests are sent,
+/// when the send goes to one worker, when `one_worker: true` is also set,
+/// or when the cell declares one worker.
+#[test]
+fn in_turn_false_where_turns_cannot_break_is_refused() {
+    let cell = |workers: &str, send: &str, rule: &str| {
+        format!(
+            "shows: A cell.\nworkers: {workers}\nscript:\n  - send: {{ {send} }}\nexpect:\n  \
+             - answers: {{ of: burst, status: 200, in_turn: false{rule} }}\n"
+        )
+    };
+    let two = "[{ name: a }, { name: b }]";
+    parse(&cell(two, "as: burst, count: 3", "")).unwrap();
+    let said =
+        "entry 1 of the expected answers: no order of the answers of `burst` breaks the turns";
+    for (workers, send, rule) in [
+        (two, "as: burst", ""),
+        (two, "as: burst, count: 2", ""),
+        (two, "as: burst, to: a, count: 3", ""),
+        (two, "as: burst, count: 3", ", one_worker: true"),
+        ("[{ name: a }]", "as: burst, count: 3", ""),
+    ] {
+        assert_eq!(refusal(&cell(workers, send, rule)), said);
+    }
 }
 
 #[test]
@@ -1167,14 +1206,14 @@ expect:
         );
         assert!(refused.contains(&said), "{later}: {refused}");
     }
-    let restarted = refusal(&text("  - restart: only"));
-    assert!(
-        restarted.contains(
-            "step 3 of the script: `restart` reads the worker's count and ends it, and the held \
+    for word in ["restart", "replace", "kill"] {
+        let refused = refusal(&text(&format!("  - {word}: only")));
+        let said = format!(
+            "step 3 of the script: `{word}` reads the worker's count and ends it, and the held \
              requests of step 1 may arrive at any time"
-        ),
-        "{restarted}"
-    );
+        );
+        assert!(refused.contains(&said), "{word}: {refused}");
+    }
     let counted = text("").replace("expect:\n", "expect:\n  - received: { only: 1 }\n");
     let refused = refusal(&counted);
     assert!(
@@ -1389,6 +1428,50 @@ fn a_cell_under_a_leading_controller_with_named_gateways_is_accepted() {
         // A null run word is told apart from a word the harness cannot run.
         (top("gateways: ~"), "`gateways` is null"),
         (top("controller:"), "`controller` is null"),
+        (top("not_under: null"), "`not_under` is null"),
+        (top("not_under: []"), "`not_under` names no spec"),
+        (
+            top("not_under: [{}]"),
+            "entry 1 of `not_under`: `not_under` entry must name `file`",
+        ),
+        (
+            top("not_under: [{ why: Only a reason. }]"),
+            "entry 1 of `not_under`: `not_under` entry must name `file`",
+        ),
+        (
+            top("not_under: [{ file: other.yaml, mode: controller }]"),
+            "entry 1 of `not_under`: cannot combine `file` with axis keys",
+        ),
+        (
+            top("not_under: [{ file: ../other.yaml }]"),
+            "entry 1 of `not_under`: `not_under.file` must be a plain file name",
+        ),
+        (
+            top("not_under: [{ file: sub/other.yaml }]"),
+            "entry 1 of `not_under`: `not_under.file` must be a plain file name",
+        ),
+        (
+            top("not_under: [{ file: cell.yaml }]"),
+            "entry 1 of `not_under`: `not_under.file` cannot name `cell.yaml`",
+        ),
+        (
+            top("not_under: [{ file: spec.yaml }]"),
+            "entry 1 of `not_under`: `not_under.file` cannot name `spec.yaml`",
+        ),
+        (
+            top("not_under: [{ file: dup.yaml }, { file: dup.yaml }]"),
+            "entry 2 of `not_under`: `dup.yaml` is listed twice in `not_under`",
+        ),
+        (
+            top("not_under: [{ file: other.yaml, why: \"   \" }]"),
+            "entry 1 of `not_under`: `why` says nothing",
+        ),
+        (
+            edited(REPORT_READ, "")
+                .replacen("- wait: { ms: 5 }", "- spec: { file: spec-2.yaml }", 1)
+                .replacen("workers:", "not_under: [{ file: other.yaml }]\nworkers:", 1),
+            "`not_under` cannot be combined with `spec` steps",
+        ),
     ];
     for (text, says) in refused {
         let refused = refusal(&text);
@@ -1479,7 +1562,7 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
         ),
         (
             top("not_under: [{ mode: controller, why: A reason. }]"),
-            "`not_under`",
+            "entry 1 of `not_under`: `not_under` with axis keys",
         ),
         (worker("wire: grpc"), "workers of two wires"),
         (
@@ -1504,10 +1587,9 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
         ),
         (step("pause: idle"), "step 3 of the script: `pause`"),
         (step("resume: idle"), "step 3 of the script: `resume`"),
-        (step("kill: idle"), "step 3 of the script: `kill`"),
         (
             step("kill: { process: idle, at: before-renewal }"),
-            "step 3 of the script: `kill`",
+            "step 3 of the script: `kill` at a lease point",
         ),
         (
             step("health: { worker: idle, serving: false }"),
@@ -1619,7 +1701,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             "entry 2 of the expected answers: `received.fleet`",
         ),
         // Written as `null`, a key is still written.
-        (top("not_under: null"), "`not_under`"),
         (worker("role: ~"), "the worker `idle`: `workers[].role`"),
         (worker("ranks: ~"), "the worker `idle`: `workers[].ranks`"),
         (
@@ -1680,7 +1761,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
     for word in [
         "pause",
         "resume",
-        "kill",
         "health",
         "reports",
         "load",
@@ -1756,6 +1836,51 @@ fn reserved_count_keys_never_name_workers_even_when_null() {
                 "{counts}"
             );
         }
+    }
+}
+
+#[test]
+fn a_cell_file_reads_mutants_and_refuses_misused_ones() {
+    let with_mutants = format!(
+        "{CELL}\nmutants:\n  - name: pick-round-robin\n    spec:\n      profiles:\n        default:\n          score: null\n          pick: round-robin\n"
+    );
+    let cell = parse(&with_mutants).unwrap();
+    assert_eq!(cell.mutants().len(), 1);
+    assert_eq!(cell.mutants()[0].name, "pick-round-robin");
+    assert_eq!(
+        cell.mutants()[0].spec["profiles"]["default"]["pick"],
+        json!("round-robin")
+    );
+    assert!(cell.mutants()[0].spec["profiles"]["default"]["score"].is_null());
+
+    let cases = [
+        ("mutants: null", "`mutants` is null"),
+        ("mutants: []", "`mutants` names no mutant"),
+        (
+            "mutants: [{ name: Bad_Name, spec: { pick: a } }]",
+            "the mutant name `Bad_Name` is not small letters, digits and dashes",
+        ),
+        (
+            "mutants: [{ name: same, spec: { a: 1 } }, { name: same, spec: { a: 2 } }]",
+            "two mutants are named `same`",
+        ),
+        (
+            "mutants: [{ name: empty, spec: {} }]",
+            "the mutant `empty`: `spec` changes nothing",
+        ),
+        (
+            "mutants: [{ name: dup, spec: { pick: a, pick: b } }]",
+            "the key `pick` is written twice",
+        ),
+        (
+            "mutants: [{ name: extra, spec: { a: 1 }, bogus: true }]",
+            "unknown field `bogus`",
+        ),
+        ("mutants: [{ name: no-spec }]", "missing field `spec`"),
+    ];
+    for (tail, expected) in cases {
+        let got = refusal(&format!("{CELL}\n{tail}\n"));
+        assert!(got.contains(expected), "{tail}: {got}");
     }
 }
 
@@ -2149,7 +2274,7 @@ expect:
 #[test]
 fn membership_steps_and_joins_check_worker_lifecycle_and_mode() {
     let valid = "
-shows: A cell with join, restart and leave.
+shows: A cell with join, kill, restart, replace and leave.
 workers:
   - name: a
     joins: at-start
@@ -2159,16 +2284,62 @@ script:
   - send: { as: first }
   - join: b
   - send: { as: second, to: b, body: { prompt: \"${b}\" } }
+  - kill: b
   - restart: b
+  - state_load: { worker: b, load: { num_waiting_reqs: 1 } }
+  - kill: b
+  - replace: b
+  - send: { as: after_replace, to: b }
+  - kill: a
   - leave: a
   - send: { as: third }
 expect:
   - answers: { of: first, status: 200 }
   - answers: { of: second, status: 200 }
+  - answers: { of: after_replace, status: 200 }
   - answers: { of: third, status: 200 }
   - received: { a: 1, b: 1 }
 ";
     parse(valid).unwrap();
+
+    // Membership steps are accepted over gRPC and under a remote controller.
+    let valid_controller = "
+shows: Membership under controller.
+controller: { replicas: [lead] }
+workers:
+  - name: a
+  - name: b
+    joins: later
+script:
+  - join: b
+  - replace: a
+  - kill: b
+  - leave: b
+  - send: { as: s }
+expect:
+  - answers: { of: s, status: 200 }
+";
+    parse(valid_controller).unwrap();
+
+    let valid_grpc = "
+shows: Membership over gRPC.
+workers:
+  - name: a
+    wire: grpc
+  - name: b
+    wire: grpc
+    joins: later
+script:
+  - join: b
+  - replace: a
+  - kill: a
+  - restart: a
+  - leave: b
+  - send: { as: s }
+expect:
+  - answers: { of: s, status: 200 }
+";
+    parse(valid_grpc).unwrap();
 
     let cases = [
         (
@@ -2232,28 +2403,48 @@ expect:
             "step 2 of the script: the worker `b` has left",
         ),
         (
-            "shows: Later under controller.\ncontroller: { replicas: [lead] }\nworkers: [{ name: a }, { name: b, joins: later }]\nscript: [{ join: b }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
-            "`workers[].joins: later` under `controller` is not supported yet",
+            "shows: Kill twice.\nworkers: [{ name: a }]\nscript: [{ kill: a }, { kill: a }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
+            "step 2 of the script: the worker `a` is already stopped",
         ),
         (
-            "shows: Leave under controller.\ncontroller: { replicas: [lead] }\nworkers: [{ name: a }, { name: b }]\nscript: [{ leave: b }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
-            "step 1 of the script: `leave` under `controller` is not supported yet",
+            "shows: Kill before join.\nworkers: [{ name: a }, { name: b, joins: later }]\nscript: [{ kill: b }, { join: b }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
+            "step 1 of the script: the worker `b` has not joined yet",
         ),
         (
-            "shows: Restart under controller.\ncontroller: { replicas: [lead] }\nworkers: [{ name: a }]\nscript: [{ restart: a }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
-            "step 1 of the script: `restart` under `controller` is not supported yet",
+            "shows: Kill gateway.\nworkers: [{ name: a }]\nscript: [{ kill: gateway }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
+            "step 1 of the script: `kill` of a gateway is not supported yet",
         ),
         (
-            "shows: Later over gRPC.\nworkers: [{ name: a, wire: grpc }, { name: b, wire: grpc, joins: later }]\nscript: [{ join: b }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
-            "`workers[].joins: later` over gRPC is not supported yet",
+            "shows: Kill controller.\ncontroller: { replicas: [lead] }\nworkers: [{ name: a }]\nscript: [{ kill: lead }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
+            "step 1 of the script: `kill` of a controller replica is not supported yet",
         ),
         (
-            "shows: Leave over gRPC.\nworkers: [{ name: a, wire: grpc }, { name: b, wire: grpc }]\nscript: [{ leave: b }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
-            "step 1 of the script: `leave` over gRPC is not supported yet",
+            "shows: Restart controller.\ncontroller: { replicas: [lead] }\nworkers: [{ name: a }]\nscript: [{ restart: lead }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
+            "step 1 of the script: `restart` of a controller replica is not supported yet",
         ),
         (
-            "shows: Restart over gRPC.\nworkers: [{ name: a, wire: grpc }]\nscript: [{ restart: a }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
-            "step 1 of the script: `restart` over gRPC is not supported yet",
+            "shows: Replace controller.\ncontroller: { replicas: [lead] }\nworkers: [{ name: a }]\nscript: [{ replace: lead }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
+            "step 1 of the script: `replace` of a controller replica is not supported yet",
+        ),
+        (
+            "shows: Replace gateway.\nworkers: [{ name: a }]\nscript: [{ replace: gateway }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
+            "step 1 of the script: `replace` of a gateway is not supported yet",
+        ),
+        (
+            "shows: Replace before join.\nworkers: [{ name: a }, { name: b, joins: later }]\nscript: [{ replace: b }, { join: b }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
+            "step 1 of the script: the worker `b` has not joined yet",
+        ),
+        (
+            "shows: Replace after leave.\nworkers: [{ name: a }, { name: b }]\nscript: [{ leave: b }, { replace: b }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
+            "step 2 of the script: the worker `b` has already left",
+        ),
+        (
+            "shows: State load after kill.\nworkers: [{ name: a }]\nscript: [{ kill: a }, { state_load: { worker: a, load: { num_waiting_reqs: 1 } } }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
+            "step 2 of the script: the worker `a` is not running",
+        ),
+        (
+            "shows: Direct send after kill.\nworkers: [{ name: a }]\nscript: [{ kill: a }, { send: { as: s, to: a } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
+            "step 2 of the script: the worker `a` is not running",
         ),
         (
             "shows: Null join.\nworkers: [{ name: a }]\nscript: [{ join: null }]\nexpect: [{ received: { a: 0 } }]",
@@ -2265,6 +2456,14 @@ expect:
         ),
         (
             "shows: Null restart.\nworkers: [{ name: a }]\nscript: [{ restart: null }]\nexpect: [{ received: { a: 0 } }]",
+            "a step is one of",
+        ),
+        (
+            "shows: Null replace.\nworkers: [{ name: a }]\nscript: [{ replace: null }]\nexpect: [{ received: { a: 0 } }]",
+            "a step is one of",
+        ),
+        (
+            "shows: Null kill.\nworkers: [{ name: a }]\nscript: [{ kill: null }]\nexpect: [{ received: { a: 0 } }]",
             "a step is one of",
         ),
     ];
@@ -2712,6 +2911,99 @@ fn a_cells_gateway_args_must_start_with_a_flag() {
             "`gateway.args` starts with `{first}`, not a flag: the gateway would read it as a value of the harness's last flag"
         );
         assert!(refused.contains(&expected), "{args}: {refused}");
+    }
+}
+
+#[test]
+fn not_under_accepts_neighbouring_spec_files() {
+    let text = edited(
+        "workers:",
+        "not_under:\n  - file: least-requests.yaml\n    why: Counts requests in flight rather than sessions.\n  - file: round-robin.yaml\nworkers:",
+    );
+    let cell = parse(&text).expect("`not_under` with a neighbouring spec file should parse");
+    let files: Vec<&str> = cell.not_under_files().collect();
+    assert_eq!(files, vec!["least-requests.yaml", "round-robin.yaml"]);
+    let entries = cell.not_under.flatten().expect("`not_under` entries");
+    assert_eq!(
+        entries[0].why.as_ref().and_then(Option::as_deref),
+        Some("Counts requests in flight rather than sessions.")
+    );
+    assert_eq!(entries[1].why, None);
+}
+
+#[test]
+fn not_under_specs_are_loaded_and_checked_against_spec_yaml() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("scorers/demo");
+    fs::create_dir_all(&dir).unwrap();
+    let cell_yaml = "
+shows: A scorer cell.
+not_under:
+  - file: neighbor.yaml
+    why: Uses a sibling scorer.
+workers: [{ name: a }]
+script: [{ send: { as: one } }]
+expect: [{ answers: { of: one, status: 200 } }]
+";
+    let primary = "apiVersion: smg.policy/v1\nprofiles: { default: { score: [fewest-sessions], pick: best } }\n";
+    let neighbor = "apiVersion: smg.policy/v1\nprofiles: { default: { score: [least-requests], pick: best } }\n";
+    fs::write(dir.join(CELL_FILE), cell_yaml).unwrap();
+    fs::write(dir.join(SPEC_FILE), primary).unwrap();
+    fs::write(dir.join("neighbor.yaml"), neighbor).unwrap();
+
+    let mut loaded = load(root.path(), &dir).unwrap();
+    assert_eq!(loaded.specs["neighbor.yaml"], neighbor.as_bytes());
+    assert!(loaded.files().contains(&dir.join("neighbor.yaml")));
+    loaded.check().unwrap();
+
+    // Missing from loaded specs is refused by `Loaded::check`.
+    loaded.specs.remove("neighbor.yaml");
+    let err = format!("{:#}", loaded.check().unwrap_err());
+    assert!(err.contains("loaded no spec file `neighbor.yaml`"), "{err}");
+
+    // Identical to spec.yaml (even with extra comment) is refused at load.
+    fs::write(dir.join("neighbor.yaml"), format!("# comment\n{primary}")).unwrap();
+    let err = format!("{:#}", load(root.path(), &dir).unwrap_err());
+    assert!(err.contains("matches `spec.yaml`"), "{err}");
+
+    // Malformed YAML is refused at load.
+    fs::write(
+        dir.join("neighbor.yaml"),
+        "apiVersion: !bad smg.policy/v1\n",
+    )
+    .unwrap();
+    let err = format!("{:#}", load(root.path(), &dir).unwrap_err());
+    assert!(err.contains("not a valid YAML spec"), "{err}");
+
+    // Missing file on disk is refused at load.
+    fs::remove_file(dir.join("neighbor.yaml")).unwrap();
+    let err = format!("{:#}", load(root.path(), &dir).unwrap_err());
+    assert!(err.contains("neighbor.yaml"), "{err}");
+}
+
+#[test]
+fn not_under_refuses_null_axis_and_why_keys() {
+    let top = |line: &str| edited("workers:", &format!("{line}\nworkers:"));
+    for (text, want) in [
+        (
+            top("not_under: [{ file: other.yaml, mode: ~ }]"),
+            "entry 1 of `not_under`: cannot combine `file` with axis keys",
+        ),
+        (
+            top("not_under: [{ mode: ~ }]"),
+            "entry 1 of `not_under`: `not_under` with axis keys is not supported yet",
+        ),
+        (
+            top("not_under: [{ file: other.yaml, why: ~ }]"),
+            "entry 1 of `not_under`: `why` is null",
+        ),
+        (
+            top("not_under: [{ file: ~ }]"),
+            "entry 1 of `not_under`: `file` is null",
+        ),
+    ] {
+        let got = refusal(&text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
     }
 }
 

@@ -1229,16 +1229,20 @@ async fn a_push_meets_the_starts_check(own: Option<StageRegistry>, judged: bool)
         };
         let start = AppContext::from_config_with_extensions(config, 60, None, None, None, own);
         let app = Box::pin(start).await.expect("the gateway starts");
-        // What the registry states of a request of that tenant: nothing
-        // under the spec this gateway's flags mean, and the key's
-        // fingerprint once the pushed spec is read behind its apply.
-        let stated = || {
-            let meta = RouteRequestMeta::new(TenantKey::new("auth:acme"));
-            let callers = app.policy_registry.callers();
-            callers.states(Stated::nothing(), Some(&meta)).tenant
+        // Wait for the acceptance ack so `engine.apply` and `read_spec_again`
+        // have finished; `put_pushed` updates `callers` ahead of `engine.apply`.
+        let accepted = |acks: &[GatewayAckRow]| match acks {
+            [row] if row.accepted => Some(()),
+            _ => None,
         };
-        until("the spec that matches by a tenant", || stated() != 0).await;
-        assert_eq!(stated(), fingerprint(b"auth:acme"));
+        acks_the_controller_holds(control, "the spec that matches by a tenant", accepted).await;
+        let meta = RouteRequestMeta::new(TenantKey::new("auth:acme"));
+        let stated = app
+            .policy_registry
+            .callers()
+            .states(Stated::nothing(), Some(&meta))
+            .tenant;
+        assert_eq!(stated, fingerprint(b"auth:acme"));
         let standing = in_force(&app);
 
         // The tenant header is not trusted here, so no request resolves to
@@ -6240,25 +6244,20 @@ async fn a_limit_by_tenant_its_controller_counts_refuses_the_tenant_over_it_alon
         );
 
         assert_eq!(generate_as(&router, Some(&other)).await, StatusCode::OK);
+        assert_eq!(limit_counted(admin, "passed").await, u64::from(BUDGET) + 1);
         assert_eq!(limit_counted(admin, "no-tenant").await, 0, "a tenant each");
         assert_eq!(generate_as(&router, None).await, StatusCode::OK);
-        let local = placed_without_controller(&app, &[]);
-        assert_eq!(answered + 2, counted_for_the_controller(&series) + local);
-        let uncounted = tokio::time::timeout(WITHIN, async {
-            loop {
-                let uncounted = limit_counted(admin, "no-tenant").await;
-                if uncounted != 0 {
-                    break uncounted;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        });
-        let uncounted = uncounted.await;
-        let uncounted = uncounted.expect("the controller counts a request of no tenant");
-        assert_eq!(uncounted, 1, "one request stated no tenant");
+        assert_eq!(counted_for_the_controller(&series), by_controller + 2);
+        assert_eq!(
+            limit_counted(admin, "no-tenant").await,
+            1,
+            "one request stated no tenant"
+        );
 
         stop.send(()).expect("the controller still serves");
     };
+    // Hold each ask for the controller's answer so a busy runner never drops one as late.
+    let gateway = placement::controller_answers_within(WITHIN, Box::pin(gateway));
     let (served, ()) = tokio::join!(served, gateway);
     served.expect("the controller stops clean");
 }

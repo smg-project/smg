@@ -70,14 +70,14 @@ use super::{
     demands::{DemandFacts, Demands, LeastStated, UnmetDemand},
     framework::{Engine, Scratch},
     view::{
-        Candidate, Engines, FixedFacts, Health, LoadRow, OverloadRegime, PoolFacts, Role,
-        WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
+        Candidate, DecodeKv, Engines, FixedFacts, Health, LoadRow, OverloadRegime, Phase,
+        PoolFacts, Role, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
     },
 };
 use crate::{
     document::spec::AppliedSpec,
     load::{load_report::sampled_row, signal_values, ReportSignals, SignalCells, SignalColumn},
-    policies::round_robin::RoundRobin,
+    policies::{least_load::reserve_decode_waits, round_robin::RoundRobin},
 };
 
 /// A worker's id in the engine's own state (a load stage's credit of
@@ -260,6 +260,20 @@ thread_local! {
 }
 
 impl<'a> Live<'a> {
+    /// Lend the worker column for the decode side of a PD placement.
+    pub(crate) fn decode_kv(&self, engine: &Engine, rows: usize) -> Option<DecodeKv<'a>> {
+        if !engine.needs_for_phase(Phase::Decode).loads {
+            return None;
+        }
+        reserve_decode_waits(rows);
+        let loads = self.loads?;
+        let pages = loads.decode_pages();
+        (!pages.is_empty()).then(|| DecodeKv {
+            pages,
+            covered: loads.all_decodes_measured(),
+        })
+    }
+
     /// These reads with each row's overload bit taken from `verdicts` for
     /// the workers of `role` they judge.
     #[must_use]
@@ -713,7 +727,15 @@ fn report_into(
     clock: &DecisionClock,
     row: &mut Candidate,
 ) -> bool {
-    let Some((report, sampled_at)) = loads.report_or_kept(worker.url()) else {
+    let (report, sampled_at) = if row.role == Role::Decode {
+        let Some((report, at, slot)) = loads.decode_report(worker) else {
+            return false;
+        };
+        row.decode_slot = slot;
+        (report, at)
+    } else if let Some(report) = loads.report_or_kept(worker.url()) {
+        report
+    } else {
         return false;
     };
     let (load, sampled_at_micros) = stated_report(report, sampled_at, row.role, clock);
@@ -1318,6 +1340,22 @@ impl PoolRecords {
         self.places.of_id(id)
     }
 
+    /// Prebuilt id-to-row index for this list, or `None` where two rows carry one id.
+    pub(crate) fn places_by_id(&self) -> Option<&FxHashMap<WorkerId, u32>> {
+        self.places.by_id()
+    }
+
+    /// The row of a held worker in this list: `position` while that slot carries `id`,
+    /// else the first row carrying `id`, in O(1) via the list's id map. Returns `None`
+    /// only when no row of the list carries `id`.
+    #[inline]
+    pub(crate) fn held_place(&self, id: WorkerId, position: u32) -> Option<u32> {
+        if self.ids.get(position as usize) == Some(&id) {
+            return Some(position);
+        }
+        self.places.first_of_id(id)
+    }
+
     /// The list's ids in rising order, each with the place
     /// [`Self::place_of`] answers. A reader that holds ids in rising
     /// order joins the two in one pass. Empty where two rows of the list
@@ -1622,6 +1660,12 @@ impl PoolRecords {
         self.conversions.load(Ordering::Relaxed)
     }
 
+    /// Hold the conversion claim while another decision writes the pool.
+    #[cfg(all(test, feature = "in-process"))]
+    pub(crate) fn hold_conversion(&self) -> impl Drop + '_ {
+        self.converting.lock()
+    }
+
     /// The pool's facts beside its records: `reported` is whether every
     /// record written carries a report. They lend the list's own word where
     /// `live` holds it ([`Live::turning`]), written here, where the facts
@@ -1638,6 +1682,7 @@ impl PoolRecords {
             reported,
             engines: Engines::new(self.number, &self.engine_rows, &self.engine_ends),
             word: live.word,
+            places: self.places.by_id(),
         }
     }
 
@@ -2484,6 +2529,18 @@ impl<'a> Singly<'a> {
         }
     }
 
+    /// Writes `fixed` into `row` at most once per decision `mark`.
+    #[inline(always)]
+    fn write_once(&self, fixed: &Candidate, row: &mut Candidate, written: &mut [u32], mark: u32) {
+        if let Some(slot) = written.get_mut(fixed.position as usize) {
+            if *slot == mark {
+                return;
+            }
+            *slot = mark;
+        }
+        self.write(fixed, row);
+    }
+
     /// [`Self::write`] where the caller has asked whether the decision's
     /// records rest, `REST`: a pair's draws ask once a decision
     /// ([`PoolRecords::decide_pair_drawn`]). A record at rest reads no
@@ -2625,12 +2682,39 @@ impl KeptRows {
 struct Buffers {
     /// The rows a draw asks about, written one by one.
     rows: Vec<Candidate>,
+    /// Per-row generation marks for canary and shadowed draws so no worker is read twice.
+    written: Vec<u32>,
+    stamp: u32,
     /// Every row of the list the thread wrote whole last, kept between its
     /// decisions, and which rows they are.
     whole: Vec<Candidate>,
     stands: Standing,
     scratch: Scratch,
     targets: Targets,
+}
+
+impl Buffers {
+    /// Prepares `rows` and per-row generation marks for one draw over `len` workers.
+    #[inline(always)]
+    fn stamped(&mut self, len: usize) -> (&mut [Candidate], &mut [u32], u32, &mut Scratch) {
+        if self.rows.len() < len {
+            self.rows.resize(len, Candidate::default());
+        }
+        if self.written.len() < len {
+            self.written.resize(len, 0);
+        }
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.written.fill(0);
+            self.stamp = 1;
+        }
+        (
+            &mut self.rows[..len],
+            &mut self.written[..len],
+            self.stamp,
+            &mut self.scratch,
+        )
+    }
 }
 
 thread_local! {

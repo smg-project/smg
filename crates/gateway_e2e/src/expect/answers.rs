@@ -89,10 +89,27 @@ pub(super) fn answers(want: &Answers, got: &[Answer], seen: &Seen, findings: &mu
             by_worker()
         ));
     }
-    if let Some(answer) = want.in_turn.then(|| out_of_turn(got)).flatten() {
-        findings.push(format!(
-            "`{of}`: the workers did not serve in turn from answer {answer}"
-        ));
+    match want.in_turn.flatten() {
+        Some(true) => {
+            if let Some(answer) = out_of_turn(got) {
+                findings.push(format!(
+                    "`{of}`: the workers did not serve in turn from answer {answer}"
+                ));
+            }
+        }
+        Some(false) => {
+            if let Some(missing) = got.iter().position(|answer| answer.worker.is_none()) {
+                findings.push(format!(
+                    "`{of}`: answer {} names no worker, so the turn order cannot be read",
+                    missing + 1
+                ));
+            } else if out_of_turn(got).is_none() {
+                findings.push(format!(
+                    "`{of}`: the workers served in turn, where the cell expects the turns broken"
+                ));
+            }
+        }
+        None => {}
     }
     if let Some(bound) = &want.took_ms {
         findings.extend(broken(
