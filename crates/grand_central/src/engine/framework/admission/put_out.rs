@@ -998,7 +998,8 @@ impl LoadLimits {
     ) -> bool {
         let word = load.over.load(SeqCst) & self.queue_rules;
         let turn = load.restating.load(SeqCst);
-        if word & super::UNCOUNTED != 0 || lacks && has_room(word, level) || turn & 1 != 0 {
+        let counted = word & (super::UNCOUNTED | super::UNREAD) == 0;
+        if !counted || lacks && has_room(word, level) || turn & 1 != 0 {
             return false;
         }
         // Read `sent_on` and `live_guards` after `turn` so a guard release that
