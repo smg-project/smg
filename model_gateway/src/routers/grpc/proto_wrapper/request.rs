@@ -67,7 +67,7 @@ pub enum AnswerConstraint {
 }
 
 impl ProtoGenerateRequest {
-    /// TRT-LLM stores stop IDs directly. Other wires need existing sampling params.
+    /// TRT-LLM stores stop IDs directly. Other wires skip requests without sampling params.
     pub fn extend_stop_token_ids(&mut self, ids: &[u32]) {
         match self {
             Self::Sglang(req) => {
@@ -712,7 +712,8 @@ impl ProtoGenerateRequest {
     }
 
     /// Set a tag only if the constraint is absent (e.g. after [`Self::clear_structural_tag`]
-    /// on retry) or already a tag. Wires using sampling params need those params to be present.
+    /// on retry) or already a tag. Wires using sampling params leave a request without them
+    /// unchanged.
     pub fn restore_structural_tag(&mut self, tag: String) {
         match self {
             Self::Sglang(req) => {
@@ -801,7 +802,7 @@ impl ProtoGenerateRequest {
 
     /// Retries can switch between [`AnswerConstraint`] forms or fill an empty constraint.
     /// Preserve other constraints such as regexes and grammars. Wires that store constraints
-    /// in sampling params need those params to be present.
+    /// in sampling params leave a request without them unchanged.
     pub fn restore_answer_constraint(&mut self, constraint: AnswerConstraint) {
         match self {
             Self::Sglang(req) => {

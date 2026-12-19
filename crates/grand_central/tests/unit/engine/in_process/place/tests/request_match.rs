@@ -17,6 +17,7 @@ mod rings;
 mod second_ring;
 mod sessions;
 mod shadows;
+mod short_paths;
 mod targets;
 
 /// Without request fields, `short` could pick early. This spec requires building each request.
