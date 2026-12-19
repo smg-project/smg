@@ -1,37 +1,28 @@
 //! A bound on the client connections an HTTP listener holds open at once.
 //!
-//! The listener accepts without bound: a connection flood, or clients piling
-//! up behind a slow upstream, is bounded by the process's file descriptors
-//! and memory, not by anything configured. The request-level bounds
-//! (admission, the request timeout) see a connection only once it carries a
-//! request, and the connection timeouts (`connection_timeouts`) end the
-//! connections that carry none, each after its own delay. This module adds
-//! the bound every other gateway has (a `maxconn`, a connection-limit
-//! filter): at most `max_connections` client connections open at once,
-//! counted from accept to close, with idle keep-alive connections,
-//! connections inside a TLS handshake and upgraded connections (a
-//! WebSocket) all counted.
+//! Without it the listener accepts without bound, limited only by file descriptors and memory.
+//! The request-level bounds (admission, the request timeout) see a connection once it carries a
+//! request, and `connection_timeouts` ends connections that carry none. This module adds a
+//! `maxconn`: at most `max_connections` client connections open at once, counted from accept to
+//! close, including idle keep-alive, TLS-handshake and upgraded (WebSocket) connections.
 //!
-//! A connection beyond the bound is closed at once, in the acceptor, with
-//! nothing read or written on it and before any TLS handshake: the cheapest
-//! refusal there is, which is the point under a flood. The client sees its
-//! connection end without a response (an end of stream, or a reset when it
-//! had already sent its request), as it does when a listener's backlog
-//! overflows, and should retry with backoff. Each refusal is counted in
-//! `smg_http_connections_rejected_total`; the log carries one WARN per
-//! minute while refusals happen, with the running count, so an episode shows
-//! in the logs as well as on the counter. Readiness is unaffected: the bound
-//! protects the process, which is not the orchestrator's cue to restart it.
-//! Probes that reach the gateway through the bounded listener are subject to
-//! the bound like every other connection; the dedicated probe listener
-//! (`--health-check-port`) serves them outside it. The data listener's bound
-//! (`--max-connections`) and the admin listener's (`--admin-max-connections`)
-//! are two acceptors over their own permits: the counter is one for both by
-//! design, and the WARN and the refusal name the listener.
+//! - A connection beyond the bound is closed at once in the acceptor, before any TLS handshake,
+//!   with nothing read or written: the cheapest refusal, which is the point under a flood. The
+//!   client sees its connection end without a response (end of stream, or a reset if its request
+//!   was already sent), as when a listener's backlog overflows, and should retry with backoff.
+//! - Each refusal is counted in `smg_http_connections_rejected_total`; the log carries one WARN
+//!   per minute while refusals happen, with the running count.
+//! - Readiness is unaffected: the bound protects the process, which is not the orchestrator's
+//!   cue to restart it.
+//! - Probes that reach the gateway through the bounded listener are subject to the bound; the
+//!   dedicated probe listener (`--health-check-port`) serves them outside it.
+//! - The data listener's bound (`--max-connections`) and the admin listener's
+//!   (`--admin-max-connections`) are two acceptors over their own permits; the counter is one
+//!   for both by design, and the WARN and the refusal name the listener.
 //!
-//! The permit is held by the connection's stream, so it is released when the
-//! connection closes, however it closes: by the client, by a connection
-//! timeout, by the graceful drain, or at the end of an upgraded stream.
+//! The connection's stream holds the permit, so it is released when the connection closes,
+//! however it closes: by the client, a connection timeout, the graceful drain, or the end of an
+//! upgraded stream.
 
 use std::{
     fmt,
@@ -55,9 +46,8 @@ use tracing::{debug, warn};
 
 use crate::observability::{log_throttle::LogThrottle, metrics::Metrics};
 
-/// The listener a bound belongs to, for the words of its refusals: the
-/// counter `smg_http_connections_rejected_total` is one for both by design,
-/// so the log and the closed connection's error say which listener refused.
+/// The listener a bound belongs to: the log and the closed connection's error name it, since
+/// `smg_http_connections_rejected_total` is one counter shared by the listeners.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BoundedListener {
     /// The data listener, bounded by `--max-connections`.
@@ -106,15 +96,13 @@ struct Bound {
 /// once, then at most one per interval, with the running count.
 const WARN_INTERVAL: Duration = Duration::from_secs(60);
 
-/// The bound and what became of the connections it saw, readable in
-/// process: how many are open under it now, how many it refused. The
-/// counter `smg_http_connections_rejected_total` carries the refusals.
+/// The bound and what became of the connections it saw, readable in process: how many are open
+/// under it now, how many it refused.
 pub struct ConnectionLimitStats {
     bound: Option<Bound>,
     rejected: AtomicU64,
-    /// One WARN per [`WARN_INTERVAL`] while refusals go on, the shared
-    /// throttle the routing refusals use too; the refusals between two
-    /// lines are counted and reported as `suppressed` on the next one.
+    /// One WARN per [`WARN_INTERVAL`] while refusals go on (the throttle the routing refusals
+    /// share); refusals between two lines are reported as `suppressed` on the next one.
     warn_log: LogThrottle,
 }
 
@@ -209,11 +197,9 @@ impl ConnectionLimitStats {
     }
 }
 
-/// An acceptor that bounds the connections open through the inner acceptor
-/// (the timeout-bounded plain-HTTP or TLS acceptor): a connection within the
-/// bound carries its permit in its stream, a [`LimitedConnection`]; one
-/// beyond it is closed at once, before the inner acceptor sees it, so a
-/// refused TLS connection costs no handshake.
+/// An acceptor that bounds the connections open through the inner acceptor (the timeout-bounded
+/// plain-HTTP or TLS acceptor): a connection within the bound carries its permit in its stream,
+/// a [`LimitedConnection`]; one beyond it is closed before the inner acceptor sees it.
 #[derive(Clone, Debug)]
 pub struct ConnectionLimitAcceptor<A> {
     inner: A,
@@ -274,8 +260,7 @@ where
     }
 }
 
-/// A connection within the bound, holding its permit for as long as its
-/// stream lives: through keep-alive, through an upgrade, until the close.
+/// A connection within the bound; its stream holds the permit until the close.
 #[derive(Debug)]
 pub struct LimitedConnection<I> {
     inner: I,

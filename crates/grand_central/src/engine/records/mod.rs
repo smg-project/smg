@@ -65,7 +65,7 @@ pub(crate) use self::{
 };
 use self::{kinds::Kinds, places::Places};
 #[cfg(feature = "in-process")]
-use super::decision::PairSide;
+use super::decision::{PairSide, Targets};
 use super::{
     demands::{DemandFacts, Demands, LeastStated, UnmetDemand},
     framework::{Engine, Scratch},
@@ -1318,6 +1318,22 @@ impl PoolRecords {
         self.places.of_id(id)
     }
 
+    /// Prebuilt id-to-row index for this list, or `None` where two rows carry one id.
+    pub(crate) fn places_by_id(&self) -> Option<&FxHashMap<WorkerId, u32>> {
+        self.places.by_id()
+    }
+
+    /// The row of a held worker in this list: `position` while that slot carries `id`,
+    /// else the first row carrying `id`, in O(1) via the list's id map. Returns `None`
+    /// only when no row of the list carries `id`.
+    #[inline]
+    pub(crate) fn held_place(&self, id: WorkerId, position: u32) -> Option<u32> {
+        if self.ids.get(position as usize) == Some(&id) {
+            return Some(position);
+        }
+        self.places.first_of_id(id)
+    }
+
     /// The list's ids in rising order, each with the place
     /// [`Self::place_of`] answers. A reader that holds ids in rising
     /// order joins the two in one pass. Empty where two rows of the list
@@ -1638,6 +1654,7 @@ impl PoolRecords {
             reported,
             engines: Engines::new(self.number, &self.engine_rows, &self.engine_ends),
             word: live.word,
+            places: self.places.by_id(),
         }
     }
 
@@ -2377,10 +2394,12 @@ impl LookUps {
 /// read of one worker.
 ///
 /// It holds the list's rows for the decision where they are of the
-/// decision's snapshot ([`Reported`]), read once. Where the list holds
-/// none, each record is written by a look-up of its worker's report, and
-/// the list's records pay those toward the list's conversion at a draw's
-/// end ([`PoolRecords::paid`]).
+/// decision's snapshot ([`Reported`]), read once. Under a snapshot where
+/// the list holds none, each record is written by a look-up of its
+/// worker's report, and the list's records pay those toward the list's
+/// conversion at a draw's end ([`PoolRecords::paid`]); under no snapshot
+/// (`live.loads` is `None`), each record is written from its fixed half
+/// and what the object says, with no look-up and nothing paid.
 struct Singly<'a> {
     workers: &'a [Arc<dyn Worker>],
     live: &'a Live<'a>,
@@ -2389,7 +2408,8 @@ struct Singly<'a> {
     states: Option<&'a [Arc<WorkerRuntime>]>,
     /// The list's rows, where they are of the decision's snapshot.
     held: Option<Held>,
-    /// The records this decision wrote without the list's rows.
+    /// The records this decision wrote without the list's rows under the
+    /// decision's snapshot.
     looked_up: Cell<u32>,
 }
 
@@ -2456,20 +2476,22 @@ impl<'a> Singly<'a> {
         }
     }
 
-    /// How many records the decision wrote without the list's rows: what
-    /// the list's records pay toward the conversion of its reports
-    /// ([`LookUps`]).
+    /// How many records the decision wrote without the list's rows under
+    /// the decision's snapshot: what the list's records pay toward the
+    /// conversion of its reports ([`LookUps`]).
     fn looked_up(&self) -> u32 {
         self.looked_up.get()
     }
 
     /// Writes into `row` the record of the worker `fixed` is the fixed half
     /// of: from the list's rows of the decision's snapshot where it holds
-    /// them, else by a look-up of the worker's own report. What the object
-    /// says is read here either way, or written ready by a decision whose
-    /// records rest ([`Live::object_as`]) or whose list stands, which reads
-    /// the count from the worker's own state. Rest is asked here, once a
-    /// record; a caller that holds the answer uses [`Self::write_as`].
+    /// them, else by a look-up of the worker's own report under a snapshot,
+    /// or from `fixed` and what the object says under no snapshot
+    /// (`live.loads` is `None`), with no look-up and nothing paid. What the
+    /// object says is read here either way, or written ready by a decision
+    /// whose records rest ([`Live::object_as`]) or whose list stands, which
+    /// reads the count from the worker's own state. Rest is asked here,
+    /// once a record; a caller that holds the answer uses [`Self::write_as`].
     #[inline]
     fn write(&self, fixed: &Candidate, row: &mut Candidate) {
         if self.live.rest {
@@ -2477,6 +2499,18 @@ impl<'a> Singly<'a> {
         } else {
             self.write_as::<false>(fixed, row);
         }
+    }
+
+    /// Writes `fixed` into `row` at most once per decision `mark`.
+    #[inline(always)]
+    fn write_once(&self, fixed: &Candidate, row: &mut Candidate, written: &mut [u32], mark: u32) {
+        if let Some(slot) = written.get_mut(fixed.position as usize) {
+            if *slot == mark {
+                return;
+            }
+            *slot = mark;
+        }
+        self.write(fixed, row);
     }
 
     /// [`Self::write`] where the caller has asked whether the decision's
@@ -2504,6 +2538,10 @@ impl<'a> Singly<'a> {
             }
             None => {
                 *row = *fixed;
+                if self.live.loads.is_none() {
+                    self.live.object_as::<REST>(state, worker.as_ref(), row);
+                    return;
+                }
                 self.looked_up.set(self.looked_up.get() + 1);
                 match state {
                     Some(state) => self.live.write_counted(state, worker, row),
@@ -2616,11 +2654,39 @@ impl KeptRows {
 struct Buffers {
     /// The rows a draw asks about, written one by one.
     rows: Vec<Candidate>,
+    /// Per-row generation marks for canary and shadowed draws so no worker is read twice.
+    written: Vec<u32>,
+    stamp: u32,
     /// Every row of the list the thread wrote whole last, kept between its
     /// decisions, and which rows they are.
     whole: Vec<Candidate>,
     stands: Standing,
     scratch: Scratch,
+    targets: Targets,
+}
+
+impl Buffers {
+    /// Prepares `rows` and per-row generation marks for one draw over `len` workers.
+    #[inline(always)]
+    fn stamped(&mut self, len: usize) -> (&mut [Candidate], &mut [u32], u32, &mut Scratch) {
+        if self.rows.len() < len {
+            self.rows.resize(len, Candidate::default());
+        }
+        if self.written.len() < len {
+            self.written.resize(len, 0);
+        }
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.written.fill(0);
+            self.stamp = 1;
+        }
+        (
+            &mut self.rows[..len],
+            &mut self.written[..len],
+            self.stamp,
+            &mut self.scratch,
+        )
+    }
 }
 
 thread_local! {

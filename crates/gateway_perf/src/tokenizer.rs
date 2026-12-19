@@ -11,9 +11,9 @@
 //! and in title case. Anything else encodes to its bytes: no unknown token, every text
 //! decodes back to itself. Role markers are added special tokens.
 //!
-//! The numbers measured on it are relative (base against head on the same tokenizer).
-//! A real tokenizer directory can be passed instead (`--tokenizer <dir or hub id>`) when
-//! absolute per-request costs with a production template are the question.
+//! The numbers measured on it are relative (base against head on the same tokenizer). Pass a
+//! real tokenizer directory instead (`--tokenizer <dir or hub id>`) when absolute per-request
+//! costs with a production template are the question.
 
 use std::{
     collections::{BTreeSet, HashSet},
@@ -48,9 +48,8 @@ death week body word field experience really class already money free informatio
 cost market growth design test data model result process report rate level change read write \
 file code error check build run";
 
-/// Words of the request bodies around the prompts: the roles, the tool schemas and the
-/// tool results the load client builds, the JSON-schema answer format, the scripted
-/// answers, and the template's own words.
+/// Words around the prompts in the load client's request bodies: roles, tool schemas and
+/// results, the JSON-schema answer format, the scripted answers, the template's own words.
 pub const STRUCTURE_WORDS: &str = "
 system user assistant tool tools Tools developer content role function type object string integer
 array items properties required additionalProperties minimum maximum enum format description
@@ -65,9 +64,8 @@ model m1 text image_url input_text output_text
 pub const SPECIAL: [&str; 3] = ["<|start|>", "<|end|>", "<|pad|>"];
 /// The byte-level symbol of a space (the GPT-2 byte alphabet).
 pub const SPACE: &str = "Ġ";
-/// The word-splitting pattern of the common byte-level tokenizers: contractions, a
-/// letter run with one leading non-letter, single digits, punctuation runs, newlines,
-/// then spaces (the space before a word stays with the word).
+/// The word-splitting pattern of the common byte-level tokenizers: contractions, a letter
+/// run with one leading non-letter, single digits, punctuation runs, newlines, then spaces.
 pub const SPLIT_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 pub const CHAT_TEMPLATE: &str = concat!(
@@ -151,15 +149,14 @@ pub fn words_of(extra_words: &[String]) -> Vec<String> {
     words.into_iter().collect()
 }
 
-/// The vocabulary and the ordered merges: for every word, after a space (the
-/// common spelling inside a text) and bare (the first word of a text), the chain
-/// that joins its byte symbols left to right. A BPE applies the lowest-ranked pair
-/// present, so the order of the chains decides what wins where words overlap: every
-/// spaced spelling's chain before every bare one (a chain of a spaced word only
-/// ever meets its own prefixes), and longer words before shorter ones within each
-/// group, so a word's own chain outranks the chains of the shorter words inside it.
-/// Every spaced spelling is then one token; a bare word that contains a prefix of
-/// a longer listed word may take two, at the start of a text only.
+/// The vocabulary and the ordered merges: for every word, after a space (the common
+/// spelling inside a text) and bare (the first word of a text), the chain that joins its
+/// byte symbols left to right. A BPE applies the lowest-ranked pair present, so chain order
+/// decides what wins where words overlap: every spaced chain before every bare one (a spaced
+/// chain only ever meets its own prefixes), and longer words before shorter ones within each
+/// group, so a word's own chain outranks those of the shorter words inside it. Every spaced
+/// spelling is then one token; a bare word that contains a prefix of a longer listed word
+/// may take two, at the start of a text only.
 pub fn merges_for(words: &[String], alphabet: &[String]) -> (Vec<String>, Vec<(String, String)>) {
     let mut by_length: Vec<&String> = words.iter().collect();
     by_length.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));

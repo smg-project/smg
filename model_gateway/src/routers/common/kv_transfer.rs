@@ -28,29 +28,26 @@ pub(crate) const NIXL_PREFILL_KV_PARAMS: &str =
 /// PD KV-transfer behavior derived from prefill worker metadata.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum KvConnectorMode {
-    /// MooncakeConnector: mint a transfer_id, tag both sides, synthesize decode
-    /// params from worker metadata; legacy host/port injection when the
-    /// servicer predates kv_engine_id reporting (or DP runs without a pinned rank).
+    /// Mint a transfer_id, tag both sides, synthesize decode params from worker metadata;
+    /// legacy host/port injection when the servicer predates kv_engine_id reporting (or DP
+    /// runs without a pinned rank).
     Mooncake {
         host: String,
         port: u32,
         engine_id: Option<String>,
     },
-    /// NixlConnector: tag prefill with do_remote_decode, relay returned params to decode.
+    /// Tag prefill with `do_remote_decode`; relay the returned params to decode.
     Nixl,
-    /// MoRIIOConnector: mint a transfer_id, tag prefill with the decode peer
-    /// (see [`moriio_prefill_params`]), relay the validated handoff to decode,
-    /// or, dispatched concurrently, tag decode with the prefill peer (see
-    /// [`moriio_decode_params`]).
+    /// Mint a transfer_id, tag prefill with the decode peer ([`moriio_prefill_params`]), relay
+    /// the validated handoff to decode, or, dispatched concurrently, tag decode with the
+    /// prefill peer ([`moriio_decode_params`]).
     MoriIo,
-    /// A connector whose sides meet in a store the deployment shares (the
-    /// Mooncake store, the shared-storage, FlexKV and 3FS connectors; see
-    /// [`KvTransferProfile::Store`]): the decode engine reads the prefill's
-    /// blocks back by prefix hash, so the gateway mints nothing: neither side
-    /// is tagged; params the engine does return are relayed, for a store
-    /// that runs a handoff of its own.
+    /// A connector whose sides meet in a store the deployment shares (Mooncake store,
+    /// shared-storage, FlexKV, 3FS; see [`KvTransferProfile::Store`]): the decode engine reads
+    /// the prefill's blocks back by prefix hash, so the gateway mints nothing and tags neither
+    /// side. Params the engine does return are relayed, for a store with a handoff of its own.
     Store,
-    /// Unknown/absent connector: relay returned params opportunistically.
+    /// Unknown or absent connector: relay returned params opportunistically.
     Passthrough,
 }
 
@@ -94,18 +91,16 @@ pub(crate) fn kv_connector_mode(
 pub(crate) const MORIIO_HOST_LABEL: &str = "moriio_host";
 pub(crate) const MORIIO_HANDSHAKE_PORT_LABEL: &str = "moriio_handshake_port";
 pub(crate) const MORIIO_NOTIFY_PORT_LABEL: &str = "moriio_notify_port";
-/// How the two WRITE sides are sent: `sequential` (default) or `concurrent`.
-/// Honoured on the decode worker; an invalid value on either worker refuses
-/// the pair.
+/// How the two WRITE sides are sent: `sequential` (default) or `concurrent`, honoured on the
+/// decode worker; an invalid value on either worker refuses the pair.
 pub(crate) const MORIIO_WRITE_DISPATCH_LABEL: &str = "moriio_write_dispatch";
 /// vLLM `MoRIIOConstants.DEFAULT_HANDSHAKE_PORT` / `DEFAULT_NOTIFY_PORT`.
 const MORIIO_DEFAULT_HANDSHAKE_PORT: u16 = 6301;
 const MORIIO_DEFAULT_NOTIFY_PORT: u16 = 61005;
 
-/// Request-id markers the MoRI-IO connector parses a peer address from. The
-/// connector prefers them over explicit peer fields, and vLLM takes the
-/// request id from `X-Request-Id` or else the body's `request_id`, so a
-/// client-chosen id carrying them would redirect the transfer.
+/// Request-id markers the MoRI-IO connector parses a peer address from, in preference to
+/// explicit peer fields. vLLM takes the request id from `X-Request-Id` or else the body's
+/// `request_id`, so a client-chosen id carrying them would redirect the transfer.
 const MORIIO_REQUEST_ID_MARKERS: [&str; 2] = ["___prefill_addr_", "___decode_addr_"];
 
 pub(crate) fn carries_moriio_peer_markers(request_id: &str) -> bool {
@@ -144,9 +139,9 @@ pub(crate) fn is_moriio_worker(worker: &dyn Worker) -> bool {
     worker.metadata().spec.kv_connector.as_deref() == Some(MORIIO_CONNECTOR)
 }
 
-/// Read a MoRIIOConnector worker's endpoint. The transfer mode has no safe
-/// default: a READ engine paired with WRITE params returns garbage or hangs.
-/// The host defaults to the worker URL's host and the ports to vLLM's.
+/// Read a MoRI-IO worker's endpoint. The transfer mode has no safe default: a READ engine
+/// paired with WRITE params returns garbage or hangs. The host defaults to the worker URL's
+/// host and the ports to vLLM's.
 pub(crate) fn moriio_endpoint(worker: &dyn Worker) -> Result<MoriIoEndpoint, String> {
     let spec = &worker.metadata().spec;
     // The address as the refusals name it: a userinfo in it masked.
@@ -311,12 +306,10 @@ pub(crate) fn moriio_decode_params(
     params.to_string()
 }
 
-/// Why a WRITE producer, told to push to `decode`, would not reach the
-/// decode engine. A loopback or unspecified host reaches only the producer's
-/// own machine, and a side channel equal to the prefill's makes the producer
-/// its own peer. Under concurrent dispatch the decode engine also dials the
-/// prefill's side channel as named here, so the same holds the other way
-/// round.
+/// Why a WRITE producer, told to push to `decode`, would not reach the decode engine. A
+/// loopback or unspecified host reaches only the producer's own machine, and a side channel
+/// equal to the prefill's makes the producer its own peer. Under concurrent dispatch the decode
+/// engine also dials the prefill's side channel as named here, so the same holds the other way.
 pub(crate) fn moriio_write_target_error(
     prefill: &MoriIoEndpoint,
     decode: &MoriIoEndpoint,
@@ -362,11 +355,10 @@ pub(crate) fn moriio_write_target_error(
     None
 }
 
-/// Check the prefill engine's MoRI-IO handoff before the decode side goes
-/// out, or before a concurrent decode side's response is forwarded. A MoRI-IO
-/// decode engine without it computes over KV that never arrives (READ) or
-/// waits for a push that never comes (WRITE), so a missing, foreign or
-/// malformed handoff must fail the request instead. `dp_rank` is the
+/// Check the prefill engine's MoRI-IO handoff before the decode side goes out, or before a
+/// concurrent decode side's response is forwarded. Without a valid one the decode engine
+/// computes over KV that never arrives (READ) or waits for a push that never comes (WRITE), so
+/// a missing, foreign or malformed handoff must fail the request. `dp_rank` is the
 /// data-parallel rank both sides were pinned to, if any.
 pub(crate) fn validate_moriio_handoff(
     handoff: &RawValue,
@@ -482,10 +474,8 @@ fn handoff_port(value: &Value) -> Option<u16> {
     port.filter(|port| *port != 0)
 }
 
-/// Why a valid handoff from `prefill` does not match the side channel a
-/// concurrent decode side was sent to notify: that decode engine then waits for
-/// a push that never comes. The engine reports its configured base ports,
-/// as a string or a number.
+/// Why a valid handoff from `prefill` does not match the side channel a concurrent decode
+/// side was sent to notify: that decode engine then waits for a push that never comes.
 pub(crate) fn moriio_side_channel_error(
     handoff: &RawValue,
     prefill: &MoriIoEndpoint,
@@ -550,12 +540,10 @@ pub(crate) fn connector_mode_for_worker(worker: &dyn Worker) -> KvConnectorMode 
     )
 }
 
-/// The KV engine id a handoff to `worker` is minted for: its discovered id
-/// under its DP topology ([`effective_kv_engine_id`]), or none. A `dp_size`
-/// label that does not parse as a positive integer, where no size was
-/// discovered, means the topology is unknown, not absent: minting an
-/// unsuffixed id could target the wrong engine core, so nothing is minted,
-/// and the label comes back for the caller to report.
+/// The KV engine id a handoff to `worker` is minted for ([`effective_kv_engine_id`]), or none.
+/// A `dp_size` label that is not a positive integer, where no size was discovered, means the
+/// topology is unknown, not absent: an unsuffixed id could target the wrong engine core, so
+/// nothing is minted and the label comes back for the caller to report.
 fn worker_kv_engine_id(worker: &dyn Worker) -> Result<Option<String>, Option<&String>> {
     let dp_label = worker.metadata().spec.labels.get("dp_size");
     let label_dp = dp_label.and_then(|s| s.parse::<usize>().ok().filter(|v| *v > 0));
@@ -570,10 +558,9 @@ fn worker_kv_engine_id(worker: &dyn Worker) -> Result<Option<String>, Option<&St
     ))
 }
 
-/// Whether a handoff to `worker` is minted a KV engine id, as
-/// [`connector_mode_for_worker`] reads it but without its warning: for a
-/// caller that asks of every candidate on every request (selection's
-/// probes), where the dispatch's own read reports a bad label once.
+/// Whether a handoff to `worker` is minted a KV engine id, read as
+/// [`connector_mode_for_worker`] does but without its warning: for selection's per-candidate
+/// probes, where the dispatch's own read reports a bad label once.
 pub(crate) fn mints_kv_engine_id(worker: &dyn Worker) -> bool {
     matches!(worker_kv_engine_id(worker), Ok(Some(_)))
 }
@@ -588,9 +575,8 @@ pub(crate) fn mooncake_prefill_params(transfer_id: &str) -> String {
     .to_string()
 }
 
-/// `host` as it goes into a URL authority: an IPv6 literal in brackets, so
-/// `http://{host}:{port}` parses whether the bootstrap host came bracketed
-/// out of a worker URL or bare from a label or a configured value.
+/// `host` as a URL authority: an IPv6 literal in brackets, whether the bootstrap host came
+/// bracketed from a worker URL or bare from a label or a configured value.
 fn url_host(host: &str) -> Cow<'_, str> {
     if host.contains(':') && !host.starts_with('[') {
         Cow::Owned(format!("[{host}]"))
@@ -599,8 +585,8 @@ fn url_host(host: &str) -> Cow<'_, str> {
     }
 }
 
-/// Decode-side params for Mooncake, synthesized from prefill worker metadata
-/// (the engine returns nothing to relay; the connector is push-based).
+/// Decode-side params for Mooncake, synthesized from prefill worker metadata: the engine
+/// returns nothing to relay (the connector is push-based).
 pub(crate) fn mooncake_decode_params(
     transfer_id: &str,
     engine_id: &str,

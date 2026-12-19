@@ -66,39 +66,59 @@ pub struct DecodedAudio {
 /// scratch file, pipe or task, and a decoder it cannot start, are its own
 /// (see [`MediaConnectorError::fault`]).
 pub async fn decode_audio_mono_f32(bytes: Bytes) -> Result<DecodedAudio, MediaConnectorError> {
-    match audio_decode_backend_override() {
-        Some("symphonia") => decode_audio_with_symphonia_blocking(bytes).await,
+    decode_audio_mono_f32_for_backend(bytes, audio_decode_backend_override()).await
+}
+
+async fn decode_audio_mono_f32_for_backend(
+    bytes: Bytes,
+    backend: Option<&str>,
+) -> Result<DecodedAudio, MediaConnectorError> {
+    match backend {
+        Some("symphonia") => {
+            decode_audio_in_process_blocking(bytes, decode_audio_mono_f32_symphonia).await
+        }
         Some("ffmpeg") => decode_audio_with_ffmpeg(bytes).await,
         Some(backend) => Err(MediaConnectorError::decoder_unavailable(format!(
             "unsupported SMG_AUDIO_DECODE_BACKEND={backend}; expected auto, symphonia, or ffmpeg"
         ))),
-        None => match decode_audio_with_symphonia_blocking(bytes.clone()).await {
-            Ok(decoded) => Ok(decoded),
-            Err(symphonia_error) => {
-                debug!(
-                    error = %symphonia_error,
-                    "smg_mm_timing audio_decode_auto_symphonia_fallback"
-                );
-                decode_audio_with_ffmpeg(bytes).await.map_err(|ffmpeg_error| {
-                    let message = format!(
-                        "Symphonia audio decode failed: {symphonia_error}; ffmpeg fallback failed: {ffmpeg_error}"
+        None => {
+            match decode_audio_in_process_blocking(bytes.clone(), decode_audio_mono_f32_in_process)
+                .await
+            {
+                Ok(decoded) => Ok(decoded),
+                Err(symphonia_error) => {
+                    debug!(
+                        error = %symphonia_error,
+                        "smg_mm_timing audio_decode_auto_symphonia_fallback"
                     );
-                    MediaConnectorError::fallback_failed(
-                        symphonia_error,
-                        ffmpeg_error,
-                        message,
-                        MediaConnectorError::AudioDecode,
-                    )
-                })
+                    decode_audio_with_ffmpeg(bytes)
+                        .await
+                        .map_err(|ffmpeg_error| {
+                            let message = format!(
+                                "Symphonia audio decode failed: {symphonia_error}; \
+                                 ffmpeg fallback failed: {ffmpeg_error}"
+                            );
+                            MediaConnectorError::fallback_failed(
+                                symphonia_error,
+                                ffmpeg_error,
+                                message,
+                                MediaConnectorError::AudioDecode,
+                            )
+                        })
+                }
             }
-        },
+        }
     }
 }
 
-async fn decode_audio_with_symphonia_blocking(
+async fn decode_audio_in_process_blocking<F>(
     bytes: Bytes,
-) -> Result<DecodedAudio, MediaConnectorError> {
-    task::spawn_blocking(move || decode_audio_mono_f32_symphonia(bytes))
+    decode: F,
+) -> Result<DecodedAudio, MediaConnectorError>
+where
+    F: FnOnce(Bytes) -> Result<DecodedAudio, TransformError> + Send + 'static,
+{
+    task::spawn_blocking(move || decode(bytes))
         .await
         .map_err(MediaConnectorError::Blocking)?
         .map_err(audio_decode)
@@ -122,6 +142,26 @@ fn audio_decode(error: TransformError) -> MediaConnectorError {
     }
 }
 
+fn decode_audio_mono_f32_in_process(bytes: Bytes) -> Result<DecodedAudio, TransformError> {
+    decode_audio_mono_f32_in_process_with_limits(
+        bytes,
+        audio_max_decoded_bytes(),
+        audio_process_timeout(),
+    )
+}
+
+fn decode_audio_mono_f32_in_process_with_limits(
+    bytes: Bytes,
+    max_decoded_bytes: usize,
+    timeout: Duration,
+) -> Result<DecodedAudio, TransformError> {
+    let started = Instant::now();
+    if let Some(result) = try_decode_wav_pcm_mono_f32(&bytes, max_decoded_bytes, started, timeout) {
+        return result;
+    }
+    decode_audio_mono_f32_symphonia_only(bytes, max_decoded_bytes, started, timeout)
+}
+
 pub(crate) fn decode_audio_mono_f32_symphonia(
     bytes: Bytes,
 ) -> Result<DecodedAudio, TransformError> {
@@ -137,7 +177,15 @@ fn decode_audio_mono_f32_symphonia_with_limits(
     max_decoded_bytes: usize,
     timeout: Duration,
 ) -> Result<DecodedAudio, TransformError> {
-    let started = Instant::now();
+    decode_audio_mono_f32_symphonia_only(bytes, max_decoded_bytes, Instant::now(), timeout)
+}
+
+fn decode_audio_mono_f32_symphonia_only(
+    bytes: Bytes,
+    max_decoded_bytes: usize,
+    started: Instant,
+    timeout: Duration,
+) -> Result<DecodedAudio, TransformError> {
     let mut hint = Hint::new();
     if let Some(ext) = audio_extension_hint(&bytes) {
         hint.with_extension(ext);
@@ -277,10 +325,277 @@ fn decode_audio_mono_f32_symphonia_with_limits(
     finish_decoded_audio(mono, sample_rate)
 }
 
+/// RIFF/WAVE packet size used by Symphonia (`symphonia-format-riff/src/common.rs`).
+const SYMPHONIA_WAV_MAX_FRAMES_PER_PACKET: usize = 1_152;
+
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[cfg(test)]
+static DIRECT_WAV_WATCH_RATE: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static DIRECT_WAV_WATCH_HITS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static DIRECT_WAV_DEADLINE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DIRECT_WAV_EXPIRE_ON_CHECK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DIRECT_WAV_RESERVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn check_direct_wav_deadline(started: Instant, timeout: Duration) -> Result<(), TransformError> {
+    #[cfg(test)]
+    {
+        let count = DIRECT_WAV_DEADLINE_CHECKS.with(|c| {
+            let next = c.get() + 1;
+            c.set(next);
+            next
+        });
+        if DIRECT_WAV_EXPIRE_ON_CHECK.with(std::cell::Cell::get) == count {
+            return ensure_symphonia_deadline(started, Duration::ZERO);
+        }
+    }
+    ensure_symphonia_deadline(started, timeout)
+}
+
+#[derive(Copy, Clone)]
+enum DirectWavLayout {
+    Pcm16Mono,
+    Pcm16Stereo,
+    Float32Mono,
+    Float32Stereo,
+}
+
+/// Direct decode for plain `RIFF`/`WAVE` PCM16 (`fmt `=16) and IEEE float32 (`fmt `=16 or 18 with
+/// `cbSize`=0) mono/stereo clips with optional `fact`(4) matching frame count and one exact `data`
+/// chunk ending at `riff_size + 8 == bytes.len()`. Any other format, channel count, chunk, rate 0,
+/// mismatch, partial frame, or trailing data returns `None` for Symphonia.
+fn try_decode_wav_pcm_mono_f32(
+    bytes: &[u8],
+    max_decoded_bytes: usize,
+    started: Instant,
+    timeout: Duration,
+) -> Option<Result<DecodedAudio, TransformError>> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let riff_size = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
+    let riff_end = riff_size.checked_add(8)?;
+    if riff_size < 36 || riff_end != bytes.len() {
+        return None;
+    }
+
+    let mut fmt: Option<(DirectWavLayout, usize, usize, usize)> = None;
+    let mut fact_frames: Option<usize> = None;
+    let mut data_span: Option<(usize, usize)> = None;
+    let mut pos = 12_usize;
+    while pos + 8 <= riff_end {
+        if data_span.is_some() {
+            return None;
+        }
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?) as usize;
+        let body = pos + 8;
+        let body_end = body.checked_add(size)?;
+        if body_end > riff_end {
+            return None;
+        }
+        match id {
+            b"fmt " => {
+                if fmt.is_some() || size < 16 {
+                    return None;
+                }
+                let audio_format = u16::from_le_bytes(bytes[body..body + 2].try_into().ok()?);
+                let channels =
+                    u16::from_le_bytes(bytes[body + 2..body + 4].try_into().ok()?) as usize;
+                let sample_rate =
+                    u32::from_le_bytes(bytes[body + 4..body + 8].try_into().ok()?) as usize;
+                let byte_rate =
+                    u32::from_le_bytes(bytes[body + 8..body + 12].try_into().ok()?) as usize;
+                let block_align =
+                    u16::from_le_bytes(bytes[body + 12..body + 14].try_into().ok()?) as usize;
+                let bits = u16::from_le_bytes(bytes[body + 14..body + 16].try_into().ok()?);
+                let (layout, bytes_per_sample) = match (audio_format, bits, size, channels) {
+                    (1, 16, 16, 1) => (DirectWavLayout::Pcm16Mono, 2_usize),
+                    (1, 16, 16, 2) => (DirectWavLayout::Pcm16Stereo, 2_usize),
+                    (3, 32, 16, 1) => (DirectWavLayout::Float32Mono, 4_usize),
+                    (3, 32, 16, 2) => (DirectWavLayout::Float32Stereo, 4_usize),
+                    (3, 32, 18, 1) if bytes[body + 16] == 0 && bytes[body + 17] == 0 => {
+                        (DirectWavLayout::Float32Mono, 4_usize)
+                    }
+                    (3, 32, 18, 2) if bytes[body + 16] == 0 && bytes[body + 17] == 0 => {
+                        (DirectWavLayout::Float32Stereo, 4_usize)
+                    }
+                    _ => return None,
+                };
+                if sample_rate == 0 || block_align != channels * bytes_per_sample {
+                    return None;
+                }
+                let expected_byte_rate = sample_rate.checked_mul(block_align)?;
+                if expected_byte_rate > u32::MAX as usize || byte_rate != expected_byte_rate {
+                    return None;
+                }
+                fmt = Some((layout, channels, sample_rate, block_align));
+            }
+            b"fact" => {
+                if fmt.is_none() || fact_frames.is_some() || size != 4 {
+                    return None;
+                }
+                fact_frames =
+                    Some(u32::from_le_bytes(bytes[body..body + 4].try_into().ok()?) as usize);
+            }
+            b"data" => {
+                if fmt.is_none() || size == 0 || size == u32::MAX as usize {
+                    return None;
+                }
+                data_span = Some((body, size));
+            }
+            _ => return None,
+        }
+        // RIFF chunks pad odd sizes by one byte; reject if the pad exceeds riff_end.
+        pos = body_end.checked_add(size & 1)?;
+    }
+    if pos != riff_end {
+        return None;
+    }
+
+    let (layout, channels, sample_rate, block_align) = fmt?;
+    let (data_start, data_len) = data_span?;
+    if !data_len.is_multiple_of(block_align) {
+        return None;
+    }
+    let data = bytes.get(data_start..data_start + data_len)?;
+    let num_frames = data.len() / block_align;
+    if let Some(stated) = fact_frames {
+        if stated != num_frames {
+            return None;
+        }
+    }
+    if let Err(err) = ensure_sample_rate_within_bounds(sample_rate) {
+        return Some(Err(err));
+    }
+    #[cfg(test)]
+    if DIRECT_WAV_WATCH_RATE.load(Ordering::Relaxed) == sample_rate {
+        DIRECT_WAV_WATCH_HITS.fetch_add(1, Ordering::Relaxed);
+    }
+    // Match Symphonia's refusal order before reserving `mono`: rate bound,
+    // upfront packet buffer cap, pre-loop deadline, then running byte cap.
+    let packet_bytes = SYMPHONIA_WAV_MAX_FRAMES_PER_PACKET
+        .saturating_mul(channels)
+        .saturating_mul(size_of::<f32>());
+    if let Err(err) = ensure_decoded_byte_limit(packet_bytes, max_decoded_bytes) {
+        return Some(Err(err));
+    }
+    if let Err(err) = check_direct_wav_deadline(started, timeout) {
+        return Some(Err(err));
+    }
+    let max_frames = max_decoded_bytes / size_of::<f32>();
+    if num_frames > max_frames {
+        let fail_frames = (max_frames / SYMPHONIA_WAV_MAX_FRAMES_PER_PACKET)
+            .saturating_add(1)
+            .saturating_mul(SYMPHONIA_WAV_MAX_FRAMES_PER_PACKET)
+            .min(num_frames);
+        if let Err(err) = ensure_decoded_sample_limit(0, fail_frames, max_decoded_bytes) {
+            return Some(Err(err));
+        }
+    }
+
+    let mut mono = Vec::new();
+    #[cfg(test)]
+    DIRECT_WAV_RESERVATIONS.with(|c| c.set(c.get() + 1));
+    if let Err(error) = mono.try_reserve_exact(num_frames) {
+        return Some(Err(reserve_refused(
+            format_args!("failed to reserve {num_frames} decoded audio samples"),
+            error,
+        )));
+    }
+    let chunk_bytes = SYMPHONIA_WAV_MAX_FRAMES_PER_PACKET * block_align;
+    for chunk in data.chunks(chunk_bytes) {
+        if let Err(err) = check_direct_wav_deadline(started, timeout) {
+            return Some(Err(err));
+        }
+        match layout {
+            DirectWavLayout::Pcm16Mono => decode_pcm16_mono_chunk(chunk, &mut mono),
+            DirectWavLayout::Pcm16Stereo => decode_pcm16_stereo_chunk(chunk, &mut mono),
+            DirectWavLayout::Float32Mono => decode_f32_mono_chunk(chunk, &mut mono),
+            DirectWavLayout::Float32Stereo => decode_f32_stereo_chunk(chunk, &mut mono),
+        }
+    }
+    if let Err(err) = check_direct_wav_deadline(started, timeout) {
+        return Some(Err(err));
+    }
+    Some(finish_decoded_audio(mono, sample_rate))
+}
+
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2"))
+)]
+fn decode_pcm16_mono_chunk(data: &[u8], out: &mut Vec<f32>) {
+    const SCALE: f32 = 1.0 / 32768.0;
+    let (chunks, rem) = data.as_chunks::<16>();
+    for chunk in chunks {
+        let mut buf = [0.0_f32; 8];
+        for (slot, pair) in buf.iter_mut().zip(chunk.as_chunks::<2>().0) {
+            *slot = f32::from(i16::from_le_bytes(*pair)) * SCALE;
+        }
+        out.extend_from_slice(&buf);
+    }
+    for pair in rem.as_chunks::<2>().0 {
+        out.push(f32::from(i16::from_le_bytes(*pair)) * SCALE);
+    }
+}
+
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2"))
+)]
+fn decode_pcm16_stereo_chunk(data: &[u8], out: &mut Vec<f32>) {
+    // Exact power-of-two scale: `(i16 * 2^-15 + i16 * 2^-15) * 0.5 == (i32(l) + i32(r)) * 2^-16`.
+    const STEREO_SCALE: f32 = 1.0 / 65536.0;
+    let (chunks, rem) = data.as_chunks::<32>();
+    for chunk in chunks {
+        let mut buf = [0.0_f32; 8];
+        for (slot, quad) in buf.iter_mut().zip(chunk.as_chunks::<4>().0) {
+            let l = i16::from_le_bytes([quad[0], quad[1]]);
+            let r = i16::from_le_bytes([quad[2], quad[3]]);
+            *slot = (i32::from(l) + i32::from(r)) as f32 * STEREO_SCALE;
+        }
+        out.extend_from_slice(&buf);
+    }
+    for quad in rem.as_chunks::<4>().0 {
+        let l = i16::from_le_bytes([quad[0], quad[1]]);
+        let r = i16::from_le_bytes([quad[2], quad[3]]);
+        out.push((i32::from(l) + i32::from(r)) as f32 * STEREO_SCALE);
+    }
+}
+
+fn decode_f32_mono_chunk(data: &[u8], out: &mut Vec<f32>) {
+    out.extend(
+        data.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b)),
+    );
+}
+
+fn decode_f32_stereo_chunk(data: &[u8], out: &mut Vec<f32>) {
+    // Route through `mix_to_mono` so two-NaN stereo frames keep Symphonia's exact NaN operand bits.
+    let mut buf = [0.0_f32; 256];
+    for block in data.chunks(buf.len() * size_of::<f32>()) {
+        let pairs = block.as_chunks::<4>().0;
+        for (slot, bytes) in buf[..pairs.len()].iter_mut().zip(pairs) {
+            *slot = f32::from_le_bytes(*bytes);
+        }
+        mix_to_mono(out, &buf[..pairs.len()], 2);
+    }
+}
+
 /// Appends the mean of each frame of `interleaved` to `mono`, in one pass. Two
 /// channels take their halved sum, the value the sum over the count gives
 /// (one half is exact, so both forms round the same quotient); a frame of
 /// more channels divides its sum by the count.
+#[inline(never)]
 fn mix_to_mono(mono: &mut Vec<f32>, interleaved: &[f32], channels: usize) {
     if channels == 2 {
         let (frames, _) = interleaved.as_chunks::<2>();
@@ -781,14 +1096,18 @@ async fn run_audio_command_checked(
     Ok(output)
 }
 
+fn parse_audio_decode_backend(value: &str) -> Option<String> {
+    let trimmed = value.trim().to_ascii_lowercase();
+    (!trimmed.is_empty() && trimmed != "auto").then_some(trimmed)
+}
+
 fn audio_decode_backend_override() -> Option<&'static str> {
     static BACKEND: OnceLock<Option<String>> = OnceLock::new();
     BACKEND
         .get_or_init(|| {
             std::env::var("SMG_AUDIO_DECODE_BACKEND")
                 .ok()
-                .map(|value| value.trim().to_ascii_lowercase())
-                .filter(|value| !value.is_empty() && value != "auto")
+                .and_then(|value| parse_audio_decode_backend(&value))
         })
         .as_deref()
 }
@@ -1640,5 +1959,498 @@ mod tests {
                 "two tables under a cap of two: {error}"
             );
         }
+    }
+
+    fn make_wav(
+        fmt: (u16, u16, u32, u16),
+        extra: &[u8],
+        pre: &[(&[u8; 4], &[u8])],
+        data: &[u8],
+        tail: &[u8],
+    ) -> Vec<u8> {
+        let (tag, ch, sr, bps) = fmt;
+        let ba = ch * (bps / 8);
+        let br = sr.saturating_mul(u32::from(ba));
+        let mut body = b"WAVEfmt ".to_vec();
+        body.extend_from_slice(&((16 + extra.len()) as u32).to_le_bytes());
+        for w in [tag, ch] {
+            body.extend_from_slice(&w.to_le_bytes());
+        }
+        for d in [sr, br] {
+            body.extend_from_slice(&d.to_le_bytes());
+        }
+        for w in [ba, bps] {
+            body.extend_from_slice(&w.to_le_bytes());
+        }
+        body.extend_from_slice(extra);
+        body.resize(body.len() + (extra.len() & 1), 0);
+        for (id, payload) in pre {
+            body.extend_from_slice(*id);
+            body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            body.extend_from_slice(payload);
+            body.resize(body.len() + (payload.len() & 1), 0);
+        }
+        body.extend_from_slice(b"data");
+        body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        body.extend_from_slice(data);
+        body.resize(body.len() + (data.len() & 1), 0);
+        body.extend_from_slice(tail);
+        let mut out = b"RIFF".to_vec();
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn assert_bits_eq(a: &DecodedAudio, b: &DecodedAudio, tag: &str) {
+        assert_eq!(a.sample_rate, b.sample_rate, "{tag}: sample_rate");
+        let ab: Vec<u32> = a.samples.iter().map(|v| v.to_bits()).collect();
+        let bb: Vec<u32> = b.samples.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(ab, bb, "{tag}: sample bits");
+    }
+
+    /// Closed-list PCM16 and IEEE float32 WAV forms decode directly with Symphonia's exact bits,
+    /// covering edge lengths, `i16::MIN/MAX`, NaN payloads, `inf + -inf`, `-0.0`, and `fact(4)`.
+    #[test]
+    fn direct_wav_closed_list_matches_symphonia_bit_for_bit() {
+        let (cap, to) = (DEFAULT_AUDIO_MAX_DECODED_BYTES, Duration::from_secs(5));
+        let pcm: [i16; 10] = [
+            i16::MIN,
+            i16::MAX,
+            -1,
+            0,
+            1,
+            2,
+            16384,
+            -16384,
+            32767,
+            -32768,
+        ];
+        for (ch, n) in [
+            (1, 1),
+            (1, 7),
+            (1, 8),
+            (1, 9),
+            (1, 4097),
+            (2, 1),
+            (2, 9),
+            (2, 4097),
+        ] {
+            let raw: Vec<u8> = (0..n * usize::from(ch))
+                .flat_map(|i| pcm[i % pcm.len()].to_le_bytes())
+                .collect();
+            let w = make_wav((1, ch, 16_000, 16), &[], &[], &raw, &[]);
+            let got = try_decode_wav_pcm_mono_f32(&w, cap, Instant::now(), to)
+                .unwrap()
+                .unwrap();
+            let sym = decode_audio_mono_f32_symphonia_only(Bytes::from(w), cap, Instant::now(), to)
+                .unwrap();
+            assert_bits_eq(&got, &sym, &format!("pcm16 ch={ch} n={n}"));
+        }
+        let f32s: [f32; 16] = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            2.5,
+            -3.5,
+            f32::from_bits(1),
+            f32::from_bits(0x8000_0001),
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::from_bits(0x7fc0_1234),
+            f32::from_bits(0x7fc0_5678),
+            0.25,
+            f32::from_bits(0x7f80_0005),
+        ];
+        let raw_f: Vec<u8> = f32s.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let (f16, f8) = (16_u32.to_le_bytes(), 8_u32.to_le_bytes());
+        for (ch, ex, pre) in [
+            (1, &[][..], &[][..]),
+            (2, &[][..], &[][..]),
+            (1, &[0, 0][..], &[(b"fact", &f16[..])][..]),
+            (2, &[0, 0][..], &[(b"fact", &f8[..])][..]),
+        ] {
+            let w = make_wav((3, ch, 44_100, 32), ex, pre, &raw_f, &[]);
+            let got = try_decode_wav_pcm_mono_f32(&w, cap, Instant::now(), to)
+                .unwrap()
+                .unwrap();
+            let sym = decode_audio_mono_f32_symphonia_only(Bytes::from(w), cap, Instant::now(), to)
+                .unwrap();
+            assert_bits_eq(&got, &sym, &format!("f32 ch={ch}"));
+        }
+    }
+
+    /// Every container, format, channel count, chunk, or size outside the closed list declines
+    /// (`None`) and produces Symphonia's exact result on fallback.
+    #[test]
+    fn direct_wav_declines_outside_closed_list_and_falls_back() {
+        let (cap, to, d8) = (
+            DEFAULT_AUDIO_MAX_DECODED_BYTES,
+            Duration::from_secs(5),
+            [0, 16, 0, 32, 0, 48, 0, 64],
+        );
+        let base = make_wav((1, 1, 16_000, 16), &[], &[], &d8, &[]);
+        let patch = |off: usize, s: &[u8]| {
+            let mut v = base.clone();
+            v[off..off + s.len()].copy_from_slice(s);
+            v
+        };
+        let mut sr0 = patch(24, &0_u32.to_le_bytes());
+        sr0[28..32].copy_from_slice(&0_u32.to_le_bytes());
+        // Mismatched block_align with consistent byte_rate = sr * block_align.
+        let mut bad_ba_consistent_br = patch(32, &4_u16.to_le_bytes());
+        bad_ba_consistent_br[28..32].copy_from_slice(&(16_000_u32 * 4).to_le_bytes());
+        let mut trail = base.clone();
+        trail.push(0);
+        let bad99 = 99_u32.to_le_bytes();
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("cut_hdr", base[..20].to_vec()),
+            ("rf64", patch(0, b"RF64")),
+            ("rifx", patch(0, b"RIFX")),
+            ("bw64", patch(0, b"BW64")),
+            (
+                "ext",
+                make_wav((0xFFFE, 1, 16_000, 16), &[0; 24], &[], &d8, &[]),
+            ),
+            ("alaw", make_wav((6, 1, 8_000, 8), &[0, 0], &[], &d8, &[])),
+            (
+                "pcm24",
+                make_wav((1, 1, 16_000, 24), &[], &[], &[0; 6], &[]),
+            ),
+            ("pcm32", make_wav((1, 1, 16_000, 32), &[], &[], &d8, &[])),
+            ("ch3", make_wav((1, 3, 16_000, 16), &[], &[], &[0; 12], &[])),
+            (
+                "pcm16_18",
+                make_wav((1, 1, 16_000, 16), &[0, 0], &[], &d8, &[]),
+            ),
+            (
+                "f32_cb1",
+                make_wav((3, 1, 16_000, 32), &[1, 0], &[], &d8, &[]),
+            ),
+            ("odd_fmt", make_wav((1, 1, 16_000, 16), &[0], &[], &d8, &[])),
+            ("bad_ba", patch(32, &4_u16.to_le_bytes())),
+            ("bad_ba_br", bad_ba_consistent_br),
+            ("bad_br", patch(28, &99_u32.to_le_bytes())),
+            ("sr0", sr0),
+            (
+                "list",
+                make_wav((1, 1, 16_000, 16), &[], &[(b"LIST", b"INFO")], &d8, &[]),
+            ),
+            (
+                "junk",
+                make_wav((1, 1, 16_000, 16), &[], &[(b"JUNK", &[0; 4])], &d8, &[]),
+            ),
+            (
+                "fact_bad",
+                make_wav((3, 1, 16_000, 32), &[], &[(b"fact", &bad99)], &d8, &[]),
+            ),
+            ("data0", make_wav((1, 1, 16_000, 16), &[], &[], &[], &[])),
+            (
+                "partial",
+                make_wav((1, 1, 16_000, 16), &[], &[], &[0; 5], &[]),
+            ),
+            ("trail", trail),
+            ("data_ff", patch(40, &u32::MAX.to_le_bytes())),
+            ("data_big", patch(40, &100_u32.to_le_bytes())),
+            (
+                "data2",
+                make_wav((1, 1, 16_000, 16), &[], &[], &d8, b"data\x02\0\0\0\0\0"),
+            ),
+        ];
+        for (name, w) in cases {
+            assert!(
+                try_decode_wav_pcm_mono_f32(&w, cap, Instant::now(), to).is_none(),
+                "{name}"
+            );
+            let a = decode_audio_mono_f32_in_process_with_limits(Bytes::from(w.clone()), cap, to);
+            let b = decode_audio_mono_f32_symphonia_only(Bytes::from(w), cap, Instant::now(), to);
+            match (a, b) {
+                (Ok(x), Ok(y)) => assert_bits_eq(&x, &y, name),
+                (Err(x), Err(y)) => assert_eq!(x.to_string(), y.to_string(), "{name}"),
+                (x, y) => panic!("{name}: {x:?} vs {y:?}"),
+            }
+        }
+    }
+
+    /// Direct WAV road enforces rate cap, decoded-byte cap before allocating, and deadline.
+    #[test]
+    fn direct_wav_enforces_limits_and_deadline_before_allocating() {
+        let (cap, to) = (DEFAULT_AUDIO_MAX_DECODED_BYTES, Duration::from_secs(5));
+        let mut fake4g = make_wav((1, 1, 16_000, 16), &[], &[], &[0; 8], &[]);
+        fake4g[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        fake4g[40..44].copy_from_slice(&(u32::MAX - 36).to_le_bytes());
+        assert!(try_decode_wav_pcm_mono_f32(&fake4g, cap, Instant::now(), to).is_none());
+
+        let hi = make_wav(
+            (1, 1, (MAX_AUDIO_SAMPLE_RATE_HZ + 1) as u32, 16),
+            &[],
+            &[],
+            &[0; 8],
+            &[],
+        );
+        DIRECT_WAV_RESERVATIONS.with(|c| c.set(0));
+        let e1 = try_decode_wav_pcm_mono_f32(&hi, cap, Instant::now(), to)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(DIRECT_WAV_RESERVATIONS.with(std::cell::Cell::get), 0);
+        let e2 = decode_audio_mono_f32_symphonia_only(Bytes::from(hi), cap, Instant::now(), to)
+            .unwrap_err();
+        assert_eq!(e1.to_string(), e2.to_string());
+
+        // Every pre-reserve refusal makes zero reservation attempts, including the running cap
+        // (1,153 mono frames under 4,608 B passes the upfront packet guard before refusing).
+        let clip_1153 = make_wav((1, 1, 16_000, 16), &[], &[], &[0; 1_153 * 2], &[]);
+        DIRECT_WAV_RESERVATIONS.with(|c| c.set(0));
+        let running = try_decode_wav_pcm_mono_f32(&clip_1153, 4_608, Instant::now(), to)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(DIRECT_WAV_RESERVATIONS.with(std::cell::Cell::get), 0);
+        assert!(matches!(
+            running,
+            TransformError::DecodedTooLarge {
+                bytes: 4_612,
+                limit: 4_608,
+                ..
+            }
+        ));
+
+        let upfront = try_decode_wav_pcm_mono_f32(&clip_1153, 64, Instant::now(), to)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(DIRECT_WAV_RESERVATIONS.with(std::cell::Cell::get), 0);
+        assert!(matches!(
+            upfront,
+            TransformError::DecodedTooLarge {
+                bytes: 4_608,
+                limit: 64,
+                ..
+            }
+        ));
+
+        let ok = make_wav((1, 1, 16_000, 16), &[], &[], &[0; 16], &[]);
+        let de = try_decode_wav_pcm_mono_f32(&ok, cap, Instant::now(), Duration::ZERO)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(DIRECT_WAV_RESERVATIONS.with(std::cell::Cell::get), 0);
+        assert!(de.to_string().contains("timed out"), "{de}");
+
+        // Direct-road twin: reserves exact capacity once for a 3,000-frame clip.
+        let clip_3000 = make_wav((1, 1, 16_000, 16), &[], &[], &[0; 3_000 * 2], &[]);
+        DIRECT_WAV_RESERVATIONS.with(|c| c.set(0));
+        let decoded = try_decode_wav_pcm_mono_f32(&clip_3000, cap, Instant::now(), to)
+            .unwrap()
+            .unwrap();
+        assert_eq!(DIRECT_WAV_RESERVATIONS.with(std::cell::Cell::get), 1);
+        assert_eq!(decoded.samples.len(), 3_000);
+        assert_eq!(decoded.samples.capacity(), 3_000);
+    }
+
+    /// Direct WAV `max_decoded_bytes` matches Symphonia's 1,152-frame packet accounting.
+    #[test]
+    fn direct_wav_tight_caps_match_symphonia_exactly() {
+        let to = Duration::from_secs(5);
+        let cases: &[(&str, u16, u16, u16, usize, usize)] = &[
+            ("mono_pcm16_1f_cap0", 1, 1, 16, 1, 0),
+            ("mono_pcm16_1f_cap64", 1, 1, 16, 1, 64),
+            ("mono_pcm16_1f_cap4604", 1, 1, 16, 1, 4_604),
+            ("mono_pcm16_1f_cap4608", 1, 1, 16, 1, 4_608),
+            ("stereo_pcm16_1f_cap64", 1, 2, 16, 1, 64),
+            ("stereo_pcm16_1f_cap9212", 1, 2, 16, 1, 9_212),
+            ("stereo_pcm16_1f_cap9216", 1, 2, 16, 1, 9_216),
+            ("stereo_pcm16_2000f_cap9216", 1, 2, 16, 2_000, 9_216),
+            ("stereo_pcm16_3000f_cap12000", 1, 2, 16, 3_000, 12_000),
+            ("stereo_pcm16_3001f_cap12000", 1, 2, 16, 3_001, 12_000),
+            ("stereo_pcm16_4096f_cap16384", 1, 2, 16, 4_096, 16_384),
+            ("stereo_f32_3000f_cap12000", 3, 2, 32, 3_000, 12_000),
+            ("stereo_f32_4096f_cap16384", 3, 2, 32, 4_096, 16_384),
+            ("mono_pcm16_5000f_cap12000", 1, 1, 16, 5_000, 12_000),
+            ("mono_f32_3456f_cap13820", 3, 1, 32, 3_456, 13_820),
+            ("mono_f32_3456f_cap13824", 3, 1, 32, 3_456, 13_824),
+        ];
+        for &(name, tag, ch, bps, frames, cap) in cases {
+            let raw = vec![0_u8; frames * usize::from(ch) * usize::from(bps / 8)];
+            let w = make_wav((tag, ch, 16_000, bps), &[], &[], &raw, &[]);
+            let got = try_decode_wav_pcm_mono_f32(&w, cap, Instant::now(), to).unwrap();
+            let sym = decode_audio_mono_f32_symphonia_only(Bytes::from(w), cap, Instant::now(), to);
+            match (got, sym) {
+                (Ok(a), Ok(b)) => assert_bits_eq(&a, &b, name),
+                (Err(a), Err(b)) => assert_eq!(format!("{a:?}"), format!("{b:?}"), "{name}"),
+                (a, b) => panic!("{name}: direct={a:?} vs sym={b:?}"),
+            }
+        }
+        // Simultaneous limit order: rate > upfront packet cap > deadline > running byte cap.
+        for (sr, ch, frames, cap, to_lim) in [
+            (
+                MAX_AUDIO_SAMPLE_RATE_HZ as u32 + 1,
+                1,
+                5_000,
+                64,
+                Duration::ZERO,
+            ),
+            (16_000, 1, 5_000, 64, Duration::ZERO),
+            (16_000, 2, 3_001, 9_212, Duration::ZERO),
+            (16_000, 1, 5_000, 12_000, Duration::ZERO),
+            (16_000, 2, 3_001, 12_000, Duration::ZERO),
+        ] {
+            let raw = vec![0_u8; frames * usize::from(ch) * 2];
+            let w = make_wav((1, ch, sr, 16), &[], &[], &raw, &[]);
+            let got = try_decode_wav_pcm_mono_f32(&w, cap, Instant::now(), to_lim).unwrap();
+            let sym =
+                decode_audio_mono_f32_symphonia_only(Bytes::from(w), cap, Instant::now(), to_lim);
+            assert_eq!(
+                format!("{got:?}"),
+                format!("{sym:?}"),
+                "order sr={sr} ch={ch} cap={cap}"
+            );
+        }
+        // Deadline cadence: 1 pre-loop + ceil(frames / 1,152) per-packet + 1 post-final-packet.
+        for frames in [1_usize, 1_152, 1_153, 4_096, 4_097, 10_000] {
+            let raw = vec![0_u8; frames * 2];
+            let w = make_wav((1, 1, 16_000, 16), &[], &[], &raw, &[]);
+            DIRECT_WAV_DEADLINE_CHECKS.with(|c| c.set(0));
+            let _ = try_decode_wav_pcm_mono_f32(
+                &w,
+                DEFAULT_AUDIO_MAX_DECODED_BYTES,
+                Instant::now(),
+                to,
+            )
+            .unwrap()
+            .unwrap();
+            let checks = DIRECT_WAV_DEADLINE_CHECKS.with(std::cell::Cell::get);
+            assert_eq!(
+                checks,
+                2 + frames.div_ceil(SYMPHONIA_WAV_MAX_FRAMES_PER_PACKET),
+                "deadline check count for {frames} frames"
+            );
+        }
+    }
+
+    /// Direct WAV deadline fires before the loop, in the first/middle/last packet, and after
+    /// final-packet conversion before return, matching Symphonia's timeout error kind.
+    #[test]
+    fn direct_wav_deadline_fires_at_every_stage_including_final_packet() {
+        struct ResetExpire;
+        impl Drop for ResetExpire {
+            fn drop(&mut self) {
+                DIRECT_WAV_EXPIRE_ON_CHECK.with(|c| c.set(0));
+            }
+        }
+        let _guard = ResetExpire;
+        let (cap, to) = (DEFAULT_AUDIO_MAX_DECODED_BYTES, Duration::from_secs(5));
+        let sym_ref = decode_audio_mono_f32_symphonia_only(
+            Bytes::from(make_wav((1, 1, 16_000, 16), &[], &[], &[0; 4], &[])),
+            cap,
+            Instant::now(),
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert!(matches!(sym_ref, TransformError::ShapeError(ref m) if m.contains("timed out")));
+
+        // 1-packet (100f -> checks 1..=3) and 3-packet (3,000f -> checks 1..=5: pre-loop,
+        // first packet, between packets, last packet, and after final conversion before return).
+        for (frames, total_checks) in [(100_usize, 3_usize), (3_000_usize, 5_usize)] {
+            let wav = make_wav((1, 1, 16_000, 16), &[], &[], &vec![0_u8; frames * 2], &[]);
+            for expire_at in 1..=total_checks {
+                DIRECT_WAV_DEADLINE_CHECKS.with(|c| c.set(0));
+                DIRECT_WAV_EXPIRE_ON_CHECK.with(|c| c.set(expire_at));
+                let err = try_decode_wav_pcm_mono_f32(&wav, cap, Instant::now(), to)
+                    .unwrap()
+                    .unwrap_err();
+                let is_timeout = matches!(
+                    err,
+                    TransformError::ShapeError(ref m) if m.contains("Symphonia timed out")
+                );
+                assert!(is_timeout, "frames={frames} expire_at={expire_at}: {err:?}");
+                assert_eq!(
+                    DIRECT_WAV_DEADLINE_CHECKS.with(std::cell::Cell::get),
+                    expire_at,
+                    "frames={frames} expire_at={expire_at}"
+                );
+            }
+        }
+    }
+
+    /// Direct WAV shortcut runs only in `auto` mode; explicit `symphonia`, `ffmpeg`, and unknown
+    /// `SMG_AUDIO_DECODE_BACKEND` values follow their documented routing.
+    #[tokio::test]
+    async fn direct_wav_runs_only_in_auto_backend() {
+        assert_eq!(parse_audio_decode_backend(""), None);
+        assert_eq!(parse_audio_decode_backend("   "), None);
+        assert_eq!(parse_audio_decode_backend("auto"), None);
+        assert_eq!(parse_audio_decode_backend(" AUTO "), None);
+        assert_eq!(
+            parse_audio_decode_backend(" SYMPHONIA ").as_deref(),
+            Some("symphonia")
+        );
+        assert_eq!(
+            parse_audio_decode_backend("FFmpeg").as_deref(),
+            Some("ffmpeg")
+        );
+        assert_eq!(
+            parse_audio_decode_backend("bogus").as_deref(),
+            Some("bogus")
+        );
+
+        const WATCH_SR: u32 = 19_993;
+        let wav = Bytes::from(make_wav(
+            (1, 1, WATCH_SR, 16),
+            &[],
+            &[],
+            &[0, 16, 0, 32],
+            &[],
+        ));
+        let expected = decode_audio_mono_f32_symphonia_only(
+            wav.clone(),
+            DEFAULT_AUDIO_MAX_DECODED_BYTES,
+            Instant::now(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+
+        DIRECT_WAV_WATCH_RATE.store(WATCH_SR as usize, Ordering::SeqCst);
+        DIRECT_WAV_WATCH_HITS.store(0, Ordering::SeqCst);
+
+        let auto_out = decode_audio_mono_f32_for_backend(wav.clone(), None)
+            .await
+            .unwrap();
+        assert_bits_eq(&auto_out, &expected, "auto");
+        assert_eq!(DIRECT_WAV_WATCH_HITS.load(Ordering::SeqCst), 1);
+
+        let sym_out = decode_audio_mono_f32_for_backend(wav.clone(), Some("symphonia"))
+            .await
+            .unwrap();
+        assert_bits_eq(&sym_out, &expected, "symphonia");
+        assert_eq!(DIRECT_WAV_WATCH_HITS.load(Ordering::SeqCst), 1);
+
+        let bad_err = decode_audio_mono_f32_for_backend(wav.clone(), Some("bogus"))
+            .await
+            .unwrap_err();
+        assert!(bad_err.to_string().contains("bogus"), "{bad_err}");
+        assert_eq!(DIRECT_WAV_WATCH_HITS.load(Ordering::SeqCst), 1);
+
+        use crate::test_support::video_tools_available;
+
+        let ff_res = decode_audio_mono_f32_for_backend(wav, Some("ffmpeg")).await;
+        if video_tools_available() {
+            let decoded = ff_res.expect("ffmpeg backend decodes valid WAV");
+            assert_eq!(decoded.sample_rate, WATCH_SR as usize);
+            assert_eq!(decoded.samples.len(), expected.samples.len());
+        } else {
+            let err = ff_res.unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                !msg.contains("unsupported SMG_AUDIO_DECODE_BACKEND"),
+                "missing ffmpeg must not report unknown backend: {msg}"
+            );
+            assert!(
+                msg.contains("ffmpeg") || msg.contains("ffprobe"),
+                "expected missing ffmpeg/ffprobe error: {msg}"
+            );
+        }
+        assert_eq!(DIRECT_WAV_WATCH_HITS.load(Ordering::SeqCst), 1);
+
+        DIRECT_WAV_WATCH_RATE.store(0, Ordering::SeqCst);
     }
 }

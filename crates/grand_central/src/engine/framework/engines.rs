@@ -80,8 +80,8 @@ pub(super) fn run_engines(
         ..*facts
     };
     let mut decision = match rows {
-        // A surviving draw proves the fold keeps a row. With a host veto the order differs:
-        // the fold tests rows before the mask, the staged pass after it.
+        // A surviving draw proves the fold keeps a row. Under a host veto, defer to the
+        // staged pass rather than duplicating the masked shortcut here.
         Some(tests)
             if stood
                 && set.plain()

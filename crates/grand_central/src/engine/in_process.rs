@@ -1540,7 +1540,7 @@ impl Loaded<'_, '_> {
         members: &PoolMembers,
         admits: impl Fn(RoutingState) -> bool + Copy,
     ) -> Option<usize> {
-        self.pick_for::<false>(profile, members, admits)
+        self.pick_for::<false, false>(profile, members, admits)
     }
 
     /// Every miss must lead to a whole decision under the same rule. [`among_recorded`] may skip a
@@ -1555,12 +1555,27 @@ impl Loaded<'_, '_> {
         members: &PoolMembers,
         admits: impl Fn(RoutingState) -> bool + Copy,
     ) -> Option<usize> {
-        self.pick_for::<true>(profile, members, admits)
+        self.pick_for::<true, false>(profile, members, admits)
+    }
+
+    /// Like [`Self::pick_ahead`], for a request-matched binding: [`OwnPicker::InOrder`] probes up
+    /// to [`super::framework::DRAW_BOUND`] workers so a routine worker-0 miss stays off the whole
+    /// decision while all-miss probes remain O(1).
+    #[inline]
+    pub(super) fn pick_ahead_bounded(
+        self,
+        profile: AloneProfile,
+        members: &PoolMembers,
+        admits: impl Fn(RoutingState) -> bool + Copy,
+    ) -> Option<usize> {
+        self.pick_for::<true, true>(profile, members, admits)
     }
 
     /// Catalog-built pickers run inline to avoid double dynamic dispatch; others fall back to [`pick_by`].
+    /// Under `BOUNDED_IN_ORDER`, [`OwnPicker::InOrder`] probes at most
+    /// [`super::framework::DRAW_BOUND`] workers.
     #[inline(always)]
-    fn pick_for<const AHEAD: bool>(
+    fn pick_for<const AHEAD: bool, const BOUNDED_IN_ORDER: bool>(
         self,
         profile: AloneProfile,
         members: &PoolMembers,
@@ -1574,6 +1589,10 @@ impl Loaded<'_, '_> {
                 .is_some_and(|worker| admits(worker.routing_state()))
         };
         match engine.own_picker(profile.0) {
+            Some(OwnPicker::InOrder) if BOUNDED_IN_ORDER => {
+                let rows = workers.len().min(super::framework::DRAW_BOUND as usize);
+                pick_in_order_by(rows, admit)
+            }
             Some(OwnPicker::InOrder) => pick_in_order_by(workers.len(), admit),
             Some(OwnPicker::Turns) => {
                 let pool = PoolWord {
@@ -2086,6 +2105,7 @@ impl Loaded<'_, '_> {
                     } else {
                         None
                     };
+                    let own = unfiled.as_ref().map_or(own, |unfiled| unfiled.loaded(own));
                     let sends_to = |target: &_| maker.sends_to(target);
                     let counted = || maker.session_counted_under();
                     let spec = &own.document.spec;
@@ -2480,7 +2500,7 @@ impl Loaded<'_, '_> {
         let engine = spec.engine();
         let records = members.records(spec, &self.clock);
         let (workers, rows) = (members.workers(), records.len());
-        let kept = self.document.reads_loads.then(|| self.loads.newest());
+        let kept = self.loads.newest_if(self.document.reads_loads);
         let loads = kept.as_ref().and_then(|newest| newest.as_ref());
         let live = super::records::Live::of_front(engine, &self.clock, now, loads, None)
             .turning(&members.rotation.0);
@@ -2517,7 +2537,7 @@ impl Loaded<'_, '_> {
         if records.len() < super::framework::DRAW_FROM || records.has_ranks() {
             return None;
         }
-        let kept = self.document.reads_loads.then(|| self.loads.newest());
+        let kept = self.loads.newest_if(self.document.reads_loads);
         let loads = kept.as_ref().and_then(|newest| newest.as_ref());
         let live = super::records::Live::of_front(engine, &self.clock, now, loads, None)
             .turning(&members.rotation.0);

@@ -60,7 +60,7 @@ impl ProcessStage for TranscriptionResponseProcessingStage {
                 execution_result,
                 dispatch,
                 stop_decoder,
-                /* request_logprobs */ false,
+                None,
                 start_time,
                 metrics_labels::ENDPOINT_AUDIO_TRANSCRIPTIONS,
             )

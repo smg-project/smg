@@ -236,6 +236,12 @@ pub(crate) const WORKER_HEALTH_CHECKS_TOTAL: &str = "smg_worker_health_checks_to
 pub(crate) const ENGINE_RUNNING_REQUESTS: &str = "smg_engine_running_requests";
 /// Waiting requests, as [`ENGINE_RUNNING_REQUESTS`] renders running ones.
 pub(crate) const ENGINE_WAITING_REQUESTS: &str = "smg_engine_waiting_requests";
+/// KV token usage ratio by rank from the registered worker's own report.
+pub(crate) const ENGINE_TOKEN_USAGE: &str = "smg_engine_token_usage";
+/// Prefix cache hit rate by rank from the registered worker's own report.
+pub(crate) const ENGINE_CACHE_HIT_RATE: &str = "smg_engine_cache_hit_rate";
+/// KV cache capacity in tokens by rank when reported positive.
+pub(crate) const ENGINE_KV_CAPACITY_TOKENS: &str = "smg_engine_kv_capacity_tokens";
 /// Overloaded workers per model label, including zero, even without a load report.
 pub(crate) const WORKERS_OVERLOADED: &str = "smg_workers_overloaded";
 /// Blocks the controller's KV index holds for each indexed worker.
@@ -321,6 +327,18 @@ impl HeldLoads {
                 "Engine-reported waiting requests by worker, model, dp_rank, role",
             ),
             (
+                ENGINE_TOKEN_USAGE,
+                "Engine-reported KV token usage ratio (0.0-1.0) by worker, model, dp_rank, role",
+            ),
+            (
+                ENGINE_CACHE_HIT_RATE,
+                "Engine-reported prefix cache hit rate (0.0-1.0) by worker, model, dp_rank, role",
+            ),
+            (
+                ENGINE_KV_CAPACITY_TOKENS,
+                "Engine-reported KV cache capacity in tokens by worker, model, dp_rank, role: the denominator of smg_engine_token_usage; absent while the engine has not reported it (a record that carries only the core figures keeps the last reported value); divided by smg_kv_block_size_tokens it is the engine's total KV blocks",
+            ),
+            (
                 WORKERS_OVERLOADED,
                 "Workers currently flagged overloaded and excluded from routing, by model",
             ),
@@ -335,7 +353,8 @@ impl HeldLoads {
         page.push_str(&recorder.handle().render());
     }
 
-    /// Count each worker once per model label. Sum backends that share a gateway rank.
+    /// Count each worker once per model label. Aggregate backends sharing a gateway rank,
+    /// skipping ranks the report excludes.
     fn for_each_sample(&self, mut sample: impl FnMut(Key, f64)) {
         let workers = self.registry.get_all_with_ids();
         let loads = Arc::clone(&self.loads.borrow());
@@ -349,24 +368,35 @@ impl HeldLoads {
             let Some(report) = loads.report_or_kept_for(&worker) else {
                 continue;
             };
-            let mut ranks = BTreeMap::<_, (f64, f64)>::new();
-            for row in &report.loads {
-                let (running, waiting) = ranks.entry(row.dp_rank).or_default();
-                *running += f64::from(row.num_running_reqs);
-                *waiting += f64::from(row.num_waiting_reqs);
-            }
             let address = worker_label(&id, worker.as_ref());
             let role =
                 Label::from_static_parts("role", registered_engine_role(*worker.worker_type()));
-            for (rank, (running, waiting)) in ranks {
+            for (rank, agg) in report.rank_load_metrics() {
                 let rank = Label::new("dp_rank", Arc::<str>::from(rank.to_string()));
                 for model in &models {
                     let labels = vec![address.clone(), model.clone(), rank.clone(), role.clone()];
                     sample(
                         Key::from_parts(ENGINE_RUNNING_REQUESTS, labels.clone()),
-                        running,
+                        agg.num_running_reqs as f64,
                     );
-                    sample(Key::from_parts(ENGINE_WAITING_REQUESTS, labels), waiting);
+                    sample(
+                        Key::from_parts(ENGINE_WAITING_REQUESTS, labels.clone()),
+                        agg.num_waiting_reqs as f64,
+                    );
+                    sample(
+                        Key::from_parts(ENGINE_TOKEN_USAGE, labels.clone()),
+                        agg.token_usage,
+                    );
+                    sample(
+                        Key::from_parts(ENGINE_CACHE_HIT_RATE, labels.clone()),
+                        agg.cache_hit_rate,
+                    );
+                    if let Some(capacity) = agg.kv_capacity_tokens {
+                        sample(
+                            Key::from_parts(ENGINE_KV_CAPACITY_TOKENS, labels),
+                            capacity as f64,
+                        );
+                    }
                 }
             }
         }
@@ -401,7 +431,7 @@ impl HeldKv {
             ),
             (
                 KV_EVENTS_UNAVAILABLE,
-                "1 while a worker's backend serves no KV events (SubscribeKvEvents answered UNIMPLEMENTED: the engine's publisher is off), 0 once the worker leaves, by worker. Cache-aware routing is blind to such a worker's cache",
+                "1 while a worker's backend serves no KV events (SubscribeKvEvents answered UNIMPLEMENTED or FAILED_PRECONDITION: the engine's publisher is off or its relay failed to connect), 0 once events connect again or the worker leaves, by worker. Cache-aware routing is blind to such a worker's cache",
             ),
         ];
         for (name, description) in gauges {

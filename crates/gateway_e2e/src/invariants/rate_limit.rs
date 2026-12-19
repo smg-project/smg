@@ -3,7 +3,7 @@
 //! sliding window of routed answers' monotonic `[sent_at, ended_at]` intervals.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ops::Range,
     time::Duration,
 };
@@ -13,8 +13,9 @@ use serde_json::Value;
 
 use super::{bound_admissions, counted, CHAT};
 use crate::{
-    cell::{Cell, Loaded, SendStep, Step},
+    cell::{request_id_headers, Cell, Loaded, SendStep, Step},
     metrics::{self, Sample},
+    receipts::{is_acceptable_inbound_id, REQUEST_ID_HEADER},
     script::{send::request_body, Seen, SpecEdit},
 };
 
@@ -23,15 +24,6 @@ const HTTP_RATE_LIMIT: &str = "smg_http_rate_limit_total";
 const HOSTS: &str = "smg_policy_hosts";
 const DEFAULT_TENANT_HEADER: &str = "x-smg-tenant-id";
 const OWN_REQUEST_ID_HEADER: &str = "x-smg-request-id";
-/// Matches the default `request_id_headers` in `model_gateway/src/server.rs`.
-const DEFAULT_REQUEST_ID_HEADERS: [&str; 4] = [
-    "x-request-id",
-    "x-correlation-id",
-    "x-trace-id",
-    "request-id",
-];
-/// Matches `MAX_INBOUND_REQUEST_ID_LEN` in `model_gateway/src/middleware/request_id.rs`.
-const MAX_INBOUND_REQUEST_ID_LEN: usize = 128;
 const MINUTE_SECS: f64 = 60.0;
 /// Matches `SLACK` in `crates/grand_central/src/engine/framework/limits/mod.rs`.
 const LIMIT_SLACK: f64 = 1.0 + 4096.0 * f64::EPSILON;
@@ -40,14 +32,23 @@ struct TenantConfig<'a> {
     header: Option<&'a str>,
     restates_request_id: bool,
     request_id_headers: Vec<String>,
+    sent_ids: HashMap<(&'a str, u32), &'a str>,
 }
 
 impl<'a> TenantConfig<'a> {
-    fn new(args: &'a [String], spec: &Value) -> Self {
+    fn new(args: &'a [String], spec: &Value, seen: &'a Seen) -> Self {
+        let sent_ids = seen
+            .receipts
+            .sent
+            .iter()
+            .filter(|sent| sent.to.is_none())
+            .map(|sent| ((sent.send.as_str(), sent.number), sent.id.as_str()))
+            .collect();
         Self {
             header: trusted_tenant_header(args),
             restates_request_id: spec_restates_request_id(spec),
             request_id_headers: request_id_headers(args),
+            sent_ids,
         }
     }
 }
@@ -243,7 +244,7 @@ fn check_with_specs(
         })
         .collect();
     let gw_limit = gateway_rate_limit(&cell.gateway.args);
-    let tenant_cfg = TenantConfig::new(&cell.gateway.args, initial_spec);
+    let tenant_cfg = TenantConfig::new(&cell.gateway.args, initial_spec, seen);
     if accepted_edits.is_empty() {
         let policy_limits = policy_rate_limits(initial_spec);
         if policy_limits.is_empty() && gw_limit.is_none() {
@@ -1302,6 +1303,8 @@ enum EffectiveHeader {
     Value(String),
     /// Ephemeral `127.0.0.1:<port>` added by HTTP/1 `Host` for gateway `via`.
     DefaultHost(String),
+    /// Unique `x-request-id` injected by `script::send` when `Seen.receipts` was not populated.
+    GeneratedRequestId(usize, u32),
 }
 
 fn request_tenant(
@@ -1316,7 +1319,8 @@ fn request_tenant(
         return "ip".to_string();
     };
     let first_id = cfg.request_id_headers.iter().find_map(|name| {
-        effective_header(send, name, via, number, fill).map(|value| (name.as_str(), value))
+        effective_header(send, step_index, name, via, number, &cfg.sent_ids, fill)
+            .map(|value| (name.as_str(), value))
     });
     if header.eq_ignore_ascii_case(OWN_REQUEST_ID_HEADER) && cfg.restates_request_id {
         return inbound_id_tenant(first_id.map(|(_, value)| value), step_index, number);
@@ -1324,8 +1328,9 @@ fn request_tenant(
     if let Some((_, value)) = first_id.filter(|(name, _)| name.eq_ignore_ascii_case(header)) {
         return inbound_id_tenant(Some(value), step_index, number);
     }
-    match effective_header(send, header, via, number, fill) {
+    match effective_header(send, step_index, header, via, number, &cfg.sent_ids, fill) {
         Some(EffectiveHeader::DefaultHost(gw)) => format!("default-host:{gw}"),
+        Some(EffectiveHeader::GeneratedRequestId(step, num)) => format!("generated:{step}:{num}"),
         // Mirrors `extract_trusted_tenant_id` in `model_gateway/src/middleware/tenant_resolution.rs`:
         // non-ASCII values fail `HeaderValue::to_str()` and fall back to IP.
         Some(EffectiveHeader::Value(value)) => HeaderValue::from_bytes(value.as_bytes())
@@ -1342,6 +1347,7 @@ fn request_tenant(
 fn inbound_id_tenant(value: Option<EffectiveHeader>, step_index: usize, number: u32) -> String {
     match value {
         Some(EffectiveHeader::DefaultHost(gw)) => format!("default-host:{gw}"),
+        Some(EffectiveHeader::GeneratedRequestId(step, num)) => format!("generated:{step}:{num}"),
         Some(EffectiveHeader::Value(value)) if is_acceptable_inbound_id(&value) => {
             format!("header:{value}")
         }
@@ -1353,9 +1359,11 @@ fn inbound_id_tenant(value: Option<EffectiveHeader>, step_index: usize, number: 
 /// added by `script::send`, `reqwest` and `hyper`, with HTTP/1 OWS stripped.
 fn effective_header(
     send: &SendStep,
+    step_index: usize,
     header: &str,
     via: Option<&str>,
     number: u32,
+    sent_ids: &HashMap<(&str, u32), &str>,
     fill: &dyn Fn(&str, u32) -> String,
 ) -> Option<EffectiveHeader> {
     if header.eq_ignore_ascii_case("content-length")
@@ -1366,6 +1374,12 @@ fn effective_header(
     if let Some(raw) = header_raw(send, header) {
         let filled = fill(raw, number);
         return Some(EffectiveHeader::Value(trim_http_ows(&filled).to_string()));
+    }
+    if header.eq_ignore_ascii_case(REQUEST_ID_HEADER) {
+        return Some(match sent_ids.get(&(send.name.as_str(), number)) {
+            Some(&id) => EffectiveHeader::Value(trim_http_ows(id).to_string()),
+            None => EffectiveHeader::GeneratedRequestId(step_index, number),
+        });
     }
     if header.eq_ignore_ascii_case("content-type") {
         return Some(EffectiveHeader::Value("application/json".to_string()));
@@ -1406,39 +1420,6 @@ fn spec_restates_request_id(spec: &Value) -> bool {
         .flatten()
         .filter_map(|binding| binding["sessions"].as_str())
         .any(|name| spec["sessions"][name]["issue_session_id"].as_bool() == Some(true))
-}
-
-/// Matches `is_acceptable_inbound_id` in `model_gateway/src/middleware/request_id.rs`.
-fn is_acceptable_inbound_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_INBOUND_REQUEST_ID_LEN
-        && value.bytes().all(|byte| (b'!'..=b'~').contains(&byte))
-}
-
-fn request_id_headers(args: &[String]) -> Vec<String> {
-    let mut found = Vec::new();
-    let mut iter = args.iter().peekable();
-    while let Some(arg) = iter.next() {
-        if arg == "--request-id-headers" {
-            while let Some(next) = iter.peek() {
-                if next.starts_with('-') {
-                    break;
-                }
-                found.push((*next).clone());
-                iter.next();
-            }
-        } else if let Some(rest) = arg.strip_prefix("--request-id-headers=") {
-            found.push(rest.to_string());
-        }
-    }
-    if found.is_empty() {
-        DEFAULT_REQUEST_ID_HEADERS
-            .iter()
-            .map(|name| (*name).to_string())
-            .collect()
-    } else {
-        found
-    }
 }
 
 fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {

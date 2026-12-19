@@ -1,7 +1,7 @@
 //! Startup, worker registration and API requests should use this workflow so validation,
 //! deduplication and caching agree.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use dashmap::DashMap;
@@ -15,8 +15,8 @@ use llm_tokenizer::{
 use serde::{Deserialize, Serialize};
 use smg_grpc_client::{tokenizer_bundle, tokenizer_bundle::StreamBundle};
 use smg_worker::{
-    identity::basic::{ConnectionMode, Worker},
-    worker::WorkerStatus,
+    identity::basic::{is_tls_policy_current, ConnectionMode, RuntimeType, Worker},
+    worker::{EngineDial, WorkerStatus},
 };
 use tracing::{debug, error, info, warn};
 use wfaas::{
@@ -513,8 +513,32 @@ fn try_load_multimodal_config(tokenizer_dir: &std::path::Path) -> Option<Multimo
     ))
 }
 
-/// Lists the model's ready gRPC workers, then its pending ones. A newly
-/// registered worker can serve its tokenizer before health checks promote it.
+#[derive(PartialEq, Eq, Hash)]
+struct TokenizerWorkerKey {
+    base_url: String,
+    runtime: RuntimeType,
+    dial_auth: Result<Option<Arc<str>>, ()>,
+}
+
+fn tokenizer_worker_key(worker: &dyn Worker) -> TokenizerWorkerKey {
+    let dial_auth = if is_tls_policy_current(worker) {
+        EngineDial::for_worker(worker)
+            .map(|dial| dial.shared_api_key().cloned())
+            .map_err(|_| ())
+    } else {
+        Err(())
+    };
+    TokenizerWorkerKey {
+        base_url: worker.base_url().to_owned(),
+        runtime: worker.metadata().spec.runtime_type,
+        dial_auth,
+    }
+}
+
+/// Lists the model's ready gRPC workers, then its pending ones, deduplicated by engine `base_url`,
+/// runtime, and effective dial authentication (all identically configured DP ranks of one engine
+/// dial the same address with a rankless `GetTokenizer` request).
+/// A newly registered worker can serve its tokenizer before health checks promote it.
 fn tokenizer_workers(registry: &WorkerRegistry, model_id: &str) -> Vec<Arc<dyn Worker>> {
     let mut ready = Vec::new();
     let mut pending = Vec::new();
@@ -529,6 +553,8 @@ fn tokenizer_workers(registry: &WorkerRegistry, model_id: &str) -> Vec<Arc<dyn W
         }
     }
     ready.extend(pending);
+    let mut seen = HashSet::new();
+    ready.retain(|worker| seen.insert(tokenizer_worker_key(worker.as_ref())));
     ready
 }
 
