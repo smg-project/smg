@@ -15,10 +15,11 @@
 use std::{
     collections::BTreeMap,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Barrier,
     },
-    thread,
+    thread::{self, ScopedJoinHandle},
+    time::{Duration, Instant},
 };
 
 use kv_index::{
@@ -77,7 +78,10 @@ impl Fleet {
 /// How many leading blocks of `chain` the map holds, and the last of them as the parent of
 /// the rest.
 fn unheld(map: &ChainBlockMap, chain: &[StoredBlock]) -> (usize, Option<SequenceHash>) {
-    let known = chain.partition_point(|block| map.contains_key(block.seq_hash));
+    let known = chain
+        .iter()
+        .take_while(|block| map.contains_key(block.seq_hash))
+        .count();
     (known, known.checked_sub(1).map(|last| chain[last].seq_hash))
 }
 
@@ -372,8 +376,8 @@ fn the_capped_lookup_keeps_the_deepest_scores_of_the_reference_at_any_shape() {
 
 /// Forty lanes store their conversations behind one head at once while a reader looks them
 /// up: the cap splits the first run under the other lanes' stores. A lookup made meanwhile
-/// scores a worker the head or all of its own conversation, and the fleet ends as the
-/// reference, the head a run of its own.
+/// scores a worker the head or all of its own conversation, all of it once the lane has stored
+/// it, and the fleet ends as the reference, the head a run of its own.
 #[test]
 fn lanes_that_store_behind_one_head_at_once_end_with_the_head_a_run_of_its_own() {
     const LANES: usize = 40;
@@ -387,20 +391,26 @@ fn lanes_that_store_behind_one_head_at_once_end_with_the_head_a_run_of_its_own()
         let mut fleet = Fleet::new(LANES);
         let index = &fleet.index;
         let (start, done) = (Barrier::new(LANES + 1), AtomicBool::new(false));
+        let stored: Vec<AtomicUsize> = (0..LANES).map(|_| AtomicUsize::new(0)).collect();
         thread::scope(|scope| {
             let reader = scope.spawn(|| {
                 start.wait();
                 for c in (0..shape.lens.len()).cycle() {
                     let ended = done.load(Ordering::Acquire);
                     let request = shape.conversation(c);
-                    let scored = |&(worker, score): &(u32, u32)| {
-                        let whole = worker as usize == c % LANES && score == request.len() as u32;
-                        whole || score == shape.head as u32
+                    let whole = ((c % LANES) as u32, request.len() as u32);
+                    let held = c / LANES < stored[c % LANES].load(Ordering::Acquire);
+                    let fits = |holders: &[(u32, u32)]| {
+                        let head = shape.head as u32;
+                        let each = holders
+                            .iter()
+                            .all(|holder| *holder == whole || holder.1 == head);
+                        each && (!held || holders.contains(&whole))
                     };
                     let every: Vec<(u32, u32)> = scores(index, &request).into_iter().collect();
-                    assert!(every.iter().all(scored), "conversation {c}: {every:?}");
+                    assert!(fits(&every), "conversation {c}, stored {held}: {every:?}");
                     let (kept, _) = told(index, &request, &EVERY, 16, c as u64);
-                    assert!(kept.iter().all(scored), "conversation {c}: {kept:?}");
+                    assert!(fits(&kept), "conversation {c}, stored {held}: {kept:?}");
                     if ended {
                         return;
                     }
@@ -411,7 +421,7 @@ fn lanes_that_store_behind_one_head_at_once_end_with_the_head_a_run_of_its_own()
                 .iter_mut()
                 .enumerate()
                 .map(|(lane, map)| {
-                    let (shape, start) = (&shape, &start);
+                    let (shape, start, stored) = (&shape, &start, &stored);
                     scope.spawn(move || {
                         start.wait();
                         for c in (lane..shape.lens.len()).step_by(LANES) {
@@ -420,15 +430,12 @@ fn lanes_that_store_behind_one_head_at_once_end_with_the_head_a_run_of_its_own()
                             index
                                 .apply_stored(lane as u32, &chain[known..], parent, map)
                                 .expect("the index takes the store");
+                            stored[lane].fetch_add(1, Ordering::Release);
                         }
                     })
                 })
                 .collect();
-            for lane in lanes {
-                lane.join().expect("a lane that ends");
-            }
-            done.store(true, Ordering::Release);
-            reader.join().expect("a reader that ends");
+            join_all(lanes, &done, vec![reader]);
         });
         for c in 0..shape.lens.len() {
             let chain = blocks_of(&shape.conversation(c));
@@ -452,4 +459,160 @@ fn lanes_that_store_behind_one_head_at_once_end_with_the_head_a_run_of_its_own()
             }
         }
     }
+}
+
+/// Joins the writers, stops and joins the readers, and only then raises the first panic among
+/// them: raised while a reader runs, it would leave the scope waiting for that reader.
+fn join_all<'scope>(
+    writers: Vec<ScopedJoinHandle<'scope, ()>>,
+    done: &AtomicBool,
+    readers: Vec<ScopedJoinHandle<'scope, ()>>,
+) {
+    let mut joined: Vec<thread::Result<()>> =
+        writers.into_iter().map(ScopedJoinHandle::join).collect();
+    done.store(true, Ordering::Release);
+    joined.extend(readers.into_iter().map(ScopedJoinHandle::join));
+    if let Some(Err(panic)) = joined.into_iter().find(Result::is_err) {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// How the seventeenth prefix holder of a run, the one the cap splits it at, came to hold its
+/// prefix. Past the cut the watched holder has a child of its own in the first case, and a part
+/// of the run in the other two.
+#[derive(Clone, Copy, Debug)]
+enum Seventeenth {
+    LeavesTheRun,
+    EndsInTheRun,
+    EvictsItsTail,
+}
+
+impl Seventeenth {
+    const HEAD: usize = 4;
+    /// The worker a reader watches: the last to store before the seventeenth holder.
+    const WATCHED: u32 = 16;
+
+    fn run(round: usize) -> Vec<ContentHash> {
+        (0..24)
+            .map(|position| content(Self::stream(round), position))
+            .collect()
+    }
+
+    /// The content stream of the run of `round`; its holders' own streams follow it.
+    fn stream(round: usize) -> u64 {
+        (1 << 32) + 32 * round as u64
+    }
+
+    /// What `worker` stores of the run of `round`, and how many leading blocks of that it keeps.
+    fn stores(self, run: &[ContentHash], round: usize, worker: u32) -> (Vec<ContentHash>, usize) {
+        let head = &run[..Self::HEAD];
+        match self {
+            Self::LeavesTheRun => {
+                let stream = Self::stream(round) + u64::from(worker);
+                let own = (0..8).map(|position| content(stream, position));
+                (head.iter().copied().chain(own).collect(), Self::HEAD + 8)
+            }
+            _ if (9..=Self::WATCHED).contains(&worker) => (run[..16].to_vec(), 16),
+            Self::EvictsItsTail if worker == 17 => (run.to_vec(), Self::HEAD),
+            _ => (head.to_vec(), Self::HEAD),
+        }
+    }
+}
+
+/// A lookup beside the split at the cap of prefix holders scores a holder all that it stored: it
+/// must not end at the cut a holder that the split has not made whole yet. Sixteen workers hold a
+/// prefix of worker 0's run; readers look up what the last stored while the seventeenth arrives.
+fn a_lookup_beside_the_split_scores_a_holder_all_it_stored(last: Seventeenth) {
+    const ROUNDS: usize = 200;
+    let Fleet {
+        index, mut maps, ..
+    } = Fleet::new(18);
+    let requests: Vec<Vec<ContentHash>> = (0..ROUNDS)
+        .map(|round| {
+            last.stores(&Seventeenth::run(round), round, Seventeenth::WATCHED)
+                .0
+        })
+        .collect();
+    // The round whose request the readers look up, and one past the last round they looked up.
+    let (watched, looked) = (AtomicUsize::new(usize::MAX), AtomicUsize::new(0));
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let (index, requests, watched, looked, done) =
+            (&index, &requests, &watched, &looked, &done);
+        let readers = (0..2)
+            .map(|_| {
+                scope.spawn(move || loop {
+                    let ended = done.load(Ordering::Acquire);
+                    let round = watched.load(Ordering::Acquire);
+                    if let Some(request) = requests.get(round) {
+                        let whole = (Seventeenth::WATCHED, request.len() as u32);
+                        let every = scores(index, request);
+                        assert_eq!(
+                            every.get(&whole.0),
+                            Some(&whole.1),
+                            "{last:?}, round {round}: the score of worker {} among {every:?}",
+                            whole.0
+                        );
+                        let (kept, _) = told(index, request, &EVERY, 16, round as u64);
+                        assert!(
+                            kept.contains(&whole),
+                            "{last:?}, round {round}: {whole:?} is not among the kept {kept:?}"
+                        );
+                        looked.fetch_max(round + 1, Ordering::AcqRel);
+                    }
+                    if ended {
+                        return;
+                    }
+                })
+            })
+            .collect();
+        let writer = scope.spawn(move || {
+            let mut hold = |worker: u32, chain: &[ContentHash], keep: usize| {
+                let (blocks, map) = (blocks_of(chain), &mut maps[worker as usize]);
+                index
+                    .apply_stored(worker, &blocks, None, map)
+                    .expect("the index takes the store");
+                let gone: Vec<_> = blocks[keep..].iter().map(|block| block.seq_hash).collect();
+                index.apply_removed(worker, &gone, map);
+            };
+            for round in 0..ROUNDS {
+                let run = Seventeenth::run(round);
+                hold(0, &run, run.len());
+                for worker in 1..=17 {
+                    if worker == 17 {
+                        // A reader is in its loop on what the watched worker stored before the
+                        // split. The wait is bounded: a reader that failed looks up no more.
+                        watched.store(round, Ordering::Release);
+                        let until = Instant::now() + Duration::from_millis(10);
+                        while looked.load(Ordering::Acquire) <= round && Instant::now() < until {
+                            std::hint::spin_loop();
+                        }
+                    }
+                    let (chain, keep) = last.stores(&run, round, worker);
+                    hold(worker, &chain, keep);
+                }
+            }
+        });
+        join_all(vec![writer], done, readers);
+    });
+    assert_eq!(
+        index.stats().splits_by_prefix_holders,
+        ROUNDS,
+        "{last:?}: one split a round"
+    );
+}
+
+#[test]
+fn a_lookup_beside_the_split_scores_a_holder_all_it_stored_when_a_store_leaves_the_run() {
+    a_lookup_beside_the_split_scores_a_holder_all_it_stored(Seventeenth::LeavesTheRun);
+}
+
+#[test]
+fn a_lookup_beside_the_split_scores_a_holder_all_it_stored_when_a_store_ends_in_the_run() {
+    a_lookup_beside_the_split_scores_a_holder_all_it_stored(Seventeenth::EndsInTheRun);
+}
+
+#[test]
+fn a_lookup_beside_the_split_scores_a_holder_all_it_stored_when_a_tail_is_evicted() {
+    a_lookup_beside_the_split_scores_a_holder_all_it_stored(Seventeenth::EvictsItsTail);
 }
