@@ -602,6 +602,28 @@ impl Engine {
         }
     }
 
+    /// Whether the engine's host tells its counts each rank's report ([`Self::rank_reported`]).
+    #[cfg(feature = "controller")]
+    pub(crate) fn tracks_completions(&self) -> bool {
+        self.sent_credits.iter().any(|c| c.tracks_completions())
+    }
+
+    /// [`DispatchCredit::reported`] of each count, the sample as a decision's record states it.
+    #[cfg(feature = "controller")]
+    pub(crate) fn rank_reported(&self, rank: (WorkerId, u16), sampled_micros: u64) {
+        for count in &self.sent_credits {
+            count.reported(rank, sampled_micros);
+        }
+    }
+
+    /// [`DispatchCredit::completed`] of each count.
+    #[cfg(feature = "controller")]
+    pub(crate) fn send_completed(&self, rank: (WorkerId, u16), sent_micros: u64) {
+        for count in &self.sent_credits {
+            count.completed(rank, sent_micros);
+        }
+    }
+
     /// Records a send that no lease states in each profile tally that
     /// stages read: the send of a placement that owes it under no lease
     /// ([`Self::owes_sends_alone`]). Each tally takes it as it takes a

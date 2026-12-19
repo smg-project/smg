@@ -155,7 +155,7 @@ fn a_read_across_a_release_counts_no_more_unsized_dispatches_than_dispatches() {
     row.release_through(u64::from(HELD));
     let read = row.sent_behind(&held);
     assert_eq!((read.requests, read.unsized_requests), (HELD, 0));
-    assert_eq!(row.sent_through(0), SentCredit::default());
+    assert_eq!(row.sent_through(0, |_, _| {}), SentCredit::default());
 }
 
 /// A read of the documents' two numbers loads the held word ahead of
@@ -204,7 +204,7 @@ fn a_read_between_a_releases_writes_counts_no_more_unsized_dispatches_than_dispa
         while let Some((_, size)) = dispatches.let_go(u64::from(HELD)) {
             let unpriced = row.unprice(size);
             // An instant ahead of every dispatch releases none.
-            let read = row.sent_through(0);
+            let read = row.sent_through(0, |_, _| {});
             assert_eq!(
                 (read.requests, read.unsized_requests),
                 (HELD - gone, HELD - gone - 1),
@@ -216,7 +216,10 @@ fn a_read_between_a_releases_writes_counts_no_more_unsized_dispatches_than_dispa
     }
     drop(held_lanes);
     assert_eq!(gone, HELD, "one read at each dispatch let go");
-    assert_eq!(row.sent_through(u64::from(HELD)), SentCredit::default());
+    assert_eq!(
+        row.sent_through(u64::from(HELD), |_, _| {}),
+        SentCredit::default()
+    );
 }
 
 /// The estimates' word goes down ahead of the held word at each
@@ -449,7 +452,7 @@ fn a_mixed_lane_reads_back_to_nothing_by_a_release_and_by_a_folds_release() {
     assert_eq!(row.words_for_test(), (12, 3, 1, 101));
     let read = row.counts_through(0);
     assert_eq!((read.requests, read.tokens), (3, 113));
-    let sent = row.sent_through(0);
+    let sent = row.sent_through(0, |_, _| {});
     assert_eq!((sent.requests, sent.tokens), (3, 12));
     assert_eq!(sent.unsized_requests, 1);
     row.counts_through(1);
@@ -1703,4 +1706,111 @@ fn dispatches_past_the_folds_most_from_many_threads_leave_the_lanes_their_share(
         let counted = FOLDED + RANK_CREDIT_KEPT;
         assert_eq!(row.words_for_test(), (counted, counted, 0, 0));
     }
+}
+
+/// The requests a read under a report that releases through `through_micros` takes as ended.
+#[cfg(feature = "controller")]
+fn ended_behind(row: &RankCredit, through_micros: u64) -> u32 {
+    let mut ended = 0;
+    row.sent_through(through_micros, |count, _| ended = count);
+    ended
+}
+
+/// A request is counted as ended behind the report that reflects its send, and a read takes the
+/// count under that report alone: the same report told again keeps it, the next starts it anew.
+#[cfg(feature = "controller")]
+#[test]
+fn a_request_is_counted_as_ended_behind_the_report_that_reflects_its_send() {
+    let row = RankCredit::default();
+    row.completed(900);
+    row.count_behind(1_000);
+    assert_eq!(ended_behind(&row, 1_000), 0, "ended ahead of any report");
+    row.completed(1_001);
+    assert_eq!(ended_behind(&row, 1_000), 0, "sent behind the sample");
+    row.completed(1_000);
+    row.completed(900);
+    assert_eq!(ended_behind(&row, 1_000), 2);
+    assert_eq!(ended_behind(&row, 900), 0, "a read under an earlier report");
+    row.count_behind(1_000);
+    assert_eq!(ended_behind(&row, 1_000), 2, "the same report told again");
+    row.count_behind(1_200);
+    assert_eq!(ended_behind(&row, 1_200), 0);
+    assert_eq!(ended_behind(&row, 1_000), 0);
+}
+
+/// A read under the row's next report, ahead of its telling, takes none of the count behind
+/// the earlier one and starts the count anew: a request that ends then is counted behind the
+/// report that read ran under.
+#[cfg(feature = "controller")]
+#[test]
+fn a_read_under_the_next_report_starts_the_count_anew() {
+    let row = RankCredit::default();
+    row.count_behind(1_000);
+    row.completed(900);
+    assert_eq!(ended_behind(&row, 1_200), 0);
+    assert_eq!(
+        ended_behind(&row, 1_000),
+        0,
+        "the earlier count went with its report"
+    );
+    row.completed(1_100);
+    assert_eq!(ended_behind(&row, 1_200), 1);
+}
+
+/// A row that counts ended requests is reached by each read under their report and by none under
+/// an earlier one, and holds its sends as it did: a dispatch the report reflects that lands late
+/// goes at the next read, and the next report lets go what it reflects and starts the count anew.
+#[cfg(feature = "controller")]
+#[test]
+fn a_row_that_counts_ended_requests_releases_what_its_report_reflects() {
+    let row = RankCredit::default();
+    row.record(1_100, SendSize::stated(7));
+    row.count_behind(1_000);
+    row.completed(900);
+    assert!(row.reaches(1_000) && !row.reaches(999));
+    let mut ended = 0;
+    let read = row.sent_through(1_000, |count, _| ended = count);
+    assert_eq!((read.requests, read.tokens, ended), (1, 7, 1));
+
+    row.record(950, SendSize::stated(3));
+    let read = row.sent_through(1_000, |count, _| ended += count);
+    assert_eq!((read.requests, read.tokens, ended), (1, 7, 2));
+
+    let read = row.sent_through(1_200, |_, _| ended = u32::MAX);
+    assert_eq!(
+        (read.requests, ended),
+        (0, 2),
+        "a later report counts none yet"
+    );
+    assert!(
+        !row.reaches(1_200),
+        "the row holds no send and counts no end"
+    );
+}
+
+/// A request sent at or ahead of the note its row was made behind went to the worker's earlier
+/// registration: its end counts nothing on the row.
+#[cfg(feature = "controller")]
+#[test]
+fn a_request_sent_ahead_of_its_rows_note_counts_nothing() {
+    let row = RankCredit::behind(500);
+    row.count_behind(1_000);
+    row.completed(500);
+    assert_eq!(ended_behind(&row, 1_000), 0);
+    row.completed(501);
+    assert_eq!(ended_behind(&row, 1_000), 1);
+}
+
+/// Each row counts its ended requests in its own words: 16,400 rows, more than a slab of 16,383
+/// slots held, each count one.
+#[cfg(feature = "controller")]
+#[test]
+fn more_rows_than_a_slab_of_16_383_each_count_their_ended_requests() {
+    let rows: Vec<RankCredit> = (0..16_400).map(|_| RankCredit::default()).collect();
+    for row in &rows {
+        row.count_behind(1_000);
+        row.completed(900);
+    }
+    let counted = rows.iter().filter(|row| ended_behind(row, 1_000) == 1);
+    assert_eq!(counted.count(), rows.len());
 }

@@ -1,5 +1,7 @@
 //! Dispatches to a candidate since its last report, counted per profile.
 
+#[cfg(not(feature = "in-process"))]
+use std::sync::atomic::Ordering;
 #[cfg(feature = "in-process")]
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -7,7 +9,7 @@ use std::sync::{
 };
 use std::{
     marker::PhantomData,
-    sync::{Arc, OnceLock},
+    sync::{atomic::AtomicBool, Arc, OnceLock},
 };
 
 use arc_swap::Guard;
@@ -109,6 +111,8 @@ pub struct DispatchCredit {
     /// The least a send to a holder counts where the count credits a remainder (one token at the
     /// least); zero where it counts every send whole.
     floor: u32,
+    /// Whether a reader prices the requests that ended since a report ([`Self::reported`]).
+    tracks_completions: AtomicBool,
     /// The settings as the document writes them: a later profile of the document under equal ones
     /// reads this count, and a later document's count under them takes its entries over.
     pub(crate) settings: SentSettings,
@@ -141,6 +145,7 @@ impl DispatchCredit {
             report_delay_micros: settings.report_delay_ms.map_or(0, micros),
             limited: settings.ttl_ms.is_some() || settings.report_delay_ms.is_some(),
             floor: settings.uncached_floor.map_or(0, |floor| floor.max(1)),
+            tracks_completions: AtomicBool::new(false),
             settings,
             #[cfg(feature = "in-process")]
             ends_since: AtomicU64::new(0),
@@ -198,6 +203,10 @@ impl DispatchCredit {
         debug_assert!(self.credits.tally.load().is_empty(), "no word yet");
         let set = self.follows.set(Arc::clone(leader));
         debug_assert!(set.is_ok(), "a count follows one count");
+        // The engine goes on with the leader alone: it tracks what this count's readers price.
+        if self.tracks_completions() {
+            leader.track_completions();
+        }
     }
 
     /// The count whose entries this one reads and writes: the count it
@@ -241,6 +250,37 @@ impl DispatchCredit {
             &count.credits
         });
         self.credits.copy_fullest(rows);
+    }
+
+    pub(crate) fn track_completions(&self) {
+        self.tracks_completions.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn tracks_completions(&self) -> bool {
+        self.tracks_completions.load(Ordering::Relaxed)
+    }
+
+    /// A host holds a report of `rank` sampled at `sampled_micros`: its row counts anew behind it.
+    #[cfg(feature = "controller")]
+    pub(crate) fn reported(&self, rank: (WorkerId, u16), sampled_micros: u64) {
+        let tally = self.credits().tally.load();
+        if let Some(row) = tally.get(&rank).filter(|_| self.tracks_completions()) {
+            row.count_behind(released_through(
+                sampled_micros,
+                self.report_delay_micros,
+                0,
+            ));
+        }
+    }
+
+    /// A send to `rank` at `sent_micros` ended, told by a host that finds the row by its rank.
+    #[cfg(feature = "controller")]
+    pub(crate) fn completed(&self, rank: (WorkerId, u16), sent_micros: u64) {
+        let tally = self.credits().tally.load();
+        if let Some(row) = tally.get(&rank).filter(|_| self.tracks_completions()) {
+            row.completed(sent_micros);
+        }
     }
 
     /// Counts one send. `present` is asked only where the send would
@@ -856,7 +896,8 @@ pub(crate) struct UnlimitedPass<'a> {
 /// [`UnlimitedPass::rows`]). The count of sends of no stated size may differ by a send that lands
 /// between the reads.
 pub(crate) trait ReportedSends {
-    fn reported(&self, row: &Candidate) -> SentCredit;
+    /// `ended` is handed the requests the row counts as ended behind its report, and the read.
+    fn reported(&self, row: &Candidate, ended: impl FnOnce(u32, &SentCredit)) -> SentCredit;
 }
 
 impl DispatchCreditPass<'_> {
@@ -894,12 +935,12 @@ struct RowReads<'a, T> {
 
 impl<T: Fn(u64) -> u64> ReportedSends for RowReads<'_, T> {
     #[inline(always)]
-    fn reported(&self, row: &Candidate) -> SentCredit {
+    fn reported(&self, row: &Candidate, ended: impl FnOnce(u32, &SentCredit)) -> SentCredit {
         debug_assert!(row.load.is_some(), "the row holds a report");
         self.ranks
             .get(&(row.id, row.dp_rank))
             .map_or_else(SentCredit::default, |since| {
-                since.sent_through((self.through)(row.load_sampled_at_micros))
+                since.sent_through((self.through)(row.load_sampled_at_micros), ended)
             })
     }
 }

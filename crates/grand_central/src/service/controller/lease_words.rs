@@ -122,6 +122,9 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
         // to the pick's first target then counts nothing. A pair's record never says so.
         single_issued: found.decode.is_none() && found.record.picked.issue_counted(),
     };
+    if let Said::Completed(outcome) = said {
+        count_completed(world, found, outcome.side);
+    }
     // A request that booked its part on an admission's load limits: its booking
     // ends behind the word, at the drop of the value made below.
     let booked = found.record.picked.booked();
@@ -272,6 +275,25 @@ fn stood_on(found: &Sides) -> Target {
         dp_rank,
         pair,
         ..Target::default()
+    }
+}
+
+/// Counts the completion of `side` on the rank it was sent to, by the instant the file heard that
+/// send: nothing for a side not sent (an issued decode among them) or kept from its profile.
+fn count_completed(world: &StoreSnapshot, found: &Sides, side: Side) {
+    let (on, record) = (stood_on(found), &found.record);
+    let (kept, went) = match (found.decode, on.pair) {
+        (Some(decode), Some(pair)) if side == Side::Decode => {
+            let kept = decode.untold || decode.picked.untaken();
+            (kept, (pair.decode_id, pair.decode_dp_rank))
+        }
+        _ => (
+            record.untold || record.picked.untaken(),
+            (on.id, on.dp_rank),
+        ),
+    };
+    if let (Some((_, LeaseState::Dispatched { at })), false) = (found.side(side), kept) {
+        world.spec().engine().send_completed(went, world.micros(at));
     }
 }
 

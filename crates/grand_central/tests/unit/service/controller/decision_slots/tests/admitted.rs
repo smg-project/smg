@@ -105,7 +105,7 @@ async fn an_admissions_load_limits_read_each_publication_of_the_load_monitor() {
     let (stop, stopped) = watch::channel(false);
     let mut task = JoinSet::new();
     let (store, published) = (Arc::clone(&bed.store), bed.reads.loads.clone());
-    task.spawn(frame_loads::tell_engine(store, published, stopped));
+    task.spawn(frame_loads::tell_engine(store, None, published, stopped));
 
     let answer = bed.ask(frame(1, 101)).await;
     assert!(bed.workers.contains(&picked(&answer)), "{answer:?}");

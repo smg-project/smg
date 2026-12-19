@@ -16,6 +16,20 @@ use crate::{
 };
 
 impl LeastLoad {
+    /// The requests the stage's count takes as ended on `worker`'s first two ranks, in a read
+    /// under a report that releases through `through_micros`.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn ended_on(&self, worker: WorkerId, through_micros: u64) -> [u32; 2] {
+        let tally = self.sent.credits().tally.load();
+        [0, 1].map(|dp_rank| {
+            let mut ended = 0;
+            if let Some(row) = tally.get(&(worker, dp_rank)) {
+                row.sent_through(through_micros, |count, _| ended = count);
+            }
+            ended
+        })
+    }
+
     /// One rank's held work as a decision reads it: token-work, a send of
     /// no stated size at the mean prefill, and requests.
     fn held_word_at(&self, worker: WorkerId, dp_rank: u16) -> (u64, u64) {
@@ -1972,6 +1986,235 @@ fn near_full_kv_pressure_does_not_outweigh_a_deeper_queue() {
             Some(1),
             "seed {seed}: power_of_two under AllVetoed::Steer must pick shallower queue"
         );
+    }
+}
+
+/// The requests that ended since a worker's report, as a controller tells a profile's count of
+/// them and the stage prices them.
+#[cfg(feature = "controller")]
+mod completions {
+    use super::*;
+
+    /// The instant every row's report is sampled at.
+    const SAMPLED: u64 = 1_000;
+
+    fn row(position: u32, dp_rank: u16, load: LoadRow) -> Candidate {
+        let mut row = candidate(position, 0);
+        row.dp_rank = dp_rank;
+        row.load = Some(load);
+        row.load_sampled_at_micros = SAMPLED;
+        row
+    }
+
+    /// Two rows that each report `running` requests under `kv` of active KV.
+    fn pair_of(running: u32, kv: u16) -> [Candidate; 2] {
+        let load = LoadRow {
+            running,
+            active_kv_permille: kv,
+            ..LoadRow::default()
+        };
+        [row(0, 0, load), row(1, 0, load)]
+    }
+
+    /// A stage over a profile's count, as a document builds it, beside that count. The count is
+    /// told one send to each of `sent_to`, dated `sent_micros`, then that row's report, as the
+    /// stage's host tells both.
+    fn told(sent_to: &[Candidate], sent_micros: u64) -> (LeastLoad, Arc<DispatchCredit>) {
+        let sent = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let stage = LeastLoad::of_profile(0.15, 1_024, 1_000.0, Arc::clone(&sent));
+        for row in sent_to {
+            let lease = Lease {
+                issued_micros: sent_micros,
+                tokens: 1_024,
+                ..Lease::default()
+            };
+            sent.dispatched(&lease, &target_of(row), Side::Single, 0, || true);
+            sent.reported((row.id, row.dp_rank), row.load_sampled_at_micros);
+        }
+        (stage, sent)
+    }
+
+    fn scores(stage: &LeastLoad, pool: &[Candidate]) -> Vec<f32> {
+        let mut scores = vec![0.0; pool.len()];
+        let rows = kept(pool.len() as u32);
+        stage.score(&RequestFacts::default(), pool, &rows, &mut scores);
+        scores
+    }
+
+    /// #13000: a request its worker's report reflects ended. The running request and its share
+    /// of the active KV leave the worker's cost at once.
+    #[test]
+    fn a_request_that_ended_since_its_report_leaves_the_running_count_and_the_kv_share() {
+        let pool = pair_of(1, 850);
+        let (stage, sent) = told(&pool[..1], 500);
+        assert_eq!(
+            scores(&stage, &pool),
+            [1.0, 1.0],
+            "the report reflects the send"
+        );
+        sent.completed((pool[0].id, 0), 500);
+        assert_eq!(scores(&stage, &pool), [1.0, 0.0], "the worker is free");
+    }
+
+    /// A host tells the report at hand again, as a whole read of its registry does behind a
+    /// push: the requests counted as ended behind that report stay counted.
+    #[test]
+    fn the_same_report_told_again_keeps_the_count_of_ended_requests() {
+        let pool = pair_of(1, 850);
+        let (stage, sent) = told(&pool[..1], 500);
+        sent.completed((pool[0].id, 0), 500);
+        sent.reported((pool[0].id, 0), SAMPLED);
+        assert_eq!(scores(&stage, &pool), [1.0, 0.0]);
+    }
+
+    /// A decision reads the worker's next report ahead of its telling. That report states the
+    /// ended request no more: the count behind the earlier report is not taken out of it, before
+    /// its telling or after.
+    #[test]
+    fn a_read_under_the_next_report_takes_no_count_from_the_earlier_one() {
+        let mut pool = pair_of(1, 850);
+        let (stage, sent) = told(&pool[..1], 500);
+        sent.completed((pool[0].id, 0), 500);
+        pool[0].load_sampled_at_micros = 1_200;
+        assert_eq!(scores(&stage, &pool), [1.0, 1.0], "ahead of its telling");
+        sent.reported((pool[0].id, 0), 1_200);
+        assert_eq!(scores(&stage, &pool), [1.0, 1.0]);
+    }
+
+    /// A request sent behind the report's sample ends. The report states nothing of it: the
+    /// reported request and its KV share stand, and the send stays credited to its next report.
+    #[test]
+    fn a_request_sent_behind_the_report_ends_and_the_reported_work_stands() {
+        let pool = pair_of(1, 950);
+        let (stage, sent) = told(&pool[..1], SAMPLED + 100);
+        let credited = scores(&stage, &pool);
+        assert_eq!(
+            credited,
+            [0.0, 1.0],
+            "the send is credited behind the report"
+        );
+        sent.completed((pool[0].id, 0), SAMPLED + 100);
+        assert_eq!(scores(&stage, &pool), credited);
+    }
+
+    /// A queued request may have taken the place of the one that ended: the running count stands
+    /// while the report states as many queued requests as have ended.
+    #[test]
+    fn a_request_that_ended_leaves_the_running_count_behind_the_queued_ones() {
+        let mut pool = pair_of(1, 850);
+        for row in &mut pool {
+            row.load.as_mut().expect("a report").queued = 1;
+        }
+        let (stage, sent) = told(&pool[..1], 500);
+        sent.completed((pool[0].id, 0), 500);
+        assert_eq!(scores(&stage, &pool), [1.0, 1.0]);
+        sent.completed((pool[0].id, 0), 500);
+        assert_eq!(
+            scores(&stage, &pool),
+            [1.0, 0.0],
+            "a second end leaves the running count"
+        );
+    }
+
+    /// One of two running requests ended: half the active KV share leaves with it.
+    #[test]
+    fn one_of_two_running_requests_ended_takes_half_the_kv_share() {
+        let mut pool = pair_of(1, 400);
+        pool[0].load = Some(LoadRow {
+            running: 2,
+            active_kv_permille: 800,
+            ..LoadRow::default()
+        });
+        let (stage, sent) = told(&pool[..1], 500);
+        assert_eq!(scores(&stage, &pool), [0.0, 1.0]);
+        sent.completed((pool[0].id, 0), 500);
+        assert_eq!(scores(&stage, &pool), [1.0, 1.0]);
+    }
+
+    /// A prefill row that states no rate waits for the mean rate: the request that ended leaves
+    /// its work, and the row keeps the KV share it reports, among two rows and among three.
+    #[test]
+    fn a_row_that_waits_for_the_mean_rate_keeps_the_kv_share_it_reports() {
+        let waiting = |running| LoadRow {
+            running,
+            active_kv_permille: 900,
+            ..LoadRow::default()
+        };
+        let rated = LoadRow {
+            running: 1,
+            live_rate: 2_000,
+            ..LoadRow::default()
+        };
+        let mut pool = [
+            row(0, 0, waiting(1)),
+            row(1, 0, waiting(0)),
+            row(2, 0, rated),
+        ];
+        for row in &mut pool {
+            row.role = Role::Prefill;
+        }
+        let (stage, sent) = told(&pool[..1], 500);
+        sent.completed((pool[0].id, 0), 500);
+        let three = scores(&stage, &pool);
+        assert_eq!(three[0], three[1], "as the idle row under the same share");
+        assert_eq!(scores(&stage, &pool[..2]), [1.0, 1.0]);
+    }
+
+    /// More than two rows are costed by the stage's walk, which prices again each row that counts
+    /// ended requests: at the default rate, and at the rate a prefill row states.
+    #[test]
+    fn the_walk_prices_again_each_row_that_counts_ended_requests() {
+        let load = LoadRow {
+            running: 1,
+            active_kv_permille: 850,
+            ..LoadRow::default()
+        };
+        let pool = [row(0, 0, load), row(1, 0, load), row(2, 0, load)];
+        let (stage, sent) = told(&pool, 500);
+        assert_eq!(scores(&stage, &pool), [1.0, 1.0, 1.0]);
+        sent.completed((pool[1].id, 0), 500);
+        assert_eq!(scores(&stage, &pool), [0.0, 1.0, 0.0]);
+
+        let rated = LoadRow {
+            live_rate: 2_000,
+            ..load
+        };
+        let mut pool = [row(0, 0, rated), row(1, 0, rated), row(2, 0, rated)];
+        for row in &mut pool {
+            row.role = Role::Prefill;
+        }
+        let (stage, sent) = told(&pool, 500);
+        sent.completed((pool[2].id, 0), 500);
+        assert_eq!(scores(&stage, &pool), [0.0, 0.0, 1.0]);
+    }
+
+    /// A worker leaves, and its row with it: an end told of it then counts nothing, on no row.
+    #[test]
+    fn an_end_told_behind_its_workers_removal_counts_nothing() {
+        use crate::tracking::lease::Membership;
+        let pool = pair_of(1, 850);
+        let (stage, sent) = told(&pool, 500);
+        sent.membership(&Membership::Removed(pool[0].id));
+        sent.completed((pool[0].id, 0), 500);
+        assert_eq!(scores(&stage, &pool), [1.0, 1.0]);
+    }
+
+    /// Two ranks of one worker count their completions apart, each behind its own report.
+    #[test]
+    fn two_ranks_of_a_worker_count_their_completions_apart() {
+        let load = LoadRow {
+            running: 1,
+            active_kv_permille: 850,
+            ..LoadRow::default()
+        };
+        let mut pool = [row(0, 0, load), row(0, 1, load)];
+        let (stage, sent) = told(&pool, 500);
+        sent.completed((pool[0].id, 0), 500);
+        assert_eq!(scores(&stage, &pool), [1.0, 0.0]);
+        // The second rank's next report leaves the first rank's count as it stands.
+        pool[1].load_sampled_at_micros = 1_200;
+        sent.reported((pool[1].id, 1), 1_200);
+        assert_eq!(scores(&stage, &pool), [1.0, 0.0]);
     }
 }
 

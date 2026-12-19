@@ -1,8 +1,20 @@
 use std::time::Duration;
 
+use smg_worker::load::state::one_rank_load;
 use tokio::task::JoinSet;
 
 use super::*;
+use crate::{
+    engine::{
+        decision::Target,
+        view::{Candidate, LoadRow, WireModes},
+    },
+    service::controller::decision_slots::tests::{holder, preset, ready},
+    tracking::{
+        dispatch_credit::ReportedSends,
+        lease::{Lease, Side},
+    },
+};
 
 /// A channel nobody publishes on, with an empty snapshot: a case's
 /// deciders read no load report.
@@ -64,7 +76,12 @@ async fn the_engines_teller_outlasts_its_monitor_and_ends_at_its_stop() {
     let (monitor, channel) = watch::channel(Arc::new(LoadSnapshot::default()));
     let (stop, stopped) = watch::channel(false);
     let mut task = JoinSet::new();
-    task.spawn(tell_engine(Arc::new(MemoryStore::new()), channel, stopped));
+    task.spawn(tell_engine(
+        Arc::new(MemoryStore::new()),
+        None,
+        channel,
+        stopped,
+    ));
     monitor.send_replace(Arc::new(LoadSnapshot::default()));
     drop(monitor);
     let early = tokio::time::timeout(Duration::from_secs(3_600), task.join_next()).await;
@@ -84,4 +101,89 @@ async fn the_engines_teller_outlasts_its_monitor_and_ends_at_its_stop() {
         Duration::ZERO,
         "the task ended in the instant its stop was said"
     );
+}
+
+/// The task tells a count that tracks completions each standing worker's report, by the instant
+/// a decision's record states of it. No decision has read the worker's row under that report: a
+/// request sent ahead of the report is counted as ended behind it from the task's word alone,
+/// and a decision that reads the report then takes the count.
+#[tokio::test]
+async fn the_engines_teller_tells_a_count_each_workers_report() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    let served = ready(
+        &store,
+        &objects,
+        "a",
+        "model-a",
+        Role::Single,
+        WireModes::HTTP,
+    );
+    store.apply(preset("least_load", 1)).expect("a first spec");
+    let count = store.deciding(|world| Arc::clone(&world.spec().engine().sent_credits[0]));
+    // The request whose end the case tells went out here, ahead of the report the monitor
+    // publishes below. The worker's row holds a send dated a minute behind that report alone,
+    // so no read under the report reaches the row until it counts an end.
+    let sent = store.micros(Instant::now() + Duration::from_millis(1));
+    let lease = Lease {
+        issued_micros: sent + 60_000_000,
+        tokens: 1,
+        ..Lease::default()
+    };
+    let target = Target {
+        id: served,
+        ..Target::default()
+    };
+    count.dispatched(&lease, &target, Side::Single, 0, || true);
+
+    let (monitor, channel) = watch::channel(Arc::new(LoadSnapshot::default()));
+    let (stop, stopped) = watch::channel(false);
+    let mut task = JoinSet::new();
+    let told = Some(Arc::clone(&objects));
+    task.spawn(tell_engine(Arc::clone(&store), told, channel, stopped));
+    let url = objects
+        .object_of(served)
+        .expect("the worker")
+        .url()
+        .to_owned();
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    let report = (url.clone(), one_rank_load(0, 0.1, 10.0));
+    let published = LoadSnapshot::from_loads_for_test(vec![report]);
+    let sampled = store.deciding(|world| {
+        let (report, at) = published.report(&url).expect("the worker's report");
+        stated_report(report, at, Role::Single, world.front().clock()).1
+    });
+    monitor.send_replace(published);
+
+    let row = Candidate {
+        id: served,
+        load: Some(LoadRow::default()),
+        load_sampled_at_micros: sampled,
+        ..Candidate::default()
+    };
+    let ended = || {
+        let mut ended = 0;
+        let read = count.reads_unlimited();
+        read.rows().reported(&row, |count, _| ended = count);
+        ended
+    };
+    let reached = || {
+        let tally = count.credits().tally.load();
+        tally
+            .get(&(served, 0))
+            .is_some_and(|row| row.reaches(sampled))
+    };
+    let started = Instant::now();
+    // An end told ahead of the task's word counts nothing. One told behind it is counted, and
+    // the row is then reached by a read under the report.
+    while !reached() {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the task told no report in 20 s"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        count.completed((served, 0), sent);
+    }
+    assert_eq!(ended(), 1);
+    stop.send_replace(true);
 }
