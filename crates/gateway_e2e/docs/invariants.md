@@ -64,13 +64,16 @@ So it cannot sum to every request, and this rule does not read it.
 
 ## Decisions under a controller
 
-A cell that declares `controller` expects its controller, not a gateway's own engine, to decide every request unless the cell explicitly expects a positive `smg_policy_placed_without_controller_total` on that gateway (the first gateway when `of` is omitted, every gateway under `of: each`, or the named gateway).
-An exempt gateway is held to none of the three signals below, though its explain records are still read and an error reading them still fails the cell.
-After the gateways come to rest, the harness checks the three signals on every other gateway of the bed:
+A cell that declares `controller` expects its controller, not a gateway's own engine, to decide every request, apart from the counts the cell states.
+A cell states a count with a `metric` entry of `expect` that reads the series on that gateway: the first gateway when `of` is omitted, every gateway under `of: each`, or the named gateway.
+The entry states the rows that carry its labels, and an entry of no label states every row of the series.
+The entry holds the value of the rows it states, and the rule holds every other row, so a gateway that decides alone for a reason the cell did not name still fails the cell.
+After the gateways come to rest, the harness checks three signals on every gateway of the bed:
 
-- `smg_policy_placed_without_controller_total` must be zero across every `reason`.
-- `smg_policy_sheds_total` on each gateway's own page must be zero (refusals decided by the controller count on the controller's page alone).
-- When `spec.yaml` sets `explain.sample`, `GET /policy/explain/{id}` on each gateway must not hold a local decision for any request sent to that gateway.
+- `smg_policy_placed_without_controller_total` must be zero under every `reason` that the cell states no count of.
+- `smg_policy_sheds_total` on each gateway's own page must be zero in every row that the cell states no count of (refusals decided by the controller count on the controller's page alone).
+- When `spec.yaml` sets `explain.sample`, `GET /policy/explain/{id}` on each gateway must not hold a local decision for any request sent to that gateway, unless the cell expects a positive `smg_policy_placed_without_controller_total` there.
+  The records are read either way, and an error reading them still fails the cell.
   A hit on an ID that several requests to that gateway share fails too, since one record cannot be pinned to one request.
   `DECISION_NOT_KEPT` leaves a request unclassified, and any other refusal, such as `EXPLAIN_SAMPLE_OFF`, fails the cell.
 

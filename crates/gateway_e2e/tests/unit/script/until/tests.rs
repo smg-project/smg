@@ -326,3 +326,59 @@ async fn a_wait_for_a_metric_reads_the_named_program_or_each_gateway() {
         "within 200 ms `g2`: smg_hosts{} reads 2, where the cell expects 9"
     );
 }
+
+fn readiness(status: &str) -> String {
+    format!("HTTP/1.1 {status}\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}")
+}
+
+#[tokio::test]
+async fn a_wait_for_ready_ends_when_each_gateway_named_answers_ready_and_fails_at_its_time() {
+    let mut bed = bed();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let seen_reads = Arc::clone(&reads);
+    // Not ready at its first two reads.
+    *gateway_of(&mut bed) = writing(move |read| {
+        seen_reads.fetch_add(1, Ordering::SeqCst);
+        readiness(if read < 2 {
+            "503 Service Unavailable"
+        } else {
+            "200 OK"
+        })
+    });
+    let never = writing(|_| readiness("503 Service Unavailable"));
+    add_gateway(&mut bed, "g2", &never, "http://127.0.0.1:4/metrics");
+    let client = http::client().unwrap();
+    let mut open = JoinSet::new();
+
+    until_ready("gateway", 5000, &mut bed, &client, &mut open)
+        .await
+        .unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), 3);
+
+    // `each` waits for `g2` behind the first gateway, and names the one that was not ready.
+    let failed = until_ready("each", 300, &mut bed, &client, &mut open)
+        .await
+        .unwrap_err();
+    let failed = format!("{failed:#}");
+    assert!(
+        failed.starts_with(&format!(
+            "within 300 ms `g2` was not ready: GET {never}/readiness: HTTP 503"
+        )),
+        "{failed}"
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn a_wait_for_ready_fails_at_once_where_an_open_request_failed() {
+    let mut bed = bed();
+    *gateway_of(&mut bed) = writing(|_| readiness("503 Service Unavailable"));
+    let client = http::client().unwrap();
+    let mut open = JoinSet::new();
+    open.spawn(async { Err(anyhow!("`queued`: open request 1 ended with status 429")) });
+    let failed = until_ready("gateway", 5000, &mut bed, &client, &mut open).await;
+    assert_eq!(
+        format!("{:#}", failed.unwrap_err()),
+        "`queued`: open request 1 ended with status 429"
+    );
+}

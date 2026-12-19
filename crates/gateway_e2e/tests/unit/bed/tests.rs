@@ -20,6 +20,7 @@ pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
             metrics: "http://127.0.0.1:2/metrics".to_string(),
         }],
         controller: None,
+        controller_place: None,
         workers: workers
             .iter()
             .map(|(name, url)| Worker {
@@ -90,6 +91,27 @@ pub(crate) fn with_controller(bed: &mut Bed, name: &str, address: &str, metrics:
         address: address.to_string(),
         metrics: metrics.to_string(),
     });
+}
+
+/// Starts the controller `lead` of `bed` in `dir`: a stand-in that lives on,
+/// with its readiness route at `readiness`, a server of the test's own.
+pub(crate) async fn with_standing_controller(bed: &mut Bed, dir: &Path, readiness: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let program = dir.join("standing-controller");
+    fs::write(&program, "#!/bin/sh\nexec sleep 60\n").unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    bed.dir = dir.to_path_buf();
+    bed.paths.controller = Some(program);
+    let place = ControllerPlace {
+        name: "lead".to_string(),
+        gateway_port: 1,
+        control_port: 2,
+        replication_port: 3,
+        admin_port: readiness.rsplit(':').next().unwrap().parse().unwrap(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    bed.start_controller(&place, deadline).await.unwrap();
 }
 
 /// Gives the bed's worker `name` an admin API at `admin`, which calls the

@@ -1,5 +1,5 @@
 //! The `until` step: a wait until the gateway reads a worker's load report,
-//! or until a series of its metrics page holds a value.
+//! until a series of its metrics page holds a value, or until it answers ready.
 
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,7 @@ use super::{beside_open, fill, held_so_far, page_beside, EVER_HELD, POLL};
 use crate::{
     bed::{Bed, Load},
     cell::{Condition, LoadRead, ReportRead, Until},
+    http,
     metrics::{self, Metric},
 };
 
@@ -34,6 +35,7 @@ pub(super) async fn run(
             let rise = held.take();
             until_metric(want, until.within_ms, rise, bed, client, open).await
         }
+        Condition::Ready(of) => until_ready(of, until.within_ms, bed, client, open).await,
         Condition::ReportRead(ReportRead::Every) => {
             bail!("`report_read: every` is not supported yet")
         }
@@ -169,6 +171,38 @@ async fn until_metric(
             "within {within_ms} ms {}",
             last.unwrap_or_else(|| "the series did not hold".to_string())
         ),
+    }
+}
+
+/// Waits until the gateway `of`, or each gateway under `each`, answers its
+/// readiness route with a success. An open request that has failed fails the
+/// step at once.
+async fn until_ready(
+    of: &str,
+    within_ms: u64,
+    bed: &mut Bed,
+    client: &Client,
+    open: &mut JoinSet<Result<()>>,
+) -> Result<()> {
+    let gateways = match of {
+        metrics::EACH_GATEWAY => bed.gateway_names(),
+        name => vec![name.to_string()],
+    };
+    let mut last = "no gateway answered its readiness route".to_string();
+    let reads = async {
+        for name in &gateways {
+            let readiness = format!("{}/readiness", bed.gateway(Some(name))?);
+            while let Err(error) = beside_open(open, http::get_text(client, &readiness)).await? {
+                last = format!("`{name}` was not ready: {error:#}");
+                bed.all_alive()?;
+                beside_open(open, sleep(POLL)).await?;
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    };
+    match timeout(Duration::from_millis(within_ms), reads).await {
+        Ok(read) => read,
+        Err(_) => bail!("within {within_ms} ms {last}"),
     }
 }
 
