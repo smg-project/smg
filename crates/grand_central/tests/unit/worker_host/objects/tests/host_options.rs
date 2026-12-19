@@ -6,10 +6,9 @@ use smg_worker::health::circuit_breaker::CircuitState;
 
 use super::*;
 
-/// A host that is no gateway asks for a host-local row's object
-/// unchecked, whatever its policy says. A row any gateway dials keeps its
-/// checks, and so does the row's own once its reach turns. A holder not
-/// asked builds each as its policy says.
+/// A host that is no gateway asks for a host-local row's object unchecked, whatever its policy
+/// says. A row any gateway dials keeps its checks, and so does the row's own once its reach turns.
+/// A holder not asked builds each as its policy says.
 #[test]
 fn a_host_local_rows_object_is_unchecked_where_the_host_asked() {
     let checked = |replica: &Replica, url| {
@@ -37,11 +36,9 @@ fn a_host_local_rows_object_is_unchecked_where_the_host_asked() {
     }
 }
 
-/// A host whose own load monitor judges overload asks for each object
-/// built with its row's thresholds, each over the host's default for
-/// its signal. A row whose thresholds move is laid again, and its
-/// object states the new ones. A holder that was not asked builds an
-/// object that states none, so its host's monitor writes no verdict.
+/// A host whose own load monitor judges overload asks for each object built with its row's
+/// thresholds over the host's default per signal. A holder not asked builds one that states none,
+/// so its host's monitor writes no verdict.
 #[test]
 fn an_object_states_its_rows_thresholds_where_the_host_judges_overload() {
     let defaults = OverloadThresholds {
@@ -88,11 +85,8 @@ fn an_object_states_its_rows_thresholds_where_the_host_judges_overload() {
     }
 }
 
-/// A gateway's refresh grows a worker's cards, then the host's overload
-/// switch lays the object again, writing no row. So a read of the row
-/// states the cards the object serves, the row before a write states the
-/// models the row stated, and the removal behind it hands the store the row
-/// its table holds: a debug build's hold of the handed row stands.
+/// A gateway's refresh grows a worker's cards, then the overload switch lays the object again with
+/// no row written: the row read states the served cards, the row before a write the stated models.
 #[test]
 fn a_row_laid_again_behind_a_refresh_keeps_the_models_its_row_stated() {
     let defaults = OverloadThresholds {
@@ -112,6 +106,7 @@ fn a_row_laid_again_behind_a_refresh_keeps_the_models_its_row_stated() {
     assert_eq!(read.facts.models, ["m", "late"], "as the object serves");
     let before = replica.objects.row_before(id).expect("the row before");
     assert_eq!(before.facts.models, ["m"], "as the row stated");
+    // The removal hands the store the row its table holds: a debug build's hold of it stands.
     replica.remove(A);
     assert!(registry.is_empty(), "the removal landed");
 }
@@ -123,9 +118,8 @@ fn switch(replica: &Replica, on: bool) -> usize {
     replica.objects.state_overload_switch(store, on, &|| true)
 }
 
-/// A replica whose host states overload defaults, with one row under A:
-/// a row the overload switch lays again. The row states `engine_id` as
-/// its worker's KV transfer engine id, where one is given.
+/// A replica whose host states overload defaults, with one row under A that the overload switch
+/// lays again. The row states `engine_id` as its worker's KV transfer engine id where one is given.
 fn engine_row(engine_id: Option<&str>) -> Replica {
     let defaults = OverloadThresholds {
         waiting_requests: Some(8),
@@ -142,9 +136,8 @@ fn engine_row(engine_id: Option<&str>) -> Replica {
     replica
 }
 
-/// The KV transfer engine id A's row states: the one its object was
-/// built with. The store keeps no row of a member its holder wrote,
-/// and the row the holder reads back states the id in force.
+/// The KV transfer engine id A's row states: the one its object was built with. The store keeps
+/// no row of a member its holder wrote, and the row the holder reads back states the id in force.
 fn engine_id_stated(replica: &Replica) -> Option<String> {
     replica.at(A).metadata().spec.kv_engine_id.clone()
 }
@@ -158,12 +151,10 @@ fn tell(replica: &Replica, probed: u64) -> Option<u64> {
         .tell_engine_id(store, &object, probed, SoleLead::TERM)
 }
 
-/// A health loop reads a worker's KV transfer engine id again, and the
-/// host's overload switch lays the worker's object again ahead of the
-/// telling. That lay writes no row, so the id stays to tell: the object
-/// laid again keeps it in force over the one its row states, and the
-/// tell behind the next probe that passes writes the row with it, once.
-/// A row that states an id and one that states none go alike.
+/// A health loop reads a worker's KV transfer engine id again, and the overload switch lays the
+/// object again ahead of the telling. That lay writes no row, so the id stays to tell: the object
+/// laid again keeps it in force over its row's, and the tell behind the next passing probe writes
+/// the row with it, once. A row that states an id and one that states none go alike.
 #[test]
 fn an_engine_id_read_again_is_told_behind_the_overload_switch() {
     for stated in [None, Some("engine-1")] {
@@ -199,9 +190,8 @@ fn an_engine_id_back_at_its_rows_own_behind_the_switch_writes_no_row() {
     assert_eq!(replica.row(A).revision, written, "the row stands");
 }
 
-/// A re-read of the KV transfer engine id that did not complete stays
-/// owed across the switch's lay: the object laid again shares the
-/// standing object's mark, so its next probe reads the id again.
+/// A re-read of the KV transfer engine id that did not complete stays owed across the switch's lay:
+/// the object laid again shares the standing object's mark, so its next probe reads the id again.
 #[test]
 fn an_engine_id_re_read_still_owed_stays_owed_behind_the_overload_switch() {
     let replica = engine_row(Some("engine-1"));
@@ -210,9 +200,9 @@ fn an_engine_id_re_read_still_owed_stays_owed_behind_the_overload_switch() {
     assert!(!replica.at(A).kv_engine_id_confirmed(), "the mark stands");
 }
 
-/// A probe launched on the standing object may read the id behind the
-/// switch's lay. What it reads reaches the object laid again, and the
-/// tell behind the next probe that passes writes the row with it.
+/// A probe launched on the standing object may read the id behind the switch's lay. What it reads
+/// reaches the object laid again, and the tell behind the next probe that passes writes the row
+/// with it.
 #[test]
 fn an_engine_id_read_behind_the_switchs_lay_reaches_the_object_laid_again() {
     let replica = engine_row(Some("engine-1"));
@@ -228,14 +218,8 @@ fn an_engine_id_read_behind_the_switchs_lay_reaches_the_object_laid_again() {
     assert_eq!(engine_id_stated(&replica), read, "as the engine reported");
 }
 
-/// A host states its document's overload switch on the holder. Off, the
-/// object of an engine's row states its row's own thresholds alone, and
-/// on again the host's default under them. A moved word lays again the
-/// objects it changes and no other: a row that names both of its own
-/// and an external row keep their objects. The same word again lays
-/// nothing. A row laid again keeps its id,
-/// its status and its count in flight, and loses its overload verdict
-/// alone. A row that comes under a word is built by it, once.
+/// The overload switch lays again only the rows whose default it changes: off, an engine row's
+/// object states its own thresholds alone, on, the host's default under them. A repeat lays none.
 #[test]
 fn the_overload_switch_lays_again_the_rows_whose_default_it_changes() {
     let defaults = OverloadThresholds {
@@ -327,9 +311,8 @@ fn the_overload_switch_lays_again_the_rows_whose_default_it_changes() {
     assert_eq!(stated(&replica, E), defaults);
 }
 
-/// A host that states the word ahead of its first write builds each
-/// object once, by that word: nothing stands to lay again. A holder
-/// that was handed no thresholds keeps the word and lays nothing: its
+/// A host that states the word ahead of its first write builds each object once, by that word:
+/// nothing stands to lay again. A holder handed no thresholds keeps the word and lays nothing: its
 /// objects state none under either word.
 #[test]
 fn the_overload_switch_stated_ahead_of_the_first_write_builds_each_object_once() {
@@ -361,12 +344,10 @@ fn the_overload_switch_stated_ahead_of_the_first_write_builds_each_object_once()
     }
 }
 
-/// The switch lays again a row as the holder holds it, and reads no row
-/// of the store. A row that left and came back under its id, neither
-/// read by the holder yet, is another life. A moved word lays the first
-/// life's object again under the word, and nothing of the second life
-/// takes its place: the second takes no status and no count in flight
-/// of the first.
+/// The switch lays again a row as the holder holds it, reading no row of the store: a row that
+/// left and came back under its id, neither read by the holder yet, is another life. A moved word
+/// lays the first life's object again, and the second takes no status and no count in flight of
+/// the first.
 #[test]
 fn the_overload_switch_lays_no_row_the_holder_has_not_read() {
     let defaults = OverloadThresholds {
@@ -404,14 +385,8 @@ fn the_overload_switch_lays_no_row_the_holder_has_not_read() {
     assert_eq!((laid.status(), laid.load()), (ObjectStatus::Ready, 1));
 }
 
-/// A report that lands inside the registry's replacement leaves no
-/// verdict on an object the switch laid with no threshold. A writer
-/// judges as a load monitor does: it writes its verdict through the
-/// object the registry holds, where that object states a threshold. It
-/// runs against the switch's moves, off and on. The registry releases
-/// a verdict ahead of its swap, so the writer's verdict lands between
-/// the two in some round, and the object laid with no threshold would
-/// stand vetoed with no report left to judge it.
+/// A report set inside the registry's replacement leaves no verdict on an object the switch laid
+/// with no threshold: such an object would stand vetoed with no report left to judge it.
 #[test]
 fn the_overload_switch_leaves_no_verdict_a_report_set_inside_a_replacement() {
     /// Stops the writer where the case ends, a failed case too.
@@ -433,6 +408,7 @@ fn the_overload_switch_leaves_no_verdict_a_report_set_inside_a_replacement() {
     let stopped = AtomicBool::new(false);
     thread::scope(|scope| {
         let _stop = Stop(&stopped);
+        // Judges as a load monitor does: via the registry's object, where it states a threshold.
         scope.spawn(|| {
             while !stopped.load(Relaxed) {
                 let judged = registry
@@ -443,6 +419,8 @@ fn the_overload_switch_leaves_no_verdict_a_report_set_inside_a_replacement() {
                 }
             }
         });
+        // The registry releases a verdict ahead of its swap, so one lands between the two in some
+        // round.
         for round in 0..400 {
             assert_eq!(switch(&replica, false), 1);
             let laid = replica.at(A);
@@ -453,12 +431,11 @@ fn the_overload_switch_leaves_no_verdict_a_report_set_inside_a_replacement() {
     });
 }
 
-/// The overload switch settles a status with the table behind each lay.
-/// A health driver moved the standing object, and its telling finds that
-/// object replaced and tells nothing: the object laid again took the
-/// moved status, and the table holds its own. A replica that leads tells
-/// the table the object's status by the time the call returns; one that
-/// does not lead writes no row, and its object takes its row's status.
+/// The overload switch settles a status with the table behind each lay. A health driver moved the
+/// standing object, and its telling finds that object replaced and tells nothing: the object laid
+/// again took the moved status. A replica that leads tells the table the object's
+/// status by the time the call returns; one that does not lead writes no row, and its object takes
+/// its row's status.
 #[test]
 fn the_overload_switch_settles_a_status_that_moved_ahead_of_its_lay() {
     let defaults = OverloadThresholds {
@@ -602,14 +579,11 @@ fn the_overload_switch_leaves_a_row_that_takes_no_signal_of_the_default() {
     }
 }
 
-/// A row that states the external runtime takes no default: its object
-/// states the thresholds its row names and no other, a queue alone or a
-/// usage alone, and in any spelling of the runtime's name. An engine's
-/// row takes the default, one that names its runtime too. A gateway
-/// registers an engine's worker with its default thresholds (its
-/// registration workflow's `overload_defaults`) and an external worker
-/// with none (`build_external_worker`), so until that worker's first
-/// update its monitor judges it by nothing.
+/// A row that states the external runtime, in any spelling, takes no default: its object states
+/// the thresholds its row names alone. An engine's row takes the default, one that names its
+/// runtime too. A gateway registers an engine's worker with its default thresholds (its
+/// registration workflow's `overload_defaults`) and an external worker with none
+/// (`build_external_worker`).
 #[test]
 fn an_external_rows_object_states_no_default_threshold() {
     let defaults = OverloadThresholds {
@@ -660,12 +634,8 @@ fn an_external_rows_object_states_no_default_threshold() {
     assert_eq!(stated(E), defaults, "one that names its runtime too");
 }
 
-/// A host that names models itself hands the holder its aliases, an alias
-/// to its model. A card built from a row then carries the aliases that
-/// name its model, as a registration on that host adds them: the registry
-/// answers a lookup under the alias with the model's workers, over a
-/// lay-again too. An alias of a model no row names reaches no card. A
-/// holder that was handed none builds each card with no alias.
+/// A host that names models itself hands the holder its aliases, and a card built from a row
+/// carries those that name its model, over a lay-again too. A holder handed none builds no alias.
 #[test]
 fn an_objects_card_carries_the_hosts_aliases_for_its_model() {
     let aliases = HashMap::from([
@@ -707,10 +677,9 @@ fn an_objects_card_carries_the_hosts_aliases_for_its_model() {
     }
 }
 
-/// A lay-again builds a row's object by the holder's one builder, so its
-/// card carries the host's aliases again, and the registry answers under
-/// the alias across the replacement. Here the overload switch lays the
-/// row again: its object stated the host's default and states none now.
+/// A lay-again builds a row's object by the holder's one builder, so its card keeps the host's
+/// aliases and the registry answers under the alias across the replacement; here the overload
+/// switch lays the row again.
 #[test]
 fn a_lay_again_keeps_the_hosts_aliases_on_a_card() {
     let defaults = OverloadThresholds {
@@ -797,10 +766,9 @@ fn with_no_settings_handed_an_objects_breaker_runs_on_the_worker_crates_default(
     );
 }
 
-/// A row that changes in place is laid again by the holder's one builder,
-/// under the same breaker settings. So the object laid in its place keeps
-/// the standing one's breaker: failures counted ahead of a relabel count
-/// behind it, and a breaker that stands open stays open.
+/// A row that changes in place is laid again under the same breaker settings, so the object laid in
+/// its place keeps the standing one's breaker: failures counted ahead of a relabel count behind it,
+/// and a breaker that stands open stays open.
 #[test]
 fn a_lay_again_keeps_a_standing_breaker_under_the_hosts_settings() {
     let hosts = CircuitBreakerConfig {
@@ -825,17 +793,8 @@ fn a_lay_again_keeps_a_standing_breaker_under_the_hosts_settings() {
     assert_eq!(open, CircuitState::Open, "over a second lay");
 }
 
-/// A host that follows a controller is told its own gateway. Its holder
-/// then puts a row that names another gateway as an entry alone. The
-/// registry holds no object of it, and one another writer left under
-/// the row's address leaves. The row stands among no engine's ranks and
-/// holds no lane in the host's KV tables.
-///
-/// The lay the overload switch orders goes through the same put, and
-/// leaves the entry alone. So does a cut that states the row again. A
-/// row that names the host gets its object, in a next life and in
-/// place, and one that turns away loses it. The row's removal leaves no
-/// id reserved for its address.
+/// A host told its own gateway puts a row that names another gateway as an entry alone: no object,
+/// no ranks, no lane, whether by a write, the overload switch's lay, or a cut that states it again.
 #[test]
 fn a_row_that_names_another_gateway_is_put_alone_where_the_host_was_told_its_own() {
     let defaults = OverloadThresholds {
@@ -858,8 +817,7 @@ fn a_row_that_names_another_gateway_is_put_alone_where_the_host_was_told_its_own
         incarnation,
         ..rank_facts(A, C, 0)
     };
-    // Whether the row's entry stands alone: the reserved id, no object,
-    // no ranks, no lane.
+    // Whether the row's entry stands alone: the reserved id, no object, no ranks, no lane.
     let alone = |replica: &Replica, row: WorkerId| {
         let objects = &replica.objects;
         let registry = objects.registry();

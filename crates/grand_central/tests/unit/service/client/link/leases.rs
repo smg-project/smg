@@ -1,10 +1,8 @@
-//! The leases a link holds for its host and the pages its hello sends: a
-//! single's lease from the answer its asker took to the report of its end,
-//! what a page says of it, where no page is sent, the hello behind one
-//! whose pages a controller refused by name, and the lease that leaves the
-//! table with no report of its end. The wait that a host took for a
-//! request ends with its lease. Then the pins the link keeps: where each
-//! keyed single was sent last, the pages that list them, and the keys the
+//! The leases a link holds for its host and the pages its hello sends: a single's lease from the
+//! answer its asker took to the report of its end, what a page says of it, where no page is sent,
+//! the hello behind a refusal of its pages by name, the lease that leaves the table with no report
+//! of its end, and the wait a host took for a request, which ends with its lease. Then the pins the
+//! link keeps: where each keyed single was sent last, the pages that list them, and the keys the
 //! table lets go. A pair's two sides have a module of their own.
 
 mod handed_back;
@@ -12,23 +10,20 @@ mod lost_ends;
 mod pairs;
 
 use super::*;
-// The contract's pin, where the cases above this module name the standard
-// library's.
+// The contract's pin, where the cases above this module name the standard library's.
 use crate::service::proto::{completed, Dispatched, Pick, Pin};
 
 /// The first protocol version whose controller reads pages.
 const PAGED: u32 = 3;
 
-/// A single request's pick of `workers` under the lease `lease`, for the
-/// session `key`.
+/// A single request's pick of `workers` under the lease `lease`, for the session `key`.
 fn keyed(lease: u64, key: u64, workers: &[u64]) -> decide_answer::Answer {
     let mut decision = picked_of(lease, Side::Single, workers);
     decision.leases[0].session_key = key;
     decide_answer::Answer::Decision(decision)
 }
 
-/// A decision that picks `workers`, each at rank 1, for a request whose
-/// one lease `lease` is of the side `side`.
+/// A decision that picks `workers`, each at rank 1, with the one lease `lease` of side `side`.
 fn picked_of(lease: u64, side: Side, workers: &[u64]) -> Decision {
     let targets = workers.iter().map(|&id| Target {
         id,
@@ -54,8 +49,7 @@ fn picked(lease: u64, workers: &[u64]) -> decide_answer::Answer {
     decide_answer::Answer::Decision(picked_of(lease, Side::Single, workers))
 }
 
-/// Asks under `id` over the peer's session, answers `answer` there, and
-/// returns the decision its asker took.
+/// Asks under `id`, answers `answer` over the peer's session, and returns the asker's decision.
 async fn taken(peer: &mut Peer, id: u8, answer: decide_answer::Answer) -> Decision {
     let link = peer.link.clone();
     let mut ask = Box::pin(link.ask(request(id), WAIT));
@@ -76,10 +70,8 @@ fn sent(lease: u64, index: u32) -> gateway_frame::Frame {
 }
 
 /// What the link's next hello says at a replica whose `Leader` answer offers `offered`: the leases
-/// and pins it counts, the leases its pages list by id without age, and the pins by key. The frames
-/// are read as a session sends them: the hello first, each page numbered behind the frame before
-/// it, lease pages ahead of pin pages, the last page alone saying so, none past a frame's bound as
-/// encoded. The hello counts what its pages list.
+/// and pins it counts, the leases its pages list by id without age, and the pins by key. Asserts
+/// the frames' order, numbering and bounds, and that the hello counts what its pages list.
 fn paged(link: &Link, offered: u32) -> ((u32, u32), Vec<LeaseAssertion>, Vec<Pin>) {
     let mut frames = link.shared.hello(GATEWAY, LEADER_TERM, offered).into_iter();
     let first = frames.next().expect("the hello");
@@ -126,16 +118,15 @@ fn said(link: &Link, offered: u32) -> (u32, Vec<LeaseAssertion>) {
     (count, listed)
 }
 
-/// The pins that hello counts, and the ones its pages list: each by its
-/// key, its worker and its rank ([`paged`]).
+/// The pins that hello counts, and the ones its pages list: each by its key, its worker and its
+/// rank ([`paged`]).
 fn pinned(link: &Link, offered: u32) -> (u32, Vec<(u64, u64, u32)>) {
     let ((_, count), _, pins) = paged(link, offered);
     let pins = pins.iter().map(|pin| (pin.key, pin.worker_id, pin.dp_rank));
     (count, pins.collect())
 }
 
-/// What a page says of the lease `lease` of the request `id`: on `worker`,
-/// dispatched or not.
+/// What a page says of the lease `lease` of the request `id`: on `worker`, dispatched or not.
 fn asserted(lease: u64, id: u8, worker: u64, dispatched: bool) -> LeaseAssertion {
     LeaseAssertion {
         lease: picked_of(lease, Side::Single, &[]).leases.pop(),
@@ -147,9 +138,8 @@ fn asserted(lease: u64, id: u8, worker: u64, dispatched: bool) -> LeaseAssertion
     }
 }
 
-/// The link's next session, welcomed on protocol 3 by a replica whose
-/// `Leader` answer offered it, under a welcome that tells a grace period:
-/// its hello pages what the link holds.
+/// The link's next session, welcomed on protocol 3 by a replica whose `Leader` answer offered it,
+/// under a welcome that tells a grace period: its hello pages what the link holds.
 fn paged_session(link: &Link) -> Peer {
     let told = Welcome {
         protocol: PAGED,
@@ -158,9 +148,8 @@ fn paged_session(link: &Link) -> Peer {
     Peer::session(link.clone(), Endpoint::from_static(NOWHERE), told)
 }
 
-/// The hello a session opened with and the pages behind it, read off the
-/// frames it sends: the leases the hello counts, and how many the pages
-/// list. The pins' pages are read past.
+/// The hello a session opened with and the pages behind it: the leases the hello counts, and how
+/// many the pages list. The pins' pages are read past.
 async fn opened_with(peer: &mut Peer) -> (u32, usize) {
     let first = within(peer.reports.next()).await.expect("the hello");
     let Some(gateway_frame::Frame::Hello(hello)) = first.frame else {
@@ -264,8 +253,8 @@ async fn an_id_kept_in_place_and_one_shared_past_the_bound_serve_alike() {
     }
 }
 
-/// A single's lease ends under any side a completion states, not only the single's. No hello
-/// lists a request that ended as one in flight.
+/// A single's lease ends under any side a completion states, not only the single's. No hello lists
+/// a request that ended as one in flight.
 #[tokio::test]
 async fn a_singles_lease_ends_under_any_side_its_end_names() {
     let mut peer = Peer::speaking(4, PAGED);
@@ -301,7 +290,6 @@ async fn the_table_takes_a_lease_under_a_pick_and_no_other_answer() {
     // A pick that holds no target: a page has no worker to list it on.
     let bare = picked_of(14, Side::Single, &[]);
     let _ = taken(&mut peer, 4, decide_answer::Answer::Decision(bare)).await;
-    // An ask whose budget ended: its answer is released as late.
     assert!(matches!(
         link.ask(request(5), Duration::ZERO).await,
         Err(DecisionUnavailable::Late)
@@ -346,7 +334,6 @@ async fn an_asker_that_leaves_with_no_handle_leaves_no_lease_listed() {
 /// end that waits leaves its lease listed for the next hello.
 #[tokio::test]
 async fn an_end_that_waits_in_the_line_leaves_its_lease_listed_for_the_next_hello() {
-    // The session's start hands the line over, and the lease is listed no more.
     let mut peer = paged_session(&Link::idle());
     let link = peer.link.clone();
     let _ = taken(&mut peer, 1, picked(7, &[70, 71])).await;
@@ -357,12 +344,12 @@ async fn an_end_that_waits_in_the_line_leaves_its_lease_listed_for_the_next_hell
 
     let mut next = paged_session(&link);
     assert_eq!(opened_with(&mut next).await, (1, 1));
-    // The line follows the pages, numbered behind them: the lease's
-    // page, and the page of the pin its dispatch left.
+    // The line follows the pages, numbered behind them: the lease's page, then the pin's.
     for (seq, report) in [(4, sent(7, 1)), (5, completed(7))] {
         let said = within(next.reports.next()).await.expect("a report");
         assert_eq!((said.seq, said.frame), (seq, Some(report)));
     }
+    // The session's start hands the line over, and the lease is listed no more.
     assert_eq!(said(&link, PAGED), (0, Vec::new()));
 }
 
@@ -405,9 +392,8 @@ fn a_report_that_finds_the_line_over_its_bound_panics() {
     state.wait(gone(u64::MAX), false);
 }
 
-/// Whether a frame's reader still takes the mark of the wait under `lease`
-/// behind `reports`. It reads the mark ahead of them, as the reader does
-/// under the link's lock, and swaps behind them.
+/// Whether a frame's reader still takes the mark of the wait under `lease` behind `reports`. It
+/// reads the mark ahead of them, as the reader does under the link's lock, and swaps behind them.
 fn taken_behind(link: &Link, lease: u64, reports: &[gateway_frame::Frame]) -> bool {
     let mark = link.waits_put_out(lease);
     let mark = mark.expect("a side of the lease stands");
@@ -436,8 +422,8 @@ async fn the_end_of_a_lease_ends_the_wait_of_its_request() {
     assert_eq!(said(&link, PAGED).0, 2, "the end in the line stays listed");
 }
 
-/// A cancelled end whose wait sent no byte states no time to a first token,
-/// put out or not yet: its client heard none, though its host read one.
+/// A cancelled end whose wait sent no byte states no time to a first token, put out or not yet: its
+/// client heard none, though its host read one.
 #[test]
 fn a_cancelled_end_whose_answer_sent_no_byte_states_no_first_token() {
     let link = Link::idle();
@@ -470,8 +456,8 @@ fn a_cancelled_end_whose_answer_sent_no_byte_states_no_first_token() {
     assert_eq!(stated, [0, 1500, 0, 1500]);
 }
 
-/// The entries of `count` leases laid in the link's table as their askers'
-/// answers lay them, each of a request whose id is `id_bytes` long.
+/// The entries of `count` leases laid in the link's table as their askers' answers lay them, each
+/// of a request whose id is `id_bytes` long.
 fn held(link: &Link, count: u64, id_bytes: usize) {
     let mut state = link.shared.state();
     for lease in 1..=count {
@@ -552,8 +538,8 @@ fn a_link_past_the_hellos_bound_lists_no_lease() {
     assert_eq!(said(&link, PAGED), (0, Vec::new()));
 }
 
-/// Whether the hello made for a controller whose replica offers `offered`
-/// says that it states all the link holds (`Hello.resume`).
+/// Whether the hello made for a controller whose replica offers `offered` says that it states all
+/// the link holds (`Hello.resume`).
 fn states_all(link: &Link, offered: u32) -> bool {
     let mut frames = link.shared.hello(GATEWAY, LEADER_TERM, offered).into_iter();
     let first = frames.next().expect("the hello");
@@ -652,7 +638,6 @@ async fn a_hello_behind_a_queue_that_its_asker_read_does_not_say_that_it_states_
 /// whose wait still holds the word: a hello says it only behind the wait of the one that left.
 #[tokio::test(start_paused = true)]
 async fn a_ticket_that_left_the_links_list_holds_the_word_to_its_waits_end() {
-    // The host lets go each ticket that the list names.
     let link = Link::idle();
     let (wait, now) = (Duration::from_secs(30), Instant::now());
     let last = u64::try_from(TURNS).expect("the bound fits") + 1;
@@ -663,6 +648,7 @@ async fn a_ticket_that_left_the_links_list_holds_the_word_to_its_waits_end() {
         }
         assert_eq!(state.unfiled.len(), TURNS, "the list's bound");
     }
+    // The host lets go each ticket that the list names.
     for ticket in 2..=last {
         link.lets_go(ticket);
     }
@@ -697,8 +683,8 @@ async fn a_frame_queued_ahead_of_the_welcome_follows_the_last_page() {
     );
 }
 
-/// Ends the peer's session with `status`, as a controller that refuses a
-/// frame does, and waits for the link to read it.
+/// Ends the peer's session with `status`, as a controller that refuses a frame does, and waits for
+/// the link to read it.
 async fn ended_with(peer: &mut Peer, status: Status) {
     let link = peer.link.clone();
     let controller = peer.controller.take().expect("the controller's stream");
@@ -710,8 +696,8 @@ async fn ended_with(peer: &mut Peer, status: Status) {
     .await;
 }
 
-/// The end of the hello made last, read ahead of its welcome: the dial
-/// hands it to the link's state so.
+/// The end of the hello made last, read ahead of its welcome: the dial hands it to the link's state
+/// so.
 fn dial_ended(link: &Link, status: &Status) {
     let why = Error::from(status.clone());
     link.shared.state().refused(&why);
@@ -721,7 +707,6 @@ fn dial_ended(link: &Link, status: &Status) {
 /// `HelloPage`) would recur at every dial: the hello behind it sends none.
 #[tokio::test]
 async fn the_hello_behind_a_refusal_that_names_its_pages_sends_none_once() {
-    // The welcome behind that clears the word: the hello after it pages again.
     let refusals = [
         Status::unimplemented(format!("{PAGE_NAMED} is not served by this build")),
         Status::invalid_argument(format!("{PAGE_NAMED}.leases[0].worker_id is 0")),
@@ -751,9 +736,9 @@ async fn the_hello_behind_a_refusal_that_names_its_pages_sends_none_once() {
 /// believe, a presence table at its ceiling) names no page and sets no word.
 #[test]
 fn a_refusal_behind_the_pages_that_names_none_leaves_the_next_hello_its_pages() {
-    // It comes under the very codes a page is refused by. A late page and an end of any other code
-    // set none either. The hello behind such an end is often the one a new leader restores from: it
-    // lists the same leases.
+    // These come under the very codes a page is refused by; a late page and an end of any other
+    // code set none either. The hello behind such an end is often the one a new leader restores
+    // from: it lists the same leases.
     let ends = [
         Status::failed_precondition("the gateway's term floor 7 is above this controller's term 1"),
         Status::invalid_argument("term_floor is 9: a floor is believed up to 4 above the term"),
@@ -778,13 +763,12 @@ fn a_refusal_behind_the_pages_that_names_none_leaves_the_next_hello_its_pages() 
 /// its name: the next hello sends none, and the hello after it pages again.
 #[tokio::test]
 async fn a_session_that_stood_refuses_its_pages_by_their_name_alone() {
-    // A replica of an older build, behind an address whose `Leader` answer offers protocol 3. Its
-    // welcome picks protocol 2, or 3 where the build declares the pages and reads none: the end's
-    // words tell both, the welcome's version the first alone. An end that names no page refuses
-    // none, even under the codes a page is refused by: a veto past the controller's count ends a
-    // session that stood so.
-    // The protocol the welcome picks, the session's end, and what the
-    // next hello counts and pages.
+    // A replica of an older build, behind an address whose `Leader` answer offers protocol 3,
+    // welcomes with protocol 2, or with 3 where the build declares the pages and reads none: the
+    // end's words tell both, the welcome's version the first alone. An end that names no page
+    // refuses none, even under the codes a page is refused by: a veto past the controller's count
+    // ends a session that stood so. Each case: the protocol its welcome picks, the session's end,
+    // and what the next hello counts and pages.
     let unserved = format!("{PAGE_NAMED} is not served by this build");
     let ends = [
         (2, Status::unimplemented(unserved.clone()), (0, 0)),
@@ -823,9 +807,9 @@ async fn a_session_that_stood_refuses_its_pages_by_their_name_alone() {
 /// nothing of it: 120 seconds past its dispatch deadline. A dispatched lease is listed at any age.
 #[test]
 fn a_lease_never_dispatched_leaves_the_table_once_no_file_remembers_it() {
-    // 120 seconds is the time a file remembers a lease behind that end. The table is pruned at a
-    // hello alone: the entry of a lease its host never dispatched and never reported stays until
-    // the first hello past that age. A dispatched lease's end is its host's to report.
+    // The table is pruned at a hello alone: the entry of a lease its host never dispatched and
+    // never reported stays until the first hello past that age. A dispatched lease's end is its
+    // host's to report.
     let link = Link::idle();
     held(&link, 4, 8);
     let span = Duration::from_secs(5) + REMEMBERED_FOR;
@@ -909,10 +893,6 @@ fn a_welcome_that_comes_late_behind_a_paged_hello_sets_no_word() {
 /// hello's pages list it with the time since that report, and it stays behind the request's end.
 #[tokio::test]
 async fn a_keyed_singles_dispatch_pins_its_key_where_the_request_went() {
-    // A lease with no key pins nothing, nor does a dispatch that names no target of its pick. A
-    // later request of the key that goes elsewhere moves the pin. No pin is listed to a replica
-    // that offers no protocol 3, nor on the hello behind one whose pages a controller refused by
-    // name.
     let mut peer = Peer::speaking(8, PAGED);
     let link = peer.link.clone();
     let _ = taken(&mut peer, 1, keyed(7, 41, &[70, 71])).await;
@@ -941,7 +921,8 @@ async fn a_keyed_singles_dispatch_pins_its_key_where_the_request_went() {
     assert!((90_000..95_000).contains(&idle.idle_ms), "{idle:?}");
     assert!(idle.model.is_empty(), "the model is stated empty");
 
-    // The key's next request goes elsewhere, and one with no key beside it.
+    // A later request of the key goes elsewhere and moves the pin; a lease with no key pins
+    // nothing.
     let _ = taken(&mut peer, 2, keyed(8, 41, &[72])).await;
     link.queue_frame(sent(8, 0));
     let _ = taken(&mut peer, 3, keyed(9, 0, &[73])).await;
@@ -951,9 +932,8 @@ async fn a_keyed_singles_dispatch_pins_its_key_where_the_request_went() {
         assert_eq!(pinned(&link, older), (0, Vec::new()), "protocol {older}");
     }
 
-    // The two requests end, and the hello pages the pin alone. It paged:
-    // its controller refused the pages by name, and the next one sends
-    // none.
+    // The two requests end, and the hello pages the pin alone. Its controller refused the pages by
+    // name: the next hello sends none.
     link.queue_frame(completed(8));
     link.queue_frame(completed(9));
     assert_eq!(paged(&link, PAGED).0, (0, 1));
@@ -962,8 +942,7 @@ async fn a_keyed_singles_dispatch_pins_its_key_where_the_request_went() {
     assert_eq!(paged(&link, PAGED).0, (0, 0));
 }
 
-/// The link's pins laid as the dispatches of `keys` lay them, each on
-/// worker 70 at rank 1.
+/// The link's pins laid as the dispatches of `keys` lay them, each on worker 70 at rank 1.
 fn pins_of(link: &Link, keys: std::ops::RangeInclusive<u64>) {
     let mut state = link.shared.state();
     let now = Instant::now();
@@ -976,9 +955,6 @@ fn pins_of(link: &Link, keys: std::ops::RangeInclusive<u64>) {
 /// 1,024 a page at most. A link that holds more leases than a hello counts lists no pin either.
 #[test]
 fn the_pins_pages_follow_the_leases_and_the_last_page_of_all_says_so() {
-    // A link that holds pins and no lease pages the pins alone. A page of pins at their longest is
-    // inside a frame's bound as encoded. Pages of pins alone would have its controller free every
-    // lease it holds.
     let link = Link::idle();
     pins_of(&link, 1..=2_049);
     let frames = link.shared.hello(GATEWAY, LEADER_TERM, PAGED);
@@ -1018,6 +994,8 @@ fn the_pins_pages_follow_the_leases_and_the_last_page_of_all_says_so() {
     let frame = numbered(u64::MAX, u64::MAX, gateway_frame::Frame::HelloPage(page));
     assert!(frame.encoded_len() <= MAX_FRAME, "{}", frame.encoded_len());
 
+    // Past the bound no pin is listed either: pages of pins alone would have its controller free
+    // every lease it holds.
     held(&link, u64::from(HELLO_LEASES) + 1, 8);
     assert_eq!(paged(&link, PAGED).0, (0, 0));
 }
@@ -1034,19 +1012,17 @@ fn the_link_keeps_the_keys_it_sent_last_in_two_generations() {
     let count = |link: &Link| pinned(link, PAGED).0;
     pins_of(&link, 1..=2 * generation);
     assert_eq!(u64::from(count(&link)), 2 * generation, "both are full");
-    // A key of the full generation, sent again: no turn.
     pins_of(&link, 2 * generation..=2 * generation);
     assert_eq!(u64::from(count(&link)), 2 * generation);
 
-    // A key outside it: the first generation's keys leave.
     let newer = 2 * generation + 1;
     pins_of(&link, newer..=newer);
     let (kept, pins) = pinned(&link, PAGED);
     assert_eq!(u64::from(kept), generation + 1);
     assert_eq!(pins.first().map(|pin| pin.0), Some(generation + 1));
 
-    // A key of the older generation goes to another worker: it is listed
-    // once, there, and it stays where the generations turn again.
+    // A key of the older generation goes to another worker: it is listed once, there, and it stays
+    // where the generations turn again.
     let again = generation + 1;
     link.shared
         .state()
@@ -1061,9 +1037,8 @@ fn the_link_keeps_the_keys_it_sent_last_in_two_generations() {
     assert_eq!(pins[..2], [(again, 71, 2), (newer, 70, 1)]);
 }
 
-/// The workers the pages of the link's next hello name, each with the key
-/// stated beside it: the leases' in the order of their ids, then the pins'
-/// in the order of their session keys.
+/// The workers the pages of the link's next hello name, each with the key stated beside it: the
+/// leases' in the order of their ids, then the pins' in the order of their session keys.
 fn keys_stated(link: &Link) -> [Vec<(u64, u64)>; 2] {
     let (_, leases, pins) = paged(link, PAGED);
     let leases = leases.iter().map(|said| (said.worker_id, said.worker_key));
@@ -1072,11 +1047,10 @@ fn keys_stated(link: &Link) -> [Vec<(u64, u64)>; 2] {
 }
 
 /// A page states beside a worker the key its row stated, as the link's keeper told it, none if it
-/// told nothing; a worker that left the keeper's list keeps its key.
+/// told nothing; a worker that left the keeper's list keeps its key, as a request in flight and a
+/// session that idles name it still.
 #[tokio::test]
 async fn a_page_states_the_key_its_keeper_told_of_a_worker() {
-    // The worker leaves by a replacement, a removal or a snapshot that holds it no more; a request
-    // in flight and a session that idles name it still.
     let mut peer = Peer::speaking(8, PAGED);
     let link = peer.link.clone();
     link.key_row(None, Some((WorkerId(70), 700)));
@@ -1089,14 +1063,13 @@ async fn a_page_states_the_key_its_keeper_told_of_a_worker() {
     let told = [vec![(71, 710)], vec![(71, 710)]];
     assert_eq!(keys_stated(&link), told);
 
-    // The worker is registered again under another id, and that one leaves.
     link.key_row(Some(WorkerId(71)), Some((WorkerId(72), 710)));
     assert_eq!(keys_stated(&link), told, "a worker that was replaced");
     link.key_row(Some(WorkerId(72)), None);
     assert_eq!(keys_stated(&link), told);
 
-    // A snapshot's list takes the place of the keeper's list whole: a
-    // worker it holds no more left, and one it holds stands under its key.
+    // A snapshot's list takes the place of the keeper's list whole: a worker it holds no more left,
+    // and one it holds stands under its key.
     link.key_row(None, Some((WorkerId(73), 730)));
     let _ = taken(&mut peer, 2, keyed(8, 42, &[73, 74])).await;
     link.key_rows(vec![(WorkerId(74), 740)]);
@@ -1127,7 +1100,6 @@ fn the_link_keeps_the_keys_of_the_workers_that_left_last_in_two_generations() {
     let last = 2 * generation;
     assert_eq!((stated(1), stated(last)), (2, last + 1), "both are full");
 
-    // One more leaves: the workers of the first generation are forgotten.
     leave(last + 1..=last + 1);
     assert_eq!((stated(1), stated(generation)), (0, 0));
     assert_eq!(stated(generation + 1), generation + 2);

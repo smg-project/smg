@@ -10,9 +10,9 @@ use std::{
 use super::*;
 use crate::document::operator::reader::read_yaml;
 
-/// What an apply of a YAML file may hold beside the file, per byte of the size
-/// bound: the most the search finds, with room for a type that grows. The bytes
-/// are counted ([`Counted`]), so one file reads the same in every run.
+/// What an apply of a YAML file may hold beside the file, per byte of the size bound: the most
+/// the search finds, with room for a type that grows. The bytes are counted ([`Counted`]), so
+/// one file reads the same in every run.
 const HELD_A_BYTE: usize = 448;
 
 /// The budget of one apply, which sets the size bound: what a
@@ -25,9 +25,8 @@ const NAME: &str =
     "document::operator::document_manager::tests::search::what_a_file_at_the_bound_holds";
 const ONE: &str = "SMG_POLICY_SPEC_HELD_FILE";
 
-/// `path`'s file applied in a process of its own, through the
-/// measurement's one-file entry: whether that process held it to
-/// [`HELD_A_BYTE`], and what it wrote.
+/// `path`'s file applied in a process of its own, through the measurement's one-file entry:
+/// whether that process held it to [`HELD_A_BYTE`], and what it wrote.
 fn alone(path: &Path) -> (bool, String) {
     let this = env::current_exe().expect("this executable");
     let child = Command::new(this)
@@ -46,14 +45,11 @@ fn alone(path: &Path) -> (bool, String) {
     (child.status.success(), said)
 }
 
-/// A profile of a thousand scorers of a letter, under an anchor.
 fn scorers() -> String {
     let letters = "a,".repeat(1000);
     format!("&p {{filter: [healthy], score: [{letters}], pick: best}}")
 }
 
-/// A document's head: one profile, and `count` names more that each
-/// write `alias`.
 fn named(anchor: &str, alias: &str, count: usize) -> String {
     let mut head = format!("apiVersion: smg.policy/v1\nprofiles:\n  default: {anchor}\n");
     for name in 0..count {
@@ -62,7 +58,6 @@ fn named(anchor: &str, alias: &str, count: usize) -> String {
     head
 }
 
-/// `head`, then bindings of nothing to `len` bytes.
 fn beside_bindings(head: String, len: usize) -> Vec<u8> {
     filled(&format!("{head}bindings: ["), "{},", "]\n", len)
 }
@@ -96,7 +91,6 @@ fn filled(open: &str, item: &str, close: &str, len: usize) -> Vec<u8> {
     blanked(text, len)
 }
 
-/// A flow map of `count` keys with no values, each key once.
 fn keys(count: usize) -> String {
     let mut text = String::from("{");
     for key in 0..count {
@@ -348,10 +342,9 @@ fn aliased(len: usize) -> Vec<Shape> {
         );
         filled(&head, ",*h", "]\n", len)
     });
-    // The heaviest typed list written out, bindings of nothing,
-    // beside what an alias multiplies: the bindings take the file's
-    // bytes and a third of what the read may build, and the aliases
-    // take the rest in a few thousand bytes.
+    // The heaviest typed list written out, bindings of nothing, beside what an alias
+    // multiplies: the bindings take the file's bytes and a third of what the read may
+    // build, the aliases the rest in a few thousand bytes.
     let letters = "a,".repeat(1000);
     let beside_bindings = |head: String| beside_bindings(head, len);
     for (name, anchor, alias) in [
@@ -446,18 +439,16 @@ fn aliased(len: usize) -> Vec<Shape> {
     shapes
 }
 
-/// The allocator of this test program: the system's, counting per thread the
-/// bytes the thread has asked for and not given back. What an apply holds is
-/// read from that count, the same in every run and on every host. A process's
-/// resident peak is not: it also reads the freed blocks the C library's
-/// allocator keeps, the pages of the program's own text that the apply is first
-/// to run, and counters the kernel keeps a processor at a time.
+/// The allocator of this test program: the system's, counting per thread the bytes the thread
+/// has asked for and not given back. What an apply holds is read from that count, the same in
+/// every run and on every host. A process's resident peak is not: it also reads the freed
+/// blocks the C library's allocator keeps, the pages of the program's own text that the apply
+/// is first to run, and counters the kernel keeps a processor at a time.
 struct Counted;
 
 thread_local! {
-    /// The bytes this thread holds: asked for and not given back. A
-    /// constant with no destructor, so the allocator reads it without
-    /// a call to itself.
+    /// The bytes this thread holds. A constant with no destructor, so the allocator reads it
+    /// without a call to itself.
     static HELD: Cell<isize> = const { Cell::new(0) };
     /// The most [`HELD`] has been since a measurement began ([`hold`]).
     static MOST: Cell<isize> = const { Cell::new(0) };
@@ -553,11 +544,10 @@ fn hold(path: &Path) {
     );
 }
 
-/// One of the heaviest files the search finds, with its count of
-/// names: bindings of nothing to the size bound, beside one profile
-/// of a thousand scorers under the most names the bounds admit. By
-/// the count, the same bindings beside a thousand filters hold a
-/// fifth of a percent more.
+/// One of the heaviest files the search finds, with its count of names: bindings of nothing
+/// to the size bound, beside one profile of a thousand scorers under the most names the
+/// bounds admit. By the count, the same bindings beside a thousand filters hold a fifth of a
+/// percent more.
 pub(super) fn heaviest_file() -> (Vec<u8>, usize) {
     let len = usize::try_from(MAX_DOCUMENT_BYTES).expect("the bound fits");
     let profile = scorers();
@@ -566,10 +556,10 @@ pub(super) fn heaviest_file() -> (Vec<u8>, usize) {
     (file(count), count)
 }
 
-/// One of the heaviest files the search finds (`heaviest_file`), applied in a
-/// process of its own, holds no more than one apply's budget by the count of
-/// its bytes, in every run. A larger size bound, or a type that grows past the
-/// room between that count and the budget, is told here.
+/// One of the heaviest files the search finds (`heaviest_file`), applied in a process of its
+/// own, holds no more than one apply's budget by the count of its bytes, in every run. A larger
+/// size bound, or a type that grows past the room between that count and the budget, fails
+/// here.
 #[test]
 fn the_heaviest_file_found_holds_no_more_than_an_applys_budget() {
     let (file, count) = heaviest_file();
@@ -590,9 +580,8 @@ fn the_heaviest_file_found_holds_no_more_than_an_applys_budget() {
     );
 }
 
-/// The size bound is the budget's: at the most the search finds for
-/// each byte, a document of the size bound holds no more than one
-/// apply's budget.
+/// The size bound is the budget's: at the most the search finds for each byte, a document of
+/// the size bound holds no more than one apply's budget.
 #[test]
 fn a_document_of_the_size_bound_holds_no_more_than_an_applys_budget() {
     let bound = usize::try_from(MAX_DOCUMENT_BYTES).expect("the bound fits");
@@ -602,11 +591,9 @@ fn a_document_of_the_size_bound_holds_no_more_than_an_applys_budget() {
     );
 }
 
-/// The search: files in the shapes that build the most (see `written_out` and
-/// `aliased`), of the size bound's bytes but for the small files their aliases
-/// take to the bounds. Each is applied in a process of its own, which counts
-/// the most bytes its apply holds at once, and held to [`HELD_A_BYTE`]. A file
-/// that writes its values out is refused by no bound of the read.
+/// The search: files in the shapes that build the most (`written_out`, `aliased`), of the size
+/// bound's bytes but for the small files their aliases take to the bounds. Each is applied
+/// alone and held to [`HELD_A_BYTE`].
 #[test]
 #[ignore = "a measurement for the Numbers table, run by name"]
 fn what_a_file_at_the_bound_holds() {

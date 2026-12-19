@@ -5,11 +5,9 @@
 
 use super::*;
 
-/// One profile for every assignment: the `manual` preset's picker leaves the
-/// placement to the binding's rule, the rule names the classic default, and
-/// each other assignment is that one field. The recorded rows hold where each
-/// places. Under this picker the engine places a `delegate` by the fewest in
-/// flight, and a reader of the binding still reads `delegate`.
+/// One profile serves every assignment: the `manual` preset's picker leaves placement to the
+/// rule, which names the classic default. Under this picker the engine places a `delegate` by
+/// the fewest in flight.
 #[test]
 fn the_manual_preset_is_one_profile_for_every_assignment() {
     let mut spec = PolicySpec::preset("manual").expect("the preset");
@@ -39,11 +37,8 @@ fn the_manual_preset_is_one_profile_for_every_assignment() {
     }
 }
 
-/// The `manual` preset's whole rule, as the gateway's keyed policy runs: the
-/// routing-key header as the session key and the view's one header, no header
-/// list of the rule's own, four hours of idle time swept each minute, a random
-/// assignment, no in-flight cap, no session id issued, the first worker back in
-/// the lead.
+/// The `manual` preset's whole rule, as the gateway's keyed policy runs it: the routing-key
+/// header as the session key and the view's one header, no header list of the rule's own.
 #[test]
 fn the_manual_preset_states_its_whole_rule() {
     let spec = PolicySpec::preset("manual").expect("the preset");
@@ -66,11 +61,8 @@ fn the_manual_preset_states_its_whole_rule() {
     assert_eq!(spec.view.headers, ["x-smg-routing-key"]);
 }
 
-/// The manual picker places by a sessions rule, and a rule runs under the
-/// single plan and on the two sides of a pair, and places no item. So on the
-/// encode side of `epd` the profile is refused, with the side that names it,
-/// whatever the pair's two sides run. The built picker answers, so any picker
-/// that leaves the placement to the rule is refused the same way.
+/// A sessions rule places no item, so a picker that leaves placement to it is refused on the
+/// encode side of `epd`, with the side that names it, whatever the pair's two sides run.
 #[test]
 fn the_manual_picker_on_the_encode_side_of_epd_is_not_in_this_build() {
     for (prefill, decode) in [("q", "q"), ("sticky", "sticky")] {
@@ -89,9 +81,8 @@ fn the_manual_picker_on_the_encode_side_of_epd_is_not_in_this_build() {
             "{prefill} and {decode}"
         );
     }
-    // Each profile whose picker leaves the placement to the rule is
-    // refused there, the second of two by name as the first, beside the
-    // other on the prefill side.
+    // Either of two profiles whose picker leaves placement to the rule is refused on the
+    // encode side, beside the other on the prefill side.
     for (encode, prefill) in [("held", "sticky"), ("sticky", "held")] {
         let epd = doc(&format!(
             r#"{{"apiVersion":"smg.policy/v1",
@@ -109,9 +100,8 @@ fn the_manual_picker_on_the_encode_side_of_epd_is_not_in_this_build() {
             "{encode} on the encode side"
         );
     }
-    // On a side of a pair the same profile validates, and so it does
-    // under the single plan, here with no rule; the preset is the
-    // profile with one.
+    // The same profile validates on a side of a pair and under the single plan,
+    // here with no rule; the preset is the profile with one.
     let pair = doc(r#"{"apiVersion":"smg.policy/v1",
             "profiles":{"q":{"pick":"random"},"sticky":{"pick":"manual"}},
             "bindings":[{"plan":"pd-pair","profile":{"prefill":"q","decode":"sticky"}}]}"#);
@@ -122,13 +112,12 @@ fn the_manual_picker_on_the_encode_side_of_epd_is_not_in_this_build() {
     assert!(single.validate().is_ok());
 }
 
-/// A sessions rule that says `issue_session_id` validates in the build of a
-/// host that issues session ids (`StageRegistry::issuing_session_ids`) where a
-/// header of the key takes an id's 32 bytes, and is refused by name elsewhere;
-/// the target's header takes none, where it is a source of the key too. A
-/// build without the engine over worker lists has no value that issues an id,
-/// and no catalog that says so. A host that issues none refuses the word at its
-/// path, whatever sources the key reads; the stock catalog is such a host's.
+/// A sessions rule that says `issue_session_id` validates in the build of a host that issues
+/// session ids (`StageRegistry::issuing_session_ids`) where a header of the key takes an id's 32
+/// bytes, and is refused by name elsewhere (`SpecError::BadSessions`). The target's header takes
+/// none, where it is a source of the key too. A host that issues none refuses the word at its
+/// path (`SpecError::NotInBuild`), whatever sources the key reads. The stock catalog is such a
+/// host's.
 #[test]
 fn issue_session_id_runs_in_the_build_of_a_host_that_issues_ids() {
     let own = spec_with_rule(
@@ -175,7 +164,6 @@ fn issue_session_id_runs_in_the_build_of_a_host_that_issues_ids() {
         }
         assert!(silent.validate_in(&issuing, &[]).is_ok());
     }
-    // A host that issues none: the words of the build before.
     let stock = StageRegistry::builtin();
     let rules = [own, behind, block(headless[0])];
     for rules in &rules {
@@ -189,12 +177,10 @@ fn issue_session_id_runs_in_the_build_of_a_host_that_issues_ids() {
     assert!(silent.validate_in(&stock, &[]).is_ok());
 }
 
-/// A sessions rule that never expires (`ttl_s: 4294967295`) takes no
-/// `issue_session_id`, in the build of a host that issues ids: a client that
-/// never sends its id back leaves one pin a request, and no sweep takes such a
-/// pin out of the table. The refusal names the word, whatever the sweep says
-/// and whatever sources the key reads. A rule one second short of for ever
-/// takes the word.
+/// A sessions rule that never expires (`ttl_s: 4294967295`) takes no `issue_session_id` in the
+/// build of a host that issues ids: a client that never sends its id back leaves one pin a
+/// request, and no sweep takes such a pin out. The refusal names the word, whatever the sweep
+/// says and whatever sources the key reads.
 #[test]
 fn issue_session_id_is_refused_beside_a_rule_that_never_expires() {
     let lasting = |ttl_s: u32, issue: bool| {
@@ -235,7 +221,6 @@ fn issue_session_id_is_refused_beside_a_rule_that_never_expires() {
         assert!(short.validate_in(&issuing, &[]).is_ok());
         assert!(silent.validate_in(&issuing, &[]).is_ok());
     }
-    // A host that issues none: the words of the build before.
     let stock = StageRegistry::builtin();
     for rules in &rules {
         let refused = match rules.validate_in(&stock, &[]) {
@@ -248,13 +233,11 @@ fn issue_session_id_is_refused_beside_a_rule_that_never_expires() {
     assert!(silent.validate_in(&stock, &[]).is_ok());
 }
 
-/// A document says each binding whose sessions rule issues a session id, by its
-/// rule's name, with the header its id comes back under: the first of the
-/// rule's headers that takes an id. A binding whose rule issues none is not
-/// said, nor is one with no rule. The document is read as written (a host's
-/// judge asks it ahead of every check), so a document the validator refuses
-/// elsewhere answers too: one whose issuing binding names a profile the
-/// document does not hold, under a view that lists no header.
+/// A document says each binding whose sessions rule issues a session id, by its rule's name, with
+/// the header its id comes back under: the first of the rule's headers that takes an id. A
+/// binding whose rule issues none is not said, nor is one with no rule. A host's judge asks the
+/// document as written, ahead of every check, so a document the validator refuses elsewhere
+/// answers too.
 #[test]
 fn a_document_says_each_issuing_binding_and_its_ids_header() {
     let document = doc(
@@ -282,13 +265,10 @@ fn a_document_says_each_issuing_binding_and_its_ids_header() {
     assert_eq!(issued, [("sticky", "x-talk".to_owned())]);
 }
 
-/// A binding that says `override: allowed` validates under every plan in the
-/// build of a host that hands the engine the profile a request names, as its
-/// catalog says (`StageRegistry::naming_profiles`): one name speaks for both
-/// sides of a pair. A build without the engine over worker lists has no call
-/// that takes a name, and no catalog that says so. A host that hands no name
-/// refuses the word under every plan; the stock catalog is such a host's.
-/// `locked`, the default, validates under it.
+/// A binding that says `override: allowed` validates under every plan in the build of a host
+/// that hands the engine the profile a request names (`StageRegistry::naming_profiles`): one name
+/// speaks for both sides of a pair. A host that hands no name refuses the word under every plan.
+/// The stock catalog is such a host's, and `locked`, the default, validates under it.
 #[test]
 fn override_allowed_runs_under_every_plan_of_a_host_in_process() {
     let bound = |plan: &str, word: &str| {
@@ -316,8 +296,6 @@ fn override_allowed_runs_under_every_plan_of_a_host_in_process() {
             assert!(locked.is_ok(), "{plan}");
         }
     }
-    // A host that hands no name: the words of the build before, whatever
-    // the plan.
     let unnamed = "the profile override header";
     let stock = StageRegistry::builtin();
     for plan in ["single", "pd-pair", "epd"] {
@@ -333,11 +311,10 @@ fn override_allowed_runs_under_every_plan_of_a_host_in_process() {
     }
 }
 
-/// The manual picker runs on the prefill and the decode side of `epd`, as on
-/// the two sides of a pair: on both, and on either beside a picker of its own.
-/// With no rule on its binding such a side is placed by its assignment; under a
-/// rule that tells its stages it follows its key. A gateway's own check takes
-/// any policy on those sides of its encode mode (`validate_mode` in
+/// The manual picker runs on the prefill and the decode side of `epd`, as on the two sides of a
+/// pair: on both, and on either beside a picker of its own. With no rule on its binding such a
+/// side is placed by its assignment, and under a rule that tells its stages it follows its key.
+/// A gateway's own check takes any policy on those sides of its encode mode (`validate_mode` in
 /// `model_gateway/src/config/validation.rs`).
 #[test]
 fn the_manual_picker_runs_on_the_pairs_two_sides_of_epd() {
@@ -379,15 +356,12 @@ fn the_pickers_of_v1_resolve_or_are_refused_by_name() {
         bad_field(&spec_with_pick(r#""best-with-temperature""#)),
         "profiles.p.pick"
     );
-    // A temperature within the bounds builds the picker: zero, a small
-    // one, and one near the greatest finite number.
     for temperature in ["0", "0.05", "3.4e38"] {
         let pick = format!(r#"{{"best-with-temperature":{{"temperature":{temperature}}}}}"#);
         assert!(spec_with_pick(&pick).validate().is_ok(), "{temperature}");
     }
-    // Beside a prefix-affinity entry the picker is built too, at zero and
-    // above it: there it draws by the combined score over every row. The
-    // draw among a prefix's holders is that entry's own `temperature`.
+    // Beside a prefix-affinity entry the picker is built too: there it draws by the combined
+    // score over every row. The draw among a prefix's holders is that entry's own `temperature`.
     for temperature in ["0", "0.05"] {
         let beside_affinity = doc(&format!(
             r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{"score":["least-load","prefix-affinity"],"pick":{{"best-with-temperature":{{"temperature":{temperature}}}}}}}}}}}"#
@@ -430,12 +404,11 @@ fn the_pickers_of_v1_resolve_or_are_refused_by_name() {
     assert!(alone.validate().is_ok());
 }
 
-/// The tempered picker runs wherever `best` runs: under each plan and as
-/// a shadow. An engine under a temperature of zero
-/// hands out the targets of the engine under `best`, seed for seed, over
-/// a pool read whole and over one large enough to be decided by rank.
-/// Above zero a seed draws the same targets each time it is asked, and
-/// the rows that hold the fewest requests do not lead under every seed.
+/// The tempered picker runs wherever `best` runs: under each plan and as a shadow. At a
+/// temperature of zero an engine hands out the targets of the engine under `best`, seed for seed,
+/// over a pool read whole and over one large enough to be decided by rank. Above zero a seed
+/// draws the same targets each time, and the rows holding the fewest requests do not lead under
+/// every seed.
 #[test]
 fn the_tempered_picker_runs_where_best_runs_and_at_zero_decides_as_it_does() {
     use crate::engine::{Health, Scratch, WorkerId};

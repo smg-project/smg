@@ -68,8 +68,7 @@ fn a_member_that_leaves_moves_its_keys_alone_and_a_replacement_takes_new_positio
     }
     assert_eq!(moved, owned);
     assert_eq!(kept, 2_000 - owned);
-    // A replacement is a new id: it takes positions of its own and owns
-    // keys, and the keys of the members that stayed stay with them.
+    // A replacement is a new id: it takes positions of its own.
     let fresh = WorkerId(77);
     assert!(ring.add(fresh, key_of(fresh)));
     let taken = keys.iter().filter(|&&k| owner(&ring, k) == fresh).count();
@@ -86,7 +85,6 @@ fn a_member_that_leaves_moves_its_keys_alone_and_a_replacement_takes_new_positio
 fn a_snapshot_keeps_its_ids_only_and_the_indices_stay_dense() {
     let mut ring = ring_of(5);
     let now = Instant::now();
-    // A member pruned and named again by the snapshot is admitted.
     ring.remove(WorkerId(1_004), now);
     assert!(ring.is_retired(WorkerId(1_004), now));
     let snapshot = [WorkerId(1_001), WorkerId(1_004), WorkerId(42)];
@@ -294,7 +292,6 @@ fn the_scorer_learns_the_survivors_and_ranks_the_owner_then_the_ring_order() {
         [0.25, 0.5, 0.75, 1.0],
         "the owner and three successors"
     );
-    // The ring's own answer agrees, and the next decision reads the same.
     let expected = owner_of(&scorer.ring(), 11).expect("an owner");
     assert_eq!(pool[owner].id, expected);
     assert_eq!(leader(&scored(&scorer, &keyed(11), &pool)), owner);
@@ -303,7 +300,6 @@ fn the_scorer_learns_the_survivors_and_ranks_the_owner_then_the_ring_order() {
         scored(&scorer, &keyed(11), &reversed),
         scores.iter().rev().copied().collect::<Vec<_>>()
     );
-    // A survivor set without the owner is owned by the owner's successor.
     let rest: Vec<Candidate> = pool
         .iter()
         .copied()
@@ -342,9 +338,8 @@ fn a_removed_member_passes_its_keys_to_its_successor_and_the_others_keep_theirs(
     let gone = 2usize;
     scorer.on_membership(&Membership::Removed(pool[gone].id));
     assert!(!scorer.ring().contains(pool[gone].id));
-    // The removed worker is still handed in as a candidate (a stale
-    // view): it rejoins, so the test removes it from the pool as the
-    // host does.
+    // A stale view still hands the removed worker in as a candidate and it would rejoin, so
+    // drop it from the pool as the host does.
     let rest: Vec<Candidate> = pool
         .iter()
         .copied()
@@ -359,10 +354,8 @@ fn a_removed_member_passes_its_keys_to_its_successor_and_the_others_keep_theirs(
             assert_eq!(now, *was, "key {key}");
         }
     }
-    // A replacement at the same address is a new handle with the same
-    // key: the old id leaves, the new one joins from the view at the
-    // predecessor's positions, so the replaced member's keys come back
-    // to it and nothing else moves.
+    // A replacement at the same address is a new handle with the same key: the old id leaves and
+    // the new one joins from the view at its predecessor's positions.
     let live = pool[4];
     let replacement = WorkerId(9_999);
     scorer.on_membership(&Membership::Replaced {
@@ -397,9 +390,8 @@ fn a_removed_member_passes_its_keys_to_its_successor_and_the_others_keep_theirs(
     assert_eq!(scorer.ring().len(), 5);
 }
 
-/// Two rings built from different handles of the same workers (the ids
-/// differ, the keys do not: two gateway replicas, or a restart) agree on
-/// the owner of every key.
+/// Two rings built from different handles of the same workers (ids differ, keys do not: two
+/// gateway replicas or a restart) agree on every owner.
 #[test]
 fn two_rings_over_the_same_keys_from_different_handles_agree_on_every_owner() {
     let mut a = Ring::new();
@@ -420,9 +412,8 @@ fn two_rings_over_the_same_keys_from_different_handles_agree_on_every_owner() {
     }
 }
 
-/// A pruned id is fenced: a decision over a view older than the pruning
-/// does not relearn it; the feed naming it (added, or in a snapshot)
-/// admits it at once, and it joins from the next view.
+/// A pruned id is fenced: a decision over a view older than the pruning does not relearn it.
+/// The feed naming it (added, or in a snapshot) admits it at once; it joins from the next view.
 #[test]
 fn a_pruned_id_is_fenced_from_a_stale_view_until_the_feed_names_it() {
     let scorer = ConsistentHash::new(None);
@@ -435,7 +426,6 @@ fn a_pruned_id_is_fenced_from_a_stale_view_until_the_feed_names_it() {
     scorer.on_membership(&Membership::Removed(gone));
     assert!(!scorer.ring().contains(gone));
     assert!(scorer.ring().is_retired(gone, Instant::now()));
-    // The stale view still carries the pruned member.
     scorer.score(&keyed(3), &pool, &kept, &mut out);
     assert!(
         !scorer.ring().contains(gone),
@@ -453,7 +443,6 @@ fn a_pruned_id_is_fenced_from_a_stale_view_until_the_feed_names_it() {
         "and the next view brings it back"
     );
     assert_eq!(scorer.ring().len(), 4);
-    // A join told again of a member that stands changes no score.
     let before = out.clone();
     scorer.on_membership(&Membership::Added(gone));
     scorer.score(&keyed(3), &pool, &kept, &mut out);
@@ -470,9 +459,6 @@ fn a_pruned_id_is_fenced_from_a_stale_view_until_the_feed_names_it() {
     assert!(scorer.ring().contains(gone));
 }
 
-/// The fence lapses: a handle at a reused address carrying a pruned id
-/// joins from its view once [`RETIRED_WORKER_TTL`] has passed, and a stale
-/// view within the window relearns nothing.
 #[test]
 fn the_fence_lapses_after_its_window_and_a_reused_id_joins_from_the_view() {
     let mut ring = ring_of(4);
@@ -499,8 +485,6 @@ fn the_fence_lapses_after_its_window_and_a_reused_id_joins_from_the_view() {
     assert!(!ring.is_retired(id, later + RETIRED_WORKER_TTL));
 }
 
-/// An id retired twice inside one window stays fenced until its last
-/// retirement lapses: the lapse of the first lifts nothing.
 #[test]
 fn an_id_retired_twice_stays_fenced_until_its_last_retirement_lapses() {
     let mut ring = ring_of(4);
@@ -519,8 +503,6 @@ fn an_id_retired_twice_stays_fenced_until_its_last_retirement_lapses() {
     let both_lapsed = again + RETIRED_WORKER_TTL;
     assert_eq!(ring.learn([(id, key_of(id))], both_lapsed), 1);
     assert!(ring.contains(id));
-    // Many ids retired at one instant lapse together and each is
-    // learned again.
     let many: Vec<WorkerId> = (2_000..2_512).map(WorkerId).collect();
     for &gone in &many {
         ring.remove(gone, both_lapsed);
@@ -536,8 +518,6 @@ fn an_id_retired_twice_stays_fenced_until_its_last_retirement_lapses() {
     );
 }
 
-/// An id the feed names and the ring prunes again is fenced by the
-/// later retirement alone: the lapse of the first lifts nothing.
 #[test]
 fn an_id_named_and_pruned_again_stays_fenced_until_the_later_retirement_lapses() {
     let mut ring = ring_of(4);
@@ -558,8 +538,6 @@ fn an_id_named_and_pruned_again_stays_fenced_until_the_later_retirement_lapses()
     );
 }
 
-/// Two retirements of one id told out of order: the later instant holds
-/// the fence, whichever the ring heard last.
 #[test]
 fn the_later_of_two_retirements_told_out_of_order_holds_the_fence() {
     let mut ring = ring_of(4);
@@ -567,8 +545,6 @@ fn the_later_of_two_retirements_told_out_of_order_holds_the_fence() {
     let id = WorkerId(1_002);
     let later = t0 + RETIRED_WORKER_TTL / 2;
     assert!(ring.remove(id, later));
-    // The earlier instant arrives second and takes nothing from the
-    // fence.
     assert!(!ring.remove(id, t0));
     assert!(
         ring.is_retired(id, t0 + RETIRED_WORKER_TTL),
@@ -581,9 +557,8 @@ fn the_later_of_two_retirements_told_out_of_order_holds_the_fence() {
     );
 }
 
-/// Two ids retired out of their clocks' order: each lapses at its own
-/// instant, and a listing's read of the fence agrees with the clock's
-/// on both.
+/// Two ids retired out of their clocks' order each lapse at their own instant, and a listing's
+/// read of the fence agrees with the clock's on both.
 #[test]
 fn a_retirement_told_behind_a_later_one_lapses_at_its_own_instant() {
     let t0 = Instant::now();
@@ -630,9 +605,6 @@ fn a_member_index_names_the_id_it_was_given_for() {
     assert_eq!(ring.member_id(4), None, "past the members");
 }
 
-/// A snapshot that drops several members leaves the ring a removal
-/// apiece leaves: every key's owner, each leaver fenced, the indices
-/// dense.
 #[test]
 fn a_snapshot_prunes_several_members_as_a_removal_apiece_would() {
     let now = Instant::now();
@@ -671,9 +643,8 @@ fn a_snapshot_prunes_several_members_as_a_removal_apiece_would() {
     assert!(one.is_retired(WorkerId(1_001), now));
 }
 
-/// A snapshot told to a ring with no member fences nothing and adds
-/// nothing: the named join from the view. A ring a removal emptied
-/// still holds its fence, and naming the id lifts it.
+/// A snapshot told to a ring with no member fences nothing and adds nothing: the named join
+/// from the view. A ring a removal emptied still holds its fence, and naming the id lifts it.
 #[test]
 fn a_snapshot_told_to_a_ring_with_no_member_still_lifts_a_fence() {
     let now = Instant::now();
@@ -692,8 +663,6 @@ fn a_snapshot_told_to_a_ring_with_no_member_still_lifts_a_fence() {
     assert_eq!(ring.learn([(WorkerId(1_000), 1_000)], now), 1);
 }
 
-/// Learning many members at once builds the ring one add at a time
-/// would, in one merge.
 #[test]
 fn learning_many_at_once_builds_the_ring_one_add_at_a_time_would() {
     let one_by_one = ring_of(12);
@@ -743,14 +712,12 @@ fn the_prefix_key_folds_the_blocks_through_the_last_whole_one_under_the_depth() 
     let hashes = [11, 22, 33, 44, 55, 66];
     let gates = Gates::default();
     let key = |tokens: u32| prefix_key(tokens, gates, &hashed(&hashes));
-    // Blocks of 16 tokens: a depth of 64 tokens ends with the fourth
-    // block, and a depth inside a block ends with the block before it.
+    // Blocks of 16 tokens: a depth inside a block ends with the block before it.
     assert_eq!(key(64), through(&hashes[..4]));
     assert_eq!(key(79), through(&hashes[..4]));
     assert_eq!(key(80), through(&hashes[..5]));
-    // A request shorter than the depth is keyed through its own last
-    // block. A request with no whole block has no key, and neither
-    // has a depth under one block.
+    // A request shorter than the depth is keyed through its own last block. A request with no
+    // whole block has no key, and neither has a depth under one block.
     assert_eq!(key(256), through(&hashes));
     assert_eq!(prefix_key(256, gates, &hashed(&[])), 0);
     assert_eq!(prefix_key(15, gates, &hashed(&hashes)), 0);
@@ -770,11 +737,9 @@ fn the_prefix_key_folds_the_blocks_through_the_last_whole_one_under_the_depth() 
     assert_eq!(prefix_key(64, gates, &text), through(&windows[..16]));
 }
 
-/// A key names its whole prefix. Two requests that differ in their
-/// first block alone and share every block behind it take two keys, at
-/// the depth and at a boundary: nothing one prompt left in a cache
-/// serves the other. Equal prefixes take one key under any tail, and
-/// the same blocks in another cache namespace are another prefix.
+/// A key names its whole prefix: requests that differ in their first block alone take two keys,
+/// and nothing one prompt left in a cache serves the other. Equal prefixes take one key under any
+/// tail, and another cache namespace is another prefix.
 #[test]
 fn requests_that_differ_in_their_first_block_alone_take_two_keys() {
     let one = [11, 22, 33, 44, 55];
@@ -784,7 +749,6 @@ fn requests_that_differ_in_their_first_block_alone_take_two_keys() {
     let at_depth = |hashes: &[u64]| prefix_key(64, gates, &hashed(hashes));
     assert_ne!(at_depth(&one), at_depth(&other));
     assert_eq!(at_depth(&one), at_depth(&tailed));
-    // The boundary at 64 tokens ends with the fourth block.
     let scorer = levelled(None);
     let at_boundary = |hashes: &[u64]| keys_of(&scorer, &hashed(hashes));
     assert_ne!(at_boundary(&one), at_boundary(&other));
@@ -797,8 +761,6 @@ fn requests_that_differ_in_their_first_block_alone_take_two_keys() {
     assert_ne!(keys_of(&scorer, &apart), at_boundary(&one));
 }
 
-/// The ring's key of a prefix is the key the sent-prefix predictor
-/// keeps that prefix under: one fold, one number.
 #[test]
 fn a_prefix_has_one_key_on_the_ring_and_in_the_predictor() {
     let hashes = [11, 22, 33, 44, 55, 66];
@@ -816,7 +778,6 @@ fn a_prefix_has_one_key_on_the_ring_and_in_the_predictor() {
 fn under_the_prefix_form_requests_that_share_a_prefix_share_an_owner() {
     let scorer = prefixed(64);
     let pool: Vec<Candidate> = (0..8).map(|i| candidate(i, 0)).collect();
-    // The same first four blocks under two tails.
     let one = [11, 22, 33, 44, 55];
     let other = [11, 22, 33, 44, 99, 77];
     let scores = scored(&scorer, &hashed(&one), &pool);
@@ -846,9 +807,8 @@ fn a_routing_key_leads_the_prefix_and_the_plain_form_reads_no_prefix() {
         ..hashed(&hashes)
     };
     assert_eq!(leader(&scored(&prefixed(64), &both, &pool)), by_key);
-    // Without the form a request with no routing key has no key, and
-    // under it a request with no whole block has none: every survivor
-    // scores equal.
+    // Without the form a request with no routing key has no key; under it one with no whole
+    // block has none. Every survivor scores equal.
     for scores in [
         scored(&plain, &hashed(&hashes), &pool),
         scored(&prefixed(64), &hashed(&[]), &pool),
@@ -857,11 +817,10 @@ fn a_routing_key_leads_the_prefix_and_the_plain_form_reads_no_prefix() {
     }
 }
 
-/// The gateway's own policy of the prefix form hashes a key a header
-/// handed (`model_gateway/src/policies/prefix_hash.rs:358`) and places
-/// every other request by its prompt (`:360-372`): it never reads the
-/// key the request's own id hands. Its plain ring reads that key
-/// itself (`model_gateway/src/policies/consistent_hashing.rs:171`).
+/// The gateway's prefix-hash policy hashes a key a header handed
+/// (`model_gateway/src/policies/prefix_hash.rs:358`) and places every other request by its prompt
+/// (`:360-372`), never by the key the request's own id hands. Its plain ring reads that key itself
+/// (`model_gateway/src/policies/consistent_hashing.rs:171`).
 #[test]
 fn a_key_the_requests_own_id_handed_leads_no_prefix_and_the_plain_form_places_by_it() {
     let pool: Vec<Candidate> = (0..8).map(|i| candidate(i, 0)).collect();
@@ -869,12 +828,10 @@ fn a_key_the_requests_own_id_handed_leads_no_prefix_and_the_plain_form_places_by
     let plain = ConsistentHash::new(None);
     let unkeyed = scored(&prefixed(64), &hashed(&hashes), &pool);
     let by_prefix = leader(&unkeyed);
-    // A routing key whose owner is another worker than the prefix's.
     let (key, by_key) = (1..)
         .map(|key| (key, leader(&scored(&plain, &keyed(key), &pool))))
         .find(|&(_, owner)| owner != by_prefix)
         .expect("a key with another owner");
-    // A header handed the key: it leads the prefix.
     let by_header = RequestFacts {
         session_key: Identity::hashed(key),
         ..hashed(&hashes)
@@ -882,9 +839,8 @@ fn a_key_the_requests_own_id_handed_leads_no_prefix_and_the_plain_form_places_by
     assert_eq!(leader(&scored(&prefixed(64), &by_header, &pool)), by_key);
     assert_eq!(keys_of(&levelled(None), &by_header), [key]);
     assert_eq!(prefixed(64).own_key(&by_header), key);
-    // The request's own id handed it: the request scores as the same
-    // prompt with no key, is tried at that prompt's keys, and the
-    // stage places it by no walk of its own.
+    // The request's own id handed it: it scores as the same prompt with no key, is tried at that
+    // prompt's keys, and the stage places it by no walk of its own.
     let by_id = RequestFacts {
         session_key_from_rid: true,
         ..by_header
@@ -936,8 +892,7 @@ fn keeps(rule: &ConsistentHash, loads: &[u32]) -> bool {
 #[test]
 fn an_owner_past_both_margins_of_the_bounded_load_rule_is_passed_over() {
     let rule = bounded(1.25, 10);
-    // The bound is the larger margin: past one alone the owner keeps
-    // its key, past both it is passed over.
+    // The bound is the larger of the two margins.
     assert!(keeps(&rule, &[12, 1, 2, 0]), "the relative margin alone");
     assert!(
         keeps(&rule, &[130, 100, 110, 90]),
@@ -954,33 +909,29 @@ fn an_owner_past_both_margins_of_the_bounded_load_rule_is_passed_over() {
     let defaults = ConsistentHash::new(Some(&BoundedLoadParams::default()));
     assert!(keeps(&defaults, &[14, 1, 0, 0]));
     assert!(!keeps(&defaults, &[15, 1, 0, 2]));
-    // An idle pool passes no owner over, under the tightest rule.
     assert!(keeps(&bounded(1.0, 0), &[0, 0, 0, 0]));
 }
 
 #[test]
 fn the_bounded_load_rule_counts_the_request_being_placed_in_the_mean() {
     let rule = bounded(1.25, 10);
-    // Two workers: with the request counted the mean of 21 and 0 is 11
-    // and the bound 21, which the owner is at; without it the bound
-    // would be 20.5 and the owner past it.
+    // With the request counted the mean of 21 and 0 is 11 and the bound 21, which the owner is at;
+    // without it the bound would be 20.5 and the owner past it.
     assert!(keeps(&rule, &[21, 0]));
     assert!(!keeps(&rule, &[22, 0]));
 }
 
 #[test]
 fn the_bounded_load_rule_reads_its_factor_at_the_spec_s_width() {
-    // No binary fraction is 1.3. Two workers hold 52 and 27: with the
-    // request the mean is 40 and the bound 52, which the owner is at.
-    // A factor read through a narrower float falls short of 1.3 and
-    // passes this owner over.
+    // No binary fraction is 1.3. Two workers hold 52 and 27: with the request the mean is 40 and
+    // the bound 52, which the owner is at. A factor read through a narrower float falls short of
+    // 1.3 and passes this owner over.
     let rule = bounded(1.3, 10);
     assert!(keeps(&rule, &[52, 27]));
     assert!(!keeps(&rule, &[53, 27]));
-    // And 1.2 the other way. Three workers hold 14, 9 and 11: a third
-    // of 35 times 1.2 is 14 on paper and a hair under it as the product
-    // is computed, so the owner is passed over. A narrower 1.2 lies
-    // over 1.2 and keeps it.
+    // And 1.2 the other way. Three workers hold 14, 9 and 11: a third of 35 times 1.2 is 14 on
+    // paper and a hair under it as the product is computed, so the owner is passed over. A
+    // narrower 1.2 lies over 1.2 and keeps it.
     assert!(!keeps(&bounded(1.2, 2), &[14, 9, 11]));
 }
 
@@ -1053,6 +1004,7 @@ fn a_request_hashed_as_deep_as_its_generation_reads_keeps_its_key() {
     let applied = AppliedSpec::validate(&document).expect("the preset validates");
     let gates = Gates::default();
     let hashes: Vec<u64> = (1..=300).collect();
+    // Blocks of the view's size (0), of 8 and of 64, in both kinds.
     for (hash_kind, block_size) in [
         (HashKind::Token, 0),
         (HashKind::Token, 8),
@@ -1068,9 +1020,8 @@ fn a_request_hashed_as_deep_as_its_generation_reads_keeps_its_key() {
             block_size,
             ..RequestFacts::default()
         };
-        // The blocks a host is told to hash give the key the whole
-        // list gives, and one block fewer gives another: the last one
-        // told is the block the key ends with.
+        // The blocks a host is told to hash give the key the whole list gives; one block fewer
+        // gives another, as the last one told is the block the key ends with.
         let key = prefix_key(256, gates, &handed(hashes.len()));
         let told = prefix_key(256, gates, &handed(read));
         let short = prefix_key(256, gates, &handed(read - 1));
@@ -1110,6 +1061,7 @@ fn a_request_hashed_as_deep_as_its_generation_reads_keeps_its_boundary_keys() {
     let applied = AppliedSpec::validate(&document).expect("the document validates");
     let scorer = levelled(None);
     let hashes: Vec<u64> = (1..=300).collect();
+    // Blocks of the view's size (0), of 8 (token kind only) and of 64.
     for (hash_kind, block_size) in [
         (HashKind::Token, 0),
         (HashKind::Token, 8),
@@ -1124,8 +1076,7 @@ fn a_request_hashed_as_deep_as_its_generation_reads_keeps_its_boundary_keys() {
             block_size,
             ..RequestFacts::default()
         };
-        // Both boundaries' keys, as the whole list gives them: the
-        // blocks a host is told to hash give the same two, and one
+        // The blocks a host is told to hash give the two boundary keys the whole list gives; one
         // block fewer loses the deepest.
         let keys = keys_of(&scorer, &handed(hashes.len()));
         assert_eq!(keys.len(), 2, "{hash_kind:?} by {block_size}");
@@ -1146,17 +1097,14 @@ fn a_request_hashed_as_deep_as_its_generation_reads_keeps_its_boundary_keys() {
 fn under_boundaries_a_prefix_is_keyed_at_each_one_it_reaches_the_deepest_first() {
     let hashes: Vec<u64> = (1..=20).collect();
     let scorer = levelled(None);
-    // Blocks of 16 tokens: the boundaries end with the 16th block and
-    // with the 4th. A request that reaches both is tried at both, and
-    // one that reaches the shallower alone is tried there.
+    // Blocks of 16 tokens: the boundaries end with the 16th block and with the 4th.
     let (deep, shallow) = (through(&hashes[..16]), through(&hashes[..4]));
     assert_eq!(keys_of(&scorer, &hashed(&hashes)), [deep, shallow]);
     assert_eq!(keys_of(&scorer, &hashed(&hashes[..15])), [shallow]);
     assert_eq!(keys_of(&scorer, &hashed(&hashes[..4])), [shallow]);
-    // A request that reaches no boundary is keyed at the form's depth,
-    // at its own last whole block when it is shorter. A request that
-    // reaches a boundary is not keyed at the depth: 128 tokens end with
-    // the 8th block.
+    // A request that reaches no boundary is keyed at the form's depth, at its own last whole block
+    // when it is shorter. A request that reaches a boundary is not keyed at the depth (128 tokens
+    // end with the 8th block).
     assert_eq!(
         keys_of(&scorer, &hashed(&hashes[..3])),
         [through(&hashes[..3])]
@@ -1173,9 +1121,8 @@ fn under_boundaries_a_prefix_is_keyed_at_each_one_it_reaches_the_deepest_first()
     };
     assert_eq!(keys_of(&scorer, &routed), [routed.session_key.hash]);
     assert!(keys_of(&ConsistentHash::new(None), &hashed(&hashes)).is_empty());
-    // Under the text kind a boundary counts in windows at four
-    // characters a token: 64 tokens end with the 16th window, and 256
-    // with the 64th, which this request does not carry.
+    // Under the text kind a boundary counts in windows at four characters a token: 64 tokens end
+    // with the 16th window, and 256 with the 64th, which this request does not carry.
     let text = RequestFacts {
         hash_kind: view::HashKind::Text,
         ..hashed(&hashes)
@@ -1213,18 +1160,14 @@ fn an_owner_passed_over_hands_the_key_to_the_next_boundary_down_and_then_to_nobo
         abs_margin: Some(10),
     };
     let bounded = levelled(Some(&rule));
-    // Under the bound the deeper boundary's owner keeps the key, and the
-    // ranks are that key's.
+    // Under the bound the deeper boundary's owner keeps the key.
     assert_eq!(under(&bounded, 0, 0), ranks(deep));
     assert_eq!(under(&bounded, 13, 0), ranks(deep));
-    // Past it the request goes to the shallower boundary's owner, and
-    // the ranks are that key's.
+    // Past it the request goes to the shallower boundary's owner.
     assert_eq!(under(&bounded, 14, 0), ranks(shallow));
-    // Both owners past the bound: nobody is scored.
     let nobody = under(&bounded, 30, 30);
     assert!(nobody.iter().all(|&score| score == 0.0), "{nobody:?}");
-    // With no rule the deeper boundary's owner keeps the key whatever
-    // it holds.
+    // With no rule the deeper boundary's owner keeps the key whatever it holds.
     assert_eq!(under(&levelled(None), 30, 30), ranks(deep));
 }
 
@@ -1237,14 +1180,12 @@ fn a_ring_keeps_the_pools_it_was_shown_by_number_while_their_epoch_stands() {
         let member = (WorkerId(u64::from(pool) + 1), pool);
         ring.show(3, pool, pool != 4, [member].into_iter(), now);
     }
-    // Nine pools under one epoch: none forgotten, each with its word.
     for pool in 0..9 {
         assert_eq!(ring.shown(3, pool), Some(pool != 4), "pool {pool}");
     }
     assert_eq!(ring.shown(3, 9), None, "a pool not shown");
     assert_eq!(ring.len(), 9);
-    // A later epoch: its pools are shown anew, and the earlier one's
-    // are shown no more.
+    // A later epoch shows its pools anew, and the earlier one's are shown no more.
     assert_eq!(ring.shown(4, 0), None);
     ring.show(4, 0, true, [].into_iter(), now);
     assert_eq!(ring.shown(4, 0), Some(true));
@@ -1255,9 +1196,8 @@ fn a_ring_keeps_the_pools_it_was_shown_by_number_while_their_epoch_stands() {
     assert!(ring.contains(WorkerId(77)));
     assert_eq!(ring.shown(3, 7), Some(false));
     assert_eq!(ring.shown(4, 7), None);
-    // The feed names an id: every note is dropped. A pool shown while
-    // the fence leaves a row of it out is not walked, until the feed
-    // names the row again and the pool is shown with it.
+    // The feed names an id: every note is dropped. A pool shown while the fence leaves a row of it
+    // out is not walked until the feed names the row again and the pool is shown with it.
     let row = [(WorkerId(1), 0)];
     ring.remove(WorkerId(1), now);
     assert_eq!(ring.shown(4, 0), None, "a tell drops the notes");
@@ -1294,8 +1234,8 @@ fn a_ring_marks_each_member_with_the_pool_that_showed_it_while_its_notes_stand()
     ring.show(1, 7, false, rows(6..8), now);
     ring.show(1, 0, true, rows(0..4), now);
     assert_eq!([by(&ring, 6), by(&ring, 0)], [NO_POOL, 0]);
-    // Each word that drops the notes drops the marks: a later epoch,
-    // and the three tells of the feed that name an id.
+    // Each word that drops the notes drops the marks: a later epoch, and the three tells of the
+    // feed that name an id.
     let drops: [fn(&mut Ring, Instant); 4] = [
         |ring, now| ring.show(2, 9, true, [(WorkerId(8), 8)].into_iter(), now),
         |ring, _| ring.admit(WorkerId(100)),
@@ -1352,22 +1292,16 @@ fn ranked(ring: &InOrder, at: u64, rows: &[Candidate], kept: &[u32]) -> Vec<u32>
     ranked.into_iter().map(|(_, row)| row).collect()
 }
 
-/// The plain ring places a key on the ring its caller lent: the first
-/// four survivors the ring's walk reaches from the position its caller
-/// states, in the ring's order. A worker that is no row or no survivor
-/// is passed. The first of them is the one worker the gateway's own
-/// policy takes, the first eligible worker its ring reaches
-/// (`model_gateway/src/policies/consistent_hashing.rs`, lines 99 to 115
-/// at 882be6f4f). Of two rows at one address the last kept takes the
-/// ring's place, as that policy finds a ring's worker from its list's
-/// end (line 103). A client's key is placed alike. The scorer's own ring
-/// is neither read nor taught, and its walk over written rows leaves
-/// the request to the whole pass.
+/// The plain ring places a key on the lent ring: the first four survivors its walk reaches from the
+/// stated position, in the ring's order. A worker that is no row or no survivor is passed.
 #[test]
 fn a_lent_ring_ranks_the_survivors_its_walk_reaches_in_the_rings_order() {
     let mut rows = addressed(8);
     let ring = reaches(&[5, 9, 2, 0, 7, 3, 1, 6, 4]);
     let all = [0, 1, 2, 3, 4, 5, 6, 7];
+    // The first of them is the one worker the gateway's own policy takes, the first eligible
+    // worker its ring reaches (`model_gateway/src/policies/consistent_hashing.rs`, lines 99 to
+    // 115 at 882be6f4f).
     assert_eq!(ranked(&ring, 0, &rows, &all), [5, 2, 0, 7]);
     assert_eq!(ranked(&ring, 5, &rows, &all), [3, 1, 6, 4]);
     assert_eq!(ranked(&ring, 0, &rows, &[0, 1, 3, 4, 6, 7]), [0, 7, 3, 1]);
@@ -1381,6 +1315,7 @@ fn a_lent_ring_ranks_the_survivors_its_walk_reaches_in_the_rings_order() {
     let scores = scored(&scorer, &client, &rows);
     let steps = (scores[5], scores[2], scores[0], scores[7]);
     assert_eq!(steps, (1.0, 0.75, 0.5, 0.25));
+    // Its walk over written rows leaves the request to the whole pass.
     let (places, ends): (Vec<u32>, Vec<u32>) = ((0..8).collect(), (1..=8).collect());
     let pool = PoolFacts {
         membership_epoch: 3,
@@ -1395,9 +1330,8 @@ fn a_lent_ring_ranks_the_survivors_its_walk_reaches_in_the_rings_order() {
     let unruled = ConsistentHash::new(None).keyed_by_prefix(64, Gates::default(), &[]);
     assert!(!unruled.own(&lent(&ring, &[3]), &pool, &rows, keep, &mut Vec::new()));
     assert!(unruled.ring().is_empty(), "no member learned");
-    // With no place stated the scorer's own ring places, and learns
-    // the rows. Under a bounded-load rule and under the prefix form a
-    // lent ring places too, and theirs learns none.
+    // With no place stated the scorer's own ring places, and learns the rows. Under a bounded-load
+    // rule and under the prefix form a lent ring places too, and theirs learns none.
     let own = ConsistentHash::new(None);
     scored(&own, &lent(&ring, &[]), &rows);
     assert_eq!(own.ring().len(), 8);
@@ -1405,6 +1339,8 @@ fn a_lent_ring_ranks_the_survivors_its_walk_reaches_in_the_rings_order() {
         scored(&own, &lent(&ring, &[3]), &rows);
         assert!(own.ring().is_empty(), "its own ring learned a row");
     }
+    // Of two rows at one address the last kept takes the ring's place, as the gateway's own policy
+    // finds a ring's worker from its list's end (line 103).
     rows.push(Candidate {
         position: 8,
         ..rows[4]
@@ -1412,14 +1348,11 @@ fn a_lent_ring_ranks_the_survivors_its_walk_reaches_in_the_rings_order() {
     assert_eq!(ranked(&ring, 0, &rows, &[4, 6, 8]), [6, 8]);
 }
 
-/// A lent ring that reaches no survivor places nothing by its walk: it
-/// holds no worker yet, or is of another membership than the rows, or
-/// its workers are not kept. The survivor at the key's position modulo
-/// the survivors, in their list's order, then takes the key, and no
-/// other is ranked. It is the gateway's own rule for a key no ring
-/// places (`model_gateway/src/policies/consistent_hashing.rs`, line 139
-/// at 882be6f4f: the eligible worker at `hash_position(key)` modulo
-/// their count), so a key keeps one worker there too.
+/// A lent ring that reaches no survivor places nothing by its walk: the survivor at the key's
+/// position modulo their count, in list order, takes the key, and no other is ranked. It is the
+/// gateway's own rule for a key no ring places
+/// (`model_gateway/src/policies/consistent_hashing.rs`, line 139 at 882be6f4f), so a key keeps
+/// one worker there too.
 #[test]
 fn a_lent_ring_that_reaches_no_survivor_places_by_the_position_modulo_the_survivors() {
     let rows = addressed(8);
@@ -1459,11 +1392,9 @@ impl LentRing for Counted {
     }
 }
 
-/// A lent ring's walk is asked no further than its answer needs. It
-/// ends at the last survivor it ranks, four at most, and over no
-/// survivor at the first worker the ring names. With either stop gone
-/// no score moves: the walk names one worker past its answer, or goes
-/// round the whole ring for nobody.
+/// A lent ring's walk ends at the last survivor it ranks (four at most), and over no survivor at
+/// the first worker the ring names. With either stop gone no score moves: the walk names one worker
+/// past its answer, or goes round the whole ring for nobody.
 #[test]
 fn a_lent_rings_walk_ends_where_its_answer_stands() {
     let rows = addressed(8);
@@ -1492,9 +1423,6 @@ fn a_lent_rings_walk_ends_where_its_answer_stands() {
     assert_eq!(named_under(&rule, &[0, 1, 2, 3, 4, 5, 6, 7]), 5);
 }
 
-/// A ring stage that has placed keys by its own ring asks a lent ring
-/// all the same: what it learned of the rows names no worker for a
-/// request whose caller lends its ring.
 #[test]
 fn a_stage_that_placed_by_its_own_ring_places_by_a_lent_one() {
     let rows = addressed(8);
@@ -1507,27 +1435,12 @@ fn a_stage_that_placed_by_its_own_ring_places_by_a_lent_one() {
     assert_eq!(steps, (1.0, 0.75, 0.5, 0.25));
 }
 
-/// Under a bounded-load rule the places a request states on the lent
-/// ring are tried in the order stated: the first whose owner, the first
-/// survivor the ring's walk reaches from there, holds no more requests
-/// than the bound places the request, with the ring's next survivors
-/// behind that owner. The owner's requests are read through the
-/// request's facts. Where every owner is past the bound nothing is
-/// ranked, and the stages behind the ring place the request. With no
-/// rule the first place is the one read. A ring that reaches no
-/// survivor ranks nothing under the prefix form, as the gateway's own
-/// policy takes the fewest requests where no ring places a prompt
-/// (`model_gateway/src/policies/prefix_hash.rs`, lines 338 to 340 at
-/// 882be6f4f). Under the plain ring a place's owner is then the
-/// survivor at its position modulo their count, held to the bound as
-/// any owner.
-///
-/// The gateway's own policy tries a prompt's heads in that order, each
-/// at its ring's first eligible worker, and takes the first under the
-/// same bound (the same file, lines 291 to 319 and 236 to 247). With
-/// every one past it as it counted them, it takes the worker with the
-/// fewest requests (lines 321 to 331), as the stage behind the ring
-/// does under the stock document.
+/// Under a bounded-load rule the lent ring's places are tried in the stated order: the first whose
+/// owner holds no more than the bound places the request, the ring's next survivors behind that
+/// owner. The gateway's own policy tries a prompt's heads in that order and takes the first under
+/// the same bound (`model_gateway/src/policies/prefix_hash.rs`, lines 291 to 319 and 236 to 247
+/// at 882be6f4f). With every one past it, it takes the worker with the fewest requests (lines 321
+/// to 331).
 #[test]
 fn a_lent_rings_places_are_tried_in_order_under_the_bounded_load_rule() {
     // Rows 5 and 2 hold 40 and 30 requests and the others none: the
@@ -1548,10 +1461,11 @@ fn a_lent_rings_places_are_tried_in_order_under_the_bounded_load_rule() {
     let tried =
         |scorer: &ConsistentHash, at: &[u64], kept: &[u32]| tried_on(&ring, scorer, at, kept);
     let rule = bounded(1.25, 10);
-    // The owners at the places 0 and 1 are rows 5 and 2, past the
-    // bound. The owner at 2 is row 0.
+    // The owners at the places 0 and 1 are rows 5 and 2, past the bound. The owner at 2 is row 0.
     assert_eq!(tried(&rule, &[0, 1, 2], &all), [0, 7, 3, 1]);
     assert_eq!(tried(&rule, &[2, 0], &all), [0, 7, 3, 1]);
+    // Where every owner is past the bound nothing is ranked, and the stages behind the ring place
+    // the request.
     assert!(tried(&rule, &[0, 1], &all).is_empty());
     // The places behind the first are tried in the order stated: the
     // owners at 2 and 3 are rows 0 and 7, both under the bound.
@@ -1564,16 +1478,16 @@ fn a_lent_rings_places_are_tried_in_order_under_the_bounded_load_rule() {
         tried(&ConsistentHash::new(None), &[0, 1, 2], &all),
         [5, 2, 0, 7]
     );
-    // The prefix form tries its places alike, and a ring that reaches
-    // no survivor ranks nothing under it.
+    // The prefix form tries its places alike.
     let gates = Gates::default();
     let prefix = bounded(1.25, 10).keyed_by_prefix(64, gates, &[]);
     assert_eq!(tried(&prefix, &[0, 1, 2], &all), [0, 7, 3, 1]);
     assert_eq!(tried(&prefix, &[0], &[1, 3]), [3, 1]);
-    // A ring that reaches no survivor. Under the prefix form no place
-    // has an owner. Under the plain ring the owners at 13 and 14 are
-    // rows 5 and 6, by the position modulo the eight: row 5 is past the
-    // bound and passed over, and with no rule it takes the key.
+    // A ring that reaches no survivor. Under the prefix form no place has an owner, as the
+    // gateway's own policy takes the fewest requests where no ring places a prompt
+    // (`prefix_hash.rs`, lines 338 to 340). Under the plain ring the owners at 13 and 14 are
+    // rows 5 and 6, by the position modulo the eight: row 5 is past the bound and passed over,
+    // and with no rule it takes the key.
     let elsewhere = reaches(&[20, 21]);
     assert!(tried_on(&elsewhere, &prefix, &[13, 14], &all).is_empty());
     assert!(tried_on(&elsewhere, &rule, &[13], &all).is_empty());
@@ -1603,13 +1517,8 @@ fn walked(facts: &RequestFacts<'_>, rows: u32, refused: &[u32]) -> (Vec<u32>, us
     (kept, handed)
 }
 
-/// A lent ring walked by place hands out the rows the pass over the
-/// whole pool ranks, in its order, and asks about no row behind them:
-/// four kept end it, and so does the pool's last row. It decides
-/// nothing, and the whole pass must, once [`DRAW_BOUND`] rows were
-/// refused, where the ring ends with a row of the pool not asked,
-/// where no ring is lent or no place is stated, and under a
-/// bounded-load rule or the prefix form, which ask about no row.
+/// A lent ring walked by place hands out the rows the pass over the whole pool ranks, in its order,
+/// and asks about no row behind them: four kept end it, and so does the pool's last row.
 #[test]
 fn a_lent_ring_walked_by_place_hands_out_the_rows_the_whole_pass_ranks() {
     let ring = reaches(&[5, 9, 2, 0, 7, 3, 1, 1, 6, 4]);
@@ -1621,7 +1530,7 @@ fn a_lent_ring_walked_by_place_hands_out_the_rows_the_whole_pass_ranks() {
         assert_eq!(places, ranked(&ring, 0, &rows, &kept), "{refused:?}");
         assert_eq!(handed, places.len(), "{refused:?}");
     }
-    // Eight refused say nothing of the rows behind them. Seven do.
+    // Eight refused (the draw bound) say nothing of the rows behind them. Seven do.
     let long = reaches(&(0..20).collect::<Vec<u32>>());
     let facts = lent(&long, &[0]);
     assert_eq!(walked(&facts, 20, &[0, 1, 2, 3, 4, 5, 6, 7]).1, 0);
@@ -1645,6 +1554,7 @@ fn a_lent_ring_walked_by_place_hands_out_the_rows_the_whole_pass_ranks() {
     for facts in [lent(&ring, &[]), keyed(7)] {
         assert_eq!(walked(&facts, 8, &[]), (vec![], 0));
     }
+    // Under a bounded-load rule or the prefix form it asks about no row and decides nothing.
     let asks: &mut dyn FnMut(u32) -> bool = &mut |_| panic!("a row was asked");
     for scorer in [bounded(1.25, 10), prefixed(64)] {
         assert_eq!(
@@ -1683,14 +1593,8 @@ fn walked_to(
     (kept, handed, asked)
 }
 
-/// A lent ring walked to its most hands out the first rows of one walk:
-/// at one, at two and at four, the first one, two and four rows the walk
-/// of four hands out, in its order, and it asks about no place behind
-/// the row that makes them the most. The hook with no bound is the walk
-/// at four. Eight rows refused ahead of the first kept leave the request
-/// to the whole pass at every bound, and so does a ring that ends short of
-/// the most with a row of the pool not asked. A bound of none is read as
-/// one, and one past four as four.
+/// A lent ring walked to its most hands out the first rows of the walk of four, as many as its
+/// most, in its order, and asks about no place behind the row that makes the most.
 #[test]
 fn a_lent_ring_walked_to_its_most_hands_out_the_first_rows_of_one_walk() {
     let ring = reaches(&[5, 9, 2, 0, 7, 3, 1, 1, 6, 4]);
@@ -1713,8 +1617,8 @@ fn a_lent_ring_walked_to_its_most_hands_out_the_first_rows_of_one_walk() {
         assert_eq!(walked_to(&facts, 8, 0, refused).0, four[..1]);
         assert_eq!(walked_to(&facts, 8, 9, refused).0, four);
     }
-    // One row asked where the ring's first worker is kept and one is the
-    // most: the walk of four asks four.
+    // One row asked where the ring's first worker is kept and one is the most: the walk of four
+    // asks four.
     assert_eq!(walked_to(&facts, 8, 1, &[]).2, [5]);
     assert_eq!(walked_to(&facts, 8, MAX_TARGETS, &[]).2.len(), MAX_TARGETS);
     // Eight refused ahead of the first kept say nothing of the rows behind
@@ -1728,10 +1632,9 @@ fn a_lent_ring_walked_to_its_most_hands_out_the_first_rows_of_one_walk() {
         assert_eq!(places, (7..7 + most as u32).collect::<Vec<u32>>());
         assert_eq!(handed, most, "at {most}");
     }
-    // A ring of two of three rows names no third. The walk of four, and of
-    // two behind a row refused, leaves it to the whole pass, which says
-    // what stands behind the ring's two. A walk that ends at its most
-    // kept decides by them: the pool's third row stands behind them.
+    // A ring of two of three rows names no third. The walk of four, and of two behind a row
+    // refused, leaves it to the whole pass, which says what stands behind the ring's two. A walk
+    // that ends at its most kept decides by them: the pool's third row stands behind them.
     let short = reaches(&[2, 0]);
     let facts = lent(&short, &[0]);
     assert_eq!(

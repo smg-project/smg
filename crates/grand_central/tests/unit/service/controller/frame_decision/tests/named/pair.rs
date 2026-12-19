@@ -156,7 +156,6 @@ fn reached(answer: &Decision) -> Result<(WorkerId, WorkerId), Option<(ShedReason
     first.ok_or_else(|| shed_of(answer))
 }
 
-/// Says whether the worker object of the member `name` is over its thresholds.
 fn overload(objects: &Objects<Members>, name: &str, over: bool) {
     let object = objects
         .registry()
@@ -526,8 +525,8 @@ fn a_named_pairs_frame_is_answered_workers_that_meet_its_demand_whichever_sides_
         let decode = answered(presets, 0, way).map(|(_, decode)| decode);
         assert_eq!(decode, Ok("d0"), "{presets:?}");
         assert_eq!(answered(presets, 0, both), Ok(("p1", "d0")), "{presets:?}");
-        // One prefill and one decode meet both demands: the number 1 is
-        // past them on a side that reads it.
+        // One prefill and one decode meet both demands: the number 1 is past them on a side that
+        // reads it.
         let past = if presets == (TURNS, TURNS) {
             Ok(("p1", "d0"))
         } else {
@@ -597,8 +596,6 @@ fn a_pair_that_reads_no_number_leaves_it_unread_under_a_demand() {
     }
 }
 
-/// The sides that read a frame's number are those whose profile is the plain hash ring, under a
-/// view that names a target source.
 #[test]
 fn the_sides_that_read_a_number_are_the_plain_rings_of_a_binding_that_names_a_target() {
     use super::super::PAIRED;
@@ -714,8 +711,7 @@ fn where_no_prefill_opens_the_pair_the_decodes_number_is_not_read() {
     };
     let numbers = [0, 1, 9, u32::MAX].map(Some);
 
-    // No decode can be sent to: the decode of the unnamed frame, and the
-    // prefills take their turns.
+    // No decode can be sent to: the decode of the unnamed frame, and the prefills take their turns.
     for name in ["d0", "d1"] {
         overload(&objects, name, true);
     }
@@ -866,8 +862,7 @@ fn the_numbers_count_among_the_workers_that_meet_the_frames_demands() {
         ("d3", 2, 0, theirs),
     ];
     let decodes = stating(&store, &objects, Role::Decode, decodes);
-    // Each side's workers the asking gateway dials, in the order a number
-    // counts in.
+    // Each side's workers the asking gateway dials, in the order a number counts in.
     let ahead = list_order(&objects, Role::Prefill, &prefills);
     let ahead = but(&ahead, prefills[3].1);
     let behind = list_order(&objects, Role::Decode, &decodes);
@@ -988,8 +983,8 @@ fn a_decode_under_a_completions_bound_takes_no_number() {
         }
         let one = Ok((ahead[0], decodes[wide].1));
         assert_eq!(asked(0, long), one, "decode {wide} is wide");
-        // The number 1 is one of the prefills' two and past the decodes'
-        // one: the shed names the decodes' side.
+        // The number 1 is one of the prefills' two and past the decodes' one: the shed names the
+        // decodes' side.
         let past = demanding(pair_frame(1, Some(1)), long);
         let past = served_pair(&store, &objects, past, GATEWAY, now);
         assert_eq!(shed_of(&past), MISSED, "one decode is counted");
@@ -1075,8 +1070,7 @@ fn a_decode_named_alone_takes_no_number_behind_a_demand() {
     let decodes = stating(&store, &objects, Role::Decode, decodes);
     let behind = list_order(&objects, Role::Decode, &decodes);
     let now = Instant::now();
-    // The prefills and the decodes that sixteen frames are answered, or
-    // the one shed each of them was.
+    // The prefills and the decodes that sixteen frames are answered, or the one shed each was.
     let turns = |number: u32, demands: proto::Demands| {
         let named = together((1..=16).map(|n| {
             let frame = keyed(pair_frame(n, Some(number)), u64::from(n));
@@ -1136,9 +1130,8 @@ fn a_prefill_that_fails_a_demand_opens_no_pair_for_the_decodes_number() {
     for (second, over) in fleets {
         let store = pair_store(TURNS, RING);
         let objects = holder(&store);
-        // The first prefill and the first decode offer one KV transport, the other two workers
-        // another. No worker states a protocol, so a decode that offers another transport than a
-        // prefill's is no partner of it under the stock pair's pairing.
+        // Transports as in `a_prefill_none_of_whose_partners_meets_a_demand_takes_no_number`: the
+        // first prefill and the first decode share one, the other two workers another.
         let member = |name: &str, role, transport: &str, runtime| {
             let stated = DemandFacts {
                 runtime,
@@ -1203,9 +1196,9 @@ fn each_sides_number_passes_over_a_worker_that_fails_a_demand_both_sides_are_hel
     let plain = facts(false, false, 0);
     let (own, callers) = (facts(true, false, 0), facts(true, true, 0));
     let (narrow, wide) = (facts(false, false, 16), facts(false, false, 64));
-    // A demand, then what a worker states for hard demands that meets it
-    // and what one states that fails it (`DemandFacts`). Whether a worker
-    // takes images stands outside those facts, on its registration.
+    // A demand, then what a worker states for hard demands that meets it and what one states that
+    // fails it (`DemandFacts`). Whether a worker takes images stands outside those facts, on its
+    // registration.
     let any = by(References::Any);
     let (caller, worker) = (by(References::Caller), by(References::Worker));
     let parts = [
@@ -1248,8 +1241,7 @@ fn each_sides_number_passes_over_a_worker_that_fails_a_demand_both_sides_are_hel
             }
             let one = Ok((prefills[takes.0].1, decodes[takes.1].1));
             assert_eq!(asked(0, demands), one, "{part}: {takes:?} meet it");
-            // The number 1 is past the one prefill counted: the shed names
-            // the prefills' side.
+            // The number 1 is past the one prefill counted: the shed names the prefills' side.
             let past = demanding(pair_frame(1, Some(1)), demands);
             let past = served_pair(&store, &objects, past, GATEWAY, now);
             assert_eq!(shed_of(&past), MISSED, "{part}: one is counted");
