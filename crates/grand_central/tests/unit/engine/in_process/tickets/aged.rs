@@ -441,7 +441,8 @@ fn a_starved_turn_taken_up_under_the_next_document_counts_as_aged() {
 }
 
 /// A starved turn may stand where a later document that holds its ticket no more is applied: it
-/// counts there as aged, behind its wait, under its admission's name. The give-up counts none.
+/// counts there as aged, behind the wait to its turn, under its admission's name. The give-up
+/// counts none.
 #[test]
 fn a_starved_turn_that_stood_counts_as_aged_where_the_next_document_holds_it_no_more() {
     let before = ageing(&[entry((-100, -100), 500)]);
@@ -492,7 +493,8 @@ fn a_starved_turn_taken_up_ahead_of_the_apply_counts_as_aged_under_its_name() {
 }
 
 /// The close counts a standing starved turn as it counts every ticket on file: as closed, behind
-/// its wait. Under a document that holds it no more, it counts under the admission's name, once.
+/// the wait to its turn. Under a document that holds the ticket no more, it counts under the
+/// admission's name, once.
 #[test]
 fn the_close_counts_a_starved_turn_that_stands_as_closed() {
     let before = ageing(&[entry((-100, -100), 500)]);

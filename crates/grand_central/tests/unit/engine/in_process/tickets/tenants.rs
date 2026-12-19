@@ -641,7 +641,8 @@ fn where_no_request_states_a_tenant_the_band_is_fifo() {
 }
 
 /// The filing of a ticket runs the ring too, under the filing's own hold of the file's lock: a
-/// request that fits behind a waiting ticket that does not takes a ticket whose turn comes at once.
+/// request that fits arrives behind a waiting ticket of its band that does not fit, takes a ticket,
+/// and its turn comes at once, as its tenant's earliest ticket.
 #[test]
 fn a_filing_gives_the_new_ticket_its_turn_where_its_tenant_is_reached() {
     let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());

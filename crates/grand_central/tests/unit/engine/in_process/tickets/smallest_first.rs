@@ -47,7 +47,7 @@ fn smallest_first() -> Spec {
     ordering(&[((-100, -100), QueueOrder::SmallestFirst)])
 }
 
-/// A new arrival of `band` whose prompt states `tokens` and whose part has no tokens left to
+/// A new arrival of `band` whose prompt states `tokens` and whose part states no tokens left to
 /// prefill.
 fn of_size(band: i32, seed: u64, tokens: u32) -> Asked<'static> {
     let part = Part {
@@ -509,9 +509,9 @@ fn an_older_leaders_number_with_no_ticket_behind_it_is_filed_by_size() {
     assert_eq!(stands(&tickets, first), None, "it does not fit");
 }
 
-/// A controller term's count wraps behind its 2^32 numbers: a number minted past the wrap stands
-/// ahead of earlier ones and is not filed by size, nor are those behind it that have one behind
-/// them, so the band goes by arrival.
+/// A controller term's count wraps behind its 2^32 numbers: a number the same leader mints past the
+/// wrap stands ahead of the tickets that leader minted before and is not filed by size, nor are the
+/// tickets behind it that have one of their band behind them, so the band goes by arrival.
 #[test]
 fn nobody_passes_a_starved_ticket_behind_a_number_past_the_wrap() {
     let spec = smallest_first();
