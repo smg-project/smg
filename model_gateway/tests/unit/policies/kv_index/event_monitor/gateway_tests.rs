@@ -668,6 +668,125 @@ async fn a_removed_workers_blocks_leave_the_index_off_the_runtime() {
     server.abort();
 }
 
+/// The subscribe calls a scheduler noted.
+type Requests = Arc<Mutex<Vec<common::SubscribeKvEventsRequest>>>;
+
+/// A worker of `model` behind a scheduler that answers every subscribe call
+/// with a stream that stays open, with the calls that scheduler noted.
+async fn served_worker(model: &str) -> (Arc<dyn Worker>, Requests, JoinHandle<()>) {
+    let seen = Requests::default();
+    let (addr, server) = serve(Subscribe::StreamOpen(Arc::clone(&seen), Vec::new())).await;
+    let worker = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new(model))
+        .health_config(HealthCheckConfig {
+            disable_health_check: true,
+            ..Default::default()
+        })
+        .build();
+    (Arc::new(worker), seen, server)
+}
+
+/// Waits until `holds`, five seconds at most.
+async fn until(what: &str, mut holds: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !holds() {
+        assert!(Instant::now() < deadline, "timed out waiting until {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A worker that a full index refused is interned once the row of another
+/// worker of its model frees, one refused worker for each freed row, and asks
+/// its engine for events from then on. The other keeps its loads-only stream
+/// until a row is its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_refused_by_a_full_index_is_interned_once_a_row_frees() {
+    const MODEL: &str = "crowded-model";
+    let monitor = KvEventMonitor::new();
+    let mut holders = Vec::new();
+    for _ in 0..2 {
+        let (worker, _, server) = served_worker(MODEL).await;
+        monitor
+            .on_worker_added(&worker, SubscriptionKind::Events)
+            .await;
+        holders.push((worker, server));
+    }
+    until("both holders have their rows", || {
+        monitor.get_indexer(MODEL).is_some_and(|index| {
+            holders
+                .iter()
+                .all(|(worker, _)| index.worker_id(worker.url()).is_some())
+        })
+    })
+    .await;
+    let index = monitor.get_indexer(MODEL).expect("the model's index");
+    let mut filled = 0;
+    while index
+        .intern_worker(&format!("grpc://filler:{filled}"))
+        .is_ok()
+    {
+        filled += 1;
+    }
+    assert_eq!(filled, 1022, "the holders have the other two rows");
+
+    let mut refused = Vec::new();
+    for _ in 0..2 {
+        let (worker, seen, server) = served_worker(MODEL).await;
+        monitor
+            .on_worker_added(&worker, SubscriptionKind::Events)
+            .await;
+        refused.push((worker, seen, server));
+    }
+    // Whether each of a refused worker's subscribe calls asked for loads alone.
+    let asked = |nth: usize| -> Vec<bool> {
+        let seen = refused[nth].1.lock().unwrap();
+        seen.iter().map(|request| request.loads_only).collect()
+    };
+    let interned = |nth: usize| index.worker_id(refused[nth].0.url()).is_some();
+    until("each refused worker streams its loads alone", || {
+        asked(0) == [true] && asked(1) == [true]
+    })
+    .await;
+
+    monitor.on_worker_removed(holders[0].0.url()).await;
+    until("a refused worker takes the freed row", || {
+        interned(0) || interned(1)
+    })
+    .await;
+    let (first, second) = if interned(0) { (0, 1) } else { (1, 0) };
+    until("the interned worker asks its engine for events", || {
+        asked(first) == [true, false]
+    })
+    .await;
+    assert!(!interned(second), "one freed row takes one worker");
+
+    monitor.on_worker_removed(holders[1].0.url()).await;
+    until("the other worker takes the second freed row", || {
+        interned(second)
+    })
+    .await;
+    until("it asks its engine a second time", || {
+        asked(second).len() == 2
+    })
+    .await;
+    assert_eq!(
+        asked(second),
+        [true, false],
+        "it kept its loads stream through the first freed row"
+    );
+
+    for (worker, _, server) in &refused {
+        monitor.on_worker_removed(worker.url()).await;
+        server.abort();
+    }
+    for (_, server) in &holders {
+        server.abort();
+    }
+}
+
 /// When a model's chain KV index has exhausted its worker capacity, an added
 /// worker records `intern_failed` and still falls back to a `loads_only` stream
 /// so pushed load reports reach `WorkerMonitor`.
