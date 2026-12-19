@@ -815,12 +815,28 @@ impl EngineConnector for ScriptedConnector {
 #[derive(Debug)]
 struct UnobservableWorker {
     inner: Arc<dyn Worker>,
+    url_reads: Option<Arc<AtomicUsize>>,
+    hide_runtime: bool,
 }
 
 /// Wraps `worker` in a [`Worker`] implementation whose
 /// [`Worker::runtime_state`] returns `None`.
 pub fn without_runtime_state(worker: Arc<dyn Worker>) -> Arc<dyn Worker> {
-    Arc::new(UnobservableWorker { inner: worker })
+    Arc::new(UnobservableWorker {
+        inner: worker,
+        url_reads: None,
+        hide_runtime: true,
+    })
+}
+
+/// Wraps `worker` in a [`Worker`] implementation that increments `reads` on
+/// every [`Worker::url`] call.
+pub fn counting_url_reads(worker: Arc<dyn Worker>, reads: Arc<AtomicUsize>) -> Arc<dyn Worker> {
+    Arc::new(UnobservableWorker {
+        inner: worker,
+        url_reads: Some(reads),
+        hide_runtime: false,
+    })
 }
 
 #[async_trait]
@@ -830,6 +846,9 @@ impl Worker for UnobservableWorker {
     }
 
     fn url(&self) -> &str {
+        if let Some(reads) = &self.url_reads {
+            reads.fetch_add(1, Ordering::Relaxed);
+        }
         self.inner.url()
     }
 
@@ -854,7 +873,11 @@ impl Worker for UnobservableWorker {
     }
 
     fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
-        None
+        if self.hide_runtime {
+            None
+        } else {
+            self.inner.runtime_state()
+        }
     }
 
     fn load(&self) -> usize {

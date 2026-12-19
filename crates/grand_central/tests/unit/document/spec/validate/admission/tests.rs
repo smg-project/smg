@@ -14,9 +14,8 @@ mod refusal;
 mod sent_metrics;
 mod share;
 
-/// The least admission as a document writes it: one load limit that counts
-/// sends, and a scheduler with the retry range and one queue of the bands
-/// under 0, which states its size and its longest wait.
+/// The least admission as a document writes it: one load limit that counts sends, and a scheduler
+/// with the retry range and one queue at priority -1 that states its size and longest wait.
 fn least() -> Value {
     json!({
         "load_limits": { "single": [{ "limit": 4.0, "metrics": [{ "name": "sent.requests" }] }] },
@@ -36,8 +35,7 @@ fn admission(changed: Value) -> Value {
     written
 }
 
-/// The least admission with each field of `changed` written over its
-/// scheduler.
+/// The least admission with each field of `changed` written over its scheduler.
 fn scheduled(changed: Value) -> Value {
     let mut written = least();
     for (field, value) in changed.as_object().expect("an object of fields") {
@@ -46,8 +44,7 @@ fn scheduled(changed: Value) -> Value {
     written
 }
 
-/// The least admission with each field of `changed` written over its one
-/// queue.
+/// The least admission with each field of `changed` written over its one queue.
 fn queued(changed: Value) -> Value {
     let mut written = least();
     for (field, value) in changed.as_object().expect("an object of fields") {
@@ -56,8 +53,7 @@ fn queued(changed: Value) -> Value {
     written
 }
 
-/// The least admission with each field of `changed` written over its one
-/// load limit.
+/// The least admission with each field of `changed` written over its one load limit.
 fn load_limit(changed: Value) -> Value {
     let mut written = least();
     for (field, value) in changed.as_object().expect("an object of fields") {
@@ -73,9 +69,8 @@ fn under_role(role: &str, mut written: Value) -> Value {
     written
 }
 
-/// A document of two profiles, the admissions `admissions` and the
-/// bindings `bindings`, under a view that states an age limit of load
-/// reports.
+/// A document of two profiles with the admissions `admissions` and the bindings `bindings`, under
+/// a view that states an age limit of load reports.
 fn document(admissions: Value, bindings: Value) -> PolicySpec {
     let written = json!({
         "apiVersion": "smg.policy/v1",
@@ -90,22 +85,20 @@ fn document(admissions: Value, bindings: Value) -> PolicySpec {
     serde_json::from_value(written).expect("a well-formed document")
 }
 
-/// A document whose one binding names the admission `held`, written as
-/// `admission`: the admission is on.
+/// A document whose one binding names the admission `held`, written as `admission`: it is on.
 fn holding(admission: Value) -> PolicySpec {
     let binding = json!({ "profile": "p", "admission": "held" });
     document(json!({ "held": admission }), json!([binding]))
 }
 
-/// A document that lists the admission `held`, written as `admission`,
-/// and whose one binding names none: the admission is off.
+/// A document that lists the admission `held`, written as `admission`, with no binding naming it:
+/// it is off.
 fn listing(admission: Value) -> PolicySpec {
     document(json!({ "held": admission }), json!([{ "profile": "p" }]))
 }
 
-/// Whether `document` is taken under `host` in a build with the engine
-/// over worker lists. A build without that engine runs no admission that a
-/// binding names, and refuses such a document.
+/// Whether `document` is taken under `host` in a build with the engine over worker lists. A build
+/// without it runs no admission that a binding names, and refuses such a document.
 fn taken_where_built(document: &PolicySpec, host: &StageRegistry) -> bool {
     let taken = document.validate_in(host, &[]);
     if cfg!(feature = "in-process") {
@@ -115,9 +108,8 @@ fn taken_where_built(document: &PolicySpec, host: &StageRegistry) -> bool {
     }
 }
 
-/// Holds `document` to be refused under `host` as `told`, in a build with
-/// the engine over worker lists. A build without that engine runs no
-/// admission that a binding names: it refuses such a document as not in
+/// Holds `document` to be refused under `host` as `told`, in a build with the engine over worker
+/// lists. A build without it refuses a document with an admission that a binding names as not in
 /// this build, ahead of every word that two bindings state apart.
 fn refused_where_built(document: &PolicySpec, host: &StageRegistry, told: &SpecError) {
     let refused = document.validate_in(host, &[]);
@@ -134,9 +126,8 @@ fn refusal(document: &PolicySpec) -> SpecError {
     document.validate().expect_err("a refused document")
 }
 
-/// The path and the value of the field `document` is refused at, where
-/// the refusal is of a field out of its range. Any other refusal answers
-/// its path and its whole sentence, which no case expects.
+/// The path and value of the field `document` is refused at, for a refusal of a field out of its
+/// range. Any other refusal answers its path and whole sentence, which no case expects.
 fn refused_field(document: &PolicySpec) -> (String, String) {
     match refusal(document) {
         SpecError::BadField { path, value, .. } => (path, value),
@@ -149,9 +140,8 @@ fn bad(path: &str, value: &str) -> (String, String) {
     (path.to_owned(), value.to_owned())
 }
 
-/// An admission that no binding names is off. It validates, and the
-/// document writes it back as it was written: a field left out where it is
-/// the default stays out. Its scheduler holds under `enforce` alone.
+/// An admission that no binding names is off: it validates and is written back as written, a
+/// defaulted field left out staying out. Its scheduler holds under `enforce` alone.
 #[test]
 fn an_admission_that_is_off_validates_and_is_written_back_as_written() {
     let unnamed = listing(least());
@@ -178,13 +168,8 @@ fn an_admission_that_is_off_validates_and_is_written_back_as_written() {
     assert!(listing(on).admissions["held"].holds());
 }
 
-/// An admission that a binding names is on, and asks one word of its
-/// host, behind every check of its shape: a host that holds no request is
-/// told so at an `enforce`. The engine over worker lists reads a request's
-/// priority band itself, so it runs `count-only` under every host. A build
-/// without that engine runs no admission: one that is on is refused there
-/// as not in this build. A host that says `keying_by_binding`, as a gateway
-/// and the standalone controller do, is answered as any other.
+/// An admission that a binding names is on and asks its host one word, behind every shape check.
+/// A build without the engine over worker lists refuses it as not in this build.
 #[test]
 fn an_admission_that_is_on_is_refused_by_what_its_host_lacks() {
     let on = |mode: &str| holding(scheduled(json!({ "mode": mode })));
@@ -196,7 +181,8 @@ fn an_admission_that_is_on_is_refused_by_what_its_host_lacks() {
         path: path.to_owned(),
         what,
     };
-    // The stock catalog holds no request.
+    // The stock catalog holds no request: an `enforce` is refused. The engine over worker lists
+    // reads a request's priority itself, so it runs `count-only` under every host.
     let stock = StageRegistry::builtin();
     let told = lacks("admissions.held.scheduler.mode", ENFORCE_WITH_NO_HOLD);
     assert_eq!(refusal(&on("enforce")), told);
@@ -208,9 +194,8 @@ fn an_admission_that_is_on_is_refused_by_what_its_host_lacks() {
         let told = lacks("admissions.held", ADMISSION_ON);
         assert_eq!(refusal(&on("count-only")), told);
     }
-    // A host that says `keying_by_binding`, as a gateway and the
-    // standalone controller do, runs `count-only` like any other, and is
-    // told at an `enforce` that it holds no request.
+    // A host that says `keying_by_binding`, as a gateway and the standalone controller do, is
+    // answered as any other: `count-only` runs, an `enforce` is told it holds no request.
     let keyed = StageRegistry::builtin().keying_by_binding();
     let told = lacks("admissions.held.scheduler.mode", ENFORCE_WITH_NO_HOLD);
     assert_eq!(refused(&on("enforce"), &keyed), told);
@@ -224,8 +209,8 @@ fn an_admission_that_is_on_is_refused_by_what_its_host_lacks() {
     );
 }
 
-/// Under a host that holds requests, an admission in `enforce` is taken:
-/// the engine over worker lists holds its requests.
+/// Under a host that holds requests, an admission in `enforce` is taken: the engine over worker
+/// lists holds its requests.
 #[cfg(feature = "in-process")]
 #[test]
 fn an_admission_in_enforce_under_a_host_that_holds_is_taken() {
@@ -237,15 +222,13 @@ fn an_admission_in_enforce_under_a_host_that_holds_is_taken() {
     assert!(admitted.is_some_and(|admitted| admitted.holds()));
 }
 
-/// Each range the schema states for an admission is the validator's too:
-/// the value one step outside is refused at the field's path, and the
-/// value at the edge is taken.
+/// Each range the schema states for an admission is the validator's too: the value one step
+/// outside is refused at the field's path, the value at the edge is taken.
 #[test]
 fn each_range_of_an_admission_is_held_at_its_edge() {
     let listed = |count: usize| vec![least()["load_limits"]["single"][0].clone(); count];
     let outside = [
-        // With no load limit the admission holds no request: the scheduler
-        // it writes is refused.
+        // With no load limit the admission holds no request: the scheduler it writes is refused.
         (
             admission(json!({ "load_limits": {} })),
             "scheduler",
@@ -323,8 +306,7 @@ fn each_range_of_an_admission_is_held_at_its_edge() {
             "scheduler.retry_after_s.min",
             "3",
         ),
-        // A written 0 is the read's to refuse: the field reads 0 under
-        // `auto`.
+        // A written 0 is the read's to refuse: the field reads 0 under `auto`.
         (admission(json!({ "share": -0.5 })), "share", "-0.5"),
         (admission(json!({ "share": 1.5 })), "share", "1.5"),
     ];
@@ -333,9 +315,8 @@ fn each_range_of_an_admission_is_held_at_its_edge() {
         let document = listing(written.clone());
         assert_eq!(refused_field(&document), bad(&path, value), "{written}");
     }
-    // A word of the hold left out is refused by its path, as the key with
-    // nothing under it is: no word of an admission with a load limit is missing
-    // where it is read.
+    // A word of the hold left out is refused by its path, as the key with nothing under it is:
+    // no word of an admission with a load limit is missing where it is read.
     for field in ["timeout_ms", "size"] {
         let mut lacking = least();
         let queue = lacking["scheduler"]["queues"][0].as_object_mut();

@@ -284,7 +284,14 @@ pub(super) fn single<'a>(
 ) -> Result<Placement<'a>, Unplaced> {
     let mut call = Call::default();
     let spec = &engine.document.spec;
-    let Some((named, _)) = number(engine, request).map_err(Unplaced::Refused)? else {
+    let named = if let Some(at) = engine.document.first_ask.every_single_target {
+        carried(spec, at, request)
+    } else {
+        number(engine, request)
+            .map_err(Unplaced::Refused)?
+            .map(|(named, _)| named)
+    };
+    let Some(named) = named else {
         return super::single(engine, request, Some(list), &mut call);
     };
     // The ascending places of the workers that meet the request's hard

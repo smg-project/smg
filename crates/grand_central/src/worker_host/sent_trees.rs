@@ -1,12 +1,12 @@
 //! The host lends the engine one sent-prefix tree per model through
 //! [`CacheIndexes::token_tree`](crate::engine::CacheIndexes::token_tree). For requests
-//! that name an entry, the tree matches whole hashes of token blocks or text windows.
-//! The host holds no prompt token IDs. The first page separates cache partitions by
-//! seed, with all bits inverted for text to keep the two kinds apart.
+//! that name an entry, the tree matches whole hashes of token blocks or text windows. The host
+//! holds no prompt token IDs. The first page separates cache partitions by seed, with all bits
+//! inverted for text to keep the two kinds apart.
 //!
-//! Only the deepest matching node supplies tenants. A stale or ineligible worker can
-//! therefore hide another worker's shorter match. The holder calls [`SentTrees::left`]
-//! when an object ends, including when a standby restore ends the old object first.
+//! Only the deepest matching node supplies tenants, so a stale or ineligible worker can hide
+//! another worker's shorter match. The holder calls [`SentTrees::left`] when an object ends,
+//! including when a standby restore ends the old object first.
 //!
 //! On a leader write or follower event, `Held::tell_a_list_left` in `objects` checks a
 //! key's next life replacing the object at the same address. It queues removal if the

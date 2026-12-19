@@ -12,6 +12,7 @@
 
 use std::{
     borrow::Cow,
+    cell::RefCell,
     f64::consts::PI,
     fmt,
     sync::{Arc, OnceLock},
@@ -29,6 +30,7 @@ use crate::{
     encoder_inputs::{ModelSpecificValue, PreprocessedEncoderInputs},
     error::TransformError,
     types::AudioClip,
+    vision::scratch,
 };
 
 const N_FFT: usize = 512;
@@ -206,55 +208,62 @@ impl ParakeetAudioProcessor {
             total_frames = total_frames.checked_add(frames).ok_or_else(overflow)?;
         }
         let total_elems = total_frames.checked_mul(n_mels).ok_or_else(overflow)?;
-        let mut rows = Vec::new();
-        rows.try_reserve_exact(total_elems).map_err(|error| {
+        let mut rows = scratch::try_take_f32_from_shelf(total_elems).map_err(|error| {
             reserve_refused(
                 format_args!("failed to reserve {total_elems} Parakeet audio features"),
                 error,
             )
         })?;
-        rows.resize(total_elems, 0.0);
+        if rows.len() >= total_elems {
+            rows.truncate(total_elems);
+        } else {
+            rows.resize(total_elems, 0.0);
+        }
 
         let frontend = self
             .frontend
             .get_or_init(|| Arc::new(LogMelFrontend::build(&self.params)));
-        let mut scratch = LogMelScratch::new(frontend, n_mels);
         let mut token_counts = Vec::with_capacity(audios.len());
         let mut item_sizes = Vec::with_capacity(audios.len());
         let mut clip_frames = Vec::with_capacity(total_clips);
         let mut clips_per_item = Vec::with_capacity(audios.len());
         let mut frames_per_item = Vec::with_capacity(audios.len());
         let mut row_cursor = 0usize;
-        for audio in audios {
-            let samples = self.resampled(audio)?;
-            if samples.len() > max_samples {
-                return Err(too_long());
+        with_log_mel_scratch(frontend, n_mels, |scratch| {
+            for audio in audios {
+                let samples = self.resampled(audio)?;
+                if samples.len() > max_samples {
+                    return Err(too_long());
+                }
+                let (target, full, tail) = self.params.clip_layout(samples.len());
+                let clips = full + usize::from(tail.is_some());
+                let (n, mut start, mut frames, mut tokens) = (samples.len(), 0, 0, 0);
+                for size in std::iter::repeat_n(target, full).chain(tail) {
+                    let actual = &samples[start.min(n)..start.saturating_add(size).min(n)];
+                    let valid = size / HOP_LENGTH;
+                    let next_row = valid
+                        .checked_mul(n_mels)
+                        .and_then(|count| row_cursor.checked_add(count))
+                        .ok_or_else(overflow)?;
+                    let slice = rows.get_mut(row_cursor..next_row).ok_or_else(|| {
+                        TransformError::ShapeError(
+                            "resampled audio exceeds reserved rows".to_string(),
+                        )
+                    })?;
+                    frontend.log_mel_into(actual, size, scratch, slice);
+                    start += size;
+                    row_cursor = next_row;
+                    clip_frames.push(valid as i64);
+                    frames += valid;
+                    tokens += parakeet_clip_tokens(valid);
+                }
+                token_counts.push(tokens);
+                item_sizes.push((n_mels as u32, frames as u32));
+                clips_per_item.push(clips as i64);
+                frames_per_item.push(frames as i64);
             }
-            let (target, full, tail) = self.params.clip_layout(samples.len());
-            let clips = full + usize::from(tail.is_some());
-            let (n, mut start, mut frames, mut tokens) = (samples.len(), 0, 0, 0);
-            for size in std::iter::repeat_n(target, full).chain(tail) {
-                let actual = &samples[start.min(n)..start.saturating_add(size).min(n)];
-                let valid = size / HOP_LENGTH;
-                let next_row = valid
-                    .checked_mul(n_mels)
-                    .and_then(|count| row_cursor.checked_add(count))
-                    .ok_or_else(overflow)?;
-                let slice = rows.get_mut(row_cursor..next_row).ok_or_else(|| {
-                    TransformError::ShapeError("resampled audio exceeds reserved rows".to_string())
-                })?;
-                frontend.log_mel_into(actual, size, &mut scratch, slice);
-                start += size;
-                row_cursor = next_row;
-                clip_frames.push(valid as i64);
-                frames += valid;
-                tokens += parakeet_clip_tokens(valid);
-            }
-            token_counts.push(tokens);
-            item_sizes.push((n_mels as u32, frames as u32));
-            clips_per_item.push(clips as i64);
-            frames_per_item.push(frames as i64);
-        }
+            Ok(())
+        })?;
         if row_cursor != total_elems {
             return Err(TransformError::ShapeError(
                 "resampled audio length differs from reserved rows".to_string(),
@@ -370,6 +379,57 @@ impl LogMelScratch {
             vars: vec![-0.0; n_mels],
         }
     }
+}
+
+/// Largest `n_mels` and FFT scratch kept in thread-local `LogMelScratch`.
+const MAX_KEPT_MELS: usize = 1024;
+const MAX_KEPT_FFT_SCRATCH: usize = 65_536;
+
+thread_local! {
+    static LOG_MEL_SCRATCH: RefCell<Option<Box<LogMelScratch>>> = const { RefCell::new(None) };
+}
+
+fn with_log_mel_scratch<R>(
+    frontend: &LogMelFrontend,
+    n_mels: usize,
+    f: impl FnOnce(&mut LogMelScratch) -> R,
+) -> R {
+    let fft_len = frontend.fft.get_inplace_scratch_len();
+    let kept = LOG_MEL_SCRATCH
+        .try_with(|slot| slot.borrow_mut().take())
+        .ok()
+        .flatten();
+    let mut scratch = match kept {
+        Some(mut s) => {
+            if s.fft_scratch.len() < fft_len {
+                s.fft_scratch.reserve_exact(fft_len - s.fft_scratch.len());
+                s.fft_scratch.resize(fft_len, Complex32::new(0.0, 0.0));
+            }
+            if s.sums.len() != n_mels {
+                if s.sums.len() < n_mels {
+                    s.sums.reserve_exact(n_mels - s.sums.len());
+                    s.vars.reserve_exact(n_mels - s.vars.len());
+                }
+                s.sums.resize(n_mels, -0.0);
+                s.vars.resize(n_mels, -0.0);
+            }
+            s
+        }
+        None => Box::new(LogMelScratch::new(frontend, n_mels)),
+    };
+    let out = f(&mut scratch);
+    if scratch.sums.capacity() <= MAX_KEPT_MELS
+        && scratch.vars.capacity() <= MAX_KEPT_MELS
+        && scratch.fft_scratch.capacity() <= MAX_KEPT_FFT_SCRATCH
+    {
+        let _ = LOG_MEL_SCRATCH.try_with(|slot| {
+            let mut guard = slot.borrow_mut();
+            if guard.is_none() {
+                *guard = Some(scratch);
+            }
+        });
+    }
+    out
 }
 
 impl LogMelFrontend {
@@ -933,5 +993,89 @@ mod tests {
             processor.frontend.get().expect("built"),
             clone.frontend.get().expect("shared")
         ));
+    }
+    /// Pins that `LogMelScratch` above its `n_mels` cap is dropped, not kept.
+    #[test]
+    fn a_log_mel_scratch_above_its_bound_is_not_kept() {
+        std::thread::spawn(|| {
+            let wide = ParakeetAudioProcessor::new(ParakeetAudioParams {
+                n_mels: MAX_KEPT_MELS + 1,
+                ..ParakeetAudioParams::default()
+            });
+            let c1 = DecodedAudio {
+                samples: vec![0.1; 16_000],
+                sample_rate: 16_000,
+            };
+            wide.preprocess_decoded_clips(&[&c1]).unwrap();
+            LOG_MEL_SCRATCH
+                .with(|s| assert!(s.borrow().is_none(), "oversized scratch must not be kept"));
+        })
+        .join()
+        .unwrap();
+    }
+    /// Pins that `LogMelScratch` survives in-bound `n_mels` alternation with exact capacity.
+    #[test]
+    fn log_mel_scratch_survives_in_bound_n_mels_alternation() {
+        std::thread::spawn(|| {
+            let p600 = ParakeetAudioProcessor::new(ParakeetAudioParams {
+                n_mels: 600,
+                ..ParakeetAudioParams::default()
+            });
+            let p1024 = ParakeetAudioProcessor::new(ParakeetAudioParams {
+                n_mels: MAX_KEPT_MELS,
+                ..ParakeetAudioParams::default()
+            });
+            let over = ParakeetAudioProcessor::new(ParakeetAudioParams {
+                n_mels: MAX_KEPT_MELS + 1,
+                ..ParakeetAudioParams::default()
+            });
+            let clip = DecodedAudio {
+                samples: vec![0.1; 16_000],
+                sample_rate: 16_000,
+            };
+            p600.preprocess_decoded_clips(&[&clip]).unwrap();
+            p1024.preprocess_decoded_clips(&[&clip]).unwrap();
+            let (sums_ptr, vars_ptr) = LOG_MEL_SCRATCH.with(|slot| {
+                let guard = slot.borrow();
+                let s = guard.as_ref().expect("600 -> 1024 mels must stay kept");
+                assert_eq!(s.sums.capacity(), MAX_KEPT_MELS);
+                assert_eq!(s.vars.capacity(), MAX_KEPT_MELS);
+                (s.sums.as_ptr() as usize, s.vars.as_ptr() as usize)
+            });
+            p600.preprocess_decoded_clips(&[&clip]).unwrap();
+            p1024.preprocess_decoded_clips(&[&clip]).unwrap();
+            LOG_MEL_SCRATCH.with(|slot| {
+                let guard = slot.borrow();
+                let s = guard
+                    .as_ref()
+                    .expect("1024 -> 600 -> 1024 mels must stay kept");
+                assert_eq!(s.sums.capacity(), MAX_KEPT_MELS);
+                assert_eq!(s.vars.capacity(), MAX_KEPT_MELS);
+                assert_eq!(s.sums.as_ptr() as usize, sums_ptr);
+                assert_eq!(s.vars.as_ptr() as usize, vars_ptr);
+            });
+            over.preprocess_decoded_clips(&[&clip]).unwrap();
+            LOG_MEL_SCRATCH.with(|slot| {
+                assert!(
+                    slot.borrow().is_none(),
+                    "out-of-bound n_mels must still drop scratch"
+                );
+            });
+            // Non-doubling fft_scratch growth (300 -> 512) must stay exact, not double to 600.
+            p600.preprocess_decoded_clips(&[&clip]).unwrap();
+            LOG_MEL_SCRATCH.with(|slot| {
+                let mut guard = slot.borrow_mut();
+                let s = guard.as_mut().expect("seeded scratch");
+                s.fft_scratch = vec![Complex32::new(0.0, 0.0); 300];
+            });
+            p600.preprocess_decoded_clips(&[&clip]).unwrap();
+            LOG_MEL_SCRATCH.with(|slot| {
+                let guard = slot.borrow();
+                let s = guard.as_ref().expect("regrown scratch must stay kept");
+                assert_eq!(s.fft_scratch.capacity(), s.fft_scratch.len());
+            });
+        })
+        .join()
+        .unwrap();
     }
 }

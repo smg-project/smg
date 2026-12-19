@@ -145,7 +145,7 @@ Every scorer has a `weight` setting: a number above 0, `1` by default.
 | Scorer | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|---|
 | `least-load` | `kv_pressure_weight` | number | 0 or above | `0.15` | The weight of the penalty that grows as active KV usage nears full. |
-| `least-load` | `mean_prefill_tokens` | integer | 1 or above | `1024` | The token work assumed for a request whose count is unknown. |
+| `least-load` | `mean_prefill_tokens` | integer | 1 or above | `1024` | The token work assumed for a request of unknown size; `single` workers charge a quarter per reported running or unreported in-flight request when a peer reports. |
 | `least-load` | `default_throughput` | number | Above 0 | `2000` | The drain rate assumed where no worker reports one, in tokens a second. |
 | `prefix-affinity` | `threshold` | number | 0 to 1 | `0.3` | A match from the record of sent prefixes must cover more than this share of the request. |
 | `prefix-affinity` | `decay` | number | 0 or above | `0`: off | How much a holder's waiting backlog lowers its match. |

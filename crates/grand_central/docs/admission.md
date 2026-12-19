@@ -499,10 +499,9 @@ The scheduler uses only those that count sends.
   Under `enforce` the worker can then take as many requests past its ceiling, and a held band's request can pass by them.
 
 - **It reads low until the request ends**, or until a report sampled at or after the send states it.
-  `sent_ttl_ms` has no part: such a spec can write none.
 
-- **Against a load limit that counted the send**, it lasts as long where the host tells the request's end.
-  Where an end takes nothing, it lasts until that report, a stale report or [the worker's own change](policy-spec.md#the-tally-of-sends).
+- **Against a load limit that counted the send**, it lasts as long where the host tells the request's end and no `sent_ttl_ms` is set.
+  Where an end takes nothing, it lasts until `sent_ttl_ms`, that report, a stale report or [the worker's own change](policy-spec.md#the-tally-of-sends).
 
 - **A stage that a later spec brings reads its tally without them too.**
   It moves picks until each such worker's next report, and takes no worker past a load limit.
@@ -1198,9 +1197,8 @@ Behind the pass, the queue's earliest tickets take their turns by arrival, each 
 The first one that does not fit ends the turn.
 The lower queues wait, and the ticket is tried again at the next turn.
 
-An order of one ticket has nothing to choose among: where it is woken, `first-fit`, `best-fit` and `smallest-first` run no pass over it.
+An order of one ticket has nothing to choose among: where it is woken, `first-fit`, `best-fit`, `smallest-first` and `tenant-fair` run no pass over it.
 Its ticket is tried by arrival, and takes the turn that a pass would give it.
-`tenant-fair` keeps its pass there, since a turn by arrival tells its ring nothing.
 
 **`first-fit`, as built.**
 
@@ -1330,9 +1328,8 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
 - Only a turn by the ring sends its tenant to the ring's back.
   A tenant whose line emptied leaves the ring, and joins its back with its next ticket.
 
-- A turn by arrival tells the ring nothing, and pays nothing for it.
-  Its ticket stays in its line until a pass drops it at the line's front.
-  Once the rings hold twice the tickets that wait, a filing walks them and drops every ticket that waits no more.
+- A turn by arrival removes its ticket from its tenant's line right away, like any other leave.
+  A tenant holds a place in a ring only while it has a waiting ticket in that band.
 
 - A pass goes down the ring once, and gives each tenant whose earliest ticket fits its turn.
   A tenant that took its turn stands at the ring's back, and the pass comes to it again.
@@ -1344,7 +1341,7 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
 - The queue keeps the ring and each waiting tenant's line, beside its order of arrival.
   A ticket's record keeps no tenant: a ticket of any other order grows by nothing.
 
-- Its cost is one lookup of the tenant's line at a filing, and at a leave by the ticket's number.
+- Its cost is one lookup of the tenant's line at a filing, and at every leave (by key or by arrival) in an order that keeps rings.
   A filing also reads its queue's arrivals once, to see whether a ticket stands behind the new one.
 
 - A pass first looks up whether the queue's earliest ticket stands in a line.

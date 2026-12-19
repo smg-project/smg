@@ -348,13 +348,11 @@ impl ProtoGenerateResponse {
         }
     }
 
-    /// The output tokens a chunk of a `Delta` stream carries
-    /// ([`ChunkSemantics`]): such a stream's chunks are its output's count,
-    /// and its `Complete` states the last chunk's tokens again. `None` for a
-    /// `Complete`, for an empty response, and for a chunk of a `Cumulative`
-    /// stream, whose `Complete` reports the output whole. Which shape
-    /// carries deltas is `chunk_semantics`' to say, and a case holds this
-    /// to it.
+    /// The output tokens a chunk of a `Delta` stream carries ([`ChunkSemantics`]): such a stream's
+    /// chunks are its output's count, and its `Complete` states the last chunk's tokens again.
+    /// `None` for a `Complete`, for an empty response, and for a chunk of a `Cumulative` stream,
+    /// whose `Complete` reports the output whole. `chunk_semantics` says which shape carries
+    /// deltas, and a case holds this to it.
     pub(crate) fn delta_tokens(&self) -> Option<u32> {
         match self {
             Self::Vllm(response) => match &response.response {
@@ -371,9 +369,8 @@ impl ProtoGenerateResponse {
     /// only): the bytes of a control item, one with neither a chunk nor a
     /// complete, that carries any. `None` for an item with output, for a
     /// control item without a layout and for every item of another wire.
-    // Always in line: these lines stood in the prefill relay's timed wait,
-    // their one caller; on the hint alone the optimizer keeps a by-value
-    // method of this size as a call of its own there.
+    // Always in line: its one caller is the prefill relay's timed wait, and on the hint alone the
+    // optimizer keeps a by-value method of this size as a call of its own there.
     #[inline(always)]
     pub(crate) fn into_prepared_layout(self) -> Option<Vec<u8>> {
         match self {
@@ -390,9 +387,8 @@ impl ProtoGenerateResponse {
         }
     }
 
-    /// Get the response variant (chunk, complete, or error)
-    ///
-    /// Consumes self to avoid cloning large proto messages in hot streaming path
+    /// The response variant (chunk, complete, or error). Consumes `self` so a large proto
+    /// message is not cloned on the hot streaming path.
     pub fn into_response(self) -> ProtoResponseVariant {
         match self {
             Self::Sglang(resp) => match resp.response {
@@ -451,12 +447,10 @@ pub enum ProtoResponseVariant {
     None,
 }
 
-/// The wire dispatch of a counter every wire carries under one field name,
-/// written once per form. A wire added to the wrappers is one arm in each
-/// form, two in all, where every reader spelled its own before. The compiler
-/// still refuses a reader that lacks a wire; the macro only moves where the
-/// arms are written. The second form names the wire without the field and
-/// what it reads instead.
+/// The wire dispatch of a counter every wire carries under one field name, written once per
+/// form: a wire added to the wrappers is one arm in each form, two in all. The compiler still
+/// refuses a reader that lacks a wire; the macro only moves where the arms are written. The
+/// second form names the wire without the field and what it reads instead.
 macro_rules! wire_field {
     ($on:expr, $c:ident => $read:expr) => {
         match $on {
@@ -478,12 +472,11 @@ macro_rules! wire_field {
     };
 }
 
-/// The accessors every engine-response wrapper answers with the same five-arm
-/// match, written once and invoked inside each wrapper's `impl` (as the engine
-/// clients invoke `impl_engine_client_basics`): the chunk semantics of the
-/// response shape, the index, the four token counters and the reported weight
-/// version. What differs per wrapper (the token ids, the logprobs, the finish
-/// reason) stays in its own `impl`.
+/// The accessors every engine-response wrapper answers with the same five-arm match, written
+/// once and invoked inside each wrapper's `impl` (as the engine clients invoke
+/// `impl_engine_client_basics`): the chunk semantics, the index, the four token counters and
+/// the reported weight version. What differs per wrapper (token ids, logprobs, finish reason)
+/// stays in its own `impl`.
 macro_rules! engine_response_basics {
     () => {
         /// How this response's payloads relate to the preceding ones of its
@@ -499,8 +492,7 @@ macro_rules! engine_response_basics {
             }
         }
 
-        /// Get index (for n>1 support)
-        /// Returns the index of this output when n>1 was requested (0-indexed)
+        /// The index of this output when n>1 was requested (0-indexed).
         pub fn index(&self) -> u32 {
             match self {
                 Self::Sglang(c) => c.index,
@@ -511,28 +503,24 @@ macro_rules! engine_response_basics {
             }
         }
 
-        /// Get prompt tokens
         pub fn prompt_tokens(&self) -> u32 {
             wire_field!(self, c => c.prompt_tokens)
         }
 
-        /// Get completion tokens (the running count on a chunk, the total on a
-        /// `Complete`)
+        /// The running count on a chunk, the total on a `Complete`.
         pub fn completion_tokens(&self) -> u32 {
             wire_field!(self, c => c.completion_tokens)
         }
 
-        /// Get cached tokens
         pub fn cached_tokens(&self) -> u32 {
             wire_field!(self, c => c.cached_tokens)
         }
 
-        /// Get reasoning tokens: the engine's own count where its wire carries
-        /// one, no higher than the completion count of the same frame. A
-        /// speculative step that lands past the token limit is counted whole
-        /// as reasoning while the completion count stops at the limit; read
-        /// here, every sum, settlement and answer takes a count that was
-        /// possible for its choice. Zero on a wire that carries none.
+        /// The engine's own count where its wire carries one, no higher than the completion
+        /// count of the same frame. A speculative step that lands past the token limit is
+        /// counted whole as reasoning while the completion count stops at the limit; read here,
+        /// every sum, settlement and answer takes a count that was possible for its choice.
+        /// Zero on a wire that carries none.
         pub fn reasoning_tokens(&self) -> u32 {
             match self {
                 Self::Sglang(c) => c.reasoning_tokens.min(c.completion_tokens),
@@ -567,7 +555,6 @@ pub enum ProtoGenerateStreamChunk {
 impl ProtoGenerateStreamChunk {
     engine_response_basics!();
 
-    /// Get token IDs from chunk (common field)
     pub fn token_ids(&self) -> &[u32] {
         match self {
             Self::Sglang(c) => &c.token_ids,
@@ -578,9 +565,8 @@ impl ProtoGenerateStreamChunk {
         }
     }
 
-    /// The output's logprobs, read in place on the message; `None` when the
-    /// engine sent none ([`ProtoOutputLogProbs::trtllm`] reads that wire's
-    /// empty list as none).
+    /// The output's logprobs, read in place; `None` when the engine sent none
+    /// ([`ProtoOutputLogProbs::trtllm`] reads that wire's empty list as none).
     pub fn output_logprobs(&self) -> Option<ProtoOutputLogProbs<'_>> {
         match self {
             Self::Sglang(c) => c.output_logprobs.as_ref().map(ProtoOutputLogProbs::Sglang),
@@ -607,9 +593,8 @@ fn is_reported_version(version: &str) -> bool {
 #[derive(Clone)]
 pub enum ProtoGenerateComplete {
     Sglang(sglang::GenerateComplete),
-    // Boxed: the media identity a PD prefill side returns made this variant
-    // several times the size of the others, and completions move through
-    // the same channel as every streamed chunk.
+    // Boxed: the media identity a PD prefill side returns made this variant several times the
+    // size of the others, and completions move through the same channel as every streamed chunk.
     Vllm(Box<vllm::GenerateComplete>),
     Trtllm(trtllm::GenerateComplete),
     Mlx(mlx::GenerateComplete),
@@ -631,7 +616,6 @@ impl ProtoGenerateComplete {
         }
     }
 
-    /// Get finish reason
     pub fn finish_reason(&self) -> &str {
         match self {
             Self::Sglang(c) => &c.finish_reason,
@@ -642,9 +626,7 @@ impl ProtoGenerateComplete {
         }
     }
 
-    /// Get matched stop as a JSON value
-    ///
-    /// Converts the backend-specific `oneof matched_stop` into a `serde_json::Value`:
+    /// The backend-specific `oneof matched_stop` as a `serde_json::Value`:
     /// - MatchedTokenId → Number
     /// - MatchedStopStr → String
     /// - None → None
@@ -684,7 +666,7 @@ impl ProtoGenerateComplete {
         }
     }
 
-    /// Get output IDs (decode tokens only)
+    /// The output ids (decode tokens only).
     pub fn output_ids(&self) -> &[u32] {
         match self {
             Self::Sglang(c) => &c.output_ids,
@@ -695,18 +677,15 @@ impl ProtoGenerateComplete {
         }
     }
 
-    /// Get accepted speculative draft tokens.
     pub fn spec_accepted_tokens(&self) -> u32 {
         wire_field!(self, c => c.spec_accepted_tokens, Mlx => 0)
     }
 
-    /// Get proposed speculative draft tokens.
     pub fn spec_draft_tokens(&self) -> u32 {
         wire_field!(self, c => c.spec_draft_tokens, Mlx => 0)
     }
 
-    /// Get input/prompt logprobs (SGLang, vLLM, and TensorRT-LLM), read in
-    /// place on this answer.
+    /// The input/prompt logprobs (SGLang, vLLM, TensorRT-LLM), read in place on this answer.
     pub fn input_logprobs(&self) -> Option<ProtoInputLogProbs<'_>> {
         match self {
             Self::Sglang(c) => c
@@ -742,9 +721,8 @@ impl ProtoGenerateComplete {
         }
     }
 
-    /// The output's logprobs, read in place on the message; `None` when the
-    /// engine sent none ([`ProtoOutputLogProbs::trtllm`] reads that wire's
-    /// empty list as none).
+    /// The output's logprobs, read in place; `None` when the engine sent none
+    /// ([`ProtoOutputLogProbs::trtllm`] reads that wire's empty list as none).
     pub fn output_logprobs(&self) -> Option<ProtoOutputLogProbs<'_>> {
         match self {
             Self::Sglang(c) => c.output_logprobs.as_ref().map(ProtoOutputLogProbs::Sglang),
@@ -802,101 +780,81 @@ pub enum ProtoStream {
     /// with the prefill side's prefix-cache hit (see [`PrefillCachedTokens`]).
     DecodeSide(Box<DecodeStream>),
     /// A stream whose first item was pulled ahead of its reader (see
-    /// [`ProtoStream::first_item_ahead`]): replayed once, then the stream as
-    /// it was.
+    /// [`ProtoStream::first_item_ahead`]): replayed once, then the stream as it was.
     Ahead(Box<AheadStream>),
-    /// Any of the above, read for a client that can leave: the moment the
-    /// client's response body is dropped, the inner stream is dropped (its
-    /// abort-on-drop reaches the engine, its tickets go back to the worker)
-    /// and the reader meets the end (see [`WatchedStream`]).
+    /// Any of the above, read for a client that can leave: dropping the client's response body
+    /// drops the inner stream and the reader meets the end (see [`WatchedStream`]).
     Watched(Box<WatchedStream>),
-    /// A stream that tells Grand Central how it ended (see
-    /// [`ReportedStream`]). No stream of a request the classic policies
-    /// placed is one.
+    /// A stream that tells Grand Central how it ended (see [`ReportedStream`]). No stream of a
+    /// request the classic policies placed is one.
     Reported(Box<ReportedStream>),
 }
 
-/// A worker's stream that tells Grand Central its end, through the
-/// handle the execution plan asked for it once its call had answered
-/// ([`ProtoStream::report_through`]). It lies
-/// under the stream's tracked layer, and it is the one reader that tells a
-/// worker's end from a client's leaving: the watch above drops it unread.
+/// A worker's stream that tells Grand Central its end, through the handle the execution plan
+/// asked for once its call had answered ([`ProtoStream::report_through`]). It lies under the
+/// stream's tracked layer and is the one reader that tells a worker's end from a client's
+/// leaving: the watch above drops it unread.
 ///
-/// A clean end is the worker's 200. A failure is told by the status the
-/// circuit breaker samples for it, and one the breaker takes no sample of
-/// is not told ([`TonicStatusExt::end_status`]). The end is told once, and
-/// the handle goes with it. A reader whose own stop ended the generation
-/// tells the same good end where it lets the engine go
-/// ([`ProtoStream::abort_past_stop`]). A stream dropped before its end
-/// tells nothing: a client that left, a reading the gateway gave up. The
-/// engine then hears that end as it did before. A stream that is one of a
-/// batch's tells through the end the batch shares ([`SharedEnd`]).
-///
-/// A clean end states the request's tokens ahead of its report
-/// ([`RequestEnd::add_tokens`]): the prompt's count and the output's, as
-/// the frames the stream passed stated them. A failure states none. A
-/// stream its reader's own stop ended states the two counts its reader
-/// hands ([`ProtoStream::abort_past_stop`]): the frames that passed hold
-/// the engine's tail past the stop too. One of a batch's streams adds its
-/// part through the end the batch shares, and one that states none leaves
-/// the batch's count a lower bound.
-///
-/// A clean end states the cached part of the prompt too, where it is over
-/// zero ([`RequestEnd::add_cached_tokens`]): the count its `Complete`
-/// frames state, counted as the prompt is. A pair's decode side never
-/// states its own frames' count: its engine counts the prefix it was handed
-/// as cached. A pair's cached part is its prefill's. The prefill side's
-/// stream notes it as its `Complete` frames pass and tells nothing, and
-/// the decode side's clean end states what was noted
-/// ([`ProtoStream::report_pair_through`]). A decode side that came stamped
-/// states its stamp's ([`ProtoStream::decode_side`]). The part an end
-/// states is held to the prompt that end states: none beside no prompt,
-/// and never more than it. A failure states none. A stop states the count
-/// its reader hands, and a pair's stop what its clean end states.
-///
-/// A streaming generation's first output token states the span from its
-/// dispatch as it passes to the reader ([`RequestEnd::state_ttft`]), ahead
-/// of any end. An item read ahead of the layer is timed at its read and
-/// stated at its replay: an item its reader never takes states none.
+/// - The end: a clean end is the worker's 200. A failure is told by the status the circuit
+///   breaker samples for it; one the breaker takes no sample of is not told
+///   ([`TonicStatusExt::end_status`]). The end is told once, and the handle goes with it. A
+///   reader whose own stop ended the generation tells the same good end where it lets the
+///   engine go ([`ProtoStream::abort_past_stop`]). A stream dropped before its end tells
+///   nothing: a client that left, a reading the gateway gave up. A stream that is one of a
+///   batch's tells through the end the batch shares ([`SharedEnd`]).
+/// - Tokens: a clean end states the request's tokens ahead of its report
+///   ([`RequestEnd::add_tokens`]): the prompt's count and the output's, as the frames the
+///   stream passed stated them. A failure states none. A stream its reader's own stop ended
+///   states the two counts its reader hands, since the frames that passed hold the engine's
+///   tail past the stop too. One of a batch's streams adds its part through the shared end,
+///   and one that states none leaves the batch's count a lower bound.
+/// - Cached tokens: a clean end states the cached part of the prompt too, where it is over
+///   zero ([`RequestEnd::add_cached_tokens`]): the count its `Complete` frames state, counted
+///   as the prompt is. The part an end states is held to the prompt that end states: none
+///   beside no prompt, and never more than it. A failure states none. A stop states the count
+///   its reader hands, and a pair's stop what its clean end states.
+/// - A pair's cached part is its prefill's: its decode side never states its own frames'
+///   count, as its engine counts the prefix it was handed as cached. The prefill side's
+///   stream notes it as its `Complete` frames pass and tells nothing; the decode side's clean
+///   end states what was noted ([`ProtoStream::report_pair_through`]). A decode side that
+///   came stamped states its stamp's ([`ProtoStream::decode_side`]).
+/// - Time to first token: a streaming generation's first output token states the span from
+///   its dispatch as it passes to the reader ([`RequestEnd::state_ttft`]), ahead of any end.
+///   An item read ahead of the layer is timed at its read and stated at its replay: an item
+///   its reader never takes states none.
 pub struct ReportedStream {
     inner: ProtoStream,
     end: CountedEnd,
     /// The end a batch's streams share, where this is one of them: its own
     /// handle is empty then.
     among: Option<Arc<SharedEnd>>,
-    /// The pair's cached part as its prefill side notes it, where the
-    /// pair's two streams both stand when their layers are put: the
-    /// prefill's layer writes it, and the decode's takes it up at its end.
-    /// `None` on a single stream and on a decode side that came stamped.
+    /// The pair's cached part as its prefill side notes it, where both streams stand when their
+    /// layers are put: the prefill's layer writes it, the decode's takes it up at its end. `None`
+    /// on a single stream and on a decode side that came stamped.
     noted: Option<Arc<AtomicU32>>,
 }
 
-/// The handle a layer tells its stream's end through, beside the tokens
-/// the frames that passed stated. They are counted by the rules a
-/// request's usage is made by: the prompt's once, the greatest a choice
-/// reports, and the choices' outputs summed. An answer read whole and a
-/// `Cumulative` stream state each choice's output on its `Complete`
-/// (`TokenCounts::of`). A `Delta` stream's output is the tokens its chunks
-/// carried: its `Complete` states the last chunk's again and adds nothing
-/// (`ChatStreamUsage`). The counts are the engine's own: a choice it
-/// streamed on past its reader's stop, to that choice's end, counts its
-/// tail too.
+/// The handle a layer tells its stream's end through, beside the tokens the frames that
+/// passed stated, counted by the rules a request's usage is made by: the prompt's once, the
+/// greatest a choice reports, and the choices' outputs summed. An answer read whole and a
+/// `Cumulative` stream state each choice's output on its `Complete` (`TokenCounts::of`); a
+/// `Delta` stream's output is the tokens its chunks carried, and its `Complete` states the
+/// last chunk's again and adds nothing (`ChatStreamUsage`). The counts are the engine's own:
+/// a choice it streamed on past its reader's stop, to that choice's end, counts its tail too.
 #[derive(Default)]
 struct CountedEnd {
     handle: RequestEnd,
     tokens_in: u32,
     tokens_out: u32,
-    /// The cached part of the prompt, counted as the prompt is: once, the
-    /// greatest a choice reports. A pair's decode side that came stamped
-    /// holds its stamp's count here, and a pair's prefill side the greatest
-    /// it has noted.
+    /// The cached part of the prompt, counted as the prompt is: once, the greatest a choice
+    /// reports. A pair's stamped decode side holds its stamp's count; a pair's prefill side the
+    /// greatest it has noted.
     tokens_cached: u32,
     /// Whether a chunk of a `Delta` stream passed: the output is then the
     /// chunks' count, and no `Complete` adds to it.
     by_chunks: bool,
-    /// Whose stream this is. The layer tests it once at a `Complete` and
-    /// once at an end, and a pair's side goes on out of line. A reader's
-    /// stop tests it once more, ahead of the end it tells.
+    /// Whose stream this is. Tested once at a `Complete`, once at an end, and once more at a
+    /// reader's stop, ahead of the end it tells; a pair's side goes on out of line.
     side: Side,
     /// Whether an output token was already timed (stated, or held in
     /// `TrackedStream::held_ttft` awaiting replay). While `ttft_from` stays
@@ -914,9 +872,8 @@ enum Side {
     /// One worker's stream: its frames' cached count is the request's.
     #[default]
     Single,
-    /// A pair's decode side. Its own frames' cached count is the prefix its
-    /// engine was handed, whatever the cache held: none of them is read,
-    /// and a reader's stop hands none either.
+    /// A pair's decode side: its frames' cached count is the prefix its engine was handed,
+    /// whatever the cache held, so none is read and a reader's stop hands none either.
     Decode,
     /// A pair's prefill side: the layer notes the pair's cached part and
     /// nothing else, and it tells no end.
@@ -945,14 +902,11 @@ impl CountedEnd {
 }
 
 impl ReportedStream {
-    /// The stream met `item`. A `Complete` is read for its counts and a
-    /// chunk of a `Delta` stream for the tokens it carries: no other
-    /// response is looked at. An end is told, a clean one behind the counts
-    /// it states ([`Self::tell`]).
-    ///
-    /// A pair's side is tested for once at a `Complete` and once at an end,
-    /// and goes on out of line from there: a single stream pays one test
-    /// for it, and a chunk none.
+    /// The stream met `item`: a `Complete` is read for its counts and a chunk of a `Delta` stream
+    /// for its tokens; no other response is looked at. An end is told, a clean one behind the
+    /// counts it states ([`Self::tell`]). A pair's side is tested for once at a `Complete` and
+    /// once at an end and goes on out of line from there: a single stream pays one test for it,
+    /// and a chunk none.
     #[inline]
     fn met(
         &mut self,
@@ -1021,10 +975,8 @@ impl ReportedStream {
         let mut end = counted.handle;
         let shared = self.among.take();
         if failure.is_none() {
-            // The cached part is a part of the prompt this end states: it
-            // is held to that prompt, so an end that states no prompt
-            // states none of it. A part of zero is stated by no call:
-            // nobody stated one.
+            // The cached part is held to the prompt this end states: an end that states no prompt
+            // states none of it. A part of zero is stated by no call: nobody stated one.
             let cached = counted.tokens_cached.min(counted.tokens_in);
             match &shared {
                 Some(shared) => {
@@ -1050,13 +1002,11 @@ impl ReportedStream {
         }
     }
 
-    /// A pair's side met a `Complete` that states these counts. Out of
-    /// line: one call a `Complete` of a pair.
-    ///
-    /// The prefill side notes the greatest cached count so far, at once,
-    /// for the decode side's end: the prefill's reader may stop at this
-    /// frame and drop the stream unread. It counts nothing else. The decode
-    /// side counts the frame's two counts and none of its cached count.
+    /// A pair's side met a `Complete` that states these counts. Out of line: one call a
+    /// `Complete` of a pair. The prefill side notes the greatest cached count so far, at once, for
+    /// the decode side's end (its reader may stop at this frame and drop the stream unread), and
+    /// counts nothing else. The decode side counts the frame's two counts and none of its cached
+    /// count.
     #[inline(never)]
     fn pair_side_counts(&mut self, prompt: u32, output: u32, cached: u32) {
         if self.end.side != Side::Prefill {
@@ -1069,14 +1019,11 @@ impl ReportedStream {
         }
     }
 
-    /// A pair's side ended. Out of line: one call an end of a pair's side.
-    ///
-    /// The prefill side noted its part as its frames passed, and it tells
-    /// no end: the end is its decode's. The decode side takes up what the
-    /// prefill side noted, where the two share a cell: a pair's prefill is
-    /// read ahead of its decode's end. A decode side that came stamped
-    /// holds its stamp's count already. Its end is then told as a single
-    /// stream's.
+    /// A pair's side ended. Out of line: one call an end of a pair's side. The prefill side
+    /// tells no end (it noted its part as its frames passed): the end is its decode's. The decode
+    /// side takes up what the prefill side noted, where the two share a cell (a pair's prefill is
+    /// read ahead of its decode's end); one that came stamped holds its stamp's count already and
+    /// tells its end as a single stream's.
     #[inline(never)]
     fn pair_side_ended(&mut self, failure: Option<&tonic::Status>) {
         if self.end.side == Side::Prefill {
@@ -1100,23 +1047,18 @@ pub struct AheadStream {
     read_at: Instant,
 }
 
-/// A [`ProtoStream`] read on behalf of one client, whose response body is
-/// the receiving end of the watched channel. A reader parked on the engine (a
-/// generation that stalled mid-stream, a first token still owed) would
-/// otherwise learn that the client left only when the engine next speaks,
-/// or when the request timeout ends the attempt: its send fails then, and
-/// the stream it drops at its return sends the abort. Here every poll of the
-/// stream races the engine against the client's leaving, so the abort
-/// reaches the engine the moment the body is dropped: the inner stream goes
-/// (its abort-on-drop and its tickets with it) and the reader meets the
-/// end, the path it takes today when the engine ends a stream whose client
-/// had already left.
+/// A [`ProtoStream`] read on behalf of one client, whose response body is the receiving end of
+/// the watched channel. A reader parked on the engine (a generation that stalled mid-stream, a
+/// first token still owed) would otherwise learn that the client left only when the engine
+/// next speaks, or when the request timeout ends the attempt. Here every poll races the
+/// engine against the client's leaving: the moment the body is dropped, the inner stream goes
+/// (its abort-on-drop and its tickets with it) and the reader meets the end, the path it
+/// takes when the engine ends a stream whose client had already left.
 pub struct WatchedStream {
     /// `None` once the client left: the inner stream was dropped there.
     inner: Option<ProtoStream>,
-    /// The wait for the client's leaving, one for the stream's whole life:
-    /// built with the watch and polled only while the reader is parked on
-    /// the engine (see [`ClientGone::poll_read`]), so it registers with the
+    /// The wait for the client's leaving, one for the stream's whole life: polled only while the
+    /// reader is parked on the engine (see [`ClientGone::poll_read`]), so it registers with the
     /// channel once, at the first park, instead of once per response.
     client_gone: ClientGone,
     request_id: String,
@@ -1196,15 +1138,13 @@ pub struct DecodeStream {
     prefill: PrefillCachedTokens,
 }
 
-/// The prefix-cache hit of a disaggregated request, by sample index, as its
-/// prefill side reported it on each `Complete`. The prefill side is the one
-/// that computed the prompt against its prefix cache; the decode side receives
-/// that prefix over the KV connector and counts it as cached, so read from the
-/// decode side every request's `cached_tokens` is the transfer (the prompt
-/// less its last token), whatever the cache held. The decode side's responses
-/// are restamped with these values (see [`ProtoStream::decode_side`]) so the
-/// client's usage, and everything the gateway derives from it, carries the
-/// request's real cache hit.
+/// The prefix-cache hit of a disaggregated request, by sample index, as its prefill side
+/// reported it on each `Complete`. The prefill side computed the prompt against its prefix
+/// cache; the decode side receives that prefix over the KV connector and counts it as cached,
+/// so its `cached_tokens` is the transfer (the prompt less its last token), whatever the cache
+/// held. The decode side's responses are restamped with these values (see
+/// [`ProtoStream::decode_side`]), so the client's usage and everything the gateway derives
+/// from it carry the request's real cache hit.
 #[derive(Debug, Clone, Default)]
 pub struct PrefillCachedTokens {
     by_index: HashMap<u32, u32>,
@@ -1255,10 +1195,9 @@ impl PrefillCachedTokens {
 pub struct TrackedStream {
     inner: ProtoStream,
     worker: Arc<dyn Worker>,
-    /// The worker's state, captured at the stream's start (see
-    /// [`Worker::runtime_state`]): every response's progress is noted on it
-    /// and the output ticket is opened on it. `None` for a worker that keeps
-    /// no state: a response then notes no progress and opens a ticket that
+    /// The worker's state, captured at the stream's start (see [`Worker::runtime_state`]): every
+    /// response's progress is noted on it and the output ticket is opened on it. `None` for a
+    /// worker that keeps no state: a response then notes no progress and opens a ticket that
     /// counts nothing. It still ends a standing veto and samples the outcome.
     runtime: Option<Arc<WorkerRuntime>>,
     prefill: Option<PrefillTicket>,
@@ -1547,7 +1486,7 @@ mod tracked_tests;
 pub(crate) const ENGINE_ERROR_MESSAGE: &str =
     "engine finished the request with an error (see engine logs)";
 
-/// Surface an engine-side failure (`finish_reason == "error"`) as a stream error, like the ZMQ lane.
+/// Surface an engine-side failure (`finish_reason == "error"`) as a stream error, as ZMQ does.
 fn reject_engine_error(
     item: Result<ProtoGenerateResponse, tonic::Status>,
 ) -> Result<ProtoGenerateResponse, tonic::Status> {
@@ -1560,19 +1499,15 @@ fn reject_engine_error(
 }
 
 impl ProtoStream {
-    /// Count this stream's responses as progress for `worker` (a response is
-    /// progress whether it is a token of a streaming generation or the one
-    /// answer of a non-streaming one), its `prompt_tokens` as pending prefill
-    /// there until the first response, and, when the engine streams the
-    /// generation (`streaming`), the request as one of the worker's tracked
-    /// pile while the stream lives, with its prefill timed by its first
-    /// token over the tokens the engine computed for it (its prompt less the
-    /// prefix-cache hit that first response reports). A non-streaming
-    /// generation shows nothing between dispatch and
-    /// completion, so it joins no pile and times no prefill (its one answer
-    /// comes after its decode): the pile rule never judges a worker by
-    /// requests it cannot see progress on, and the prefill rate is learned
-    /// from first tokens only.
+    /// Count this stream's responses as progress for `worker` (a token of a streaming generation
+    /// or the one answer of a non-streaming one), and its `prompt_tokens` as pending prefill
+    /// there until the first response. When the engine streams the generation (`streaming`), the
+    /// request is also one of the worker's tracked pile while the stream lives, with its prefill
+    /// timed by its first token over the tokens the engine computed for it (its prompt less the
+    /// prefix-cache hit that first response reports). A non-streaming generation shows nothing
+    /// between dispatch and completion, so it joins no pile and times no prefill (its one answer
+    /// comes after its decode): the pile rule never judges a worker by requests it cannot see
+    /// progress on, and the prefill rate is learned from first tokens only.
     #[must_use]
     pub fn tracked(self, worker: Arc<dyn Worker>, prompt_tokens: u64, streaming: bool) -> Self {
         let booking = DispatchBooking::book(&worker, prompt_tokens, streaming);
@@ -1651,18 +1586,16 @@ impl ProtoStream {
         }))
     }
 
-    /// Track this stream as the decode side of a disaggregated dispatch to
-    /// `worker`: every response is the worker's token progress, the side
-    /// joins no pile and books no prefill (as [`Self::tracked`] with no
-    /// prompt and no pile does), and the worker's circuit-breaker success
-    /// for the dispatch is sampled at the side's first response rather than
-    /// when the call returned its stream. A decode side's first response
-    /// waits for the handoff, so a side accepted into silence, or one whose
-    /// stream fails at once, is one failure of its worker and not a success
-    /// and then a failure, which reset the breaker's streak on every
-    /// request; a stream that ends with nothing on it earns no success
-    /// either, as a prefill side's does not. A streaming side times its
-    /// first output token from `ttft_from`, the instant of its dispatch.
+    /// Track this stream as the decode side of a disaggregated dispatch to `worker`: every
+    /// response is the worker's token progress, the side joins no pile and books no prefill (as
+    /// [`Self::tracked`] with no prompt and no pile does), and the worker's circuit-breaker
+    /// success for the dispatch is sampled at the side's first response rather than when the call
+    /// returned its stream. A decode side's first response waits for the handoff, so a side
+    /// accepted into silence, or one whose stream fails at once, is one failure of its worker and
+    /// not a success and then a failure, which reset the breaker's streak on every request; a
+    /// stream that ends with nothing on it earns no success either, as a prefill side's does not.
+    /// A streaming side times its first output token from `ttft_from`, the instant of its
+    /// dispatch.
     #[must_use]
     pub(crate) fn tracked_decode_side(
         self,
@@ -1854,17 +1787,15 @@ impl ProtoStream {
         }
     }
 
-    /// [`Self::report_pair_through`] behind its test of the handle, and for
-    /// a pair of a batch, whose decode side takes `among` as any stream of
-    /// a batch does ([`Self::put_report_layer`]). The prefill's layer notes
-    /// the greatest cached count its `Complete` frames state, and tells
-    /// nothing. The decode's layer states what was noted at its clean end:
-    /// a pair's prefill is read ahead of its decode's end. A failed end
-    /// states none of it.
+    /// [`Self::report_pair_through`] behind its test of the handle, and for a pair of a batch,
+    /// whose decode side takes `among` as any stream of a batch does
+    /// ([`Self::put_report_layer`]). The prefill's layer notes the greatest cached count its
+    /// `Complete` frames state and tells nothing; the decode's layer states what was noted at its
+    /// clean end (a pair's prefill is read ahead of its decode's end). A failed end states none of
+    /// it.
     ///
-    /// A decode side that comes stamped had its prefill drained: the stamp
-    /// holds the pair's cached part, the decode's layer states it, and the
-    /// prefill's stream takes no layer.
+    /// A decode side that comes stamped had its prefill drained: the stamp holds the pair's
+    /// cached part, the decode's layer states it, and the prefill's stream takes no layer.
     #[inline(never)]
     pub(crate) fn put_pair_layers(
         prefill: &mut Self,
@@ -1892,24 +1823,20 @@ impl ProtoStream {
         decode.put_layer(of_decode, among, noted);
     }
 
-    /// [`Self::report_through`] behind its test of the handle: the layer is
-    /// made whatever `end` holds. It goes under the stream's tracked layer,
-    /// where it has one. A pair's decode side may come stamped
-    /// ([`Self::decode_side`]): the layer goes under the stamp too, so it
-    /// lies in one place whichever shape sent the pair, and it states the
-    /// stamp's count as the pair's cached part. The decision bench
-    /// counts the layer through this, on an empty handle. One of a batch's
-    /// streams takes `among`, the end the batch shares, and tells through
-    /// it.
+    /// [`Self::report_through`] behind its test of the handle: the layer is made whatever `end`
+    /// holds, under the stream's tracked layer where it has one. A pair's decode side may come
+    /// stamped ([`Self::decode_side`]): the layer goes under the stamp too, so it lies in one
+    /// place whichever shape sent the pair, and it states the stamp's count as the pair's cached
+    /// part. One of a batch's streams takes `among`, the end the batch shares, and tells through
+    /// it. The decision bench counts the layer through this, on an empty handle.
     ///
-    /// The stage puts the layer before a reader watches the stream for its
-    /// client: over a watch the layer would read a client's leaving as the
-    /// worker's end. A debug build stops at a stream watched already.
+    /// The stage puts the layer before a reader watches the stream for its client: over a watch
+    /// the layer would read a client's leaving as the worker's end. A debug build stops at a
+    /// stream watched already.
     ///
-    /// The tracked layer may hold the stream's first item already, read
-    /// ahead of the layer: a decode sent behind its prefill is waited for
-    /// within its bound. No read hands that item down, so the layer meets
-    /// it here.
+    /// The tracked layer may hold the stream's first item already, read ahead of the layer (a
+    /// decode sent behind its prefill is waited for within its bound). No read hands that item
+    /// down, so the layer meets it here.
     #[inline(never)]
     pub(crate) fn put_report_layer(&mut self, end: RequestEnd, among: Option<Arc<SharedEnd>>) {
         let end = CountedEnd {
@@ -1976,28 +1903,23 @@ impl ProtoStream {
         *over = Self::Reported(layer);
     }
 
-    /// The reader's own stop ended the generation while the engine streamed
-    /// on. The answer is whole, so the stream tells Grand Central the
-    /// worker's 200 as at a clean end ([`ReportedStream`]), behind the two
-    /// counts `counted` hands: the output its client is told, and the
-    /// prompt whole as the reader read it. A chat's usage drops the prompt
-    /// tokens its provider does not bill, and a message's usage states the
-    /// cache hit apart: the end states the prompt whole, as a clean end
-    /// does. The two take the place of the layer's own, whole: the frames
-    /// that passed hold the engine's tail past the stop. The stream is then
-    /// dropped un-marked, which aborts that tail.
+    /// The reader's own stop ended the generation while the engine streamed on. The answer is
+    /// whole, so the stream tells Grand Central the worker's 200 as at a clean end
+    /// ([`ReportedStream`]), behind the counts `counted` hands, which take the place of the
+    /// layer's own (the frames that passed hold the engine's tail past the stop):
+    /// - the output its client is told, and the prompt whole as the reader read it (a chat's
+    ///   usage drops the prompt tokens its provider does not bill, and a message's usage states
+    ///   the cache hit apart: the end states the prompt whole, as a clean end does);
+    /// - the cached part of the prompt, as the reader read it. A pair's decode side takes none of
+    ///   it: a pair's cached part is its prefill's, noted by that side or held off the stamp.
     ///
-    /// `counted` hands a third count behind the two: the cached part of the
-    /// prompt, as the reader read it. It takes the place of the layer's own
-    /// too. A pair's decode side takes none of it: a pair's cached part is
-    /// its prefill's, noted by that side or held off the stamp.
+    /// The stream is then dropped un-marked, which aborts that tail.
     ///
-    /// A streaming reader's stream over a classic request is the watch for
-    /// its client over the tracked layer over its worker's own stream, and
-    /// a decode side lays its stamp over that. Such a stream holds no layer
-    /// to tell through: it is tested for that shape in line and dropped as
-    /// before. A stream of any other shape walks its layers out of line.
-    /// `counted` is asked where a layer tells, and by no other stream.
+    /// A streaming reader's stream over a classic request is the watch for its client over the
+    /// tracked layer over its worker's own stream, and a decode side lays its stamp over that.
+    /// Such a stream holds no layer to tell through: it is tested for that shape in line and
+    /// dropped. A stream of any other shape walks its layers out of line. `counted` is asked
+    /// where a layer tells, and by no other stream.
     #[inline]
     pub(crate) fn abort_past_stop(mut self, counted: impl Fn() -> (u32, u32, u32)) {
         let plain = self.has_only_watch_and_tracking()
@@ -2038,12 +1960,10 @@ impl ProtoStream {
         }
     }
 
-    /// Whether this stream holds no layer the walk to the layer enters
-    /// ([`Self::reported`]): a worker's own stream, or a fan-out. A fan-out's
-    /// children are streams of their own, and the walk does not enter one
-    /// either, so naming it here changes no answer. A form added to the
-    /// stream counts as layered until it is named here: it walks its layers
-    /// at a reader's stop.
+    /// Whether this stream holds no layer the walk to the layer enters ([`Self::reported`]): a
+    /// worker's own stream, or a fan-out (its children are streams of their own, and the walk
+    /// does not enter one either, so naming it here changes no answer). A form added to the
+    /// stream counts as layered until it is named here: it walks its layers at a reader's stop.
     #[inline]
     fn has_no_layer(&self) -> bool {
         matches!(
@@ -2150,12 +2070,9 @@ impl ProtoStream {
             return Box::pin(self.next()).await;
         }
         if let Self::DecodeSide(side) = self {
-            // Reached with a watch over the wrapper, or with one wrapper
-            // inside another: [`Self::next`] reads a decode side in place. A
-            // tracked stream or a wrapper under this one is read through
-            // `next`, behind a boxed future. The inner stream did its own
-            // bookkeeping and engine-error mapping; only the prompt-side usage
-            // changes here.
+            // Reached with a watch over the wrapper, or with one wrapper inside another:
+            // [`Self::next`] reads a decode side in place. A tracked stream or a wrapper under
+            // this one is read through `next`, behind a boxed future.
             let item = if matches!(side.inner, Self::Tracked(_) | Self::DecodeSide(_)) {
                 Box::pin(side.inner.next()).await
             } else {
@@ -2506,14 +2423,12 @@ pub trait FanoutChild: Send {
 
 /// One child per sample of an n>1 fan-out over rendezvous-room PD pairs.
 ///
-/// Each child is a single-sample dispatch whose responses report choice
-/// index 0; the fan-out restamps them with the child's position, so the
-/// pipeline demuxes the merged stream exactly like an engine-native n>1
-/// stream. Children are polled together, starting from a rotating cursor so
-/// a chatty child cannot starve its siblings, and are retired as they end;
-/// the fan-out ends with the last child. Dropping it drops every child, so
-/// each side keeps its abort-on-drop, and `mark_completed` reaches every
-/// child.
+/// Each child is a single-sample dispatch whose responses report choice index 0; the fan-out
+/// restamps them with the child's position, so the pipeline demuxes the merged stream like an
+/// engine-native n>1 stream. Children are polled together from a rotating cursor, so a chatty
+/// child cannot starve its siblings, and are retired as they end; the fan-out ends with the
+/// last child. Dropping it drops every child, so each side keeps its abort-on-drop, and
+/// `mark_completed` reaches every child.
 pub struct FanoutStream<C = ProtoStream> {
     children: Vec<Option<C>>,
     cursor: usize,

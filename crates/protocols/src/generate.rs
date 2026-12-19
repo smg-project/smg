@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -88,6 +88,16 @@ pub struct GenerateRequest {
     /// Whether to detokenize tokens in text in the returned logprobs.
     #[serde(default)]
     pub return_text_in_logprobs: bool,
+
+    /// Return the full prompt token ids with each non-streaming response.
+    /// The gateway's gRPC path returns them and refuses the flag on a
+    /// stream; an HTTP router forwards the flag to the worker.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_as_false",
+        skip_serializing_if = "is_false"
+    )]
+    pub return_prompt_token_ids: bool,
 
     /// Whether to stream the response
     #[serde(default, deserialize_with = "deserialize_null_as_false")]
@@ -413,6 +423,12 @@ impl GenerationRequest for GenerateRequest {
 pub struct GenerateResponse {
     pub text: String,
     pub output_ids: Vec<u32>,
+    /// The prompt token ids sent to the engine, when requested. The
+    /// gateway's gRPC path fills them; through an HTTP router the answer
+    /// carries them only if the worker returns them.
+    // Shared, not copied, by the choices of one request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_token_ids: Option<Arc<[u32]>>,
     pub meta_info: GenerateMetaInfo,
 }
 
@@ -467,24 +483,44 @@ mod tests {
     }
 
     #[test]
-    fn return_hidden_states_false_is_omitted_and_absent_reads_false() {
+    fn false_return_flags_are_omitted_and_absent_flags_read_false() {
         let r = req();
         let v = serde_json::to_value(&r).expect("serialize");
         assert!(v.get("return_hidden_states").is_none());
+        assert!(v.get("return_prompt_token_ids").is_none());
 
         let back: GenerateRequest = serde_json::from_value(v).expect("roundtrip");
         assert!(!back.return_hidden_states);
+        assert!(!back.return_prompt_token_ids);
+    }
+
+    /// A client that writes the unset flag as `null` gets the request an
+    /// absent key gives; a wrong type is still refused.
+    #[test]
+    fn return_prompt_token_ids_null_reads_as_an_absent_flag_does() {
+        let body = |flag: Value| serde_json::json!({"model": "m", "return_prompt_token_ids": flag});
+        let nulled: GenerateRequest = serde_json::from_value(body(Value::Null)).expect("null");
+        assert!(!nulled.return_prompt_token_ids);
+        assert!(!nulled.other.contains_key("return_prompt_token_ids"));
+        assert_eq!(
+            serde_json::to_value(&nulled).expect("serialize"),
+            serde_json::to_value(req()).expect("serialize")
+        );
+        assert!(serde_json::from_value::<GenerateRequest>(body("yes".into())).is_err());
     }
 
     #[test]
-    fn return_hidden_states_true_round_trips() {
+    fn true_return_flags_round_trip() {
         let mut r = req();
         r.return_hidden_states = true;
+        r.return_prompt_token_ids = true;
         let v = serde_json::to_value(&r).expect("serialize");
         assert_eq!(v["return_hidden_states"], true);
+        assert_eq!(v["return_prompt_token_ids"], true);
 
         let back: GenerateRequest = serde_json::from_value(v).expect("roundtrip");
         assert!(back.return_hidden_states);
+        assert!(back.return_prompt_token_ids);
     }
 
     #[test]

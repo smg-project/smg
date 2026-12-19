@@ -179,8 +179,8 @@ impl Applied {
     }
 
     /// Includes active admissions from the spec in force regardless of this handle,
-    /// the engine's sheds and the last reported host count. The controller's recorder
-    /// supplies both spec series from its own source.
+    /// the engine's sheds, the last reported host count and full-session-table refusals.
+    /// The controller's recorder supplies both spec series from its own source.
     #[cfg(feature = "in-process")]
     #[cfg_attr(
         not(feature = "controller"),
@@ -189,6 +189,7 @@ impl Applied {
     pub(crate) fn render_series(&self, out: &mut String) {
         self.engine.render_admissions(out);
         self.engine.render_hosts(out);
+        self.engine.render_sessions(out);
     }
 }
 
