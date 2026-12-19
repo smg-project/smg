@@ -34,7 +34,7 @@ use smg_worker::{
     periodic_task::PeriodicTask,
     registry::{Generation, WorkerRegistry},
 };
-use tracing::{error, warn};
+use tracing::warn;
 
 use super::index_backend::KvIndex;
 use crate::policies::normalize_model_key;
@@ -140,11 +140,12 @@ impl KvEventHost for IndexHost {
         match self.sink.open(ticket, model, engine, url, rank, false) {
             Ok(row) => Some(row.into_feed()),
             Err(e) => {
-                error!(
+                warn!(
                     worker_url = %Endpoint::redacted_str(worker.url()),
+                    model_id = model,
                     error = %e,
-                    "Failed to intern worker; KV events from this worker will \
-                     not feed cache-aware routing"
+                    "No row in the model's KV index for this worker: its KV events are not read, \
+                     and cache-aware routing sees nothing of its cache, until a row frees"
                 );
                 Metrics::record_kv_event_subscription_failure(worker.url(), "intern_failed");
                 None

@@ -81,9 +81,12 @@ struct PlacesHost {
     /// Whether the host refuses its next open whatever places are free, as
     /// where another add takes the place first.
     refuses_next: AtomicBool,
-    /// What the next refusal waits for before the host answers it.
+    /// The worker the host skips from now on, as one whose registration it
+    /// no longer holds.
+    skips: parking_lot::Mutex<Option<String>>,
+    /// What the next refusal or skip waits for before the host answers it.
     refusal_held: parking_lot::Mutex<Option<mpsc::Receiver<()>>>,
-    /// Told once the host has found no place and holds its answer.
+    /// Told once the host has given no place and holds its answer.
     refusing: Notify,
 }
 
@@ -94,11 +97,20 @@ impl PlacesHost {
         calls.iter().filter(|call| call.starts_with(prefix)).count()
     }
 
-    /// Hold the next refusal in the host until the sender is used.
+    /// Hold the next refusal or skip in the host until the sender is used.
     fn hold_refusal(&self) -> mpsc::Sender<()> {
         let (answer, held) = mpsc::channel();
         *self.refusal_held.lock() = Some(held);
         answer
+    }
+
+    /// Wait where a case holds this answer, which gives no place.
+    fn answer_when_released(&self) {
+        let held = self.refusal_held.lock().take();
+        if let Some(held) = held {
+            self.refusing.notify_one();
+            let _ = held.recv();
+        }
     }
 }
 
@@ -126,11 +138,7 @@ impl KvEventHost for PlacesHost {
         let call = format!("{answer} {model} {}", worker.url());
         self.calls.lock().push(call);
         if place.is_none() {
-            let held = self.refusal_held.lock().take();
-            if let Some(held) = held {
-                self.refusing.notify_one();
-                let _ = held.recv();
-            }
+            self.answer_when_released();
         }
         place.map(|id| (Arc::clone(&self.sink), id))
     }
@@ -141,6 +149,12 @@ impl KvEventHost for PlacesHost {
         worker: &Arc<dyn Worker>,
         model: &str,
     ) -> KvEventOpen<Places> {
+        if self.skips.lock().as_deref() == Some(worker.url()) {
+            let call = format!("skip {model} {}", worker.url());
+            self.calls.lock().push(call);
+            self.answer_when_released();
+            return KvEventOpen::Skip;
+        }
         self.open(ticket, worker, model)
             .map_or(KvEventOpen::LoadsOnly, KvEventOpen::Feed)
     }
@@ -158,6 +172,7 @@ fn one_place_a_model() -> (Arc<PlacesHost>, Arc<KvEventCollector<PlacesHost>>) {
         }),
         calls: parking_lot::Mutex::default(),
         refuses_next: AtomicBool::new(false),
+        skips: parking_lot::Mutex::default(),
         refusal_held: parking_lot::Mutex::default(),
         refusing: Notify::new(),
     });
@@ -376,6 +391,80 @@ async fn a_task_refused_again_keeps_its_loads_stream() {
         [true, false],
         "refused again, it did not subscribe for its loads a second time"
     );
+    collector.stop().await;
+}
+
+/// An engine may publish its events and serve no load records alone. Its
+/// worker, refused for want of a place, is then left with no stream, and
+/// still takes the place that frees: it asks its engine for its events then,
+/// and for its loads never again.
+#[tokio::test(start_paused = true)]
+async fn a_refused_worker_whose_engine_streams_no_loads_alone_takes_a_freed_place() {
+    let (host, collector) = one_place_a_model();
+    let holder = unconnected_grpc_worker_at("grpc://127.0.0.1:62");
+    let engine = ScriptedEngine::new(Script::Split {
+        events: Box::new(Script::Open),
+        loads: Box::new(Script::Refuse(Status::unimplemented("no load records"))),
+    });
+    let waiting = engine.worker("grpc://127.0.0.1:63");
+    placed(&host, &collector, &holder).await;
+    refused(&host, &collector, &waiting).await;
+    assert_eq!(loads_only_calls(&engine, 1).await, [true]);
+    // On the paused clock this sleep ends once no task has work left: the
+    // engine's refusal has ended the worker's loads stream by then.
+    tokio::time::sleep(Duration::from_millis(1)).await;
+
+    collector.on_worker_removed(holder.url()).await;
+    wait_until("the worker with no stream takes the freed place", || {
+        host.sink.holds(&waiting)
+    })
+    .await;
+    assert_eq!(
+        loads_only_calls(&engine, 2).await,
+        [true, false],
+        "its events at the freed place, and its loads asked for once"
+    );
+    collector.stop().await;
+}
+
+/// A host may skip a worker it refused before, as one whose registration it
+/// no longer holds. The retry then ends the subscription, as a skipped first
+/// open does, and the place it asked for is said again: the next refused
+/// worker of the model takes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retry_the_host_skips_ends_the_subscription_and_says_the_place_again() {
+    let (host, collector) = one_place_a_model();
+    let holder = unconnected_grpc_worker_at("grpc://127.0.0.1:65");
+    let skipped = unconnected_grpc_worker_at("grpc://127.0.0.1:66");
+    let next = unconnected_grpc_worker_at("grpc://127.0.0.1:67");
+    placed(&host, &collector, &holder).await;
+    refused(&host, &collector, &skipped).await;
+
+    // The skipped worker's retry is held in the host with the place marked,
+    // and the next worker is refused meanwhile: it listens from then on.
+    *host.skips.lock() = Some(skipped.url().to_string());
+    let answer = host.hold_refusal();
+    collector.on_worker_removed(holder.url()).await;
+    tokio::time::timeout(Duration::from_secs(5), host.refusing.notified())
+        .await
+        .expect("the retry reaches the host");
+    host.refuses_next.store(true, Ordering::Relaxed);
+    refused(&host, &collector, &next).await;
+    answer.send(()).expect("the host waits to answer");
+
+    wait_until("the next refused worker takes the place said again", || {
+        host.sink.holds(&next)
+    })
+    .await;
+    let mut ended = false;
+    for _ in 0..200 {
+        ended = collector.task_ended(skipped.url()).await;
+        if ended {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(ended, "the skipped retry ends the worker's subscription");
     collector.stop().await;
 }
 

@@ -571,8 +571,8 @@ pub fn describe_series() {
     );
     describe_counter!(
         "smg_kv_event_subscription_failures_total",
-        "KV event subscription task failures by worker and reason \
-         (panic, join_error, intern_failed)"
+        "KV event subscription failures by worker and reason: a failed task (panic, join_error) \
+         or a row the model's KV index refused (intern_failed); a refused retry counts again"
     );
     describe_counter!(
         "smg_kv_event_subscriptions_total",
@@ -1121,8 +1121,8 @@ impl Metrics {
         gauge!("smg_kv_event_degraded_ranks", "worker" => worker).set(0.0);
     }
 
-    /// Record a KV event subscription task failure (panic, join error, or
-    /// worker-id intern failure)
+    /// Record a KV event subscription failure: a failed task, or a row the
+    /// model's index refused (`intern_failed`), where a refused retry counts again.
     pub fn record_kv_event_subscription_failure(worker_url: &str, reason: &'static str) {
         let worker_interned = intern_string(worker_url);
         counter!(
