@@ -8,6 +8,7 @@ use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowRe
 
 use crate::{
     app_context::AppContext,
+    routers::common::snapshot::WorkerRegistry,
     workflow::data::{require_app_context, WorkerRemovalWorkflowData},
 };
 
@@ -38,6 +39,9 @@ impl StepExecutor<WorkerRemovalWorkflowData> for ReleaseTokenizerStep {
             .flatten()
             .chain(&context.data.removed_workers)
             .collect();
+        for worker in &removed {
+            Self::clear_unserved_failures(app_context, worker);
+        }
         let mut released = 0usize;
         for (model_id, entry_id) in Self::candidates(app_context, &removed) {
             if Self::release(app_context, &model_id, &entry_id) {
@@ -146,12 +150,23 @@ impl ReleaseTokenizerStep {
         }
     }
 
+    pub(crate) fn clear_unserved_failures(app_context: &AppContext, worker: &Arc<dyn Worker>) {
+        for model_id in WorkerRegistry::policy_model_ids(worker) {
+            if !app_context.worker_registry.model_has_workers(&model_id) {
+                app_context.tokenizer_load_failures.clear(&model_id);
+            }
+        }
+    }
+
     /// Recheck after a worker load publishes or a put-back finds or restores an entry.
     /// The last worker may have left during the load or lock wait, before removal could
     /// see the entry. Under the per-name lock, the loader records each new worker-loaded ID
     /// in `worker_loaded_tokenizers` before publishing the name. This puts the ownership
     /// record in place before [`Self::release`] can remove the published entry.
     pub(crate) fn release_if_unserved(app_context: &Arc<AppContext>, model_id: &str) {
+        if !app_context.worker_registry.model_has_workers(model_id) {
+            app_context.tokenizer_load_failures.clear(model_id);
+        }
         if app_context.worker_registry.contains_model(model_id) {
             return;
         }
