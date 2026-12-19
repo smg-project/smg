@@ -108,11 +108,13 @@ class RenderedChat(TypedDict):
     encode segment by segment, whose ids may differ from any encode of the
     text (never re-encode it). ``generation_prompt`` says whether the
     renderer wrote its generation header after the conversation: as
-    ``add_generation_prompt`` asks; whatever it asks, for a renderer with an
-    encoder of its own, as the engines' encoders do; and before the final
-    message's text, for a renderer that cannot continue a message itself and
-    appends the text to continue after the header (inside the reasoning block
-    the header opens, if it opens one). ``continued_final_message`` says
+    ``add_generation_prompt`` asks, for a template; where its encoder writes
+    it, for a renderer with an encoder of its own (the DeepSeek encoders
+    write it after a final user turn whatever the request asks, as the
+    engines' encoders do); and before the final message's text, for a
+    renderer that cannot continue a message itself and appends the text to
+    continue after the header (inside the reasoning block the header opens,
+    if it opens one). ``continued_final_message`` says
     whether the renderer kept the final message open itself, as
     ``continue_final_message`` asks. ``warnings`` lists the rewrites SMG made
     to the request while rendering it (see :class:`RenderWarning`).
@@ -612,7 +614,7 @@ class Tokenizer:
                 raise ValueError(
                     f"{label}SMG {written} the generation prompt although add_generation_prompt "
                     f"is {add_generation_prompt} (a renderer with an encoder of its own writes it "
-                    "as the engines' encoders do); render_chat() returns this rendering as it is"
+                    "where its encoder does); render_chat() returns this rendering as it is"
                 )
             result = (token_ids or []) if tokenize else text
             return result, [f"{label}{message}" for message in render_warnings]

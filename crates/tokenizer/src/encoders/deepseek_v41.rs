@@ -8,6 +8,22 @@
 // effort is a number in a `<｜System｜>`-led prefix instead of a prose block,
 // mid-conversation system messages count as user turns, and image content
 // parts collapse to [`IMAGE_PLACEHOLDER`].
+//
+// The assistant headers follow DeepSeek's API, not the checkpoint's script.
+// The script writes `<｜Assistant｜>` and its think token only after a user,
+// developer or mid-conversation system turn. DeepSeek's API writes them for
+// every assistant message, and ends every prompt with them unless the final
+// assistant message is continued. It also renders no reasoning on an
+// assistant message that opens the conversation. Which other assistant
+// messages render their reasoning stays the script's rule. The API's own
+// conversion and encoder place the headers so (deepseek-recipe 0.2.3,
+// `dsv41.rs`). A reference built on them gives the API's prompt token count
+// for all 77,141 requests of a 2,963-conversation grid the API served on
+// 2026-12-15/16, and the script's rule leaves out a header the API writes in
+// 41,882 of them. `render_assistant` and `ends_without_generation_header`
+// hold the rule. `render_messages` keeps the script's ending for a caller
+// that asks for no generation prompt (its `add_generation_prompt`);
+// `encode_messages` always ends the prompt as the API does.
 
 use serde_json::{json, Value};
 
@@ -104,7 +120,11 @@ pub(crate) const PROFILE: RendererProfile = RendererProfile {
     // on, as DeepSeek's API reads them. Declaring the off word keeps the
     // gateway's parser arming on that rule.
     native_effort_off_values: &["none"],
-    // `<｜Assistant｜><think>` ends the prompt when thinking is on.
+    // `<｜Assistant｜><think>` ends the prompt when thinking is on: the
+    // generation header, which the encoder writes whatever the conversation
+    // ends on unless the final assistant message is continued, a task's
+    // token ends the prompt, or the caller asks for no generation prompt
+    // and the conversation ends where the checkpoint's script writes none.
     think_in_prefill: true,
     // The shim honours the engine's `enable_thinking` alias, renders a
     // trailing assistant message itself when `continue_final_message` asks,
@@ -460,7 +480,9 @@ fn holds_tool_results_alone(message: &Value) -> bool {
 }
 
 /// Mirrors the reference's `render_message`: one turn's text, by role in the
-/// reference's order, then the transition to the next turn.
+/// reference's order, then the transition to the next turn. Returns how the
+/// turn ends ([`Ending`]): what the transition wrote, else what the turn's own
+/// render left.
 #[expect(clippy::too_many_arguments)]
 fn render_message<'m>(
     prompt: &mut String,
@@ -472,12 +494,13 @@ fn render_message<'m>(
     last_user_idx: Option<usize>,
     reasoning_effort: Option<ReasoningEffort>,
     effort_table: EffortTable,
-) -> Result<(), DsEncodingError> {
+) -> Result<Ending, DsEncodingError> {
     let mut turn = Turn::read(index, messages)?;
     if let Some(tools) = carried_tools {
         turn.tools.clone_from(tools);
     }
     push_prefix(prompt, &turn, thinking_mode, reasoning_effort, effort_table);
+    let mut ending = Ending::Nothing;
     match turn.role {
         "system" => render_system(&turn, prompt),
         "developer" => render_developer(&turn, prompt)?,
@@ -487,24 +510,27 @@ fn render_message<'m>(
             prompt.push_str(turn.content);
         }
         "tool" => return Err(DsEncodingError::UnmergedToolRole(index)),
-        "assistant" => render_assistant(
-            &turn,
-            messages,
-            thinking_mode,
-            drop_thinking,
-            last_user_idx,
-            prompt,
-        ),
+        "assistant" => {
+            ending = render_assistant(
+                &turn,
+                messages,
+                thinking_mode,
+                drop_thinking,
+                last_user_idx,
+                prompt,
+            );
+        }
         other => return Err(DsEncodingError::UnknownRole(other.to_string())),
     }
-    push_transition(
+    let transition = push_transition(
         &turn,
         messages,
         thinking_mode,
         drop_thinking,
         last_user_idx,
         prompt,
-    )
+    )?;
+    Ok(transition.unwrap_or(ending))
 }
 
 /// Writes the system token when the conversation opens with a
@@ -609,10 +635,23 @@ fn tool_result_text(content: Option<&Value>) -> String {
     }
 }
 
-/// An assistant turn: its reasoning closed by the think-end token (in
+/// An assistant turn: its own header when no turn before it wrote one (see
+/// [`opens_its_own_turn`]), its reasoning closed by the think-end token (in
 /// thinking mode, kept after the last user turn or everywhere when thinking
-/// is not dropped, never for a task output), its content, its tool calls
-/// block, and the end token unless `wo_eos`.
+/// is not dropped, never for a task output nor for a message that opens the
+/// conversation), its content, its tool calls block, and the end token
+/// unless `wo_eos`. Returns how the message ends: [`Ending::LeftOpen`] under
+/// `wo_eos`, else [`Ending::Nothing`] after its end token.
+///
+/// Where the header goes, and that an opening message renders no
+/// reasoning, are DeepSeek's API's rules, not the checkpoint script's, which
+/// writes the header only from a user-like turn before the message and
+/// renders an opening message's reasoning (see the module header): the
+/// API's encoder writes `<｜Assistant｜>` with every assistant message and
+/// renders reasoning only past index 0 (deepseek-recipe 0.2.3 `dsv41.rs`,
+/// `render_message`). Which other messages render their reasoning stays the
+/// script's rule, and the header's think token follows it: `<think>` before
+/// a rendered reasoning, `</think>` otherwise.
 fn render_assistant(
     turn: &Turn<'_>,
     messages: &[Value],
@@ -620,16 +659,17 @@ fn render_assistant(
     drop_thinking: bool,
     last_user_idx: Option<usize>,
     prompt: &mut String,
-) {
+) -> Ending {
     // A task output: the previous message named a task.
-    let prev_has_task = turn.index >= 1
-        && messages[turn.index - 1]
-            .get("task")
-            .is_some_and(|task| !task.is_null());
-    if thinking_mode == ThinkingMode::Thinking
+    let prev_has_task = turn.index >= 1 && names_task(&messages[turn.index - 1]);
+    let renders_reasoning = thinking_mode == ThinkingMode::Thinking
         && !prev_has_task
-        && (!drop_thinking || after_last_user(turn.index, last_user_idx))
-    {
+        && turn.index > 0
+        && (!drop_thinking || after_last_user(turn.index, last_user_idx));
+    if opens_its_own_turn(turn.index, messages, prev_has_task) {
+        push_assistant_header(prompt, renders_reasoning);
+    }
+    if renders_reasoning {
         prompt.push_str(&mark_grounding_tokens(turn.reasoning_content));
         prompt.push_str(THINKING_END);
     }
@@ -637,8 +677,11 @@ fn render_assistant(
     if let Some(tool_calls) = &turn.tool_calls {
         push_tool_calls_block(prompt, tool_calls);
     }
-    if !turn.wo_eos() {
+    if turn.wo_eos() {
+        Ending::LeftOpen
+    } else {
         prompt.push_str(EOS);
+        Ending::Nothing
     }
 }
 
@@ -660,13 +703,80 @@ fn push_tool_calls_block(prompt: &mut String, tool_calls: &[Value]) {
     prompt.extend(["\n</", DSML, TOOL_CALLS_BLOCK_NAME, ">"]);
 }
 
+/// Whether `message` names a quick-instruction task (`task` set and not
+/// null): its transition writes the task's token, which opens the next
+/// message, a task output, in place of an assistant header.
+fn names_task(message: &Value) -> bool {
+    message.get("task").is_some_and(|task| !task.is_null())
+}
+
+/// Whether the assistant message at `index` writes its own assistant header:
+/// it opens the conversation, or follows an assistant message or a system
+/// message that opens the conversation, whose transitions write none (see
+/// [`push_transition`]). A task output (`after_a_task`, the caller's read of
+/// the message before it) follows its task's token instead; a user-like turn
+/// before it wrote the header already, and after a latest reminder, which
+/// the chat API never sends, the script's layout stays.
+fn opens_its_own_turn(index: usize, messages: &[Value], after_a_task: bool) -> bool {
+    let Some(previous) = index.checked_sub(1) else {
+        return true;
+    };
+    !after_a_task
+        && match text(&messages[previous], "role") {
+            "assistant" => true,
+            "system" => previous == 0,
+            _ => false,
+        }
+}
+
+/// Whether the conversation ends where the checkpoint's script writes no
+/// generation header and DeepSeek's API writes one: on an assistant message
+/// that is neither continued (`wo_eos`) nor a task output, on a system
+/// message that opens the conversation, or on no message at all (the API's
+/// encoder writes the header after every conversation that it does not
+/// continue, deepseek-recipe 0.2.3 `dsv41.rs`, `render_conversation`). A
+/// message that names a task ends on the task's token instead.
+fn ends_without_generation_header(messages: &[Value]) -> bool {
+    let Some((last, earlier)) = messages.split_last() else {
+        return true;
+    };
+    match text(last, "role") {
+        "assistant" => {
+            !names_task(last)
+                && last.get("wo_eos").and_then(Value::as_bool) != Some(true)
+                && !earlier.last().is_some_and(names_task)
+        }
+        "system" => earlier.is_empty() && !names_task(last),
+        _ => false,
+    }
+}
+
+/// The assistant header: the assistant token, then the think token that
+/// opens the reasoning when `opens_thinking`, or closes it.
+fn push_assistant_header(prompt: &mut String, opens_thinking: bool) {
+    prompt.push_str(ASSISTANT);
+    prompt.push_str(if opens_thinking {
+        THINKING_START
+    } else {
+        THINKING_END
+    });
+}
+
 /// What follows the turn: nothing when a next message exists and is not an
 /// assistant or latest-reminder turn; otherwise (the last turn included: the
 /// generation prompt) a task's token (the action task behind the assistant
 /// header and a think token); else, after a user, developer or
 /// mid-conversation system turn, the assistant header and the think token
 /// that opens the reasoning (thinking mode, kept at or after the last user
-/// turn or everywhere when thinking is not dropped) or closes it.
+/// turn or everywhere when thinking is not dropped) or closes it. Any other
+/// turn writes nothing here. After an assistant message or a system message
+/// that opens the conversation, the next assistant message writes its own
+/// header ([`render_assistant`]) and [`render_messages`] closes a
+/// conversation that ends on one when the generation prompt is asked for;
+/// after a latest reminder neither happens, as in the checkpoint's script.
+/// Returns what it wrote: [`Ending::AssistantHeader`], the action task's
+/// token after it included, or [`Ending::TaskToken`]; `None` when it writes
+/// nothing.
 fn push_transition(
     turn: &Turn<'_>,
     messages: &[Value],
@@ -674,10 +784,10 @@ fn push_transition(
     drop_thinking: bool,
     last_user_idx: Option<usize>,
     prompt: &mut String,
-) -> Result<(), DsEncodingError> {
+) -> Result<Option<Ending>, DsEncodingError> {
     if let Some(next) = messages.get(turn.index + 1) {
         if !matches!(text(next, "role"), "assistant" | "latest_reminder") {
-            return Ok(());
+            return Ok(None);
         }
     }
     let task = turn.msg.get("task").filter(|task| !task.is_null());
@@ -685,27 +795,23 @@ fn push_transition(
         let task = task.as_str().unwrap_or("");
         let sp_token =
             task_sp_token(task).ok_or_else(|| DsEncodingError::InvalidTask(task.to_string()))?;
-        if task == "action" {
-            prompt.push_str(ASSISTANT);
-            prompt.push_str(if thinking_mode == ThinkingMode::Thinking {
-                THINKING_START
-            } else {
-                THINKING_END
-            });
-        }
+        let ending = if task == "action" {
+            push_assistant_header(prompt, thinking_mode == ThinkingMode::Thinking);
+            Ending::AssistantHeader
+        } else {
+            Ending::TaskToken
+        };
         prompt.push_str(sp_token);
+        Ok(Some(ending))
     } else if matches!(turn.role, "user" | "developer") || (turn.role == "system" && turn.index > 0)
     {
-        prompt.push_str(ASSISTANT);
         let opens_thinking = thinking_mode == ThinkingMode::Thinking
             && (!drop_thinking || at_or_after_last_user(turn.index, last_user_idx));
-        prompt.push_str(if opens_thinking {
-            THINKING_START
-        } else {
-            THINKING_END
-        });
+        push_assistant_header(prompt, opens_thinking);
+        Ok(Some(Ending::AssistantHeader))
+    } else {
+        Ok(None)
     }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -737,7 +843,13 @@ impl Default for EncodeParams {
 /// Encode a list of OpenAI-style messages into a DeepSeek V4.1 prompt string.
 ///
 /// The signature mirrors the Python `encode_messages` function; `context` is
-/// omitted because SMG always renders from scratch.
+/// omitted because SMG always renders from scratch. The assistant headers
+/// are DeepSeek's API's, not the Python function's (see the module header).
+/// Every assistant message opens with one, except a task output, which opens
+/// with its task's token. The prompt ends with the generation header unless
+/// its final assistant message is continued (`wo_eos`) or a task's token
+/// ends it, also after a final assistant message, a lone system message or
+/// no message, where the Python function writes none.
 #[expect(
     clippy::trivially_copy_pass_by_ref,
     reason = "public API mirrors the documented Rust signature with a borrow"
@@ -747,14 +859,47 @@ pub fn encode_messages(
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
 ) -> Result<String, DsEncodingError> {
-    render_messages(messages.to_vec(), None, None, thinking_mode, params)
-        .map(|marked| marks::strip(&marked).into_owned())
+    render_messages(messages.to_vec(), None, None, thinking_mode, params, true)
+        .map(|(marked, _)| marks::strip(&marked).into_owned())
+}
+
+/// How [`render_messages`] ended a prompt: what it wrote last. The tokenizer
+/// wrapper reports the render's flags from it, a continued final message for
+/// [`Ending::LeftOpen`] and a generation prompt for
+/// [`Ending::AssistantHeader`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ending {
+    /// The assistant header, the generation prompt: the assistant token and
+    /// the think token that opens or closes the reasoning, with the action
+    /// task's token after them for an action task.
+    AssistantHeader,
+    /// The final assistant message, left open (`wo_eos`): no end token and
+    /// no header after its text.
+    LeftOpen,
+    /// The token of a task other than the action task.
+    TaskToken,
+    /// Nothing after the final message, which its own text or end token
+    /// ends: a latest reminder, a task output, and, when the generation
+    /// prompt is not asked for, a final assistant message, a system message
+    /// that opens the conversation, or no message at all.
+    Nothing,
 }
 
 /// [`encode_messages`] with the renderer's own control tokens marked (see
 /// `marks`): the form the tokenizer wrapper encodes by segments, so that a
 /// control-token spelling typed in a message stays text. Request strings
-/// lose any mark a client wrote into them first.
+/// lose any mark a client wrote into them first. Beside the prompt, how it
+/// ended it ([`Ending`]), recorded where it writes the ending.
+///
+/// `add_generation_prompt` ends the prompt with the generation header
+/// wherever the conversation ends, as DeepSeek's API does (what
+/// `encode_messages` always asks): also after a final assistant message that
+/// is neither continued (`wo_eos`) nor a task output, after a system message
+/// that is the conversation's only message, and after no message at all.
+/// `false` keeps the ending of the checkpoint's script, which reads no such
+/// flag: the header after a final user, developer or mid-conversation system
+/// turn, whatever the flag says, and none after any other. The assistant
+/// headers inside the conversation are the API's either way.
 #[expect(
     clippy::trivially_copy_pass_by_ref,
     reason = "borrows `params` as `encode_messages` does"
@@ -765,7 +910,8 @@ pub(crate) fn render_messages(
     request_response_format: Option<Value>,
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
-) -> Result<PromptScratchHold, DsEncodingError> {
+    add_generation_prompt: bool,
+) -> Result<(PromptScratchHold, Ending), DsEncodingError> {
     // The request's tools ride on the first system message, or on an empty
     // system message put ahead of the conversation when none stands (the
     // engine's rule); they are read where they lie, never copied into it.
@@ -850,8 +996,9 @@ pub(crate) fn render_messages(
         .map(tools_from_openai_format)
         .filter(|tools| !tools.is_empty());
     let last_user_idx = find_last_turn_index(&full_messages);
+    let mut ending = Ending::Nothing;
     for idx in 0..full_messages.len() {
-        render_message(
+        ending = render_message(
             prompt,
             idx,
             &full_messages,
@@ -863,7 +1010,11 @@ pub(crate) fn render_messages(
             params.effort_table,
         )?;
     }
-    Ok(scratch)
+    if add_generation_prompt && ends_without_generation_header(&full_messages) {
+        push_assistant_header(prompt, thinking_mode == ThinkingMode::Thinking);
+        ending = Ending::AssistantHeader;
+    }
+    Ok((scratch, ending))
 }
 
 // ---------------------------------------------------------------------------
@@ -873,7 +1024,13 @@ pub(crate) fn render_messages(
 mod tests {
     use serde_json::{json, Value};
 
-    use super::{super::deepseek_common::object_arguments_render_one_parameter_per_key_through, *};
+    use super::{
+        super::{
+            deepseek_common::object_arguments_render_one_parameter_per_key_through,
+            ends_with_generation_header,
+        },
+        *,
+    };
     use crate::chat_template::developer_messages_as_system;
 
     fn user(q: &str) -> Value {
@@ -886,6 +1043,26 @@ mod tests {
             reasoning_effort: effort,
             effort_table: EffortTable::Rescaled,
         }
+    }
+
+    /// [`encode_messages`] with the generation prompt asked for or not, as
+    /// the tokenizer wrapper renders through `render_messages`.
+    fn encode_asking(
+        messages: &[Value],
+        thinking_mode: ThinkingMode,
+        encode_params: EncodeParams,
+        add_generation_prompt: bool,
+    ) -> String {
+        render_messages(
+            messages.to_vec(),
+            None,
+            None,
+            thinking_mode,
+            &encode_params,
+            add_generation_prompt,
+        )
+        .map(|(marked, _)| marks::strip(&marked).into_owned())
+        .unwrap()
     }
 
     /// With thinking on and no tools, a developer turn before the last user
@@ -1236,6 +1413,321 @@ mod tests {
         assert_eq!(out, "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>q<｜Assistant｜><think>r</think>Sure,");
     }
 
+    /// The thinking-mode prompt's opening: BOS, the system token and the
+    /// default effort line.
+    const EFFORT_PREFIX: &str = "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
+
+    fn system(text: &str) -> Value {
+        json!({ "role": "system", "content": text })
+    }
+    fn assistant(text: &str) -> Value {
+        json!({ "role": "assistant", "content": text })
+    }
+    fn reasoned(text: &str, reasoning: &str) -> Value {
+        json!({ "role": "assistant", "content": text, "reasoning_content": reasoning })
+    }
+
+    /// DeepSeek's API writes the assistant header for every assistant
+    /// message, where the checkpoint's script writes it only from a user-like
+    /// turn before the message: after another assistant message, at the
+    /// start, and after a system message that opens the conversation. Live,
+    /// deepseek-flash, thinking off, 2026-12-15: 18,
+    /// 9 and 11 prompt tokens for these three conversations, where the
+    /// script's renders count 16, 7 and 8.
+    #[test]
+    fn every_assistant_message_opens_with_its_own_header_as_deepseeks_api_writes_it() {
+        let after_an_assistant = [user("q"), assistant("a1"), assistant("a2"), user("q2")];
+        let opening = [assistant("A"), user("q")];
+        let after_a_leading_system = [system("S"), assistant("A"), user("q")];
+        for (messages, chat, thinking) in [
+            (
+                &after_an_assistant[..],
+                "<｜begin▁of▁sentence｜><｜User｜>q<｜Assistant｜></think>a1<｜end▁of▁sentence｜><｜Assistant｜></think>a2<｜end▁of▁sentence｜><｜User｜>q2<｜Assistant｜></think>",
+                "<｜User｜>q<｜Assistant｜></think>a1<｜end▁of▁sentence｜><｜Assistant｜></think>a2<｜end▁of▁sentence｜><｜User｜>q2<｜Assistant｜><think>",
+            ),
+            (
+                &opening[..],
+                "<｜begin▁of▁sentence｜><｜Assistant｜></think>A<｜end▁of▁sentence｜><｜User｜>q<｜Assistant｜></think>",
+                "<｜Assistant｜></think>A<｜end▁of▁sentence｜><｜User｜>q<｜Assistant｜><think>",
+            ),
+            (
+                &after_a_leading_system[..],
+                "<｜begin▁of▁sentence｜><｜System｜>S<｜Assistant｜></think>A<｜end▁of▁sentence｜><｜User｜>q<｜Assistant｜></think>",
+                "S<｜Assistant｜></think>A<｜end▁of▁sentence｜><｜User｜>q<｜Assistant｜><think>",
+            ),
+        ] {
+            let out = encode_messages(messages, ThinkingMode::Chat, &params(None)).unwrap();
+            assert_eq!(out, chat, "chat mode");
+            let out = encode_messages(messages, ThinkingMode::Thinking, &params(None)).unwrap();
+            assert_eq!(out, format!("{EFFORT_PREFIX}{thinking}"), "thinking mode");
+        }
+    }
+
+    /// An assistant message's own header sits where DeepSeek's API writes one,
+    /// and its think token follows the reasoning the message renders under
+    /// the encoder's existing rule: `<think>` before a rendered reasoning,
+    /// `</think>` when it renders none. The header's place is the API's; the
+    /// reasoning inside it is not this rule's, except that a message that
+    /// opens the conversation renders none, as DeepSeek's API renders none
+    /// there, even where thinking is not dropped.
+    #[test]
+    fn an_assistant_messages_own_header_opens_the_reasoning_it_renders() {
+        let after_the_last_user = [user("q"), reasoned("a1", "r1"), reasoned("a2", "r2")];
+        let out =
+            encode_messages(&after_the_last_user, ThinkingMode::Thinking, &params(None)).unwrap();
+        assert_eq!(out, format!("{EFFORT_PREFIX}<｜User｜>q<｜Assistant｜><think>r1</think>a1<｜end▁of▁sentence｜><｜Assistant｜><think>r2</think>a2<｜end▁of▁sentence｜><｜Assistant｜><think>"));
+        let after_a_leading_system = [system("S"), reasoned("a", "r")];
+        let out = encode_messages(
+            &after_a_leading_system,
+            ThinkingMode::Thinking,
+            &params(None),
+        )
+        .unwrap();
+        assert_eq!(out, format!("{EFFORT_PREFIX}S<｜Assistant｜><think>r</think>a<｜end▁of▁sentence｜><｜Assistant｜><think>"));
+        let kept = EncodeParams {
+            drop_thinking: false,
+            ..params(None)
+        };
+        for (messages, encode_params, rest) in [
+            (
+                vec![reasoned("a", "r")],
+                params(None),
+                "<｜Assistant｜></think>a<｜end▁of▁sentence｜><｜Assistant｜><think>",
+            ),
+            (
+                vec![reasoned("a", "r"), user("q")],
+                kept,
+                "<｜Assistant｜></think>a<｜end▁of▁sentence｜><｜User｜>q<｜Assistant｜><think>",
+            ),
+        ] {
+            let out = encode_messages(&messages, ThinkingMode::Thinking, &encode_params).unwrap();
+            assert_eq!(out, format!("{EFFORT_PREFIX}{rest}"), "{messages:?}");
+        }
+    }
+
+    /// The prompt ends with the generation header whatever the conversation
+    /// ends on, as DeepSeek's API ends it: after a final assistant message,
+    /// after a lone system message, and after no message at all. Live,
+    /// deepseek-flash, thinking off, 2026-12-15: 9 prompt tokens for the
+    /// first conversation and 5 for the second, where the script's renders
+    /// count 7 and 3.
+    #[test]
+    fn the_prompt_ends_with_the_generation_header_whatever_the_conversation_ends_on() {
+        for (messages, chat, thinking) in [
+            (
+                vec![user("hi"), assistant("Hello")],
+                "<｜begin▁of▁sentence｜><｜User｜>hi<｜Assistant｜></think>Hello<｜end▁of▁sentence｜><｜Assistant｜></think>",
+                format!("{EFFORT_PREFIX}<｜User｜>hi<｜Assistant｜><think></think>Hello<｜end▁of▁sentence｜><｜Assistant｜><think>"),
+            ),
+            (
+                vec![system("S")],
+                "<｜begin▁of▁sentence｜><｜System｜>S<｜Assistant｜></think>",
+                format!("{EFFORT_PREFIX}S<｜Assistant｜><think>"),
+            ),
+            (
+                vec![],
+                "<｜begin▁of▁sentence｜><｜Assistant｜></think>",
+                "<｜begin▁of▁sentence｜><｜Assistant｜><think>".to_string(),
+            ),
+        ] {
+            let out = encode_messages(&messages, ThinkingMode::Chat, &params(None)).unwrap();
+            assert_eq!(out, chat, "chat mode, {messages:?}");
+            let out = encode_messages(&messages, ThinkingMode::Thinking, &params(None)).unwrap();
+            assert_eq!(out, thinking, "thinking mode, {messages:?}");
+        }
+    }
+
+    /// The script's ending stays where the caller asks for no generation
+    /// prompt, where the final assistant message is continued, and on a
+    /// task's path, whose token opens the task output in place of a header.
+    /// The assistant headers inside the conversation are the API's whatever
+    /// the caller asks.
+    #[test]
+    fn the_scripts_ending_stays_without_the_generation_prompt_for_a_continuation_and_a_task() {
+        let continued =
+            |text: &str| json!({ "role": "assistant", "content": text, "wo_eos": true });
+        let task =
+            |text: &str, task: &str| json!({ "role": "user", "content": text, "task": task });
+        for (messages, add_generation_prompt, expected) in [
+            (
+                vec![user("q"), assistant("a")],
+                false,
+                "<｜User｜>q<｜Assistant｜></think>a<｜end▁of▁sentence｜>",
+            ),
+            (vec![system("S")], false, "<｜System｜>S"),
+            (vec![], false, ""),
+            (vec![user("q")], false, "<｜User｜>q<｜Assistant｜></think>"),
+            (
+                vec![system("S"), assistant("A")],
+                false,
+                "<｜System｜>S<｜Assistant｜></think>A<｜end▁of▁sentence｜>",
+            ),
+            (
+                vec![system("S"), continued("A")],
+                true,
+                "<｜System｜>S<｜Assistant｜></think>A",
+            ),
+            (vec![continued("A")], true, "<｜Assistant｜></think>A"),
+            (
+                vec![task("q", "query"), assistant("out")],
+                true,
+                "<｜User｜>q<｜query｜>out<｜end▁of▁sentence｜>",
+            ),
+            (
+                vec![task("q", "action"), assistant("out")],
+                true,
+                "<｜User｜>q<｜Assistant｜></think><｜action｜>out<｜end▁of▁sentence｜>",
+            ),
+            (vec![task("q", "query")], true, "<｜User｜>q<｜query｜>"),
+        ] {
+            let out = encode_asking(
+                &messages,
+                ThinkingMode::Chat,
+                params(None),
+                add_generation_prompt,
+            );
+            assert_eq!(
+                out,
+                format!("<｜begin▁of▁sentence｜>{expected}"),
+                "{messages:?}"
+            );
+        }
+    }
+
+    /// [`render_messages`]'s marked render of `messages` and how it says it
+    /// ended the prompt, checked against each other: the assistant header
+    /// ends the render where the ending says so (the action task's token
+    /// after it for an action task), the final message's text where it says
+    /// the message is left open (which an empty message's text cannot show:
+    /// the test pins those endings exactly), that message's task token where
+    /// it says a task's token, and no header where it says nothing.
+    fn rendered_ending(
+        messages: &[Value],
+        thinking_mode: ThinkingMode,
+        add_generation_prompt: bool,
+    ) -> (String, Ending) {
+        let (marked, ending) = render_messages(
+            messages.to_vec(),
+            None,
+            None,
+            thinking_mode,
+            &params(None),
+            add_generation_prompt,
+        )
+        .map(|(marked, ending)| (marked.to_owned(), ending))
+        .unwrap();
+        let last = messages.last();
+        let agrees = match ending {
+            Ending::AssistantHeader => ends_with_generation_header(&marked),
+            Ending::LeftOpen => {
+                marked.ends_with(last.map_or("", |last| text(last, "content")))
+                    && !marked.ends_with(EOS)
+            }
+            Ending::TaskToken => last
+                .and_then(|last| task_sp_token(text(last, "task")))
+                .is_some_and(|token| marked.ends_with(token)),
+            Ending::Nothing => !ends_with_generation_header(&marked),
+        };
+        assert!(agrees, "{ending:?} for {marked:?}");
+        (marked, ending)
+    }
+
+    /// [`render_messages`] reports the ending it wrote: the assistant header
+    /// after a final user turn whatever the caller asks, and after a final
+    /// assistant message, a lone system message or no message when it asks
+    /// for the generation prompt, else nothing after them; the final
+    /// assistant message left open under `wo_eos`, as the wrapper sets it for
+    /// `continue_final_message` and as a message carries it itself (here
+    /// under a key spelled with marks, read as the encoder reads it), an
+    /// empty one included, whose render ends exactly where the message
+    /// opens; a task's token after a message that names a task, the action
+    /// task's behind the header, whatever `wo_eos` says; a task output left
+    /// open under `wo_eos`, else closed with nothing after it; and nothing
+    /// after a latest reminder.
+    #[test]
+    fn render_messages_reports_the_ending_it_wrote() {
+        use Ending::{AssistantHeader, LeftOpen, Nothing, TaskToken};
+        let continued =
+            |text: &str| json!({ "role": "assistant", "content": text, "wo_eos": true });
+        let task =
+            |text: &str, task: &str| json!({ "role": "user", "content": text, "task": task });
+        let open_naming = |name: &str| {
+            let mut message = continued("A");
+            message["task"] = json!(name);
+            message
+        };
+        let open_under_marks =
+            json!({ "role": "assistant", "content": "Sure,", "wo\u{FDD0}_eos": true });
+        let reminder = json!({ "role": "latest_reminder", "content": "r" });
+        for (messages, add_generation_prompt, expected) in [
+            (vec![user("q")], true, AssistantHeader),
+            (vec![user("q")], false, AssistantHeader),
+            (vec![user("q"), assistant("a")], true, AssistantHeader),
+            (vec![user("q"), assistant("a")], false, Nothing),
+            (vec![system("S")], true, AssistantHeader),
+            (vec![system("S")], false, Nothing),
+            (vec![], true, AssistantHeader),
+            (vec![], false, Nothing),
+            (vec![user("q"), continued("Sure,")], true, LeftOpen),
+            (vec![user("q"), continued("Sure,")], false, LeftOpen),
+            (vec![user("q"), open_under_marks], true, LeftOpen),
+            (vec![task("q", "query")], true, TaskToken),
+            (vec![task("q", "query")], false, TaskToken),
+            (vec![user("q"), open_naming("query")], true, TaskToken),
+            (vec![task("q", "action")], false, AssistantHeader),
+            (
+                vec![user("q"), open_naming("action")],
+                true,
+                AssistantHeader,
+            ),
+            (vec![task("q", "action"), continued("out")], true, LeftOpen),
+            (vec![task("q", "query"), assistant("out")], true, Nothing),
+            (vec![user("q"), reminder], true, Nothing),
+        ] {
+            for thinking_mode in [ThinkingMode::Thinking, ThinkingMode::Chat] {
+                let (_, ending) = rendered_ending(&messages, thinking_mode, add_generation_prompt);
+                assert_eq!(
+                    ending, expected,
+                    "{messages:?}, {thinking_mode:?}, add_generation_prompt \
+                     {add_generation_prompt}"
+                );
+            }
+        }
+        // An empty continuation leaves no text of its own at the end of the
+        // render, so the render's exact ending is pinned, marks included: the
+        // assistant header that opens the message (the user turn's transition
+        // writes it, or the message itself after a system message that opens
+        // the conversation) with the think token of the mode, which the empty
+        // reasoning's think-end token follows in thinking mode; or the query
+        // task's token that opens a task output.
+        let thinking_header = format!("{ASSISTANT}{THINKING_START}{THINKING_END}");
+        let chat_header = format!("{ASSISTANT}{THINKING_END}");
+        let query = task_sp_token("query").unwrap();
+        for (messages, thinking, chat) in [
+            (
+                vec![user("q"), continued("")],
+                thinking_header.as_str(),
+                chat_header.as_str(),
+            ),
+            (
+                vec![system("S"), continued("")],
+                thinking_header.as_str(),
+                chat_header.as_str(),
+            ),
+            (vec![task("q", "query"), continued("")], query, query),
+        ] {
+            for (thinking_mode, suffix) in [
+                (ThinkingMode::Thinking, thinking),
+                (ThinkingMode::Chat, chat),
+            ] {
+                let (marked, ending) = rendered_ending(&messages, thinking_mode, true);
+                let case = format!("{messages:?}, {thinking_mode:?}: {marked:?}");
+                assert_eq!(ending, LeftOpen, "{case}");
+                assert!(marked.ends_with(suffix), "{case}");
+            }
+        }
+    }
+
     fn developer(text: &str) -> Value {
         json!({ "role": "developer", "content": text })
     }
@@ -1293,13 +1785,36 @@ mod tests {
         assert_eq!(out, "<｜begin▁of▁sentence｜><｜User｜>DEV<｜User｜>q1<｜Assistant｜></think>a1<｜end▁of▁sentence｜><｜User｜>q2<｜Assistant｜></think>");
     }
 
+    /// The thinking-drop removes a developer message that comes before the
+    /// last user turn, which can leave two assistant messages adjacent: the
+    /// second then opens with its own header, `</think>` before the reasoning
+    /// it does not render, as DeepSeek's API opens every assistant message
+    /// (the API reads the developer message as a system message and keeps
+    /// it). In chat mode the developer message stays, a user turn whose
+    /// transition writes the header.
+    #[test]
+    fn an_assistant_message_the_thinking_drop_leaves_after_another_opens_with_its_own_header() {
+        let msgs = [
+            user("u"),
+            assistant("A"),
+            developer("D"),
+            assistant("B"),
+            user("q"),
+        ];
+        let out = encode_messages(&msgs, ThinkingMode::Thinking, &params(None)).unwrap();
+        assert_eq!(out, format!("{EFFORT_PREFIX}<｜User｜>u<｜Assistant｜></think>A<｜end▁of▁sentence｜><｜Assistant｜></think>B<｜end▁of▁sentence｜><｜User｜>q<｜Assistant｜><think>"));
+        let out = encode_messages(&msgs, ThinkingMode::Chat, &params(None)).unwrap();
+        assert_eq!(out, "<｜begin▁of▁sentence｜><｜User｜>u<｜Assistant｜></think>A<｜end▁of▁sentence｜><｜User｜>D<｜Assistant｜></think>B<｜end▁of▁sentence｜><｜User｜>q<｜Assistant｜></think>");
+    }
+
     /// A developer message that ends the conversation is the last user-like
     /// turn: kept in both modes, the assistant header and the thinking token
     /// after it. Before a system message that ends the conversation it goes
     /// with the thinking-drop (that system message is the last user-like turn
-    /// here) and the first system message left opens no turn; in chat mode it
-    /// stays a user turn and the mid-conversation system message, with its own
-    /// system token, opens the turn.
+    /// here) and the system message left opens the conversation, so the
+    /// generation header follows it as it follows any lone system message;
+    /// in chat mode it stays a user turn and the mid-conversation system
+    /// message, with its own system token, opens the turn.
     #[test]
     fn a_trailing_developer_message_is_the_last_user_turn() {
         let msgs = [user("Colour of the sky?"), developer("Answer in one word.")];
@@ -1317,7 +1832,7 @@ mod tests {
             &params(None),
         )
         .unwrap();
-        assert_eq!(out, "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nAnswer in French.");
+        assert_eq!(out, "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nAnswer in French.<｜Assistant｜><think>");
         let out =
             encode_messages(&developer_then_system, ThinkingMode::Chat, &params(None)).unwrap();
         assert_eq!(out, "<｜begin▁of▁sentence｜><｜User｜>Be terse.<｜System｜>Answer in French.<｜Assistant｜></think>");
@@ -1396,7 +1911,14 @@ mod tests {
     /// Acceptance oracle: every prompt recorded from the reference encoder,
     /// under the effort table of the revision that recorded it (the file's
     /// `revision` for the cases without an `encoder_revision` of their own,
-    /// its `current_revision` for the others).
+    /// its `current_revision` for the others). The recordings are the
+    /// checkpoint script's, so they render with its ending (`render_messages`
+    /// with `add_generation_prompt: false`). `encode_messages`, which always
+    /// asks for the generation prompt, ends each case that closes on an
+    /// assistant message (neither continued nor a task output) with the
+    /// header DeepSeek's API writes there, and every other case as recorded.
+    /// No recorded case holds an assistant message that the script leaves
+    /// without a header.
     #[test]
     fn render_fixtures_match_recorded_text() {
         const FIXTURES: &str =
@@ -1418,6 +1940,7 @@ mod tests {
             "the fixture pins two revisions"
         );
 
+        let mut headers_written = 0;
         for case in cases {
             let name = case["name"].as_str().unwrap();
             let effort_table = match case.get("encoder_revision").and_then(Value::as_str) {
@@ -1470,7 +1993,7 @@ mod tests {
                 effort_table,
             };
 
-            let out = encode_messages(&messages, thinking_mode, &encode_params).unwrap();
+            let out = encode_asking(&messages, thinking_mode, encode_params, false);
             let expected = case["text"].as_str().unwrap();
             assert_eq!(
                 out,
@@ -1478,7 +2001,30 @@ mod tests {
                 "case {name}\n{}",
                 diff_excerpt(expected, &out)
             );
+
+            let (last, earlier) = messages.split_last().unwrap();
+            let task_output = earlier.last().is_some_and(|m| m.get("task").is_some());
+            let closes_on_an_assistant = last["role"] == "assistant"
+                && !case["continue_final_message"].as_bool().unwrap_or(false)
+                && !task_output;
+            let header = match (closes_on_an_assistant, thinking_mode) {
+                (false, _) => "",
+                (true, ThinkingMode::Thinking) => "<｜Assistant｜><think>",
+                (true, ThinkingMode::Chat) => "<｜Assistant｜></think>",
+            };
+            headers_written += usize::from(closes_on_an_assistant);
+            let out = encode_messages(&messages, thinking_mode, &encode_params).unwrap();
+            assert_eq!(
+                out,
+                format!("{expected}{header}"),
+                "case {name}: asked for the generation prompt"
+            );
         }
+        assert_eq!(
+            headers_written, 4,
+            "the recorded cases that close on an assistant message: hf_1, hf_2, hf_3 and \
+             thinking_trailing_assistant"
+        );
     }
 
     /// Unified-diff-style excerpt around the first diverging character.
@@ -1706,9 +2252,16 @@ mod tests {
     }
 
     fn render(messages: Vec<Value>, tools: Option<&[Value]>) -> String {
-        render_messages(messages, tools, None, ThinkingMode::Chat, &params(None))
-            .unwrap()
-            .to_owned()
+        render_messages(
+            messages,
+            tools,
+            None,
+            ThinkingMode::Chat,
+            &params(None),
+            true,
+        )
+        .map(|(marked, _)| marked.to_owned())
+        .unwrap()
     }
 
     fn weather_tools() -> Vec<Value> {

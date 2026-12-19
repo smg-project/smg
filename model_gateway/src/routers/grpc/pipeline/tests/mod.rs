@@ -3090,6 +3090,10 @@ async fn v41_run_chat_on(
 /// for a recorded multi-turn chat-mode case, and a `continue_final_message`
 /// request keeps its trailing assistant message and renders it the
 /// reference way (no EOS, no generation header) instead of as a prefix.
+/// The recorded case closes on an assistant message, after which the
+/// reference writes no generation header and DeepSeek's API writes one: a
+/// request that asks for no generation prompt gets the reference's ids, and
+/// one that leaves the flag out gets them with the header's two ids after.
 /// The thinking-mode case is the one recorded at the checkpoint's current
 /// revision: the tokenizer directory here carries no encoder, so the
 /// renderer writes that revision's effort budget.
@@ -3101,28 +3105,43 @@ async fn deepseek_v41_prompt_ids_match_the_reference_through_the_pipeline() {
     };
 
     let (case, expected) = v41_fixture("hf_2");
-    let (status, body, ids, _) = v41_run_chat(
-        &dir,
-        serde_json::json!({
+    let tokenizer = HuggingFaceTokenizer::from_file(
+        dir.join("tokenizer.json")
+            .to_str()
+            .expect("utf-8 tokenizer path"),
+    )
+    .expect("load the DeepSeek-V4.1 tokenizer");
+    let header: Vec<u32> = ["<｜Assistant｜>", "</think>"]
+        .iter()
+        .map(|token| tokenizer.token_to_id(token).expect("a control token"))
+        .collect();
+    for (add_generation_prompt, expected) in [
+        (Some(false), expected.clone()),
+        (None, [expected, header].concat()),
+    ] {
+        let mut request = serde_json::json!({
             "model": MODEL,
             "messages": case["messages"],
             "chat_template_kwargs": {"thinking": false, "drop_thinking": true},
             "max_tokens": 1,
-        }),
-        false,
-    )
-    .await;
-    assert_eq!(
-        status,
-        http::StatusCode::OK,
-        "{}",
-        String::from_utf8_lossy(&body)
-    );
-    assert_eq!(
-        ids,
-        vec![expected],
-        "hf_2: prompt ids differ from the reference"
-    );
+        });
+        if let Some(add_generation_prompt) = add_generation_prompt {
+            request["add_generation_prompt"] = serde_json::json!(add_generation_prompt);
+        }
+        let (status, body, ids, _) = v41_run_chat(&dir, request, false).await;
+        assert_eq!(
+            status,
+            http::StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(
+            ids,
+            vec![expected],
+            "hf_2, add_generation_prompt {add_generation_prompt:?}: prompt ids differ from \
+             the reference"
+        );
+    }
 
     let (case, expected) = v41_fixture("continue_final_message_current");
     let (status, body, ids, _) = v41_run_chat(
