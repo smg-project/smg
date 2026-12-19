@@ -185,6 +185,73 @@ fn tenants_take_turns_under_tenant_fair_alone() {
     }
 }
 
+/// Under `tenant-fair` a ticket that waits again goes first when room opens,
+/// whether or not tickets were filed behind it while its turn was out, and
+/// those tickets take their turns behind it.
+#[tokio::test]
+async fn a_ticket_that_waits_again_under_tenant_fair_goes_ahead_of_the_tenants_turns() {
+    let ids = [7_u32; 100];
+    for behind in [true, false] {
+        let engine = ordered(Some("tenant-fair"));
+        let members = PublishedList::new(pool(2));
+        let place = |priority: i32, tenant: Option<&'static str>, ticket: Option<Ticket>| {
+            let prompt = Prompt {
+                tokens: Some(&ids),
+                ..Prompt::NONE
+            };
+            let lists = WorkerLists::Single(members.lent());
+            engine.place(&PlaceRequest {
+                prompt,
+                tenant,
+                ..request(priority, 0, ticket, lists)
+            })
+        };
+        let waits = |answer: Result<_, Unplaced>| match answer.map(|_| ()) {
+            Err(Unplaced::Held(ticket)) => ticket,
+            other => panic!("no worker has room for it: {other:?}"),
+        };
+        let turned = |ticket: Ticket| engine.tickets.turned_for(ticket.id, MODEL, 1);
+        // Each worker takes one request of its whole limit.
+        let stays = place(-100, None, None).expect("room");
+        let ends = place(-100, None, None).expect("room");
+        let first = waits(place(-100, Some("a"), None));
+        drop(ends);
+        engine.sweep(Instant::now());
+        assert_eq!(engine.turn(first).await, Turn::Now);
+        let filed = behind.then(|| {
+            let own = waits(place(-100, Some("a"), None));
+            (own, waits(place(-100, Some("b"), None)))
+        });
+
+        // A send of a band that is not held takes the worker that had room.
+        let mut sent = place(0, None, None).expect("no admission holds its band");
+        sent.sent(Side::Single);
+        let again = waits(place(-100, Some("a"), Some(first)));
+        assert_eq!(again.id, first.id, "{behind}: its own ticket");
+
+        drop(stays);
+        engine.sweep(Instant::now());
+        assert_eq!(engine.turn(again).await, Turn::Now, "{behind}");
+        let placed = place(-100, Some("a"), Some(again)).expect("its turn came");
+        if let Some((own, other)) = filed {
+            assert!(!turned(own) && !turned(other), "one worker had room");
+            // The tickets filed behind it take the room after it, one at a time.
+            drop(placed);
+            engine.sweep(Instant::now());
+            let (next, tenant, last) = if turned(own) {
+                (own, "a", other)
+            } else {
+                (other, "b", own)
+            };
+            assert!(turned(next) && !turned(last), "one turn for the one worker");
+            drop(place(-100, Some(tenant), Some(next)).expect("its turn came"));
+            engine.sweep(Instant::now());
+            assert!(turned(last), "no ticket is left behind");
+        }
+        drop(sent);
+    }
+}
+
 #[test]
 fn the_next_release_can_make_a_ticket_fit_without_crossing_another_mark() {
     let ids = [7_u32; 100];

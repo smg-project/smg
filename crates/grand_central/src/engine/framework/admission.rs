@@ -486,6 +486,9 @@ struct PoolRoom {
     /// Workers with room per level. Signed because a mark may land before the preceding
     /// clear, briefly giving -1 instead of wrapping to a large positive count.
     free: [AtomicI32; BandEntries::LEVELS],
+    /// Workers per level that only a missing report keeps out of [`Self::free`]: a limit that
+    /// reads a report refuses them alone, and the overload veto leaves them to a pick.
+    unreported: [AtomicI32; BandEntries::LEVELS],
     /// A waiting ticket reserves room from its turn until pick or cancellation. Arrivals
     /// reserve none. Room requires more free workers at the band's level than turns out.
     turns_out: AtomicU32,

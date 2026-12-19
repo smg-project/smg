@@ -374,10 +374,10 @@ impl Order {
         by_size.joins(key.0 .0, part, key.1);
     }
 
-    /// Whether a ticket of its band stands behind the ticket of `key`.
-    pub(super) fn any_behind(&self, key: &Key) -> bool {
+    /// The ticket of its band that stands just behind the ticket of `key`: one search.
+    pub(super) fn behind_of(&self, key: &Key) -> Option<&Key> {
         let behind = (Bound::Excluded(*key), Bound::Included((key.0, u64::MAX)));
-        self.arrivals.range(behind).next().is_some()
+        self.arrivals.range(behind).next()
     }
 
     /// The ticket of its band that stands just ahead of the ticket of

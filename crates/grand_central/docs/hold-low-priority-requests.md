@@ -101,6 +101,9 @@ Each model's held requests then get their turns in order, one for each worker wi
 A queue can change that order: [Which requests it holds](#which-requests-it-holds) says how.
 A `load.` figure still counts work that ended: that capacity comes back all at once, at the worker's next report.
 
+A request whose turn came is checked once more when its gateway asks again.
+If its workers filled meanwhile, it waits on at its place in the queue, and its longest wait runs on.
+
 Under this spec a client can lower a batch request to band -100 with `x-smg-priority: bulk`.
 
 Suppose two workers report 3 and 4 queued requests and each has a limit of 4.
