@@ -1998,6 +1998,8 @@ struct Kept {
     last_cursor: LoadCursor,
     known: Vec<Known>,
     workers: FxHashMap<Key, Held>,
+    /// Holds each key of `workers` once, under the address that its registration gave. An
+    /// entry moves or leaves with its key's binding and is found by key, not by asking a worker.
     by_url: FxHashMap<Box<str>, FxHashSet<Key>>,
     expiries: BTreeSet<(u64, Key)>,
     share_changed: bool,
@@ -2037,15 +2039,6 @@ fn index_url(by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>, url: &str, key: K
     }
 }
 
-fn unindex_url(by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>, url: &str, key: Key) {
-    if let Some(keys) = by_url.get_mut(url) {
-        keys.remove(&key);
-        if keys.is_empty() {
-            by_url.remove(url);
-        }
-    }
-}
-
 fn rebind_held(
     held: &mut Held,
     worker: &Arc<dyn Worker>,
@@ -2057,13 +2050,13 @@ fn rebind_held(
 ) -> Option<Option<Arc<WorkerRuntime>>> {
     let old_valid = held.valid_through;
     let new_url = url_of(&**worker);
-    // The index says whether the key moves: only then is the outgoing registration asked.
     let stays = by_url.get(new_url).is_some_and(|keys| keys.contains(&key));
-    let outgoing = (!stays).then(|| Arc::clone(&held.worker));
-    let old_url = outgoing.as_deref().map(url_of);
     let runtime = held.stand_as(worker, key, wake, also_reads_in_flight);
-    if let Some(old_url) = old_url {
-        unindex_url(by_url, old_url, key);
+    if !stays {
+        by_url.retain(|_, keys| {
+            keys.remove(&key);
+            !keys.is_empty()
+        });
         index_url(by_url, new_url, key);
     }
     held.valid_through = 0;
@@ -2903,13 +2896,15 @@ impl Admitted {
                     }
                 }
             }
+            let bound = workers.len();
             workers.retain(|_, held| held.in_a_pool());
-            if is_sweep {
-                // A key is indexed where it registered: no held worker is asked its URL again.
+            if workers.len() != bound {
                 by_url.retain(|_, keys| {
                     keys.retain(|key| workers.contains_key(key));
                     !keys.is_empty()
                 });
+            }
+            if is_sweep {
                 expiries
                     .retain(|&(at, key)| workers.get(&key).is_some_and(|h| h.valid_through == at));
             }

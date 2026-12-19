@@ -644,32 +644,38 @@ fn a_sweep_asks_no_held_worker_its_url() {
 }
 
 #[test]
-fn a_rebind_at_one_address_asks_the_outgoing_registration_nothing() {
-    let two = two_limits();
+fn a_rebind_asks_the_outgoing_registration_nothing() {
     let url = "http://worker-outgoing:8000";
-    let standing = ready_worker(url, "model-a");
-    let id = worker_id(&*standing);
-    // The standing registration's list stays: a whole pass restores the key to it.
-    let _standing = two.staffed(&two.plain, id, &standing);
-    let reads = Arc::new(AtomicUsize::new(0));
-    let outgoing = counting_url_reads(ready_worker(url, "model-a"), Arc::clone(&reads));
-    drop(two.staffed(&two.plain, id, &outgoing));
-    let asked = reads.load(Relaxed);
+    for left in [url, "http://worker-outgoing-elsewhere:8000"] {
+        let two = two_limits();
+        let standing = ready_worker(url, "model-a");
+        let id = worker_id(&*standing);
+        // The standing registration's list stays: a whole pass restores the key to it.
+        let _standing = two.staffed(&two.plain, id, &standing);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let outgoing = counting_url_reads(ready_worker(left, "model-a"), Arc::clone(&reads));
+        drop(two.staffed(&two.plain, id, &outgoing));
+        let asked = reads.load(Relaxed);
 
-    // An outgoing registration whose `url()` panics must not keep the key: nothing calls it.
-    let later = two.now + Duration::from_secs(1);
-    assert_eq!(two.admitted.swept(&two.clock, later), 0);
-    assert_eq!(
-        reads.load(Relaxed) - asked,
-        0,
-        "a registration that is replaced at its address must not be asked its URL"
-    );
-    let kept = two.admitted.kept.lock();
-    let held = kept.workers.get(&(id, 0)).expect("held survives");
-    assert!(
-        held.holds(&standing),
-        "the sweep restores the standing registration"
-    );
+        // An outgoing registration whose `url()` panics must not keep the key: nothing calls it.
+        let later = two.now + Duration::from_secs(1);
+        assert_eq!(two.admitted.swept(&two.clock, later), 0);
+        assert_eq!(
+            reads.load(Relaxed) - asked,
+            0,
+            "{left}: a registration that is replaced must not be asked its URL"
+        );
+        let kept = two.admitted.kept.lock();
+        let held = kept.workers.get(&(id, 0)).expect("held survives");
+        assert!(
+            held.holds(&standing),
+            "{left}: the sweep restores the standing registration"
+        );
+        let indexed: Vec<&str> = kept.by_url.keys().map(|url| &**url).collect();
+        assert_eq!(indexed, [url], "{left}: the key is indexed where it stands");
+        drop(kept);
+        assert!(super::index_matches_bindings(&two.admitted));
+    }
 }
 
 #[test]
@@ -717,11 +723,11 @@ fn read_panic_in_rebind_keeps_live_membership_and_url_index() {
     assert_eq!(overloaded(), Some(false));
 
     let new = ready_worker(new_url, "model-a");
-    for read in ["the first url", "the second url", "runtime_state"] {
-        match read {
-            "the first url" => at_the_url(move || panic!("{read}")),
-            "the second url" => at_the_url(move || at_the_url(move || panic!("{read}"))),
-            _ => at_the_runtime_state(move || panic!("{read}")),
+    for read in ["url", "runtime_state"] {
+        if read == "url" {
+            at_the_url(move || panic!("{read}"));
+        } else {
+            at_the_runtime_state(move || panic!("{read}"));
         }
         two.staffed_unwinds(&two.sized, id, &new, read);
         {
@@ -748,12 +754,21 @@ fn read_panic_in_rebind_keeps_live_membership_and_url_index() {
             "{read}: the published verdict must stay"
         );
     }
-    // With no read that panics, the key moves and the index follows it.
+    // With no read that panics, the key moves and the index follows it. Another key at the
+    // old address keeps its entry.
+    let neighbor = (worker_id(&*new), 0);
+    let _neighbor = two.staffed(&two.plain, neighbor.0, &old);
     let _moved = two.staffed(&two.sized, id, &new);
     let kept = two.admitted.kept.lock();
-    assert!(
-        !kept.by_url.contains_key(old_url) && kept.by_url.contains_key(new_url),
-        "a rebind to another address must move the key's index entry"
+    let at = |url| {
+        kept.by_url
+            .get(url)
+            .map(|keys| Vec::from_iter(keys.iter().copied()))
+    };
+    assert_eq!(
+        (at(old_url), at(new_url)),
+        (Some(vec![neighbor]), Some(vec![key])),
+        "a rebind to another address must move the key's index entry, and no other key's"
     );
 }
 

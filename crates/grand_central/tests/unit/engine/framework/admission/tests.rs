@@ -2410,6 +2410,16 @@ async fn a_worker_restored_by_a_sweep_reads_its_report_at_the_next_unrelated_pub
     );
 }
 
+/// Whether the URL index holds every bound key once, and no other key.
+fn index_matches_bindings(admitted: &Admitted) -> bool {
+    let kept = admitted.kept.lock();
+    let mut indexed: Vec<_> = kept.by_url.values().flatten().copied().collect();
+    let mut bound: Vec<_> = kept.workers.keys().copied().collect();
+    indexed.sort_unstable();
+    bound.sort_unstable();
+    indexed == bound
+}
+
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn joining_an_empty_or_new_list_does_not_rebuild_existing_workers_url_index() {
     use std::sync::atomic::AtomicUsize;
@@ -2594,7 +2604,7 @@ async fn a_health_flip_mid_restate_leaves_no_membership_stale_across_a_sweep() {
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn dropping_a_pool_before_a_join_defers_index_pruning_to_sweep() {
+async fn dropping_a_pool_before_a_join_prunes_the_index_and_defers_deadlines_to_sweep() {
     use std::sync::atomic::AtomicUsize;
 
     const EXISTING: usize = 16;
@@ -2661,9 +2671,14 @@ async fn dropping_a_pool_before_a_join_defers_index_pruning_to_sweep() {
         empty_reads, 0,
         "joining an empty list after a pool drops must not read departing workers' URLs"
     );
+    assert_eq!(
+        admitted.kept.lock().by_url.len(),
+        0,
+        "the join's pass must drop the index entries of the keys it retires"
+    );
 
-    // Rejoin worker 0 with a later deadline before the sweep; sweep must prune departed entries
-    // and the old deadline while keeping worker 0's current binding and deadline.
+    // Rejoin worker 0 with a later deadline before the sweep; sweep must prune the old
+    // deadline while keeping worker 0's current binding and deadline.
     let t1 = t0 + Duration::from_secs(1);
     monitor.apply_pushed_load(&workers[0], 0, &QueuedSample(1), t1);
     monitor.flush_pushed_for_test();
@@ -2682,13 +2697,14 @@ async fn dropping_a_pool_before_a_join_defers_index_pruning_to_sweep() {
     admitted.swept(&clock, t2);
     {
         let kept = admitted.kept.lock();
-        assert_eq!(kept.by_url.len(), 1, "sweep must prune departed URLs");
+        assert_eq!(kept.by_url.len(), 1, "only the rejoined worker is indexed");
         assert_eq!(
             kept.expiries.len(),
             1,
             "sweep must prune departed and superseded deadlines"
         );
     }
+    assert!(index_matches_bindings(&admitted));
 
     let restates_0 = admitted
         .member_of(&lim_a, 0, (ids_a[0], 0))
@@ -2803,6 +2819,86 @@ async fn dropping_a_pool_before_a_join_defers_index_pruning_to_sweep() {
             .overloaded(Role::Single, (ids_a[0], 0)),
         Some(true)
     );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_key_that_returns_at_another_address_leaves_no_entry_at_the_old_one() {
+    use std::sync::atomic::AtomicUsize;
+
+    const MOVES: usize = 3;
+    let registry = Arc::new(WorkerRegistry::new());
+    let reads = Arc::new(AtomicUsize::new(0));
+    let workers: Vec<Arc<dyn Worker>> = (0..=MOVES)
+        .map(|at| {
+            let worker = ready_worker(&format!("http://moves-{at}:8000"), MODEL);
+            let worker = counting_url_reads(worker, Arc::clone(&reads));
+            assert!(registry.register(Arc::clone(&worker)).is_some());
+            worker
+        })
+        .collect();
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    for worker in &workers {
+        monitor.apply_pushed_load(worker, 0, &QueuedSample(1), t0);
+    }
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+
+    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
+    let mut admitted = Admitted::new(2, max_age);
+    for (at, name) in ["batch-a", "batch-b"].into_iter().enumerate() {
+        let rule = load_limit(&[(QUEUED, 1.0)], 5.0, None);
+        admitted.admit(name, (i32::MIN, -1), vec![rule], COUNT_ONLY, [at]);
+    }
+    let lim_a = admitted.load_limits(0, MODEL).expect("admission a");
+    let lim_b = admitted.load_limits(1, "model-b").expect("admission b");
+    // The program states the id: one key, whatever the address.
+    let ids = [worker_id(&*workers[0])];
+    let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
+    let mut list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&workers[0])]);
+    admitted.staffed(&lim_a, 0, (&list, &ids, None), Some(&s0), &clock, t0);
+    for worker in &workers[1..] {
+        // The key's list drops, another list's join retires the key, and the key returns
+        // at the next address: no sweep runs between.
+        drop(list);
+        admitted.staffed(&lim_b, 0, (&empty, &[], None), None, &clock, t0);
+        list = Arc::from([Arc::clone(worker)]);
+        admitted.staffed(&lim_a, 0, (&list, &ids, None), Some(&s0), &clock, t0);
+    }
+    admitted.reported(&s0, &clock, t0);
+
+    // A publication for the addresses that the key left, before a sweep and after one.
+    let mut seen = Vec::new();
+    for round in 1..=2 {
+        let at = t0 + Duration::from_millis(10 * round);
+        for worker in &workers[..MOVES] {
+            monitor.apply_pushed_load(worker, 0, &QueuedSample(2), at);
+        }
+        monitor.flush_pushed_for_test();
+        reads.store(0, Relaxed);
+        admitted.reported(&monitor.load_snapshot(), &clock, at);
+        seen.push((admitted.kept.lock().by_url.len(), reads.load(Relaxed)));
+        admitted.swept(&clock, at);
+    }
+    assert_eq!(
+        seen,
+        [(1, 0), (1, 0)],
+        "(index entries, worker reads of the publication), before a sweep and after it"
+    );
+    assert!(index_matches_bindings(&admitted));
+
+    // The key's last list drops: the sweep that retires the key drops its entry too.
+    drop(list);
+    admitted.swept(&clock, t0 + Duration::from_secs(1));
+    let kept = admitted.kept.lock();
+    assert!(kept.workers.is_empty() && kept.by_url.is_empty());
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
