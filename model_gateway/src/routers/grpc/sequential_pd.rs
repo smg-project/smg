@@ -862,7 +862,8 @@ pub(crate) async fn execute_sequential_pd(
         guards = Some(held);
     }
     sides.workers = workers;
-    // Moved whole: taken apart where it stands, it stays in this future beside its parts.
+    // Moved whole: a harvest taken apart in place would stay in this future beside its parts, for
+    // the length of every pair's dispatch.
     let PrefillHarvest {
         stream: prefill_stream,
         kv_params,
@@ -934,8 +935,8 @@ pub(crate) async fn execute_sequential_pd(
 /// from `decode_request`, the rest of the request from `again`. Answers `decode_request` as it
 /// came, and the decode the request moved to, as the engine's own call does
 /// ([`WorkerSelectionStage::decode_again`]); a decode owed no call asks nothing and the first
-/// decode stands. Awaited in a box,
-/// so the dispatch's future keeps no room for the request.
+/// decode stands. Awaited in a box, so the dispatch's future (built for every pair) keeps no room
+/// for the request.
 async fn decode_asked_again(
     stage: &WorkerSelectionStage,
     asking: placement::Asking,
@@ -1240,8 +1241,8 @@ async fn sequential_decode_side(
         WorkerMetrics::record_worker_request(decode.as_ref());
     }
     // The relay phase ends at the dispatch: the KV transfer and decode scheduling after it are the
-    // time to first token. Taken before the call, so a worker that holds its response headers
-    // until the first token still lands in the decode phase.
+    // decode side's time to first token. Taken before the call, so a worker that holds its
+    // response headers until the first token still lands in the decode phase.
     let decode_sent = Instant::now();
     // A bound from here (see `liveness::decode_side_bound`, `worker_prefilling_before_decode`;
     // reason on `decode_side_silent`), streaming requests only: a non-streaming side's first item
@@ -2197,7 +2198,7 @@ mod tests {
     }
 
     /// Selection's `multimodal::prefill_returns_media_identity` agrees with the dispatch: yes for
-    /// NIXL and Mooncake with an engine id; no for Mooncake without one, no connector, MoRI-IO.
+    /// NIXL and Mooncake with a mintable engine id; no for other Mooncake, no connector, MoRI-IO.
     #[test]
     fn selection_reads_a_prefills_identity_as_the_dispatch_asks_for_it() {
         use smg_worker::identity::basic::MORIIO_CONNECTOR;

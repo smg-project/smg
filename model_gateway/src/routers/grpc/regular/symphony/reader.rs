@@ -535,7 +535,7 @@ pub(crate) struct Reader {
     span: Span,
     marked: Option<Arc<AtomicBool>>,
     /// The start the output's first bytes decide, until they do ([`Self::decide`]); `None` where
-    /// the assignment knew it, and from the deciding byte on.
+    /// the assignment knew it, and from the deciding byte on: one branch per step.
     undecided: Option<Box<Undecided>>,
 }
 
@@ -625,13 +625,14 @@ impl Reader {
     }
 
     /// Decides a start the output's first bytes decide ([`Undecided`]), by the non-whitespace
-    /// bytes among the first [`DECIDING_BYTES`], wherever the steps cut them. The first picks: any
-    /// byte but the opener starts the reader after the prompt's replay. After the opener the next
-    /// can only refute: one the JSON can write there ([`follows_the_opener`]) starts the reader in
-    /// the call, any other is a thought read after the replay. Bytes that run out on whitespace,
-    /// before the opener or after it, start it in the call. Whitespace is ASCII's, the form feed
-    /// among it, which JSON does not take: no grammar writes it, so none comes where the schema
-    /// holds the output.
+    /// bytes among the first [`DECIDING_BYTES`], wherever the steps cut them. The first such byte
+    /// picks: any byte but the opener starts the reader after the prompt's replay. After the
+    /// opener the next such byte can only refute: one the JSON can write there
+    /// ([`follows_the_opener`]) starts the reader in the call, any other is a thought read after
+    /// the replay. Deciding bytes that run out on
+    /// whitespace, before the opener or after it, start the reader in the call. Whitespace is
+    /// ASCII's, the form feed among it, which JSON does not take: no grammar writes it, so none
+    /// comes where the schema holds the output.
     /// `true`: the start's events and the held ones are in `out` ahead of the step's own, and the
     /// caller reads `delta`. `false`: the delta decides nothing (whitespace alone, or the opener
     /// with nothing after it, short of the deciding bytes), is held with its spans, and the caller

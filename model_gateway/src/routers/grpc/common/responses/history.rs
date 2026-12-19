@@ -212,7 +212,8 @@ fn chat_carried(role: &str, part: &ResponseContentPart) -> bool {
     }
 }
 
-/// `item` without the content parts the chat conversion never carried ([`chat_carried`]).
+/// A message `item` without the content parts the chat conversion never carried
+/// ([`chat_carried`]); any other item is returned as it is.
 fn replayed_parts(mut item: ResponseInputOutputItem) -> ResponseInputOutputItem {
     fn keep_carried(role: &str, parts: &mut Vec<ResponseContentPart>) {
         parts.retain(|part| {
@@ -412,7 +413,7 @@ async fn conversation_items(
         after: None,
     };
     // A listing the store did not answer (or refused) is an error, not a history without the
-    // conversation's context: 503 for a timed-out store, 500 for any other failure.
+    // conversation's context: 503 for a timed-out or unavailable store, 500 for any other failure.
     let mut stored = stores
         .conversation_items
         .list_items(&conv_id, params)
@@ -502,7 +503,8 @@ async fn conversation_items(
 
 /// Replace every `item_reference` input item by the item it points to: an item already in the
 /// list (the chain or the conversation) or an output item of a stored response the caller's
-/// `tenant` may see. An unknown id, or an item of another tenant's response, answers 404.
+/// `tenant` may see. An unknown id, or an item of another tenant's response, answers 404, as the
+/// public API does.
 async fn resolve_item_references(
     storage: &dyn ResponseStorage,
     items: Vec<ResponseInputOutputItem>,

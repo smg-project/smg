@@ -137,9 +137,10 @@ impl UpstreamClass {
         }
     }
 
-    /// Counts a stream `status` ended with, read into a non-streamed answer, against `worker`
-    /// when it is the worker's failure: what [`StreamSource::account`] does for a streamed
-    /// answer, without the event. The client's status and router-error family are the pipeline's.
+    /// Counts a stream `status` ended with, read into a non-streamed answer, against `worker` in
+    /// the worker-error family when it is the worker's failure: what [`StreamSource::account`]
+    /// does for a streamed answer, without the event. The client's status and router-error family
+    /// are the pipeline's.
     pub(crate) fn account_collected_failure(worker: &dyn Worker, status: &tonic::Status) {
         Self::account_stream_failure(
             worker.worker_type().as_metric_label(),

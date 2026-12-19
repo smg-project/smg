@@ -12,10 +12,9 @@ use crate::{
 /// how much of it hit the KV cache), so `prompt` and `cached` take the max over the choices:
 /// summing would charge the prompt once per choice. Each choice is its own generation, so
 /// `completion`, `reasoning` and the accepted counts sum; drafted counts sum only if all choices
-/// supply consistent positive proposals (otherwise unavailable). Every path that aggregates the
-/// engine's frames itself builds its usage from these counters, so a request's streamed and
-/// non-streamed answers carry the same usage object. Completion's batched usage applies this per
-/// prompt and sums across prompts.
+/// supply consistent positive proposals (otherwise unavailable). Completion's batched usage
+/// applies this per prompt and sums across prompts. Every path that aggregates the engine's frames
+/// itself builds its usage from these counters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TokenCounts {
     pub prompt: u32,

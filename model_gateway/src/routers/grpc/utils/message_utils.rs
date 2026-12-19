@@ -202,8 +202,9 @@ fn process_messages_prompt(
         transformed_messages.insert(0, json!({"role": "system", "content": system_text}));
     }
 
-    // For a renderer that writes no turn for a system message past the leading run: the later
-    // ones in `messages[]` become user turns (`system_messages_after_the_first_as_user_turns`).
+    // For a renderer that writes no turn for a system message past the leading run (the top-level
+    // system prompt and any system messages that open `messages[]`), the later ones become user
+    // turns at their positions (`system_messages_after_the_first_as_user_turns`).
     if capabilities.leading_system_only {
         system_messages_after_the_first_as_user_turns(&mut transformed_messages);
     }

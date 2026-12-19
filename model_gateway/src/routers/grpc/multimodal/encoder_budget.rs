@@ -10,10 +10,10 @@
 //! uses (nothing is counted twice), in the budget's units. An image is held to the budget twice: on
 //! the count its header's size alone gives, before any of its batch is decoded or any tensor
 //! built (a family whose crops grow with the plan writes hundreds of megabytes for an item the
-//! engine never places), and on the count its preprocessing produced; a video or audio item on
-//! the produced count alone. The worker-side pipeline takes the budget from its launcher; the
-//! gateway's own placement takes the smallest its model's workers advertise, as for the item
-//! limits ([`super::item_limits`]).
+//! engine never places), and on the count its preprocessing produced; a video or audio item, whose
+//! count comes from the sampled frames or the decoded length, on the produced count alone. The
+//! worker-side pipeline takes the budget from its launcher; the gateway's own placement takes the
+//! smallest its model's workers advertise, as for the item limits ([`super::item_limits`]).
 
 use std::{fmt, sync::Arc};
 

@@ -1060,8 +1060,8 @@ impl WatchedStream {
 
 /// A disaggregated request's decode side. Its engine reports the KV it loaded from the prefill side
 /// as cached, so every chunk and complete is restamped with the prefill side's prefix-cache hit.
-/// Its tracking sits inside this wrapper (every route puts the wrapper on last), so a
-/// [`PrefillTicket`] reads the engine's own `cached_tokens`, not the restamped value.
+/// Its tracking sits inside this wrapper (every route puts the wrapper on last) and books no
+/// prefill (`ProtoStream::tracked_decode_side`).
 pub struct DecodeStream {
     inner: ProtoStream,
     prefill: PrefillCachedTokens,

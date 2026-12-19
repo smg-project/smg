@@ -829,9 +829,10 @@ pub(crate) fn resolve_mm_processing_for(
 
 /// Post-selection check: every worker the references can reach must accept them, and every URL
 /// scheme in the plan must be one every such worker that advertised schemes fetches. Those
-/// workers are the encode assignments if any, else the prefill and the decode; the decode worker
-/// processes the references whenever the identity relay does not apply (as with n>1), but not
-/// when `refs_stripped_decode` and it is a vLLM language-model-only one: that side is served the
+/// workers are a `Single` selection's worker, else the encode assignments if any, else the
+/// prefill and the decode; the decode worker processes the references whenever the identity
+/// relay does not apply (as with n>1), but not when `refs_stripped_decode` and it is a vLLM
+/// language-model-only one on NIXL ([`worker_takes_stripped_refs_side`]): that side is served the
 /// prefill's media identity (text and content hashes), so no reference reaches it. A plan pinned
 /// to the gateway's own pipeline (`pin`, see [`media_refs_pipeline_pin`]) needs every worker on
 /// it, and a worker on it takes no audio. A plan that forwards per-item hints needs every worker
