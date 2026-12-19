@@ -12,7 +12,7 @@ use tokio::{
     sync::{oneshot, Semaphore},
     task::coop::cooperative,
 };
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use super::{
     port::{BatchFacts, BatchOutcome, KvEventSink, ResyncReason, SnapshotChunk},
@@ -181,6 +181,8 @@ enum Round {
     Shutdown,
     /// The backend serves no KV events: end the task and say so.
     Unsupported,
+    /// The backend's KV relay failed: fall back to loads until reconnect.
+    RelayFailed,
 }
 
 /// How a subscribe call under its deadline came out.
@@ -208,12 +210,12 @@ enum Drained {
 /// The reconnect backoff: the delay the next wait sleeps, doubled after each
 /// wait up to the cap, and back at the initial delay once a stream delivered
 /// a batch or the worker asked for a fresh start.
-struct Backoff {
+pub(super) struct Backoff {
     delay_ms: u64,
 }
 
 impl Backoff {
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             delay_ms: INITIAL_RECONNECT_DELAY_MS,
         }
@@ -387,18 +389,20 @@ impl Rounds {
     /// With a `feed` (an events subscription: the sink and its id for the
     /// worker) it says to the sink what the stream brings and, on exit, that
     /// the worker left; without one it streams the worker's load records
-    /// alone. Exits when `shutdown_rx` fires or the backend returns
-    /// `Unimplemented`. A panic inside a round is an exit too: the sink
-    /// hears that the worker left, then the panic goes on to the task that
-    /// runs the loop. This is the one place that ends the task.
+    /// alone. Returns `true` when a failed-relay fallback disconnected and the
+    /// caller should reopen events. A panic inside a round is an exit too: the
+    /// sink hears that the worker left, then the panic goes on to the task that
+    /// runs the loop.
     pub(super) async fn subscription_loop<S>(
         worker: Arc<dyn Worker>,
         worker_url: String,
         feed: Option<KvEventFeed<S>>,
         model_id: String,
-        mut shutdown_rx: oneshot::Receiver<()>,
+        shutdown_rx: &mut oneshot::Receiver<()>,
         load_sink: Option<Weak<dyn PushedLoadSink>>,
-    ) where
+        backoff: &mut Backoff,
+    ) -> bool
+    where
         S: KvEventSink<Batch = KvEventBatch> + 'static,
     {
         let role = match &feed {
@@ -424,51 +428,153 @@ impl Rounds {
         // A panic inside a round is held until the sink has heard that the
         // worker left: its blocks do not stay in the sink behind a task that
         // feeds it no more.
-        let ended =
-            std::panic::AssertUnwindSafe(Self::rounds_to_end(&subscription, &mut shutdown_rx))
-                .catch_unwind()
-                .await;
+        let ended = std::panic::AssertUnwindSafe(Self::rounds_to_end(
+            &subscription,
+            shutdown_rx,
+            backoff,
+            true,
+        ))
+        .catch_unwind()
+        .await;
         let events = feed.is_some();
         if let Some((sink, id)) = feed {
             Self::remove_from_sink(sink, id, &worker_url).await;
         }
-        let unsupported = match ended {
-            Ok(unsupported) => unsupported,
+        let end = match ended {
+            Ok(end) => end,
             // On to the task that runs the loop, which reports it.
             Err(panic) => std::panic::resume_unwind(panic),
         };
-        // The gauge is the events subscription's: a loads-only one a backend
-        // refuses leaves the worker on the poll, which is the designed
-        // fallback.
-        if unsupported && events {
-            Metrics::set_kv_events_unavailable(&worker_url, true);
-            if let Some(state) = worker.runtime_state() {
-                state.set_kv_events_unavailable(true);
+        if !events {
+            return false;
+        }
+        let retry_loads = match end {
+            Round::Unsupported => true,
+            Round::RelayFailed => false,
+            _ => return false,
+        };
+        Self::set_unavailable(&worker, &worker_url, true);
+        if load_sink.is_some() {
+            let loads = WorkerSubscription::<S> {
+                worker: &worker,
+                worker_url: &worker_url,
+                role: Role::Loads,
+                model_id: &model_id,
+                load_sink: load_sink.as_ref(),
+                wake: wake.as_ref(),
+            };
+            if retry_loads {
+                backoff.reset();
             }
+            return matches!(
+                Self::rounds_to_end(&loads, shutdown_rx, backoff, retry_loads).await,
+                Round::Backoff
+            );
+        }
+        if !retry_loads && !sleep_or_shutdown(backoff.delay(), None, shutdown_rx).await {
+            drain_contact(wake.as_ref());
+            backoff.grow();
+            return true;
+        }
+        false
+    }
+
+    /// Sync the unavailable gauge and runtime flag for a worker's events stream.
+    fn set_unavailable(worker: &Arc<dyn Worker>, worker_url: &str, unavailable: bool) {
+        Metrics::set_kv_events_unavailable(worker_url, unavailable);
+        if let Some(state) = worker.runtime_state() {
+            state.set_kv_events_unavailable(unavailable);
         }
     }
 
-    /// Round after round until the task is to end: `true` when the backend
-    /// serves no KV events, `false` when the worker left. Each round
-    /// (`subscription_round`) gets the engine connection, subscribes under
-    /// the deadline and drains one stream, then says what comes next; this
-    /// is the one place that sleeps the reconnect backoff.
+    /// Map terminal subscribe or mid-stream statuses (`UNIMPLEMENTED`, and
+    /// `FAILED_PRECONDITION` on events) to their exit [`Round`]; `None` retries.
+    fn classify_terminal_error<S: KvEventSink>(
+        sub: &WorkerSubscription<'_, S>,
+        e: &tonic::Status,
+    ) -> Option<Round> {
+        match e.code() {
+            tonic::Code::Unimplemented => {
+                match sub.role {
+                    // One operator-facing warning carrying model and servicer reason.
+                    Role::Index { .. } => warn!(
+                        worker_url = %Endpoint::redacted_str(sub.worker_url),
+                        model_id = sub.model_id,
+                        reason = e.message(),
+                        "Backend does not implement SubscribeKvEvents, \
+                         disabling KV event subscription for this worker; \
+                         cache-aware routing sees nothing of this worker's \
+                         cache, and the model falls back to the approximate \
+                         prefix tree only when no worker of it publishes \
+                         events"
+                    ),
+                    Role::Loads => info!(
+                        worker_url = %Endpoint::redacted_str(sub.worker_url),
+                        "Backend does not implement SubscribeKvEvents, \
+                         disabling the load stream for this worker; its load \
+                         stays polled"
+                    ),
+                }
+                Some(Round::Unsupported)
+            }
+            tonic::Code::FailedPrecondition if matches!(sub.role, Role::Index { .. }) => {
+                let already_unavailable = sub
+                    .worker
+                    .runtime_state()
+                    .and_then(|state| state.kv_event_totals())
+                    .is_some_and(|totals| totals.unavailable);
+                if already_unavailable {
+                    debug!(
+                        worker_url = %Endpoint::redacted_str(sub.worker_url),
+                        model_id = sub.model_id,
+                        reason = e.message(),
+                        "KV event relay still failed after reopen"
+                    );
+                } else {
+                    warn!(
+                        worker_url = %Endpoint::redacted_str(sub.worker_url),
+                        model_id = sub.model_id,
+                        reason = e.message(),
+                        "KV event relay failed, falling back to loads-only stream until \
+                         reconnect; cache-aware routing sees nothing of this worker's \
+                         cache until KV events recover, and the model falls back to the \
+                         approximate prefix tree only when no worker of it publishes events"
+                    );
+                }
+                Some(Round::RelayFailed)
+            }
+            _ => None,
+        }
+    }
+
+    /// Run rounds until shutdown, terminal refusal (`Unsupported` or `RelayFailed`),
+    /// or—when `retry_backoff` is `false`—a single backoff wait, returning `Backoff`
+    /// so a failed-relay loads fallback hands back to reopen events.
     async fn rounds_to_end<S: KvEventSink<Batch = KvEventBatch>>(
         sub: &WorkerSubscription<'_, S>,
         shutdown_rx: &mut oneshot::Receiver<()>,
-    ) -> bool {
-        let mut backoff = Backoff::new();
+        backoff: &mut Backoff,
+        retry_backoff: bool,
+    ) -> Round {
         loop {
-            match Self::subscription_round(sub, &mut backoff, shutdown_rx).await {
+            if !matches!(
+                shutdown_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ) {
+                return Round::Shutdown;
+            }
+            match Self::subscription_round(sub, backoff, shutdown_rx).await {
                 Round::Again => {}
                 Round::Backoff => {
                     if sleep_or_shutdown(backoff.delay(), sub.wake, shutdown_rx).await {
-                        return false;
+                        return Round::Shutdown;
                     }
                     backoff.grow();
+                    if !retry_backoff {
+                        return Round::Backoff;
+                    }
                 }
-                Round::Shutdown => return false,
-                Round::Unsupported => return true,
+                end => return end,
             }
         }
     }
@@ -547,6 +653,7 @@ impl Rounds {
                 // message would retry at the initial delay and clear an
                 // unreachable veto); both wait for a delivered batch or record.
                 if let Role::Index { sink, id } = sub.role {
+                    Self::set_unavailable(sub.worker, worker_url, false);
                     sink.reconnected(id);
                 }
                 if let Some(sink) = sub.load_sink.and_then(Weak::upgrade) {
@@ -557,37 +664,8 @@ impl Rounds {
             Subscribed::Contacted => return Round::Again,
             Subscribed::Shutdown => return Round::Shutdown,
             Subscribed::Refused(e) => {
-                // If the backend doesn't implement SubscribeKvEvents (some engines don't),
-                // stop retrying — this RPC will never succeed.
-                if e.code() == tonic::Code::Unimplemented {
-                    match sub.role {
-                        // The one line an operator gets for a worker whose
-                        // cache the cache-aware policy cannot see: it names
-                        // the model and carries the servicer's own reason
-                        // (the publisher is off, or the engine cannot serve
-                        // this model's cache groups). The model itself stays
-                        // on its event index while any other worker of it
-                        // publishes; only when none does is it routed on the
-                        // approximate prefix tree.
-                        Role::Index { .. } => warn!(
-                            worker_url = %Endpoint::redacted_str(worker_url),
-                            model_id = sub.model_id,
-                            reason = e.message(),
-                            "Backend does not implement SubscribeKvEvents, \
-                             disabling KV event subscription for this worker; \
-                             cache-aware routing sees nothing of this worker's \
-                             cache, and the model falls back to the approximate \
-                             prefix tree only when no worker of it publishes \
-                             events"
-                        ),
-                        Role::Loads => info!(
-                            worker_url = %Endpoint::redacted_str(worker_url),
-                            "Backend does not implement SubscribeKvEvents, \
-                             disabling the load stream for this worker; its load \
-                             stays polled"
-                        ),
-                    }
-                    return Round::Unsupported;
+                if let Some(round) = Self::classify_terminal_error(sub, &e) {
+                    return round;
                 }
                 if e.code() == tonic::Code::OutOfRange {
                     warn!(
@@ -657,6 +735,9 @@ impl Rounds {
                 Metrics::record_kv_event_stream_error(worker_url, error_class(e.code()));
                 if let Some(state) = sub.worker.runtime_state() {
                     state.record_kv_event_stream_error(e.code());
+                }
+                if let Some(round) = Self::classify_terminal_error(sub, &e) {
+                    return round;
                 }
                 if e.code() == tonic::Code::DataLoss {
                     warn!(
@@ -1044,6 +1125,7 @@ fn count_snapshot_chunk(
 #[cfg(test)]
 mod tests {
     mod contact_tests;
+    mod fallback_tests;
 
     use std::sync::Mutex;
 
@@ -1084,19 +1166,26 @@ mod tests {
     fn spawned_loop(
         worker: &Arc<dyn Worker>,
     ) -> (tokio::task::JoinHandle<()>, oneshot::Sender<()>) {
-        let (leave, leaving) = oneshot::channel();
+        let (leave, mut leaving) = oneshot::channel();
+        let worker = Arc::clone(worker);
         #[expect(
             clippy::disallowed_methods,
             reason = "the case ends the loop and awaits its task"
         )]
-        let task = tokio::spawn(Rounds::subscription_loop(
-            Arc::clone(worker),
-            worker.url().to_string(),
-            Some((Arc::new(Said::default()), 7)),
-            "m".to_string(),
-            leaving,
-            None,
-        ));
+        let task = tokio::spawn(async move {
+            let mut backoff = Backoff::new();
+            let url = worker.url().to_string();
+            Rounds::subscription_loop(
+                worker,
+                url,
+                Some((Arc::new(Said::default()), 7)),
+                "m".to_string(),
+                &mut leaving,
+                None,
+                &mut backoff,
+            )
+            .await;
+        });
         (task, leave)
     }
 
@@ -1786,19 +1875,27 @@ mod tests {
             admit_panics: true,
             ..Said::default()
         });
-        let (_leave, leaving) = oneshot::channel();
+        let (_leave, mut leaving) = oneshot::channel();
+        let task_worker = Arc::clone(&worker);
+        let task_sink = Arc::clone(&sink);
         #[expect(
             clippy::disallowed_methods,
             reason = "the case awaits the task to its end"
         )]
-        let task = tokio::spawn(Rounds::subscription_loop(
-            Arc::clone(&worker),
-            worker.url().to_string(),
-            Some((Arc::clone(&sink), 7)),
-            "m".to_string(),
-            leaving,
-            None,
-        ));
+        let task = tokio::spawn(async move {
+            let mut backoff = Backoff::new();
+            let url = task_worker.url().to_string();
+            Rounds::subscription_loop(
+                task_worker,
+                url,
+                Some((task_sink, 7)),
+                "m".to_string(),
+                &mut leaving,
+                None,
+                &mut backoff,
+            )
+            .await;
+        });
 
         let ended = task.await.expect_err("the panic goes on to the task");
         assert!(ended.is_panic());

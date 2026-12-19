@@ -5,8 +5,8 @@ use tokio::sync::mpsc;
 
 use super::{
     basic::{
-        BasicWorker, ConnectionMode, RuntimeType, WorkerMetadata, WorkerRuntime, WorkerType,
-        ZmqRankDiscovery,
+        BasicWorker, CardProviders, ConnectionMode, RuntimeType, WorkerMetadata, WorkerRuntime,
+        WorkerType, ZmqRankDiscovery,
     },
     endpoint::Endpoint,
     metadata::{resolved_bootstrap_port, DecodingLabels, WorkerKeyCheck},
@@ -586,6 +586,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         let resilience = self.resilience.unwrap_or_default();
 
         let metric_handles = Arc::new(WorkerHandles::new(metadata.spec.url.as_str()));
+        let card_providers = Arc::new(CardProviders::from_spec(metadata.spec.models.all()));
 
         BasicWorker {
             grpc_dial: Default::default(),
@@ -611,6 +612,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             reported_window: Default::default(),
             connect_signal_tx: self.connect_signal_tx,
             models_override: Arc::new(ArcSwap::from_pointee(WorkerModels::Wildcard)),
+            card_providers,
             http_client,
             http_request_base_url: self.http_request_base_url,
             status_tables: StatusTables::of(&resilience),
