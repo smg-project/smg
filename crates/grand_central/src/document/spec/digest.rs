@@ -91,7 +91,7 @@ struct Lineless<'a> {
 #[derive(Serialize)]
 struct ViewHashed<'a> {
     headers: &'a [String],
-    #[serde(skip_serializing_if = "is_default::<PrioritySpec>")]
+    #[serde(skip_serializing_if = "PrioritySpec::is_default")]
     priority: &'a PrioritySpec,
     #[serde(skip_serializing_if = "Option::is_none")]
     block_size: Option<u32>,
@@ -109,8 +109,14 @@ struct ViewHashed<'a> {
     routing_key: Option<&'a RoutingKeySpec>,
 }
 
+/// The `max_block_hashes` default before it rose to 4,096. Only a view of this cap and nothing
+/// else is left out of the canonical form, so it keeps the digest earlier builds gave it. A
+/// document that leaves the cap unset hashes 4,096 and gets a new digest: no digest means both.
+const V1_BASELINE_MAX_BLOCK_HASHES: u32 = 256;
+
 impl<'a> ViewHashed<'a> {
-    /// Omit a default view just as [`PolicySpec`] does.
+    /// Omit a view only when it equals the v1 baseline (`max_block_hashes == 256` and all other
+    /// fields default) so canonical digests follow the effective cap across upgrades.
     fn of(view: &'a ViewSpec) -> Option<Self> {
         let ViewSpec {
             headers,
@@ -124,7 +130,17 @@ impl<'a> ViewHashed<'a> {
             engines,
             routing_key,
         } = view;
-        (!is_default(view)).then_some(Self {
+        let is_v1_baseline = *max_block_hashes == V1_BASELINE_MAX_BLOCK_HASHES
+            && headers.is_empty()
+            && block_size.is_none()
+            && boundaries.is_empty()
+            && max_report_age_ms.is_none()
+            && labels.is_empty()
+            && zones.is_empty()
+            && engines.is_empty()
+            && routing_key.is_none()
+            && priority.is_default();
+        (!is_v1_baseline).then_some(Self {
             headers,
             priority,
             block_size: *block_size,
@@ -140,7 +156,9 @@ impl<'a> ViewHashed<'a> {
 }
 
 /// SHA-256 of [`PolicySpec`] JSON in field order with sorted maps, `generation` set to zero
-/// and `kind` omitted. Hash `runtimes` as `engines` so either spelling preserves the digest.
+/// and `kind` omitted. Hash `runtimes` as `engines` so either spelling preserves the digest,
+/// and omit `view` only when it equals the v1 baseline (`max_block_hashes: 256` with all other
+/// fields default) so effective hash caps never collide across upgrades.
 /// Files that parse to the same spec share a digest regardless of YAML or JSON syntax, key order
 /// or comments. Builds with different schemas may give the same file different digests.
 /// Display uses `sha256:` followed by 64 hex digits.

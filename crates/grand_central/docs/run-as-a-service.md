@@ -94,7 +94,7 @@ A request for a model that still has no worker once the list has settled is refu
 
 The list has settled once workers have registered again, none still waits for its health checks, and nothing has changed for 5 seconds.
 A worker that discovery registered waits for none: it is ready when its registration ends.
-A worker that a call registered waits for two passed checks, about a minute by default.
+A worker that a call registered is probed at once and is ready as soon as that check passes.
 After 120 seconds the list counts as settled in any case.
 
 ## 3. Point a gateway at the controller
@@ -368,7 +368,9 @@ A budget for one kind of token works there too, for each request that the contro
 
 The spec's `share` is the part of each budget that one gateway may hand out by itself.
 The controller ignores `share`: its budget is the limit's full amount.
-So set `share` to one over the number of gateways.
+Under `auto`, the default, a gateway that runs the controller's spec divides each budget by the controller's last count of gateways.
+Until a gateway's first count its part is 0, and its `/readiness` answers 503: [The controller does not answer](what-breaks-when-a-part-fails.md#the-controller-does-not-answer) has the rest.
+Where the spec writes a number, set it to one over the number of gateways.
 
 A tenant's sustained rate is then at most two budgets a minute: the controller's and the gateways' together.
 That is a rate, not a cap on one minute's spend.

@@ -91,11 +91,11 @@ use parking_lot::{Condvar, Mutex};
 use smg_grand_central::{
     document::{
         AppliedSpec, Bounds, IndexKind, PolicySpec, ProfileNames, RulePlaced, ScoreSpec,
-        ShadowSpec, TenantSpec,
+        ShadowSpec, TenantSpec, MANUAL_SESSION_HEADER,
     },
     engine::{
-        Decided, FixedFacts, Identity, InProcess, InTheWay, LendsLists, Phase, Place, Plain,
-        PromptEntry, PublishedList, Request, RequestFacts, RequestMaker, TokenKey, WorkerId,
+        Decided, FixedFacts, Header, Identity, InProcess, InTheWay, LendsLists, Phase, Place,
+        Plain, PromptEntry, PublishedList, Request, RequestFacts, RequestMaker, TokenKey, WorkerId,
         WorkerLists,
     },
     policies::{
@@ -434,11 +434,22 @@ const CELLS: &[Cell] = &[
         request: keyed,
         ..Cell::PLAIN
     },
+    Cell {
+        name: "consistent_hashing_by_header",
+        document: consistent_hashing_by_header,
+        request: keyed_with_header,
+        ..Cell::PLAIN
+    },
     // Of the two single-request cells using this preset, only the unkeyed one takes
     // `place`, which checks headers for a worker the request may name.
     Cell {
         name: "consistent_hashing_no_key",
         document: || preset("consistent_hashing"),
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "consistent_hashing_by_header_no_key",
+        document: consistent_hashing_by_header,
         ..Cell::PLAIN
     },
     // Encoders rotate. Prefill and decode each get their own list's column.
@@ -1180,6 +1191,13 @@ const CELLS: &[Cell] = &[
         ..Cell::PLAIN
     },
     Cell {
+        name: "session_affinity_sessions",
+        document: session_affinity_sessions,
+        behind: sessions,
+        request: session,
+        ..Cell::PLAIN
+    },
+    Cell {
         name: "sent_cost",
         document: sent_cost,
         ..Cell::PLAIN
@@ -1263,6 +1281,22 @@ fn sized(name: &str) -> PolicySpec {
     let asks = &mut document.bindings[0];
     asks.matcher.prompt_tokens = serde_json::from_str(r#"{"max":1000000}"#).ok();
     document.bindings.push(rest);
+    document
+}
+
+/// The `consistent_hashing` preset behind a binding matching the presence of the
+/// session-key header. Both bindings use the same ring profile.
+fn consistent_hashing_by_header() -> PolicySpec {
+    let mut document = preset("consistent_hashing");
+    document.view.headers.push(MANUAL_SESSION_HEADER.to_owned());
+    let ring = document.profiles["consistent_hashing"].clone();
+    document.profiles.insert("session".to_owned(), ring);
+    let mut keyed = document.bindings[0].clone();
+    keyed.profile = Some("session".into());
+    keyed.matcher.header =
+        serde_json::from_str(&format!(r#"{{"name":"{MANUAL_SESSION_HEADER}"}}"#))
+            .expect("a header match");
+    document.bindings.insert(0, keyed);
     document
 }
 
@@ -1587,6 +1621,17 @@ fn sessions_over(name: &str, kept: RulePlaced) -> PolicySpec {
     document
 }
 
+/// Sticky sessions over a row-ordering profile (`session-affinity` and `least-load` under `best`).
+fn session_affinity_sessions() -> PolicySpec {
+    let mut document = sessions_over("least_load", RulePlaced::Untold);
+    let profile = document
+        .profiles
+        .get_mut("least_load")
+        .expect("the preset's profile");
+    profile.score.insert(0, "session-affinity".into());
+    document
+}
+
 static SESSIONS: OnceLock<Vec<(String, smg_grand_central::engine::PromptHashes)>> = OnceLock::new();
 
 fn sessions(engine: &InProcess) {
@@ -1771,6 +1816,19 @@ fn keyed(seed: u64) -> Request<'static> {
         request.facts.ring = Some(ring);
     }
     request.facts.ring_positions = std::slice::from_ref(&PLACES[key as usize]);
+    request
+}
+
+fn keyed_with_header(seed: u64) -> Request<'static> {
+    static HEADERS: OnceLock<[Header<'static>; 1]> = OnceLock::new();
+    let headers = HEADERS.get_or_init(|| {
+        let mut header = Header::default();
+        header.name = 0;
+        header.value = "session";
+        [header]
+    });
+    let mut request = keyed(seed);
+    request.facts.headers = headers;
     request
 }
 
@@ -2618,6 +2676,13 @@ fn main() {
             measure(&run, &host, publish, converted, |seed| {
                 ask(beside);
                 place::keyed_sized(&host, session_key(seed))
+            });
+            return;
+        }
+        if run.entry == place::KEYED_RULED {
+            measure(&run, &host, publish, converted, |seed| {
+                ask(beside);
+                place::keyed_ruled(&host, session_key(seed))
             });
             return;
         }
