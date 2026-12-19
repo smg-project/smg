@@ -122,7 +122,9 @@ After a failed load call, the worker's entry stays, but its report is no longer 
 A recent report that shows running or waiting requests stays eligible for scoring, and any other is kept for admission only.
 Scoring loses that report no later than the first poll that finds the sample 30 seconds old (decision 12).
 `LoadSnapshot::report_or_kept` reads the live report or the one kept for scoring, by URL.
-Controller metrics use `LoadSnapshot::report_or_kept_for` to check that the registered worker produced it.
+Controller metrics use `LoadSnapshot::report_or_kept_for`, and the engine's signal cells and every row but a decode worker's use `LoadSnapshot::report_or_kept_for_worker` with its sample instant.
+A decode worker's row uses `LoadSnapshot::decode_report`, which gives the same report and sample instant with the row's decode position.
+Each answers only for the worker object that produced the report, so a worker restarted at the same URL reads no report of its last life until the monitor publishes its own.
 
 **Who opens the stream.**
 A worker pushes on a stream that its host opens to it.
