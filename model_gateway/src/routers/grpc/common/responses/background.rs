@@ -433,6 +433,14 @@ fn retire_unstored(
     });
 }
 
+/// The window left to a record found closed, from its own `completed_at`: a late read adds none.
+fn window_left(raw: &Value) -> Duration {
+    let closed_at = raw["completed_at"].as_i64();
+    let closed_at = closed_at.and_then(|at| chrono::DateTime::from_timestamp(at, 0));
+    let age = closed_at.and_then(|at| (chrono::Utc::now() - at).to_std().ok());
+    UNSTORED_RETENTION.saturating_sub(age.unwrap_or_default())
+}
+
 /// Remove expired `store: false` records a gateway may have left behind when it stopped.
 /// Return the count, or zero on error or if the store can't query the response object.
 async fn sweep_unstored(storage: &Arc<dyn ResponseStorage>) -> usize {
@@ -555,7 +563,7 @@ async fn close_or_retire(
     let ctx = request_context.clone();
     let closed = transition_retrying(storage, id, status, ctx, every, |_| true, next).await;
     if let Ok(Transition::Terminal(raw)) = &closed {
-        retire_unstored(storage, request_context, id, raw, UNSTORED_RETENTION);
+        retire_unstored(storage, request_context, id, raw, window_left(raw));
     }
     closed
 }
@@ -748,7 +756,7 @@ async fn drive_watching<F>(
                 status = raw["status"].as_str().unwrap_or(""),
                 "Background response was closed before its work started"
             );
-            retire_unstored(&storage, request_context, &id, &raw, UNSTORED_RETENTION);
+            retire_unstored(&storage, request_context, &id, &raw, window_left(&raw));
             drop(slot);
             return;
         }
@@ -847,13 +855,12 @@ async fn watch_stored_status(
                 let status = stored.raw_response["status"].as_str().unwrap_or("");
                 if is_terminal(status) {
                     let raw = &stored.raw_response;
+                    retire_unstored(storage, request_context.clone(), id, raw, window_left(raw));
                     if !is_own_terminal(raw) {
-                        retire_unstored(storage, request_context, id, raw, UNSTORED_RETENTION);
                         return (status.to_string(), false);
                     }
                     let read_at = *result_read_at.get_or_insert_with(tokio::time::Instant::now);
                     if read_at.elapsed() >= terminal_write_window(every) {
-                        retire_unstored(storage, request_context, id, raw, UNSTORED_RETENTION);
                         return (status.to_string(), true);
                     }
                 }

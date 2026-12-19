@@ -1824,15 +1824,23 @@ fn lose_next_answer(scripted: &ScriptedUnstoredStorage) {
     scripted.push_write_action(WriteAction::CommitThenTimeout(Duration::from_secs(5)));
 }
 
-/// `resp_u` closed as `status`; one expiry, `after`, was asked of the store; then the record goes.
+/// `resp_u` closed as `status`; the store was asked one expiry, of `after` less the wall time
+/// since the record's `completed_at`, which a paused runtime does not hold; then the record goes.
 async fn expires_once(scripted: &Arc<ScriptedUnstoredStorage>, status: &str, after: Duration) {
     let storage: Arc<dyn ResponseStorage> = scripted.clone();
     tokio::task::yield_now().await;
     assert!(scripted.write_actions.lock().is_empty());
-    assert_eq!(scripted.expirations(), [("resp_u".to_string(), after)]);
-    tokio::time::sleep(after - Duration::from_secs(1)).await;
+    let asked = scripted.expirations();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    let asked = asked[0].1;
+    let stall = Duration::from_secs(30);
+    assert!(
+        asked <= after && asked + stall > after,
+        "asked {asked:?} of {after:?}"
+    );
+    tokio::time::sleep(after / 2).await;
     assert_eq!(stored_status(&storage, "resp_u").await, status);
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    tokio::time::sleep(after / 2 + Duration::from_secs(1)).await;
     assert_eq!(stored_raw(&storage, "resp_u").await, Value::Null);
 }
 
@@ -1875,7 +1883,7 @@ async fn an_unstored_record_the_watch_reads_closed_gets_its_expiry() {
     expires_once(&scripted, "failed", UNSTORED_RETENTION).await;
 }
 
-/// A result whose write holds past the terminal write window ends the watch at the window's end.
+/// A result whose write holds past the terminal write window: the watch drops the work at its end.
 #[tokio::test(start_paused = true)]
 async fn an_unstored_record_the_watch_gives_up_on_gets_its_expiry() {
     let scripted = dropped_at_its_write("completed", Duration::from_secs(120)).await;
@@ -1908,13 +1916,13 @@ async fn an_unstored_record_the_retried_fallback_reads_closed_gets_its_expiry() 
     expires_once(&scripted, "failed", UNSTORED_RETENTION).await;
 }
 
-/// A work stops after a write whose answer was lost: the fallback's first read finds it closed.
+/// A work stops after a write that lost its answer before a watch tick: the fallback reads first.
 #[tokio::test(start_paused = true)]
 async fn an_unstored_record_the_fallback_finds_closed_gets_its_expiry() {
     let scripted = Arc::new(ScriptedUnstoredStorage::new());
     let store = scripted.clone();
     let work = async move {
-        lose_next_answer(&store);
+        store.push_write_action(WriteAction::CommitThenTimeout(Duration::from_secs(1)));
         let storage: Arc<dyn ResponseStorage> = store;
         let _lost = set_stored_status(&storage, "resp_u", "completed", None, None).await;
         Ok(())
@@ -1936,7 +1944,7 @@ async fn an_unstored_record_closed_by_its_own_work_gets_one_expiry() {
     expires_once(&scripted, "completed", UNSTORED_RETENTION).await;
 }
 
-/// The work's retry schedules the window left to its own commit; the fallback adds no expiry.
+/// The watch, the work's retry and the fallback each find the work's result closed: one expiry.
 #[tokio::test(start_paused = true)]
 async fn an_unstored_record_its_work_found_committed_gets_one_expiry() {
     let scripted = Arc::new(ScriptedUnstoredStorage::new());
@@ -1947,8 +1955,79 @@ async fn an_unstored_record_its_work_found_committed_gets_one_expiry() {
         Ok(())
     };
     drive_unstored(&scripted, work).await;
-    let left = UNSTORED_RETENTION - Duration::from_secs(5) - STATUS_WATCH;
-    expires_once(&scripted, "completed", left).await;
+    expires_once(&scripted, "completed", UNSTORED_RETENTION).await;
+}
+
+/// The watch reads the work's result closed once; then every read fails, through the work's
+/// retries and the fallback's.
+#[tokio::test(start_paused = true)]
+async fn an_unstored_record_the_watch_read_closed_before_an_outage_gets_its_expiry() {
+    let scripted = Arc::new(ScriptedUnstoredStorage::new());
+    let store = scripted.clone();
+    let work = async move {
+        store.push_write_action(WriteAction::CommitThenTimeout(Duration::from_secs(3)));
+        let outage = async {
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            store.fail_reads(usize::MAX);
+        };
+        tokio::join!(finish_as(store.clone(), "completed"), outage);
+        Ok(())
+    };
+    drive_unstored(&scripted, work).await;
+    scripted.fail_reads(0);
+    expires_once(&scripted, "completed", UNSTORED_RETENTION).await;
+}
+
+/// Another gateway, with its own handle and timer, closed the record nine minutes ago by the
+/// record's `completed_at`; this gateway's watch reads it closed only now.
+#[tokio::test(start_paused = true)]
+async fn an_unstored_record_read_closed_late_keeps_its_closers_deadline() {
+    let closer = Arc::new(ScriptedUnstoredStorage::new());
+    let reader = Arc::new(ScriptedUnstoredStorage {
+        inner: closer.inner.clone(),
+        ..ScriptedUnstoredStorage::new()
+    });
+    let closing: Arc<dyn ResponseStorage> = closer.clone();
+    let closed_at = chrono::Utc::now().timestamp() - 9 * 60;
+    let work = async move {
+        let cancel = |mut raw: Value| {
+            raw["completed_at"] = json!(closed_at);
+            with_status(raw, "cancelled", None)
+        };
+        let _closed = transition(&closing, "resp_u", None, cancel).await;
+        std::future::pending::<Result<(), Value>>().await
+    };
+    drive_unstored(&reader, work).await;
+    expires_once(&reader, "cancelled", Duration::from_secs(60)).await;
+    assert_eq!(
+        closer.expirations(),
+        [("resp_u".to_string(), UNSTORED_RETENTION)]
+    );
+}
+
+/// Ten minutes from the record's `completed_at`: the rest of them, none once they passed, and all
+/// of them for a record with no closing time or with one ahead of this clock.
+#[test]
+fn an_unstored_record_found_closed_has_the_window_its_completed_at_leaves() {
+    let closed = |ago: i64| json!({"completed_at": chrono::Utc::now().timestamp() - ago});
+    let left = |raw: Value| window_left(&raw).as_secs();
+    assert!((510..=540).contains(&left(closed(60))));
+    assert_eq!(left(closed(601)), 0);
+    assert_eq!(left(json!({})), 600);
+    assert_eq!(left(closed(-60)), 600);
+}
+
+/// A timer that ended has left the set: the same handle and id get a timer, and an expiry, again.
+#[tokio::test(start_paused = true)]
+async fn an_unstored_record_gets_a_timer_again_after_its_timer_ended() {
+    let scripted = Arc::new(ScriptedUnstoredStorage::new());
+    let storage: Arc<dyn ResponseStorage> = scripted.clone();
+    let closed = json!({"store": false, "status": "cancelled"});
+    for asked in 1..=2 {
+        retire_unstored(&storage, None, "resp_u", &closed, Duration::ZERO);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(scripted.expirations().len(), asked);
+    }
 }
 
 #[tokio::test(start_paused = true)]
