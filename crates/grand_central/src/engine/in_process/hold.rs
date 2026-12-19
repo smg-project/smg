@@ -249,7 +249,6 @@ impl Booking<'_> {
     fn end(mut self, own: Loaded<'_, '_>) {
         let turn = self.turn;
         let load_limits = self.load_limits;
-        let reads_in_flight = load_limits.reads_in_flight();
         let unobservable = turn && load_limits.needs_unobservable_recheck();
         let admitted = unobservable
             .then(|| own.document.spec.engine().admitted())
@@ -267,9 +266,8 @@ impl Booking<'_> {
             let _ = admitted.recheck_unobservable_in_flight(load_limits);
         }
         hold.finish();
-        if turn || reads_in_flight {
-            own.wake_owed(own.document);
-        }
+        // A pick's own recheck may owe a wake: it clears a mark the pick wrote behind a release.
+        own.wake_owed(own.document);
     }
 
     /// Keeps the booking under `key` behind `decision` on the pools of `later` (whose send a count

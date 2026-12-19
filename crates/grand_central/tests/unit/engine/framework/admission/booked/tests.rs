@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering::SeqCst;
 
 use rustc_hash::FxHashMap;
 
-use super::{Admitted, Standing, SHARDS};
+use super::{Admitted, Part, Standing, SHARDS};
 
 /// Bookings that still hold a pool must end by the request's last word.
 pub(crate) fn booked(admitted: &Admitted) -> usize {
@@ -77,6 +77,26 @@ pub(crate) fn charged(admitted: &Admitted) -> usize {
 pub(crate) fn chosen(admitted: &Admitted) -> usize {
     let shards = admitted.bookings.0.iter();
     shards.map(|kept| kept.lock().chosen.len()).sum()
+}
+
+/// For a host's case: the step inside a worker's next judgment by the test of the bound.
+pub(crate) fn at_the_crossing(step: impl FnMut() + 'static) {
+    super::super::tests::at_the_crossing(step);
+}
+
+/// For a host's case: the step inside the next recheck that changes a mark.
+pub(crate) fn at_the_rejudge(step: impl FnOnce() + 'static) {
+    super::super::tests::at_the_rejudge(step);
+}
+
+/// A request of no tokens comes off each member, as at its release but under no booking's lock:
+/// a host's case runs it inside another request's pick, which holds its own.
+pub(crate) fn released(admitted: &Admitted) {
+    for members in admitted.senders.load().values() {
+        for member in &**members {
+            member.unpicked(Part::default(), 0, true);
+        }
+    }
 }
 
 /// Each shard holds one booking map and three charge maps, even when empty.

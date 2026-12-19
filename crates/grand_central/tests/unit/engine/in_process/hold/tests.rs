@@ -57,6 +57,7 @@ mod order;
 mod pushed;
 mod put_out;
 mod put_out_frees;
+mod rechecked;
 mod refusal_block;
 mod signals;
 mod sized;
