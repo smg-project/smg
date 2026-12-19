@@ -109,6 +109,7 @@ use smg_grand_central::{
 use smg_worker::{
     identity::basic::Worker,
     load::state::{one_rank_load, TestFeed},
+    runtime::PoolRoutingSummary,
     test_support::ready_worker,
     worker::{WorkerLoadResponse, WorkerStatus},
 };
@@ -2324,12 +2325,20 @@ fn states_realtime(_: &InProcess) {
     REALTIME.store(2, Ordering::Relaxed);
 }
 
-/// Number runtimes from one to match the demand in `on_runtime`.
+/// Publish with the list's routing summary, as the gateway's snapshot does.
 fn published(workers: &Arc<[Arc<dyn Worker>]>) -> PublishedList {
+    published_with(workers, PoolRoutingSummary::from_workers(workers))
+}
+
+/// Number runtimes from one to match the demand in `on_runtime`.
+fn published_with(
+    workers: &Arc<[Arc<dyn Worker>]>,
+    summary: Option<Arc<PoolRoutingSummary>>,
+) -> PublishedList {
     let runtimes = RUNTIMES.load(Ordering::Relaxed);
     let sessions = REALTIME.load(Ordering::Relaxed);
     if runtimes == 0 && sessions == 0 {
-        return PublishedList::new(Arc::clone(workers));
+        return PublishedList::with_summary(Arc::clone(workers), summary);
     }
     let stated = |place: u32| {
         let mut facts = FixedFacts::default();
@@ -2340,7 +2349,7 @@ fn published(workers: &Arc<[Arc<dyn Worker>]>) -> PublishedList {
         facts
     };
     let facts = (0..workers.len() as u32).map(stated).collect();
-    PublishedList::stating(Arc::clone(workers), facts)
+    PublishedList::stating_with_summary(Arc::clone(workers), facts, summary)
 }
 
 struct Host {
@@ -2437,6 +2446,9 @@ fn warm_stack() {
 }
 
 fn main() {
+    // Main draws stream 0 and caller `c` stream `c + 1`, so two runs draw alike: the perf gate
+    // compares their allocator calls and instructions.
+    smg_grand_central::same_seeds_each_run(0);
     let run = run();
     admitted::fits(&run);
     waited::fits(&run);
@@ -2829,6 +2841,7 @@ fn measure(
     let cold = vec![1_u8; run.cold_kb * 1024];
     let wall = thread::scope(|scope| {
         let one_caller = |caller: u64| {
+            smg_grand_central::same_seeds_each_run(caller + 1);
             let seed = |turn: u64| mix(caller << 40 | turn);
             let (took, nanos, allocated) = match run.cell.caller {
                 Some(turns) => turns(host, &start, run.decisions, caller),

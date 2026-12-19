@@ -1,9 +1,8 @@
 //! Gateway seam over the ZMQ engine adapter (`engine-zmq-adapter`).
 //!
 //! The adapter speaks each engine's own proto; the gateway holds requests in
-//! its per-engine wrapper (`ProtoGenerateRequest`) and reports metadata in
-//! its per-runtime enums, so the variant dispatch lives here, next to the
-//! other transport glue, and nowhere else.
+//! `ProtoGenerateRequest` and metadata in per-runtime enums. The variant dispatch
+//! between them lives here and nowhere else.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -38,8 +37,7 @@ pub(crate) async fn generate(
             sent.await
         }
         ProtoGenerateRequest::Sglang(req) => client.generate_sglang_at_send(*req, at_send).await,
-        // A TensorRT-LLM engine is reached through its gRPC servicer (the
-        // Rust servicer speaks this wire on the engine's node); the direct
+        // A TensorRT-LLM engine is reached through its gRPC servicer; the direct
         // lane serves no request of its proto.
         ProtoGenerateRequest::Trtllm(_) | ProtoGenerateRequest::Mlx(_) => Err(
             tonic::Status::internal("ZMQ backends serve vLLM, TokenSpeed and SGLang requests only"),
@@ -57,12 +55,10 @@ pub(crate) fn model_info(client: &ZmqEngineClient) -> ModelInfo {
     }
 }
 
-/// The labels a ZMQ worker's own link learned at the handshake: the engine's
-/// context window, under the key its dialect's model info carries it as
-/// (one of the card's window labels), so a refresh after the handshake gives
-/// the card the window the gateway's admission reads; and a TokenSpeed
-/// group's running window ([`tokenspeed_running_window`]). The rest of the
-/// handshake's report stays the link's own.
+/// The labels a ZMQ worker's link learned at the handshake: the engine's context
+/// window, under the key its dialect's model info carries it as (one of the card's
+/// window labels), and a TokenSpeed group's running window
+/// ([`tokenspeed_running_window`]). The rest of the handshake's report stays the link's.
 pub(crate) fn link_labels(client: &ZmqEngineClient) -> HashMap<String, String> {
     let info = model_info(client);
     let tokenspeed = matches!(info, ModelInfo::TokenSpeed(_));
@@ -81,11 +77,10 @@ pub(crate) fn link_labels(client: &ZmqEngineClient) -> HashMap<String, String> {
 /// The labels of [`tokenspeed_running_window`].
 const RUNNING_WINDOW_LABELS: [&str; 2] = ["max_num_seqs", "attn_dp_size"];
 
-/// A ZMQ worker's `record` of its engine's labels with what its link reports
-/// now. The record holds a rank worker's running window as that rank's
-/// share, and a refresh reads the report as the whole group's, so the
-/// record's share is dropped: left in place under a link that reports no
-/// window, every refresh would divide it by the ranks again.
+/// A ZMQ worker's `record` of its engine's labels with what its link reports now.
+/// The record holds a rank worker's running window as that rank's share, but a
+/// refresh reads the report as the whole group's, so the record's share is dropped:
+/// kept under a link that reports no window, every refresh would divide it again.
 pub(crate) fn refreshed_labels(
     record: &HashMap<String, String>,
     link: HashMap<String, String>,
@@ -97,10 +92,9 @@ pub(crate) fn refreshed_labels(
 }
 
 /// A TokenSpeed link's running window as the engine's report carries it:
-/// `max_num_seqs`, which every engine of a group declares as the whole
-/// group's, and the number of attention-DP ranks that share it, so a rank
-/// worker takes its share (`labels_for_rank`) and a grouped worker the whole.
-/// An engine that declares no window gives none.
+/// `max_num_seqs`, which every engine of a group declares as the whole group's,
+/// and the number of attention-DP ranks sharing it, so a rank worker takes its
+/// share (`labels_for_rank`) and a grouped worker the whole. No declared window gives none.
 fn tokenspeed_running_window(max_num_seqs: u64, engines: usize) -> HashMap<String, String> {
     let mut labels = HashMap::new();
     if max_num_seqs == 0 {
@@ -123,9 +117,9 @@ pub(crate) fn server_info(client: &ZmqEngineClient) -> ServerInfo {
     }
 }
 
-/// Request-time EOS backstop for the tokenizer-less EngineCore, dispatched on
-/// the wrapper's variant: only a vLLM request takes it (TokenSpeed's and
-/// SGLang's schedulers stop at EOS themselves). See `engine_zmq_adapter::fold_tokenizer_eos_backstop`.
+/// Request-time EOS backstop for the tokenizer-less EngineCore. Only a vLLM request
+/// takes it (TokenSpeed's and SGLang's schedulers stop at EOS themselves). See
+/// `engine_zmq_adapter::fold_tokenizer_eos_backstop`.
 pub(crate) fn fold_tokenizer_eos_backstop(
     request: &mut ProtoGenerateRequest,
     tokenizer: Option<&Arc<dyn Tokenizer>>,

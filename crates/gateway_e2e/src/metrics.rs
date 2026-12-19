@@ -26,9 +26,7 @@ pub struct Metric {
     pub labels: BTreeMap<String, String>,
     /// The value itself.
     pub is: Option<f64>,
-    /// The least value.
     pub min: Option<f64>,
-    /// The greatest value.
     pub max: Option<f64>,
     /// The program whose page is read, or `each` gateway alone.
     #[serde(default, deserialize_with = "key_written")]
@@ -243,8 +241,7 @@ pub fn series(want: &Metric, page: &[Sample], fill: &dyn Fn(&str) -> String) -> 
         return Some(format!("the metrics page has no sample of {series}"));
     };
     if value.is_nan() {
-        // No comparison below would name it: NaN is on neither side of a
-        // number.
+        // No comparison below would name it: NaN is on neither side of a number.
         return Some(format!("{series} reads NaN, which is no value"));
     }
     let mut expected = Vec::new();
