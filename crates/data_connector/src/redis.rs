@@ -26,9 +26,8 @@ use crate::{
         ConversationItemStorageError, ConversationMetadata, ConversationResult,
         ConversationStorage, ConversationStorageError, ListParams, NewConversation,
         NewConversationItem, ResponseId, ResponseResult, ResponseStorage, ResponseStorageError,
-        SortOrder, StoredResponse, TERMINAL_RESPONSE_STATUSES,
+        SortOrder, StoreContactError, StoredResponse, TERMINAL_RESPONSE_STATUSES,
     },
-    factory::StoreContactError,
     schema::SchemaConfig,
 };
 
