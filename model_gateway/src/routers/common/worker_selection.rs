@@ -77,6 +77,14 @@ fn same_workers(left: &[Arc<dyn Worker>], right: &[Arc<dyn Worker>]) -> bool {
     left.len() == right.len() && left.iter().zip(right).all(|(a, b)| Arc::ptr_eq(a, b))
 }
 
+/// The 503 for a miss behind an incomplete model refresh: the model may exist.
+fn model_inventory_unavailable() -> Response {
+    error::service_unavailable(
+        "model_inventory_unavailable",
+        "Model discovery was incomplete. Retry the request.",
+    )
+}
+
 impl<'a> WorkerSelector<'a> {
     pub fn new(registry: &'a WorkerRegistry) -> Self {
         Self { registry }
@@ -110,12 +118,6 @@ impl<'a> WorkerSelector<'a> {
             return Ok(());
         }
 
-        let unavailable = || {
-            error::service_unavailable(
-                "model_inventory_unavailable",
-                "Model discovery was incomplete. Retry the request.",
-            )
-        };
         let result = tokio::time::timeout(MODEL_REFRESH_TIMEOUT, async {
             // Allow one retry on membership/health changes within the same
             // deadline. Further churn leaves the answer inconclusive.
@@ -133,11 +135,11 @@ impl<'a> WorkerSelector<'a> {
                     return Err(if complete {
                         error::model_not_found(model_id)
                     } else {
-                        unavailable()
+                        model_inventory_unavailable()
                     });
                 }
             }
-            Err(unavailable())
+            Err(model_inventory_unavailable())
         })
         .await;
 
@@ -145,7 +147,7 @@ impl<'a> WorkerSelector<'a> {
             Ok(result) => result,
             // Workers can publish their cards before all reads finish.
             Err(_) if has_model(&workers_now()) => Ok(()),
-            Err(_) => Err(unavailable()),
+            Err(_) => Err(model_inventory_unavailable()),
         }
     }
 
@@ -166,8 +168,8 @@ impl<'a> WorkerSelector<'a> {
     /// 2. Pick the least-loaded worker that supports the model.
     /// 3. On miss, refresh external model lists by calling `/v1/models`
     ///    on all external workers (vendor-aware parsing), then retry.
-    /// 4. Return an error distinguishing "model not found" from "all
-    ///    workers circuit-broken".
+    /// 4. Return an error distinguishing "model not found", "all workers
+    ///    circuit-broken" and a miss behind an incomplete refresh.
     pub async fn select_worker(
         &self,
         req: &SelectWorkerRequest<'_>,
@@ -194,7 +196,8 @@ impl<'a> WorkerSelector<'a> {
 
         let auth = extract_auth_header(req.router.as_ref().and(req.headers), None);
         let external_workers = self.external_model_workers(req.router.as_ref());
-        self.refresh_external_models(&external_workers, auth.as_ref())
+        let complete = self
+            .refresh_external_models(&external_workers, auth.as_ref())
             .await;
 
         self.find_best_worker(req).ok_or_else(|| {
@@ -206,8 +209,10 @@ impl<'a> WorkerSelector<'a> {
                         req.model_id
                     ),
                 )
-            } else {
+            } else if complete {
                 error::model_not_found(req.model_id)
+            } else {
+                model_inventory_unavailable()
             }
         })
     }
@@ -319,6 +324,7 @@ impl<'a> WorkerSelector<'a> {
 
     /// Each worker uses its own configured key when the caller sends none.
     /// Returns whether every worker in the supplied scope gave its inventory.
+    #[must_use = "a miss behind an incomplete refresh is unconfirmed"]
     async fn refresh_external_models(
         &self,
         external_workers: &[Arc<dyn Worker>],
@@ -1701,6 +1707,79 @@ mod tests {
             .await
             .is_ok());
         server.abort();
+    }
+
+    const INVENTORY_UNAVAILABLE: (u16, &str) = (503, "model_inventory_unavailable");
+
+    /// The selector's refusal of a model that its one external worker, whose
+    /// `/v1/models` is `listing`, does not list.
+    async fn miss_behind(listing: axum::routing::MethodRouter) -> Response {
+        let app = axum::Router::new().route("/v1/models", listing);
+        let (addr, server) = spawn_stub_server(app).await;
+        let registry = WorkerRegistry::new();
+        registry
+            .register(provider_worker(
+                &format!("http://{addr}"),
+                "openai",
+                "declared-model",
+            ))
+            .expect("register worker");
+        let refusal = WorkerSelector::new(&registry)
+            .select_worker(&SelectWorkerRequest {
+                model_id: "missing-model",
+                router: Some(known::OPENAI),
+                ..Default::default()
+            })
+            .await
+            .expect_err("no worker lists the model");
+        server.abort();
+        refusal
+    }
+
+    fn status_and_code(refusal: &Response) -> (u16, &str) {
+        (
+            refusal.status().as_u16(),
+            error::extract_error_code_from_response(refusal),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_miss_behind_a_failed_model_refresh_answers_inventory_unavailable() {
+        use axum::{http::StatusCode, routing::get};
+
+        let refusal = miss_behind(get(|| async { StatusCode::INTERNAL_SERVER_ERROR })).await;
+        assert_eq!(status_and_code(&refusal), INVENTORY_UNAVAILABLE);
+    }
+
+    /// The worker never answers: the paused clock runs to the refresh's deadline.
+    #[tokio::test(start_paused = true)]
+    async fn a_miss_behind_a_model_refresh_that_times_out_answers_inventory_unavailable() {
+        use axum::{http::StatusCode, routing::get};
+
+        let asked = tokio::time::Instant::now();
+        let refusal = miss_behind(get(std::future::pending::<StatusCode>)).await;
+        assert!(asked.elapsed() >= MODEL_REFRESH_TIMEOUT);
+        assert_eq!(status_and_code(&refusal), INVENTORY_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn a_miss_behind_a_model_list_read_in_part_answers_inventory_unavailable() {
+        use axum::{routing::get, Json};
+
+        let listing = || async {
+            Json(serde_json::json!({"data": [{"id": "listed-model"}, {"malformed": true}]}))
+        };
+        let refusal = miss_behind(get(listing)).await;
+        assert_eq!(status_and_code(&refusal), INVENTORY_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn a_miss_behind_a_complete_model_refresh_answers_model_not_found() {
+        use axum::{routing::get, Json};
+
+        let listing = || async { Json(serde_json::json!({"data": [{"id": "listed-model"}]})) };
+        let refusal = miss_behind(get(listing)).await;
+        assert_eq!(status_and_code(&refusal), (404, "model_not_found"));
     }
 
     /// A worker registered with a query whose model list is no JSON: the
