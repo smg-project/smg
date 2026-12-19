@@ -2166,6 +2166,165 @@ fn the_per_request_records_render_the_same_through_kept_handles() {
     }
 }
 
+/// The `round_robin` preset numbered `generation`, its one profile named `profile`.
+fn spec_of_profile(profile: &str, generation: u64) -> (PolicySpec, AppliedSpec) {
+    let mut document = PolicySpec::preset("round_robin").expect("a stock preset");
+    let stages = document.profiles.remove("round_robin");
+    document
+        .profiles
+        .insert(profile.to_owned(), stages.expect("the preset's profile"));
+    document.bindings[0].profile = Some(profile.into());
+    document.generation = generation;
+    let applied = AppliedSpec::validate(&document).expect("a valid policy document");
+    (document, applied)
+}
+
+/// A gateway of one regular worker of `model`, whose engine starts under the profile `profile`.
+fn gateway_under(model: &str, profile: &str) -> (WorkerRegistry, PolicyRegistry) {
+    let workers = WorkerRegistry::new();
+    let registered = workers.register(ready_worker("http://h:1", model));
+    assert!(registered.is_some(), "the worker registers");
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let (_, spec) = spec_of_profile(profile, 1);
+    policies.set_engine(Box::leak(Box::new(InProcess::new(spec))));
+    (workers, policies)
+}
+
+/// Puts the spec of [`spec_of_profile`] in force on the gateway's engine, as a push does.
+fn reload(workers: &WorkerRegistry, policies: &PolicyRegistry, profile: &str, generation: u64) {
+    let engine = policies.engine().expect("the gateway's engine");
+    let (document, spec) = spec_of_profile(profile, generation);
+    let put = policies.put_pushed(engine, workers, document, spec);
+    put.expect("a spec above the standing one");
+}
+
+/// One request of `model` placed by the gateway's engine, which counts its selection.
+fn select_one(workers: &WorkerRegistry, policies: &PolicyRegistry, model: &str) {
+    let pool = RoutingPool::HttpRegular;
+    let inputs = PlacementInputs::default();
+    let placed = select_single(
+        workers,
+        policies,
+        model,
+        pool,
+        None,
+        inputs,
+        Stated::nothing,
+    );
+    placed.expect("the engine places the request");
+}
+
+fn selection_handles() -> usize {
+    handles::WORKER_SELECTIONS.with_borrow(handles::SelectionCache::len)
+}
+
+fn selections_line(model: &str, profile: &str, count: usize) -> String {
+    format!(
+        "smg_worker_selection_total{{worker_type=\"regular\",connection_mode=\"http\",\
+         model=\"{model}\",policy=\"{profile}\"}} {count}"
+    )
+}
+
+/// Reloads that rename the spec's profile leave a thread the handle of the profile in force and
+/// no other: its first selection under the new name drops the handles it kept before the reload.
+#[test]
+fn reloads_that_rename_the_profile_leave_a_thread_one_selection_handle() {
+    let model = "m_handles_reloaded";
+    let (workers, policies) = gateway_under(model, "round_robin");
+    let renamed = [
+        "repro_profile_1",
+        "repro_profile_2",
+        "repro_profile_3",
+        "repro_profile_4",
+        "repro_profile_5",
+        "round_robin",
+    ];
+    let mut kept = Vec::new();
+    render_with_recorder(|| {
+        handles::force_on_this_thread(Some(true));
+        for (generation, profile) in (2..).zip(renamed) {
+            reload(&workers, &policies, profile, generation);
+            select_one(&workers, &policies, model);
+            kept.push(selection_handles());
+        }
+        handles::reset();
+    });
+    assert_eq!(kept, [1; 6], "the handles kept behind each reload");
+}
+
+/// A selection counted behind a reload lands in the series of its profile, and a profile that
+/// returns goes on from its count: a handle that is dropped takes nothing of its series along.
+#[test]
+fn a_selection_counted_behind_a_reload_lands_in_its_profiles_series() {
+    let model = "m_counts_reloaded";
+    let (workers, policies) = gateway_under(model, "returning_profile");
+    let mut kept = Vec::new();
+    let rendered = render_with_recorder(|| {
+        handles::force_on_this_thread(Some(true));
+        for _ in 0..2 {
+            select_one(&workers, &policies, model);
+        }
+        reload(&workers, &policies, "passing_profile", 2);
+        select_one(&workers, &policies, model);
+        kept.push(selection_handles());
+        reload(&workers, &policies, "returning_profile", 3);
+        for _ in 0..3 {
+            select_one(&workers, &policies, model);
+        }
+        kept.push(selection_handles());
+        handles::reset();
+    });
+    for expected in [
+        selections_line(model, "returning_profile", 5),
+        selections_line(model, "passing_profile", 1),
+    ] {
+        assert!(
+            rendered.lines().any(|line| line == expected),
+            "missing {expected} in:\n{rendered}"
+        );
+    }
+    assert_eq!(kept, [1; 2], "each reload dropped the handle kept before");
+}
+
+/// A thread keeps the handles of no more label sets than the cap, whatever number of profiles it
+/// counts under, and a selection past the cap is counted all the same.
+#[test]
+fn a_thread_keeps_the_handles_of_no_more_label_sets_than_the_cap() {
+    let model = "m_handles_capped";
+    let profiles = handles::MAX_KEPT_PER_MAP + 5;
+    let specs = || handles::SPECS_APPLIED.load(Ordering::Relaxed);
+    let (mut kept, mut undisturbed) = (0, false);
+    let rendered = render_with_recorder(|| {
+        handles::force_on_this_thread(Some(true));
+        let before = specs();
+        for at in 0..profiles {
+            let profile: &'static str = Box::leak(format!("capped_profile_{at}").into_boxed_str());
+            Metrics::record_worker_selection(
+                metrics_labels::WORKER_REGULAR,
+                metrics_labels::CONNECTION_HTTP,
+                model,
+                profile,
+            );
+        }
+        kept = selection_handles();
+        undisturbed = before == specs();
+        handles::reset();
+    });
+    // A spec that another test put in force meanwhile emptied the cache on the way.
+    if undisturbed {
+        assert_eq!(kept, handles::MAX_KEPT_PER_MAP);
+    } else {
+        assert!(kept <= handles::MAX_KEPT_PER_MAP, "{kept} handles kept");
+    }
+    for at in 0..profiles {
+        let expected = selections_line(model, &format!("capped_profile_{at}"), 1);
+        assert!(
+            rendered.lines().any(|line| line == expected),
+            "missing {expected}"
+        );
+    }
+}
+
 /// The cost of the chat path's per-request records with and without the
 /// kept handles, for the Numbers table; run with `--ignored --nocapture`.
 #[test]

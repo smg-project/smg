@@ -1045,12 +1045,14 @@ impl PolicyRegistry {
     /// Nothing else of the spec is kept here: every other read asks the
     /// engine at its call, the pairing word and whether the spec keeps a
     /// sample among them (`InProcess::pairing`, `InProcess::keeps_sample`).
+    /// The selection metric is told of the spec: its labels are the profiles' names.
     fn read_spec_again(&self, engine: &InProcess) {
         let spec = engine.spec();
         let pairs = TextNeeds::of_pairs(spec.engine());
         self.pair_text_needs.store(pairs.0, Ordering::Release);
         self.callers.read_spec(&spec);
         self.refresh_text_needs();
+        Metrics::policy_spec_applied();
     }
 
     /// What a route states of a request's caller where Grand Central
