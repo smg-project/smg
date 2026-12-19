@@ -4,9 +4,11 @@
 //! Here `ruled` excludes the third worker. Otherwise the list contains just the first two.
 //! `loads` counts requests in flight at placement.
 //!
-//! In both `cache_aware` cases the spill gate uses the admitted workers' mean load.
-//! Counting the excluded worker would raise the first mean enough to prevent a spill
-//! and lower the second enough to cause one.
+//! In the prefix-affinity case the spill gate uses the admitted workers' mean load;
+//! counting the excluded worker would raise the first mean enough to prevent a spill
+//! and lower the second enough to cause one. In the warmup-slice case the slice uses
+//! the admitted workers' minimum load, so excluding an idle worker lets a busy warming
+//! worker tied with the admitted peer take the miss.
 
 use kv_index::ChainIndex;
 
@@ -72,9 +74,9 @@ fn a_holder_is_held_to_the_spill_gate_over_the_workers_a_routes_rule_takes() {
     assert_eq!(read, expected, "(loads, alone, ruled)");
 }
 
-/// With cache events and no borrowed tree, the stored prompt on workers 1 and 2
-/// meets the four-block threshold. Worker 0 warms because its index is thin by
-/// comparison. None holds the requested prompt.
+/// With cache events and no borrowed tree, workers 1 and 2 store prompts meeting
+/// the four-block threshold, so worker 0 warms as thin. Worker 1 holds four of the
+/// request's ten blocks: a warmup miss, yet `prefix-affinity` prefers worker 1 if neutral.
 fn miss_sent_to(loads: [u32; 3], ruled: bool) -> usize {
     struct Hands(Arc<ChainIndex>);
     impl CacheIndexes for Hands {
@@ -104,9 +106,9 @@ fn miss_sent_to(loads: [u32; 3], ruled: bool) -> usize {
     let list = pool(3);
     let id = |at: usize| worker_id(list[at].as_ref());
     let stored: Vec<u32> = (0..1_600).collect();
-    for holder in &list[1..] {
-        stores(engine, &index, holder.as_ref(), &stored);
-    }
+    let other: Vec<u32> = (200_000..201_600).collect();
+    stores(engine, &index, list[1].as_ref(), &stored);
+    stores(engine, &index, list[2].as_ref(), &other);
     for (worker, load) in list.iter().zip(loads) {
         for _ in 0..load {
             worker.increment_load();
@@ -117,7 +119,8 @@ fn miss_sent_to(loads: [u32; 3], ruled: bool) -> usize {
     let members = PublishedList::new(Arc::clone(&list));
     let two: Arc<[Arc<dyn Worker>]> = list[..2].iter().cloned().collect();
     let narrowed = PublishedList::new(two);
-    let tokens: Vec<u32> = (100_000..101_600).collect();
+    let mut tokens: Vec<u32> = (0..64).collect();
+    tokens.extend(100_000..100_096);
     let entry = Entry::of(&tokens);
     let request = if ruled {
         stating(&members, &entry, Some(&rule))
@@ -129,16 +132,16 @@ fn miss_sent_to(loads: [u32; 3], ruled: bool) -> usize {
     at.expect("a worker of the list")
 }
 
-/// For this miss, the least loaded warming worker gets the request if under the spill gate.
+/// For this miss, the least loaded warming worker gets the request when no admitted peer has less in flight.
 #[test]
-fn a_warming_worker_is_held_to_the_spill_gate_over_the_workers_a_routes_rule_takes() {
+fn a_warming_worker_is_held_to_the_fewest_in_flight_over_the_workers_a_routes_rule_takes() {
     let mut read = Vec::new();
-    for loads in [[20, 0, 200], [30, 28, 0]] {
+    for loads in [[1, 0, 200], [28, 28, 0]] {
         let alone = miss_sent_to(loads, false);
         let ruled = miss_sent_to(loads, true);
         read.push((loads, alone, ruled));
     }
-    let expected = vec![([20, 0, 200], 1, 1), ([30, 28, 0], 0, 0)];
+    let expected = vec![([1, 0, 200], 1, 1), ([28, 28, 0], 0, 0)];
     assert_eq!(read, expected, "(loads, alone, ruled)");
 }
 
