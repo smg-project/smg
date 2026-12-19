@@ -43,7 +43,7 @@ use crate::{
         framework::{ShedOver, PAIR_CANARIES},
         in_process::{
             lists::LentList,
-            pair::{shed_over, Turnless},
+            pair::{shed_over, KeptDecode, Turnless},
             request::{RuleCell, Taken},
             InProcess, Loaded,
         },
@@ -999,6 +999,8 @@ pub(super) fn again<'a>(
             ..pair
         }
     }
+    // The last walk's word leaves the thread ahead of the rule, which may place a request here.
+    let kept = KeptDecode::say(None);
     match call.named {
         super::Named::Both => return Err(shed.unwrap_or(Unplaced::NoWorkers)),
         super::Named::ByRule => {
@@ -1046,6 +1048,11 @@ pub(super) fn again<'a>(
             })
         }
         _ => *lent,
+    };
+    let next = |lent: &WorkerLists<'_>, call: &mut Call| {
+        KeptDecode::say(kept);
+        let _cleared = KeptDecode;
+        next(lent, call)
     };
     // The next ask's answer is returned as it is made: a placement is not moved once more.
     let Some(told) = unjudged else {

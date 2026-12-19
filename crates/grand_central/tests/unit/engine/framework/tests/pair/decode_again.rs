@@ -216,6 +216,38 @@ fn a_first_decode_a_filter_refuses_is_picked_again_by_one_turn() {
     assert_eq!((firsts, seconds), ([2; 3], [2; 3]));
 }
 
+/// A pair's decision keeps the decode its scratch names and leaves the list's rotation unturned.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_pair_decided_under_a_kept_decode_takes_no_turn_of_its_decodes() {
+    let engine = pair_engine(round_robin_profile());
+    let (prefills, mut decodes) = (classed_rows(&[1]), classed_rows(&[1, 1, 1]));
+    let (facts, pool, cx) = (request(7), PoolFacts::default(), Constraints::default());
+    let mut scratch = Scratch::new();
+    let decided = |scratch: &mut Scratch, decodes: &[Candidate]| {
+        let pools = PairPools {
+            prefills: &prefills,
+            decodes,
+            ..PairPools::default()
+        };
+        let decision = engine.decide_pair(&facts, &pool, pools, &cx, &cx, scratch);
+        first_decode(&decision).expect("a pair")
+    };
+    let first = decided(&mut scratch, &decodes);
+    scratch.keep_decode(Some(first));
+    assert_eq!(decided(&mut scratch, &decodes), first, "the kept decode");
+    decodes[first as usize].health.healthy = false;
+    assert_ne!(
+        decided(&mut scratch, &decodes),
+        first,
+        "a filter refuses it"
+    );
+    decodes[first as usize].health.healthy = true;
+    scratch.keep_decode(None);
+    let next = decided(&mut scratch, &decodes);
+    assert_eq!(next, (first + 1) % 3, "the list's next turn");
+}
+
 /// A picker that uses scores reevaluates even a healthy first decode.
 #[test]
 fn a_decode_decided_again_under_a_scorer_follows_the_loads() {

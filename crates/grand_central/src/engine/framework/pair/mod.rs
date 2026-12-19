@@ -26,7 +26,7 @@ use super::{
     carries_a_column, classed, counts_no_place, filter, keeps_its_first, live_sides,
     number_not_counted, places, reason_of, rows_not_written, run_pair_side, run_profile_joined,
     run_side, shed, target_missed, undecided, vetoed, written, AllVetoed, Count, Engine, Filter,
-    Half, PairPools, Scratch, Set, ShedOver, UNWRITTEN_ROOM,
+    Half, PairPools, Planned, Scratch, Set, ShedOver, UNWRITTEN_ROOM,
 };
 #[cfg(feature = "in-process")]
 use super::{
@@ -838,6 +838,16 @@ impl Engine {
                     Some(&mut decode_full),
                     scratch,
                 );
+            } else if scratch.kept_decode.is_some() {
+                self.decode_keeping(
+                    (decode_index, decode_profile),
+                    &decode_facts,
+                    pool,
+                    partners,
+                    decode_cx,
+                    scratch,
+                    room,
+                );
             } else {
                 // The partners carry the decode profile's fold, as
                 // the prefill side carries its own. The side's pick
@@ -949,6 +959,34 @@ impl Engine {
             None => shed(ShedReason::NoEndpoints, PARTNERS, prefill_pick.trace),
         }
         .of_side(PairSide::Decode);
+    }
+
+    /// The decode side's run where the scratch names a decode to keep (`Scratch::keep_decode`).
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the decode side's run, the scratch that names the decode and the room"
+    )]
+    fn decode_keeping(
+        &self,
+        (index, profile): (u16, Planned<'_>),
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        partners: Set<'_>,
+        cx: &Constraints<'_>,
+        scratch: &mut Scratch,
+        room: &mut Decision,
+    ) {
+        let at = usize::from(index);
+        let kept = scratch.kept_decode.filter(|_| keeps_its_first(profile));
+        let kept = kept.and_then(|place| partners.candidates.get(place as usize));
+        let first = kept.map(|row| (row.id, row.dp_rank));
+        let (partners, turns) = (partners.folded(self.row_tests[at]), self.set_turns[at]);
+        let buf = &mut scratch.decode;
+        run_side::<true, false>(
+            profile, index, facts, pool, partners, cx, buf, first, turns, room,
+        );
     }
 
     /// Whether some binding's pair may be asked by its draw: what a pair's

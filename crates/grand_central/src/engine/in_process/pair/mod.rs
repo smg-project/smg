@@ -1164,8 +1164,9 @@ impl<'a> PairLists<'a> {
             Ok(mut buffers) => {
                 buffers.scratch.no_whole_sides();
                 decide(&mut buffers, room);
-                // Clear `Turnless` before issue. An issue stage may place another request here.
+                // Clear `Turnless` and `KeptDecode` before issue: a stage may place a request.
                 buffers.scratch.turnless([false; 2]);
+                buffers.scratch.keep_decode(None);
             }
             // A nested decision needs separate buffers and a separate shed result.
             Err(_) => {
@@ -1330,6 +1331,22 @@ impl Turnless {
 impl Drop for Turnless {
     fn drop(&mut self) {
         Self::state([false; 2]);
+    }
+}
+
+/// The decode a failed pair walk says the thread's next pair decision keeps. A drop clears it.
+pub(super) struct KeptDecode;
+
+impl KeptDecode {
+    /// Says `place` and answers the word that stood: none where a decision holds the buffers.
+    pub(super) fn say(place: Option<u32>) -> Option<u32> {
+        BUFFERS.with(|buffers| buffers.try_borrow_mut().ok()?.scratch.keep_decode(place))
+    }
+}
+
+impl Drop for KeptDecode {
+    fn drop(&mut self) {
+        Self::say(None);
     }
 }
 

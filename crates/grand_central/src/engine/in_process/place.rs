@@ -89,6 +89,7 @@ use super::{
     document::SingleFirst,
     encode::{splits, EncodeLists},
     made::{leads_a_prompt, ready, Made, Sent, Stated},
+    pair::KeptDecode,
     request::{matched_of, plain_of, shown, ByKeptName, PlaceRequest, Ticket},
     sheds::Owed,
     unplaced::{GivenUp, Turn, Unplaced},
@@ -644,8 +645,8 @@ pub(super) fn walk<'a>(
 
 /// [`walk`], which names a side too. Where no target holds, `unsent` is told the side the walk
 /// could not send to ([`Call::unsent`]): the decode side where a target lost its decode alone,
-/// its prefill being one that could be sent to, and the prefill side otherwise. A walk that
-/// takes a target writes nothing, and a walk handed no `unsent` names no side.
+/// else the prefill side, and the first decode that held behind its prefill is said for the next
+/// decision ([`KeptDecode`]). A walk that takes a target or is handed no `unsent` writes nothing.
 ///
 /// # Errors
 ///
@@ -708,6 +709,10 @@ pub(super) fn walk_naming_side<'a>(
             } else {
                 PairSide::Prefill
             });
+            KeptDecode::say(pick.targets.iter().zip(failed).find_map(|(target, ids)| {
+                let pair = target.pair.filter(|_| matches!(ids, [Some(_), None]))?;
+                Some(pair.decode_position)
+            }));
         }
         return Ok(None);
     };
