@@ -98,6 +98,16 @@ repos:
         always_run: true
         pass_filenames: false
 
+      - id: comment-limit
+        name: Limits on Rust comments
+        description: Report the Rust comments the pushed commits add against origin/main, by the rule in CONTRIBUTING.md
+        entry: scripts/comment_limit_hook.sh
+        language: system
+        stages: [pre-push]
+        always_run: true
+        pass_filenames: false
+        verbose: true
+
       - id: dco-check
         name: DCO sign-off check
         description: Check that the commit message contains a DCO sign-off matching git user config

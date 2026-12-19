@@ -124,7 +124,7 @@ use crate::{
         http::router::StreamBodyState,
         RouterTrait,
     },
-    secrets::{reload_logged, start_auto_reload, BadFile, KeySets, SecretFiles, SecretReloader},
+    secrets::{BadFile, KeySets, SecretFiles, SecretReloader},
     server::{
         connection_limit::{BoundedListener, ConnectionLimitAcceptor},
         connection_timeouts::{ConnectionTimeoutAcceptor, ConnectionTimeouts},
@@ -136,7 +136,7 @@ use crate::{
     },
     tenant,
     wasm::route::{add_wasm_module, list_wasm_modules, remove_wasm_module},
-    worker_tls_reload::{start_worker_tls_auto_reload, WorkerTlsReloader},
+    worker_tls_reload::WorkerTlsReloader,
     workflow::{
         job_queue::{JobQueue, JobQueueConfig},
         worker_events::spawn_worker_event_reactions,
@@ -969,7 +969,7 @@ async fn reload_secrets(State(state): State<Arc<AppState>>) -> Response {
         )
             .into_response();
     };
-    match reload_logged(reloader, "route").await {
+    match reloader.reload_logged("route").await {
         Some(Ok(report)) => smg_auth::AuditResource::name(Json(report).into_response(), "secrets"),
         Some(Err(BadFile(error))) => (
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -3418,19 +3418,18 @@ async fn startup_with_inner(
         let mut watched_names: Vec<&str> = Vec::new();
         if let Some(reloader) = &secrets {
             discovery_tasks
-                .push(try_guarded!(start_auto_reload(Arc::clone(reloader))).abort_handle());
-            watched_names.extend(reloader.files().names());
+                .push(try_guarded!(Arc::clone(reloader).start_watching()).abort_handle());
+            watched_names.extend(reloader.watched_names());
         }
         if let Some(reloader) = &tls_reloader {
             discovery_tasks
-                .push(try_guarded!(tls::start_auto_reload(Arc::clone(reloader))).abort_handle());
-            watched_names.extend(reloader.files().names());
+                .push(try_guarded!(Arc::clone(reloader).start_watching()).abort_handle());
+            watched_names.extend(reloader.watched_names());
         }
         if let Some(reloader) = &worker_tls_reloader {
-            discovery_tasks.push(
-                try_guarded!(start_worker_tls_auto_reload(Arc::clone(reloader))).abort_handle(),
-            );
-            watched_names.extend(reloader.files().names());
+            discovery_tasks
+                .push(try_guarded!(Arc::clone(reloader).start_watching()).abort_handle());
+            watched_names.extend(reloader.watched_names());
         }
         if watched_names.is_empty() {
             warn!(
