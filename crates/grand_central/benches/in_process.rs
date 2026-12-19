@@ -15,7 +15,7 @@
 //! Use a quiet machine for timings. For instructions per decision, run Callgrind twice
 //! with one caller and `--upkeep-thread 0` to avoid allocator lock variation. Divide
 //! the instruction difference by the `--decisions` difference to cancel fixed setup
-//! and warm-up. For conversations, count by function as setup grows with the run.
+//! and warm-up. Conversations' setup grows with the run: state one `--prepared` in both.
 //! For fresh keys, both counts must exceed the list warm-up (see `measure`).
 //!
 //! For `--cold-kb N`, use one caller and Callgrind caches smaller than N KiB.
@@ -2130,6 +2130,7 @@ fn run() -> Run {
             "--runtimes" => RUNTIMES.store(number() as u32, Ordering::Relaxed),
             "--overloaded" => run.overloaded = number() != 0,
             "--priority-header" => run.priority_header = Some(priority::Header::named(&value)),
+            "--prepared" => conversations::prepare(number()),
             "--priority-tenants" => {
                 let tenants = number();
                 assert!(tenants <= 65_536, "--priority-tenants: at most 65,536");
@@ -2456,6 +2457,10 @@ fn main() {
     assert!(
         run.priority_tenants.is_none() || run.cell.single_request(),
         "--priority-tenants on a single request's cell alone"
+    );
+    assert!(
+        run.cell.caller.is_some() || !conversations::prepares(),
+        "--prepared on a conversation's cell alone"
     );
     if pair::runs(&run) || encode::runs(&run) {
         return;
