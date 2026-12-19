@@ -3076,6 +3076,116 @@ fn the_match_counts_the_input_on_every_way_a_walk_stops() {
 }
 
 #[test]
+fn the_fused_walk_counts_whole_nodes_of_wide_characters_in_characters() {
+    // The fused walk takes a node's cached character count where the input
+    // runs through the node's whole text, and scans only a prefix that ends
+    // inside one. Nodes of two-, three- and four-byte characters, each
+    // crossed whole by an input that then ends, runs past a leaf, finds no
+    // child, or stops inside the next node: the matched count is the longest
+    // common prefix with an inserted text, in characters, and the input's
+    // count is its own. A whole node counted in bytes overstates both.
+    let tree = Tree::new();
+    let texts = [
+        "héllo wörld",
+        "héllo wörlds",
+        "你好世界呀",
+        "你好世界吗",
+        "😀😀😁 face",
+        "😀😀😂 face",
+    ];
+    for (i, text) in texts.iter().enumerate() {
+        tree.insert_text(text, &format!("tenant-{i}"));
+    }
+    let probes = [
+        "héllo wörld",
+        "héllo wörlds",
+        "héllo wörlds and more",
+        "héllo wörldly",
+        "你好世界",
+        "你好世界呀",
+        "你好世界呀呀",
+        "你好世界们",
+        "😀😀😁 face",
+        "😀😀😁 f",
+        "😀😀😁 fast",
+        "😀😀🙂",
+    ];
+    for probe in probes {
+        let result = tree.match_and_insert_with(probe, |_| None);
+        let longest_common_prefix = texts
+            .iter()
+            .map(|text| {
+                text.chars()
+                    .zip(probe.chars())
+                    .take_while(|(a, b)| a == b)
+                    .count()
+            })
+            .max()
+            .unwrap();
+        assert_eq!(result.input_char_count, probe.chars().count(), "{probe:?}");
+        assert_eq!(
+            result.matched_char_count, longest_common_prefix,
+            "{probe:?}"
+        );
+    }
+}
+
+#[test]
+fn the_fused_walk_counts_a_stop_inside_a_node_in_characters() {
+    // Where the input stops inside a node's text, the fused walk scans the
+    // shared prefix for its count. The stop is put in the first node the
+    // walk enters and in a node under a whole one: the input ends there,
+    // differs at a character's first byte, or differs inside a character of
+    // two, three or four bytes (`near` shares every byte of `wide` but the
+    // last). A lead of up to a word of ASCII moves the stop across the
+    // eight-byte edges. The matched count is the longest common prefix with
+    // an inserted text, in characters, and the input's count is its own; an
+    // empty text matches nothing. A stop counted in bytes overstates the
+    // match.
+    for (wide, near) in [('a', 'b'), ('é', 'è'), ('中', '丮'), ('😀', '😁')] {
+        for lead in 0..=8 {
+            let tree = Tree::new();
+            let lead_text = "x".repeat(lead);
+            let stem = format!("{lead_text}{wide}{wide}{wide}");
+            let texts = [
+                format!("{stem}p{wide}{wide}{wide}q"),
+                format!("{stem}r{wide}{wide}{wide}s"),
+            ];
+            tree.insert_text(&texts[0], "t1");
+            tree.insert_text(&texts[1], "t2");
+            let probes = [
+                String::new(),
+                // Inside the first node, `stem`.
+                format!("{lead_text}{wide}{wide}"),
+                format!("{lead_text}{wide}{near}{wide}"),
+                format!("{lead_text}{wide}{wide}z"),
+                // Inside a node under it.
+                format!("{stem}p"),
+                format!("{stem}p{wide}{wide}"),
+                format!("{stem}p{wide}{near}{wide}q"),
+                format!("{stem}p{wide}{wide}{wide}z"),
+            ];
+            for probe in &probes {
+                let case = format!("{wide:?} lead {lead} probe {probe:?}");
+                let result = tree.match_and_insert_with(probe, |_| None);
+                let longest_common_prefix = texts
+                    .iter()
+                    .map(|text| {
+                        text.chars()
+                            .zip(probe.chars())
+                            .take_while(|(a, b)| a == b)
+                            .count()
+                    })
+                    .max()
+                    .unwrap();
+                assert_eq!(result.input_char_count, probe.chars().count(), "{case}");
+                assert_eq!(result.matched_char_count, longest_common_prefix, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
 fn the_walks_advance_to_the_character_boundary_the_scan_found() {
     // Entries that end on two-, three- and four-byte characters after a lead
     // of up to a word of ASCII, so the advance past an entry lands on a
