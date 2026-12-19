@@ -11,7 +11,10 @@ type Takes = fn(usize, usize) -> bool;
 /// Overload the last admitted worker for part of the run to exercise both transitions.
 fn held_run(fresh: Fresh, size: usize, takes: Takes) -> Vec<usize> {
     let list = pool(size);
-    let members = PublishedList::new(Arc::clone(&list));
+    let members = PublishedList::with_summary(
+        Arc::clone(&list),
+        smg_worker::runtime::PoolRoutingSummary::from_workers(&list),
+    );
     let engine = fresh();
     let ids: Vec<WorkerId> = list
         .iter()
@@ -64,7 +67,10 @@ fn a_held_request_over_a_list_at_rest_is_picked_by_no_pass() {
     for size in [3, 16, 64] {
         let engine = hosted(preset("round_robin"));
         let list = pool(size);
-        let members = PublishedList::new(Arc::clone(&list));
+        let members = PublishedList::with_summary(
+            Arc::clone(&list),
+            smg_worker::runtime::PoolRoutingSummary::from_workers(&list),
+        );
         let read = || passed_by(|| placed_under(engine, &list, &members, Some(0)));
         let mut turns = vec![0; size];
         for turn in 0..ROUNDS * (size - 1) {
@@ -92,7 +98,10 @@ fn a_narrow_rule_takes_no_pass_at_rest_and_falls_back_on_veto() {
     for size in [16, 64] {
         let engine = hosted(preset("round_robin"));
         let list = pool(size);
-        let members = PublishedList::new(Arc::clone(&list));
+        let members = PublishedList::with_summary(
+            Arc::clone(&list),
+            smg_worker::runtime::PoolRoutingSummary::from_workers(&list),
+        );
         let last = worker_id(list[size - 1].as_ref());
         let alone = |worker: &dyn Worker| worker_id(worker) == last;
         let passed = || {

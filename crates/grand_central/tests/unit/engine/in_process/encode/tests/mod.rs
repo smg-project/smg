@@ -170,12 +170,16 @@ impl Host {
         let sees = url(2, 0);
         let lists = [0, 1, 2].map(|list| {
             let ready = |place| ready_worker(&url(list, place), "model-a");
-            let workers = (0..counts[list]).map(ready).collect();
-            let facts_of = |worker: &Arc<dyn Worker>| FixedFacts {
-                vision: worker.url() == sees,
-                ..FixedFacts::default()
-            };
-            PublishedList::with_facts(workers, facts_of)
+            let workers: Arc<[Arc<dyn Worker>]> = (0..counts[list]).map(ready).collect();
+            let facts = workers
+                .iter()
+                .map(|worker| FixedFacts {
+                    vision: worker.url() == sees,
+                    ..FixedFacts::default()
+                })
+                .collect();
+            let summary = smg_worker::runtime::PoolRoutingSummary::from_workers(&workers);
+            PublishedList::stating_with_summary(workers, facts, summary)
         });
         let all: Vec<u32> = (0..decodes as u32).collect();
         let partners = PartnerClasses::number(decodes, (0..prefills).map(|_| all.as_slice()));
@@ -209,20 +213,24 @@ impl Host {
     /// The host says of the decode at `place` alone that it takes images.
     fn says_the_decode_takes_images(&mut self, place: usize) {
         let (decodes, sees) = (Arc::clone(self.lists[1].workers()), url(1, place));
-        let facts_of = |worker: &Arc<dyn Worker>| FixedFacts {
-            vision: worker.url() == sees,
-            ..FixedFacts::default()
-        };
-        self.lists[1] = PublishedList::with_facts(decodes, facts_of);
+        let facts = decodes
+            .iter()
+            .map(|worker| FixedFacts {
+                vision: worker.url() == sees,
+                ..FixedFacts::default()
+            })
+            .collect();
+        let summary = smg_worker::runtime::PoolRoutingSummary::from_workers(&decodes);
+        self.lists[1] = PublishedList::stating_with_summary(decodes, facts, summary);
     }
 
     /// The host says `facts` of each worker of list `list`, by the
     /// worker's place.
     fn says(&mut self, list: usize, facts: impl Fn(usize) -> FixedFacts) {
         let workers = Arc::clone(self.lists[list].workers());
-        let mut places = 0..;
-        let facts_of = |_: &Arc<dyn Worker>| facts(places.next().unwrap_or_default());
-        self.lists[list] = PublishedList::with_facts(workers, facts_of);
+        let facts = (0..workers.len()).map(facts).collect();
+        let summary = smg_worker::runtime::PoolRoutingSummary::from_workers(&workers);
+        self.lists[list] = PublishedList::stating_with_summary(workers, facts, summary);
     }
 
     /// The host's three lists, with what it says of its encoders and of its

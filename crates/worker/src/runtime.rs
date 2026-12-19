@@ -344,21 +344,34 @@ impl PoolRoutingSummary {
         self.len == 0
     }
 
+    /// Whether every member of each pool is [`PublishedRouting::Available`] at
+    /// one common quiescent instant; returns `false` if a writer is in flight
+    /// or raced.
+    #[inline]
+    pub fn all_available_in<const N: usize>(pools: [&Self; N]) -> bool {
+        let mut seqs = [0u64; N];
+        for i in 0..N {
+            let seq = pools[i].seq.load(Ordering::Acquire);
+            if seq & IN_FLIGHT_MASK != 0 {
+                return false;
+            }
+            let avail =
+                pools[i].counts[PublishedRouting::Available as usize].load(Ordering::Relaxed);
+            summary_hook(i as u8);
+            if avail != pools[i].len {
+                return false;
+            }
+            seqs[i] = seq;
+        }
+        fence(Ordering::Acquire);
+        (0..N).all(|i| pools[i].seq.load(Ordering::Relaxed) == seqs[i])
+    }
+
     /// Whether every member is [`PublishedRouting::Available`] in one coherent,
     /// non-blocking check; returns `false` if a writer is in flight or raced.
     #[inline]
     pub fn all_available(&self) -> bool {
-        let seq = self.seq.load(Ordering::Acquire);
-        if seq & IN_FLIGHT_MASK != 0 {
-            return false;
-        }
-        let avail = self.counts[PublishedRouting::Available as usize].load(Ordering::Relaxed);
-        summary_hook(0);
-        if avail != self.len {
-            return false;
-        }
-        fence(Ordering::Acquire);
-        self.seq.load(Ordering::Relaxed) == seq
+        Self::all_available_in([self])
     }
 
     /// Non-blocking coherent read across `N` summaries (no retry loop).

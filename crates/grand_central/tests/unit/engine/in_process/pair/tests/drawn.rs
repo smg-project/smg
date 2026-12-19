@@ -1644,13 +1644,19 @@ fn a_refused_draw_s_window_is_its_own_prefill_list_s() {
         let whole = over_its_rows(preset);
         assert_eq!(written, whole, "{preset}: inside the list's window");
         let others = Host::under((presets(preset, preset), Arc::default()), 8, 8);
-        let another = PublishedList::new(Arc::clone(&others.prefills));
+        let another = PublishedList::with_summary(
+            Arc::clone(&others.prefills),
+            smg_worker::runtime::PoolRoutingSummary::from_workers(&others.prefills),
+        );
         let refused = std::mem::replace(&mut host.lists[0], another);
         stamped_at(&host, start, 2_000);
         assert!(host.decide(&OPEN, 3, None).pick().is_some());
         let (written, _) = written_by(&host, &OPEN, 4);
         assert!(by_its_draws(written), "{preset}: another list, {written}");
-        host.lists[0] = PublishedList::new(Arc::clone(&host.prefills));
+        host.lists[0] = PublishedList::with_summary(
+            Arc::clone(&host.prefills),
+            smg_worker::runtime::PoolRoutingSummary::from_workers(&host.prefills),
+        );
         stamped_at(&host, start, 3_000);
         assert!(host.decide(&OPEN, 5, None).pick().is_some());
         let (written, _) = written_by(&host, &OPEN, 6);

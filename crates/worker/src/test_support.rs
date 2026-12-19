@@ -49,7 +49,7 @@ use crate::{
     model_card::ModelCard,
     registry,
     registry::Generation,
-    runtime::WorkerRuntime,
+    runtime::{StallReason, WorkerRuntime},
     worker::{
         EngineDial, HealthCheckConfig, ProfileOptions, RuntimeType, WorkerLoadResponse,
         WorkerStatus, WorkerType,
@@ -419,6 +419,80 @@ mod tests {
             reserved.len(),
             "two reservations hold one port"
         );
+    }
+
+    #[test]
+    fn wrapped_worker_forwards_overload_and_stall_vetoes_in_all_modes() {
+        use std::sync::{atomic::AtomicUsize, Arc};
+
+        use super::{count_worker_reads, counting_url_reads, ready_worker, without_runtime_state};
+        use crate::runtime::StallReason;
+
+        let make = |mode: &str| {
+            let inner = ready_worker("http://wrap-veto:8000", "m");
+            let wrapped = match mode {
+                "without_runtime_state" => without_runtime_state(Arc::clone(&inner)),
+                "counting_url_reads" => {
+                    counting_url_reads(Arc::clone(&inner), Arc::new(AtomicUsize::new(0)))
+                }
+                "count_worker_reads" => {
+                    count_worker_reads(Arc::clone(&inner), Arc::new(AtomicUsize::new(0)))
+                }
+                other => panic!("unexpected mode {other}"),
+            };
+            (inner, wrapped)
+        };
+
+        for mode in [
+            "without_runtime_state",
+            "counting_url_reads",
+            "count_worker_reads",
+        ] {
+            let (inner, wrapped) = make(mode);
+            assert!(wrapped.is_available(), "{mode}: starts available");
+            assert!(!wrapped.is_overloaded(), "{mode}: starts not overloaded");
+            assert_eq!(wrapped.stall_reason(), None, "{mode}: starts unstalled");
+
+            // Inner overload veto is visible through is_overloaded, is_available, and routing_state.
+            assert!(inner.set_overloaded(true));
+            assert!(wrapped.is_overloaded(), "{mode}: sees inner overload");
+            assert!(
+                !wrapped.is_available(),
+                "{mode}: unavailable while overloaded"
+            );
+            assert!(
+                wrapped.routing_state().overloaded,
+                "{mode}: routing_state sees overload"
+            );
+            assert!(
+                wrapped.set_overloaded(false),
+                "{mode}: setter clears overload"
+            );
+            assert!(!inner.is_overloaded(), "{mode}: inner cleared");
+            assert!(
+                wrapped.is_available(),
+                "{mode}: available after clearing overload"
+            );
+
+            // Stall veto set via wrapper reaches inner and is visible through all getters.
+            assert!(
+                wrapped.set_stall(Some(StallReason::Wedged)),
+                "{mode}: setter sets stall"
+            );
+            assert_eq!(inner.stall_reason(), Some(StallReason::Wedged));
+            assert_eq!(wrapped.stall_reason(), Some(StallReason::Wedged));
+            assert!(!wrapped.is_available(), "{mode}: unavailable while stalled");
+            assert!(
+                wrapped.routing_state().stalled,
+                "{mode}: routing_state sees stall"
+            );
+            assert!(inner.set_stall(None));
+            assert_eq!(wrapped.stall_reason(), None, "{mode}: stall cleared");
+            assert!(
+                wrapped.is_available(),
+                "{mode}: available after clearing stall"
+            );
+        }
     }
 }
 
@@ -808,10 +882,15 @@ impl EngineConnector for ScriptedConnector {
     }
 }
 
-/// A custom [`Worker`] wrapper that delegates all operations to `inner` except
-/// [`Worker::runtime_state`], which returns `None` (no `WorkerRuntime` load
-/// observer). Used to exercise fallback paths for non-`BasicWorker`
-/// implementations.
+/// A custom [`Worker`] wrapper used in unit tests in three modes:
+/// - [`without_runtime_state`]: hides [`Worker::runtime_state`] (returns `None`),
+///   uses the trait's field-by-field [`Worker::routing_state`], and returns `false`
+///   from [`Worker::published_available`] to exercise non-`BasicWorker` fallbacks.
+/// - [`counting_url_reads`]: delegates [`Worker::runtime_state`] and counts calls
+///   to [`Worker::url`].
+/// - [`count_worker_reads`]: delegates [`Worker::runtime_state`],
+///   [`Worker::routing_state`], [`Worker::published_available`], and
+///   [`Worker::load`] while counting calls to the last three.
 #[derive(Debug)]
 struct WrappedWorker {
     inner: Arc<dyn Worker>,
@@ -884,6 +963,22 @@ impl Worker for WrappedWorker {
 
     fn set_status(&self, status: WorkerStatus) {
         self.inner.set_status(status);
+    }
+
+    fn is_overloaded(&self) -> bool {
+        self.inner.is_overloaded()
+    }
+
+    fn set_overloaded(&self, overloaded: bool) -> bool {
+        self.inner.set_overloaded(overloaded)
+    }
+
+    fn stall_reason(&self) -> Option<StallReason> {
+        self.inner.stall_reason()
+    }
+
+    fn set_stall(&self, reason: Option<StallReason>) -> bool {
+        self.inner.set_stall(reason)
     }
 
     fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {

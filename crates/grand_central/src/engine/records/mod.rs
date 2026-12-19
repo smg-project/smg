@@ -1020,6 +1020,19 @@ impl PoolRecords {
         workers: &[Arc<dyn Worker>],
         spec: &AppliedSpec,
         clock: &DecisionClock,
+        facts_of: impl FnMut(&Arc<dyn Worker>) -> FixedFacts,
+    ) -> Self {
+        Self::with_summary(workers, spec, clock, None, facts_of)
+    }
+
+    /// [`Self::with_fixed_facts`] with a pre-built `smg-worker` summary; takes
+    /// no worker lock and reads no live state.
+    #[must_use]
+    pub(crate) fn with_summary(
+        workers: &[Arc<dyn Worker>],
+        spec: &AppliedSpec,
+        clock: &DecisionClock,
+        summary: Option<Arc<PoolRoutingSummary>>,
         mut facts_of: impl FnMut(&Arc<dyn Worker>) -> FixedFacts,
     ) -> Self {
         let lists = spec.lists();
@@ -1110,7 +1123,11 @@ impl PoolRecords {
         } else {
             Box::default()
         };
-        let summary = (!states.is_empty()).then(|| PoolRoutingSummary::from_runtimes(&states));
+        let summary = (!states.is_empty()).then_some(summary).flatten();
+        debug_assert!(
+            summary.as_ref().is_none_or(|s| s.len() == states.len()),
+            "a list's summary must match its worker count"
+        );
         // What every worker states at the least: a demand it meets is
         // judged once for the list.
         let column = demand_facts.as_deref().unwrap_or_default();
@@ -1187,8 +1204,7 @@ impl PoolRecords {
     #[inline]
     pub(crate) fn both_stand(&self, other: &Self) -> bool {
         match (&self.summary, &other.summary) {
-            (Some(a), Some(b)) => PoolRoutingSummary::coherent_pair(a, b)
-                .is_some_and(|(a, b)| a.all_available() && b.all_available()),
+            (Some(a), Some(b)) => PoolRoutingSummary::all_available_in([a, b]),
             _ => self.stands() && other.stands(),
         }
     }
@@ -1198,10 +1214,7 @@ impl PoolRecords {
     #[inline]
     pub(crate) fn all_three_stand(&self, second: &Self, third: &Self) -> bool {
         match (&self.summary, &second.summary, &third.summary) {
-            (Some(a), Some(b), Some(c)) => PoolRoutingSummary::coherent_triple(a, b, c)
-                .is_some_and(|(a, b, c)| {
-                    a.all_available() && b.all_available() && c.all_available()
-                }),
+            (Some(a), Some(b), Some(c)) => PoolRoutingSummary::all_available_in([a, b, c]),
             (Some(_), None, Some(_)) => second.stands() && self.both_stand(third),
             (None, Some(_), Some(_)) => self.stands() && second.both_stand(third),
             _ => self.both_stand(second) && third.stands(),
@@ -1243,8 +1256,7 @@ impl PoolRecords {
     /// Keeps that the pass of a pick ahead of a whole decision kept
     /// nobody of the list under `word`, a value of the process's word of
     /// published states, with a full count ([`Self::lost_under`]). It is
-    /// the list's third kept answer of its workers' states, beside
-    /// whether every one stands available ([`Self::stands`]) and the
+    /// one of the list's kept answers of its workers' states, beside the
     /// window behind draws that gave up ([`Self::pair_drawn_now`]).
     ///
     /// A matter of speed alone: a whole decision stands behind every pick

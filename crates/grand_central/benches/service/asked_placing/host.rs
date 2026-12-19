@@ -195,10 +195,11 @@ impl Host {
             worker
         };
         let workers: Arc<[Arc<dyn Worker>]> = rows.iter().map(object).collect();
+        let summary = smg_worker::runtime::PoolRoutingSummary::from_workers(&workers);
         let host = Self {
             engine: Box::leak(Box::new(InProcess::new(document))),
             link,
-            list: PublishedList::new(workers),
+            list: PublishedList::with_summary(workers, summary),
             objects,
         };
         (host, rows)

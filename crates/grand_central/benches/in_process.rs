@@ -2249,10 +2249,20 @@ fn states_realtime(_: &InProcess) {
 
 /// Number runtimes from one to match the demand in `on_runtime`.
 fn published(workers: &Arc<[Arc<dyn Worker>]>) -> PublishedList {
+    published_with(
+        workers,
+        smg_worker::runtime::PoolRoutingSummary::from_workers(workers),
+    )
+}
+
+fn published_with(
+    workers: &Arc<[Arc<dyn Worker>]>,
+    summary: Option<Arc<smg_worker::runtime::PoolRoutingSummary>>,
+) -> PublishedList {
     let runtimes = RUNTIMES.load(Ordering::Relaxed);
     let sessions = REALTIME.load(Ordering::Relaxed);
     if runtimes == 0 && sessions == 0 {
-        return PublishedList::new(Arc::clone(workers));
+        return PublishedList::with_summary(Arc::clone(workers), summary);
     }
     let stated = |place: u32| {
         let mut facts = FixedFacts::default();
@@ -2263,7 +2273,7 @@ fn published(workers: &Arc<[Arc<dyn Worker>]>) -> PublishedList {
         facts
     };
     let facts = (0..workers.len() as u32).map(stated).collect();
-    PublishedList::stating(Arc::clone(workers), facts)
+    PublishedList::stating_with_summary(Arc::clone(workers), facts, summary)
 }
 
 struct Host {

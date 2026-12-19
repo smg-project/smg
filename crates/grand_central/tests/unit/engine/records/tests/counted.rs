@@ -90,7 +90,7 @@ fn a_list_that_stands_reads_each_count_of_the_state_its_worker_handed() {
     let spec = applied("least_load");
     let clock = DecisionClock::new();
     let workers = fleet(3);
-    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let pool = pool_records(&workers, &spec, &clock);
     workers[1].increment_load();
     moved_onto_another_state(&workers[0], 2);
     let counts = || counts_by_every_write(&pool, &workers, &spec, &clock);
@@ -113,16 +113,37 @@ fn a_list_that_stands_reads_each_count_of_the_state_its_worker_handed() {
 
 #[test]
 fn a_read_of_one_record_reads_its_workers_object_and_asks_no_worker() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use smg_worker::test_support::count_worker_reads;
+
     let spec = applied("least_load");
     let clock = DecisionClock::new();
     let workers = fleet(3);
-    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let pool = pool_records(&workers, &spec, &clock);
     moved_onto_another_state(&workers[0], 2);
+    let per_worker_reads: Vec<Arc<AtomicUsize>> = (0..workers.len())
+        .map(|_| Arc::new(AtomicUsize::new(0)))
+        .collect();
+    let counted: Vec<Arc<dyn Worker>> = workers
+        .iter()
+        .cloned()
+        .zip(&per_worker_reads)
+        .map(|(w, counter)| count_worker_reads(w, Arc::clone(counter)))
+        .collect();
     let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
-    let alone = || pool.read(&workers, &live, 0).expect("a worker").in_flight;
+    let alone = || pool.read(&counted, &live, 0).expect("a worker").in_flight;
 
     assert_eq!(alone(), 2, "the object's count");
-    assert!(pool.stands(), "summary stands without any scan");
+    let counts: Vec<usize> = per_worker_reads
+        .iter()
+        .map(|c| c.load(Ordering::Relaxed))
+        .collect();
+    assert_eq!(
+        counts,
+        vec![1, 0, 0],
+        "reading one record consults only the selected worker"
+    );
     let mut rows = Vec::new();
     let (written, _) = pool.write(&workers, &live, &mut rows);
     assert_eq!(
@@ -169,8 +190,8 @@ fn a_record_read_of_its_workers_state_is_the_record_its_object_states() {
     let at = Instant::now();
     let opaque = opaque_list(&workers);
     for spec in [&plain, &grouped] {
-        let pool = PoolRecords::new(&workers, spec, &clock);
-        let opaque_pool = PoolRecords::new(&opaque, spec, &clock);
+        let pool = pool_records(&workers, spec, &clock);
+        let opaque_pool = pool_records(&opaque, spec, &clock);
         let live = Live::at(spec.engine(), &clock, at, Some(&loads), None);
         let keyed = Live {
             counted_key: Some("key-a"),
@@ -195,7 +216,7 @@ fn a_list_hands_its_states_where_it_stands_and_nowhere_else() {
     let spec = applied("least_load");
     let clock = DecisionClock::new();
     let workers = fleet(3);
-    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let pool = pool_records(&workers, &spec, &clock);
     let states = pool.counted().expect("the list stands");
     assert_eq!(states.len(), workers.len());
     for (state, worker) in states.iter().zip(&workers) {
@@ -222,12 +243,26 @@ fn a_list_hands_its_states_where_it_stands_and_nowhere_else() {
         .health_config(no_health_check())
         .build();
     let mixed: [Arc<dyn Worker>; 2] = [Arc::clone(&workers[0]), Arc::new(unpublished)];
-    let pool = PoolRecords::new(&mixed, &spec, &clock);
+    let pool = pool_records(&mixed, &spec, &clock);
     assert!(pool.counted().is_none(), "a worker that publishes none");
 
     let none: [Arc<dyn Worker>; 0] = [];
-    let pool = PoolRecords::new(&none, &spec, &clock);
+    let pool = pool_records(&none, &spec, &clock);
     assert!(pool.counted().is_none(), "no worker");
+
+    // PoolRecords::new takes no routing_summaries lock and leaves the summary unset.
+    let runtimes: Vec<_> = workers
+        .iter()
+        .map(|w| w.runtime_state().expect("basic worker runtime"))
+        .collect();
+    let guards: Vec<_> = runtimes
+        .iter()
+        .map(|rt| rt.lock_routing_summaries_for_test())
+        .collect();
+    let without_summary = PoolRecords::new(&workers, &spec, &clock);
+    drop(guards);
+    assert!(!without_summary.stands());
+    assert!(without_summary.counted().is_none());
 }
 
 thread_local! {
@@ -297,14 +332,14 @@ fn a_hosts_own_stage_that_alone_reads_the_session_counts_is_shown_them_by_either
 
     let clock = DecisionClock::new();
     let workers = fleet(3);
-    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let pool = pool_records(&workers, &spec, &clock);
     moved_onto_another_state(&workers[0], 2);
     workers[1].increment_load();
     for (worker, key) in [(0, "key-a"), (0, "key-a"), (2, "key-a"), (2, "key-b")] {
         workers[worker].increment_routing_key_load(key);
     }
     let opaque = opaque_list(&workers);
-    let opaque_pool = PoolRecords::new(&opaque, &spec, &clock);
+    let opaque_pool = pool_records(&opaque, &spec, &clock);
     let cx = Constraints::default();
     let shown = |pool: &PoolRecords, list: &[Arc<dyn Worker>]| {
         let live = Live::at(spec.engine(), &clock, Instant::now(), None, Some("key-a"));
@@ -372,7 +407,7 @@ fn a_list_that_stands_writes_the_session_counts_its_objects_state_seed_for_seed(
                 worker.increment_routing_key_load(&format!("key-{}", next(&mut state) % 8));
             }
         }
-        let pool = PoolRecords::new(&workers, &spec, &clock);
+        let pool = pool_records(&workers, &spec, &clock);
         assert!(pool.counted().is_some(), "the list stands");
         let (loads, _) = reports(&vec![0; workers.len()], Duration::from_millis(5));
         let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
@@ -404,7 +439,7 @@ fn a_list_that_stands_writes_the_session_counts_its_objects_state_seed_for_seed(
             ..single()
         };
         let opaque = opaque_list(&workers);
-        let opaque_pool = PoolRecords::new(&opaque, &spec, &clock);
+        let opaque_pool = pool_records(&opaque, &spec, &clock);
         let pick = |pool: &PoolRecords, list: &[Arc<dyn Worker>]| {
             let mut facts = request;
             picked(&decide(spec.engine(), pool, list, &live, &mut facts, &cx))
@@ -429,7 +464,7 @@ fn bounded_draws_do_not_scan_ready_pool_after_unrelated_publication() {
     let spec = applied("power_of_two");
     let clock = DecisionClock::new();
     let workers = fleet(64);
-    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let pool = pool_records(&workers, &spec, &clock);
     let reads = Arc::new(AtomicUsize::new(0));
     let counted: Vec<Arc<dyn Worker>> = workers
         .iter()
@@ -488,23 +523,23 @@ fn both_stand_and_all_three_stand_cover_all_mixed_summary_arms() {
         match kind {
             Kind::Ready => {
                 let workers = fleet(2);
-                let pool = PoolRecords::new(&workers, &spec, &clock);
+                let pool = pool_records(&workers, &spec, &clock);
                 (workers, pool, true)
             }
             Kind::Overloaded => {
                 let workers = fleet(2);
-                let pool = PoolRecords::new(&workers, &spec, &clock);
+                let pool = pool_records(&workers, &spec, &clock);
                 assert!(workers[0].set_overloaded(true));
                 (workers, pool, false)
             }
             Kind::Empty => {
                 let workers: Vec<Arc<dyn Worker>> = Vec::new();
-                let pool = PoolRecords::new(&workers, &spec, &clock);
+                let pool = pool_records(&workers, &spec, &clock);
                 (workers, pool, true)
             }
             Kind::Opaque => {
                 let workers = opaque_list(&fleet(2));
-                let pool = PoolRecords::new(&workers, &spec, &clock);
+                let pool = pool_records(&workers, &spec, &clock);
                 (workers, pool, false)
             }
         }

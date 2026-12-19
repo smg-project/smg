@@ -702,8 +702,10 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     ///
     /// Returns `false` by default for a worker that publishes no routing state.
     /// Pool-level availability checks read
-    /// [`PoolRoutingSummary`](crate::runtime::PoolRoutingSummary) rather than
-    /// scanning workers through this method.
+    /// [`PoolRoutingSummary`](crate::runtime::PoolRoutingSummary), which tracks
+    /// [`BasicWorker`] lists only; overriding this method on a custom `Worker`
+    /// does not make its pool stand (lists with non-`BasicWorker` members fall
+    /// back to per-worker reads).
     fn published_available(&self) -> bool {
         false
     }

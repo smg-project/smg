@@ -4,6 +4,8 @@ use std::sync::Arc;
 #[cfg(feature = "in-process")]
 use std::sync::OnceLock;
 
+#[cfg(feature = "in-process")]
+use smg_worker::runtime::PoolRoutingSummary;
 use smg_worker::{identity::basic::Worker, registry::Generation};
 
 #[cfg(feature = "in-process")]
@@ -70,6 +72,7 @@ pub(super) struct Cut {
     workers: [Arc<[Arc<dyn Worker>]>; 4],
     facts: [Box<[FixedFacts]>; 4],
     reach: [ListReach; 4],
+    summaries: [Option<Arc<PoolRoutingSummary>>; 4],
     /// Indirection keeps the cell at two words while weak references retain the allocation.
     /// The host can keep the ring for reuse past this generation.
     ring: OnceLock<Arc<MembersRing>>,
@@ -105,7 +108,7 @@ impl Members {
             workers: &cut.workers[at],
             cell: &self.cells[at],
             facts: Some(&cut.facts[at]),
-            summary: None,
+            summary: cut.summaries[at].as_ref(),
         }
     }
 
@@ -160,10 +163,15 @@ impl Members {
             facts[at].push(stated.facts);
             reach[at].push(stated.reach);
         }
+        let workers: [Arc<[Arc<dyn Worker>]>; 4] = workers.map(Into::into);
+        let summaries = workers
+            .each_ref()
+            .map(|pool| PoolRoutingSummary::from_workers(pool));
         Arc::new(Cut {
-            workers: workers.map(Into::into),
+            workers,
             facts: facts.map(Into::into),
             reach: reach.map(ListReach::new),
+            summaries,
             ring: OnceLock::new(),
             pairs: pairs::PairSets::default(),
             encode: OnceLock::new(),

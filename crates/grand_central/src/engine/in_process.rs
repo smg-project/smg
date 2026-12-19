@@ -517,8 +517,10 @@ impl PoolMembers {
     /// workers.
     #[must_use]
     pub fn records(&self, spec: &AppliedSpec, clock: &DecisionClock) -> &PoolRecords {
-        self.records
-            .get_or_init(|| PoolRecords::new(&self.workers, spec, clock))
+        self.records.get_or_init(|| {
+            let sum = self.summary.clone();
+            PoolRecords::with_summary(&self.workers, spec, clock, sum, |_| FixedFacts::default())
+        })
     }
 
     /// Count report conversions for comparison with published snapshots. A read before records
@@ -1488,7 +1490,8 @@ impl InProcess {
         summary: Option<Arc<smg_worker::runtime::PoolRoutingSummary>>,
         facts_of: impl FnMut(&Arc<dyn Worker>) -> FixedFacts,
     ) -> PoolMembers {
-        let records = PoolRecords::with_fixed_facts(pool, spec, &self.clock, facts_of);
+        let sum = summary.clone();
+        let records = PoolRecords::with_summary(pool, spec, &self.clock, sum, facts_of);
         PoolMembers {
             summary,
             records: OnceLock::from(records),

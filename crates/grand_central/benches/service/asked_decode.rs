@@ -138,8 +138,16 @@ fn main() {
     let (host, rows) = Host::of(later(), &roles, link);
     assert_eq!(rows, served.rows, "one numbering of the workers");
     let (prefills, decodes) = host.list.lent().workers.split_at(workers);
-    let prefills = PublishedList::new(prefills.iter().cloned().collect());
-    let decodes = PublishedList::new(decodes.iter().cloned().collect());
+    let prefills: Arc<[Arc<dyn Worker>]> = prefills.iter().cloned().collect();
+    let decodes: Arc<[Arc<dyn Worker>]> = decodes.iter().cloned().collect();
+    let prefills = PublishedList::with_summary(
+        Arc::clone(&prefills),
+        smg_worker::runtime::PoolRoutingSummary::from_workers(&prefills),
+    );
+    let decodes = PublishedList::with_summary(
+        Arc::clone(&decodes),
+        smg_worker::runtime::PoolRoutingSummary::from_workers(&decodes),
+    );
     // The host's own word of a pair: every prefill with every decode.
     let every: Vec<u32> = (0..).take(workers).collect();
     let classes = PartnerClasses::number(workers, (0..workers).map(|_| &every[..]));
