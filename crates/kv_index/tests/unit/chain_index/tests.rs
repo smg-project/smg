@@ -1581,6 +1581,36 @@ fn a_child_insert_planned_before_a_split_gives_up() {
     assert_eq!(scores(&index, &longer), vec![(w, 3)]);
 }
 
+/// A split cuts its run under one version step and only then makes the prefix holders that
+/// reach the cut whole holders of the prefix. A lookup between the two must follow such a
+/// holder past the run's new end, into its child. Replayed deterministically: the cut alone.
+#[test]
+fn a_lookup_follows_a_prefix_holder_past_the_cut_of_a_split_in_progress() {
+    let index = ChainIndex::with_max_workers(8);
+    let first = index.intern_worker("first").expect("id");
+    let leaver = index.intern_worker("leaver").expect("id");
+    let (mut first_map, mut leaver_map) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let run: Vec<ContentHash> = (0..10).map(|p| content(1, p)).collect();
+    let blocks = blocks_of(&run);
+    index
+        .apply_stored(first, &blocks, None, &mut first_map)
+        .expect("first");
+    let mut left = run[..4].to_vec();
+    left.extend((0..6).map(|p| content(2, p)));
+    index
+        .apply_stored(leaver, &blocks_of(&left), None, &mut leaver_map)
+        .expect("leaver");
+    let told = vec![(first, 4), (leaver, 10)];
+    assert_eq!(scores(&index, &left), told);
+    let cut = first_map.get(blocks[0].seq_hash).expect("mapped").run;
+    let cut = index.slab.run(cut);
+    cut.begin_update();
+    cut.len.store(4, Ordering::Relaxed);
+    cut.end_update();
+    assert_eq!(scores(&index, &left), told, "beside the cut");
+    assert_eq!(deepest(&index, &left, &EVERY, 1, 1).0, vec![(leaver, 10)]);
+}
+
 /// Interning and releasing worker slots from many threads at once: an intern holds a name-map
 /// shard and then the registry, a release must not hold the registry while it takes a shard,
 /// or the two deadlock (this test hung within seconds before the order was fixed).
@@ -1964,6 +1994,20 @@ fn the_deepest_read_keeps_only_the_workers_its_caller_names() {
 fn slab_chunk_bytes(words: usize) -> usize {
     RUN_CHUNK * (size_of::<Run>() + words * size_of::<AtomicU64>())
         + size_of::<OnceLock<Box<[AtomicU64]>>>()
+}
+
+/// A run's header is its fields with no padding, 48 bytes: the first chunk of the slab, at one
+/// coverage word a run, is 1,024 slots of 56 bytes and its 24-byte cell.
+#[test]
+fn a_run_header_is_48_bytes() {
+    assert_eq!(size_of::<Run>(), 48);
+    let index = ChainIndex::new();
+    let worker = index.intern_worker("w0").expect("id");
+    let mut map = ChainBlockMap::default();
+    index
+        .apply_stored(worker, &blocks_of(&[content(43, 0)]), None, &mut map)
+        .expect("stored");
+    assert_eq!(index.stats().slab_bytes, 1024 * 56 + 24);
 }
 
 /// A fleet that fits the first coverage word holds one word a run, however high the index's
