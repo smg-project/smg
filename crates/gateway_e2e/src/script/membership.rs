@@ -1,5 +1,6 @@
 //! The membership steps: starting and registering a later worker, taking a
 //! worker off the gateway's list, killing, restarting and replacing a worker.
+//! A `kill`, a `restart` or a `resume` of the controller replica runs here too.
 
 use anyhow::Result;
 use tokio::task::JoinSet;
@@ -17,17 +18,29 @@ pub(super) async fn leave(name: &str, bed: &mut Bed, open: &mut JoinSet<Result<(
     beside_open(open, bed.leave_worker(name)).await?
 }
 
-/// Ends a worker process abruptly without removing it from the gateways.
+/// Ends a worker process abruptly without removing it from the gateways, or
+/// the controller's.
 pub(super) async fn kill(name: &str, bed: &mut Bed, open: &mut JoinSet<Result<()>>) -> Result<()> {
+    if bed.controller_name() == Some(name) {
+        return beside_open(open, bed.kill_controller()).await?;
+    }
     beside_open(open, bed.kill_worker(name)).await?
 }
 
-/// Ends a worker process and starts it again on the same ports.
+/// Wakes the frozen controller.
+pub(super) async fn resume(bed: &mut Bed, open: &mut JoinSet<Result<()>>) -> Result<()> {
+    beside_open(open, bed.resume_controller()).await?
+}
+
+/// Ends a worker process, or the controller's, and starts it again on the same ports.
 pub(super) async fn restart(
     name: &str,
     bed: &mut Bed,
     open: &mut JoinSet<Result<()>>,
 ) -> Result<()> {
+    if bed.controller_name() == Some(name) {
+        return beside_open(open, bed.restart_controller()).await?;
+    }
     beside_open(open, bed.restart_worker(name)).await?
 }
 

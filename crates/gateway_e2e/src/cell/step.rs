@@ -33,9 +33,9 @@ pub enum Step {
     Restart(String),
     /// A worker removed, restarted on the same ports, and registered anew.
     Replace(String),
-    /// A process stopped, by name.
+    /// A process frozen, by name: it keeps its state and answers nothing.
     Pause(String),
-    /// A stopped process that goes on.
+    /// A frozen process that goes on.
     Resume(String),
     Kill(Kill),
     Health(Health),
@@ -156,12 +156,12 @@ impl TryFrom<StepFile> for Step {
                 kind(leave, Step::Leave),
                 kind(restart, Step::Restart),
                 kind(replace, Step::Replace),
+                kind(pause, Step::Pause),
+                kind(resume, Step::Resume),
                 kind(kill, Step::Kill),
                 kind(spec, Step::Spec),
             ],
             [
-                ("pause", kind(pause, Step::Pause)),
-                ("resume", kind(resume, Step::Resume)),
                 ("health", kind(health, Step::Health)),
                 ("reports", kind(reports, Step::Reports)),
                 ("load", kind(load, Step::Load)),
@@ -372,6 +372,8 @@ pub enum Condition {
     Ended(UntilCount),
     /// A series of a program's metrics page.
     Metric(Metric),
+    /// The gateway of that name, or `each` gateway, answers ready.
+    Ready(String),
 }
 
 impl Condition {
@@ -384,6 +386,7 @@ impl Condition {
             Self::Answered(_) => "answered",
             Self::Ended(_) => "ended",
             Self::Metric(_) => "metric",
+            Self::Ready(_) => "ready",
         }
     }
 }
@@ -404,6 +407,8 @@ struct UntilFile {
     ended: Written<UntilCount>,
     #[serde(default, deserialize_with = "key_written")]
     metric: Written<Metric>,
+    #[serde(default, deserialize_with = "key_written")]
+    ready: Written<String>,
     #[serde(default = "ten_seconds")]
     within_ms: u64,
 }
@@ -416,6 +421,7 @@ impl TryFrom<UntilFile> for Until {
             [
                 kind(file.report_read, Condition::ReportRead),
                 kind(file.metric, Condition::Metric),
+                kind(file.ready, Condition::Ready),
             ],
             [
                 ("overloaded", kind(file.overloaded, Condition::Overloaded)),
@@ -423,8 +429,8 @@ impl TryFrom<UntilFile> for Until {
                 ("answered", kind(file.answered, Condition::Answered)),
                 ("ended", kind(file.ended, Condition::Ended)),
             ],
-            "`until` waits for one of `report_read`, `overloaded`, `leader`, `answered`, `ended` \
-             and `metric`",
+            "`until` waits for one of `report_read`, `overloaded`, `leader`, `answered`, `ended`, \
+             `metric` and `ready`",
         )?;
         Ok(Self {
             condition,
@@ -659,3 +665,7 @@ pub struct LoadRate {
 pub struct TogetherSend {
     pub send: SendStep,
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/cell/step/tests.rs"]
+mod tests;
