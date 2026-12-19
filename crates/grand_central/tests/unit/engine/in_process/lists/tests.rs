@@ -149,8 +149,9 @@ fn first_of(cell: &ListCell) -> Option<&PoolMembers> {
     cell.0.get().map(|made| &made.members)
 }
 
-/// Allow two words for engine values and, in follower builds, two more for worker places.
-const CELL_WORDS: usize = if cfg!(feature = "follower") { 4 } else { 2 };
+/// Allow two words for engine values, one for the pre-built routing summary, and, in follower
+/// builds, two more for worker places.
+const CELL_WORDS: usize = if cfg!(feature = "follower") { 5 } else { 3 };
 
 fn take_images(engine: &InProcess, members: &PoolMembers) -> Vec<bool> {
     let records = members.records(engine.standing_spec(), engine.clock());
@@ -350,6 +351,7 @@ fn a_cell_of_many_values_falls_on_a_small_stack() {
         });
         cell = ListCell(
             OnceLock::from(made),
+            None,
             #[cfg(feature = "follower")]
             OnceLock::new(),
         );
@@ -598,7 +600,7 @@ fn a_cell_answers_a_workers_first_place_as_a_walk_does() {
             let twice = &list[count - 1];
             assert_eq!(cell.place_of(&list, twice), Some(0), "the first of two");
             assert_eq!(cell.place_of(&list, &outsider), None, "not of the list");
-            assert_eq!(cell.1.get().is_some(), count > WALKED, "{count} workers");
+            assert_eq!(cell.2.get().is_some(), count > WALKED, "{count} workers");
         }
     }
 }
@@ -631,6 +633,115 @@ fn places_made_of_another_list_answer_no_wrong_place() {
     assert!(fallen.upgrade().is_some(), "the cell's places hold it");
     drop(cell);
     assert!(fallen.upgrade().is_none(), "and fall with the cell");
+}
+
+#[test]
+fn published_list_summary_keeps_new_lock_free_and_cold_fill_takes_no_summary_lock() {
+    use std::{sync::mpsc, time::Duration};
+
+    let workers: Arc<[Arc<dyn Worker>]> = (0..4).map(regular).collect();
+    let runtimes: Vec<_> = workers
+        .iter()
+        .map(|w| w.runtime_state().expect("basic worker runtime"))
+        .collect();
+
+    // PublishedList::new stays lock-free even when every worker's routing_summaries mutex is held.
+    let summary = PoolRoutingSummary::from_workers(&workers).expect("summary from basic workers");
+    let guards: Vec<_> = runtimes
+        .iter()
+        .map(|rt| rt.lock_routing_summaries_for_test())
+        .collect();
+    let (tx, rx) = mpsc::channel();
+    let workers_for_thread = Arc::clone(&workers);
+    let summary_for_thread = Arc::clone(&summary);
+    let handle = thread::spawn(move || {
+        let engine = engine();
+        let plain = PublishedList::new(Arc::clone(&workers_for_thread));
+        assert!(plain.summary().is_none() && plain.lent().summary().is_none());
+        assert_eq!(size_of::<LentList<'_>>(), 4 * size_of::<usize>());
+
+        let with_sum = PublishedList::with_summary(
+            Arc::clone(&workers_for_thread),
+            Some(Arc::clone(&summary_for_thread)),
+        );
+        let facts = workers_for_thread.iter().map(stated).collect();
+        let stated_sum = PublishedList::stating_with_summary(
+            workers_for_thread,
+            facts,
+            Some(Arc::clone(&summary_for_thread)),
+        );
+        let lent_plain_sum = with_sum.lent();
+        let lent_stated_sum = stated_sum.lent();
+        assert!(Arc::ptr_eq(
+            lent_plain_sum
+                .summary()
+                .expect("with_summary lends summary"),
+            &summary_for_thread,
+        ));
+        assert!(Arc::ptr_eq(
+            lent_stated_sum
+                .summary()
+                .expect("stating_with_summary lends summary"),
+            &summary_for_thread,
+        ));
+        let members = engine.members_of(lent_stated_sum);
+        assert!(Arc::ptr_eq(members.workers(), stated_sum.workers()));
+        assert!(Arc::ptr_eq(
+            stated_sum.summary().expect("published list keeps summary"),
+            &summary_for_thread,
+        ));
+        tx.send(()).expect("send completion");
+    });
+    let completed = rx.recv_timeout(Duration::from_secs(2));
+    drop(guards);
+    handle.join().expect("cold fill thread panicked");
+    completed.expect("cold list fill must not acquire worker routing_summaries lock");
+    for rt in &runtimes {
+        assert_eq!(rt.live_routing_summary_count(), 1);
+        assert_eq!(rt.routing_summary_overflow_len(), 0);
+    }
+}
+
+#[test]
+fn repeated_spec_reloads_on_unchanged_list_reuse_one_summary_per_worker() {
+    let workers: Arc<[Arc<dyn Worker>]> = (0..4).map(regular).collect();
+    let runtimes: Vec<_> = workers
+        .iter()
+        .map(|w| w.runtime_state().expect("basic worker runtime"))
+        .collect();
+    let summary = PoolRoutingSummary::from_workers(&workers).expect("summary from basic workers");
+    let list = PublishedList::with_summary(Arc::clone(&workers), Some(Arc::clone(&summary)));
+    let engine = engine();
+
+    let first = engine.members_of(list.lent());
+    assert!(Arc::ptr_eq(first.workers(), list.workers()));
+    assert!(Arc::ptr_eq(
+        list.lent()
+            .summary()
+            .expect("first generation holds summary"),
+        &summary,
+    ));
+
+    // Apply 8 reloads (past the 4 inline RoutingSummaries slots) on the unchanged list.
+    for gen in 2..=9u64 {
+        let mut next = PolicySpec::preset("round_robin").expect("preset");
+        next.generation = gen;
+        let applied = AppliedSpec::validate(&next).expect("validates");
+        engine.apply(applied).expect("apply higher generation");
+        let lent = list.lent();
+        let members = engine.members_of(lent);
+        assert!(Arc::ptr_eq(members.workers(), list.workers()));
+        assert!(Arc::ptr_eq(
+            lent.summary()
+                .expect("reloaded generation reuses one summary"),
+            &summary,
+        ));
+    }
+
+    for rt in &runtimes {
+        assert_eq!(rt.live_routing_summary_count(), 1);
+        assert_eq!(rt.routing_summary_overflow_len(), 0);
+    }
 }
 
 fn cell_values(cell: &ListCell) -> usize {

@@ -1329,3 +1329,58 @@ async fn external_inventory_opt_in_keeps_empty_catalogue_and_empty_registry_dist
         }
     }
 }
+
+/// A batched cross-model alias handoff from an external worker to a self-hosted
+/// worker stays routable mid-batch without exposing the alias in `/v1/models` or
+/// `/v1/models/{id}` until the batch publishes.
+#[test]
+fn batched_cross_model_handoff_waits_for_publication_in_model_endpoints() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let registry = WorkerRegistry::new();
+    let ext_a_id = registry
+        .register(external_worker(serde_json::json!({
+            "url": "https://ext-a.example.com",
+            "runtime_type": "external",
+            "models": [{"id": "A", "aliases": ["x"]}]
+        })))
+        .expect("ext A");
+
+    registry.batch_membership(2, || {
+        register_worker(
+            &registry,
+            "http://local-b.invalid:8000",
+            vec![ModelCard::new("B").with_alias("x")],
+        );
+        registry.remove(&ext_a_id).expect("remove ext A");
+        assert_eq!(registry.resolve_model_alias("x").as_deref(), Some("B"));
+        rt.block_on(async {
+            let list = json_of(
+                registry_models_response(&registry, ModelShape::OpenAi, &Default::default(), rid())
+                    .await,
+            )
+            .await;
+            assert_eq!(listed_ids(&list), ["B"], "{list}");
+            assert_eq!(
+                retrieve_model_with(&registry, &HeaderMap::new(), "x", rid())
+                    .await
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+        });
+    });
+
+    rt.block_on(async {
+        let list = json_of(
+            registry_models_response(&registry, ModelShape::OpenAi, &Default::default(), rid())
+                .await,
+        )
+        .await;
+        assert_eq!(listed_ids(&list), ["B", "x"], "{list}");
+        let response = retrieve_model_with(&registry, &HeaderMap::new(), "x", rid()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(json_of(response).await["id"], "B");
+    });
+}

@@ -22,12 +22,14 @@ pub mod apply;
 mod collector;
 pub mod port;
 #[cfg(feature = "runtime")]
+mod roster;
+#[cfg(feature = "runtime")]
 pub mod stats;
 #[cfg(feature = "runtime")]
 mod subscription;
 
 #[cfg(feature = "runtime")]
-pub use collector::{KvEventCollector, KvEventHost};
+pub use collector::{KvEventCollector, KvEventHost, KvEventOpen};
 #[cfg(feature = "runtime")]
 pub use stats::{
     kv_stream_error_slot, KvBatchDisposition, KvEventTotals, KvGapOutcome, KV_RESYNC_REASONS,

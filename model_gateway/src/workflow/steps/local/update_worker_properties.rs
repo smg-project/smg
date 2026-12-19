@@ -352,16 +352,13 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
             // is dropped, and the next transition into service refreshes
             // again; an update fails, rather than overwrite the newer
             // registration with a rebuild of the one it found.
-            let worker_id = match snapshot.as_ref().and_then(|entries| entries.get(index)) {
+            match snapshot.as_ref().and_then(|entries| entries.get(index)) {
                 Some((id, expected))
                     if app_context.worker_registry.replace_claiming_local(
                         id,
                         new_worker.clone(),
                         *expected,
-                    ) =>
-                {
-                    id.clone()
-                }
+                    ) => {}
                 _ if refresh => {
                     debug!(
                         worker_url = %worker.redacted_url(),
@@ -379,32 +376,12 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                         ),
                     });
                 }
-            };
+            }
 
             // Said only of a refresh the registry took: one dropped above
             // leaves the worker as a newer registration holds it.
             if let Some(warning) = lost_start {
                 warn!("{warning}");
-            }
-
-            // Same-URL replace preserves the existing shared runtime. If the
-            // update disables health checks, force the lifecycle to Ready so
-            // the worker does not stay stuck in a non-routable pre-update
-            // status while the manager correctly skips future probes. A
-            // worker its removal is draining stays so, decided under the
-            // worker's lock. The revision is only the call's precondition
-            // and a mesh publication can raise it in place behind the read:
-            // it is read once more.
-            if updated_health_config.disable_health_check {
-                let registry = &app_context.worker_registry;
-                let ready_unless_draining = || {
-                    let held = registry.get(&worker_id)?;
-                    registry.apply_if_revision(&worker_id, held.revision(), |held| {
-                        let leaving = held.status() == WorkerStatus::Draining;
-                        ((), (!leaving).then_some(WorkerStatus::Ready))
-                    })
-                };
-                let _ = ready_unless_draining().or_else(ready_unless_draining);
             }
 
             updated_workers.push(new_worker);

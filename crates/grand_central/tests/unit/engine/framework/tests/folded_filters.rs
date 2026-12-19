@@ -461,8 +461,10 @@ fn a_held_requests_fold_keeps_the_rows_its_stages_leave() {
                         "{at}: the lead sends a request held to places to the stages"
                     );
                     let whole = Set::side(pool, None, None);
+                    let plan = StagePlan::of(&profile);
+                    let planned = Planned::new(&profile, &plan);
                     let mut staged = Buffers::default();
-                    let emptied = filter(&profile, &facts, &held, &mut staged, whole);
+                    let emptied = filter(planned, &facts, &held, &mut staged, whole);
                     let below: Vec<u32> = stated
                         .iter()
                         .copied()
@@ -504,7 +506,7 @@ fn a_held_requests_fold_keeps_the_rows_its_stages_leave() {
                     assert_eq!(plain.kept, below, "{at}: the places under the pool's end");
                     let mut both = Buffers::default();
                     assert_eq!(
-                        filter(&profile, &facts, &held, &mut both, folded),
+                        filter(planned, &facts, &held, &mut both, folded),
                         emptied,
                         "{at}: the same stage"
                     );
@@ -768,7 +770,7 @@ fn a_whole_pass_over_an_encode_items_set_is_asked_a_stage_at_a_time() {
     };
     let (shown, cx) = (PoolFacts::default(), Constraints::default());
     let staged = run_single(
-        profile,
+        Planned::new(profile, &engine.plans[usize::from(index)]),
         index,
         &facts,
         &shown,
@@ -1080,7 +1082,9 @@ fn a_sides_fold_keeps_the_rows_its_stages_leave() {
                             "{at}: a decode named beside its places"
                         );
                         let mut buf = Buffers::default();
-                        let emptied = filter(&profile, &facts, &held, &mut buf, side);
+                        let plan = StagePlan::of(&profile);
+                        let emptied =
+                            filter(Planned::new(&profile, &plan), &facts, &held, &mut buf, side);
                         let SideFold::Held(tests, classes) =
                             side_fold(&facts, side.folded(fold), &held)
                         else {
@@ -1120,7 +1124,9 @@ fn a_sides_fold_keeps_the_rows_its_stages_leave() {
                         }
                     }
                     let mut buf = Buffers::default();
-                    let emptied = filter(&profile, &facts, &cx, &mut buf, side);
+                    let plan = StagePlan::of(&profile);
+                    let emptied =
+                        filter(Planned::new(&profile, &plan), &facts, &cx, &mut buf, side);
                     let SideFold::Whole(tests, classes) = side_fold(&facts, side.folded(fold), &cx)
                     else {
                         panic!("{at}: a side under no places is asked its fold over its list");
