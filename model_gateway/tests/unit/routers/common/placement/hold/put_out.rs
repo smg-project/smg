@@ -477,6 +477,38 @@ async fn a_stream_put_out_behind_its_head_ends_with_no_frame() {
     placed_at_its_turn(turning, &registry, &policies).await;
 }
 
+/// The head of a path that may hand its request back (`watched_result`)
+/// bears the wait to the edge as a route's own head does.
+#[tokio::test(start_paused = true)]
+async fn a_stream_put_out_behind_the_head_of_a_fallible_path_ends_with_no_frame() {
+    let (registry, policies) = with_the_right();
+    let mut worker = None;
+    let work = async {
+        let hold = RequestHold::default();
+        let placed = ask_as(&registry, &policies, ("", UNDER), &hold);
+        let (frames, head) = stream_over(placed.expect("the load limit has room"));
+        worker = Some(frames);
+        Ok::<Response, &'static str>(head)
+    };
+    let head = watched_result(&policies, work)
+        .await
+        .expect("the path answers");
+    assert_eq!(head.status(), StatusCode::OK);
+    let mut body = at_the_edge(head).into_body();
+    let mut frame = pin!(body.frame());
+    let (parked, wake) = poll_noting(frame.as_mut());
+    assert!(parked.is_pending(), "the worker sent no frame");
+    let turning = arrival(&registry, &policies);
+    until("the put-out's own wake", || wake.woken()).await;
+    let (ended, _) = poll_noting(frame.as_mut());
+    assert!(
+        matches!(ended, Poll::Ready(None)),
+        "the body ends with no frame"
+    );
+    assert!(worker.is_some(), "the worker's end stood open throughout");
+    placed_at_its_turn(turning, &registry, &policies).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_stream_put_out_ahead_of_a_ready_first_frame_sends_no_frame() {
     let (registry, policies) = under_always();
@@ -534,4 +566,62 @@ async fn a_stream_whose_first_frame_went_is_not_put_out() {
     assert!(put_out_rows(&policies).is_empty(), "nobody is put out");
     drop(body);
     placed_at_its_turn(turning, &registry, &policies).await;
+}
+
+#[tokio::test]
+async fn a_preempted_handback_answers_503_instead_of_returning_err() {
+    let (registry, policies) = with_the_right();
+    let mut turning = None;
+    let work = async {
+        let hold = RequestHold::default();
+        let placed =
+            ask_as(&registry, &policies, ("", UNDER), &hold).expect("the load limit has room");
+        turning = Some(arrival(&registry, &policies));
+        drop(placed);
+        Err::<Response, &'static str>("handed_back")
+    };
+    let answer = watched_result(&policies, work)
+        .await
+        .expect("a ready preemption must answer 503 instead of returning Err");
+    assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        answer.headers().get("x-smg-preempted"),
+        Some(&HeaderValue::from_static("true"))
+    );
+    placed_at_its_turn(turning.expect("arrival queued"), &registry, &policies).await;
+}
+
+#[tokio::test]
+async fn a_handback_nobody_put_out_stays_a_handback() {
+    let (registry, policies) = with_the_right();
+    let work = async {
+        let hold = RequestHold::default();
+        let placed = ask_as(&registry, &policies, ("", UNDER), &hold);
+        drop(placed.expect("the load limit has room"));
+        Err::<Response, &'static str>("handed_back")
+    };
+    let back = watched_result(&policies, work).await;
+    assert_eq!(back.err(), Some("handed_back"));
+    assert!(put_out_rows(&policies).is_empty(), "nobody is put out");
+}
+
+/// A watch wraps its work once: it adds the cell, not a second copy of the
+/// work (the stream layer boxes a watched dispatch per request).
+#[test]
+fn a_watch_holds_its_work_once() {
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let work = || async {
+        let held = [7u8; 4096];
+        tokio::task::yield_now().await;
+        std::hint::black_box(&held);
+        head(StatusCode::OK)
+    };
+    let handing_back = || async { Ok::<_, ()>(work().await) };
+    let alone = size_of_val(&work());
+    let answering = size_of_val(&watched(&policies, work()));
+    let fallible = size_of_val(&watched_result(&policies, handing_back()));
+    assert!(
+        answering < alone + 256 && fallible < alone + 256,
+        "a work of {alone} bytes watched takes {answering}, and {fallible} where it may hand back"
+    );
 }

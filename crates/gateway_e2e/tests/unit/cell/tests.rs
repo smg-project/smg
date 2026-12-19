@@ -1597,8 +1597,14 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             worker("provider: openai"),
             "the worker `idle`: `workers[].provider`",
         ),
-        (step("pause: idle"), "step 3 of the script: `pause`"),
-        (step("resume: idle"), "step 3 of the script: `resume`"),
+        (
+            step("pause: idle"),
+            "step 3 of the script: `pause` of a worker",
+        ),
+        (
+            step("resume: idle"),
+            "step 3 of the script: `resume` of a worker",
+        ),
         (
             step("kill: { process: idle, at: before-renewal }"),
             "step 3 of the script: `kill` at a lease point",
@@ -1770,8 +1776,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
         check(text, key);
     }
     for word in [
-        "pause",
-        "resume",
         "health",
         "reports",
         "load",
@@ -2424,14 +2428,6 @@ expect:
         (
             "shows: Kill gateway.\nworkers: [{ name: a }]\nscript: [{ kill: gateway }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
             "step 1 of the script: `kill` of a gateway is not supported yet",
-        ),
-        (
-            "shows: Kill controller.\ncontroller: { replicas: [lead] }\nworkers: [{ name: a }]\nscript: [{ kill: lead }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
-            "step 1 of the script: `kill` of a controller replica is not supported yet",
-        ),
-        (
-            "shows: Restart controller.\ncontroller: { replicas: [lead] }\nworkers: [{ name: a }]\nscript: [{ restart: lead }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
-            "step 1 of the script: `restart` of a controller replica is not supported yet",
         ),
         (
             "shows: Replace controller.\ncontroller: { replicas: [lead] }\nworkers: [{ name: a }]\nscript: [{ replace: lead }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
