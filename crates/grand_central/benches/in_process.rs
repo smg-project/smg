@@ -1180,6 +1180,13 @@ const CELLS: &[Cell] = &[
         ..Cell::PLAIN
     },
     Cell {
+        name: "session_affinity_sessions",
+        document: session_affinity_sessions,
+        behind: sessions,
+        request: session,
+        ..Cell::PLAIN
+    },
+    Cell {
         name: "sent_cost",
         document: sent_cost,
         ..Cell::PLAIN
@@ -1584,6 +1591,17 @@ fn sessions_over(name: &str, kept: RulePlaced) -> PolicySpec {
     let rule = document.sessions.get_mut("manual").expect("the stock rule");
     rule.assignment = smg_grand_central::document::Assignment::Delegate;
     rule.rule_placed = kept;
+    document
+}
+
+/// Sticky sessions over a row-ordering profile (`session-affinity` and `least-load` under `best`).
+fn session_affinity_sessions() -> PolicySpec {
+    let mut document = sessions_over("least_load", RulePlaced::Untold);
+    let profile = document
+        .profiles
+        .get_mut("least_load")
+        .expect("the preset's profile");
+    profile.score.insert(0, "session-affinity".into());
     document
 }
 
@@ -2628,6 +2646,13 @@ fn main() {
             measure(&run, &host, publish, converted, |seed| {
                 ask(beside);
                 place::keyed_sized(&host, session_key(seed))
+            });
+            return;
+        }
+        if run.entry == place::KEYED_RULED {
+            measure(&run, &host, publish, converted, |seed| {
+                ask(beside);
+                place::keyed_ruled(&host, session_key(seed))
             });
             return;
         }
