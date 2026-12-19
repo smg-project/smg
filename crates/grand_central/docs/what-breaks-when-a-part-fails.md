@@ -187,7 +187,7 @@ What a new leader does not keep:
 | What | What happens |
 |---|---|
 | Rate-limit spending without a matching copy | The limit starts full or keeps its earlier spending on that replica, with the usual refill. |
-| Circuit breakers | Each starts closed; a worker the old leader held back is tried again. |
+| Circuit breakers | Each starts closed on a replica that has not led before. A replica that led before keeps its own breakers. |
 | Failed-probe counts | They start from nothing. |
 | Kept decision records | They can no longer be read. |
 | The place of a [held request](#a-held-request) whose gateway has not asked yet | Until its gateway asks, another request can go ahead of it when the workers are no longer too busy: a new arrival, or a held request that asked first. |
