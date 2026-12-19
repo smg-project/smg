@@ -1038,10 +1038,14 @@ fn a_page_shows_what_each_limit_counted() {
         let times = page.lines().filter(|line| **line == row).count();
         assert_eq!(times, 1, "{row}: {page}");
     }
-    // The limit's two, then the hosts' two and the spec's two.
-    assert_eq!(page.matches("# TYPE ").count(), 6, "{page}");
-    // Host and spec families contribute six and seven lines respectively, including headers.
-    assert_eq!(page.lines().count(), 2 * 2 + 2 * 5 + 2 + 6 + 7, "{page}");
+    // The limit's two, then the hosts' two, the session table counter and the spec's two.
+    assert_eq!(page.matches("# TYPE ").count(), 7, "{page}");
+    // Host, session table and spec families contribute six, three and seven lines respectively, including headers.
+    assert_eq!(
+        page.lines().count(),
+        2 * 2 + 2 * 5 + 2 + 6 + 3 + 7,
+        "{page}"
+    );
 }
 
 fn carrying(place: usize, labels: &[(&str, &str)]) -> Arc<dyn Worker> {

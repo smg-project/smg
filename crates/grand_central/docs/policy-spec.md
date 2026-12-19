@@ -122,7 +122,7 @@ So a folded send can count for longer than it would alone.
 The far bound is 49,152 folded sends, counted for each rank of a worker by itself: a worker of one rank has one count.
 A rank that holds them folds no more: where it would fold, it lets go the oldest sends outside its folds, down to 8,192 of them.
 
-A profile that sets `sent_ttl_ms` or `sent_report_delay_ms` is refused unless one of its stages reads the tally.
+A profile that sets `sent_ttl_ms` or `sent_report_delay_ms` is refused unless one of its stages or a bound admission load limit reads the tally.
 Of the built-in stages, these read it:
 
 - `least-load`
@@ -141,7 +141,7 @@ The `view` block bounds what a decision reads of a request and of a worker.
 | `priority` | The header that states a request's priority, its values and its default. | A header name as for `headers`, with at most 64 values. | See [Tenants](#tenants) |
 | `block_size` | The fallback block size, in tokens. | Above zero. | Unset |
 | `boundaries` | Token positions that prefix keying uses. | Above zero, strictly ascending. | Empty |
-| `max_block_hashes` | How many prefix block hashes a request carries. | 1 to 8190. | 256 |
+| `max_block_hashes` | How many prefix block hashes a request carries. | 1 to 8190. | 4096 |
 | `max_report_age_ms` | A limit on a load report's age, in milliseconds. | 1 to 3599999. | Unset |
 | `labels` | The worker labels a stage may read and a binding may list. | Up to 64 unique names. | Empty |
 | `zones` | The zones a stage may tell apart. | Up to 256 unique names. | Empty |
@@ -607,7 +607,7 @@ admissions:                          # at most 16
           can_preempt: false         # true only over a queue that writes preemptible: before_first_byte or always
           preemptible: never         # never | before_first_byte | always: how far a put-out reaches into the queue's own requests
       refusal:                       # how a full queue's refusal and a wait that ran out are answered
-        status: 503                  # 400 to 599
+        status: 429                  # 400 to 599
         headers: {}                  # at most 64, each added to the answer as written
 ```
 
@@ -1287,7 +1287,7 @@ Every other `chat-` request uses `warm`: a short prompt, and a long one that a w
   Its call is decided by the depth that the pair's first call read, whatever the pair's own prefill stored since.
   A pair placed under a spec with no such match keeps the depth zero, as a ticket does.
 
-- The estimate reads no deeper than `view.max_block_hashes` blocks of a prompt: 256 by default.
+- The estimate reads no deeper than `view.max_block_hashes` blocks of a prompt: 4,096 by default.
   What a worker holds past that depth counts as uncached, so a longer warm prompt reads as nearly whole.
 
 - A spec that states the field at a depth of 256 blocks or fewer gets one warning at its start, and a gateway's [`--check-policy-spec`](run-in-the-gateway.md#check-the-file-before-a-start) prints it.
@@ -2010,6 +2010,7 @@ These rules hold where a store tells the session table of its workers, as a stan
 - A session table is full at 4,194,304 keys.
 
 - A full table records no new key: the rule places each request of such a key with no pin.
+  Each keyed decision turned away at lookup raises `smg_policy_session_table_full_total`, whether placed or shed.
   The keys the table holds keep their pins.
 
 - The table records keys again once keys leave it: at the sweep after their `ttl_s` ends, or with a worker the table forgets.

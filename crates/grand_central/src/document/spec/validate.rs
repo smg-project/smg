@@ -14,7 +14,10 @@ use std::{
 };
 
 use self::{
-    admission::{check_admissions, check_admissions_alike, check_binding_admission, Host},
+    admission::{
+        check_admissions, check_admissions_alike, check_binding_admission, load_limit_reads_sent,
+        Host,
+    },
     canary::{canary_by, canary_lacks, canary_sides, check_canary, check_shadow},
     profile::{accounting_of, check_own_rings, check_profile},
     sessions::{check_issued_id, check_session_rules, check_sessions, session_rule},
@@ -194,7 +197,10 @@ fn check_view(view: &ViewSpec, denied: &[&str]) -> Result<(), SpecError> {
         check_header_name(header, format!("view.headers[{i}]"), denied)?;
     }
     check_unique(&view.headers, "view.headers")?;
-    check_priority(&view.priority)?;
+    // The unwritten table is the crate's own and passes: only a written one is checked.
+    if !view.priority.is_default() {
+        check_priority(&view.priority)?;
+    }
     at.nonzero("block_size", view.block_size)?;
     at.number(
         "max_report_age_ms",
@@ -465,7 +471,7 @@ fn check_tenants(spec: &PolicySpec, told: bool, deferred: &mut Deferred) -> Resu
     if stating().next().is_some() && !read {
         deferred.note("tenants".to_owned(), "a tenant's priority");
     }
-    if !cfg!(feature = "in-process") && !super::is_default(&spec.view.priority) {
+    if !cfg!(feature = "in-process") && !spec.view.priority.is_default() {
         deferred.note("view.priority".to_owned(), "a request's priority");
     }
     Ok(())
@@ -2370,10 +2376,15 @@ impl PolicySpec {
         // order, and whether one of those is reached by no request.
         let (mut ring_ahead, mut lone_ahead) = (false, false);
         for (name, profile) in &self.profiles {
-            let (built, by_key, asked) =
-                check_profile(name, profile, &self.view, from, &mut depth, |settings| {
-                    build.sent_under(settings)
-                })?;
+            let (built, by_key, asked) = check_profile(
+                name,
+                profile,
+                &self.view,
+                from,
+                &mut depth,
+                load_limit_reads_sent(self, name),
+                |settings| build.sent_under(settings),
+            )?;
             let within = accounting_of(profile);
             // A host with a maker of its own states a request's place on a
             // lent ring by what it asks of the request's model alone. For
@@ -2645,7 +2656,7 @@ impl PolicySpec {
         #[cfg(feature = "in-process")]
         {
             let states = self.tenants.values().any(|tenant| tenant.states_priority());
-            let states = states || !super::is_default(&self.view.priority);
+            let states = states || !self.view.priority.is_default();
             let matched = |binding: &BindingSpec| binding.matcher.priority.is_some();
             let holds = engine.admitted().is_some_and(|on| {
                 on.queues_requests()

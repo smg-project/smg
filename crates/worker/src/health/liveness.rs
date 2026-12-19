@@ -776,9 +776,9 @@ pub fn on_contact(worker: &Arc<dyn Worker>) {
 }
 
 /// A health probe passed: contact, and the end of an unreachable veto, but
-/// no promotion. The health state machine promotes on its success threshold
-/// (a pending worker's reads an interval apart, a demoted worker's a probe
-/// timeout apart, or an interval if that is shorter, once one passes); a
+/// no promotion. The health state machine promotes a pending worker on its
+/// first passing probe and a demoted worker on its success threshold (reads a
+/// probe timeout apart, or an interval if that is shorter, once one passes); a
 /// probe that short-circuited it would make one passing probe out of a
 /// flapping engine's run a return to service.
 pub(crate) fn on_probe_passed(worker: &Arc<dyn Worker>) {

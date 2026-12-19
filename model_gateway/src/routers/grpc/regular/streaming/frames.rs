@@ -17,9 +17,9 @@ use tracing::error;
 use crate::routers::grpc::{proto_wrapper::ProtoOutputLogProbs, spec::ChatResponseSpec};
 
 /// The frame buffer as serde's sink: every write is one `extend_from_slice`. The `bytes` writer
-/// adapter instead slices each write to the buffer's remaining room, which costs length
-/// bookkeeping on every JSON token and turns one-byte constant tokens into libc calls: about 7 %
-/// of a 128-delta stream request's user instructions.
+/// adapter slices each write to the buffer's remaining room, which costs length bookkeeping on
+/// every JSON token and turns one-byte constant tokens into libc calls: about 7 % of a
+/// 128-delta stream request's user instructions.
 pub(super) struct FrameSink<'a>(pub(super) &'a mut BytesMut);
 
 impl io::Write for FrameSink<'_> {
@@ -48,13 +48,11 @@ pub(super) const CHUNK_FLUSH_BYTES: usize = 16 * 1024;
 /// The least room the generate loops' frame buffer takes at its first write after a full frame
 /// left it: two frames, so the next frame is written without growing step by step.
 /// - A frame that left larger than this (one event, the text so far) owes its own length plus
-///   one bound: the next event is about as large and still fits one allocation. A frame up to
-///   the room keeps the room: frames leave at the flush bound, so length plus a bound is never
-///   under it.
+///   one bound, so the next event, about as large, still fits one allocation. A frame up to the
+///   room keeps the room.
 /// - Taken at that write, not at the flush: a paced engine's connection has dropped the sent
 ///   frame by then and the buffer reclaims its allocation in place; a burst's next write finds
-///   the frame still in flight and allocates fresh (a buffer grown against a frame in flight
-///   grows by exact-size allocations, not by doubling).
+///   the frame in flight and allocates fresh (growing against it is by exact sizes, not doubling).
 pub(super) const FRAME_ROOM: usize = 2 * CHUNK_FLUSH_BYTES;
 
 /// Unsent bytes at which a burst's frame takes [`CHAT_BURST_ROOM`], on the chat and Messages
@@ -64,19 +62,19 @@ pub(super) const CHAT_BURST_MARK: usize = CHUNK_FLUSH_BYTES / 8;
 
 /// The room the chat and Messages loops' frame buffer takes once a burst's unsent bytes reach
 /// [`CHAT_BURST_MARK`] (`StreamingProcessor::take_burst_room`): one frame and two marks. A frame
-/// leaves at the flush bound plus the event that crossed it, and what it leaves behind still
-/// holds the next burst up to its own mark, so each frame costs one reservation (reclaimed in
-/// place if the connection has dropped the sent frame, else a fresh allocation). One frame's
-/// room, not [`FRAME_ROOM`]: the chat loop reserves at every frame's mark, before it knows the
-/// frame will fill, so a second frame's room would never be written, and a frame in flight pins
-/// its whole allocation.
+/// leaves at the flush bound plus the event that crossed it and what it leaves behind holds the
+/// next burst up to its own mark, so each frame costs one reservation (reclaimed in place if the
+/// connection has dropped the sent frame, else a fresh allocation). One frame's room, not
+/// [`FRAME_ROOM`]: the chat loop reserves at every frame's mark, before it knows the frame will
+/// fill, so a second frame's room would never be written, and a frame in flight pins its whole
+/// allocation.
 pub(super) const CHAT_BURST_ROOM: usize = CHUNK_FLUSH_BYTES + 2 * CHAT_BURST_MARK;
 
 /// The SSE frame of the per-token chat chunks of one stream.
 ///
 /// Every chunk repeats `id`, `object`, `created`, `model` and `system_fingerprint`; only its
 /// choice and usage differ. The head up to and including `"choices":[` is serialized once per
-/// stream and copied in front of each chunk. The bytes are exactly those of a serialized
+/// stream and copied in front of each chunk. The bytes are those of a serialized
 /// `ChatCompletionStreamResponse`, plus the chunk-level `usage: null` placeholder where the wire
 /// asks for one.
 pub(crate) struct ChatChunkFrame {
@@ -108,8 +106,8 @@ impl ChatChunkFrame {
         Self { head }
     }
 
-    /// Append `data: {...}\n\n` for `choice` (and `usage`, or the `null`
-    /// placeholder when `emit_usage_null`) to `buffer`.
+    /// Append `data: {...}\n\n` for `choice` (and `usage`, or the `null` placeholder when
+    /// `emit_usage_null`) to `buffer`.
     pub(crate) fn write_chunk<C: Serialize>(
         &self,
         buffer: &mut BytesMut,
@@ -144,9 +142,8 @@ impl ChatChunkFrame {
 
     /// [`Self::write_chunk`] for a bare text delta ([`text_delta`]), whose choice is
     /// `{"index":N,"delta":{"<field>":"<text>"},"logprobs":null,"finish_reason":null}`: the
-    /// constant text is written as literals and serde writes only the index and the text, not
-    /// the struct's five keys and two nulls per token. Same bytes as [`Self::write_chunk`]
-    /// (pinned by test).
+    /// constant text is written as literals, serde writes only the index and the text. Same
+    /// bytes as [`Self::write_chunk`] (pinned by test).
     pub(super) fn write_text_delta(
         &self,
         buffer: &mut BytesMut,
@@ -169,14 +166,13 @@ impl ChatChunkFrame {
     /// [`Self::write_text_delta`] for a delta that carries the token's logprobs ([`text_delta`]
     /// with the engine message's logprobs view). The choice's constant text and the logprobs
     /// object's structure (keys, brackets, `refusal` null) are written as literals; serde writes
-    /// the index, the text and each entry's token and logprob alone, through the calls it makes
-    /// for them inside the struct. Entries are written straight from the view: each token is
-    /// decoded once (through `decode`, the conversion's own), its byte list is written in
-    /// decimal from that text, and the candidates are cut to `requested` before any is decoded.
-    /// Walking the converted struct instead costs its construction, an escape scan, three writes
-    /// per key and serde's dispatch per byte of the lists: about a quarter of a logprobs stream
-    /// request's user instructions. Same bytes as [`Self::write_chunk`] for the converted view
-    /// (pinned by test).
+    /// the index, the text and each entry's token and logprob. Entries are written straight from
+    /// the view: each token is decoded once (through `decode`, the conversion's own), its byte
+    /// list is written in decimal from that text, and the candidates are cut to `requested`
+    /// before any is decoded. Walking the converted struct instead costs its construction, an
+    /// escape scan, three writes per key and serde's dispatch per byte of the lists: about a
+    /// quarter of a logprobs stream request's user instructions. Same bytes as
+    /// [`Self::write_chunk`] for the converted view (pinned by test).
     #[expect(
         clippy::too_many_arguments,
         reason = "the delta writer's inputs plus the logprobs view, its cut and its decode, not state"
@@ -213,7 +209,7 @@ impl ChatChunkFrame {
     }
 
     /// The chunk's end after its choice: `]`, the usage or its `null` placeholder, `}` and the
-    /// event's blank line; a choice that failed to serialize leaves an error event in its place.
+    /// event's blank line; a choice that failed to serialize leaves an error event instead.
     fn close_chunk(
         buffer: &mut BytesMut,
         start: usize,
@@ -250,8 +246,7 @@ pub(super) enum TextDelta {
 }
 
 impl TextDelta {
-    /// The bytes between a choice's index and its text: the delta's opening and the field's
-    /// key, as serde writes them for the struct.
+    /// The bytes between a choice's index and its text, as serde writes them for the struct.
     fn opener(self) -> &'static [u8] {
         match self {
             TextDelta::Content => b",\"delta\":{\"content\":",
@@ -262,11 +257,10 @@ impl TextDelta {
 
 /// The field and text of `choice` when it is a bare per-token delta: one text field and nothing
 /// else (no role, no tool calls, not finished, no matched stop), the shape
-/// [`ChatChunkFrame::write_text_delta`] writes and, with the token's logprobs,
-/// [`ChatChunkFrame::write_text_delta_logprobs_view`]; `None` for every other choice, which stays
-/// serde's. The choice's own logprobs are not read: the caller writes the token's from the
-/// engine message's view. Both structs are matched field by field with no rest pattern, so a
-/// field added to either is a compile error here until this read says what it does.
+/// [`ChatChunkFrame::write_text_delta`] and [`ChatChunkFrame::write_text_delta_logprobs_view`]
+/// write; `None` for every other choice, which stays serde's. The choice's own logprobs are not
+/// read: the caller writes the token's from the engine message's view. Both structs are matched
+/// with no rest pattern, so a field added to either is a compile error until this read covers it.
 pub(super) fn text_delta<'a>(choice: &'a ChatStreamChoiceRef<'_>) -> Option<(TextDelta, &'a str)> {
     let ChatStreamChoiceRef {
         index: _,
@@ -388,8 +382,8 @@ pub(super) fn push_json<W: io::Write, T: Serialize + ?Sized>(writer: W, value: &
 /// A generate choice's text so far as the contents of its JSON string: the bytes serde writes
 /// between the quotes, escaped once as each chunk arrives. Every event of a generate stream
 /// carries the choice's whole text and the stream only appends to it, so the escaped form is
-/// extended in step and never rewritten; an event copies it instead of escaping the text again,
-/// which grows with the square of the answer's length. The bytes are serde's own, pinned by
+/// extended in step; an event copies it instead of escaping the text again, which grows with the
+/// square of the answer's length. Pinned against serde's bytes by
 /// `tests::generate_event_frames_write_the_bytes_of_the_serialized_event`.
 #[derive(Default)]
 pub(super) struct EscapedText(Vec<u8>);
@@ -415,13 +409,12 @@ impl EscapedText {
 
 /// The SSE frame of the per-token chunks of one completion stream.
 ///
-/// Chunks repeat `id`, `object`, `created`, `model` and `system_fingerprint` around their choice.
 /// The head up to and including `"choices":[` and the tail from `]` to the end of the event are
 /// serialized once per stream and copied around each choice ([`Self::write_chunk`]). The bytes
-/// are exactly those of a serialized [`openai_protocol::completion::CompletionStreamResponse`]
-/// whose `usage` is `None` (a per-token chunk never carries the counts), except that a stream
-/// that asks for usage writes `"usage":null` last, where serde writes `usage`: the public API
-/// writes the placeholder on every chunk before the usage chunk, as a chat stream does.
+/// are those of a serialized [`openai_protocol::completion::CompletionStreamResponse`] whose
+/// `usage` is `None` (a per-token chunk never carries the counts), except that a stream that
+/// asks for usage writes `"usage":null` last, where serde writes `usage`: the public API writes
+/// the placeholder on every chunk before the usage chunk, as a chat stream does.
 pub(super) struct CompletionChunkFrame {
     head: Vec<u8>,
     tail: Vec<u8>,
@@ -457,7 +450,7 @@ impl CompletionChunkFrame {
 
     /// Append `data: {...}\n\n` for `choice` to `buffer`: the choice through
     /// [`Self::write_choice`] between the head and the tail; a choice that failed to serialize
-    /// leaves an error event in its place.
+    /// leaves an error event instead.
     pub(super) fn write_chunk(&self, buffer: &mut BytesMut, choice: &CompletionStreamChoice) {
         let start = buffer.len();
         buffer.extend_from_slice(&self.head);
@@ -489,8 +482,7 @@ impl CompletionChunkFrame {
         buffer: &mut BytesMut,
         choice: &CompletionStreamChoice,
     ) -> serde_json::Result<()> {
-        // Matched field by field with no rest pattern, so a field added to the
-        // choice is a compile error here until this write says where it goes.
+        // No rest pattern: a field added to the choice is a compile error until it is written.
         let CompletionStreamChoice {
             text,
             index,
@@ -522,8 +514,7 @@ impl CompletionChunkFrame {
 /// A stream that may answer with text opens with
 /// `{"role":"assistant","content":"","refusal":null}`; one the request forces into a tool call
 /// opens with `{"role":"assistant","content":null}`. Later deltas carry only what changed
-/// ([`assistant_choice`]). Serialized by the same frame as a [`ChatStreamChoice`], so the bytes
-/// around the delta are those of every other chunk.
+/// ([`assistant_choice`]).
 #[derive(Serialize)]
 pub(super) struct OpeningChoice {
     index: u32,

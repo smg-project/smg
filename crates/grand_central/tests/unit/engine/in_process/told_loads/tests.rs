@@ -16,12 +16,16 @@ use parking_lot::Mutex;
 use smg_worker::{
     common_proto::EngineLoad,
     identity::{basic::Worker, builder::BasicWorkerBuilder},
-    load::state::{one_rank_load, LoadSnapshot},
+    load::{
+        port::{LoadSink, PollMode, PolledMember, PolledRanks},
+        state::{one_rank_load, LoadSnapshot},
+    },
     model_card::ModelCard,
     registry::{event::WorkerEvent, WorkerId as ObjectId},
     test_support::{no_health_check, ready_worker, LoadReaders, WorkerMonitor, WorkerRegistry},
     worker::{
-        NamedValue, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerSpec, WorkerStatus, WorkerType,
+        LoadRecord, LoadTelemetry, NamedValue, SchedulerLoadSnapshot, WorkerLoadResponse,
+        WorkerSpec, WorkerStatus, WorkerType,
     },
 };
 use tokio::{
@@ -1729,4 +1733,276 @@ fn tellings_for_the_numbers_table() {
         "each report, each time"
     );
     assert_eq!(engine.upkeep_faults(), 0, "no step panicked");
+}
+
+struct IncrementalSink;
+
+impl LoadSink for IncrementalSink {
+    fn record(&self, _: &Arc<dyn Worker>, _: i32, _: &WorkerLoadResponse, _: Instant, _: Instant) {}
+    fn poll_mode(&self, _: &Arc<dyn Worker>, _: Instant, _: Duration) -> PollMode {
+        PollMode::Suppressed
+    }
+    fn report(&self, _: &[PolledMember<'_>], _: Instant) -> PolledRanks {
+        PolledRanks::default()
+    }
+    fn report_empty(&self, _: &[PolledMember<'_>], _: Instant) -> Vec<i32> {
+        Vec::new()
+    }
+    fn fetch_failed(&self, _: &[Arc<dyn Worker>], _: Instant) {}
+    fn forget(&self, _: &Arc<dyn Worker>) {}
+    fn reset(&self) {}
+}
+
+struct WaitingSample(i32);
+
+impl LoadRecord for WaitingSample {
+    fn age(&self) -> Duration {
+        Duration::ZERO
+    }
+    fn telemetry(&self) -> LoadTelemetry {
+        LoadTelemetry::all()
+    }
+    fn fields(&self) -> SchedulerLoadSnapshot {
+        SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_running_reqs: 1,
+            num_waiting_uncached_tokens: self.0,
+            ..Default::default()
+        }
+    }
+    fn values_sent(&self) -> usize {
+        0
+    }
+    fn engine_silence(&self) -> Option<Duration> {
+        None
+    }
+    fn reports_every_step(&self) -> bool {
+        false
+    }
+    fn prefill_pending(&self) -> Option<u64> {
+        None
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn tell_loads_applies_incremental_deltas_coalescing_gaps_and_new_joins() {
+    let (engine, heard) = keeping("random", false);
+    let registry = Arc::new(WorkerRegistry::new());
+    let mut workers: Vec<Arc<dyn Worker>> = (0..12)
+        .map(|i| ready_worker(&format!("http://inc-{i}:8000"), MODEL))
+        .collect();
+    for worker in &workers[..11] {
+        assert!(registry.register(Arc::clone(worker)).is_some());
+    }
+    engine.set_registry(Arc::clone(&registry) as Arc<dyn Members>);
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        Arc::clone(&registry),
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let mut members = None;
+    engine.follow_registry(&mut members);
+    let mut cells = SignalCells::default();
+
+    let t0 = Instant::now();
+    for worker in &workers[..11] {
+        monitor.apply_pushed_load(worker, 0, &WaitingSample(10), t0);
+    }
+    monitor.flush_pushed_for_test();
+    engine.tell_loads(&mut members, &mut cells, &monitor.load_snapshot());
+    assert_eq!(heard.told.lock().len(), 11);
+    heard.told.lock().clear();
+
+    // Single-worker publish tells only that worker.
+    let t1 = t0 + Duration::from_millis(10);
+    monitor.apply_pushed_load(&workers[0], 0, &WaitingSample(20), t1);
+    monitor.flush_pushed_for_test();
+    engine.tell_loads(&mut members, &mut cells, &monitor.load_snapshot());
+    let seen: Vec<_> = heard.told.lock().drain(..).collect();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].worker, worker_id(&*workers[0]));
+    assert_eq!(seen[0].row.waiting_uncached_tokens, 20);
+
+    // Coalesced publishes tell every changed worker.
+    let t2 = t1 + Duration::from_millis(10);
+    for idx in [1, 2, 3] {
+        monitor.apply_pushed_load(&workers[idx], 0, &WaitingSample(30 + idx as i32), t2);
+        monitor.flush_pushed_for_test();
+    }
+    engine.tell_loads(&mut members, &mut cells, &monitor.load_snapshot());
+    let mut seen_ids: Vec<_> = heard.told.lock().drain(..).map(|t| t.worker).collect();
+    seen_ids.sort_unstable();
+    let mut want_ids = vec![
+        worker_id(&*workers[1]),
+        worker_id(&*workers[2]),
+        worker_id(&*workers[3]),
+    ];
+    want_ids.sort_unstable();
+    assert_eq!(seen_ids, want_ids);
+
+    // A replacement whose URL did not change in the next snapshot is still told via `untold`.
+    let id4 = registry
+        .get_by_url(workers[4].url())
+        .and_then(|_| {
+            registry
+                .get_all_with_ids()
+                .into_iter()
+                .find(|(_, w)| Arc::ptr_eq(w, &workers[4]))
+                .map(|(id, _)| id)
+        })
+        .expect("worker 4 registered");
+    let replacement = ready_worker(workers[4].url(), MODEL);
+    assert!(registry.replace(&id4, Arc::clone(&replacement)));
+    let t3 = t2 + Duration::from_millis(10);
+    monitor.apply_pushed_load(&workers[5], 0, &WaitingSample(55), t3);
+    monitor.flush_pushed_for_test();
+    engine.tell_loads(&mut members, &mut cells, &monitor.load_snapshot());
+    let mut seen_ids: Vec<_> = heard.told.lock().drain(..).map(|t| t.worker).collect();
+    seen_ids.sort_unstable();
+    let mut want_ids = vec![worker_id(&*replacement), worker_id(&*workers[5])];
+    want_ids.sort_unstable();
+    assert_eq!(seen_ids, want_ids);
+    workers[4] = replacement;
+
+    // Skipping past DELTA_HISTORY falls back to a full scan and tells all changed workers.
+    let t4 = t3 + Duration::from_millis(10);
+    for (idx, worker) in workers.iter().enumerate().take(10) {
+        monitor.apply_pushed_load(worker, 0, &WaitingSample(100 + idx as i32), t4);
+        monitor.flush_pushed_for_test();
+    }
+    engine.tell_loads(&mut members, &mut cells, &monitor.load_snapshot());
+    assert_eq!(heard.told.lock().drain(..).count(), 10);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_worker_that_becomes_alone_under_its_id_is_told_at_the_next_unrelated_publish() {
+    struct ManualEvents {
+        registry: Arc<WorkerRegistry>,
+        events: broadcast::Sender<WorkerEvent>,
+    }
+
+    impl Members for ManualEvents {
+        fn events(&self) -> Receiver<WorkerEvent> {
+            self.events.subscribe()
+        }
+        fn standing(&self) -> Vec<(ObjectId, Arc<dyn Worker>)> {
+            Members::standing(&*self.registry)
+        }
+        fn facts_of(&self, _: &Arc<dyn Worker>) -> FixedFacts {
+            FixedFacts::default()
+        }
+    }
+
+    let (engine, heard) = keeping("random", false);
+    let registry = Arc::new(WorkerRegistry::new());
+    let w0 = ready_worker("http://overlap:8000", MODEL);
+    let other = ready_worker("http://other:8000", MODEL);
+    let obj_w0 = registry.register(Arc::clone(&w0)).expect("w0");
+    assert!(registry.register(Arc::clone(&other)).is_some());
+    let (events, _) = broadcast::channel(8);
+    let source = Arc::new(ManualEvents {
+        registry: Arc::clone(&registry),
+        events: events.clone(),
+    });
+    engine.set_registry(source as Arc<dyn Members>);
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        Arc::clone(&registry),
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let mut members = None;
+    engine.follow_registry(&mut members);
+    let mut cells = SignalCells::default();
+
+    let t0 = Instant::now();
+    monitor.apply_pushed_load(&w0, 0, &WaitingSample(10), t0);
+    monitor.apply_pushed_load(&other, 0, &WaitingSample(11), t0);
+    monitor.flush_pushed_for_test();
+    engine.tell_loads(&mut members, &mut cells, &monitor.load_snapshot());
+    heard.told.lock().clear();
+
+    // Register w1 at the same URL under a new ObjectId before w0's removal arrives.
+    assert!(registry.remove(&obj_w0).is_some());
+    let w1 = ready_worker("http://overlap:8000", MODEL);
+    let obj_w1 = registry.register(Arc::clone(&w1)).expect("w1");
+    assert!(events
+        .send(WorkerEvent::Registered {
+            worker_id: obj_w1,
+            worker: Arc::clone(&w1),
+        })
+        .is_ok());
+    let t1 = t0 + Duration::from_millis(10);
+    monitor.apply_pushed_load(&w1, 0, &WaitingSample(42), t1);
+    monitor.flush_pushed_for_test();
+    engine.tell_loads(&mut members, &mut cells, &monitor.load_snapshot());
+    assert!(heard.told.lock().is_empty(), "two workers share the id");
+
+    // Once w0 leaves, w1 stands alone and must be told on the next unrelated publish.
+    assert!(events
+        .send(WorkerEvent::Removed {
+            worker_id: obj_w0,
+            worker: Arc::clone(&w0),
+        })
+        .is_ok());
+    let t2 = t1 + Duration::from_millis(10);
+    monitor.apply_pushed_load(&other, 0, &WaitingSample(99), t2);
+    monitor.flush_pushed_for_test();
+    engine.tell_loads(&mut members, &mut cells, &monitor.load_snapshot());
+    let seen: Vec<_> = heard
+        .told
+        .lock()
+        .drain(..)
+        .map(|t| (t.worker, t.row.waiting_uncached_tokens))
+        .collect();
+    assert!(
+        seen.contains(&(worker_id(&*w1), 42)),
+        "surviving worker must be told after 2->1 transition, got {seen:?}"
+    );
+    assert!(seen.contains(&(worker_id(&*other), 99)));
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn untold_stays_bounded_by_live_workers_under_registry_churn_without_publishes() {
+    let (engine, _heard) = keeping("random", false);
+    let registry = Arc::new(WorkerRegistry::new());
+    let anchor = ready_worker("http://anchor:8000", MODEL);
+    assert!(registry.register(Arc::clone(&anchor)).is_some());
+    engine.set_registry(Arc::clone(&registry) as Arc<dyn Members>);
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        Arc::clone(&registry),
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let mut members = None;
+    engine.follow_registry(&mut members);
+    let mut cells = SignalCells::default();
+
+    let t0 = Instant::now();
+    monitor.apply_pushed_load(&anchor, 0, &WaitingSample(1), t0);
+    monitor.flush_pushed_for_test();
+    engine.tell_loads(&mut members, &mut cells, &monitor.load_snapshot());
+
+    for i in 0..50 {
+        let url = format!("http://churn-{i}:8000");
+        let w = ready_worker(&url, MODEL);
+        let id = registry.register(w).expect("registered");
+        assert!(registry.replace(&id, ready_worker(&url, MODEL)));
+        assert!(registry.remove(&id).is_some());
+        engine.follow_so_far(&mut members);
+    }
+
+    let pending = members.as_ref().expect("follow").untold.len();
+    assert_eq!(
+        pending, 0,
+        "departed workers must not accumulate in untold without load publishes"
+    );
 }

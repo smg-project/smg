@@ -234,11 +234,11 @@ No match takes an estimate from a tree or from the record of sent prefixes.
 | A host that links the library | Its own engine, from what the host lends, else the engine's record of sent prefixes. | As the source gives it. | As the source reads. |
 
 - **The read depth.**
-  A request carries `view.max_block_hashes` block hashes: 256 by default, and 8,190 at most.
+  A request carries `view.max_block_hashes` block hashes: 4,096 by default, and 8,190 at most.
   No hashed source matches deeper, so what lies past that depth counts as uncached.
 
-- At a block of 16 tokens the default reads 4,096 tokens deep.
-  The turn above then reads as 4,096 tokens held of 100,000, and is sized at 95,904.
+- At a block of 16 tokens the default reads 65,536 tokens deep.
+  The turn above then reads as 65,536 tokens held of 100,000, and is sized at 34,464.
 
 - Past the depth the estimate overstates the uncached part.
   That is the safe side for a load limit, which holds the request longer than it must.
@@ -247,7 +247,7 @@ No match takes an estimate from a tree or from the record of sent prefixes.
 - A spec that sizes long warm prompts raises the depth.
   At the bound a block of 16 tokens reads 131,040 tokens deep, and a larger block reads deeper.
 
-- A spec that reads the estimate at a depth of 256 hashes or fewer, written or left to the default, gets one WARN at its start.
+- A spec that reads the estimate at a depth of 256 hashes or fewer gets one WARN at its start.
   Nothing else says that its long warm prompts read as nearly whole.
 
 - The WARN says the depth in blocks: a block's size in tokens may be learned only at run time.
@@ -358,7 +358,7 @@ On a load limit of `sent.requests` or `sent.tokens` it judges its load limits ne
 | 5 | A field of a match, `match.uncached_tokens`: a range from `min` to `max`. | Yes, and built first: decision 51. |
 | 6 | One criterion of fit for every order, and a meaning for `best-fit`. | Yes: decisions 52 and 53. The criterion is built with `first-fit`, and `best-fit` is built on it. |
 | 7 | Two words of a spec in the place of two: [A word for lines](#a-word-for-lines). | Yes, in one piece: decisions 54 and 55. |
-| 8 | One WARN at a spec's start, where it reads the estimate at a depth of 256 hashes or fewer, written or left to the default. | Yes: decision 56. |
+| 8 | One WARN at a spec's start, where it reads the estimate at a depth of 256 hashes or fewer. | Yes: decision 56. |
 | 9 | No flag, no series, no field of the wire and no protocol number. The size and the match change no spec that main takes. | |
 
 ## The load limits
@@ -499,10 +499,9 @@ The scheduler uses only those that count sends.
   Under `enforce` the worker can then take as many requests past its ceiling, and a held band's request can pass by them.
 
 - **It reads low until the request ends**, or until a report sampled at or after the send states it.
-  `sent_ttl_ms` has no part: such a spec can write none.
 
-- **Against a load limit that counted the send**, it lasts as long where the host tells the request's end.
-  Where an end takes nothing, it lasts until that report, a stale report or [the worker's own change](policy-spec.md#the-tally-of-sends).
+- **Against a load limit that counted the send**, it lasts as long where the host tells the request's end and no `sent_ttl_ms` is set.
+  Where an end takes nothing, it lasts until `sent_ttl_ms`, that report, a stale report or [the worker's own change](policy-spec.md#the-tally-of-sends).
 
 - **A stage that a later spec brings reads its tally without them too.**
   It moves picks until each such worker's next report, and takes no worker past a load limit.
@@ -2585,7 +2584,7 @@ Decisions 46 to 56 are the size's, the fit's and the word's.
     Recommended: yes, in the same piece, as that section says.
     The kept shed name `admission-limit` stays.
 
-56. A WARN where a spec reads the estimate at a read depth of 256 hashes or fewer, written or left to the default.
+56. A WARN where a spec reads the estimate at a read depth of 256 hashes or fewer.
     Recommended: yes, once at the spec's start, with the depth said in blocks.
 
     At 256 blocks a long warm prompt reads as nearly whole, and nothing else says so.

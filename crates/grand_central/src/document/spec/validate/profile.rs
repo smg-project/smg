@@ -324,24 +324,18 @@ fn built_scorer(scorer: impl Scorer + 'static) -> Box<dyn Scorer> {
     Box::new(scorer)
 }
 
-/// The gates a profile's affinity stages share: the spill gate of its
-/// `prefix-affinity` entry, the fleet gate of its `kv-pressure` entry and
-/// the view's block size. Of two entries of a kind that write parameters
-/// the last one's stand here, and the defaults where none does; a
-/// `prefix-affinity` scorer spills by its own entry's gate. A
-/// `warmup-slice` follows this spill gate by its `rel` and `abs`, so beside
-/// one `check_profile` refuses `prefix-affinity` entries that write two.
+/// The gates a profile's affinity stages share: the fleet gate of its
+/// `kv-pressure` entry and the view's block size. Each `prefix-affinity`
+/// scorer spills by its own entry's gate, and `warmup-slice` reads no
+/// spill gate.
 fn gates_of(p: &ProfileSpec, view: &ViewSpec) -> Gates {
-    let mut affinity = None;
     let mut kv = None;
     for entry in &p.score {
-        match entry {
-            ScoreSpec::Params(ScoreStage::PrefixAffinity(params)) => affinity = Some(params),
-            ScoreSpec::Params(ScoreStage::KvPressure(params)) => kv = Some(params),
-            _ => {}
+        if let ScoreSpec::Params(ScoreStage::KvPressure(params)) = entry {
+            kv = Some(params);
         }
     }
-    Gates::of(affinity, kv, view.block_size)
+    Gates::of(None, kv, view.block_size)
 }
 
 /// The load-aware scoring composition used by the cache-aware preset.
@@ -1159,6 +1153,7 @@ pub(super) fn check_profile(
     view: &ViewSpec,
     from: StageInputs<'_>,
     depth: &mut HashDepths,
+    sent_by_load_limit: bool,
     shared: impl FnOnce(SentSettings) -> Option<Arc<DispatchCredit>>,
 ) -> Result<BuiltProfile, SpecError> {
     // The empty label is the engine's word for no profile.
@@ -1202,9 +1197,6 @@ pub(super) fn check_profile(
     let mut scorers = Vec::with_capacity(p.score.len());
     let mut by_key = false;
     let mut kv_gate = None;
-    let mut spill_gate = None;
-    let mut other_spill = None;
-    let mut sliced = false;
     for (i, entry) in p.score.iter().enumerate() {
         let entry_at = At::new(format!("{}.score[{i}]", at.0));
         let stage = match scored(entry, name, &entry_at, from, settings, &mut sent)? {
@@ -1244,28 +1236,6 @@ pub(super) fn check_profile(
                 }
             }
         }
-        // A `prefix-affinity` scorer spills by its own gate; a warm-up slice
-        // asks the shared one with no held tokens: its `rel` and `abs` alone.
-        match &stage {
-            ScoreStage::PrefixAffinity(params) if other_spill.is_none() => {
-                let own = Gates::of(Some(params), None, None);
-                let first = *spill_gate.get_or_insert(own);
-                if own.rel != first.rel || own.abs != first.abs {
-                    other_spill = Some((i, own, first));
-                }
-            }
-            ScoreStage::WarmupSlice(_) => sliced = true,
-            _ => {}
-        }
-        if let Some((entry, own, first)) = other_spill.take_if(|_| sliced) {
-            let spill_at = At::new(format!("{}.score[{entry}].prefix-affinity.spill", at.0));
-            let reason = "the limit the profile's first prefix-affinity entry writes: a warmup-slice follows one spill gate, so beside one the entries write the same rel and abs";
-            return Err(if own.rel == first.rel {
-                spill_at.bad("abs", own.abs, reason)
-            } else {
-                spill_at.bad("rel", own.rel, reason)
-            });
-        }
         // A lent ring reads no block. Under a host that lends its ring a
         // depth is held to the view's blocks behind the engine's build, in
         // a profile the lent ring does not place (`check_own_rings`).
@@ -1290,14 +1260,19 @@ pub(super) fn check_profile(
         });
     }
     let picker = picker_of(&p.pick, name, &at, from, settings, &mut sent)?;
-    if let Some(ms) = p.sent_ttl_ms.filter(|_| sent.asked.is_none()) {
-        return Err(at.bad("sent_ttl_ms", ms, "a limit any stage of this profile reads"));
+    let sent_read = sent.asked.is_some() || sent_by_load_limit;
+    if let Some(ms) = p.sent_ttl_ms.filter(|_| !sent_read) {
+        return Err(at.bad(
+            "sent_ttl_ms",
+            ms,
+            "a limit a stage of this profile or a bound admission load limit reads",
+        ));
     }
-    if let Some(ms) = p.sent_report_delay_ms.filter(|_| sent.asked.is_none()) {
+    if let Some(ms) = p.sent_report_delay_ms.filter(|_| !sent_read) {
         return Err(at.bad(
             "sent_report_delay_ms",
             ms,
-            "a delay any stage of this profile reads",
+            "a delay a stage of this profile or a bound admission load limit reads",
         ));
     }
     // The scores combine by each weight's share of the weights' sum: a sum

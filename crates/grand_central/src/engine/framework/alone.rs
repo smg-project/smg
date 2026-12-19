@@ -21,7 +21,9 @@ use std::fmt;
 
 use super::{profile_index, Binding, Engine, Marks, PairSide, Plan, Profile};
 #[cfg(feature = "in-process")]
-use crate::engine::view::{Session, WorkerId};
+use super::{NumberHolds, RequestMatch};
+#[cfg(feature = "in-process")]
+use crate::engine::view::{Header, Identity, Session, WorkerId};
 use crate::{
     document::spec::{Assignment, Needs},
     engine::view::Phase,
@@ -97,6 +99,42 @@ impl ModelTakers {
     #[cfg(test)]
     pub(crate) fn places(&self) -> Vec<u32> {
         self.takers.iter().map(|taker| taker.at).collect()
+    }
+}
+
+/// `(binding_index, short_path_word)`.
+#[cfg(feature = "in-process")]
+pub(crate) type MatchedTaker = (u32, Option<(AloneProfile, AloneAsks)>);
+
+/// Single-phase bindings for one model evaluated directly against request facts and a header snapshot.
+#[cfg(feature = "in-process")]
+#[derive(Debug)]
+pub(crate) struct SingleTakers {
+    takers: Box<[(RequestMatch, MatchedTaker)]>,
+    past: usize,
+    reads_headers: bool,
+}
+
+#[cfg(feature = "in-process")]
+impl SingleTakers {
+    #[inline]
+    pub(crate) const fn reads_headers(&self) -> bool {
+        self.reads_headers
+    }
+
+    #[inline]
+    pub(crate) fn find<'r>(
+        &self,
+        prompt_size: impl Fn() -> u32,
+        band: impl Fn() -> i32,
+        tenant: impl Fn() -> Identity<'r>,
+        headers: &[Header<'_>],
+    ) -> (Option<MatchedTaker>, usize) {
+        let found = self.takers.iter().find_map(|(asks, matched)| {
+            asks.matches_direct(&prompt_size, &band, &tenant, headers)
+                .then_some(*matched)
+        });
+        (found, found.map_or(self.past, |(at, _)| at as usize))
     }
 }
 
@@ -766,6 +804,82 @@ impl Engine {
         })
     }
 
+    /// Precomputes non-estimate single-phase bindings for `model` with each binding's short-path word.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn single_takers_of(
+        &self,
+        model: &str,
+        keyed: impl Fn(u32) -> bool,
+    ) -> Option<SingleTakers> {
+        let (takers, past) = self.request_takers_at(model, Phase::Single, |at, entry, asks| {
+            let word = self.alone_for_matched(at, entry, keyed(at));
+            (asks.clone(), (at, word))
+        })?;
+        let reads_headers = takers.iter().any(|(asks, _)| asks.header.is_some());
+        Some(SingleTakers {
+            takers: takers.into(),
+            past,
+            reads_headers,
+        })
+    }
+
+    /// Short-path word for a binding already resolved by [`SingleTakers::find`].
+    /// Keyed bindings keep the whole pass (`SessionKeyByPicker`) so placements still set `routing_key`
+    /// and any lease's session.
+    #[cfg(feature = "in-process")]
+    fn alone_for_matched(
+        &self,
+        at: u32,
+        entry: &super::Entry,
+        keyed: bool,
+    ) -> Option<(AloneProfile, AloneAsks)> {
+        let index = profile_index(&entry.binding, Phase::Single)?;
+        let profile = self.profiles.get(usize::from(index))?;
+        let place = Named {
+            at,
+            binding: &entry.binding,
+            phase: Phase::Single,
+            index,
+            profile,
+        };
+        let asks = match self.one_pick(place) {
+            OnePick::Every | OnePick::No(InTheWay::RequestMatch) if keyed => {
+                AloneAsks::SessionKeyByPicker
+            }
+            OnePick::Every | OnePick::No(InTheWay::RequestMatch) => AloneAsks::Nothing,
+            OnePick::NoKey(_) => AloneAsks::SessionKey,
+            OnePick::NoKeyByPicker(_) => AloneAsks::SessionKeyByPicker,
+            OnePick::NoRingKey(_) => AloneAsks::RingKey,
+            _ => return None,
+        };
+        Some((AloneProfile(index), asks))
+    }
+
+    /// First single-phase binding index when every single-phase binding up to a catch-all `*`
+    /// binding that asks nothing honors the target ([`NumberHolds::Every`]). Returns `None` unless
+    /// such a catch-all ends the scan. Callers rely on `spec.names_target()` and on all bindings
+    /// sharing the spec-wide `view.routing_key` target header.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn every_single_target(&self) -> Option<u32> {
+        let mut first = None;
+        for (at, entry) in (0_u32..).zip(&self.bindings) {
+            if !entry.covers(Phase::Single) {
+                continue;
+            }
+            if !matches!(
+                self.names_worker_alone_at(at, Phase::Single),
+                NumberHolds::Every
+            ) {
+                return None;
+            }
+            first.get_or_insert(at);
+            if entry.binding.model == "*" && !self.asks_at(at) {
+                return first;
+            }
+        }
+        None
+    }
+
     /// Whether one pick decides every single place for a request that states no key of its
     /// place's sessions rule: each is [`OnePick::Every`], [`OnePick::NoKey`] or
     /// [`OnePick::NoKeyByPicker`]; yes where the document names none. Under such a document the
@@ -914,9 +1028,9 @@ impl Engine {
         }
         let binding = place.binding;
         if let (Plan::Single, Some(rule)) = (binding.plan, &binding.sessions) {
-            // Named ahead of a shadow, a canary and labels. The `match` goes unasked: the short
-            // path reads only a place a model names, whose first binding asks no request fact;
-            // any other caller is named the rule.
+            // Named ahead of a shadow, a canary and labels. The `match` goes unasked: `alone_for`
+            // reads model-only places, and `alone_for_matched` runs only after `SingleTakers::find`
+            // matched request facts; any other caller is named the rule.
             let more = self.asks_more_of_a_keyless_request(place);
             return if !more && !rule.places_a_request_with_no_key() {
                 OnePick::NoKeyByPicker(InTheWay::Sessions)

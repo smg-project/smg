@@ -225,12 +225,12 @@ fn a_prefix_depth_the_view_cannot_carry_is_refused() {
     };
     let under = "at least one block of view.block_size";
     let over = "at most view.max_block_hashes blocks of view.block_size";
-    // The default view: blocks of 16 tokens, 256 of them a request.
-    for tokens in [16, 256, 4096, 4111] {
+    // The default view: blocks of 16 tokens, 4,096 of them a request.
+    for tokens in [16, 256, 65_536, 65_551] {
         assert!(spec("{}", tokens).validate().is_ok(), "{tokens}");
     }
     assert_eq!(refused("{}", 15), under);
-    assert_eq!(refused("{}", 4112), over);
+    assert_eq!(refused("{}", 65_552), over);
     // The view's own block size and its cap move both edges.
     let view = r#"{"block_size":64,"max_block_hashes":4}"#;
     for tokens in [64, 256, 319] {
@@ -247,7 +247,7 @@ fn a_prefix_depth_the_view_cannot_carry_is_refused() {
             other => panic!("{boundaries}: validated as {other:?}"),
         }
     };
-    assert!(spec(r#"{"boundaries":[16,4096,4111]}"#, 256)
+    assert!(spec(r#"{"boundaries":[16,65536,65551]}"#, 256)
         .validate()
         .is_ok());
     assert_eq!(
@@ -258,14 +258,14 @@ fn a_prefix_depth_the_view_cannot_carry_is_refused() {
         )
     );
     assert_eq!(
-        boundary("[64,4112]"),
+        boundary("[64,65552]"),
         (
             "view.boundaries[1]".to_string(),
             "at most view.max_block_hashes blocks of view.block_size under a consistent-hash prefix key"
         )
     );
     // A view that no prefix key reads keeps such boundaries.
-    assert!(spec_with_view(r#"{"boundaries":[8,4112]}"#)
+    assert!(spec_with_view(r#"{"boundaries":[8,65552]}"#)
         .validate()
         .is_ok());
 }
@@ -291,10 +291,10 @@ fn a_host_that_lends_its_ring_is_held_to_no_prefix_depth() {
     // edge under a prefix key.
     let rows = [
         ("{}", 15),
-        ("{}", 4112),
+        ("{}", 65_552),
         (r#"{"block_size":512}"#, 256),
         (r#"{"boundaries":[8,64]}"#, 256),
-        (r#"{"boundaries":[64,4112]}"#, 256),
+        (r#"{"boundaries":[64,65552]}"#, 256),
     ];
     for (view, tokens) in rows {
         let document = spec(view, tokens);

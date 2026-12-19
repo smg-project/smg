@@ -5,8 +5,9 @@ use rustc_hash::FxHashMap;
 use crate::engine::view::WorkerId;
 
 /// Each id of a list with its first worker place, and under the controller the unique list in
-/// rising order of id. When two rows carry one id, `unique` is false so [`Self::of_id`] and
-/// [`Self::ascending`] stay empty while [`Self::first_of_id`] still resolves in O(1).
+/// rising order of id. When two rows carry one id, `unique` is false so [`Self::of_id`],
+/// [`Self::by_id`] and [`Self::ascending`] stay empty while [`Self::first_of_id`] still resolves
+/// in O(1).
 #[derive(Debug, Default)]
 pub(super) struct Places {
     by_id: FxHashMap<WorkerId, u32>,
@@ -59,6 +60,11 @@ impl Places {
     #[cfg(feature = "controller")]
     pub(super) fn ascending(&self) -> &[(WorkerId, u32)] {
         &self.ascending
+    }
+
+    /// Prebuilt id-to-row index, or `None` when two rows carry one id.
+    pub(super) fn by_id(&self) -> Option<&FxHashMap<WorkerId, u32>> {
+        self.unique.then_some(&self.by_id)
     }
 }
 

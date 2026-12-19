@@ -12,7 +12,7 @@ use crate::{
     engine::{
         decision::{Decision, Overlap, Target},
         framework::{DecisionScope, ScoreFront, ScoreSpread, Scorer, TieBand},
-        view::{Candidate, LoadReportCutoff, LoadRow, PoolFacts, RequestFacts, WorkerId},
+        view::{Candidate, LoadReportCutoff, LoadRow, Phase, PoolFacts, RequestFacts, WorkerId},
         warm_up::WarmUpRule,
     },
     load::signals::{SignalSums, SignalTerm},
@@ -171,6 +171,10 @@ impl<S: ReadsLoad> Scorer for WithLoadReportAgeLimit<S> {
 
     fn orders_by_its_rows(&self) -> bool {
         self.stage.orders_by_its_rows()
+    }
+
+    fn orders_by_its_rows_at(&self, phase: Phase) -> bool {
+        self.stage.orders_by_its_rows_at(phase)
     }
 
     fn owns(&self) -> bool {
