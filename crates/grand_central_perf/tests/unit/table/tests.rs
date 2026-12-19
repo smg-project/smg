@@ -71,6 +71,17 @@ fn the_harness_own_table_names_its_cells_and_what_each_is_read_beside() {
             ("sessions-ruled", None),
             ("consistent-hashing", None),
             ("consistent-hashing-no-key", None),
+            ("random", None),
+            ("round-robin", None),
+            ("passthrough", None),
+            ("least-load", Some("plain")),
+            ("bucket", Some("plain")),
+            ("pair-bucket", None),
+            ("prefix-hash", None),
+            ("manual", None),
+            ("cache-aware", None),
+            ("cache-aware-held", None),
+            ("cache-aware-no-holder", None),
             ("pick-random", None),
             ("pick-round-robin", Some("pick-random")),
             ("pick-passthrough", Some("pick-random")),
@@ -259,6 +270,80 @@ fn consistent_hashing_cells_cover_keyed_and_unkeyed_ring_decisions() {
                 "20000",
                 "--entry",
                 entry,
+                "--upkeep-thread",
+                "0",
+            ],
+            "{name}"
+        );
+    }
+}
+
+/// The word behind `switch` in a cell's line.
+fn word_behind<'a>(cell: &'a Cell, switch: &str) -> Option<&'a str> {
+    let mut words = cell.args.split_whitespace();
+    words.find(|word| *word == switch)?;
+    words.next()
+}
+
+/// A gate holds the cells that exist: a preset with no cell gets slower unseen.
+#[test]
+fn every_shipped_preset_runs_as_its_own_document_by_a_placing_call() {
+    let presets = include_str!("../../../../grand_central/src/document/spec/presets.rs");
+    let (_, list) = presets
+        .split_once("pub const PRESETS")
+        .expect("the presets' list");
+    let (_, list) = list.split_once("= [").expect("the list's start");
+    let (list, _) = list.split_once("];").expect("the list's end");
+    let shipped: Vec<&str> = list.split('"').skip(1).step_by(2).collect();
+    assert!(shipped.contains(&"cache_aware"), "{shipped:?}");
+    // The bench states a cell as its name, then its fields up to `..Cell::PLAIN`.
+    let bench = include_str!("../../../../grand_central/benches/in_process.rs");
+    let table = Table::current().expect("the current table");
+    let runs = |cell: &Cell, preset: &str| {
+        let placed = matches!(word_behind(cell, "--entry"), Some("place" | "place_keyed"));
+        let named = word_behind(cell, "--cell").map(|name| format!("name: \"{name}\","));
+        let stated = named.and_then(|named| bench.split_once(&named));
+        let fields = stated.and_then(|(_, rest)| rest.split_once("..Cell::PLAIN"));
+        let own = format!("document: || preset(\"{preset}\"),");
+        placed
+            && cell.set == CellSet::PullRequest
+            && fields.is_some_and(|(fields, _)| fields.contains(&own))
+    };
+    let without: Vec<&str> = shipped
+        .into_iter()
+        .filter(|preset| !table.cells.iter().any(|cell| runs(cell, preset)))
+        .collect();
+    assert!(
+        without.is_empty(),
+        "presets no pull-request cell runs: {without:?}"
+    );
+}
+
+#[test]
+fn the_default_presets_cells_cover_a_holder_in_a_tree_one_in_an_index_and_none() {
+    let table = Table::current().expect("the current table");
+    let cases = [
+        ("cache-aware", "cache_aware"),
+        ("cache-aware-held", "cache_aware_held"),
+        ("cache-aware-no-holder", "cache_aware_one_prompt_beside"),
+    ];
+    for (name, bench_cell) in cases {
+        let cell = table.cell(name).expect("a cell of the default preset");
+        assert_eq!(cell.set, CellSet::PullRequest, "{name}");
+        assert_eq!(cell.program, "in_process", "{name}");
+        assert_eq!(
+            cell.line(64, 20_000),
+            [
+                "--cell",
+                bench_cell,
+                "--workers",
+                "64",
+                "--callers",
+                "1",
+                "--decisions",
+                "20000",
+                "--entry",
+                "place",
                 "--upkeep-thread",
                 "0",
             ],

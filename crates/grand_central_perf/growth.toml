@@ -14,6 +14,9 @@ full_pass = [
   "all-overloaded",
   "has-capacity-all",
   "sessions-held",
+  "least-load",
+  "pair-bucket",
+  "prefix-hash",
   "pick-best-with-temperature",
   "pick-count-first",
   "filter-healthy",
@@ -102,3 +105,8 @@ note = "n - 1 overloaded workers force full-pool scans during placement"
 cell = "turn-tenant-fair"
 issue = "#12016"
 note = "n - 1 overloaded workers force full-pool scans during placement"
+
+[[allow]]
+cell = "cache-aware-held"
+issue = "#13260"
+note = "the cache-event index's lookup reads an entry for each worker that holds a prefix of its first run"

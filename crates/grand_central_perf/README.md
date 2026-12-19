@@ -109,6 +109,16 @@ A cell is one line of one of Grand Central's own bench programs.
 | `sessions-no-key` | That document with a request that carries no session header. |
 | `sessions-ruled` | A returning sticky session under `session-affinity` and `least-load` (`best`) with a route `admits` rule. |
 | `consistent-hashing`, `consistent-hashing-no-key` | A keyed decision on the `consistent_hashing` preset's ring, and an unkeyed one through `place`. |
+| `random`, `round-robin`, `passthrough` | A plain decision under each of those presets, which one pick of its picker decides. |
+| `least-load` | A plain decision under the `least_load` preset, which reads every worker's report. |
+| `bucket`, `pair-bucket` | A single request and a pair under the `bucket` preset: its scorer leads a pair's prefill alone. |
+| `prefix-hash` | A request with no routing key under the `prefix_hash` preset, keyed by its prompt's first 256 tokens. |
+| `manual` | A returning routing key under the `manual` preset, placed by its pin. |
+| `cache-aware`, `cache-aware-held` | A conversation's turn under the `cache_aware` preset, whose holder the host's token tree names, or its cache-event index. |
+| `cache-aware-no-holder` | That preset over a prompt no worker holds, beside an index that holds another prompt's block. |
+
+Every shipped preset has a cell that runs it as its own document through `place`: `plain` is `power_of_two`'s.
+A unit test names a preset that has none.
 
 The rest of the table measures individual stages, composed profiles and the work around a decision.
 Only `--cell composed` accepts `--profile`, `--keep-all`, `--constant` and `--plain-stages`.

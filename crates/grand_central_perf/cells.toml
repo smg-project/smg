@@ -272,6 +272,76 @@ part = "The `consistent_hashing` preset with a request that carries no routing k
 program = "in_process"
 args = "--cell consistent_hashing_no_key --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0"
 
+# The other shipped presets, each as its own document by the placing call: `plain` is
+# `power_of_two`'s cell, and the two above are `consistent_hashing`'s.
+[[cell]]
+name = "random"
+part = "A plain decision under the `random` preset: its three standard filters and one pick of its picker."
+program = "in_process"
+args = "--cell random --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0"
+
+[[cell]]
+name = "round-robin"
+part = "A plain decision under the `round_robin` preset: its three standard filters and one pick of its picker, a turn of the rotation."
+program = "in_process"
+args = "--cell round_robin --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0"
+
+[[cell]]
+name = "passthrough"
+part = "A plain decision under the `passthrough` preset: its three standard filters and one pick of its picker, the first worker the host lists."
+program = "in_process"
+args = "--cell passthrough --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0"
+
+[[cell]]
+name = "least-load"
+part = "A plain decision under the `least_load` preset: `least-load` scores every worker by its report, and `best` picks."
+program = "in_process"
+args = "--cell least_load --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0"
+control = "plain"
+
+[[cell]]
+name = "bucket"
+part = "A single request under the `bucket` preset: its scorer orders prefills alone, so it gives every worker one score, and `best` picks."
+program = "in_process"
+args = "--cell bucket --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0"
+control = "plain"
+
+[[cell]]
+name = "pair-bucket"
+part = "A pair under the `bucket` preset on both sides, over a pool as `pair`'s: the prefill is led by the worker whose range holds the prompt's size or by the least booked, and its tokens are booked."
+program = "in_process"
+args = "--cell pair_bucket --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0"
+
+[[cell]]
+name = "prefix-hash"
+part = "A request with no routing key under the `prefix_hash` preset: `place` keys the prompt's first 256 tokens on the host's lent ring, and `best` picks over every worker."
+program = "in_process"
+args = "--cell prefix_hash_prompt --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0"
+
+[[cell]]
+name = "manual"
+part = "A returning key under the `manual` preset: a request that states one of 4,096 routing keys in the preset's header, placed by its pin."
+program = "in_process"
+args = "--cell manual --workers {workers} --callers 1 --decisions {count} --entry place_keyed --upkeep-thread 0"
+
+[[cell]]
+name = "cache-aware"
+part = "A conversation's turn under the `cache_aware` preset over the host's lent token tree: a prompt of 1,024 tokens grows by 64 a turn to 2,048, so 16 turns in 17 find the worker their conversation was sent to, and each turn is written to the tree."
+program = "in_process"
+args = "--cell cache_aware --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0"
+
+[[cell]]
+name = "cache-aware-held"
+part = "That turn over the host's cache-event index and no tree: before the first request the index holds each conversation on one worker, and the 32 tokens all conversations share on every worker."
+program = "in_process"
+args = "--cell cache_aware_held --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0"
+
+[[cell]]
+name = "cache-aware-no-holder"
+part = "The `cache_aware` preset over a prompt no worker holds: the host's cache-event index holds one block of another prompt, so the lookup names nobody."
+program = "in_process"
+args = "--cell cache_aware_one_prompt_beside --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0"
+
 # The cost map: what a profile a user composes costs, stage by stage. Each cell of the
 # `composed` cell's line states its profile as a document writes it; its control is the
 # cell it adds one thing to.
