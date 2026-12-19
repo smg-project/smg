@@ -202,7 +202,8 @@ fn a_route_states_the_limiters_estimate_of_its_body_under_a_limit_of_tokens_alon
 }
 
 /// Where Grand Central decides, the typed route sizes the body once, under a limit of tokens
-/// alone; a classic placement never walks it. These routers run no tenant rate limiter.
+/// alone; a classic placement never walks it, whatever the callers' word says. These routers run
+/// no tenant rate limiter, whose reserve would walk the body.
 #[tokio::test]
 async fn the_typed_route_sizes_a_body_under_a_limit_of_tokens_alone() {
     let caller = a_caller();
@@ -259,8 +260,9 @@ async fn a_request_the_limiter_charged_states_the_limiters_estimate() {
     }
 }
 
-/// Under the tenant rate limiter a request is walked once, with or without a limit of tokens:
-/// the limiter's estimate, made before any dispatch, is the size its placement states.
+/// Under the tenant rate limiter and a limit of tokens a request is walked once: the limiter's
+/// estimate, made before any dispatch, is the size its placement states. With no such limit the
+/// limiter's walk is its only one too.
 #[tokio::test]
 async fn a_request_under_the_limiter_is_walked_once_under_a_limit_of_tokens() {
     let caller = a_caller();
@@ -305,7 +307,8 @@ async fn a_retried_request_is_sized_once_under_a_limit_of_tokens() {
 }
 
 /// Under a limit of tokens the streamed relay hands the request back for the buffered path,
-/// with a valid tokens hint or none; with no such limit both stream.
+/// with a valid tokens hint or none, since the limit charges the body's own size; with no such
+/// limit both stream.
 #[tokio::test]
 async fn a_streamed_request_is_handed_back_under_a_limit_of_tokens() {
     let (url, _captured) = spawn_capture_stub("application/json", "{}").await;
