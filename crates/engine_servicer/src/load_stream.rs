@@ -1,8 +1,7 @@
 //! The records-only stream of `SubscribeKvEvents` with `loads_only`: the servicer's load record
 //! for every data-parallel rank, sent when it moves, and nothing else.
 //!
-//! A gateway that routes by load and keeps no KV index asks for this instead of the event
-//! stream. It is served from the servicer's own `GetLoads` bookkeeping ([`RankLoads`] through
+//! Served from the servicer's own `GetLoads` bookkeeping ([`RankLoads`] through
 //! [`LoadFromState`]), with no KV-event relay: an engine with events off still streams its load.
 //!
 //! - Every batch is `load_only`, numbered 0 (no sequence to repeat; the subscriber admits
@@ -11,18 +10,20 @@
 //!   when its heartbeat is due (`heartbeat_interval`; `heartbeat_backoff` after two unchanged
 //!   heartbeats), so a quiet rank keeps reporting while another is busy.
 //!
-//! Records are read when something wrote to them, not on a timer: every write that may move a
-//! record (the engine client's dispatches, routed batches and releases; the load tracker's
-//! submits, first outputs, prefill samples, tokens and stream ends; the connect) bumps the
-//! servicer's [`LoadSignal`]. Two reads are at least `min_gap` apart, so the writes of a gap
-//! are one read and a change waits at most that long. Figures that move with time alone are
-//! also read when they would move: engine silence at each whole second it crosses (the unit
-//! [`load_changed`](crate::kv_events::load_changed) compares it in), generation throughput
-//! every `load_tick` while tokens are in its window, a heartbeat when due. The prefill
-//! capacity, which forgets a sample a minute after it, goes out with the next write or
-//! heartbeat. A rank with nothing in motion is read on a write or at its heartbeat only. A
-//! source whose writes bump no signal (the SGLang encoder's admission ledger) is read every
-//! `load_tick`.
+//! Records are read when a write bumps the servicer's [`LoadSignal`], not on a timer: every write
+//! that may move a record does (the engine client's dispatches, routed batches and releases; the
+//! load tracker's writes; the connect). Two reads are at least `min_gap` apart, so the writes of a
+//! gap are one read and a change waits at most that long.
+//!
+//! Figures that move with time alone are also read when they would move:
+//! - engine silence, at each whole second it crosses (the unit
+//!   [`load_changed`](crate::kv_events::load_changed) compares it in);
+//! - generation throughput, every `load_tick` while tokens are in its window;
+//! - a heartbeat, when due.
+//!
+//! The prefill capacity, which forgets a sample a minute after it, goes out with the next write or
+//! heartbeat. A rank with nothing in motion is read on a write or at its heartbeat only. A source
+//! whose writes bump no signal (the SGLang encoder's admission ledger) is read every `load_tick`.
 
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 
@@ -40,15 +41,13 @@ use crate::{
     BoxStream,
 };
 
-/// The least time between two reads of the records, however often they are written: about one
-/// scheduler step, so a busy rank sends at most fifty records a second.
+/// About one scheduler step: a busy rank sends at most fifty records a second.
 pub(crate) const DEFAULT_MIN_GAP: Duration = Duration::from_millis(20);
 
 /// When a rank's record is read: at most once per `min_gap`, after a write or when a figure
 /// that moves with time would have moved, and at least at its heartbeat.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Cadence {
-    /// The least time between two reads, however often the records are written.
     pub(crate) min_gap: Duration,
     /// How often a record whose generation throughput holds tokens, and a source with no
     /// signal, is read again with no write.
@@ -186,7 +185,6 @@ impl LoadRecordStream {
                 return Some(batch);
             }
             if let Some((read_at, seen)) = self.last_read {
-                // One read per gap, however many writes it holds.
                 let earliest = read_at + self.cadence.min_gap;
                 if Instant::now() < earliest {
                     tokio::time::sleep_until(earliest).await;
@@ -227,8 +225,7 @@ pub(crate) fn load_records(
     }))
 }
 
-/// The records-only stream of a servicer state: each rank's `GetLoads` figures with the engine
-/// link's liveness on the record, read when the link's load signal moves.
+/// [`load_records`] of a servicer state, read when the engine link's load signal moves.
 pub(crate) fn load_records_of<S: RankLoads + 'static>(
     state: &Arc<S>,
 ) -> BoxStream<common::KvEventBatch> {

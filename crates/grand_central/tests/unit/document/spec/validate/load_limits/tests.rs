@@ -223,7 +223,6 @@ fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
 
     // Bindings of one scheduled admission share the first binding's send count per side.
     // Even across models, `sent_ttl_ms` and `sent_report_delay_ms` must match on shared sides.
-    // A profile can set either only if one of its stages reads the count.
     let presets = PolicySpec::preset("least_load").expect("a built-in preset");
     let mut two = admitting(presets, sends());
     let mut slow = two.profiles["least_load"].clone();
@@ -503,4 +502,167 @@ fn a_pairs_load_limit_of_the_tokens_left_to_prefill_is_built_by_its_side() {
     let load_limits = load_limits_of(&both);
     assert!(load_limits.sized());
     assert_eq!(load_limits.left(4_096, 4_096), 2_048, "the prefills' floor");
+}
+
+/// A profile with no send-reading stage may set `sent_report_delay_ms` and `sent_ttl_ms`
+/// when a bound admission's load limit on its side reads the send tally.
+#[test]
+fn sent_settings_are_accepted_when_only_a_bound_load_limit_reads_sends() {
+    // The policy shape from issue #13019: least-requests + has-room on candidate.in_flight
+    // paired with a load limit reading load.running + sent.requests.
+    let least_requests: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "default": {
+                "filter": [
+                    "healthy",
+                    "not-overloaded",
+                    { "has-room": { "used": { "candidate.in_flight": 1 }, "capacity_per_worker": 4 } }
+                ],
+                "score": ["least-requests"],
+                "pick": "best",
+                "sent_report_delay_ms": 50
+            }
+        },
+        "admissions": {
+            "gate": {
+                "load_limits": {
+                    "single": [{
+                        "limit": 4,
+                        "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }]
+                    }]
+                },
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 5 },
+                    "queues": [{ "size": 16, "timeout_ms": 1000 }]
+                }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "gate" }]
+    }))
+    .expect("a well-formed document");
+    let built = validated(&least_requests).expect("bound load limit reads sent.requests");
+    assert_eq!(built.engine().sent_credits.len(), 1);
+    assert_eq!(
+        built.engine().sent_credits[0].settings.report_delay_ms,
+        Some(50)
+    );
+
+    // `sent_ttl_ms`, `sent.tokens`, and `sent.uncached_tokens` are accepted too.
+    for (metric, ttl, delay) in [
+        ("sent.requests", Some(5_000), None),
+        ("sent.tokens", None, Some(25)),
+        ("sent.uncached_tokens", Some(5_000), Some(25)),
+    ] {
+        let mut doc = admitting(
+            single(),
+            json!({ "single": [{ "limit": 4000, "metrics": [{ "name": metric }] }] }),
+        );
+        let profile = doc.profiles.get_mut("round_robin").expect("the profile");
+        profile.sent_ttl_ms = ttl;
+        profile.sent_report_delay_ms = delay;
+        let built = validated(&doc).unwrap_or_else(|err| panic!("{metric}: {err}"));
+        assert_eq!(built.engine().sent_credits.len(), 1, "{metric}");
+        assert_eq!(
+            built.engine().sent_credits[0].settings.ttl_ms,
+            ttl,
+            "{metric}"
+        );
+        assert_eq!(
+            built.engine().sent_credits[0].settings.report_delay_ms,
+            delay,
+            "{metric}"
+        );
+    }
+
+    // A pair side whose load limit reads sends may set `sent_report_delay_ms`.
+    let pair: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "profiles": {
+            "p": { "pick": "round-robin", "sent_report_delay_ms": 40 },
+            "d": { "pick": "round-robin" }
+        },
+        "bindings": [{ "plan": "pd-pair", "profile": { "prefill": "p", "decode": "d" } }]
+    }))
+    .expect("a well-formed document");
+    let prefill_sends =
+        json!({ "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }] });
+    let built = validated(&admitting(pair, prefill_sends)).expect("prefill load limit reads sends");
+    assert_eq!(
+        built.engine().sent_credits[0].settings.report_delay_ms,
+        Some(40)
+    );
+}
+
+/// Without a send-reading stage or a bound admission load limit that reads the send tally
+/// on that side, `sent_report_delay_ms` and `sent_ttl_ms` are still refused.
+#[test]
+fn sent_settings_are_still_refused_when_no_stage_or_bound_load_limit_reads_sends() {
+    let refused_path = |doc: &PolicySpec| match validated(doc) {
+        Err(SpecError::BadField { path, .. }) => path,
+        Err(other) => panic!("expected BadField, got {other:?}"),
+        Ok(_) => panic!("expected refusal"),
+    };
+
+    // Load limit reading only reported load (no `sent.*` metric).
+    let mut reports_only = single();
+    reports_only.generation = 1;
+    reports_only
+        .profiles
+        .get_mut("round_robin")
+        .expect("the profile")
+        .sent_report_delay_ms = Some(50);
+    let gate: Admission = serde_json::from_value(json!({
+        "load_limits": { "single": [{ "limit": 4, "metrics": [{ "name": "load.running" }] }] }
+    }))
+    .expect("a well-formed admission");
+    reports_only.admissions.insert("gate".to_owned(), gate);
+    reports_only.bindings[0].admission = Some("gate".to_owned());
+    assert_eq!(
+        refused_path(&reports_only),
+        "profiles.round_robin.sent_report_delay_ms"
+    );
+
+    // `sent.in_flight` reads live worker load guards, not the send tally.
+    let mut in_flight = admitting(
+        single(),
+        json!({ "single": [{ "limit": 4, "metrics": [{ "name": "sent.in_flight" }] }] }),
+    );
+    in_flight
+        .profiles
+        .get_mut("round_robin")
+        .expect("the profile")
+        .sent_report_delay_ms = Some(50);
+    assert_eq!(
+        refused_path(&in_flight),
+        "profiles.round_robin.sent_report_delay_ms"
+    );
+
+    // An unbound admission reading `sent.requests` does not count as a reader.
+    let mut unbound = admitting(single(), sends());
+    unbound.bindings[0].admission = None;
+    unbound
+        .profiles
+        .get_mut("round_robin")
+        .expect("the profile")
+        .sent_ttl_ms = Some(5_000);
+    assert_eq!(refused_path(&unbound), "profiles.round_robin.sent_ttl_ms");
+
+    // In a pair, a load limit on `prefill` does not justify `sent_report_delay_ms` on `decode`.
+    let pair: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "profiles": {
+            "p": { "pick": "round-robin" },
+            "d": { "pick": "round-robin", "sent_report_delay_ms": 40 }
+        },
+        "bindings": [{ "plan": "pd-pair", "profile": { "prefill": "p", "decode": "d" } }]
+    }))
+    .expect("a well-formed document");
+    let prefill_sends =
+        json!({ "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }] });
+    assert_eq!(
+        refused_path(&admitting(pair, prefill_sends)),
+        "profiles.d.sent_report_delay_ms"
+    );
 }

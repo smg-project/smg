@@ -674,3 +674,153 @@ fn a_partially_measured_queue_is_not_a_baseline() {
     report.loads[1].num_waiting_uncached_tokens = -1;
     assert_eq!(queue(&report), None);
 }
+
+#[tokio::test]
+async fn pushed_grpc_complete_rank_set_satisfies_queue_complete_and_backlog_spill() {
+    use smg_worker::{
+        common_proto::EngineLoad,
+        identity::basic::Worker,
+        load::monitor::WorkerMonitor,
+        test_support::{BasicWorkerBuilder, LoadReaders, WorkerRegistry},
+        worker::{ConnectionMode, RuntimeType, WorkerStatus},
+    };
+
+    use crate::{
+        document::spec::PrefixAffinityParams,
+        engine::{
+            view::{AffinityFacts, Candidate, RequestFacts, WorkerId},
+            Scorer,
+        },
+        policies::cache_aware::{Gates, PrefixAffinity},
+        stages::scorers::DEFAULT_MEAN_PREFILL_TOKENS,
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let make_worker = |url: &str| -> Arc<dyn Worker> {
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .build(),
+        );
+        worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&worker)).unwrap();
+        worker
+    };
+    let holder = make_worker("grpc://pushed-holder.invalid:50051");
+    let peer = make_worker("grpc://pushed-peer.invalid:50051");
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
+    let now = Instant::now();
+    let backlogged_rank = EngineLoad {
+        waiting_requests: 1,
+        waiting_uncached_tokens: Some(DEFAULT_MEAN_PREFILL_TOKENS + 1),
+        dp_rank_count: Some(2),
+        ..Default::default()
+    };
+    let idle_rank = EngineLoad {
+        dp_rank_count: Some(2),
+        ..Default::default()
+    };
+
+    let stage = {
+        let params = PrefixAffinityParams::default();
+        PrefixAffinity::new(&params, Gates::of(Some(&params), None, Some(16)))
+            .with_backend_queue(true)
+    };
+    let hashes = [0u64; 16];
+    let column = [
+        AffinityFacts {
+            overlap_blocks: 8,
+            ..AffinityFacts::default()
+        },
+        AffinityFacts::default(),
+    ];
+    let facts = RequestFacts {
+        block_hashes: &hashes,
+        prompt_tokens: 256,
+        affinity: &column,
+        ..RequestFacts::default()
+    };
+    let score_pushed = || {
+        let snap = monitor.subscribe().borrow().clone();
+        let row_for = |w: &Arc<dyn Worker>| {
+            let (report, at) = snap.report(w.url()).expect("pushed report published");
+            load_row(report, Role::Single, now, at, report.source.into())
+        };
+        let holder_row = row_for(&holder);
+        let peer_row = row_for(&peer);
+        let rows = [
+            Candidate {
+                id: WorkerId(0),
+                load: Some(holder_row),
+                ..Candidate::default()
+            },
+            Candidate {
+                id: WorkerId(1),
+                load: Some(peer_row),
+                ..Candidate::default()
+            },
+        ];
+        let mut out = [0.0; 2];
+        stage.score(&facts, &rows, &[0, 1], &mut out);
+        (holder_row, peer_row, out)
+    };
+
+    // Partial 1-of-2 pushed rank sets fail lists_every_rank() and must not spill.
+    monitor.apply_pushed_load(&holder, 0, &backlogged_rank, now);
+    monitor.apply_pushed_load(&peer, 0, &idle_rank, now);
+    monitor.flush_pushed_for_test();
+    let (partial_holder, partial_peer, partial_scores) = score_pushed();
+    assert_eq!(partial_holder.complete_queue_tokens(), None);
+    assert_eq!(partial_peer.complete_queue_tokens(), None);
+    assert_eq!(partial_scores, [1.0, 0.5]);
+
+    // Complete 2-of-2 legacy pushes (dp_rank_count: None) satisfy lists_every_rank(),
+    // so only dp_rank_count_unverified keeps complete_queue_tokens() at None and blocks spill.
+    let legacy_backlogged = EngineLoad {
+        dp_rank_count: None,
+        ..backlogged_rank.clone()
+    };
+    let legacy_idle = EngineLoad {
+        dp_rank_count: None,
+        ..idle_rank.clone()
+    };
+    for (w, r0, r1) in [
+        (&holder, &legacy_backlogged, &legacy_idle),
+        (&peer, &legacy_idle, &legacy_idle),
+    ] {
+        monitor.apply_pushed_load(w, 0, r0, now);
+        monitor.apply_pushed_load(w, 1, r1, now);
+    }
+    monitor.flush_pushed_for_test();
+    let snap = monitor.subscribe().borrow().clone();
+    assert!(snap.report(holder.url()).unwrap().0.lists_every_rank());
+    assert!(snap.report(peer.url()).unwrap().0.lists_every_rank());
+    let (legacy_holder, legacy_peer, legacy_scores) = score_pushed();
+    assert_eq!(legacy_holder.complete_queue_tokens(), None);
+    assert_eq!(legacy_peer.complete_queue_tokens(), None);
+    assert_eq!(legacy_scores, [1.0, 0.5]);
+
+    // Once both workers complete verified 2-rank pushed sets, backlog spill activates.
+    for (w, r0, r1) in [
+        (&holder, &backlogged_rank, &idle_rank),
+        (&peer, &idle_rank, &idle_rank),
+    ] {
+        monitor.apply_pushed_load(w, 0, r0, now);
+        monitor.apply_pushed_load(w, 1, r1, now);
+    }
+    monitor.flush_pushed_for_test();
+    let (full_holder, full_peer, full_scores) = score_pushed();
+    assert_eq!(
+        full_holder.complete_queue_tokens(),
+        Some(DEFAULT_MEAN_PREFILL_TOKENS + 1)
+    );
+    assert_eq!(full_peer.complete_queue_tokens(), Some(0));
+    assert_eq!(full_scores, [0.0, 0.5]);
+}

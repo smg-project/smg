@@ -1,11 +1,9 @@
-//! The cases of the draw of a router family under a binding that lists
-//! labels. Where Grand Central places the request, a family that the
-//! labelled binding places is weighed by the workers that carry the
-//! labels: a regular family by its pool, a pair family by its two sides. A
-//! family that holds none takes no request. Every other draw keeps its
-//! pools' sizes. The plan is asked ahead of the labels, with a label in the
-//! document or none: a family none of whose requests a binding places takes
-//! no request of the model.
+//! The cases of the draw of a router family under a binding that lists labels. Where Grand
+//! Central places the request, a family that the labelled binding places is weighed by the
+//! workers that carry the labels: a regular family by its pool, a pair family by its two sides.
+//! A family that holds none takes no request. Every other draw keeps its pools' sizes. The plan
+//! is asked ahead of the labels, with a label in the document or none: a family none of whose
+//! requests a binding places takes no request of the model.
 
 use std::collections::BTreeSet;
 
@@ -26,8 +24,7 @@ use crate::{
 const MODEL: &str = "m";
 const ALIAS: &str = "m-latest";
 
-/// A spec whose one binding names [`MODEL`] and holds its workers to
-/// `tier=gold`.
+/// A spec whose one binding names [`MODEL`] and holds its workers to `tier=gold`.
 const HELD_TO_GOLD: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
     "view":{"labels":["tier=gold"]},
     "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
@@ -82,11 +79,10 @@ impl RouterTrait for Named {
     }
 }
 
-/// A gateway of several routers over regular workers of [`MODEL`], one for
-/// each of `workers`: its wire, and whether it carries `tier=gold`. The
-/// two regular families are mounted behind a default router of another
-/// name, and the gateway's policies hold an engine over `spec` where one
-/// is given.
+/// A gateway of several routers over regular workers of [`MODEL`], one for each of `workers`:
+/// its wire, and whether it carries `tier=gold`. The two regular families are mounted behind a
+/// default router of another name, and the gateway's policies hold an engine over `spec` where
+/// one is given.
 fn gateway(workers: &[(ConnectionMode, bool)], spec: Option<&str>) -> Gateway {
     let registry = Arc::new(WorkerRegistry::new());
     for (at, &(mode, gold)) in workers.iter().enumerate() {
@@ -150,19 +146,13 @@ fn drawn(gateway: &Gateway, model: Option<&str>) -> (BTreeSet<&'static str>, usi
 
 const BOTH: [&str; 2] = ["grpc", "http"];
 
-/// Under a binding that lists a label the draw weighs each regular family
-/// by the workers of its pool that carry it. A family that holds none takes
-/// no request, where by its pool's size it took three of four. Where each
-/// family holds one, each takes half: one worker's share for each worker a
-/// request may be placed on. The draw states the model's own name behind
-/// an alias, as the drawn router's placement does.
-///
-/// With no engine, and under a spec that lists no label, the draw runs by
-/// the pools' sizes: both families are drawn, the larger more.
+/// Under a labelled binding the draw weighs a regular family by the workers of its pool that
+/// carry the label: a family that holds none takes no request.
 #[test]
 fn a_labelled_binding_draws_a_regular_family_by_the_workers_that_carry_its_labels() {
     let grpc_alone = [false, false, false, true];
     let held = three_and_one(grpc_alone, Some(HELD_TO_GOLD));
+    // The draw states the model's own name behind an alias, as the drawn router's placement does.
     for model in [MODEL, ALIAS] {
         let (families, _) = drawn(&held, Some(model));
         assert_eq!(families, BTreeSet::from(["grpc"]), "{model}");
@@ -171,10 +161,12 @@ fn a_labelled_binding_draws_a_regular_family_by_the_workers_that_carry_its_label
     let one_each = three_and_one([true, false, false, true], Some(HELD_TO_GOLD));
     let (families, http) = drawn(&one_each, Some(MODEL));
     assert_eq!(families, BTreeSet::from(BOTH));
-    // Half of 2,048 within nine standard deviations. By its pool's size
-    // the HTTP family takes three of four: 1,536.
+    // Half of 2,048 within nine standard deviations: one worker's share for each worker a request
+    // may be placed on. By its pool's size the HTTP family would take three of four: 1,536.
     assert!((820..=1228).contains(&http), "{http} of 2,048");
 
+    // With no engine, and under a spec that lists no label, the draw runs by the pools' sizes:
+    // both families are drawn, the larger more.
     for spec in [None, Some(HELD_TO_NONE)] {
         let by_size = three_and_one(grpc_alone, spec);
         let (families, http) = drawn(&by_size, Some(MODEL));
@@ -183,21 +175,19 @@ fn a_labelled_binding_draws_a_regular_family_by_the_workers_that_carry_its_label
     }
 }
 
-/// Where the labels leave no family a weight, the draw runs by the pools'
-/// sizes: a family is drawn, and its router sheds the request under the
-/// labels' name, as before. The weights are not all nought, so the default
-/// router is not asked in a family's place. A pair family beside them
-/// would take no request: no binding places a pair of the model.
-///
-/// A request that names no model is drawn by the pools' sizes too: the
-/// draw holds no model to find a binding by.
+/// Where the labels leave no family a weight, or the request names no model, the draw runs by
+/// the pools' sizes.
 #[test]
 fn a_draw_the_labels_leave_no_family_runs_by_the_pools_sizes() {
+    // The weights are not all nought, so the default router is not asked in a family's place: a
+    // family is drawn, and its router sheds the request under the labels' name. A pair family
+    // beside them would take no request: no binding places a pair of the model.
     let none = three_and_one([false; 4], Some(HELD_TO_GOLD));
     let (families, http) = drawn(&none, Some(MODEL));
     assert_eq!(families, BTreeSet::from(BOTH));
     assert!(http > 1228, "{http} of 2,048");
 
+    // The draw holds no model to find a binding by, so the pools' sizes decide.
     let grpc_alone = three_and_one([false, false, false, true], Some(HELD_TO_GOLD));
     let (families, http) = drawn(&grpc_alone, None);
     assert_eq!(
@@ -250,14 +240,12 @@ fn with_encoders(gateway: Gateway, gold: &[bool]) -> Gateway {
     gateway
 }
 
-/// A pair family takes no request of a model bound to a single plan
-/// alone, whatever labels its workers carry: its route would refuse each
-/// one, since no binding places a pair. The regular family takes every
-/// request, whether it holds a labelled worker or none. Where it holds
-/// none its router sheds them under the labels' name: the one refusal,
-/// which names the cure.
+/// A pair family takes no request of a model bound to a single plan alone, whatever labels its
+/// workers carry: its route would refuse each one, since no binding places a pair.
 #[test]
 fn a_pair_family_takes_no_request_of_a_model_bound_to_a_single_plan_alone() {
+    // The regular family takes every request, whether it holds a labelled worker or none; with
+    // none its router sheds them under the labels' name: the one refusal, which names the cure.
     for gold in [false, true] {
         let regular = gateway(&[(ConnectionMode::Http, gold)], Some(HELD_TO_GOLD));
         let mixed = with_a_pair_family(regular, ConnectionMode::Http, [&[true], &[true]]);
@@ -266,14 +254,9 @@ fn a_pair_family_takes_no_request_of_a_model_bound_to_a_single_plan_alone() {
     }
 }
 
-/// With no label in the document the draw follows the model's plan too: a
-/// kind of family none of whose requests a binding places takes no request.
-/// Where no binding names the model, and with no engine, the pools' sizes
-/// stand.
-///
-/// The draw is handed the model alone. Where a prompt's size chooses among
-/// the model's bindings, a kind takes no request where none of them places
-/// its request, and both kinds are drawn where one of them places each.
+/// With no label in the document the draw follows the model's plan too: a kind of family none
+/// of whose requests a binding places takes no request. Where no binding names the model, and
+/// with no engine, the pools' sizes stand.
 #[test]
 fn a_family_no_binding_places_takes_no_request_of_the_model() {
     let fleet = |spec: Option<&str>| {
@@ -282,9 +265,9 @@ fn a_family_no_binding_places_takes_no_request_of_the_model() {
     };
     let pair = planned(MODEL, "pd-pair", false);
     let other = planned("other", "pd-pair", false);
-    // A pair's binding that asks a prompt's size, and behind it a pair's
-    // binding that asks nothing: alone, then with one of single requests
-    // behind the two.
+    // The draw is handed the model alone. A pair's binding that asks a prompt's size, and behind
+    // it a pair's binding that asks nothing: alone, then with one of single requests behind the
+    // two.
     let sides = r#""plan":"pd-pair","profile":{"prefill":"first","decode":"later"}"#;
     let sized = |behind: &str| {
         let turns = r#"{"filter":["healthy"],"pick":"round-robin"}"#;
@@ -305,7 +288,8 @@ fn a_family_no_binding_places_takes_no_request_of_the_model() {
         (Some(pair.as_str()), &["pair"][..]),
         // No binding names the model.
         (Some(other.as_str()), &["http", "pair"][..]),
-        // A prompt's size chooses among the model's bindings: pairs
+        // A prompt's size chooses among the model's bindings: a kind takes no request where none of
+        // them places its request, and both kinds are drawn where one of them places each. Pairs
         // alone, then pairs and single requests.
         (Some(pairs.as_str()), &["pair"][..]),
         (Some(both.as_str()), &["http", "pair"][..]),
@@ -316,19 +300,15 @@ fn a_family_no_binding_places_takes_no_request_of_the_model() {
     }
 }
 
-/// Under a labelled binding of the pair plan a pair family is weighed by
-/// the labelled workers of its two sides together, and takes no request
-/// where a side holds none. A regular family takes no request there,
-/// whatever its labels: no binding places a single request. Two pair
-/// families that each hold labelled workers share the requests by those
-/// workers, not by their pools' sizes.
+/// Under a labelled binding of the pair plan a pair family is weighed by the labelled workers
+/// of its two sides together, and takes no request where a side holds none.
 #[test]
 fn a_labelled_pair_binding_draws_a_pair_family_by_the_labelled_workers_of_its_sides() {
     let spec = planned_to_gold("pd-pair");
     let regular = || gateway(&[(ConnectionMode::Http, true)], Some(&spec));
     let (http, grpc) = (ConnectionMode::Http, ConnectionMode::Grpc);
-    // Each side of the pair family holds a labelled worker: it takes
-    // every request, and the regular family none.
+    // Each side of the pair family holds a labelled worker: it takes every request, and the
+    // regular family none (no binding places a single request, whatever its labels).
     let whole = with_a_pair_family(regular(), http, [&[true], &[true]]);
     assert_eq!(drawn(&whole, Some(MODEL)).0, BTreeSet::from(["pair"]));
     // A side holds none: the pair family is still the one drawn, and its
@@ -344,8 +324,9 @@ fn a_labelled_pair_binding_draws_a_pair_family_by_the_labelled_workers_of_its_si
     let short = with_a_pair_family(none(), http, [&[true], &[false]]);
     let both = with_a_pair_family(short, grpc, [&[true], &[true]]);
     assert_eq!(drawn(&both, Some(MODEL)).0, BTreeSet::from(["grpc-pair"]));
-    // Each holds two labelled workers, and the HTTP one four decodes more
-    // that carry none: by its pools' sizes it would take three of four.
+    // Each holds two labelled workers, and the HTTP one four decodes more that carry none: the
+    // requests are shared by the labelled workers, where by its pools' sizes the HTTP one would
+    // take three of four.
     let decodes = [true, false, false, false, false];
     let wide = with_a_pair_family(none(), http, [&[true], &decodes]);
     let even = with_a_pair_family(wide, grpc, [&[true], &[true]]);
@@ -355,19 +336,13 @@ fn a_labelled_pair_binding_draws_a_pair_family_by_the_labelled_workers_of_its_si
     assert!((820..=1228).contains(&pair), "{pair} of 2,048");
 }
 
-/// The EPD family is weighed at the phases the binding's plan places.
-/// Under a labelled `epd` binding its labelled encoders add to its pair's
-/// weight. They take none away: its route holds a request with no item to
-/// its pair alone, so a family whose encoders carry no label still takes
-/// requests. Under a labelled `pd-pair` binding it is weighed by its
-/// prefills and its decodes, whatever its encoders carry. The gRPC pair
-/// family stands aside for it in every row, as with no engine: a fleet
-/// with encoders is served as EPD.
+/// The EPD family is weighed at the phases the binding's plan places: its labelled encoders add
+/// to its pair's weight under `epd`; under `pd-pair` only its prefills and decodes count.
 #[test]
 fn the_epd_family_is_weighed_at_the_phases_its_models_plan_places() {
-    // The EPD family over a labelled gRPC pair and its encoders, beside
-    // the HTTP pair family, whose decode carries the label where `beside`
-    // says.
+    // The EPD family over a labelled gRPC pair and its encoders, beside the HTTP pair family,
+    // whose decode carries the label where `beside` says. The gRPC pair family stands aside for
+    // the EPD one in every row, as with no engine: a fleet with encoders is served as EPD.
     let fleet = |spec: Option<&str>, encoders: &[bool], beside: bool| {
         let (http, grpc) = (ConnectionMode::Http, ConnectionMode::Grpc);
         let pair = with_a_pair_family(gateway(&[], spec), grpc, [&[true], &[true]]);
@@ -405,9 +380,9 @@ fn the_epd_family_is_weighed_at_the_phases_its_models_plan_places() {
     let (_, alone) = drawn_as(&fleet(Some(pair.as_str()), &gold, true), Some(MODEL), "epd");
     assert!((820..=1228).contains(&alone), "{alone} of 2,048");
 
-    // Three encoders that carry no label add nothing under `epd`: the
-    // family's pair alone counts, and it takes half. By the pools' sizes
-    // it would take five of seven.
+    // Three encoders that carry no label add nothing under `epd` and take nothing away (its route
+    // holds a request with no item to its pair alone): the family's pair alone counts, and it
+    // takes half. By the pools' sizes it would take five of seven.
     let bare = [false; 3];
     let (_, unlabelled) = drawn_as(&fleet(Some(epd.as_str()), &bare, true), Some(MODEL), "epd");
     assert!((820..=1228).contains(&unlabelled), "{unlabelled} of 2,048");
@@ -422,9 +397,8 @@ fn the_epd_family_is_weighed_at_the_phases_its_models_plan_places() {
     assert_eq!(names, BTreeSet::from(["epd"]));
 }
 
-/// The model's pairs take the first binding. Single requests take the next.
-/// The family whose binding lists a label is weighed by its labelled workers.
-/// The other family keeps its pools' sizes.
+/// The model's pairs take the first binding, single requests the next. The family whose binding
+/// lists a label is weighed by its labelled workers; the other keeps its pools' sizes.
 #[test]
 fn a_family_another_binding_places_with_no_label_keeps_its_pools_sizes() {
     // The spec's two bindings of `MODEL`: `tier=gold` is listed by the

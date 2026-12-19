@@ -15,6 +15,7 @@ use crate::{
 };
 
 mod deepseek_common;
+pub(crate) use deepseek_common::PromptScratchHold;
 pub mod deepseek_v32;
 pub mod deepseek_v4;
 pub mod deepseek_v41;
@@ -23,6 +24,7 @@ pub mod inkling2;
 pub mod kimi_k25_tools;
 pub mod kimi_k3_xtml;
 pub(crate) mod marks;
+pub mod mistral_v15;
 
 /// One piece of a rendered prompt, tagged with how special-token strings in
 /// it must be encoded (the Kimi reference's `EncodeSegment { text,

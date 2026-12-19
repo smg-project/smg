@@ -1,19 +1,15 @@
-//! `best-fit`: at every turn of a band, the ticket of the band's first
-//! tickets whose part leaves the least of a worker's own room on its tightest
-//! load limit goes, and a tie goes to the earlier one. Nobody passes a starved
-//! ticket: those first tickets end at one that waited its entry's
-//! threshold.
+//! `best-fit`: at every turn of a band, the ticket of the band's first tickets whose part leaves
+//! the least of a worker's own room on its tightest load limit goes, and a tie goes to the
+//! earlier one. Nobody passes a starved ticket: those first tickets end at one that waited its
+//! entry's threshold.
 //!
-//! The order keeps nothing beside the arrivals. A ticket's part states the
-//! numbers that its admission's load limits count it by, and the room says
-//! which worker's room it is set against at a turn ([`Room::measure`]). So the
-//! order reads no new fact of a request, and a ticket's record keeps
-//! nothing for it.
+//! The order keeps nothing beside the arrivals. A ticket's part states the numbers that its
+//! admission's load limits count it by, and the room says which worker's room it is set against
+//! at a turn ([`Room::measure`]).
 //!
-//! A pass reads each ticket of its reach off the file once, and keeps the
-//! part it found for its later turns. No ticket joins a band, leaves it or
-//! changes its part under a pass, but by the pass's own turns: so what the
-//! pass keeps is the band's first tickets as they stand at each turn.
+//! A pass reads each ticket of its reach off the file once, and keeps the part it found for its
+//! later turns. Only the pass's own turns add a ticket to the band, remove one or change its
+//! part, so what the pass keeps is the band's first tickets as they stand at each turn.
 
 use std::cmp::Reverse;
 
@@ -27,7 +23,6 @@ use super::{
 /// One ticket of a pass's reach, as the pass read it off the file.
 #[derive(Clone, Copy)]
 struct Read {
-    /// The ticket's number.
     id: u64,
     /// Its part, which a waiting ticket keeps from its filing.
     part: Part,
@@ -53,44 +48,35 @@ impl Read {
 /// One pass of `best-fit`: the band's first tickets as it read them, and
 /// what became of the tickets it gave.
 pub(super) struct BestFit {
-    /// The band's first tickets that wait, by arrival, 32 at the most:
-    /// the first `held` places.
+    /// The band's first tickets that wait, by arrival, 32 at the most: the first `held` places.
     reach: [Read; REACH],
     /// How many tickets stand in `reach`.
     held: usize,
-    /// The number behind the last ticket read: the band's next ticket has
-    /// that number, or a later one.
+    /// The number behind the last ticket read: the band's next ticket has that number or later.
     behind: u64,
-    /// Whether the reach has ended: the band holds no ticket behind it,
-    /// or the next one is starved.
+    /// Whether the reach has ended: the band holds no ticket behind it, or the next is starved.
     whole: bool,
     /// The place in `reach` of the ticket the last turn gave.
     given: usize,
     /// How many bookings lost their room.
     gone: usize,
-    /// Which tickets are starved at the pass's instant ([`Starved`]):
-    /// taken at the pass's first fill, the first to hear its asks.
+    /// Which tickets are starved at the pass's instant ([`Starved`]): taken at its first fill.
     starved: Option<Starved>,
 }
 
 impl BestFit {
-    /// Reads the band's next tickets into the free places of the reach:
-    /// all 32 at a pass's first turn, and one behind each turn that
-    /// booked. Each ticket is read off the file once a pass.
+    /// Reads the band's next tickets into the free places of the reach: all 32 at a pass's first
+    /// turn, and one behind each turn that booked. Each ticket is read once a pass.
     ///
-    /// Nobody passes a starved ticket: the reach ends at the first ticket
-    /// that waited its entry's `starvation_threshold_ms`, as the walk of
-    /// `first-fit` does. Each ticket is asked its age as it is read, one
-    /// compare of its issue time with one time of the pass. The band's
-    /// first ticket may be the younger one: a new leader files an older
-    /// leader's ticket ahead of its own, with its age counted from that
-    /// filing.
+    /// Nobody passes a starved ticket: the reach ends at the first ticket that waited its entry's
+    /// `starvation_threshold_ms`, as the walk of `first-fit` does. A ticket's age is one compare
+    /// of its issue time with one time of the pass. The band's first ticket may be the younger
+    /// one: a new leader files an older leader's ticket ahead of its own, its age counted from
+    /// that filing.
     ///
-    /// The pass's band is the order's first ([`super::File::chosen`]), so
-    /// its tickets stand at the order's head. A pass's first fill reads
-    /// them from there, with no search of the order. A later one searches
-    /// for its place once, behind the last ticket read. Either walk ends
-    /// at the first ticket of another band: the key says its band.
+    /// The pass's band is the order's first ([`super::File::chosen`]), so a first fill reads its
+    /// tickets from the order's head with no search; a later fill searches once for its place
+    /// behind the last ticket read. Either walk ends at the first ticket of another band.
     #[inline(always)]
     fn fill(&mut self, order: &Order, tickets: &FxHashMap<u64, Ticket>, asks: Asks) {
         if self.whole || self.held == REACH {
@@ -136,9 +122,8 @@ impl BestFit {
 }
 
 impl Chooses for BestFit {
-    /// The order gives every turn of its band: the ticket that leaves the
-    /// least room goes ahead of the band's earliest one, which takes no
-    /// turn by arrival ahead of the pass.
+    /// Every turn of the band goes to the pass: the ticket that leaves the least room goes ahead
+    /// of the band's earliest, which takes no turn by arrival ahead of the pass.
     const EVERY_TURN: bool = true;
 
     /// Nothing is read here: the first turn reads the band's tickets.
@@ -155,32 +140,22 @@ impl Chooses for BestFit {
         }
     }
 
-    /// One turn's choice. Of the band's first tickets as they stand now,
-    /// 32 at the most ([`REACH`]), it gives the one whose part would fit
-    /// ([`Room::candidate`]) and leaves the least room on the measure load
-    /// limit ([`Room::measure`]). A tie stays with the earliest. The
-    /// measure is read once a turn, ahead of the walk, and no look writes
-    /// a count.
+    /// One turn's choice. Of the band's first tickets as they stand now, 32 at the most
+    /// ([`REACH`]), it gives the one whose part would fit ([`Room::candidate`]) and leaves the
+    /// least room on the measure load limit ([`Room::measure`]); a tie stays with the earliest.
+    /// The measure is read once a turn, ahead of the walk, and no look writes a count.
     ///
-    /// A measure that stands at its ceiling ends the turn: no part fits
-    /// there, so no ticket is read and none gets a look. That is the turn
-    /// behind the one that filled the room.
+    /// A measure at its ceiling ends the turn: no part fits, so no ticket is read or looked at.
+    /// A part that asks more than the measure's room gets no look
+    /// ([`super::Measure::left_by`]); nor does a ticket that would leave as much as the choice so
+    /// far or more, since a tie stays with the earlier one. So a turn looks only at tickets that
+    /// can fit and would better its choice: an ask is 32 looks at the most.
     ///
-    /// What a part would leave is set against the measure ahead of its
-    /// look. A part that asks more than the measure's room cannot fit
-    /// there: its ticket gets no look ([`super::Measure::left_by`]). A ticket
-    /// that would leave as much as the choice so far, or more, is never
-    /// the choice, since a tie stays with the earlier one: it gets no
-    /// look either. So a turn looks at the tickets that can fit and would
-    /// better its choice, and an ask is 32 looks at the most.
-    ///
-    /// Each ask chooses again: the turn ahead of it took a worker's room,
-    /// so the measure may be another worker's.
-    /// A ticket whose booking lost its room is passed for the rest of the
-    /// pass ([`Self::went`]). The pass ends at the first ask that finds
-    /// no ticket to give, and once 32 bookings lost their room. No look
-    /// reads a clock: each ticket was asked its age as the pass read it
-    /// into the reach ([`Self::fill`]).
+    /// Each ask chooses again: the turn before took a worker's room, so the measure may be
+    /// another worker's. A ticket whose booking lost its room is passed for the rest of the pass
+    /// ([`Self::went`]). The pass ends at the first ask that finds no ticket to give, and once 32
+    /// bookings lost their room. No look reads a clock: each ticket was asked its age as the pass
+    /// read it into the reach ([`Self::fill`]).
     #[inline(always)]
     fn next<'t>(
         &mut self,
@@ -190,8 +165,8 @@ impl Chooses for BestFit {
         asks: Asks,
     ) -> Look<'t> {
         let (band, ..) = asks;
-        // Nothing is left to give where the reach has ended and each
-        // ticket in it lost its room: no measure is read.
+        // Nothing is left to give where the reach has ended and each ticket in it lost its
+        // room: no measure is read.
         if self.gone == REACH || (self.whole && self.held == self.gone) {
             return Look::End;
         }
@@ -205,17 +180,15 @@ impl Chooses for BestFit {
             if read.lost {
                 continue;
             }
-            // A part that cannot fit on the measure gets no look. Of the
-            // others, only one that would leave less than the choice so
-            // far can be the choice: no other gets a look either.
+            // No look for a part that cannot fit on the measure, nor for one that would leave
+            // no less than the choice so far.
             let Some(left) = measure.left_by(read.part, read.pools) else {
                 continue;
             };
             if left >= least {
                 continue;
             }
-            // Each is judged under its band's own ceiling, as its turn
-            // would judge it.
+            // Each is judged under its band's own ceiling, as its turn would judge it.
             if room.candidate(read.part, read.pools, band) {
                 (least, best) = (left, Some((at, read.id)));
             }
@@ -230,12 +203,10 @@ impl Chooses for BestFit {
         }
     }
 
-    /// What became of the ticket the last turn gave. One that took its
-    /// turn left the order: it leaves the reach, the later tickets move up
-    /// a place, and the next turn reads the band's next ticket into the
-    /// free one. One whose part did not book is passed for the rest of the
-    /// pass: the room its look saw went to another request, and it waits
-    /// on in its place.
+    /// What became of the ticket the last turn gave. One that booked left the order: it leaves
+    /// the reach, later tickets move up a place, and the next turn reads the band's next ticket
+    /// into the free one. One whose part did not book is passed for the rest of the pass: the
+    /// room its look saw went to another request, and it waits on in its place.
     #[inline(always)]
     fn went(&mut self, _: &mut Order, _: Key, booked: bool) {
         if self.given >= self.held {

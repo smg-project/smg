@@ -1263,20 +1263,20 @@ impl ChatCompletionRequest {
 
 impl Normalizable for ChatCompletionRequest {
     /// Normalize the request:
-    /// 1. Apply the profile's rewrites to the request as the client sent it,
-    ///    before any migration: drop message extensions that belong to another
-    ///    provider's profile and merge MiniMax `root` messages into one
-    ///    leading root (see [`ProviderProfile::normalize_chat`])
-    /// 2. Migrate deprecated fields to their replacements
-    /// 3. Clear deprecated fields and log warnings
-    /// 4. Apply OpenAI defaults for tool_choice
+    /// 1. Migrate the deprecated `functions` to `tools` and `function_call` to
+    ///    `tool_choice`, clear the deprecated field and log a warning. A
+    ///    deprecated field sent beside its replacement is left as sent
+    /// 2. Apply the provider profile's rewrites
+    ///    ([`ProviderProfile::normalize_chat`]). The profile sees the
+    ///    migrated fields, so its rules read the tools and the tool choice
+    ///    from `tools` and `tool_choice` only
+    /// 3. Fill OpenAI's default `tool_choice` where the profile leaves none
+    ///    and the request has `tools`: `auto`, or `none` for an empty list
     ///
     /// The deprecated `max_tokens` is not migrated: a proxied request reaches
     /// its upstream with the cap under the name the client wrote, and the
     /// router reads the number through [`Self::output_token_cap`].
     fn normalize(&mut self) {
-        ProviderProfile::for_model(&self.model).normalize_chat(self);
-
         // Migrate deprecated functions → tools
         #[expect(
             deprecated,
@@ -1313,6 +1313,8 @@ impl Normalizable for ChatCompletionRequest {
             });
             self.function_call = None; // Clear deprecated field
         }
+
+        ProviderProfile::for_model(&self.model).normalize_chat(self);
 
         // Apply tool_choice defaults
         if self.tool_choice.is_none() {

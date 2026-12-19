@@ -1,34 +1,33 @@
-//! A streaming response that ends before its final chunk: what the client is
-//! told and what the gateway counts.
+//! A streaming response that ends before its final chunk: what the client is told and what
+//! the gateway counts.
 //!
-//! Once the response headers are out, a failure cannot change the status
-//! code: it reaches the client as an SSE error event followed by `[DONE]`.
-//! A status the engine answered after the response began (its connection
-//! broke, its server cancelled the stream, it finished the request with an
-//! error of its own, or it rejected the request after its first chunk) is
-//! classed the way a failed dispatch of the same status is, by
-//! [`UpstreamClass`]: the worker whose stream it was (the one worker, a
-//! decode side, or the prefill side drained after the response began; the
-//! prefill side the sequential dispatch drains before the response begins
-//! is classed as a dispatch, the class its breaker sample comes from) is
-//! charged (its
-//! circuit breaker, the worker-error family) only for the classes a failed
-//! dispatch charges it for, the router-error family counts every one under
-//! the same `error_type`, and the event's `type` tells a stream the worker
-//! failed (`stream_error`) from a request's own fault (the HTTP error body's
-//! type) and from a failure of the gateway's own processing
-//! (`internal_error`). A dispatch the engine answered with a status (a
-//! refusal before the first token) is classed the same way, so the worker
-//! is charged for it, in the worker-error family, exactly when it would be
-//! for the same status after the first token (see
-//! [`UpstreamClass::account_dispatch_failure`]). A worker's report that the
-//! engine could not continue the request under its constraint is the
-//! request's outcome, counted under its own `error_type`, charged to no
-//! worker, and the event names it by the `code` the HTTP answer carries.
-//! A reading that panicked in the gateway, caught at the request's boundary
-//! (`utils::isolation`), is the request's own failure: an `internal_error`
-//! event under `reader_panicked`, charged to no worker, counted under the
-//! table that read the output ([`Panicked::record`]).
+//! Once the response headers are out, a failure cannot change the status code: it reaches the
+//! client as an SSE error event followed by `[DONE]`.
+//!
+//! - A status the engine answered after the response began (its connection broke, its server
+//!   cancelled the stream, it finished the request with an error of its own, or it rejected
+//!   the request after its first chunk) is classed as a failed dispatch of the same status is,
+//!   by [`UpstreamClass`].
+//! - The worker whose stream it was (the one worker, a decode side, or the prefill side
+//!   drained after the response began) is charged (its circuit breaker, the worker-error
+//!   family) only for the classes a failed dispatch charges it for. The prefill side the
+//!   sequential dispatch drains before the response begins is classed as a dispatch, the
+//!   class its breaker sample comes from.
+//! - The router-error family counts every one under the same `error_type`.
+//! - The event's `type` tells a stream the worker failed (`stream_error`) from a request's own
+//!   fault (the HTTP error body's type) and from a failure of the gateway's own processing
+//!   (`internal_error`).
+//! - A dispatch the engine answered with a status (a refusal before the first token) is
+//!   classed the same way, so the worker is charged for it, in the worker-error family,
+//!   exactly when it would be for the same status after the first token (see
+//!   [`UpstreamClass::account_dispatch_failure`]).
+//! - A worker's report that the engine could not continue the request under its constraint is
+//!   the request's outcome: counted under its own `error_type`, charged to no worker; the
+//!   event names it by the `code` the HTTP answer carries.
+//! - A reading that panicked in the gateway, caught at the request's boundary
+//!   (`utils::isolation`), is the request's own failure: an `internal_error` event under
+//!   `reader_panicked`, charged to no worker, counted under the table that read the output
+//!   ([`Panicked::record`]).
 
 use std::{fmt, sync::Arc};
 
@@ -59,15 +58,13 @@ use crate::{
     },
 };
 
-/// The SSE error `type` of a stream the worker failed: the engine's
-/// connection broke, its server cancelled the stream, or it answered a server
-/// error or a timeout after its first chunk. The type the Responses pipeline
-/// gives the same failure.
+/// The SSE error `type` of a stream the worker failed (connection broke, stream cancelled by
+/// its server, or a server error or timeout after its first chunk); the Responses pipeline's too.
 pub(crate) const STREAM_ERROR_TYPE: &str = "stream_error";
 /// The SSE error `type` of a failure in the gateway's own processing.
 pub(crate) const INTERNAL_ERROR_TYPE: &str = "internal_error";
-/// The messages API's error `type` for a failure on the server's side, the
-/// one its clients already read for a stream that failed.
+/// The messages API's error `type` for a failure on the server's side, which its clients
+/// already read for a stream that failed.
 pub(crate) const MESSAGES_API_ERROR_TYPE: &str = "api_error";
 
 /// Which of a request's worker streams ended with the error.
@@ -80,13 +77,12 @@ pub(crate) enum UpstreamStream {
     Prefill,
 }
 
-/// How a status the engine answered after the response began is classed:
-/// what a failed dispatch of the same status answers and counts, so a
-/// request the engine rejects after its first chunk is a validation error
-/// and a stream its server cut is a backend error, whichever side of the
-/// first chunk the status arrives on. The one report a failed dispatch never
-/// sees, the engine finishing the request with an error of its own, is an
-/// `engine_error`: the worker's failure, told apart from a failed call to it.
+/// How a status the engine answered after the response began is classed: as a failed
+/// dispatch of the same status answers and counts, so a request the engine rejects after its
+/// first chunk is a validation error and a stream its server cut is a backend error, on
+/// either side of the first chunk. The one report a failed dispatch never sees, the engine
+/// finishing the request with an error of its own, is an `engine_error`: the worker's
+/// failure, told apart from a failed call to it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct UpstreamClass {
     /// The HTTP status a failed dispatch answers for the status.
@@ -103,11 +99,10 @@ pub(crate) struct UpstreamClass {
 
 impl UpstreamClass {
     /// The class of `status`, through the dispatch path's own mapping
-    /// ([`TonicStatusExt::http_status`]): the same status is the same failure
-    /// on either side of the first chunk. A cancelled RPC is what the
-    /// engine's server produces when it resets its streams or its connection
-    /// closes under a call (a stop whose grace period ran out, a dead peer:
-    /// the transport's codes the liveness monitor reads the same way), a bad
+    /// ([`TonicStatusExt::http_status`]): the same status is the same failure on either side
+    /// of the first chunk. A cancelled RPC is what the engine's server produces when it resets
+    /// its streams or its connection closes under a call (a stop whose grace period ran out,
+    /// a dead peer: the transport's codes the liveness monitor reads the same way), a bad
     /// gateway before the first token as after it.
     pub(crate) fn of(status: &tonic::Status) -> Self {
         let http = status.http_status();
@@ -116,11 +111,10 @@ impl UpstreamClass {
         } else if is_the_engines_own_report(status) {
             metrics_labels::ERROR_ENGINE
         } else if status.media_fault().is_some() {
-            // The request's media failed, on whichever side of the fetch: the
-            // router counts it as the request's error (the reference is the
-            // request's input) and never as the worker's, whatever status
-            // tells the client to do about it (a 400 to fix the reference, a
-            // 502 to try the host again later).
+            // The request's media failed, on whichever side of the fetch: counted as the
+            // request's error (the reference is its input), never the worker's, whatever the
+            // status tells the client to do (a 400 to fix the reference, a 502 to try the
+            // host again later).
             metrics_labels::ERROR_VALIDATION
         } else {
             error_type_from_status(http)
@@ -133,14 +127,12 @@ impl UpstreamClass {
         }
     }
 
-    /// Count a dispatch the worker answered `status` to, in the worker-error
-    /// family under the worker's labels, when the status is the worker's
-    /// failure: a refusal before the first token is the worker's exactly as
-    /// often as the same status after it. Once per attempt, next to the
-    /// breaker sample the attempt takes through its ledger; the client's
-    /// status and the router-error family are the pipeline's. A rejection of
-    /// the request (4xx) and capacity pushback (429) are not charged to the
-    /// worker, as after the first token.
+    /// Count a dispatch the worker answered `status` to, in the worker-error family under the
+    /// worker's labels, when the status is the worker's failure: a refusal before the first
+    /// token is the worker's exactly as often as the same status after it. Once per attempt,
+    /// next to the breaker sample the attempt takes through its ledger; the client's status
+    /// and the router-error family are the pipeline's. A rejection of the request (4xx) and
+    /// capacity pushback (429) are not charged to the worker, as after the first token.
     pub(crate) fn account_dispatch_failure(
         worker_type: &'static str,
         connection_mode: &'static str,
@@ -171,11 +163,10 @@ impl UpstreamClass {
         }
     }
 
-    /// Count a stream `status` ended with, read into a non-streamed answer,
-    /// against `worker` in the worker-error family when it is the worker's
-    /// failure: what [`StreamSource::account`] does for a streamed answer,
-    /// without the streamed answer's event. The client's status and the
-    /// router-error family are the pipeline's.
+    /// Count a stream `status` ended with, read into a non-streamed answer, against `worker`
+    /// in the worker-error family when it is the worker's failure: what
+    /// [`StreamSource::account`] does for a streamed answer, without the event. The client's
+    /// status and the router-error family are the pipeline's.
     pub(crate) fn account_collected_failure(worker: &dyn Worker, status: &tonic::Status) {
         Self::account_stream_failure(
             worker.worker_type().as_metric_label(),
@@ -212,25 +203,24 @@ impl UpstreamClass {
 /// Why a streaming response ended before its final chunk.
 #[derive(Debug)]
 pub(crate) enum StreamFailure {
-    /// The engine's response stream ended with an error after the response
-    /// began: the connection broke (the engine went away mid-stream), the
-    /// engine answered a status after its first chunk, or it finished the
-    /// request with an error of its own (`finish_reason == "error"`, the KV
-    /// handoff of a decode side that failed). `completion_tokens` is how far
-    /// the response had come; `stream` says which worker's stream it was;
-    /// `rendezvous` is the pair's bootstrap port when the gateway probed it
-    /// behind the failure and found it dead (see [`StreamSource::explain`]).
+    /// The engine's response stream ended with an error after the response began: the
+    /// connection broke (the engine went away mid-stream), the engine answered a status after
+    /// its first chunk, or it finished the request with an error of its own
+    /// (`finish_reason == "error"`, the KV handoff of a decode side that failed).
     Upstream {
         status: tonic::Status,
+        /// How far the response had come.
         completion_tokens: u32,
+        /// Which worker's stream it was.
         stream: UpstreamStream,
+        /// The pair's bootstrap port, when the gateway probed it behind the failure and found
+        /// it dead (see [`StreamSource::explain`]).
         rendezvous: Option<DeadRendezvous>,
     },
     /// The gateway's own processing failed.
     Internal(String),
-    /// The gateway's reading of the response panicked, caught at the
-    /// request's boundary (`utils::isolation`): the request's failure, not
-    /// the task's.
+    /// The gateway's reading of the response panicked, caught at the request's boundary
+    /// (`utils::isolation`): the request's failure, not the task's.
     Panicked(Panicked),
 }
 
@@ -264,10 +254,9 @@ impl StreamFailure {
         }
     }
 
-    /// The `type` of the SSE error event that ends the response:
-    /// `stream_error` for a stream the worker failed, the HTTP error body's
-    /// type for any other status the engine answered, `internal_error` for a
-    /// failure of the gateway's own processing.
+    /// The `type` of the SSE error event that ends the response: `stream_error` for a stream
+    /// the worker failed, the HTTP error body's type for any other status the engine
+    /// answered, `internal_error` for a failure of the gateway's own processing.
     pub(crate) fn error_type(&self) -> &'static str {
         self.class().map_or(INTERNAL_ERROR_TYPE, |class| {
             class.client_type(STREAM_ERROR_TYPE)
@@ -282,14 +271,16 @@ impl StreamFailure {
         })
     }
 
-    /// The `code` of the SSE error event that ends the response, when the
-    /// failure has one of its own: `constraint_failed` for a worker's report
-    /// that the engine could not continue the request under its constraint,
-    /// `unsupported_constraint` for a worker's refusal of a constraint its
-    /// engine cannot enforce (a grammar it failed to compile after the call
-    /// returned), `call_upstream_timeout` for a stream the gateway's request timeout
-    /// cut, `reader_panicked` for a reading that panicked; each the code the
-    /// HTTP answer to the same failure carries. `None` otherwise.
+    /// The `code` of the SSE error event that ends the response, when the failure has one of
+    /// its own, each the code the HTTP answer to the same failure carries:
+    /// - `constraint_failed`: a worker's report that the engine could not continue the
+    ///   request under its constraint;
+    /// - `unsupported_constraint`: a worker's refusal of a constraint its engine cannot
+    ///   enforce (a grammar it failed to compile after the call returned);
+    /// - `call_upstream_timeout`: a stream the gateway's request timeout cut;
+    /// - `reader_panicked`: a reading that panicked.
+    ///
+    /// `None` otherwise.
     pub(crate) fn code(&self) -> Option<&'static str> {
         match self {
             Self::Upstream { status, .. } if is_constraint_failure(status) => {
@@ -326,10 +317,10 @@ impl From<&str> for StreamFailure {
 }
 
 impl fmt::Display for StreamFailure {
-    /// The `message` of the SSE error event; an upstream failure keeps the
-    /// wording clients have been reading, with the dead rendezvous port the
-    /// gateway found behind it, when it did, after the engine's report. A
-    /// refused constraint is the worker's words alone, as its collected 400 is.
+    /// The `message` of the SSE error event; an upstream failure keeps the wording clients
+    /// have been reading, with the dead rendezvous port the gateway found behind it, when it
+    /// did, after the engine's report. A refused constraint is the worker's words alone, as
+    /// its collected 400 is.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Upstream { status, .. } if is_constraint_refusal(status) => {
@@ -419,11 +410,11 @@ impl StreamSource {
         self
     }
 
-    /// `failure` explained, when the gateway can explain it: the decode side
-    /// of a disaggregated pair the engine failed before its first token, with
-    /// no reason of its own, is read against the pair's bootstrap port,
-    /// probed now (see [`dead_rendezvous_of`]). The failure with the dead
-    /// port on it; `None` for any other failure, or a port that accepted.
+    /// `failure` explained, when the gateway can explain it: the decode side of a
+    /// disaggregated pair the engine failed before its first token, with no reason of its own,
+    /// is read against the pair's bootstrap port, probed now (see [`dead_rendezvous_of`]).
+    /// The failure with the dead port on it; `None` for any other failure, or a port that
+    /// accepted.
     pub(crate) async fn explain(&self, failure: &StreamFailure) -> Option<StreamFailure> {
         let StreamFailure::Upstream {
             status,
@@ -443,18 +434,17 @@ impl StreamSource {
         })
     }
 
-    /// Log and count `failure`. A status the engine answered after the
-    /// response began is accounted, on the side whose stream it was, as a
-    /// failed dispatch of the same status is (see [`UpstreamClass`]): the
-    /// worker's circuit breaker samples the HTTP status of its class, the
-    /// worker-error family counts it only when it is the worker's failure,
-    /// the router-error family counts every one, all under one `error_type`;
-    /// and one WARN names the worker, its side, the request, the class and how
-    /// far the response had come (and the pair's dead bootstrap port, when
-    /// the failure was explained by one). A failure of the gateway's own
-    /// processing leaves the worker's record alone; a reading that panicked
-    /// is recorded as the isolation records it ([`Panicked::record`]): the
-    /// table's outcome and one ERROR line naming the request.
+    /// Log and count `failure`:
+    /// - A status the engine answered after the response began is accounted, on the side
+    ///   whose stream it was, as a failed dispatch of the same status is (see
+    ///   [`UpstreamClass`]): the worker's circuit breaker samples the HTTP status of its
+    ///   class, the worker-error family counts it only when it is the worker's failure, the
+    ///   router-error family counts every one, all under one `error_type`. One WARN names the
+    ///   worker, its side, the request, the class and how far the response had come (and the
+    ///   pair's dead bootstrap port, when the failure was explained by one).
+    /// - A failure of the gateway's own processing leaves the worker's record alone.
+    /// - A reading that panicked is recorded as the isolation records it
+    ///   ([`Panicked::record`]): the table's outcome and one ERROR line naming the request.
     pub(crate) fn account(&self, failure: &StreamFailure) {
         if let StreamFailure::Panicked(panicked) = failure {
             panicked.record(&self.request_id, &self.model);
@@ -537,13 +527,12 @@ impl StreamSource {
     }
 }
 
-/// End a failed streaming response: the accounting, then the SSE error event
-/// typed for the failure (the caller's `[DONE]` follows). A client that has
-/// already gone is told nothing, and a failure of the gateway's own processing
-/// is logged only when there was a client to fail. A decode side the engine
-/// failed without a reason is first read against the pair's bootstrap port
-/// (see [`StreamSource::explain`]), so the line, the counts and the event
-/// name the dead rendezvous when there is one.
+/// End a failed streaming response: the accounting, then the SSE error event typed for the
+/// failure (the caller's `[DONE]` follows). A client that has already gone is told nothing,
+/// and a failure of the gateway's own processing is logged only when there was a client to
+/// fail. A decode side the engine failed without a reason is first read against the pair's
+/// bootstrap port (see [`StreamSource::explain`]), so the line, the counts and the event name
+/// the dead rendezvous when there is one.
 pub(crate) async fn send_stream_failure(
     tx: &SseSender,
     failure: &StreamFailure,

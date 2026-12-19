@@ -7,6 +7,7 @@ use crate::{
     document::spec::Needs,
     engine::{
         framework::Filter,
+        masks::AscendingMask,
         view::{Candidate, Constraints, LoadReportCutoff, LoadRow, Phase, RequestFacts},
     },
     load::signals::{SignalColumn, SignalSums, SignalTerm},
@@ -75,12 +76,26 @@ impl Filter for OwnBits {
     }
 }
 
-/// The health filter's pass under a standing veto: a row's own bits, then
-/// the host's mask. Out of line, so the pass under no veto stays the short
+/// The health filter's pass under a standing veto: the host's mask, then a
+/// row's own bits. Out of line, so the pass under no veto stays the short
 /// one.
 #[inline(never)]
 fn retain_masked(candidates: &[Candidate], cx: &Constraints<'_>, kept: &mut Vec<u32>) {
-    kept.retain(|&i| candidates[i as usize].health.routable_ignoring_overload() && !cx.masks(i));
+    let mut mask = AscendingMask::new(cx.stalled);
+    let mut prev = 0u32;
+    let mut ascending = true;
+    kept.retain(|&i| {
+        if ascending && i < prev {
+            ascending = false;
+        }
+        prev = i;
+        let masked = if ascending {
+            mask.contains(i)
+        } else {
+            cx.masks(i)
+        };
+        !masked && candidates[i as usize].health.routable_ignoring_overload()
+    });
 }
 
 /// Not over the overload thresholds, unless the host lifted the veto.
@@ -870,6 +885,15 @@ impl RowTests {
     /// veto stands.
     pub(crate) fn masked(self, cx: &Constraints<'_>) -> bool {
         self.0 & Self::HEALTHY != 0 && !cx.stalled.is_empty()
+    }
+
+    /// Whether the row's own bits pass every test in this set. The caller must have
+    /// folded `cx.overload_lifted` and ruled out `NotTried` via [`Self::asked`].
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn keeps_row(self, c: &Candidate) -> bool {
+        debug_assert!(!self.tests_tried(), "asked set still holds NotTried");
+        (row_word(c) ^ Self::KEPT_BY) & self.0 == 0
     }
 
     /// Whether every filter of the set keeps the row, as each one's own
