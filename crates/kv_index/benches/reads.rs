@@ -8,19 +8,19 @@
 //! matched). That workload is copied here, and no check holds the two files equal.
 //!
 //! For each thread count (1, 2, 4 and so on up to `--threads`, and no more than the CPUs the
-//! process may run on) that many threads start behind one barrier, read through a warm-up, then
-//! count their reads for `--millis`. A thread counts in a local and reads its own clock, so the
-//! bench shares no memory that a read writes; a row's reads a second is the sum over its
-//! threads. The ladder runs twice, up and then down with the rows turned, and the two runs are
-//! printed side by side. The percent of linear at N threads is a run's sum over N times the
-//! row's one-thread figure. That figure is the higher of the row's two one-thread readings, one
-//! from each run, and both runs are divided by it: a one-thread reading that other work on the
-//! machine slowed would, as the divisor, show the row nearer to linear than it is. So at one
-//! thread the table shows 100.0 for the higher reading and the other reading's percent of it.
-//! On a quiet machine a row that scales reads about the same in both runs, so a wide gap in
-//! such a row points to a machine that was not quiet. A row whose readers contend can read two
-//! states at a few threads on a quiet machine too, one run well above the other: that gap is
-//! the row's own, and no reason to throw the run away.
+//! process may run on, affinity and cgroup quota both) that many threads start behind one gate,
+//! read through a warm-up, then count their reads for `--millis`. Each thread counts in a local,
+//! so the bench shares no memory that a read writes; the main thread times the counting window
+//! once and divides the sum of the threads' counts by it. The ladder runs twice, up and then down
+//! with the rows turned, and the two runs are printed side by side. The percent of linear at N
+//! threads is a run's sum over N times the row's one-thread figure. That figure is the higher of
+//! the row's two one-thread readings, one from each run, and both runs are divided by it: a
+//! one-thread reading that other work on the machine slowed would, as the divisor, show the row
+//! nearer to linear than it is. So at one thread the table shows 100.0 for the higher reading and
+//! the other reading's percent of it. On a quiet machine a row that scales reads about the same
+//! in both runs, so a wide gap in such a row points to a machine that was not quiet. A row whose
+//! readers contend can read two states at a few threads on a quiet machine too, one run well
+//! above the other: that gap is the row's own, and no reason to throw the run away.
 //!
 //! Thread `t` is pinned to the `t`-th CPU the process may run on, so give the process one CPU
 //! of an idle core for every thread (`taskset -c`): a thread left to the scheduler can share a
@@ -28,19 +28,24 @@
 //! its own. The workspace denies unsafe code, so `taskset` pins a thread by its id; where that
 //! fails (no `/proc`, no `taskset`) the first line says the threads are not pinned.
 //!
-//! The last line, `RESULT reads_scale`, is the lowest percent of linear at the highest thread
-//! count over the three rows, the mean of its two runs; the line before it says how far those
-//! two runs are apart. `--lock` takes one mutex around every read, a check of the bench itself:
-//! its figures must then fall far below linear. Without `--bench`, as under
-//! `cargo test --all-targets`, a point counts for ten milliseconds and no result is printed: a
-//! check that the rows run, not a measure.
+//! The last line, `RESULT metric=reads_scale value=<v> unit=percent_of_linear spread=<s>
+//! threads=<n>`, reports the lowest percent of linear at the highest thread count over the three
+//! rows (the mean of its two runs), how far those two runs are apart, and the capped thread
+//! count; the line before it says the same gap. `--lock` takes one mutex around every read, a
+//! check of the bench itself: its figures must then fall far below linear. Without `--bench`, as
+//! under `cargo test -p kv-index --bench reads`, a point counts for ten milliseconds and no
+//! result is printed: a check that the rows run, not a measure.
 #![expect(
     clippy::expect_used,
-    reason = "a bench: a set-up step or a reader's join that fails ends the run; no request runs it"
+    reason = "a bench: a set-up step or a poisoned --lock mutex ends the run; no request runs it"
 )]
 #![expect(
     clippy::print_stdout,
     reason = "a bench: its rows and its result are its standard output"
+)]
+#![expect(
+    clippy::print_stderr,
+    reason = "a bench: failure diagnostics are written to standard error"
 )]
 
 use std::{
@@ -48,10 +53,10 @@ use std::{
     fs,
     hint::black_box,
     iter,
-    process::Command,
+    process::{Command, ExitCode},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Barrier, Mutex,
+        Condvar, Mutex, PoisonError,
     },
     thread,
     time::{Duration, Instant},
@@ -202,6 +207,92 @@ fn pin(cpu: usize) -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
+/// Cancellable start gate that holds readers until every reader has pinned and arrived, and
+/// releases already-spawned readers at once if a later spawn or pre-gate step fails.
+struct StartGate {
+    state: Mutex<GateState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    arrived: usize,
+    released: bool,
+    aborted: bool,
+}
+
+impl StartGate {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(GateState::default()),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn is_aborted(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .aborted
+    }
+
+    fn abort(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.aborted = true;
+        self.changed.notify_all();
+    }
+
+    /// Register this reader's arrival and wait until main releases or aborts the point.
+    fn reader_wait(&self, target: usize) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.aborted {
+            return false;
+        }
+        state.arrived += 1;
+        if state.arrived == target {
+            self.changed.notify_all();
+        }
+        while !state.released && !state.aborted {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        state.released && !state.aborted
+    }
+
+    /// Wait for `target` readers to arrive, then release them; returns `false` if aborted.
+    fn wait_and_release(&self, target: usize) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while state.arrived < target && !state.aborted {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        if state.aborted {
+            return false;
+        }
+        state.released = true;
+        self.changed.notify_all();
+        true
+    }
+}
+
+/// Aborts the start gate if a reader unwinds before reaching it.
+struct AbortOnDrop<'a> {
+    gate: &'a StartGate,
+    armed: bool,
+}
+
+impl Drop for AbortOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.gate.abort();
+        }
+    }
+}
+
 /// What every point of a run shares: how long it counts, the lock of `--lock`, the CPUs its
 /// threads are pinned to, and whether a thread was left unpinned.
 struct Run<'a> {
@@ -215,66 +306,113 @@ impl Run<'_> {
     /// Call `read` until `flag` is set, under the lock where one is given; `i` numbers the
     /// reads.
     fn read_until<R: Fn(usize)>(&self, flag: &AtomicBool, read: &R, mut i: usize) -> usize {
-        while !flag.load(Ordering::Relaxed) {
-            let _held = self
-                .lock
-                .map(|lock| lock.lock().expect("a reader panicked under the lock"));
-            read(i);
-            i += 1;
+        if let Some(lock) = self.lock {
+            while !flag.load(Ordering::Relaxed) {
+                let _held = lock.lock().expect("a reader panicked under the lock");
+                if flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                read(i);
+                i += 1;
+            }
+        } else {
+            while !flag.load(Ordering::Relaxed) {
+                read(i);
+                i += 1;
+            }
         }
         i
     }
 
     /// Reads a second of `threads` threads that call `read` in a loop. Thread `t` starts at
     /// read `t`, so the threads walk the prompts out of step. The two flags are written once
-    /// each, the first before any thread starts its clock.
-    fn point<R: Fn(usize) + Sync>(&self, threads: usize, read: &R) -> f64 {
+    /// each, and the main thread times the counting window once for all threads.
+    fn point<R: Fn(usize) + Sync>(&self, threads: usize, read: &R) -> Result<f64, String> {
         let (counting, stop) = (AtomicBool::new(false), AtomicBool::new(false));
-        let barrier = Barrier::new(threads + 1);
+        let gate = StartGate::new();
         thread::scope(|scope| {
-            let readers: Vec<_> = (0..threads)
-                .map(|t| {
-                    let (counting, stop, barrier) = (&counting, &stop, &barrier);
-                    scope.spawn(move || {
-                        if !self.cpus.get(t).is_some_and(|&cpu| pin(cpu)) {
-                            self.unpinned.store(true, Ordering::Relaxed);
-                        }
-                        barrier.wait();
-                        let first = self.read_until(counting, read, t);
-                        let start = Instant::now();
-                        let last = self.read_until(stop, read, first);
-                        (last - first) as f64 / start.elapsed().as_secs_f64()
-                    })
-                })
-                .collect();
-            barrier.wait();
+            let mut readers = Vec::with_capacity(threads);
+            for t in 0..threads {
+                let (counting, stop, gate) = (&counting, &stop, &gate);
+                match thread::Builder::new().spawn_scoped(scope, move || {
+                    let mut guard = AbortOnDrop { gate, armed: true };
+                    if gate.is_aborted() {
+                        guard.armed = false;
+                        return 0u64;
+                    }
+                    if !self.cpus.get(t).is_some_and(|&cpu| pin(cpu)) {
+                        self.unpinned.store(true, Ordering::Relaxed);
+                    }
+                    let go = gate.reader_wait(threads);
+                    guard.armed = false;
+                    if !go {
+                        return 0u64;
+                    }
+                    let first = self.read_until(counting, read, t);
+                    let last = self.read_until(stop, read, first);
+                    (last - first) as u64
+                }) {
+                    Ok(reader) => readers.push(reader),
+                    Err(err) => {
+                        gate.abort();
+                        return Err(format!("failed to spawn reader {t} of {threads}: {err}"));
+                    }
+                }
+            }
+            if !gate.wait_and_release(threads) {
+                for reader in readers {
+                    if reader.join().is_err() {
+                        return Err("a reader panicked before the start gate".to_string());
+                    }
+                }
+                return Err("start gate aborted before all readers arrived".to_string());
+            }
             thread::sleep(self.time / 4);
-            counting.store(true, Ordering::Relaxed);
+            let start = Instant::now();
+            counting.store(true, Ordering::Release);
             thread::sleep(self.time);
-            stop.store(true, Ordering::Relaxed);
-            readers
-                .into_iter()
-                .map(|reader| reader.join().expect("a reader panicked"))
-                .sum()
+            stop.store(true, Ordering::Release);
+            let elapsed = start.elapsed().as_secs_f64();
+            let mut total = 0u64;
+            for reader in readers {
+                let count = reader
+                    .join()
+                    .map_err(|_| "a reader panicked during measurement".to_string())?;
+                total = total.saturating_add(count);
+            }
+            if !elapsed.is_finite() || elapsed <= 0.0 {
+                return Err(format!("non-positive measurement interval: {elapsed}s"));
+            }
+            if total == 0 {
+                return Err(format!(
+                    "zero reads counted in {elapsed:.6}s at {threads} threads"
+                ));
+            }
+            Ok(total as f64 / elapsed)
         })
     }
 
     /// One row's reads a second at each thread count, measured up the ladder or down it and
     /// returned in the ladder's order.
-    fn ladder<R: Fn(usize) + Sync>(&self, counts: &[usize], down: bool, read: &R) -> Vec<f64> {
+    fn ladder<R: Fn(usize) + Sync>(
+        &self,
+        counts: &[usize],
+        down: bool,
+        read: &R,
+    ) -> Result<Vec<f64>, String> {
         let mut rates = vec![0.0; counts.len()];
         let mut order: Vec<usize> = (0..counts.len()).collect();
         if down {
             order.reverse();
         }
         for k in order {
-            rates[k] = self.point(counts[k], read);
+            rates[k] = self.point(counts[k], read)?;
         }
-        rates
+        Ok(rates)
     }
 }
 
-fn main() {
+fn run_bench() -> Result<(), String> {
     let args = Args::parse();
     let mutex = Mutex::new(());
     let run = Run {
@@ -283,9 +421,15 @@ fn main() {
         cpus: allowed_cpus(),
         unpinned: AtomicBool::new(false),
     };
-    let cpus = match run.cpus.len() {
-        0 => thread::available_parallelism().map_or(1, usize::from),
-        listed => listed,
+    // On Linux, `available_parallelism` returns the smaller of the affinity count and the cgroup
+    // CPU quota; intersecting with `run.cpus.len()` keeps every thread `t < cap` within the
+    // affinity list.
+    let avail = thread::available_parallelism().ok().map(usize::from);
+    let cpus = match (run.cpus.len(), avail) {
+        (0, Some(n)) => n,
+        (0, None) => 1,
+        (listed, Some(n)) => listed.min(n),
+        (listed, None) => listed,
     };
     let cap = args.threads.min(cpus);
     let mut counts: Vec<usize> = iter::successors(Some(1usize), |n| Some(n * 2))
@@ -323,14 +467,26 @@ fn main() {
     };
 
     let up = [
-        run.ladder(&counts, false, &lookup),
-        run.ladder(&counts, false, &token_hit),
-        run.ladder(&counts, false, &string_hit),
+        run.ladder(&counts, false, &lookup)?,
+        run.ladder(&counts, false, &token_hit)?,
+        run.ladder(&counts, false, &string_hit)?,
     ];
     // The second run in turned order: the rows last to first, each down the ladder.
-    let string_down = run.ladder(&counts, true, &string_hit);
-    let token_down = run.ladder(&counts, true, &token_hit);
-    let down = [run.ladder(&counts, true, &lookup), token_down, string_down];
+    let string_down = run.ladder(&counts, true, &string_hit)?;
+    let token_down = run.ladder(&counts, true, &token_hit)?;
+    let down = [run.ladder(&counts, true, &lookup)?, token_down, string_down];
+
+    for (name, (up, down)) in ROWS.iter().zip(up.iter().zip(&down)) {
+        let one = up[0].max(down[0]);
+        if !one.is_finite() || one <= 0.0 {
+            return Err(format!(
+                "{name}: one-thread baseline must be positive and finite, got {one}"
+            ));
+        }
+        if up.iter().chain(down).any(|rate| !rate.is_finite()) {
+            return Err(format!("{name}: non-finite read rate"));
+        }
+    }
 
     println!(
         "reads a second, {} ms a point, {cpus} CPUs, threads {}{}",
@@ -353,7 +509,7 @@ fn main() {
         );
     }
     let top = counts.len() - 1;
-    let (mut lowest, mut apart) = (f64::INFINITY, 0.0);
+    let mut lowest: Option<(f64, f64)> = None;
     for (name, (up, down)) in ROWS.iter().zip(up.iter().zip(&down)) {
         // The row's one-thread figure: the higher of its two readings divides both runs.
         let one = up[0].max(down[0]);
@@ -373,14 +529,36 @@ fn main() {
             );
         }
         let (first, second) = (percent(up, top), percent(down, top));
-        if (first + second) / 2.0 < lowest {
-            (lowest, apart) = ((first + second) / 2.0, (first - second).abs());
+        let mean = (first + second) / 2.0;
+        let diff = (first - second).abs();
+        if !mean.is_finite() || !diff.is_finite() {
+            return Err(format!(
+                "{name}: non-finite scaling percentage at {cap} threads"
+            ));
+        }
+        if lowest.is_none_or(|(best, _)| mean < best) {
+            lowest = Some((mean, diff));
         }
     }
+    let (lowest, apart) = lowest.ok_or_else(|| "no rows measured".to_string())?;
     if args.bench {
         println!("lowest percent of linear at {cap} threads; its two runs are {apart:.2} apart");
-        println!("RESULT reads_scale {lowest:.2}");
+        println!(
+            "RESULT metric=reads_scale value={lowest:.2} unit=percent_of_linear \
+             spread={apart:.2} threads={cap}"
+        );
     } else {
         println!("ten milliseconds a point: not a measure");
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run_bench() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("reads bench failed: {err}");
+            ExitCode::FAILURE
+        }
     }
 }
