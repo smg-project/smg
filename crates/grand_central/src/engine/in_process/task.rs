@@ -46,7 +46,7 @@ pub(super) struct Loads {
     feed: Mutex<(u64, Option<LoadReceiver>)>,
     /// Only [`InProcess::run`] writes this, under every spec.
     newest: ArcSwapOption<LoadSnapshot>,
-    /// Flips once on the first channel handover, even if the initial snapshot is empty.
+    /// Flips once when the task first reads a channel, even if that snapshot is empty.
     has_loads: AtomicBool,
 }
 
