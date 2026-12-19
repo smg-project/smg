@@ -5,8 +5,8 @@ use wasmtime::{Trap, UpdateDeadline};
 use super::super::bindings::Watch;
 use crate::plugins::shared::breaker::{Latency, Recorded};
 
-/// Most operators cost one fuel unit. Bulk memory copies, fills and initializations also cost
-/// fuel per byte. Ticks catch work that fuel underprices and CPU time spent in host calls.
+/// One fuel unit per operator, and per byte for bulk memory copies, fills and initializations.
+/// Ticks catch work that fuel underprices and CPU time spent in host calls.
 pub(super) const EPOCH_TICK_MICROS: u64 = 1_000;
 
 fn whole_ticks(bound_micros: u64) -> u64 {
@@ -18,9 +18,9 @@ pub(super) fn deadline_ticks(frame_micros: u32) -> u64 {
     whole_ticks(u64::from(frame_micros)) + 1
 }
 
-/// A watched call without a start reading needs the next tick as its CPU baseline.
-/// Otherwise use the wall deadline for the first check so arming a thread cannot
-/// cut short a call the wall clock would let run.
+/// A watched call without a start reading needs the next tick as its CPU baseline. Otherwise
+/// the wall deadline governs the first check, so arming a thread cannot cut short a call the
+/// wall clock would let run.
 pub(super) fn first_deadline(watched: bool, start_read: bool, bound_micros: u32) -> u64 {
     if watched && !start_read {
         1
@@ -42,10 +42,9 @@ pub(super) fn thread_cpu_micros() -> Option<u64> {
     None
 }
 
-/// Runs on the call's thread at the guest's next epoch check. Interrupt an unwatched
-/// call or one without a CPU reading at this check. Otherwise interrupt at the first
-/// tick that finds the CPU bound reached, regardless of wall time. A first tick alone
-/// cannot establish a host delay (see [`judge`]).
+/// Runs on the call's thread at the guest's next epoch check. Interrupts an unwatched call or
+/// one without a CPU reading at this check; otherwise at the first tick that finds the CPU bound
+/// reached, regardless of wall time. A first tick alone cannot establish a host delay ([`judge`]).
 pub(super) fn tick(watch: &mut Watch) -> wasmtime::Result<UpdateDeadline> {
     let (true, Some(cpu)) = (watch.watched, thread_cpu_micros()) else {
         return Err(Trap::Interrupt.into());
@@ -120,11 +119,10 @@ impl OwnTime {
     }
 }
 
-/// Arming the ring enables CPU readings on this thread for the plugin's calls and
-/// any cold `init` charged to a decision.
-/// If those readings succeed, at most one sample per window is slow from unread time alone.
-/// Arm on [`Verdict::Unread`] or when a call runs out under the decision's remainder
-/// and only the high estimate of the plugin's earlier spend makes it responsible.
+/// Arming the ring enables CPU readings on this thread for the plugin's calls and any cold `init`
+/// charged to a decision. If those readings succeed, at most one sample per window is slow from
+/// unread time alone. Arm on [`Verdict::Unread`] or when a call runs out under the decision's
+/// remainder and only the high estimate of the plugin's earlier spend makes it responsible.
 /// [`Self::take`] also checks samples even if no call was late.
 #[derive(Debug)]
 pub(super) struct ThreadRing {
@@ -151,8 +149,8 @@ impl ThreadRing {
     }
 
     /// Pass one decision's high (`micros`) and low (`low_micros`) estimates under the same frame.
-    /// The sample is uncovered if only the high estimate passes a given mark
-    /// ([`Latency::mark_between`]). A zero frame gives no sample.
+    /// Uncovered if only the high one passes a mark ([`Latency::mark_between`]). A zero frame
+    /// gives no sample.
     pub(super) fn uncovered(micros: u32, low_micros: u32, frame_micros: u32) -> bool {
         Latency::mark_between(micros, low_micros, frame_micros)
     }
@@ -175,8 +173,7 @@ impl ThreadRing {
         (parted && !ended, self.record(micros, frame_micros))
     }
 
-    /// Returns true if the sample completed a slow window. Only recorded samples count
-    /// toward the armed window.
+    /// Returns true if the sample completed a slow window.
     pub(super) fn record(&mut self, micros: u32, frame_micros: u32) -> bool {
         let recorded = self.ring.record(micros, frame_micros);
         if recorded != Recorded::Nothing {
@@ -186,13 +183,13 @@ impl ThreadRing {
     }
 }
 
-/// Judge once at call end. A watched call is late at or past its bound rounded up to
-/// whole ticks on the wall clock, the earliest possible wall deadline. Adding the tick
-/// in flight could hide a host delay and let two such samples make the window slow.
-/// The raw bound could flag a call within fuel whose frame is shorter than a tick.
+/// Judge once at call end. A watched call is late at or past its bound rounded up to whole ticks
+/// on the wall clock, the earliest possible wall deadline. Adding the tick in flight could hide a
+/// host delay and let two such samples make the window slow; the raw bound could flag a call
+/// within fuel whose frame is shorter than a tick.
 ///
-/// `cpu` must read the same thread clock as the start reading. Only that pair can
-/// establish a host delay. See [`OwnTime`] for the plugin's share of the charge.
+/// `cpu` must read the same thread clock as the start reading: only that pair can establish a
+/// host delay. See [`OwnTime`] for the plugin's share of the charge.
 #[inline]
 pub(super) fn judge(
     watch: &Watch,
