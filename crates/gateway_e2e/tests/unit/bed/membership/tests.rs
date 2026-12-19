@@ -183,6 +183,7 @@ async fn join_starts_posts_and_waits_for_healthy_and_leave_deletes_until_absent(
     bed.later = vec![WorkerPlace {
         spec: serde_yaml::from_str("{ name: c, joins: later }").unwrap(),
         ports: (worker_port, admin_port),
+        bootstrap_port: None,
     }];
 
     bed.join_worker("c").await.unwrap();
@@ -480,6 +481,7 @@ async fn multi_gateway_join_and_leave_submit_to_every_gateway_before_polling() {
     bed.later = vec![WorkerPlace {
         spec: serde_yaml::from_str("{ name: c, joins: later }").unwrap(),
         ports: (worker_port, admin_port),
+        bootstrap_port: None,
     }];
 
     bed.join_worker("c").await.unwrap();
@@ -981,6 +983,7 @@ async fn controller_join_leave_and_replace_publish_manifest_and_grpc_waits_for_r
     bed.later = vec![WorkerPlace {
         spec: serde_yaml::from_str("{ name: b, wire: grpc, joins: later }").unwrap(),
         ports: (worker_port, admin_port),
+        bootstrap_port: None,
     }];
 
     bed.join_worker("b").await.unwrap();
@@ -1104,4 +1107,71 @@ async fn stop_failure_before_kill_leaves_worker_state_unchanged() {
     assert!(bed.workers[0].alive);
     assert_eq!(bed.workers[0].prior_received, 0);
     assert!(bed.workers[0].prior_receipts.is_empty());
+}
+
+#[tokio::test]
+async fn join_worker_posts_role_and_bootstrap_port_for_disaggregated_workers() {
+    let root = tempfile::tempdir().unwrap();
+    let (worker_addr, _) = mock_server(|_, _| ok("OK"));
+    let worker_port = port_of(&worker_addr);
+    let listener = format!("http:{worker_port}");
+    let listener_copy = listener.clone();
+    let (admin_addr, _) = mock_server(move |_, _| {
+        ok(&json!({ "workers": [{ "worker": listener_copy, "requests": 0 }] }).to_string())
+    });
+    let admin_port = port_of(&admin_addr);
+    let url = format!("http://{HOST}:{worker_port}");
+    let url_copy = url.clone();
+    let posted = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let posted_copy = Arc::clone(&posted);
+    let (gateway_addr, _) = mock_server(move |first, body| {
+        if first.starts_with("POST /workers ") {
+            posted_copy
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(body).unwrap());
+            return ok(&json!({ "status": "accepted" }).to_string());
+        }
+        ok(
+            &json!({ "workers": [{ "id": "wid-p2", "url": url_copy, "is_healthy": true }] })
+                .to_string(),
+        )
+    });
+
+    let mut bed = bed_of(&[]);
+    *gateway_of(&mut bed) = gateway_addr;
+    bed.dir = root.path().to_path_buf();
+    bed.paths.mock_worker = stand_in(root.path(), "mock", "exec sleep 60");
+    bed.later = vec![
+        WorkerPlace {
+            spec: serde_yaml::from_str("{ name: p2, role: prefill, joins: later }").unwrap(),
+            ports: (worker_port, admin_port),
+            bootstrap_port: Some(8999),
+        },
+        WorkerPlace {
+            spec: serde_yaml::from_str("{ name: d2, role: decode, joins: later }").unwrap(),
+            ports: (worker_port, admin_port),
+            bootstrap_port: None,
+        },
+    ];
+
+    bed.join_worker("p2").await.unwrap();
+    bed.join_worker("d2").await.unwrap();
+    bed.stop().await;
+
+    let bodies = posted.lock().unwrap();
+    assert_eq!(
+        *bodies,
+        vec![
+            json!({
+                "url": url,
+                "worker_type": "prefill",
+                "bootstrap_port": 8999,
+            }),
+            json!({
+                "url": url,
+                "worker_type": "decode",
+            }),
+        ]
+    );
 }

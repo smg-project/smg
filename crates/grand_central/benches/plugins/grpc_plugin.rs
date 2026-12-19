@@ -43,7 +43,7 @@ use smg_grand_central::{
 const SIZES: [usize; 3] = [8, 64, 512];
 
 /// A prompt's block hashes: the view's default cap and the contract's most.
-const HASHES: [usize; 2] = [256, 8_190];
+const HASHES: [usize; 2] = [4_096, 8_190];
 
 /// Give both the decision and the plugin frame a second so normal round trips finish.
 /// Without an explicit plugin budget, the frame defaults to 100 ms.

@@ -257,7 +257,7 @@ Rows written ready stand as they are for the next decision that writes them read
 A draw, the one held prefill of a decode decided again and a decode its host counts the request on leave no rows standing.
 The load report comes from the load snapshot, a kept report included (decision 12), and is as old as its sample.
 A snapshot's reports are converted once for a list and cached.
-Until the list holds them, a record written alone takes its report by one read of the snapshot, which looks among the kept reports too where it holds no entry of the worker: a drawn worker's, a worker's that a routing key names, and the held prefill's of a decode decided again.
+Until the list holds them, a record written alone takes its report by one read of the snapshot, which gives a kept report too: a drawn worker's, a worker's that a routing key names, and the held prefill's of a decode decided again.
 A record's `report_age_ms` is its report's age at the decision: a plugin's view shows it, and a stage of a host's own reads its row whole.
 The stock stages read the sample's instant, so a decision of `InProcess` under the stock stage table stamps no age on a row it takes from the list's reported rows.
 A table that holds a stage of a host's own or a plugin keeps the stamp, and so do a caller's own write (`PoolRecords::write`) and a record looked up alone.

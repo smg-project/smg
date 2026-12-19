@@ -52,14 +52,12 @@ pub use lent_ring::LentRing;
 
 pub use crate::policies::prefix_hash::Head;
 
-/// How the `consistent_hashing` policy is composed: its filters, its scorers
-/// and its picker.
+/// How the `consistent_hashing` policy is composed.
 pub(crate) fn profile() -> ProfileSpec {
     use crate::document::spec::{ConsistentHashParams, ScoreStage};
 
-    // The ring owner of the decision's key, its next members as the
-    // alternates; a request with no session key is placed by its client's
-    // key, and one with neither is the picker's draw.
+    // The ring owner of the decision's key, its next members as the alternates; a request with
+    // no session key is placed by its client's key, and one with neither is the picker's draw.
     ProfileSpec {
         filter: standard_filters(),
         score: vec![ScoreStage::ConsistentHash(ConsistentHashParams {
@@ -73,10 +71,9 @@ pub(crate) fn profile() -> ProfileSpec {
     }
 }
 
-/// The headers the `consistent_hashing` policy reads a request's routing key
-/// from, in order, and behind them the header a request names its worker
-/// under ([`target_source`]). `header` makes one source from a header's name
-/// and whether the header tells one client from another.
+/// The headers the `consistent_hashing` policy reads a request's routing key from, in order, and
+/// behind them the header a request names its worker under ([`target_source`]). `header` makes
+/// one source from a header's name and whether the header tells one client from another.
 pub(crate) fn key_sources(header: impl Fn(&str, bool) -> KeySourceSpec) -> Vec<KeySourceSpec> {
     vec![
         header(MANUAL_SESSION_HEADER, false),
@@ -86,10 +83,9 @@ pub(crate) fn key_sources(header: impl Fn(&str, bool) -> KeySourceSpec) -> Vec<K
     ]
 }
 
-/// The policy's target source: the header a request names its one worker
-/// under, by a number that counts the workers of the request's list
-/// ([`KeySourceSpec::target`]). This policy supplies that header for the
-/// whole spec when the gateway's settings ask it to read a request's key.
+/// The policy's target source: the header a request names its one worker under, by a number that
+/// counts the workers of the request's list ([`KeySourceSpec::target`]). This policy supplies
+/// that header for the whole spec when the gateway's settings ask it to read a request's key.
 pub(crate) fn target_source() -> KeySourceSpec {
     KeySourceSpec {
         header: Some("x-smg-target-worker".to_string()),
@@ -102,12 +98,10 @@ pub(crate) fn target_source() -> KeySourceSpec {
 /// fleets a gateway holds, as the host's ring had.
 pub const VIRTUAL_NODES: u32 = 150;
 
-/// The position of one of a member's virtual nodes.
 fn position(key: u32, vnode: u32) -> u64 {
     Draw::new(u64::from(key) ^ u64::from(vnode).wrapping_mul(0x9e37_79b9_7f4a_7c15)).next_u64()
 }
 
-/// The position a key hashes to.
 fn key_position(key: u64) -> u64 {
     Draw::new(key).next_u64()
 }
@@ -117,17 +111,15 @@ fn key_position(key: u64) -> u64 {
 pub enum WalkStep<T> {
     /// Take the member: the walk ends with the value.
     Take(T),
-    /// Pass the member over.
     Skip,
     /// Nothing left to find: the walk ends empty.
     Stop,
 }
 
-/// The ring: its members, each at [`VIRTUAL_NODES`] sorted positions hashed
-/// from the member's stable key and indexed by the handle id; the ids pruned
-/// within [`RETIRED_WORKER_TTL`], fenced against relearning from a stale view.
-///
-/// [`RETIRED_WORKER_TTL`]: crate::stages::RETIRED_WORKER_TTL
+/// The ring: its members, each at [`VIRTUAL_NODES`] sorted positions hashed from the member's
+/// stable key and indexed by the handle id; the ids pruned within
+/// [`RETIRED_WORKER_TTL`](crate::stages::RETIRED_WORKER_TTL), fenced against relearning from a
+/// stale view.
 #[derive(Debug, Default)]
 pub struct Ring {
     /// The members in id order, by the index the entries name them by; a pool's
@@ -136,7 +128,6 @@ pub struct Ring {
     index: FxHashMap<WorkerId, u32>,
     /// `(position, member index)`, sorted by position.
     entries: Vec<(u64, u32)>,
-    /// The ids pruned within [`RETIRED_WORKER_TTL`](crate::stages::RETIRED_WORKER_TTL).
     fence: RetiredWorkers,
     /// The pools shown whole ([`Ring::show`]) under `shown_epoch`, by their
     /// host's number in rising order, each with whether it may be walked.
@@ -161,7 +152,6 @@ impl Ring {
         Self::default()
     }
 
-    /// The number of members.
     pub fn len(&self) -> usize {
         self.members.len()
     }
@@ -179,7 +169,6 @@ impl Ring {
         ids.len() == self.members.len() && ids.zip(&self.members).all(|(id, &member)| id == member)
     }
 
-    /// The index a walk names a member by.
     pub fn member_index(&self, id: WorkerId) -> Option<u32> {
         self.index.get(&id).copied()
     }
@@ -198,9 +187,9 @@ impl Ring {
         self.members.get(index as usize).copied()
     }
 
-    /// Add one member at its key's positions; `false` when it is a member.
-    /// One of [`Ring::add_many`]'s merges, so a fleet registering one by one
-    /// costs a pass per worker and no re-sort.
+    /// Add one member at its key's positions; `false` when it is a member. One of
+    /// [`Ring::add_many`]'s merges, so a fleet registering one by one costs a pass per worker and
+    /// no re-sort.
     pub fn add(&mut self, id: WorkerId, key: u32) -> bool {
         self.add_many([(id, key)]) == 1
     }
@@ -276,18 +265,15 @@ impl Ring {
         joiners.len()
     }
 
-    /// One joiner takes the next index and its key's positions.
     fn join(&mut self, id: WorkerId, key: u32, fresh: &mut Vec<(u64, u32)>) {
         let member = self.members.len() as u32;
         self.members.push(id);
         fresh.extend((0..VIRTUAL_NODES).map(|vnode| (position(key, vnode), member)));
     }
 
-    /// [`Ring::add_many`] for the members a decision's view carries at `now`:
-    /// an id the lifecycle pruned within [`RETIRED_WORKER_TTL`] is left out,
+    /// [`Ring::add_many`] for the members a decision's view carries at `now`: an id the lifecycle
+    /// pruned within [`RETIRED_WORKER_TTL`](crate::stages::RETIRED_WORKER_TTL) is left out,
     /// since the view may be older than the pruning. Returns how many joined.
-    ///
-    /// [`RETIRED_WORKER_TTL`]: crate::stages::RETIRED_WORKER_TTL
     pub fn learn(
         &mut self,
         members: impl IntoIterator<Item = (WorkerId, u32)>,
@@ -311,8 +297,6 @@ impl Ring {
     /// feed names an id ([`Ring::admit`], [`Ring::remove`],
     /// [`Ring::retain_only`]), which drops every note. A later epoch drops
     /// an earlier one's notes; an epoch behind the one held is not noted.
-    /// Each row of a walkable pool is marked with the pool's number, or the mark of
-    /// several pools where another showed it too; marks go with the notes.
     pub fn show(
         &mut self,
         epoch: u64,
@@ -359,17 +343,15 @@ impl Ring {
         }
     }
 
-    /// Drops what the ring was shown: every pool's note and every
-    /// member's mark.
+    /// Drops what the ring was shown: every pool's note and every member's mark.
     fn forget_shown(&mut self) {
         self.shown.clear();
         self.shown_by.clear();
         self.shown_many = false;
     }
 
-    /// The members' marks by member index, no longer than the members,
-    /// and whether one of them is the mark of several pools: where none
-    /// is, a member is a pool's by that pool's number alone.
+    /// The members' marks by member index, and whether one of them is the mark of several pools:
+    /// where none is, a member is a pool's by that pool's number alone.
     fn marks(&self) -> (&[u32], bool) {
         (&self.shown_by, self.shown_many)
     }
@@ -391,10 +373,8 @@ impl Ring {
         }
     }
 
-    /// Whether `id` was pruned within [`RETIRED_WORKER_TTL`] of `now` and is
-    /// fenced against relearning.
-    ///
-    /// [`RETIRED_WORKER_TTL`]: crate::stages::RETIRED_WORKER_TTL
+    /// Whether `id` was pruned within [`RETIRED_WORKER_TTL`](crate::stages::RETIRED_WORKER_TTL) of
+    /// `now` and is fenced against relearning.
     pub fn is_retired(&self, id: WorkerId, now: Instant) -> bool {
         self.fence.is_retired(id, now)
     }
@@ -405,19 +385,16 @@ impl Ring {
         self.forget_shown();
     }
 
-    /// Remove a member at `now`, fencing its id for [`RETIRED_WORKER_TTL`];
-    /// `false` when it was none.
-    ///
-    /// [`RETIRED_WORKER_TTL`]: crate::stages::RETIRED_WORKER_TTL
+    /// Remove a member at `now`, fencing its id for
+    /// [`RETIRED_WORKER_TTL`](crate::stages::RETIRED_WORKER_TTL); `false` when it was none.
     pub fn remove(&mut self, id: WorkerId, now: Instant) -> bool {
         self.fence.retire(id, now);
         self.forget_shown();
         let Some(gone) = self.index.remove(&id) else {
             return false;
         };
-        // The members behind the leaver close the gap in their order.
-        // Each entry is read once: dropped with the leaver, or renamed
-        // where its member stood behind it.
+        // The members behind the leaver close the gap in their order. Each entry is read once:
+        // dropped with the leaver, or renamed where its member stood behind it.
         self.members.remove(gone as usize);
         let mut kept = 0;
         for at in 0..self.entries.len() {
@@ -533,8 +510,7 @@ impl Ring {
     }
 }
 
-/// The walk of a ring: `visit` is shown each of `members` in turn until it
-/// takes one or stops.
+/// The walk of [`Ring::walk`] over any iterator of members.
 #[inline(always)]
 fn walk<T>(
     members: impl Iterator<Item = u32>,
@@ -613,8 +589,7 @@ impl Iterator for Keys<'_> {
 /// lock taken and nothing learned on the scorer's own ring.
 #[derive(Debug)]
 pub struct ConsistentHash {
-    /// `(factor, abs_margin)` of the bounded-load rule, when the spec writes
-    /// one.
+    /// `(factor, abs_margin)` of the bounded-load rule, when the spec writes one.
     bounded: Option<(f64, u32)>,
     /// The prefix form, for a request with no routing key.
     prefix: Option<Prefix>,
@@ -696,7 +671,6 @@ impl ConsistentHash {
         }
     }
 
-    /// The ring, for a reader.
     pub fn ring(&self) -> RwLockReadGuard<'_, Ring> {
         self.ring.read()
     }
@@ -705,8 +679,7 @@ impl ConsistentHash {
     /// `true` when every kept candidate is one.
     fn fill(ring: &Ring, candidates: &[Candidate], kept: &[u32], slots: &mut Vec<u32>) -> bool {
         slots.clear();
-        // When the survivors stand in member order, each member's slot is
-        // its own position.
+        // When the survivors stand in member order, a member's slot is its own position.
         if ring.members_are(kept.iter().map(|&row| candidates[row as usize].id)) {
             slots.extend((0..kept.len()).map(|slot| slot as u32));
             return true;
@@ -766,7 +739,6 @@ impl ConsistentHash {
         out: &mut [f32],
     ) {
         let bound = self.bound(facts, candidates, kept);
-        // The first key whose owner keeps it: with no rule, the first.
         let mut key = Some(first);
         if let Some(bound) = bound {
             while let Some(tried) = key {
@@ -975,8 +947,7 @@ fn walk_pool<const BY: u8>(
                 return false;
             }
         }
-        // Every row handed was asked: no position further on holds
-        // another.
+        // Every row handed was asked: no position further on holds another.
         if asked == candidates.len() {
             return !kept.is_empty();
         }
@@ -1100,9 +1071,8 @@ impl Scorer for ConsistentHash {
         if ordered != Some(true) {
             return false;
         }
-        // One ring serves every pool of its profile, and a walk passes the
-        // other pools' members on its way, each by one read of its mark. A
-        // ring of this pool's rows alone holds no other to pass.
+        // One ring serves every pool of its profile; a walk passes the other pools' members, each
+        // by one read of its mark. A ring of this pool's rows alone holds no other to pass.
         let (marks, many) = ring.marks();
         if candidates.len() == ring.len() {
             walk_pool::<ALONE>(&ring, marks, key, number, candidates, keep, kept)
@@ -1145,8 +1115,7 @@ impl Scorer for ConsistentHash {
         let Some((ring, position, _)) = Self::lent(facts) else {
             return 0;
         };
-        // The rows met, kept or refused: a row the ring names again is not
-        // asked again.
+        // The rows met, kept or refused: a row the ring names again is not asked again.
         let mut met = [FREE; MAX_TARGETS + DRAW_BOUND as usize];
         let (mut asked, mut kept, mut refused) = (0usize, 0usize, 0u32);
         // Whether the walk ended, and whether it ended decided.
@@ -1192,9 +1161,8 @@ impl Scorer for ConsistentHash {
             self.rank_lent(facts, lent, candidates, kept, out);
             return TieBand::NORMALIZED;
         }
-        // A ring that names no prefix form has one key, the session's or
-        // else the client's: it is read here, and the walk is built for the
-        // prefix form alone.
+        // A ring that names no prefix form has one key, the session's or else the client's:
+        // it is read here, and the walk is built for the prefix form alone.
         let mut keys = self.prefix.is_some().then(|| self.keys(facts));
         let first = match &mut keys {
             Some(keys) => keys.next(),

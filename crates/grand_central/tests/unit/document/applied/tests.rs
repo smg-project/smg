@@ -39,7 +39,7 @@ fn an_applied_generation_reads_block_hashes_as_deep_as_its_stages_do() {
     assert_eq!(random.block_hashes_read(Token, 0), 0);
     assert_eq!(random.block_hashes_read(Text, 0), 0);
     assert_eq!(AppliedSpec::unbound().block_hashes_read(Token, 0), 0);
-    assert_eq!(AppliedSpec::unbound().max_block_hashes(), 256);
+    assert_eq!(AppliedSpec::unbound().max_block_hashes(), 4_096);
     // This key spans 256 tokens or 1,024 characters in the request's blocks. A zero block
     // size selects the view's size (16 here). The view caps the number of blocks.
     let mut keyed = preset("prefix_hash");
@@ -49,7 +49,7 @@ fn an_applied_generation_reads_block_hashes_as_deep_as_its_stages_do() {
     assert_eq!(ring.block_hashes_read(Token, 32), 8);
     assert_eq!(ring.block_hashes_read(Text, 0), 64);
     assert_eq!(ring.block_hashes_read(Text, 64), 16);
-    assert_eq!(ring.max_block_hashes(), 256);
+    assert_eq!(ring.max_block_hashes(), 4_096);
     keyed.view.block_size = Some(32);
     keyed.view.max_block_hashes = 24;
     let ring = applied(&keyed);
@@ -65,7 +65,7 @@ fn an_applied_generation_reads_block_hashes_as_deep_as_its_stages_do() {
         assert_eq!(applied.block_hashes_read(Token, 0), 8);
     }
     let mut held = preset("cache_aware");
-    assert_eq!(applied(&held).block_hashes_read(Token, 0), 256);
+    assert_eq!(applied(&held).block_hashes_read(Token, 0), 4_096);
     held.view.max_block_hashes = 128;
     // Read to the cap for a requested hash kind with no depth. Skip kinds no stage requests.
     // The prefix stage needs text hashes for sent prefixes, but not for cache events alone.

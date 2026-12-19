@@ -4,25 +4,26 @@
 //! leader answers with a `Welcome`, and send `Dispatched`, `Completed` and `Released` reports
 //! on it. They raise their term floor from answers and refuse terms below it.
 //!
-//! [`Client`] is the reference client: one ask at a time ([`Client::decide`]), no veto in its
-//! hello; [`blocking::Client`] drives it with no runtime. [`Link`] shares the session and one
-//! decide stream across a host's requests, releases the leases of a decision its caller never
-//! takes, lists the host's standing vetoes in every hello ([`Link::veto`]), and hands pushed
-//! specs to its holder ([`Link::spec_pushes`]) for [`apply_pushes`] to put in force on the
-//! host's own engine.
-//! [`DecisionGuard::asked`](crate::tracking::decision_guard::DecisionGuard::asked) sends a
-//! linked decision's reports on the session current when it reports ([`Link::redial`]). A
-//! watch of the controller's workers ([`Client::watch_workers`], [`Link::watch_workers`]) has
-//! its own stream, so the session and asks proceed while it waits.
+//! - [`Client`] is the reference client: one ask at a time ([`Client::decide`]), no veto in its
+//!   hello. [`blocking::Client`] drives it with no runtime.
+//! - [`Link`] shares the session and one decide stream across a host's requests, releases the
+//!   leases of a decision its caller never takes, lists the host's standing vetoes in every
+//!   hello ([`Link::veto`]), and hands pushed specs to its holder ([`Link::spec_pushes`]) for
+//!   [`apply_pushes`] to put in force on the host's own engine.
+//!   [`DecisionGuard::asked`](crate::tracking::decision_guard::DecisionGuard::asked) sends a
+//!   linked decision's reports on the session current when it reports ([`Link::redial`]).
+//! - A watch of the controller's workers ([`Client::watch_workers`], [`Link::watch_workers`])
+//!   has its own stream, so the session and asks proceed while it waits.
 //!
-//! Neither client makes a credential: [`Client::connect`] dials in the clear, and
-//! [`Client::connect_with`] takes an endpoint with the caller's own TLS. Every call states the
-//! gateway's id in `x-smg-principal`; a stated id is no credential. [`Client`] bounds each
-//! wait for its peer by [`ANSWER_WAIT`], on any endpoint, but a watch's next event
-//! ([`Watch::next`]), which the channel's [`KEEPALIVE`] ends for a silent peer. A [`Link`]
-//! bounds its dial, `Leader` ask and stream opens the same way; an ask waits its caller's
-//! budget ([`Link::ask`]), a report waits for nothing ([`Link::queue_frame`]), and its stream
-//! readers have no bound but the keepalive [`Link::connect`] sets.
+//! Credentials and waits:
+//! - Neither client makes a credential: [`Client::connect`] dials in the clear, and
+//!   [`Client::connect_with`] takes an endpoint with the caller's own TLS. Every call states the
+//!   gateway's id in `x-smg-principal`; a stated id is no credential.
+//! - [`Client`] bounds each wait for its peer by [`ANSWER_WAIT`], on any endpoint, but a watch's
+//!   next event ([`Watch::next`]), which the channel's [`KEEPALIVE`] ends for a silent peer.
+//! - A [`Link`] bounds its dial, `Leader` ask and stream opens the same way; an ask waits its
+//!   caller's budget ([`Link::ask`]), a report waits for nothing ([`Link::queue_frame`]), and its
+//!   stream readers have no bound but the keepalive [`Link::connect`] sets.
 
 use std::{
     future::{poll_fn, Future},
@@ -80,12 +81,11 @@ pub(crate) const MAX_HASHES: usize = MAX_FRAME / HASH;
 /// (`DecideRequest.demands`).
 const DEMANDS_PROTOCOL: u32 = 2;
 
-/// Whether a session welcomed on `protocol` reads a demand its frames
-/// state. It does from [`DEMANDS_PROTOCOL`] to the newest version this
-/// client offers. A controller of an older version reads none. A welcome
-/// on a version the hello did not offer says nothing a client can act
-/// on. So the link and the handle send a demand over neither.
-/// [`Client::decide`] sends the frame its caller wrote.
+/// Whether a session welcomed on `protocol` reads a demand its frames state: from
+/// [`DEMANDS_PROTOCOL`] to the newest version this client offers. An older controller reads none,
+/// and a welcome on a version the hello did not offer says nothing a client can act on, so the
+/// link and the handle send a demand over neither. [`Client::decide`] sends the frame its caller
+/// wrote.
 pub(crate) fn reads_demands(protocol: u32) -> bool {
     (DEMANDS_PROTOCOL..=PROTOCOL_VERSION).contains(&protocol)
 }
@@ -94,14 +94,11 @@ pub(crate) fn reads_demands(protocol: u32) -> bool {
 /// names (`DecideRequest.named_profile`).
 const NAMES_PROTOCOL: u32 = 3;
 
-/// Whether a session welcomed on `protocol` reads the profile a frame's
-/// request names. It does from [`NAMES_PROTOCOL`] to the newest version
-/// this client offers. A controller of an older version reads no such
-/// field: its build takes no document that lets a request name its
-/// profile, and decides each request by its binding's own. So the placing
-/// call states a name over no such session, and the link takes the name
-/// off a frame an older session is about to take. [`Client::decide`] sends
-/// the frame its caller wrote.
+/// Whether a session welcomed on `protocol` reads the profile a frame's request names: from
+/// [`NAMES_PROTOCOL`] to the newest version this client offers. An older controller's build takes
+/// no spec that lets a request name its profile, so it decides each request by its binding's own;
+/// the placing call states no name over such a session, and the link takes the name off a frame
+/// an older session is about to take. [`Client::decide`] sends the frame its caller wrote.
 pub(crate) fn reads_names(protocol: u32) -> bool {
     (NAMES_PROTOCOL..=PROTOCOL_VERSION).contains(&protocol)
 }
@@ -112,13 +109,10 @@ type Stub = GrandCentralClient<InterceptedService<Channel, Principal>>;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    /// The address is no URI an endpoint can be made of.
     #[error("the address is not a URI: {0}")]
     Address(String),
-    /// The gateway id is no value a metadata entry carries.
     #[error("the gateway id is no metadata value: {0:?}")]
     GatewayId(String),
-    /// The dial failed.
     #[error("the connection failed: {0}")]
     Connect(#[source] tonic::transport::Error),
     /// No answer inside the client's bound; `what` names the wait. A time-out the caller set on its
@@ -160,7 +154,7 @@ pub enum Error {
     #[error("a DecideRequest of {0} bytes is over the call's limit of {limit} bytes with no block hash to cut", limit = MAX_FRAME)]
     TooLarge(usize),
     /// An ask's field (by path) is out of range in its call or session's protocol; a linked ask
-    /// is refused unsent ([`Link::ask`], [`DecisionGuard::asked`](crate::tracking::DecisionGuard::asked)).
+    /// is refused unsent ([`Link::ask`], [`crate::tracking::DecisionGuard::asked`]).
     #[error("an ask's {0} is out of its range in this protocol version")]
     OutOfRange(&'static str),
     /// A link's session ended for want of room: in its report queue ([`Link::queue_frame`]), there
@@ -183,7 +177,6 @@ pub enum Error {
     /// a handle that cannot read its decision gives back its leases.
     #[error("the decide stream answered an ask with no answer to it: {0}")]
     NoDecision(String),
-    /// The blocking form could not build its runtime.
     #[error("no runtime for the blocking client: {0}")]
     Runtime(#[source] std::io::Error),
 }
@@ -236,17 +229,15 @@ impl Interceptor for Principal {
 }
 
 /// The gateway's session, open from its welcome until the client is dropped or the controller
-/// ends the stream. Later answers are read by each report, ahead of its queue and while it waits
-/// for room there, and by [`Client::session_end`]. A controller sends its spec behind the welcome
-/// and at each change; left unread, those frames fill the stream's window and the controller
-/// reads no report meanwhile. A count of gateways comes in a frame of its own
-/// (`ControllerFrame.gateways`) only to a session whose hello sets `Hello.reads_counts`, which
-/// this client's does not. A client that reports nothing reads no frame; a [`Link`] reads every
-/// frame as it comes and sets `reads_counts`.
+/// ends the stream. Each report reads the controller's later frames ahead of its queue and while
+/// it waits for room there, as does [`Client::session_end`]: a controller sends its spec behind
+/// the welcome and at each change, and unread frames fill the stream's window, so it reads no
+/// report meanwhile. A client that reports nothing reads no frame. A count of gateways comes in a
+/// frame of its own (`ControllerFrame.gateways`) only to a session whose hello sets
+/// `Hello.reads_counts`, which this client's does not and a [`Link`]'s does.
 #[derive(Debug)]
 struct Session {
-    /// The queue toward the controller. Its drop ends the gateway's side of
-    /// the stream.
+    /// The queue toward the controller. Its drop ends the gateway's side of the stream.
     frames: mpsc::Sender<GatewayFrame>,
     /// The controller's answers. Its drop cancels the stream.
     answers: Streaming<ControllerFrame>,
@@ -258,10 +249,8 @@ struct Session {
 }
 
 impl Session {
-    /// Opens the stream with the hello as its first frame and takes the
-    /// welcome: the call's answer and its first frame must come within
-    /// `wait`. Returns the session, the welcome and its term. The first
-    /// frame takes the floor's check before its kind is read ([`read_under`]).
+    /// Opens the stream with the hello as its first frame and takes the welcome: the call's answer
+    /// and its first frame must come within `wait`. Returns the session, the welcome and its term.
     async fn open(
         stub: &mut Stub,
         gateway_id: &str,
@@ -269,14 +258,12 @@ impl Session {
         wait: Duration,
     ) -> Result<(Self, Welcome, u64), Error> {
         let (frames, queued) = mpsc::channel(SESSION_QUEUE);
-        // This client takes no pushed document and says no veto: its hello
-        // states no generation and lists none.
+        // No pushed spec and no veto: generation 0, an empty list.
         frames
             .send(hello(gateway_id, floor, 0, Vec::new()))
             .await
             .map_err(|_| Error::NoWelcome("the session's queue is closed".to_owned()))?;
-        // This client reads no pushed document: its holder keeps no engine
-        // that would part by the count that the welcome states.
+        // The welcome's gateway count is dropped: no engine here parts by it.
         let (answers, welcome, term, _) =
             Self::welcomed(stub, ReceiverStream::new(queued), floor, wait).await?;
         Ok((
@@ -291,11 +278,10 @@ impl Session {
         ))
     }
 
-    /// Opens a session on a stream whose first frame is its hello. Beside
-    /// the welcome it answers the two words of the welcome's envelope that
-    /// outlast it: its term, and the count of gateways that it states
-    /// (`ControllerFrame.gateways`), `None` where it states none at all,
-    /// as a controller of a build before the field does.
+    /// Opens a session on a stream whose first frame is its hello. Beside the welcome it answers
+    /// the two fields of the welcome's envelope that outlast it: its term, and the count of
+    /// gateways it states (`ControllerFrame.gateways`), `None` where it states none at all, as a
+    /// controller of a build before the field does.
     async fn welcomed(
         stub: &mut Stub,
         frames: impl Stream<Item = GatewayFrame> + Send + 'static,
@@ -324,8 +310,7 @@ impl Session {
     }
 
     /// Queues one frame after the hello, numbered next and stating `floor`, within `wait`. The
-    /// controller's frames are read first and while the frame waits for room ([`ended_by`]):
-    /// unread, they would fill the stream's window and the controller would read no report. A
+    /// controller's frames are read first and while the frame waits for room ([`ended_by`]). A
     /// stream that ended tells its status; once that was read no frame is numbered or queued.
     async fn send(
         &mut self,
@@ -371,11 +356,8 @@ impl Session {
         Err(self.end(floor, wait).await?.into())
     }
 
-    /// The stream's end, awaited within `wait`: the status the controller
-    /// ended it with, an `Ok` one for a clean end. A frame that comes first
-    /// takes the floor's check ([`read_under`]), raises `floor` by its term
-    /// and is read no further. The status is kept once read: the stream
-    /// tells it once, and each later ask reads it again.
+    /// The stream's end, awaited within `wait`: the status the controller ended it with, an `Ok`
+    /// one for a clean end. A frame that comes first is read as [`ended_by`] reads one.
     async fn end(&mut self, floor: &mut u64, wait: Duration) -> Result<Status, Error> {
         if let Some(status) = &self.ended {
             return Ok(status.clone());
@@ -393,10 +375,9 @@ impl Session {
     }
 }
 
-/// The status that `next`, a session's next answer behind its welcome, ends
-/// the stream with: the controller's own, or an `Ok` one for a clean end.
-/// None for a frame: it takes the floor's check ([`read_under`]), raises
-/// `floor` by its term and is read no further.
+/// The status that `next`, a session's next answer behind its welcome, ends the stream with: the
+/// controller's own, or an `Ok` one for a clean end. `None` for a frame: it takes the floor's
+/// check ([`read_under`]), raises `floor` by its term and is read no further.
 fn ended_by(
     floor: &mut u64,
     next: Result<Option<ControllerFrame>, Status>,
@@ -412,9 +393,8 @@ fn ended_by(
     }
 }
 
-/// The floor's check, at the one place every frame the session reads
-/// passes: a frame under a term below `floor` is refused whatever it
-/// carries, as the contract has a gateway reject it.
+/// The floor's check, at the one place every frame the session reads passes: a frame under a term
+/// below `floor` is refused whatever it carries, as the contract has a gateway reject it.
 fn read_under(floor: u64, frame: ControllerFrame) -> Result<ControllerFrame, Error> {
     if frame.term < floor {
         return Err(Error::BelowFloor {
@@ -425,8 +405,6 @@ fn read_under(floor: u64, frame: ControllerFrame) -> Result<ControllerFrame, Err
     Ok(frame)
 }
 
-/// A frame after the hello: numbered `seq`, stating `floor` as its term
-/// floor.
 fn numbered(seq: u64, floor: u64, frame: gateway_frame::Frame) -> GatewayFrame {
     GatewayFrame {
         seq,
@@ -543,7 +521,6 @@ impl Decide {
         })
     }
 
-    /// Opens the decide stream with the caller's request stream.
     async fn opened(
         stub: &mut Stub,
         requests: impl Stream<Item = DecideRequest> + Send + 'static,
@@ -790,25 +767,21 @@ pub struct Client {
 }
 
 impl Client {
-    /// Dials `address`, a URI such as `http://127.0.0.1:30100`, in the
-    /// clear, as the gateway `gateway_id`: [`Client::connect_with`] over a
-    /// plain endpoint.
+    /// Dials `address`, a URI such as `http://127.0.0.1:30100`, in the clear, as the gateway
+    /// `gateway_id`: [`Client::connect_with`] over a plain endpoint.
     pub async fn connect(address: &str, gateway_id: &str) -> Result<Self, Error> {
         let endpoint = kept_alive(plain(address.to_owned())?);
         Self::connect_with(endpoint, gateway_id).await
     }
 
-    /// Dials an endpoint the caller configured (its TLS material and its
-    /// time-outs, or none) as the gateway `gateway_id`, takes its term floor
-    /// from the replica's `Leader` answer and opens the gateway's session.
-    /// An id no metadata entry carries is refused before the dial; a replica
-    /// that does not lead is [`Error::NotLeader`]; a first frame of the
-    /// session below the floor is [`Error::BelowFloor`]. No wait for the
-    /// replica outlasts [`ANSWER_WAIT`]: a dial, a `Leader` ask or a
-    /// welcome that would is [`Error::NoAnswer`]. One that a time-out of
-    /// the endpoint's own ends sooner is the channel's error:
-    /// [`Error::Status`], or [`Error::Connect`] for the dial. The three
-    /// wait one after another, so a connect whole can last three bounds.
+    /// Dials an endpoint the caller configured (its TLS material and time-outs, or none) as the
+    /// gateway `gateway_id`, takes its term floor from the replica's `Leader` answer and opens the
+    /// gateway's session. An id no metadata entry carries is refused before the dial; a replica
+    /// that does not lead is [`Error::NotLeader`]; a first frame of the session below the floor is
+    /// [`Error::BelowFloor`]. No wait for the replica outlasts [`ANSWER_WAIT`]: a dial, a `Leader`
+    /// ask or a welcome that would is [`Error::NoAnswer`]. One that a time-out of the endpoint's
+    /// own ends sooner is the channel's error: [`Error::Status`], or [`Error::Connect`] for the
+    /// dial. The three wait one after another, so a connect whole can last three bounds.
     pub async fn connect_with(endpoint: Endpoint, gateway_id: &str) -> Result<Self, Error> {
         Self::connect_within(endpoint, gateway_id, ANSWER_WAIT).await
     }
@@ -861,11 +834,11 @@ impl Client {
     /// numbered after the last and stating the term floor. The client decides nothing and keeps no
     /// lease: the report is its caller's. The frame is queued within the client's bound and leaves
     /// when the connection sends it; a queue with no room in time is [`Error::NoAnswer`]. The
-    /// controller's frames are read ahead of the queue and while the report waits for room, as
-    /// [`Client::session_end`] reads them: one under a term below the floor is
-    /// [`Error::BelowFloor`], and its report is not queued. Once the session's end was read, by
-    /// [`Client::session_end`] or by a report, each report tells the status it ended with
-    /// ([`Error::Status`], an `Ok` one after a clean end) and queues nothing.
+    /// controller's frames are read ahead of the queue and while the report waits for room: one
+    /// under a term below the floor is [`Error::BelowFloor`], and its report is not queued. Once
+    /// the session's end was read, by [`Client::session_end`] or by a report, each report tells
+    /// the status it ended with ([`Error::Status`], an `Ok` one after a clean end) and queues
+    /// nothing.
     pub async fn dispatched(&mut self, report: Dispatched) -> Result<(), Error> {
         self.report(gateway_frame::Frame::Dispatched(report)).await
     }
@@ -933,15 +906,13 @@ impl Client {
         Ok(answer)
     }
 
-    /// Opens a watch of the controller's workers as `request` asks: a
-    /// snapshot first or the tail after a place, of every model or of the
-    /// ones it names. The stream is the watch's own: it shares the client's
-    /// channel and its stated id, and neither the session nor an ask waits
-    /// for it. An event's term is the one its place was written under, so
-    /// it is not held to the client's floor: a watcher hands the place back
-    /// at its resume, and the controller tells it to start again where the
-    /// place is another history's. An open that outlasts the client's bound
-    /// is [`Error::NoAnswer`]; one the controller refuses tells its status
+    /// Opens a watch of the controller's workers as `request` asks: a snapshot first or the tail
+    /// after a place, of every model or of the ones it names. The stream is the watch's own: it
+    /// shares the client's channel and its stated id, and neither the session nor an ask waits for
+    /// it. An event's term is the one its place was written under, so it is not held to the
+    /// client's floor: a watcher hands the place back at its resume, and the controller tells it
+    /// to start again where the place is another history's. An open that outlasts the client's
+    /// bound is [`Error::NoAnswer`]; one the controller refuses tells its status
     /// ([`Error::Status`]).
     pub async fn watch_workers(&mut self, request: WatchWorkersRequest) -> Result<Watch, Error> {
         Watch::open(&mut self.stub, request, self.wait).await
@@ -991,13 +962,11 @@ pub mod blocking {
         Completed, DecideRequest, Dispatched, LeaderInfo, Released, Welcome,
     };
 
-    /// [`super::Client`] driven to each call's end on a runtime of its own.
-    /// It holds no protocol: every call is the async client's. The runtime
-    /// keeps one thread, which drives the connection between calls: a
-    /// report leaves without waiting for the next call. The runtime is this
-    /// client's alone, so a call must come from a thread that runs no
-    /// runtime. The drop waits for nothing the runtime still runs: a report
-    /// made just before it may never leave.
+    /// [`super::Client`] driven to each call's end on a runtime of its own, which keeps one thread
+    /// to drive the connection between calls: a report leaves without waiting for the next call.
+    /// The runtime is this client's alone, so a call must come from a thread that runs no runtime.
+    /// The drop waits for nothing the runtime still runs: a report made just before it may never
+    /// leave.
     #[derive(Debug)]
     pub struct Client {
         // Declared before the runtime: its drop comes first, on a runtime
@@ -1017,11 +986,9 @@ pub mod blocking {
             Self::driven(super::Client::connect_with(endpoint, gateway_id))
         }
 
-        /// Drives `connect` to its end on a runtime of the client's own. A
-        /// connect that fails drops that runtime, and the drop waits for
-        /// nothing: a dial's name lookup runs on a thread no bound ends,
-        /// and a drop that waited for it would hold the caller past the
-        /// bound.
+        /// Drives `connect` to its end on a runtime of the client's own. A connect that fails drops
+        /// that runtime without waiting ([`Background`]): a dial's name lookup runs on a thread no
+        /// bound ends, and a drop that waited for it would hold the caller past the bound.
         pub(super) fn driven(
             connect: impl Future<Output = Result<super::Client, Error>>,
         ) -> Result<Self, Error> {
@@ -1098,10 +1065,9 @@ pub mod blocking {
         }
     }
 
-    /// The blocking client's runtime: one thread, which drives the
-    /// connection between calls. Its drop shuts the runtime down in the
-    /// background and waits for nothing: a name lookup still running on it
-    /// would hold a drop that waited for as long as the lookup lasts.
+    /// The blocking client's runtime: one thread, which drives the connection between calls. Its
+    /// drop shuts the runtime down in the background and waits for nothing: a name lookup still
+    /// running on it would hold a drop that waited for as long as the lookup lasts.
     #[derive(Debug)]
     pub(super) struct Background(Option<Runtime>);
 

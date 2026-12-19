@@ -689,6 +689,12 @@ fn a_priority_read_from_the_wildcard_is_not_held_to_the_entrys_own_cap() {
     assert_eq!(spec.validate_in(&stating(), &[]).err(), None);
 }
 
+/// A validation skips these checks for the unwritten table, so that table must pass them.
+#[test]
+fn the_unwritten_priority_table_passes_the_checks_a_validation_skips_for_it() {
+    assert_eq!(check_priority(&PrioritySpec::default()), Ok(()));
+}
+
 struct AcmeAlone;
 
 impl Callers for AcmeAlone {

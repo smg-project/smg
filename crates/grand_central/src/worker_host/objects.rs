@@ -1631,6 +1631,7 @@ impl<G: Generation> Objects<G> {
 }
 
 /// Whether two objects judge overload by the same thresholds.
+#[cfg(feature = "controller")]
 fn same_thresholds(one: &Arc<dyn Worker>, other: &Arc<dyn Worker>) -> bool {
     one.metadata().overload == other.metadata().overload
 }
