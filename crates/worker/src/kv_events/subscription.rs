@@ -643,12 +643,12 @@ impl Rounds {
         // The streams are the connection's own calls: one whose wire carries
         // none refuses them as unimplemented, and is read as an engine that
         // serves none.
-        let dp_rank = sub.roster.load().single_dp_rank();
+        // No rank is named: the roster's members come and go while it runs.
         let subscribed = subscribe_with_deadline(
             backend_client.as_ref(),
             start_seq,
             sub.role.kind(),
-            dp_rank,
+            None,
             sub.wake,
             shutdown_rx,
             SUBSCRIBE_DEADLINE,

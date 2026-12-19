@@ -1,4 +1,4 @@
-//! The lifecycle of the workers' KV event subscriptions: one task a worker,
+//! The lifecycle of the workers' KV event subscriptions: one task a slot,
 //! started by an add and ended by a removal, each under the slot lock. What
 //! an events subscription feeds is the host's ([`KvEventHost`]).
 
@@ -7,6 +7,7 @@ use std::sync::{
     Arc, OnceLock, Weak,
 };
 
+use arc_swap::ArcSwap;
 use futures::FutureExt as _;
 use tokio::{
     sync::{oneshot, watch, Mutex},
@@ -104,15 +105,14 @@ pub trait KvEventHost: Send + Sync + 'static {
     fn model_left(&self, _model: &str) {}
 }
 
-/// The lifecycle of the workers' KV event subscriptions: one task a worker,
+/// The lifecycle of the workers' KV event subscriptions: one task a slot,
 /// started by an add and ended by a removal, each under the slot lock. What
 /// an events subscription feeds is the host's.
 pub struct KvEventCollector<H: KvEventHost> {
     host: Arc<H>,
-    /// Per-worker subscription slots: worker_url → the live subscription, or
+    /// The subscription slots by [`Self::slot_key`]: the live subscription, or
     /// the reservation a removal leaves until the old task has cleaned up.
-    /// Beside a live subscription a slot holds its member, the worker object
-    /// the stream was started for.
+    /// A slot holds its members too, the worker objects its stream is for.
     /// One mutex over the map, so a slot is read and replaced on one turn;
     /// tasks hold a `Weak` reference so dropping the collector drops the map
     /// and closes their shutdown channels even if `Drop::try_lock` contends.
@@ -120,7 +120,7 @@ pub struct KvEventCollector<H: KvEventHost> {
     /// Where the load records on the event streams go (`KvEventBatch.load`):
     /// the load monitor, which treats them as polls. Weak: the two are
     /// peers in their host, neither owns the other.
-    load_sink: OnceLock<Weak<dyn PushedLoadSink>>,
+    load_sink: Arc<OnceLock<Weak<dyn PushedLoadSink>>>,
     /// The registry whose object under a URL an add starts a stream for:
     /// `on_worker_added` reads it under the slot lock. Weak like the load
     /// sink, a peer in the host. Unset in a collector built alone (the
@@ -185,6 +185,8 @@ struct Reservation {
     kind: SubscriptionKind,
     /// Shared runtime whose KV subscription flags clear when this slot retires.
     runtime: Option<Weak<WorkerRuntime>>,
+    /// The URL of the worker that carried the stream.
+    worker_url: String,
 }
 
 /// Tracks a single worker's subscription state.
@@ -194,6 +196,11 @@ struct WorkerSubscription {
     handle: JoinHandle<()>,
     model_id: String,
     kind: SubscriptionKind,
+    /// The stream's carrier: it stands while this object is its URL's member.
+    worker_url: String,
+    carrier: Weak<dyn Worker>,
+    /// The workers the stream's records reach. The task holds it.
+    roster: Weak<ArcSwap<EngineRoster>>,
     /// Shared runtime whose KV subscription flags clear when this slot retires.
     runtime: Option<Weak<WorkerRuntime>>,
     /// Signals the subscription task to shut down gracefully. On exit the
@@ -212,15 +219,50 @@ struct WorkerSubscription {
 /// Ids for [`WorkerSubscription`]s, unique within the process.
 static NEXT_SUBSCRIPTION_ID: AtomicU64 = AtomicU64::new(1);
 
+/// What [`KvEventCollector::spawn_slot_task`] reads of the collector.
+struct Start<'a, H: KvEventHost> {
+    slots: &'a Arc<Mutex<Slots<Slot>>>,
+    host: &'a Arc<H>,
+    load_sink: &'a Arc<OnceLock<Weak<dyn PushedLoadSink>>>,
+}
+
+enum Settled {
+    Done,
+    /// The stream taken out of the slot: it is told to stop and awaited.
+    Stop(WorkerSubscription),
+    /// A stream of the slot is ending: the channel closes at its end.
+    Leaving(watch::Receiver<()>),
+}
+
 impl<H: KvEventHost> KvEventCollector<H> {
     /// A collector with no subscription, for the host given.
     pub fn new(host: Arc<H>) -> Self {
         Self {
             host,
             worker_handles: Arc::new(Mutex::new(Slots::default())),
-            load_sink: OnceLock::new(),
+            load_sink: Arc::new(OnceLock::new()),
             worker_registry: OnceLock::new(),
             stopped: AtomicBool::new(false),
+        }
+    }
+
+    fn start(&self) -> Start<'_, H> {
+        Start {
+            slots: &self.worker_handles,
+            host: &self.host,
+            load_sink: &self.load_sink,
+        }
+    }
+
+    /// The slot a worker's stream is filed under: its own, under its URL.
+    /// One stream of an engine's load records carries every rank's, so the
+    /// rank workers that ask for them alone share the slot of the engine's
+    /// address. Its key is no worker's URL: a URL starts with its scheme.
+    fn slot_key(worker: &Arc<dyn Worker>, kind: SubscriptionKind) -> String {
+        let (url, engine) = (worker.url(), worker.base_url());
+        match kind {
+            SubscriptionKind::Loads if url != engine => format!("loads {engine}"),
+            _ => url.to_string(),
         }
     }
 
@@ -277,7 +319,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
     /// old task to end; a caller whose timeout drops this call in that wait
     /// leaves the removal to the old task's own exit path and the URL
     /// without a stream until the next add, the worker's next registration
-    /// or label refresh.
+    /// or label refresh. A stream of load records that an engine's rank
+    /// workers share restarts only for the worker that carries it.
     ///
     /// The add reads the registry it was given (`set_worker_registry`)
     /// under the slot lock on every turn, before it stops a stream for
@@ -303,7 +346,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             return;
         }
 
-        let mut handles = loop {
+        loop {
             let mut handles = self.worker_handles.lock().await;
             // Under the slot lock, on every turn: a stopped collector starts
             // nothing, so no task begins behind the stop that would have
@@ -319,80 +362,96 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 debug!(worker_url = %Endpoint::redacted_str(&url), "no KV event stream for a worker the registry no longer holds");
                 return;
             }
-            // A stream started for another object under this URL, which the
-            // registry has replaced: take it out of the slot on this same turn
-            // of the lock (a removal by URL after the lock could take a stream
-            // a concurrent add started in between; the reservation left here
-            // makes that add wait instead), stop it and await its end outside
-            // the lock, and start one for the object given, on the next turn.
-            // Dropped in that wait, this add leaves the slot to the old task
-            // (the reservation lifts itself) and starts nothing.
-            if matches!(handles.get(&url), Some(Slot::Active(_))) && !handles.holds(&url, worker) {
-                let stale = Self::begin_removal(&mut handles, &self.host, &url);
-                drop(handles);
-                info!(worker_url = %Endpoint::redacted_str(&url), "Restarting KV event subscription for a re-registered worker");
-                if let Some(sub) = stale {
-                    self.finish_removal(&url, sub).await;
-                }
-                continue;
+            let filed = handles.key_of(&url).map(str::to_owned);
+            let again = filed.as_ref().is_some_and(|key| handles.holds(key, worker));
+            let key = filed.clone().filter(|_| again);
+            let key = key.unwrap_or_else(|| Self::slot_key(worker, kind));
+            if again && matches!(handles.get(&key), Some(Slot::Active(_))) {
+                debug!(worker_url = %Endpoint::redacted_str(&url), "KV event subscription already active, skipping");
+                return;
             }
-            let (reserved, mut done) = match handles.get(&url) {
-                Some(Slot::Active(_)) => {
-                    debug!(worker_url = %Endpoint::redacted_str(&url), "KV event subscription already active, skipping");
-                    return;
+            // The member that the registry has replaced leaves on this turn,
+            // and the slot it leaves follows as at its removal.
+            let mut left = None;
+            if let Some(old) = filed.as_ref().filter(|_| !again) {
+                handles.leave(old, &url);
+                if *old != key {
+                    left = Some((old, Self::settle(&mut handles, &self.start(), old)));
                 }
-                Some(Slot::Removing(reservation)) => (reservation.id, reservation.done.clone()),
-                None => break handles,
-            };
-            // The previous subscription for this URL is still leaving the
-            // sink: open it again only once its task has ended.
-            if done.has_changed().is_err() {
-                // The task is gone without lifting its reservation (it was
-                // aborted or panicked past its guard, and no remover lifted
-                // behind it): nothing is left to wait for. The reservation
-                // is lifted here as its task would have lifted it, the gauge
-                // lowered and the host told of the model's last events
-                // subscription, before its successor starts, whose answer
-                // owns the gauge from here.
-                Self::lift_reservation(&mut handles, &self.host, &url, reserved);
-                break handles;
+            }
+            let mut settled = Self::settle(&mut handles, &self.start(), &key);
+            // The object given is filed on a turn that waits for nothing: an
+            // add dropped behind a stream that is still ending files nothing.
+            if !again && matches!(settled, Settled::Done) {
+                handles.join(&key, worker, model_id.clone(), kind);
+                // Ahead of the first record a running stream brings the worker.
+                if self.load_sink.get().and_then(Weak::upgrade).is_some() {
+                    worker.enable_load_timeline();
+                }
+                settled = Self::settle(&mut handles, &self.start(), &key);
             }
             drop(handles);
+            if let Some((old, Settled::Stop(sub))) = left {
+                self.finish_removal(old, sub).await;
+            }
+            if let Settled::Stop(sub) = settled {
+                info!(worker_url = %Endpoint::redacted_str(&url), "Restarting KV event subscription for a re-registered worker");
+                self.finish_removal(&key, sub).await;
+                continue;
+            }
+            // The previous subscription for this URL is still leaving the
+            // sink: open it again only once its task has ended.
+            let Settled::Leaving(mut done) = settled else {
+                return;
+            };
             // Nothing is ever sent on the channel; this returns at its close.
             let _ = done.changed().await;
-        };
+        }
+    }
 
-        handles.join(&url, worker, model_id, kind);
-        Self::spawn_slot_task(
-            &mut handles,
-            &self.worker_handles,
-            &self.host,
-            self.load_sink.get().cloned(),
-            &url,
-        );
+    /// Under the slot lock, behind a change of the slot's members: a free
+    /// slot gets the stream they want. A stream whose carrier is still the
+    /// member under its URL goes on and reaches the members of now. Any
+    /// other is taken out, and its end starts the next.
+    fn settle(handles: &mut Slots<Slot>, start: &Start<'_, H>, key: &str) -> Settled {
+        match handles.get(key) {
+            Some(Slot::Active(sub)) => {
+                let carrier = sub.carrier.upgrade();
+                if !carrier.is_some_and(|carrier| handles.holds(key, &carrier)) {
+                    let taken = Self::begin_removal(handles, start, key);
+                    return taken.map_or(Settled::Done, Settled::Stop);
+                }
+                if let Some(roster) = sub.roster.upgrade() {
+                    roster.store(Arc::new(EngineRoster::from_workers(&handles.workers(key))));
+                }
+            }
+            Some(Slot::Removing(held)) => {
+                if held.done.has_changed().is_ok() {
+                    return Settled::Leaving(held.done.clone());
+                }
+                // Its task is gone: aborted, or panicked past its guard.
+                let id = held.id;
+                Self::lift_reservation(handles, start, key, id);
+            }
+            None => Self::spawn_slot_task(handles, start, key),
+        }
+        Settled::Done
     }
 
     /// Start the stream that the slot under `key` wants ([`Slots::wants`])
     /// and put its task in the slot, which has none, under the slot lock the
     /// caller holds. The arguments are what a subscription's task holds too:
     /// nothing else of the collector is read.
-    fn spawn_slot_task(
-        handles: &mut Slots<Slot>,
-        slots: &Arc<Mutex<Slots<Slot>>>,
-        host: &Arc<H>,
-        load_sink: Option<Weak<dyn PushedLoadSink>>,
-        key: &str,
-    ) {
+    fn spawn_slot_task(handles: &mut Slots<Slot>, start: &Start<'_, H>, key: &str) {
         debug_assert!(handles.get(key).is_none(), "the slot has a task already");
         let Some((kind, worker, model_id)) = handles.wants(key) else {
             return;
         };
         let url = worker.url().to_string();
-        debug_assert_eq!(key, url, "the task finds its slot under its carrier's URL");
         // A loads-only stream feeds nothing of the host's: the host hears of
         // the model with its first events subscription.
         let ticket = match kind {
-            SubscriptionKind::Events => Some(host.enroll(&worker, &model_id)),
+            SubscriptionKind::Events => Some(start.host.enroll(&worker, &model_id)),
             SubscriptionKind::Loads => None,
         };
         // The worker's integrity series exist before its stream does.
@@ -404,7 +463,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         let runtime = runtime.as_ref().map(Arc::downgrade);
 
         let worker_url = url.clone();
-        let host = Arc::clone(host);
+        let host = Arc::clone(start.host);
 
         info!(
             worker_url = %Endpoint::redacted_str(&url),
@@ -417,7 +476,12 @@ impl<H: KvEventHost> KvEventCollector<H> {
         let (done_tx, done) = watch::channel(());
         let id = NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
         let loop_model_id = model_id.clone();
-        let slots = Arc::downgrade(slots);
+        let slots = Arc::downgrade(start.slots);
+        let (sinks, load_sink) = (Arc::clone(start.load_sink), start.load_sink.get().cloned());
+        let slot_key = key.to_string();
+        let roster = EngineRoster::from_workers(&handles.workers(key));
+        let roster = Arc::new(ArcSwap::from_pointee(roster));
+        let (carrier, reached) = (Arc::downgrade(&worker), Arc::downgrade(&roster));
 
         #[expect(
             clippy::disallowed_methods,
@@ -436,12 +500,11 @@ impl<H: KvEventHost> KvEventCollector<H> {
             // JoinError would only be observed at worker removal, leaving the
             // sink silently without this worker's events until then.
             let opener = &host;
-            let task_slots = &slots;
+            let (task_slots, key) = (&slots, &slot_key);
             let mut shutdown_rx = shutdown_rx;
             let result = std::panic::AssertUnwindSafe(async move {
                 let mut next_ticket = ticket;
                 let mut backoff = Backoff::new();
-                let roster = EngineRoster::single_cell(&worker);
                 loop {
                     let feed = match next_ticket.take() {
                         Some(ticket) => match opener.open_stream(ticket, &worker, &loop_model_id) {
@@ -471,7 +534,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     next_ticket = {
                         let handles = slots.lock().await;
                         if !matches!(
-                            handles.get(&worker_url),
+                            handles.get(key),
                             Some(Slot::Active(sub)) if sub.id == id
                         ) {
                             return;
@@ -506,11 +569,16 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 Metrics::record_kv_event_subscription_failure(writer.url(), "panic");
             }
             if let Some(slots) = slots.upgrade() {
-                Self::lift_turn(&slots, &host, &writer, id).await;
+                let start = Start {
+                    slots: &slots,
+                    host: &host,
+                    load_sink: &sinks,
+                };
+                Self::lift_turn(&start, key, id).await;
             }
             // The task's last write is made: the worker may go.
             drop(writer);
-            // Closes `done` last: an add waiting on it finds the slot free.
+            // Closes `done` last: an add waiting on it finds the slot lifted.
             drop(done_tx);
         });
 
@@ -521,6 +589,9 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 handle,
                 model_id,
                 kind,
+                worker_url: url,
+                carrier,
+                roster: reached,
                 runtime,
                 shutdown_tx,
                 done,
@@ -539,42 +610,45 @@ impl<H: KvEventHost> KvEventCollector<H> {
     /// still `Active` and marks it ended: the removal that comes frees the
     /// slot on its first turn, whether or not the task's channel has closed
     /// by then. A slot `stop` took is gone, and a later subscription's is
-    /// left as it is. `worker` is the removed worker itself, which the task
-    /// holds through the write made here (see the task in
+    /// left as it is. The task holds the worker that carried its stream
+    /// through the write made here (see the task in
     /// [`Self::spawn_slot_task`]).
-    async fn lift_turn(slots: &Mutex<Slots<Slot>>, host: &H, worker: &Arc<dyn Worker>, id: u64) {
-        let mut handles = slots.lock().await;
-        match handles.get_mut(worker.url()) {
+    async fn lift_turn(start: &Start<'_, H>, key: &str, id: u64) {
+        let mut handles = start.slots.lock().await;
+        match handles.get_mut(key) {
             Some(Slot::Active(sub)) if sub.id == id => sub.ended = true,
-            _ => Self::lift_reservation(&mut handles, host, worker.url(), id),
+            _ => Self::lift_reservation(&mut handles, start, key, id),
         }
     }
 
-    /// Lift the reservation `id` under `worker_url`, if it still stands
+    /// Lift the reservation `id` under `key`, if it still stands
     /// there: free the slot, lower the worker's gauge, and tell the host
     /// when the model's last events subscription went with it
     /// ([`KvEventHost::model_left`]). The caller holds the slot lock.
+    /// The freed slot gets the stream that its members want now.
     /// Whoever finds the subscription's task ended behind its reservation
     /// calls it: the task at its own end, the remover after its wait (an
     /// aborted task, or one that panicked past its guard, lifted nothing),
     /// and an add that finds the reservation's task gone.
-    fn lift_reservation(handles: &mut Slots<Slot>, host: &H, worker_url: &str, id: u64) {
-        if !matches!(handles.get(worker_url), Some(Slot::Removing(held)) if held.id == id) {
+    fn lift_reservation(handles: &mut Slots<Slot>, start: &Start<'_, H>, key: &str, id: u64) {
+        if !matches!(handles.get(key), Some(Slot::Removing(held)) if held.id == id) {
             return;
         }
         // The slot was read as this reservation just above, under the lock
         // the caller holds: the `else` is never taken.
-        let Some(Slot::Removing(held)) = handles.remove(worker_url) else {
+        let Some(Slot::Removing(held)) = handles.remove(key) else {
             return;
         };
         Self::subscription_gone(
             handles,
-            host,
-            worker_url,
+            start.host,
+            key,
+            &held.worker_url,
             &held.model_id,
             held.kind,
             held.runtime.as_ref(),
         );
+        Self::spawn_slot_task(handles, start, key);
     }
 
     /// A subscription's task has ended and its slot is free: lower the
@@ -584,11 +658,17 @@ impl<H: KvEventHost> KvEventCollector<H> {
     fn subscription_gone(
         handles: &Slots<Slot>,
         host: &H,
+        key: &str,
         worker_url: &str,
         model_id: &str,
         kind: SubscriptionKind,
         runtime: Option<&Weak<WorkerRuntime>>,
     ) {
+        // A shared stream is one of load records alone: it raised neither
+        // the gauge nor a flag, and its carrier's own stream may run by now.
+        if key != worker_url {
+            return;
+        }
         // A backend without KV events is no longer a blind spot once its
         // worker has left: lowered here, under the slot lock and only by
         // whoever freed this subscription's slot, so a re-add of the URL
@@ -636,25 +716,28 @@ impl<H: KvEventHost> KvEventCollector<H> {
     /// and stays, read under the slot lock as the add side reads the
     /// registry; its own removal ends it. The stream of any other object,
     /// the removed one's or an older one's, ends here.
+    /// A stream that the worker shared goes on for the others, and starts
+    /// again under one of them where the worker carried it.
     pub async fn on_worker_removed(&self, worker_url: &str) {
-        let subscription = {
+        let (key, settled) = {
             let mut handles = self.worker_handles.lock().await;
-            if let Some(Slot::Active(_)) = handles.get(worker_url) {
-                if self
-                    .held_under(worker_url)
-                    .is_some_and(|held| handles.holds(worker_url, &held))
-                {
-                    debug!(worker_url = %Endpoint::redacted_str(worker_url), "KV event stream left to the worker the registry holds under the URL");
-                    return;
-                }
+            let Some(key) = handles.key_of(worker_url).map(str::to_owned) else {
+                return;
+            };
+            let held = self.held_under(worker_url);
+            if held.is_some_and(|held| handles.holds(&key, &held)) {
+                debug!(worker_url = %Endpoint::redacted_str(worker_url), "KV event stream left to the worker the registry holds under the URL");
+                return;
             }
-            Self::begin_removal(&mut handles, &self.host, worker_url)
+            handles.leave(&key, worker_url);
+            let settled = Self::settle(&mut handles, &self.start(), &key);
+            (key, settled)
         };
 
-        let Some(sub) = subscription else {
+        let Settled::Stop(sub) = settled else {
             return;
         };
-        self.finish_removal(worker_url, sub).await;
+        self.finish_removal(&key, sub).await;
     }
 
     /// A worker that streams nothing, in place of one that did: the stream
@@ -669,20 +752,23 @@ impl<H: KvEventHost> KvEventCollector<H> {
     /// is left, so an add that follows starts afresh.
     pub async fn on_worker_added_without_stream(&self, worker: &Arc<dyn Worker>) {
         let url = worker.url();
-        let stale = {
+        let (key, settled) = {
             let mut handles = self.worker_handles.lock().await;
             if !self.still_held(worker) {
                 debug!(worker_url = %Endpoint::redacted_str(url), "no KV event stream to end for a worker the registry no longer holds");
                 return;
             }
-            if !matches!(handles.get(url), Some(Slot::Active(_))) || handles.holds(url, worker) {
+            let filed = handles.key_of(url).map(str::to_owned);
+            let Some(key) = filed.filter(|key| !handles.holds(key, worker)) else {
                 return;
-            }
-            Self::begin_removal(&mut handles, &self.host, url)
+            };
+            handles.leave(&key, url);
+            let settled = Self::settle(&mut handles, &self.start(), &key);
+            (key, settled)
         };
-        if let Some(sub) = stale {
+        if let Settled::Stop(sub) = settled {
             info!(worker_url = %Endpoint::redacted_str(url), "Ending the KV event subscription of a replaced worker: its successor streams nothing");
-            self.finish_removal(url, sub).await;
+            self.finish_removal(&key, sub).await;
         }
     }
 
@@ -696,39 +782,40 @@ impl<H: KvEventHost> KvEventCollector<H> {
     /// empty slot or a removal already under way.
     fn begin_removal(
         handles: &mut Slots<Slot>,
-        host: &H,
-        worker_url: &str,
+        start: &Start<'_, H>,
+        key: &str,
     ) -> Option<WorkerSubscription> {
-        match handles.remove(worker_url) {
+        match handles.remove(key) {
             Some(Slot::Active(sub)) => {
-                // The slot's member, the worker of the same URL, goes with its stream.
-                handles.leave(worker_url, worker_url);
                 if sub.ended || sub.done.has_changed().is_err() {
                     Self::subscription_gone(
                         handles,
-                        host,
-                        worker_url,
+                        start.host,
+                        key,
+                        &sub.worker_url,
                         &sub.model_id,
                         sub.kind,
                         sub.runtime.as_ref(),
                     );
+                    Self::spawn_slot_task(handles, start, key);
                     return Some(sub);
                 }
                 handles.insert(
-                    worker_url.to_string(),
+                    key.to_string(),
                     Slot::Removing(Reservation {
                         id: sub.id,
                         done: sub.done.clone(),
                         model_id: sub.model_id.clone(),
                         kind: sub.kind,
                         runtime: sub.runtime.clone(),
+                        worker_url: sub.worker_url.clone(),
                     }),
                 );
                 Some(sub)
             }
             Some(removing @ Slot::Removing(_)) => {
                 // Another removal of the same URL is already under way.
-                handles.insert(worker_url.to_string(), removing);
+                handles.insert(key.to_string(), removing);
                 None
             }
             None => None,
@@ -737,7 +824,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
 
     /// Outside the lock: the taken subscription told to stop and awaited to
     /// its end, then its reservation lifted where it still stands.
-    async fn finish_removal(&self, worker_url: &str, sub: WorkerSubscription) {
+    async fn finish_removal(&self, key: &str, sub: WorkerSubscription) {
+        let worker_url = sub.worker_url.as_str();
         info!(worker_url = %Endpoint::redacted_str(worker_url), "Stopping KV event subscription");
         // Signal graceful shutdown: the task tells the sink the worker left.
         let _ = sub.shutdown_tx.send(());
@@ -766,7 +854,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         // nothing is left to lift: the first turn freed the slot. A
         // successor under the URL owns the gauge from its add on.
         let mut handles = self.worker_handles.lock().await;
-        Self::lift_reservation(&mut handles, &self.host, worker_url, id);
+        Self::lift_reservation(&mut handles, &self.start(), key, id);
     }
 
     /// Stop every subscription, for good. The active tasks are told to stop
@@ -783,14 +871,14 @@ impl<H: KvEventHost> KvEventCollector<H> {
             self.stopped.store(true, Ordering::Relaxed);
             let mut active = Vec::new();
             let mut leaving = Vec::new();
-            for (url, slot) in handles.drain() {
+            for (key, slot) in handles.drain() {
                 match slot {
-                    Slot::Active(sub) => active.push((url, sub)),
+                    Slot::Active(sub) => active.push((sub.worker_url.clone(), sub)),
                     // The task behind a removal under way lifts its own
                     // reservation: the stop waits for its end below.
                     Slot::Removing(reserved) => {
                         leaving.push(reserved.done.clone());
-                        handles.insert(url, Slot::Removing(reserved));
+                        handles.insert(key, Slot::Removing(reserved));
                     }
                 }
             }
@@ -834,7 +922,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
     /// empty slot, `false` while a removal is under way.
     #[cfg(any(test, feature = "test-util"))]
     pub async fn task_ended(&self, worker_url: &str) -> bool {
-        match self.worker_handles.lock().await.get(worker_url) {
+        let handles = self.worker_handles.lock().await;
+        match handles.get(handles.key_of(worker_url).unwrap_or(worker_url)) {
             Some(Slot::Active(sub)) => sub.handle.is_finished(),
             Some(Slot::Removing(_)) => false,
             None => true,
@@ -849,7 +938,9 @@ impl<H: KvEventHost> KvEventCollector<H> {
     pub async fn strand_reservation(&self, worker_url: &str) {
         let taken = {
             let mut handles = self.worker_handles.lock().await;
-            Self::begin_removal(&mut handles, &self.host, worker_url)
+            let key = handles.key_of(worker_url).unwrap_or(worker_url).to_string();
+            handles.leave(&key, worker_url);
+            Self::begin_removal(&mut handles, &self.start(), &key)
         };
         if let Some(sub) = taken {
             sub.handle.abort();
@@ -860,7 +951,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
     /// [`Self::slot_ids`] under a lock the caller holds.
     #[cfg(any(test, feature = "test-util"))]
     fn ids_under(handles: &Slots<Slot>, worker_url: &str) -> (Option<u64>, Option<u64>) {
-        match handles.get(worker_url) {
+        match handles.get(handles.key_of(worker_url).unwrap_or(worker_url)) {
             Some(Slot::Active(sub)) => (Some(sub.id), None),
             Some(Slot::Removing(held)) => (None, Some(held.id)),
             None => (None, None),
@@ -893,6 +984,8 @@ impl<H: KvEventHost> Drop for KvEventCollector<H> {
 
 #[cfg(test)]
 mod tests {
+    mod shared_stream_tests;
+
     use std::time::Duration;
 
     use tracing_test::traced_test;
@@ -1132,6 +1225,7 @@ mod tests {
                 // does it, under a slot lock this test keeps: the task's
                 // cleanup waits at that lock once its loop has returned.
                 let mut handles = collector.worker_handles.lock().await;
+                handles.leave(&url, &url);
                 let Some(Slot::Active(sub)) = handles.remove(&url) else {
                     panic!("an active subscription");
                 };
@@ -1144,6 +1238,7 @@ mod tests {
                         model_id: sub.model_id.clone(),
                         kind: sub.kind,
                         runtime: sub.runtime.clone(),
+                        worker_url: sub.worker_url.clone(),
                     }),
                 );
                 let _ = sub.shutdown_tx.send(());
@@ -1931,13 +2026,18 @@ mod tests {
                 handle,
                 model_id: "m".to_string(),
                 kind: SubscriptionKind::Events,
+                worker_url: url.to_string(),
+                carrier: Arc::downgrade(&worker),
+                roster: Weak::new(),
                 runtime: None,
                 shutdown_tx,
                 done,
                 ended: true,
             }),
         );
-        let taken = KvEventCollector::<RecordingHost>::begin_removal(&mut handles, &host, url);
+        handles.leave(url, url);
+        let start = collector.start();
+        let taken = KvEventCollector::<RecordingHost>::begin_removal(&mut handles, &start, url);
         assert!(taken.is_some(), "the removal takes the subscription out");
         assert!(
             handles.get(url).is_none(),
@@ -1968,7 +2068,8 @@ mod tests {
         // reservation; then the task is gone short of its lift turn.
         let sub = {
             let mut handles = collector.worker_handles.lock().await;
-            KvEventCollector::<RecordingHost>::begin_removal(&mut handles, &host, url)
+            handles.leave(url, url);
+            KvEventCollector::<RecordingHost>::begin_removal(&mut handles, &collector.start(), url)
         }
         .expect("the removal takes the subscription out");
         assert_eq!(collector.slot_ids(url).await, (None, Some(sub.id)));
@@ -2008,16 +2109,18 @@ mod tests {
                     model_id: "m".to_string(),
                     kind: SubscriptionKind::Events,
                     runtime: None,
+                    worker_url: url.to_string(),
                 }),
             );
         }
 
-        KvEventCollector::<RecordingHost>::lift_reservation(&mut handles, &host, urls[0], ids[0]);
+        let start = collector.start();
+        KvEventCollector::<RecordingHost>::lift_reservation(&mut handles, &start, urls[0], ids[0]);
         assert!(
             host.calls().is_empty(),
             "the model keeps a subscription that is still leaving"
         );
-        KvEventCollector::<RecordingHost>::lift_reservation(&mut handles, &host, urls[1], ids[1]);
+        KvEventCollector::<RecordingHost>::lift_reservation(&mut handles, &start, urls[1], ids[1]);
         assert_eq!(host.calls(), ["model_left m"]);
     }
 
@@ -2039,13 +2142,7 @@ mod tests {
         let (later, _) = collector.slot_ids(url).await;
         assert!(later.is_some(), "the later subscription is active");
 
-        KvEventCollector::<RecordingHost>::lift_turn(
-            &collector.worker_handles,
-            &host,
-            &worker,
-            old,
-        )
-        .await;
+        KvEventCollector::<RecordingHost>::lift_turn(&collector.start(), url, old).await;
 
         assert!(
             matches!(
@@ -2077,8 +2174,12 @@ mod tests {
             "another object under the URL is not the member"
         );
 
-        let sub = KvEventCollector::<RecordingHost>::begin_removal(&mut handles, &host, url)
-            .expect("the removal takes the subscription out");
+        handles.leave(url, url);
+        let start = collector.start();
+        let settled = KvEventCollector::<RecordingHost>::settle(&mut handles, &start, url);
+        let Settled::Stop(sub) = settled else {
+            panic!("the removal takes the subscription out");
+        };
         assert!(
             !handles.holds(url, &worker),
             "the member left with its stream"
@@ -2103,13 +2204,7 @@ mod tests {
         let worker = unconnected_grpc_worker_at("grpc://127.0.0.1:33");
         let url = worker.url();
         let start = |handles: &mut Slots<Slot>| {
-            KvEventCollector::<RecordingHost>::spawn_slot_task(
-                handles,
-                &collector.worker_handles,
-                &host,
-                None,
-                url,
-            );
+            KvEventCollector::<RecordingHost>::spawn_slot_task(handles, &collector.start(), url);
         };
         {
             let mut handles = collector.worker_handles.lock().await;
@@ -2147,16 +2242,17 @@ mod tests {
         assert_eq!(collector.slot_ids(url).await, (None, None));
     }
 
-    /// Each rank worker of a data-parallel engine has a slot and a stream of
-    /// its own, whatever the stream is for: an engine of four ranks gets four
-    /// subscribe calls.
+    /// The rank workers of a data-parallel engine that ask for its load
+    /// records share one slot and one stream: an engine of four ranks gets
+    /// one subscribe call. An events subscription is still each rank
+    /// worker's own: four slots and four calls.
     #[tokio::test(start_paused = true)]
-    async fn a_data_parallel_engine_gets_a_stream_for_each_rank_worker() {
+    async fn a_data_parallel_engine_gets_one_stream_of_load_records() {
         use crate::test_support::{Script, ScriptedEngine};
 
-        for (kind, address) in [
-            (SubscriptionKind::Loads, "grpc://127.0.0.1:34"),
-            (SubscriptionKind::Events, "grpc://127.0.0.1:35"),
+        for (kind, address, streams) in [
+            (SubscriptionKind::Loads, "grpc://127.0.0.1:34", 1),
+            (SubscriptionKind::Events, "grpc://127.0.0.1:35", 4),
         ] {
             let engine = ScriptedEngine::new(Script::Open);
             let collector = new_collector();
@@ -2166,29 +2262,28 @@ mod tests {
             for worker in &ranks {
                 collector.on_worker_added(worker, kind).await;
             }
-            tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(4))
+            tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(streams))
                 .await
-                .expect("every rank's task subscribes");
+                .expect("every stream's task subscribes");
             // The streams stay open: no task subscribes a second time. The wait
             // is past any reconnect delay, and costs no time on a paused clock.
             tokio::time::sleep(Duration::from_secs(10)).await;
             assert_eq!(
                 engine.calls().len(),
-                4,
-                "{kind:?}: one stream for each rank worker"
+                streams,
+                "{kind:?}: subscribe calls for the engine's four ranks"
             );
+            let mut ids = std::collections::HashSet::new();
             for worker in &ranks {
                 let (active, removing) = collector.slot_ids(worker.url()).await;
-                assert!(
-                    active.is_some(),
-                    "{kind:?}: each rank has a slot of its own"
-                );
+                ids.insert(active.expect("each rank reads the stream of its slot"));
                 assert_eq!(removing, None);
                 assert!(
                     !collector.task_ended(worker.url()).await,
                     "{kind:?}: each rank's task still runs"
                 );
             }
+            assert_eq!(ids.len(), streams, "{kind:?}: slots of the four ranks");
             collector.stop().await;
         }
     }
@@ -2285,6 +2380,7 @@ mod tests {
                 model_id: "m".to_string(),
                 kind: SubscriptionKind::Loads,
                 runtime: None,
+                worker_url: "grpc://127.0.0.1:19".to_string(),
             }),
         );
 

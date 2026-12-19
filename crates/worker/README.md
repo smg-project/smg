@@ -323,7 +323,9 @@ the engines' KV caches, one that runs the worker workflows.
 The KV event collector keeps one task a worker (`KvEventCollector`). A host
 adds a worker with the `SubscriptionKind` it wants and removes it. The
 collector starts the task, restarts it when the worker is registered again
-under its address, and ends it.
+under its address, and ends it. The rank workers of a data-parallel engine
+that ask for its load records alone (`SubscriptionKind::Loads`) share one
+task and one stream: the engine's stream carries every rank's record.
 
 The collector is built over a `KvEventHost`, which says what an events
 subscription feeds: `enroll` when the subscription is added, `open` when its
