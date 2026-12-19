@@ -1365,7 +1365,9 @@ impl InProcess {
         let document = self.in_force();
         self.follow_hosts(&document, now);
         if let Some(admitted) = document.spec.engine().admitted() {
-            admitted.swept(&self.clock, now);
+            if admitted.swept(&self.clock, now) {
+                self.held.upkeep.fetch_add(1, Relaxed);
+            }
         }
     }
 

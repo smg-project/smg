@@ -1,18 +1,28 @@
-//! A pick's move and a send's judgment against the reads and the restate that run inside them.
+//! A pick's move and a send's judgment against the reads and the restate that run inside them,
+//! and a membership change against a worker's read that panics inside it.
 
 use std::{
     cell::{Cell, RefCell},
+    panic::{catch_unwind, AssertUnwindSafe},
     rc::Rc,
-    sync::{atomic::Ordering::SeqCst, Arc},
+    sync::{atomic::Ordering::SeqCst, Arc, Weak},
+    thread,
     time::{Duration, Instant},
 };
 
+use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot, test_support::ready_worker};
+
 use super::{
-    between, load_limit, look, room, DispatchCredit, Key, LoadLimitRule, Part, Room, SentSettings,
-    BETWEEN, FIRST, QUEUED,
+    between, load_limit, look, measure, room, worker_id, Admitted, DecisionClock, DispatchCredit,
+    Key, LoadLimitRule, LoadLimits, Part, Room, SentSettings, WorkerId, BETWEEN, COUNT_ONLY, FIRST,
+    MAX_AGE, QUEUED,
 };
 use crate::{
-    engine::framework::admission::{over_bit, CROSSED},
+    engine::{
+        framework::admission::{over_bit, CROSSED},
+        records::WorkerVerdict,
+        view::Role,
+    },
     stages::cost_terms::CostTerm,
 };
 
@@ -20,6 +30,10 @@ thread_local! {
     /// What a case runs inside a worker's judgment by the test of the bound, between its read
     /// of what a restate stated and its read of the worker's tally.
     static AT_THE_CROSSING: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+    /// Once before reading `Worker::runtime_state()` during admission membership changes.
+    static AT_THE_RUNTIME_STATE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    /// Once before reading `Worker::url()` during admission membership changes.
+    static AT_THE_URL: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
 /// Runs the step once, where one is set: `Since::crossed` calls it under the test gate.
@@ -27,6 +41,41 @@ pub(crate) fn run_the_crossing_step() {
     if let Some(mut step) = AT_THE_CROSSING.with(RefCell::take) {
         step();
     }
+}
+
+/// Runs the step once, where one is set: `Worker::runtime_state()` resolution calls it under test.
+pub(crate) fn run_the_runtime_state_step() {
+    if let Some(step) = AT_THE_RUNTIME_STATE.with(RefCell::take) {
+        step();
+    }
+}
+
+/// Runs the step once, where one is set: `Worker::url()` resolution calls it under test.
+pub(crate) fn run_the_url_step() {
+    if let Some(step) = AT_THE_URL.with(RefCell::take) {
+        step();
+    }
+}
+
+fn at_the_runtime_state(step: impl FnOnce() + 'static) {
+    AT_THE_RUNTIME_STATE.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+}
+
+fn at_the_url(step: impl FnOnce() + 'static) {
+    AT_THE_URL.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+}
+
+fn assert_injected_panic(result: thread::Result<()>, expected: &str) {
+    let payload = result.expect_err("injected hook must unwind");
+    let message = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+    assert_eq!(
+        message,
+        Some(expected),
+        "catch_unwind must catch the injected panic rather than a setup assertion"
+    );
 }
 
 /// One worker under `rules`, its list asked, leaked for a step that reads it.
@@ -238,4 +287,433 @@ fn a_release_inside_a_restate_leaves_the_worker_to_the_restates_judgment() {
             "{sent} sent against the reopen mark of 5"
         );
     }
+}
+
+/// Two load limits, each under a model of its own: `sized` reads a worker's live count and
+/// sizes tickets, `plain` counts sends.
+struct TwoLimits {
+    admitted: Admitted,
+    sized: Arc<LoadLimits>,
+    plain: Arc<LoadLimits>,
+    clock: DecisionClock,
+    now: Instant,
+}
+
+fn two_limits() -> TwoLimits {
+    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let mut admitted = Admitted::new(2, max_age);
+    let in_flight = load_limit(&[(CostTerm::InFlight, 1.0)], 1.0, None);
+    let sizing = measure::sizing(COUNT_ONLY);
+    admitted.admit("in-flight", (i32::MIN, -1), vec![in_flight], sizing, [0]);
+    let sends = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+    admitted.admit("plain", (i32::MIN, -1), vec![sends], COUNT_ONLY, [1]);
+    TwoLimits {
+        sized: admitted.load_limits(0, "model-a").expect("model-a"),
+        plain: admitted.load_limits(1, "model-b").expect("model-b"),
+        admitted,
+        clock: DecisionClock::new(),
+        now: Instant::now(),
+    }
+}
+
+/// How many workers of `limits` have room in the first pool, at the highest level.
+fn with_room(limits: &LoadLimits) -> i32 {
+    limits.pools[0].free[0].load(SeqCst)
+}
+
+impl TwoLimits {
+    /// Asks a list of `worker` alone under `limits`, as `id`: its members stand while the
+    /// caller keeps the list.
+    fn staffed(
+        &self,
+        limits: &Arc<LoadLimits>,
+        id: WorkerId,
+        worker: &Arc<dyn Worker>,
+    ) -> Arc<[Arc<dyn Worker>]> {
+        let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(worker)]);
+        let loads = LoadSnapshot::from_loads_for_test(Default::default());
+        let asked = (&list, &[id][..], None);
+        let (admitted, clock) = (&self.admitted, &self.clock);
+        admitted.staffed(limits, 0, asked, Some(&loads), clock, self.now);
+        list
+    }
+
+    /// [`Self::staffed`] with a step set that panics with `injected` inside it, caught as the
+    /// engine catches a decision's panic.
+    fn staffed_unwinds(
+        &self,
+        limits: &Arc<LoadLimits>,
+        id: WorkerId,
+        worker: &Arc<dyn Worker>,
+        injected: &str,
+    ) {
+        let staffed = || drop(self.staffed(limits, id, worker));
+        assert_injected_panic(catch_unwind(AssertUnwindSafe(staffed)), injected);
+    }
+}
+
+#[test]
+fn join_runtime_state_panic_leaves_no_orphaned_size_on() {
+    let two = two_limits();
+    let worker = ready_worker("http://worker-join-unwind:8000", "model-a");
+    let id = worker_id(&*worker);
+    let _plain = two.staffed(&two.plain, id, &worker);
+    let plain = two.admitted.member_of(&two.plain, 0, (id, 0));
+    let plain = plain.expect("the plain member");
+
+    at_the_runtime_state(|| panic!("runtime_state in join"));
+    two.staffed_unwinds(&two.sized, id, &worker, "runtime_state in join");
+    let sizing = two.sized.pools[0].sizing.as_deref().expect("a sized pool");
+    assert!(
+        sizing.lock().is_empty(),
+        "panicking join must not leave an orphaned size_on entry"
+    );
+    assert_eq!(plain.memberships((id, 0)), 1);
+    assert!(two.plain.open());
+}
+
+#[test]
+fn stand_as_runtime_state_panic_keeps_registration_and_memberships() {
+    let two = two_limits();
+    let url = "http://worker-unwind:8000";
+    let old = ready_worker(url, "model-a");
+    let id = worker_id(&*old);
+    let key = (id, 0);
+    let _sized = two.staffed(&two.sized, id, &old);
+    let _plain = two.staffed(&two.plain, id, &old);
+    let sized = two.admitted.member_of(&two.sized, 0, key);
+    let sized = sized.expect("the sized member");
+    let plain = two.admitted.member_of(&two.plain, 0, key);
+    let plain = plain.expect("the plain member");
+    assert_eq!((with_room(&two.sized), with_room(&two.plain)), (1, 1));
+
+    // The sized member reads the live count, so the stand itself reads the new worker's state.
+    let new = ready_worker(url, "model-a");
+    at_the_runtime_state(|| panic!("runtime_state in stand_as"));
+    two.staffed_unwinds(&two.sized, id, &new, "runtime_state in stand_as");
+    {
+        let kept = two.admitted.kept.lock();
+        let held = kept.workers.get(&key).expect("held survives");
+        assert!(
+            held.holds(&old),
+            "stand_as panic must keep old registration"
+        );
+        assert_eq!(held.of.len(), 2, "all memberships must stay attached");
+        assert!(Arc::ptr_eq(&held.of[0].since, &sized));
+        assert!(Arc::ptr_eq(&held.of[1].since, &plain));
+    }
+    assert_eq!(sized.memberships(key), 2);
+    assert_eq!(plain.memberships(key), 2);
+    let sizing = two.sized.pools[0].sizing.as_deref().expect("a sized pool");
+    let stands = sizing.lock().get(&key).and_then(Weak::upgrade);
+    assert!(
+        stands.is_some_and(|load| Arc::ptr_eq(&load, &sized.load)),
+        "size_on must still point to old registration's load"
+    );
+    assert_eq!(
+        (with_room(&two.sized), with_room(&two.plain)),
+        (1, 1),
+        "the room counts must stand as they were"
+    );
+    assert!(two.sized.open() && two.plain.open());
+}
+
+#[test]
+fn stand_as_then_join_runtime_state_panic_keeps_registration() {
+    let two = two_limits();
+    let url = "http://worker-unwind-2:8000";
+    let old = ready_worker(url, "model-a");
+    let id = worker_id(&*old);
+    let key = (id, 0);
+    let _plain = two.staffed(&two.plain, id, &old);
+    let plain = two.admitted.member_of(&two.plain, 0, key);
+    let plain = plain.expect("the plain member");
+
+    // No member reads the live count yet: the join behind the stand is the first that does.
+    let new = ready_worker(url, "model-a");
+    at_the_runtime_state(|| panic!("runtime_state before stand_as and join"));
+    two.staffed_unwinds(
+        &two.sized,
+        id,
+        &new,
+        "runtime_state before stand_as and join",
+    );
+    {
+        let kept = two.admitted.kept.lock();
+        let held = kept.workers.get(&key).expect("held survives");
+        assert!(
+            held.holds(&old),
+            "old worker registration must remain intact"
+        );
+        assert_eq!(held.of.len(), 1);
+        assert!(Arc::ptr_eq(&held.of[0].since, &plain));
+    }
+    assert_eq!(plain.memberships(key), 1);
+    assert!(two.plain.open());
+}
+
+#[test]
+fn stand_as_and_the_join_behind_it_read_the_runtime_state_once() {
+    let two = two_limits();
+    let url = "http://worker-one-read:8000";
+    let old = ready_worker(url, "model-a");
+    let id = worker_id(&*old);
+    let _plain = two.staffed(&two.plain, id, &old);
+
+    // A second read would run behind the stand's changes, where a panic leaves them half made.
+    let new = ready_worker(url, "model-a");
+    let reads = Rc::new(Cell::new(0));
+    let (first, second) = (Rc::clone(&reads), Rc::clone(&reads));
+    at_the_runtime_state(move || {
+        first.set(1);
+        at_the_runtime_state(move || second.set(2));
+    });
+    let _sized = two.staffed(&two.sized, id, &new);
+    assert_eq!(
+        reads.get(),
+        1,
+        "the join behind the stand takes the state the stand read"
+    );
+    assert!(
+        two.plain.open() && two.sized.open(),
+        "the pass counts the replacement, and both pools stand open"
+    );
+}
+
+#[test]
+fn stand_as_skipped_runtime_resolution_does_not_mask_join() {
+    let two = two_limits();
+    let url = "http://worker-stand-as-none:8000";
+    let w1 = ready_worker(url, "model-a");
+    let id = worker_id(&*w1);
+    let key = (id, 0);
+    let _plain = two.staffed(&two.plain, id, &w1);
+
+    let w2 = ready_worker(url, "model-a");
+    assert!(w2.runtime_state().is_some(), "ready_worker has a runtime");
+    let mut kept = two.admitted.kept.lock();
+    let held = kept.workers.get_mut(&key).expect("worker held");
+    let resolved = held.stand_as(&w2, key, None, false);
+    assert!(
+        resolved.is_none(),
+        "stand_as must return None when runtime resolution was skipped"
+    );
+    held.join(&two.sized, 0, key, None, resolved.as_ref());
+    let member = held
+        .of
+        .iter()
+        .find(|m| m.pool == 0 && Arc::ptr_eq(&m.load_limits, &two.sized))
+        .expect("in-flight member joined");
+    assert!(
+        !member.unobservable,
+        "join must resolve runtime_state when stand_as skipped it"
+    );
+    assert!(
+        !two.sized.needs_unobservable_recheck(),
+        "worker with a runtime must register an observer instead of unobservable"
+    );
+}
+
+#[test]
+fn sweep_retires_leaving_members_before_a_rebind_can_panic() {
+    let two = two_limits();
+    let url = "http://worker-sweep-unwind:8000";
+    let first = ready_worker(url, "model-a");
+    let id = worker_id(&*first);
+    let key = (id, 0);
+    // The first registration's list stands throughout: the sweep rebinds the key to it.
+    let _standing = two.staffed(&two.sized, id, &first);
+    let second = ready_worker(url, "model-a");
+    let dropped = (
+        two.staffed(&two.sized, id, &second),
+        two.staffed(&two.plain, id, &second),
+    );
+    let stays = two.admitted.member_of(&two.sized, 0, key);
+    let stays = stays.expect("the sized member");
+    let leaves = two.admitted.member_of(&two.plain, 0, key);
+    let leaves = leaves.expect("the plain member");
+    assert!(two.plain.open());
+    drop(dropped);
+
+    at_the_runtime_state(|| panic!("runtime_state in the sweep's rebind"));
+    let later = two.now + Duration::from_secs(1);
+    let swept = || two.admitted.swept(&two.clock, later);
+    let swept = catch_unwind(AssertUnwindSafe(swept));
+    assert_eq!(
+        leaves.memberships(key),
+        0,
+        "leaving membership must be retired even when stand_as panics"
+    );
+    assert_ne!(stays.memberships(key), 0);
+    assert!(
+        !two.plain.open(),
+        "the pool whose last member left must close"
+    );
+    let faulted = swept.expect("a restoration's panic must not end the sweep");
+    assert!(faulted, "the sweep must say that a restoration faulted");
+    assert!(
+        !two.admitted.swept(&two.clock, later),
+        "the next sweep meets no panic"
+    );
+    let kept = two.admitted.kept.lock();
+    let held = kept.workers.get(&key).expect("held survives");
+    assert!(
+        held.holds(&first),
+        "the next sweep restores the registration"
+    );
+}
+
+#[test]
+fn restore_read_panic_ends_no_join_of_another_list() {
+    let two = two_limits();
+    let url = "http://worker-restore-unwind:8000";
+    let first = ready_worker(url, "model-a");
+    let id = worker_id(&*first);
+    let key = (id, 0);
+    // The first registration's list stands throughout: each whole pass restores the key to it.
+    let _standing = two.staffed(&two.sized, id, &first);
+    let second = ready_worker(url, "model-a");
+    drop(two.staffed(&two.sized, id, &second));
+
+    let other = ready_worker("http://worker-restore-other:8000", "model-a");
+    let other_id = worker_id(&*other);
+    at_the_runtime_state(|| panic!("runtime_state in a join's restoration"));
+    let joined = || two.staffed(&two.plain, other_id, &other);
+    let joined = catch_unwind(AssertUnwindSafe(joined));
+    let _joined = joined.expect("a restoration's panic must not end the join of another list");
+    assert_eq!(with_room(&two.plain), 1, "the pass counts the joiner");
+    assert!(two.plain.open());
+    assert_eq!(with_room(&two.sized), 1, "the key's member still counts");
+    let kept = two.admitted.kept.lock();
+    let held = kept.workers.get(&key).expect("held survives");
+    assert!(held.holds(&second), "the key keeps its registration");
+}
+
+#[test]
+fn read_panic_in_rebind_keeps_live_membership_and_url_index() {
+    let two = two_limits();
+    let (old_url, new_url) = ("http://worker-url-old:8000", "http://worker-url-new:8000");
+    let old = ready_worker(old_url, "model-a");
+    let id = worker_id(&*old);
+    let key = (id, 0);
+    let _sized = two.staffed(&two.sized, id, &old);
+    let member = two.admitted.member_of(&two.sized, 0, key);
+    let member = member.expect("the live member");
+    let overloaded = || {
+        let verdicts = two.admitted.verdicts(&two.sized, None);
+        verdicts.overloaded(Role::Single, key)
+    };
+    assert_eq!(overloaded(), Some(false));
+
+    let new = ready_worker(new_url, "model-a");
+    for read in ["the first url", "the second url", "runtime_state"] {
+        match read {
+            "the first url" => at_the_url(move || panic!("{read}")),
+            "the second url" => at_the_url(move || at_the_url(move || panic!("{read}"))),
+            _ => at_the_runtime_state(move || panic!("{read}")),
+        }
+        two.staffed_unwinds(&two.sized, id, &new, read);
+        {
+            let kept = two.admitted.kept.lock();
+            assert!(
+                kept.by_url.contains_key(old_url),
+                "{read}: the old URL must stay indexed"
+            );
+            assert!(
+                !kept.by_url.contains_key(new_url),
+                "{read}: the new URL must not be indexed"
+            );
+            let held = kept.workers.get(&key).expect("held survives");
+            assert!(held.holds(&old), "{read}: the old registration must stay");
+        }
+        assert_eq!(
+            member.memberships(key),
+            1,
+            "{read}: the live registration must not retire"
+        );
+        assert_eq!(
+            overloaded(),
+            Some(false),
+            "{read}: the published verdict must stay"
+        );
+    }
+}
+
+#[test]
+fn read_panic_in_vacant_staffed_leaves_no_registration() {
+    let two = two_limits();
+    let url = "http://worker-url-vacant:8000";
+    let worker = ready_worker(url, "model-a");
+    let id = worker_id(&*worker);
+    for read in ["url", "runtime_state"] {
+        if read == "url" {
+            at_the_url(move || panic!("{read}"));
+        } else {
+            at_the_runtime_state(move || panic!("{read}"));
+        }
+        two.staffed_unwinds(&two.sized, id, &worker, read);
+        let kept = two.admitted.kept.lock();
+        assert!(
+            !kept.workers.contains_key(&(id, 0)),
+            "{read}: no registration may stand without a membership"
+        );
+        assert!(
+            !kept.by_url.contains_key(url),
+            "{read}: no URL may be indexed for it"
+        );
+        let sizing = two.sized.pools[0].sizing.as_deref().expect("a sized pool");
+        assert!(
+            sizing.lock().is_empty(),
+            "{read}: no orphaned size_on entry"
+        );
+    }
+}
+
+/// Reads the latch of `limits` inside the next restate, as an arrival beside the pass reads it.
+fn latch_inside_the_next_restate(limits: &Arc<LoadLimits>) -> Rc<Cell<Option<bool>>> {
+    let read = Rc::new(Cell::new(None));
+    let (inside, limits) = (Rc::clone(&read), Arc::clone(limits));
+    look::at_the_look(move || inside.set(Some(limits.open())));
+    read
+}
+
+#[test]
+fn rebind_closes_no_latch_before_the_pass_counts_the_replacement() {
+    let two = two_limits();
+    let url = "http://worker-rebind-latch:8000";
+    let old = ready_worker(url, "model-a");
+    let id = worker_id(&*old);
+    let _old = two.staffed(&two.plain, id, &old);
+    assert!(two.plain.open());
+
+    // An arrival that read the latch closed here would wait, and no wake follows the pass.
+    let new = ready_worker(url, "model-a");
+    let read = latch_inside_the_next_restate(&two.plain);
+    let _new = two.staffed(&two.plain, id, &new);
+    assert_eq!(
+        read.get(),
+        Some(true),
+        "the latch must stand open inside the replacement's first restate"
+    );
+    assert!(two.plain.open());
+}
+
+#[test]
+fn leave_and_join_in_one_pass_close_no_latch_between_them() {
+    let two = two_limits();
+    let leaves = ready_worker("http://worker-leaves:8000", "model-a");
+    let left = two.staffed(&two.plain, worker_id(&*leaves), &leaves);
+    assert!(two.plain.open());
+    drop(left);
+
+    let joins = ready_worker("http://worker-joins:8000", "model-a");
+    let read = latch_inside_the_next_restate(&two.plain);
+    let _joined = two.staffed(&two.plain, worker_id(&*joins), &joins);
+    assert_eq!(
+        read.get(),
+        Some(true),
+        "the latch must stand open inside the joiner's first restate"
+    );
+    assert!(two.plain.open());
 }
