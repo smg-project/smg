@@ -1,5 +1,5 @@
 //! A session pin is found through the pool's index of places in O(1), at any pool size and across
-//! list generations. With duplicate worker ids the index is empty and a scan finds the pin.
+//! list generations, narrowed pools and a pair's sides.
 
 use super::*;
 
