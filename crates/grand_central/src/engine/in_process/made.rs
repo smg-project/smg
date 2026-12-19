@@ -135,7 +135,7 @@ pub(super) struct Made<'r, 'a> {
     /// The decode a pair's request names where the decision counts it behind its picked prefill
     /// ([`Call::named_decode`]); stated as [`Constraints::target_worker`]. `None` otherwise.
     pub(super) named_decode: Option<u32>,
-    /// Present when building a remote controller ask so `Welcome.hashing` applies immediately.
+    /// Present when building a remote controller ask so the sizes it told apply immediately.
     #[cfg(feature = "follower")]
     pub(super) asking: Option<&'r Link>,
 }

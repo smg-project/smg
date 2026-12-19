@@ -84,7 +84,8 @@ pub(super) struct Shared {
     // 0 until one states a count, and 1 where no controller is to state one. Written under
     // the state's lock (`Self::count`).
     gateways: watch::Sender<u32>,
-    // Per-model token block sizes told by the latest `Welcome.hashing`, shared with `Affinity`.
+    // Per-model token block sizes as the controller told them last, in a `Welcome.hashing` or a
+    // `HashingPush` behind it, shared with `Affinity`.
     hashing: Arc<ToldBlockSizes>,
     // Whether the host turned the saying of its breaker vetoes on
     // (`Link::say_breaker_vetoes`). It is never turned off.
@@ -1158,6 +1159,13 @@ impl Shared {
             // one it replaced is freed outside the lock.
             Some(controller_frame::Frame::Spec(push)) => {
                 let before = self.spec.send_replace(Some(Arc::new(push)));
+                drop(state);
+                drop(before);
+            }
+            // The sizes take the place of the ones the welcome or an earlier such frame told,
+            // whole. The map they replace is freed outside the lock.
+            Some(controller_frame::Frame::Hashing(push)) => {
+                let before = self.hashing.set(hashing_of(&push.models));
                 drop(state);
                 drop(before);
             }

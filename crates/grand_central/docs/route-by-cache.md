@@ -323,8 +323,8 @@ Under a `tree` index, that service keeps its own tree of the prompts it sent, on
 It bounds each tree at `max_size` divided by the spec's `block_size`, counted in blocks.
 A prompt shorter than one block is not recorded there.
 
-A gateway there hears no cache event, so when `view.block_size` is unset it hashes a prompt's token ids by `Welcome.hashing`, or by 16 tokens when omitted.
-An explicit `view.block_size` wins; set it when a model's block size is learned or changes after connect.
+A gateway there hears no cache event: with `view.block_size` unset it hashes a prompt's token ids by the size the service told it last, else by 16 tokens.
+The service tells each model's size at the gateway's connect and again when the size moves, and an explicit `view.block_size` wins.
 With another size no block of a prompt matches the service's index of cache events, for any stage.
 When `view.block_size` is set explicitly, the service's leader writes one warning for each model whose recorded block size differs, with both sizes.
 

@@ -24,9 +24,10 @@ use crate::{
         client::{numbered, tests::sized, GrandCentralClient, Principal, MAX_FRAME},
         proto::{
             busy, controller_frame, decide_answer, decision, released, Completed, ControllerFrame,
-            Credit, DecideAnswer, EncodeItems, GatewayFrame, GatewayVeto, Header, HelloPage,
-            Identity, Lease, LeaseAssertion, ModelHashing, NotLeader, Phase as FramePhase,
-            Principal as Echoed, Queue, Released, RequestFacts, Side, SpecAck, Target,
+            Credit, DecideAnswer, EncodeItems, GatewayFrame, GatewayVeto, HashingPush, Header,
+            HelloPage, Identity, Lease, LeaseAssertion, ModelHashing, NotLeader,
+            Phase as FramePhase, Principal as Echoed, Queue, Released, RequestFacts, Side, SpecAck,
+            Target,
         },
         protocol::frame_ranges::VETOES_MAX,
     },
@@ -1656,4 +1657,41 @@ async fn a_link_bears_the_key_of_the_subject_its_welcome_echoes() {
     assert_eq!(link.gateway(), Some(own));
     drop(peer.redial_as(1, None));
     assert_eq!(link.gateway(), None, "a welcome that echoes no principal");
+}
+
+/// A `HashingPush` takes the place of the sizes its session's welcome told, whole: a model it
+/// lists reads its new size, a model it omits reads none, and an empty push leaves no size. A
+/// push its reader held across its session's end tells the next session nothing.
+#[tokio::test]
+async fn a_hashing_push_takes_the_place_of_the_block_sizes_its_welcome_told() {
+    let of = |model: &str, block_size| ModelHashing {
+        model: model.to_owned(),
+        block_size,
+        ..ModelHashing::default()
+    };
+    let pushed = |models| ControllerFrame {
+        term: WELCOME_TERM,
+        frame: Some(controller_frame::Frame::Hashing(HashingPush { models })),
+        ..ControllerFrame::default()
+    };
+    let mut peer = Peer::hashing(1, vec![of("kept", 256), of("gone", 16)]);
+    let link = peer.link.clone();
+    let told = |model| link.hashing_block_size(model);
+    assert_eq!((told("kept"), told("gone")), (Some(256), Some(16)));
+    let first = link.shared.state().session;
+
+    link.shared
+        .read_session(first, pushed(vec![of("kept", 64), of("new", 32)]));
+    assert_eq!(
+        (told("kept"), told("gone"), told("new")),
+        (Some(64), None, Some(32))
+    );
+    link.shared.read_session(first, pushed(Vec::new()));
+    assert_eq!((told("kept"), told("new")), (None, None));
+
+    drop(peer.redial(1));
+    link.shared
+        .read_session(first, pushed(vec![of("kept", 64)]));
+    assert_eq!(told("kept"), None);
+    assert!(link.stands());
 }

@@ -2725,7 +2725,7 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 9, 11, 12 and 13 are 
     It also refuses a profile that reads a ring on that binding.
 
     A frame that hashes text matches no block of that index.
-    With `view.block_size` unset, a gateway hashes by `Welcome.hashing`, or 16 tokens when omitted; an explicit `view.block_size` wins.
+    With `view.block_size` unset, a gateway hashes by the size its controller told last, or 16 tokens where it told none; an explicit `view.block_size` wins.
     Where a model's workers publish another size, no block of a frame matches the controller's index.
     Under an explicit `view.block_size`, the leader warns once per model whose recorded size differs, with both sizes.
     A request that its gateway decides by itself is matched by its whole prompt, and can take another binding there than at its controller.

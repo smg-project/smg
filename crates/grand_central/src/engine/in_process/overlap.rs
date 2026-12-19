@@ -398,11 +398,12 @@ pub trait CacheIndexes: Send + Sync {
     }
 }
 
-/// Per-model token block sizes told by a controller's `Welcome.hashing`.
+/// Per-model token block sizes as a controller told them, in a `Welcome.hashing` or a
+/// `HashingPush` behind it.
 #[cfg(feature = "follower")]
 pub(crate) type ModelBlockSizes = FxHashMap<Box<str>, u32>;
 
-/// Lock-free cache of `Welcome.hashing`, shared by a `Link` and `Affinity`.
+/// Lock-free cache of the sizes a controller told last, shared by a `Link` and `Affinity`.
 #[cfg(feature = "follower")]
 #[derive(Debug, Default)]
 pub(crate) struct ToldBlockSizes {
@@ -438,7 +439,7 @@ impl ToldBlockSizes {
 #[derive(Default)]
 pub struct Affinity {
     indexes: OnceLock<Arc<dyn CacheIndexes>>,
-    /// Controller `Welcome.hashing` cell shared with the active link.
+    /// The cell of the block sizes a controller told, shared with the active link.
     #[cfg(feature = "follower")]
     told: ArcSwapOption<ToldBlockSizes>,
     /// Whether [`Self::told`] holds an attached link cell.
@@ -481,7 +482,7 @@ impl Affinity {
         drop(self.indexes.set(indexes));
     }
 
-    /// Shares a controller link's `Welcome.hashing` cell with this engine.
+    /// Shares a controller link's cell of told block sizes with this engine.
     #[cfg(feature = "follower")]
     pub(crate) fn set_told_block_sizes(&self, told: Arc<ToldBlockSizes>) {
         self.told.store(Some(told));
@@ -500,7 +501,7 @@ impl Affinity {
         self.indexes.get()?.block_size(model)
     }
 
-    /// The size of one cache block of `model` in tokens, as `Welcome.hashing` or the host's
+    /// The size of one cache block of `model` in tokens, as a controller told it or the host's
     /// indexes know it. `None` where neither knows one, and the spec's size is used.
     pub fn block_size(&self, model: &str) -> Option<u32> {
         #[cfg(feature = "follower")]

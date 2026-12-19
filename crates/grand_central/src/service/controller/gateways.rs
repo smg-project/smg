@@ -208,6 +208,9 @@ pub(crate) struct Gateways {
     /// Counts sweep passes that found the count changed. Sessions whose gateway reads counts
     /// wait on it ([`Self::counts`]); no other session is woken.
     passes: watch::Sender<u64>,
+    /// The tables' count of block-size changes ([`KvTables::block_sizes_epoch`]) as the sweep's
+    /// last pass read it. The same sessions wait on it ([`Self::resized`]).
+    resized: watch::Sender<u32>,
 }
 
 #[derive(Default)]
@@ -488,6 +491,7 @@ impl Gateways {
             said: Mutex::default(),
             stated: AtomicU32::new(0),
             passes: watch::Sender::new(0),
+            resized: watch::Sender::new(0),
         }
     }
 
@@ -530,6 +534,14 @@ impl Gateways {
     /// instead would wake every such session at each `Hello` of a wave of gateways.
     pub(crate) fn counts(&self) -> watch::Receiver<u64> {
         self.passes.subscribe()
+    }
+
+    /// A receiver of the sweep passes that found a block size of record moved ([`Self::sweep`]),
+    /// each with the tables' count of such moves. A session whose gateway reads its frames waits
+    /// on it and tells the sizes anew where it stated them under another count: one frame per
+    /// session per pass, however many sizes moved.
+    pub(crate) fn resized(&self) -> watch::Receiver<u32> {
+        self.resized.subscribe()
     }
 
     /// The count the table states at `now` ([`Self::stated`]).
@@ -741,7 +753,8 @@ impl Gateways {
     ///
     /// The pass also warns, once a model, where the standing document
     /// counts a prompt's blocks by another size than the model's block
-    /// size of record ([`Self::unlike_block_sizes`]).
+    /// size of record ([`Self::unlike_block_sizes`]). Where a size of record moved since the
+    /// last pass, the sessions that tell the sizes are notified once ([`Self::resized`]).
     pub(crate) fn sweep(&self, now: Instant) -> usize {
         let mut table = self.table.lock();
         if !self.observe(&mut table, self.fence.leader_term(now), now) {
@@ -780,6 +793,11 @@ impl Gateways {
         // The block sizes are read and said with the table's lock let go:
         // no `Hello` waits for the read or for a line.
         drop(table);
+        if let Some(sizes) = self.sizes.as_ref() {
+            let moves = sizes.block_sizes_epoch();
+            self.resized
+                .send_if_modified(|last| std::mem::replace(last, moves) != moves);
+        }
         for (model, spec, recorded) in self.unlike_block_sizes() {
             warn!(
                 %model,

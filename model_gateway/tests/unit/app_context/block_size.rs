@@ -1,5 +1,5 @@
-//! Remote gateway block-size resolution from `Welcome.hashing` and explicit
-//! `view.block_size` precedence.
+//! Remote gateway block-size resolution from `Welcome.hashing`, the sizes its controller
+//! pushes behind it, and explicit `view.block_size` precedence.
 
 use mock_worker::{
     config::{Config as MockConfig, SchedulerWire},
@@ -304,6 +304,103 @@ async fn an_explicit_view_block_size_wins_over_welcome_hashing() {
         // Explicit view.block_size (64) hashes at 64 tokens, missing the 256-token index.
         assert_eq!(admission_count(admin, "cold").await, 1);
         assert_eq!(admission_count(admin, "warm").await, 0);
+
+        stop.send(()).expect("stop controller");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("controller stops clean");
+}
+
+/// A remote gateway follows a model's block size on the session whose `Welcome` told it: it
+/// drops the size once its controller forgets it, and hashes by the size the controller learns
+/// next. A gateway that kept the welcome's 256 would hash the second prompt as no block.
+#[tokio::test]
+async fn a_remote_gateway_follows_a_block_size_its_controller_forgets_and_learns_anew() {
+    const FIRST: u32 = 256;
+    const NEXT: u32 = 64;
+
+    let spec = cache_match_spec(None);
+    let (controller, [address, admin], _file) = controller_limiting(&spec).await;
+    let mut readiness = controller.readiness();
+    let (store, holder, tables) = (
+        controller.store(),
+        controller.workers(),
+        controller.kv_tables(),
+    );
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (first_url, _stop_first) = streaming_engine(FIRST).await;
+        let first = tell_streaming(&store, &holder, &first_url);
+        let first_prompt: Vec<u32> = (1..=2 * FIRST).collect();
+        seed_blocks(&first_url, &first_prompt).await;
+        until("controller learns 256-token blocks", || {
+            tables.block_size(MODEL) == Some(FIRST)
+        })
+        .await;
+
+        let (app, _router) = gateway_under_the_limit(address, &first_url).await;
+        let told = |size: u32| {
+            let welcome = link(&app).welcome();
+            welcome.hashing.len() == 1 && welcome.hashing[0].block_size == size
+        };
+        assert!(told(FIRST), "the welcome tells the learned 256");
+        let engine = app.policy_registry.engine().expect("engine");
+        assert_eq!(engine.affinity().block_size(MODEL), Some(FIRST));
+
+        // The model's one worker leaves the controller, and its size of record with it.
+        let revision = holder.read_row(first).expect("the row stands").revision;
+        holder
+            .remove(&store, first, revision)
+            .expect("the controller takes the row out");
+        until("controller forgets the model's block size", || {
+            tables.block_size(MODEL).is_none()
+        })
+        .await;
+        until(
+            "the gateway to drop the block size its controller forgot",
+            || engine.affinity().block_size(MODEL).is_none(),
+        )
+        .await;
+
+        let (next_url, _stop_next) = streaming_engine(NEXT).await;
+        let next = tell_streaming(&store, &holder, &next_url);
+        let prompt: Vec<u32> = (1..=2 * NEXT).collect();
+        seed_blocks(&next_url, &prompt).await;
+        until("controller learns and indexes 64-token blocks", || {
+            tables.block_size(MODEL) == Some(NEXT) && tables.indexed_blocks(next, 0) >= 2
+        })
+        .await;
+        until(
+            "the gateway to hash by the block size its controller learned",
+            || engine.affinity().block_size(MODEL) == Some(NEXT),
+        )
+        .await;
+        assert!(told(FIRST), "no later welcome told the sizes");
+
+        until("the gateway to follow the worker that came", || {
+            let workers = app.worker_registry.get_all();
+            workers.len() == 1 && workers[0].url() == next_url && workers[0].is_healthy()
+        })
+        .await;
+        let under = app.policy_registry.controller().expect("under controller");
+        let workers: Arc<[Arc<dyn Worker>]> = app.worker_registry.get_all().into();
+        let cell = ListCell::default();
+        let mut req = PlaceRequest::of(MODEL, WorkerLists::Single(LentList::of(&workers, &cell)));
+        req.prompt.tokens = Some(&prompt);
+        req.request_id = Some("req-pushed-64");
+        let asked = engine
+            .place_asked(&under.link, &under.objects, &req, Duration::from_secs(5))
+            .await;
+        let _placed = asked.place(&req).expect("placed by controller");
+
+        // Hashed at 64 tokens, both blocks of the prompt match the second engine's.
+        assert_eq!(admission_count(admin, "warm").await, 1);
+        assert_eq!(admission_count(admin, "cold").await, 0);
 
         stop.send(()).expect("stop controller");
     };

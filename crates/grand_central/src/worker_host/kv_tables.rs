@@ -762,7 +762,7 @@ impl KvTables {
 
     /// Monotonic counter bumped whenever `block_sizes` is updated or cleared.
     #[inline]
-    pub(super) fn block_sizes_epoch(&self) -> u32 {
+    pub(crate) fn block_sizes_epoch(&self) -> u32 {
         self.block_sizes_epoch.load(Ordering::Acquire)
     }
 
