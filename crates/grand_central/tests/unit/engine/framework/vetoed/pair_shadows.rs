@@ -139,21 +139,16 @@ fn both_shadows_and_a_later_decode_use_the_promoted_pairs_refusal() {
     }
 }
 
-/// The shadow of a decode asked again reads the partners its call read
-/// by the word that call left in the scratch, never by its pick. Where
-/// every partner is doubted the call reads them all, and the rule's
-/// liveness tier draws among equals: a draw that lands on a first
-/// partner says nothing of the partners read. A twin of the live
-/// profile names the live decode under every seed, behind a pair's
-/// first decision that was made among first partners and left its own
-/// word in the same scratch.
+/// A decode shadow asked again reads the partners its call read (by the word the call left in the
+/// scratch, never by its pick), though a liveness-tier draw among equals landed on a first partner.
+/// A twin of the live profile names the live decode under every seed.
 #[test]
 fn a_later_decode_shadow_reads_every_partner_its_call_read_past_a_doubt() {
     let engine = pair_engine(false);
     let prefills = [classed(free(0, 0), 2), classed(free(1, 0), 1)];
     let open = [classed(free(0, 0), 2), classed(free(1, 0), 1)];
-    // Two first partners of the held prefill and one partner that is
-    // none, equally loaded and all doubted.
+    // Two first partners of the held prefill and one partner that is none, equally loaded, all
+    // doubted.
     let decodes = [
         classed(doubted(0, 0), 1),
         classed(doubted(1, 0), 1),
@@ -185,15 +180,9 @@ fn a_later_decode_shadow_reads_every_partner_its_call_read_past_a_doubt() {
     assert!((1..16).contains(&among_first), "{among_first} of 16");
 }
 
-/// A pair's decode shadow is put to its binding's rule as its live side
-/// is, at the pair's first decision and where the decode is asked
-/// again. Beside a decode the rule steered among partners over their
-/// thresholds, the twin names that decode and the veto the rule lifted
-/// for it. Where the decode is asked again past a doubt, the twin
-/// follows it there too. A first decision's pair past a doubt is the
-/// default's, and the twin follows the default: it names that decode
-/// and the liveness veto. Beside a pair no rule placed the twin names
-/// the live decode, and no veto.
+/// A decode shadow is put to its binding's rule as its live side is, at a pair's first decision and
+/// where the decode is asked again: beside a decode the rule steered, the twin names it and the
+/// veto the rule lifted; beside a pair no rule placed, the live decode and no veto.
 #[test]
 fn a_pairs_decode_shadow_is_put_to_its_bindings_rule() {
     let (engine, prefills) = (pair_engine(false), [classed(free(0, 0), 1)]);
@@ -210,8 +199,8 @@ fn a_pairs_decode_shadow_is_put_to_its_bindings_rule() {
             PairSide::Decode,
             &mut Scratch::new(),
         );
-        // What a twin said beside `live`: its first decode and the veto
-        // its trace names. A twin that speaks names the live decode.
+        // What a twin said beside `live`: its first decode and the veto its trace names. A twin
+        // that speaks names the live decode.
         let beside = |live: &Decision, twin: Option<Decision>| {
             twin.map(|twin| {
                 assert_eq!(order(&twin)[0], pair_of(live).1);
@@ -248,13 +237,10 @@ fn a_pairs_decode_shadow_is_put_to_its_bindings_rule() {
     assert_eq!(shadows([doubted, doubted]), (doubt, doubt));
 }
 
-/// The binding's word stands for a decode's shadow as for its live
-/// side. A live decode side that reads no overload veto takes a busy
-/// partner by its own stages. Its twin reads the veto, which leaves
-/// the live prefill's partners nobody. Under a binding that steers
-/// the rule takes the partner with the fewest requests for the twin,
-/// and under one that sheds the twin is shed as saturated: at the
-/// pair's first decision and where the decode is asked again.
+/// A twin reads the overload veto the live decode side does not, which leaves the live prefill's
+/// partners nobody: under a steering binding the rule takes the partner with the fewest requests,
+/// under a shedding one the twin is shed as saturated, at a first decision and where the decode is
+/// asked again.
 #[test]
 fn a_pairs_decode_shadow_reads_its_bindings_word() {
     let prefills = [classed(free(0, 0), 1)];
@@ -303,11 +289,9 @@ fn a_pairs_decode_shadow_reads_its_bindings_word() {
     }
 }
 
-/// At a pair's first decision the decode's shadow is put to both tiers
-/// of its binding's rule. A live decode side that reads no health stage
-/// takes a doubted partner by its own stages. Its twin's filters doubt
-/// every partner of the live prefill, and the rule's liveness tier
-/// steers the twin to the partner that holds the fewest requests.
+/// At a pair's first decision the decode's shadow is put to both tiers of its binding's rule: the
+/// live side, reading no health stage, takes a doubted partner, while the twin's filters doubt
+/// every partner and the liveness tier steers it to the partner holding the fewest requests.
 #[test]
 fn a_first_decisions_decode_shadow_is_steered_past_a_doubt() {
     let prefills = [classed(free(0, 0), 1)];
@@ -344,19 +328,10 @@ fn a_first_decisions_decode_shadow_is_steered_past_a_doubt() {
     assert_eq!(taken, (1, LiftedVeto::Liveness));
 }
 
-/// Beside a pair the default made a twin follows the default as its
-/// live side does. It agrees on both sides, in each tier: its prefill
-/// is the prefill of the least pair, and its decode that prefill's
-/// usable partner of the fewest requests.
-///
-/// Beside a pair whose decode side alone the rule steered, both shadows
-/// speak as well. The prefill's live side was put to no rule, and the
-/// decode's shadow is put to its live side's. One scratch serves the
-/// pairs, the default's first.
-///
-/// Under a binding that sheds the default lifts the liveness veto
-/// alone, and never onto a worker over its thresholds. Each twin keeps
-/// to the binding's word as its live side does.
+/// A twin follows the pair's default as its live side does, on both sides and in each tier, and
+/// speaks beside a pair whose decode side alone the rule steered (one scratch serves both pairs,
+/// the default's first); under a binding that sheds the default lifts the liveness veto alone,
+/// never onto a worker over its thresholds.
 #[test]
 fn a_twin_follows_the_pairs_default_on_both_sides() {
     let (engine, scratch) = (pair_engine(false), &mut Scratch::new());
@@ -401,7 +376,6 @@ fn a_twin_follows_the_pairs_default_on_both_sides() {
         let pair = said(&engine, refused, open);
         assert_eq!(pair, ((1, 1), tier, [Some(1), Some(1)]));
     }
-    // The rule's pair: every decode is over, and the prefill side open.
     let busy = [over(0, 2), over(1, 0)];
     let (pair, tier, twins) = said(&engine, [free(0, 0), free(1, 0)], busy);
     assert_eq!((pair.1, tier), (1, LiftedVeto::Overload));
@@ -411,27 +385,22 @@ fn a_twin_follows_the_pairs_default_on_both_sides() {
         let pair = said(&engine, prefills, decodes);
         assert_eq!(pair, ((1, 1), LiftedVeto::Overload, [Some(1), Some(1)]));
     }
-    // A binding that sheds: every prefill is doubted. On each side the
-    // worker over its thresholds holds the fewest requests, and neither
-    // the default nor a twin takes it.
+    // Every prefill is doubted; the worker over its thresholds holds the fewest requests on each
+    // side, and neither the default nor a twin takes it.
     let sheds = pair_engine(true);
     let doubts = [doubted_over(0, 0), doubted(1, 1)];
     let pair = said(&sheds, doubts, [over(0, 0), free(1, 5)]);
     assert_eq!(pair, ((1, 1), LiftedVeto::Liveness, [Some(1), Some(1)]));
 }
 
-/// The prefill's shadow leaves what the decode's shadow reads. Beside a
-/// pair the profiles made, a prefill's shadow that sheds asks the
-/// pair's default, which writes both buffers and their marks. The
-/// decode's shadow behind it on the same scratch still takes its ruled
-/// run over the live prefill's partners. It names the live decode, the
-/// busier one here. The default's own step would take the decode that
-/// holds the fewest requests.
+/// A prefill's shadow that sheds and asks the pair's default (which writes both buffers and their
+/// marks) leaves what the decode's shadow reads: that shadow still takes its ruled run over the
+/// live prefill's partners and names the live decode, not the default's fewest-requests one.
 #[test]
 fn a_decodes_shadow_takes_its_ruled_run_behind_a_prefills_that_asked_the_default() {
     let (req, pool, cx) = (facts(1), PoolFacts::default(), Constraints::default());
-    // The live prefill profile weighs and keeps its busy holder by the
-    // lift. Its shadow does not weigh: it is shed, and asks the default.
+    // The live prefill profile keeps its busy holder by the lift; its shadow does not weigh, is
+    // shed, and asks the default.
     let weighs = |weighs| {
         Some(Holds {
             holder: 0,
@@ -481,24 +450,21 @@ fn a_decodes_shadow_takes_its_ruled_run_behind_a_prefills_that_asked_the_default
     }
 }
 
-/// Among first partners a prefill's shadow that sheds over the prefills
-/// its live side was shown goes the live decision's way with its own
-/// profile. One of those prefills that stands but for its admission
-/// limit keeps the request under the limit's stage, and the shed names
-/// the prefill side. Else the shadow runs over every open class and
-/// takes its own pick there. Where that run sheds too it takes the
-/// default's prefill, by load. A default's prefill at its admission
-/// limit is the limit's shed, in place of the run's own refusal.
+/// Among first partners a prefill's shadow that sheds over the prefills its live side was shown
+/// goes the live decision's way: a prefill that stands but for its admission limit keeps the
+/// request under the limit's stage, naming the prefill side; else the shadow runs over every open
+/// class and takes its own pick there, and where that sheds too takes the default's prefill by
+/// load. A default's prefill at its admission limit is the limit's shed, in place of the run's own
+/// refusal.
 ///
-/// The default asked for the shadow reads every open class, as the live
-/// default does. A prefill of another open class that stands but for
-/// its limit makes it answer nothing, and the run's own refusal stands.
+/// The default asked for the shadow reads every open class, as the live default does: a prefill of
+/// another open class that stands but for its limit makes it answer nothing, and the run's own
+/// refusal stands.
 #[test]
 fn a_prefills_shadow_shed_among_first_partners_goes_the_live_decisions_way() {
     let (req, pool, cx) = (facts(1), PoolFacts::default(), Constraints::default());
-    // The live prefill profile reads the health stage alone, so it
-    // takes the prefill with a first partner open whatever its load
-    // and its limit. Its shadow reads the vetoes and the limit.
+    // The live prefill profile reads the health stage alone, so it takes the prefill with a first
+    // partner open whatever its load and limit; its shadow reads the vetoes and the limit.
     let healthy = || -> Vec<Box<dyn Filter>> { vec![Box::new(Healthy)] };
     let mut limited = vetoes();
     limited.push(Box::new(HasCapacity));
@@ -529,13 +495,13 @@ fn a_prefills_shadow_shed_among_first_partners_goes_the_live_decisions_way() {
         );
         shadow.expect("the prefill's shadow")
     };
-    // The prefill shown is at its limit and nothing else refuses it: the
-    // request waits on the limit, beside a prefill with room.
+    // The prefill shown is at its limit and nothing else refuses it: the request waits on the
+    // limit, beside a prefill with room.
     let waits = shadow_beside([room(free(0, 0), 2), classed(free(1, 0), 1)], open);
     let limit = (ShedReason::NoEndpoints, "has-capacity");
     assert_eq!(sided(&waits), (limit, Some(PairSide::Prefill)));
-    // The prefill shown is over its thresholds: the shadow's profile
-    // runs over every open class and takes the free prefill itself.
+    // Over its thresholds: the shadow's profile runs over every open class and takes the free
+    // prefill.
     let own = shadow_beside([room(free(0, 0), 2), room(over(1, 0), 1)], open);
     assert_eq!((order(&own)[0], own.trace().lifted), (0, LiftedVeto::None));
     // Every prefill is over: that run sheds too, and the shadow takes
@@ -650,12 +616,10 @@ fn a_prefill_shadows_decline_passes_through_among_first_partners() {
     }
 }
 
-/// A prefill's shadow asks the pair's default only under a live decode
-/// profile whose hard filters each read a row alone and hold no scope.
-/// The default asks those filters behind the decision they stood in,
-/// where another filter may answer otherwise. Under such a filter the
-/// side says none, and the filter is asked as often as with no shadow.
-/// A soft filter is not asked by the default, and stops none.
+/// A prefill's shadow asks the pair's default only under a live decode profile whose hard filters
+/// each read a row alone and hold no scope, since the default asks them behind the decision they
+/// stood in; otherwise the side says none and the filter is asked as often as with no shadow. A
+/// soft filter is not asked by the default.
 #[test]
 fn a_prefills_shadow_says_none_where_its_default_would_ask_a_decode_filter_again() {
     /// Keeps every row and counts the rows it was asked about. `rows` is
@@ -689,9 +653,8 @@ fn a_prefills_shadow_says_none_where_its_default_would_ask_a_decode_filter_again
     }
 
     let (req, pool, cx) = (facts(1), PoolFacts::default(), Constraints::default());
-    // Every prefill is over its thresholds. The live prefill profile reads
-    // the health stage alone and takes one. Its shadow reads the vetoes:
-    // it sheds, and the default takes the prefill of the least pair.
+    // Every prefill is over its thresholds; the live prefill profile (health stage alone) takes
+    // one, its shadow (vetoes) sheds, and the default takes the prefill of the least pair.
     let prefills = [over(0, 1), over(1, 5)].map(|worker| classed(worker, 1));
     let decodes = [free(0, 0), free(1, 0)].map(|worker| classed(worker, 1));
     let pools = PairPools {
@@ -699,8 +662,6 @@ fn a_prefills_shadow_says_none_where_its_default_would_ask_a_decode_filter_again
         decodes: &decodes,
         ..PairPools::default()
     };
-    // What the shadow answers under the filter, and whether its run asked
-    // the filter again.
     let shadow_under = |rows: bool, soft: bool, scoped: bool| {
         let scope = scoped.then(|| Arc::new(Scope::default()));
         let asked = Arc::new(AtomicUsize::new(0));
@@ -736,25 +697,16 @@ fn a_prefills_shadow_says_none_where_its_default_would_ask_a_decode_filter_again
         (taken, again)
     };
     let default = Some((0, LiftedVeto::Overload));
-    // A hard filter that reads a row alone and holds no scope: the
-    // default asks it.
     assert_eq!(shadow_under(true, false, false), (default, true));
-    // One that does not say it reads a row alone.
     assert_eq!(shadow_under(false, false, false), (None, false));
-    // One that reads a row alone and holds a scope.
     assert_eq!(shadow_under(true, false, true), (None, false));
-    // A soft filter is not asked by the default, whatever it says.
     assert_eq!(shadow_under(false, true, true), (default, false));
 }
 
-/// A prefill's shadow that panics inside the pair's default leaves the
-/// scratch as the pair's decision left it: the classes it was shown and
-/// the mark on the prefill's buffer. A host catches each side's shadow
-/// by itself, so the decode's shadow runs on that scratch behind the
-/// panic. It answers as it does where no prefill's shadow ran, by its
-/// ruled run among the live prefill's first partners. Left with the
-/// default's mark, it would take the default's second step, and the
-/// decode that holds the fewest requests.
+/// A prefill's shadow that panics inside the pair's default leaves the scratch as the pair's
+/// decision left it (the classes shown, the mark on the prefill's buffer). A host catches each
+/// side's shadow by itself, so the decode's shadow behind the panic answers as with no prefill
+/// shadow, by its ruled run among first partners, not by the default's second step.
 #[test]
 fn a_prefills_shadow_that_panics_in_the_default_leaves_the_scratch_as_it_found_it() {
     use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -773,12 +725,10 @@ fn a_prefills_shadow_that_panics_in_the_default_leaves_the_scratch_as_it_found_i
     }
 
     let (req, pool, cx) = (facts(1), PoolFacts::default(), Constraints::default());
-    // The live prefill profile reads no health stage and takes a doubted
-    // prefill. Its shadow lists the health stage ahead of the stage that
-    // panics. The health stage refuses every prefill in the shadow's own
-    // runs and in the default's overload pass, which leaves its mark. The
-    // default's liveness pass reads the prefills with no doubt, and asks
-    // the stage that panics.
+    // The live prefill profile reads no health stage and takes a doubted prefill. Its shadow lists
+    // the health stage ahead of the panicking stage: the health stage refuses every prefill in the
+    // shadow's runs and in the default's overload pass, which leaves its mark; the default's
+    // liveness pass reads the prefills with no doubt and asks the panicking stage.
     let loaded: Vec<Box<dyn Filter>> = vec![Box::new(NotOverloaded)];
     let shadow: Vec<Box<dyn Filter>> = vec![Box::new(Healthy), Box::new(Unwinds)];
     let engine = pair_engine_shadowed(false, [loaded, vetoes(), shadow], [None, None]);
@@ -791,8 +741,6 @@ fn a_prefills_shadow_that_panics_in_the_default_leaves_the_scratch_as_it_found_i
         let classes = (scratch.classes.clone(), scratch.firsts.clone());
         (classes, scratch.single.lifted)
     };
-    // What the decode's shadow says beside the pair, behind a prefill's
-    // shadow that panicked or with none.
     let decode_said = |scratch: &mut Scratch, panics: bool| {
         let live = engine.decide_pair(&req, &pool, pools, &cx, &cx, scratch);
         assert_eq!(pair_of(&live), (1, 1));
@@ -841,15 +789,11 @@ fn a_prefills_shadow_that_panics_in_the_default_leaves_the_scratch_as_it_found_i
     assert_eq!(decode_said(&mut Scratch::new(), true), alone);
 }
 
-/// Beside a pair the default made, a decode's shadow sheds where its own
-/// hard filters keep no partner of the live prefill in the pass that
-/// paired. The shed is a decode side's with no partner: it stands under
-/// `partners`, and names the decode side and no lifted veto.
-///
-/// Under a binding that sheds, the default lifts the liveness veto
-/// alone. The live decode profile reads the health stage alone, and
-/// keeps a decode over its thresholds there. Its twin reads the overload
-/// veto too, and keeps none.
+/// Beside a pair the default made, a decode's shadow sheds where its own hard filters keep no
+/// partner of the live prefill in the pass that paired, under `partners`, naming the decode side
+/// and no lifted veto. Under a binding that sheds the default lifts the liveness veto alone: the
+/// live decode profile (health stage alone) keeps a decode over its thresholds, its twin (overload
+/// veto too) keeps none.
 #[test]
 fn a_decodes_shadow_with_no_partner_beside_the_default_sheds_under_partners() {
     let (req, pool, cx) = (facts(1), PoolFacts::default(), Constraints::default());
@@ -1002,15 +946,10 @@ fn floor() -> u32 {
     u32::try_from(SHADOW_FLOOR.as_micros()).expect("a floor in microseconds")
 }
 
-/// A side's shadow profile that shows its rows to a plugin runs under a
-/// scope of its own: one over its side's whole list, opened once a run and
-/// closed behind it, under what the request has left less the floor. Each
-/// side is held to its own frames. A budget that holds the prefill's frame
-/// alone asks the prefill's shadow, and the decode's says none ahead of
-/// its run, beside the pair and where the decode is asked again: no scope
-/// opens for it. A twin names its live side's row. Such a side is asked
-/// by its own word: the run of a side that holds no scope says none for
-/// it, so its profile is never run shut.
+/// A side's shadow that shows its rows to a plugin runs under a scope of its own, over its side's
+/// whole list, opened once a run and closed behind it, under what the request has left less the
+/// floor. Each side is held to its own frames: a side whose budget does not hold them says none,
+/// and a side that holds no scope says none for it, so its profile is never run shut.
 #[test]
 fn a_sides_shadow_that_shows_its_rows_runs_under_its_own_scope_where_its_frames_are_left() {
     let scopes = Scopes::default();
@@ -1027,10 +966,8 @@ fn a_sides_shadow_that_shows_its_rows_runs_under_its_own_scope_where_its_frames_
         ..PairPools::default()
     };
     let (pool, cx) = (PoolFacts::default(), Constraints::default());
-    // Whether each shadow names its live side's row for a request that
-    // states `budget_micros`: the prefill's and the decode's beside the
-    // pair, then the decode's where the decode is asked again. None for a
-    // shadow that says none.
+    // Whether each shadow names its live side's row for `budget_micros`: the prefill's and decode's
+    // beside the pair, then the decode's where it is asked again.
     let agreed = |budget_micros: u32| {
         let req = RequestFacts {
             budget_micros,
@@ -1113,12 +1050,10 @@ fn a_sides_shadow_that_shows_its_rows_runs_under_its_own_scope_where_its_frames_
     assert!(widest.iter().all(less_the_floor), "{widest:?}");
 }
 
-/// A side's shadow that shows its rows says none over a mask beside its
-/// side's rows, as the live pair declines a side that shows its rows over
-/// one, and no scope opens: the rows were not written for the plugin. The
-/// other side's shadow is asked all the same. The binding's word says so
-/// to its host a side at a time, by the side's phase, and the host writes
-/// that side's rows. The needs carry no mark of it.
+/// A side's shadow that shows its rows says none over a mask beside its side's rows, as the live
+/// pair declines such a side, and no scope opens: the rows were not written for the plugin. The
+/// other side's shadow is asked all the same: the binding's word reaches the host a side at a time,
+/// by phase, and the host writes that side's rows.
 #[test]
 fn a_sides_shadow_that_shows_its_rows_says_none_over_a_mask_beside_its_rows() {
     let scopes = Scopes::default();
@@ -1151,9 +1086,6 @@ fn a_sides_shadow_that_shows_its_rows_says_none_over_a_mask_beside_its_rows() {
         stalled: &[1],
         ..plain
     };
-    // Which shadows speak under each side's constraints: the prefill's and
-    // the decode's beside the pair, then the decode's where the decode is
-    // asked again. With them, how many scopes opened.
     let speak = |cx: &Constraints<'_>, decode_cx: &Constraints<'_>| {
         let scratch = &mut Scratch::new();
         let live = engine.decide_pair(&req, &pool, pools, cx, decode_cx, scratch);
@@ -1203,11 +1135,9 @@ fn a_sides_shadow_that_shows_its_rows_says_none_over_a_mask_beside_its_rows() {
     }
 }
 
-/// A side's scope is a guard: opened behind every none that stands ahead
-/// of the side's run, and closed on every path out of it. A prefill's
-/// shadow that may not ask the pair's default says none behind its own
-/// run: its scope was opened by then, and is closed. A shadow whose stage
-/// panics has its scope closed while the panic unwinds.
+/// A side's scope is a guard: opened behind every none that stands ahead of the side's run and
+/// closed on every path out of it, including a prefill's shadow that may not ask the pair's default
+/// and a stage that panics.
 #[test]
 fn a_sides_scope_closes_on_every_path_out_of_its_run() {
     use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -1244,8 +1174,6 @@ fn a_sides_scope_closes_on_every_path_out_of_its_run() {
         ..facts(1)
     };
     let decodes = [free(0, 0), free(1, 0)].map(|worker| classed(worker, 1));
-    // What the prefill's shadow says beside the pair over `prefills`, under
-    // a catch.
     let prefill_said = |engine: &Engine, prefills: &[Candidate]| {
         let pools = PairPools {
             prefills,
@@ -1273,11 +1201,9 @@ fn a_sides_scope_closes_on_every_path_out_of_its_run() {
     };
     let opened = [("shown-prefill", u32::MAX - floor(), 2)];
 
-    // Every prefill is over its thresholds. The live prefill profile reads
-    // the health stage alone and takes one. Its shadow reads the vetoes and
-    // sheds, and would ask the pair's default. The live decode profile
-    // holds a filter that does not say it reads a row alone: the side says
-    // none.
+    // The live prefill profile (health stage alone) takes an over-threshold prefill; its shadow
+    // (vetoes) sheds and would ask the pair's default. The live decode profile holds a filter that
+    // does not say it reads a row alone: the side says none.
     let scopes = Scopes::default();
     let mut decode = vetoes();
     decode.push(Box::new(Whole));
@@ -1302,12 +1228,10 @@ fn a_sides_scope_closes_on_every_path_out_of_its_run() {
     assert_eq!(scopes.handed(), opened, "closed while the panic unwinds");
 }
 
-/// A side's shadow marks its thread for its run and no longer. Its scope
-/// opens and closes under the mark, on the path that says none behind the
-/// run too. A live pair decided behind a side's shadow opens and closes
-/// its own scope under no mark, as with no shadow before it: a plugin kind
-/// that makes an instance again at a close makes it there as it does with
-/// no shadow.
+/// A side's shadow marks its thread for its run and no longer: its scope opens and closes under the
+/// mark, on the path that says none behind the run too. A live pair decided behind a shadow opens
+/// and closes its scope under no mark, so a plugin kind that makes an instance again at a close
+/// makes it there as with no shadow.
 #[cfg(feature = "wasm")]
 #[test]
 fn a_sides_shadow_marks_its_thread_for_its_run_and_a_live_pair_behind_it_closes_unmarked() {
@@ -1368,10 +1292,8 @@ fn a_sides_shadow_marks_its_thread_for_its_run_and_a_live_pair_behind_it_closes_
         ..facts(1)
     };
     let decodes = [free(0, 0), free(1, 0)].map(|worker| classed(worker, 1));
-    // Over free prefills both shadows pick. Over prefills past their
-    // thresholds the prefill's shadow sheds and would ask the pair's
-    // default: the live decode profile holds a scope, and the side says
-    // none behind its run.
+    // Over prefills past their thresholds the prefill's shadow sheds and would ask the pair's
+    // default: the live decode profile holds a scope, and the side says none behind its run.
     let idle = [free(0, 0), free(1, 0)].map(|worker| classed(worker, 1));
     let busy = [over(0, 1), over(1, 5)].map(|worker| classed(worker, 1));
     let scratch = &mut Scratch::new();
