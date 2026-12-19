@@ -232,7 +232,7 @@ pub(crate) async fn retrieve_model_with(
     model_id: &str,
     request_id: String,
 ) -> Response {
-    let canonical = registry.resolve_model_alias(model_id);
+    let canonical = registry.resolve_self_hosted_model_alias(model_id);
     let wanted = canonical.as_deref().unwrap_or(model_id);
     let card = self_hosted_card(registry, wanted);
     let shape = ModelShape::from_headers(headers);
@@ -334,10 +334,11 @@ fn self_hosted_cards(registry: &WorkerRegistry) -> Vec<ModelCard> {
         .collect()
 }
 
-/// List cards first, then their routable aliases so clients can discover each name they can use.
+/// List cards first, then their self-hosted aliases so clients can discover each name they can use.
 /// Sort each group by id because registry order varies and cursors must work across replicas.
-/// List an alias only under the model it resolves to. This excludes registered ids, losing
-/// claims to a contested alias and the reserved wildcard.
+/// List an alias only under the model `resolve_self_hosted_model_alias` gives for it. This excludes
+/// registered ids, losing claims to a contested alias, the reserved wildcard, aliases only external
+/// workers claim, and a self-hosted promotion an open membership batch still holds back.
 fn listed_cards(registry: &WorkerRegistry) -> Vec<ModelCard> {
     let mut cards = self_hosted_cards(registry);
     cards.sort_by(|a, b| a.id.cmp(&b.id));
@@ -347,7 +348,8 @@ fn listed_cards(registry: &WorkerRegistry) -> Vec<ModelCard> {
             card.aliases
                 .iter()
                 .filter(|alias| {
-                    registry.resolve_model_alias(alias).as_deref() == Some(card.id.as_str())
+                    registry.resolve_self_hosted_model_alias(alias).as_deref()
+                        == Some(card.id.as_str())
                 })
                 .map(|alias| ModelCard {
                     id: alias.clone(),

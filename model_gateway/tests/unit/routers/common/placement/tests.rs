@@ -2017,10 +2017,11 @@ fn a_veto_that_lifts_between_the_two_reads_is_no_refusal() {
                 MODEL,
                 &alone,
                 None,
-                PlacementInputs::default()
+                PlacementInputs::default(),
+                false,
             )
             .err(),
-            Some(Miss::NobodyAvailable),
+            Some(Miss::AvailableNow),
             "one pass alone, under {}",
             policies.get_policy_or_default(MODEL).name()
         );
@@ -2033,7 +2034,7 @@ fn a_veto_that_lifts_between_the_two_reads_is_no_refusal() {
             None,
             PlacementInputs::default(),
         );
-        if selected.is_none() {
+        if selected.is_err() {
             refused.push(policies.get_policy_or_default(MODEL).name());
         }
     }
@@ -2613,13 +2614,13 @@ fn an_explicit_target_indexes_the_available_workers() {
             positions: None,
         });
         assert_eq!(
-            select_pass(&registry, &policies, MODEL, drawn, whole, inputs).err(),
-            Some(Miss::Declined),
+            select_pass(&registry, &policies, MODEL, drawn, whole, inputs, false).err(),
+            Some(Miss::TargetDeclined),
             "{veto}: one pass declines a target past the available workers"
         );
         let one_pass = asked.swap(0, Ordering::Relaxed);
         let selected = select_among(&registry, &policies, MODEL, drawn, whole, inputs);
-        assert!(selected.is_none(), "{veto}: index 2 names nobody");
+        assert!(selected.is_err(), "{veto}: index 2 names nobody");
         assert_eq!(
             asked.load(Ordering::Relaxed),
             one_pass,
