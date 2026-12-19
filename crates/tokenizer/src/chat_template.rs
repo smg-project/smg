@@ -1047,14 +1047,14 @@ pub struct PreparedTools {
 
 impl PreparedTools {
     /// Per-cache argument-set cap and shared byte-budget multiplier (times compact
-    /// JSON length) capping list texts and all owned option keys (reserving `8 B`
-    /// per tool slot for tool keys); top-level tool texts sit outside the cap.
+    /// JSON length) capping list/nested texts and all owned option keys (reserving
+    /// `8 B` per tool slot for tool keys); top-level tool texts sit outside the cap.
     pub const KEPT_TOJSON_TEXTS_PER_TOOL: usize = KEPT_TOJSON_TEXTS_PER_TOOL;
 
     /// Converts `tools` into prepared sequence and map values. One lazily sized
-    /// byte budget (`KEPT_TOJSON_TEXTS_PER_TOOL * compact_json_len`) caps list
-    /// texts plus all owned option keys, reserving `8 B` per tool slot so top-level
-    /// tool texts (outside the cap) keep standard keys.
+    /// byte budget (`KEPT_TOJSON_TEXTS_PER_TOOL * compact_json_len`) caps list and
+    /// shallow (depth <= 2) map texts plus all owned option keys, reserving `8 B`
+    /// per tool slot so top-level tool texts (outside the cap) keep standard keys.
     pub fn new(tools: Vec<JsonValue>) -> Self {
         let budget = Arc::new(TojsonBudget {
             tools,
@@ -1064,7 +1064,13 @@ impl PreparedTools {
         let items = budget
             .tools
             .iter()
-            .map(|tool| prepared_json_value(tool, Some(&budget)))
+            .map(|tool| {
+                ToolValueBuilder {
+                    budget: &budget,
+                    map_slots: MAX_CACHED_MAPS_PER_TOOL,
+                }
+                .build(tool, 0)
+            })
             .collect();
         let value = Value::from_object(PreparedToolList {
             items,
@@ -1130,7 +1136,7 @@ impl PreparedTools {
 }
 
 /// Per-slot byte headroom reserved inside [`TojsonBudget`] for top-level tool
-/// option keys so whole-list texts cannot starve standard tool indents.
+/// option keys so added list/nested texts cannot starve standard tool indents.
 const RESERVED_TOOL_KEY_BYTES: usize = 8;
 
 /// Shared byte budget for one [`PreparedTools`] set, sized lazily on the first
@@ -1139,8 +1145,8 @@ struct TojsonBudget {
     tools: Vec<JsonValue>,
     /// Lazy byte cap: `KEPT_TOJSON_TEXTS_PER_TOOL * compact_json_len(&self.tools)`.
     limit: OnceLock<usize>,
-    /// Capped bytes reserved by list texts and every entry's owned option keys
-    /// (never exceeds `limit`); top-level tool texts sit outside this cap.
+    /// Capped bytes reserved by list/nested texts and every entry's owned option
+    /// keys (never exceeds `limit`); top-level tool texts sit outside this cap.
     used: AtomicUsize,
 }
 
@@ -1149,9 +1155,11 @@ struct TojsonBudget {
 enum CacheKind {
     /// Whole tool list (`tools | tojson`): reserves text plus keys within unreserved budget.
     List,
-    /// Top-level tool (`tools[i]`): reserves owned option keys against full `limit`;
+    /// Top-level tool (`depth == 0`): reserves owned option keys against full `limit`;
     /// rendered text stays kept as on `main` (up to `KEPT_TOJSON_TEXTS_PER_TOOL` sets).
     Tool,
+    /// Shallow nested map (`depth 1..=2`): reserves text plus keys within unreserved budget.
+    Nested,
 }
 
 impl TojsonBudget {
@@ -1164,7 +1172,7 @@ impl TojsonBudget {
     ) -> bool {
         let Some(charge) = (match kind {
             CacheKind::Tool => Some(key_bytes),
-            CacheKind::List => text_bytes.checked_add(key_bytes),
+            CacheKind::List | CacheKind::Nested => text_bytes.checked_add(key_bytes),
         }) else {
             return false;
         };
@@ -1183,7 +1191,7 @@ impl TojsonBudget {
         });
         let cap = match kind {
             CacheKind::Tool => limit,
-            CacheKind::List => limit.saturating_sub(
+            CacheKind::List | CacheKind::Nested => limit.saturating_sub(
                 self.tools
                     .len()
                     .saturating_mul(KEPT_TOJSON_TEXTS_PER_TOOL * RESERVED_TOOL_KEY_BYTES),
@@ -1287,6 +1295,14 @@ impl Object for PreparedToolList {
 /// `minijinja`'s hashed `IndexMap` so lookups stay O(1) on wide schemas.
 const LINEAR_MAP_MAX: usize = 24;
 
+/// Maximum depth inside a tool (`0` = tool, `1` = `function`, `2` = `parameters`)
+/// eligible for a per-map `tojson` text cache.
+const MAX_CACHED_MAP_DEPTH: u8 = 2;
+
+/// Maximum number of per-map `tojson` caches allocated for one tool so hostile
+/// schemas with many shallow sibling objects keep bounded metadata.
+const MAX_CACHED_MAPS_PER_TOOL: usize = 4;
+
 /// Storage for a [`PreparedMap`]: small schemas scan linearly without SipHash,
 /// while wider schemas keep `minijinja`'s insertion-ordered hashed map.
 enum PreparedMapInner {
@@ -1295,10 +1311,10 @@ enum PreparedMapInner {
 }
 
 /// Insertion-ordered map for prepared tool schemas with an optional per-map
-/// `tojson` text cache on top-level tool objects.
+/// `tojson` text cache on shallow tool nodes (`depth <= MAX_CACHED_MAP_DEPTH`).
 struct PreparedMap {
     inner: PreparedMapInner,
-    /// Cached `tojson` texts for top-level tool maps (`None` on nested maps).
+    /// Cached `tojson` texts for shallow tool maps (`depth <= MAX_CACHED_MAP_DEPTH`).
     cache: Option<TojsonCache>,
 }
 
@@ -1311,32 +1327,50 @@ impl Serialize for PreparedMapInner {
     }
 }
 
-fn prepared_json_value(json: &JsonValue, top_level_budget: Option<&Arc<TojsonBudget>>) -> Value {
-    match json {
-        JsonValue::Array(items) => Value::from_object(
-            items
-                .iter()
-                .map(|item| prepared_json_value(item, None))
-                .collect::<Vec<_>>(),
-        ),
-        JsonValue::Object(map) => {
-            let cache = top_level_budget.map(|budget| TojsonCache::new(budget, CacheKind::Tool));
-            let inner = if map.len() > LINEAR_MAP_MAX {
-                let hashed = Value::from_serialize(json);
-                if cache.is_none() {
-                    return hashed;
-                }
-                PreparedMapInner::Hashed(hashed)
-            } else {
-                PreparedMapInner::Linear(
-                    map.iter()
-                        .map(|(key, val)| (key.as_str().into(), prepared_json_value(val, None)))
-                        .collect(),
-                )
-            };
-            Value::from_object(PreparedMap { inner, cache })
+/// Per-tool conversion state holding the shared budget and remaining shallow cache slots.
+struct ToolValueBuilder<'a> {
+    budget: &'a Arc<TojsonBudget>,
+    map_slots: usize,
+}
+
+impl ToolValueBuilder<'_> {
+    fn build(&mut self, json: &JsonValue, depth: u8) -> Value {
+        let next_depth = depth.saturating_add(1);
+        match json {
+            JsonValue::Array(items) => Value::from_object(
+                items
+                    .iter()
+                    .map(|item| self.build(item, next_depth))
+                    .collect::<Vec<_>>(),
+            ),
+            JsonValue::Object(map) => {
+                // Reserve shallow cache slot before recursing so parents precede siblings.
+                let cache = (depth <= MAX_CACHED_MAP_DEPTH && self.map_slots > 0).then(|| {
+                    self.map_slots -= 1;
+                    let kind = if depth == 0 {
+                        CacheKind::Tool
+                    } else {
+                        CacheKind::Nested
+                    };
+                    TojsonCache::new(self.budget, kind)
+                });
+                let inner = if map.len() > LINEAR_MAP_MAX {
+                    let hashed = Value::from_serialize(json);
+                    if cache.is_none() {
+                        return hashed;
+                    }
+                    PreparedMapInner::Hashed(hashed)
+                } else {
+                    PreparedMapInner::Linear(
+                        map.iter()
+                            .map(|(key, val)| (key.as_str().into(), self.build(val, next_depth)))
+                            .collect(),
+                    )
+                };
+                Value::from_object(PreparedMap { inner, cache })
+            }
+            other => OwnedMessage::convert(other),
         }
-        other => OwnedMessage::convert(other),
     }
 }
 
@@ -1364,8 +1398,8 @@ impl TojsonArgs {
 }
 
 /// Per-cache argument-set cap and shared byte-budget multiplier (times compact
-/// JSON length) capping list texts and all owned option keys; top-level tool
-/// texts sit outside the byte cap while their owned option keys fit.
+/// JSON length) capping list/nested texts and all owned option keys; top-level
+/// tool texts sit outside the byte cap while their owned option keys fit.
 const KEPT_TOJSON_TEXTS_PER_TOOL: usize = 4;
 
 impl TojsonCache {
@@ -1962,7 +1996,7 @@ fn tojson_filter(value: Value, kwargs: Kwargs) -> std::result::Result<Value, Min
     let indent = parse_indent(indent)?;
     let separators = parse_separators(separators, indent.is_some())?;
     let ensure_ascii = ensure_ascii.unwrap_or(false);
-    // A prepared tool list or top-level tool map keeps its rendered text per
+    // A prepared tool list or shallow tool map keeps its rendered text per
     // argument set; sorted keys fall through to the tree serializer below.
     if !sort_keys.unwrap_or(false) {
         let ind = indent.as_deref();
