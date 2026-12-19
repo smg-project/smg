@@ -14,10 +14,7 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Barrier,
-    },
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     thread::{self, ScopedJoinHandle},
     time::{Duration, Instant},
 };
@@ -390,11 +387,14 @@ fn lanes_that_store_behind_one_head_at_once_end_with_the_head_a_run_of_its_own()
         };
         let mut fleet = Fleet::new(LANES);
         let index = &fleet.index;
-        let (start, done) = (Barrier::new(LANES + 1), AtomicBool::new(false));
+        let (start, done) = (AtomicBool::new(false), AtomicBool::new(false));
         let stored: Vec<AtomicUsize> = (0..LANES).map(|_| AtomicUsize::new(0)).collect();
         thread::scope(|scope| {
+            let _ends = Ends(&done);
             let reader = scope.spawn(|| {
-                start.wait();
+                if !begins(&start, &done) {
+                    return;
+                }
                 for c in (0..shape.lens.len()).cycle() {
                     let ended = done.load(Ordering::Acquire);
                     let request = shape.conversation(c);
@@ -421,9 +421,11 @@ fn lanes_that_store_behind_one_head_at_once_end_with_the_head_a_run_of_its_own()
                 .iter_mut()
                 .enumerate()
                 .map(|(lane, map)| {
-                    let (shape, start, stored) = (&shape, &start, &stored);
+                    let (shape, start, done, stored) = (&shape, &start, &done, &stored);
                     scope.spawn(move || {
-                        start.wait();
+                        if !begins(start, done) {
+                            return;
+                        }
                         for c in (lane..shape.lens.len()).step_by(LANES) {
                             let chain = blocks_of(&shape.conversation(c));
                             let (known, parent) = unheld(map, &chain);
@@ -435,6 +437,7 @@ fn lanes_that_store_behind_one_head_at_once_end_with_the_head_a_run_of_its_own()
                     })
                 })
                 .collect();
+            start.store(true, Ordering::Release);
             join_all(lanes, &done, vec![reader]);
         });
         for c in 0..shape.lens.len() {
@@ -459,6 +462,28 @@ fn lanes_that_store_behind_one_head_at_once_end_with_the_head_a_run_of_its_own()
             }
         }
     }
+}
+
+/// Sets `done` where it is dropped. A spawn that the OS refuses panics ahead of [`join_all`],
+/// and the scope then waits for every thread it started: this is what ends them.
+struct Ends<'a>(&'a AtomicBool);
+
+impl Drop for Ends<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Holds a thread until `start` is set, so that a scope's threads begin together. False where
+/// `done` is set first: a later spawn failed, and the thread ends without a step.
+fn begins(start: &AtomicBool, done: &AtomicBool) -> bool {
+    while !start.load(Ordering::Acquire) {
+        if done.load(Ordering::Acquire) {
+            return false;
+        }
+        thread::yield_now();
+    }
+    true
 }
 
 /// Joins the writers, stops and joins the readers, and only then raises the first panic among
@@ -539,6 +564,7 @@ fn a_lookup_beside_the_split_scores_a_holder_all_it_stored(last: Seventeenth) {
     thread::scope(|scope| {
         let (index, requests, watched, looked, done) =
             (&index, &requests, &watched, &looked, &done);
+        let _ends = Ends(done);
         let readers = (0..2)
             .map(|_| {
                 scope.spawn(move || loop {
