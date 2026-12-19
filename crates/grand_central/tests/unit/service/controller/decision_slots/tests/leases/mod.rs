@@ -7,7 +7,8 @@ mod give_up;
 mod marks;
 mod unheard;
 
-/// The stream builds the frame using the dispatch span left at the decision's last read.
+/// The decider queues the decision unbuilt, with the dispatch span left at its last read.
+/// The stream recomputes that span when it sends, and builds the frame there.
 #[tokio::test]
 async fn a_decision_is_handed_to_its_stream_as_it_was_made_and_a_busy_as_its_frame() {
     let steps = [Duration::ZERO, Duration::ZERO, BUDGET].map(Step::At);

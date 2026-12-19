@@ -66,12 +66,12 @@ async fn a_window_is_said_only_beside_a_worker_no_veto_of_any_kind_holds() {
         Some((11, 30_000_000))
     );
 
-    // Worker 11's window passed: it stands beside worker 12.
     link.veto_window(WorkerId(12), HALF_MINUTE, &[WorkerId(11)], session);
     assert!(
         poll(pin!(peer.reports.next())).is_pending(),
         "11 is shut out"
     );
+    // Worker 11's window passed: it stands beside worker 12.
     advance(Duration::from_secs(31)).await;
     link.veto_window(WorkerId(12), HALF_MINUTE, &[WorkerId(11)], session);
     assert_eq!(

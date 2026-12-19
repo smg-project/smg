@@ -1296,7 +1296,8 @@ async fn a_stage_that_keeps_a_column_is_told_what_each_report_states_under_it() 
     let (engine, heard) = keeping_named();
     // Worker 4 declares width two. Its values sum by default. Both lack ages and use report time.
     // Worker 5 lists one rank but counts two. Worker 6 lists two without a declared width.
-    // Neither report supplies named values.
+    // Workers 5 and 6 state `held`, but neither report is whole, so each is told as
+    // `ReportSignals::NONE`.
     let registry = registry(4);
     for worker in [
         wide(4, 2),

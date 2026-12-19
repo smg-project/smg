@@ -1,5 +1,5 @@
-//! A frame whose request names a profile, under a binding with a canary and a shadow,
-//! at a controller.
+//! A frame whose request names a profile, under a binding with a canary, with and without a
+//! shadow, at a controller.
 
 use super::*;
 use crate::{engine::decision::PROFILE_OVERRIDE, service::controller::Controller};
