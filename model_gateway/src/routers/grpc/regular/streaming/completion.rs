@@ -1,7 +1,6 @@
 //! The `/v1/completions` stream state machine: one engine stream's choices read to their stops,
 //! every chunk written through the shared frame, the totals handed back to the processor for the
-//! usage chunk and the metrics record. The processor's completion entry points in `streaming.rs`
-//! drive it.
+//! usage chunk and the metrics record.
 
 use std::{
     sync::{
@@ -64,8 +63,7 @@ impl CompletionStreamUnit {
     }
 }
 
-/// Per-stream token and timing totals the coordinator aggregates into the single usage chunk
-/// and metrics record.
+/// Per-stream totals the coordinator aggregates into the single usage chunk and metrics record.
 pub(super) struct CompletionStreamOutcome {
     pub(super) prompt_tokens: u32,
     pub(super) cached_tokens: u32,
@@ -81,11 +79,9 @@ pub(super) struct CompletionStreamOutcome {
 }
 
 /// One completion stream unit read off the engine: one prompt of a possibly batched request,
-/// its choices at `index_offset` and up. Holds the per-choice decoders and flags, the frame
-/// and buffer chunks leave through, and the totals for the usage chunk and metrics record.
-/// `StreamingProcessor::process_completion_streaming_chunks` runs its phases in order.
+/// its choices at `index_offset` and up. `StreamingProcessor::process_completion_streaming_chunks`
+/// runs its phases in order.
 pub(super) struct CompletionStream<'a> {
-    /// Dispatch metadata, for consistent response fields.
     dispatch: &'a context::DispatchMetadata,
     tokenizer: Arc<dyn Tokenizer>,
     /// The request's stop rules, built once; each choice's decoder copies them.
@@ -96,26 +92,22 @@ pub(super) struct CompletionStream<'a> {
     index_offset: u32,
     tx: &'a SseSender,
     pd_timing: Option<context::PdTiming>,
-    /// The processor's backend label, for the PD first-token pair and the local-stop abort
-    /// record.
+    /// The processor's backend label, for the PD first-token pair and the local-stop abort.
     backend_type: &'static str,
 
     first_token_time: Option<Instant>,
     /// Whether the frame carrying the first token has left; until then the read flushes
     /// before every poll ([`StreamingProcessor::next_packed`]).
     first_token_out: bool,
-    /// The body's first frame as this unit sees it; the hand-off yield rule is on
-    /// [`BodysFirstFrame`].
+    /// The body's first frame as this unit sees it; [`BodysFirstFrame`] has the yield rule.
     first_frame: BodysFirstFrame<'a>,
 
-    /// The per-choice state, one entry per choice the request expects
-    /// (`spec.choices_per_prompt`), at the engine's index.
+    /// One entry per choice the request expects (`spec.choices_per_prompt`), at the engine's index.
     choices: Vec<ChoiceState>,
     /// Every choice closed while the engine streamed past a stop: the loop stopped polling,
     /// and the driver aborts it instead of marking it completed ([`Self::release_engine`]).
     engine_outlived: bool,
-    /// Tokens the engine streamed for choices after their local stop, read
-    /// before the abort: the tail generated for nobody.
+    /// Tokens streamed for choices after their local stop, read before the abort.
     tail_tokens: u64,
 
     /// The bytes around a chunk's choice are the same for every chunk and serialized once;
@@ -130,8 +122,7 @@ pub(super) struct CompletionStream<'a> {
     total_completion: CompletionTokenTracker,
 }
 
-/// One choice of the unit: its decoder, made on its first chunk, and the
-/// flags and counts the loop keeps for it.
+/// One choice of the unit: its decoder, made on its first chunk, and the loop's flags and counts.
 #[derive(Default)]
 struct ChoiceState {
     stop_decoder: Option<StopSequenceDecoder>,
@@ -154,7 +145,6 @@ struct ChoiceState {
     spec_drafted: u32,
 }
 
-/// A completion chunk's choice: `text` at `index`, with its finish reason.
 fn completion_choice(
     index: u32,
     text: String,
@@ -169,9 +159,8 @@ fn completion_choice(
 }
 
 /// The chunk's logprobs when the request asked for them: positions in the legacy shape,
-/// offsets continuing `text_offset` (the choice's characters so far). `None` when the message
-/// scored no position (a wire may send it empty), so a chunk without text goes out only with
-/// a position to carry.
+/// offsets continuing `text_offset`. `None` when the message scored no position (a wire may
+/// send it empty), so a chunk without text goes out only with a position to carry.
 fn chunk_logprobs(
     spec: &CompletionResponseSpec,
     tokenizer: &Arc<dyn Tokenizer>,
@@ -212,8 +201,7 @@ impl<'a> CompletionStream<'a> {
             dispatch.weight_version.as_deref(),
             spec.include_usage,
         );
-        // Every choice's logprobs offsets start after the echoed prompt, counted only when
-        // logprobs and echo are both set.
+        // Logprobs offsets start after the echoed prompt, counted only with logprobs and echo.
         let text_offset = match spec.logprobs {
             Some(_) if spec.echo => u32::try_from(prompt_text.chars().count()).unwrap_or(u32::MAX),
             _ => 0,
@@ -259,20 +247,19 @@ impl<'a> CompletionStream<'a> {
         }
     }
 
-    /// The loop over the engine's messages: each is processed as it arrives and its chunks
-    /// are written into the unit's buffer. The chunks of the messages ready at one poll leave
-    /// as one frame, the first token's alone (the packed read, as the chat loop's). The first
-    /// token's frame pays its hand-off yield as set out on [`BodysFirstFrame`]; one the chunk
-    /// writer sent itself pays it there ([`after_write`]). A failure inside a message's
-    /// processing returns after the chunks written ahead of it have left, as an upstream
-    /// failure does.
+    /// The loop over the engine's messages, their chunks written into the unit's buffer. The
+    /// chunks of the messages ready at one poll leave as one frame, the first token's alone
+    /// (the packed read, as the chat loop's). The first token's frame pays its hand-off yield
+    /// per [`BodysFirstFrame`], one the chunk writer sent itself in [`after_write`]. A failure
+    /// inside a message's processing returns after the chunks written ahead of it have left,
+    /// as an upstream failure does.
     pub(super) async fn read_engine(
         &mut self,
         grpc_stream: &mut ProtoStream,
     ) -> Result<(), utils::StreamFailure> {
         loop {
-            // Until the first token's frame is out, the packed read flushes before the poll.
-            // When that is this unit's first frame, the flush decides whether it is the body's
+            // Until the first token's frame is out, the packed read flushes before the poll;
+            // when that is this unit's first frame, the flush decides whether it is the body's
             // first (a finish with no token ahead of it claims it as a first-token frame does).
             let first_frame_is_first_token = self.frame_leaves();
             let next = StreamingProcessor::next_packed(
@@ -314,14 +301,12 @@ impl<'a> CompletionStream<'a> {
                 ProtoResponseVariant::None => continue,
             };
             if let Err(failure) = read {
-                // Chunks written since the last flush still go out ahead of the failure's
-                // event, as for an upstream failure.
+                // Chunks written since the last flush go out ahead of the failure's event.
                 self.frame_leaves();
                 StreamingProcessor::flush_chunks(self.tx, &mut self.sse_buffer).await?;
                 return Err(failure);
             }
-            // An engine that outlived the unit (every choice closed, a locally stopped one
-            // streaming on past its stop) is not polled again; the driver aborts it.
+            // An engine that outlived the unit is not polled again; the driver aborts it.
             if self.engine_outlived_now() {
                 self.engine_outlived = true;
                 break;
@@ -334,8 +319,7 @@ impl<'a> CompletionStream<'a> {
 
     /// For when a flush is due (before a poll, on failure, at the read's end, at the finish of
     /// the open choices): whether the frame about to leave is the body's first
-    /// ([`BodysFirstFrame::leaves`]). False when the buffer is empty and after this unit's
-    /// first frame.
+    /// ([`BodysFirstFrame::leaves`]). False when the buffer is empty and after this unit's first.
     fn frame_leaves(&mut self) -> bool {
         !self.first_token_out && !self.sse_buffer.is_empty() && self.first_frame.leaves()
     }
@@ -358,9 +342,9 @@ impl<'a> CompletionStream<'a> {
         let index = self.index_offset + chunk.index();
         let choice = utils::choice_mut(&mut self.choices, chunk.index())?;
 
-        // A chunk after the choice's local stop is tail generated for nobody (an engine that
-        // saw the stop sends its Complete instead): counted, not read. The unit is aborted
-        // once every choice has closed; until then another choice may still be streaming.
+        // A chunk after the choice's local stop is tail generated for nobody: counted, not
+        // read. The unit is aborted once every choice has closed; until then another choice
+        // may still be streaming.
         if choice.stopped {
             self.tail_tokens += chunk.token_ids().len() as u64;
             choice.tailed = true;
@@ -415,14 +399,12 @@ impl<'a> CompletionStream<'a> {
             choice.stopped = true;
             // The choice closes here, as its Complete would close it: the counts of the chunk
             // the stop matched in are its counts (the engine's own server counts a stopped
-            // request through that step too), and the tracker settles what the stream had
-            // reached. What the engine generates past this step is tail the abort cuts, never
-            // the client's usage.
+            // request through that step too). What the engine generates past this step is tail
+            // the abort cuts, never the client's usage.
             self.total_prompt = self.total_prompt.max(chunk.prompt_tokens());
             self.total_cached = self.total_cached.max(chunk.cached_tokens());
             choice.reasoning_tokens = chunk.reasoning_tokens();
-            // The tracker keys by the engine's choice index, as its chunks and Completes do;
-            // `index` is the client's.
+            // The tracker keys by the engine's choice index; `index` is the client's.
             self.total_completion.record_local_stop(chunk.index(), None);
 
             if let Some(sfx) = self.spec.suffix.as_deref() {
@@ -474,8 +456,8 @@ impl<'a> CompletionStream<'a> {
         choice.spec_accepted = complete.spec_accepted_tokens();
         choice.spec_drafted = complete.spec_draft_tokens();
         // A Complete after a tail (another choice kept the stream open) ends the tail: the
-        // choice closed at its stop with that step's counts, and only the counts the stop
-        // could not know are taken from it.
+        // choice closed at its stop with that step's counts; only counts the stop could not
+        // know are taken.
         if choice.tailed {
             return Ok(());
         }
@@ -488,8 +470,7 @@ impl<'a> CompletionStream<'a> {
             return Ok(());
         }
 
-        // Echo here when Complete arrives with no preceding chunk (e.g. max_tokens=0); the
-        // chunk arm otherwise prepends the prompt to the first text.
+        // Echo here when Complete arrives with no preceding chunk (e.g. max_tokens=0).
         if !choice.started && self.spec.echo && !self.prompt_text.is_empty() {
             StreamingProcessor::write_completion_chunk(
                 self.tx,
@@ -632,7 +613,6 @@ impl<'a> CompletionStream<'a> {
         Ok(())
     }
 
-    /// Choices closed by their Complete or by their local stop.
     fn closed_choices(&self) -> u32 {
         self.choices
             .iter()
@@ -641,9 +621,9 @@ impl<'a> CompletionStream<'a> {
     }
 
     /// Whether the engine has outlived the unit: every expected choice is closed while a
-    /// stopped choice without its Complete has streamed a chunk past its stop (a tail nobody
-    /// receives). A stopped choice with no chunk past its stop is waited for: an engine that
-    /// saw the stop sends its Complete next, so nothing is aborted.
+    /// stopped choice without its Complete has streamed a chunk past its stop. A stopped choice
+    /// with no chunk past its stop is waited for: an engine that saw the stop sends its
+    /// Complete next.
     fn engine_outlived_now(&self) -> bool {
         let mut tailed = false;
         for choice in &self.choices {
@@ -655,11 +635,11 @@ impl<'a> CompletionStream<'a> {
     }
 
     /// Releases the engine stream before the unit's open choices are finished. An engine the
-    /// gateway's own stop outlived is aborted: dropping the stream un-marked is the abort path
-    /// of a client disconnect, so the slot returns to the engine's batch within a step instead
-    /// of running to `max_tokens` for nobody. Its end states this reader's three counts
-    /// ([`ProtoStream::abort_past_stop`]). An engine that ended on its own is marked completed,
-    /// so its drop sends no abort.
+    /// gateway's own stop outlived is aborted (dropping the stream un-marked is a client
+    /// disconnect's abort path), so the slot returns to the engine's batch within a step instead
+    /// of running to `max_tokens` for nobody; its end states this reader's three counts
+    /// ([`ProtoStream::abort_past_stop`]). An engine that ended on its own is marked completed:
+    /// its drop sends no abort.
     pub(super) fn release_engine(&self, mut grpc_stream: ProtoStream) {
         if !self.engine_outlived {
             grpc_stream.mark_completed();
@@ -707,10 +687,9 @@ impl<'a> CompletionStream<'a> {
 /// own yield after that frame makes two), and twice if it did not (as the Messages stream's);
 /// otherwise the frame would reach the connection behind the burst read after it.
 struct BodysFirstFrame<'a> {
-    /// The flag shared by the units of one batched request (`None`: this
-    /// unit is the body's only one).
+    /// The flag shared by the units of one batched request (`None`: this unit is the body's
+    /// only one).
     shared: Option<&'a AtomicBool>,
-    /// Whether a frame of this unit has left.
     frame_out: bool,
 }
 

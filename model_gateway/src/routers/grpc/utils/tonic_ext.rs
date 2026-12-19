@@ -44,8 +44,6 @@ pub(crate) trait TonicStatusExt {
     /// terminal 504 (`call_upstream_timeout`) to spare the client a second timeout.
     fn to_http_error(&self, code: &str, msg: String) -> Response;
 
-    /// A failed dial, in-flight transport failure, worker cancellation or keep-alive timeout
-    /// counts as no worker answer.
     fn is_no_answer(&self) -> bool;
 
     /// A client sees neither the worker address in a dial failure nor credentials a worker echoes.
@@ -55,14 +53,14 @@ pub(crate) trait TonicStatusExt {
     /// an HTTP class. Keep shared checks in the same order as [`Self::http_status`].
     fn error_reason(&self) -> &'static str;
 
-    /// Prefer a recognized `smg-media-fault` trailer. For compatibility with older workers,
-    /// fall back to a transient fault on `UNAVAILABLE` with the connector's fetch wording.
-    /// Otherwise, a [message size refusal](is_message_size_refusal) counts as a client fault.
+    /// A recognized `smg-media-fault` trailer wins. Else, for older workers, `UNAVAILABLE` with
+    /// the connector's fetch wording is transient; otherwise a
+    /// [message size refusal](is_message_size_refusal) is a client fault.
     fn media_fault(&self) -> Option<WorkerMediaFault>;
 
-    /// Use the worker's recognized `smg-media-code`, including `invalid_multimodal_request`
-    /// for media rejected as sent. For missing or unknown codes, use `media_too_large` for
-    /// a [message size refusal](is_message_size_refusal) and `media_fetch_failed` otherwise.
+    /// The worker's recognized `smg-media-code`; for a missing or unknown one,
+    /// `media_too_large` for a [message size refusal](is_message_size_refusal), else
+    /// `media_fetch_failed`.
     fn media_code(&self) -> MediaErrorCode;
 
     /// Use the gateway's message for the given fault only when `smg-media-code` says
@@ -76,21 +74,20 @@ pub(crate) trait TonicStatusExt {
     /// about worker health. The circuit breaker samples the HTTP status otherwise.
     fn breaker_status(&self) -> Option<u16>;
 
-    /// The [sample](Self::breaker_status) and whether the worker answered. Without a sample there
-    /// is no report.
+    /// The [sample](Self::breaker_status) and whether the worker answered; `None` without a
+    /// sample.
     fn end_status(&self) -> Option<(u16, bool)>;
 
     /// For the `smg-constraint-failed: engine` trailer, return a terminal 422 under
-    /// [`CONSTRAINT_FAILED_CODE`] with the worker's message. Other statuses return `None`.
-    /// Terminal because a replay on this or another worker of the kind costs another prefill and
-    /// fails the same way.
+    /// [`CONSTRAINT_FAILED_CODE`] with the worker's message. Terminal because a replay on this
+    /// or another worker of the kind costs another prefill and fails the same way.
     fn constraint_failure_response(&self) -> Option<Response>;
 
     /// For the `smg-constraint-refused: worker` trailer, return a terminal 400 under
     /// [`UNSUPPORTED_CONSTRAINT_CODE`] with the worker's explanation of which constraint it
     /// cannot enforce and why. Omit side-specific codes and wording even on a disaggregated pair.
-    /// Skipping retries assumes all workers of that kind refuse it alike. Mixing grammar
-    /// backends for one model can break that assumption. Other statuses return `None`.
+    /// Skipping retries assumes all workers of that kind refuse it alike; mixing grammar
+    /// backends for one model can break that.
     fn constraint_refusal_response(&self) -> Option<Response>;
 }
 
@@ -103,8 +100,8 @@ fn names_a_fetch_failure(message: &str) -> bool {
 
 /// The four-byte gRPC length prefix limits both the gateway's encoder (e.g. pixel tensors
 /// in `Generate`) and a worker encoding its own hop. Retrying cannot shrink the request.
-/// Recheck tonic 0.14's private `codec::encode::finish_encoding` wording on upgrades.
-/// Tests construct the status by hand to avoid encoding over 4 GiB.
+/// Recheck tonic 0.14's private `codec::encode::finish_encoding` wording on upgrades; tests
+/// build the status by hand to avoid encoding over 4 GiB.
 fn names_the_frame_cap(message: &str) -> bool {
     message.contains("Cannot return body with more than 4GB")
 }

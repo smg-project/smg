@@ -63,7 +63,6 @@ pub(crate) enum MmProcessing {
 }
 
 impl MmProcessing {
-    /// Return the stable metric/log label (`"router"` or `"worker"`).
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Router => "router",
@@ -81,10 +80,10 @@ pub(crate) enum MmRefsError {
     /// worker processes (audio).
     HintUnsupported,
     /// The plan forwards per-item hints and no candidate selection had applies them, or the one
-    /// picked does not: that worker would serve the media unsized.
+    /// picked does not: the media would be served unsized.
     HintsNotAppliedBySelection,
-    /// The plan forwards per-item `detail` and no candidate selection had applies it, or the one
-    /// picked does not: a worker without `mm_item_detail` would ignore or refuse the override.
+    /// As [`Self::HintsNotAppliedBySelection`], for per-item `detail`: a worker without
+    /// `mm_item_detail` would ignore or refuse the override.
     DetailNotAppliedBySelection,
     /// The model's placeholder anchor is not one the engine's own processor
     /// expands, and the model's workers do not all run the gateway's pipeline.
@@ -99,7 +98,7 @@ pub(crate) enum MmRefsError {
     /// A part kind with no reference form (inline bytes or embeddings).
     UnsupportedPart(&'static str),
     /// A reference the request got wrong, refused before any worker is selected, in the media
-    /// connector's words (`cause`); the cases are listed on `check_forwarded_references`. Code
+    /// connector's words (`cause`; cases on `check_forwarded_references`). Code
     /// `invalid_multimodal_request`, as the router-side pipeline answers invalid media.
     InvalidReference { index: usize, cause: String },
     /// An inline `data:` payload above the router's byte cap.
@@ -146,10 +145,9 @@ impl MmRefsError {
         }
     }
 
-    /// The client's response: a 400 under the variant's code for a fault of the request; for the
-    /// fleet verdict ([`Self::NoCapableWorker`]), the 503 of
-    /// [`placement::no_media_ref_capable_worker`], terminal for the retry layer and reported once,
-    /// rate-limited, like the pool's other refusals.
+    /// A 400 under the variant's code for a fault of the request; for the fleet verdict
+    /// ([`Self::NoCapableWorker`]) the 503 of [`placement::no_media_ref_capable_worker`], terminal
+    /// for the retry layer and reported once, rate-limited, like the pool's other refusals.
     pub(crate) fn into_response(self) -> Response {
         let code = self.code();
         let message = self.to_string();
@@ -221,9 +219,8 @@ impl std::fmt::Display for MmRefsError {
                     f,
                     "the selected worker does not fetch '{scheme}' URLs (accepts: {accepted})"
                 )?;
-                // Only `file` has a remedy of its own (the worker's local-media flag); any other
-                // scheme, including the empty one of a bare path, has none beyond the accepted
-                // list.
+                // Only `file` has a remedy of its own; any other scheme, the empty one of a bare
+                // path included, has none beyond the list.
                 if scheme == "file" {
                     f.write_str("; file:// needs --allowed-local-media-path on the worker")?;
                 }
@@ -256,7 +253,6 @@ impl std::fmt::Display for MmRefsError {
     }
 }
 
-/// Whether `worker` processes media references itself ([`labels::accepts_media_refs`]).
 pub(crate) fn worker_accepts_media_refs(worker: &dyn Worker) -> bool {
     labels::accepts_media_refs(worker)
 }
@@ -276,9 +272,9 @@ pub(crate) fn worker_runs_gateway_pipeline(worker: &dyn Worker) -> bool {
     labels::runs_gateway_pipeline(worker)
 }
 
-/// Whether the plan has a modality whose anchor only the gateway's own pipeline expands: the
-/// model has a spec and that modality is not opted in for the engine's prompt updates. A model
-/// without a spec renders the engine's own placeholders and needs no pin.
+/// Whether the model has a spec and the plan has a modality not opted in for the engine's prompt
+/// updates, so only the gateway's own pipeline expands its anchor. A model without a spec renders
+/// the engine's own placeholders and needs no pin.
 fn plan_needs_gateway_pipeline(plan: &MediaPlan, placeholders: &PlaceholderTokens) -> bool {
     !placeholders.is_worker_only()
         && plan
@@ -304,8 +300,8 @@ fn ref_target_workers<'a>(
 
 /// Whether the model's workers that process media references all run the gateway's own pipeline
 /// (and there is at least one): then a family without the engine-side opt-in forwards to them.
-/// Over [`ref_target_workers`], like [`fleet_applies_media_hints`] and
-/// [`ensure_selection_supports_media_refs`].
+/// Uses [`ref_target_workers`] so EPD pools judge the encode workers references reach, matching
+/// [`fleet_applies_media_hints`] and [`ensure_selection_supports_media_refs`].
 fn fleet_runs_gateway_pipeline(
     components: &MultimodalComponents,
     registry: &WorkerRegistry,
@@ -318,9 +314,9 @@ fn fleet_runs_gateway_pipeline(
     capable.peek().is_some() && capable.all(|worker| worker_runs_gateway_pipeline(worker.as_ref()))
 }
 
-/// Whether `worker` is on the side of `pin`: running the gateway's own
-/// pipeline for [`PipelinePin::Only`], not running it for
-/// [`PipelinePin::Never`], anything for [`PipelinePin::Any`].
+/// Whether `worker` is on the side of `pin`: running the gateway's own pipeline for
+/// [`PipelinePin::Only`], not running it for [`PipelinePin::Never`], anything for
+/// [`PipelinePin::Any`].
 pub(crate) fn pipeline_admits(pin: PipelinePin, worker: &dyn Worker) -> bool {
     match pin {
         PipelinePin::Any => true,
@@ -329,13 +325,12 @@ pub(crate) fn pipeline_admits(pin: PipelinePin, worker: &dyn Worker) -> bool {
     }
 }
 
-/// Whether the model's workers that process media references, over [`ref_target_workers`], all
-/// apply the requested per-item capabilities (`needs_hints`: `max_long_side_pixel` / `fps`;
-/// `needs_detail`: non-`auto` `detail`) and at least one is on the side of `pin` (see
-/// [`media_refs_pipeline_pin`]). Under [`PipelinePin::Only`] every such worker must be on the
-/// gateway's pipeline, as in [`fleet_runs_gateway_pipeline`]: a worker off it would refuse a
-/// family the router serves. Counts every registered worker, healthy or not, so a health flap
-/// never flips a model between placements.
+/// Whether the model's workers that process media references ([`ref_target_workers`]) all apply
+/// the requested per-item capabilities (`needs_hints`: `max_long_side_pixel` / `fps`;
+/// `needs_detail`: non-`auto` `detail`) and at least one is on the side of `pin`. Under
+/// [`PipelinePin::Only`] every such worker must be on the gateway's pipeline: a worker off it
+/// would refuse a family the router serves. Counts every registered worker, healthy or not: a
+/// health flap never flips a model between placements.
 fn fleet_applies_media_hints(
     components: &MultimodalComponents,
     registry: &WorkerRegistry,
@@ -372,13 +367,12 @@ fn encoder_takes_ref_handoff(worker: &dyn Worker) -> bool {
     }
 }
 
-/// Whether at least one routable candidate in the selection pool (`components.pixels_go_to`) can
-/// apply image or video `MediaRef.detail` under `pin` (and is not language-model-only, since
-/// `detail` applies only to image and video inputs): a regular worker, a compatible prefill/decode
-/// pair in the gRPC [`PdPairIndex`](crate::routers::common::pair_index::PdPairIndex), or an encode
-/// worker with a forwardable handoff feeding a compatible PD pair.
-/// Used when neither the router (`!router_serves`) nor every fleet worker can apply `detail`: if
-/// such a candidate exists, `detail` is kept (`detail_steered`) so selection steers to it.
+/// Whether a routable candidate in the selection pool (`components.pixels_go_to`) can apply image
+/// or video `MediaRef.detail` under `pin` (not language-model-only): a regular worker, a compatible
+/// gRPC [`PdPairIndex`](crate::routers::common::pair_index::PdPairIndex) pair, or an encode worker
+/// with a forwardable handoff feeding a compatible pair. Asked when neither the router
+/// (`!router_serves`) nor every fleet worker can apply `detail`: if such a candidate exists,
+/// `detail` is kept (`detail_steered`) so selection steers to it.
 fn fleet_has_any_detail_worker(
     components: &MultimodalComponents,
     registry: &WorkerRegistry,
@@ -441,10 +435,10 @@ fn fleet_has_any_detail_worker(
     }
 }
 
-/// Whether `worker` runs an engine with a vision encoder (`supports_vision`
-/// `"true"`, see [`SUPPORTS_VISION_LABEL`]) on the gRPC pipeline and does not
-/// process media references: under worker-side placement no image or video
-/// ever reaches it. A worker without the label is unknown, never this.
+/// Whether `worker` runs an engine with a vision encoder (`supports_vision` `"true"`, see
+/// [`SUPPORTS_VISION_LABEL`]) on the gRPC pipeline and does not process media references: under
+/// worker-side placement no image or video reaches it. A worker without the label is unknown,
+/// never this.
 fn vision_worker_without_media_processing(worker: &dyn Worker) -> bool {
     worker.connection_mode().uses_grpc_pipeline()
         && worker
@@ -467,7 +461,6 @@ fn pool_has_encode_worker<'a>(workers: impl IntoIterator<Item = &'a Arc<dyn Work
         .any(|worker| matches!(worker.worker_type(), WorkerType::Encode))
 }
 
-/// Whether `pool` holds a worker that processes media references ([`worker_accepts_media_refs`]).
 pub(crate) fn pool_processes_media_refs<'a>(
     pool: impl IntoIterator<Item = &'a Arc<dyn Worker>>,
 ) -> bool {
@@ -477,7 +470,7 @@ pub(crate) fn pool_processes_media_refs<'a>(
 
 /// Whether registering `worker` under worker-side placement is logged: a vision worker that does
 /// not process media references ([`vision_worker_without_media_processing`]) in a model off the
-/// encode-prefill-decode pipeline (`pool`: the model's registered workers and the ones registering
+/// encode-prefill-decode pipeline (`pool`: the model's registered workers and those registering
 /// with it, see [`pool_has_encode_worker`]).
 pub(crate) fn registration_lacks_media_processing<'a>(
     worker: &dyn Worker,
@@ -534,11 +527,10 @@ fn worker_media_ref_schemes(worker: &dyn Worker) -> HashSet<String> {
         .unwrap_or_default()
 }
 
-/// Whether a worker can expand every anchor of `plan`: the engine's own
-/// processor expands the modalities the spec opted in; a fleet whose
-/// media-processing workers all run the gateway's own pipeline
-/// (`pipeline_fleet`) expands any spec's image or video anchor, as the
-/// gateway would, and no audio anchor at all (the pipeline takes no audio).
+/// Whether a worker can expand every anchor of `plan`: the engine's own processor expands the
+/// modalities the spec opted in; a fleet whose media-processing workers all run the gateway's own
+/// pipeline (`pipeline_fleet`) expands any spec's image or video anchor, as the gateway would,
+/// and no audio anchor at all (the pipeline takes no audio).
 fn ensure_worker_expandable(
     plan: &MediaPlan,
     placeholders: &PlaceholderTokens,
@@ -558,11 +550,10 @@ fn ensure_worker_expandable(
     Ok(())
 }
 
-/// Which of the workers that process references may take a forwarded plan:
-/// only those running the gateway's own pipeline when an anchor needs it
-/// ([`plan_needs_gateway_pipeline`]), never those when the plan carries
-/// audio (the pipeline takes none), either otherwise. Set in preparation,
-/// read by selection and by the retry pin.
+/// Which of the workers that process references may take a forwarded plan: only those running
+/// the gateway's own pipeline when an anchor needs it ([`plan_needs_gateway_pipeline`]), never
+/// those when the plan carries audio (the pipeline takes none), either otherwise. Set in
+/// preparation, read by selection and by the retry pin.
 pub(crate) fn media_refs_pipeline_pin(
     plan: &MediaPlan,
     placeholders: &PlaceholderTokens,
@@ -588,12 +579,11 @@ fn router_serves(plan: &MediaPlan, placeholders: &PlaceholderTokens) -> bool {
             .all(|&modality| runtime_supports_modality(RuntimeType::Vllm, modality))
 }
 
-/// Under worker-side placement, refuses in preparation a model whose registered workers include
-/// none that processes media references. Selection's own refusal stays as the backstop for a pool
-/// that changed in between. Every registered worker counts, healthy or not, as under `auto`.
-/// Left to selection: a model with no worker at all (the 404 of a model nobody serves, or the
-/// missing disaggregated side), and a pool with an encode worker (`EncodeNotSupported` names the
-/// fix there: `--mm-processing auto` or `router`).
+/// Under worker-side placement, refuses in preparation a model whose registered workers (healthy
+/// or not, as under `auto`) include none that processes media references. Selection's own refusal
+/// is the backstop for a pool that changed in between. Left to selection: a model with no worker
+/// at all (the 404 of a model nobody serves, or the missing disaggregated side), and a pool with
+/// an encode worker (`EncodeNotSupported` names the fix there: `--mm-processing auto` or `router`).
 fn ensure_fleet_processes_media_refs(
     registry: &WorkerRegistry,
     model_id: &str,
@@ -619,8 +609,8 @@ fn ensure_fleet_processes_media_refs(
 ///
 /// A request that sets only `detail` (no sizing hints), when the worker fleet does not advertise
 /// `mm_item_detail` and the router cannot preprocess the plan either (for example a worker-only
-/// model with no media spec, or audio), forwards without `detail` (`plan.clear_detail()`)
-/// instead of being refused.
+/// model with no media spec, or audio), forwards without `detail` (`plan.clear_detail()`),
+/// not refused.
 pub(crate) fn resolve_mm_processing_for(
     components: &MultimodalComponents,
     registry: &WorkerRegistry,
@@ -639,15 +629,15 @@ pub(crate) fn resolve_mm_processing_for(
             let mut hints = plan_carries_hints(plan)?;
             hints.detail &= detail_relevant;
             let hinted = hints.any();
-            // Per-item hints and non-`auto` `detail` ride the references to a fleet whose
-            // media-processing workers all advertise the capability (`mm_item_hints` /
-            // `mm_item_detail`, or `PreparedInput` for unhinted `detail`). Otherwise they stay on
-            // the router (`hint_fallback` for sizing hints, `detail_fallback` for `detail`
-            // alone), so older or engine-processor workers never silently drop `detail` or serve
-            // media unsized. If the router cannot serve the plan either, sizing hints are refused;
-            // a detail-only request keeps `detail` when a mixed fleet has a capable worker/pair to
-            // steer to (`detail_steered`), else forwards without it (`detail_dropped`). Requests
-            // pinned to SGLang also stay on the router when it can serve them.
+            // Hints and non-`auto` `detail` ride the references to a fleet whose media-processing
+            // workers all advertise the capability (`mm_item_hints` / `mm_item_detail`, or
+            // `PreparedInput` for unhinted `detail`); else they stay on the router
+            // (`hint_fallback` for sizing hints, `detail_fallback` for `detail` alone), so older
+            // or engine-processor workers never silently drop `detail` or serve media unsized. If
+            // the router cannot serve the plan either, sizing hints are refused; a detail-only
+            // request keeps `detail` when a mixed fleet has a capable worker/pair
+            // (`detail_steered`), else forwards without it (`detail_dropped`). A request
+            // pinned to SGLang also stays on the router if it can.
             let pin = media_refs_pipeline_pin(plan, placeholders);
             if hinted
                 && (pins_sglang
@@ -692,8 +682,7 @@ pub(crate) fn resolve_mm_processing_for(
                 }
             } else {
                 // A family the engine's processor does not expand still forwards when every
-                // media-processing worker of the model runs the gateway's own pipeline;
-                // selection then places the request on those workers only.
+                // media-processing worker of the model runs the gateway's own pipeline.
                 let pipeline_fleet = plan_needs_gateway_pipeline(plan, placeholders)
                     && fleet_runs_gateway_pipeline(components, registry, model_id);
                 ensure_worker_expandable(plan, placeholders, pipeline_fleet)?;
@@ -815,14 +804,12 @@ pub(crate) fn resolve_mm_processing_for(
         plan.clear_detail();
     } else if resolved == MmProcessing::Worker && !detail_relevant && plan_has_detail(plan) {
         // Known-spec families with `!resizes_source_images()` ignore `detail` on both pipelines:
-        // omit it so `inprocess`/`redis`/older workers never refuse the reference and selection
+        // omit it so no `inprocess`/`redis`/older worker refuses the reference and selection
         // does not demand `mm_item_detail`.
         plan.clear_detail();
     }
 
     if resolved == MmProcessing::Worker {
-        // The references a worker would be handed: a shape no engine serves is refused here, in
-        // the connector's words, before a worker is selected.
         check_forwarded_references(plan)?;
     }
 
@@ -841,15 +828,15 @@ pub(crate) fn resolve_mm_processing_for(
 }
 
 /// Post-selection check: every worker the references can reach must accept them, and every URL
-/// scheme in the plan must be one every such worker that advertised schemes fetches. The prefill
-/// worker processes the references; the decode worker does too whenever the identity relay does
-/// not apply (as with n>1), but never when `refs_stripped_decode` and the decode worker is a
-/// vLLM language-model-only one: that side is served the prefill's media identity (text and
-/// content hashes), so no reference reaches it. A plan pinned to the gateway's own pipeline
-/// (`pin`, see [`media_refs_pipeline_pin`]) needs every worker on it, and a worker on it takes no
-/// audio. A plan that forwards per-item hints needs every worker to apply them
-/// ([`worker_applies_hints`]). Backstop for a pool that changed after preparation's fleet verdict;
-/// selection draws its candidates by the same pin and capability.
+/// scheme in the plan must be one every such worker that advertised schemes fetches. Those
+/// workers are the encode assignments if any, else the prefill and the decode; the decode worker
+/// processes the references whenever the identity relay does not apply (as with n>1), but not
+/// when `refs_stripped_decode` and it is a vLLM language-model-only one: that side is served the
+/// prefill's media identity (text and content hashes), so no reference reaches it. A plan pinned
+/// to the gateway's own pipeline (`pin`, see [`media_refs_pipeline_pin`]) needs every worker on
+/// it, and a worker on it takes no audio. A plan that forwards per-item hints needs every worker
+/// to apply them ([`worker_applies_hints`]). Backstop for a pool that changed after preparation's
+/// fleet verdict; selection draws its candidates by the same pin and capability.
 pub(crate) fn ensure_selection_supports_media_refs(
     workers: &WorkerSelection,
     plan: &MediaPlan,
@@ -932,8 +919,7 @@ pub(crate) fn ensure_selection_supports_media_refs(
     Ok(())
 }
 
-/// The scheme a part's reference is fetched by: a URL part's own, `data`
-/// for a base64 source.
+/// The scheme a part's reference is fetched by: a URL part's own, `data` for a base64 source.
 fn part_scheme(part: &MediaContentPart) -> Option<String> {
     match part {
         MediaContentPart::ImageUrl { url, .. }
@@ -958,7 +944,6 @@ enum WireUrl<'a> {
 }
 
 impl<'a> WireUrl<'a> {
-    /// Borrowed as written, or the data URL built once from the base64 source.
     fn build(&self) -> Cow<'a, str> {
         match self {
             Self::AsWritten(url) => Cow::Borrowed(url),
@@ -1035,8 +1020,8 @@ fn forwardable_ref(
 }
 
 /// Wire spelling of an item's `detail` override (`"low"` or `"high"`). `None` and
-/// [`ImageDetail::Auto`] carry the default and are omitted from `MediaRef.detail`, so workers
-/// without `mm_item_detail` can still serve them.
+/// [`ImageDetail::Auto`] are omitted from `MediaRef.detail`, so workers without `mm_item_detail`
+/// can still serve them.
 fn wire_detail(detail: Option<ImageDetail>) -> Option<String> {
     match detail {
         Some(ImageDetail::Low) => Some("low".to_string()),
@@ -1148,7 +1133,6 @@ fn part_has_detail(part: &MediaContentPart) -> bool {
     )
 }
 
-/// Per-item capability demands present in a forwardable plan.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct PlanHints {
     sizing: bool,
@@ -1162,8 +1146,7 @@ impl PlanHints {
 }
 
 /// Whether a part of `plan` carries a non-`auto` `detail` override, which only a worker
-/// advertising `mm_item_detail` (or a prepared-input encoder) may take
-/// ([`worker_takes_item_detail`]).
+/// advertising `mm_item_detail` (or a prepared-input encoder) may take.
 pub(crate) fn plan_has_detail(plan: &MediaPlan) -> bool {
     plan.parts().iter().any(part_has_detail)
 }
@@ -1201,17 +1184,16 @@ fn echoed_url(url: &str) -> String {
 /// Reads a forwarded plan's references once at the door, before any worker is selected, by the
 /// rules the router-side pipeline's fetch applies to the same media, and refuses in the
 /// connector's own words what no engine serves:
-/// - a url that is empty or begins with whitespace or a control character (forwarded as written;
-///   the byte caps read the scheme at offset zero; the refusal echoes at most the first
-///   `URL_ECHO_CHARS` characters);
+/// - a url that is empty or begins with whitespace or a control character (forwarded as written,
+///   as `url_scheme` notes; the refusal echoes at most the first `URL_ECHO_CHARS` characters);
 /// - a data URL whose header names no base64 payload, and an empty payload;
 /// - an inline part's header that is not one `type/subtype` pair of the registration grammar's
 ///   characters, or whose payload itself opens with a data URL header: the request names the
 ///   media type and the wire takes the URL as built.
 ///
 /// The header read has no router-side counterpart: router placement decodes a base64 source's
-/// payload alone, so under automatic placement a malformed header is answered by the placement
-/// the request lands on. The symbols and length of a base64 payload stay the engine's verdict:
+/// payload alone, so under automatic placement the placement the request lands on answers a
+/// malformed header. The symbols and length of a base64 payload stay the engine's verdict:
 /// nothing here reads the payload past the five bytes a data URL header would occupy.
 pub(crate) fn check_forwarded_references(plan: &MediaPlan) -> Result<(), MmRefsError> {
     let refused = |index: usize, cause: MediaConnectorError| MmRefsError::InvalidReference {
@@ -1224,8 +1206,7 @@ pub(crate) fn check_forwarded_references(plan: &MediaPlan) -> Result<(), MmRefsE
             | MediaContentPart::VideoUrl { url, .. }
             | MediaContentPart::AudioUrl { url, .. } => {
                 // Nothing is trimmed: a url that is empty or begins with a control character (DEL
-                // and the C1 range included) or any whitespace is an invalid URL. No scheme
-                // begins with one.
+                // and C1 included) or any whitespace is an invalid URL; no scheme begins with one.
                 if url.is_empty() || url.starts_with(|c: char| c.is_control() || c.is_whitespace())
                 {
                     return Err(refused(
@@ -1243,13 +1224,12 @@ pub(crate) fn check_forwarded_references(plan: &MediaPlan) -> Result<(), MmRefsE
             | MediaContentPart::AudioBase64 {
                 media_type, data, ..
             } => {
-                // The header's shape is read before the data URL is built (`data_url`); the
+                // The header's shape is read before the data URL is built (`data_url`), the
                 // payload's symbols are not. The chat door writes `audio/<format>` from
-                // `input_audio.format` as sent, so a MIME type or a stray character there is not
-                // one type/subtype pair; a payload that itself opens with a data URL header
-                // (read trimmed, as the payload rule reads it) would be wrapped a second time.
-                // Either is refused as the invalid URL it would make, echoed from the payload's
-                // head alone: a refusal copies no payload whole.
+                // `input_audio.format` as sent, so a MIME type or stray character there is not one
+                // type/subtype pair; a payload opening with a data URL header (read trimmed) would
+                // be wrapped twice. Either is refused as the invalid URL it would make, echoed
+                // from the payload's head alone: a refusal copies no payload whole.
                 if !media_type_is_a_type_pair(media_type) || opens_a_data_url(data.trim_start()) {
                     let payload_head: String = data.chars().take(URL_ECHO_CHARS).collect();
                     return Err(refused(

@@ -8,16 +8,14 @@
 //! - a whole response is a 500 under the same code;
 //! - the output is counted under the table that read it
 //!   (`smg_symphony_outputs_total{outcome="panicked"}`);
-//! - one ERROR line names the request, the model, the table and the panic's message
-//!   ([`Panicked::record`]).
+//! - one ERROR line ([`Panicked::record`]).
 //!
 //! Other requests and the engine streams keep going, and the panic hook still prints its line.
 //!
 //! The message in the line is sanitized, best effort: a slice panic quotes the bytes it indexed,
 //! which are model output and may carry the user's data. Every span between backticks is elided
-//! and the message is cut to [`MESSAGE_SHOWN`] bytes; the sanitizer knows the shapes the standard
-//! library's panics have. A client reads only that the reader panicked, under the code; the
-//! hook's line on stderr keeps the full text.
+//! and the message is cut to [`MESSAGE_SHOWN`] bytes. A client reads only that the reader
+//! panicked, under the code; the hook's line on stderr keeps the full text.
 //!
 //! Cost in the common case: one landing pad per request (a whole response) or per poll of the
 //! stream's task, no allocation. The test trap ([`test_trap`]) is one branch per reader step.
@@ -30,7 +28,7 @@ use tracing::{error, Span};
 use crate::routers::grpc::regular::symphony::telemetry;
 
 /// The client-visible code of a request whose reading panicked, on the HTTP error body and the
-/// SSE error event alike.
+/// SSE error event.
 pub(crate) const READER_PANICKED_CODE: &str = "reader_panicked";
 
 /// The most bytes of a panic's message the log line carries.
@@ -41,12 +39,12 @@ const MESSAGE_SHOWN: usize = 256;
 pub(crate) const TEST_TRAP_VAR: &str = "SMG_TEST_READER_PANIC_ON";
 
 /// A request whose reading panicked, caught at the request's boundary. Its `Display` is the text a
-/// client reads, without the panic's message, which is the log line's ([`Panicked::record`]).
+/// client reads, without the panic's message (that is the log line's).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Panicked {
-    /// The panic's message, sanitized ([`sanitized`]).
+    /// The panic's message, sanitized.
     message: String,
-    /// The `table` label of the Symphony table that was reading the response, if one was.
+    /// The `table` label of the Symphony table that was reading the response, if any.
     table: Option<&'static str>,
 }
 
@@ -58,21 +56,20 @@ impl Panicked {
         }
     }
 
-    /// The same failure with the label of the Symphony table that read the response, if any.
     pub(crate) fn read_by(mut self, table: Option<&'static str>) -> Self {
         self.table = table;
         self
     }
 
-    /// The panic's message, sanitized.
     #[cfg(test)]
     pub(crate) fn message(&self) -> &str {
         &self.message
     }
 
-    /// Records the failure: one `panicked` increment under the table, if a table read the response;
-    /// the outcome and table on the current span, which must be the request's; one ERROR line.
-    /// Call once per request, where the request's answer is decided.
+    /// Records the failure: one increment under the table's `panicked` outcome if a table read the
+    /// response, the outcome and table on the current span, which must be the request's, and one
+    /// ERROR line with the request id, the model, the table and the message. Call once per
+    /// request, where the request's answer is decided.
     pub(crate) fn record(&self, request_id: &str, model: &str) {
         if let Some(table) = self.table {
             telemetry::record_panicked(table);
@@ -94,11 +91,11 @@ impl fmt::Display for Panicked {
     }
 }
 
-/// Runs `work`, one request's reading, with a panic in it caught as the request's failure: `Ok`
-/// with the output, `Err` with the panic. A poll that panics ends the work.
+/// Runs `work`, one request's reading, with a panic in it caught as the request's failure. A poll
+/// that panics ends the work.
 ///
-/// Not an `async fn`: that keeps its argument in the prefix of its future after the argument has
-/// moved into the combinator, so the future would hold the reading's state twice
+/// Not an `async fn`: that keeps its argument in its future after the argument has moved into
+/// the combinator, so the future would hold the reading's state twice
 /// (`the_guard_holds_the_readings_future_once`).
 pub(crate) fn isolated<F: Future>(work: F) -> impl Future<Output = Result<F::Output, Panicked>> {
     AssertUnwindSafe(work)
@@ -106,7 +103,6 @@ pub(crate) fn isolated<F: Future>(work: F) -> impl Future<Output = Result<F::Out
         .map(|caught| caught.map_err(|payload| Panicked::from_payload(payload.as_ref())))
 }
 
-/// The text of a panic's payload: the `&str` or `String` it carries, else "unknown panic".
 pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
     if let Some(message) = payload.downcast_ref::<&str>() {
         (*message).to_string()
@@ -143,8 +139,8 @@ fn sanitized(message: &str) -> String {
     out
 }
 
-/// The text the test trap springs on, if this process has one armed ([`TEST_TRAP_VAR`], or
-/// `arm_test_trap` in tests): a reader whose step carries it panics. `None` otherwise.
+/// The text the test trap springs on, if armed ([`TEST_TRAP_VAR`], or `arm_test_trap` in tests):
+/// a reader whose step carries it panics.
 pub(crate) fn test_trap() -> Option<&'static str> {
     static TRAP: OnceLock<Option<Box<str>>> = OnceLock::new();
     #[cfg(test)]
@@ -160,18 +156,17 @@ pub(crate) fn test_trap() -> Option<&'static str> {
     .as_deref()
 }
 
-/// The marker the tests armed the trap with, once per test process; the tests share it, so no
-/// other test's output may carry it.
+/// The marker the tests armed the trap with, once per test process; the tests share it, so it must
+/// be a marker no other test's output carries.
 #[cfg(test)]
 static ARMED: OnceLock<&'static str> = OnceLock::new();
 
-/// Arms the test trap with `marker` for the rest of the test process; an earlier marker stays.
+/// Arms the test trap for the rest of the test process; an earlier marker stays.
 #[cfg(test)]
 pub(crate) fn arm_test_trap(marker: &'static str) -> &'static str {
     ARMED.get_or_init(|| marker)
 }
 
-/// The test trap springing: a reader's step carried the marker.
 #[cold]
 #[inline(never)]
 #[expect(

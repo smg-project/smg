@@ -2,20 +2,18 @@
 //! advertised by its workers as the `mm_encoder_budget` label and held to by the media pipeline
 //! wherever it runs.
 //!
-//! An engine sizes its encoder cache for one item of the largest feature size its own processor
-//! can produce, and never schedules an item above that budget: the request sits in its running
-//! set with no output until the client gives up, and the gateway's liveness check reads the
-//! silence as a wedged worker. The engine's front end refuses such an item, but never sees the
-//! inputs this pipeline precomputes, so the pipeline refuses them itself, on the per-item feature
-//! token count the placeholder expansion uses (nothing is counted twice), with the item's size
-//! and the budget in the same units. An image is held to the budget twice: on the count its
-//! header's size alone gives, before any of its batch is decoded or any tensor built (a family
-//! whose crops grow with the plan writes hundreds of megabytes for an item the engine then never
-//! places), and on the count its preprocessing produced; a video or audio item, whose count
-//! comes from the sampled frames or the decoded length, on the produced count alone. The
-//! worker-side pipeline takes the budget from its launcher; the gateway's own placement takes the
-//! smallest a model's workers advertise, as it does the per-request item limits
-//! ([`super::item_limits`]).
+//! An engine sizes its encoder cache for one item of its processor's largest feature size and
+//! never schedules a larger one: the request sits in its running set with no output until the
+//! client gives up, and the gateway's liveness check reads the silence as a wedged worker. Its
+//! front end refuses such an item but never sees the inputs this pipeline precomputes, so the
+//! pipeline refuses them itself, on the per-item feature token count the placeholder expansion
+//! uses (nothing is counted twice), in the budget's units. An image is held to the budget twice: on
+//! the count its header's size alone gives, before any of its batch is decoded or any tensor
+//! built (a family whose crops grow with the plan writes hundreds of megabytes for an item the
+//! engine never places), and on the count its preprocessing produced; a video or audio item on
+//! the produced count alone. The worker-side pipeline takes the budget from its launcher; the
+//! gateway's own placement takes the smallest its model's workers advertise, as for the item
+//! limits ([`super::item_limits`]).
 
 use std::{fmt, sync::Arc};
 
@@ -28,16 +26,14 @@ use smg_worker::identity::basic::Worker;
 use super::capability::media_facts;
 use crate::routers::common::snapshot::WorkerRegistry;
 
-/// Worker label carrying the engine's encoder budget in feature tokens: the
-/// vLLM servicer's `GetServerInfo.mm_encoder_budget` (the "budget of N
-/// tokens" of the engine's encoder-cache start-up line).
+/// Worker label with the engine's encoder budget in feature tokens: the vLLM servicer's
+/// `GetServerInfo.mm_encoder_budget`.
 const MM_ENCODER_BUDGET_LABEL: &str = "mm_encoder_budget";
 
 /// The error code of the refusal on the gateway's own placement.
 pub(crate) const ITEM_OVER_ENCODER_BUDGET_CODE: &str = "multimodal_item_too_large";
 
-/// The budget `worker` advertises; `None` without the label, or with one that
-/// is not a positive count.
+/// The budget `worker` advertises; `None` without the label or if it is not a positive count.
 fn worker_encoder_budget(worker: &dyn Worker) -> Option<usize> {
     worker
         .metadata()
@@ -48,10 +44,9 @@ fn worker_encoder_budget(worker: &dyn Worker) -> Option<usize> {
         .filter(|&budget| budget > 0)
 }
 
-/// The smallest encoder budget any registered worker of `model_id`
-/// advertises (healthy or not: a health flap must not move a model's bound
-/// request to request); `None` when none advertises one, which leaves an
-/// item's size to the engine. The model's membership snapshot keeps the answer
+/// The smallest encoder budget any registered worker of `model_id` advertises (healthy or not:
+/// a health flap must not move a model's bound request to request); `None` when none advertises
+/// one, which leaves an item's size to the engine. The membership snapshot keeps the answer
 /// ([`media_facts`]).
 pub(crate) fn engine_encoder_budget(registry: &WorkerRegistry, model_id: &str) -> Option<usize> {
     media_facts(registry, model_id, |facts| facts.encoder_budget)
@@ -65,8 +60,7 @@ pub(super) fn encoder_budget_over(workers: &[Arc<dyn Worker>]) -> Option<usize> 
         .min()
 }
 
-/// A media item the engine can never place: more feature tokens than its
-/// encoder budget.
+/// A media item the engine can never place: more feature tokens than its encoder budget.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ItemOverEncoderBudget {
     pub(crate) modality: Modality,
@@ -113,10 +107,9 @@ impl fmt::Display for ItemOverEncoderBudget {
 
 impl std::error::Error for ItemOverEncoderBudget {}
 
-/// Hold every item of a preprocessed modality batch to the engine's budget,
-/// on the feature token counts the processor produced (`items` are the
-/// decoder-side facts of the same items, in the same order); the first item
-/// above the budget is the refusal. `None` is no budget.
+/// Hold every item of a preprocessed modality batch to the engine's budget, on the feature token
+/// counts the processor produced (`items`: the decoder-side facts of the same items, same order);
+/// the first item above the budget is the refusal. `None` is no budget.
 pub(crate) fn check_item_feature_budget(
     modality: Modality,
     feature_token_counts: &[usize],
@@ -146,12 +139,11 @@ pub(crate) fn check_item_feature_budget(
 }
 
 /// Hold every image of a batch to the engine's budget before any of the batch is decoded or any
-/// tensor built, on the count its size alone gives: the size the header promised
-/// (`ImageFrame::size`, the dimensions the decode produces) through the processor's own
-/// size-to-count rule (`calculate_num_tokens`, the rule its preprocessing applies to the same
-/// size); the first image above the budget is the refusal, with the numbers and words of
-/// [`check_item_feature_budget`]. `None` is no budget. A size the processor's rule refuses is not
-/// counted: the first one, in request order, is handed back, so the caller refuses it in the
+/// tensor built, on the count its header's size (`ImageFrame::size`, the dimensions the decode
+/// produces) gives through the processor's `calculate_num_tokens`, the rule its preprocessing
+/// applies to the same size; the first image above the budget is the refusal, with the numbers
+/// and words of [`check_item_feature_budget`]. `None` is no budget. A size the rule refuses is
+/// not counted: the first one, in request order, is handed back so the caller refuses it in the
 /// preprocessing's own words and the rule is asked once for an image. A header with a side of
 /// zero is not handed back: no image has one, and it is left to the decode and the preprocessing.
 pub(crate) fn check_image_size_feature_budget(
@@ -189,17 +181,15 @@ pub(crate) fn check_image_size_feature_budget(
 pub(crate) const WIRE_MESSAGE_CAP: usize = u32::MAX as usize;
 
 /// Hold a batch of images to the wire's own cap before any of the batch is decoded or any tensor
-/// built, where the caller resolved one (`cap`: [`WIRE_MESSAGE_CAP`] where the pixels ride inline
-/// in the gateway's own gRPC message, `None` where they travel beside it or the caller cannot
-/// tell, and then nothing is refused here: the framing itself answers a message it cannot carry):
-/// the pixel tensors they would put in one Generate request, planned from the size each header
-/// promised through the processor's own size-to-elements rule (`image_input_elements`) at the
-/// width the wire writes an element in (`wire_dtype`; when the plan does not know it yet, the
-/// processor's own bytes for one that emits pixel bytes, else two, the narrowest float width the
-/// engines take, so the bound refuses only what no serialization could carry), must stay within
-/// the cap. The message's other fields are not counted: a request the pixels alone leave within
-/// the cap by a hair is refused by the framing itself. An image the processor plans no element
-/// count for is not counted either.
+/// built. `cap` is [`WIRE_MESSAGE_CAP`] where the pixels ride inline in the gateway's own gRPC
+/// message, `None` where they travel beside it or the caller cannot tell; then nothing is refused
+/// here and the framing itself answers a message it cannot carry. The pixel tensors one Generate
+/// request would hold, planned from each header's size through the processor's
+/// `image_input_elements` at the width the wire writes an element in (`wire_dtype`; if the plan
+/// does not know it yet, the processor's bytes for one that emits pixel bytes, else two, the
+/// narrowest float width the engines take, so only what no serialization could carry is
+/// refused), must stay within the cap. The message's other fields are not counted (the framing
+/// answers a message they push over), nor is an image the processor plans no element count for.
 pub(crate) fn check_image_wire_cap(
     processor: &dyn VisionPreProcessor,
     images: &[Arc<ImageFrame>],
