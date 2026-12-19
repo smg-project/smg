@@ -63,9 +63,9 @@
 //!   that come while a snapshot is built or served share it, and get each
 //!   rank's window since its cut after its chunks, so the same holds for
 //!   them; a restart since the cut, a window that no longer reaches back
-//!   to it, a rank whose unknown count changed since it (the chunks'
-//!   `unknown_before` would be stale) or a failed build starts a snapshot
-//!   of their own. A stale cursor below the window stays `OUT_OF_RANGE`:
+//!   to it, an unrecovered gap since it, a rank whose unknown count changed
+//!   since it (the chunks' `unknown_before` would be stale) or a failed
+//!   build starts a snapshot of their own. A stale cursor below the window stays `OUT_OF_RANGE`:
 //!   the gateway clears, resubscribes from zero and receives the snapshot.
 //!   Before anything was relayed, zero is live only.
 //!
@@ -1318,7 +1318,9 @@ impl Shared {
 
     /// Record that `from..=to` on rank `index` passed without batches: holes
     /// in the rank's window, counted against the rank's live state until a
-    /// later `AllBlocksCleared` or publisher restart.
+    /// later `AllBlocksCleared` or publisher restart. Invalidates any active
+    /// snapshot cut so later subscribers cut past the gap instead of replaying
+    /// across it.
     fn lose_range(&mut self, index: usize, from: u64, to: u64) {
         if to < from {
             return;
@@ -1329,6 +1331,7 @@ impl Shared {
         record.cursor = Some(to);
         record.unknown_before = record.unknown_before.saturating_add(lost);
         self.counts.gap_batches_lost += lost;
+        self.snapshot_build = Weak::new();
     }
 
     /// Every source's normalizer counters summed.
@@ -1918,9 +1921,9 @@ impl KvEventRelay {
 
     /// The build in flight or served, and what each rank relayed since its
     /// cut; `None` when it cannot be joined: none, failed, cut before a
-    /// restart, a window that no longer reaches back to its cut, or a rank
-    /// whose unknown count settled otherwise since (a start replay that was
-    /// still relaying at the cut).
+    /// restart, a window that no longer reaches back to its cut or has a
+    /// lost hole after it, or a rank whose unknown count settled otherwise
+    /// since (a start replay that was still relaying at the cut).
     /// A build it refuses goes to `rejected`, to be dropped after the lock:
     /// it may be the last reference to a whole snapshot.
     fn join_snapshot(
@@ -1952,7 +1955,7 @@ impl KvEventRelay {
         for (source, record) in self.config.sources.iter().zip(&shared.ranks) {
             let since = match build.cuts.get(&Some(source.rank)) {
                 Some(cut) if cut.unknown_before != record.unknown_before() => return None,
-                Some(cut) => record.history.after(cut.through).ok()?,
+                Some(cut) => record.history.unbroken_after(cut.through)?,
                 None if record.history.is_empty() => Vec::new(),
                 None if record.history.complete_from_start() => record.history.all(),
                 None => return None,
