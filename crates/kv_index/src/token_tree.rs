@@ -513,8 +513,9 @@ impl TokenTree {
 
     /// [`Self::insert_tokens_with_hash`] for a path a peer repaired: the node takes `path_hash`
     /// only when it carries none, so a repair never displaces the hash this tree recorded from
-    /// its own request. Both paths hash a node's page-aligned path, so they agree whenever their
-    /// callers do; the rule guards the node's own record against a caller handing it another hash.
+    /// its own request. A request and a repair both hash a node's page-aligned path, so they
+    /// agree whenever their callers do; the rule guards the node's own record against a caller
+    /// handing it another hash.
     pub fn insert_tokens_with_hash_unless_named(
         &self,
         tokens: &[TokenId],
