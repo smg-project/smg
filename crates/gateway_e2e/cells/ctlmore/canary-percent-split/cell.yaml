@@ -29,20 +29,55 @@ script:
   # The keys' hashes give the canary ten of the twenty, as they do in a
   # gateway alone (grpcroute/canary-percent-split).
   - send: { as: first, count: 20, headers: { x-conv: "key-${n}" } }
-  - send: { as: again, count: 20, headers: { x-conv: "key-${n}" } }
-  # One key of each side, repeated: a replay that swapped every key's side
-  # would keep the totals. `key-2` is the canary's, `key-0` the binding's.
-  - send: { as: canary-key, count: 5, headers: { x-conv: key-2 } }
-  - send: { as: stable-key, count: 5, headers: { x-conv: key-0 } }
+  # Each key twice more, one send a key. A second send of all twenty would
+  # read ten and ten though two keys had swapped sides.
+  - send: { as: key-0, count: 2, headers: { x-conv: key-0 } }
+  - send: { as: key-1, count: 2, headers: { x-conv: key-1 } }
+  - send: { as: key-2, count: 2, headers: { x-conv: key-2 } }
+  - send: { as: key-3, count: 2, headers: { x-conv: key-3 } }
+  - send: { as: key-4, count: 2, headers: { x-conv: key-4 } }
+  - send: { as: key-5, count: 2, headers: { x-conv: key-5 } }
+  - send: { as: key-6, count: 2, headers: { x-conv: key-6 } }
+  - send: { as: key-7, count: 2, headers: { x-conv: key-7 } }
+  - send: { as: key-8, count: 2, headers: { x-conv: key-8 } }
+  - send: { as: key-9, count: 2, headers: { x-conv: key-9 } }
+  - send: { as: key-10, count: 2, headers: { x-conv: key-10 } }
+  - send: { as: key-11, count: 2, headers: { x-conv: key-11 } }
+  - send: { as: key-12, count: 2, headers: { x-conv: key-12 } }
+  - send: { as: key-13, count: 2, headers: { x-conv: key-13 } }
+  - send: { as: key-14, count: 2, headers: { x-conv: key-14 } }
+  - send: { as: key-15, count: 2, headers: { x-conv: key-15 } }
+  - send: { as: key-16, count: 2, headers: { x-conv: key-16 } }
+  - send: { as: key-17, count: 2, headers: { x-conv: key-17 } }
+  - send: { as: key-18, count: 2, headers: { x-conv: key-18 } }
+  - send: { as: key-19, count: 2, headers: { x-conv: key-19 } }
   # No key: each request draws alone.
   - send: { as: no-key, count: 40 }
 
 expect:
   - answers: { of: first, status: 200, worker: { stable-takes: 10, next-takes: 10 } }
-  # A draw per request would split the repeat afresh.
-  - answers: { of: again, status: 200, worker: { stable-takes: 10, next-takes: 10 } }
-  - answers: { of: canary-key, status: 200, worker: { next-takes: 5 } }
-  - answers: { of: stable-key, status: 200, worker: { stable-takes: 5 } }
+  # Each key keeps the side its hash gives it: a draw per request, or per
+  # send, would move some key's repeats to the other worker.
+  - answers: { of: key-0, status: 200, worker: { stable-takes: 2 } }
+  - answers: { of: key-1, status: 200, worker: { stable-takes: 2 } }
+  - answers: { of: key-2, status: 200, worker: { next-takes: 2 } }
+  - answers: { of: key-3, status: 200, worker: { stable-takes: 2 } }
+  - answers: { of: key-4, status: 200, worker: { stable-takes: 2 } }
+  - answers: { of: key-5, status: 200, worker: { next-takes: 2 } }
+  - answers: { of: key-6, status: 200, worker: { next-takes: 2 } }
+  - answers: { of: key-7, status: 200, worker: { next-takes: 2 } }
+  - answers: { of: key-8, status: 200, worker: { next-takes: 2 } }
+  - answers: { of: key-9, status: 200, worker: { next-takes: 2 } }
+  - answers: { of: key-10, status: 200, worker: { next-takes: 2 } }
+  - answers: { of: key-11, status: 200, worker: { stable-takes: 2 } }
+  - answers: { of: key-12, status: 200, worker: { next-takes: 2 } }
+  - answers: { of: key-13, status: 200, worker: { stable-takes: 2 } }
+  - answers: { of: key-14, status: 200, worker: { stable-takes: 2 } }
+  - answers: { of: key-15, status: 200, worker: { stable-takes: 2 } }
+  - answers: { of: key-16, status: 200, worker: { stable-takes: 2 } }
+  - answers: { of: key-17, status: 200, worker: { stable-takes: 2 } }
+  - answers: { of: key-18, status: 200, worker: { next-takes: 2 } }
+  - answers: { of: key-19, status: 200, worker: { next-takes: 2 } }
   # 40 draws at 50%: a fair draw falls outside 6 to 34 in about one run in
   # 700,000. A canary that takes no request without a key, or every one,
   # falls outside.
@@ -50,9 +85,9 @@ expect:
       of: no-key
       status: 200
       worker: { stable-takes: { min: 6, max: 34 }, next-takes: { min: 6, max: 34 } }
-  - received: { stable-takes: { min: 31, max: 59 }, next-takes: { min: 31, max: 59 } }
+  - received: { stable-takes: { min: 36, max: 64 }, next-takes: { min: 36, max: 64 } }
   # Each request is placed once, by the controller.
   - metric:
       name: smg_worker_selection_total
       labels: { policy: controller }
-      is: 90
+      is: 100

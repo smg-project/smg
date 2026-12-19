@@ -1,7 +1,9 @@
-# One worker may carry one request. Two queues: every band from 0 up, and
-# the bands under 0, whose tickets wait 5 seconds at the most. The spec's
-# own priority table reads the header value 1 as band 100 and 0 as band
-# -100, so the two requests of one send stand in two queues.
+# One worker may carry one request. Two queues: every band from 0 up,
+# whose tickets wait 4.5 seconds at the most, and the bands under 0, whose
+# tickets wait 5. So a turn that the higher queue got only when the lower
+# queue's wait ran out would come too late. The spec's own priority table
+# reads the header value 1 as band 100 and 0 as band -100, so the two
+# requests of one send stand in two queues.
 apiVersion: smg.policy/v1
 view:
   max_report_age_ms: 5000
@@ -24,7 +26,7 @@ admissions:
       retry_after_s: { min: 1, max: 1 }
       queues:
         - size: 4
-          timeout_ms: 60000
+          timeout_ms: 4500
         - priority: -1
           size: 4
           timeout_ms: 5000

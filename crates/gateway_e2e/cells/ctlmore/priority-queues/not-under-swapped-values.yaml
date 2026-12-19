@@ -22,7 +22,7 @@ admissions:
       retry_after_s: { min: 1, max: 1 }
       queues:
         - size: 4
-          timeout_ms: 60000
+          timeout_ms: 4500
         - priority: -1
           size: 4
           timeout_ms: 5000

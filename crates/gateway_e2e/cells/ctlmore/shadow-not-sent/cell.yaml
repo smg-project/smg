@@ -21,12 +21,9 @@ workers:
 script:
   # Eight waiting requests put `b` at the controller's overload threshold.
   - state_load: { worker: b, load: { num_waiting_reqs: 8 } }
+  # One overload verdict has changed: the controller holds `b` overloaded.
   - until:
-      metric:
-        of: lead
-        name: smg_workers_overloaded
-        labels: { model: mock-model }
-        is: 1
+      metric: { of: lead, name: smg_grand_central_overload_flips_total, is: 1 }
   # One after the other, so twin's turns alternate.
   - send: { as: chats, count: 10 }
 

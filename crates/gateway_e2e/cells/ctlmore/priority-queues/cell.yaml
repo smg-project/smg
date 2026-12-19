@@ -95,7 +95,9 @@ expect:
       name: smg_policy_admission_tickets_total
       labels: { admission: gate, band: "100", end: turn }
       is: 1
-  # Band -100's ticket ended once, and by no turn.
+  # Band -100's ticket ended once, and by no turn. Its `end` label is not
+  # read: until #13275 is fixed a controller counts a wait that ran out at
+  # its gateway as `client`, where a gateway alone counts `waited`.
   - metric:
       of: lead
       name: smg_policy_admission_tickets_total
