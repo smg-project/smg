@@ -27,8 +27,8 @@ use criterion::{criterion_group, criterion_main, BatchSize, Criterion, Throughpu
 use kv_index::{
     churn::{Churn, ChurnConfig, FreeOrder, Rng},
     compute_content_hash, compute_request_content_hashes, request_prefix_hashes, ChainBlockMap,
-    ChainIndex, ContentHash, GroupKind, ReferenceIndexer, SequenceHash, ShardedChainIndex,
-    StoredBlock, TokenTree, Tree, WorkerGroups,
+    ChainIndex, ChainIndexStats, ContentHash, GroupKind, ReferenceIndexer, SequenceHash,
+    ShardedChainIndex, StoredBlock, TokenTree, Tree, WorkerGroups,
 };
 
 const TENANTS: usize = 64;
@@ -407,10 +407,74 @@ fn shared_run(holders: usize) -> (ChainIndex, Vec<StoredBlock>) {
     (index, blocks)
 }
 
+/// One store of `blocks` for `worker` and the removal of the same blocks, on a lane map that
+/// holds nothing else: the two calls the gateway's apply step makes for an engine's batch. Out
+/// of line so a count reads it by name.
+#[inline(never)]
+fn store_and_remove(
+    index: &ChainIndex,
+    worker: u32,
+    blocks: &[StoredBlock],
+    hashes: &[SequenceHash],
+    map: &mut ChainBlockMap,
+) {
+    index
+        .apply_stored(worker, blocks, None, map)
+        .expect("store");
+    index.apply_removed(worker, hashes, map);
+}
+
+/// Lane maps a store-and-removal row stores into in turn. A map draws the key of its hash
+/// where it is built, and the instructions of a pair move with the draw, by more than a tenth
+/// between two maps: a batch of whole rounds reads the mean over these maps.
+const LANE_MAPS: usize = 1024;
+
+/// Panics unless a round of `pair` leaves `index` as it found it: the blocks it held before
+/// the first pair, and the counters it had after the first round. That round sizes every lane
+/// map. Where a pair hangs a run, the first pair takes a run header and arena words, and each
+/// later pair gets them back from the free lists. `runs_died` counts what happened, not what
+/// the index holds: it rises by the `runs` a pair hangs and unlinks.
+fn assert_pairs_leave_the_index_as_found(index: &ChainIndex, runs: usize, mut pair: impl FnMut()) {
+    let held = index.debug_blocks();
+    for _ in 0..LANE_MAPS {
+        pair();
+    }
+    let before = index.stats();
+    for _ in 0..LANE_MAPS {
+        pair();
+    }
+    let after = index.stats();
+    assert_eq!(
+        after.runs_died,
+        before.runs_died + LANE_MAPS * runs,
+        "a store and its removal unlinked other runs than its own"
+    );
+    let after = ChainIndexStats {
+        runs_died: before.runs_died,
+        ..after
+    };
+    assert_eq!(
+        format!("{after:?}"),
+        format!("{before:?}"),
+        "a store and its removal changed the index's counters"
+    );
+    assert_eq!(
+        index.debug_blocks(),
+        held,
+        "a store and its removal changed the index's content"
+    );
+}
+
 /// The store walk of the chain index per event block: a worker storing a chain other workers
 /// already hold (the walk matches the run and writes the lane map), a store that diverges from
-/// the shared chain halfway (the walk finds the divergence and splits the run), and a fresh
+/// the shared chain halfway (the walk finds the divergence and hangs a new run there), and a fresh
 /// chain under the root (a new run, allocation included) as the control.
+///
+/// Then `chain_index_store_and_remove`, the index's part of an engine's batch on a warm index:
+/// the shared and the divergent store, each with the removal of the same blocks in the same
+/// timed call. A pair leaves the index's blocks as it found them, so nothing is set up between
+/// iterations and a count of a row reads the two calls and no set-up; the rows above keep theirs
+/// inside the count. A divergent row's `split_at_44` names where its chain diverges: no run splits.
 fn bench_chain_index_store(c: &mut Criterion) {
     let mut group = c.benchmark_group("chain_index_store");
     group.throughput(Throughput::Elements(88));
@@ -487,6 +551,30 @@ fn bench_chain_index_store(c: &mut Criterion) {
             BatchSize::SmallInput,
         );
     });
+    group.finish();
+
+    let mut group = c.benchmark_group("chain_index_store_and_remove");
+    group.throughput(Throughput::Elements(88));
+    // Each row on an index of its own, so it starts from nothing the rows above stored. A pair
+    // of the divergent row hangs one run off the shared one and unlinks it again. The worker's
+    // lane map is empty after a pair, so the next pair takes the next map.
+    for (row, chain, runs) in [
+        ("shared_chain/88_blocks/19_holders", &blocks[..], 0),
+        ("divergent_chain/88_blocks/split_at_44", &forked[..], 1),
+    ] {
+        let (index, _) = shared_run(19);
+        let worker = index.intern_worker("newcomer").expect("worker id");
+        let hashes: Vec<SequenceHash> = chain.iter().map(|block| block.seq_hash).collect();
+        let mut maps: Vec<ChainBlockMap> = Vec::new();
+        maps.resize_with(LANE_MAPS, ChainBlockMap::default);
+        let mut turn = 0usize;
+        let mut pair = || {
+            store_and_remove(&index, worker, chain, &hashes, &mut maps[turn % LANE_MAPS]);
+            turn += 1;
+        };
+        assert_pairs_leave_the_index_as_found(&index, runs, &mut pair);
+        group.bench_function(row, |b| b.iter(&mut pair));
+    }
     group.finish();
 }
 

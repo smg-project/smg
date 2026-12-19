@@ -1532,3 +1532,542 @@ async fn a_call_an_always_filter_names_does_not_run() {
         }
     }
 }
+
+/// Continuing a stored mixed client + MCP turn via `previous_response_id` must
+/// succeed for DeepSeek and OpenAI models in both streaming and non-streaming
+/// modes, rather than rejecting the client's `function_call_output` with 400.
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test: in-process scripted worker is aborted after the request"
+)]
+async fn continuing_a_mixed_client_and_mcp_turn_succeeds_for_contract_models() {
+    let output = [
+        json!({"name":"brave_web_search","arguments":{"query":"first"}}),
+        json!({"name":"user_tool","arguments":{"city":"Paris"}}),
+        json!({"name":"brave_web_search","arguments":{"query":"second"}}),
+    ]
+    .iter()
+    .map(|call| format!("<tool_call>\n{call}\n</tool_call>\n"))
+    .collect::<String>();
+    let output_chunks: Vec<String> = output
+        .split_inclusive("</tool_call>")
+        .map(str::to_string)
+        .collect();
+    let output_tokens = u32::try_from(output_chunks.len() + 1).unwrap();
+
+    for model in ["deepseek-flash", "gpt-4o"] {
+        for stream in [true, false] {
+            let mut mcp = common::mock_mcp_server::MockMCPServer::start()
+                .await
+                .unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(
+                scripted_worker::ScriptedWorker {
+                    output_tokens,
+                    finish_reasons: vec!["stop"],
+                    generation: Default::default(),
+                    requests: Default::default(),
+                }
+                .serve(listener),
+            );
+            let worker = Arc::new(
+                BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+                    .worker_type(WorkerType::Regular)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::TokenSpeed)
+                    .model(ModelCard::new(model))
+                    .health_config(HealthCheckConfig {
+                        disable_health_check: true,
+                        ..Default::default()
+                    })
+                    .build(),
+            );
+            let mut config = RouterConfig::builder()
+                .mode(RoutingMode::Regular {
+                    worker_urls: vec![],
+                })
+                .grpc_connection()
+                .random_policy()
+                .host("127.0.0.1")
+                .port(0)
+                .max_payload_size(1024 * 1024)
+                .build_unchecked();
+            config.health_check.disable_health_check = true;
+            config.tool_call_parser = Some("qwen3".into());
+            let tokenizers = Arc::new(TokenizerRegistry::new());
+            let tokenizer: Arc<dyn Tokenizer> = Arc::new(
+                scripted_tokenizer::ScriptedTokenizer::from_chunks(output_chunks.clone())
+                    .with_final_answer(3, "All done."),
+            );
+            tokenizers
+                .load(
+                    "tokenizer-id",
+                    model,
+                    "test",
+                    || async move { Ok(tokenizer) },
+                )
+                .await
+                .unwrap();
+            let context =
+                common::create_test_context_with_tokenizer_registry(config, tokenizers).await;
+            context.worker_registry.register(worker).unwrap();
+            let router = RouterFactory::create_router(&context).await.unwrap();
+            let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+            let tools = json!([
+                {"type":"mcp","server_label":"test-tools","server_url":mcp.url(),"require_approval":"never"},
+                {"type":"function","name":"user_tool","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}
+            ]);
+
+            let turn_1_req: ResponsesRequest = serde_json::from_value(json!({
+                "model": model, "input": "Check weather and search.", "stream": stream,
+                "store": true, "max_output_tokens": 16, "tools": tools,
+            }))
+            .unwrap();
+            let turn_1_resp = router
+                .route_responses(None, &tenant, turn_1_req, model)
+                .await;
+            assert_eq!(
+                turn_1_resp.status(),
+                StatusCode::OK,
+                "{model} stream={stream}"
+            );
+            let turn_1_bytes = to_bytes(turn_1_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let turn_1: Value = if stream {
+                std::str::from_utf8(&turn_1_bytes)
+                    .unwrap()
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .map(|data| serde_json::from_str::<Value>(data).unwrap())
+                    .next_back()
+                    .unwrap()["response"]
+                    .clone()
+            } else {
+                serde_json::from_slice(&turn_1_bytes).unwrap()
+            };
+            let turn_1_id = turn_1["id"].as_str().unwrap().to_string();
+            let client_call_id = turn_1["output"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["type"] == "function_call")
+                .unwrap()["call_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+
+            let turn_2_req: ResponsesRequest = serde_json::from_value(json!({
+                "model": model,
+                "previous_response_id": turn_1_id,
+                "input": [{"type": "function_call_output", "call_id": client_call_id, "output": "sunny"}],
+                "stream": stream,
+                "store": true,
+                "max_output_tokens": 16,
+                "tools": tools,
+            }))
+            .unwrap();
+            let turn_2_resp = router
+                .route_responses(None, &tenant, turn_2_req, model)
+                .await;
+            let turn_2_status = turn_2_resp.status();
+            let turn_2_bytes = to_bytes(turn_2_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            server.abort();
+            mcp.stop().await;
+
+            assert_eq!(
+                turn_2_status,
+                StatusCode::OK,
+                "{model} stream={stream}: {}",
+                String::from_utf8_lossy(&turn_2_bytes)
+            );
+            let turn_2_text = String::from_utf8_lossy(&turn_2_bytes);
+            assert!(
+                turn_2_text.contains("All done."),
+                "{model} stream={stream}: {turn_2_text}"
+            );
+        }
+    }
+}
+
+/// Continuing the two-iteration MCP-then-client handoff (without intervening
+/// reasoning) via `previous_response_id` must replay the iteration-1 MCP call
+/// and iteration-2 client call in separate assistant turns, so single-call chat
+/// templates keep rendering and dependent calls are not merged.
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test: in-process scripted worker is aborted after the request"
+)]
+async fn continuing_an_iterated_mcp_to_client_handoff_keeps_generations_separate() {
+    const SINGLE_CALL_TEMPLATE: &str = "\
+{%- for message in messages %}{{ '<' + message.role + '>' }}\
+{%- if message.tool_calls %}\
+{%- if message.tool_calls|length > 1 %}{{ raise_exception('single tool call only') }}{% endif %}\
+{%- for call in message.tool_calls %}{{ '[call ' + call.function.name + ']' }}{% endfor %}\
+{%- endif %}\
+{{- '\\n' }}{% endfor %}";
+
+    for model in ["deepseek-flash", "gpt-4o"] {
+        for stream in [false, true] {
+            let mut mcp = common::mock_mcp_server::MockMCPServer::start()
+                .await
+                .unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(
+                scripted_worker::ScriptedWorker {
+                    output_tokens: 2,
+                    finish_reasons: vec!["stop"],
+                    generation: Default::default(),
+                    requests: Default::default(),
+                }
+                .serve(listener),
+            );
+            let worker = Arc::new(
+                BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+                    .worker_type(WorkerType::Regular)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::TokenSpeed)
+                    .model(ModelCard::new(model))
+                    .health_config(HealthCheckConfig {
+                        disable_health_check: true,
+                        ..Default::default()
+                    })
+                    .build(),
+            );
+            let mut config = RouterConfig::builder()
+                .mode(RoutingMode::Regular {
+                    worker_urls: vec![],
+                })
+                .grpc_connection()
+                .random_policy()
+                .host("127.0.0.1")
+                .port(0)
+                .max_payload_size(1024 * 1024)
+                .build_unchecked();
+            config.health_check.disable_health_check = true;
+            config.tool_call_parser = Some("qwen3".into());
+            let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let tokenizers = Arc::new(TokenizerRegistry::new());
+            let tokenizer: Arc<dyn Tokenizer> = Arc::new(
+                scripted_tokenizer::ScriptedTokenizer::new(
+                    "<tool_call>\n{\"name\":\"brave_web_search\",\"arguments\":{\"query\":\"first\"}}\n</tool_call>",
+                )
+                .with_final_answer(
+                    1,
+                    "<tool_call>\n{\"name\":\"user_tool\",\"arguments\":{}}\n</tool_call>",
+                )
+                .recording_prompts(Arc::clone(&prompts))
+                .with_chat_template(SINGLE_CALL_TEMPLATE)
+                .unwrap(),
+            );
+            tokenizers
+                .load(
+                    "tokenizer-id",
+                    model,
+                    "test",
+                    || async move { Ok(tokenizer) },
+                )
+                .await
+                .unwrap();
+            let context =
+                common::create_test_context_with_tokenizer_registry(config, tokenizers).await;
+            context.worker_registry.register(worker).unwrap();
+            let router = RouterFactory::create_router(&context).await.unwrap();
+            let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+            let tools = json!([
+                {"type":"mcp","server_label":"test-tools","server_url":mcp.url(),"require_approval":"never"},
+                {"type":"function","name":"user_tool","parameters":{"type":"object","properties":{}}}
+            ]);
+
+            let turn_1_req: ResponsesRequest = serde_json::from_value(json!({
+                "model": model, "input": "Search first, then call user_tool.", "stream": stream,
+                "store": true, "max_output_tokens": 16, "tools": tools,
+            }))
+            .unwrap();
+            let turn_1_resp = router
+                .route_responses(None, &tenant, turn_1_req, model)
+                .await;
+            assert_eq!(
+                turn_1_resp.status(),
+                StatusCode::OK,
+                "{model} stream={stream}"
+            );
+            let turn_1_bytes = to_bytes(turn_1_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let turn_1: Value = if stream {
+                std::str::from_utf8(&turn_1_bytes)
+                    .unwrap()
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .map(|data| serde_json::from_str::<Value>(data).unwrap())
+                    .next_back()
+                    .unwrap()["response"]
+                    .clone()
+            } else {
+                serde_json::from_slice(&turn_1_bytes).unwrap()
+            };
+            let turn_1_id = turn_1["id"].as_str().unwrap().to_string();
+            let client_call_id = turn_1["output"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["type"] == "function_call")
+                .unwrap()["call_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+
+            let turn_2_req: ResponsesRequest = serde_json::from_value(json!({
+                "model": model,
+                "previous_response_id": turn_1_id,
+                "input": [{"type": "function_call_output", "call_id": client_call_id, "output": "sunny"}],
+                "stream": stream,
+                "store": true,
+                "max_output_tokens": 16,
+                "tools": tools,
+            }))
+            .unwrap();
+            let turn_2_resp = router
+                .route_responses(None, &tenant, turn_2_req, model)
+                .await;
+            let turn_2_status = turn_2_resp.status();
+            let turn_2_bytes = to_bytes(turn_2_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            server.abort();
+            mcp.stop().await;
+
+            assert_eq!(
+                turn_2_status,
+                StatusCode::OK,
+                "{model} stream={stream}: {}",
+                String::from_utf8_lossy(&turn_2_bytes)
+            );
+            let turn_2_prompt = prompts.lock().unwrap().last().cloned().unwrap_or_default();
+            assert_eq!(
+                turn_2_prompt,
+                "<user>\n<assistant>[call brave_web_search]\n<tool>\n<assistant>[call user_tool]\n<tool>\n",
+                "{model} stream={stream}"
+            );
+        }
+    }
+}
+
+/// When a Responses MCP tool loop resolves a model on turn 1 and that canonical
+/// model is later removed and re-pointed as an alias of another model during
+/// the tool call, turn 2 must fail explicitly instead of following the alias
+/// index and sending turn 1's tokenizer IDs to the replacement model.
+#[tokio::test]
+async fn mcp_tool_loop_fails_explicitly_when_canonical_model_is_repointed() {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Mutex,
+    };
+
+    use smg_grpc_client::tokenspeed_scheduler::tokenspeed_proto as ts;
+    use smg_test_harness::{
+        engine_answers::{TokenSpeedAnswers, TokenSpeedGenerateStream},
+        grpc_harness::{
+            grpc_router, grpc_router_config, grpc_test_context_with_tokenizer, grpc_worker,
+        },
+        mock_mcp_server::MockMCPServer,
+        scripted_tokenizer::ScriptedTokenizer,
+    };
+    use smg_worker::identity::basic::Worker;
+    use tonic::{transport::Server, Request, Response, Status};
+
+    struct SwapOnFirstGenerate {
+        inner: scripted_worker::ScriptedWorker,
+        swapped: AtomicBool,
+        swap: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    #[tonic::async_trait]
+    impl TokenSpeedAnswers for SwapOnFirstGenerate {
+        async fn generate(
+            &self,
+            request: Request<ts::GenerateRequest>,
+        ) -> Result<Response<TokenSpeedGenerateStream>, Status> {
+            if !self.swapped.swap(true, Ordering::SeqCst) {
+                if let Some(swap) = self.swap.lock().unwrap().take() {
+                    swap();
+                }
+            }
+            self.inner.generate(request).await
+        }
+    }
+
+    const PROD: &str = "mcp-repoint-prod";
+    const BACKUP: &str = "mcp-repoint-backup";
+    const TOOL_CALL: &str =
+        r#"<tool_call>{"name":"brave_web_search","arguments":{"query":"rust"}}</tool_call>"#;
+
+    for stream in [false, true] {
+        let mut mcp = MockMCPServer::start().await.unwrap();
+        let prod_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let prod_port = prod_listener.local_addr().unwrap().port();
+        let backup_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backup_port = backup_listener.local_addr().unwrap().port();
+
+        let backup_requests = Arc::new(Mutex::new(Vec::new()));
+        let backup_worker_srv = scripted_worker::ScriptedWorker {
+            output_tokens: 2,
+            finish_reasons: vec!["stop"],
+            generation: AtomicUsize::new(0),
+            requests: Arc::clone(&backup_requests),
+        };
+        #[expect(clippy::disallowed_methods, reason = "test server aborted on drop")]
+        let backup_task = tokio::spawn(backup_worker_srv.serve(backup_listener)).abort_handle();
+
+        let mut config = grpc_router_config()
+            .regular_mode(vec![])
+            .random_policy()
+            .build_unchecked();
+        config.tool_call_parser = Some("qwen3".into());
+        let tokenizer = ScriptedTokenizer::from_chunks(vec![TOOL_CALL.to_string()])
+            .with_final_answer(1, "Done.");
+        let context = grpc_test_context_with_tokenizer(config, PROD, Arc::new(tokenizer)).await;
+        let backup_tokenizer = ScriptedTokenizer::from_chunks(vec!["backup".to_string()]);
+        context
+            .tokenizer_registry
+            .load(BACKUP, BACKUP, "mock", || async move {
+                Ok(Arc::new(backup_tokenizer) as Arc<dyn Tokenizer>)
+            })
+            .await
+            .unwrap();
+
+        let prod_worker: Arc<dyn Worker> = Arc::new(
+            grpc_worker(
+                prod_port,
+                WorkerType::Regular,
+                RuntimeType::TokenSpeed,
+                ModelCard::new(PROD),
+            )
+            .build(),
+        );
+        let backup_worker: Arc<dyn Worker> = Arc::new(
+            grpc_worker(
+                backup_port,
+                WorkerType::Regular,
+                RuntimeType::TokenSpeed,
+                ModelCard::new(BACKUP).with_alias(PROD),
+            )
+            .build(),
+        );
+        let prod_url = prod_worker.url().to_string();
+        let registry = Arc::clone(&context.worker_registry);
+        let backup_for_swap = Arc::clone(&backup_worker);
+
+        let prod_srv = SwapOnFirstGenerate {
+            inner: scripted_worker::ScriptedWorker {
+                output_tokens: 1,
+                finish_reasons: vec!["stop"],
+                generation: AtomicUsize::new(0),
+                requests: Arc::new(Mutex::new(Vec::new())),
+            },
+            swapped: AtomicBool::new(false),
+            swap: Mutex::new(Some(Box::new(move || {
+                let _ = registry.remove_by_url(&prod_url);
+                registry.register(backup_for_swap).unwrap();
+            }))),
+        };
+        #[expect(clippy::disallowed_methods, reason = "test server aborted on drop")]
+        let prod_task = tokio::spawn(async move {
+            Server::builder()
+                .add_service(prod_srv.into_server())
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(
+                    prod_listener,
+                ))
+                .await
+                .unwrap();
+        })
+        .abort_handle();
+
+        let router = grpc_router(&context, vec![prod_worker]).await;
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let body: ResponsesRequest = serde_json::from_value(json!({
+            "model": PROD,
+            "input": "Hello",
+            "stream": stream,
+            "store": true,
+            "tools": [{
+                "type": "mcp",
+                "server_label": "test-tools",
+                "server_url": mcp.url(),
+                "require_approval": "never"
+            }]
+        }))
+        .unwrap();
+
+        let response = router.route_responses(None, &tenant, body, PROD).await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+
+        prod_task.abort();
+        backup_task.abort();
+        mcp.stop().await;
+
+        assert_eq!(
+            mcp.call_count(),
+            1,
+            "turn 1 must execute the MCP tool call before turn 2 sees the swap (stream={stream}, body={text})"
+        );
+        assert_eq!(
+            backup_requests.lock().unwrap().len(),
+            0,
+            "backup worker must never receive prod's token IDs (stream={stream}, status={status}, body={text})"
+        );
+        if stream {
+            assert!(
+                !text.contains("tool_loop_error"),
+                "stream must emit response.failed instead of a bare tool_loop_error: {text}"
+            );
+            let events: Vec<Value> = text
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .map(|data| {
+                    serde_json::from_str(data).expect("every Responses SSE payload must be JSON")
+                })
+                .collect();
+            let failed_events: Vec<&Value> = events
+                .iter()
+                .filter(|event| event["type"] == "response.failed")
+                .collect();
+            assert_eq!(
+                failed_events.len(),
+                1,
+                "stream must emit exactly one response.failed terminal event: {text}"
+            );
+            assert_eq!(events.last().unwrap()["type"], "response.failed");
+            let wire = &failed_events[0]["response"];
+            assert_eq!(wire["status"], "failed", "{wire}");
+            assert_eq!(wire["error"]["code"], "model_not_found", "{wire}");
+            let stored = context
+                .response_storage
+                .get_response(&smg_data_connector::ResponseId::from(
+                    wire["id"].as_str().unwrap(),
+                ))
+                .await
+                .unwrap()
+                .expect("failed streamed response must be persisted when store=true");
+            assert_eq!(stored.raw_response["status"], "failed");
+            assert_eq!(stored.raw_response["error"]["code"], "model_not_found");
+        } else {
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "sync loop must fail with 404 when canonical model disappears: {text}"
+            );
+            let parsed: Value = serde_json::from_str(&text).expect("json error response");
+            assert_eq!(parsed["error"]["code"], "model_not_found", "{parsed}");
+        }
+    }
+}

@@ -3331,3 +3331,30 @@ fn url_scheme_and_data_url_size() {
     );
     assert_eq!(data_url_payload_bytes("DATA:text/plain,hello"), Some(5));
 }
+
+#[test]
+fn resolve_mm_processing_ignores_alias_to_non_ref_worker() {
+    let backup: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9999")
+            .model(ModelCard::new("backup-no-refs").with_alias(MODEL))
+            .worker_type(WorkerType::Regular)
+            .runtime_type(RuntimeType::Vllm)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .build(),
+    );
+    let registry = registry_with(vec![backup]);
+    let worker_components = components(MmProcessingMode::Worker);
+    let image = plan(vec![image_url("https://a/1.png")]);
+    assert_eq!(
+        resolve_mm_processing(
+            &worker_components,
+            &registry,
+            MODEL,
+            &image,
+            &expandable_placeholders(),
+        ),
+        Ok(MmProcessing::Worker),
+        "worker-side media ref check must ignore a replacement worker reached only via alias"
+    );
+}

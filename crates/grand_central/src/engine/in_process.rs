@@ -114,7 +114,7 @@ use super::{
     framework::{
         admission::{booked, AheadState, FirstPass},
         release, AloneAsks, AloneProfile, Apart, Canary, Engine, Issuing, ModelTakers, NotAlone,
-        OwnPicker, Picker, Place, PoolWord, ShadowRows,
+        OwnPicker, Picker, Place, PoolWord, ShadowRows, SingleTakers,
     },
     lease_events,
     prompt_hashes::{HashSeeds, PromptHashes},
@@ -263,6 +263,9 @@ pub struct InProcess {
     /// The requests placed in the controller's stead, for the engine's life.
     #[cfg(feature = "follower")]
     placed_by_host: series::PlacedByHost,
+    /// What the host's link keeper told last of its controller, for the engine's page.
+    #[cfg(feature = "follower")]
+    followed: Mutex<series::Followed>,
     /// The digest of the document in force, for a link that states it in each hello.
     #[cfg(feature = "follower")]
     digest: Arc<DigestInForce>,
@@ -327,6 +330,7 @@ type AloneKept = (
     Option<u32>,
     ModelFingerprint,
     Option<ModelTakers>,
+    Option<SingleTakers>,
 );
 
 /// First model and phase queried, then [`PoolMembers::reads_signal`], [`PoolMembers::asks_ahead`]
@@ -566,7 +570,7 @@ impl PoolMembers {
         spec: &AppliedSpec,
         model: &str,
     ) -> (Option<AloneWord>, Option<u32>, ModelFingerprint) {
-        let (named, alone, at, fingerprint, _) = match self.alone.get() {
+        let (named, alone, at, fingerprint, _, _) = match self.alone.get() {
             Some(kept) => kept,
             None => self.alone_keep(spec, model),
         };
@@ -575,6 +579,15 @@ impl PoolMembers {
         } else {
             (self.alone_other(spec, model), None, ModelFingerprint::NONE)
         }
+    }
+
+    #[inline]
+    fn single_takers(&self, spec: &AppliedSpec, model: &str) -> Option<&SingleTakers> {
+        let kept = self
+            .alone
+            .get()
+            .unwrap_or_else(|| self.alone_keep(spec, model));
+        (*kept.0 == *model).then_some(kept.5.as_ref()).flatten()
     }
 
     /// When request facts select the binding after a miss, use only the matching model's cached
@@ -649,10 +662,16 @@ impl PoolMembers {
     #[inline(never)]
     fn alone_keep(&self, spec: &AppliedSpec, model: &str) -> &AloneKept {
         self.alone.get_or_init(|| {
-            let at = spec.engine().binding_position(model, Phase::Single);
+            let engine = spec.engine();
+            let at = engine.binding_position(model, Phase::Single);
             let word = Self::alone_found(spec, model);
-            let takers = spec.engine().takers_of(model, Phase::Single);
-            (model.into(), word, at, ModelFingerprint::of(model), takers)
+            let takers = engine.takers_of(model, Phase::Single);
+            let direct = at
+                .is_none()
+                .then(|| engine.single_takers_of(model, |b| spec.key_sources_at(b).is_some()))
+                .flatten();
+            let fp = ModelFingerprint::of(model);
+            (model.into(), word, at, fp, takers, direct)
         })
     }
 
@@ -836,6 +855,8 @@ impl InProcess {
             lists: HandedLists::default(),
             #[cfg(feature = "follower")]
             placed_by_host: series::PlacedByHost::default(),
+            #[cfg(feature = "follower")]
+            followed: Mutex::default(),
             #[cfg(feature = "follower")]
             digest,
             sheds: sheds::Sheds::new(),
@@ -1569,6 +1590,43 @@ impl Loaded<'_, '_> {
         admits: impl Fn(RoutingState) -> bool + Copy,
     ) -> Option<usize> {
         self.pick_for::<true, true>(profile, members, admits)
+    }
+
+    /// Strictly O(1) pick for [`single::alone_by_request`]: catalog pickers probe at most
+    /// [`super::framework::DRAW_BOUND`] workers or one turn (CAS-committed when the fallback draws
+    /// a list turn, fetched directly otherwise); misses, a lost CAS and custom pickers defer to
+    /// the whole decision.
+    #[inline]
+    pub(super) fn pick_direct(
+        self,
+        profile: AloneProfile,
+        members: &PoolMembers,
+        admits: impl Fn(RoutingState) -> bool + Copy,
+    ) -> Option<usize> {
+        let engine = self.document.spec.engine();
+        let workers = &members.workers;
+        let admit = |at: usize| workers.get(at).is_some_and(|w| admits(w.routing_state()));
+        match engine.own_picker(profile.0)? {
+            OwnPicker::InOrder => pick_in_order_by(
+                workers.len().min(super::framework::DRAW_BOUND as usize),
+                admit,
+            ),
+            OwnPicker::Draws => draw_alone_by(workers.len(), admit),
+            OwnPicker::Turns if !engine.draws_turn(profile) => {
+                let pool = PoolWord {
+                    rows: workers.len(),
+                    word: &members.rotation.0,
+                };
+                turn_alone_by(&pool, admit)
+            }
+            OwnPicker::Turns => {
+                let word = &members.rotation.0;
+                let cur = (!workers.is_empty()).then(|| word.load(Ordering::Relaxed))?;
+                let (turn, next) = (cur as usize % workers.len(), cur.wrapping_add(1));
+                let cas = || word.compare_exchange(cur, next, Ordering::Relaxed, Ordering::Relaxed);
+                admit(turn).then(cas)?.ok().map(|_| turn)
+            }
+        }
     }
 
     /// Catalog-built pickers run inline to avoid double dynamic dispatch; others fall back to [`pick_by`].
@@ -2654,7 +2712,23 @@ impl Loaded<'_, '_> {
                                 return Ok(answer);
                             }
                         }
+                        if let Some(made) = late.filter(|_| self.document.matches_requests) {
+                            let (pick, matched) =
+                                single::alone_by_request(self, made, plain, members);
+                            lent_at = matched;
+                            if let Some(pick) = pick {
+                                return Ok(Some(pick));
+                            }
+                        }
                         None
+                    }
+                    single::Ahead::Made if self.document.matches_requests => {
+                        late.and_then(|made| {
+                            let (pick, matched) =
+                                single::alone_by_request(self, made, plain, members);
+                            lent_at = matched;
+                            pick.map(|pick| (pick, members, plain))
+                        })
                     }
                     single::Ahead::Made => None,
                 }
@@ -2707,14 +2781,14 @@ impl Loaded<'_, '_> {
             }
             // Count the place toward the thread's next sample even without a lease.
             if !document.hears_leases() {
-                sample::place(self, maker, pick, members, clock);
+                sample::place(self, maker, pick, members, clock, lent_at);
                 return Ok(Some(pick));
             }
             // When only sessions listen, this pick has no rule or no key for it. No worker reread
             // is needed, even for a held pick that needed no live read at rest.
             if !document.hears_leases_of(SessionVerdict::None) {
                 if document.samples {
-                    sample::place(self, maker, pick, members, clock);
+                    sample::place(self, maker, pick, members, clock, lent_at);
                 }
                 return Ok(Some(pick));
             }
@@ -2735,7 +2809,7 @@ impl Loaded<'_, '_> {
                 if let Some(made) = late {
                     made.pick_read(pick.place);
                 }
-                sample::noted(self, maker, now, whole.as_ref());
+                sample::noted(self, maker, now, whole.as_ref(), lent_at);
                 return Ok(None);
             }
             // Missing worker or ID. Tell the call about a charged pick before construction.

@@ -62,8 +62,8 @@ use super::{
     kv_tables::KvTables,
     membership_writer::RowRevision,
     object::{
-        answers_http2, builder, dial_address, dials_http, external, status, takes_default,
-        thresholds, unchecked,
+        answers_http2, builder, dial_address, dials_http, external, takes_default, thresholds,
+        unchecked,
     },
     remainder::RowRemainder,
     DISCOVERY,
@@ -96,10 +96,6 @@ mod status;
 mod write;
 
 use self::since::Since;
-
-/// How a status write dates its row's [`Since`]: [`Since::follow`] after a
-/// write of one status, [`Since::anew`] after a cut laid whole.
-type Dating = fn(&Since, ObjectStatus, Instant);
 
 /// The models whose last ring the holder keeps ([`Objects::ring`]). A ring
 /// holds 150 points a worker, 16 bytes each: 2.4 megabytes at a thousand
@@ -1196,107 +1192,6 @@ impl<G: Generation> Objects<G> {
         })
     }
 
-    /// The status the table holds for the row an object was built from,
-    /// where the row is still at that revision
-    /// ([`MemoryStore::told_status`]); no row is copied. Read under the
-    /// object's mutation lock, so of two such reads the later one's status
-    /// stays on the object.
-    fn table_status(store: &MemoryStore, standing: RowRevision) -> Option<ObjectStatus> {
-        store
-            .told_status(standing.row, standing.revision)
-            .map(status)
-    }
-
-    /// Copy the row's told status onto its object under the lock the
-    /// health adapter writes under, where the object's entry still names
-    /// that row at its current revision. The registry writes the status and
-    /// tells it. Dated as a move ([`Since::follow`]).
-    fn copy_status(&self, store: &MemoryStore, row: WorkerId) {
-        self.copy_status_dated(store, row, Since::follow);
-    }
-
-    /// [`Self::copy_status`], with how the status is dated after the
-    /// write: [`Since::follow`] for one told status, [`Since::anew`] for a
-    /// row of a cut laid whole.
-    #[inline(never)]
-    fn copy_status_dated(&self, store: &MemoryStore, row: WorkerId, dating: Dating) {
-        let Some(id) = self.object(row) else {
-            return;
-        };
-        let Some(object) = self.registry.get(&id) else {
-            self.copy_status_alone(store, row, &id);
-            return;
-        };
-        let write = |object: &Arc<dyn Worker>| {
-            let next = self
-                .standing_of(&id, object)
-                .and_then(|standing| Self::table_status(store, standing));
-            // The registry writes it, as it writes the adapter's: one
-            // status event to its subscribers, and what goes with a
-            // promotion. A status that stands writes nothing.
-            ((), next)
-        };
-        let revision = object.revision();
-        // A status the copy moved stands from here: the word is dated
-        // behind the registry's write.
-        if self
-            .registry
-            .apply_if_revision(&id, revision, write)
-            .is_some()
-        {
-            self.date_status(&id, revision, dating);
-        }
-    }
-
-    /// [`Self::copy_status`] for an entry that stands alone: the registry holds
-    /// no object under `id`. A status written on the entry's object would
-    /// publish its worker's series, so where the table's status differs the
-    /// entry takes an object built again from its row in that status. Nothing
-    /// is registered or told.
-    fn copy_status_alone(&self, store: &MemoryStore, row: WorkerId, id: &ObjectId) {
-        let standing = { self.held.read().rows.get(id).cloned() };
-        let Some(standing) = standing else {
-            return;
-        };
-        let at = standing.remainder.standing;
-        let Some(told) = store.told_status(at.row, at.revision) else {
-            return;
-        };
-        if status(told) == standing.object.status() {
-            return;
-        }
-        let mut read = standing.remainder.row(standing.object.as_ref());
-        read.status = told;
-        let object = self.build_again(&read);
-        let laid = Laid {
-            count: host_count::of(&object),
-            since: Arc::new(Since::new(object.status(), Instant::now())),
-            object,
-            ..standing
-        };
-        self.held.write().replace(row, Some((id.clone(), laid)));
-    }
-
-    /// Date the status of the object under `id` behind a status write of the
-    /// holder's, under the object's mutation lock, with the status it holds
-    /// there ([`mod@since`] states the rules). The registry is told no status
-    /// and sends no event. Every status the holder writes or tells is dated
-    /// here, by [`Self::status_under`] or [`Self::copy_status`].
-    fn date_status(&self, id: &ObjectId, revision: u64, dating: Dating) {
-        let since = {
-            let held = self.held.read();
-            held.rows.get(id).map(|laid| Arc::clone(&laid.since))
-        };
-        let Some(since) = since else {
-            return;
-        };
-        let date = |object: &Arc<dyn Worker>| {
-            dating(&since, object.status(), Instant::now());
-            ((), None)
-        };
-        self.registry.apply_if_revision(id, revision, date);
-    }
-
     /// Drop the object held for row `id`, if any. An entry that stands alone
     /// leaves with the id the registry reserved for its URL, released only
     /// where the URL still names that id: where another writer took the object
@@ -1631,6 +1526,7 @@ impl<G: Generation> Objects<G> {
 }
 
 /// Whether two objects judge overload by the same thresholds.
+#[cfg(feature = "controller")]
 fn same_thresholds(one: &Arc<dyn Worker>, other: &Arc<dyn Worker>) -> bool {
     one.metadata().overload == other.metadata().overload
 }

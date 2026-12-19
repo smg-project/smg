@@ -48,6 +48,7 @@ use crate::{
             PARTNERED, PARTNERS, SHADOW_FRAMES, TARGET_WORKER, TRACE_TOP, VISION, WRITTEN_ROWS,
         },
         explain::shadow::SHADOW_FLOOR,
+        id_set::{needs_index, Exclusions, IdSets, NOT_TRIED_INDEX_MIN_KEPT},
         masks::AscendingMask,
         sticky_sessions::{self, Claim, SessionRule, SessionTable, SessionVerdict},
         view::{
@@ -62,7 +63,7 @@ use crate::{
         round_robin::RoundRobin,
     },
     stages::{
-        filters::RowTests,
+        filters::{NotTried, RowTests},
         lifecycle::Lifecycle,
         pickers::{draw_four_alike, push_drawn, push_turn, target_of, Best},
         scorers::{FewestSessions, LeastRequests},
@@ -98,13 +99,12 @@ mod request_match;
 mod request_sharing;
 #[cfg(feature = "in-process")]
 mod series;
+mod stage_plan;
 mod stage_run;
 mod vetoed;
 
 #[cfg(feature = "in-process")]
-pub(crate) use alone::AloneAsks;
-#[cfg(feature = "in-process")]
-pub(crate) use alone::ModelTakers;
+pub(crate) use alone::{AloneAsks, MatchedTaker, ModelTakers, SingleTakers};
 pub use alone::{AloneProfile, InTheWay, NotAlone, Place};
 #[cfg(feature = "in-process")]
 pub(crate) use canary::NumberHolds;
@@ -125,6 +125,7 @@ pub(crate) use request_match::{HeaderAsked, RequestMatch, Tenant};
 pub(crate) use request_sharing::{BesideAPair, CountedRings, HoldersNamed, OfOneModel, RingRead};
 #[cfg(feature = "in-process")]
 pub(crate) use series::{render_hosts, render_session_table_full, render_spec};
+use stage_plan::{FilterParts, Planned, StagePlan};
 use stage_run::{
     combine_stages, keep_folded_rows, retain_rows, retain_soft_stage, STAGE_BATCH,
     STAGE_BATCH_MAX_ROWS,
@@ -149,6 +150,9 @@ pub trait Filter: Any + Send + Sync + Debug {
 
     fn keep(&self, facts: &RequestFacts<'_>, candidate: &Candidate, cx: &Constraints<'_>) -> bool;
 
+    /// Whether the filter steps aside where it would leave nothing. Fixed for
+    /// the filter's life: the engine reads it once, at its build
+    /// ([`Engine::new`]), and no decision asks it.
     fn soft(&self) -> bool {
         false
     }
@@ -1935,6 +1939,9 @@ struct Buffers {
     /// Whether every row carried a load report in the last [`run_drawn_written`] fallback.
     #[cfg(feature = "in-process")]
     fallback_reported: bool,
+    /// Reusable per-decision `NotTried` exclusion tables, reset at each
+    /// top-level `Engine` decision entry while keeping capacity.
+    exclusions: Exclusions,
 }
 
 /// A draw that made no decision for a host that asks to be asked again
@@ -2202,7 +2209,7 @@ impl Buffers {
     #[inline(never)]
     fn score_turned(
         &mut self,
-        profile: &Profile,
+        profile: Planned<'_>,
         facts: &RequestFacts<'_>,
         candidates: &[Candidate],
         targets: &mut Targets,
@@ -2460,6 +2467,23 @@ impl Buffers {
         }
     }
 
+    #[inline(always)]
+    fn reset_exclusions(&mut self) {
+        self.exclusions.reset();
+    }
+
+    #[inline(always)]
+    fn reserve_exclusions(
+        &mut self,
+        rows: Option<RowTests>,
+        tried: &[WorkerId],
+        excluded: &[WorkerId],
+    ) {
+        if needs_index(tried, excluded) && rows.is_none_or(RowTests::tests_tried) {
+            self.exclusions.reserve(tried.len(), excluded.len());
+        }
+    }
+
     /// [`keep_folded`], lent the rows kept, which it writes anew: what it
     /// answers comes back.
     #[inline(always)]
@@ -2470,7 +2494,7 @@ impl Buffers {
         candidates: &[Candidate],
         cx: &Constraints<'_>,
     ) -> bool {
-        keep_folded(tests, facts, candidates, cx, &mut self.kept)
+        keep_folded(tests, facts, candidates, cx, self)
     }
 
     /// [`keep_held`], lent the rows kept, which it writes anew: what it
@@ -2483,7 +2507,7 @@ impl Buffers {
         candidates: &[Candidate],
         cx: &Constraints<'_>,
     ) -> bool {
-        keep_held(tests, facts, candidates, cx, &mut self.kept)
+        keep_held(tests, facts, candidates, cx, self)
     }
 
     /// [`keep_side_folded`], lent the rows kept, which it writes anew: what
@@ -2497,7 +2521,7 @@ impl Buffers {
         classes: &[u32],
         cx: &Constraints<'_>,
     ) -> bool {
-        keep_side_folded(tests, facts, candidates, classes, cx, &mut self.kept)
+        keep_side_folded(tests, facts, candidates, classes, cx, self)
     }
 
     /// [`keep_side_held`], lent the rows kept, which it writes anew: what it
@@ -2511,7 +2535,7 @@ impl Buffers {
         classes: &[u32],
         cx: &Constraints<'_>,
     ) -> bool {
-        keep_side_held(tests, facts, candidates, classes, cx, &mut self.kept)
+        keep_side_held(tests, facts, candidates, classes, cx, self)
     }
 
     /// [`Self::reserve`], and no row kept: for a pass that writes the rows
@@ -2643,16 +2667,39 @@ impl Buffers {
         candidates: &[Candidate],
         cx: &Constraints<'_>,
     ) where
-        H: Deref,
-        H::Target: Filter,
+        H: Deref<Target = dyn Filter>,
     {
         self.before_soft.clear();
         self.before_soft.extend_from_slice(&self.kept);
-        soft.retain(facts, candidates, cx, &mut self.kept);
+        if needs_index(facts.tried, cx.excluded) {
+            self.retain_soft_indexed(soft, facts, candidates, cx);
+        } else {
+            soft.retain(facts, candidates, cx, &mut self.kept);
+        }
         if self.kept.is_empty() {
             self.kept.extend_from_slice(&self.before_soft);
         }
         places::debug_assert_ascending(&self.kept);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn retain_soft_indexed<H>(
+        &mut self,
+        soft: &H,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        cx: &Constraints<'_>,
+    ) where
+        H: Deref<Target = dyn Filter>,
+    {
+        let filter: &dyn Filter = &**soft;
+        if (filter as &dyn Any).is::<NotTried>() && self.kept.len() > NOT_TRIED_INDEX_MIN_KEPT {
+            self.exclusions
+                .retain_not_tried(facts.tried, cx.excluded, candidates, &mut self.kept);
+            return;
+        }
+        self.retain_by(filter, facts, candidates, cx);
     }
 
     /// The one row `number` reaches among the rows kept, left as the set's
@@ -2671,7 +2718,7 @@ impl Buffers {
     #[inline(always)]
     fn combine(
         &mut self,
-        profile: &Profile,
+        profile: Planned<'_>,
         facts: &RequestFacts<'_>,
         candidates: &[Candidate],
     ) -> TieBand {
@@ -2693,7 +2740,7 @@ impl Buffers {
     #[inline(always)]
     fn combine_compared(
         &mut self,
-        profile: &Profile,
+        profile: Planned<'_>,
         facts: &RequestFacts<'_>,
         candidates: &[Candidate],
         compared: usize,
@@ -2714,7 +2761,7 @@ impl Buffers {
     #[inline(always)]
     fn combine_drawn(
         &mut self,
-        profile: &Profile,
+        profile: Planned<'_>,
         facts: &RequestFacts<'_>,
         candidates: &[Candidate],
     ) -> TieBand {
@@ -2740,7 +2787,7 @@ impl Buffers {
     #[inline(always)]
     fn combine_ranked(
         &mut self,
-        profile: &Profile,
+        profile: Planned<'_>,
         order: Order,
         facts: &RequestFacts<'_>,
         candidates: &[Candidate],
@@ -3148,7 +3195,7 @@ impl ClassBits {
 /// call them, and the cases that hand it lists of their own.
 #[inline(always)]
 fn combine(
-    profile: &Profile,
+    profile: Planned<'_>,
     facts: &RequestFacts<'_>,
     candidates: &[Candidate],
     kept: &[u32],
@@ -3167,8 +3214,9 @@ fn combine(
 /// return the compared set leads `buf.kept` and the buffers hold its scores
 /// ([`Buffers::scores`]). Speculative pairs rotate a separate set, even
 /// when a veto was lifted, so they never spend a live turn.
+#[inline(always)]
 fn score_and_pick<const TURNLESS: bool>(
-    profile: &Profile,
+    profile: Planned<'_>,
     facts: &RequestFacts<'_>,
     candidates: &[Candidate],
     buf: &mut Buffers,
@@ -3201,7 +3249,7 @@ fn score_and_pick<const TURNLESS: bool>(
 /// ([`turn_by_key`]).
 #[inline(always)]
 fn score_and(
-    profile: &Profile,
+    profile: Planned<'_>,
     facts: &RequestFacts<'_>,
     candidates: &[Candidate],
     buf: &mut Buffers,
@@ -3294,7 +3342,7 @@ fn as_said(spread: ScoreSpread, said: ScoreFront, stage: &[f32]) -> bool {
     reason = "combine's inputs, the build's word, the list of the rows in front and a front's least count"
 )]
 fn combine_ranked(
-    profile: &Profile,
+    profile: Planned<'_>,
     order: Order,
     facts: &RequestFacts<'_>,
     candidates: &[Candidate],
@@ -3319,8 +3367,7 @@ fn combine_ranked(
         return (TieBand::NORMALIZED, 0);
     }
     let stages = &profile.scorers[..];
-    let total: f32 = stages.iter().map(|w| w.weight).sum();
-    let norm = if total > 0.0 { 1.0 / total } else { 1.0 };
+    let shares = profile.shares();
     let ranks = usize::from(order.ranks).min(stages.len());
     let mut band = 0.0f32;
     // What every row holds while all are tied.
@@ -3331,7 +3378,7 @@ fn combine_ranked(
     let mut i = 0;
     while i < ranks {
         let weighted = &stages[i];
-        let share = weighted.weight * norm;
+        let share = shares[i];
         i += 1;
         if order.alike(i - 1) {
             // Not asked: every row holds its share.
@@ -3409,7 +3456,7 @@ fn combine_ranked(
                     return (TieBand(band), 1);
                 }
                 let decided = combine_few(
-                    profile, order, facts, candidates, kept, scores, stage, tied, n, i, norm, band,
+                    profile, order, facts, candidates, kept, scores, stage, tied, n, i, band,
                 );
                 if let Some(decided) = decided {
                     return decided;
@@ -3420,8 +3467,8 @@ fn combine_ranked(
     }
     // Every row is asked on, as a profile without ranks asks: no row stood
     // in front, or the rows in front could not decide alone.
-    for (at, weighted) in stages.iter().enumerate().skip(i) {
-        let share = weighted.weight * norm;
+    for at in i..stages.len() {
+        let (weighted, share) = (&stages[at], shares[at]);
         if order.alike(at) {
             scores.iter_mut().for_each(|sum| *sum += share);
             continue;
@@ -3472,7 +3519,7 @@ fn combine_ranked(
     reason = "combine's inputs and what the ranks before left"
 )]
 fn combine_few(
-    profile: &Profile,
+    profile: Planned<'_>,
     order: Order,
     facts: &RequestFacts<'_>,
     candidates: &[Candidate],
@@ -3482,7 +3529,6 @@ fn combine_few(
     tied: &mut [u32],
     mut few: usize,
     from: usize,
-    norm: f32,
     mut band: f32,
 ) -> Option<(TieBand, usize)> {
     // What each row in front holds, kept in the stage's buffer behind the
@@ -3506,8 +3552,9 @@ fn combine_few(
     // Whether every row in front holds one sum: a rank puts fewer in front
     // only of rows no stage has parted since they stood there.
     let mut level = true;
-    for (i, weighted) in profile.scorers.iter().enumerate().skip(from) {
-        let share = weighted.weight * norm;
+    let (stages, shares) = (&profile.scorers[from..], &profile.shares()[from..]);
+    for (off, (weighted, &share)) in stages.iter().zip(shares).enumerate() {
+        let i = from + off;
         if order.alike(i) {
             // Not asked: every row in front holds its share.
             for sum in &mut sums[..few] {
@@ -3614,7 +3661,7 @@ fn run_ranked(
 ) -> Decision {
     // The profile is read here, by the index, as a draw reads its profile
     // and its fold.
-    let profile = &engine.profiles[usize::from(index)];
+    let profile = engine.planned_at(index);
     let candidates = set.candidates;
     if let Some(emptied_by) = filter(profile, facts, cx, buf, set) {
         return single_emptied(
@@ -3646,7 +3693,7 @@ fn rank_survivors(
 ) -> Decision {
     // The profile and its ranks are read here, by the index.
     let at = usize::from(index);
-    let (profile, order) = (&engine.profiles[at], engine.orders[at]);
+    let (profile, order) = (engine.planned_at(index), engine.orders[at]);
     let (compared, alternates) = buf.narrow(&*profile.picker, facts, candidates);
     let (band, few) = buf.combine_ranked(profile, order, facts, candidates, compared);
 
@@ -3736,7 +3783,7 @@ fn only(classes: &[u32]) -> Option<u32> {
 /// home for an emptied pool tells the two by them ([`single_emptied`]): no
 /// caller holds anything for the rule past this call.
 fn filter(
-    profile: &Profile,
+    profile: Planned<'_>,
     facts: &RequestFacts<'_>,
     cx: &Constraints<'_>,
     buf: &mut Buffers,
@@ -3752,6 +3799,7 @@ fn filter(
     // Reserve every buffer up front: an intact pass skips `before_soft`
     // copies, and fewer survivors later may batch more `stage` columns.
     buf.reserve(candidates.len());
+    buf.reserve_exclusions(set.fold, facts.tried, cx.excluded);
     // Once, ahead of the three ways the set opens ([`Buffers::keep_none`]).
     buf.keep_none();
     let mut intact = false;
@@ -3829,21 +3877,43 @@ fn filter(
             return Some(VISION);
         }
     }
-    let mut has_soft = false;
-    for filter in &profile.filters {
-        if filter.soft() {
-            has_soft = true;
-            continue;
+    let (hard, soft) = match profile.filter_parts() {
+        FilterParts::InOrder(hard, soft) => (hard, soft),
+        FilterParts::Reordered(h, s) => {
+            std::hint::cold_path();
+            for &i in h {
+                let f = &*profile.filters[i as usize];
+                buf.retain_by(f, facts, candidates, cx);
+                if buf.is_empty() {
+                    return Some(vetoed::emptied(f.name(), profile, facts, cx, buf, set));
+                }
+            }
+            if !s.is_empty() {
+                intact &= buf.kept_all(candidates.len());
+                for &i in s {
+                    retain_soft_stage(
+                        buf,
+                        &profile.filters[i as usize],
+                        facts,
+                        candidates,
+                        cx,
+                        &mut intact,
+                    );
+                }
+            }
+            return None;
         }
-        buf.retain_by(&**filter, facts, candidates, cx);
+    };
+    for hard in hard {
+        buf.retain_by(&**hard, facts, candidates, cx);
         if buf.is_empty() {
-            return Some(vetoed::emptied(filter.name(), profile, facts, cx, buf, set));
+            return Some(vetoed::emptied(hard.name(), profile, facts, cx, buf, set));
         }
     }
-    if has_soft {
+    if !soft.is_empty() {
         intact &= buf.kept_all(candidates.len());
-        for soft in profile.filters.iter().filter(|f| f.soft()) {
-            retain_soft_stage(buf, soft, facts, candidates, cx, &mut intact);
+        for s in soft {
+            retain_soft_stage(buf, s, facts, candidates, cx, &mut intact);
         }
     }
     None
@@ -3854,7 +3924,7 @@ fn filter(
 /// `buf.kept`. `Some` answers a pass left with nobody: the shed, or the
 /// engine's pick among rows the all-vetoed rule kept ([`vetoed::steered`]).
 fn single_survivors(
-    profile: &Profile,
+    profile: Planned<'_>,
     index: u16,
     facts: &RequestFacts<'_>,
     pool: &PoolFacts<'_>,
@@ -3887,7 +3957,7 @@ fn fold_survivors(
         return false;
     };
     if set.plain() {
-        let Some(asked) = leads(tests, facts, set.candidates, cx) else {
+        let Some(asked) = leads(tests, facts, set.candidates, cx, buf) else {
             return false;
         };
         buf.reserve(set.candidates.len());
@@ -3911,7 +3981,7 @@ fn fold_survivors(
     reason = "the shed's arguments, then the decode a pair's decision named"
 )]
 fn single_emptied(
-    profile: &Profile,
+    profile: Planned<'_>,
     index: u16,
     facts: &RequestFacts<'_>,
     pool: &PoolFacts<'_>,
@@ -4282,7 +4352,7 @@ fn vision_fits(facts: &RequestFacts<'_>, c: &Candidate) -> bool {
 /// ([`score_side`]): this half is a pool's own pass's and a shadow's.
 #[inline(always)]
 fn score_survivors(
-    profile: &Profile,
+    profile: Planned<'_>,
     index: u16,
     facts: &RequestFacts<'_>,
     pool: &PoolFacts<'_>,
@@ -4311,7 +4381,7 @@ fn score_survivors(
 /// take it ([`score_survivors`], [`score_side`]).
 #[inline(always)]
 fn pick_survivors(
-    profile: &Profile,
+    profile: Planned<'_>,
     facts: &RequestFacts<'_>,
     candidates: &[Candidate],
     buf: &mut Buffers,
@@ -4351,7 +4421,7 @@ fn pick_survivors(
     reason = "the scoring half's inputs, the first decode, whether it turns a set and the room"
 )]
 fn score_side<const TOP: bool>(
-    profile: &Profile,
+    profile: Planned<'_>,
     index: u16,
     facts: &RequestFacts<'_>,
     pool: &PoolFacts<'_>,
@@ -4398,7 +4468,7 @@ fn score_side<const TOP: bool>(
 /// ([`turn_whole`], [`Buffers::score_turned`]).
 #[inline(always)]
 fn turn_by_key<'a>(
-    profile: &'a Profile,
+    profile: Planned<'a>,
     facts: &'a RequestFacts<'a>,
     candidates: &'a [Candidate],
     set: u64,
@@ -4435,7 +4505,7 @@ fn turn_by_key<'a>(
 /// 30 instructions.
 #[inline(never)]
 fn turn_whole(
-    profile: &Profile,
+    profile: Planned<'_>,
     index: u16,
     facts: &RequestFacts<'_>,
     pool: &PoolFacts<'_>,
@@ -4583,7 +4653,7 @@ fn turn_at_rest(
     reason = "a side's run and the room of its decision"
 )]
 fn run_profile(
-    profile: &Profile,
+    profile: Planned<'_>,
     index: u16,
     facts: &RequestFacts<'_>,
     pool: &PoolFacts<'_>,
@@ -4639,7 +4709,7 @@ pub(crate) const UNWRITTEN_ROOM: &str = "a road of the decision returned ahead o
     reason = "a side's run and the room of its decision"
 )]
 fn run_pair_side(
-    profile: &Profile,
+    profile: Planned<'_>,
     index: u16,
     facts: &RequestFacts<'_>,
     pool: &PoolFacts<'_>,
@@ -4664,7 +4734,7 @@ fn run_pair_side(
     reason = "a side's run and the room of its decision"
 )]
 fn run_profile_joined(
-    profile: &Profile,
+    profile: Planned<'_>,
     index: u16,
     facts: &RequestFacts<'_>,
     pool: &PoolFacts<'_>,
@@ -4717,7 +4787,7 @@ fn run_profile_joined(
     reason = "a side's run, beside the decode the pair's first decision named and the room"
 )]
 fn run_side<const OF_A_PAIR: bool, const TOP: bool>(
-    profile: &Profile,
+    profile: Planned<'_>,
     index: u16,
     facts: &RequestFacts<'_>,
     pool: &PoolFacts<'_>,
@@ -4772,7 +4842,7 @@ const TURNLESS_NAME: u64 = 0x6e6f_5f74_7572_6e00;
 /// stages decide pays this one read.
 #[inline(never)]
 fn filter_side(
-    profile: &Profile,
+    profile: Planned<'_>,
     facts: &RequestFacts<'_>,
     cx: &Constraints<'_>,
     buf: &mut Buffers,
@@ -4792,7 +4862,7 @@ fn filter_side(
 #[cold]
 #[inline(never)]
 fn stages_turnless(
-    profile: &Profile,
+    profile: Planned<'_>,
     facts: &RequestFacts<'_>,
     cx: &Constraints<'_>,
     buf: &mut Buffers,
@@ -4840,7 +4910,7 @@ thread_local! {
 #[inline(never)]
 #[expect(clippy::too_many_arguments, reason = "single_emptied's, and the room")]
 fn side_emptied<const TOP: bool>(
-    profile: &Profile,
+    profile: Planned<'_>,
     index: u16,
     facts: &RequestFacts<'_>,
     pool: &PoolFacts<'_>,
@@ -4983,6 +5053,13 @@ fn side_fold<'a>(facts: &RequestFacts<'_>, set: Set<'a>, cx: &Constraints<'_>) -
     SideFold::Whole(tests.asked(facts, cx), classes)
 }
 
+/// Whether a folded pass should index `facts.tried` or `cx.excluded` in
+/// [`IdSets`] instead of scanning that slice per candidate.
+#[inline(always)]
+fn uses_tried_index(tests: RowTests, facts: &RequestFacts<'_>, cx: &Constraints<'_>) -> bool {
+    tests.tests_tried() && needs_index(facts.tried, cx.excluded)
+}
+
 /// The filter half of a pass over one side of a pair by the profile's one
 /// test of a row: the rows of `classes` that every filter keeps are left
 /// in `kept`, in the list's order. Says whether it kept one, and leaves
@@ -5021,20 +5098,21 @@ fn keep_side_folded(
     candidates: &[Candidate],
     classes: &[u32],
     cx: &Constraints<'_>,
-    kept: &mut Vec<u32>,
+    buf: &mut Buffers,
 ) -> bool {
     debug_assert!(
         !places::stated(cx),
         "a side held to places has a pass of its own"
     );
-    kept.clear();
+    buf.kept.clear();
     match only(classes) {
-        Some(one) if !tests.masked(cx) => {
-            side_pass(tests, facts, candidates, cx, kept, false, |c| {
+        Some(one) if !tests.masked(cx) && !uses_tried_index(tests, facts, cx) => {
+            let kept = &mut buf.kept;
+            side_pass(tests, facts, candidates, cx, kept, false, None, |c| {
                 c.pair_class == one
             })
         }
-        _ => keep_side_unusual(tests, facts, candidates, classes, cx, kept),
+        _ => keep_side_unusual(tests, facts, candidates, classes, cx, buf),
     }
 }
 
@@ -5056,17 +5134,20 @@ fn keep_side_unusual(
     candidates: &[Candidate],
     classes: &[u32],
     cx: &Constraints<'_>,
-    kept: &mut Vec<u32>,
+    buf: &mut Buffers,
 ) -> bool {
     let masked = tests.masked(cx);
     if masked && cx.stalled.len() >= candidates.len() {
         return false;
     }
+    let (kept, exclusions) = (&mut buf.kept, &mut buf.exclusions);
+    let tried =
+        uses_tried_index(tests, facts, cx).then(|| exclusions.prepare(facts.tried, cx.excluded));
     match only(classes) {
-        Some(one) => side_pass(tests, facts, candidates, cx, kept, masked, |c| {
+        Some(one) => side_pass(tests, facts, candidates, cx, kept, masked, tried, |c| {
             c.pair_class == one
         }),
-        None => side_pass(tests, facts, candidates, cx, kept, masked, |c| {
+        None => side_pass(tests, facts, candidates, cx, kept, masked, tried, |c| {
             classed(classes, c.pair_class)
         }),
     }
@@ -5101,15 +5182,18 @@ fn keep_side_held(
     candidates: &[Candidate],
     classes: &[u32],
     cx: &Constraints<'_>,
-    kept: &mut Vec<u32>,
+    buf: &mut Buffers,
 ) -> bool {
-    kept.clear();
+    buf.kept.clear();
     match only(classes) {
-        Some(one) if !tests.masked(cx) => {
+        Some(one) if !tests.masked(cx) && !uses_tried_index(tests, facts, cx) => {
             let rows = places::held(candidates, cx);
-            side_pass_over::<true>(tests, facts, rows, cx, kept, false, |c| c.pair_class == one)
+            let kept = &mut buf.kept;
+            side_pass_over::<true>(tests, facts, rows, cx, kept, false, None, |c| {
+                c.pair_class == one
+            })
         }
-        _ => keep_side_held_unusual(tests, facts, candidates, classes, cx, kept),
+        _ => keep_side_held_unusual(tests, facts, candidates, classes, cx, buf),
     }
 }
 
@@ -5126,18 +5210,21 @@ fn keep_side_held_unusual(
     candidates: &[Candidate],
     classes: &[u32],
     cx: &Constraints<'_>,
-    kept: &mut Vec<u32>,
+    buf: &mut Buffers,
 ) -> bool {
     let masked = tests.masked(cx);
     if masked && cx.stalled.len() >= candidates.len() {
         return false;
     }
+    let (kept, exclusions) = (&mut buf.kept, &mut buf.exclusions);
+    let tried =
+        uses_tried_index(tests, facts, cx).then(|| exclusions.prepare(facts.tried, cx.excluded));
     let rows = places::held(candidates, cx);
     match only(classes) {
-        Some(one) => side_pass_over::<true>(tests, facts, rows, cx, kept, masked, |c| {
+        Some(one) => side_pass_over::<true>(tests, facts, rows, cx, kept, masked, tried, |c| {
             c.pair_class == one
         }),
-        None => side_pass_over::<true>(tests, facts, rows, cx, kept, masked, |c| {
+        None => side_pass_over::<true>(tests, facts, rows, cx, kept, masked, tried, |c| {
             classed(classes, c.pair_class)
         }),
     }
@@ -5149,6 +5236,10 @@ fn keep_side_held_unusual(
 /// whether a row is kept; its caller emptied `kept`. Every row of the
 /// list is passed, each with its place in it ([`side_pass_over`]).
 #[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "forwards optional exclusion table alongside the side pass state"
+)]
 fn side_pass(
     tests: RowTests,
     facts: &RequestFacts<'_>,
@@ -5156,10 +5247,11 @@ fn side_pass(
     cx: &Constraints<'_>,
     kept: &mut Vec<u32>,
     masked: bool,
+    tried: Option<IdSets<'_>>,
     of_class: impl Fn(&Candidate) -> bool,
 ) -> bool {
     let rows = (0u32..).zip(candidates);
-    side_pass_over::<false>(tests, facts, rows, cx, kept, masked, of_class)
+    side_pass_over::<false>(tests, facts, rows, cx, kept, masked, tried, of_class)
 }
 
 /// [`side_pass`] over `rows`, each with its place in the side's list:
@@ -5185,6 +5277,10 @@ fn side_pass(
 /// holds no call and keeps its registers. A debug build refuses rows that
 /// could outnumber the room.
 #[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "optional exclusion table folds away on the common unindexed path"
+)]
 fn side_pass_over<'r, const HELD: bool>(
     tests: RowTests,
     facts: &RequestFacts<'_>,
@@ -5192,8 +5288,10 @@ fn side_pass_over<'r, const HELD: bool>(
     cx: &Constraints<'_>,
     kept: &mut Vec<u32>,
     masked: bool,
+    tried: Option<IdSets<'_>>,
     of_class: impl Fn(&Candidate) -> bool,
 ) -> bool {
+    let row_tests = tests.for_tried(tried);
     let mut stalled = AscendingMask::new(cx.stalled);
     let mut refused = 0;
     loop {
@@ -5203,7 +5301,7 @@ fn side_pass_over<'r, const HELD: bool>(
         if !of_class(c) {
             continue;
         }
-        if !tests.keeps(facts, c, cx) {
+        if !row_tests.keeps_with(facts, c, cx, tried) {
             refused += 1;
             if refused == FOLD_LEAD {
                 return false;
@@ -5217,7 +5315,10 @@ fn side_pass_over<'r, const HELD: bool>(
     // would cost them more than it spares ([`ROOM_PAYS`]).
     if !HELD || places::count(cx) <= ROOM_PAYS {
         for (i, c) in rows {
-            if of_class(c) && tests.keeps(facts, c, cx) && !(masked && stalled.contains(i)) {
+            if of_class(c)
+                && row_tests.keeps_with(facts, c, cx, tried)
+                && !(masked && stalled.contains(i))
+            {
                 kept.push(i);
             }
         }
@@ -5237,7 +5338,10 @@ fn side_pass_over<'r, const HELD: bool>(
     );
     let mut len = 0;
     for (i, c) in rows {
-        if of_class(c) && tests.keeps(facts, c, cx) && !(masked && stalled.contains(i)) {
+        if of_class(c)
+            && row_tests.keeps_with(facts, c, cx, tried)
+            && !(masked && stalled.contains(i))
+        {
             let Some(slot) = room.get_mut(len) else {
                 break;
             };
@@ -5284,7 +5388,7 @@ fn with_lent<'f>(
     reason = "a side's run, beside what its shadow is lent"
 )]
 fn run_side_lent<'l>(
-    profile: &Profile,
+    profile: Planned<'_>,
     index: u16,
     facts: &RequestFacts<'_>,
     pool: &PoolFacts<'_>,
@@ -5321,7 +5425,7 @@ fn run_side_lent<'l>(
 /// call asks it of its decode profile ([`Engine::decide_decode`]), and
 /// that call's shadow of its own ([`Engine::shadow_decode_later`]).
 #[inline]
-fn keeps_its_first(profile: &Profile) -> bool {
+fn keeps_its_first(profile: Planned<'_>) -> bool {
     profile.picker.takes_turns() && (profile.scorers.is_empty() || profile.picker.picks_alone())
 }
 
@@ -5362,7 +5466,7 @@ fn keep_first(
 /// into each.
 #[inline(always)]
 fn run_single(
-    profile: &Profile,
+    profile: Planned<'_>,
     index: u16,
     facts: &RequestFacts<'_>,
     pool: &PoolFacts<'_>,
@@ -5516,14 +5620,14 @@ fn whole_pass(
     by_rank: bool,
 ) -> Decision {
     let at = usize::from(index);
-    let (profile, rows) = (&engine.profiles[at], engine.row_tests[at]);
+    let (profile, rows) = (|| engine.planned_at(index), engine.row_tests[at]);
     // The stages take the fold with their set. Written in place and
     // first: by count, a copy of the set made for the stages behind the
     // fold's pass cost a pool put to them 17 instructions.
     set.fold = rows;
     let candidates = set.candidates;
     let led = match rows {
-        Some(tests) if set.plain() => leads(tests, facts, candidates, cx),
+        Some(tests) if set.plain() => leads(tests, facts, candidates, cx, buf),
         _ => None,
     };
     if let Some(tests) = led {
@@ -5541,18 +5645,18 @@ fn whole_pass(
                 .whole_of(candidates)
                 .filter(|_| engine.set_turns[at] && buf.kept_all(candidates.len()));
             if let Some(whole) = turned {
-                return turn_whole(profile, index, facts, pool, candidates, buf, whole.key);
+                return turn_whole(profile(), index, facts, pool, candidates, buf, whole.key);
             }
             if by_rank {
                 return rank_survivors(engine, index, facts, pool, candidates, buf);
             }
-            return score_survivors(profile, index, facts, pool, candidates, buf, None);
+            return score_survivors(profile(), index, facts, pool, candidates, buf, None);
         }
     }
     if by_rank {
         return run_ranked(engine, index, facts, pool, set, cx, buf);
     }
-    run_single(profile, index, facts, pool, set, cx, buf)
+    run_single(profile(), index, facts, pool, set, cx, buf)
 }
 
 /// The rows at a pool's front that settle whether the fold is asked about
@@ -5592,15 +5696,47 @@ fn leads(
     facts: &RequestFacts<'_>,
     candidates: &[Candidate],
     cx: &Constraints<'_>,
+    buf: &mut Buffers,
 ) -> Option<RowTests> {
     if places::stated(cx) {
         return None;
     }
     let tests = tests.asked(facts, cx);
+    if !tests.tests_tried() {
+        return candidates
+            .iter()
+            .take(FOLD_LEAD)
+            .any(|c| tests.without_tried().keeps(facts, c, cx))
+            .then_some(tests);
+    }
+    if needs_index(facts.tried, cx.excluded) {
+        return leads_indexed(tests, facts, candidates, cx, &mut buf.exclusions);
+    }
     candidates
         .iter()
         .take(FOLD_LEAD)
         .any(|c| tests.keeps(facts, c, cx))
+        .then_some(tests)
+}
+
+#[cold]
+#[inline(never)]
+fn leads_indexed(
+    tests: RowTests,
+    facts: &RequestFacts<'_>,
+    candidates: &[Candidate],
+    cx: &Constraints<'_>,
+    exclusions: &mut Exclusions,
+) -> Option<RowTests> {
+    let row_tests = tests.without_tried();
+    let lead = candidates.iter().take(FOLD_LEAD);
+    if !lead.clone().any(|c| row_tests.keeps(facts, c, cx)) {
+        exclusions.reserve(facts.tried.len(), cx.excluded.len());
+        return None;
+    }
+    let ids = exclusions.prepare(facts.tried, cx.excluded);
+    lead.filter(|c| row_tests.keeps(facts, c, cx))
+        .any(|c| !ids.contains(c.id))
         .then_some(tests)
 }
 
@@ -5644,13 +5780,45 @@ fn keep_folded(
     facts: &RequestFacts<'_>,
     candidates: &[Candidate],
     cx: &Constraints<'_>,
-    kept: &mut Vec<u32>,
+    buf: &mut Buffers,
 ) -> bool {
     debug_assert!(
         !places::stated(cx),
         "a request held to places is the staged pass's"
     );
-    keep_folded_rows(tests, facts, candidates, cx, kept)
+    if uses_tried_index(tests, facts, cx) {
+        return keep_folded_indexed(tests, facts, candidates, cx, buf);
+    }
+    keep_folded_rows::<false>(tests, facts, candidates, cx, &mut buf.kept, |_| true)
+}
+
+/// [`keep_folded`] with indexed exclusions prepared once on `buf`.
+#[inline(never)]
+fn keep_folded_indexed(
+    tests: RowTests,
+    facts: &RequestFacts<'_>,
+    candidates: &[Candidate],
+    cx: &Constraints<'_>,
+    buf: &mut Buffers,
+) -> bool {
+    if tests.masked(cx) && cx.stalled.len() >= candidates.len() {
+        buf.kept.clear();
+        return false;
+    }
+    let row_tests = tests.without_tried();
+    let (kept, exclusions) = (&mut buf.kept, &mut buf.exclusions);
+    match exclusions.prepare(facts.tried, cx.excluded) {
+        IdSets::One(set) => {
+            keep_folded_rows::<true>(row_tests, facts, candidates, cx, kept, |id| {
+                !set.contains(id)
+            })
+        }
+        ids @ IdSets::Pair { .. } => {
+            keep_folded_rows::<true>(row_tests, facts, candidates, cx, kept, |id| {
+                !ids.contains(id)
+            })
+        }
+    }
 }
 
 /// [`keep_folded`] for a request its host holds to places: the one pass
@@ -5680,33 +5848,38 @@ fn keep_held(
     facts: &RequestFacts<'_>,
     candidates: &[Candidate],
     cx: &Constraints<'_>,
-    kept: &mut Vec<u32>,
+    buf: &mut Buffers,
 ) -> bool {
-    kept.clear();
-    if tests.masked(cx) {
-        return keep_held_masked(tests, facts, candidates, cx, kept);
+    buf.kept.clear();
+    let masked = tests.masked(cx);
+    let indexed = uses_tried_index(tests, facts, cx);
+    if masked || indexed {
+        return keep_held_unusual(tests, facts, candidates, cx, buf, masked, indexed);
     }
     let rows = places::held(candidates, cx);
-    side_pass_over::<true>(tests, facts, rows, cx, kept, false, |_| true)
+    side_pass_over::<true>(tests, facts, rows, cx, &mut buf.kept, false, None, |_| true)
 }
 
-/// [`keep_held`] under a standing veto of the request's host: the mask is
-/// asked at each row the tests keep. Its caller emptied `kept`.
-///
-/// Out of line: a request under no veto holds nothing of the mask.
+/// [`keep_held`] under a standing host veto or indexed exclusions.
 #[inline(never)]
-fn keep_held_masked(
+fn keep_held_unusual(
     tests: RowTests,
     facts: &RequestFacts<'_>,
     candidates: &[Candidate],
     cx: &Constraints<'_>,
-    kept: &mut Vec<u32>,
+    buf: &mut Buffers,
+    masked: bool,
+    indexed: bool,
 ) -> bool {
-    if cx.stalled.len() >= candidates.len() {
+    if masked && cx.stalled.len() >= candidates.len() {
         return false;
     }
+    let Buffers {
+        kept, exclusions, ..
+    } = buf;
+    let tried = indexed.then(|| exclusions.prepare(facts.tried, cx.excluded));
     let rows = places::held(candidates, cx);
-    side_pass_over::<true>(tests, facts, rows, cx, kept, true, |_| true)
+    side_pass_over::<true>(tests, facts, rows, cx, kept, masked, tried, |_| true)
 }
 
 /// The opening of a single request's set where its host holds the request
@@ -5937,7 +6110,7 @@ fn taken_up(
 )]
 #[inline(never)]
 fn order_joined<const AGAIN: bool>(
-    profile: &Profile,
+    profile: Planned<'_>,
     after: &RequestFacts<'_>,
     named: AffinityRows<'_>,
     candidates: &[Candidate],
@@ -6000,14 +6173,14 @@ fn draws_four_alike(
 #[inline(always)]
 fn finish_drawn_four_alike(
     index: u16,
-    profile: &Profile,
+    _profile: &Profile,
     facts: &RequestFacts<'_>,
     pool: &PoolFacts<'_>,
     rows: &[Candidate],
     buf: &mut Buffers,
 ) -> Decision {
     // Sizes `scores` to the rows drawn so `trace_drawn` never indexes past `kept`.
-    let _ = buf.combine(profile, facts, rows);
+    buf.score_alike();
     let mut targets = Targets::new();
     push_drawn(rows, &buf.kept, &mut targets);
     let trace = trace_drawn(index, facts, pool, rows, &buf.kept, buf.traced());
@@ -6122,6 +6295,7 @@ fn run_drawn(
         return run_drawn_four_alike(index, profile, facts, pool, candidates, buf);
     }
     buf.reserve_empty(candidates.len());
+    buf.reserve_exclusions(rows, facts.tried, cx.excluded);
     let mut draw = Draw::new(facts.seed);
     let mut draw_by = |ask: &mut dyn FnMut(&Candidate) -> bool| {
         buf.draw_first(&*profile.picker, facts, pool, candidates, ask, &mut draw)
@@ -6177,7 +6351,7 @@ fn run_drawn(
                 // which answers as the folded test does.
                 let mut keep = |c: &Candidate| profile.filters.iter().all(|f| f.keep(facts, c, cx));
                 order_joined::<false>(
-                    profile,
+                    engine.planned_at(index),
                     after,
                     named,
                     candidates,
@@ -6192,7 +6366,7 @@ fn run_drawn(
                 );
             }
             _ => {
-                let band = buf.combine(profile, after, candidates);
+                let band = buf.combine(engine.planned_at(index), after, candidates);
                 profile.picker.order_drawn(
                     after,
                     candidates,
@@ -6939,6 +7113,7 @@ fn run_drawn_written<const AGAIN: bool>(
             }
         }
         buf.reserve_empty(fixed.len());
+        buf.reserve_exclusions(tests, facts.tried, cx.excluded);
         buf.before_soft.clear();
     }
     let mut draw = Draw::new(facts.seed);
@@ -7085,7 +7260,7 @@ fn run_drawn_written<const AGAIN: bool>(
                 }
                 let mut keep = |c: &Candidate| profile.filters.iter().all(|f| f.keep(facts, c, cx));
                 order_joined::<AGAIN>(
-                    profile,
+                    engine.planned_at(index),
                     after,
                     named,
                     rows,
@@ -7108,7 +7283,7 @@ fn run_drawn_written<const AGAIN: bool>(
                 return Decision::again();
             }
             _ => {
-                let band = buf.combine(profile, after, rows);
+                let band = buf.combine(engine.planned_at(index), after, rows);
                 profile.picker.order_drawn(
                     after,
                     rows,
@@ -7253,7 +7428,7 @@ fn pick_drawn_written(
         return None;
     }
     facts.seed = draw.state();
-    let band = buf.combine(profile, facts, rows);
+    let band = buf.combine(engine.planned_at(index), facts, rows);
     targets.clear();
     profile
         .picker
@@ -7345,7 +7520,7 @@ fn pick_drawn_admitted(
         };
         &resumed
     };
-    let band = buf.combine(profile, after, rows);
+    let band = buf.combine(engine.planned_at(index), after, rows);
     let mut targets = Targets::new();
     profile
         .picker
@@ -7391,6 +7566,7 @@ fn run_side_drawn_written<'r, const PASS: bool, const ONE: bool>(
         return None;
     }
     buf.reserve_empty(fixed.len());
+    buf.reserve_exclusions(Some(tests), facts.tried, cx.excluded);
     let masked = tests.masked(cx);
     let (mut retried, mut gate_refused) = (false, false);
     let mut ask = |fixed: &Candidate| {
@@ -7446,7 +7622,7 @@ fn run_side_drawn_written<'r, const PASS: bool, const ONE: bool>(
     } else {
         facts
     };
-    let band = buf.combine(profile, order, rows);
+    let band = buf.combine(engine.planned_at(index), order, rows);
     *room = Decision::Pick(Pick {
         targets: Targets::new(),
         trace: Trace::default(),
@@ -7492,7 +7668,7 @@ fn run_side_drawn_written<'r, const PASS: bool, const ONE: bool>(
 /// flag is this call's alone.
 #[inline(never)]
 fn run_encode(
-    profile: &Profile,
+    profile: Planned<'_>,
     index: u16,
     facts: &RequestFacts<'_>,
     pool: &PoolFacts<'_>,
@@ -8566,6 +8742,8 @@ pub struct Engine {
     /// The stages' answers alone, as [`Self::hears`] folds them, without
     /// the engine's own ([`Self::hears_beside_table`]).
     stages_hear: EventSet,
+    /// Per profile, precomputed hard/soft filter partition and scorer weight shares.
+    plans: Vec<StagePlan>,
 }
 
 /// A stage by its place in the engine. The engine lists by it the stages
@@ -9980,7 +10158,7 @@ pub(crate) struct RowTest<'a> {
     tests: Option<RowTests>,
     /// A veto of the host stands, and the folded health test asks its mask.
     masked: bool,
-    filters: &'a [Box<dyn Filter>],
+    planned: Planned<'a>,
     facts: &'a RequestFacts<'a>,
     cx: &'a Constraints<'a>,
 }
@@ -10022,7 +10200,7 @@ impl RowTest<'_> {
                     && !(self.masked && self.cx.masks(row.position))
             }
             None => {
-                let mut hard = self.filters.iter().filter(|filter| !filter.soft());
+                let mut hard = self.planned.hard_filters();
                 hard.all(|filter| filter.keep(self.facts, row, self.cx))
             }
         }
@@ -10032,7 +10210,7 @@ impl RowTest<'_> {
     /// Out of line: a folded profile's loop holds none of it.
     #[inline(never)]
     fn each(&self, row: &Candidate) -> bool {
-        let mut filters = self.filters.iter();
+        let mut filters = self.planned.filters.iter();
         filters.all(|filter| filter.keep(self.facts, row, self.cx))
     }
 }
@@ -10617,10 +10795,12 @@ impl Engine {
             let needs = shadow.and_then(|shadow| profile_needs.get(shadow));
             needs.is_some_and(|needs| needs.ring)
         });
+        let plans = profiles.iter().map(StagePlan::of).collect();
         Self {
             #[cfg(feature = "in-process")]
             born: vec![generation; profiles.len()],
             profiles: profiles.into_iter().map(Arc::new).collect(),
+            plans,
             bindings,
             by_model,
             every_model,
@@ -11336,6 +11516,7 @@ impl Engine {
             && self.orders[at] == standing.orders[stood]
             && self.named_by[at] == standing.named_by[stood]
             && self.row_tests[at] == standing.row_tests[stood]
+            && self.plans[at].same_as(&standing.plans[stood])
             && self.head_places[at] == standing.head_places[stood]
             && asked(self, at) == asked(standing, stood)
             && listed()
@@ -13824,7 +14005,7 @@ impl Engine {
         cx: &'a Constraints<'a>,
     ) -> Option<RowTest<'a>> {
         let at = usize::from(index);
-        let filters = &self.profiles.get(at)?.filters[..];
+        let planned = self.planned(index)?;
         let tests = match self.named_by.get(at)?.held {
             Held::Unasked => return None,
             Held::Folded(tests) => Some(tests),
@@ -13835,7 +14016,7 @@ impl Engine {
             // draw narrows it.
             tests: tests.map(|tests| tests.asked(facts, cx)),
             masked: tests.is_some_and(|tests| tests.masked(cx)),
-            filters,
+            planned,
             facts,
             cx,
         })
@@ -14337,6 +14518,7 @@ impl Engine {
         {
             scratch.kept_last = false;
         }
+        scratch.single.reset_exclusions();
         // The draw's two words go apart, a register each: the three
         // fields of a `Drawn` are handed as one packed word.
         run_drawn_written::<AGAIN>(
@@ -14744,6 +14926,7 @@ impl Engine {
         {
             scratch.kept_last = KEEPS;
         }
+        scratch.single.reset_exclusions();
         let bare = Trace {
             seed: facts.seed,
             generation: pool.generation,
@@ -14901,7 +15084,7 @@ impl Engine {
             (binding.plan, facts.phase),
             (Plan::Epd { .. }, Phase::Encode)
         ) {
-            return run_encode(profile, index, facts, pool, set, cx, buf);
+            return run_encode(self.planned_at(index), index, facts, pool, set, cx, buf);
         }
         // What may stand ahead of the whole pass is asked of the marks
         // once: the unit's runs, a draw or the ranks.
@@ -15099,6 +15282,9 @@ impl Engine {
         scratch: &mut Scratch,
     ) -> Option<Decision> {
         let (model, phase) = (facts.model, facts.phase);
+        if !OPEN {
+            scratch.single.reset_exclusions();
+        }
         // Reuse the binding the live decision kept. Otherwise look up the
         // binding and its shadow rules together, by table or by a walk.
         let binding_and_rules = |at: usize| self.bindings.get(at).zip(self.shadow_rules.get(at));
@@ -15528,14 +15714,15 @@ impl Engine {
         // Whether the veto as it stands left the pool nobody: the form of a
         // kept key reads it, for the mark of its lifted placement.
         let mut all_vetoed = false;
+        let planned = self.planned_at(index);
         if KEPT {
             // A pass that keeps nobody leaves no pin standing, and the
             // lifted pass answers below: this pass is put to no rule.
             let shedding = set.shedding();
             all_vetoed = !fold_survivors(facts, shedding, cx, buf)
-                && filter(profile, facts, cx, buf, shedding).is_some();
+                && filter(planned, facts, cx, buf, shedding).is_some();
         } else if !fold_survivors(facts, set, cx, buf) {
-            if let Some(answer) = single_survivors(profile, index, facts, pool, set, cx, buf) {
+            if let Some(answer) = single_survivors(planned, index, facts, pool, set, cx, buf) {
                 return answer;
             }
         }
@@ -15620,7 +15807,7 @@ impl Engine {
             // No pin stands under the veto: the profile places the key with
             // the veto lifted, and the claim's lead below reads that pass's
             // survivors.
-            if let Some(shed) = vetoed::lifted(profile, index, facts, pool, set, cx, buf) {
+            if let Some(shed) = vetoed::lifted(planned, index, facts, pool, set, cx, buf) {
                 // A shed names no worker, and the all-vetoed rule's pick
                 // pins no key ([`vetoed::steered`]): its dispatch writes
                 // nothing. Either way the key gives its room back under
@@ -15836,7 +16023,7 @@ impl Engine {
         let candidates = set.candidates;
         let fold = self.row_tests[usize::from(index)];
         let folded = if WHOLE {
-            fold.and_then(|tests| leads(tests, facts, candidates, cx))
+            fold.and_then(|tests| leads(tests, facts, candidates, cx, buf))
                 .is_some_and(|tests| {
                     // The fold's pass asks for the buffers' room first, as
                     // the whole pass's does.
@@ -15849,6 +16036,7 @@ impl Engine {
             fold.is_some() && fold_side(facts, set.folded(fold), cx, buf)
         };
         if !folded {
+            let profile = self.planned_at(index);
             if let Some(answer) = single_survivors(profile, index, facts, pool, set, cx, buf) {
                 return answer;
             }
@@ -15992,12 +16180,13 @@ impl Engine {
                 profile, index, rule, placing, facts, pool, set, cx, buf, pin,
             );
         }
+        let planned = self.planned_at(index);
         // The veto as it stands: that pass's survivors decide. The pass is
         // put to no rule.
         let shedding = set.shedding();
         if !all_vetoed
             && (fold_survivors(facts, shedding, cx, buf)
-                || filter(profile, facts, cx, buf, shedding).is_none())
+                || filter(planned, facts, cx, buf, shedding).is_none())
         {
             if let Some(respilled) = self.respill(
                 profile, index, rule, placing, facts, pool, set, cx, buf, pin,
@@ -16007,7 +16196,7 @@ impl Engine {
         }
         // It keeps nobody: the lifted pass's survivors decide, and the trace
         // says the lift.
-        if vetoed::lifted(profile, index, facts, pool, set, cx, buf).is_none() {
+        if vetoed::lifted(planned, index, facts, pool, set, cx, buf).is_none() {
             if let Some(mut respilled) = self.respill(
                 profile, index, rule, placing, facts, pool, set, cx, buf, pin,
             ) {
@@ -16067,7 +16256,7 @@ impl Engine {
         if !(set.plain() && sized && self.marks[at].turns() && !places::stated(cx)) {
             return None;
         }
-        let (profile, tests) = (&self.profiles[at], self.row_tests[at]);
+        let (profile, tests) = (self.planned_at(index), self.row_tests[at]);
         // A row the draw takes passes two tests, and neither says the other.
         // The draw's own, as a request with no session value is asked it:
         // the profile's fold where the build made one, else a call a
@@ -16153,7 +16342,8 @@ impl Engine {
                 if let Some(turned) = self.pool_turn(index, facts, pool, set, cx, buf) {
                     return turned;
                 }
-                score_and_pick::<false>(profile, facts, candidates, buf, &mut targets);
+                let p = self.planned_at(index);
+                score_and_pick::<false>(p, facts, candidates, buf, &mut targets);
                 profile.picker.as_ref()
             }
             Assignment::Random => {

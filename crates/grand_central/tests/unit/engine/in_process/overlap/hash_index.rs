@@ -86,16 +86,16 @@ fn a_boundary_inside_a_block_keys_the_whole_blocks_under_it() {
     assert!(bed.holders(&prompt(1_000, 1), NOW).is_empty());
 }
 
-/// The default limit of 256 hashes covers 4,096 tokens at 16 tokens per block.
+/// The default limit of 4,096 hashes covers 65,536 tokens at 16 tokens per block.
 #[test]
 fn a_boundary_past_the_hashes_a_request_carries_keys_nothing() {
     use crate::document::spec::{IndexKind, IndexSpec};
-    let turn: Vec<u32> = (1_000..11_000).collect();
+    let turn: Vec<u32> = (1_000..70_000).collect();
     let held = |max_block_hashes: Option<u32>| {
         let (affinity, _, _) = hosted(true);
         let mut document = PolicySpec::preset("cache_aware").expect("the preset");
         document.generation = 1;
-        document.view.boundaries = vec![8_192];
+        document.view.boundaries = vec![65_552];
         if let Some(most) = max_block_hashes {
             document.view.max_block_hashes = most;
         }
@@ -112,7 +112,7 @@ fn a_boundary_past_the_hashes_a_request_carries_keys_nothing() {
         bed.holders(&asked, NOW)
     };
     assert!(held(None).is_empty());
-    assert_eq!(held(Some(512)), [(3, 0, 512)]);
+    assert_eq!(held(Some(4_097)), [(3, 0, 4_097)]);
 }
 
 /// A tree would stop at the gap after the first block in this hash record.

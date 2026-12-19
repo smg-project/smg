@@ -431,6 +431,32 @@ fn a_run_is_refused_before_its_first_process_by_what_is_wrong_with_it() {
     assert!(refused(twice).contains("a pool size stands twice"));
     assert!(!out.exists());
 
+    // A size outside the pools a cell's bench runs, by the table of either side.
+    let cells = cell("plain", "", "smallest_size = 4\nlargest_size = 4");
+    let bounded = side(
+        "pr",
+        &dir.path().join("bounded"),
+        &cells,
+        &stand_in("1.0000"),
+    );
+    let past = Settings {
+        sizes: vec![4, 5],
+        ..settings(&out, whole.clone(), bounded.clone())
+    };
+    let said = "cell plain runs at 4 workers at the most, not at 5";
+    assert!(refused(past).contains(said));
+    let under = Settings {
+        sizes: vec![3],
+        ..settings(
+            &out,
+            Side::open("base", &bounded.dir).unwrap(),
+            head.clone(),
+        )
+    };
+    let said = "cell plain runs at 4 workers at the least, not at 3";
+    assert!(refused(under).contains(said));
+    assert!(!out.exists());
+
     let bad_growth = dir.path().join("bad-growth.toml");
     fs::write(&bad_growth, "flat_under = 0\n").unwrap();
     let error = format!(
@@ -1161,8 +1187,9 @@ fn a_reporting_error_keeps_cells_and_results_files_on_disk() {
     assert!(err.contains("ns_per_decision"), "{err}");
     assert!(out.join(CELLS_FILE).exists(), "cells.json must survive");
     assert!(out.join(RESULTS_FILE).exists(), "results.json must survive");
-    let (pages, warned) = finished(&out, None, None, None, &FailingMetrics::default()).unwrap();
-    assert_eq!(warned, 0);
+    // Only the calls fail this report: the memory gate and a warning follow real memory readings.
+    let calls = FailingMetrics::new(vec!["allocation_calls_per_decision".to_string()]);
+    let (pages, _) = finished(&out, None, None, None, &calls).unwrap();
     assert_eq!(pages.code, 0);
 }
 

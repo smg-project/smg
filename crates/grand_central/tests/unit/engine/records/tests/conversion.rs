@@ -72,9 +72,9 @@ fn a_lists_reports_are_converted_once_a_snapshot_by_the_decision_that_holds_it()
     assert_eq!(replaced.snapshot.strong_count(), 0);
 }
 
-/// A document that declares the two token counts a report offers by name,
-/// and reads no load report. Where `read`, a stage of its one profile reads
-/// both counts. Where not, no stage reads either.
+/// A document that declares the two token counts a report offers, by name, and reads no load
+/// report. Where `read`, a stage of its one profile reads both counts; where not, none reads
+/// either.
 fn by_signals(read: bool) -> AppliedSpec {
     let room = r#",{"has-room":{"used":{"signal.kv_tokens_used":1},
                     "capacity_per_worker":"signal.kv_tokens_capacity"}}"#;
@@ -108,8 +108,8 @@ fn counts(used: &[i32]) -> (Arc<LoadSnapshot>, Instant) {
     (LoadSnapshot::from_loads_for_test(loads), sampled_at)
 }
 
-/// Each row's capacity and what is used of it, as `cells` hold them for
-/// three rows under [`by_signals`]: the capacity's column stands first.
+/// Each row's capacity and what is used of it, as `cells` hold them for three rows under
+/// [`by_signals`]: the capacity's column stands first.
 fn counted(cells: &SignalCells) -> Vec<Option<(f64, f64)>> {
     (0..3)
         .map(|row| {
@@ -119,14 +119,11 @@ fn counted(cells: &SignalCells) -> Vec<Option<(f64, f64)>> {
         .collect()
 }
 
-/// A conversion of a list's reports makes the list's signal cells under a
-/// document a stage of which reads a named signal: a cell a worker a
-/// signal, each value at its worker's place under its column, dated on the
-/// decision's clock. A decision is lent those cells under their snapshot.
-/// One that holds another snapshot and is not the one to convert is lent
-/// its own snapshot's, in the thread's buffer, which takes them back. One
-/// that holds no snapshot is lent none. Under a document that declares the
-/// signals and reads neither, a conversion makes no cell.
+/// A conversion makes the list's signal cells (a cell per worker per signal, dated on the
+/// decision's clock) only under a document a stage of which reads a named signal. A decision is
+/// lent them under their snapshot; one holding another snapshot that is not the one to convert is
+/// lent its own snapshot's, from the thread's buffer, which takes them back; one holding none is
+/// lent none.
 #[test]
 fn a_conversion_makes_the_lists_signal_cells_under_a_document_that_reads_one() {
     let spec = by_signals(true);
@@ -417,9 +414,9 @@ fn drawn(
     decide(spec.engine(), pool, workers, &live, &mut facts, &cx)
 }
 
-/// Draws convert a list's reports once they looked up as many as it holds: a
-/// pick of two looks up two a decision, so the 32nd pays the last of the 64 and
-/// converts. Later draws copy the list's rows, and a new snapshot counts again.
+/// Draws convert a list's reports once they looked up as many as it holds: a pick of two looks up
+/// two a decision, so the 32nd pays the last of the 64 and converts. Later draws copy the list's
+/// rows, and a new snapshot counts again.
 #[test]
 fn draws_convert_a_lists_reports_once_they_looked_up_a_lists_length() {
     let (spec, clock) = (applied("power_of_two"), DecisionClock::new());
@@ -443,9 +440,9 @@ fn draws_convert_a_lists_reports_once_they_looked_up_a_lists_length() {
     }
 }
 
-/// A snapshot published after one that is gone starts the list's count again,
-/// wherever it stands in memory: the list names the snapshot it counted under,
-/// so 62 look-ups under one and four under each of 64 later convert nothing.
+/// A snapshot published after one that is gone starts the list's count again wherever it stands in
+/// memory: the list names the snapshot it counted under, so 62 look-ups under one and four each
+/// under 64 more convert nothing.
 #[test]
 fn a_later_snapshot_does_not_inherit_a_lists_count() {
     let (spec, clock) = (applied("power_of_two"), DecisionClock::new());
