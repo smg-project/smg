@@ -1,25 +1,21 @@
-//! Worker-reported token usage extraction and per-tenant Prometheus metric
-//! recording for the HTTP router across buffered JSON and streamed SSE
-//! responses on `/v1/chat/completions`, `/v1/responses`, and `/v1/messages`.
+//! Worker-reported token usage extraction and per-tenant Prometheus recording for the HTTP
+//! router, over buffered JSON and streamed SSE responses on `/v1/chat/completions`,
+//! `/v1/responses` and `/v1/messages`.
 //!
-//! The same reading states an answer's tokens on its request's end
-//! ([`RequestEnd::add_tokens`]), under a spec that limits tokens and under
-//! no other ([`end_reads`]): on those three routes and on
-//! `/v1/completions`, for the regular router and for the disaggregated
-//! router's decode side. One scan of an answer feeds both readers. Where
-//! the answer states a cached part of its prompt, the reading states it
-//! beside the two ([`RequestEnd::add_cached_tokens`]). A pair's decode
-//! answer is read for the two alone ([`CachedPart`]).
+//! The same reading states an answer's tokens on its request's end ([`RequestEnd::add_tokens`])
+//! under a spec that limits tokens and under no other ([`end_reads`]): on those three routes and
+//! on `/v1/completions`, for the regular router and the disaggregated router's decode side. One
+//! scan of an answer feeds both readers. Where the answer states a cached part of its prompt,
+//! the reading states it too ([`RequestEnd::add_cached_tokens`]); a pair's decode answer is read
+//! for the two counts alone ([`CachedPart`]).
 //!
-//! A whole `/generate` answer states its tokens on its request's end too,
-//! read by the tenant rate limiter's own reader ([`usage_from_body`]). A
-//! `/generate` stream states the counts of each sample's last frame
-//! ([`SseUsageTracker::generate_frame`]).
+//! A whole `/generate` answer states its tokens on its request's end too, read by the tenant rate
+//! limiter's reader ([`usage_from_body`]). A `/generate` stream states the counts of each
+//! sample's last frame ([`SseUsageTracker::generate_frame`]).
 //!
-//! Under a spec that limits tokens the worker of a chat or completions
-//! stream is asked for its usage frame ([`asks_frame`]): its request's end
-//! states the stream's tokens by it. A client that did not ask for the
-//! frame reads the stream without it ([`StreamUsageObserver::read`]).
+//! Under a spec that limits tokens the worker of a chat or completions stream is asked for its
+//! usage frame ([`asks_frame`]), and the request's end states the stream's tokens by it. A client
+//! that did not ask for the frame reads the stream without it ([`StreamUsageObserver::read`]).
 
 use std::{fmt, marker::PhantomData, sync::Arc};
 
@@ -72,42 +68,32 @@ pub(crate) fn is_usage_route(route: &str) -> bool {
     )
 }
 
-/// Whether the usage of an answer to `route` is read here: the tenant
-/// metrics' three routes and `/v1/completions`. The metrics' own routes stay
-/// [`is_usage_route`]'s.
+/// Whether an answer to `route` has its usage read here: the tenant metrics' three routes
+/// ([`is_usage_route`]) and `/v1/completions`.
 fn reads_usage(route: &str) -> bool {
     is_usage_route(route) || route == COMPLETIONS_ROUTE
 }
 
-/// Whether the request's `end` takes an answer's tokens at all: a stage
-/// hears that end, and the spec in force limits tokens
-/// ([`Callers::limits_tokens`]). A limit of tokens is what asks for an
-/// answer's own counts, so under every other spec no answer is read for its
-/// end.
-///
-/// A route makes this test ahead of a reader, so a request no reader is owed
-/// builds no reader arguments. The handle is tested first, where the route
-/// made it: a request the classic policies placed pays the one test of the
-/// word its guard keeps nothing in.
+/// Whether the request's `end` takes an answer's tokens at all: a stage hears that end and the
+/// spec in force limits tokens ([`Callers::limits_tokens`]); under every other spec no answer is
+/// read for its end. A route tests this ahead of a reader, the handle first, so a request no
+/// reader is owed builds no reader arguments.
 #[inline(always)]
 pub(crate) fn end_takes(end: &RequestEnd, callers: &Callers) -> bool {
     !end.is_empty() && callers.limits_tokens()
 }
 
-/// Whether the worker of a stream to `route` is asked for its usage frame:
-/// a chat or completions stream under a spec that limits tokens. Such a
-/// stream states its tokens in that frame alone, where its request asks. A
-/// route tests this for a request that streams, where it writes the body.
-/// The callers' word is asked first: a spec that limits no tokens pays one
-/// load and no compare of the route.
+/// Whether the worker of a stream to `route` is asked for its usage frame: a chat or completions
+/// stream under a spec that limits tokens, which states its tokens in that frame alone where its
+/// request asks. A route tests this for a request that streams, where it writes the body, the
+/// callers' word first: a spec that limits no tokens pays one load and no compare of the route.
 #[inline]
 pub(crate) fn asks_frame(route: &str, callers: &Callers) -> bool {
     callers.limits_tokens() && matches!(route, CHAT_COMPLETIONS_ROUTE | COMPLETIONS_ROUTE)
 }
 
-/// Whether the request's `end` takes the tokens of an answer to `route`,
-/// whole or streamed: [`end_takes`], and the route's usage is read here or
-/// the route is `/generate`.
+/// Whether the request's `end` takes the tokens of an answer to `route`, whole or streamed:
+/// [`end_takes`], and the route's usage is read here or the route is `/generate`.
 #[inline(always)]
 fn end_reads(route: &str, end: &RequestEnd, callers: &Callers) -> bool {
     end_takes(end, callers) && (reads_usage(route) || route == GENERATE_ROUTE)
@@ -115,9 +101,9 @@ fn end_reads(route: &str, end: &RequestEnd, callers: &Callers) -> bool {
 
 /// Normalized worker-reported token counts for a single response.
 ///
-/// `cached_tokens` and `cache_write_tokens` are subsets of `input_tokens`,
-/// matching `smg_router_tokens_total`. `None` distinguishes an unreported or
-/// protocol-unsupported field from an explicit `0`.
+/// `cached_tokens` and `cache_write_tokens` are subsets of `input_tokens`, matching
+/// `smg_router_tokens_total`. `None` is an unreported or protocol-unsupported field, distinct
+/// from an explicit `0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ReportedUsage {
     pub(crate) input_tokens: u64,
@@ -127,10 +113,8 @@ pub(crate) struct ReportedUsage {
 }
 
 /// Whether a request's end takes the cached part an answer states
-/// ([`RequestEnd::add_cached_tokens`]). The answer of a pair's decode
-/// states the prefix its engine was handed, whatever the cache held: the
-/// pair's readers take the two counts alone, and the pair states no cached
-/// part.
+/// ([`RequestEnd::add_cached_tokens`]). A pair's decode answer states the prefix its engine was
+/// handed, whatever the cache held, so the pair's readers take the two counts alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CachedPart {
     /// One worker's answer: the cached part it states is the request's.
@@ -140,11 +124,10 @@ pub(crate) enum CachedPart {
 }
 
 impl ReportedUsage {
-    /// States the prompt's tokens and the output's on a request's end, each
-    /// saturating at `u32::MAX`. The cached tokens are part of the prompt's:
-    /// they are stated beside the two where `cached` takes them and the
-    /// answer states a count over zero. A count of zero is stated by no
-    /// call, and the tokens an answer wrote to a cache are no cached part.
+    /// States the prompt's tokens and the output's on a request's end, each saturating at
+    /// `u32::MAX`. The cached tokens, part of the prompt's, are stated beside them where `cached`
+    /// takes them and the answer states a count over zero. A count of zero is stated by no call;
+    /// tokens an answer wrote to a cache are no cached part.
     fn state(&self, end: &RequestEnd, cached: CachedPart) {
         let count = |tokens: u64| u32::try_from(tokens).unwrap_or(u32::MAX);
         end.add_tokens(count(self.input_tokens), count(self.output_tokens));
@@ -236,19 +219,15 @@ impl InterruptedUsage {
     }
 }
 
-/// A whole answer's usage, read once for both of its readers. The tenant
-/// metrics record it for `target`, where the route holds one. The request's
-/// `end` takes the answer's tokens under a spec that limits tokens
-/// ([`end_reads`]): they are stated ahead of the end's report.
+/// A whole answer's usage, read once for both readers. The tenant metrics record it for `target`
+/// where the route holds one; the request's `end` takes the tokens under a spec that limits
+/// tokens ([`end_reads`]), stated ahead of the end's report.
 ///
-/// `samples` is how many answers each prompt of the request gets, where the
-/// route read its request: a `/generate` answer is counted by it
-/// ([`generate_usage`]), and one of an unread request states none.
-///
-/// With neither reader the body is not read: a route makes the same two tests
-/// first ([`end_takes`], and its target's) and calls this behind them, so it
-/// builds a guard's handle and this call's arguments only where a reader is owed.
-///
+/// `samples` is how many answers each prompt of the request gets, where the route read its
+/// request: a `/generate` answer is counted by it ([`generate_usage`]); an unread request states
+/// none. With neither reader the body is not read: a route makes the same two tests first
+/// ([`end_takes`], and its target's), so it builds a guard's handle and this call's arguments
+/// only where a reader is owed.
 /// `cached` says whether the end takes the answer's cached part too ([`CachedPart`]).
 #[inline(always)]
 pub(crate) fn read_whole(
@@ -266,10 +245,9 @@ pub(crate) fn read_whole(
     }
 }
 
-/// [`read_whole`]'s reading: for a `target`, for an `end` that is `stated`
-/// the answer's tokens, or for both. `stated` is `None` where the end takes
-/// none, and else whether it takes the cached part. Out of line: an answer
-/// nobody reads never comes here.
+/// [`read_whole`]'s reading: for a `target`, for an `end` that is `stated` the answer's tokens,
+/// or for both. `stated` is `None` where the end takes none, else whether it takes the cached
+/// part. Out of line: an answer nobody reads never comes here.
 #[inline(never)]
 fn read_for(
     route: &str,
@@ -318,9 +296,8 @@ pub(crate) fn extract_buffered_usage(route: &str, body: &[u8]) -> Option<Reporte
     parse_route_usage(route, &body_usage(body)?)
 }
 
-/// The counts of the `usage` object of a whole JSON answer: `None` for a
-/// body that is not JSON, and for a `usage` that is absent, `null` or not
-/// an object. The rest of the answer is scanned past, not built.
+/// The counts of the `usage` object of a whole JSON answer: `None` for a body that is not JSON
+/// and for a `usage` that is absent, `null` or not an object. The rest is scanned, not built.
 pub(crate) fn body_usage(body: &[u8]) -> Option<UsageCounts> {
     serde_json::from_slice::<UsageOnly>(body).ok()?.usage?.0
 }
@@ -334,10 +311,10 @@ pub(crate) struct GenerateCounts {
     pub(crate) completion_tokens: u64,
 }
 
-/// The counts of a whole `/generate` answer: one entry, or a non-empty
-/// array of them, each reporting both counts of its `meta_info` as `u32`s.
-/// `None` for a body that is not JSON and for an answer of any other shape.
-/// The whole body is validated as JSON. Only the public token counts are kept.
+/// The counts of a whole `/generate` answer: one entry, or a non-empty array of them, each
+/// reporting both counts of its `meta_info` as `u32`s. `None` for a body that is not JSON and for
+/// an answer of any other shape. The whole body is validated as JSON; only public token counts
+/// are kept.
 pub(crate) fn generate_counts(body: &[u8]) -> Option<GenerateCounts> {
     let mut deserializer = serde_json::Deserializer::from_slice(body);
     let GenerateAnswer(counts) = whole::<GenerateAnswer>()
@@ -403,7 +380,6 @@ pub(crate) enum Count {
 }
 
 impl Count {
-    /// A count the usage must state.
     pub(crate) fn required(self) -> Option<u64> {
         match self {
             Self::Number(count) => Some(count),
@@ -497,7 +473,6 @@ trait Take: Sized {
     }
 }
 
-/// A value no route reads.
 struct Skip;
 
 impl Take for Skip {
@@ -602,7 +577,6 @@ impl Take for GenerateAnswer {
 }
 
 impl GenerateCounts {
-    /// These counts with one entry more, of `prompt` and `completion`.
     fn add(self, (prompt, completion): (u32, u32)) -> Self {
         Self {
             entries: self.entries + 1,
@@ -650,7 +624,6 @@ impl Take for MetaInfo {
     }
 }
 
-/// The map of an object a usage read takes apart.
 struct Keys<A>(A);
 
 impl<'de, A: MapAccess<'de>> Keys<A> {
@@ -658,12 +631,10 @@ impl<'de, A: MapAccess<'de>> Keys<A> {
         self.0.next_key()
     }
 
-    /// The value of the key last read, as `T` takes it.
     fn value<T: Take>(&mut self) -> Result<T, A::Error> {
         self.0.next_value_seed(whole())
     }
 
-    /// Walks the value of the key last read to its end.
     fn skip(&mut self) -> Result<(), A::Error> {
         self.value::<Skip>().map(|Skip| ())
     }
@@ -836,19 +807,16 @@ impl SseUsageTracker {
         }
     }
 
-    /// Feed a body chunk. Lines end at CR, LF, or CRLF; a CRLF split across
-    /// chunks is one line end.
-    ///
-    /// A line that lies whole in the chunk is read where it lies, and so is
-    /// an event of one `data:` line that ends in the same chunk: only a line
-    /// or an event that a chunk end cuts is copied into a buffer.
+    /// Feed a body chunk. Lines end at CR, LF or CRLF; a CRLF split across chunks is one end.
+    /// A line that lies whole in the chunk, and an event of one `data:` line ending in it, is read
+    /// where it lies: only a line or event that a chunk end cuts is copied into a buffer.
     pub(crate) fn feed(&mut self, chunk: &[u8]) {
         self.scan(chunk, |_, _| {});
     }
 
-    /// [`Self::feed`], telling `ended` each event that ends in `chunk`: how
-    /// many of the chunk's bytes stand ahead of the end of its blank line,
-    /// and whether it is a frame of usage alone ([`Self::process_event`]).
+    /// [`Self::feed`], telling `ended` each event ending in `chunk`: how many of the chunk's bytes
+    /// stand ahead of the end of its blank line, and whether it is a frame of usage alone
+    /// ([`Self::process_event`]).
     fn scan(&mut self, chunk: &[u8], mut ended: impl FnMut(usize, bool)) {
         let mut rest = chunk;
         if self.after_cr && !rest.is_empty() {
@@ -918,7 +886,6 @@ impl SseUsageTracker {
 
     fn push_line_bytes(&mut self, bytes: &[u8]) {
         if self.skip_line {
-            // A `data:` line past the bound goes on to the frame's scan.
             if let Some(frame) = self.frame.as_mut() {
                 frame.feed(bytes);
             }
@@ -928,7 +895,6 @@ impl SseUsageTracker {
             return;
         }
         if self.line_buf.len().saturating_add(bytes.len()) > MAX_SSE_USAGE_EVENT_BYTES {
-            // Enough of the line to tell a `data:` line and its payload.
             let head = b"data: ".len().saturating_sub(self.line_buf.len());
             let (head, rest) = bytes.split_at(head.min(bytes.len()));
             self.line_buf.extend_from_slice(head);
@@ -956,10 +922,9 @@ impl SseUsageTracker {
         Some(after_colon.strip_prefix(b" ").unwrap_or(after_colon))
     }
 
-    /// A line of the open event passes the bound, and the event is not
-    /// kept. On `/generate` a `data:` line's `payload` goes on to the
-    /// frame's scan instead, behind the event's data so far (`before`):
-    /// the event is then read as it passes ([`FrameScan`]).
+    /// A line of the open event passes the bound, and the event is not kept. On `/generate` a
+    /// `data:` line's `payload` instead goes on to the frame's scan, behind the event's data so far
+    /// (`before`), and the event is read as it passes ([`FrameScan`]).
     fn pass_bound(
         route: &str,
         frame: &mut Option<Box<FrameScan>>,
@@ -1005,10 +970,9 @@ impl SseUsageTracker {
         event
     }
 
-    /// The end of a line that lies whole in the chunk. `pending` is the
-    /// payload of the open event's only `data:` line while the chunk still
-    /// lends it: an event that ends there is read in place. `Some` where the
-    /// line is blank and ends an event, as [`Self::finish_line`] answers.
+    /// The end of a line that lies whole in the chunk. `pending` is the payload of the open event's
+    /// only `data:` line while the chunk still lends it, so an event that ends there is read in
+    /// place. `Some` where the line is blank and ends an event, as [`Self::finish_line`] answers.
     fn finish_whole_line<'a>(
         &mut self,
         line: &'a [u8],
@@ -1068,10 +1032,9 @@ impl SseUsageTracker {
         }
     }
 
-    /// The blank line that ends an event. Its data is `lent` where the
-    /// event was one `data:` line its chunk still lends, else the buffer.
-    /// Answers whether the event is a frame of usage alone
-    /// ([`Self::process_event`]): an event that is not read is none.
+    /// The blank line that ends an event. Its data is `lent` where the event was one `data:` line
+    /// its chunk still lends, else the buffer. Answers whether the event is a frame of usage alone
+    /// ([`Self::process_event`]); an event that is not read is none.
     fn flush_event(&mut self, lent: Option<&[u8]>) -> bool {
         if self.skip_event {
             self.skip_event = false;
@@ -1099,10 +1062,9 @@ impl SseUsageTracker {
         alone
     }
 
-    /// Read one event's data, wherever it lies, into the fields it reports to.
-    /// `alone` is set where the event is a frame of usage alone: a chunk of a
-    /// chat or completions stream that states a usage object and holds no
-    /// choice, which is the frame a worker writes where its request asks.
+    /// Read one event's data, wherever it lies, into the fields it reports to. `alone` is set where
+    /// the event is a frame of usage alone: a chunk of a chat or completions stream that states a
+    /// usage object and holds no choice, as a worker writes where its request asks.
     fn process_event(
         route: &'static str,
         latest: &mut Option<ReportedUsage>,
@@ -1191,20 +1153,18 @@ impl SseUsageTracker {
         }
     }
 
-    /// Reads one frame of a `/generate` stream. Every frame carries its
-    /// sample's counts so far in `meta_info`, and a sample's last frame a
-    /// finish reason: that frame's two counts are the sample's, and no other
-    /// frame is read. A frame that states a null finish reason is scanned past
-    /// unparsed, as a frame without `usage` is on the other routes. The scan
-    /// runs from the frame's end, where `meta_info` stands behind its text.
+    /// Reads one frame of a `/generate` stream. Every frame carries its sample's counts so far in
+    /// `meta_info`, and a sample's last frame a finish reason: that frame's two counts are the
+    /// sample's, and no other frame is read. A frame that states a null finish reason is scanned
+    /// past unparsed, as a frame without `usage` is on the other routes. The scan runs from the
+    /// frame's end, where `meta_info` stands behind its text.
     ///
-    /// A stream of one prompt with one sample names no place in its frames, and
-    /// reports its prompt and its output. A frame of a batch or of several
-    /// samples names its place (`index`): such a stream reports the sum of its
-    /// outputs and no prompt, whichever of its samples end. Every sample of a
-    /// prompt repeats the prompt's count, and nobody here knows how many share
-    /// one. A second sample that ends takes the first's prompt back too. A count
-    /// that nobody stated corrects nothing.
+    /// A stream of one prompt with one sample names no place in its frames, and reports its prompt
+    /// and its output. A frame of a batch or of several samples names its place (`index`): such a
+    /// stream reports the sum of its outputs and no prompt, whichever of its samples end. Every
+    /// sample of a prompt repeats the prompt's count and nobody here knows how many share one; a
+    /// second sample that ends takes the first's prompt back too. A count nobody stated corrects
+    /// nothing.
     fn generate_frame(latest: &mut Option<ReportedUsage>, data: &[u8]) {
         #[derive(Deserialize)]
         struct Frame {
@@ -1282,8 +1242,7 @@ struct FrameScan {
     head_len: usize,
     /// Where keys are read, the next string is a key.
     expect_key: bool,
-    /// Behind a key where keys are read: its value begins at the next byte
-    /// that is not blank.
+    /// Behind a key where keys are read: its value begins at the next byte that is not blank.
     colon: bool,
     /// The read key of the value behind `colon`, or of the count being read.
     key: u8,
@@ -1295,9 +1254,8 @@ struct FrameScan {
     finished: bool,
     prompt: Option<u64>,
     completion: Option<u64>,
-    /// How many bytes of `:null` follow a string `finish_reason`, plus one:
-    /// [`SseUsageTracker::generate_frame`] reads a frame whose bytes hold
-    /// `"finish_reason":null` as a running one.
+    /// How many bytes of `:null` follow a string `finish_reason`, plus one: a frame holding
+    /// `"finish_reason":null` is a running one ([`SseUsageTracker::generate_frame`]).
     tail: usize,
     broken: bool,
     /// The frame's object closed.
@@ -1329,7 +1287,6 @@ impl FrameScan {
                 self.escaped = false;
                 bytes = rest;
             } else {
-                // A string is passed over to its next quote or backslash.
                 let end = memchr::memchr2(b'"', b'\\', bytes).unwrap_or(bytes.len());
                 self.note(&bytes[..end]);
                 match bytes.get(end) {
@@ -1477,10 +1434,9 @@ impl FrameScan {
     }
 }
 
-/// Streaming usage observer owned by `stream_relay::Relay`: one scan of a
-/// stream for whoever reads its usage. The tenant metrics record it for
-/// `target`, where the route holds one. The request's end takes the tokens
-/// the stream reports, under a spec that limits tokens ([`Self::state`]).
+/// Streaming usage observer owned by `stream_relay::Relay`: one scan of a stream for whoever
+/// reads its usage. The tenant metrics record it for `target` where the route holds one; the
+/// request's end takes the stream's tokens under a spec that limits tokens ([`Self::state`]).
 pub(crate) struct StreamUsageObserver {
     target: Option<TenantUsageTarget>,
     tracker: SseUsageTracker,
@@ -1503,15 +1459,11 @@ impl StreamUsageObserver {
         }
     }
 
-    /// The observer of a stream to `route` for its readers: the tenant
-    /// metrics' `target`, where the route holds one, and the request's
-    /// `end`, where it takes the stream's tokens ([`end_reads`]). `None`
-    /// where neither reads: the stream is then not scanned, and a classic
-    /// request's stream pays the test of its empty handle. A route makes the
-    /// same two tests first ([`end_takes`], and its target's) and builds this
-    /// call's arguments behind them.
-    ///
-    /// `cached` says whether the end takes the stream's cached part too ([`CachedPart`]).
+    /// The observer of a stream to `route` for its readers: the tenant metrics' `target` where the
+    /// route holds one, and the request's `end` where it takes the stream's tokens ([`end_reads`]).
+    /// `None` where neither reads: the stream is then not scanned. A route makes the same two tests
+    /// first ([`end_takes`], and its target's) and builds the arguments behind them. `cached` says
+    /// whether the end takes the stream's cached part too ([`CachedPart`]).
     #[inline(always)]
     pub(crate) fn for_readers(
         target: Option<TenantUsageTarget>,
@@ -1527,9 +1479,8 @@ impl StreamUsageObserver {
         Some(Self::reading(target, route, states))
     }
 
-    /// [`Self::for_readers`]'s observer: for a `target`, for an end that
-    /// takes the stream's tokens (`states`), or for both. Out of line: a
-    /// stream nobody reads never comes here.
+    /// [`Self::for_readers`]'s observer for a `target`, for an end that takes the stream's tokens
+    /// (`states`), or for both. Out of line: a stream nobody reads never comes here.
     #[inline(never)]
     fn reading(
         target: Option<TenantUsageTarget>,
@@ -1550,10 +1501,9 @@ impl StreamUsageObserver {
         }
     }
 
-    /// [`Self::for_readers`], for a route that may have asked the stream's
-    /// worker for its usage frame ([`asks_frame`]). `asked` says that it
-    /// wrote the ask. The observer of such a stream stands whoever reads,
-    /// and keeps the frame from the client ([`Self::read`]). `cached` is
+    /// [`Self::for_readers`], for a route that may have asked the stream's worker for its usage
+    /// frame ([`asks_frame`]); `asked` says it wrote the ask. The observer of such a stream stands
+    /// whoever reads, and keeps the frame from the client ([`Self::read`]). `cached` is
     /// [`Self::for_readers`]'s word on the stream's cached part.
     #[inline(always)]
     pub(crate) fn for_stream(
@@ -1577,10 +1527,9 @@ impl StreamUsageObserver {
         self.tracker.feed(chunk);
     }
 
-    /// Reads `chunk` as [`Self::feed`] does, and answers what of it the
-    /// client reads: all of it, but on a stream whose usage frame the
-    /// gateway asked for ([`Self::for_stream`]). `None` where the client
-    /// reads none of it yet, which only such a stream answers.
+    /// Reads `chunk` as [`Self::feed`] does and answers what of it the client reads: all of it, but
+    /// on a stream whose usage frame the gateway asked for ([`Self::for_stream`]). `None` where the
+    /// client reads none of it yet, which only such a stream answers.
     #[inline]
     pub(crate) fn read(&mut self, chunk: Bytes) -> Option<Bytes> {
         if self.held.is_none() {
@@ -1590,15 +1539,12 @@ impl StreamUsageObserver {
         Some(self.keep(chunk)).filter(|read| !read.is_empty())
     }
 
-    /// [`Self::read`] on a stream whose usage frame the gateway asked for.
-    /// The client reads every event but a frame of usage alone
-    /// ([`SseUsageTracker::process_event`]). An event goes on at its blank
-    /// line, where it is known: the bytes of an event `chunk` leaves open
-    /// wait for its end. An event that outgrows the scan's bound is not
-    /// read: from there its bytes go on as they come. A chunk of whole
-    /// events with no such frame goes on as it is. A line feed that a chunk
-    /// end parts from its carriage return goes on with the next event,
-    /// behind a kept frame too.
+    /// [`Self::read`] on a stream whose usage frame the gateway asked for. The client reads every
+    /// event but a frame of usage alone ([`SseUsageTracker::process_event`]). An event goes on at
+    /// its blank line, where it is known: the bytes of an event `chunk` leaves open wait for its
+    /// end. An event that outgrows the scan's bound is not read: from there its bytes go on as they
+    /// come. A chunk of whole events with no such frame goes on as it is. A line feed that a chunk
+    /// end parts from its carriage return goes on with the next event, behind a kept frame too.
     #[inline(never)]
     fn keep(&mut self, mut chunk: Bytes) -> Bytes {
         let (tracker, Some(held)) = (&mut self.tracker, self.held.as_mut()) else {
@@ -1651,10 +1597,9 @@ impl StreamUsageObserver {
         owed.into()
     }
 
-    /// States the tokens the stream's events reported on its request's
-    /// `end`, ahead of that end's good report. Nothing where the end takes
-    /// none, and nothing for a stream that reported no usage: zero stays
-    /// the word for a count nobody stated.
+    /// States the tokens the stream's events reported on its request's `end`, ahead of that end's
+    /// good report. Nothing where the end takes none, and nothing for a stream that reported no
+    /// usage: zero stays the word for a count nobody stated.
     pub(crate) fn state(&self, end: &RequestEnd) {
         let Some(cached) = self.states else {
             return;
