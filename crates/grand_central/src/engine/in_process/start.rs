@@ -1,18 +1,13 @@
 //! The engine's start: the one call a program makes to have an engine.
 //!
-//! A program that decides in its own process keeps its workers' data where
-//! it keeps it for itself: the workers in its registry, their load reports
-//! with its load monitor, and each model's cache events in an index.
-//! [`InProcess::start`] builds the engine of the program's document and
-//! takes each of the three, once ([`WorkerData`]). It answers the engine,
-//! which stands for the life of the process, and the engine's own task,
-//! which the program spawns.
+//! A program that decides in its own process keeps its workers' data itself: the registry, the
+//! load monitor's load reports, and each model's cache events in an index. [`InProcess::start`]
+//! takes each of the three once ([`WorkerData`]) and returns the engine, which lives as long as
+//! the process, and the engine's task, which the program spawns.
 //!
-//! The start makes nothing of its own. The engine is built as
-//! [`InProcess::new`] builds it, each hand-over goes through the call
-//! that takes it ([`InProcess::set_registry`],
-//! [`InProcess::set_loads`], [`Affinity::set_indexes`]), and the task is
-//! [`InProcess::run`].
+//! The start adds no logic: it builds the engine as [`InProcess::new`] does and hands over each
+//! datum through its own call ([`InProcess::set_registry`], [`InProcess::set_loads`],
+//! [`Affinity::set_indexes`]); the task is [`InProcess::run`].
 //!
 //! [`Affinity::set_indexes`]: super::overlap::Affinity::set_indexes
 
@@ -23,43 +18,30 @@ use smg_worker::load::state::LoadReceiver;
 use super::{membership::Members, overlap::CacheIndexes, InProcess};
 use crate::document::spec::AppliedSpec;
 
-/// Where a program keeps its workers' data: what it hands the engine once,
-/// at the engine's start ([`InProcess::start`]).
+/// The workers' data a program hands the engine once, at its start ([`InProcess::start`]).
 ///
-/// The engine reads each in place. A program's start names every one
-/// ([`Self::of`]): a load channel or indexes it does not have are `None`,
-/// where a reader of its start sees it.
+/// The engine reads each in place. A load channel or indexes the program does not have are `None`.
 #[non_exhaustive]
 pub struct WorkerData {
-    /// The program's worker registry. The engine's task follows its events
-    /// and tells the document's stages a worker that joined or was removed,
-    /// by the rule [`InProcess::set_registry`] states. The worker
-    /// crate's registry is one.
+    /// The worker registry. The engine's task follows its events and tells the document's stages
+    /// of each worker that joined or was removed, by the rule [`InProcess::set_registry`] states.
     pub registry: Arc<dyn Members>,
-    /// The program's load channel: its load monitor's subscription. The
-    /// engine keeps it whatever its document, and its task keeps the
-    /// channel's newest snapshot at hand: under a document that reads no
-    /// load report and no named signal, and none of whose stages keeps a
-    /// report, nothing reads that snapshot. `None` from a
-    /// program that runs no load monitor at its start: a decision whose
-    /// request gives no snapshot reads no load report until the program
-    /// hands a channel ([`InProcess::set_loads`]).
+    /// The load monitor's subscription. The engine keeps it whatever its document; its task keeps
+    /// the channel's newest snapshot at hand, which nothing reads under a document that reads no
+    /// load report or named signal and has no stage that keeps a report. `None`: a decision whose
+    /// request gives no snapshot reads no load report until [`InProcess::set_loads`] hands one.
     pub loads: Option<LoadReceiver>,
-    /// The program's indexes of cache events, by model, and with them its
-    /// two trees and its placement maps, where it keeps them
+    /// The indexes of cache events by model, with the two trees and the placement maps
     /// ([`CacheIndexes::token_tree`], [`CacheIndexes::string_tree`],
-    /// [`CacheIndexes::placement_map`]). `None` from a program that keeps
-    /// none of them: every worker reads as publishing no cache events, and
-    /// no request is decided inside a tree or a map of the program's.
+    /// [`CacheIndexes::placement_map`]). `None`: every worker reads as publishing no cache events,
+    /// and no request is decided inside a tree or map of the program's.
     pub cache_indexes: Option<Arc<dyn CacheIndexes>>,
 }
 
 impl WorkerData {
-    /// A program's registry, its load channel and its indexes of cache events.
-    /// It takes all three: a program names every one, and one it does not have
-    /// is `None` where a reader of its start sees it. It checks nothing. Code
-    /// outside this crate starts here: the record gains fields, so no literal
-    /// of it builds there.
+    /// Takes the registry, the load channel and the indexes of cache events, `None` for one the
+    /// program does not have. It checks nothing. Code outside this crate starts here: the
+    /// record gains fields, so no literal of it builds there.
     #[must_use]
     pub fn of(
         registry: Arc<dyn Members>,
@@ -75,44 +57,24 @@ impl WorkerData {
 }
 
 impl InProcess {
-    /// Starts the engine of `spec`, the program's document, over the
-    /// program's own data. A program has its engine by this call, made once,
-    /// at its start, and gives it a later document by [`Self::apply`].
+    /// Starts the engine of `spec` over `data`. Called once, at the program's start; a later
+    /// document goes in by [`Self::apply`]. Returns:
     ///
-    /// It answers two things:
+    /// - The engine, for the life of the process. It is never dropped, so a request's guard holds
+    ///   it by a plain reference ([`DecisionGuard`]). Nothing checks that a process starts one.
+    /// - The engine's task ([`Self::run`]). The program spawns it once, before its first request,
+    ///   on a runtime with its timer on: the engine spawns nothing, and without a timer the task
+    ///   panics at its first poll. The task runs the upkeep off a request's path, keeps the
+    ///   newest load snapshot at hand, tells the document's stages of each worker that joined or
+    ///   was removed, tells the stages that keep load reports each new one, and fills the cells
+    ///   of the worker lists ([`Self::set_lists`]); without it the engine does none of the five.
     ///
-    /// - The engine, for the life of the process. It is never dropped, so a
-    ///   request's guard holds it by a plain reference wherever the request
-    ///   travels ([`DecisionGuard`]). A process starts one engine, and
-    ///   nothing checks that it does.
-    /// - The engine's own task ([`Self::run`]). The program spawns it once,
-    ///   ahead of its first request, on a runtime of its choice that has its
-    ///   timer on: the engine spawns nothing, and on a runtime with no timer
-    ///   the task ends at its first poll with a panic. The task runs the
-    ///   engine's upkeep off a request's path, keeps the newest load
-    ///   snapshot at hand, tells the document's stages a worker that
-    ///   joined or was removed, tells the stages that keep load reports
-    ///   each new one, and fills the cells of the worker lists the program
-    ///   handed ([`Self::set_lists`]): an engine whose task is never
-    ///   spawned does none of the five.
-    ///
-    /// Every hand-over of `data` is made when the call returns: no decision
-    /// of the engine runs ahead of one. The task takes them at its first
-    /// poll: it reads the registry whole there, so the document's stages
-    /// are told the workers that stand, and takes the load channel, where
-    /// the program handed one. A program relies on both once the task has been
-    /// polled once, not when this call returns: a request decided ahead of
-    /// that poll reaches stages told no worker, and reads no load report
-    /// but one it gives itself.
-    ///
-    /// Of what a program hands here it hands one thing again: its load
-    /// channel, where it builds another load monitor ([`Self::set_loads`]),
-    /// since a channel ends with its monitor. The registry and the indexes
-    /// are handed here alone, and stand.
-    ///
-    /// The program's worker lists are not handed here yet: a program that
-    /// keeps a cell beside each list hands them by [`Self::set_lists`],
-    /// beside this call.
+    /// Every hand-over of `data` is made when the call returns, but the task takes the registry
+    /// (read whole, so the stages are told the workers that stand) and the load channel at its
+    /// first poll. A request decided ahead of that poll reaches stages told no worker and reads
+    /// no load report but its own. Only the load channel can be handed again
+    /// ([`Self::set_loads`]), since it ends with its monitor; registry and indexes stand.
+    /// Worker lists are not handed here: [`Self::set_lists`] takes them.
     ///
     /// [`DecisionGuard`]: crate::tracking::DecisionGuard
     #[must_use = "the engine's task does nothing until it is spawned"]
@@ -120,8 +82,7 @@ impl InProcess {
         spec: AppliedSpec,
         data: WorkerData,
     ) -> (&'static Self, impl Future<Output = ()> + Send + 'static) {
-        // Every field by its name: one added later is handed here, or the
-        // build stops.
+        // Every field by name: a field added later must be handed here, or the build fails.
         let WorkerData {
             registry,
             loads,

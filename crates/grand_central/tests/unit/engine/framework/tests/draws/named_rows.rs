@@ -28,13 +28,12 @@ fn the_rows_a_host_named_join_the_rows_a_sampled_best_drew() {
 }
 
 /// The resident-work stage answers row by row, as the least-load stage
-/// does, so a `best` that takes a sample draws under it: for a request
-/// whose host names rows, over a pool of more than twice the sample and
-/// of sixteen rows or more, the decision draws, and the stage costs the
-/// rows drawn and the rows named among themselves. The row of least work
+/// does, so a `best` that takes a sample draws under it: over a pool of
+/// more than twice the sample and of sixteen rows or more, the decision
+/// draws whether or not the host names rows, and the stage costs the
+/// drawn (and any named) rows among themselves. The row of least work
 /// among the rows handed leads, so the pool's least row leads where the
-/// sample reached it and not otherwise. A request that names no row
-/// reads the pool whole, and there that row leads.
+/// sample reached it and not otherwise.
 #[test]
 fn a_sampled_best_draws_under_the_resident_work_stage() {
     let engine = Engine::new(
@@ -88,9 +87,13 @@ fn a_sampled_best_draws_under_the_resident_work_stage() {
         led < 32,
         "the pool's least row led {led} of 64 decisions over a sample of four"
     );
-    let whole = drawn(&engine, &request(1), &pool);
-    assert!(!whole.trace().drew_first(), "no row named: the pool whole");
-    assert_eq!(positions(&whole).first(), Some(&63));
+    let unnamed = drawn(&engine, &request(1), &pool);
+    assert!(
+        unnamed.trace().drew_first(),
+        "no affinity stage: draws without named rows"
+    );
+    let handed = positions(&unnamed);
+    assert_eq!(handed.first(), handed.iter().max());
 }
 
 /// A host caps each list of rows it names at the picker's sample. Past
@@ -297,4 +300,427 @@ fn rows_capped_by_the_engines_summary_stop_a_debug_build_under_a_narrower_profil
     };
     let decision = drawn(&engine, &facts, &pool_of(64, |_| false));
     panic!("sixteen rows named under a sample of four answered {decision:?}");
+}
+
+fn sampled_doc(profile: &str) -> Engine {
+    let json = format!(
+        r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{profile}}},"bindings":[{{"match":{{"model":"*"}},"profile":"p"}}]}}"#
+    );
+    serde_json::from_str::<PolicySpec>(&json)
+        .expect("valid policy json")
+        .validate()
+        .expect("policy validates")
+}
+
+/// Without an affinity stage, `best{sample}` draws its sample on every request once the pool
+/// holds at least `DRAW_FROM` rows and more than twice the sample, keeping record writes flat.
+#[test]
+fn non_affinity_sampled_best_draws_sample_without_named_rows_and_stays_flat() {
+    let profiles = [
+        (r#"{"pick":{"best":{"sample":16}}}"#, 16usize, true),
+        (
+            r#"{"filter":["healthy","not-overloaded"],"score":["least-load"],"pick":{"best":{"sample":16}}}"#,
+            16,
+            false,
+        ),
+        (
+            r#"{"filter":["healthy"],"score":["least-load"],"pick":{"best":{"sample":4}}}"#,
+            4,
+            false,
+        ),
+    ];
+    for (profile_json, sample, matches_pass) in profiles {
+        let engine = sampled_doc(profile_json);
+        let floor = DRAW_FROM.max(2 * sample + 1);
+        for rows in [8u32, 15, 16, 32, 33, 64, 512] {
+            let pool: Vec<Candidate> = pool_of(rows, |_| false)
+                .into_iter()
+                .map(|c| Candidate {
+                    in_flight: (rows - c.position) % 19,
+                    ..c
+                })
+                .collect();
+            let expects_draw = pool.len() >= floor;
+            let seeds = if rows == 512 { 8u64 } else { 32 };
+            for seed in 0..seeds {
+                let facts = request(seed ^ u64::from(rows) << 32);
+                let got = drawn(&engine, &facts, &pool);
+                assert_eq!(
+                    got.trace().drew_first(),
+                    expects_draw,
+                    "{profile_json} {rows} rows, seed {seed}"
+                );
+                if !expects_draw || matches_pass {
+                    let pass = whole_pass(&engine, &facts, &pool);
+                    assert_eq!(
+                        positions(&got),
+                        positions(&pass),
+                        "{profile_json} {rows} rows, seed {seed}: matches whole pass"
+                    );
+                }
+                if !expects_draw {
+                    #[cfg(feature = "in-process")]
+                    assert!(
+                        engine
+                            .drawn_for(&facts, &PoolFacts::default(), pool.len())
+                            .is_none(),
+                        "{profile_json} {rows} rows, seed {seed}: drawn_for must be None at or under 2*sample"
+                    );
+                    continue;
+                }
+                if !matches_pass {
+                    let empty_named = RequestFacts {
+                        named: Some(AffinityRows::default()),
+                        ..facts
+                    };
+                    let with_named = drawn(&engine, &empty_named, &pool);
+                    assert_eq!(
+                        positions(&got),
+                        positions(&with_named),
+                        "{profile_json} {rows} rows, seed {seed}: matches empty named draw"
+                    );
+                }
+                #[cfg(feature = "in-process")]
+                {
+                    let expected_writes = if matches_pass { MAX_TARGETS } else { sample };
+                    let d = engine
+                        .drawn_for(&facts, &PoolFacts::default(), pool.len())
+                        .expect("non-affinity sampled best draws over unwritten rows");
+                    let mut buf = vec![Candidate::default(); pool.len()];
+                    let mut writes = 0usize;
+                    let decided = engine.decide_drawn::<false>(
+                        d,
+                        &facts,
+                        &PoolFacts::default(),
+                        &pool,
+                        &mut buf,
+                        &mut |fixed, dst| {
+                            writes += 1;
+                            *dst = *fixed;
+                        },
+                        &Constraints::default(),
+                        &mut Scratch::new(),
+                    );
+                    assert_eq!(
+                        writes, expected_writes,
+                        "{profile_json} {rows} rows, seed {seed}: writes stay flat"
+                    );
+                    assert_eq!(
+                        positions(&decided),
+                        positions(&got),
+                        "{profile_json} {rows} rows, seed {seed}: decide_drawn matches decide"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Every non-affinity sampled pick is a row the whole pass keeps, an empty draw widens to the
+/// whole pass, and a scorerless sample stays uniform over open rows.
+#[test]
+fn non_affinity_sampled_best_keeps_whole_pass_rows_and_falls_back_when_empty() {
+    let scored = sampled_doc(
+        r#"{"filter":["healthy","not-overloaded"],"score":["least-load"],"pick":{"best":{"sample":16}}}"#,
+    );
+    let mixed: Vec<Candidate> = (0..64u32)
+        .map(|i| Candidate {
+            health: Health {
+                healthy: i % 5 != 0,
+                overloaded: i % 7 == 1,
+                ..Health::default()
+            },
+            in_flight: (64 - i) % 13,
+            ..candidate(i, 0)
+        })
+        .collect();
+    let kept: Vec<u32> = mixed
+        .iter()
+        .filter(|c| c.health.healthy && !c.health.overloaded)
+        .map(|c| c.position)
+        .collect();
+    for seed in 0..64u64 {
+        let facts = request(seed);
+        let got = drawn(&scored, &facts, &mixed);
+        let rows = positions(&got);
+        assert!(
+            !rows.is_empty() && rows.iter().all(|r| kept.contains(r)),
+            "seed {seed}: {rows:?} outside {kept:?}"
+        );
+        let mut once = rows.clone();
+        once.sort_unstable();
+        once.dedup();
+        assert_eq!(once.len(), rows.len(), "seed {seed}: duplicate target");
+        #[cfg(feature = "in-process")]
+        {
+            let d = scored
+                .drawn_for(&facts, &PoolFacts::default(), mixed.len())
+                .expect("draws over mixed pool");
+            let mut buf = vec![Candidate::default(); mixed.len()];
+            let mut writes = 0usize;
+            let decided = scored.decide_drawn::<false>(
+                d,
+                &facts,
+                &PoolFacts::default(),
+                &mixed,
+                &mut buf,
+                &mut |fixed, dst| {
+                    writes += 1;
+                    *dst = *fixed;
+                },
+                &Constraints::default(),
+                &mut Scratch::new(),
+            );
+            assert!(writes <= 32, "seed {seed}: drew {writes} rows (> 2*sample)");
+            assert_eq!(positions(&decided), rows, "seed {seed}");
+        }
+    }
+
+    // One ready worker in 64: many draws keep nobody and widen to the whole pass.
+    let sparse = pool_of(64, |i| i != 29);
+    let mut widened = 0u32;
+    for seed in 0..64u64 {
+        let facts = request(seed);
+        let got = drawn(&scored, &facts, &sparse);
+        assert_eq!(positions(&got), [29], "seed {seed}");
+        assert_eq!(got.trace().seed, facts.seed, "seed {seed}");
+        widened += u32::from(!got.trace().drew_first());
+    }
+    assert!(widened > 0, "at least one empty draw must widen");
+
+    // All overloaded or all unhealthy widen to the whole pass (lift overload or shed).
+    let overloaded: Vec<Candidate> = (0..64u32)
+        .map(|i| Candidate {
+            health: Health {
+                healthy: true,
+                overloaded: true,
+                ..Health::default()
+            },
+            ..candidate(i, i % 7)
+        })
+        .collect();
+    let got_ov = drawn(&scored, &request(3), &overloaded);
+    assert!(!got_ov.trace().drew_first());
+    assert_eq!(got_ov.trace().lifted, LiftedVeto::Overload);
+
+    let down = pool_of(64, |_| true);
+    let got_down = drawn(&scored, &request(3), &down);
+    assert!(matches!(got_down, Decision::Shed(_)));
+
+    // Scorerless sampled best over 64 rows with 16 refused (48 open): uniform over open rows.
+    let plain = sampled_doc(r#"{"filter":["healthy"],"pick":{"best":{"sample":16}}}"#);
+    let open_pool = pool_of(64, |i| i % 4 == 0);
+    const TRIALS: u32 = 19_200;
+    let mut leads = [0u32; 64];
+    for seed in 0..u64::from(TRIALS) {
+        let got = drawn(&plain, &request(seed), &open_pool);
+        leads[positions(&got)[0] as usize] += 1;
+    }
+    let mean = f64::from(TRIALS) / 48.0;
+    let band = 6.0 * mean.sqrt();
+    for (row, &count) in leads.iter().enumerate() {
+        if row % 4 == 0 {
+            assert_eq!(count, 0, "refused row {row} was picked");
+        } else {
+            assert!(
+                (f64::from(count) - mean).abs() < band,
+                "row {row}: {count} outside {mean:.0} +/- {band:.0}"
+            );
+        }
+    }
+}
+
+/// A profile with an affinity stage keeps its whole-pass fallback when the host names no rows.
+#[test]
+fn affinity_sampled_best_keeps_whole_pass_when_host_names_no_rows() {
+    let engines = [
+        preset("cache_aware"),
+        sampled_doc(
+            r#"{"filter":["healthy","not-overloaded"],"score":[{"prefix-affinity":{"weight":4}},"least-load"],"pick":{"best":{"sample":16}}}"#,
+        ),
+    ];
+    let holders = [holding(20, 8), holding(40, 12)];
+    for engine in &engines {
+        for rows in [64u32, 512] {
+            let pool = pool_of(rows, |_| false);
+            for seed in 0..8u64 {
+                let unnamed = request(seed);
+                let got = drawn(engine, &unnamed, &pool);
+                let pass = whole_pass(engine, &unnamed, &pool);
+                assert!(!got.trace().drew_first(), "{rows} rows, seed {seed}");
+                assert_eq!(got, pass, "{rows} rows, seed {seed}: unnamed parity");
+                #[cfg(feature = "in-process")]
+                assert!(
+                    engine
+                        .drawn_for(&unnamed, &PoolFacts::default(), pool.len())
+                        .is_none(),
+                    "{rows} rows, seed {seed}: unnamed must not draw"
+                );
+
+                let named = naming(seed, &holders);
+                let got_named = drawn(engine, &named, &pool);
+                assert!(got_named.trace().drew_first(), "{rows} rows, seed {seed}");
+                assert_eq!(positions(&got_named).first(), Some(&40));
+                #[cfg(feature = "in-process")]
+                {
+                    let d = engine
+                        .drawn_for(&named, &PoolFacts::default(), pool.len())
+                        .expect("named affinity profile draws");
+                    let mut buf = vec![Candidate::default(); pool.len()];
+                    let decided = engine.decide_drawn::<false>(
+                        d,
+                        &named,
+                        &PoolFacts::default(),
+                        &pool,
+                        &mut buf,
+                        &mut |fixed, dst| *dst = *fixed,
+                        &Constraints::default(),
+                        &mut Scratch::new(),
+                    );
+                    assert_eq!(
+                        positions(&decided),
+                        positions(&got_named),
+                        "{rows} rows, seed {seed}: named decide_drawn parity"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Samples under `MAX_TARGETS` stay on the bounded sampler on both decision paths.
+#[test]
+fn non_affinity_sampled_best_under_max_targets_bounds_targets_and_writes() {
+    for sample in [1usize, 2, 3] {
+        let profile = format!(r#"{{"pick":{{"best":{{"sample":{sample}}}}}}}"#);
+        let engine = sampled_doc(&profile);
+        for rows in [16u32, 64] {
+            let pool = pool_of(rows, |_| false);
+            for seed in 0..32u64 {
+                let facts = request(seed ^ u64::from(rows) << 32);
+                let got = drawn(&engine, &facts, &pool);
+                assert!(got.trace().drew_first(), "sample {sample}, {rows} rows");
+                let targets = positions(&got);
+                assert!(
+                    !targets.is_empty() && targets.len() <= sample,
+                    "sample {sample}, {rows} rows, seed {seed}: got {} targets ({targets:?})",
+                    targets.len()
+                );
+                #[cfg(feature = "in-process")]
+                {
+                    let d = engine
+                        .drawn_for(&facts, &PoolFacts::default(), pool.len())
+                        .expect("small sample draws over unwritten rows");
+                    let mut buf = vec![Candidate::default(); pool.len()];
+                    let mut writes = 0usize;
+                    let decided = engine.decide_drawn::<false>(
+                        d,
+                        &facts,
+                        &PoolFacts::default(),
+                        &pool,
+                        &mut buf,
+                        &mut |fixed, dst| {
+                            writes += 1;
+                            *dst = *fixed;
+                        },
+                        &Constraints::default(),
+                        &mut Scratch::new(),
+                    );
+                    assert!(
+                        writes <= sample,
+                        "sample {sample}, {rows} rows, seed {seed}: wrote {writes} rows"
+                    );
+                    assert_eq!(
+                        positions(&decided),
+                        targets,
+                        "sample {sample}, {rows} rows, seed {seed}: decide_drawn matches decide"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A custom `joined_by_named` picker with default `Needs` draws only when the request names rows.
+#[test]
+fn a_custom_joined_picker_without_affinity_draws_only_for_named_rows() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    #[derive(Debug)]
+    struct CustomJoined(Arc<AtomicUsize>);
+
+    impl Lifecycle for CustomJoined {}
+
+    impl Picker for CustomJoined {
+        fn name(&self) -> &'static str {
+            "custom-joined"
+        }
+
+        fn pick(
+            &self,
+            facts: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            scores: &[f32],
+            band: TieBand,
+            out: &mut Targets,
+        ) {
+            Best.pick(facts, candidates, kept, scores, band, out);
+        }
+
+        fn draws_first(&self) -> bool {
+            true
+        }
+
+        fn joined_by_named(&self) -> bool {
+            true
+        }
+
+        fn draw_first(
+            &self,
+            facts: &RequestFacts<'_>,
+            _: &PoolFacts<'_>,
+            candidates: &[Candidate],
+            keep: &mut dyn FnMut(&Candidate) -> bool,
+            kept: &mut Vec<u32>,
+            _: &mut Draw,
+        ) -> bool {
+            assert!(
+                facts.named.is_some(),
+                "custom joined picker asked to draw with facts.named == None"
+            );
+            self.0.fetch_add(1, Ordering::Relaxed);
+            if let Some(first) = candidates.first().filter(|c| keep(c)) {
+                kept.push(first.position);
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let engine = Engine::new(
+        vec![Profile {
+            name: "custom".into(),
+            filters: vec![Box::new(Healthy)],
+            scorers: Vec::new(),
+            picker: Box::new(CustomJoined(Arc::clone(&calls))),
+        }],
+        vec![Binding::of("*".into(), 0)],
+        1,
+        Needs::default(),
+    );
+    let pool = pool_of(32, |_| false);
+    let unnamed = drawn(&engine, &request(7), &pool);
+    assert!(!unnamed.trace().drew_first(), "unnamed must take full pass");
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    let holders = [holding(5, 4)];
+    let named = drawn(&engine, &naming(7, &holders), &pool);
+    assert!(named.trace().drew_first(), "named request must draw");
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
 }

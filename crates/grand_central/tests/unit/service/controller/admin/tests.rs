@@ -309,3 +309,55 @@ async fn the_scrape_shows_the_limits_the_stores_engine_counts() {
         "smg_policy_admission_rate_limit_counters{admission=\"batch\",rate_limit=\"0\"} 1\n";
     assert!(scrape.contains(counters), "{scrape}");
 }
+
+#[tokio::test]
+async fn the_scrape_shows_full_session_table_refusals_from_zero() {
+    use crate::{
+        document::spec::{Assignment, Recovery, RulePlaced},
+        engine::{
+            sticky_sessions::{SessionRule, SessionSides},
+            view::Session,
+        },
+    };
+
+    let (_elector, _phase, _steps, reader) = fenced();
+    let store = Arc::new(MemoryStore::new());
+    let app = router(Admin {
+        readiness: reader,
+        metrics: Arc::new(Metrics::new()),
+        loads: Arc::new(LoadTotals::default),
+        decides: Arc::default(),
+        store: Arc::clone(&store),
+        outside: Arc::new(|| [0; 2]),
+    });
+    let (_, _, scrape) = get(app.clone(), "/metrics").await;
+    assert!(
+        scrape.contains("# TYPE smg_policy_session_table_full_total counter\n"),
+        "{scrape}"
+    );
+    assert!(
+        scrape.contains("smg_policy_session_table_full_total 0\n"),
+        "{scrape}"
+    );
+
+    let rule = SessionRule {
+        assignment: Assignment::Random,
+        inflight_cap: 0,
+        ttl_micros: Some(60_000_000),
+        sweep_micros: 1_000_000,
+        recovery: Recovery::Original,
+        rule_placed: RulePlaced::Untold,
+        sides: SessionSides::Any,
+    };
+    store.with_snapshot(|world| {
+        let table = world.spec().engine().sessions();
+        table.one_room_left();
+        table.lookup(Session::from_raw(1), 10, &rule);
+        table.lookup(Session::from_raw(2), 20, &rule);
+    });
+    let (_, _, scrape) = get(app, "/metrics").await;
+    assert!(
+        scrape.contains("smg_policy_session_table_full_total 1\n"),
+        "{scrape}"
+    );
+}

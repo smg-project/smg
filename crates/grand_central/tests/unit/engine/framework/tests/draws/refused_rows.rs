@@ -233,3 +233,90 @@ fn a_draw_asks_about_its_targets_and_its_bound_of_refused_rows_and_no_row_more()
         }
     }
 }
+
+#[cfg(feature = "in-process")]
+#[test]
+fn draw_write_tracking_stays_bounded_by_written_rows_not_pool_size() {
+    use crate::engine::view::Cap;
+
+    let passthrough = preset("passthrough");
+    let pool_facts = PoolFacts::default();
+    let cx = Constraints::default();
+    for size in [64u32, 512] {
+        let fixed = pool_of(size, |i| i == 0);
+        let facts = request(7);
+        let drawn = passthrough
+            .drawn_for(&facts, &pool_facts, fixed.len())
+            .expect("passthrough draws");
+        let mut rows = vec![Candidate::default(); fixed.len()];
+        let mut scratch = Scratch::default();
+        let mut writes = 0usize;
+        let mut write = |src: &Candidate, dst: &mut Candidate| {
+            writes += 1;
+            *dst = *src;
+        };
+        let got = passthrough.decide_drawn::<false>(
+            drawn,
+            &facts,
+            &pool_facts,
+            &fixed,
+            &mut rows,
+            &mut write,
+            &cx,
+            &mut scratch,
+        );
+        assert!(got.trace().drew_first(), "size {size}");
+        assert_eq!(writes, MAX_TARGETS + 1, "size {size}");
+        assert!(
+            scratch.single.before_soft.len() <= writes,
+            "passthrough size {size}: tracked {} words for {writes} writes",
+            scratch.single.before_soft.len()
+        );
+    }
+
+    let mut cache_doc = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+    cache_doc
+        .profiles
+        .get_mut("cache_aware")
+        .expect("cache_aware profile")
+        .pick = spec::PickStage::Best(spec::BestParams { sample: 2 }).into();
+    let cache = cache_doc.validate().expect("valid spec");
+    let holders = [holding(0, 4), holding(1, 4)];
+    for size in [64u32, 512] {
+        let fixed = pool_of(size, |_| false);
+        let facts = RequestFacts {
+            named: Some(AffinityRows {
+                holders: &holders,
+                cap: Cap::Filled,
+                ..AffinityRows::default()
+            }),
+            ..request(7)
+        };
+        let drawn = cache
+            .drawn_or_again(&facts, &pool_facts, fixed.len())
+            .expect("cache_aware draws");
+        let mut rows = vec![Candidate::default(); fixed.len()];
+        let mut scratch = Scratch::default();
+        let mut writes = 0usize;
+        let mut write = |src: &Candidate, dst: &mut Candidate| {
+            writes += 1;
+            *dst = *src;
+        };
+        let got = cache.decide_drawn::<true>(
+            drawn,
+            &facts,
+            &pool_facts,
+            &fixed,
+            &mut rows,
+            &mut write,
+            &cx,
+            &mut scratch,
+        );
+        assert!(got.trace().drew_first(), "cache_aware size {size}");
+        assert!(
+            scratch.single.before_soft.len() <= writes,
+            "cache_aware AGAIN size {size}: tracked {} words for {writes} writes",
+            scratch.single.before_soft.len()
+        );
+    }
+}
