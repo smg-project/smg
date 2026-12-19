@@ -189,6 +189,7 @@ pub(crate) fn tokenspeed_frames(req: ts::GenerateRequest) -> Result<Vec<Bytes>, 
         encode_bootstrap_info,
         kv_bootstrap_info,
         data_parallel_rank,
+        token_ids_logprob_rows,
     } = req;
     // Fields 1-8, in prost's order, moved.
     ts::GenerateRequest {
@@ -212,11 +213,12 @@ pub(crate) fn tokenspeed_frames(req: ts::GenerateRequest) -> Result<Vec<Bytes>, 
     for item in items {
         item_frames(item, &mut out);
     }
-    // Fields 10-12.
+    // Fields 10-13.
     ts::GenerateRequest {
         encode_bootstrap_info,
         kv_bootstrap_info,
         data_parallel_rank,
+        token_ids_logprob_rows,
         ..Default::default()
     }
     .encode_raw(&mut out.scratch);
@@ -832,6 +834,14 @@ mod tests {
                 bootstrap_room: 42,
             }),
             data_parallel_rank: Some(1),
+            token_ids_logprob_rows: Some(ts::TokenIdRows {
+                rows: vec![
+                    ts::TokenIdRow {
+                        token_ids: vec![11, 5],
+                    },
+                    ts::TokenIdRow::default(),
+                ],
+            }),
         }
     }
 
