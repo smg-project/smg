@@ -984,6 +984,7 @@ impl Controller {
         let mut election = shared
             .elect(elector, standing)
             .map_err(Error::ElectionThread)?;
+        metrics.election(election.failed_steps());
 
         let mut shutdown = pin!(shutdown);
         let mut fault = pin!(fault);

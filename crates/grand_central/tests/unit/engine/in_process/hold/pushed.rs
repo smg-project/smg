@@ -539,7 +539,7 @@ fn a_sized_single_with_late_aged_turn_credits_its_placement_map_head() {
         decision::{Decision, Overlap},
         framework::admission::{booked::Key, Part, FIRST},
         in_process::{
-            single::tests::{hashed_document, lending_map_of},
+            single::tests::placement_map::{hashed_document, lending_map_of},
             tickets::tests::at_the_file,
         },
     };
@@ -689,7 +689,9 @@ fn a_panicking_filter_on_a_full_kv_sample_preserves_the_tickets_paid_status() {
         engine::{
             decision::Decision,
             framework::Filter,
-            in_process::{overlap, single::tests::hashed_document, HashSeeds, InProcess},
+            in_process::{
+                overlap, single::tests::placement_map::hashed_document, HashSeeds, InProcess,
+            },
             view::{Candidate, Constraints, RequestFacts},
         },
         stages::StageRegistry,
