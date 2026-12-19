@@ -353,7 +353,7 @@ fn a_media_fault_answers_for_the_media_and_is_no_breaker_sample() {
         MEDIA_FETCH_FAILED_CLIENT
     );
 
-    // Generate requests with pixel tensors can exceed the four-byte gRPC length limit.
+    // Generate requests with pixel tensors can exceed the 4 GiB cap of gRPC's length prefix.
     // Here `RESOURCE_EXHAUSTED` signals request size. Capacity pushback remains a retryable 429.
     let framing = tonic::Status::resource_exhausted(
         "Cannot return body with more than 4GB of data but got 5065026759 bytes",
@@ -455,7 +455,7 @@ fn a_worker_message_above_the_receive_bound_is_an_upstream_fault() {
     );
     assert_eq!(refused.http_status(), StatusCode::BAD_GATEWAY);
     assert_eq!(refused.error_reason(), metrics_labels::REASON_BAD_RESPONSE);
-    // The worker is blameless. A retry would get the same size answer, so keep the client
+    // The worker is blameless. A retry would get the same size answer, so keep the caller's
     // error code and suppress replay.
     assert_eq!(refused.breaker_status(), None);
     assert_eq!(refused.end_status(), None);
