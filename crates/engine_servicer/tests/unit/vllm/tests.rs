@@ -3594,19 +3594,16 @@ async fn the_relays_rank_record_is_the_get_loads_entry_of_the_rank() {
 
     let state = &h.server.state;
     let source = kv_events::LoadFromState(Arc::downgrade(state));
+    let rank0 = kv_events::LoadSource::load(&source, Some(0)).expect("rank 0 placeholder");
     assert_eq!(
-        kv_events::LoadSource::load(&source, Some(0))
-            .expect("rank 0 placeholder")
-            .dp_rank_count,
+        rank0.dp_rank_count,
         Some(0),
         "unreported placeholder marks dp_rank_count = 0 on the push path"
     );
-    assert_eq!(
-        kv_events::LoadSource::load(&source, Some(1))
-            .expect("rank 1 reported")
-            .dp_rank_count,
-        Some(2)
-    );
+    assert_eq!(rank0.dp_rank_mask, Some(0b11));
+    let rank1 = kv_events::LoadSource::load(&source, Some(1)).expect("rank 1 reported");
+    assert_eq!(rank1.dp_rank_count, Some(2));
+    assert_eq!(rank1.dp_rank_mask, Some(0b11));
     for load in &answer.loads {
         let mut expected = common::EngineLoad::from(load);
         expected.waiting_uncached_tokens =

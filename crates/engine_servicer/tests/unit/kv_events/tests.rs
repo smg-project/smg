@@ -55,6 +55,7 @@ fn load_from_state_adds_the_links_liveness_and_ends_with_the_state() {
     let record = source.load(Some(1)).expect("the state's record");
     assert_eq!(record.running_requests, 3);
     assert_eq!(record.dp_rank_count, Some(1));
+    assert_eq!(record.dp_rank_mask, Some(1));
     assert_eq!(
         record.engine_silence_ms, None,
         "the link's silence, not the stale figure"
@@ -3578,6 +3579,10 @@ fn request_and_resident_token_counts_alone_change_the_load_record() {
         },
         common::EngineLoad {
             num_resident_tokens: Some(100),
+            ..idle.clone()
+        },
+        common::EngineLoad {
+            dp_rank_mask: Some(0b1100),
             ..idle.clone()
         },
     ] {
