@@ -36,8 +36,9 @@ impl PerImageItems {
         }
     }
 
-    /// Whether the payload carries `vit_grid`, laying its images out one by one. Its other
-    /// fields are then required, so a batch missing one is refused, not sent on as one item.
+    /// Whether the payload carries `vit_grid`, laying its images out one by one. The fields
+    /// [`Self::cut`] needs are then required, so a batch missing one is refused, not sent on as
+    /// one item.
     pub(crate) fn claims(payload: &sglang_proto::MultimodalInputs) -> bool {
         payload.model_specific_tensors.contains_key(MARKER)
     }
