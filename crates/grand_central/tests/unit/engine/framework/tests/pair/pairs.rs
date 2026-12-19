@@ -301,9 +301,9 @@ fn a_pairs_decision_behind_a_part_asks_no_question_of_its_shed() {
     }
 }
 
-/// The word of the list a shed was made over is its decision's alone: the next decision with the
-/// same scratch resets it, whether it picks, sheds for another reason or is declined ahead of every
-/// profile.
+/// The word of the list a shed was made over is its decision's alone: the next pair's decision with
+/// the same scratch resets it, whether it picks, sheds for another reason or is declined ahead of
+/// every profile.
 #[test]
 fn a_pairs_decision_takes_back_the_word_of_the_one_before() {
     let mut engine = Engine::new(

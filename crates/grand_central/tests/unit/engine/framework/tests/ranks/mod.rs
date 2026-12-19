@@ -1061,7 +1061,7 @@ fn a_row_in_front_without_a_rate_drains_at_the_kept_rows_mean_rate() {
     // Without a report it takes its reporting peers' least cost, a row behind the front's: the
     // whole pass's decision, and its scores.
     assert_eq!(decided(&pool_of(3, false)), (vec![3, 0, 1, 2], true));
-    // Behind the rows in front, either way: costed from its own report, so the front decides alone.
+    // Behind the rows in front, either way: the front decides alone.
     assert_eq!(decided(&pool_of(20, true)), (vec![0, 1, 3, 2], false));
     assert_eq!(decided(&pool_of(20, false)), (vec![0, 1, 3, 2], false));
 }

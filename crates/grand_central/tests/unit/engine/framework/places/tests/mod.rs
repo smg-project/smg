@@ -575,8 +575,9 @@ fn a_holder_named_outside_the_places_is_not_handed() {
 }
 
 /// A pin outside the places stands and the worker picked is claimed beside it; the keyed decision
-/// answers nothing for a request held to places and reads no row. The rule's recovery places it
-/// among them, behind the standing pin under `original` and ahead under `latest`.
+/// answers nothing for a request held to places, to one or to none, and reads no row. The rule's
+/// recovery places the request among the places and orders the claimed worker behind the standing
+/// pin under `original`, ahead of it under `latest`.
 #[test]
 fn a_pin_outside_the_places_stands_and_the_worker_picked_is_claimed_beside_it() {
     for recovery in [Recovery::Original, Recovery::Latest] {

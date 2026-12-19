@@ -140,8 +140,10 @@ fn both_shadows_and_a_later_decode_use_the_promoted_pairs_refusal() {
 }
 
 /// A decode shadow asked again reads the partners its call read (by the word the call left in the
-/// scratch, never by its pick), though a liveness-tier draw among equals landed on a first partner.
-/// A twin of the live profile names the live decode under every seed.
+/// scratch, never by its pick). Where every partner is doubted the call reads them all, and a
+/// liveness-tier draw that lands on a first partner says nothing of the partners read. A twin of
+/// the live profile names the live decode under every seed, behind a pair's first decision that
+/// left its own word in the same scratch.
 #[test]
 fn a_later_decode_shadow_reads_every_partner_its_call_read_past_a_doubt() {
     let engine = pair_engine(false);
