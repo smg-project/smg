@@ -82,7 +82,8 @@ impl ToolLoopState {
             .map(Into::into);
     }
 
-    /// Use the request's tools for the namespace and format `output_item` per `response_format`.
+    /// Use the request's tools for the call's namespace. The caller has already shaped
+    /// `output_item` per the tool's `response_format`; this stores it as given.
     pub fn record_call(
         &mut self,
         tools: Option<&[responses::ResponseTool]>,

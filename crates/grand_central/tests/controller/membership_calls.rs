@@ -744,3 +744,122 @@ async fn a_control_listener_its_operator_did_not_name_takes_no_registration() {
     .expect("the case and the drain end within 120 s");
     served.expect("a clean drain");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_registered_worker_is_ready_after_its_first_passing_check() {
+    let mut controller = Controller::bind(config()).await.expect("bind");
+    for name in ["gateway", "control"] {
+        controller
+            .identity_as_told(name)
+            .expect("a listener of the configuration");
+    }
+    let addresses = controller.addresses();
+    let (store, workers) = (controller.store(), controller.workers());
+    let mut readiness = controller.readiness();
+    let (engine, _engine_stop) = mock_engine().await;
+    let engine_url = format!("grpc://{engine}");
+
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let case = async {
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(30), readiness.wait_for(State::Leader)).await,
+            Ok(Some(State::Leader)),
+            "the lone replica leads within 30 s"
+        );
+        let control = addresses.of(Scope::Control).expect("the control listener");
+        let gateways = addresses.of(Scope::Gateway).expect("the gateway listener");
+        assert_eq!(
+            word_within(control, ServingStatus::Serving, Duration::from_secs(10)).await,
+            ServingStatus::Serving
+        );
+
+        let mut gateway = client(gateways).await;
+        let mut watch = gateway
+            .watch_workers(stated(proto::WatchWorkersRequest::default()))
+            .await
+            .expect("the watch opens")
+            .into_inner();
+        let initial = tokio::time::timeout(Duration::from_secs(5), watch.message())
+            .await
+            .expect("initial snapshot within 5 s")
+            .expect("stream ok")
+            .expect("initial event");
+        assert!(matches!(initial.event, Some(Event::Snapshot(_))));
+
+        let mut operator = client(control).await;
+        let told = operator
+            .register_worker(stated(ask(spec(&engine_url), Mode::Add)))
+            .await
+            .expect("registered")
+            .into_inner();
+        let row = row_of(&told);
+        let policy = row.health_policy.expect("default health policy");
+        assert!(!policy.disabled);
+        assert_eq!(policy.check_interval_ms, 60_000);
+        assert_eq!(policy.success_threshold, 2);
+        assert_eq!(row.status, proto::WorkerStatus::Pending as i32);
+
+        // Wait far less than the 60 s probe interval for the single initial check to ready it.
+        let became_ready = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = watch.message().await.expect("watch ok") {
+                if let Some(Event::Status(changed)) = event.event {
+                    if changed.worker_id == row.id
+                        && changed.new == proto::WorkerStatus::Ready as i32
+                    {
+                        return changed;
+                    }
+                }
+            }
+            panic!("watch closed before worker became ready");
+        })
+        .await
+        .expect("registered worker did not become ready after its first passing check within 5 s");
+        assert_eq!(became_ready.old, proto::WorkerStatus::Pending as i32);
+        assert_eq!(
+            workers.read_row_under(&engine_url).map(|r| r.status),
+            Some(WorkerStatus::Ready)
+        );
+        let cut = workers.checkpoint(&store);
+        assert_eq!(
+            cut.rows
+                .iter()
+                .find(|r| r.facts.key == engine_url)
+                .map(|r| r.status),
+            Some(WorkerStatus::Ready)
+        );
+
+        let (status, scrape) = http_get(addresses.admin, "/metrics")
+            .await
+            .expect("admin metrics");
+        assert_eq!(status, 200);
+        assert_eq!(
+            counter(
+                &scrape,
+                "smg_worker_health_checks_total{worker_type=\"regular\",result=\"success\"}"
+            ),
+            Some(1),
+            "ready after one passing health check"
+        );
+
+        let mut removal = proto::DeregisterWorkerRequest::default();
+        removal.worker_id = row.id;
+        removal.revision = row.revision;
+        removal.drain = false;
+        operator
+            .deregister_worker(stated(removal))
+            .await
+            .expect("deregistered");
+        assert_eq!(workers.read_row_under(&engine_url), None);
+
+        stop.send(()).expect("the serve still runs");
+    };
+    let (served, ()) = Box::pin(tokio::time::timeout(Duration::from_secs(120), async {
+        tokio::join!(serve, case)
+    }))
+    .await
+    .expect("the case and the drain end within 120 s");
+    served.expect("a clean drain");
+}

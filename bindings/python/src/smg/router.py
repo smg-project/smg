@@ -419,6 +419,7 @@ class Router:
             If not specified, uses the main policy. Default: None
         prefill_max_inflight_requests_per_worker: Maximum in-flight Prefill requests
             per worker in PD or EPD mode. A non-positive value disables the limit.
+            Refused beside ``policy_spec``, as the two Prefill queue options are.
             Default: -1
         prefill_queue_size: Maximum number of requests waiting for Prefill admission.
             Defaults to 100 when Prefill admission is enabled. Set to 0 to disable
@@ -475,7 +476,8 @@ class Router:
         health_failure_threshold: Number of consecutive health check failures before
             marking worker unhealthy. Default: 3
         health_success_threshold: Number of consecutive health check successes before
-            marking worker healthy. Default: 2
+            a taken-out or failed worker returns to rotation (a pending worker enters
+            on its first passing check). Default: 2
         health_check_timeout_secs: Timeout in seconds for health check requests.
             Default: 5
         health_check_interval_secs: Interval in seconds between runtime health checks.

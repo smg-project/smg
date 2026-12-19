@@ -292,7 +292,9 @@ pub struct ZmqLink {
 #[async_trait]
 pub trait LoadSource: Send + Sync {
     /// Read the load report of the worker's engine, every rank it has, as a
-    /// connection's load read answers it.
+    /// connection's load read answers it. State `sampled_at` when the figures
+    /// came from an earlier sample; an unset stamp is dated at this call's
+    /// start.
     async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status>;
 }
 

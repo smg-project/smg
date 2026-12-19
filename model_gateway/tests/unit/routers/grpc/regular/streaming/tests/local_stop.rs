@@ -677,8 +677,9 @@ async fn running_requests(client: &TokenSpeedSchedulerClient) -> i32 {
 async fn the_engine_is_aborted_at_the_local_stop_over_grpc() {
     const STEP_MS: f64 = 50.0;
     const MAX_TOKENS: u32 = 1000;
-    // Each wait below takes a quarter of the generation's 50 s tail: one that
-    // ends inside it was the stop's, at any load that keeps a step near 50 ms.
+    // Each wait below takes a quarter of the generation's tail, `STEP_MS * MAX_TOKENS` (50 s).
+    // The engine sleeps every step, so a wait that ends inside the tail was the stop's at any
+    // load.
     let tail = Duration::from_millis((STEP_MS * f64::from(MAX_TOKENS)) as u64);
     let (url, server) = mock_engine_worker(STEP_MS).await;
     let client = TokenSpeedSchedulerClient::connect(&url)

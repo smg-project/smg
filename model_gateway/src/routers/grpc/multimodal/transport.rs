@@ -687,11 +687,12 @@ fn image_wire_facts_over(
     let mut dtype = overrides.map(|overrides| (overrides, None));
     let mut cap = Some(false);
     let mut runtime = Some(None);
+    let snapshot = registry.get_canonical_routing_snapshot(model_id);
     for pool in pools {
         if dtype.is_none() && cap.is_none() && runtime.is_none() {
             break;
         }
-        let workers = registry.get_routing_pool(model_id, *pool);
+        let workers = snapshot.pool(*pool);
         for worker in workers.iter() {
             if let Some((overrides, agreed)) = &mut dtype {
                 if agree_on_image_wire_dtype(agreed, std::iter::once(worker), overrides).is_none() {

@@ -492,6 +492,7 @@ impl ConfigValidator {
         })?;
         Self::validate_scheduler_beside_a_waiting_pair(config)?;
         Self::validate_rl(config)?;
+        Self::validate_prefill_admission_beside_a_spec(config)?;
         Self::validate_prefill_admission(config)?;
         Self::validate_priority_scheduler(config)?;
 
@@ -642,6 +643,34 @@ impl ConfigValidator {
             true,
             format!(
                 "--priority-scheduler-enabled is refused together with --grand-central on where this gateway's flags make a pair wait, and here {waits}. A request waits in one hold alone. Switch the scheduler off; or set no prefill cap and state --disable-pd-admission or --pd-admission-wait-secs 0; or write a policy spec (--policy-spec) whose admission holds requests by priority in its `queues`, in the scheduler's place"
+            ),
+        ))
+    }
+
+    /// A supplied spec holds a pair in a queue of its admission's scheduler, so the gateway's own
+    /// prefill admission is refused beside one. A path alone leaves the flags' spec in force.
+    pub(crate) fn validate_prefill_admission_beside_a_spec(
+        config: &RouterConfig,
+    ) -> ConfigResult<()> {
+        if config.policy_spec.is_none() {
+            return Ok(());
+        }
+        let cap = config.prefill_max_inflight_requests_per_worker;
+        let (field, value) = if cap > 0 {
+            ("prefill_max_inflight_requests_per_worker", cap.to_string())
+        } else if let Some(size) = config.prefill_queue_size {
+            ("prefill_queue_size", size.to_string())
+        } else if let Some(secs) = config.prefill_queue_timeout_secs {
+            ("prefill_queue_timeout_secs", secs.to_string())
+        } else {
+            return Ok(());
+        };
+        let flag = field.replace('_', "-");
+        Err(ConfigError::invalid_value(
+            field,
+            value,
+            format!(
+                "--{flag} is refused beside a policy spec (--policy-spec). A request waits in one place only, the queue of an admission's scheduler, and the gateway's own prefill admission would be a second place. Remove --prefill-max-inflight-requests-per-worker, --prefill-queue-size and --prefill-queue-timeout-secs; in the spec, write the cap as a load limit of the `prefill` role on `sent.requests`, and the wait as a queue of that admission's `scheduler`. That load limit is not a strict cap on requests in flight: it counts a send until its request ends or its worker's report states it, so more requests than the limit can prefill on one worker at once. Where the cap must be strict, keep the three flags and state no --policy-spec"
             ),
         ))
     }
@@ -2245,6 +2274,10 @@ mod tests;
 #[cfg(test)]
 #[path = "../../tests/unit/config/validation/scheduler_beside_a_waiting_pair.rs"]
 mod scheduler_beside_a_waiting_pair;
+
+#[cfg(test)]
+#[path = "../../tests/unit/config/validation/prefill_admission_beside_a_spec.rs"]
+mod prefill_admission_beside_a_spec;
 
 #[cfg(test)]
 #[path = "../../tests/unit/config/validation/grand_central_address.rs"]

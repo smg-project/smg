@@ -836,9 +836,10 @@ impl RequestPipeline {
                 &[RoutingPool::GrpcPrefill, RoutingPool::GrpcDecode]
             }
         };
+        let snapshot = self.worker_registry.canonical_generation(model_id);
         pools
             .iter()
-            .map(|pool| placement::candidates(&self.worker_registry, model_id, *pool, Some(wire)))
+            .map(|pool| Candidates::of(&snapshot, *pool, Some(wire)))
             .collect()
     }
 
@@ -1130,7 +1131,7 @@ impl RequestPipeline {
     ) -> Response {
         const ENDPOINT: &str = metrics_labels::ENDPOINT_CHAT;
         let run = {
-            let mut ctx = Box::new(RequestContext::for_chat(
+            let mut ctx = Box::new(RequestContext::for_resolved_chat(
                 request, headers, model_id, components,
             ));
             ctx.input.tenant_request_meta = tenant_request_meta;
@@ -1543,7 +1544,7 @@ impl RequestPipeline {
     ) -> Result<(ChatCompletionResponse, Option<IssuedHeader>), Response> {
         let rate_limit_cell = Arc::new(RateLimitCell::new());
         let run = {
-            let mut ctx = Box::new(RequestContext::for_chat(
+            let mut ctx = Box::new(RequestContext::for_resolved_chat(
                 request, headers, model_id, components,
             ));
             ctx.input.tenant_request_meta = tenant_request_meta.as_ref().map(iteration_charge);

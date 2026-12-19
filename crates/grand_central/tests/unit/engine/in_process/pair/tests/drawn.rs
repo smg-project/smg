@@ -778,12 +778,32 @@ fn a_pair_whose_draw_is_its_pass_is_decided_whole_where_its_records_do_not_rest(
 /// Every worker published available where the decision began.
 #[test]
 fn a_worker_that_turns_not_ready_inside_the_admission_takes_no_part_of_a_drawn_pair() {
+    turns_inside_the_admission(false);
+}
+
+/// The same over two lists published each with its summary, as the
+/// gateway publishes them: the lists answer by their summaries, and the
+/// pair is decided as over lists published with none.
+#[test]
+fn a_worker_that_turns_not_ready_inside_the_admission_takes_no_part_of_a_pair_with_summaries() {
+    turns_inside_the_admission(true);
+}
+
+fn turns_inside_the_admission(summed: bool) {
+    use smg_worker::runtime::PoolRoutingSummary;
+
     use crate::engine::records::RECORDS_WRITTEN;
 
     // The records a pair's draws write: five at rest, four of a pick of
     // two.
     for (preset, drawn) in [("random", 5), ("passthrough", 5), ("power_of_two", 4)] {
-        let host = Host::under((presets(preset, preset), Arc::default()), 8, 8);
+        let mut host = Host::under((presets(preset, preset), Arc::default()), 8, 8);
+        if summed {
+            host.lists = [&host.prefills, &host.decodes].map(|list| {
+                let summary = PoolRoutingSummary::from_workers(list);
+                PublishedList::with_summary(Arc::clone(list), summary)
+            });
+        }
         // Every worker of both lists but the last of each.
         let turned = host.prefills[..7].iter().chain(&host.decodes[..7]);
         let turning = Turning(turned.cloned().collect());
@@ -1209,6 +1229,70 @@ fn reported(host: &Host) -> Arc<LoadSnapshot> {
     let prefills = (0..host.prefills.len()).map(|at| report("prefill", at));
     let decodes = (0..host.decodes.len()).map(|at| report("decode", at));
     LoadSnapshot::from_loads_for_test(prefills.chain(decodes).collect())
+}
+
+/// Excluding a decoder by route or partner must price the same reports as a shorter list.
+#[test]
+fn a_whole_decode_pair_prices_only_the_permitted_reports() {
+    let pick = |n, paired, places: Option<&[u32]>| {
+        let host = Host::under((presets("least_load", "least_load"), Arc::default()), 2, n);
+        let partners: Vec<_> = (0..paired).collect();
+        let classes = PartnerClasses::number(n, [partners.as_slice(); 2]);
+        let loads = LoadSnapshot::from_loads_with_sources_for_test(
+            host.decodes
+                .iter()
+                .enumerate()
+                .map(|(i, worker)| {
+                    let mut load = one_rank_load(0, [0.65, 0.03, 0.10, 0.20][i], 0.0);
+                    load.loads[0].num_running_reqs = [3, 8, 10, 12][i];
+                    load.loads[0].max_total_num_tokens = if i == 3 { 0 } else { 128_000 };
+                    (worker.url().to_owned(), load)
+                })
+                .collect(),
+            |url| host.decodes.iter().find(|w| w.url() == url).cloned(),
+        );
+        let mut ask = host.asks_by(&classes, (7, false), Some(loads));
+        ask.1.decode_places = places;
+        host.first(&ask).1
+    };
+    assert_eq!(pick(3, 3, None), 1);
+    assert_eq!(pick(4, 4, None), 0);
+    assert_eq!(pick(4, 4, Some(&[0, 1, 2])), 1);
+    assert_eq!(pick(4, 3, None), 1);
+}
+
+/// A fresh draw reads only two reports. Once the host has converted the
+/// snapshot it must pick the same worker from the same draw.
+#[test]
+fn a_drawn_decode_pair_prices_active_kv_before_and_after_conversion() {
+    let seed = 7;
+    for verified in [false, true] {
+        let host = drawing(8, 8);
+        let classes = every(8, 8);
+        let long = named_first(&host, seed).1;
+        let loads = LoadSnapshot::from_loads_with_sources_for_test(
+            host.decodes
+                .iter()
+                .enumerate()
+                .map(|(i, worker)| {
+                    let mut load = one_rank_load(0, if i == long { 0.65 } else { 0.03 }, 0.0);
+                    load.loads[0].num_running_reqs = if i == long { 3 } else { 8 };
+                    load.loads[0].max_total_num_tokens = 128_000;
+                    load.dp_rank_count_unverified = i == long && !verified;
+                    (worker.url().to_owned(), load)
+                })
+                .collect(),
+            |url| host.decodes.iter().find(|w| w.url() == url).cloned(),
+        );
+        let asks = host.asks_by(&classes, (seed, false), Some(loads));
+        for decision in 1..=5 {
+            assert_eq!(host.first(&asks).1 != long, verified, "decision {decision}");
+            assert_eq!(
+                host.engine.conversions(host.lists[1].lent()),
+                u64::from(decision >= 4)
+            );
+        }
+    }
 }
 
 /// Each side of a drawn pair pays the records it wrote without its

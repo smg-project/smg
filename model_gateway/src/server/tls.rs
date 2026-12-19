@@ -1008,9 +1008,9 @@ impl TlsReloader {
         }
     }
 
-    /// The TLS files this reloader watches.
-    pub fn files(&self) -> &TlsFiles {
-        &self.files
+    /// The setting names of the TLS files this reloader watches.
+    pub fn watched_names(&self) -> Vec<&'static str> {
+        self.files.names()
     }
 
     /// Re-reads the server cert, private key, and client CA files from disk
@@ -1076,54 +1076,54 @@ impl TlsReloader {
         *self.last_digest.lock() = new_digest;
         Ok(true)
     }
-}
 
-/// Runs one TLS reload off the async executor threads and logs its outcome.
-pub(crate) async fn reload_logged(reloader: Arc<TlsReloader>) -> Option<Result<bool, String>> {
-    let span = tracing::Span::current();
-    let files = reloader.files().count();
-    let reloaded = task::spawn_blocking(move || {
-        span.in_scope(|| {
-            let outcome = reloader.reload();
-            match &outcome {
-                Ok(true) => info!(
-                    files,
-                    "TLS certificates and client CAs were reloaded from their files"
-                ),
-                Ok(false) => {}
-                Err(error) => {
-                    warn!(%error, "TLS reload failed; keeping active TLS configuration");
+    /// Runs one TLS reload off the async executor threads and logs its outcome.
+    pub(crate) async fn reload_logged(self: Arc<Self>) -> Option<Result<bool, String>> {
+        let span = tracing::Span::current();
+        let files = self.files.count();
+        let reloaded = task::spawn_blocking(move || {
+            span.in_scope(|| {
+                let outcome = self.reload();
+                match &outcome {
+                    Ok(true) => info!(
+                        files,
+                        "TLS certificates and client CAs were reloaded from their files"
+                    ),
+                    Ok(false) => {}
+                    Err(error) => {
+                        warn!(%error, "TLS reload failed; keeping active TLS configuration");
+                    }
                 }
-            }
-            outcome
+                outcome
+            })
         })
-    })
-    .await;
-    match reloaded {
-        Ok(outcome) => Some(outcome),
-        Err(error) => {
-            error!(%error, "TLS reload task did not complete");
-            None
+        .await;
+        match reloaded {
+            Ok(outcome) => Some(outcome),
+            Err(error) => {
+                error!(%error, "TLS reload task did not complete");
+                None
+            }
         }
     }
-}
 
-/// Starts watching the server TLS files under `--secrets-auto-reload`.
-///
-/// Shares the directory-watching loop with [`crate::secrets::start_auto_reload`]
-/// and [`crate::worker_tls_reload::start_worker_tls_auto_reload`]: watches each
-/// file's parent directory and resolved symlink target directory (handling
-/// atomic renames, symlink target updates, transient target unlinks, and
-/// Kubernetes `..data` symlink swaps), settles event bursts, recovers lost
-/// directories, and fails startup if a directory cannot be watched.
-pub fn start_auto_reload(reloader: Arc<TlsReloader>) -> notify::Result<task::JoinHandle<()>> {
-    let paths: Vec<PathBuf> = reloader.files.paths().cloned().collect();
-    spawn_file_watch_loop(paths, "TLS files", move || {
-        let reloader = Arc::clone(&reloader);
-        async move {
-            let _ = reload_logged(reloader).await;
-        }
-    })
+    /// Starts watching the server TLS files under `--secrets-auto-reload`.
+    ///
+    /// Shares the directory-watching loop with [`crate::secrets::SecretReloader::start_watching`]
+    /// and [`crate::worker_tls_reload::WorkerTlsReloader::start_watching`]: watches each
+    /// file's parent directory and resolved symlink target directory (handling
+    /// atomic renames, symlink target updates, transient target unlinks, and
+    /// Kubernetes `..data` symlink swaps), settles event bursts, recovers lost
+    /// directories, and fails startup if a directory cannot be watched.
+    pub fn start_watching(self: Arc<Self>) -> notify::Result<task::JoinHandle<()>> {
+        let paths: Vec<PathBuf> = self.files.paths().cloned().collect();
+        spawn_file_watch_loop(paths, "TLS files", move || {
+            let reloader = Arc::clone(&self);
+            async move {
+                let _ = reloader.reload_logged().await;
+            }
+        })
+    }
 }
 
 /// The permission bits of a private key file at `path` when more of the

@@ -1269,7 +1269,8 @@ impl AppContextBuilder {
     /// document's read. Beside a pair that this gateway's flags make wait
     /// it is refused by the validator's rule, for a configuration that was
     /// never validated too
-    /// (`ConfigValidator::validate_scheduler_beside_a_waiting_pair`).
+    /// (`ConfigValidator::validate_scheduler_beside_a_waiting_pair`). So is
+    /// the gateway's own prefill admission beside a supplied document.
     ///
     /// A document makes a request's priority by its own table
     /// (`view.priority`) and its own `tenants`, so no fault of the priority
@@ -1327,6 +1328,7 @@ impl AppContextBuilder {
             return Ok(None);
         }
         ConfigValidator::validate_scheduler_beside_a_waiting_pair(config)
+            .and_then(|()| ConfigValidator::validate_prefill_admission_beside_a_spec(config))
             .map_err(|refused| format!("Grand Central: {refused}"))?;
         if !config.engine_decides() {
             info!(
@@ -3097,9 +3099,9 @@ mod tests {
         use crate::config::{CacheIndexKind, PolicyConfig};
 
         const LINE: &str = "cache_index = hash";
-        const SAID: &str = "cache_boundaries [8192, 32768] lie past the 4096 tokens a request is hashed to at the document's block size of 16 tokens, so cache_aware remembers no prefill-decode pair at them";
+        const SAID: &str = "cache_boundaries [65552, 131072] lie past the 65536 tokens a request is hashed to at the document's block size of 16 tokens, so cache_aware remembers no prefill-decode pair at them";
         let of_kind = |kind: CacheIndexKind| {
-            let boundaries = vec![512, 8192, 32768];
+            let boundaries = vec![512, 65_552, 131_072];
             let mut config = RouterConfig {
                 policy: PolicyConfig::cache_aware(0.5, 32, 1.1, 60, 1_000),
                 cache_boundaries: boundaries.clone(),

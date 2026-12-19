@@ -3373,15 +3373,13 @@ async fn get_tokenizer_streams_a_bundle_the_router_loader_accepts() {
     assert_eq!(last.sha256.len(), 64);
 
     // Reassembled as the Router does, then its own validation and extraction.
-    let bundle = StreamBundle {
-        sha256: last.sha256.clone(),
-        compressed_data: chunks
-            .iter()
-            .flat_map(|chunk| chunk.data.iter().copied())
-            .collect(),
-    };
+    let compressed_data: Vec<u8> = chunks
+        .iter()
+        .flat_map(|chunk| chunk.data.iter().copied())
+        .collect();
+    let bundle = StreamBundle::from_bytes(&compressed_data, last.sha256.clone()).unwrap();
     validate_bundle_sha256(&bundle).expect("fingerprint matches");
-    let mut archive = ZipArchive::new(Cursor::new(bundle.compressed_data.as_slice())).unwrap();
+    let mut archive = ZipArchive::new(Cursor::new(compressed_data.as_slice())).unwrap();
     let names: Vec<String> = (0..archive.len())
         .map(|index| {
             let entry = archive.by_index(index).unwrap();
@@ -3529,6 +3527,78 @@ async fn loads_only_streams_each_ranks_record_without_a_relay() {
             break;
         }
     }
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+/// When the KV event relay latches a permanent dial failure, events
+/// subscriptions fail with `FAILED_PRECONDITION` while `loads_only` keeps
+/// streaming rank load records.
+#[tokio::test]
+async fn loads_only_streams_records_when_the_kv_relay_has_latched_failed() {
+    let mut model = model_info();
+    model.kv_events_endpoint = "bogus://nowhere".to_string();
+    model.kv_events_topic = "kv".to_string();
+    let mut h = harness(model, None).await;
+
+    let status = match tokio::time::timeout(
+        Duration::from_secs(5),
+        h.client
+            .subscribe_kv_events(common::SubscribeKvEventsRequest {
+                loads_only: false,
+                ..Default::default()
+            }),
+    )
+    .await
+    .expect("events call resolves")
+    {
+        Err(status) => status,
+        Ok(response) => {
+            let mut stream = response.into_inner();
+            tokio::time::timeout(Duration::from_secs(5), stream.message())
+                .await
+                .expect("stream ends when relay dial fails")
+                .expect_err("failed relay terminates open events stream")
+        }
+    };
+    assert_eq!(status.code(), Code::FailedPrecondition);
+    assert!(status.message().contains("is down"), "{status}");
+
+    // Once the first attempt latched the failure (eager or lazy start),
+    // subsequent events subscriptions are refused immediately.
+    let latched = tokio::time::timeout(
+        Duration::from_secs(5),
+        h.client
+            .subscribe_kv_events(common::SubscribeKvEventsRequest {
+                loads_only: false,
+                ..Default::default()
+            }),
+    )
+    .await
+    .expect("latched events call resolves")
+    .map(|_| ())
+    .expect_err("latched relay immediately refuses events subscription");
+    assert_eq!(latched.code(), Code::FailedPrecondition);
+    assert!(latched.message().contains("is down"), "{latched}");
+
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(5),
+        h.client
+            .subscribe_kv_events(common::SubscribeKvEventsRequest {
+                loads_only: true,
+                ..Default::default()
+            }),
+    )
+    .await
+    .expect("loads_only call resolves")
+    .expect("loads_only still serves when relay is latched failed")
+    .into_inner();
+    let batch = tokio::time::timeout(Duration::from_secs(5), stream.message())
+        .await
+        .expect("load record arrives")
+        .expect("stream stays open")
+        .expect("a batch");
+    assert!(batch.events.is_empty());
+    assert!(batch.load.as_ref().is_some_and(|load| load.load_only));
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 

@@ -998,3 +998,82 @@ async fn a_replaced_session_writes_no_lease_frame() {
     assert_eq!(current.if_seated(|| 1).await, Some(1));
     assert_eq!(previous.if_seated(|| 1).await, None);
 }
+
+/// A leader counts, at each `Welcome`, what its gateway's pages listed: the
+/// leases and the pins that stand restored, and those it could not
+/// restore, here one of each on a worker this replica does not list.
+#[tokio::test]
+async fn a_welcome_counts_the_listed_leases_and_pins_restored_and_not_restored() {
+    use crate::{
+        service::controller::{decision_slots::DecideStats, metrics::LoadTotals, readiness::State},
+        store::StoreStats,
+    };
+
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    bed.store.set_term(1);
+    let running = AppliedSpec::validate(&keyed_document(600, 60)).expect("a valid document");
+    bed.store.apply(running).expect("above the unbound start");
+    let objects = Arc::clone(&bed.shared.objects);
+    let served = ready(
+        &bed.store,
+        &objects,
+        "a",
+        "m",
+        Role::Single,
+        WireModes::HTTP,
+    );
+    let metrics = bed.shared.metrics();
+    // One scrape's four series: the leases restored and not, then the pins.
+    let counted = || {
+        let scrape = metrics.render(
+            || State::Leader,
+            &LoadTotals::default(),
+            &DecideStats::default(),
+            StoreStats::default,
+        );
+        [
+            ("leases", "restored"),
+            ("leases", "not_restored"),
+            ("pins", "restored"),
+            ("pins", "not_restored"),
+        ]
+        .map(|(listed, result)| {
+            let series = format!("smg_grand_central_hello_{listed}_total{{result=\"{result}\"}} ");
+            let line = scrape.lines().find(|line| line.starts_with(&series))?;
+            line.rsplit(' ').next()?.parse::<u64>().ok()
+        })
+    };
+    assert_eq!(counted(), [Some(0); 4], "the series stand before a Hello");
+
+    let Some(Frame::Hello(said)) = hello(GATEWAY).frame else {
+        panic!("a Hello");
+    };
+    let counts = proto::Hello {
+        lease_count: 2,
+        pin_count: 3,
+        ..said
+    };
+    let on = |worker: u64, id: u64| proto::LeaseAssertion {
+        worker_id: worker,
+        dispatched: true,
+        ..single(id)
+    };
+    let listed = proto::HelloPage {
+        pins: vec![
+            pin(41, served.0, 30),
+            pin(42, served.0 + 1, 30),
+            pin(43, served.0, 5),
+        ],
+        ..page(vec![on(served.0, 1), on(served.0 + 1, 2)], true)
+    };
+    let mut session = open(bed.addr).await;
+    session.send(frame(0, Some(Frame::Hello(counts)))).await;
+    session.send(frame(0, Some(Frame::HelloPage(listed)))).await;
+    let answer = session.frame().await;
+    let Some(controller_frame::Frame::Welcome(welcome)) = answer.frame else {
+        panic!("a Welcome answers the last page: {answer:?}");
+    };
+    assert_eq!((welcome.leases_restored, welcome.pins_restored), (1, 2));
+    assert_eq!(counted(), [Some(1), Some(1), Some(2), Some(1)]);
+}

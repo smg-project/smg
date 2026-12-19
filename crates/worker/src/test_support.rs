@@ -868,15 +868,24 @@ impl EngineConnector for ScriptedConnector {
     }
 }
 
-/// A custom [`Worker`] wrapper that delegates all operations to `inner` except
-/// [`Worker::runtime_state`], which returns `None` (no `WorkerRuntime` load
-/// observer). Used to exercise fallback paths for non-`BasicWorker`
-/// implementations.
+/// A custom [`Worker`] wrapper around `inner`, in one of three modes:
+/// - [`without_runtime_state`] hides [`Worker::runtime_state`] (`None`: no
+///   `WorkerRuntime` load observer), to exercise fallback paths for
+///   non-`BasicWorker` implementations.
+/// - [`counting_url_reads`] counts the calls of [`Worker::url`].
+/// - [`count_worker_reads`] counts the calls of
+///   [`Worker::published_available`] and [`Worker::load`], and answers the
+///   first as `inner` does.
+///
+/// In the first two modes [`Worker::published_available`] is the trait's
+/// `false`. In every mode [`Worker::routing_state`] and the overload and stall
+/// accessors are the trait's defaults.
 #[derive(Debug)]
 struct UnobservableWorker {
     inner: Arc<dyn Worker>,
     url_reads: Option<Arc<AtomicUsize>>,
     hide_runtime: bool,
+    reads: Option<Arc<AtomicUsize>>,
 }
 
 /// Wraps `worker` in a [`Worker`] implementation whose
@@ -886,6 +895,7 @@ pub fn without_runtime_state(worker: Arc<dyn Worker>) -> Arc<dyn Worker> {
         inner: worker,
         url_reads: None,
         hide_runtime: true,
+        reads: None,
     })
 }
 
@@ -896,6 +906,19 @@ pub fn counting_url_reads(worker: Arc<dyn Worker>, reads: Arc<AtomicUsize>) -> A
         inner: worker,
         url_reads: Some(reads),
         hide_runtime: false,
+        reads: None,
+    })
+}
+
+/// Wraps `worker` in a [`Worker`] implementation that answers
+/// [`Worker::published_available`] as `worker` does, and increments `reads`
+/// on every such call and on every [`Worker::load`] call.
+pub fn count_worker_reads(worker: Arc<dyn Worker>, reads: Arc<AtomicUsize>) -> Arc<dyn Worker> {
+    Arc::new(UnobservableWorker {
+        inner: worker,
+        url_reads: None,
+        hide_runtime: false,
+        reads: Some(reads),
     })
 }
 
@@ -940,7 +963,17 @@ impl Worker for UnobservableWorker {
         }
     }
 
+    fn published_available(&self) -> bool {
+        self.reads.as_ref().is_some_and(|reads| {
+            reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.published_available()
+        })
+    }
+
     fn load(&self) -> usize {
+        if let Some(reads) = &self.reads {
+            reads.fetch_add(1, Ordering::Relaxed);
+        }
         self.inner.load()
     }
 

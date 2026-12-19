@@ -1577,16 +1577,34 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             "an open send of a `body` to a gateway of gRPC workers",
         ),
         (
-            worker("role: prefill"),
-            "the worker `idle`: `workers[].role`",
+            worker("role: encode"),
+            "the worker `idle`: `workers[].role` `encode`",
+        ),
+        // The gateway's own words of an encode worker.
+        (
+            edited("args: [--log-level, debug]", "args: [--epd-disaggregation]"),
+            "`gateway.args` `--epd-disaggregation`",
+        ),
+        (
+            edited(
+                "args: [--log-level, debug]",
+                "args: [--encode, \"http://127.0.0.1:9\"]",
+            ),
+            "`gateway.args` `--encode`",
         ),
         (worker("ranks: 2"), "the worker `idle`: `workers[].ranks`"),
         (
             worker("provider: openai"),
             "the worker `idle`: `workers[].provider`",
         ),
-        (step("pause: idle"), "step 3 of the script: `pause`"),
-        (step("resume: idle"), "step 3 of the script: `resume`"),
+        (
+            step("pause: idle"),
+            "step 3 of the script: `pause` of a worker",
+        ),
+        (
+            step("resume: idle"),
+            "step 3 of the script: `resume` of a worker",
+        ),
         (
             step("kill: { process: idle, at: before-renewal }"),
             "step 3 of the script: `kill` at a lease point",
@@ -1701,7 +1719,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             "entry 2 of the expected answers: `received.fleet`",
         ),
         // Written as `null`, a key is still written.
-        (worker("role: ~"), "the worker `idle`: `workers[].role`"),
         (worker("ranks: ~"), "the worker `idle`: `workers[].ranks`"),
         (
             worker("provider: ~"),
@@ -1759,8 +1776,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
         check(text, key);
     }
     for word in [
-        "pause",
-        "resume",
         "health",
         "reports",
         "load",
@@ -2272,6 +2287,40 @@ expect:
 }
 
 #[test]
+fn in_turn_on_a_pair_holds_request_ids_to_the_rules_of_attempts() {
+    let pair = "
+shows: A pair whose prefill turns are read from each request's receipts.
+workers:
+  - { name: p1, role: prefill, wire: grpc }
+  - { name: d1, role: decode, wire: grpc }
+script:
+  - send: { as: batch, headers: { x-request-id: job } }
+  - send: { as: other, headers: { x-request-id: job-p0 } }
+expect:
+  - answers: { of: batch, status: 200, in_turn: true }
+  - answers: { of: other, status: 200 }
+";
+    let shared = "entry 1 of the expected answers: the send `batch` shares \
+                  `job-p0 (derived from `job`)` (`x-request-id`) with send `other` (`x-request-id`)";
+    assert_eq!(
+        refusal(pair),
+        format!("{shared}, so `in_turn` cannot tell their requests apart")
+    );
+    assert_eq!(
+        refusal(&pair.replace("in_turn: true", "in_turn: true, attempts: 2")),
+        format!("{shared}, so `attempts` cannot tell their requests apart")
+    );
+    // Without `in_turn: true`, or with single workers, no receipt is read.
+    parse(&pair.replace(", in_turn: true", "")).unwrap();
+    parse(
+        &pair
+            .replace("role: prefill, ", "")
+            .replace("role: decode, ", ""),
+    )
+    .unwrap();
+}
+
+#[test]
 fn membership_steps_and_joins_check_worker_lifecycle_and_mode() {
     let valid = "
 shows: A cell with join, kill, restart, replace and leave.
@@ -2413,14 +2462,6 @@ expect:
         (
             "shows: Kill gateway.\nworkers: [{ name: a }]\nscript: [{ kill: gateway }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
             "step 1 of the script: `kill` of a gateway is not supported yet",
-        ),
-        (
-            "shows: Kill controller.\ncontroller: { replicas: [lead] }\nworkers: [{ name: a }]\nscript: [{ kill: lead }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
-            "step 1 of the script: `kill` of a controller replica is not supported yet",
-        ),
-        (
-            "shows: Restart controller.\ncontroller: { replicas: [lead] }\nworkers: [{ name: a }]\nscript: [{ restart: lead }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
-            "step 1 of the script: `restart` of a controller replica is not supported yet",
         ),
         (
             "shows: Replace controller.\ncontroller: { replicas: [lead] }\nworkers: [{ name: a }]\nscript: [{ replace: lead }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
@@ -3085,6 +3126,82 @@ expect:
                 "ended_before: { of: mixed, status: 429 }",
             ),
             "`answers.ended_before` compares `mixed` with itself",
+        ),
+    ] {
+        let got = refusal(&text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[test]
+fn prefill_and_decode_worker_roles_are_accepted_and_validated() {
+    let valid = "
+shows: A pair cell.
+workers:
+  - name: p1
+    role: prefill
+  - name: d1
+    role: decode
+script:
+  - send: { as: one }
+expect:
+  - answers: { of: one, status: 200 }
+";
+    let cell = parse(valid).unwrap();
+    assert_eq!(cell.workers[0].role, Some(Some(Role::Prefill)));
+    assert_eq!(cell.workers[1].role, Some(Some(Role::Decode)));
+
+    let explicit_single = "
+shows: Explicit single role.
+workers:
+  - name: a
+    role: single
+script:
+  - send: { as: one }
+expect:
+  - answers: { of: one, status: 200 }
+";
+    assert_eq!(
+        parse(explicit_single).unwrap().workers[0].role,
+        Some(Some(Role::Single))
+    );
+
+    for (text, want) in [
+        (
+            valid.replace("role: prefill", "role: ~"),
+            "the worker `p1`: `role` is null",
+        ),
+        (
+            valid.replace("role: prefill", "role: encode"),
+            "`workers[].role` `encode` is not supported yet",
+        ),
+        (
+            valid.replace("role: prefill", "role: single"),
+            "mixes `single` with `prefill` or `decode`",
+        ),
+        (
+            valid.replace("role: decode", "role: prefill"),
+            "at least one `prefill` and at least one `decode`",
+        ),
+        (
+            valid.replace(
+                "    role: prefill",
+                "    role: prefill\n    args: [--worker-type, prefill]",
+            ),
+            "names in its `args` `--worker-type`",
+        ),
+        (
+            format!("controller: {{ replicas: [lead] }}\n{valid}"),
+            "worker roles under `controller` is not supported yet",
+        ),
+        // The harness writes no rendezvous, which a pair worker asks of every request.
+        (
+            valid.replace("{ as: one }", "{ as: one, to: p1 }"),
+            "step 1 of the script: a send `to` a prefill or decode worker is not supported yet",
+        ),
+        (
+            valid.replace("{ as: one }", "{ as: one, to: d1 }"),
+            "step 1 of the script: a send `to` a prefill or decode worker is not supported yet",
         ),
     ] {
         let got = refusal(&text);

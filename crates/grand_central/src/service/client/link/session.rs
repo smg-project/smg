@@ -548,9 +548,12 @@ impl Shared {
         self.state.lock().ended.clone()
     }
 
+    pub(super) fn stopped(&self) -> watch::Receiver<()> {
+        self.state.lock().stopped.clone()
+    }
+
     pub(super) async fn closed(&self) {
-        let mut stopped = self.state.lock().stopped.clone();
-        let _ = stopped.changed().await;
+        let _ = self.stopped().changed().await;
     }
 
     pub(super) fn frames_dropped(&self) -> usize {

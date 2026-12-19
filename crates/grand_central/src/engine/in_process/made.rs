@@ -25,7 +25,10 @@ use smg_worker::{identity::basic::Worker, runtime::RoutingState};
 
 use super::{
     call::{Call, ASKED_AGAIN},
-    request::{matched_of, plain_of, shown, ByKeptName, PlaceRequest, Retried, Ticket, WorkerRule},
+    request::{
+        matched_of, plain_of, shown, ByKeptName, PlaceRequest, Retried, ShownRead, Ticket,
+        WorkerRule,
+    },
     InProcess, LendsLists, Loaded, WorkerLists,
 };
 use crate::{
@@ -33,7 +36,7 @@ use crate::{
     engine::{
         decision::{LimitAmount, MAX_TARGETS},
         decision_engine::{Plain, Request, RequestMaker},
-        framework::Canary,
+        framework::{Canary, Plan},
         in_process::lists::LentList,
         prompt_hashes::PromptHashes,
         view::{Constraints, Header, Phase, RequestFacts, WorkerId},
@@ -298,6 +301,24 @@ impl<'r, 'a> Made<'r, 'a> {
         self.lent.get()
     }
 
+    #[inline]
+    pub(super) fn states_key_at(&self, spec: &AppliedSpec, at: u32, by_client: bool) -> bool {
+        let unkeyed = self.of_call.is_some_and(|c| c.unkeyed);
+        let Some(sources) = (!unkeyed).then(|| spec.key_sources_at(at)).flatten() else {
+            return false;
+        };
+        let read = ShownRead(spec, self.headers.get(), ByKeptName::of(self.request));
+        let session = sources.session(&read, self.request.request_id);
+        self.said.set(session);
+        self.said_under.set(Some(spec.generation()));
+        if session.is_some() || !by_client {
+            return session.is_some();
+        }
+        let client = sources.client(&read);
+        self.said_client.set(Some(client));
+        client.is_some()
+    }
+
     /// For a request the crate's own rotation held ahead of its call's first ask, what it states
     /// and the places it was held to: the workers its route's rule takes (`hold_ahead`), or those
     /// that meet its hard demand, where a copy stating none is asked (`held_to_demand`). `Some`
@@ -488,6 +509,38 @@ impl<'r, 'a> Made<'r, 'a> {
         whole.as_ref()
     }
 
+    /// Whether this request's binding has a sticky `sessions` rule on the single plan and a
+    /// session key, caching the derived key in [`Self::said`] for [`Self::keys`].
+    pub(super) fn states_pin_key(&self, spec: &AppliedSpec) -> bool {
+        if !spec.names_key_source() || self.of_call.is_some_and(|call| call.unkeyed) {
+            return false;
+        }
+        let (engine, request) = (spec.engine(), self.request);
+        // Keep this binding lookup in step with `Self::sources`.
+        let at = engine
+            .binding_position(request.model, request.phase())
+            .or_else(|| {
+                engine
+                    .matches_requests()
+                    .then(|| engine.binding_position_of(&self.matched(spec), request.phase()))
+                    .flatten()
+            });
+        let Some(sources) = at
+            .filter(|&at| {
+                engine
+                    .binding_at(at)
+                    .is_some_and(|b| b.plan == Plan::Single && b.sessions.is_some())
+            })
+            .and_then(|at| spec.key_sources_at(at))
+        else {
+            return false;
+        };
+        let session = sources.session(&ByKeptName::of(request), request.request_id);
+        self.said.set(session);
+        self.said_under.set(Some(spec.generation()));
+        session.is_some()
+    }
+
     /// The key sources of the binding the request resolves to in `spec`. None, with no lookup,
     /// under a document none of whose bindings reads a source ([`AppliedSpec::names_key_source`]).
     /// The model's own lookup answers first (as [`AppliedSpec::key_sources_for`] asks it); where it
@@ -499,6 +552,7 @@ impl<'r, 'a> Made<'r, 'a> {
             return None;
         }
         let (engine, request) = (spec.engine(), self.request);
+        // Keep this binding lookup in step with `Self::states_pin_key`.
         match engine.binding_position(request.model, request.phase()) {
             Some(at) => spec.key_sources_at(at),
             None if engine.matches_requests() => self.sources_by_request(spec),
@@ -701,7 +755,7 @@ impl<'r, 'a> Made<'r, 'a> {
     /// off the request: the list a making takes where it holds no key's
     /// text to state a header by ([`shown`]). Made once, and none for a
     /// view that lists no header.
-    fn shown_unkeyed(&self, spec: &AppliedSpec) -> &[Header<'a>] {
+    pub(super) fn shown_unkeyed(&self, spec: &AppliedSpec) -> &[Header<'a>] {
         if spec.view_headers().next().is_none() {
             return &[];
         }
@@ -768,12 +822,35 @@ impl<'r, 'a> Made<'r, 'a> {
         let Some(sources) = sources.filter(|_| !unkeyed()) else {
             return DerivedKeys::default();
         };
+        if let Some(shown) = self.headers.get() {
+            return match self.keys_shown(spec, sources, shown, said.is_none()) {
+                (Some((key, text)), _) => DerivedKeys::keyed(key, place(text, Some(key.source))),
+                (None, client) => DerivedKeys::of_client(client, place),
+            };
+        }
         let headers = ByKeptName::of(request);
         let session = match said {
             Some(_) => None,
             None => sources.session(&headers, request.request_id),
         };
         sources.derive_keys_from(session, headers, place)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn keys_shown(
+        &self,
+        spec: &AppliedSpec,
+        sources: &KeySources,
+        shown: &super::request::ShownHeaders<'a>,
+        said_none: bool,
+    ) -> (Option<(DerivedKey<'a>, &'a str)>, Option<&'a str>) {
+        let read = ShownRead(spec, Some(shown), ByKeptName::of(self.request));
+        let session = said_none
+            .then(|| sources.session(&read, self.request.request_id))
+            .flatten();
+        let client = session.is_none().then(|| sources.client(&read)).flatten();
+        (session, client)
     }
 
     /// The profile the request is placed by on a lent ring where no one binding answers for its

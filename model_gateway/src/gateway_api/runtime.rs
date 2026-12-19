@@ -1098,6 +1098,35 @@ struct SnapshotReconciler {
 }
 
 impl SnapshotReconciler {
+    async fn run(mut self, mut rx: watch::Receiver<u64>, shutdown: CancellationToken) {
+        let initial = self.snapshot.load_full();
+        if self.snapshot.version() > 0
+            || !initial.routes.listeners().is_empty()
+            || !initial.inference_pools.is_empty()
+        {
+            self.run_once().await;
+        }
+
+        loop {
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    self.run_once().await;
+                }
+                () = SnapshotReconciler::wait_for_retry(self.retry_at) => {
+                    debug!("retrying dynamic Gateway API listener reconcile");
+                    self.run_once().await;
+                }
+            }
+        }
+
+        self.listener_manager.shutdown_all().await;
+    }
+
     /// Republish scoped routes, transport policy and discovery targets only for a new snapshot
     /// `Arc`. Bind retries must neither split versions nor churn warm TLS pools.
     async fn run_once(&mut self) {
@@ -1169,8 +1198,8 @@ fn spawn_snapshot_reconciler(
     shutdown: CancellationToken,
     #[cfg(test)] on_targets_published: Option<TargetPublishObserver>,
 ) -> JoinHandle<()> {
-    let mut rx = snapshot.subscribe();
-    let mut reconciler = SnapshotReconciler {
+    let rx = snapshot.subscribe();
+    let reconciler = SnapshotReconciler {
         snapshot,
         scoped_publisher,
         last_published_state: initial_state,
@@ -1188,34 +1217,7 @@ fn spawn_snapshot_reconciler(
         clippy::disallowed_methods,
         reason = "GatewayApiRuntime owns this reconciler JoinHandle and drains listeners on shutdown"
     )]
-    tokio::spawn(async move {
-        let initial = reconciler.snapshot.load_full();
-        if reconciler.snapshot.version() > 0
-            || !initial.routes.listeners().is_empty()
-            || !initial.inference_pools.is_empty()
-        {
-            reconciler.run_once().await;
-        }
-
-        loop {
-            tokio::select! {
-                biased;
-                () = shutdown.cancelled() => break,
-                changed = rx.changed() => {
-                    if changed.is_err() {
-                        break;
-                    }
-                    reconciler.run_once().await;
-                }
-                () = SnapshotReconciler::wait_for_retry(reconciler.retry_at) => {
-                    debug!("retrying dynamic Gateway API listener reconcile");
-                    reconciler.run_once().await;
-                }
-            }
-        }
-
-        reconciler.listener_manager.shutdown_all().await;
-    })
+    tokio::spawn(reconciler.run(rx, shutdown))
 }
 
 fn compile_port_sni_table(

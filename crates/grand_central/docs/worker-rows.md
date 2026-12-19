@@ -208,7 +208,8 @@ The controller probes its workers while it leads.
 
 | Probes | What follows |
 |---|---|
-| `success_threshold` passed in a row | The row is ready. A failed row comes back the same way. |
+| One passed, for a pending row | The row is ready. |
+| `success_threshold` passed in a row | A taken-out or failed row comes back ready. |
 | `failure_threshold` failed in a row | A ready row is taken out. |
 | Three times as many more failed in a row | That row fails. |
 | Ten times `failure_threshold`, for a pending row that never became ready | The row fails. |
@@ -252,7 +253,7 @@ The controller probes its workers while it leads.
   A row it left unmoved or changed in place keeps its status.
   A worker on the host-local wire waits for its handshake.
 
-- A found row whose signal was lost is pending until its probes pass.
+- A found row whose signal was lost is pending until a probe passes.
   So is a row that a `RegisterWorker` call registered with its checks on: nobody dialed that worker.
 
 - A row that one gateway alone reaches is not probed either, whatever its policy says.

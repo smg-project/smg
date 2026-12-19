@@ -1026,7 +1026,9 @@ async fn mtls_hot_reload_rotates_client_ca_and_server_cert_under_auto_reload() {
         initial_digest,
     ));
 
-    let watch_handle = start_auto_reload(Arc::clone(&reloader)).expect("start TLS auto reload");
+    let watch_handle = Arc::clone(&reloader)
+        .start_watching()
+        .expect("start TLS auto reload");
     let (addr, server_handle) =
         spawn_mtls_test_server(rustls_config, validation, Some(TlsClientAuthMode::Required));
 

@@ -2,7 +2,10 @@ use std::{
     collections::HashMap,
     panic::{catch_unwind, AssertUnwindSafe},
     ptr,
-    sync::Barrier,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Barrier,
+    },
     thread,
     time::Instant,
 };
@@ -10,7 +13,10 @@ use std::{
 use smg_worker::{
     load::state::one_rank_load,
     registry::{Generation, WorkerRegistry},
-    test_support::{ready_worker, worker_with_model_aliases},
+    runtime::published_word,
+    test_support::{
+        count_worker_reads, ready_worker, without_runtime_state, worker_with_model_aliases,
+    },
     worker::{WorkerLoadResponse, WorkerType},
 };
 
@@ -21,8 +27,10 @@ use crate::{
     document::spec::{AppliedSpec, PolicySpec},
     engine::{
         decision_engine::Decided,
-        framework::admission::edges::tests::logged,
+        framework::{admission::edges::tests::logged, DRAW_FROM},
         in_process::task::tests::{asks, publish_reports, stock},
+        records::{decide, Live},
+        view::{Constraints, Phase, RequestFacts},
     },
     stages::registry::StageRegistry,
 };
@@ -149,8 +157,9 @@ fn first_of(cell: &ListCell) -> Option<&PoolMembers> {
     cell.0.get().map(|made| &made.members)
 }
 
-/// Allow two words for engine values and, in follower builds, two more for worker places.
-const CELL_WORDS: usize = if cfg!(feature = "follower") { 4 } else { 2 };
+/// Allow two words for engine values, one for the pre-built routing summary, and, in follower
+/// builds, two more for worker places.
+const CELL_WORDS: usize = if cfg!(feature = "follower") { 5 } else { 3 };
 
 fn take_images(engine: &InProcess, members: &PoolMembers) -> Vec<bool> {
     let records = members.records(engine.standing_spec(), engine.clock());
@@ -350,6 +359,7 @@ fn a_cell_of_many_values_falls_on_a_small_stack() {
         });
         cell = ListCell(
             OnceLock::from(made),
+            None,
             #[cfg(feature = "follower")]
             OnceLock::new(),
         );
@@ -598,7 +608,7 @@ fn a_cell_answers_a_workers_first_place_as_a_walk_does() {
             let twice = &list[count - 1];
             assert_eq!(cell.place_of(&list, twice), Some(0), "the first of two");
             assert_eq!(cell.place_of(&list, &outsider), None, "not of the list");
-            assert_eq!(cell.1.get().is_some(), count > WALKED, "{count} workers");
+            assert_eq!(cell.2.get().is_some(), count > WALKED, "{count} workers");
         }
     }
 }
@@ -631,6 +641,302 @@ fn places_made_of_another_list_answer_no_wrong_place() {
     assert!(fallen.upgrade().is_some(), "the cell's places hold it");
     drop(cell);
     assert!(fallen.upgrade().is_none(), "and fall with the cell");
+}
+
+#[test]
+fn published_list_summary_keeps_new_lock_free_and_cold_fill_takes_no_summary_lock() {
+    use std::{sync::mpsc, time::Duration};
+
+    let workers: Arc<[Arc<dyn Worker>]> = (0..4).map(regular).collect();
+    let runtimes: Vec<_> = workers
+        .iter()
+        .map(|w| w.runtime_state().expect("basic worker runtime"))
+        .collect();
+
+    // PublishedList::new stays lock-free even when every worker's routing_summaries mutex is held.
+    let summary = PoolRoutingSummary::from_workers(&workers).expect("summary from basic workers");
+    let guards: Vec<_> = runtimes
+        .iter()
+        .map(|rt| rt.lock_routing_summaries_for_test())
+        .collect();
+    let (tx, rx) = mpsc::channel();
+    let workers_for_thread = Arc::clone(&workers);
+    let summary_for_thread = Arc::clone(&summary);
+    let handle = thread::spawn(move || {
+        let engine = engine();
+        let plain = PublishedList::new(Arc::clone(&workers_for_thread));
+        assert!(plain.summary().is_none() && plain.lent().summary().is_none());
+        assert_eq!(size_of::<LentList<'_>>(), 4 * size_of::<usize>());
+
+        let with_sum = PublishedList::with_summary(
+            Arc::clone(&workers_for_thread),
+            Some(Arc::clone(&summary_for_thread)),
+        );
+        let facts = workers_for_thread.iter().map(stated).collect();
+        let stated_sum = PublishedList::stating_with_summary(
+            workers_for_thread,
+            facts,
+            Some(Arc::clone(&summary_for_thread)),
+        );
+        let lent_plain_sum = with_sum.lent();
+        let lent_stated_sum = stated_sum.lent();
+        assert!(Arc::ptr_eq(
+            lent_plain_sum
+                .summary()
+                .expect("with_summary lends summary"),
+            &summary_for_thread,
+        ));
+        assert!(Arc::ptr_eq(
+            lent_stated_sum
+                .summary()
+                .expect("stating_with_summary lends summary"),
+            &summary_for_thread,
+        ));
+        let members = engine.members_of(lent_stated_sum);
+        assert!(Arc::ptr_eq(members.workers(), stated_sum.workers()));
+        assert!(Arc::ptr_eq(
+            stated_sum.summary().expect("published list keeps summary"),
+            &summary_for_thread,
+        ));
+        tx.send(()).expect("send completion");
+    });
+    let completed = rx.recv_timeout(Duration::from_secs(2));
+    drop(guards);
+    handle.join().expect("cold fill thread panicked");
+    completed.expect("cold list fill must not acquire worker routing_summaries lock");
+    for rt in &runtimes {
+        assert_eq!(rt.live_routing_summary_count(), 1);
+        assert_eq!(rt.routing_summary_overflow_len(), 0);
+    }
+}
+
+#[test]
+fn repeated_spec_reloads_on_unchanged_list_reuse_one_summary_per_worker() {
+    let workers: Arc<[Arc<dyn Worker>]> = (0..4).map(regular).collect();
+    let runtimes: Vec<_> = workers
+        .iter()
+        .map(|w| w.runtime_state().expect("basic worker runtime"))
+        .collect();
+    let summary = PoolRoutingSummary::from_workers(&workers).expect("summary from basic workers");
+    let list = PublishedList::with_summary(Arc::clone(&workers), Some(Arc::clone(&summary)));
+    let engine = engine();
+
+    let first = engine.members_of(list.lent());
+    assert!(Arc::ptr_eq(first.workers(), list.workers()));
+    assert!(Arc::ptr_eq(
+        list.lent()
+            .summary()
+            .expect("first generation holds summary"),
+        &summary,
+    ));
+
+    // Apply 8 reloads (past the 4 inline RoutingSummaries slots) on the unchanged list.
+    for gen in 2..=9u64 {
+        let mut next = PolicySpec::preset("round_robin").expect("preset");
+        next.generation = gen;
+        let applied = AppliedSpec::validate(&next).expect("validates");
+        engine.apply(applied).expect("apply higher generation");
+        let lent = list.lent();
+        let members = engine.members_of(lent);
+        assert!(Arc::ptr_eq(members.workers(), list.workers()));
+        assert!(Arc::ptr_eq(
+            lent.summary()
+                .expect("reloaded generation reuses one summary"),
+            &summary,
+        ));
+    }
+
+    for rt in &runtimes {
+        assert_eq!(rt.live_routing_summary_count(), 1);
+        assert_eq!(rt.routing_summary_overflow_len(), 0);
+    }
+}
+
+/// `workers` each behind one count of the reads of its published state and of its load.
+fn counted(workers: &[Arc<dyn Worker>]) -> (Arc<AtomicUsize>, Vec<Arc<dyn Worker>>) {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let behind = |worker| count_worker_reads(Arc::clone(worker), Arc::clone(&reads));
+    let counted = workers.iter().map(behind).collect();
+    (reads, counted)
+}
+
+/// A worker of another model: a state it publishes moves the process's word and no summary of
+/// a list in these cases.
+fn of_another_pool() -> Arc<dyn Worker> {
+    ready_worker("http://another-pool:8000", "model-b")
+}
+
+/// The records of a list published with its summary answer whether the list stands by one read
+/// of the summary. No worker is asked: not at the first question, and not once another pool's
+/// publication has moved the process's word.
+#[test]
+fn a_list_published_with_a_summary_stands_with_no_worker_asked() {
+    let workers: Arc<[Arc<dyn Worker>]> = (0..64).map(regular).collect();
+    let summary = PoolRoutingSummary::from_workers(&workers);
+    let list = PublishedList::with_summary(Arc::clone(&workers), summary);
+    let engine = engine();
+    let members = engine.members_of(list.lent());
+    let records = members.records(engine.standing_spec(), engine.clock());
+    let (asked, counted) = counted(&workers);
+    let stands = || {
+        let word = published_word();
+        records.stands(&counted, word) && records.stood(word)
+    };
+
+    assert!(stands(), "every worker available");
+    assert_eq!(asked.load(Ordering::Relaxed), 0, "the first question");
+
+    let (another, before) = (of_another_pool(), published_word());
+    assert!(another.set_overloaded(true));
+    let moved = published_word();
+    assert!(moved > before, "the word moved");
+    assert!(records.stood(moved), "not yet asked under the moved word");
+    assert!(stands(), "a worker of another pool overloaded");
+    assert!(workers[63].set_overloaded(true));
+    assert!(
+        !records.stood(published_word()),
+        "`stood` reads the summary too"
+    );
+    assert!(!stands(), "a worker of the list overloaded");
+    assert!(workers[63].set_overloaded(false));
+    assert!(stands(), "the worker recovered");
+    assert_eq!(
+        asked.load(Ordering::Relaxed),
+        0,
+        "a question under a moved word"
+    );
+}
+
+/// The records of a list published with no summary keep their answer with the process's word,
+/// as they did: every worker is asked once a word.
+#[test]
+fn a_list_published_with_no_summary_asks_every_worker_once_a_word() {
+    let workers: Arc<[Arc<dyn Worker>]> = (0..64).map(regular).collect();
+    let list = PublishedList::new(Arc::clone(&workers));
+    let engine = engine();
+    let members = engine.members_of(list.lent());
+    let records = members.records(engine.standing_spec(), engine.clock());
+    let (asked, counted) = counted(&workers);
+
+    let word = published_word();
+    assert!(
+        !records.stood(word),
+        "no answer is kept before the first question"
+    );
+    assert!(records.stands(&counted, word), "every worker available");
+    assert_eq!(asked.load(Ordering::Relaxed), 64, "the first question");
+    assert!(records.stands(&counted, word) && records.stood(word));
+    assert_eq!(
+        asked.load(Ordering::Relaxed),
+        64,
+        "the answer kept under the word"
+    );
+
+    assert!(of_another_pool().set_overloaded(true));
+    let moved = published_word();
+    assert!(
+        !records.stood(moved),
+        "the kept answer is of the word before"
+    );
+    assert!(records.stands(&counted, moved), "every worker available");
+    assert_eq!(
+        asked.load(Ordering::Relaxed),
+        128,
+        "a question under a moved word"
+    );
+}
+
+/// A summary is in flight while a worker's attachment to it is pending. The list then answers
+/// no and keeps no answer: it stands under the same word once the attachment lands.
+#[test]
+fn a_summary_in_flight_answers_no_and_keeps_no_answer() {
+    use std::{sync::mpsc, time::Duration};
+
+    let workers: Arc<[Arc<dyn Worker>]> = (0..4).map(regular).collect();
+    let state = workers[0].runtime_state().expect("the worker's state");
+    let (held, holds) = mpsc::channel();
+    let (lands, landed) = mpsc::channel::<()>();
+    let holder = thread::spawn(move || {
+        let pending = state.lock_routing_summaries_for_test();
+        held.send(()).expect("the case waits");
+        // The lock falls by itself too: a case that waits for it fails, and does not hang.
+        let _ = landed.recv_timeout(Duration::from_secs(30));
+        drop(pending);
+    });
+    holds.recv().expect("the first worker's summaries are held");
+    let summary = PoolRoutingSummary::from_workers(&workers);
+    let list = PublishedList::with_summary(Arc::clone(&workers), summary);
+    let engine = engine();
+    let members = engine.members_of(list.lent());
+    let records = members.records(engine.standing_spec(), engine.clock());
+
+    let word = published_word();
+    assert!(!records.stands(&workers, word), "an attachment is pending");
+    assert!(!records.stood(word), "no answer is kept");
+    lands.send(()).expect("the holder waits");
+    holder.join().expect("the holder ended");
+    assert!(records.stands(&workers, word), "the attachment landed");
+}
+
+/// A list of a host's own type of worker keeps no state of a worker, so its records take no
+/// summary: published with one all the same, the list asks each object, as it did.
+#[test]
+fn a_list_of_a_hosts_own_workers_asks_them_though_published_with_a_summary() {
+    let inner: Vec<Arc<dyn Worker>> = (0..4).map(regular).collect();
+    let states: Vec<_> = inner
+        .iter()
+        .map(|worker| worker.runtime_state().expect("the worker's state"))
+        .collect();
+    let summary = PoolRoutingSummary::from_runtimes(&states);
+    assert!(summary.all_available(), "every state published available");
+    let workers: Arc<[Arc<dyn Worker>]> = inner.into_iter().map(without_runtime_state).collect();
+    let list = PublishedList::with_summary(Arc::clone(&workers), Some(summary));
+    let engine = engine();
+    let members = engine.members_of(list.lent());
+    let records = members.records(engine.standing_spec(), engine.clock());
+    let word = published_word();
+    assert!(
+        !records.stands(&workers, word),
+        "an object of the host's type publishes no state"
+    );
+    assert!(
+        !records.stood(word),
+        "nor does the answer kept under the word say so"
+    );
+}
+
+/// A pick of two over a list published with its summary draws its two rows and reads no worker
+/// object, from the floor every profile draws from and under it. Another pool's publication
+/// moves the process's word before each decision.
+#[test]
+fn draws_over_a_list_published_with_a_summary_read_no_worker_after_another_pool_publishes() {
+    let document = PolicySpec::preset("power_of_two").expect("a built-in preset");
+    let engine = InProcess::new(AppliedSpec::validate(&document).expect("the preset validates"));
+    let (spec, clock) = (engine.standing_spec(), engine.clock());
+    let another = of_another_pool();
+    for size in [64, DRAW_FROM - 1] {
+        let workers: Arc<[Arc<dyn Worker>]> = (0..size).map(regular).collect();
+        let summary = PoolRoutingSummary::from_workers(&workers);
+        let list = PublishedList::with_summary(Arc::clone(&workers), summary);
+        let records = engine.members_of(list.lent()).records(spec, clock);
+        let (read, counted) = counted(&workers);
+        for seed in 1..=4 {
+            assert!(another.set_overloaded(seed % 2 == 1));
+            let live = Live::at(spec.engine(), clock, Instant::now(), None, None);
+            let mut facts = RequestFacts {
+                model: MODEL,
+                phase: Phase::Single,
+                seed,
+                ..RequestFacts::default()
+            };
+            let cx = Constraints::default();
+            let decision = decide(spec.engine(), records, &counted, &live, &mut facts, &cx);
+            assert!(decision.trace().drew_first(), "{size} workers, seed {seed}");
+            assert_eq!(decision.pick().expect("a pick").targets.len(), 2);
+            let read = read.load(Ordering::Relaxed);
+            assert_eq!(read, 0, "{size} workers, seed {seed}: workers read");
+        }
+    }
 }
 
 fn cell_values(cell: &ListCell) -> usize {

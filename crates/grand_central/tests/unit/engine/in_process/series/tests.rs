@@ -141,6 +141,54 @@ fn a_page_gains_the_count_of_hosts_and_the_specs_two_families_with_no_admission_
     assert_eq!(appended(engine(false)), told);
 }
 
+/// A keeper's word dates the two gauges of a host's controller, and an engine no keeper
+/// told writes neither. The seconds with no session count from the keeper's start and
+/// from each session's end, and read 0 while a session stands. The list's age counts
+/// from its last write, and has no row ahead of the first.
+#[cfg(feature = "follower")]
+#[tokio::test(start_paused = true)]
+async fn a_keepers_word_dates_the_two_gauges_of_its_controller() {
+    let engine = engine(false);
+    let gauges = || {
+        let page = appended(engine);
+        let families = [
+            "smg_policy_without_controller_seconds",
+            "smg_policy_worker_list_age_seconds",
+        ];
+        families.map(|family| {
+            let row = page
+                .lines()
+                .find_map(|line| line.strip_prefix(family)?.strip_prefix(' '));
+            let typed = times(&page, &format!("# TYPE {family} gauge"));
+            assert_eq!(typed, usize::from(row.is_some()), "{page}");
+            row.map(|seconds| seconds.parse::<f64>().expect("a gauge's seconds"))
+        })
+    };
+    assert_eq!(gauges(), [None, None], "no keeper told the engine");
+
+    engine.link_keeper_started();
+    tokio::time::advance(Duration::from_secs(90)).await;
+    assert_eq!(gauges(), [Some(90.0), None], "from the keeper's start");
+
+    let session = engine.controller_session_started();
+    engine.list_written();
+    tokio::time::advance(Duration::from_secs(40)).await;
+    assert_eq!(gauges(), [Some(0.0), Some(40.0)], "a session stands");
+
+    engine.controller_session_ended(session);
+    tokio::time::advance(Duration::from_millis(1500)).await;
+    assert_eq!(gauges(), [Some(1.5), Some(41.5)], "from the session's end");
+
+    let older = engine.controller_session_started();
+    let newer = engine.controller_session_started();
+    engine.controller_session_ended(older);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(gauges()[0], Some(0.0), "the newer session stands");
+    engine.controller_session_ended(newer);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert_eq!(gauges()[0], Some(2.0), "from the newer session's end");
+}
+
 #[test]
 fn the_gauge_of_hosts_reads_the_count_stated_last() {
     let engine: &'static InProcess =
