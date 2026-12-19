@@ -286,12 +286,14 @@ fn one_switch(
 ///
 /// An object the word lays again took its standing object's status; the holder settles it with
 /// the table's behind each lay, under the replica's lead read by `fence` as the door reads it
-/// ([`Generations::lead`]): a replica that does not lead writes no row.
+/// ([`Generations::lead`]): a replica that does not lead writes no row. Behind that, it
+/// republishes the holder's worker lists with fresh cells ([`Objects::publish_again`]).
 fn states_on(holder: Arc<Objects<Members>>, fence: Option<Arc<Fence>>) -> Entered {
     Box::new(move |store: &MemoryStore| {
         let switch = store.with_snapshot(|world| world.spec().overload_switch());
         let leads = || lead_under(fence.as_deref()).is_some();
         holder.state_overload_switch(store, switch != OverloadSwitch::Off, &leads);
+        holder.publish_again();
     })
 }
 

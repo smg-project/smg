@@ -341,6 +341,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reconcile_tells_rank_zero_before_upper_ranks() {
+        let f = Fixture::new();
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(f.objects.registry()),
+            Arc::new(LoadReaders::Blind),
+            1,
+            false,
+            false,
+        ));
+        f.feed.set_loads_wanted(&monitor);
+        let engine = FIRST;
+        for rank in (0_u16..8).rev() {
+            let key = format!("{engine}@{rank}");
+            f.lay(WorkerFacts {
+                key,
+                engine: engine.to_owned(),
+                dp_rank: rank,
+                dp_size: 8,
+                ..facts(engine, WireModes::GRPC, true)
+            });
+        }
+        f.check(async {
+            let mut ids = Vec::with_capacity(8);
+            for rank in 0_u16..8 {
+                let url = format!("{engine}@{rank}");
+                ids.push(f.new_slot(&url, None).await);
+            }
+            for pair in ids.windows(2) {
+                assert!(
+                    pair[0] < pair[1],
+                    "expected ascending subscription ids by dp_rank, got {ids:?}"
+                );
+            }
+        })
+        .await
+        .expect("reconcile opens all 8 rank slots in dp_rank order");
+    }
+
+    #[tokio::test]
     async fn a_worker_replaced_in_place_is_told_again_for_its_new_object() {
         let f = Fixture::new();
         let row = f.lay(facts(FIRST, WireModes::GRPC, true));

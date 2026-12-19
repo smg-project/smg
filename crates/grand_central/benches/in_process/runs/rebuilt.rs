@@ -1,10 +1,13 @@
-//! A list keeps one entry per document that used it. Walking past old
-//! entries would slow each successive decision after an apply. All three
-//! modes use a fresh list and one caller keeps generations in order.
+//! Hosts must publish each worker list again with a fresh `ListCell` after
+//! `InProcess::apply` (as the gateway does via `WorkerRegistry::publish_again`),
+//! because reusing one cell appends an entry per document that stays allocated
+//! and walked past until republished. All three modes publish a fresh list per
+//! turn and one caller keeps generations in order.
 //!
 //! `list` measures publication and the first decision. `validate` adds the
-//! next generation's validation. `apply` installs it and reads the registry.
-//! Unchanged profiles keep their stages and receive no new worker joins.
+//! next generation's validation. `apply` installs it, reads the registry and
+//! publishes the list again before deciding. Unchanged profiles keep their
+//! stages and receive no new worker joins.
 
 use std::sync::{Arc, OnceLock};
 

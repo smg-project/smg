@@ -37,7 +37,7 @@ In the tables, "Unset" means that the field has no default and is read as absent
 | `priority` | map | See below | See below | How a request states its priority: a header, and the table of the header's values. |
 | `block_size` | integer | 1 or above | Unset: the host's own | The token block size used to hash prefixes until a worker publishes its own. |
 | `boundaries` | list of integers | Each 1 or above, ascending | `[]` | The token positions the hash index and the prefix-hash ring key on. |
-| `max_block_hashes` | integer | 1 to 8190 | `256` | How many prefix block hashes a request carries into the view. |
+| `max_block_hashes` | integer | 1 to 8190 | `4096` | How many prefix block hashes a request carries into the view. |
 | `max_report_age_ms` | integer | 1 to 3599999 | Unset: no limit | The age past which a load report counts as missing for the stages that read it. |
 | `labels` | list of strings | At most 64, unique; each `key` or `key=value` | `[]` | The worker labels a stage may read. |
 | `zones` | list of strings | At most 256, unique; each not empty | `[]` | The zones a stage may tell apart. |
@@ -145,7 +145,7 @@ Every scorer has a `weight` setting: a number above 0, `1` by default.
 | Scorer | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|---|
 | `least-load` | `kv_pressure_weight` | number | 0 or above | `0.15` | The weight of the penalty that grows as active KV usage nears full. |
-| `least-load` | `mean_prefill_tokens` | integer | 1 or above | `1024` | The token work assumed for a request whose count is unknown. |
+| `least-load` | `mean_prefill_tokens` | integer | 1 or above | `1024` | The token work assumed for a request of unknown size; `single` workers charge a quarter per reported running or unreported in-flight request when a peer reports. |
 | `least-load` | `default_throughput` | number | Above 0 | `2000` | The drain rate assumed where no worker reports one, in tokens a second. |
 | `prefix-affinity` | `threshold` | number | 0 to 1 | `0.3` | A match from the record of sent prefixes must cover more than this share of the request. |
 | `prefix-affinity` | `decay` | number | 0 or above | `0`: off | How much a holder's waiting backlog lowers its match. |

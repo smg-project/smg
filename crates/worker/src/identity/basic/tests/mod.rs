@@ -2164,3 +2164,90 @@ fn a_worker_and_its_metadata_print_no_api_key() {
         assert!(text.contains("api_key: None"), "{text}");
     }
 }
+
+#[test]
+fn basic_worker_card_provider_index_tracks_spec_and_overrides() {
+    use crate::worker::ProviderType;
+
+    let worker = BasicWorkerBuilder::new("http://proxy:8000")
+        .models(vec![
+            ModelCard::new("model-a")
+                .with_alias("model-a-alias")
+                .with_provider(ProviderType::OpenAI),
+            ModelCard::new("explicit-none"),
+        ])
+        .build();
+    let cloned = worker.clone();
+
+    assert_eq!(worker.single_spec_provider(), None);
+    assert_eq!(
+        worker.known_card_provider("model-a"),
+        Some(Some(ProviderType::OpenAI))
+    );
+    assert_eq!(
+        worker.known_card_provider("model-a-alias"),
+        Some(Some(ProviderType::OpenAI))
+    );
+    assert_eq!(worker.known_card_provider("explicit-none"), Some(None));
+    assert_eq!(worker.known_card_provider("unseen"), None);
+
+    // set_models updates the override index for both the worker and its clones:
+    // explicit new providers win, None does not downgrade spec, and omitted
+    // spec aliases still resolve from spec_providers.
+    worker.set_models(vec![
+        ModelCard::new("model-a").with_provider(ProviderType::Anthropic),
+        ModelCard::new("added").with_provider(ProviderType::Gemini),
+        ModelCard::new("explicit-none"),
+    ]);
+    assert_eq!(
+        cloned.known_card_provider("model-a"),
+        Some(Some(ProviderType::Anthropic))
+    );
+    assert_eq!(
+        cloned.known_card_provider("model-a-alias"),
+        Some(Some(ProviderType::OpenAI))
+    );
+    assert_eq!(
+        cloned.known_card_provider("added"),
+        Some(Some(ProviderType::Gemini))
+    );
+    assert_eq!(cloned.known_card_provider("explicit-none"), Some(None));
+
+    // Resetting while a conflicting override and an active-only card are present
+    // must clear both from the active index.
+    worker.set_models(vec![]);
+    assert_eq!(
+        cloned.known_card_provider("model-a"),
+        Some(Some(ProviderType::OpenAI))
+    );
+    assert_eq!(cloned.known_card_provider("added"), None);
+
+    // An active card with provider `None` must not downgrade a spec provider.
+    worker.set_models(vec![ModelCard::new("model-a")]);
+    assert_eq!(
+        worker.known_card_provider("model-a"),
+        Some(Some(ProviderType::OpenAI))
+    );
+
+    let uniform = BasicWorkerBuilder::new("http://proxy:8001")
+        .models(vec![
+            ModelCard::new("ant-1").with_provider(ProviderType::Anthropic),
+            ModelCard::new("ant-2").with_provider(ProviderType::Anthropic),
+        ])
+        .build();
+    assert_eq!(
+        uniform.single_spec_provider(),
+        Some(&ProviderType::Anthropic)
+    );
+
+    let mixed = BasicWorkerBuilder::new("http://proxy:8002")
+        .models(vec![
+            ModelCard::new("ant-1").with_provider(ProviderType::Anthropic),
+            ModelCard::new("oai-1").with_provider(ProviderType::OpenAI),
+        ])
+        .build();
+    assert_eq!(mixed.single_spec_provider(), None);
+
+    let wildcard = BasicWorkerBuilder::new("http://proxy:8003").build();
+    assert_eq!(wildcard.single_spec_provider(), None);
+}

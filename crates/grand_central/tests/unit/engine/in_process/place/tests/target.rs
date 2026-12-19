@@ -554,6 +554,41 @@ fn a_list_refused_at_the_count_is_answered_a_fault() {
     assert_eq!(engine.faults(), 1);
     assert_eq!(placed(&()), faulted, "a decision's fill");
     assert_eq!(engine.faults(), 2);
+
+    // Mixed-target bindings have no `every_single_target`, so `number_on` fills the list first.
+    let mixed_spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"headers":["x-tier"],
+          "routing_key":{"sources":[{"header":"x-smg-routing-key"},
+            {"header":"x-smg-target-worker","target":true}]}},
+        "profiles":{
+          "turns":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"},
+          "ring":{"filter":["healthy","not-overloaded","not-tried"],"score":["consistent-hash"],"pick":"best"}},
+        "bindings":[
+          {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},"profile":"turns"},
+          {"match":{"model":"*"},"profile":"ring"}]}"#;
+    let mixed_doc: PolicySpec = serde_json::from_str(mixed_spec).expect("valid mixed spec");
+    let mixed_engine = hosted(engine_of(&mixed_doc));
+    let placed_mixed = |headers: &dyn HeaderRead| {
+        let cell = ListCell::default();
+        let lent = LentList {
+            workers: &list,
+            cell: &cell,
+            facts: Some(&short),
+        };
+        let request = PlaceRequest {
+            headers,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(lent))
+        };
+        mixed_engine.place(&request).map(|placement| placement.id())
+    };
+    assert_eq!(
+        placed_mixed(&[("x-tier", "gold")]),
+        faulted,
+        "mixed gold fill"
+    );
+    assert_eq!(mixed_engine.faults(), 1);
+    assert_eq!(placed_mixed(&[(TARGET, "0")]), faulted, "mixed target fill");
+    assert_eq!(mixed_engine.faults(), 2);
 }
 
 /// A request whose header's text is no number, or whose number is past
