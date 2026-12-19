@@ -6,7 +6,7 @@
     "https://docs.anthropic.com/en/api/messages",
     "https://docs.anthropic.com/en/api/messages-count-tokens"
   ],
-  "note": "Request refusal cases drive ValidatedJson directly and assert its extractor rejection envelope (status, error.type, error.code, error.param). In the gateway, MessagesErrorEnvelopeLayer rewrites /v1/messages and /v1/messages/count_tokens error bodies into Anthropic's {\"type\":\"error\",\"error\":{\"type\",\"message\"},\"request_id\"} shape (omitting code and param from JSON), while the outer HTTP metrics layer exposes the extractor's rejection code in the x-smg-error-code header.",
+  "note": "Request refusal cases drive ValidatedJson directly and assert its extractor rejection envelope (status, error.type, error.code, error.param). In the gateway, MessagesErrorEnvelopeLayer rewrites /v1/messages and /v1/messages/count_tokens error bodies into Anthropic's {\"type\":\"error\",\"error\":{\"type\",\"message\"},\"request_id\"} shape (omitting code and param from JSON), while the outer HTTP metrics layer exposes the extractor's rejection code in the x-smg-error-code header. The extractor's accept and refuse outcomes can also differ from the gateway's: the /v1/messages handler applies validate_with_betas after the extractor, and a /v1/messages body the HTTP router streams reaches no extractor and is forwarded without body validation.",
   "departures": [
     {
       "id": "top_p_zero_refused",
@@ -27,7 +27,7 @@
       "documented": "In API version 2023-06-01, top_k is an integer of 0 or more (API version 2026-10-21 removes top_k; see https://docs.anthropic.com/en/api/versioning).",
       "kind": "by_design",
       "source": "https://docs.anthropic.com/en/api/messages",
-      "reason": "Tighter than the 2023-06-01 reference by design (see crates/protocols/src/messages_validation.rs): enforces 1..=i32::MAX (the positive bound shared with Chat and Responses, where signed top_k also accepts -1 as disabled, whereas Messages top_k is unsigned u32 so -1 is a type error) because engines interpret 0 inconsistently and wire protocols cannot distinguish 0 from an omitted field.",
+      "reason": "Tighter than the 2023-06-01 reference by design (see crates/protocols/src/messages_validation.rs): enforces 1..=i32::MAX (the positive bound shared with Chat and Responses, where signed top_k also accepts -1 as disabled, whereas Messages top_k is unsigned u32 so -1 is refused at deserialization with integer_below_min_value) because engines interpret 0 inconsistently and wire protocols cannot distinguish 0 from an omitted field.",
       "case_ids": [
         "request_top_k_zero_refused"
       ]
@@ -48,7 +48,7 @@
       "id": "unknown_fields_forwarded",
       "field": "*",
       "today": "Unknown top-level request fields are accepted and preserved in the passthrough map.",
-      "documented": "Only documented top-level request fields are accepted.",
+      "documented": "Only documented top-level request fields are accepted (POST /v1/messages/count_tokens documents no max_tokens; see https://docs.anthropic.com/en/api/messages-count-tokens).",
       "kind": "by_design",
       "source": "https://docs.anthropic.com/en/api/messages",
       "reason": "Accepted by design so callers can pass provider- and backend-specific extension fields through the gateway.",
@@ -316,6 +316,7 @@
         ],
         "tools": [
           {
+            "type": "custom",
             "name": "get weather",
             "input_schema": {
               "type": "object"
