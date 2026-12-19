@@ -608,8 +608,9 @@ impl Engine {
     /// lease's dispatch ([`Self::dispatched_held`]), by the same function
     /// and under the same test of a rank it does not know. One tally that
     /// counts every send whole is told in line, as that dispatch tells it.
+    /// `counted` runs once an admission's load limits took the send.
     #[cfg(feature = "in-process")]
-    pub(crate) fn sent(&self, sent: RankSend, present: impl Fn() -> bool) {
+    pub(crate) fn sent(&self, sent: RankSend, present: impl Fn() -> bool, counted: impl FnOnce()) {
         if self.sent_credits.is_empty() && !self.tells_load_limits() {
             return;
         }
@@ -622,6 +623,9 @@ impl Engine {
             first.sent(sent, present);
         } else {
             self.credit_sent(sent, present);
+            if self.tells_load_limits() {
+                counted();
+            }
         }
     }
 

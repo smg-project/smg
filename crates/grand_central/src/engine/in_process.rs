@@ -970,11 +970,10 @@ impl InProcess {
         let mut reads_in_flight = false;
         if self
             .word_caught(|| {
-                lease_events::sent_of_host(document.spec.engine(), sent);
+                // A send that a load limit took may owe a wake by its own recheck, as a pick may.
+                let owed = || self.wake_owed(&document);
+                lease_events::sent_of_host(document.spec.engine(), sent, owed);
                 reads_in_flight = self.reads_in_flight.load(Ordering::Acquire);
-                if reads_in_flight {
-                    self.wake_owed(&document);
-                }
             })
             .is_none()
         {

@@ -1240,6 +1240,28 @@ fn between(step: impl FnMut() + 'static) {
     BETWEEN.with(|between| *between.borrow_mut() = Some(Box::new(step)));
 }
 
+thread_local! {
+    /// What a case runs inside a worker's recheck, between its tally reads and its exchange.
+    static AT_THE_REJUDGE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+/// Runs that step once: `Since::rejudged_step` calls it ahead of an exchange that changes a mark.
+pub(super) fn run_the_rejudge_step() {
+    if let Some(step) = AT_THE_REJUDGE.with(RefCell::take) {
+        step();
+    }
+}
+
+/// Sets that step. Its seeds stand in another booking shard than the rechecking call's.
+pub(super) fn at_the_rejudge(step: impl FnOnce() + 'static) {
+    AT_THE_REJUDGE.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+}
+
+/// Sets the step of the next judgment by the test of the bound, for a case of another file.
+pub(super) fn at_the_crossing(step: impl FnMut() + 'static) {
+    interleaved::at_the_crossing(step);
+}
+
 #[test]
 fn a_send_that_lands_behind_its_members_leaving_counts_on_no_worker() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));

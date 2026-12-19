@@ -204,9 +204,9 @@ pub(crate) fn of_host<I: Issuing>(
 /// yet: what [`of_host`] says of a lease's dispatch. No session table and
 /// no stage is told: such a placement is made only under a document where
 /// a count alone takes a lease's word
-/// ([`Engine::owes_sends_alone`]).
-pub(crate) fn sent_of_host(sends: &Engine, sent: RankSend) {
-    sends.sent(sent, || true);
+/// ([`Engine::owes_sends_alone`]). `counted` is the engine's to run ([`Engine::sent`]).
+pub(crate) fn sent_of_host(sends: &Engine, sent: RankSend, counted: impl FnOnce()) {
+    sends.sent(sent, || true, counted);
 }
 
 /// The counts' part of an end, for a send that no lease states

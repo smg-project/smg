@@ -37,6 +37,12 @@ fn leaked(rules: Vec<LoadLimitRule>) -> (&'static Room, Instant) {
     (room, start)
 }
 
+/// Sets the step of the next judgment by the test of the bound. A step books or releases under
+/// a seed of another booking shard than the judging call's, which holds its own locked.
+pub(super) fn at_the_crossing(step: impl FnMut() + 'static) {
+    AT_THE_CROSSING.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+}
+
 #[test]
 fn a_send_of_another_size_than_its_pick_moves_the_tally_by_the_difference() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
@@ -140,6 +146,151 @@ fn a_restate_keeps_no_mark_that_a_clear_dropped_since_its_read() {
         0,
         "six requests of ten, under the mark of ten"
     );
+}
+
+#[test]
+fn a_pick_that_marks_its_worker_behind_a_release_judges_the_worker_again() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let requests = load_limit(&[(CostTerm::SentRequests, 1.0)], 2.0, Some(&tally));
+    let tokens = LoadLimitRule {
+        index: 1,
+        ..load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, Some(&tally))
+    };
+    let (room, _) = leaked(vec![requests, tokens]);
+    let named = (room.ids[0], 0);
+    let member = room.admitted.member_of(&room.load_limits, 0, named);
+    let member = member.expect("a load limit counts the worker");
+    assert!(member.load.live_worker.is_none(), "no rule reads live load");
+    assert!(room.pick(1, 0, Part::default()));
+    // The second rule's step runs between the first rule's tally read and the write of its mark.
+    // Seeds 1 and 2 stand in different booking shards: the pick holds seed 2's locked.
+    let release = move || room.admitted.unbook(Key::Seed(1), FIRST);
+    let at_the_first_rule =
+        move || AT_THE_CROSSING.with(|step| *step.borrow_mut() = Some(Box::new(release)));
+    AT_THE_CROSSING.with(|step| *step.borrow_mut() = Some(Box::new(at_the_first_rule)));
+    assert!(room.pick(2, 0, Part::default()));
+    assert_eq!(
+        member.load.on.read(),
+        (1, 0, 0),
+        "the release ran inside the pick"
+    );
+    assert_eq!(
+        member.load.over.load(SeqCst) & over_bit(0, 0),
+        0,
+        "one request of two, at the reopen mark of one"
+    );
+    assert!(room.load_limits.open(), "the worker has room");
+}
+
+/// One worker under a limit of three requests that reopens at 80 %, half reserved to the bands
+/// from -10 up: their mark is 3 (reopen 2.4), the others' 1.5. A second limit, never reached,
+/// gives a judgment its second step.
+fn reserving_half() -> &'static Room {
+    use crate::engine::framework::admission::BandTerms;
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let entry = BandTerms {
+        bands: (-10, -1),
+        reserved_share: 0.5,
+        ..BandTerms::default()
+    };
+    let hold = super::Hold {
+        entries: super::BandEntries::of([entry]),
+        ..super::COUNT_ONLY
+    };
+    let requests = LoadLimitRule {
+        reopen: 80,
+        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 3.0, Some(&tally))
+    };
+    let tokens = LoadLimitRule {
+        index: 1,
+        ..load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, Some(&tally))
+    };
+    let room = super::room_holding(hold, move |_| vec![requests, tokens], 1);
+    let room: &'static Room = Box::leak(Box::new(room));
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    room
+}
+
+#[test]
+fn a_recheck_that_marks_its_worker_behind_a_release_judges_the_worker_again() {
+    let room = reserving_half();
+    let named = (room.ids[0], 0);
+    let member = room.admitted.member_of(&room.load_limits, 0, named);
+    let member = member.expect("a load limit counts the worker");
+    assert!(member.load.live_worker.is_none(), "no rule reads live load");
+    let (whole, others) = (over_bit(0, 0), over_bit(0, 1));
+    assert!(room.pick(1, 0, Part::default()));
+    // The second pick marks the other bands. Behind its first rule's tally read a third pick
+    // adds its part and stops ahead of its judgment, so the second pick's recheck reads three.
+    // The first pick is released between that read and the recheck's exchange.
+    let at_the_second_rule = move || {
+        let third = room.admitted.member_of(&room.load_limits, 0, named);
+        third.expect("the member").load.on.add(Part::default(), 0);
+        super::at_the_rejudge(move || room.admitted.unbook(Key::Seed(1), FIRST));
+    };
+    at_the_crossing(move || at_the_crossing(at_the_second_rule));
+    assert!(room.pick(2, 0, Part::default()));
+    // The third pick goes on, and finds no new mark to judge again.
+    member.judged();
+    assert_eq!(
+        member.load.on.read(),
+        (2, 0, 0),
+        "the release ran inside the recheck"
+    );
+    assert_ne!(
+        member.load.over.load(SeqCst) & others,
+        0,
+        "two requests, over the other bands' 1.5"
+    );
+    assert_eq!(
+        member.load.over.load(SeqCst) & whole,
+        0,
+        "two requests of three, under the reopen mark of 2.4"
+    );
+    assert!(room.load_limits.open_at(0), "a reserved band has room");
+}
+
+#[test]
+fn a_recross_that_marks_its_worker_behind_a_release_judges_the_worker_again() {
+    let room = reserving_half();
+    let named = (room.ids[0], 0);
+    let member = room.admitted.member_of(&room.load_limits, 0, named);
+    let member = member.expect("a load limit counts the worker");
+    let (whole, others) = (over_bit(0, 0), over_bit(0, 1));
+    for seed in 1..=3 {
+        assert!(room.pick(seed, 0, Part::default()));
+    }
+    assert_eq!(
+        member.load.over.load(SeqCst) & (whole | others),
+        whole | others,
+        "three requests of three"
+    );
+    // The first pick's release clears the whole mark at two, and judges again by the test of
+    // the bound: two is over the other bands' 1.5. Inside that judgment a fourth pick lands
+    // ahead of the first rule's tally read and is released behind it.
+    let release = move || room.admitted.unbook(Key::Seed(4), FIRST);
+    at_the_crossing(move || {
+        assert!(room.pick(4, 0, Part::default()));
+        at_the_crossing(release);
+    });
+    room.admitted.unbook(Key::Seed(1), FIRST);
+    assert_eq!(
+        member.load.on.read(),
+        (2, 0, 0),
+        "the first and the fourth pick are gone"
+    );
+    assert_ne!(
+        member.load.over.load(SeqCst) & others,
+        0,
+        "two requests, over the other bands' 1.5"
+    );
+    assert_eq!(
+        member.load.over.load(SeqCst) & whole,
+        0,
+        "two requests of three, under the reopen mark of 2.4"
+    );
+    assert!(room.load_limits.open_at(0), "a reserved band has room");
 }
 
 #[test]

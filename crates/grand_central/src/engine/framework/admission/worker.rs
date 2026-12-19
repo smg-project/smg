@@ -550,18 +550,18 @@ impl Since {
     /// thresholds before reading the tally. Sequential consistency forces one to see
     /// the other's write.
     ///
-    /// On a live `sent.in_flight` member, newly published overload marks are
-    /// revalidated against current live load in [`Self::stabilize`]: `+free`
-    /// deltas from clearing CAS transitions are held until the follow-up
-    /// re-cross finishes so concurrent increments cannot observe transient free
-    /// capacity, newly set CAS marks are also revalidated, and the net bitmask
-    /// of cleared bits across iterations determines whether the latch opens and
-    /// owes a wake.
+    /// A mark this judgment publishes is revalidated against current load in
+    /// [`Self::stabilize`]: a release between the tally read and the publication
+    /// saw no mark to clear. There, `+free` deltas from clearing CAS transitions
+    /// are held until the follow-up re-cross finishes so concurrent increments
+    /// cannot observe transient free capacity, newly set CAS marks are also
+    /// revalidated, and the net bitmask of cleared bits across iterations
+    /// determines whether the latch opens and owes a wake.
     #[inline(always)]
     pub(super) fn judged(&self) -> bool {
         if self.load.on.past(&self.load.near) || self.load.in_flight_past_near() {
             let newly_set = self.crossed();
-            if newly_set != 0 && self.load.live_worker.is_some() {
+            if newly_set != 0 {
                 return self.stabilize(false);
             }
         }
@@ -657,14 +657,13 @@ impl Since {
 
     /// Reconciles overload marks on this member until both clearing CAS
     /// transitions (re-crossed before publishing `+free`) and newly added CAS
-    /// marks (revalidated on live `sent.in_flight` members) stabilize.
+    /// marks (revalidated) stabilize.
     #[cold]
     #[inline(never)]
     fn stabilize(&self, notify_resized: bool) -> bool {
         let mut pending = PendingFree::new(&self.load_limits, self.pool);
         let mut net_cleared = 0u64;
         let mut notify = notify_resized;
-        let live = self.load.live_worker.is_some();
         loop {
             let step = self.rejudged_step(notify, &mut pending);
             notify = false;
@@ -679,7 +678,7 @@ impl Since {
                 recrossed = self.crossed_with_pending(Some(&mut pending));
                 net_cleared &= !recrossed;
             }
-            if !live || (recrossed == 0 && step.added == 0) {
+            if recrossed == 0 && step.added == 0 {
                 break;
             }
         }
@@ -749,6 +748,8 @@ impl Since {
                     deferred: false,
                 };
             }
+            #[cfg(test)]
+            super::tests::run_the_rejudge_step();
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
                     let added = next & !was;
