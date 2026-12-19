@@ -530,8 +530,8 @@ async fn drain(mut rx: SseReceiver) -> usize {
     bytes
 }
 
-/// A loopback HTTP/2 peer with no service behind it, for the client to connect to. It
-/// serves until the bench drops it.
+/// A loopback HTTP/2 peer with no service behind it, for the client to connect to so the
+/// engine streams have an owner. It serves until the bench drops it.
 #[expect(
     clippy::disallowed_methods,
     reason = "the peer's task is aborted with the bench that owns it; nothing waits for it"

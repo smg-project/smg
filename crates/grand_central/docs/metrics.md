@@ -302,9 +302,10 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | — | `smg_policy_admission_preempted_total{admission,band,by_band}` | New with the engine: the placed requests that a request of a queue that says `can_preempt` put out. See [Admissions](#admissions). |
 | — | `smg_policy_sheds_total{reason,name}` | New with the engine: the refusals it answered, by reason and name. See [Refusals by reason and name](#refusals-by-reason-and-name). |
 | — | `smg_policy_placed_without_controller_total{reason}` | New with the engine, on a gateway under a controller: the requests the gateway placed by itself, by why. See [Requests a gateway placed by itself](#requests-a-gateway-placed-by-itself). |
+| — | `smg_policy_without_controller_seconds`, `smg_policy_worker_list_age_seconds` | New with a controller: how long the gateway has had none, and the age of its worker list. See [A gateway without its controller](#a-gateway-without-its-controller). |
 | — | `smg_policy_spec_generation`, `smg_policy_spec_apply_total{result}` | New with the engine: the spec the gateway's engine runs, and the specs it was handed. See [The spec's generation](#the-specs-generation). |
 | — | `smg_policy_hosts`, `smg_policy_hosts_wait_seconds` | New with the engine: the count of hosts that an admission's `share: auto` divides by, and the wait for a first count. See [The spec's generation](#the-specs-generation). |
-| — | `smg_router_controller_ask_duration_seconds{kind,outcome}` | New with a controller: the round trip of each ask a gateway sends it for a pair. See [The controller's round trip](#the-controllers-round-trip). |
+| — | `smg_router_controller_ask_duration_seconds{kind,outcome}` | New with a controller: the round trip of each ask a gateway sends it for a single request or a pair. See [The controller's round trip](#the-controllers-round-trip). |
 | — | — | Planned addition. An embedded writer is pending for `smg_policy_leases{kind,state}`. |
 | — | — | Planned renames of the standalone controller's `smg_grand_central_decide_busy_total` to `smg_policy_fallback_total{reason}` for fallback and of its `smg_grand_central_decide_budget_outlasted_total` to `smg_policy_deadline_misses_total` for decision deadlines. No code writes the new names yet. |
 | `smg_router_requests_total`, `smg_router_request_errors_total`, `smg_router_request_duration_seconds`, `smg_router_tokens_total`, `smg_router_ttft_seconds`, `smg_router_dispatch_wait_seconds`, `smg_router_dispatch_wait_after_body_seconds`, `smg_router_tpot_seconds`, `smg_http_responses_total`, `smg_http_request_duration_seconds`, `smg_http_inflight_request_age_count`, `smg_http_connections_active` | Same | Kept. Request and HTTP metrics. |
@@ -349,10 +350,10 @@ An untraced request has none, nor has a decode picked behind its prefill.
 
 ### The controller's round trip
 
-`smg_router_controller_ask_duration_seconds` records one sample per frame the gateway queues for a pair or its later decode.
+`smg_router_controller_ask_duration_seconds` records one sample per frame the gateway queues for a single request, a pair or a pair's later decode.
 It measures from the start of the ask until the answer arrives or the wait ends.
 
-- `kind` is `pair` for a pair's ask and `decode` for its decode asked again after the prefill.
+- `kind` is `single` for a single request's ask, `pair` for a pair's ask and `decode` for its decode asked again after the prefill.
 - `outcome` is `answered` when the gateway reads a decision or `Busy` within the wait.
   It is `unanswered` if the wait expires, the gateway cancels it, the session ends or the gateway cannot read the reply.
 - If a ticket keeps the first ask alive, the first wait records `unanswered`.
@@ -366,6 +367,38 @@ The gateway normally waits 5 ms.
 An ask with a controller ticket can wait longer if the ticket has more time left.
 Without those longer waits, an `answered` p99 near 5 ms means the controller is close to missing the deadline.
 The [host placement counter](#requests-a-gateway-placed-by-itself) counts each locally placed attempt once, when the gateway first hands it to the transport.
+
+### A gateway without its controller
+
+A gateway under a controller writes two gauges of its link to that controller.
+Its engine writes them as text at each scrape, and a gateway under no controller writes neither.
+
+- `smg_policy_without_controller_seconds` is how long the gateway has had no session with a controller.
+  It reads 0 while a session stands.
+
+- Before the first session it counts from the gateway's start.
+  Behind a session's end it counts from that end.
+
+- A session is the gateway's open link to its controller, and the gateway pings it every 5 seconds.
+  A ping that goes 5 seconds with no answer ends the session, so the gauge leaves 0 within 10 seconds of a controller going silent.
+
+- A controller that holds its session and answers no ask leaves the gauge at 0.
+  `smg_policy_placed_without_controller_total{reason="late"}` counts the requests the gateway then places by itself.
+
+- `smg_policy_worker_list_age_seconds` is how long ago the gateway last wrote the worker list it follows.
+  A write is a whole list its controller sent, or one change to it.
+
+- The gauge is absent until the gateway has written a first list.
+
+- A controller tells a change and no heartbeat.
+  So on a fleet that stands still the age grows while the session stands.
+
+- While the gateway has no session, nothing writes its list: no change of its workers or of their statuses reaches it.
+  The first gauge then says for how long, and the second how old the list's last write is.
+  [The controller does not answer](what-breaks-when-a-part-fails.md#the-controller-does-not-answer) says how such a gateway decides.
+
+- No request reads or writes either gauge.
+  The link's keeper tells the engine at a session's start and end, and at each write of the list.
 
 ### The match ratio
 

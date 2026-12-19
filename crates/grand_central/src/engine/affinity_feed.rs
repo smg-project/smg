@@ -2,7 +2,7 @@
 //! named in its place. A pass walks named rows with a forward cursor; a read of one row alone
 //! searches them.
 //!
-//! The types are the view's ([`super::view`]); this module writes three of their methods:
+//! The types read here are the view's ([`super::view`]); this module writes three of their methods:
 //! [`AffinityRows::walk`], [`RequestFacts::feed`] and [`RequestFacts::affinity_at`].
 
 use super::view::{AffinityFacts, AffinityHolder, AffinityRows, RequestFacts};
