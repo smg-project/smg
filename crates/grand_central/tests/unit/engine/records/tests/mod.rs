@@ -33,6 +33,7 @@ mod conversion;
 mod counted;
 mod draw_reads;
 mod draws;
+mod held_to_places;
 mod kinds;
 mod retries;
 mod standing_rows;
