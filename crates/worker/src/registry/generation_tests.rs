@@ -1539,11 +1539,14 @@ impl Generation for FleetWithAliases {
         }
     }
 
-    fn of_fleet(members: Arc<[Arc<dyn Worker>]>, aliases: &[PublishedModelAlias]) -> Self {
-        Self {
-            members,
-            aliases: aliases.to_vec(),
-        }
+    fn of_fleet(
+        members: &Arc<[Arc<dyn Worker>]>,
+        aliases: impl FnOnce() -> Vec<PublishedModelAlias>,
+    ) -> Option<Self> {
+        Some(Self {
+            members: Arc::clone(members),
+            aliases: aliases(),
+        })
     }
 
     fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
@@ -1552,10 +1555,13 @@ impl Generation for FleetWithAliases {
 }
 
 /// Fleet publications receive active aliases with their self-hosted ownership,
-/// deferring promotions and vacant alias activations inside a batch until drop.
+/// deferring promotions and vacant alias activations inside a batch until publication.
 #[test]
 fn fleet_publication_carries_alias_self_hosted_ownership_and_respects_batches() {
     let registry = WorkerRegistry::<FleetWithAliases>::new();
+    let anchor_id = registry
+        .register(ready_worker("http://anchor:8000", "other"))
+        .expect("anchor");
     let ext: Arc<dyn Worker> = Arc::new(
         crate::test_support::BasicWorkerBuilder::new("https://api.example.com")
             .runtime_type(RuntimeType::External)
@@ -1577,6 +1583,7 @@ fn fleet_publication_carries_alias_self_hosted_ownership_and_respects_batches() 
             .model(ModelCard::new("m").with_alias("x"))
             .build(),
     );
+    let builds_before = registry.fleet_builds();
     let kept_id = registry.batch_membership(3, || {
         let transient: Arc<dyn Worker> = Arc::new(
             crate::test_support::BasicWorkerBuilder::new("http://local-1:8000")
@@ -1586,9 +1593,10 @@ fn fleet_publication_carries_alias_self_hosted_ownership_and_respects_batches() 
         let transient_id = registry.register(transient).expect("transient");
         let kept_id = registry.register(Arc::clone(&kept_local)).expect("kept");
         registry.remove(&transient_id).expect("remove transient");
-        assert!(!registry.global_generation().aliases[0].self_hosted);
+        assert_eq!(registry.fleet_builds(), builds_before);
         kept_id
     });
+    assert_eq!(registry.fleet_builds(), builds_before + 1);
     assert_eq!(
         registry.global_generation().aliases,
         vec![PublishedModelAlias {
@@ -1611,10 +1619,36 @@ fn fleet_publication_carries_alias_self_hosted_ownership_and_respects_batches() 
         }]
     );
 
+    // Mid-batch replacement publishes while `batch` is still active and must include held promotions.
+    let builds_before = registry.fleet_builds();
+    let mid_batch_local_id = registry.batch_membership(2, || {
+        let local: Arc<dyn Worker> = Arc::new(
+            crate::test_support::BasicWorkerBuilder::new("http://local-mid:8000")
+                .model(ModelCard::new("m").with_alias("x"))
+                .build(),
+        );
+        let id = registry.register(local).expect("mid-batch local");
+        assert_eq!(registry.fleet_builds(), builds_before);
+        assert!(registry.replace(&anchor_id, ready_worker("http://anchor:8000", "other")));
+        assert_eq!(registry.fleet_builds(), builds_before + 1);
+        assert_eq!(
+            registry.global_generation().aliases,
+            vec![PublishedModelAlias {
+                alias: "x".to_string(),
+                canonical_id: Arc::from("m"),
+                self_hosted: true,
+            }]
+        );
+        id
+    });
+    registry
+        .remove(&mid_batch_local_id)
+        .expect("remove mid-batch local");
     registry.remove(&ext_id).expect("remove external");
     assert!(registry.global_generation().aliases.is_empty());
 
     // Vacant aliases held during a batch stay hidden until the batch publishes.
+    let builds_before = registry.fleet_builds();
     let vacant_id = registry.batch_membership(2, || {
         let local: Arc<dyn Worker> = Arc::new(
             crate::test_support::BasicWorkerBuilder::new("http://local-3:8000")
@@ -1622,9 +1656,10 @@ fn fleet_publication_carries_alias_self_hosted_ownership_and_respects_batches() 
                 .build(),
         );
         let id = registry.register(local).expect("local");
-        assert!(registry.global_generation().aliases.is_empty());
+        assert_eq!(registry.fleet_builds(), builds_before);
         id
     });
+    assert_eq!(registry.fleet_builds(), builds_before + 1);
     assert_eq!(
         registry.global_generation().aliases,
         vec![PublishedModelAlias {
@@ -1635,4 +1670,150 @@ fn fleet_publication_carries_alias_self_hosted_ownership_and_respects_batches() 
     );
     registry.remove(&vacant_id).expect("remove local");
     assert!(registry.global_generation().aliases.is_empty());
+
+    // Mid-batch replacement must also publish held vacant aliases while `batch` is still active.
+    let builds_before = registry.fleet_builds();
+    let mid_batch_vacant_id = registry.batch_membership(2, || {
+        let local: Arc<dyn Worker> = Arc::new(
+            crate::test_support::BasicWorkerBuilder::new("http://local-4:8000")
+                .model(ModelCard::new("n").with_alias("y"))
+                .build(),
+        );
+        let id = registry.register(local).expect("mid-batch vacant");
+        assert_eq!(registry.fleet_builds(), builds_before);
+        assert!(registry.replace(&anchor_id, ready_worker("http://anchor:8000", "other")));
+        assert_eq!(registry.fleet_builds(), builds_before + 1);
+        assert_eq!(
+            registry.global_generation().aliases,
+            vec![PublishedModelAlias {
+                alias: "y".to_string(),
+                canonical_id: Arc::from("n"),
+                self_hosted: true,
+            }]
+        );
+        id
+    });
+    registry
+        .remove(&mid_batch_vacant_id)
+        .expect("remove mid-batch vacant");
+    assert!(registry.global_generation().aliases.is_empty());
+}
+
+#[test]
+fn publish_again_preserves_fleet_aliases_without_bypassing_again_overrides() {
+    let aliased_worker = || -> Arc<dyn Worker> {
+        Arc::new(
+            crate::test_support::BasicWorkerBuilder::new("https://api.example.com")
+                .runtime_type(RuntimeType::External)
+                .model(ModelCard::new("m").with_alias("x"))
+                .build(),
+        )
+    };
+    let expected = vec![PublishedModelAlias {
+        alias: "x".to_string(),
+        canonical_id: Arc::from("m"),
+        self_hosted: false,
+    }];
+
+    // Default `again_fleet` delegates to `of_fleet`, preserving aliases across `publish_again`.
+    let registry = WorkerRegistry::<FleetWithAliases>::new();
+    registry.register(aliased_worker()).expect("external");
+    let before = registry.global_generation();
+    assert_eq!(before.aliases, expected);
+
+    registry.publish_again();
+    let after = registry.global_generation();
+    assert!(!Arc::ptr_eq(&before, &after));
+    assert_eq!(after.aliases, expected);
+
+    // Generations that override `again` without `of_fleet` keep `again` and skip alias collection.
+    #[derive(Debug)]
+    struct AgainOnly {
+        members: Arc<[Arc<dyn Worker>]>,
+        shared: Arc<()>,
+    }
+
+    impl Generation for AgainOnly {
+        fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+            Self {
+                members,
+                shared: Arc::new(()),
+            }
+        }
+
+        fn again(&self) -> Self {
+            Self {
+                members: Arc::clone(&self.members),
+                shared: Arc::clone(&self.shared),
+            }
+        }
+
+        fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+            &self.members
+        }
+    }
+
+    let again_only = WorkerRegistry::<AgainOnly>::new();
+    again_only.register(aliased_worker()).expect("external");
+    let g1 = again_only.global_generation();
+    assert!(AgainOnly::of_fleet(g1.members(), || {
+        panic!("default of_fleet must not collect aliases")
+    })
+    .is_none());
+    assert!(g1
+        .again_fleet(|| panic!("default again_fleet must not collect aliases"))
+        .is_none());
+    again_only.publish_again();
+    let g2 = again_only.global_generation();
+    assert!(!Arc::ptr_eq(&g1, &g2) && Arc::ptr_eq(&g1.shared, &g2.shared));
+
+    // Overriding `again_fleet` preserves fleet state without re-collecting aliases.
+    #[derive(Debug)]
+    struct CustomFleetAgain {
+        members: Arc<[Arc<dyn Worker>]>,
+        aliases: Vec<PublishedModelAlias>,
+        shared: Arc<()>,
+    }
+
+    impl Generation for CustomFleetAgain {
+        fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+            Self {
+                members,
+                aliases: Vec::new(),
+                shared: Arc::new(()),
+            }
+        }
+
+        fn of_fleet(
+            members: &Arc<[Arc<dyn Worker>]>,
+            aliases: impl FnOnce() -> Vec<PublishedModelAlias>,
+        ) -> Option<Self> {
+            Some(Self {
+                members: Arc::clone(members),
+                aliases: aliases(),
+                shared: Arc::new(()),
+            })
+        }
+
+        fn again_fleet(&self, _aliases: impl FnOnce() -> Vec<PublishedModelAlias>) -> Option<Self> {
+            Some(Self {
+                members: Arc::clone(&self.members),
+                aliases: self.aliases.clone(),
+                shared: Arc::clone(&self.shared),
+            })
+        }
+
+        fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+            &self.members
+        }
+    }
+
+    let custom = WorkerRegistry::<CustomFleetAgain>::new();
+    custom.register(aliased_worker()).expect("external");
+    let c1 = custom.global_generation();
+    assert_eq!(c1.aliases, expected);
+    custom.publish_again();
+    let c2 = custom.global_generation();
+    assert!(!Arc::ptr_eq(&c1, &c2) && Arc::ptr_eq(&c1.shared, &c2.shared));
+    assert_eq!(c2.aliases, expected);
 }

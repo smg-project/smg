@@ -172,21 +172,26 @@ pub struct WorkerDescriptor {
 /// must take no registry lock and call nothing of the registry.
 pub trait Generation: std::fmt::Debug + Send + Sync + 'static {
     /// Build a per-model value under its model index guard (and the fleet value
-    /// when [`Self::of_fleet`] is not overridden).
+    /// when [`Self::of_fleet`] returns `None`).
     /// Only the worker crate's routing projection reads members here.
     /// Take no lock and call nothing of the registry.
     fn of(members: Arc<[Arc<dyn Worker>]>) -> Self;
 
     /// Build the fleet's value for [`WorkerRegistry::global_generation`]
     /// with the registry's active aliases and their self-hosted ownership.
+    /// Return `None` (the default) when the fleet value needs no aliases;
+    /// publication then skips collecting them and falls back to [`Self::of`].
     /// Runs under the fleet publication guard: take no lock and call nothing
     /// of the registry.
-    fn of_fleet(members: Arc<[Arc<dyn Worker>]>, aliases: &[PublishedModelAlias]) -> Self
+    fn of_fleet(
+        members: &Arc<[Arc<dyn Worker>]>,
+        aliases: impl FnOnce() -> Vec<PublishedModelAlias>,
+    ) -> Option<Self>
     where
         Self: Sized,
     {
-        let _ = aliases;
-        Self::of(members)
+        let _ = (members, aliases);
+        None
     }
 
     /// Build a replacement for [`WorkerRegistry::publish_again`] over unchanged members and cards.
@@ -200,6 +205,19 @@ pub trait Generation: std::fmt::Debug + Send + Sync + 'static {
         Self: Sized,
     {
         Self::of(Arc::clone(self.members()))
+    }
+
+    /// Build a fleet replacement for [`WorkerRegistry::publish_again`] over
+    /// unchanged members and cards. Return `None` to fall back to [`Self::again`].
+    ///
+    /// The default calls [`Self::of_fleet`], so generations that do not override
+    /// `of_fleet` keep [`Self::again`] without collecting aliases, while those
+    /// that do preserve their alias projection across `publish_again`.
+    fn again_fleet(&self, aliases: impl FnOnce() -> Vec<PublishedModelAlias>) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        Self::of_fleet(self.members(), aliases)
     }
 
     /// The generation's members, as [`Self::of`] took them.
@@ -3330,8 +3348,13 @@ impl<G: Generation> WorkerRegistry<G> {
         if update.changed || update.cards_changed {
             return self.publish_global(update);
         }
-        let next = Arc::new(self.global_routing_snapshot.load().again());
-        let previous = self.global_routing_snapshot.swap(next);
+        let next = {
+            let current = self.global_routing_snapshot.load();
+            current
+                .again_fleet(|| self.active_aliases(&update))
+                .unwrap_or_else(|| current.again())
+        };
+        let previous = self.global_routing_snapshot.swap(Arc::new(next));
         #[cfg(any(test, feature = "test-util"))]
         {
             update.builds += 1;
@@ -3349,13 +3372,14 @@ impl<G: Generation> WorkerRegistry<G> {
         } else {
             Arc::clone(self.global_routing_snapshot.load().members())
         };
-        let aliases = self.active_aliases(&update);
         update.shown = models_shown_by(&members);
         let models = update.shown.len();
         self.fleet_models.fetch_max(models, Ordering::Relaxed);
-        let previous = self
-            .global_routing_snapshot
-            .swap(Arc::new(G::of_fleet(members, &aliases)));
+        let next = match G::of_fleet(&members, || self.active_aliases(&update)) {
+            Some(generation) => generation,
+            None => G::of(members),
+        };
+        let previous = self.global_routing_snapshot.swap(Arc::new(next));
         self.fleet_models.store(models, Ordering::Relaxed);
         self.flush_held_aliases(&mut update);
         self.unpublished_body_edit.store(false, Ordering::SeqCst);
