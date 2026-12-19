@@ -24,6 +24,8 @@ pub mod port;
 #[cfg(feature = "runtime")]
 mod roster;
 #[cfg(feature = "runtime")]
+mod slots;
+#[cfg(feature = "runtime")]
 pub mod stats;
 #[cfg(feature = "runtime")]
 mod subscription;
