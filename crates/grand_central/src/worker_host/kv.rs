@@ -132,7 +132,8 @@ impl Rows {
 }
 
 /// The marks one [`KvAdapter::leave`] made, forgotten by key at drop, where the call ends or
-/// unwinds. Every waiting opening is then woken to read its own row's mark again.
+/// unwinds. No mark is written over, so the entry at each key is the one this call wrote. Every
+/// waiting opening is then woken to read its own row's mark again.
 struct Marks<'a> {
     adapter: &'a KvAdapter,
     rows: &'a [WorkerId],
@@ -678,8 +679,9 @@ impl KvAdapter {
                     }
                 }
                 // The rows the stream reaches no longer leave first, in a call that counts nothing,
-                // by this one read of the holder's answer. `leave` publishes the ownership change
-                // and the leaving marks together, so departing ranks are never briefly writable.
+                // by this one read of the holder's answer. Where rows leave, `leave` publishes the
+                // ownership change and the leaving marks together, so departing ranks are never
+                // briefly writable.
                 if releases {
                     let released = Self::unreached(rows, row, &reached.unwrap_or_default());
                     if !released.is_empty() {
@@ -762,8 +764,8 @@ impl KvAdapter {
     }
 
     /// The last events subscription of `model` ended: its engine's word and the tables' size go,
-    /// so a returning model names its size anew, in one hold of the lock a learning holds. A
-    /// learning beside it writes ahead of both or behind both, and behind only where its feed
+    /// so a returning model names its size anew. Both go in one hold of the lock a learning holds:
+    /// a learning beside it writes ahead of both or behind both, and behind only where its feed
     /// still stands ([`Self::learn`]).
     fn model_left(&self, model: &str) {
         let mut sizes = self.sizes.lock();
