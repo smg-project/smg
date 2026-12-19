@@ -862,7 +862,7 @@ impl AffinityHolder {
 }
 
 /// One candidate row: a worker, or one DP rank of a data-parallel worker:
-/// what every decision reads. Its fields take 107 bytes, and the row is
+/// what every decision reads. Its fields take 111 bytes, and the row is
 /// aligned to a 64-byte cache line: 128 bytes in memory, every row on a
 /// line's start.
 ///
@@ -936,6 +936,8 @@ pub struct Candidate {
     /// dispatch a row has folded leaves with the newest of its fold.
     /// In-process only; the wire carries the row's age.
     pub load_sampled_at_micros: u64,
+    /// Position in the worker snapshot borrowed by this decision.
+    pub(crate) decode_slot: Option<std::num::NonZeroU32>,
     /// The session key of the request is pinned to this worker. A host
     /// writes it into a row it copies for the decision.
     pub session_hit: bool,
@@ -1010,6 +1012,11 @@ pub struct Candidate {
 }
 
 impl Candidate {
+    /// A reporting decode worker needs a verified KV measurement.
+    pub(crate) fn decode_comparable(&self) -> bool {
+        self.role != Role::Decode || self.decode_slot.is_some()
+    }
+
     /// A record of a worker that can be sent to, for a caller that makes
     /// records by hand: its status is ready and no other health bit is set,
     /// both admission bits are open, and it is an engine of its own
@@ -1244,6 +1251,17 @@ impl SessionCountedUnder {
             self.name(&side(Phase::Decode), decode),
         ]
     }
+}
+
+/// The worker page type fixes the stride at the borrow site.
+pub(crate) const DECODE_PAGE: usize = 256;
+
+/// Worker-owned pages borrowed once for the decision. The slot on each
+/// candidate is already joined to its report, including after narrowing.
+#[derive(Debug)]
+pub(crate) struct DecodeKv<'a> {
+    pub pages: &'a [std::sync::Arc<[u32; DECODE_PAGE]>],
+    pub covered: bool,
 }
 
 /// One request as a decision sees it. Borrowed from the host for the
@@ -1509,6 +1527,8 @@ pub struct RequestFacts<'a> {
     /// prompt. A count of blocks, since it fills the two bytes the facts
     /// had spare: a count of tokens would grow them. No frame carries it.
     pub(crate) held_blocks: u16,
+    /// Worker-owned measurements for the decode side of a PD placement.
+    pub(crate) decode_kv: Option<&'a DecodeKv<'a>>,
 }
 
 /// The multiplier that spreads a session's model and phase over its key.
