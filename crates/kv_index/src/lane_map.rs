@@ -101,7 +101,6 @@ impl ChainBlockMap {
         keyed::finalize(key ^ self.key_xor)
     }
 
-    /// The key that [`Self::mixed`] takes to `mixed`.
     #[inline]
     fn key(&self, mixed: u64) -> u64 {
         keyed::unfinalize(mixed) ^ self.key_xor
@@ -123,8 +122,6 @@ impl ChainBlockMap {
         self.probe_mixed(self.mixed(key))
     }
 
-    /// [`Self::probe`] given the mixed key, which an insert keeps for the slot it fills and
-    /// that slot's tag.
     #[inline]
     fn probe_mixed(&self, mixed: u64) -> Result<usize, usize> {
         let mask = self.mask();
@@ -347,7 +344,7 @@ impl ChainBlockMap {
         }
     }
 
-    /// Every entry, in table order. Each key comes back through the inverse of the mix.
+    /// Every entry, in table order.
     pub fn iter(&self) -> impl Iterator<Item = (SequenceHash, BlockRef)> + '_ {
         self.slots
             .iter()
@@ -363,7 +360,6 @@ impl ChainBlockMap {
             })
     }
 
-    /// Every entry's place, in table order, without its key.
     pub(crate) fn places(&self) -> impl Iterator<Item = BlockRef> + '_ {
         self.slots
             .iter()
