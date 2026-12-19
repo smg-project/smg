@@ -488,6 +488,9 @@ class InProcess(unittest.TestCase):
         # With no `--prepared`, a run of 2 decisions prepares its own 258 turns: 16.
         for name in ("cache_aware", "cache_aware_held", "pair_cache_aware_conversations"):
             for switches, length, built in [
+                # The bench reads switches in order, so each order catches its own slip:
+                # `--decisions` first, a raise to the prepared count where `--prepared` is read;
+                # `--prepared` first, a check made there against the default 1,000,000.
                 ("--decisions 2 --prepared 60", 2, 19),
                 ("--prepared 60 --decisions 2", 2, 19),
                 ("--decisions 60 --prepared 60", 60, 19),
