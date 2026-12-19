@@ -684,7 +684,7 @@ async fn eval_not_under_on_bed(
         }
     }
     let fill = |text: &str| script::fill(text, None, bed);
-    let expect_findings = expect::check(&neighbor.cell.expect, &seen, &fill);
+    let expect_findings = expect::check(&neighbor.cell, &seen, &fill);
     write_findings(dir, &expect_findings)?;
     let mut findings = Vec::new();
     let dir_path = dir.display();
@@ -733,7 +733,7 @@ async fn run_on_bed(
         Ok(()) => {
             write_seen(dir, &seen)?;
             let fill = |text: &str| script::fill(text, None, bed);
-            let mut findings = expect::check(&cell.cell.expect, &seen, &fill);
+            let mut findings = expect::check(&cell.cell, &seen, &fill);
             findings.extend(check_invariants_and_trace(cell, &mut seen, bed, dir, client).await?);
             Ok(findings)
         }

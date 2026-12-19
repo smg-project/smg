@@ -52,7 +52,7 @@ pub(crate) struct Row {
 }
 
 impl Bound {
-    /// Both `v < 0.0` and `v > 1.0` are false for NaN.
+    /// NaN fails every comparison, so a `v < 0.0 || v > 1.0` rejection would let it through.
     fn holds(self, value: Knob) -> bool {
         match (self, value) {
             (Bound::UnitFraction, Knob::Float(v)) => v.is_finite() && (0.0..=1.0).contains(&v),

@@ -611,11 +611,12 @@ fn vllm_pixel_dtype<'a>(
     Err(anyhow::Error::new(FloatsForDeviceNormalization))
 }
 
-/// With `mm_device_do_normalize`, every pixel request from a float processor risks double
-/// normalization. The in-process pipeline rejects this pairing at startup.
-/// A byte processor must normalize before padding a batch of mixed-size Pixtral images.
-/// With device normalization, both pipelines reject that batch as a request error
-/// (`assembly_error_response` on the router and `WorkerMediaError::Invalid` on the worker).
+/// Refuses normalized floats for a worker with `mm_device_do_normalize`, which takes raw pixel
+/// bytes and would normalize them again. On the router every pixel request from a float
+/// processor meets this (the in-process pipeline rejects that pairing at startup). A byte
+/// processor meets it on a batch of mixed-size Pixtral images, which it must normalize before
+/// padding. Both pipelines answer it as a request error (`assembly_error_response` on the
+/// router, `WorkerMediaError::Invalid` on the worker).
 #[derive(Debug)]
 pub(crate) struct FloatsForDeviceNormalization;
 

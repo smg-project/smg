@@ -16,8 +16,8 @@ const EVENT_KEPT: usize = 64 * 1024;
 const EVENT_OVER: &str = "an event over 64 KiB";
 /// The most of a field's name that is kept: enough to tell `data` apart.
 const FIELD_KEPT: usize = 5;
-/// The most of an open request's whole JSON answer that is read. A whole
-/// answer holds every choice at once, so it may be far longer than an event.
+/// The most of an open request's whole JSON answer that is read. It holds every choice at once,
+/// so it may be far longer than an event.
 const ANSWER_KEPT: usize = 4 * 1024 * 1024;
 /// The finish reasons of a choice that say its generation failed: the
 /// engines' own words, which the gateway passes on to its callers.
@@ -45,17 +45,14 @@ enum Last {
 /// How long the open requests may end by themselves before they are ended.
 const END_GRACE: Duration = Duration::from_millis(250);
 
-/// Sends a request that stays open. Its answer is read to the end, a whole
-/// event at a time, so that a streamed answer is not cut at its first
-/// bytes. The request ends with the cell at the latest. One that ends by
-/// itself with no answer, with a status that is no success, with its answer
-/// cut, inside an event or short of its route's last event, or with an
-/// event that is no JSON, states an error or is longer than is kept, is an
-/// error that names it: a request that was
-/// refused or that failed did not stand open, and no entry reads its
-/// answer. A request that asks for a stream fails too when its answer is
-/// no event stream. An answer whose body is JSON is one whole answer, not
-/// a stream: it is read up to `ANSWER_KEPT` bytes and held to the same
+/// Sends a request that stays open. Its answer is read to the end, a whole event at a time, so
+/// a streamed answer is not cut at its first bytes. The request ends with the cell at the latest.
+/// One that ends by itself with no answer, with a status that is no success, with its answer
+/// cut (inside an event or short of its route's last event), or with an event that is no JSON,
+/// states an error or is longer than is kept, is an error that names it: a request that was
+/// refused or that failed did not stand open, and no entry reads its answer. A request that
+/// asks for a stream fails too when its answer is no event stream. An answer whose body is JSON
+/// is one whole answer, not a stream: it is read up to `ANSWER_KEPT` bytes and held to the same
 /// error fields as an event.
 pub(super) async fn held_open(name: String, number: usize, request: RequestBuilder) -> Result<()> {
     let ended = |how: &str| format!("`{name}`: open request {} ended with {how}", number + 1);
@@ -137,7 +134,6 @@ struct Events {
 /// Where the line being read is.
 #[derive(Debug, Default, PartialEq, Eq)]
 enum Line {
-    /// No byte of it yet.
     #[default]
     Empty,
     Name,
@@ -263,11 +259,10 @@ fn is_of_type(response: &Response, kind: &str) -> bool {
         .is_some_and(|value| value.trim_start().to_ascii_lowercase().starts_with(kind))
 }
 
-/// Ends the requests that are still open, and fails for one that had ended
-/// by itself with no answer, with a refusal or with its answer cut: it did
-/// not stand open, as its cell counts on. A request that was answered to
-/// its end is none. Every request is read here, so none ends unseen behind
-/// the check. An answer that came within `END_GRACE` is read first.
+/// Ends the requests that are still open, and fails for one that had ended by itself with no
+/// answer, with a refusal or with its answer cut: it did not stand open, as its cell counts on.
+/// A request that was answered to its end is none. Every request is read here, so none ends
+/// unseen behind the check. An answer that came within `END_GRACE` is read first.
 pub(super) async fn end_open(open: &mut JoinSet<Result<()>>) -> Result<()> {
     let mut first = Ok(());
     let _ = timeout(END_GRACE, async {

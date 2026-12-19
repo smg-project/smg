@@ -238,9 +238,10 @@ fn worded(refusal: String) -> String {
     })
 }
 
-/// Direct JSON parsing into `f32` rejects single-precision overflow and rounds long numbers
-/// straight to `f32` only with `float_roundtrip`. The manifest enables it so intermediate
-/// values round to the nearest `f64`. The parser rejects nesting at depth 128.
+/// Reads through `Value`, as YAML is read, not directly into `f32`: direct parsing rejects
+/// single-precision overflow and rounds long numbers straight to `f32` only with
+/// `float_roundtrip`. The manifest enables it so intermediate values round to the nearest
+/// `f64`. The parser rejects nesting at depth 128.
 /// JSON has no aliases and fits both budgets in [`Left`] within the input limit. Even a
 /// dense array of single digits builds one value per two bytes.
 fn read_json(document: &[u8]) -> Result<Value, serde_json::Error> {
