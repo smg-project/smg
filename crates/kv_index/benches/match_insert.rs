@@ -408,8 +408,8 @@ fn shared_run(holders: usize) -> (ChainIndex, Vec<StoredBlock>) {
 }
 
 /// One store of `blocks` for `worker` and the removal of the same blocks, on a lane map that
-/// holds nothing else: the two calls the gateway's apply step makes for an engine's batch. Out
-/// of line so a count reads it by name.
+/// holds nothing else: the gateway apply step's store and removal calls (it calls them and
+/// `apply_cleared` through `ShardedChainIndex`). Out of line so a count reads it by name.
 #[inline(never)]
 fn store_and_remove(
     index: &ChainIndex,
@@ -474,7 +474,7 @@ fn assert_pairs_leave_the_index_as_found(index: &ChainIndex, runs: usize, mut pa
 /// the shared and the divergent store, each with the removal of the same blocks in the same
 /// timed call. A pair leaves the index's blocks as it found them, so nothing is set up between
 /// iterations and a count of a row reads the two calls and no set-up; the rows above keep theirs
-/// inside the count. A divergent row's `split_at_44` names where its chain diverges: no run splits.
+/// inside the count. `split_at_44` names the divergence: one prefix holder, so no run splits.
 fn bench_chain_index_store(c: &mut Criterion) {
     let mut group = c.benchmark_group("chain_index_store");
     group.throughput(Throughput::Elements(88));
@@ -712,8 +712,8 @@ const FLEET_REQUESTS: usize = 25_000;
 /// move it, and so can an arena cap that refuses a store; none does in this fill. No test runs
 /// the fill: such a change passes the tests and is first seen here, by the set-up's assert.
 const FLEET_BLOCKS_HELD: usize = 372_534;
-/// Requests the fleet row looks up in turn. The harness doubles the batches of its warm-up,
-/// which a count reads, so one of as many iterations or more holds whole rounds of the list.
+/// Requests the fleet row looks up in turn. A power of two: the harness doubles its warm-up
+/// batches, which a count reads, so every batch of `FLEET_LIST` or more runs whole rounds.
 /// A default run sizes its timed batches from the warm-up's time instead: each holds whole
 /// rounds and fewer than `FLEET_LIST` lookups more.
 const FLEET_LIST: usize = 64;
