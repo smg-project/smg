@@ -125,6 +125,25 @@ fn canonical_view_omission_uses_the_v1_256_baseline() {
         explicit_256.digest().expect("a digest"),
         explicit_4096.digest().expect("a digest")
     );
+    // The cap alone leaves no view out: one that moves another field as well stays in.
+    let moved: [fn(&mut ViewSpec); 2] = [
+        |view| view.block_size = Some(32),
+        |view| view.priority.default = 1,
+    ];
+    for (at, change) in moved.into_iter().enumerate() {
+        let mut stated = explicit_256.clone();
+        change(&mut stated.view);
+        let stated_json = serde_json::to_string(&stated.lineless()).expect("serializes");
+        assert!(
+            stated_json.contains(r#""max_block_hashes":256"#),
+            "change {at}: {stated_json}"
+        );
+        assert_ne!(
+            stated.digest().expect("a digest"),
+            explicit_256.digest().expect("a digest"),
+            "change {at}"
+        );
+    }
 }
 
 /// The priority table is a word of the document: a change of it alone is

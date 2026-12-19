@@ -91,7 +91,7 @@ struct Lineless<'a> {
 #[derive(Serialize)]
 struct ViewHashed<'a> {
     headers: &'a [String],
-    #[serde(skip_serializing_if = "is_default::<PrioritySpec>")]
+    #[serde(skip_serializing_if = "PrioritySpec::is_default")]
     priority: &'a PrioritySpec,
     #[serde(skip_serializing_if = "Option::is_none")]
     block_size: Option<u32>,
@@ -109,9 +109,9 @@ struct ViewHashed<'a> {
     routing_key: Option<&'a RoutingKeySpec>,
 }
 
-/// The v1 baseline `max_block_hashes` for canonical view omission: omitting a view only when
-/// every field matches the original v1 baseline (`256`) keeps digests invariant across the
-/// default bump to `4_096` so an explicit `256` and an explicit `4_096` never collide.
+/// The `max_block_hashes` default before it rose to 4,096. Only a view of this cap and nothing
+/// else is left out of the canonical form, so it keeps the digest earlier builds gave it. A
+/// document that leaves the cap unset hashes 4,096 and gets a new digest: no digest means both.
 const V1_BASELINE_MAX_BLOCK_HASHES: u32 = 256;
 
 impl<'a> ViewHashed<'a> {
@@ -139,7 +139,7 @@ impl<'a> ViewHashed<'a> {
             && zones.is_empty()
             && engines.is_empty()
             && routing_key.is_none()
-            && is_default(priority);
+            && priority.is_default();
         (!is_v1_baseline).then_some(Self {
             headers,
             priority,

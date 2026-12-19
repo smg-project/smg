@@ -93,6 +93,30 @@ fn a_priority_header_alone_keeps_the_stock_values_and_default() {
     assert_eq!(spec.validate().is_ok(), cfg!(feature = "in-process"));
 }
 
+/// The first change is none: the unwritten table. Each other moves one field of it.
+#[test]
+fn a_priority_table_is_default_exactly_where_it_equals_a_built_default() {
+    let changes: [fn(&mut PrioritySpec); 7] = [
+        |_| {},
+        |table| table.header = "x-importance".to_owned(),
+        |table| table.default = 1,
+        |table| _ = table.values.insert("system".to_owned(), 201),
+        |table| _ = table.values.remove("bulk"),
+        |table| _ = table.values.insert("urgent".to_owned(), 300),
+        |table| {
+            table.values.remove("bulk");
+            table.values.insert("urgent".to_owned(), -100);
+        },
+    ];
+    for (at, change) in changes.into_iter().enumerate() {
+        let mut table = PrioritySpec::default();
+        change(&mut table);
+        let built = table == PrioritySpec::default();
+        assert_eq!(table.is_default(), built, "change {at}");
+        assert_eq!(built, at == 0, "change {at}");
+    }
+}
+
 #[test]
 fn a_written_priority_table_and_tenant_priority_round_trip_through_yaml_and_json() {
     let yaml = "apiVersion: smg.policy/v1\n\
