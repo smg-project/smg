@@ -86,14 +86,17 @@
 //! since: without it the relay would never hear of them; and because those
 //! batches may follow the first (empty) answer, a subscription from zero
 //! that finds the relay still holding nothing asks the replay once more.
-//! What the replay no longer reaches back to is counted as unknown before
-//! the record's start (`unknown_before_start`): the window is then not
-//! complete from the publisher's first batch, a subscriber from zero gets
-//! the snapshot, and the snapshot's chunks carry `unknown_before` so the
-//! gateway marks the worker degraded instead of trusting a silently partial
-//! state. An `AllBlocksCleared` among the batches the relay records, live
-//! or from the replay, ends the unknown stretch: nothing from before it is
-//! live, so the snapshots that follow are whole and say so.
+//! What the replay no longer reaches back to at the start is counted in
+//! `unknown_before_start`, and every sequence the replay cannot recover
+//! (before the record's start or in a mid-stream gap) adds to the rank's
+//! `unknown_before`: the window is then not complete from the publisher's
+//! first batch, a subscriber from zero gets a snapshot, and that rank's
+//! snapshot chunks carry `unknown_before` so the gateway marks the rank
+//! degraded instead of trusting a silently partial state. A later
+//! `AllBlocksCleared` among the batches the relay records, live or from the
+//! replay (or a publisher restart), resets `unknown_before` to zero: nothing
+//! from before it is live, so the snapshots that follow are whole and say so
+//! until another unrecovered loss occurs.
 //!
 //! A publisher restart is read the same way on every wire, from three signs
 //! (vLLM and SGLang count from 0 per process; SGLang's first batch after a
@@ -1079,14 +1082,12 @@ struct RankRecord {
     /// nothing from before it, which is how a relay that started (or
     /// restarted) after the publisher tells a resume from before its time.
     started_at: Option<u64>,
-    /// Sequences of this incarnation before the record that even the
-    /// engine's replay no longer had: what a snapshot cannot cover, as
-    /// counted; [`Self::unknown_before`] is what a snapshot reports.
+    /// Sequences of this incarnation lost since its start or the last
+    /// `AllBlocksCleared` (from a late join or an unrecovered mid-stream
+    /// gap): what a snapshot cannot cover, reported as `unknown_before` on
+    /// each snapshot chunk. Reset to 0 by an `AllBlocksCleared` or a
+    /// publisher restart.
     unknown_before: u64,
-    /// Whether a relayed batch of this incarnation carried the engine's
-    /// `AllBlocksCleared`: nothing from before it is live, so the sequences
-    /// before the record no longer matter to a snapshot.
-    cleared: bool,
     /// What a replay relayed past the last live batch: the publisher's live
     /// copies of those sequences may still be queued on the socket (the
     /// start replay pages on to the engine's newest batch while the socket
@@ -1223,20 +1224,14 @@ impl RankRecord {
             cursor: None,
             started_at: None,
             unknown_before: 0,
-            cleared: false,
             replayed_ahead: None,
         }
     }
 
-    /// Publisher sequences before the record that a snapshot cannot cover:
-    /// what even the engine's replay did not give, until the engine clears
-    /// its cache.
+    /// Publisher sequences lost since this incarnation started or last cleared
+    /// its cache: what a snapshot cannot cover.
     fn unknown_before(&self) -> u64 {
-        if self.cleared {
-            0
-        } else {
-            self.unknown_before
-        }
+        self.unknown_before
     }
 
     /// Classify `seq` against the cursor; `startup_clear` says the batch
@@ -1315,11 +1310,25 @@ impl Shared {
         record.cursor = None;
         record.started_at = None;
         record.unknown_before = 0;
-        record.cleared = false;
         record.replayed_ahead = None;
         self.state.clear_rank(dp_rank);
         self.counts.publisher_restarts += 1;
         self.generation
+    }
+
+    /// Record that `from..=to` on rank `index` passed without batches: holes
+    /// in the rank's window, counted against the rank's live state until a
+    /// later `AllBlocksCleared` or publisher restart.
+    fn lose_range(&mut self, index: usize, from: u64, to: u64) {
+        if to < from {
+            return;
+        }
+        let lost = (to - from).saturating_add(1);
+        let record = &mut self.ranks[index];
+        record.history.push_lost_range(from, to);
+        record.cursor = Some(to);
+        record.unknown_before = record.unknown_before.saturating_add(lost);
+        self.counts.gap_batches_lost += lost;
     }
 
     /// Every source's normalizer counters summed.
@@ -1601,7 +1610,7 @@ impl KvEventRelay {
             }
             record.cursor = Some(sequence);
             if clears_rank(&batch) {
-                record.cleared = true;
+                record.unknown_before = 0;
             }
             shared.state.apply(&batch);
             shared.counts.relayed += 1;
@@ -2787,12 +2796,10 @@ impl Relaying<'_> {
                     .push((sequence, digest)),
             }
             if clears_rank(&batch) {
-                // The engine's cache is empty: nothing the batches before
-                // the record stored is live, so the snapshots cover the
-                // rank whole from here on (a flag, not a reset of the count:
-                // the replay paths settle the count after relaying what the
-                // replay gave, a clear among those batches included).
-                record.cleared = true;
+                // The engine's cache is empty: nothing lost before this batch
+                // can remain live, so snapshots cover the rank whole again
+                // until another unrecovered gap occurs.
+                record.unknown_before = 0;
             }
             shared.state.apply(&batch);
             shared.counts.relayed += 1;
@@ -2828,7 +2835,7 @@ impl Relaying<'_> {
     async fn recover_gap(&mut self, gap: RangeInclusive<u64>) {
         let (from, to) = (*gap.start(), *gap.end());
         lock(self.shared).counts.publisher_gaps += 1;
-        let filled = self.fill(gap, false).await;
+        let filled = self.fill(gap).await;
         let counts = lock(self.shared).counts.clone();
         warn!(
             endpoint = %self.source.endpoint,
@@ -2847,14 +2854,13 @@ impl Relaying<'_> {
     /// ask its replay for everything before, and record what even the replay
     /// no longer had as unknown before the record's start.
     async fn recover_start(&mut self, first_seen: u64) {
-        let filled = self.fill(0..=first_seen - 1, true).await;
+        let filled = self.fill(0..=first_seen - 1).await;
         let counts = {
             let mut shared = lock(self.shared);
-            shared.ranks[self.index].unknown_before = filled.unknown_before;
             shared.counts.unknown_before_start += filled.unknown_before;
             shared.counts.clone()
         };
-        if filled.unknown_before == 0 {
+        if filled.lost == 0 {
             info!(
                 endpoint = %self.source.endpoint,
                 rank = self.source.rank,
@@ -2870,10 +2876,11 @@ impl Relaying<'_> {
                 rank = self.source.rank,
                 first_seen,
                 recovered = filled.recovered,
+                lost = filled.lost,
                 unknown_before = filled.unknown_before,
                 ?counts,
-                "KV event relay joined a publisher already counting and its replay does not \
-                 reach back to the start; the history and the snapshots start late"
+                "KV event relay joined a publisher already counting and its replay did not \
+                 cover every batch before"
             );
         }
     }
@@ -2992,12 +2999,11 @@ impl Relaying<'_> {
                         // A live batch got in first and settled the start.
                         return true;
                     }
-                    // Before the first batch is visible: a snapshot taken
-                    // between pages must not read the history as whole.
-                    shared.ranks[self.index].unknown_before = unknown_before;
-                }
-                if unknown_before > 0 {
-                    self.lose(0, head - 1);
+                    if unknown_before > 0 {
+                        // Before the first batch is visible: a snapshot taken
+                        // between pages must not read the history as whole.
+                        shared.lose_range(self.index, 0, head - 1);
+                    }
                 }
                 first = Some(head);
                 expected = head;
@@ -3052,7 +3058,6 @@ impl Relaying<'_> {
         let complete = replay.complete() && !rolled && anchor_confirmed;
         let counts = {
             let mut shared = lock(self.shared);
-            shared.ranks[self.index].unknown_before = unknown_before;
             shared.counts.unknown_before_start += unknown_before;
             shared.counts.primed_batches += taken;
             shared.counts.clone()
@@ -3087,12 +3092,10 @@ impl Relaying<'_> {
 
     /// Fill `gap` from the engine's replay socket: what it gives back up to
     /// the gap's end is relayed under its sequence (what lies past it is the
-    /// live socket's), what it does not becomes holes. At the
-    /// incarnation's start (`at_start`, the gap from 0), what the replay no
-    /// longer reaches is recorded as the rank's `unknown_before` before any
-    /// batch or hole of the gap is visible, so a snapshot taken between pages
-    /// never reads the history as whole.
-    async fn fill(&mut self, gap: RangeInclusive<u64>, at_start: bool) -> Filled {
+    /// live socket's), what it does not becomes holes via [`Self::lose`]
+    /// before any later batch is visible, so a snapshot taken between pages
+    /// already sees the lost sequences in `unknown_before`.
+    async fn fill(&mut self, gap: RangeInclusive<u64>) -> Filled {
         let (from, to) = (*gap.start(), *gap.end());
         let mut expected = from;
         let mut filled = Filled {
@@ -3131,9 +3134,6 @@ impl Relaying<'_> {
                     }
                     if first_known.is_none() {
                         first_known = Some(sequence);
-                        if at_start {
-                            lock(self.shared).ranks[self.index].unknown_before = sequence - from;
-                        }
                     }
                     if expected < sequence {
                         filled.lost += sequence - expected;
@@ -3146,9 +3146,6 @@ impl Relaying<'_> {
             }
         }
         filled.unknown_before = first_known.map_or(to + 1 - from, |first| first - from);
-        if at_start && first_known.is_none() {
-            lock(self.shared).ranks[self.index].unknown_before = filled.unknown_before;
-        }
         if expected <= to {
             filled.lost += to + 1 - expected;
             self.lose(expected, to);
@@ -3159,11 +3156,7 @@ impl Relaying<'_> {
 
     /// `from..=to` passed without batches: holes in the rank's window.
     fn lose(&mut self, from: u64, to: u64) {
-        let mut shared = lock(self.shared);
-        let record = &mut shared.ranks[self.index];
-        record.history.push_lost_range(from, to);
-        record.cursor = Some(to);
-        shared.counts.gap_batches_lost += to + 1 - from;
+        lock(self.shared).lose_range(self.index, from, to);
     }
 }
 

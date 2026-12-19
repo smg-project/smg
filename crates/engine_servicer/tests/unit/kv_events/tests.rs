@@ -1411,7 +1411,6 @@ fn restart_rules_read_the_same_on_every_wire() {
         cursor: Some(500),
         started_at: Some(0),
         unknown_before: 0,
-        cleared: false,
         replayed_ahead: None,
     };
     let restart = |reason| Admission::Restart { reason, last: 500 };
@@ -3292,7 +3291,6 @@ async fn a_rank_whose_unknown_count_settled_since_the_cut_starts_a_new_snapshot(
     {
         let mut shared = lock(&lab.relay.shared);
         shared.ranks[0].unknown_before = 7;
-        shared.ranks[0].cleared = false;
     }
     let _fresh = lab.subscribe(0).expect("a snapshot of its own");
     assert_eq!(lab.relay.counts().snapshots_built, 2);
@@ -5013,4 +5011,225 @@ async fn owned_clear_before_unowned_clear_at_cursor_still_restarts() {
     let second = read(&mut fresh).await;
     assert_eq!(second.sequence_number, 1);
     assert_eq!(stored_hashes(&second), vec![(Some(30), vec![31])]);
+}
+
+/// An unrecovered mid-stream gap marks subsequent snapshots from zero partial
+/// (including after the holes roll out of the bounded history) until a later
+/// `AllBlocksCleared` or publisher restart makes the rank's state whole again.
+/// A clear that preceded the gap does not mask it.
+#[tokio::test]
+async fn a_lost_mid_stream_gap_marks_later_snapshots_partial_until_clear_or_restart() {
+    let mut lab = start_lab(3, true).await;
+    // Sequence 0 (BATCH1) carries `AllBlocksCleared`; it must not hide a later gap.
+    lab.prime().await;
+    let batch2 = golden::bytes(golden::BATCH2);
+    lab.publish(1, &batch2).await;
+    wait_relayed(&lab.relay, 2).await;
+
+    // Sequences 2 and 3 are lost and the engine's replay socket cannot return them.
+    lab.publish(4, &batch2).await;
+    lab.answer_replay(2, &[]).await;
+    wait_relayed(&lab.relay, 3).await;
+    let counts = lab.relay.counts();
+    assert_eq!(
+        (
+            counts.publisher_gaps,
+            counts.gap_batches_recovered,
+            counts.gap_batches_lost,
+            counts.unknown_before_start,
+        ),
+        (1, 0, 2, 0),
+        "{counts:?}"
+    );
+
+    // A new subscriber from zero receives a snapshot marked partial.
+    let mut after_gap = lab.subscribe(0).expect("a snapshot");
+    let chunk = read(&mut after_gap).await;
+    assert_eq!(chunk.sequence_number, 4);
+    assert_eq!(
+        chunk.snapshot.as_ref().map(|chunk| chunk.unknown_before),
+        Some(2),
+        "mid-stream gap lost two batches"
+    );
+    drop(after_gap);
+
+    // Even once the holes evict from the 3-batch history window, snapshots stay partial.
+    for seq in 5..=7 {
+        lab.publish(seq, &batch2).await;
+    }
+    wait_relayed(&lab.relay, 6).await;
+    let mut after_eviction = lab.subscribe(0).expect("a snapshot");
+    let chunk = read(&mut after_eviction).await;
+    assert_eq!(chunk.sequence_number, 7);
+    assert_eq!(
+        chunk.snapshot.as_ref().map(|chunk| chunk.unknown_before),
+        Some(2),
+        "evicting the holes from history does not heal the partial live state"
+    );
+    drop(after_eviction);
+
+    // A later `AllBlocksCleared` empties the engine's cache, making snapshots whole again.
+    lab.publish(8, &cleared_payload()).await;
+    wait_relayed(&lab.relay, 7).await;
+    let mut after_clear = lab.subscribe(0).expect("a snapshot");
+    let chunk = read(&mut after_clear).await;
+    assert_eq!(chunk.sequence_number, 8);
+    assert_eq!(
+        chunk.snapshot.as_ref().map(|chunk| chunk.unknown_before),
+        Some(0),
+        "nothing lost before sequence 8's clear can remain live"
+    );
+    drop(after_clear);
+
+    // A second lost gap after that clear marks snapshots partial again.
+    lab.publish(11, &batch2).await;
+    lab.answer_replay(9, &[]).await;
+    wait_relayed(&lab.relay, 8).await;
+    let mut after_second_gap = lab.subscribe(0).expect("a snapshot");
+    let chunk = read(&mut after_second_gap).await;
+    assert_eq!(chunk.sequence_number, 11);
+    assert_eq!(
+        chunk.snapshot.as_ref().map(|chunk| chunk.unknown_before),
+        Some(2),
+        "the earlier clear must not mask a later lost gap"
+    );
+    drop(after_second_gap);
+
+    // A publisher restart starts a clean incarnation whose rolled snapshots read whole.
+    lab.publish(0, &batch2).await;
+    for seq in 1..=4 {
+        lab.publish(seq, &batch2).await;
+    }
+    wait_relayed(&lab.relay, 13).await;
+    assert_eq!(lab.relay.counts().publisher_restarts, 1);
+    let mut after_restart = lab.subscribe(0).expect("a snapshot");
+    let chunk = read(&mut after_restart).await;
+    assert_eq!(chunk.sequence_number, 4);
+    assert_eq!(
+        chunk.snapshot.as_ref().map(|chunk| chunk.unknown_before),
+        Some(0),
+        "a restarted publisher's complete incarnation is whole"
+    );
+}
+
+/// When the replay socket recovers every sequence of a mid-stream gap, later
+/// snapshots continue to read whole (`unknown_before == 0`).
+#[tokio::test]
+async fn a_recovered_mid_stream_gap_keeps_later_snapshots_whole() {
+    let mut lab = start_lab(3, true).await;
+    lab.prime().await;
+    let batch2 = golden::bytes(golden::BATCH2);
+    lab.publish(1, &batch2).await;
+    wait_relayed(&lab.relay, 2).await;
+
+    lab.publish(4, &batch2).await;
+    lab.answer_replay(2, &[(2, batch2.clone()), (3, batch2.clone())])
+        .await;
+    wait_relayed(&lab.relay, 5).await;
+    let counts = lab.relay.counts();
+    assert_eq!(
+        (
+            counts.publisher_gaps,
+            counts.gap_batches_recovered,
+            counts.gap_batches_lost,
+        ),
+        (1, 2, 0),
+        "{counts:?}"
+    );
+
+    let mut fresh = lab.subscribe(0).expect("a snapshot");
+    let chunk = read(&mut fresh).await;
+    assert_eq!(chunk.sequence_number, 4);
+    assert_eq!(
+        chunk.snapshot.as_ref().map(|chunk| chunk.unknown_before),
+        Some(0),
+        "every sequence in the gap was replayed"
+    );
+}
+
+/// Within a partially recovered mid-stream gap, a clear among the replayed
+/// batches heals losses before it, while losses after it still mark the
+/// snapshot partial.
+#[tokio::test]
+async fn a_partial_mid_stream_replay_with_a_clear_only_counts_losses_after_the_clear() {
+    let mut lab = start_lab(100, true).await;
+    lab.prime().await;
+    let batch2 = golden::bytes(golden::BATCH2);
+
+    // Sequences 1..=2 are lost before sequence 3's clear, and 4 is recovered.
+    lab.publish(5, &batch2).await;
+    lab.answer_replay(1, &[(3, cleared_payload()), (4, batch2.clone())])
+        .await;
+    wait_relayed(&lab.relay, 4).await;
+    let mut after_healed_gap = lab.subscribe(0).expect("a snapshot");
+    let chunk = read(&mut after_healed_gap).await;
+    assert_eq!(chunk.sequence_number, 5);
+    assert_eq!(
+        chunk.snapshot.as_ref().map(|chunk| chunk.unknown_before),
+        Some(0),
+        "sequence 3 cleared the cache after 1..=2 were lost"
+    );
+    drop(after_healed_gap);
+
+    // Sequence 6 clears the cache, 7 is recovered, then 8..=9 are lost after the clear.
+    lab.publish(10, &batch2).await;
+    lab.answer_replay(6, &[(6, cleared_payload()), (7, batch2.clone())])
+        .await;
+    wait_relayed(&lab.relay, 7).await;
+    let mut after_post_clear_loss = lab.subscribe(0).expect("a snapshot");
+    let chunk = read(&mut after_post_clear_loss).await;
+    assert_eq!(chunk.sequence_number, 10);
+    assert_eq!(
+        chunk.snapshot.as_ref().map(|chunk| chunk.unknown_before),
+        Some(2),
+        "sequences 8..=9 were lost after sequence 6's clear"
+    );
+}
+
+/// A mid-stream loss on one data-parallel rank marks only that rank's snapshot
+/// chunks partial and prevents later subscribers from joining a whole snapshot
+/// cut before the gap while its cut is still inside the history window.
+#[tokio::test]
+async fn a_mid_stream_loss_on_one_rank_marks_only_that_ranks_snapshot_chunks_partial() {
+    let mut lab = start_rank_lab(2, 10).await;
+    lab.prime().await;
+    // Publish past the 10-batch window once so subscribe(0) serves a snapshot,
+    // while keeping enough headroom for the cut to stay inside the window.
+    for seq in 1..=10 {
+        lab.publish(0, seq, &store_payload(seq as f64, &[seq as i64 * 10], None))
+            .await;
+        lab.publish(
+            1,
+            seq,
+            &store_payload(seq as f64, &[100 + seq as i64 * 10], None),
+        )
+        .await;
+    }
+    wait_relayed(&lab.relay, 22).await;
+
+    // Hold a whole snapshot cut at sequence 10 so it remains active in `snapshot_build`.
+    let held = lab.subscribe(0).expect("a snapshot");
+    assert_eq!(lab.relay.counts().snapshots_built, 1);
+
+    // Rank 1 loses sequences 11 and 12 (no replay socket); rank 0 stays contiguous.
+    // Both ranks' histories still reach back to sequence 10.
+    lab.publish(0, 11, &store_payload(11.0, &[110], None)).await;
+    lab.publish(1, 13, &store_payload(13.0, &[230], None)).await;
+    wait_relayed(&lab.relay, 24).await;
+
+    // A new subscriber must not join the pre-gap whole snapshot; it cuts a new one
+    // where rank 0 reads whole and rank 1 reads partial.
+    let mut fresh = lab.subscribe(0).expect("a fresh snapshot");
+    assert_eq!(lab.relay.counts().snapshots_built, 2);
+    let mut by_rank = BTreeMap::new();
+    loop {
+        let chunk = read(&mut fresh).await;
+        let marker = chunk.snapshot.expect("a snapshot chunk");
+        by_rank.insert(chunk.dp_rank, marker.unknown_before);
+        if marker.index + 1 == marker.count {
+            break;
+        }
+    }
+    assert_eq!(by_rank, BTreeMap::from([(Some(0), 0), (Some(1), 2)]));
+    drop(held);
 }
