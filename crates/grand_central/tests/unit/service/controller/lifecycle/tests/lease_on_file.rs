@@ -600,3 +600,100 @@ fn a_pairs_lease_lends_nothing_as_a_singles() {
         assert_eq!(pair.with_held_single(said, |_| ()), None);
     }
 }
+
+/// Controller lifecycle increments completion credit only from `Completed` behind
+/// an actual `Dispatched` event, never from `Released` or an unsent `Completed`.
+#[test]
+fn controller_completion_credit_requires_dispatch_and_ignores_released() {
+    use crate::{engine::view::LoadRow, tracking::dispatch_credit::ReportedSends};
+
+    let store = MemoryStore::new();
+    let mut document = PolicySpec::preset("least_load").expect("least_load preset");
+    document.generation = GENERATION;
+    let applied = AppliedSpec::validate(&document).expect("valid least_load");
+    store.apply(applied).expect("apply least_load");
+    let now = Instant::now();
+    let issued_micros = store.deciding(|world| world.micros(now));
+
+    let file_for = |id: u64, w: WorkerId| {
+        let tgt = target(w, 0);
+        let mut targets = Targets::new();
+        targets.push(tgt);
+        let lease = Lease {
+            id: LeaseId(id),
+            issued_micros,
+            tokens: 1024,
+            booked: w,
+            generation: GENERATION,
+            ..Lease::default()
+        };
+        store.deciding(|world| {
+            world
+                .spec()
+                .engine()
+                .single_issued(&lease, &tgt, || true, || 0);
+        });
+        let picked = PickRecord::of(&targets).counting_issue(true);
+        let record = LeaseRecord {
+            lease,
+            gateway: GATEWAY,
+            request: id,
+            target: w,
+            picked,
+            decode: None,
+            untold: false,
+            term: 0,
+            issued_at: now,
+            dispatch_deadline: now + DISPATCH_TTL,
+            state: LeaseState::ISSUED,
+        };
+        MemoryStore::issue(&store, record).expect("file lease");
+    };
+
+    // Lease 1: dispatched -> completed.
+    file_for(1, WorkerId(1));
+    let hand = open(&store, GATEWAY);
+    let disp1 = proto::Dispatched {
+        target_index: 0,
+        ..a_dispatched(1)
+    };
+    dispatched(&store, &hand, &disp1, now).expect("dispatched lease 1");
+
+    // Lease 2: issued -> released without dispatch.
+    file_for(2, WorkerId(2));
+
+    // Lease 3: issued -> completed WITHOUT dispatch.
+    file_for(3, WorkerId(3));
+
+    completed(&store, &hand, &a_completed(1, WorkerId(1))).expect("completed lease 1");
+    released(&store, &hand, &a_released(2)).expect("released lease 2");
+    completed(&store, &hand, &a_completed(3, WorkerId(3))).expect("completed lease 3");
+
+    let completed_for = |w: WorkerId| {
+        store.deciding(|world| {
+            let pass = world.spec().engine().sent_credits[0].reads_unlimited();
+            let row = Candidate {
+                id: w,
+                load: Some(LoadRow::default()),
+                ..Candidate::default()
+            };
+            let n = pass.rows().reported(&row).completed;
+            n
+        })
+    };
+    assert_eq!(
+        completed_for(WorkerId(1)),
+        1,
+        "dispatched + completed lease must increment completion counter"
+    );
+    assert_eq!(
+        completed_for(WorkerId(2)),
+        0,
+        "released lease must never increment completion counter"
+    );
+    assert_eq!(
+        completed_for(WorkerId(3)),
+        0,
+        "unsent completed lease must never increment completion counter"
+    );
+}

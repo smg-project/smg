@@ -106,6 +106,7 @@ async fn reporting(workers: usize, limits: &[Value]) -> (Bed, Reports) {
     )]
     let task = tokio::spawn(frame_loads::tell_engine(
         Arc::clone(&bed.store),
+        None,
         bed.reads.loads.clone(),
         stopped,
     ));

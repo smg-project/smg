@@ -64,7 +64,12 @@ async fn the_engines_teller_outlasts_its_monitor_and_ends_at_its_stop() {
     let (monitor, channel) = watch::channel(Arc::new(LoadSnapshot::default()));
     let (stop, stopped) = watch::channel(false);
     let mut task = JoinSet::new();
-    task.spawn(tell_engine(Arc::new(MemoryStore::new()), channel, stopped));
+    task.spawn(tell_engine(
+        Arc::new(MemoryStore::new()),
+        None,
+        channel,
+        stopped,
+    ));
     monitor.send_replace(Arc::new(LoadSnapshot::default()));
     drop(monitor);
     let early = tokio::time::timeout(Duration::from_secs(3_600), task.join_next()).await;

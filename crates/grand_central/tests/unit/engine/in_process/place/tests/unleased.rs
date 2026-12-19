@@ -1432,3 +1432,119 @@ fn a_pick_inside_a_lent_placement_map_states_the_head_for_any_count_that_credits
         assert_eq!(&held, counts, "{said_of}: each count");
     }
 }
+
+#[test]
+fn issue_13000_counter_handle_exclusions_dp_rank_and_build_gate() {
+    // 1. Build-time gate: non-least-load policies do not track completions.
+    let random = PolicySpec::preset("random")
+        .expect("preset")
+        .validate()
+        .expect("valid");
+    assert_eq!(random.completion_credits, 0);
+    let pot = PolicySpec::preset("power_of_two")
+        .expect("preset")
+        .validate()
+        .expect("valid");
+    assert_eq!(pot.completion_credits, 1);
+
+    // 2. Unleased placement: unsent drop and Placed::ahead do NOT increment;
+    //    sent + ended and Placed::guard drop DO increment; DP rank 1 stays isolated.
+    let engine = stock();
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let req = attempted(&members, Prompt::NONE, 0);
+
+    let completed_of = |eng: &'static InProcess, id: WorkerId, dp: u16| {
+        eng.standing_spec().engine().sent_credits[0]
+            .credits()
+            .tally
+            .load()
+            .get(&(id, dp))
+            .map_or(0, |r| r.completed_count())
+    };
+
+    let unsent = engine.place(&req).expect("placement").kept();
+    let target_id = unsent.id();
+    drop(unsent);
+    assert_eq!(
+        completed_of(engine, target_id, 0),
+        0,
+        "unsent drop must not count"
+    );
+
+    let ahead =
+        crate::tracking::Placed::try_from(engine.place(&req).expect("placement")).expect("single");
+    let ahead_id = worker_id(ahead.worker().as_ref());
+    drop(ahead.ahead(None));
+    drop(ahead);
+    assert_eq!(
+        completed_of(engine, ahead_id, 0),
+        0,
+        "Placed::ahead unsent drop must not count"
+    );
+
+    let mut sent_and_ended = engine.place(&req).expect("placement").kept();
+    let id = sent_and_ended.id();
+    sent_and_ended.sent(Side::Single);
+    assert_eq!(
+        completed_of(engine, id, 0),
+        0,
+        "in-flight send must not count yet"
+    );
+    sent_and_ended.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    assert_eq!(
+        completed_of(engine, id, 0),
+        1,
+        "ended send must increment counter"
+    );
+    assert_eq!(
+        completed_of(engine, id, 1),
+        0,
+        "DP rank 1 must stay isolated"
+    );
+
+    let guarded =
+        crate::tracking::Placed::try_from(engine.place(&req).expect("placement")).expect("single");
+    let gid = worker_id(guarded.worker().as_ref());
+    let before = completed_of(engine, gid, 0);
+    drop(guarded.guard(None));
+    assert_eq!(
+        completed_of(engine, gid, 0),
+        before + 1,
+        "Placed::guard drop must increment counter"
+    );
+
+    // 3. Leased DecisionGuard (`heard()`): unsent release does NOT increment;
+    //    dispatched + completed DOES increment.
+    let (leased_eng, _) = heard();
+    let unsent_leased = leased_eng.place(&req).expect("placement").kept();
+    let lid = unsent_leased.id();
+    drop(unsent_leased);
+    assert_eq!(
+        completed_of(leased_eng, lid, 0),
+        0,
+        "unsent leased release must not count"
+    );
+
+    let mut sent_leased = leased_eng.place(&req).expect("placement").kept();
+    let sid = sent_leased.id();
+    sent_leased.sent(Side::Single);
+    assert_eq!(completed_of(leased_eng, sid, 0), 0);
+    sent_leased.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    assert_eq!(
+        completed_of(leased_eng, sid, 0),
+        1,
+        "leased completion must increment counter"
+    );
+
+    // 4. Reset clears rank 0 counter cleanly.
+    leased_eng.standing_spec().engine().on_tracked_rank(
+        (sid, 0),
+        crate::tracking::rank_credit::RankCredit::reset_completed,
+    );
+    assert_eq!(
+        completed_of(leased_eng, sid, 0),
+        0,
+        "reset clears rank counter"
+    );
+}

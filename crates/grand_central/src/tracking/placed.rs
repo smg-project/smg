@@ -29,7 +29,7 @@ use super::{
     ahead_guard::AheadGuard,
     placement::{Encoders, SendOwed},
     placement_side::{reported, GuardedSide, RequestEnd},
-    rank_credit::RankSend,
+    rank_credit::{CompletionSlot, RankSend},
     Placement, PlacementSide, SideEnd,
 };
 #[cfg(feature = "follower")]
@@ -387,7 +387,11 @@ impl GuardKept for UnleasedEnd {
 
 impl Drop for UnleasedEnd {
     fn drop(&mut self) {
-        self.door.sent_ended(self.sent, self.ends);
+        if (self.ends as i32) < 0 {
+            CompletionSlot(self.ends).record_completed();
+        } else {
+            self.door.sent_ended(self.sent, self.ends);
+        }
     }
 }
 
@@ -472,9 +476,13 @@ impl OwedSend {
             ends = e;
             sent
         });
-        if ends != 0 {
-            return self.attach_end(guard, ends);
-        }
+        let slot = CompletionSlot::swap_last(0).0;
+        let end = if ends != 0 { ends } else { slot };
+        let guard = if end != 0 {
+            self.attach_end(guard, end)
+        } else {
+            guard
+        };
         if reads_in_flight || self.unobservable {
             return self.attach_in_flight_drop(guard);
         }

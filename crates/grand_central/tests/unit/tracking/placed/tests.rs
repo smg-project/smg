@@ -579,7 +579,10 @@ mod kept_send {
         )
         .expect("single");
         let g_obs = placed_obs.guard(None);
-        assert!(g_obs.kept().is_none(), "BasicWorker keeps a bare guard");
+        assert!(
+            !g_obs.has_kept::<InFlightDrop>(|_| true),
+            "BasicWorker keeps no InFlightDrop wrapper"
+        );
         engine_obs
             .apply(validated(&sent_in_flight_limit_spec(2, 1)))
             .expect("gen2 applies");

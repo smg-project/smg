@@ -1744,3 +1744,284 @@ fn near_full_kv_pressure_does_not_outweigh_a_deeper_queue() {
         );
     }
 }
+
+fn with_load(id: u32, dp_rank: u16, load: LoadRow) -> Candidate {
+    let mut c = candidate(id, 0);
+    c.dp_rank = dp_rank;
+    c.load = Some(load);
+    c.load_sampled_at_micros = 1_000;
+    c
+}
+
+fn complete_direct(ll: &LeastLoad, row: &Candidate) {
+    let lease = Lease {
+        booked: row.id,
+        ..Lease::default()
+    };
+    let mut outcome = Outcome::reported(200, crate::tracking::lease::TransportClass::Ok);
+    outcome.served = row.id;
+    ll.on_completed(&lease, &outcome);
+}
+
+#[test]
+fn issue_13000_completed_send_clears_stale_running_and_kv_until_report_resets() {
+    let ll = LeastLoad::new(0.15, 1_024, 1_000.0);
+    let mut pool = [
+        with_load(
+            1,
+            0,
+            LoadRow {
+                running: 1,
+                active_kv_permille: 850,
+                ..LoadRow::default()
+            },
+        ),
+        with_load(
+            2,
+            0,
+            LoadRow {
+                running: 1,
+                active_kv_permille: 850,
+                ..LoadRow::default()
+            },
+        ),
+    ];
+    for c in &mut pool {
+        c.load_sampled_at_micros = 1_000;
+    }
+    send_to(&ll, &pool[0], 500, 1_024);
+    complete_direct(&ll, &pool[0]);
+    let mut scores = [0.0; 2];
+    ll.score(&RequestFacts::default(), &pool, &kept(2), &mut scores);
+    assert_eq!(
+        scores,
+        [1.0, 0.0],
+        "completed send must clear stale running and KV"
+    );
+    // Applying a fresh load report resets the completion counter to 0.
+    ll.on_signal(&Signal::load(
+        pool[0].id,
+        0,
+        LoadRow {
+            running: 1,
+            active_kv_permille: 850,
+            ..LoadRow::default()
+        },
+        1_200,
+    ));
+    ll.score(&RequestFacts::default(), &pool, &kept(2), &mut scores);
+    assert_eq!(
+        scores,
+        [1.0, 1.0],
+        "reset on fresh report restores reported running"
+    );
+}
+
+#[test]
+fn issue_13000_queued_completion_does_not_erase_external_running() {
+    let ll = LeastLoad::new(0.15, 1_024, 1_000.0);
+    let pool = [
+        with_load(
+            1,
+            0,
+            LoadRow {
+                running: 1,
+                queued: 1,
+                active_kv_permille: 850,
+                ..LoadRow::default()
+            },
+        ),
+        with_load(
+            2,
+            0,
+            LoadRow {
+                running: 1,
+                queued: 1,
+                active_kv_permille: 850,
+                ..LoadRow::default()
+            },
+        ),
+    ];
+    send_to(&ll, &pool[0], 500, 1_024);
+    complete_direct(&ll, &pool[0]);
+    let mut scores = [0.0; 2];
+    ll.score(&RequestFacts::default(), &pool, &kept(2), &mut scores);
+    assert_eq!(
+        scores,
+        [1.0, 1.0],
+        "1 completion against queued=1 must not deduct from running=1"
+    );
+}
+
+#[test]
+fn issue_13000_partial_completion_scales_kv_proportionally() {
+    let ll = LeastLoad::new(0.15, 1_024, 1_000.0);
+    let pool = [
+        with_load(
+            1,
+            0,
+            LoadRow {
+                running: 2,
+                active_kv_permille: 800,
+                ..LoadRow::default()
+            },
+        ),
+        with_load(
+            2,
+            0,
+            LoadRow {
+                running: 1,
+                active_kv_permille: 400,
+                ..LoadRow::default()
+            },
+        ),
+    ];
+    send_to(&ll, &pool[0], 500, 1_024);
+    complete_direct(&ll, &pool[0]);
+    let mut scores = [0.0; 2];
+    ll.score(&RequestFacts::default(), &pool, &kept(2), &mut scores);
+    assert_eq!(
+        scores,
+        [1.0, 1.0],
+        "1 of 2 running completed scales running=1 and active_kv=400"
+    );
+}
+
+#[test]
+fn issue_13000_waiting_row_scales_kv_from_completion_counter() {
+    let ll = LeastLoad::new(0.15, 1_024, 1_000.0);
+    let mut pool = [
+        with_load(
+            1,
+            0,
+            LoadRow {
+                running: 1,
+                active_kv_permille: 900,
+                live_rate: 0,
+                ..LoadRow::default()
+            },
+        ),
+        with_load(
+            2,
+            0,
+            LoadRow {
+                running: 0,
+                active_kv_permille: 0,
+                live_rate: 0,
+                ..LoadRow::default()
+            },
+        ),
+        with_load(
+            3,
+            0,
+            LoadRow {
+                running: 1,
+                active_kv_permille: 0,
+                live_rate: 2_000,
+                ..LoadRow::default()
+            },
+        ),
+    ];
+    for c in &mut pool {
+        c.role = Role::Prefill;
+        c.load_sampled_at_micros = 1_000;
+    }
+    send_to(&ll, &pool[0], 500, 1_024);
+    complete_direct(&ll, &pool[0]);
+    let mut scores = [0.0; 3];
+    ll.score(&RequestFacts::default(), &pool, &kept(3), &mut scores);
+    assert_eq!(
+        scores[0], scores[1],
+        "waiting prefill row with completed send must tie an idle waiting peer"
+    );
+}
+
+#[test]
+fn issue_13000_released_booking_does_not_increment_completion_counter() {
+    let ll = LeastLoad::new(0.15, 1_024, 1_000.0);
+    let pool = [
+        with_load(
+            1,
+            0,
+            LoadRow {
+                running: 1,
+                active_kv_permille: 850,
+                ..LoadRow::default()
+            },
+        ),
+        with_load(
+            2,
+            0,
+            LoadRow {
+                running: 1,
+                active_kv_permille: 850,
+                ..LoadRow::default()
+            },
+        ),
+    ];
+    let lease = Lease {
+        booked: pool[0].id,
+        ..Lease::default()
+    };
+    ll.on_released(&lease, crate::tracking::lease::ReleaseReason::Abandoned);
+    let mut scores = [0.0; 2];
+    ll.score(&RequestFacts::default(), &pool, &kept(2), &mut scores);
+    assert_eq!(
+        scores,
+        [1.0, 1.0],
+        "released booking must never increment completion counter"
+    );
+}
+
+#[test]
+fn issue_13000_completion_counter_is_isolated_per_dp_rank() {
+    let ll = LeastLoad::new(0.15, 1_024, 1_000.0);
+    let mut rank1 = with_load(
+        1,
+        1,
+        LoadRow {
+            running: 1,
+            active_kv_permille: 850,
+            ..LoadRow::default()
+        },
+    );
+    let rank0 = with_load(
+        1,
+        0,
+        LoadRow {
+            running: 1,
+            active_kv_permille: 850,
+            ..LoadRow::default()
+        },
+    );
+    rank1.id = rank0.id;
+    let pool = [rank0, rank1];
+    send_to(&ll, &pool[0], 500, 1_024);
+    send_to(&ll, &pool[1], 500, 1_024);
+    let tally = ll.sent.credits().tally.load();
+    tally.get(&(pool[0].id, 0)).unwrap().record_completed();
+    let mut scores = [0.0; 2];
+    ll.score(&RequestFacts::default(), &pool, &kept(2), &mut scores);
+    assert_eq!(
+        scores,
+        [1.0, 0.0],
+        "completion on dp_rank 0 must not deduct running on dp_rank 1"
+    );
+    // Resetting dp_rank 1 leaves dp_rank 0 untouched.
+    ll.on_signal(&Signal::load(
+        pool[1].id,
+        1,
+        LoadRow {
+            running: 1,
+            active_kv_permille: 850,
+            ..LoadRow::default()
+        },
+        1_200,
+    ));
+    ll.score(&RequestFacts::default(), &pool, &kept(2), &mut scores);
+    assert_eq!(
+        scores,
+        [1.0, 0.0],
+        "load report reset on dp_rank 1 must not reset dp_rank 0"
+    );
+}

@@ -42,6 +42,7 @@ use crate::{
     tracking::{
         lease::{EventKind, EventSet, Membership},
         placement::Told,
+        rank_credit::COMPLETION_TAG,
     },
 };
 
@@ -515,8 +516,9 @@ impl InForce {
         spec.hold_under(applied);
         // What a send under no lease takes of this document where it is
         // counted: its end is told while the document stands.
+        let tracks = spec.engine().ends_sends() || spec.engine().completion_credits > 1;
         let ends_unleased = match u32::try_from(applied) {
-            Ok(number) if spec.engine().ends_sends() => number.checked_add(1).unwrap_or(0),
+            Ok(n) if tracks && n < COMPLETION_TAG - 1 => n + 1,
             _ => 0,
         };
         // A named profile's document is held as any document is, under a

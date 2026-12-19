@@ -36,7 +36,7 @@ use super::{
     ahead_guard::AheadGuard,
     decision_guard::{micros, DecisionGuard},
     lease::{Outcome, Side},
-    rank_credit::{RankSend, SendSize},
+    rank_credit::{CompletionSlot, RankSend, SendSize},
 };
 use crate::{
     engine::{
@@ -271,6 +271,10 @@ impl SendOwed {
             self.ends = ends;
             sent
         });
+        let slot = CompletionSlot::swap_last(0).0;
+        if self.ends == 0 {
+            self.ends = slot;
+        }
     }
 
     /// The side ended with an outcome. A send never said is said first, at the end's instant (a
@@ -292,7 +296,11 @@ impl SendOwed {
     /// out of line: as a call of its own the test cost a request 42 instructions (Callgrind).
     #[inline]
     fn let_go(&mut self) {
-        if self.ends != 0 {
+        let ends = self.ends as i32;
+        if ends < 0 {
+            self.ends = 0;
+            CompletionSlot(ends as u32).record_completed();
+        } else if ends > 0 {
             self.end_said();
         }
     }
@@ -585,7 +593,7 @@ impl Encoders {
     fn sends_end(&self) -> bool {
         matches!(
             self.0.as_deref().and_then(|named| named.send.as_ref()),
-            Some(Owed::Counts(send)) if send.ends != 0
+            Some(Owed::Counts(send)) if (send.ends as i32) > 0
         )
     }
 

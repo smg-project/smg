@@ -1,5 +1,7 @@
 //! Dispatches to a candidate since its last report, counted per profile.
 
+#[cfg(not(feature = "in-process"))]
+use std::sync::atomic::Ordering;
 #[cfg(feature = "in-process")]
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -7,7 +9,7 @@ use std::sync::{
 };
 use std::{
     marker::PhantomData,
-    sync::{Arc, OnceLock},
+    sync::{atomic::AtomicBool, Arc, OnceLock},
 };
 
 use arc_swap::Guard;
@@ -16,6 +18,8 @@ use parking_lot::Mutex;
 
 #[cfg(feature = "in-process")]
 use crate::engine::view::WorkerId;
+#[cfg(not(feature = "in-process"))]
+use crate::tracking::rank_credit::RankCredit;
 #[cfg(feature = "in-process")]
 use crate::tracking::rank_credit::{RankCredit, RankSend};
 use crate::{
@@ -109,6 +113,7 @@ pub struct DispatchCredit {
     /// The least a send to a holder counts where the count credits a remainder (one token at the
     /// least); zero where it counts every send whole.
     floor: u32,
+    pub(crate) tracks_completions: AtomicBool,
     /// The settings as the document writes them: a later profile of the document under equal ones
     /// reads this count, and a later document's count under them takes its entries over.
     pub(crate) settings: SentSettings,
@@ -141,6 +146,7 @@ impl DispatchCredit {
             report_delay_micros: settings.report_delay_ms.map_or(0, micros),
             limited: settings.ttl_ms.is_some() || settings.report_delay_ms.is_some(),
             floor: settings.uncached_floor.map_or(0, |floor| floor.max(1)),
+            tracks_completions: AtomicBool::new(false),
             settings,
             #[cfg(feature = "in-process")]
             ends_since: AtomicU64::new(0),
@@ -243,6 +249,19 @@ impl DispatchCredit {
         self.credits.copy_fullest(rows);
     }
 
+    pub(crate) fn tracks_completions(&self) -> bool {
+        self.tracks_completions.load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    fn record_into(&self, r: &RankCredit, at: u64, sz: SendSize) {
+        if self.tracks_completions() {
+            r.record_tracked(at, sz);
+        } else {
+            r.record(at, sz);
+        }
+    }
+
     /// Counts one send. `present` is asked only where the send would
     /// enter a rank the count does not know. Built into each caller, as
     /// the count's own function is ([`Credits::dispatched`]).
@@ -261,7 +280,7 @@ impl DispatchCredit {
             side,
             since_decision_micros,
             present,
-            |since, at_micros, size| since.record(at_micros, size),
+            |since, at_micros, size| self.record_into(since, at_micros, size),
         );
     }
 
@@ -274,7 +293,7 @@ impl DispatchCredit {
     pub(crate) fn sent(&self, sent: RankSend, present: impl FnOnce() -> bool) {
         self.credits()
             .sent(sent, present, |since, at_micros, size| {
-                since.record(at_micros, size);
+                self.record_into(since, at_micros, size);
             });
     }
 
@@ -290,7 +309,7 @@ impl DispatchCredit {
         let held = sent.held();
         self.credits()
             .sent(sent, present, |since, at_micros, size| {
-                since.record(at_micros, self.remainder(Side::Single, size, held));
+                self.record_into(since, at_micros, self.remainder(Side::Single, size, held));
             });
     }
 
@@ -315,7 +334,7 @@ impl DispatchCredit {
             side,
             since_decision_micros,
             present,
-            |since, at_micros, size| since.record(at_micros, self.remainder(side, size, held)),
+            |s, at, sz| self.record_into(s, at, self.remainder(side, sz, held)),
         );
     }
 
@@ -489,6 +508,9 @@ impl DispatchCredit {
                 credits.record_marked(row, at_micros, size)
             };
             laid = Some((copied, at_micros, size));
+            if self.tracks_completions() {
+                row.note_last_slot();
+            }
         };
         let since = since_decision_micros;
         let rank = credits.dispatched(lease, target, side, since, present, credit);

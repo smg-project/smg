@@ -1490,6 +1490,9 @@ mod in_process {
                 smg_grand_central::tracking::Placed::try_from(placement).expect("single placement");
             drop(placed.guard(None));
         };
+        // `Placed::guard` under `power_of_two` attaches one `UnleasedEnd` hook to the
+        // `WorkerLoadGuard` so dropping the guard increments the completion counter.
+        const UNLEASED_END: usize = 1;
         classic_serve();
         placed_serve();
         let classic_allocs = allocations_during(classic_serve).1;
@@ -1498,8 +1501,11 @@ mod in_process {
             let ((), allocations) = allocations_during(placed_serve);
             assert_eq!(
                 (allocations, frees() - freed),
-                (classic_allocs + OWED_SEND, classic_allocs + OWED_SEND),
-                "Placed::try_from adds no side or Kept box over OWED_SEND"
+                (
+                    classic_allocs + OWED_SEND + UNLEASED_END,
+                    classic_allocs + OWED_SEND + UNLEASED_END
+                ),
+                "Placed::try_from adds only the UnleasedEnd guard hook over OWED_SEND"
             );
         }
         let pair_serve = || {
@@ -1520,8 +1526,8 @@ mod in_process {
         assert_eq!(
             (allocations, frees() - freed),
             (
-                2 * (classic_allocs + OWED_SEND) + 1,
-                2 * (classic_allocs + OWED_SEND) + 1
+                2 * (classic_allocs + OWED_SEND + UNLEASED_END) + 1,
+                2 * (classic_allocs + OWED_SEND + UNLEASED_END) + 1
             ),
             "second concurrent Placed::try_from allocates and frees its overflow slot without leaking"
         );
@@ -1529,7 +1535,10 @@ mod in_process {
         let ((), allocations) = allocations_during(placed_serve);
         assert_eq!(
             (allocations, frees() - freed),
-            (classic_allocs + OWED_SEND, classic_allocs + OWED_SEND),
+            (
+                classic_allocs + OWED_SEND + UNLEASED_END,
+                classic_allocs + OWED_SEND + UNLEASED_END
+            ),
             "thread-local slot stays warm after concurrent burst"
         );
     }

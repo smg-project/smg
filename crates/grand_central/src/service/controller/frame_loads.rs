@@ -4,10 +4,16 @@
 
 use std::{sync::Arc, time::Instant};
 
+use rustc_hash::FxHashMap;
 use smg_worker::load::state::{LoadReceiver, LoadSnapshot};
 use tokio::sync::watch;
 
-use crate::store::MemoryStore;
+use crate::{
+    load::load_report::report_samples,
+    store::MemoryStore,
+    tracking::rank_credit::RankCredit,
+    worker_host::{Members, Objects},
+};
 
 /// Reuse the thread's snapshot while the channel is open and unchanged.
 /// After closure, reads still return the last published snapshot.
@@ -42,14 +48,30 @@ impl FrameLoads {
 /// followers or after the monitor exits.
 pub(crate) async fn tell_engine(
     store: Arc<MemoryStore>,
+    objects: Option<Arc<Objects<Members>>>,
     mut channel: LoadReceiver,
     mut stop: watch::Receiver<bool>,
 ) {
+    let (mut told, mut round) = (FxHashMap::<_, (u64, Vec<_>)>::default(), 0u64);
     loop {
         tokio::select! {
             Ok(()) = channel.changed() => {
                 let newest = Arc::clone(&channel.borrow_and_update());
-                store.deciding(|world| world.applied().reported(&newest, Instant::now()));
+                round = round.wrapping_add(1);
+                store.deciding(|world| {
+                    world.applied().reported(&newest, Instant::now());
+                    let e = world.spec().engine();
+                    let Some(objs) = objects.as_ref().filter(|_| e.completion_credits != 0) else { return; };
+                    objs.each_rank(|id, dp, url| {
+                        let Some((r, at)) = newest.report(url) else { return; };
+                        let ent = told.entry((id, dp)).or_default();
+                        ent.0 = round;
+                        if report_samples(r, at, &mut ent.1) {
+                            e.on_tracked_rank((id, dp), RankCredit::reset_completed);
+                        }
+                    });
+                    told.retain(|_, (r, _)| *r == round);
+                });
             }
             _ = stop.wait_for(|stop| *stop) => break,
         }

@@ -26,7 +26,10 @@ use crate::{
         view::WorkerId,
     },
     store::{DecodeSide, LeaseState, MemoryStore, Sides, StoreSnapshot},
-    tracking::lease::{Dispatch, Lease, LeaseId, Said, Side},
+    tracking::{
+        lease::{Dispatch, Lease, LeaseId, Said, Side},
+        rank_credit::CompletionSlot,
+    },
 };
 
 /// Tells the engine what was said of a lease, from the record found on file and the report,
@@ -121,6 +124,7 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
         // A single's record says whether the counts took its send at its issue: its dispatch
         // to the pick's first target then counts nothing. A pair's record never says so.
         single_issued: found.decode.is_none() && found.record.picked.issue_counted(),
+        count_completions: true,
     };
     // A request that booked its part on an admission's load limits: its booking
     // ends behind the word, at the drop of the value made below.
@@ -148,6 +152,7 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
         let _out = outs.then(|| OutWord(world, found, said));
         let _ends = ends.then(|| Unbooks(world, lease, pools, settles));
         found.with_held_single(said, |held| lease_events::single(&hearers, held, said));
+        let _ = CompletionSlot::swap_last(0);
         return;
     }
     // Under a document that states a limit of tokens, a pair's words also move or end the word
@@ -162,6 +167,7 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
     found.with_held_pair(said, |held, said| {
         lease_events::pair(&hearers, held, said, micros);
     });
+    let _ = CompletionSlot::swap_last(0);
 }
 
 /// Ends at its drop the booking of a lease whose request booked its part on an admission's load

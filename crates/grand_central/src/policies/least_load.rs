@@ -8,7 +8,7 @@
 //! last report. That credit is shared code in `tracking`: `RankCredit` and
 //! the sent record.
 
-use std::sync::Arc;
+use std::sync::{atomic::Ordering, Arc};
 
 use crate::{
     document::spec::{Needs, ProfileSpec},
@@ -24,7 +24,8 @@ use crate::{
     },
     tracking::{
         dispatch_credit::{DispatchCredit, ReportedSends, SentSettings},
-        lease::{EventKind, EventSet, Lease, Membership, Side},
+        lease::{EventKind, EventSet, Lease, Membership, Outcome, Side, Signal},
+        rank_credit::SentCredit,
     },
 };
 
@@ -127,6 +128,7 @@ impl LeastLoad {
         default_throughput: f32,
         sent: Arc<DispatchCredit>,
     ) -> Self {
+        sent.tracks_completions.store(true, Ordering::Relaxed);
         Self {
             kv_pressure_weight,
             mean_prefill_tokens: mean_prefill_tokens.max(1),
@@ -188,7 +190,7 @@ impl LeastLoad {
     fn wait_of(&self, r: &LoadRow, owed: f32, drain: f32) -> f32 {
         // Flat cap at 0.97 (~32.3x weight, 4.85 s at default 0.15) so owed work
         // orders saturated workers instead of the pole near 1.0.
-        let k = r.active_kv().clamp(0.0, 0.97);
+        let k = f32::from(r.active_kv_permille.min(970)) / 1000.0;
         owed / drain + self.kv_pressure_weight * k / (1.0 - k)
     }
 
@@ -317,10 +319,55 @@ impl LeastLoad {
         sends: &impl ReportedSends,
     ) -> f32 {
         let sent = sends.reported(c);
+        let d = sent.completed.saturating_sub(r.queued);
+        let mut row = *r;
+        row.running = r.running.saturating_sub(d);
+        let r = &row;
         let tokens =
             sent.tokens + u64::from(sent.unsized_requests) * u64::from(self.mean_prefill_tokens);
         let work = self.credit_work(r, facts.in_flight(c), tokens, u64::from(sent.requests));
         self.owed_work(r, work)
+    }
+
+    #[inline(always)]
+    fn owed_tokens(&self, r: &LoadRow, ifl: u32, s: SentCredit, run: u32) -> f32 {
+        let (rq, rr) = (u64::from(r.queued), u64::from(run));
+        let w = u64::from(r.waiting_uncached_tokens);
+        let n = u64::from(ifl).saturating_sub(rr + rq + u64::from(s.requests))
+            + u64::from(s.unsized_requests)
+            + rr
+            + u64::from(w == 0) * rq;
+        (s.tokens + w + n * u64::from(self.mean_prefill_tokens)) as f32
+    }
+
+    #[inline(always)]
+    fn wait_for_row(&self, ifl: u32, r: &LoadRow, s: SentCredit, d: f32) -> f32 {
+        if r.running != 0 && s.completed > r.queued {
+            let done = s.completed - r.queued;
+            if done >= r.running {
+                return self.owed_tokens(r, ifl, s, 0) / d;
+            }
+            let owed = self.owed_tokens(r, ifl, s, r.running - done);
+            return self.wait_partial(r, s.completed, owed, d);
+        }
+        self.wait_of(r, self.owed_tokens(r, ifl, s, r.running), d)
+    }
+
+    #[cold]
+    fn wait_partial(&self, r: &LoadRow, done: u32, owed: f32, drain: f32) -> f32 {
+        let mut row = *r;
+        let run = r.running.saturating_sub(done.saturating_sub(r.queued));
+        if run != r.running {
+            row.active_kv_permille =
+                (u64::from(r.active_kv_permille) * u64::from(run) / u64::from(r.running)) as u16;
+        }
+        self.wait_of(&row, owed, drain)
+    }
+
+    fn wait_waiting(&self, c: &Candidate, r: &LoadRow, owed: f32, drain: f32) -> f32 {
+        let t = self.sent.credits().tally.load();
+        let d = t.get(&(c.id, c.dp_rank)).map_or(0, |x| x.completed_count());
+        self.wait_partial(r, d, owed, drain)
     }
 
     /// Costs each reporting row: a decode row at `default_throughput`, any
@@ -349,28 +396,28 @@ impl LeastLoad {
             let c = &candidates[i as usize];
             *slot = match load(c) {
                 Some(report) => {
-                    let owed = self.owed_of(facts, c, report, sends);
+                    let (ifl, s) = (facts.in_flight(c), sends.reported(c));
                     // Decode and aggregated (`Single`) `gen_throughput` grows with
                     // the batch (and dips during prefill stalls on aggregated
                     // servers), so draining at it cancels `running` and routes
                     // more onto the busiest worker. Done here so `LoadRow.live_rate`
                     // stays as reported for plugins.
                     if Self::uses_default_rate(c.role) {
-                        self.wait_of(report, owed, self.default_throughput)
+                        self.wait_for_row(ifl, report, s, self.default_throughput)
                     } else if report.live_rate > 0 {
                         let rate = report.live_rate as f32;
                         if SUMS {
                             walked.sum += rate;
                             walked.stated += 1;
                         }
-                        self.wait_of(report, owed, rate)
+                        self.wait_for_row(ifl, report, s, rate)
                     } else {
                         let places = walked.places.get_or_insert([0; LISTED]);
                         if let Some(place) = places.get_mut(walked.waits) {
                             *place = at as u32;
                         }
                         walked.waits += 1;
-                        owed
+                        self.owed_of(facts, c, report, sends)
                     }
                 }
                 None => {
@@ -428,9 +475,10 @@ impl LeastLoad {
                 self.default_throughput
             }
         };
+        let wait = |c, r, d| self.wait_for_row(facts.in_flight(c), r, sends.reported(c), d);
         Self::normalize_pair(
-            self.wait_of(r0, self.owed_of(facts, c0, r0, sends), drain(c0, s0, s1)),
-            self.wait_of(r1, self.owed_of(facts, c1, r1, sends), drain(c1, s1, s0)),
+            wait(c0, r0, drain(c0, s0, s1)),
+            wait(c1, r1, drain(c1, s1, s0)),
             o0,
             o1,
         )
@@ -484,7 +532,7 @@ impl LeastLoad {
             for &at in &places[..walked.waits.min(LISTED)] {
                 let (slot, i) = (&mut out[at as usize], rows[at as usize]);
                 if let Some(r) = load(&candidates[i as usize]) {
-                    *slot = self.wait_of(r, *slot, drain);
+                    *slot = self.wait_waiting(&candidates[i as usize], r, *slot, drain);
                 }
             }
             if walked.waits > LISTED {
@@ -494,7 +542,7 @@ impl LeastLoad {
                     if !Self::uses_default_rate(c.role) {
                         if let Some(r) = load(c) {
                             if r.live_rate == 0 {
-                                *slot = self.wait_of(r, *slot, drain);
+                                *slot = self.wait_waiting(c, r, *slot, drain);
                             }
                         }
                     }
@@ -539,16 +587,36 @@ impl Lifecycle for LeastLoad {
         }
     }
 
+    fn on_completed(&self, l: &Lease, o: &Outcome) {
+        let w = if o.served.0 != 0 { o.served } else { l.booked };
+        if self.feeds {
+            let t = self.sent.credits().tally.load();
+            t.get(&(w, 0)).inspect(|r| r.record_completed());
+        }
+    }
+
+    fn on_signal(&self, sig: &Signal<'_>) {
+        if let Signal::Load {
+            worker, dp_rank, ..
+        } = *sig
+        {
+            if self.feeds {
+                let t = self.sent.credits().tally.load();
+                t.get(&(worker, dp_rank)).inspect(|r| r.reset_completed());
+            }
+        }
+    }
+
     fn on_membership(&self, change: &Membership<'_>) {
         if self.feeds {
             self.sent.membership(change);
         }
     }
 
-    /// The dispatch, where the stage feeds its own count of sends.
+    /// The dispatch and completion, where the stage feeds its own count of sends.
     fn hears(&self) -> EventSet {
         if self.feeds {
-            EventSet::NONE.with(EventKind::Dispatched)
+            EventSet::of([EventKind::Dispatched, EventKind::Completed])
         } else {
             EventSet::NONE
         }

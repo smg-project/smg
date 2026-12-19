@@ -24,6 +24,8 @@ use smg_worker::registry::Generation;
 use smg_worker::{identity::basic::Worker, worker::WorkerStatus as ObjectStatus};
 
 use super::{Laid, Objects};
+#[cfg(feature = "controller")]
+use crate::engine::records::stated_rank;
 use crate::{
     engine::view::WorkerId,
     store::{memory::Told, MemoryStore, StoreCheckpoint, WorkerRow},
@@ -175,6 +177,13 @@ impl<G: Generation> Objects<G> {
         let held = self.held.read();
         for laid in held.rows.values() {
             each(laid.object.as_ref(), laid.remainder.zone.as_deref());
+        }
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn each_rank(&self, mut f: impl FnMut(WorkerId, u16, &str)) {
+        for (&id, (_, l)) in &self.held.read().objects {
+            f(id, stated_rank(&l.object.metadata().spec), l.object.url());
         }
     }
 

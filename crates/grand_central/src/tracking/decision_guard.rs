@@ -50,8 +50,9 @@ use crate::{
         view::WorkerId,
     },
     store::GatewayId,
-    tracking::lease::{
-        Dispatch, Lease, LeaseId, Outcome, ReleaseReason, Said, Side, TransportClass,
+    tracking::{
+        lease::{Dispatch, Lease, LeaseId, Outcome, ReleaseReason, Said, Side, TransportClass},
+        rank_credit::CompletionSlot,
     },
 };
 #[cfg(feature = "follower")]
@@ -140,6 +141,7 @@ enum Owed {
     Completion {
         lease: LeaseId,
         side: Side,
+        done: CompletionSlot,
         sent: Instant,
         worker: WorkerId,
     },
@@ -916,6 +918,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         Owed::Completion {
             lease,
             side,
+            done: CompletionSlot::swap_last(0),
             sent: now,
             worker,
         }
@@ -948,10 +951,14 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
                 &mut self.owed
             }
         };
-        let Owed::Completion { lease, side, .. } = *owed else {
+        let Owed::Completion {
+            lease, side, done, ..
+        } = *owed
+        else {
             return;
         };
         *owed = Owed::Nothing;
+        done.record_completed();
         let outcome = Outcome {
             side: if side == Side::Prefill {
                 side
@@ -1044,9 +1051,11 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
             Owed::Completion {
                 lease,
                 side,
+                done,
                 sent,
                 worker,
             } => {
+                done.record_completed();
                 let cancelled = Outcome {
                     side,
                     served: worker,

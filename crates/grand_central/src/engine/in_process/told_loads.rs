@@ -136,7 +136,7 @@ use crate::{
     },
     load::{load_report::report_samples, ReportSignals, SignalCells},
     stages::Lifecycle,
-    tracking::lease::Signal,
+    tracking::{lease::Signal, rank_credit::RankCredit},
 };
 
 impl InProcess {
@@ -167,7 +167,8 @@ impl InProcess {
             let now = tokio::time::Instant::now().into_std();
             let _restated = self.held(|| self.admitted_loads(newest, now));
         }
-        if !engine.keeps_loads() {
+        let (keeps, tracks) = (engine.keeps_loads(), engine.completion_credits != 0);
+        if !keeps && !tracks {
             return;
         }
         self.follow_so_far(members);
@@ -175,9 +176,21 @@ impl InProcess {
             return;
         };
         for (id, worker) in follow.joined() {
+            if !keeps {
+                if newest
+                    .report(&worker.address)
+                    .is_some_and(|(r, at)| report_samples(r, at, &mut worker.told.borrow_mut()))
+                {
+                    engine.on_tracked_rank((id, worker.dp_rank), RankCredit::reset_completed);
+                }
+                continue;
+            }
             let Some(report) = self.new_report(&document, id, worker, newest, cells) else {
                 continue;
             };
+            if tracks {
+                engine.on_tracked_rank((id, worker.dp_rank), RankCredit::reset_completed);
+            }
             engine.tell_loads(|tell| {
                 self.held(|| tell(&report));
             });

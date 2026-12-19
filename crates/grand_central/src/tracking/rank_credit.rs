@@ -25,6 +25,26 @@ pub(crate) use self::{
     table::{RankRows, RankTable},
 };
 
+pub(crate) const COMPLETION_TAG: u32 = 1 << 31;
+static SLOTS: [AtomicU32; 16_384] = [const { AtomicU32::new(0) }; 16_384];
+static FREE_SLOTS: Mutex<(VecDeque<u32>, u32)> = Mutex::new((VecDeque::new(), 0));
+thread_local! { static LAST_SLOT: Cell<u32> = const { Cell::new(0) }; }
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CompletionSlot(pub(crate) u32);
+impl CompletionSlot {
+    #[inline(always)]
+    pub(crate) fn swap_last(v: u32) -> Self {
+        Self(LAST_SLOT.with(|s| s.replace(v)))
+    }
+    #[inline(always)]
+    pub(crate) fn record_completed(self) {
+        let i = (self.0 & 16_383) as usize;
+        if i != 0 {
+            SLOTS[i].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// The dispatches credited to one rank since its last load report, oldest first within each
 /// lane. The held token-work and requests ride one atomic word, so deciding threads read a row
 /// without a lock. The dispatches sit in [`DISPATCH_LANES`] lanes, each behind its own lock and
@@ -49,6 +69,7 @@ pub(crate) struct RankCredit {
     /// The held dispatches of no stated size, as wide as the held word's count, which bounds it.
     /// Raised behind the held word and lowered ahead of it ([`Self::held_word`]).
     unsized_held: AtomicU16,
+    completion_slot: AtomicU32,
     /// The estimates of the held dispatches of no stated size, summed ([`Self::counts_through`]).
     /// Raised and lowered as [`Self::unsized_held`] is.
     estimated_held: AtomicU64,
@@ -411,6 +432,7 @@ pub(crate) struct SentCredit {
     pub(crate) tokens: u64,
     /// How many of the held dispatches stated no size.
     pub(crate) unsized_requests: u32,
+    pub(crate) completed: u32,
 }
 
 /// The sends a row holds and their prompt tokens: the two numbers a document's `sent.` terms
@@ -453,11 +475,22 @@ impl Default for RankCredit {
         Self {
             held: AtomicU64::new(0),
             unsized_held: AtomicU16::new(0),
+            completion_slot: AtomicU32::new(0),
             estimated_held: AtomicU64::new(0),
             oldest_micros: AtomicU64::new(u64::MAX),
             folded: AtomicU32::new(0),
             folds: Mutex::default(),
             lanes: Default::default(),
+        }
+    }
+}
+
+impl Drop for RankCredit {
+    fn drop(&mut self) {
+        let i = *self.completion_slot.get_mut();
+        if i != 0 {
+            SLOTS[(i & 16_383) as usize].store(0, Ordering::Release);
+            FREE_SLOTS.lock().0.push_back(i);
         }
     }
 }
@@ -485,6 +518,52 @@ impl RankCredit {
     /// the stated token-work.
     pub(crate) fn record(&self, at_micros: u64, size: SendSize) {
         self.record_with(at_micros, size, |_| {});
+    }
+
+    pub(crate) fn record_tracked(&self, at_micros: u64, size: SendSize) {
+        self.record_with(at_micros, size, |_| {});
+        self.note_last_slot();
+    }
+    #[inline(always)]
+    pub(crate) fn note_last_slot(&self) {
+        let s = self.completion_slot.load(Ordering::Relaxed);
+        let s = if s != 0 { s } else { self.claim_slot() };
+        if s != 0 {
+            let _ = CompletionSlot::swap_last(s | COMPLETION_TAG);
+        }
+    }
+    #[cold]
+    fn claim_slot(&self) -> u32 {
+        let mut f = FREE_SLOTS.lock();
+        let next = if f.0.len() >= 256 || f.1 >= 16_383 {
+            f.0.pop_front()
+        } else {
+            f.1 += 1;
+            Some(f.1)
+        };
+        let Some(i) = next else { return 0 };
+        SLOTS[(i & 16_383) as usize].store(0, Ordering::Release);
+        let c = &self.completion_slot;
+        if let Err(old) = c.compare_exchange(0, i, Ordering::AcqRel, Ordering::Acquire) {
+            f.0.push_back(i);
+            return old;
+        }
+        i
+    }
+    #[inline(always)]
+    pub(crate) fn completed_count(&self) -> u32 {
+        SLOTS[(self.completion_slot.load(Ordering::Relaxed) & 16_383) as usize]
+            .load(Ordering::Relaxed)
+    }
+    pub(crate) fn record_completed(&self) {
+        let s = self.completion_slot.load(Ordering::Relaxed);
+        CompletionSlot(if s != 0 { s } else { self.claim_slot() }).record_completed();
+    }
+    pub(crate) fn reset_completed(&self) {
+        let i = (self.completion_slot.load(Ordering::Relaxed) & 16_383) as usize;
+        if i != 0 {
+            SLOTS[i].swap(0, Ordering::AcqRel);
+        }
     }
 
     /// Like [`Self::record`], marking the send born ended under the lane's lock when `ended` holds.
@@ -895,6 +974,7 @@ impl RankCredit {
             requests: (held.0 & REQUEST_MASK) as u32,
             tokens: held.0 >> REQUEST_BITS,
             unsized_requests: u32::from(self.unsized_held.load(Ordering::Relaxed)),
+            completed: self.completed_count(),
         }
     }
 
