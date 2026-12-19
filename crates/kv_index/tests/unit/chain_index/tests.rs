@@ -1354,7 +1354,82 @@ fn the_engine_twin_is_as_large_as_a_recycled_content_array() {
         block + 224,
         "the twin has the content array's words, to the end of the pair"
     );
-    // Words bumped right behind the twin: an overflowing append would land here.
+    // Words bumped after the store (behind the root's child table); appending to 200 leaves
+    // them untouched.
+    let guard = index
+        .arena
+        .alloc_array([7; 8].into_iter(), 8)
+        .expect("room");
+    index
+        .apply_stored(w, &blocks[140..], Some(blocks[139].seq_hash), &mut mw)
+        .expect("append");
+    assert_eq!(run.len(), 200, "appended in place");
+    assert_eq!(
+        run.block.load(Ordering::Relaxed),
+        block,
+        "same content array"
+    );
+    for (slot, word) in index.arena.words(guard, 8).iter().enumerate() {
+        assert_eq!(
+            word.load(Ordering::Relaxed),
+            7,
+            "guard word {slot} overwritten"
+        );
+    }
+    for block in &blocks {
+        assert!(index.is_held(&mw, block.seq_hash), "{:?}", block.seq_hash);
+    }
+}
+
+/// On the two-array path, a content array recycled from a larger class gets an engine-hash
+/// twin of at least that capacity, so an in-place append (which claims room from the content
+/// header and writes both arrays) never runs past the twin into words behind it.
+#[test]
+fn a_two_array_pairs_engine_twin_is_as_large_as_a_recycled_content_array() {
+    let mut index = ChainIndex::with_max_workers(8);
+    // 140 blocks ask for a 160-word class: one 224-word array (226 words) fits the 256-word
+    // cap while a 160-word pair (322 words) does not, so `alloc_pair` takes the two-array path.
+    index.lower_arena_cap(256);
+    let w = index.intern_worker("w").expect("id");
+    let mut mw = ChainBlockMap::default();
+    // One freed 224-word array, two classes above what 140 blocks ask for: the content array
+    // takes it, and the independently allocated twin must not come out smaller.
+    let big = index
+        .arena
+        .alloc_array([0; 200].into_iter(), 200)
+        .expect("room");
+    assert_eq!(index.arena.array_capacity(big), 224);
+    index.arena.array_release(big);
+    let chain: Vec<ContentHash> = (0..200).map(|p| content(9, p)).collect();
+    let blocks = blocks_of(&chain);
+    index
+        .apply_stored(w, &blocks[..140], None, &mut mw)
+        .expect("first store");
+    let run_id = mw.get(blocks[0].seq_hash).expect("mapped").run;
+    let run = index.slab.run(run_id);
+    let (block, engine) = (
+        run.block.load(Ordering::Relaxed),
+        run.engine.load(Ordering::Relaxed),
+    );
+    assert_eq!(block, big, "the recycled content array was taken");
+    assert_eq!(
+        index.arena.array_capacity(block),
+        224,
+        "at the class it was freed at"
+    );
+    assert_eq!(
+        engine,
+        block + 224 + 2,
+        "laid as two arrays, a header of its own ahead of the twin"
+    );
+    assert!(
+        index.arena.array_capacity(engine) >= index.arena.array_capacity(block),
+        "twin {} words, content {}",
+        index.arena.array_capacity(engine),
+        index.arena.array_capacity(block)
+    );
+    // Words bumped after the store (behind the root's child table): a 160-word twin appended
+    // to 200 blocks would run 40 words past its end, across the 6-word table and into these.
     let guard = index
         .arena
         .alloc_array([7; 8].into_iter(), 8)
