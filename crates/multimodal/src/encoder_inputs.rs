@@ -1143,6 +1143,25 @@ fn write_f16_words(_dst: &mut [u8], _src: &[f32]) -> usize {
     0
 }
 
+/// Whether [`write_floats`] runs its runtime AVX2+F16C `float16` kernel on this
+/// target and CPU (`false` when `avx2,f16c` are globally enabled or off x86-64).
+pub(crate) fn f16c_kernel_runs() -> bool {
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(all(target_feature = "avx2", target_feature = "f16c"))
+    ))]
+    {
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("f16c")
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        not(all(target_feature = "avx2", target_feature = "f16c"))
+    )))]
+    {
+        false
+    }
+}
+
 #[cfg(all(
     test,
     target_arch = "x86_64",
@@ -1150,6 +1169,26 @@ fn write_f16_words(_dst: &mut [u8], _src: &[f32]) -> usize {
 ))]
 thread_local! {
     static F16C_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static F16C_VALUES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of `float16` values converted by `write_f16_words_f16c` on this thread.
+#[cfg(test)]
+pub(crate) fn f16c_kernel_values() -> usize {
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(all(target_feature = "avx2", target_feature = "f16c"))
+    ))]
+    {
+        F16C_VALUES.with(std::cell::Cell::get)
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        not(all(target_feature = "avx2", target_feature = "f16c"))
+    )))]
+    {
+        0
+    }
 }
 
 /// Vectorized `f32` to `float16` chunk writer matching [`f32_to_f16_bits`] on every `f32`.
@@ -1197,7 +1236,10 @@ fn write_f16_words_f16c(dst: &mut [u8], src: &[f32]) -> usize {
         let h = _mm_andnot_si128(_mm_and_si128(is_nan, mask_payload), h);
         *slot = bytemuck::must_cast(h);
     }
-    chunks16.len() * 16 + chunks8.len() * 8
+    let written = chunks16.len() * 16 + chunks8.len() * 8;
+    #[cfg(test)]
+    F16C_VALUES.with(|v| v.set(v.get() + written));
+    written
 }
 
 /// `word` of every float of `src`, in turn, as the `N`-byte words of `dst`.
@@ -2063,24 +2105,6 @@ mod tests {
                     "F16C dispatch cutoff at len={len}"
                 );
             }
-        }
-    }
-
-    fn f16c_kernel_runs() -> bool {
-        #[cfg(all(
-            target_arch = "x86_64",
-            not(all(target_feature = "avx2", target_feature = "f16c"))
-        ))]
-        {
-            std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("f16c")
-        }
-        #[cfg(not(all(
-            target_arch = "x86_64",
-            not(all(target_feature = "avx2", target_feature = "f16c"))
-        )))]
-        {
-            false
         }
     }
 

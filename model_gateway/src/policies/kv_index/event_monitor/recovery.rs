@@ -108,6 +108,12 @@ impl RankState {
         self.degraded
     }
 
+    /// Cancel any pending replay and degradation while keeping the live sequence.
+    pub(crate) fn clear_pending_replay(&mut self) {
+        self.replay = None;
+        self.degraded = false;
+    }
+
     #[cfg(test)]
     pub(crate) fn replay_pending(&self) -> Option<PendingReplay> {
         self.replay
