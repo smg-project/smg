@@ -86,7 +86,7 @@ fn filed_under(
     store.deciding(|world| {
         let decided = decide(store, world, objects, &taken, &mut frames, &loads, &own);
         let (decision, booked) = decided.expect("the engine decides");
-        let lease = issue(store, world, &taken, term, &decision, booked);
+        let lease = issue(store, world, objects, &taken, term, &decision, booked);
         (decision, lease.expect("the store files under its own term"))
     })
 }
@@ -338,7 +338,7 @@ fn turned(
     store.with_snapshot(|world| world.applied().sweep(Instant::now()));
     // A replica serves a later term only after it takes the lead.
     if lead > charged {
-        assert!(taken(store, lead), "the log follows no term yet");
+        assert!(taken(store, lead, true), "the log follows no term yet");
     } else {
         store.set_term(lead);
     }
@@ -434,7 +434,7 @@ fn a_held_request_asked_again_after_a_take_of_the_lead_is_charged_no_second_time
     let page = series_of(store);
     assert_eq!([row_value(&page, held), row_value(&page, counted)], [1, 1]);
 
-    assert!(taken(store, 3), "the log follows no term yet");
+    assert!(taken(store, 3, true), "the log follows no term yet");
     assert_eq!(
         row_value(&series_of(store), held),
         0,
@@ -473,7 +473,7 @@ fn a_held_request_that_fits_after_a_take_of_the_lead_is_counted_held_alone() {
         row_value(page, &row)
     };
     let before = series_of(store);
-    assert!(taken(store, 3), "the log follows no term yet");
+    assert!(taken(store, 3, true), "the log follows no term yet");
     for lease in &fitted {
         say_given_up(store, &hand, lease);
     }
@@ -597,7 +597,10 @@ fn a_pick_that_is_filed_no_lease_keeps_no_word() {
         let decided = decide(store, world, objects, &taken, &mut frames, &loads, &own);
         let (decision, booked) = decided.expect("the engine decides");
         let ahead = kept(store);
-        (ahead, issue(store, world, &taken, 9, &decision, booked))
+        (
+            ahead,
+            issue(store, world, objects, &taken, 9, &decision, booked),
+        )
     });
     assert!(
         matches!(refused, Err(LeaseRefused::TermAhead { .. })),
@@ -658,7 +661,7 @@ fn two_requests_of_one_seed_filed_crossed_each_true_up_their_own_tenant() {
             let decided = decide(store, world, objects, &taken, &mut frames, &loads, &own);
             let (decision, booked) = decided.expect("the engine decides");
             between();
-            let filed = issue(store, world, &taken, 1, &decision, booked);
+            let filed = issue(store, world, objects, &taken, 1, &decision, booked);
             let filed = filed.expect("the store files under its own term");
             filed.expect("a pick")
         })

@@ -467,7 +467,9 @@ fn a_decode_calls_pick_under_a_world_that_lists_its_decode_is_issued_behind_the_
         assert!(!store.lists(d), "the store lists it");
         assert!(world.lists(d), "the decision's world");
         assert_eq!(load_of(&objects, d), 0, "a chosen side books a count");
-        issue_decode(&store, world, &taken, prefill.id, &decision, booked)
+        issue_decode(
+            &store, world, &objects, &taken, prefill.id, &decision, booked,
+        )
     });
     let (side, _) = issued.expect("the store issues it").expect("a pick");
     assert_eq!((side.side, side.booked), (Side::Decode, d));
@@ -781,8 +783,9 @@ fn a_served_decode_calls_shadow_is_counted_behind_its_issue_and_a_shed() {
     let (_, issued) = leased_call(&store, &objects, frame, now);
     assert!(issued.is_some(), "a pick's issue");
     assert_eq!(again(), [1, 0, 0, 0]);
-    let refused =
-        store.deciding(|world| issue_decode(&store, world, &taken, first.id, &decision, booked));
+    let refused = store.deciding(|world| {
+        issue_decode(&store, world, &objects, &taken, first.id, &decision, booked)
+    });
     assert!(refused.is_err(), "{refused:?}");
     assert_eq!(again(), [1, 0, 0, 0]);
 
@@ -882,4 +885,106 @@ fn a_served_pair_beside_a_match_asks_the_shadows_of_its_frames_binding() {
         let pairs = [agreed(2), agreed(2), agreed(1 + first)];
         assert_eq!(kinds(), pairs, "{named:?}");
     }
+}
+
+/// A decode asked after a departed prefill reaches the engine's `prefill-gone` without walking prefills.
+#[test]
+fn a_decode_call_after_a_departed_prefill_reaches_prefill_gone_without_walking_prefills() {
+    use crate::{
+        engine::decision::{PairSide, Trace, PREFILL_GONE},
+        store::WorkerPatch,
+        worker_host::take_row_lent_reads,
+    };
+
+    let now = Instant::now();
+    let reads = [8usize, 512].map(|remaining| {
+        let store = Arc::new(MemoryStore::new());
+        let objects = holder(&store);
+        store
+            .apply(stock_pair_plan())
+            .expect("above the unbound start");
+        MemoryStore::set_term(&store, 1);
+        for i in 0..=remaining {
+            side_member(&store, &objects, &format!("p{i}"), Role::Prefill, None);
+        }
+        let d = side_member(&store, &objects, "d0", Role::Decode, None);
+
+        let (first, prefill) = held_pair_at(&store, &objects, (1, 0), now);
+        let gone = pairs_of(&first)[0].0;
+        let row = objects.read_row(gone).expect("the leased prefill's row");
+        assert!(
+            objects.remove(&store, gone, row.revision).is_some(),
+            "{remaining} prefills: leased prefill leaves"
+        );
+
+        let _ = take_row_lent_reads();
+        let frame = at_call(2, prefill.id, WireModes::NONE, None);
+        let (decision, issued) = leased_call(&store, &objects, frame, now);
+        let departed_reads = take_row_lent_reads();
+        assert!(issued.is_none(), "{remaining} prefills: no decode issued");
+        let Decision::Shed(shed) = decision else {
+            panic!("{remaining} prefills: expected shed, got {decision:?}");
+        };
+        assert_eq!(
+            (shed.reason, shed.emptied_by, shed.side),
+            (
+                ShedReason::NoEndpoints,
+                PREFILL_GONE,
+                Some(PairSide::Prefill)
+            )
+        );
+        assert_ne!(
+            shed.trace.profile,
+            Trace::NO_PROFILE,
+            "{remaining} prefills: answer must come from the engine with a resolved profile"
+        );
+
+        // A still-present prefill and a patched prefill each check only their one row.
+        let (kept_first, kept) = held_pair_at(&store, &objects, (3, 0), now);
+        let kept_p = pairs_of(&kept_first)[0].0;
+        let _ = take_row_lent_reads();
+        let (picked, issued) = leased_call(
+            &store,
+            &objects,
+            at_call(4, kept.id, WireModes::NONE, None),
+            now,
+        );
+        assert_eq!(
+            take_row_lent_reads(),
+            1,
+            "{remaining} prefills: present row"
+        );
+        assert_eq!(pairs_of(&picked), [(kept_p, d)]);
+        assert!(issued.is_some());
+
+        let (moved_first, moved) = held_pair_at(&store, &objects, (5, 0), now);
+        let moved_p = pairs_of(&moved_first)[0].0;
+        let moved_row = objects.read_row(moved_p).expect("the moved prefill's row");
+        let patch = WorkerPatch {
+            priority: Some(7),
+            ..WorkerPatch::default()
+        };
+        assert!(objects
+            .patch(&store, moved_p, patch, moved_row.revision)
+            .is_some());
+        let _ = take_row_lent_reads();
+        let (shed, issued) = leased_call(
+            &store,
+            &objects,
+            at_call(6, moved.id, WireModes::NONE, None),
+            now,
+        );
+        assert_eq!(take_row_lent_reads(), 1, "{remaining} prefills: moved row");
+        assert_eq!(
+            (shed_of(&shed), issued.is_none()),
+            (Some((ShedReason::NoEndpoints, PREFILL_GONE)), true)
+        );
+        assert_eq!(shed.trace().profile, Trace::NO_PROFILE);
+        departed_reads
+    });
+    assert_eq!(
+        reads,
+        [0, 0],
+        "departed prefill must not walk remaining prefills at [8, 512]"
+    );
 }

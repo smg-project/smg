@@ -23,7 +23,7 @@
 //! individual decisions, `--flips 1` refuses and reopens the first prefill before each decision.
 
 use std::{
-    cell::OnceCell,
+    cell::{OnceCell, RefCell},
     collections::BTreeMap,
     hint::black_box,
     ops::Deref,
@@ -38,10 +38,11 @@ use kv_index::TokenTree;
 use smg_grand_central::{
     document::{AppliedSpec, Assignment, PolicySpec, ProfileNames, RulePlaced, ShadowSpec},
     engine::{
-        prefills_full, CacheIndex, CacheIndexes, Decided, Decision, DecodeVerdict, Demands,
-        HashKind, Identity, InProcess, LendsLists, LiftedVeto, PairAdmission, PairLists,
-        PartnerClasses, Phase, PlaceRequest, Plain, PublishedList, RefusedPlaces, Request,
-        RequestMaker, ShedReason, TokenKey, Unplaced, WorkerId, WorkerLists,
+        prefills_full, CacheIndex, CacheIndexes, Candidate, Constraints, Decided, Decision,
+        DecodeVerdict, Demands, HashKind, Identity, InProcess, LendsLists, LiftedVeto,
+        PairAdmission, PairLists, PairPools, PartnerClasses, Phase, PlaceRequest, Plain, PoolFacts,
+        PublishedList, RefusedPlaces, RefusedSet, Request, RequestFacts, RequestMaker, Role,
+        Scratch, ShedReason, TokenKey, Unplaced, WorkerId, WorkerLists,
     },
     policies::consistent_hashing::LentRing,
     store::GatewayId,
@@ -74,9 +75,16 @@ pub(super) const DEFAULT: &str = "pair_default";
 /// model's decode profile reads a ring, so this cell's requests never walk it.
 const BESIDE_A_RING: &str = "pair_round_robin_beside_a_decode_ring";
 
+const DECODE_LATER: &str = "pair_decode_later";
+const DECODE_LATER_DECODES: usize = 8;
+
 static NAMES: AtomicBool = AtomicBool::new(false);
+static DECODE_LATER_ASKED: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn word() -> Option<&'static str> {
+    if DECODE_LATER_ASKED.load(Ordering::Relaxed) {
+        return Some(" entry=decide_decode");
+    }
     NAMES
         .load(Ordering::Relaxed)
         .then_some(" entry=place_named")
@@ -302,10 +310,6 @@ impl PairAdmission for Gates {
             })
     }
 }
-
-#[path = "../refused_places.rs"]
-mod refused_places;
-use refused_places::RefusedSet;
 
 /// [`Gates`] with a draw hint for each list.
 #[derive(Debug)]
@@ -797,6 +801,10 @@ pub(super) fn runs(run: &Run) -> bool {
     assert!(run.other_models == 0, "a pair's cell states no other model");
     let elsewhere = run.labels_at.is_some();
     assert!(!elsewhere, "a pair's cell lists a label at its own binding");
+    if name == DECODE_LATER {
+        run_decode_later(run);
+        return true;
+    }
     // For positive `--labels N`, label every Nth worker on each side starting at zero.
     let side = |side: &str, worker_type| -> Arc<[Arc<dyn Worker>]> {
         let url = |at: usize| format!("http://{side}-{at:04}:8000");
@@ -1061,4 +1069,112 @@ pub(super) fn runs(run: &Run) -> bool {
     let decide = |seed| decode_side.place::<false>(&host, seed);
     measure_pair(run, &host, publish, converted, flip, decide);
     true
+}
+
+fn decode_later_rows(count: usize, role: Role, first: u64) -> Vec<Candidate> {
+    (0..count)
+        .map(|at| {
+            let mut row = Candidate::default();
+            row.position = at as u32;
+            row.id = WorkerId(first + at as u64);
+            row.key = (first + at as u64) as u32;
+            row.role = role;
+            row.health.healthy = true;
+            row.pair_class = 1;
+            row.has_capacity = true;
+            row.has_room = true;
+            row
+        })
+        .collect()
+}
+
+fn run_decode_later(run: &Run) {
+    for (allowed, switch) in [
+        (run.entry == "decide_at", "--entry"),
+        (run.admission.is_none(), "--admission"),
+        (run.limit.is_none(), "--limit"),
+        (
+            run.limit_mode == super::admitted::Mode::Counted,
+            "--limit-mode",
+        ),
+        (run.limit_tokens, "--limit-tokens"),
+        (!run.limit_kinds, "--limit-kinds"),
+        (!run.limit_elsewhere, "--limit-elsewhere"),
+        (run.line == super::admitted::Term::Requests, "--line"),
+        (run.hosts == 0, "--hosts"),
+        (run.tenants == 0, "--tenants"),
+        (run.publish_ms == 0, "--publish-ms"),
+        (run.engines == 1, "--engines"),
+        (run.priority_header.is_none(), "--priority-header"),
+        (run.refused == Refused::No, "--refused"),
+        (run.no_capacity == Share::Last(0), "--no-capacity"),
+        (run.no_room == Share::Last(0), "--no-room"),
+        (run.classes == 1, "--classes"),
+        (!run.live_gates, "--live-gates"),
+        (!run.refused_set, "--refused-set"),
+        (!run.flips, "--flips"),
+        (run.labels == 0, "--labels"),
+        (run.canary == 0, "--canary"),
+        (run.shadow == Shadowed::No, "--shadow"),
+        (!run.overloaded, "--overloaded"),
+    ] {
+        assert!(
+            allowed,
+            "pair_decode_later runs plain decide_decode over `--workers` prefills and 8 decodes \
+             without {switch}"
+        );
+    }
+    DECODE_LATER_ASKED.store(true, Ordering::Relaxed);
+    let document = (run.cell.document)();
+    let spec = super::admitted::validator(run, (run.cell.catalog)())(&document);
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+    let prefills = decode_later_rows(run.workers, Role::Prefill, 10_000);
+    let decodes = decode_later_rows(DECODE_LATER_DECODES, Role::Decode, 20_000);
+    let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
+    let host = Host {
+        engine,
+        list: published(&empty),
+        request: run.cell.request,
+        plain: (run.cell.request)(0).plain(),
+    };
+    let pools = PairPools::of(&prefills, &decodes);
+    let mut pool = PoolFacts::default();
+    pool.pool_size = decodes.len() as u32;
+    pool.generation = engine.spec().generation();
+    let cx = Constraints::default();
+    let held = prefills[prefills.len() / 2];
+    let first = Some((decodes[0].id, decodes[0].dp_rank));
+    let spec = engine.spec();
+    let inner = spec.engine();
+    thread_local! {
+        static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch::new());
+    }
+    super::measure(
+        run,
+        &host,
+        || {},
+        None::<fn() -> u64>,
+        |seed| {
+            let mut facts = RequestFacts::default();
+            facts.model = MODEL;
+            facts.seed = seed;
+            facts.now_micros = 1_000_000;
+            SCRATCH.with(|scratch| {
+                let mut scratch = scratch.borrow_mut();
+                let decision = inner.decide_decode(
+                    &facts,
+                    &pool,
+                    black_box(pools),
+                    (held.id, held.position),
+                    first,
+                    &cx,
+                    &mut scratch,
+                );
+                decision
+                    .pick()
+                    .and_then(|pick| pick.targets.first())
+                    .map(|target| target.position)
+            })
+        },
+    );
 }

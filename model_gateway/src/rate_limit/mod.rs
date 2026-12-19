@@ -9,6 +9,7 @@
 //! (`routers/http/tenant_rate_limit.rs`).
 
 mod backend;
+mod backend_in_use;
 mod bucket;
 mod config;
 mod document;

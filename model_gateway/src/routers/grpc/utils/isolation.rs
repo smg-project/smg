@@ -1,9 +1,9 @@
 //! Isolates a request's reading of a model's response from the task it runs in.
 //!
-//! The parsers that read a model's output (Symphony's reader, the tool and reasoning parsers, the
-//! folds that turn their events into a message or a frame) run over bytes the gateway does not
-//! control. [`isolated`] catches a panic in one request's reading at that request's boundary, so
-//! the panic is that request's failure ([`Panicked`]), not the task's:
+//! The parsers of a model's output (Symphony's reader, the tool and reasoning parsers, the folds
+//! into a message or a frame) run over bytes the gateway does not control. [`isolated`] catches a
+//! panic in one request's reading at that request's boundary, so it is that request's failure
+//! ([`Panicked`]), not the task's:
 //! - a stream ends with the error event under [`READER_PANICKED_CODE`], then `[DONE]`;
 //! - a whole response is a 500 under the same code;
 //! - the output is counted under the table that read it
@@ -15,14 +15,12 @@
 //!
 //! The message in the line is sanitized, best effort: a slice panic quotes the bytes it indexed,
 //! which are model output and may carry the user's data. Every span between backticks is elided
-//! and the message is cut to [`MESSAGE_SHOWN`] bytes. The sanitizer knows the shapes the standard
-//! library's panics have. A client, on the HTTP error body and the SSE error event alike, reads
-//! only that the gateway's reader of the response panicked, under the code; the hook's line on
-//! stderr keeps the full text.
+//! and the message is cut to [`MESSAGE_SHOWN`] bytes; the sanitizer knows the shapes the standard
+//! library's panics have. A client reads only that the reader panicked, under the code; the
+//! hook's line on stderr keeps the full text.
 //!
 //! Cost in the common case: one landing pad per request (a whole response) or per poll of the
-//! stream's task, no allocation. The test trap ([`test_trap`]) is one branch per reader step,
-//! with the marker read once per process.
+//! stream's task, no allocation. The test trap ([`test_trap`]) is one branch per reader step.
 
 use std::{any::Any, fmt, future::Future, panic::AssertUnwindSafe, sync::OnceLock};
 
@@ -39,12 +37,11 @@ pub(crate) const READER_PANICKED_CODE: &str = "reader_panicked";
 const MESSAGE_SHOWN: usize = 256;
 
 /// The environment variable that arms the test trap: the text in a response that makes the reader
-/// panic, for end-to-end tests that drive a panic through a running gateway. Read once per process.
+/// panic, for end-to-end tests. Read once per process.
 pub(crate) const TEST_TRAP_VAR: &str = "SMG_TEST_READER_PANIC_ON";
 
 /// A request whose reading panicked, caught at the request's boundary. Its `Display` is the text a
-/// client reads: the failure, without the panic's message, which is the log line's
-/// ([`Panicked::record`]).
+/// client reads, without the panic's message, which is the log line's ([`Panicked::record`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Panicked {
     /// The panic's message, sanitized ([`sanitized`]).
@@ -54,7 +51,6 @@ pub(crate) struct Panicked {
 }
 
 impl Panicked {
-    /// The panic's payload as the request's failure, with no table.
     fn from_payload(payload: &(dyn Any + Send)) -> Self {
         Self {
             message: sanitized(&panic_message(payload)),
@@ -62,8 +58,7 @@ impl Panicked {
         }
     }
 
-    /// The same failure with the label of the Symphony table that read the response, if any; the
-    /// outcome is counted under it.
+    /// The same failure with the label of the Symphony table that read the response, if any.
     pub(crate) fn read_by(mut self, table: Option<&'static str>) -> Self {
         self.table = table;
         self
@@ -75,11 +70,9 @@ impl Panicked {
         &self.message
     }
 
-    /// Records the failure: one increment under the table's `panicked` outcome if a table read
-    /// the response, the outcome and table on the current span, which must be the request's (the
-    /// whole response's handler, or the stream's failure sent under it), and one ERROR line with
-    /// the request id, the model, the table and the message. Call once per request, where the
-    /// request's answer is decided.
+    /// Records the failure: one `panicked` increment under the table, if a table read the response;
+    /// the outcome and table on the current span, which must be the request's; one ERROR line.
+    /// Call once per request, where the request's answer is decided.
     pub(crate) fn record(&self, request_id: &str, model: &str) {
         if let Some(table) = self.table {
             telemetry::record_panicked(table);
@@ -102,8 +95,7 @@ impl fmt::Display for Panicked {
 }
 
 /// Runs `work`, one request's reading, with a panic in it caught as the request's failure: `Ok`
-/// with the output, `Err` with the panic. A poll that panics ends the work, and its state is
-/// dropped as the unwind passes it.
+/// with the output, `Err` with the panic. A poll that panics ends the work.
 ///
 /// Not an `async fn`: that keeps its argument in the prefix of its future after the argument has
 /// moved into the combinator, so the future would hold the reading's state twice
@@ -168,8 +160,8 @@ pub(crate) fn test_trap() -> Option<&'static str> {
     .as_deref()
 }
 
-/// The marker the tests armed the trap with, once per test process; the tests share it, so it
-/// must be a marker no other test's output carries.
+/// The marker the tests armed the trap with, once per test process; the tests share it, so no
+/// other test's output may carry it.
 #[cfg(test)]
 static ARMED: OnceLock<&'static str> = OnceLock::new();
 
@@ -179,8 +171,7 @@ pub(crate) fn arm_test_trap(marker: &'static str) -> &'static str {
     ARMED.get_or_init(|| marker)
 }
 
-/// The test trap springing: a reader's step carried the marker. Cold; the one panic on the
-/// request path that exists to panic.
+/// The test trap springing: a reader's step carried the marker.
 #[cold]
 #[inline(never)]
 #[expect(

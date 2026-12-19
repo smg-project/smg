@@ -1,27 +1,24 @@
-//! The order inside a queue, in the file of tickets. Under `first-fit`,
-//! the earliest ticket that fits in the highest waiting queue takes its
-//! turn where the first one does not. Nobody passes a starved ticket,
-//! and queues stay strict among themselves.
+//! The order inside a queue, in the file of tickets. Under `first-fit`, the earliest ticket that
+//! fits in the highest waiting queue takes its turn where the first one does not. Nobody passes a
+//! starved ticket, and queues stay strict among themselves.
 //!
-//! Where an entry says an order other than `fifo`, each filing takes one
-//! look at its own part ([`File::fits_behind`]). A case that counts the
-//! looks of a turn sets the count to nothing behind its filings.
+//! Where an entry says an order other than `fifo`, each filing takes one look at its own part
+//! ([`File::fits_behind`]). A case that counts the looks of a turn sets the count to 0 after its
+//! filings.
 
 use super::*;
 use crate::engine::{framework::admission::BandTerms, in_process::tickets::order::Starved};
 
-/// The age the cases' entries state: half a second.
+/// Age the cases' entries state: 500 ms.
 const AGE: Duration = Duration::from_millis(500);
 
-/// A part too large for the cases' rooms, which take one of eight tokens
-/// at the most ([`fitting`]).
+/// A part too large for the cases' rooms, which take one of eight tokens at the most ([`fitting`]).
 const LARGE: Part = Part {
     tokens: 64,
     uncached: 0,
 };
 
-/// One entry for the bands from `bands.0` to `bands.1`, which ages at half
-/// a second, reserves nothing and is `fifo`.
+/// One entry for the bands `bands.0` to `bands.1`: ages at 500 ms, reserves nothing, is `fifo`.
 fn entry(bands: (i32, i32)) -> BandTerms {
     BandTerms {
         bands,
@@ -41,9 +38,8 @@ fn first_fit(bands: (i32, i32)) -> BandTerms {
     }
 }
 
-/// A document whose one room has no free place, takes a part of eight
-/// tokens at the most and holds 64 tickets. It lists an entry for each
-/// range of `entries`, with whether the entry's order is `first-fit`.
+/// A spec whose one room has no free place, takes a part of eight tokens at the most and holds 64
+/// tickets. It lists an entry for each range of `entries`, `first-fit` where the flag says so.
 fn fitting(entries: &[((i32, i32), bool)]) -> Spec {
     let listed = entries.iter().map(|&(bands, chooses)| {
         if chooses {
@@ -64,7 +60,6 @@ fn fitting(entries: &[((i32, i32), bool)]) -> Spec {
     Spec::default().with(ADMISSION, MODEL, pool)
 }
 
-/// A new arrival of `band` whose part is too large for the room.
 fn large(band: i32, seed: u64) -> Asked<'static> {
     Asked {
         part: LARGE,
@@ -72,8 +67,7 @@ fn large(band: i32, seed: u64) -> Asked<'static> {
     }
 }
 
-/// The request of `band` that was issued the ticket `id`, asking again
-/// with it.
+/// The request of `band` that was issued the ticket `id`, asking again with it.
 fn again(band: i32, id: u64) -> Asked<'static> {
     Asked {
         ticket: Some(id),
@@ -81,9 +75,9 @@ fn again(band: i32, id: u64) -> Asked<'static> {
     }
 }
 
-/// A document whose one room counts tokens and holds 64 tickets, under one
-/// entry for band -100 that says `first-fit`: a part fits by its size, and
-/// the room's measure states the tokens that are left.
+/// A spec whose one room counts tokens and holds 64 tickets, under one entry for band -100 that
+/// says `first-fit`: a part fits by its size, and the room's measure states the tokens that are
+/// left.
 fn sized() -> Spec {
     let pool = Pool {
         by_tokens: Cell::new(true),
@@ -97,8 +91,8 @@ fn sized() -> Spec {
     Spec::default().with(ADMISSION, MODEL, pool)
 }
 
-/// The tickets of new arrivals of band -100 under `spec`, filed at `now`
-/// in the order of `sizes`: each one's part states its tokens.
+/// The tickets of new arrivals of band -100 under `spec`, filed at `now` in the order of `sizes`:
+/// each one's part states its tokens.
 fn of_sizes<const N: usize>(
     tickets: &Tickets,
     spec: &Spec,
@@ -120,10 +114,8 @@ fn of_sizes<const N: usize>(
     })
 }
 
-/// Where room opens that the band's first ticket does not fit, the
-/// earliest ticket behind it that fits takes its turn, and the first one
-/// waits on. The turn books the ticket's part as any turn does, and its
-/// request takes it up on that booking, counted as a turn.
+/// Where room opens that the band's first ticket does not fit, the earliest ticket behind it that
+/// fits takes its turn and the first waits on; its request takes up that booking as a turn.
 #[test]
 fn the_earliest_ticket_that_fits_goes_where_the_first_does_not() {
     let spec = fitting(&[((-100, -100), true)]);
@@ -153,9 +145,8 @@ fn the_earliest_ticket_that_fits_goes_where_the_first_does_not() {
     );
 }
 
-/// An entry that states no order is `fifo`, whatever another entry says
-/// of its own bands: no ticket passes the band's first one, and no look is
-/// taken at any.
+/// An entry that states no order is `fifo`, whatever another entry says of its own bands: no ticket
+/// passes the band's first one, and no look is taken at any.
 #[test]
 fn under_fifo_no_ticket_passes_the_first() {
     let spec = fitting(&[((-100, -100), false), ((-50, -50), true)]);
@@ -171,9 +162,8 @@ fn under_fifo_no_ticket_passes_the_first() {
     assert_eq!(spec.pool().looks.get(), 0, "`fifo` takes no look");
 }
 
-/// A pass reads the band's first 32 tickets and no more: a ticket that
-/// fits stands behind 32 that do not, and waits. Once one of them leaves,
-/// it stands inside the reach, and the room is its own.
+/// A pass reads the band's first 32 tickets and no more: a ticket that fits behind 32 that do not
+/// waits until one of them leaves, and then the room is its own.
 #[test]
 fn a_pass_reads_the_first_32_tickets_of_the_band_and_no_more() {
     let spec = fitting(&[((-100, -100), true)]);
@@ -194,9 +184,8 @@ fn a_pass_reads_the_first_32_tickets_of_the_band_and_no_more() {
     assert_eq!(spec.pool().looks.get(), 64);
 }
 
-/// Behind its first look a pass sets each part against the room's measure.
-/// A part that asks more than the measure's room fits nowhere, so its
-/// ticket gets no look, and the next one that can fit takes its turn.
+/// Behind its first look a pass sets each part against the room's measure: a part that asks more
+/// than that room fits nowhere and gets no look, and the next that can fit goes.
 #[test]
 fn a_part_over_the_measures_room_gets_no_look() {
     let spec = sized();
@@ -214,10 +203,8 @@ fn a_part_over_the_measures_room_gets_no_look() {
     assert_eq!(looks, 2, "the first ticket's, and the one that fits");
 }
 
-/// A measure that stands at its ceiling holds no part of the band: behind
-/// its first look the pass ends there, and reads no ticket more. A part
-/// over the load limit's whole ceiling is left to the look by the
-/// measure's room, and gets none here either.
+/// A measure at its ceiling holds no part of the band: behind its first look the pass ends and
+/// reads no more, not even a part over the whole ceiling, which the measure leaves to the look.
 #[test]
 fn a_pass_ends_at_a_full_measure() {
     let spec = sized();
@@ -234,9 +221,8 @@ fn a_pass_ends_at_a_full_measure() {
     assert_eq!(spec.pool().looks.get(), 1, "the first ticket's alone");
 }
 
-/// An order of one ticket runs no pass: there is nothing to choose among.
-/// Where its ticket does not fit, the turns try it by arrival alone, and no
-/// look is taken. Once room opens, it takes its turn by arrival.
+/// An order of one ticket runs no pass, with nothing to choose among: where it does not fit, the
+/// turns try it by arrival alone with no look; once room opens it goes by arrival.
 #[test]
 fn an_order_of_one_ticket_runs_no_pass() {
     let spec = sized();
@@ -260,10 +246,8 @@ fn an_order_of_one_ticket_runs_no_pass() {
     );
 }
 
-/// The pass reads the measure again behind each ticket it gave: that
-/// ticket's turn booked its part. Of 16 tokens left, the second ticket
-/// takes 8. The third asks 16 and gets no look, and the fourth takes the
-/// 8 that are left.
+/// The pass reads the measure again behind each ticket it gave: of 16 tokens left, the second
+/// ticket takes 8, the third asks 16 and gets no look, and the fourth takes the 8 left.
 #[test]
 fn the_measure_is_read_again_behind_a_turn() {
     let spec = sized();
@@ -282,10 +266,8 @@ fn the_measure_is_read_again_behind_a_turn() {
     assert_eq!(spec.pool().booked.get(), 64);
 }
 
-/// A look that meets a full load limit marks it crossed, and the measure
-/// marks nothing. Where a turn of the pass fills the room, the next ticket
-/// still takes its look, the first to meet that room, and the pass ends
-/// there: the ticket behind it gets none.
+/// A look that meets a full load limit marks it crossed; the measure marks nothing. Where a turn
+/// fills the room, the next ticket still takes the first look at it, and the pass ends there.
 #[test]
 fn a_turn_that_fills_the_room_leaves_one_look_behind_it() {
     let spec = sized();
@@ -308,9 +290,8 @@ fn a_turn_that_fills_the_room_leaves_one_look_behind_it() {
     assert_eq!(spec.pool().booked.get(), 64);
 }
 
-/// Nobody passes a starved ticket. At its threshold the band's first
-/// ticket is starved: it is tried first, and where it does not fit the
-/// band is `fifo` again. A millisecond under that age a ticket passes it.
+/// Nobody passes a starved ticket: at its threshold the band's first ticket is tried first, and
+/// where it does not fit the band is `fifo` again; a millisecond under that age a ticket passes it.
 #[test]
 fn nobody_passes_a_starved_ticket() {
     let spec = fitting(&[((-100, -100), true)]);
@@ -351,10 +332,8 @@ fn a_pass_ends_at_a_starved_ticket_inside_the_reach() {
     }
 }
 
-/// A ticket is asked its age ahead of the measure. A starved ticket whose
-/// part asks more than the measure's room ends the pass as any starved
-/// one does: the measure would have given it no look and let the pass go
-/// on, and the small ticket behind it would have passed it.
+/// A starved ticket whose part asks more than the measure's room ends the pass as any starved one
+/// does: a ticket is asked its age ahead of the measure, which would let the ticket behind pass.
 #[test]
 fn a_starved_ticket_over_the_measures_room_ends_the_pass() {
     let spec = sized();
@@ -370,8 +349,7 @@ fn a_starved_ticket_over_the_measures_room_ends_the_pass() {
         };
         held(tickets.admit(&asked, spec.pool(), &spec, at))
     };
-    // The first ticket was filed half a second behind the second one's
-    // clock, as in the case above.
+    // The first ticket was filed half a second behind the second one's clock, as in the case above.
     let first = file(64, 1, now + AGE);
     let starved = file(32, 2, now);
     let small = file(8, 3, now + AGE);
@@ -386,10 +364,8 @@ fn a_starved_ticket_over_the_measures_room_ends_the_pass() {
     }
 }
 
-/// What says a ticket starved answers as the clock's own subtraction
-/// does: at the threshold and a step on both sides of it, with no
-/// threshold at all, with one that the clock holds no time for, and for a
-/// ticket issued behind the pass's instant.
+/// Whether a ticket is starved answers as the clock's own subtraction does: at the threshold and a
+/// step either side, with none, with one the clock has no time for, and issued after the instant.
 #[test]
 fn a_tickets_age_is_one_compare_of_two_times() {
     let now = Instant::now() + Duration::from_secs(3600);
@@ -409,10 +385,8 @@ fn a_tickets_age_is_one_compare_of_two_times() {
     }
 }
 
-/// Bands stay strict. Where no ticket of the order's first band fits, no
-/// ticket of a lower band goes, whatever fits there. And the order that
-/// counts is the first band's own: a lower band's `first-fit` lets nobody
-/// pass while a ticket of a `fifo` band stands first.
+/// Bands stay strict: no ticket of a lower band goes where none of the first band's fits, and only
+/// the first band's order counts: a lower `first-fit` band passes nobody behind a `fifo` one.
 #[test]
 fn no_lower_band_goes_where_no_ticket_of_the_first_band_fits() {
     let spec = fitting(&[((-50, -50), true)]);
@@ -453,10 +427,8 @@ fn a_pass_reads_its_queues_tickets_of_every_band() {
     assert_eq!(stands(&tickets, first), None, "the queue's first waits on");
 }
 
-/// The pass is the band's where the order stops, whichever band stood
-/// first as the turn began. The tickets of a higher band go first, each
-/// while it fits, and the pass then reads the band whose first ticket does
-/// not fit.
+/// The pass is the band's where the order stops, whichever band stood first as the turn began:
+/// higher bands' tickets go first, each while it fits, then the band whose first ticket does not.
 #[test]
 fn a_pass_reads_the_band_where_the_order_stops() {
     let spec = fitting(&[((-100, -100), true)]);
@@ -474,10 +446,8 @@ fn a_pass_reads_the_band_where_the_order_stops() {
     assert_eq!(spec.pool().looks.get(), 2, "the lower band alone is read");
 }
 
-/// An arrival passes no waiting ticket of its band: it takes a ticket.
-/// Where its part would fit, the order's pass runs behind its filing, and
-/// its turn comes at once: its request reads the ticket, then the turn, on
-/// the turn's booking.
+/// An arrival passes no waiting ticket of its band: it takes a ticket. Where its part would fit,
+/// the order's pass runs behind its filing and its turn comes at once: ticket read, then turn.
 #[test]
 fn an_arrival_that_fits_is_chosen_behind_its_filing() {
     let spec = fitting(&[((-100, -100), true)]);
@@ -501,14 +471,13 @@ fn an_arrival_that_fits_is_chosen_behind_its_filing() {
     );
 }
 
-/// The pass behind a filing is the order's own. It passes no starved
-/// ticket, reaches no further, reads no band but the order's first, and
-/// runs on the room of the document in force alone. Each line states what
-/// became of the ticket filed, and the looks its filing took: its own comes
-/// first.
+/// The pass behind a filing is the order's own: it passes no starved ticket, reaches no further,
+/// reads no band but the order's first, and runs on the room of the spec in force alone.
 #[test]
 fn the_pass_behind_a_filing_keeps_the_rules_of_a_pass() {
     let now = Instant::now();
+    // Each call returns what became of the ticket filed, and the looks its filing took: its own
+    // first.
     let filed = |spec: &Spec, tickets: &Tickets, seed: u64, at: Instant| {
         spec.pool().looks.set(0);
         let id = held(tickets.admit(&asked(-100, seed), spec.pool(), spec, at));
@@ -535,7 +504,7 @@ fn the_pass_behind_a_filing_keeps_the_rules_of_a_pass() {
     spec.pool().free.set(1);
     assert_eq!(filed(&spec, &tickets, 2, now), (None, 1));
 
-    // Under a document that the file has not heard put in force.
+    // Under a spec that the file has not heard put in force.
     let later = fitting(&[((-100, -100), true)]).later();
     let tickets = Tickets::default();
     let _first = held(tickets.admit(&large(-100, 1), later.pool(), &later, now));
@@ -543,10 +512,8 @@ fn the_pass_behind_a_filing_keeps_the_rules_of_a_pass() {
     assert_eq!(filed(&later, &tickets, 2, now), (None, 0));
 }
 
-/// The pass behind a filing gives the earliest ticket that fits its turn,
-/// whichever one was filed. Room opened, and the new ticket's filing came
-/// ahead of the order's own pass: the ticket that waited ahead of it goes,
-/// and the new one waits where the room went.
+/// The pass behind a filing gives the earliest ticket that fits its turn, whichever one was filed:
+/// the ticket that waited ahead of the new one goes, and the new one waits where the room went.
 #[test]
 fn the_pass_behind_a_filing_takes_the_earliest_ticket_that_fits() {
     let spec = fitting(&[((-100, -100), true)]);
@@ -577,14 +544,12 @@ fn a_filing_that_would_not_fit_asks_no_pass() {
     assert_eq!(spec.pool().looks.get(), 1);
 }
 
-/// A look judges a part under its band's own ceiling, as the booking
-/// does. An entry over the band reserves half of the room, so the band
-/// reads two of the room's four places, and two requests hold them. A
-/// small ticket's filing takes its look: two places stand free, and none
-/// under its band's ceiling, so no pass runs. A place of the band frees,
-/// and the order's pass takes that ticket past the large one.
+/// A look judges a part under its band's own ceiling, as the booking does: no pass runs while the
+/// free places lie outside it, and once a band place frees the small ticket passes the large one.
 #[test]
 fn a_look_judges_a_part_under_its_bands_ceiling() {
+    // An entry over the band reserves half of the room, so the band reads two of the room's four
+    // places, and two requests hold them.
     let reserving = BandTerms {
         reserved_share: 0.5,
         ..entry((-10, -1))
@@ -630,10 +595,8 @@ fn an_ask_that_states_its_waiting_ticket_runs_no_pass() {
     assert_eq!(spec.pool().looks.get(), 0);
 }
 
-/// The entries say `first-fit` where one of them does: the one word that
-/// an order and a filing read of them. A band reads its own entry's
-/// order, with the entry's threshold, and a band that no entry names is
-/// `fifo`.
+/// The room's entries say `first-fit` where one of them does, the one word an order and a filing
+/// read. A band reads its own entry's order and threshold; a band no entry names is `fifo`.
 #[test]
 fn the_entries_say_first_fit_where_one_of_them_does() {
     let (low, high) = ((-100, -100), (-50, -50));
@@ -651,10 +614,8 @@ fn the_entries_say_first_fit_where_one_of_them_does() {
     assert_eq!(second.order_of(0), (QueueOrder::Fifo, 0), "no entry");
 }
 
-/// A look writes no sum, so its room may go to another request ahead of
-/// the booking. That booking judges again and books nothing, and the pass
-/// goes on to the next ticket that fits. Two bookings fail here: the first
-/// ticket's own try, and the one behind the look.
+/// A look writes no sum, so its room may go to another request ahead of the booking. That booking
+/// judges again and books nothing, and the pass goes on to the next ticket that fits.
 #[test]
 fn a_look_whose_room_went_books_nothing_and_the_pass_goes_on() {
     let spec = fitting(&[((-100, -100), true)]);
@@ -664,6 +625,7 @@ fn a_look_whose_room_went_books_nothing_and_the_pass_goes_on() {
     let next = held(tickets.admit(&asked(-100, 3), spec.pool(), &spec, now));
 
     spec.pool().free.set(1);
+    // Two bookings fail: the first ticket's own try, and the one behind the look.
     spec.pool().loses.set(2);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
     assert_eq!(stands(&tickets, lost), None, "its booking found no room");
@@ -672,9 +634,8 @@ fn a_look_whose_room_went_books_nothing_and_the_pass_goes_on() {
     assert_eq!(spec.pool().booked.get(), 1);
 }
 
-/// A pushed document that says `fifo` again puts no ticket out: each one
-/// stays on file, and the next pass reads the later word. A later document
-/// that says `first-fit` lets the ticket that fits pass.
+/// A pushed spec that says `fifo` again puts no ticket out: each one stays on file, and the next
+/// pass reads the later word. A later spec that says `first-fit` lets the ticket that fits pass.
 #[test]
 fn a_pushed_spec_changes_the_order_and_puts_no_ticket_out() {
     let before = fitting(&[((-100, -100), true)]);
@@ -696,9 +657,8 @@ fn a_pushed_spec_changes_the_order_and_puts_no_ticket_out() {
     assert_eq!(stands(&tickets, first), None);
 }
 
-/// A controller's file runs the same pass: a gateway's ticket that passes
-/// the first one is listed for that gateway's session, and the first one
-/// is not.
+/// A controller's file runs the same pass: a gateway's ticket that passes the first one is listed
+/// for that gateway's session, and the first one is not.
 #[test]
 fn a_gateways_ticket_that_passes_is_listed_for_its_session() {
     let spec = fitting(&[((-100, -100), true)]);
