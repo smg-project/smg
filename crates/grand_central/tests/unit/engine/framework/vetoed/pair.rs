@@ -8,7 +8,9 @@ use crate::{
 };
 
 /// Under a binding that steers, a prefill pool nobody is usable in is put to no rule; its shed is
-/// not saturated but names the stage that refuses the first prefill ([`Half::refused_room`]).
+/// not saturated but names the stage that refuses the first prefill with the veto set aside
+/// ([`Half::refused_room`]). The filter behind the veto refuses both prefills in each of its two
+/// passes and is asked of that first row once more: five asks.
 #[test]
 fn a_pairs_prefill_pool_with_no_usable_worker_sheds_at_the_stage_behind_the_veto() {
     let none: (&[u32], &[u32]) = (&[], &[]);

@@ -1054,8 +1054,9 @@ fn a_sides_shadow_that_shows_its_rows_runs_under_its_own_scope_where_its_frames_
 
 /// A side's shadow that shows its rows says none over a mask beside its side's rows, as the live
 /// pair declines such a side, and no scope opens: the rows were not written for the plugin. The
-/// other side's shadow is asked all the same: the binding's word reaches the host a side at a time,
-/// by phase, and the host writes that side's rows.
+/// other side's shadow is asked all the same. The binding's word reaches the host a side at a time,
+/// by phase, and the host writes that side's rows. The needs carry no mark of whether a side shows
+/// its rows.
 #[test]
 fn a_sides_shadow_that_shows_its_rows_says_none_over_a_mask_beside_its_rows() {
     let scopes = Scopes::default();
