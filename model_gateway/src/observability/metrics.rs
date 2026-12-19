@@ -30,11 +30,21 @@ use smg_worker::metrics::{
     },
 };
 
+use super::selection_series;
 use crate::{
     config::{ConfigError, ConfigResult},
     policies::selection_tag::PickClass,
     routers::grpc::regular::symphony::telemetry as symphony_telemetry,
 };
+
+/// Have the installed retirable store keep `smg_worker_selection_total` instead of the
+/// Prometheus exporter. Call right after [`start_prometheus`] when
+/// [`start_metrics_server`](super::metrics_server::start_metrics_server) serves the scrape,
+/// which appends the store's series; callers rendering the exporter handle alone leave it unset.
+#[must_use]
+pub fn keep_selection_series() -> bool {
+    selection_series::keep_selections()
+}
 
 /// Per-thread handles for the gateway's per-request metrics. The worker
 /// keeps its own caches in `smg_worker::metrics::writers`. Both use the
@@ -72,13 +82,6 @@ mod handles {
         pub(super) router_type: &'static str,
         pub(super) backend_type: &'static str,
         pub(super) endpoint: &'static str,
-    }
-
-    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-    pub(super) struct SelectionLabels {
-        pub(super) worker_type: &'static str,
-        pub(super) connection_mode: &'static str,
-        pub(super) policy: &'static str,
     }
 
     /// Create each series on its first observation so unused series stay absent.
@@ -223,8 +226,6 @@ mod handles {
         pub(super) static HTTP_CONNECTIONS_ACTIVE: RefCell<Option<Gauge>> = const { RefCell::new(None) };
         /// The stream-timing set by its static labels, then the model.
         pub(super) static STREAMS: RefCell<ByLabels<StreamLabels, StreamHandles>> = RefCell::new(FxHashMap::default());
-        /// `smg_worker_selection_total` by its static labels, then the model.
-        pub(super) static WORKER_SELECTIONS: RefCell<ByLabels<SelectionLabels, Counter>> = RefCell::new(FxHashMap::default());
         /// `smg_mm_request_images` by source class, then the model.
         pub(super) static MM_REQUEST_IMAGES: RefCell<ByLabels<&'static str, Histogram>> = RefCell::new(FxHashMap::default());
         /// `smg_cache_aware_policy_branch_total` by selection policy and branch.
@@ -269,7 +270,7 @@ mod handles {
         HTTP_RATE_LIMITS.with_borrow_mut(HashMap::clear);
         HTTP_CONNECTIONS_ACTIVE.set(None);
         STREAMS.with_borrow_mut(HashMap::clear);
-        WORKER_SELECTIONS.with_borrow_mut(HashMap::clear);
+        super::selection_series::reset_thread_cache();
         MM_REQUEST_IMAGES.with_borrow_mut(HashMap::clear);
         CACHE_AWARE_BRANCHES.with_borrow_mut(HashMap::clear);
         SELECTION_DECISIONS.with_borrow_mut(HashMap::clear);
@@ -1221,8 +1222,13 @@ pub fn start_prometheus(config: PrometheusConfig) -> PrometheusHandle {
         None,
     )));
     worker_series::install(Arc::clone(&workers));
-    metrics::set_global_recorder(WorkerSeriesRecorder::new(recorder, workers))
-        .expect("failed to install Prometheus recorder");
+    let selections = Arc::new(selection_series::SelectionSeries::new());
+    selection_series::install(Arc::clone(&selections));
+    metrics::set_global_recorder(selection_series::SelectionSeriesRecorder {
+        inner: WorkerSeriesRecorder::new(recorder, workers),
+        series: selections,
+    })
+    .expect("failed to install Prometheus recorder");
     handles::recorder_installed();
     #[cfg(all(
         feature = "jemalloc-stats",
@@ -2210,32 +2216,11 @@ impl Metrics {
         model_id: &str,
         policy: &'static str,
     ) {
-        let build = |model: Arc<str>| {
-            counter!(
-                "smg_worker_selection_total",
-                "worker_type" => worker_type,
-                "connection_mode" => connection_mode,
-                "model" => model,
-                "policy" => policy
-            )
-        };
-        if !handles::keep_handles() {
-            build(intern_model_label(model_id)).increment(1);
-            return;
-        }
-        let labels = handles::SelectionLabels {
-            worker_type,
-            connection_mode,
-            policy,
-        };
-        handles::WORKER_SELECTIONS.with_borrow_mut(|by_labels| {
-            handles::with_model_handle(
-                by_labels.entry(labels).or_default(),
-                model_id,
-                build,
-                |count| count.increment(1),
-            );
-        });
+        selection_series::record_selection(
+            (worker_type, connection_mode, policy),
+            model_id,
+            handles::keep_handles(),
+        );
     }
 
     pub fn record_worker_error(

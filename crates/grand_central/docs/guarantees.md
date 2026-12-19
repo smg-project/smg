@@ -1341,8 +1341,8 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 - A profile named `<preset>:<model id>`, the id not empty, that places that model's single requests is labelled by its preset's name.
   The name of a header that a key source reads is kept for the life of the process.
 
-- `Members::standing` and `Members::facts_of` can run under the lock a change of membership is told under: `InProcess::apply` calls them so.
-  Neither may call `forget`, `joined` or `apply`.
+- `Members::standing`, `Members::facts_of` and the callback of `InProcess::apply_before_publish` can run under the lock a change of membership is told under.
+  None may call `forget`, `joined`, `apply` or `apply_before_publish`, and any lock taken there may not be held across a call into the engine.
 
 - `InProcess::spec` counts a reference at each call, and `DecisionEngine::with_spec` borrows the spec for the call.
 

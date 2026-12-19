@@ -2363,3 +2363,379 @@ fn tenant_token_records_through_kept_handles_match_built_keys_and_respect_cap() 
         "metrics past the cache cap must still be recorded"
     );
 }
+
+/// Reloading policy specs with distinct custom profile names retires the removed profiles'
+/// `smg_worker_selection_total` series and clears stale thread-local handles.
+#[test]
+fn reloading_specs_with_distinct_profiles_keeps_selection_handles_and_series_bounded() {
+    let spec_named = |name: &str, generation: u64| {
+        let mut doc = PolicySpec::preset("round_robin").expect("preset");
+        let profile = doc.profiles.remove("round_robin").expect("profile");
+        doc.profiles.insert(name.to_owned(), profile);
+        doc.bindings[0].profile = Some(name.into());
+        doc.generation = generation;
+        let applied = AppliedSpec::validate(&doc).expect("valid spec");
+        (doc, applied)
+    };
+    let model = "m_reload_bounded";
+    let workers = WorkerRegistry::new();
+    workers
+        .register(ready_worker("http://h:1", model))
+        .expect("worker registers");
+    let (_, initial) = spec_named("repro_profile_init", 1);
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    policies.set_engine(Box::leak(Box::new(InProcess::new(initial))));
+    let engine = policies.engine().expect("engine set");
+
+    let selections = selection_series::installed_or_default();
+    let recorder = selection_series::SelectionSeriesRecorder {
+        inner: PrometheusBuilder::new().build_recorder(),
+        series: Arc::clone(selections),
+    };
+    let mut kept_entries = 0usize;
+    metrics::with_local_recorder(&recorder, || {
+        handles::reset();
+        handles::force_on_this_thread(Some(true));
+        for generation in 2..=17 {
+            let name = format!("repro_profile_{generation}");
+            let (doc, applied) = spec_named(&name, generation);
+            policies
+                .put_pushed(engine, &workers, doc, applied)
+                .expect("put_pushed succeeds");
+            let placed = select_single(
+                &workers,
+                &policies,
+                model,
+                RoutingPool::HttpRegular,
+                None,
+                PlacementInputs::default(),
+                Stated::nothing,
+            );
+            assert!(placed.is_ok(), "placement succeeds");
+        }
+        let (doc, applied) = spec_named("repro_profile_final", 18);
+        policies
+            .put_pushed(engine, &workers, doc, applied)
+            .expect("restore final profile");
+        assert!(select_single(
+            &workers,
+            &policies,
+            model,
+            RoutingPool::HttpRegular,
+            None,
+            PlacementInputs::default(),
+            Stated::nothing,
+        )
+        .is_ok());
+        kept_entries = selection_series::thread_cache_len();
+        handles::reset();
+    });
+    let mut rendered = String::new();
+    selections.render_into(&mut rendered);
+    let model_tag = format!("model=\"{model}\"");
+    let series: Vec<&str> = rendered
+        .lines()
+        .filter(|line| line.starts_with("smg_worker_selection_total{") && line.contains(&model_tag))
+        .collect();
+    assert!(
+        kept_entries <= 2,
+        "thread-local WORKER_SELECTIONS grew with retired profiles: kept_entries={kept_entries}"
+    );
+    assert_eq!(
+        series.len(),
+        1,
+        "retired profile series were not dropped:\n{}",
+        series.join("\n")
+    );
+    assert!(
+        series[0].contains("policy=\"repro_profile_final\""),
+        "active profile missing:\n{}",
+        series[0]
+    );
+}
+
+/// A retired profile blocks late writes while its witness lives, forgets the retired state once
+/// the witness drops, and records cleanly again when the profile name returns.
+#[test]
+fn returning_profile_name_reuses_selection_cache_and_resumes_series() {
+    let selections = Arc::new(selection_series::SelectionSeries::new());
+    assert!(selections.keep_selections());
+    let recorder = selection_series::SelectionSeriesRecorder {
+        inner: PrometheusBuilder::new().build_recorder(),
+        series: Arc::clone(&selections),
+    };
+    let mut kept_after_return = 0usize;
+    metrics::with_local_recorder(&recorder, || {
+        handles::reset();
+        handles::force_on_this_thread(Some(true));
+        let witness = Arc::new(());
+        Metrics::record_worker_selection(
+            metrics_labels::WORKER_REGULAR,
+            metrics_labels::CONNECTION_GRPC,
+            "m_ret",
+            "canary_return",
+        );
+        selections.sync(
+            &["other_profile"],
+            &[("canary_return", vec![Arc::downgrade(&witness) as _])],
+        );
+        Metrics::record_worker_selection(
+            metrics_labels::WORKER_REGULAR,
+            metrics_labels::CONNECTION_GRPC,
+            "m_ret",
+            "canary_return",
+        );
+        let mut after_retire = String::new();
+        selections.render_into(&mut after_retire);
+        assert!(
+            !after_retire.contains("policy=\"canary_return\""),
+            "late write resurrected retired profile:\n{after_retire}"
+        );
+        assert_eq!(selections.retired_len(), 1);
+        drop(witness);
+        selections.run_upkeep();
+        assert_eq!(selections.retired_len(), 0);
+
+        selections.sync(&["canary_return"], &[("other_profile", Vec::new())]);
+        for _ in 0..3 {
+            Metrics::record_worker_selection(
+                metrics_labels::WORKER_REGULAR,
+                metrics_labels::CONNECTION_GRPC,
+                "m_ret",
+                "canary_return",
+            );
+        }
+        kept_after_return = selection_series::thread_cache_len();
+        handles::reset();
+    });
+    let mut after_return = String::new();
+    selections.render_into(&mut after_return);
+    assert_eq!(kept_after_return, 1, "returning profile reuses one handle");
+    assert_metric(
+        &after_return,
+        "smg_worker_selection_total",
+        &[r#"model="m_ret""#, r#"policy="canary_return""#],
+        "3",
+    );
+
+    let mut capped_entries = 0usize;
+    let mut capped_body = String::new();
+    let capped_series = Arc::new(selection_series::SelectionSeries::new());
+    assert!(capped_series.keep_selections());
+    let capped_recorder = selection_series::SelectionSeriesRecorder {
+        inner: PrometheusBuilder::new().build_recorder(),
+        series: Arc::clone(&capped_series),
+    };
+    metrics::with_local_recorder(&capped_recorder, || {
+        handles::reset();
+        handles::force_on_this_thread(Some(true));
+        for policy in ["cap-0", "cap-1", "cap-2", "cap-3", "cap-4", "cap-5"] {
+            selection_series::record_capped(
+                (
+                    metrics_labels::WORKER_REGULAR,
+                    metrics_labels::CONNECTION_GRPC,
+                    policy,
+                ),
+                "m_ret",
+                3,
+            );
+        }
+        capped_entries = selection_series::thread_cache_len();
+        handles::reset();
+    });
+    capped_series.render_into(&mut capped_body);
+    assert_eq!(capped_entries, 3, "selection cache exceeded cap");
+    assert!(
+        capped_body.lines().any(|line| {
+            line.starts_with("smg_worker_selection_total{")
+                && line.contains(r#"model="m_ret""#)
+                && line.contains(r#"policy="cap-5""#)
+                && line.ends_with(" 1")
+        }),
+        "selection past cap must still record:\n{capped_body}"
+    );
+}
+
+#[test]
+fn older_generation_witness_blocks_resurrection_after_middle_reload_drops() {
+    let spec_named = |name: &str, generation: u64| {
+        let mut doc = PolicySpec::preset("round_robin").expect("preset");
+        let profile = doc.profiles.remove("round_robin").expect("profile");
+        doc.profiles.insert(name.to_owned(), profile);
+        doc.bindings[0].profile = Some(name.into());
+        doc.generation = generation;
+        let applied = AppliedSpec::validate(&doc).expect("valid spec");
+        (doc, applied)
+    };
+    let model = "m_multi_gen_witness";
+    let workers = WorkerRegistry::new();
+    let (_, g1) = spec_named("multi_gen_p", 1);
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let engine = Box::leak(Box::new(InProcess::new(g1)));
+    let selections = selection_series::installed_or_default();
+    let recorder = selection_series::SelectionSeriesRecorder {
+        inner: PrometheusBuilder::new().build_recorder(),
+        series: Arc::clone(selections),
+    };
+    policies.set_engine(engine);
+    let held_g1 = engine.spec();
+
+    let (doc2, g2) = spec_named("multi_gen_p", 2);
+    policies
+        .put_pushed(engine, &workers, doc2, g2)
+        .expect("apply g2");
+    let (doc3, g3) = spec_named("multi_gen_q", 3);
+    policies
+        .put_pushed(engine, &workers, doc3, g3)
+        .expect("apply g3");
+
+    // G2 has no external holder left, while held_g1 keeps G1 alive.
+    selections.run_upkeep();
+
+    metrics::with_local_recorder(&recorder, || {
+        handles::reset();
+        handles::force_on_this_thread(Some(true));
+        Metrics::record_worker_selection(
+            metrics_labels::WORKER_REGULAR,
+            metrics_labels::CONNECTION_GRPC,
+            model,
+            "multi_gen_p",
+        );
+        handles::reset();
+    });
+    let mut rendered = String::new();
+    selections.render_into(&mut rendered);
+    assert!(
+        !rendered.lines().any(|line| {
+            line.starts_with("smg_worker_selection_total{")
+                && line.contains(r#"model="m_multi_gen_witness""#)
+                && line.contains(r#"policy="multi_gen_p""#)
+        }),
+        "delayed G1 placement resurrected retired profile while G1 witness lived:\n{rendered}"
+    );
+    drop(held_g1);
+}
+
+#[test]
+fn upkeep_forgetting_retired_profile_clears_cached_noop_without_sync() {
+    let selections = Arc::new(selection_series::SelectionSeries::new());
+    assert!(selections.keep_selections());
+    let recorder = selection_series::SelectionSeriesRecorder {
+        inner: PrometheusBuilder::new().build_recorder(),
+        series: Arc::clone(&selections),
+    };
+    metrics::with_local_recorder(&recorder, || {
+        handles::reset();
+        handles::force_on_this_thread(Some(true));
+        let witness = Arc::new(());
+        selections.sync(
+            &["upkeep_other"],
+            &[("upkeep_noop_p", vec![Arc::downgrade(&witness) as _])],
+        );
+        // Cache Counter::noop() on this thread while the label is retired.
+        Metrics::record_worker_selection(
+            metrics_labels::WORKER_REGULAR,
+            metrics_labels::CONNECTION_GRPC,
+            "m_upkeep_noop",
+            "upkeep_noop_p",
+        );
+        drop(witness);
+        selections.run_upkeep();
+        // Record again without calling sync; cached noop must have been cleared.
+        Metrics::record_worker_selection(
+            metrics_labels::WORKER_REGULAR,
+            metrics_labels::CONNECTION_GRPC,
+            "m_upkeep_noop",
+            "upkeep_noop_p",
+        );
+        handles::reset();
+    });
+    let mut rendered = String::new();
+    selections.render_into(&mut rendered);
+    assert_metric(
+        &rendered,
+        "smg_worker_selection_total",
+        &[r#"model="m_upkeep_noop""#, r#"policy="upkeep_noop_p""#],
+        "1",
+    );
+}
+
+#[test]
+fn returning_profile_records_immediately_after_apply_before_post_apply_sync() {
+    let spec_named = |name: &str, generation: u64| {
+        let mut doc = PolicySpec::preset("round_robin").expect("preset");
+        let profile = doc.profiles.remove("round_robin").expect("profile");
+        doc.profiles.insert(name.to_owned(), profile);
+        doc.bindings[0].profile = Some(name.into());
+        doc.generation = generation;
+        AppliedSpec::validate(&doc).expect("valid spec")
+    };
+    let model = "m_apply_window";
+    let selections = selection_series::installed_or_default();
+    let recorder = selection_series::SelectionSeriesRecorder {
+        inner: PrometheusBuilder::new().build_recorder(),
+        series: Arc::clone(selections),
+    };
+    let engine = InProcess::new(spec_named("apply_win_a", 1));
+    let tracker = selection_series::SpecPolicyTracker::default();
+    tracker.sync(&engine);
+    let held_g1 = engine.spec();
+
+    tracker
+        .apply(&engine, spec_named("apply_win_b", 2))
+        .expect("apply g2");
+
+    metrics::with_local_recorder(&recorder, || {
+        handles::reset();
+        handles::force_on_this_thread(Some(true));
+        // Cache Counter::noop() while apply_win_a is retired with held_g1 alive.
+        Metrics::record_worker_selection(
+            metrics_labels::WORKER_REGULAR,
+            metrics_labels::CONNECTION_GRPC,
+            model,
+            "apply_win_a",
+        );
+        // A refused stale apply preserves the retired state without calling reactivation.
+        let refused = tracker.apply(&engine, spec_named("apply_win_a", 2));
+        assert!(refused.is_err());
+        Metrics::record_worker_selection(
+            metrics_labels::WORKER_REGULAR,
+            metrics_labels::CONNECTION_GRPC,
+            model,
+            "apply_win_a",
+        );
+        let mut after_refused = String::new();
+        selections.render_into(&mut after_refused);
+        assert!(
+            !after_refused.lines().any(|line| {
+                line.starts_with("smg_worker_selection_total{")
+                    && line.contains(r#"model="m_apply_window""#)
+                    && line.contains(r#"policy="apply_win_a""#)
+            }),
+            "refused apply cleared retired state:\n{after_refused}"
+        );
+
+        // Record immediately after engine.apply publishes g3, before post-apply sync runs.
+        tracker
+            .apply_with(&engine, spec_named("apply_win_a", 3), || {
+                assert_eq!(engine.spec().generation(), 3);
+                Metrics::record_worker_selection(
+                    metrics_labels::WORKER_REGULAR,
+                    metrics_labels::CONNECTION_GRPC,
+                    model,
+                    "apply_win_a",
+                );
+            })
+            .expect("apply g3");
+        handles::reset();
+    });
+    let mut rendered = String::new();
+    selections.render_into(&mut rendered);
+    assert_metric(
+        &rendered,
+        "smg_worker_selection_total",
+        &[r#"model="m_apply_window""#, r#"policy="apply_win_a""#],
+        "1",
+    );
+    drop(held_g1);
+}
