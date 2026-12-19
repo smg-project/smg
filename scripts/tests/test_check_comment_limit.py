@@ -278,8 +278,9 @@ def joined(*parts: list[str] | str) -> str:
 
 
 # Each row: the files before, the files after, and the blocks reported as (path, line, length,
-# was). A block is compared with the longest old block of its kind it keeps a line of; keeping
-# none, with the longest one of its kind that a hunk adding it removed whole; else with 0.
+# was). A block is compared with the longest old block of its kind it keeps a counted line of;
+# keeping none, with the most counted lines the hunks adding it removed from one old block of its
+# kind that no block keeps such a line of; else with 0.
 BLOCK_RULE = {
     "left alone": ({"src/a.rs": joined(DOC, FN)}, {"src/a.rs": joined(DOC, FN, "fn b() {}\n")}, []),
     "shortened": ({"src/a.rs": joined(DOC, FN)}, {"src/a.rs": joined(DOC[:7], DOC[9:], FN)}, []),
@@ -388,6 +389,30 @@ BLOCK_RULE = {
         {"src/a.rs": joined(OTHER_THIRTEEN, ERRORS, THIRTEEN, FN)},
         {"src/a.rs": joined(THIRTEEN, FN)},
         [("src/a.rs", 1, 13, 0)],
+    ),
+    "reworded shorter, its last lines kept under a new Errors heading": (
+        {"src/a.rs": joined(DOC, FN)},
+        {"src/a.rs": joined(REWORDED[:13], ERRORS, DOC[13:], FN)},
+        [],
+    ),
+    "reworded longer than it lost, its last lines kept under a new Errors heading": (
+        {"src/a.rs": joined(DOC, FN)},
+        {"src/a.rs": joined(REWORDED[:14], ERRORS, DOC[13:], FN)},
+        [("src/a.rs", 1, 14, 13)],
+    ),
+    "new, its hunk removing one line of a block whose rest went into an Errors section": (
+        {"src/a.rs": joined(DOC, FN)},
+        {
+            "src/a.rs": joined(
+                ERRORS, DOC[:14], "pub fn a(x: u8) {}\n", OTHER_THIRTEEN, "fn b() {}\n"
+            )
+        },
+        [("src/a.rs", 17, 13, 1)],
+    ),
+    "rewritten whole in two hunks around a kept fenced example": (
+        {"src/a.rs": joined(DOC[:7], FENCED, DOC[7:], FN)},
+        {"src/a.rs": joined(REWORDED[:7], FENCED, REWORDED[7:], FN)},
+        [],
     ),
     "its fences unmade by a change of whitespace alone": (
         {"src/a.rs": joined("/// ~~~\n", block("/// x", 19), "/// ~~~\n", FN)},
