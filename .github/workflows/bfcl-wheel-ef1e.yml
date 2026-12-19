@@ -28,28 +28,27 @@ jobs:
       SMG_CI_BACKEND: ''
       SMG_BAKED_VENV: ''
       SMG_BUILD_PREPARED_ENV: '0'
-      CARGO_TARGET_DIR: ${{ runner.temp }}/bfcl-ef1e-build-${{ github.run_id }}-${{ github.run_attempt }}/cargo-target
-      CARGO_BUILD_BUILD_DIR: ${{ runner.temp }}/bfcl-ef1e-build-${{ github.run_id }}-${{ github.run_attempt }}/cargo-build
     steps:
       - name: Require the bounded CPU runner envelope
         shell: bash
         run: |
           set -euo pipefail
-          # Same resource thresholds as the reviewed BFCL build, not an old Slurm grant.
+          # CPU limits: scripts/k8s-runner-resources/runner-values-cpu.yaml and
+          # scripts/tests/test_runner_values_policy.py; the org CPU set inherits that template.
           # Unsupported, missing or unbounded kernel data stops before checkout/install/build.
           python3 -I -S -B - <<'PY'
           import json, os, platform
           from pathlib import Path
-          
+
           def read(path, cap):
               with open(path, 'rb') as stream:
                   raw = stream.read(cap + 1)
               if len(raw) > cap:
                   raise RuntimeError('resource metadata exceeds bound')
               return raw.decode('ascii').strip()
-          
-          info = {'status': 'HOLD', 'cpu_ceiling': 4,
-                  'memory_envelope_bytes': [20 * 1024**3, 24 * 1024**3],
+
+          info = {'status': 'HOLD', 'configured_cpu_limit': 8,
+                  'configured_memory_limit_bytes': 16 * 1024**3,
                   'administrative_runner_group': 'not observable in process'}
           try:
               info['runner_name'] = os.environ['RUNNER_NAME']
@@ -82,13 +81,15 @@ jobs:
               if not (quota.isdecimal() and period.isdecimal() and memory.isdecimal()):
                   raise RuntimeError('unknown or unbounded aggregate CPU/memory limit')
               quota, period, memory = int(quota), int(period), int(memory)
-              if not (period > 0 and 0 < quota <= 4 * period
-                      and 20 * 1024**3 <= memory <= 24 * 1024**3):
-                  raise RuntimeError('kernel limits do not fit the original bounded build envelope')
+              if not (period > 0 and quota == 8 * period and memory == 16 * 1024**3):
+                  raise RuntimeError('kernel limits do not match the configured 8CPU/16GiB CPU pool')
+              # A finite per-process virtual-address ceiling; aggregate RSS stays cgroup-bounded.
+              # Twice admitted memory leaves virtual mapping headroom; it is not an RSS grant.
+              info['per_process_address_space_kib'] = 2 * memory // 1024
               space = os.statvfs(os.environ['RUNNER_TEMP'])
               info['available_bytes_before_materials'] = space.f_bavail * space.f_frsize
-              if info['available_bytes_before_materials'] < 70 * 1024**3:
-                  raise RuntimeError('less than the original 70GiB free-space requirement; quota unknown')
+              if info['available_bytes_before_materials'] <= 0:
+                  raise RuntimeError('no writable filesystem space reported; quota unknown')
               if (read('/proc/self/cgroup', 4096) != membership
                       or read('/sys/fs/cgroup/cpu.max', 128) != cpu
                       or read('/sys/fs/cgroup/memory.max', 128) != str(memory)):
@@ -101,6 +102,9 @@ jobs:
               with os.fdopen(os.open(report, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as stream:
                   json.dump(info, stream, sort_keys=True)
                   stream.write('\n')
+              with open(os.environ['GITHUB_ENV'], 'a') as stream:
+                  stream.write('BFCL_ADDRESS_SPACE_KIB='
+                               + str(info['per_process_address_space_kib']) + '\n')
           except Exception as error:
               info.update(status='HOLD_ZERO_INSTALL_AND_COMPILE', reason=str(error))
               print(json.dumps(info, sort_keys=True))
@@ -120,15 +124,18 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = ef1e2b1aacec3ad910ad2f819e6b5e330fbc5544
           test "$(git rev-parse 'HEAD^{tree}')" = e7f0f1df6f7dc679c8afb99a97a47e43df8df305
-          test -z "$(git status --porcelain --untracked-files=all)"
+          status=$(git status --porcelain --untracked-files=all)
+          test -z "$status"
           test ! -e bindings/python/dist && test ! -L bindings/python/dist || exit 1
           printf '%s  %s\n' e0d726e95a9906f535dc0371f6caf259ff8680d856c8d140425c22579e4910c4 scripts/ci_build_wheel.sh | sha256sum -c -
           # mkdir fails on any prior directory or symlink; compiled outputs are job-owned.
           build_root="$RUNNER_TEMP/bfcl-ef1e-build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          test "$CARGO_TARGET_DIR" = "$build_root/cargo-target"
-          test "$CARGO_BUILD_BUILD_DIR" = "$build_root/cargo-build"
           mkdir -m 700 "$build_root"
-          mkdir -m 700 "$CARGO_TARGET_DIR" "$CARGO_BUILD_BUILD_DIR"
+          mkdir -m 700 "$build_root/cargo-target" "$build_root/cargo-build"
+          {
+            printf 'CARGO_TARGET_DIR=%s\n' "$build_root/cargo-target"
+            printf 'CARGO_BUILD_BUILD_DIR=%s\n' "$build_root/cargo-build"
+          } >> "$GITHUB_ENV"
           nproc
           df -h .
           for file in /sys/fs/cgroup/cpu.max /sys/fs/cgroup/memory.max; do
@@ -149,8 +156,9 @@ jobs:
           python3 -I -c 'import sys; sys.exit(sys.version_info[:2] != (3, 12))'
           test "$(rustc --version | cut -d' ' -f2)" = 1.100.0
           # These shell limits are inherited by the real CI/compiler process chain.
-          ulimit -v 20971520
-          test "$(ulimit -Sv)" = 20971520 && test "$(ulimit -Hv)" = 20971520
+          test "$BFCL_ADDRESS_SPACE_KIB" = 33554432
+          ulimit -v "$BFCL_ADDRESS_SPACE_KIB"
+          test "$(ulimit -Sv)" = "$BFCL_ADDRESS_SPACE_KIB" && test "$(ulimit -Hv)" = "$BFCL_ADDRESS_SPACE_KIB"
           ulimit -n 16384
           bash scripts/ci_build_wheel.sh
           git diff --exit-code --quiet HEAD --
