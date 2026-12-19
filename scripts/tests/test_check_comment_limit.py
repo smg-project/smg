@@ -275,8 +275,8 @@ def joined(*parts: list[str] | str) -> str:
 
 
 # Each row: the files before, the files after, and the blocks reported as (path, line, length,
-# was). A block is compared with the longest old block of its kind it keeps a counted line of,
-# else with 0.
+# was). A block is compared with what it takes of the old blocks of its kind it keeps counted
+# lines of: an old block whole if it keeps most of that block, else the lines it keeps; else 0.
 BLOCK_RULE = {
     "left alone": ({"src/a.rs": joined(DOC, FN)}, {"src/a.rs": joined(DOC, FN, "fn b() {}\n")}, []),
     "shortened": ({"src/a.rs": joined(DOC, FN)}, {"src/a.rs": joined(DOC[:7], DOC[9:], FN)}, []),
@@ -289,6 +289,21 @@ BLOCK_RULE = {
         {"src/a.rs": joined(TWELVE, FN)},
         {"src/a.rs": joined(TWELVE[:6], "fn m() {}\n", TWELVE[6:], FN)},
         [],
+    ),
+    "split in two, each half made as long as the old block": (
+        {"src/a.rs": joined(TWELVE, FN)},
+        {"src/a.rs": joined(TWELVE[:6], NEW_SIX, "fn m() {}\n", TWELVE[6:], SIX, FN)},
+        [("src/a.rs", 14, 12, 6)],
+    ),
+    "split in two, the second half made longer": (
+        {"src/a.rs": joined(TWELVE, FN)},
+        {"src/a.rs": joined(TWELVE[:6], "fn m() {}\n", TWELVE[6:], "// more\n", FN)},
+        [("src/a.rs", 8, 7, 6)],
+    ),
+    "new above an old block, its first line the old one's": (
+        {"src/a.rs": joined(SIX, FN)},
+        {"src/a.rs": joined(SIX[:1], NEW_SIX[1:], "fn new() {}\n", SIX, FN)},
+        [("src/a.rs", 1, 6, 1)],
     ),
     "new": ({}, {"src/b.rs": joined(SIX, FN)}, [("src/b.rs", 1, 6, 0)]),
     "rewritten whole and shortened": (

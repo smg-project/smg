@@ -9,14 +9,15 @@ are told apart by the lexer of ci_comments_only.py.
 
 A block is a run of comment lines of one kind (`//!` or `/*!`, `///` or `/**`, `//` or `/*`);
 blank lines inside it do not end it. A block is reported when it is over its cap and longer than
-the old block it keeps lines of: the old block of its kind that git's diff of the file maps its
-unchanged lines to, the longest one when they lie in several. Only a line that counts towards a
-length on both sides links two blocks. A line whose whitespace alone changed is kept. So a block
-the change leaves alone, shortens or splits is never reported, and one that was over its cap
-before is reported only when it grows, with both lengths. A block that keeps no counted line of an
-old block of its kind (new, moved or rewritten whole) is compared with 0, so it is held to its
-cap: over it, it is shortened or the pull request takes the `comments-ok` label. Cases such as a
-split block that grows again later are not chased; the amount rule bounds the total.
+what it takes of the old blocks of its kind that git's diff of the file maps its unchanged lines
+to. An old block's whole length goes to the one new block that keeps most of its lines (the first
+on a tie); any other new block takes only the lines it keeps, and of several old blocks the
+longest take counts. Only a line that counts towards a length on both sides links two blocks. A
+line whose whitespace alone changed is kept. So a block the change leaves alone, shortens or splits
+is never reported, and one that was over its cap before is reported only when it grows, with both
+lengths. A block that keeps no counted line of an old block of its kind (new, moved or rewritten
+whole) is compared with 0, so it is held to its cap: over it, it is shortened or the pull request
+takes the `comments-ok` label.
 
 The lines of a fenced code block inside a doc comment are tests and count for neither rule. A
 `// SAFETY:` comment, to the end of its block, and the `# Safety`, `# Errors` and `# Panics`
@@ -43,6 +44,7 @@ import os
 import re
 import subprocess
 import sys
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -404,13 +406,30 @@ class Side:
         return count
 
     def grown_blocks(self) -> list[Block]:
-        """The new blocks over their cap that are longer than the longest old block of their kind
-        they keep a counted line of. A block that keeps none is compared with 0."""
-        owner = {at: b for b in blocks(self.old) for at in b.counted}
+        """The new blocks over their cap that are longer than what they take of the old blocks of
+        their kind. An old block's whole length goes to the one new block that keeps most of its
+        counted lines (the first on a tie); any other takes only the lines it keeps."""
+        olds, news = blocks(self.old), blocks(self.new)
+        owner = {at: i for i, b in enumerate(olds) for at in b.counted}
+        keeps = [
+            Counter(
+                owner[self.kept[n]]
+                for n in b.counted
+                if self.kept[n] in owner and olds[owner[self.kept[n]]].style == b.style
+            )
+            for b in news
+        ]
+        heir: dict[int, int] = {}
+        for j, counts in enumerate(keeps):
+            for i, k in counts.items():
+                if i not in heir or k > keeps[heir[i]][i]:
+                    heir[i] = j
         found = []
-        for b in blocks(self.new):
-            sources = [owner[self.kept[n]] for n in b.counted if self.kept[n] in owner]
-            was = max((len(o.counted) for o in sources if o.style == b.style), default=0)
+        for j, b in enumerate(news):
+            was = max(
+                (len(olds[i].counted) if heir[i] == j else k for i, k in keeps[j].items()),
+                default=0,
+            )
             length = len(b.counted)
             if length > max(was, BLOCK_CAPS[b.style]):
                 found.append(Block(self.path, b.first + 1, b.style, length, was))
