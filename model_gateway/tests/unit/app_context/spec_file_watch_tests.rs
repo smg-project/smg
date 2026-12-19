@@ -804,7 +804,7 @@ async fn a_policy_reload_swapping_events_between_sides_retires_before_opening() 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while (monitor.subscription_kind(retiring_url).await != Some(SubscriptionKind::Loads)
         || monitor.subscription_kind(opening_url).await != Some(SubscriptionKind::Events)
-        || (indexer.worker_id(opening_url).is_none() && !monitor.task_ended(opening_url).await))
+        || indexer.worker_id(opening_url).is_none())
         && tokio::time::Instant::now() < deadline
     {
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -817,13 +817,11 @@ async fn a_policy_reload_swapping_events_between_sides_retires_before_opening() 
         monitor.subscription_kind(opening_url).await,
         Some(SubscriptionKind::Events)
     );
-    assert!(
-        !monitor.task_ended(opening_url).await,
-        "opening side must not fail enrollment with WorkerIdExhausted"
-    );
+    // A refused open runs a loads-only stream under the `Events` slot: only
+    // the index row tells it from an enrolled feed.
     assert!(
         indexer.worker_id(opening_url).is_some(),
-        "opening side must intern into the slot freed by the retiring side"
+        "opening side must intern into the freed slot, not stay on a loads-only stream"
     );
     monitor.stop().await;
 }
@@ -1050,8 +1048,8 @@ async fn consecutive_reloads_refresh_registry_snapshot_before_opening_events() {
     while (monitor.subscription_kind(LATE_PREFILL_URL).await != Some(SubscriptionKind::Loads)
         || monitor.subscription_kind(DECODE_A_URL).await != Some(SubscriptionKind::Events)
         || monitor.subscription_kind(DECODE_B_URL).await != Some(SubscriptionKind::Events)
-        || (indexer.worker_id(DECODE_A_URL).is_none() && !monitor.task_ended(DECODE_A_URL).await)
-        || (indexer.worker_id(DECODE_B_URL).is_none() && !monitor.task_ended(DECODE_B_URL).await))
+        || indexer.worker_id(DECODE_A_URL).is_none()
+        || indexer.worker_id(DECODE_B_URL).is_none())
         && tokio::time::Instant::now() < deadline
     {
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1068,12 +1066,8 @@ async fn consecutive_reloads_refresh_registry_snapshot_before_opening_events() {
             "{url} must hold an Events stream under gen 3"
         );
         assert!(
-            !monitor.task_ended(url).await,
-            "{url} must not fail enrollment with WorkerIdExhausted"
-        );
-        assert!(
             indexer.worker_id(url).is_some(),
-            "{url} must be interned in the model's KV index"
+            "{url} must be interned, not left on a loads-only stream"
         );
     }
     monitor.stop().await;
@@ -1247,7 +1241,7 @@ async fn in_place_mesh_replacement_during_sweep_retires_before_opening_events() 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while (monitor.slot_ids(BLOCKER_URL).await != (None, None)
         || monitor.subscription_kind(DECODE_URL).await != Some(SubscriptionKind::Events)
-        || (indexer.worker_id(DECODE_URL).is_none() && !monitor.task_ended(DECODE_URL).await))
+        || indexer.worker_id(DECODE_URL).is_none())
         && tokio::time::Instant::now() < deadline
     {
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1259,12 +1253,8 @@ async fn in_place_mesh_replacement_during_sweep_retires_before_opening_events() 
         "decode must hold an Events stream after the swap"
     );
     assert!(
-        !monitor.task_ended(DECODE_URL).await,
-        "decode must not fail enrollment with WorkerIdExhausted"
-    );
-    assert!(
         indexer.worker_id(DECODE_URL).is_some(),
-        "decode must be interned in the model's KV index"
+        "decode must be interned, not left on a loads-only stream"
     );
     assert_eq!(
         monitor.subscription_kind(PREFILL_URL).await,
@@ -1386,14 +1376,11 @@ async fn unrelated_model_refresh_churn_does_not_starve_event_stream_opening() {
     monitor.stop().await;
 }
 
-/// A registered worker whose `url_to_id` binding was dropped by a concurrent
-/// `release_reservation` must not trap `reconcile_kv_streams` in an endless retry.
+/// A registered worker whose URL names no binding, as after a `release_reservation`
+/// that raced its registration, must not trap `reconcile_kv_streams` in an endless retry.
 #[tokio::test]
 async fn worker_without_url_binding_does_not_trap_reconciliation() {
-    use std::sync::{
-        atomic::{AtomicBool, Ordering},
-        Weak,
-    };
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use smg_grand_central::document::PolicySpec;
     use smg_worker::{
@@ -1406,15 +1393,17 @@ async fn worker_without_url_binding_does_not_trap_reconciliation() {
         kv_events::SubscriptionKind,
     };
 
-    use crate::{
-        routers::common::snapshot::WorkerRegistry, workflow::steps::shared::reconcile_kv_streams,
-    };
+    use crate::workflow::steps::shared::reconcile_kv_streams;
 
+    const UNBOUND_URL: &str = "http://127.0.0.1:43";
+
+    /// Answers its registered URL until `unbound` is set, then a URL that no binding
+    /// names, so the registry holds it by id alone whatever the order of a
+    /// registration's own steps.
     #[derive(Debug)]
     struct OrphanedUrlWorker {
         inner: BasicWorker,
-        registry: Weak<WorkerRegistry>,
-        released: AtomicBool,
+        unbound: AtomicBool,
     }
 
     #[async_trait::async_trait]
@@ -1423,7 +1412,11 @@ async fn worker_without_url_binding_does_not_trap_reconciliation() {
             self
         }
         fn url(&self) -> &str {
-            self.inner.url()
+            if self.unbound.load(Ordering::Acquire) {
+                UNBOUND_URL
+            } else {
+                self.inner.url()
+            }
         }
         fn api_key(&self) -> Option<&String> {
             self.inner.api_key()
@@ -1471,13 +1464,6 @@ async fn worker_without_url_binding_does_not_trap_reconciliation() {
             self.inner.metadata()
         }
         fn models(&self) -> Vec<ModelCard> {
-            // Reproduces the `release_reservation` race between the `url_to_id`
-            // binding check and `workers.insert` inside `register_inner`.
-            if !self.released.swap(true, Ordering::AcqRel) {
-                if let Some(registry) = self.registry.upgrade() {
-                    registry.release_reservation(self.inner.url());
-                }
-            }
             self.inner.models()
         }
         fn circuit_breaker_state(&self) -> CircuitState {
@@ -1521,28 +1507,27 @@ async fn worker_without_url_binding_does_not_trap_reconciliation() {
 
     const ORPHAN_URL: &str = "http://127.0.0.1:41";
     const TARGET_URL: &str = "grpc://127.0.0.1:42";
-    let _reserved = app.worker_registry.reserve_id_for_url(ORPHAN_URL);
-    let orphan: Arc<dyn Worker> = Arc::new(OrphanedUrlWorker {
+    let orphan = Arc::new(OrphanedUrlWorker {
         inner: BasicWorkerBuilder::new(ORPHAN_URL)
             .model(ModelCard::new(MODEL))
             .worker_type(WorkerType::Regular)
             .connection_mode(ConnectionMode::Http)
             .health_config(no_health_check())
             .build(),
-        registry: Arc::downgrade(&app.worker_registry),
-        released: AtomicBool::new(false),
+        unbound: AtomicBool::new(false),
     });
     let orphan_id = app
         .worker_registry
-        .register(orphan)
-        .expect("orphan registers under reserved id");
+        .register(Arc::<OrphanedUrlWorker>::clone(&orphan))
+        .expect("orphan registers");
+    orphan.unbound.store(true, Ordering::Release);
     assert!(
         app.worker_registry.get(&orphan_id).is_some(),
         "orphan worker must remain registered by id"
     );
     assert!(
-        app.worker_registry.get_by_url(ORPHAN_URL).is_none(),
-        "release_reservation must have dropped the URL binding"
+        app.worker_registry.get_by_url(orphan.url()).is_none(),
+        "the orphan's URL must name no binding"
     );
 
     let target: Arc<dyn Worker> = Arc::new(
@@ -1793,7 +1778,7 @@ async fn queued_prefill_removed_before_decode_replacement_frees_index_slot() {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while (monitor.subscription_kind(&decode_b_url).await != Some(SubscriptionKind::Events)
-        || (indexer.worker_id(&decode_b_url).is_none() && !monitor.task_ended(&decode_b_url).await))
+        || indexer.worker_id(&decode_b_url).is_none())
         && tokio::time::Instant::now() < deadline
     {
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1804,12 +1789,8 @@ async fn queued_prefill_removed_before_decode_replacement_frees_index_slot() {
         "replaced decode B must hold an Events stream"
     );
     assert!(
-        !monitor.task_ended(&decode_b_url).await,
-        "replaced decode B must not fail enrollment with WorkerIdExhausted"
-    );
-    assert!(
         indexer.worker_id(&decode_b_url).is_some(),
-        "replaced decode B must be interned in the model's KV index"
+        "replaced decode B must be interned, not left on a loads-only stream"
     );
     assert_eq!(
         monitor.slot_ids(&prefill_a_url).await,

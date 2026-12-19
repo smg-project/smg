@@ -118,8 +118,13 @@ pub(crate) async fn reconcile_kv_streams(
         if policies.spec_generation() != generation {
             continue;
         }
-        // Retire non-Events streams and revalidate queued Events candidates so
-        // workers removed or replaced mid-sweep free KV-index slots before opens.
+        // Reconcile the workers that need no Events stream first, so their
+        // downgrades free index rows, then recheck the queued Events candidates
+        // so one removed or replaced mid-sweep frees its row before any open.
+        // This ends: candidates never grow, and another pass runs only after
+        // one that dropped a candidate, or once (`revalidated`) after one that
+        // saw a replacement and dropped none. A candidate that changes after
+        // its last recheck can still open ahead of a stale row (#13255).
         let mut revalidated = false;
         while !candidates.is_empty() && policies.spec_generation() == generation {
             let before = candidates.len();

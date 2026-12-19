@@ -1847,10 +1847,8 @@ async fn recovery_at_index_cap_enrolls_newcomer_after_spared_victim_is_removed()
         || monitor.slot_ids(VICTIM_URL).await != (None, None)
         || monitor.subscription_kind(NEWCOMER_A_URL).await != Some(SubscriptionKind::Events)
         || monitor.subscription_kind(NEWCOMER_B_URL).await != Some(SubscriptionKind::Events)
-        || (indexer.worker_id(NEWCOMER_A_URL).is_none()
-            && !monitor.task_ended(NEWCOMER_A_URL).await)
-        || (indexer.worker_id(NEWCOMER_B_URL).is_none()
-            && !monitor.task_ended(NEWCOMER_B_URL).await))
+        || indexer.worker_id(NEWCOMER_A_URL).is_none()
+        || indexer.worker_id(NEWCOMER_B_URL).is_none())
         && tokio::time::Instant::now() < deadline
     {
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1863,13 +1861,11 @@ async fn recovery_at_index_cap_enrolls_newcomer_after_spared_victim_is_removed()
             Some(SubscriptionKind::Events),
             "{url} must hold an Events stream after recovery"
         );
-        assert!(
-            !monitor.task_ended(url).await,
-            "{url} must not fail enrollment with WorkerIdExhausted"
-        );
+        // A refused open runs a loads-only stream under the `Events` slot: only
+        // the index row tells it from an enrolled feed.
         assert!(
             indexer.worker_id(url).is_some(),
-            "{url} must be interned in the model's KV index"
+            "{url} must be interned, not left on a loads-only stream"
         );
     }
     monitor.stop().await;
