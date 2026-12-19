@@ -25,11 +25,12 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{hash_map::Entry, BTreeSet},
+    collections::BTreeSet,
     fmt, hint,
     sync::{
         atomic::{
-            fence, AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize,
+            fence, AtomicBool, AtomicI32, AtomicI64, AtomicU16, AtomicU32, AtomicU64, AtomicU8,
+            AtomicUsize,
             Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
         Arc, OnceLock, Weak,
@@ -44,7 +45,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smg_worker::{
     identity::basic::Worker,
     load::state::{LoadCursor, LoadSnapshot},
-    runtime::{LoadObserverGuard, WorkerLoadObserver},
+    runtime::{LoadObserverGuard, WorkerLoadObserver, WorkerRuntime},
 };
 
 use super::{
@@ -79,7 +80,7 @@ mod worker;
 
 pub(crate) use bands::{BandEntries, BandTerms, Hold};
 pub(crate) use booked::{FirstPass, DECODES, ENCODERS, FIRST};
-pub(crate) use worker::Verdicts;
+pub(crate) use worker::{ListRefused, Verdicts};
 
 /// Highest level (full mark). Bands under a reserve use their own bit in [`crossed_for`].
 const CROSSED: u64 = 1;
@@ -306,7 +307,7 @@ impl LoadLimitRule {
         (worker, report): (&Arc<dyn Worker>, Option<&(LoadRow, u64)>),
         cells: &[SignalCell],
         (now_micros, max_age_micros): (u64, u64),
-        before_end: Option<&put_out::Restated>,
+        before_end: Option<&mut Option<BeforeEnd>>,
     ) -> Option<(f64, f64, f64)> {
         let mut used = 0.0;
         if self.loads {
@@ -373,7 +374,7 @@ impl LoadLimitRule {
             (used, self.bound, reported)
         };
         if let Some(before_end) = before_end {
-            before_end.state(reported, units);
+            *before_end = Some((reported, units));
         }
         Some((used, bound, sends))
     }
@@ -1059,6 +1060,8 @@ impl LoadLimits {
     }
 }
 
+type RefusedLinks = Box<[(Weak<ListRefused>, u32)]>;
+
 /// A member, its sender tables and its bookings can all keep writing the same state.
 /// Departure waits for none of them.
 #[derive(Debug)]
@@ -1075,6 +1078,13 @@ pub(super) struct Since {
     /// Last unobservable count under `Admitted::kept`. Sized rechecks can skip a wake
     /// pass if load did not fall.
     last_unobservable_in_flight: AtomicI64,
+    /// Live list refusal bitmaps that include this worker, paired with its position in each list.
+    refused: ArcSwap<RefusedLinks>,
+    /// Bitmask of priority levels currently reflected in `refused`.
+    refused_levels: AtomicU16,
+    /// Synced level mask mirrored by `refused_levels`; its lock serializes this member's
+    /// bitmap writes.
+    refused_state: Mutex<u16>,
 }
 
 /// One membership's counters. A waiting ticket and a listing may observe
@@ -1560,6 +1570,54 @@ fn object(worker: &Arc<dyn Worker>) -> *const () {
     Arc::as_ptr(worker).cast()
 }
 
+fn runtime_state_of(worker: &dyn Worker) -> Option<Arc<WorkerRuntime>> {
+    #[cfg(test)]
+    tests::run_the_runtime_state_step();
+    worker.runtime_state()
+}
+
+fn url_of(worker: &dyn Worker) -> &str {
+    #[cfg(test)]
+    tests::run_the_url_step();
+    worker.url()
+}
+
+/// Staged `(reported, sends)` units committed to [`Stated::before_end`] at restate commit.
+type BeforeEnd = (f64, [i128; 3]);
+
+/// Balances `WorkerLoad::restating` across [`Held::restate`], restoring drained
+/// sends and prior `stated`/`near` on unwind before [`Since::commit_restate`].
+#[derive(Default)]
+struct RestatingGuard<'a> {
+    since: Option<&'a Since>,
+    taken: (i64, i64, i64),
+    prev_near: Option<(i64, i64, i64)>,
+    prev_stated: [Option<((f64, f64), f64)>; put_out::RULES],
+}
+
+impl Drop for RestatingGuard<'_> {
+    fn drop(&mut self) {
+        let Some(since) = self.since.take() else {
+            return;
+        };
+        since.load.on.more(self.taken);
+        since.load.sent.more(self.taken);
+        for (stated, prev) in since.load.stated.iter().zip(self.prev_stated) {
+            if let Some(((load, sends), cap)) = prev {
+                stated.load.store(load.to_bits(), SeqCst);
+                stated.sends.store(sends.to_bits(), SeqCst);
+                stated.cap.store(cap.to_bits(), SeqCst);
+            }
+        }
+        if let Some(near) = self.prev_near {
+            since.load.near.state(near);
+        }
+        since.load.restating.fetch_add(1, SeqCst);
+        let rejudge = since.load.rejudge.swap(false, SeqCst);
+        since.recheck_unwind(rejudge);
+    }
+}
+
 #[derive(Debug)]
 struct Held {
     worker: Arc<dyn Worker>,
@@ -1662,6 +1720,10 @@ impl Held {
             let was = load.over.load(SeqCst);
             let sized_pool = load_limits.sized_pool(pool);
             load.restating.fetch_add(1, SeqCst);
+            let mut restating = RestatingGuard {
+                since: Some(since),
+                ..Default::default()
+            };
             let prev_on = load.on.read();
             let prev_in_flight = if sized_pool && load.live_worker.is_some() {
                 member
@@ -1671,28 +1733,29 @@ impl Held {
             } else {
                 0
             };
-            load.on.less(load.sent.take());
+            restating.taken = load.sent.take();
+            load.on.less(restating.taken);
             #[cfg(test)]
             tests::look::run_the_look_step();
             // Read `sent.in_flight` live at judgment when required. It stays out of the part.
             let mut is = if ready { 0 } else { NOT_READY };
             let mut near = (i64::MAX, i64::MAX, i64::MAX);
-            let mut prev_parts = [None; put_out::RULES];
+            let mut next_parts = [None; put_out::RULES];
+            let mut next_before_end = [None; put_out::RULES];
             let rules = load_limits.readings(load);
-            for (at, ((rule, stated), part)) in rules.zip(&mut member.parts).enumerate() {
+            for (at, ((rule, stated), part)) in rules.zip(&mut next_parts).enumerate() {
                 if rule.pool != pool {
                     continue;
                 }
-                if at < prev_parts.len() {
-                    prev_parts[at] = part.map(|(u, c, _)| (u, c));
-                }
+                restating.prev_stated[at] = Some(stated.read());
+                let before_end = stated.before_end.as_ref().map(|_| &mut next_before_end[at]);
                 *part = rule.part(
                     id,
                     ranks,
                     (worker, report.as_ref()),
                     cells,
                     (now_micros, max_age_micros),
-                    stated.before_end.as_deref(),
+                    before_end,
                 );
                 let Some((used, cap, sends)) = *part else {
                     stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
@@ -1717,10 +1780,10 @@ impl Held {
                 stated.cap.store(cap.to_bits(), SeqCst);
             }
             // Publish only the minimum over all rules, before rechecking the tally.
+            restating.prev_near = Some(load.near.read());
             load.near.state(near);
             let mut freed_sized_room = false;
-            for (at, ((rule, _), part)) in load_limits.readings(load).zip(&member.parts).enumerate()
-            {
+            for (at, ((rule, _), part)) in load_limits.readings(load).zip(&next_parts).enumerate() {
                 let Some((used, cap, sends)) = *part else {
                     continue;
                 };
@@ -1740,11 +1803,11 @@ impl Held {
                 };
                 let added =
                     rule.weighed_units([on.0 as f64, on.1 as f64, on.2 as f64, in_flight as f64]);
-                if ready && sized_pool && rule.reads_sends() && at < prev_parts.len() {
+                if ready && sized_pool && rule.reads_sends() {
                     let new_total = used + added;
-                    let more_room = match prev_parts[at] {
+                    let more_room = match member.parts[at] {
                         None => true,
-                        Some((prev_used, prev_cap)) => {
+                        Some((prev_used, prev_cap, _)) => {
                             let prev_total = prev_used
                                 + rule.weighed_units([
                                     prev_on.0 as f64,
@@ -1773,14 +1836,21 @@ impl Held {
                     }
                 }
             }
-            if !ready {
+            for ((_, stated), before_end) in load_limits.readings(load).zip(next_before_end) {
+                if let (Some(dst), Some((reported, units))) = (&stated.before_end, before_end) {
+                    dst.state(reported, units);
+                }
+            }
+            if ready {
+                let len = member.parts.len().min(next_parts.len());
+                member.parts[..len].copy_from_slice(&next_parts[..len]);
+            } else {
                 member.parts.fill(None);
             }
-            let mut cleared = since.restated(was, is);
-            load.restating.fetch_add(1, SeqCst);
-            if load.rejudge.swap(false, SeqCst) {
-                cleared |= since.rejudged();
-            }
+            let cleared = since.commit_restate(was, is, || {
+                load.restating.fetch_add(1, SeqCst);
+                restating.since = None;
+            });
             if (cleared || (sized_pool && (wake_sized || freed_sized_room)))
                 && load_limits.latch.load(SeqCst) & WAITS != 0
             {
@@ -1805,25 +1875,68 @@ impl Held {
         object(&self.worker)
     }
 
-    /// Keep pool memberships but discard the previous registration's report.
-    fn stand_as(&mut self, worker: &Arc<dyn Worker>, key: Key, wake: Option<&InFlightWake>) {
-        let old = std::mem::replace(self, Self::of(worker));
+    /// Keep pool memberships and surviving refusal links, discarding the previous
+    /// registration's report. Returns `Some(runtime)` when resolved, or `None` when skipped.
+    fn stand_as(
+        &mut self,
+        worker: &Arc<dyn Worker>,
+        key: Key,
+        wake: Option<&InFlightWake>,
+        also_reads_in_flight: bool,
+        skip_sync: Option<&Arc<LoadLimits>>,
+        to_sync: &mut Vec<Arc<Since>>,
+    ) -> Option<Option<Arc<WorkerRuntime>>> {
+        let replacement = Self::of(worker);
+        let reads_if = also_reads_in_flight
+            || self
+                .of
+                .iter()
+                .any(|m| m.pool == 0 && m.load_limits.reads_in_flight());
+        let runtime = reads_if.then(|| runtime_state_of(&**worker));
+        let old = std::mem::replace(self, replacement);
         for member in old.of {
+            let links = (member.pool == 0)
+                .then(|| member.since.live_refused())
+                .filter(|links| !links.is_empty());
             member.since.gone();
-            self.join(&member.load_limits, member.pool, key, wake);
+            self.join(
+                &member.load_limits,
+                member.pool,
+                key,
+                wake,
+                runtime.as_ref(),
+            );
+            if let Some(links) = links {
+                if let Some(since) = self.single_member(&member.load_limits) {
+                    since.set_refused(links);
+                    if !skip_sync.is_some_and(|skip| Arc::ptr_eq(skip, &member.load_limits)) {
+                        to_sync.push(Arc::clone(since));
+                    }
+                }
+            }
         }
+        runtime
     }
 
+    /// Join `(load_limits, pool)`; `resolved` skips `runtime_state` when `Some`.
     fn join(
         &mut self,
         load_limits: &Arc<LoadLimits>,
         pool: usize,
         (id, first): Key,
         wake: Option<&InFlightWake>,
+        resolved: Option<&Option<Arc<WorkerRuntime>>>,
     ) {
         let stands =
             |member: &Member| member.pool == pool && Arc::ptr_eq(&member.load_limits, load_limits);
         if !self.of.iter().any(stands) {
+            let reads_if = pool == 0 && load_limits.reads_in_flight();
+            let runtime = reads_if
+                .then(|| match resolved {
+                    Some(runtime) => runtime.clone(),
+                    None => runtime_state_of(&*self.worker),
+                })
+                .flatten();
             let load = Arc::new(WorkerLoad {
                 on: Tally::default(),
                 sent: Tally::default(),
@@ -1839,9 +1952,6 @@ impl Held {
                 rejudge: AtomicBool::new(false),
             });
             load.near.state((i64::MAX, i64::MAX, i64::MAX));
-            load_limits.size_on(pool, (id, first), Some(&load));
-            let reads_if = pool == 0 && load_limits.reads_in_flight();
-            let runtime = reads_if.then(|| self.worker.runtime_state()).flatten();
             let unobservable = reads_if && runtime.is_none();
             let since = Arc::new(Since {
                 load_limits: Arc::clone(load_limits),
@@ -1851,6 +1961,9 @@ impl Held {
                 load,
                 unobservable,
                 last_unobservable_in_flight: AtomicI64::new(0),
+                refused: ArcSwap::default(),
+                refused_levels: AtomicU16::new(0),
+                refused_state: Mutex::new(0),
             });
             let observer = runtime.map(|runtime| {
                 let obs: Arc<dyn WorkerLoadObserver> = Arc::new(InFlightMemberObserver {
@@ -1859,6 +1972,7 @@ impl Held {
                 });
                 runtime.register_load_observer(obs)
             });
+            load_limits.size_on(pool, (id, first), Some(&since.load));
             if unobservable {
                 load_limits.unobservable_joined();
             }
@@ -1902,6 +2016,9 @@ impl Held {
             .iter()
             .filter(|member| member.since.stands_in(limits, rule.pool))
         {
+            if member.since.load.over.load(SeqCst) & (NOT_READY | uncounted_bit(at)) != 0 {
+                continue;
+            }
             if let Some(Some((used, cap, _))) = member.parts.get(at) {
                 if rule.unbound(*cap) {
                     held.2 += 1;
@@ -1911,6 +2028,13 @@ impl Held {
                 }
             }
         }
+    }
+
+    fn single_member(&self, load_limits: &Arc<LoadLimits>) -> Option<&Arc<Since>> {
+        self.of
+            .iter()
+            .find(|m| m.since.stands_in(load_limits, 0))
+            .map(|m| &m.since)
     }
 
     fn in_a_pool(&self) -> bool {
@@ -1936,8 +2060,12 @@ impl Held {
 
 type Workers = Arc<[Arc<dyn Worker>]>;
 
-/// Weak pool list with original positions and keys for the included workers.
-type Listed = (Weak<[Arc<dyn Worker>]>, Box<[(u32, Key)]>);
+/// Weak pool list with original positions, keys for the included workers and its refusal bitmap.
+type Listed = (
+    Weak<[Arc<dyn Worker>]>,
+    Box<[(u32, Key)]>,
+    Option<Weak<ListRefused>>,
+);
 
 #[derive(Debug)]
 struct Known {
@@ -2009,22 +2137,27 @@ fn rebind_held(
     worker: &Arc<dyn Worker>,
     key: Key,
     wake: Option<&InFlightWake>,
+    sync: (bool, Option<&Arc<LoadLimits>>, &mut Vec<Arc<Since>>),
     by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>,
     expiries: &mut BTreeSet<(u64, Key)>,
-) {
+) -> Option<Option<Arc<WorkerRuntime>>> {
+    let (also_reads_in_flight, skip_sync, to_sync) = sync;
     let old_valid = held.valid_through;
-    let new_url = worker.url();
-    if held.worker.url() != new_url {
-        unindex_url(by_url, held.worker.url(), key);
+    let old_worker = Arc::clone(&held.worker);
+    let old_url = url_of(&*old_worker);
+    let new_url = url_of(&**worker);
+    let runtime = held.stand_as(worker, key, wake, also_reads_in_flight, skip_sync, to_sync);
+    if old_url != new_url {
+        unindex_url(by_url, old_url, key);
         index_url(by_url, new_url, key);
     }
-    held.stand_as(worker, key, wake);
     held.valid_through = 0;
     update_expiry(expiries, key, old_valid, 0);
+    runtime
 }
 
 enum Update<'a> {
-    Join(Option<&'a LoadSnapshot>),
+    Join(Option<&'a LoadSnapshot>, Vec<Arc<Since>>),
     Publication,
     /// A report or a named value aged out: restate those workers alone.
     Refresh,
@@ -2547,11 +2680,44 @@ impl Admitted {
         &self,
         load_limits: &Arc<LoadLimits>,
         pool: usize,
-        (workers, ids, cut): (&Workers, &[WorkerId], Option<&[u32]>),
+        list: (&Workers, &[WorkerId], Option<&[u32]>),
         loads: Option<&LoadSnapshot>,
         clock: &DecisionClock,
         now: Instant,
     ) -> bool {
+        self.staffed_in(load_limits, pool, list, loads, (clock, now), false)
+            .0
+    }
+
+    /// Like [`Self::staffed`], also returning a fresh [`ListRefused`] for a non-empty,
+    /// uncut pool-0 list whose load limits filter pool 0 (`None` otherwise).
+    /// Admission keeps only [`Weak`] references to the bitmap, so the caller's [`Arc`]
+    /// controls its lifetime.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wired into PoolMembers in part 2")
+    )]
+    pub(crate) fn staffed_with_refused(
+        &self,
+        load_limits: &Arc<LoadLimits>,
+        pool: usize,
+        list: (&Workers, &[WorkerId], Option<&[u32]>),
+        loads: Option<&LoadSnapshot>,
+        clock: &DecisionClock,
+        now: Instant,
+    ) -> (bool, Option<Arc<ListRefused>>) {
+        self.staffed_in(load_limits, pool, list, loads, (clock, now), true)
+    }
+
+    fn staffed_in(
+        &self,
+        load_limits: &Arc<LoadLimits>,
+        pool: usize,
+        (workers, ids, cut): (&Workers, &[WorkerId], Option<&[u32]>),
+        loads: Option<&LoadSnapshot>,
+        (clock, now): (&DecisionClock, Instant),
+        keep_refused: bool,
+    ) -> (bool, Option<Arc<ListRefused>>) {
         let mut kept = self.kept.lock();
         let Kept {
             known,
@@ -2564,35 +2730,82 @@ impl Admitted {
             .iter_mut()
             .find(|known| Arc::ptr_eq(&known.load_limits, load_limits))
         else {
-            return false;
+            return (false, None);
         };
         let ranks = workers
             .iter()
             .map(|worker| stated_rank(&worker.metadata().spec));
         let of_the_cut = |place: &u32| cut.is_none_or(|cut| cut.binary_search(place).is_ok());
-        let keys = (0..).zip(ids.iter().copied().zip(ranks));
-        let listed = keys.zip(workers.iter());
-        let members: Vec<_> = listed.filter(|((place, _), _)| of_the_cut(place)).collect();
-        let keys: Box<[(u32, Key)]> = members.iter().map(|(key, _)| *key).collect();
+        type Grouped<'a> = (&'a Arc<dyn Worker>, u32, Vec<u32>);
+        let cap = cut.map_or_else(|| workers.len().min(ids.len()), <[u32]>::len);
+        let mut keys = Vec::with_capacity(cap);
+        let mut grouped: FxHashMap<Key, Grouped<'_>> = FxHashMap::default();
+        grouped.reserve(cap);
+        for ((place, key), worker) in (0..)
+            .zip(ids.iter().copied().zip(ranks))
+            .zip(workers.iter())
+            .filter(|((place, _), _)| of_the_cut(place))
+        {
+            keys.push((place, key));
+            grouped
+                .entry(key)
+                .and_modify(|(last, _, extra)| {
+                    *last = worker;
+                    extra.push(place);
+                })
+                .or_insert_with(|| (worker, place, Vec::new()));
+        }
+        let keys: Box<[(u32, Key)]> = keys.into_boxed_slice();
         let wake = self.in_flight_wake.get();
-        for ((_, key), worker) in members {
-            let held = match held.entry(key) {
-                Entry::Occupied(entry) => {
-                    let held = entry.into_mut();
-                    if !held.holds(worker) {
-                        // The last list asked wins, even an older registration. While unready it
-                        // does not count. After its list drops, a whole pass can restore the current
-                        // object. A sweep reads no report, so a later snapshot must supply it.
-                        rebind_held(held, worker, key, wake, by_url, expiries);
-                    }
-                    held
+        let list_refused = (keep_refused
+            && pool == 0
+            && !workers.is_empty()
+            && cut.is_none()
+            && u32::try_from(workers.len()).is_ok()
+            && load_limits.filtered_pools & 1 != 0)
+            .then(|| {
+                Arc::new(ListRefused::new(
+                    workers.len(),
+                    load_limits.hold.entries.levels(),
+                ))
+            });
+        let needs_runtime = pool == 0 && load_limits.reads_in_flight();
+        let mut to_sync = Vec::new();
+        let skip_sync = list_refused.as_ref().map(|_| load_limits);
+        for (key, (worker, first, extra)) in grouped {
+            let Some(held) = held.get_mut(&key) else {
+                let url = url_of(&**worker);
+                let mut next = Held::of(worker);
+                next.join(load_limits, pool, key, wake, None);
+                if let Some((r, s)) = list_refused.as_ref().zip(next.single_member(load_limits)) {
+                    s.add_refused(Arc::downgrade(r), std::iter::once(first).chain(extra));
+                    to_sync.push(Arc::clone(s));
                 }
-                Entry::Vacant(entry) => {
-                    index_url(by_url, worker.url(), key);
-                    entry.insert(Held::of(worker))
-                }
+                index_url(by_url, url, key);
+                held.insert(key, next);
+                continue;
             };
-            held.join(load_limits, pool, key, wake);
+            // The last list asked wins, even an older registration. While unready it
+            // does not count. After its list drops, a whole pass can restore the current
+            // object. A sweep reads no report, so a later snapshot must supply it.
+            let runtime = (!held.holds(worker))
+                .then(|| {
+                    rebind_held(
+                        held,
+                        worker,
+                        key,
+                        wake,
+                        (needs_runtime, skip_sync, &mut to_sync),
+                        by_url,
+                        expiries,
+                    )
+                })
+                .flatten();
+            held.join(load_limits, pool, key, wake, runtime.as_ref());
+            if let Some((r, s)) = list_refused.as_ref().zip(held.single_member(load_limits)) {
+                s.add_refused(Arc::downgrade(r), std::iter::once(first).chain(extra));
+                to_sync.push(Arc::clone(s));
+            }
         }
         // From the new generation on, placements whose lists include these IDs owe sends.
         self.list(keys.iter().map(|(_, (id, _))| *id));
@@ -2600,10 +2813,11 @@ impl Admitted {
         // request asks it anew: one entry of it stands, however many ask.
         let listed = Arc::downgrade(workers);
         let standing = &mut known.lists[pool];
-        if !keys.is_empty() || !standing.iter().any(|(list, _)| list.ptr_eq(&listed)) {
-            standing.push((listed, keys));
+        if !keys.is_empty() || !standing.iter().any(|(list, _, _)| list.ptr_eq(&listed)) {
+            standing.push((listed, keys, list_refused.as_ref().map(Arc::downgrade)));
         }
-        self.restated(&mut kept, Update::Join(loads), clock, now)
+        let reopened = self.restated(&mut kept, Update::Join(loads, to_sync), clock, now);
+        (reopened, list_refused)
     }
 
     /// Call when [`LoadLimits::needs_unobservable_recheck`] is true. Hold `kept` through count
@@ -2777,22 +2991,35 @@ impl Admitted {
         } = kept;
         let latest = latest.as_deref();
         let refresh = matches!(update, Update::Refresh);
-        let (whole, given, published, is_sweep) = match update {
-            Update::Join(loads) => (true, loads, latest, false),
-            Update::Publication => (false, None, latest, false),
-            Update::Refresh => (false, None, None, false),
-            Update::Sweep => (true, None, None, true),
+        let (whole, given, published, is_sweep, mut to_sync) = match update {
+            Update::Join(loads, to_sync) => (true, loads, latest, false, to_sync),
+            Update::Publication => (false, None, latest, false, Vec::new()),
+            Update::Refresh => (false, None, None, false, Vec::new()),
+            Update::Sweep => (true, None, None, true, Vec::new()),
         };
         if whole {
             let mut standing = FxHashSet::default();
+            let mut dropped_refused: FxHashSet<*const ListRefused> = FxHashSet::default();
+            let mut prune_members: FxHashSet<(usize, Key)> = FxHashSet::default();
             for (at, known) in known.iter_mut().enumerate() {
                 // A ticket can survive a reload onto limits no request has used.
                 let mut every = known.lists.iter().flatten();
-                let listed = every.any(|(list, _)| list.strong_count() != 0);
+                let listed = every.any(|(list, _, _)| list.strong_count() != 0);
                 let unasked = !listed && known.load_limits.never_listed();
                 for (pool, lists) in known.lists.iter_mut().enumerate() {
-                    lists.retain(|(list, _)| list.strong_count() != 0);
-                    let keys = lists.iter().flat_map(|(_, keys)| keys.iter());
+                    lists.retain(|(list, keys, refused)| {
+                        if list.strong_count() != 0 {
+                            return true;
+                        }
+                        if let Some(weak) = refused.as_ref().filter(|_| pool == 0) {
+                            if weak.strong_count() != 0 {
+                                dropped_refused.insert(weak.as_ptr());
+                            }
+                            prune_members.extend(keys.iter().map(|&(_, key)| (at, key)));
+                        }
+                        false
+                    });
+                    let keys = lists.iter().flat_map(|(_, keys, _)| keys.iter());
                     let before = standing.len();
                     standing.extend(keys.map(|(_, key)| (at, pool, *key)));
                     let stand = (!lists.is_empty()).then(|| standing.len() - before);
@@ -2807,7 +3034,7 @@ impl Admitted {
             // check keeps its members for this pass only, pending the next whole pass.
             let lists = known.iter().flat_map(|known| known.lists.iter().flatten());
             let alive: Vec<_> = lists
-                .filter_map(|(list, keys)| Some((list.upgrade()?, keys)))
+                .filter_map(|(list, keys, _)| Some((list.upgrade()?, keys)))
                 .collect();
             let objects = alive.iter().flat_map(|(list, keys)| {
                 let places = keys.iter().map(|(place, _)| *place as usize);
@@ -2820,6 +3047,9 @@ impl Admitted {
                     at.is_some_and(|at| standing.contains(&(at, member.pool, *key)))
                 };
                 let leave = held.leaving(stands);
+                for member in leave {
+                    member.since.gone();
+                }
                 if !named.contains(&held.object()) {
                     // A surviving list may name another registration at this address.
                     let stands = alive.iter().find_map(|(list, keys)| {
@@ -2827,11 +3057,12 @@ impl Admitted {
                         list.get(*at as usize)
                     });
                     if let Some(stands) = stands {
-                        rebind_held(
+                        let _ = rebind_held(
                             held,
                             stands,
                             *key,
                             self.in_flight_wake.get(),
+                            (false, None, &mut to_sync),
                             by_url,
                             expiries,
                         );
@@ -2839,9 +3070,6 @@ impl Admitted {
                             *last_cursor = LoadCursor::default();
                         }
                     }
-                }
-                for member in leave {
-                    member.since.gone();
                 }
             }
             workers.retain(|_, held| held.in_a_pool());
@@ -2852,6 +3080,14 @@ impl Admitted {
                 });
                 expiries
                     .retain(|&(at, key)| workers.get(&key).is_some_and(|h| h.valid_through == at));
+            }
+            for (at, key) in prune_members {
+                if let Some(since) = workers
+                    .get(&key)
+                    .and_then(|h| h.single_member(&known[at].load_limits))
+                {
+                    since.prune_refused(&dropped_refused);
+                }
             }
             let mut senders = Senders::default();
             for (key, held) in workers.iter() {
@@ -2957,6 +3193,9 @@ impl Admitted {
             }
         }
         self.latched(known);
+        for since in to_sync {
+            since.sync_refused(true);
+        }
         self.valid_through.store(through, Release);
         reopened | self.takes_owed()
     }
