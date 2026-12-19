@@ -1,38 +1,28 @@
 //! Per-backend TLS and mTLS policy for worker-directed connections.
 //!
-//! Gateway API `BackendTLSPolicy` (GEP-1897) attaches CA roots and SNI /
-//! Subject Alternative Name authentication rules to a specific backend rather
-//! than the whole process, while Gateway-level backend mTLS (GEP-3155
-//! `tls.backend.clientCertificateRef`) defines a Gateway's client identity for
-//! upstream connections; both are carried together on
-//! [`BackendTlsPolicyConfig`] so the client cache keys on the complete active
-//! material.
+//! Gateway API `BackendTLSPolicy` (GEP-1897) attaches CA roots and SNI / Subject
+//! Alternative Name rules to one backend; Gateway-level backend mTLS (GEP-3155
+//! `tls.backend.clientCertificateRef`) defines the client identity. Both ride on
+//! [`BackendTlsPolicyConfig`], which [`BackendTlsPolicyConfig::digest`] hashes with BLAKE3
+//! so a client cache keys on the exact active material: rotating any of it yields a new
+//! digest and a fresh client without dropping in-flight traffic.
 //!
-//! [`BackendTlsPolicyConfig`] carries that policy and hashes it with BLAKE3
-//! ([`BackendTlsPolicyConfig::digest`]) so a client cache keys on the exact
-//! active material: rotating a CA bundle, client certificate, SNI hostname, or
-//! SAN allowlist produces a new digest and builds a fresh client without
-//! dropping existing in-flight traffic.
-//!
-//! [`build_client_config`] turns the policy into a `rustls::ClientConfig`
-//! enforcing TLS 1.2/1.3 and Gateway API authentication semantics:
+//! [`build_client_config`] turns the policy into a `rustls::ClientConfig` enforcing
+//! TLS 1.2/1.3 and Gateway API authentication semantics:
 //!
 //! - every configured CA PEM bundle must parse and yield at least one valid
 //!   X.509 certificate; an empty effective root store is rejected fail-closed;
-//! - when `subject_alt_names` is non-empty, the verified peer certificate must
-//!   match at least one `Hostname` (via `rustls-webpki` DNS/wildcard matching)
-//!   or `Uri` (exact match against the certificate's RFC 5280
-//!   `uniformResourceIdentifier` SANs); note that issuing CA chains carrying
-//!   RFC 5280 URI name constraints are rejected by `rustls-webpki` during
-//!   chain verification before exact URI matching runs (chain verification is
-//!   preserved fail-closed without bypass);
-//! - when `subject_alt_names` is empty and `sni_hostname` is set, the verified
-//!   peer certificate must match `sni_hostname`, allowing direct Pod-IP / IPv6
-//!   connections to authenticate a shared server hostname safely;
-//! - when neither is set, standard WebPKI verification against the dialed
-//!   server name applies;
-//! - when `client_identity` is set, it must contain a certificate chain and
-//!   exactly one private key, installed for mTLS.
+//! - when `subject_alt_names` is non-empty, the verified peer certificate must match at
+//!   least one `Hostname` (`rustls-webpki` DNS/wildcard matching) or `Uri` (exact match
+//!   against its RFC 5280 `uniformResourceIdentifier` SANs); issuing CA chains carrying
+//!   RFC 5280 URI name constraints are rejected by `rustls-webpki` during chain
+//!   verification, before exact URI matching runs (fail-closed, no bypass);
+//! - when `subject_alt_names` is empty and `sni_hostname` is set, the verified peer
+//!   certificate must match `sni_hostname`, so direct Pod-IP / IPv6 connections can
+//!   authenticate a shared server hostname;
+//! - when neither is set, standard WebPKI verification against the dialed name applies;
+//! - when `client_identity` is set, it must contain a certificate chain and exactly one
+//!   private key, installed for mTLS.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -206,19 +196,16 @@ enum PoolTlsEntry {
     },
 }
 
-/// Process-local registry mapping Gateway API [`InferencePoolKey`]s to their
-/// active transport state: either explicitly plaintext or configured with a
-/// [`BackendTlsPolicyConfig`] and cached 32-byte BLAKE3 digest.
+/// Process-local registry mapping [`InferencePoolKey`]s to their active transport state:
+/// explicitly plaintext, or a [`BackendTlsPolicyConfig`] with its cached BLAKE3 digest.
 ///
-/// Policies stay out of [`crate::worker::WorkerSpec`] (which travels over mesh
-/// sync and the admin API) so TLS key material never leaves the process.
-/// Readers take lock-free snapshots via [`ArcSwap`]; reconcilers publish
-/// complete snapshots atomically via [`Self::replace_snapshot`] (or
-/// [`Self::replace`]), precomputing each policy's digest once on publish so
-/// [`PoolTlsPolicyGuard::is_current`] is an O(1) snapshot lookup and 32-byte
-/// compare. Any pool absent from the snapshot — whether invalid, unsupported,
-/// or omitted after its last route is removed — fails closed for both TLS and
-/// plaintext guards.
+/// Policies stay out of [`crate::worker::WorkerSpec`] (which travels over mesh sync and
+/// the admin API) so TLS key material never leaves the process. Readers take lock-free
+/// snapshots via [`ArcSwap`]; reconcilers publish complete snapshots atomically via
+/// [`Self::replace_snapshot`] (or [`Self::replace`]), computing each digest once, so
+/// [`PoolTlsPolicyGuard::is_current`] is an O(1) lookup and 32-byte compare. A pool absent
+/// from the snapshot (invalid, unsupported, or past its last route) fails closed for both
+/// TLS and plaintext guards.
 #[derive(Default)]
 pub struct PoolBackendTlsRegistry {
     entries: ArcSwap<HashMap<InferencePoolKey, PoolTlsEntry>>,
@@ -251,8 +238,7 @@ impl PoolBackendTlsRegistry {
         }
     }
 
-    /// Return the active TLS policy and its precomputed BLAKE3 digest for
-    /// `key`, if any.
+    /// The active TLS policy and its precomputed BLAKE3 digest for `key`, if any.
     pub fn get_with_digest(
         &self,
         key: &InferencePoolKey,
@@ -265,8 +251,7 @@ impl PoolBackendTlsRegistry {
         }
     }
 
-    /// Return the precomputed BLAKE3 digest of the active TLS policy for `key`,
-    /// if any, without recomputing BLAKE3.
+    /// The precomputed BLAKE3 digest of the active TLS policy for `key`, if any.
     pub fn get_digest(&self, key: &InferencePoolKey) -> Option<[u8; 32]> {
         match self.entries.load().get(key) {
             Some(PoolTlsEntry::Configured { digest, .. }) => Some(*digest),
@@ -274,31 +259,28 @@ impl PoolBackendTlsRegistry {
         }
     }
 
-    /// Whether `key` is explicitly permitted to use plaintext transport in the
-    /// latest published snapshot (fail-closed for missing, blocked, invalid,
-    /// or TLS-configured pools).
+    /// Whether the latest snapshot explicitly permits plaintext for `key` (fail-closed for
+    /// missing, blocked, invalid, or TLS-configured pools).
     pub fn is_plaintext(&self, key: &InferencePoolKey) -> bool {
         matches!(self.entries.load().get(key), Some(PoolTlsEntry::Plaintext))
     }
 
-    /// Atomically replace the entire policy map with `policies` (with no
-    /// explicitly plaintext pools).
+    /// Atomically replace the entire policy map with `policies` (no explicitly plaintext
+    /// pools).
     ///
-    /// Already-registered `InferencePool` workers carrying a
-    /// [`PoolTlsPolicyGuard`] observe policy transitions and removals
-    /// immediately on subsequent probe, load-read, metrics, RL, and outbound
-    /// client lookups so superseded credentials or disallowed plaintext paths
-    /// are never reused if replacement fails.
+    /// Registered `InferencePool` workers with a [`PoolTlsPolicyGuard`] see transitions and
+    /// removals on their next probe, load-read, metrics, RL, and outbound client lookup, so
+    /// superseded credentials or disallowed plaintext paths are never reused if replacement
+    /// fails.
     pub fn replace(&self, policies: HashMap<InferencePoolKey, Arc<BackendTlsPolicyConfig>>) {
         self.replace_snapshot(policies, HashSet::new());
     }
 
-    /// Atomically replace the registry snapshot with active TLS `policies` and
-    /// explicitly allowed `plaintext_pools`.
+    /// Atomically replace the snapshot with active TLS `policies` and explicitly allowed
+    /// `plaintext_pools`.
     ///
-    /// Any pool present in neither set (for example, invalid/unsupported
-    /// `BackendTLSPolicy`, gRPC+TLS, or a pool dropped after its last route is
-    /// removed) is omitted and fails closed for both TLS and plaintext guards.
+    /// A pool in neither set (invalid/unsupported `BackendTLSPolicy`, gRPC+TLS, or past its
+    /// last route) fails closed for both TLS and plaintext guards.
     pub fn replace_snapshot(
         &self,
         policies: HashMap<InferencePoolKey, Arc<BackendTlsPolicyConfig>>,
@@ -316,16 +298,14 @@ impl PoolBackendTlsRegistry {
     }
 }
 
-/// Live policy-freshness guard attached to a discovery-owned `InferencePool`
-/// worker (HTTP or gRPC) registered against [`PoolBackendTlsRegistry`].
+/// Live policy-freshness guard on a discovery-owned `InferencePool` worker (HTTP or gRPC)
+/// registered against [`PoolBackendTlsRegistry`].
 ///
-/// - For `https://` TLS pool workers (`expected_digest = Some(d)`),
-///   [`Self::is_current`] returns `true` only while the pool resolves to the
-///   exact cached digest `d`.
-/// - For plaintext `http://` / `grpc://` pool workers (`expected_digest = None`),
-///   [`Self::is_current`] returns `true` only while the pool is explicitly
-///   recorded as plaintext in the latest snapshot (never when requiring TLS,
-///   invalid/blocked, or omitted after losing its last route).
+/// - `https://` TLS workers (`expected_digest = Some(d)`): [`Self::is_current`] is `true`
+///   only while the pool resolves to the cached digest `d`.
+/// - plaintext `http://` / `grpc://` workers (`expected_digest = None`): `true` only
+///   while the latest snapshot explicitly records the pool as plaintext (never when
+///   requiring TLS, invalid/blocked, or omitted after losing its last route).
 #[derive(Clone, Debug)]
 pub struct PoolTlsPolicyGuard {
     registry: Arc<PoolBackendTlsRegistry>,
@@ -334,8 +314,7 @@ pub struct PoolTlsPolicyGuard {
 }
 
 impl PoolTlsPolicyGuard {
-    /// Create a TLS guard asserting that `pool_key` in `registry` still
-    /// resolves to `expected_digest`.
+    /// A TLS guard: `pool_key` in `registry` must still resolve to `expected_digest`.
     pub fn new(
         registry: Arc<PoolBackendTlsRegistry>,
         pool_key: InferencePoolKey,
@@ -348,8 +327,7 @@ impl PoolTlsPolicyGuard {
         }
     }
 
-    /// Create a plaintext guard asserting that `pool_key` in `registry` is
-    /// explicitly permitted to use plaintext transport.
+    /// A plaintext guard: `pool_key` in `registry` must be explicitly permitted plaintext.
     pub fn plaintext(registry: Arc<PoolBackendTlsRegistry>, pool_key: InferencePoolKey) -> Self {
         Self {
             registry,
@@ -374,8 +352,7 @@ impl PoolTlsPolicyGuard {
         &self.pool_key
     }
 
-    /// The TLS policy digest this worker's client was built with, or `None` for
-    /// a plaintext `InferencePool` guard.
+    /// The digest this worker's client was built with; `None` for a plaintext guard.
     pub fn expected_digest(&self) -> Option<[u8; 32]> {
         self.expected_digest
     }
@@ -560,12 +537,11 @@ pub(crate) fn validate_pem_framing(pem: &[u8]) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Walk the top-level DER Certificate and TBSCertificate shape, returning the
-/// raw DER contents of the `[3] EXPLICIT` extensions SEQUENCE when present.
+/// Walk the top-level DER Certificate and TBSCertificate shape, returning the raw DER
+/// contents of the `[3] EXPLICIT` extensions SEQUENCE when present.
 ///
-/// Shared by intermediate client-chain validation (which checks TBSCertificate
-/// shape without webpki's end-entity extension restrictions) and SAN
-/// extraction so both enforce identical version/tag ordering rules:
+/// Shared by intermediate client-chain validation (TBSCertificate shape, without webpki's
+/// end-entity extension restrictions) and SAN extraction, so both enforce the same rules:
 /// - outer Certificate SEQUENCE containing TBS SEQUENCE, signatureAlgorithm
 ///   SEQUENCE, and non-empty signatureValue BIT STRING with no trailing bytes;
 /// - optional `[0] EXPLICIT` INTEGER version (v1 = 0, v2 = 1, v3 = 2);
@@ -1545,7 +1521,6 @@ mod tests {
         }
 
         let pki = TestPki::new("ca");
-        // Valid bare-CR PEM line endings (RFC 7468) are accepted.
         let cr_only_ca: Vec<u8> = pki
             .ca_pem
             .iter()
@@ -1784,7 +1759,6 @@ mod tests {
         let cache = cache();
         let pool = HttpPoolConfig::default();
 
-        // Matching sni_hostname succeeds when dialing 127.0.0.1 directly.
         let matching = BackendTlsPolicyConfig {
             ca_certificates: vec![pki.ca_pem.clone()],
             sni_hostname: Some("llm.internal".to_string()),
@@ -1850,7 +1824,6 @@ mod tests {
         let cache = cache();
         let pool = HttpPoolConfig::default();
 
-        // Hostname SAN matching certificate wildcard succeeds.
         let host_policy = BackendTlsPolicyConfig {
             ca_certificates: vec![pki.ca_pem.clone()],
             subject_alt_names: vec![BackendSan::Hostname(
@@ -1867,7 +1840,6 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), 200);
 
-        // URI SAN exact match succeeds.
         let uri_policy = BackendTlsPolicyConfig {
             ca_certificates: vec![pki.ca_pem.clone()],
             subject_alt_names: vec![BackendSan::Uri(spiffe.to_string())],
@@ -1944,7 +1916,6 @@ mod tests {
         let cache = cache();
         let pool = HttpPoolConfig::default();
 
-        // Valid mTLS client identity succeeds.
         let mtls_ok = BackendTlsPolicyConfig {
             ca_certificates: vec![server_pki.ca_pem.clone()],
             sni_hostname: Some("llm.internal".to_string()),
