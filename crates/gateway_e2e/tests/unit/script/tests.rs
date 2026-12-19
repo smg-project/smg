@@ -3,7 +3,10 @@ use std::sync::mpsc;
 use serde_json::json;
 
 use super::*;
-use crate::bed::tests::{bed_of, gateway_of, idle_admin, metrics_of, serving, with_admin, writing};
+use crate::bed::tests::{
+    bed_of, gateway_of, idle_admin, metrics_of, serving, with_admin, with_standing_controller,
+    writing,
+};
 
 pub(super) fn bed() -> Bed {
     bed_of(&[
@@ -376,4 +379,70 @@ fn seen_serializes_marks_and_open_ended_in_milliseconds() {
         serialized["open_ended_ms"],
         json!({ "ahead": [6000, null], "held": [null] })
     );
+}
+
+/// Runs the steps `steps` of `cell`'s script on `bed`.
+async fn run_some(cell: &Cell, steps: std::ops::Range<usize>, bed: &mut Bed) -> Result<()> {
+    let cell = Cell {
+        script: cell.script[steps].to_vec(),
+        ..cell.clone()
+    };
+    let client = http::client().unwrap();
+    let (mut open, mut own, mut seen) = (JoinSet::new(), BTreeMap::new(), Seen::default());
+    let open_ended: OpenEnded = Arc::default();
+    let started = Instant::now();
+    run_steps(
+        &cell,
+        bed,
+        &client,
+        started,
+        &mut open,
+        &open_ended,
+        &mut own,
+        &mut seen,
+    )
+    .await
+}
+
+/// The script's steps on the controller's name end, start, freeze and wake the
+/// controller's own process, which the pid file of its name follows.
+#[tokio::test]
+async fn the_steps_of_the_controllers_name_reach_the_controllers_process() {
+    let root = tempfile::tempdir().unwrap();
+    let ready = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}";
+    let readiness = writing(move |_| ready.to_string());
+    let mut bed = bed();
+    with_standing_controller(&mut bed, root.path(), &readiness).await;
+    let cell = crate::cell::parse(
+        "
+shows: A cell.
+controller: { replicas: [lead] }
+workers: [{ name: idle }, { name: busy }]
+script:
+  - pause: lead
+  - resume: lead
+  - kill: lead
+  - restart: lead
+  - pause: lead
+  - restart: lead
+  - send: { as: one }
+expect: [{ answers: { of: one, status: 200 } }]
+",
+    )
+    .unwrap();
+    let pid_file = root.path().join("lead.pid");
+    let pid = || std::fs::read_to_string(&pid_file).ok();
+    let first = pid().unwrap();
+    // Frozen and woken, the process is the one that started.
+    run_some(&cell, 0..2, &mut bed).await.unwrap();
+    assert_eq!(pid(), Some(first.clone()));
+    run_some(&cell, 2..3, &mut bed).await.unwrap();
+    assert_eq!(pid(), None);
+    run_some(&cell, 3..4, &mut bed).await.unwrap();
+    let second = pid().unwrap();
+    assert_ne!(second, first);
+    // A restart ends a frozen process too.
+    run_some(&cell, 4..6, &mut bed).await.unwrap();
+    assert!(pid().is_some_and(|third| third != second));
+    bed.stop().await;
 }

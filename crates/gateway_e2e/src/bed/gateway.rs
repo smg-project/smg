@@ -33,9 +33,8 @@ const UNKNOWN_MODEL: &str = "unknown";
 /// escapes into the gateway's text log file.
 const LOG_OVERRIDES: [&str; 3] = ["RUST_LOG", "FORCE_COLOR", "CLICOLOR_FORCE"];
 
-/// How often the gateway, or the controller above it, reads the workers'
-/// load reports, in milliseconds: a cell waits for a report to be read, so
-/// the read is frequent.
+/// How often the gateway, or the controller above it, reads the workers' load reports, in
+/// milliseconds. Short, because a cell waits for a report to be read.
 pub(crate) const LOAD_READ_MS: &str = "100";
 
 /// One gateway of a bed.
@@ -221,12 +220,11 @@ impl Bed {
         })
     }
 
-    /// The command of the gateway `program` for a cell, on a port and a
-    /// metrics port: the harness's own words, then the cell's. Under the
-    /// bed's controller it follows the controller's workers, and else it
-    /// is given this bed's workers and reads their load itself. The flags
-    /// the harness sets for the cell stand among its own words, ahead of
-    /// the cell's: none of those can take one for a value.
+    /// The command of the gateway `program` for a cell, on a port and a metrics port: the
+    /// harness's own words, then the cell's. Under the bed's controller it follows the
+    /// controller's workers; else it is given this bed's workers and reads their load itself.
+    /// The flags the harness sets for the cell stand among its own words, ahead of the cell's:
+    /// none of those can take one for a value.
     fn launch(&self, program: &Path, cell: &cell::Cell, dir: &Path, ports: (u16, u16)) -> Command {
         let harness: Vec<_> = cell
             .harness_flags()

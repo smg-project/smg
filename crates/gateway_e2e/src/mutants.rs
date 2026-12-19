@@ -339,7 +339,7 @@ async fn eval_mutant_on_bed(
         }
     }
     let fill = |text: &str| script::fill(text, None, bed);
-    let expect_findings = expect::check(&loaded.cell.expect, &seen, &fill);
+    let expect_findings = expect::check(&loaded.cell, &seen, &fill);
     let inv_findings =
         suite::check_invariants_and_trace(loaded, &mut seen, bed, dir, client).await?;
     let mut findings = Vec::new();

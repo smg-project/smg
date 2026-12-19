@@ -18,7 +18,7 @@ use smg_grand_central::{
 };
 use smg_worker::{identity::basic::Worker, test_support::WorkerRegistry};
 
-use super::{measure, published, Host, Run};
+use super::{measure, published_with, Host, Run};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Rebuilt {
@@ -93,8 +93,9 @@ pub(super) fn measured(
                     .expect("a generation above the standing one");
             }
         }
+        // A summary is built at a membership change, not at a republish of the same list.
         let fresh = Host {
-            list: published(workers),
+            list: published_with(workers, host.list.summary().cloned()),
             ..*host
         };
         fresh.place(seed, None)

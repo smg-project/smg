@@ -905,9 +905,9 @@ impl BackgroundStream {
         tx
     }
 
-    /// Run the stream under [`drive`]. On cancellation the public API ends the stream without
-    /// a terminal event. Box `work` once before creating the task so each stage of the future
-    /// doesn't reserve space for the entire work value.
+    /// Run the stream under [`drive`]. On cancellation the stream ends without a terminal
+    /// event, as the public API's streams do. Box `work` once before creating the task so each
+    /// stage of the future doesn't reserve space for the entire work value.
     pub fn run<F>(
         self,
         storage: Arc<dyn ResponseStorage>,
