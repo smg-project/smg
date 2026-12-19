@@ -1,28 +1,24 @@
 //! The one body wrapper of the HTTP edge.
 //!
-//! Four layers of the server's stack have a duty that outlives the handler and ends with the
-//! response body: the HTTP metrics layer (the in-flight guard, the response counted once its
-//! outcome is known), the request-span layer (the span kept open until the body ends, the
-//! client-close line of the access log), the admission layer (the permit held until the body
-//! ends) and the SSE keep-alive (a frame after an interval of silence). `EdgeBody`, built by
-//! the metrics layer (the outermost of the four, it wraps every response), is the one body
-//! wrapper: the layers inside hand it their duties through the response's extensions
-//! (`BodyDuties`) and wrap nothing themselves.
+//! Four layers have a duty that ends with the response body: metrics (in-flight guard, response
+//! count), request span (open until the body ends, plus the access log's client-close line),
+//! admission (permit held until the body ends) and SSE keep-alive. `EdgeBody`, built by the
+//! metrics layer (the outermost of the four; it wraps every response), is the one wrapper: the
+//! inner layers hand it their duties through the response's extensions (`BodyDuties`).
 //!
-//! The hand-over holds across the layers that keep the extensions:
-//! - A layer between a producer and the edge that builds the response again from scratch (for
-//!   example with `Response::builder()`) drops the duties handed so far with the old response:
-//!   the permit and keep-alive end there and the span closes with the head (`BodyDuties`' drop).
+//! The hand-over holds across layers that keep the extensions:
+//! - A layer between a producer and the edge that rebuilds the response from scratch (for example
+//!   with `Response::builder()`) drops the duties handed so far with the old response: the permit
+//!   and keep-alive end there and the span closes with the head (`BodyDuties`' drop).
 //! - A layer that replaces the body but keeps the parts (the Messages error envelope, the WASM
 //!   hooks) keeps the duties.
 //! - A layer that drops the parts but keeps a body whose producer carried the cell
 //!   (`BodyFailure::carry`) leaves the duties in that cell until the body goes.
 //!
-//! At the body's end (its last frame, the length the response declared, or an error of the
-//! body) the response is counted, the in-flight guard and the permit are released and the span
-//! closes. A body dropped before that is a client that closed the connection, counted and
-//! logged as such. A body already complete when it reaches the edge is finished at once, as it
-//! may never be polled.
+//! At the body's end (last frame, declared length, or body error) the response is counted, the
+//! guard and permit are released and the span closes. A body dropped before that is a client that
+//! closed the connection, counted and logged as such. A body already complete at the edge is
+//! finished at once, as it may never be polled.
 
 use std::{
     future::Future,
@@ -52,8 +48,8 @@ use crate::observability::{
     metrics::Metrics,
 };
 
-/// An admission permit the body carries: released, by its drop, when the body ends or is
-/// dropped, and told of the body's first data frame.
+/// An admission permit the body carries: released by its drop when the body ends or is dropped,
+/// and told of the body's first data frame.
 pub(crate) trait Permit: Send {
     /// The body's first data frame (a keep-alive frame counts) is about to go out. `false` ends
     /// the body here instead, without the frame: the priority scheduler preempted the request
@@ -68,11 +64,9 @@ pub(crate) trait Permit: Send {
 pub(crate) struct BodyDuties {
     /// The admission permit: the token bucket's or the priority scheduler's.
     pub(crate) permit: Option<Box<dyn Permit>>,
-    /// The wait of a placed request that an arrival of the policy spec in force may preempt,
-    /// until the body's first data frame. The body asks it at each quiet poll ahead of that
-    /// frame, and tells it of the frame (`commit`) ahead of the permit.
+    /// A placed request's wait, which an arrival of the policy spec in force may preempt until
+    /// the first data frame: asked at each quiet poll before it, `commit`ted ahead of the permit.
     pub(crate) placed: Option<Preemptible>,
-    /// The SSE keep-alive: a frame after an interval of silence.
     pub(crate) keep_alive: Option<KeepAlive>,
     /// When the response head left the handler: the access-log layer's stamp, which the metrics
     /// layer's duration reads instead of the clock.
@@ -80,11 +74,11 @@ pub(crate) struct BodyDuties {
     /// The request span, open until the body ends, with the client-close line the access log
     /// owes if the body is dropped first.
     pub(crate) span: Option<SpanDuty>,
-    /// The response's cell, when the body's producer holds it for its word (see
-    /// [`BodyFailure`]): set by [`take`](Self::take) alone, read at the body's end.
-    /// Private: a word handed through [`hand`](Self::hand) would be overwritten by `take`'s
-    /// shared-cell arm, and a carried cell handed as well would sit inside its own mutex, a
-    /// cycle only `take` breaks. [`carry`](BodyFailure::carry) is the one way in.
+    /// The response's cell, when the producer holds it for its word ([`BodyFailure`]); set by
+    /// [`take`](Self::take) alone, read at the body's end. Private: a word handed through
+    /// [`hand`](Self::hand) would be overwritten by `take`'s shared-cell arm, and a carried cell
+    /// handed too would sit inside its own mutex, a cycle only `take` breaks.
+    /// [`carry`](BodyFailure::carry) is the one way in.
     failure: Option<BodyFailure>,
 }
 
@@ -96,11 +90,10 @@ impl BodyDuties {
     }
 }
 
-/// The one shared cell of a response: the [`BodyDuties`] on their way to the metrics layer,
-/// and the producer's word on the body ([`BodyFailure`]). `http::Extensions` holds `Clone`
-/// values only, so the duties, none of them clonable, travel behind a lock, and the metrics
-/// layer takes them out before the response reaches the server. The word is an atomic the
-/// producer sets from the body and the edge reads at the body's end.
+/// The one shared cell of a response: the [`BodyDuties`] on their way to the metrics layer and
+/// the producer's word on the body ([`BodyFailure`]). `http::Extensions` holds `Clone` values
+/// only, so the duties (none clonable) travel behind a lock; the metrics layer takes them out
+/// before the response reaches the server.
 #[derive(Default)]
 struct DutyCell {
     duties: Mutex<BodyDuties>,
@@ -144,12 +137,12 @@ impl BodyDuties {
 }
 
 /// The word of a streamed body's producer that the body told the client of a failure: the
-/// error event a stream the worker failed ends with, before its `[DONE]`. Such a body ends
-/// with its own last frame, so its frames alone say it went out in full. The word lives in
-/// the response's one cell, with no allocation of its own: the producer puts the cell on the
-/// response ([`carry`](Self::carry)) and tells the word from the body; the edge reads it once
-/// the body has ended, and the response counts as its head's status with [`BODY_FAILED_CODE`].
-/// A body with no word is counted by its frames alone.
+/// error event a stream the worker failed ends with, before its `[DONE]`. Such a body ends with
+/// its own last frame, so its frames alone say it went out in full. The word lives in the
+/// response's one cell: the producer puts the cell on the response ([`carry`](Self::carry)) and
+/// tells the word from the body; the edge reads it once the body has ended and counts the
+/// response as its head's status with [`BODY_FAILED_CODE`]. A body with no word is counted by
+/// its frames alone.
 ///
 /// [`BODY_FAILED_CODE`]: super::metrics::BODY_FAILED_CODE
 #[derive(Clone, Default)]
@@ -183,9 +176,8 @@ impl BodyFailure {
 impl Drop for BodyDuties {
     fn drop(&mut self) {
         // Duties still here were taken by no edge body: no metrics layer outside, or a layer
-        // rebuilt the response without its extensions (see the module doc). The span then
-        // closes with the head; its close line stays unwritten rather than claiming a client
-        // that closed.
+        // rebuilt the response without its extensions (see the module doc). The span closes with
+        // the head, its close line unwritten rather than claiming a client that closed.
         if let Some(span) = &mut self.span {
             span.unpolled();
         }
@@ -196,7 +188,6 @@ impl Drop for BodyDuties {
 /// `poll_frame`.
 pub(crate) struct EdgeBody {
     inner: Body,
-    /// The in-flight guard, until the body ends.
     guard: Option<InFlightGuard>,
     tracker: Arc<InFlightRequestTracker>,
     /// The response's count in `smg_http_responses_total`, recorded once.
@@ -205,11 +196,8 @@ pub(crate) struct EdgeBody {
     progress: BodyProgress,
     span: Option<SpanDuty>,
     permit: Option<Box<dyn Permit>>,
-    /// The placed request's wait, until the first data frame.
     placed: Option<Preemptible>,
     keep_alive: Option<KeepAlive>,
-    /// The response's cell, when the body's producer holds it for its word on how the body
-    /// ended.
     failure: Option<BodyFailure>,
     /// Whether a frame was ever asked for. A body dropped before any poll was never meant to
     /// be sent (the answer to a HEAD request), not cut short by the client.
@@ -245,8 +233,7 @@ impl EdgeBody {
             first_data_out: false,
             ended: false,
         };
-        // An already-complete body (an empty unary response) may never be
-        // polled at all: it is finished now, and counted.
+        // An already-complete body (an empty unary response) may never be polled: finish it now.
         if body.inner.is_end_stream() {
             body.finished_unpolled();
         }
@@ -354,9 +341,9 @@ impl HttpBody for EdgeBody {
                         keep_alive.frame_out(data);
                     }
                 }
-                // At its end: the last frame, or the declared length out. Under the http_body
-                // contract a consumer may stop polling there and never ask for the None (an
-                // HTTP/1.1 server stops at the declared length).
+                // At its end (the last frame, or the declared length out) a consumer may stop
+                // polling and never ask for the None, under the http_body contract (an HTTP/1.1
+                // server stops at the declared length).
                 if this.progress.frame_out(&frame, this.inner.is_end_stream()) {
                     this.finished();
                 }
@@ -379,7 +366,6 @@ impl HttpBody for EdgeBody {
                     this.placed = None;
                     return this.end_before_first_byte();
                 }
-                // The body is quiet: the keep-alive's turn, when there is one.
                 let Some(keep_alive) = &mut this.keep_alive else {
                     return Poll::Pending;
                 };
@@ -387,9 +373,9 @@ impl HttpBody for EdgeBody {
                 if !this.data_frame_allowed() {
                     return this.end_before_first_byte();
                 }
-                // The keep-alive's bytes reach the client like any frame's, so the access log
-                // counts them. A keep-alive rides only a body with no declared length, so this
-                // is never the body's end.
+                // Keep-alive bytes reach the client like any frame, so the access log counts
+                // them. A keep-alive rides only a body with no declared length, so this is never
+                // its end.
                 let frame = Frame::data(frame);
                 if this.progress.frame_out(&frame, false) {
                     this.finished();
@@ -412,15 +398,12 @@ impl Drop for EdgeBody {
     fn drop(&mut self) {
         self.release();
         if self.polled {
-            // Dropped before its end: the server stopped writing the body
-            // because the client closed the connection.
+            // Dropped before its end: the client closed the connection.
             self.outcome.client_closed();
             if let Some(span) = &mut self.span {
                 span.client_closed(self.progress.sent());
             }
         } else {
-            // A body that was never polled was not cut short; it counts as
-            // the response it was.
             self.outcome.completed();
             if let Some(span) = &mut self.span {
                 span.unpolled();

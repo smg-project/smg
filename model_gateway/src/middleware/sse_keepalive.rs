@@ -3,15 +3,13 @@
 //! A streamed response is answered with its headers as soon as the request is dispatched; its
 //! first token may follow a long prefill tens of seconds later, with nothing sent in between.
 //! An idle-timeout proxy in front of the gateway cuts a connection that carries no byte for its
-//! idle window (sixty seconds is a common setting), and the client sees a stream that ends
-//! before it began.
+//! idle window (sixty seconds is common), and the client sees a stream that ends before it began.
 //!
-//! [`SseKeepAlive::layer`] gives every SSE response a `KeepAlive`, carried by the edge's one
-//! body wrapper (the metrics layer's `EdgeBody`), so an interval of silence is broken by a
-//! frame the client ignores: an SSE comment on the OpenAI-shaped routes, the `ping` event the
-//! Messages API specifies on `/v1/messages`. The interval runs from the headers and from every
-//! frame sent, so a flowing stream carries no keep-alive; a keep-alive is only ever written
-//! between frames, never inside one.
+//! [`SseKeepAlive::layer`] gives every SSE response a `KeepAlive`, carried by the metrics layer's
+//! `EdgeBody`, so an interval of silence is broken by a frame the client ignores: an SSE comment
+//! on the OpenAI-shaped routes, the `ping` event the Messages API specifies on `/v1/messages`.
+//! The interval runs from the headers and from every frame sent, so a flowing stream carries no
+//! keep-alive; one is only ever written between frames, never inside one.
 
 use std::{
     future::Future,
@@ -72,8 +70,8 @@ impl SseKeepAlive {
 
     /// Gives an SSE `response` whose length is not known up front its keep-alive, handed to the
     /// edge's body wrapper; `messages` selects the Messages API's ping over the comment.
-    /// Anything else is returned as it came. A complete SSE answer has nothing to wait for, and
-    /// a body sent under a `Content-Length` header must not grow past it (the relay drops an
+    /// Anything else is returned as it came: a complete SSE answer has nothing to wait for, and
+    /// a body under a `Content-Length` header must not grow past it (the relay drops an
     /// upstream's header from a streamed SSE body, so a header that remains is a non-SSE
     /// upstream body the PD router relabels as SSE).
     pub(crate) fn apply(self, mut response: Response, messages: bool) -> Response {
@@ -193,9 +191,9 @@ where
 /// The edge's body wrapper tells it of every frame sent and polls it while the body is quiet.
 /// The clock is read when the body turns quiet after frames went out (the moment the last of
 /// them left, to the microsecond: the wrapper asks for the next frame as soon as it has taken
-/// one), not once per frame, so a stream stamps once per burst. The timer is lazy as well: when
-/// it fires it is re-armed from the time of the last frame rather than reset on every frame, so
-/// a flowing stream costs one timer wake per interval, not one per token.
+/// one), so a stream stamps once per burst. The timer is lazy too: when it fires it is re-armed
+/// from the time of the last frame rather than reset on every frame, so a flowing stream costs
+/// one timer wake per interval.
 pub(crate) struct KeepAlive {
     interval: Duration,
     frame: Bytes,
@@ -212,7 +210,6 @@ pub(crate) struct KeepAlive {
     /// The waker the timer is asked under: a quiet poll of the same task leaves the timer alone
     /// until that waker was woken.
     armed: Option<Arc<TimerWaker>>,
-    /// How often the timer was polled.
     #[cfg(test)]
     timer_polls: usize,
 }
@@ -232,7 +229,6 @@ impl KeepAlive {
         }
     }
 
-    /// A data frame of the body went out.
     pub(crate) fn frame_out(&mut self, data: &[u8]) {
         note_sent(&mut self.tail, data);
         self.sent_since = true;

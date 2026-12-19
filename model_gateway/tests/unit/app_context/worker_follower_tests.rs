@@ -1230,16 +1230,20 @@ async fn a_push_meets_the_starts_check(own: Option<StageRegistry>, judged: bool)
         };
         let start = AppContext::from_config_with_extensions(config, 60, None, None, None, own);
         let app = Box::pin(start).await.expect("the gateway starts");
-        // What the registry states of a request of that tenant: nothing
-        // under the spec this gateway's flags mean, and the key's
-        // fingerprint once the pushed spec is read behind its apply.
-        let stated = || {
-            let meta = RouteRequestMeta::new(TenantKey::new("auth:acme"));
-            let callers = app.policy_registry.callers();
-            callers.states(Stated::nothing(), Some(&meta)).tenant
+        // Wait for the acceptance ack so `engine.apply` and `read_spec_again`
+        // have finished; `put_pushed` updates `callers` ahead of `engine.apply`.
+        let accepted = |acks: &[GatewayAckRow]| match acks {
+            [row] if row.accepted => Some(()),
+            _ => None,
         };
-        until("the spec that matches by a tenant", || stated() != 0).await;
-        assert_eq!(stated(), fingerprint(b"auth:acme"));
+        acks_the_controller_holds(control, "the spec that matches by a tenant", accepted).await;
+        let meta = RouteRequestMeta::new(TenantKey::new("auth:acme"));
+        let stated = app
+            .policy_registry
+            .callers()
+            .states(Stated::nothing(), Some(&meta))
+            .tenant;
+        assert_eq!(stated, fingerprint(b"auth:acme"));
         let standing = in_force(&app);
 
         // The tenant header is not trusted here, so no request resolves to

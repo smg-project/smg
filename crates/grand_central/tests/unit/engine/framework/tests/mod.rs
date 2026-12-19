@@ -48,6 +48,7 @@ mod shadow_reads;
 mod sheds;
 #[path = "pair/side_traces.rs"]
 mod side_traces;
+mod stage_cost;
 
 impl Binding {
     /// What an engine's entry answers for the binding ([`Entry::takes`]),

@@ -34,7 +34,7 @@ use std::{net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use futures::Stream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tonic::{
     transport::{
         server::{Router, TcpIncoming},
@@ -56,7 +56,8 @@ use super::{
             gossip_server::{Gossip, GossipServer},
             GossipMessage, NodeState, NodeStatus, NodeUpdate, Ping, PingReq, StreamMessage,
         },
-        member_transition_line, status_of, write_member, ClusterState, Probe, Write,
+        member_transition_line, notify_membership, status_of, write_member, ClusterState, Probe,
+        Write,
     },
     transport::{
         limits::MAX_MESSAGE_SIZE,
@@ -126,6 +127,7 @@ pub struct GossipService {
     /// registry, and chunk assembler shared with the client-side
     /// SyncStream handlers.
     mesh_kv: Option<Arc<MeshKV>>,
+    membership: Option<Arc<watch::Sender<u64>>>,
 }
 
 /// The HTTP/2 flow-control credit one stream on an accepted connection may
@@ -151,6 +153,7 @@ impl GossipService {
             dialer: Dialer::new(None),
             current_stream_batch: None,
             mesh_kv: None,
+            membership: None,
         }
     }
 
@@ -185,6 +188,11 @@ impl GossipService {
     /// with the node's TLS identity, the listener serves TLS.
     pub(crate) fn with_dialer(mut self, dialer: Arc<Dialer>) -> Self {
         self.dialer = dialer;
+        self
+    }
+
+    pub(crate) fn with_membership_watch(mut self, membership: Arc<watch::Sender<u64>>) -> Self {
+        self.membership = Some(membership);
         self
     }
 
@@ -255,32 +263,44 @@ impl GossipService {
     /// next leave wins. A peer that missed the leave and probed the stopped
     /// node can have a suspicion at the same version as the leave.
     fn merge_state(&self, incoming_nodes: Vec<NodeState>) -> bool {
-        let mut state = self.state.write();
         let mut updated = false;
-        for node in incoming_nodes {
-            let Some((held, entry)) = write_member(&mut state, &self.self_name, Write::Peer(node))
-            else {
-                continue;
-            };
-            updated = true;
-            match held {
-                _ if entry.name == self.self_name => {}
-                None => log::info!(
-                    "{}",
-                    member_transition_line(&entry, "joined this node's table")
-                ),
-                Some(held) if held.status != entry.status => log::info!(
-                    "{}",
-                    member_transition_line(
-                        &entry,
-                        format_args!("a peer's table; was {:?}", status_of(&held))
-                    )
-                ),
-                Some(_) => {}
+        let mut changed = false;
+        {
+            let mut state = self.state.write();
+            for node in incoming_nodes {
+                let Some((held, entry)) =
+                    write_member(&mut state, &self.self_name, Write::Peer(node))
+                else {
+                    continue;
+                };
+                updated = true;
+                if held.as_ref() != Some(&entry) {
+                    changed = true;
+                }
+                match held {
+                    _ if entry.name == self.self_name => {}
+                    None => log::info!(
+                        "{}",
+                        member_transition_line(&entry, "joined this node's table")
+                    ),
+                    Some(held) if held.status != entry.status => log::info!(
+                        "{}",
+                        member_transition_line(
+                            &entry,
+                            format_args!("a peer's table; was {:?}", status_of(&held))
+                        )
+                    ),
+                    Some(_) => {}
+                }
+            }
+            if updated {
+                log::info!("Cluster state updated. Current nodes: {}", state.len());
             }
         }
-        if updated {
-            log::info!("Cluster state updated. Current nodes: {}", state.len());
+        if changed {
+            if let Some(tx) = &self.membership {
+                notify_membership(tx);
+            }
         }
         updated
     }

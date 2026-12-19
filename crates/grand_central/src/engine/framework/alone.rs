@@ -19,6 +19,8 @@
 
 use std::fmt;
 
+#[cfg(feature = "in-process")]
+use super::NumberHolds;
 use super::{profile_index, Binding, Engine, Marks, PairSide, Plan, Profile};
 #[cfg(feature = "in-process")]
 use crate::engine::view::{Session, WorkerId};
@@ -764,6 +766,31 @@ impl Engine {
             takers: takers.into(),
             past,
         })
+    }
+
+    /// First single-phase binding index when every single-phase binding up to a catch-all `*`
+    /// binding that asks nothing honors the target ([`NumberHolds::Every`]). Returns `None` unless
+    /// such a catch-all ends the scan. Callers rely on `spec.names_target()` and on all bindings
+    /// sharing the spec-wide `view.routing_key` target header.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn every_single_target(&self) -> Option<u32> {
+        let mut first = None;
+        for (at, entry) in (0_u32..).zip(&self.bindings) {
+            if !entry.covers(Phase::Single) {
+                continue;
+            }
+            if !matches!(
+                self.names_worker_alone_at(at, Phase::Single),
+                NumberHolds::Every
+            ) {
+                return None;
+            }
+            first.get_or_insert(at);
+            if entry.binding.model == "*" && !self.asks_at(at) {
+                return first;
+            }
+        }
+        None
     }
 
     /// Whether one pick decides every single place for a request that states no key of its

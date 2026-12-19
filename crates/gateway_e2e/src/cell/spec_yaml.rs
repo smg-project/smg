@@ -6,11 +6,13 @@ use anyhow::Result;
 use serde::de::{self, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 
-/// What reading a spec may build, at the gateway's figure: 80 bytes a byte of 128 KiB.
-const SPEC_BUILT_BYTES: usize = 80 * 128 * 1024;
+use crate::files::DOCUMENT_BYTES;
 
-/// Reads a policy spec's YAML bytes into JSON values for both
-/// `cell::spec_change::same_spec` and `coverage`.
+/// What reading a spec may build, at the gateway's figure: 80 bytes a byte of 128 KiB.
+const SPEC_BUILT_BYTES: usize = 80 * DOCUMENT_BYTES;
+
+/// Reads a policy spec's YAML bytes into JSON values for `cell::spec_change::same_spec`,
+/// `cell::mutants`, and `coverage`.
 ///
 /// Soundness rule for `same_spec`: this reader must never accept a file that
 /// the gateway's YAML reader (`crates/grand_central/src/document/operator/reader.rs`,
@@ -21,8 +23,13 @@ const SPEC_BUILT_BYTES: usize = 80 * 128 * 1024;
 /// expansion past [`SPEC_BUILT_BYTES`] are all refused.
 pub(crate) fn read_spec(bytes: &[u8]) -> Result<Value> {
     let yaml = serde_yaml::Deserializer::from_slice(bytes);
+    Ok(deserialize_value(yaml)?)
+}
+
+/// Deserializes a strict JSON-compatible YAML value within [`SPEC_BUILT_BYTES`].
+pub(crate) fn deserialize_value<'de, D: Deserializer<'de>>(from: D) -> Result<Value, D::Error> {
     let mut left = SPEC_BUILT_BYTES;
-    Ok(SpecValue(&mut left).deserialize(yaml)?)
+    SpecValue(&mut left).deserialize(from)
 }
 
 fn hold<E: de::Error>(left: &mut usize, bytes: usize) -> Result<(), E> {
