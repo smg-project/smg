@@ -46,14 +46,13 @@ use tracing::{instrument, Instrument};
 
 use super::{
     dialer::Dialer,
-    service::{
-        broadcast_node_states,
-        gossip::{
-            gossip_client::GossipClient, gossip_message, NodeState, NodeStatus, NodeUpdate, Ping,
-            StreamMessage,
-        },
+    membership::{
         is_confirmed, is_live, member_transition_line, membership_changed, notify_membership,
         restart_targets, status_of, write_member, ClusterState, Probe, Write,
+    },
+    service::gossip::{
+        gossip_client::GossipClient, gossip_message, NodeState, NodeStatus, NodeUpdate, Ping,
+        StateSync, StreamMessage,
     },
 };
 use crate::{
@@ -1109,6 +1108,69 @@ impl RetryManager {
         self.backoff
             .delay_for_attempt(self.attempt_count.saturating_sub(1))
     }
+}
+
+/// Broadcast node state updates to target nodes, each dialed through
+/// `dialer` (the channel the probes keep to it, with the node's TLS identity
+/// when the mesh has one). `timeout` (3 s when `None`) bounds each dial, not
+/// the wait for all of them: a peer that stalls costs the broadcast the
+/// deadline and nothing else, the answers that arrived are counted, and no
+/// dial outlives the call (the dials are the call's own futures, so dropping
+/// the call drops them too).
+/// Returns (success_count, total_count)
+pub(crate) async fn broadcast_node_states(
+    nodes_to_broadcast: Vec<NodeState>,
+    target_nodes: Vec<NodeState>,
+    timeout: Option<Duration>,
+    dialer: Arc<Dialer>,
+) -> (usize, usize) {
+    if nodes_to_broadcast.is_empty() || target_nodes.is_empty() {
+        log::debug!(
+            "Nothing to broadcast: nodes_to_broadcast={}, target_nodes={}",
+            nodes_to_broadcast.len(),
+            target_nodes.len()
+        );
+        return (0, target_nodes.len());
+    }
+
+    let deadline = timeout.unwrap_or(Duration::from_secs(3));
+    let broadcasts = target_nodes.iter().map(|target_node| {
+        let nodes = nodes_to_broadcast.clone();
+        let dialer = &dialer;
+        async move {
+            let ping_payload = gossip_message::Payload::Ping(Ping {
+                state_sync: Some(StateSync { nodes }),
+            });
+            let answer =
+                tokio::time::timeout(deadline, dialer.ping(target_node, Some(ping_payload)))
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(tonic::Status::deadline_exceeded(format!(
+                            "no answer within {deadline:?}"
+                        )))
+                    });
+            match answer {
+                Ok(_) => {
+                    log::debug!("Successfully broadcasted to {}", target_node.name);
+                    Ok(())
+                }
+                Err(e) => {
+                    log::warn!("Failed to broadcast to {}: {}", target_node.name, e);
+                    Err(e)
+                }
+            }
+        }
+    });
+
+    let results: Vec<Result<(), tonic::Status>> = futures::future::join_all(broadcasts).await;
+    let success_count = results.iter().filter(|r| r.is_ok()).count();
+    let total_count = target_nodes.len();
+    log::info!(
+        "Broadcast completed: {}/{} successful",
+        success_count,
+        total_count
+    );
+    (success_count, total_count)
 }
 
 #[cfg(test)]
