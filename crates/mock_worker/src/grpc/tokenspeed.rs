@@ -975,7 +975,7 @@ mod tests {
     }
 
     /// A scripted call leaves its ask under its worker ([`script::asked`]): no `n` reads 0, top
-    /// logprobs follow `top_logprobs_num` (-1: none), ids to score are kept.
+    /// logprobs are `top_logprobs_num` under `return_logprob` (-1: no alternative), score ids kept.
     #[tokio::test]
     async fn a_scripted_call_leaves_what_it_asked() {
         let (service, _stop) = service(65_475);
@@ -1459,7 +1459,7 @@ mod tests {
     }
 
     /// Tensors are read as the engine reads them: inline bytes of the dtype and shape, an SHM
-    /// handle of that length with a bare name, or a remote one.
+    /// handle of that length with a bare name, or a remote handle on the feature alone.
     #[tokio::test]
     async fn a_tensor_is_read_as_the_wire_reads_it() {
         let (service, _stop) = service(65_367);

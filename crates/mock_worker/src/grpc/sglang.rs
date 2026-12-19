@@ -225,11 +225,11 @@ fn hidden_states(args: Option<&prost_types::Struct>) -> Result<(), Status> {
 /// without a pixel tensor, resolved by the worker's processor or an encoder) is the primary batch's
 /// alone, travels with no extra batch and is accepted as it stands, as the mock has neither. Each
 /// tensor batch: one modality, image or video (an empty list is an image batch), placed once across
-/// the request, a video's placeholder token id, its pixel tensor and model-specific tensors read as
-/// the wire reads them (a feature hash may stand in for a validated identity), placeholder spans
-/// inside the prompt and disjoint across the request's batches, and, when the batch names its
-/// placeholder token id, the prompt's tokens of that id are exactly the spans'. A batch without
-/// spans is left to the engine, which finds the placeholder tokens itself.
+/// the request, a video's placeholder token id, its pixel tensor read as the wire reads it (or a
+/// feature hash standing in for a validated identity), its model-specific tensors read the same
+/// way, placeholder spans inside the prompt and disjoint across the request's batches, and, when
+/// the batch names its placeholder token id, the prompt's tokens of that id are exactly the spans'.
+/// A batch without spans is left to the engine, which finds the placeholder tokens itself.
 fn check_mm_inputs(req: &sg::GenerateRequest) -> Result<(), Status> {
     let Some(primary) = req.mm_inputs.as_deref() else {
         if req.extra_mm_inputs.is_empty() {
@@ -2167,7 +2167,7 @@ mod tests {
     }
 
     /// Without a feature hash the fold of a batch's pixel tensor keys its tokens: same pixels hit
-    /// the cache; other pixels under one placeholder id part the prompt at its first token.
+    /// the cache; other pixels under one placeholder id part the prompt at the batch's first token.
     #[tokio::test]
     async fn a_media_batchs_tokens_are_cached_by_the_batch() {
         let (service, _stop) = MockScheduler::for_tests(

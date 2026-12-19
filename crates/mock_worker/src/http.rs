@@ -62,8 +62,8 @@ struct AppState {
     engine: Option<Engine>,
     concurrency: Arc<HttpConcurrency>,
     ops: Arc<AdminOps>,
-    /// The bootstrap port a prefill worker bound and advertises, where its decode partner's engine
-    /// rendezvouses and the gateway tells both sides (`None` on every other worker).
+    /// The bootstrap port a prefill worker bound and advertises: where its decode partner's engine
+    /// would rendezvous, the port the gateway tells both sides of (`None` on every other worker).
     bootstrap_port: Option<u16>,
 }
 
@@ -2478,7 +2478,7 @@ mod tests {
     }
 
     /// The Messages stop reason follows the finish reason: a realistic answer at its token limit
-    /// says `max_tokens`; a text stop is `stop_sequence`, a token-id stop none.
+    /// says `max_tokens`; a text stop is `stop_sequence`, a token-id stop `end_turn`, no sequence.
     #[tokio::test]
     async fn the_messages_stop_reason_follows_the_finish_reason() {
         let limit = || {
