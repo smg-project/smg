@@ -1,0 +1,15 @@
+{{- with include "smg.routerPolicySpec" . }}
+{{- /* The policy spec document of router.policySpec as the file the router
+     reads: the router mounts this ConfigMap whole and passes its one key as
+     --policy-spec. */}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "smg.fullname" $ }}-router-policy-spec
+  labels:
+    {{- include "smg.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: router
+data:
+  spec.yaml: |
+    {{- . | nindent 4 }}
+{{- end }}

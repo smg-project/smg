@@ -154,10 +154,13 @@ def helm_template(
     files: tuple[Path, ...] = (),
     chart: Path = CHART,
     release: str = "smg",
+    skip_schema: bool = False,
 ):
     command = ["helm", "template", release, str(chart), "--kube-version", KUBE_VERSION]
     # Pinned so the render never follows the kube context (in a cluster, the pod's own namespace).
     command += ["--namespace", "default"]
+    if skip_schema:
+        command.append("--skip-schema-validation")
     for file in files:
         command += ["-f", str(file)]
     for setting in settings:
@@ -173,9 +176,9 @@ def render(*settings: str, files: tuple[Path, ...] = ()) -> tuple[str, list[dict
     return completed.stdout, documents
 
 
-def render_error(*settings: str, files: tuple[Path, ...] = ()) -> str:
+def render_error(*settings: str, files: tuple[Path, ...] = (), skip_schema: bool = False) -> str:
     """Renders the chart with ``--set`` pairs that must fail: helm's error."""
-    completed = helm_template(settings, files)
+    completed = helm_template(settings, files, skip_schema=skip_schema)
     assert completed.returncode != 0, "the chart rendered values it should refuse"
     return completed.stderr
 
@@ -1413,6 +1416,209 @@ def test_a_root_the_gateway_would_refuse_is_refused_at_render(settings, message)
     assert message in render_error(*settings)
 
 
+# A policy spec for the router's own engine, one profile that picks at
+# random, as --set pairs; and the file the router is passed it as.
+ROUTER_SPEC = {"apiVersion": "smg.policy/v1", "profiles": {"default": {"pick": "random"}}}
+ROUTER_SPEC_ON = (
+    "router.policySpec.apiVersion=smg.policy/v1",
+    "router.policySpec.profiles.default.pick=random",
+)
+ROUTER_SPEC_FILE = "/etc/smg/policy-spec/spec.yaml"
+# Each routing value a policy spec replaces, with settings that move it off
+# the chart's default.
+REPLACED_VALUES = {
+    "router.policy": ("router.policy=round_robin",),
+    "router.cacheThreshold": ("router.cacheThreshold=0.5",),
+    "router.balanceAbsThreshold": ("router.balanceAbsThreshold=32",),
+    "router.balanceRelThreshold": ("router.balanceRelThreshold=2",),
+    "router.evictionIntervalSecs": ("router.evictionIntervalSecs=60",),
+    "router.maxTreeSize": ("router.maxTreeSize=1024",),
+    "router.blockSize": ("router.blockSize=32",),
+    "router.disaggregation.prefillPolicy": (
+        "router.disaggregation.mode=pd",
+        "router.disaggregation.prefillPolicy=random",
+    ),
+    "router.disaggregation.decodePolicy": (
+        "router.disaggregation.mode=pd",
+        "router.disaggregation.decodePolicy=random",
+    ),
+    "router.disaggregation.encodePolicy": (
+        "router.disaggregation.mode=epd",
+        "router.disaggregation.encodePolicy=random",
+    ),
+}
+
+
+@needs_helm
+def test_a_policy_spec_is_mounted_and_passed_in_place_of_the_routing_flags():
+    """``router.policySpec`` reaches the router as a mounted file, with Grand Central on."""
+    _, documents = render(*ROUTER_SPEC_ON)
+    (config_map,) = [
+        document
+        for document in documents
+        if document["kind"] == "ConfigMap"
+        and document["metadata"]["name"] == "smg-router-policy-spec"
+    ]
+    assert yaml.safe_load(config_map["data"]["spec.yaml"]) == ROUTER_SPEC
+    pod = router_pod(documents)
+    container = pod["spec"]["containers"][0]
+    assert named(pod["spec"]["volumes"], "policy-spec")["configMap"] == {
+        "name": "smg-router-policy-spec"
+    }
+    assert named(container["volumeMounts"], "policy-spec") == {
+        "name": "policy-spec",
+        "mountPath": "/etc/smg/policy-spec",
+        "readOnly": True,
+    }
+    args = container["args"]
+    assert has_run(args, ["--grand-central", "on"])
+    assert has_run(args, ["--policy-spec", ROUTER_SPEC_FILE])
+    replaced_flags = {"--" + name.replace("_", "-") for name in router_args.DOCUMENT_REPLACES}
+    assert not replaced_flags & set(args)
+    parsed = launcher_args(args)
+    assert (parsed.grand_central, parsed.policy_spec) == ("on", ROUTER_SPEC_FILE)
+    assert parsed.options_a_document_replaces() == []
+    # The gateway alone watches the file, so an edit moves no pod.
+    assert "checksum/policy-spec" not in (pod["metadata"]["annotations"] or {})
+
+
+@needs_helm
+def test_a_policy_spec_beside_a_controllers_address_turns_grand_central_on_once():
+    """The address and the spec share one ``--grand-central on``."""
+    _, documents = render(f"router.grandCentralAddress={CONTROLLER_ADDRESS}", *ROUTER_SPEC_ON)
+    args = router_container(documents)["args"]
+    assert args.count("--grand-central") == 1
+    parsed = launcher_args(args)
+    assert (parsed.grand_central, parsed.grand_central_address, parsed.policy_spec) == (
+        "on",
+        CONTROLLER_ADDRESS,
+        ROUTER_SPEC_FILE,
+    )
+
+
+def shortest_cut(flag: str) -> str:
+    """The shortest prefix of ``flag`` the image's launcher reads as that flag alone."""
+    parser = argparse.ArgumentParser()
+    RouterArgs.add_cli_args(parser)
+    others = [name for name in parser._option_string_actions if name != flag]
+    return next(
+        flag[:length]
+        for length in range(len("--") + 1, len(flag) + 1)
+        if not any(other.startswith(flag[:length]) for other in others)
+    )
+
+
+ADDRESS_FLAG_CUT = shortest_cut("--grand-central-address")
+
+# Each way of giving the router a controller's address, and whether the router
+# then runs under a controller; None where the launcher refuses the arguments.
+CONTROLLER_ADDRESS_GIVEN = {
+    "no address": ((), False),
+    "router.grandCentralAddress": ((f"router.grandCentralAddress={CONTROLLER_ADDRESS}",), True),
+    "extraArgs, value next": (
+        (f"router.extraArgs={{--grand-central-address,{CONTROLLER_ADDRESS}}}",),
+        True,
+    ),
+    "extraArgs, value after =": (
+        (f"router.extraArgs={{--grand-central-address={CONTROLLER_ADDRESS}}}",),
+        True,
+    ),
+    "extraArgs, flag cut short": (
+        (f"router.extraArgs={{{ADDRESS_FLAG_CUT}={CONTROLLER_ADDRESS}}}",),
+        True,
+    ),
+    "extraArgs, flag cut shorter than the launcher takes": (
+        (f"router.extraArgs={{{ADDRESS_FLAG_CUT[:-1]}={CONTROLLER_ADDRESS}}}",),
+        None,
+    ),
+    "extraArgs, the switch alone": (("router.extraArgs={--grand-central,on}",), False),
+}
+
+
+@needs_helm
+@pytest.mark.parametrize("given", sorted(CONTROLLER_ADDRESS_GIVEN))
+def test_a_policy_spec_edit_rolls_the_pods_exactly_when_the_router_is_under_a_controller(given):
+    """Under a controller the gateway watches no spec file, so the pod carries its checksum."""
+    settings, under_a_controller = CONTROLLER_ADDRESS_GIVEN[given]
+    _, documents = render(*settings, *ROUTER_SPEC_ON)
+    pod = router_pod(documents)
+    # The image's launcher takes a flag cut short, which launcher_args does not.
+    parser = argparse.ArgumentParser()
+    RouterArgs.add_cli_args(parser)
+    args = pod["spec"]["containers"][0]["args"]
+    if under_a_controller is None:
+        with pytest.raises(SystemExit):
+            parser.parse_args(args)
+    else:
+        parsed = parser.parse_args(args)
+        assert (parsed.grand_central_address is not None) == under_a_controller
+    annotations = pod["metadata"]["annotations"] or {}
+    if not under_a_controller:
+        assert "checksum/policy-spec" not in annotations
+        return
+    checksum = annotations["checksum/policy-spec"]
+    assert re.fullmatch(r"[0-9a-f]{64}", checksum)
+    _, edited = render(
+        *settings, *ROUTER_SPEC_ON, "router.policySpec.profiles.default.pick=round-robin"
+    )
+    assert router_pod(edited)["metadata"]["annotations"]["checksum/policy-spec"] != checksum
+
+
+@needs_helm
+@pytest.mark.parametrize("value", sorted(REPLACED_VALUES))
+def test_a_routing_value_a_policy_spec_replaces_is_refused_beside_it_by_name(value):
+    """The gateway refuses each replaced flag beside a spec, so the chart refuses its value."""
+    error = render_error(*ROUTER_SPEC_ON, *REPLACED_VALUES[value])
+    assert f"{value} set beside router.policySpec" in error
+
+
+@needs_helm
+@pytest.mark.parametrize(
+    "setting",
+    ["router.policy=cache_aware", "router.cacheThreshold=0.3", "router.maxTreeSize=67108864"],
+)
+def test_a_routing_value_written_at_its_default_stands_beside_a_policy_spec(setting):
+    """A value set to the chart's default is not refused, as text or as a number."""
+    _, documents = render(*ROUTER_SPEC_ON, setting)
+    assert has_run(router_container(documents)["args"], ["--policy-spec", ROUTER_SPEC_FILE])
+
+
+@needs_helm
+@pytest.mark.parametrize("settings", [(), ("router.policySpec=null",)])
+def test_without_a_policy_spec_the_router_mounts_none_and_keeps_its_routing_flags(settings):
+    """No spec and a null each render the routing flags and no ConfigMap, mount or switch."""
+    _, documents = render(*settings)
+    pod = router_pod(documents)
+    args = pod["spec"]["containers"][0]["args"]
+    assert has_run(args, ["--policy", "cache_aware"])
+    assert not {"--grand-central", "--policy-spec"} & set(args)
+    assert "policy-spec" not in {volume["name"] for volume in pod["spec"]["volumes"]}
+    assert not [document for document in documents if document["kind"] == "ConfigMap"]
+
+
+@needs_helm
+def test_a_policy_spec_that_is_no_map_is_refused_by_the_schema():
+    assert "router.policySpec: Invalid type" in render_error("router.policySpec=random")
+
+
+@needs_helm
+@pytest.mark.parametrize("value", ["queueTimeoutSecs", "port", "policy", "blockSize"])
+def test_a_null_router_value_with_no_policy_spec_renders_as_it_did_before(value):
+    """The router's arguments are read for a controller's address only beside a document."""
+    _, documents = render(f"router.{value}=null")
+    assert router_pod(documents)["spec"]["containers"][0]["args"]
+
+
+@needs_helm
+@pytest.mark.parametrize("written", ["false", "0", '""', "[]", '"apiVersion: smg.policy/v1"'])
+def test_a_policy_spec_that_is_no_map_is_refused_as_written(written, tmp_path):
+    """With the schema's check skipped, one that reads as empty is not taken for no document."""
+    values = tmp_path / "values.yaml"
+    values.write_text(f"router:\n  policySpec: {written}\n")
+    refused = render_error(files=(values,), skip_schema=True)
+    assert f"router.policySpec is {written}: the policy spec document as a map" in refused
+
+
 @needs_helm
 @pytest.mark.parametrize("settle", [None, 0, 5, 30])
 def test_shutdown_settle_window(settle):
@@ -2027,6 +2233,22 @@ def test_the_notes_carry_no_warning_where_the_chart_sets_a_shared_key(notes, set
     printed = notes(*settings, files=files)
     assert NO_KEY_WARNING not in printed
     assert NO_SHARED_KEY_WARNING not in printed
+
+
+@needs_helm
+@pytest.mark.parametrize(
+    ("settings", "policy"),
+    [
+        ((), "cache_aware"),
+        (("router.policy=round_robin",), "round_robin"),
+        (ROUTER_SPEC_ON, "the policy spec in ConfigMap smg-router-policy-spec (router.policySpec)"),
+    ],
+    ids=["the default", "a routing policy", "a policy spec"],
+)
+def test_the_notes_name_the_policy_the_router_is_passed(notes, settings, policy):
+    """Beside a policy spec the router is passed no ``--policy``, so the notes name the spec."""
+    (line,) = [line for line in notes(*settings).splitlines() if line.startswith("  Policy:")]
+    assert line == f"  Policy:   {policy}"
 
 
 @needs_helm
