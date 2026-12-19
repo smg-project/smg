@@ -1790,6 +1790,167 @@ response_storage_over! {
     }
 }
 
+/// Stores the queued record of the unstored background response `resp_u` over `scripted`.
+async fn queue_unstored(scripted: &Arc<ScriptedUnstoredStorage>) -> Arc<dyn ResponseStorage> {
+    let storage: Arc<dyn ResponseStorage> = scripted.clone();
+    let request = unstored_request();
+    let queued = queued_response("resp_u", &request);
+    store_record(&storage, &queued, &request, None, None)
+        .await
+        .unwrap();
+    storage
+}
+
+async fn drive_unstored<F>(scripted: &Arc<ScriptedUnstoredStorage>, work: F)
+where
+    F: Future<Output = Result<(), Value>>,
+{
+    let storage = queue_unstored(scripted).await;
+    let registry = Arc::new(BackgroundResponses::new(4));
+    let slot = registry.admit("resp_u").unwrap();
+    drive(storage, None, slot, work).await;
+}
+
+/// The work's own terminal write of `resp_u`, as the persist of an unstored response makes it.
+async fn finish_as(scripted: Arc<ScriptedUnstoredStorage>, status: &str) {
+    let storage: Arc<dyn ResponseStorage> = scripted;
+    let queued = serde_json::to_value(queued_response("resp_u", &unstored_request())).unwrap();
+    let error = (status == "failed").then(|| json!({"code": "stream_error", "message": "broke"}));
+    finish_unstored(&storage, "resp_u", with_status(queued, status, error), None).await;
+}
+
+/// The store's next conditional write lands, then answers a timeout five seconds later.
+fn lose_next_answer(scripted: &ScriptedUnstoredStorage) {
+    scripted.push_write_action(WriteAction::CommitThenTimeout(Duration::from_secs(5)));
+}
+
+/// `resp_u` closed as `status`; one expiry, `after`, was asked of the store; then the record goes.
+async fn expires_once(scripted: &Arc<ScriptedUnstoredStorage>, status: &str, after: Duration) {
+    let storage: Arc<dyn ResponseStorage> = scripted.clone();
+    tokio::task::yield_now().await;
+    assert!(scripted.write_actions.lock().is_empty());
+    assert_eq!(scripted.expirations(), [("resp_u".to_string(), after)]);
+    tokio::time::sleep(after - Duration::from_secs(1)).await;
+    assert_eq!(stored_status(&storage, "resp_u").await, status);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(stored_raw(&storage, "resp_u").await, Value::Null);
+}
+
+/// A cancel elsewhere lands before the work starts and loses its answer.
+#[tokio::test(start_paused = true)]
+async fn an_unstored_record_closed_before_its_work_starts_gets_its_expiry() {
+    let scripted = Arc::new(ScriptedUnstoredStorage::new());
+    let storage = queue_unstored(&scripted).await;
+    lose_next_answer(&scripted);
+    let cancelled = set_stored_status(&storage, "resp_u", "cancelled", None, None).await;
+    assert!(cancelled.is_err(), "the cancel's answer is lost");
+    let registry = Arc::new(BackgroundResponses::new(4));
+    let slot = registry.admit("resp_u").unwrap();
+    drive(storage, None, slot, async { Ok(()) }).await;
+    expires_once(&scripted, "cancelled", UNSTORED_RETENTION).await;
+}
+
+/// Runs a work whose write of `status` lands and holds for `hold`: the watch drops it there.
+async fn dropped_at_its_write(status: &str, hold: Duration) -> Arc<ScriptedUnstoredStorage> {
+    let scripted = Arc::new(ScriptedUnstoredStorage::new());
+    let (returned_tx, returned_rx) = oneshot::channel::<()>();
+    let work = {
+        let scripted = scripted.clone();
+        async move {
+            scripted.push_write_action(WriteAction::CommitThenTimeout(hold));
+            finish_as(scripted, status).await;
+            let _ = returned_tx.send(());
+            Ok(())
+        }
+    };
+    drive_unstored(&scripted, work).await;
+    assert!(returned_rx.await.is_err(), "the work was dropped");
+    scripted
+}
+
+/// A `failed` object without output reads as closed elsewhere at the next watch tick.
+#[tokio::test(start_paused = true)]
+async fn an_unstored_record_the_watch_reads_closed_gets_its_expiry() {
+    let scripted = dropped_at_its_write("failed", Duration::from_secs(5)).await;
+    expires_once(&scripted, "failed", UNSTORED_RETENTION).await;
+}
+
+/// A result whose write holds past the terminal write window ends the watch at the window's end.
+#[tokio::test(start_paused = true)]
+async fn an_unstored_record_the_watch_gives_up_on_gets_its_expiry() {
+    let scripted = dropped_at_its_write("completed", Duration::from_secs(120)).await;
+    expires_once(&scripted, "completed", UNSTORED_RETENTION).await;
+}
+
+/// The run's `failed` close lands and loses its answer; its retry reads the record closed.
+#[tokio::test(start_paused = true)]
+async fn an_unstored_record_a_retried_close_reads_closed_gets_its_expiry() {
+    let scripted = Arc::new(ScriptedUnstoredStorage::new());
+    let store = scripted.clone();
+    let work = async move {
+        lose_next_answer(&store);
+        Err(json!({"code": "tool_loop_error", "message": "broke"}))
+    };
+    drive_unstored(&scripted, work).await;
+    expires_once(&scripted, "failed", UNSTORED_RETENTION).await;
+}
+
+/// The fallback's `failed` close lands and loses its answer; its retry reads the record closed.
+#[tokio::test(start_paused = true)]
+async fn an_unstored_record_the_retried_fallback_reads_closed_gets_its_expiry() {
+    let scripted = Arc::new(ScriptedUnstoredStorage::new());
+    let store = scripted.clone();
+    let work = async move {
+        lose_next_answer(&store);
+        Ok(())
+    };
+    drive_unstored(&scripted, work).await;
+    expires_once(&scripted, "failed", UNSTORED_RETENTION).await;
+}
+
+/// A work stops after a write whose answer was lost: the fallback's first read finds it closed.
+#[tokio::test(start_paused = true)]
+async fn an_unstored_record_the_fallback_finds_closed_gets_its_expiry() {
+    let scripted = Arc::new(ScriptedUnstoredStorage::new());
+    let store = scripted.clone();
+    let work = async move {
+        lose_next_answer(&store);
+        let storage: Arc<dyn ResponseStorage> = store;
+        let _lost = set_stored_status(&storage, "resp_u", "completed", None, None).await;
+        Ok(())
+    };
+    drive_unstored(&scripted, work).await;
+    expires_once(&scripted, "completed", UNSTORED_RETENTION).await;
+}
+
+/// No answer is lost: the work's write schedules the expiry, the fallback's read no second one.
+#[tokio::test(start_paused = true)]
+async fn an_unstored_record_closed_by_its_own_work_gets_one_expiry() {
+    let scripted = Arc::new(ScriptedUnstoredStorage::new());
+    let store = scripted.clone();
+    let work = async move {
+        finish_as(store, "completed").await;
+        Ok(())
+    };
+    drive_unstored(&scripted, work).await;
+    expires_once(&scripted, "completed", UNSTORED_RETENTION).await;
+}
+
+/// The work's retry schedules the window left to its own commit; the fallback adds no expiry.
+#[tokio::test(start_paused = true)]
+async fn an_unstored_record_its_work_found_committed_gets_one_expiry() {
+    let scripted = Arc::new(ScriptedUnstoredStorage::new());
+    let store = scripted.clone();
+    let work = async move {
+        lose_next_answer(&store);
+        finish_as(store, "completed").await;
+        Ok(())
+    };
+    drive_unstored(&scripted, work).await;
+    let left = UNSTORED_RETENTION - Duration::from_secs(5) - STATUS_WATCH;
+    expires_once(&scripted, "completed", left).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_unstored_failed_background_response_retries_transient_store_errors() {
     let scripted = Arc::new(ScriptedUnstoredStorage::new());

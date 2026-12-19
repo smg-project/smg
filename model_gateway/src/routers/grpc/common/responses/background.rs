@@ -11,7 +11,11 @@
 //! The store refuses both conditional writes once any gateway closes the record.
 
 use std::{
-    collections::HashMap, future::Future, panic::AssertUnwindSafe, sync::Arc, time::Duration,
+    collections::{BTreeSet, HashMap},
+    future::Future,
+    panic::AssertUnwindSafe,
+    sync::Arc,
+    time::Duration,
 };
 
 use axum::{
@@ -351,6 +355,22 @@ async fn transition(
     Ok(transition)
 }
 
+/// The `store: false` records this gateway's timers retire, by store and id. A run schedules
+/// wherever it finds its record closed, and each record keeps the one timer it got first.
+static RETIRING: Mutex<BTreeSet<(usize, String)>> = Mutex::new(BTreeSet::new());
+
+/// A timer's place in [`RETIRING`]. It holds the store, so the address names no other store.
+struct Retiring {
+    storage: Arc<dyn ResponseStorage>,
+    key: (usize, String),
+}
+
+impl Drop for Retiring {
+    fn drop(&mut self) {
+        RETIRING.lock().remove(&self.key);
+    }
+}
+
 /// If the gateway exits during the polling window, cleanup depends on the store's deadline
 /// or [`sweep_unstored`].
 #[expect(
@@ -368,9 +388,16 @@ fn retire_unstored(
     {
         return;
     }
-    let storage = Arc::clone(storage);
-    let id = id.to_string();
+    let key = (Arc::as_ptr(storage).addr(), id.to_string());
+    if !RETIRING.lock().insert(key.clone()) {
+        return;
+    }
+    let retiring = Retiring {
+        storage: Arc::clone(storage),
+        key,
+    };
     tokio::spawn(async move {
+        let (storage, id) = (&retiring.storage, &retiring.key.1);
         let expire = async {
             storage
                 .expire_response(&ResponseId::from(id.as_str()), after)
@@ -516,6 +543,23 @@ async fn close(
     outcome
 }
 
+/// A run's close retries every storage error. A record it finds closed gets its expiry here.
+async fn close_or_retire(
+    storage: &Arc<dyn ResponseStorage>,
+    id: &str,
+    status: &str,
+    request_context: Option<StorageRequestContext>,
+    every: Duration,
+    next: impl FnMut(Value) -> Value,
+) -> Result<Transition, ResponseStorageError> {
+    let ctx = request_context.clone();
+    let closed = transition_retrying(storage, id, status, ctx, every, |_| true, next).await;
+    if let Ok(Transition::Terminal(raw)) = &closed {
+        retire_unstored(storage, request_context, id, raw, UNSTORED_RETENTION);
+    }
+    closed
+}
+
 async fn close_retrying(
     storage: &Arc<dyn ResponseStorage>,
     id: &str,
@@ -525,7 +569,7 @@ async fn close_retrying(
     every: Duration,
 ) {
     let write = |raw| with_status(raw, status, error.clone());
-    match transition_retrying(storage, id, status, request_context, every, |_| true, write).await {
+    match close_or_retire(storage, id, status, request_context, every, write).await {
         Ok(Transition::Moved(_)) => {}
         Ok(Transition::Terminal(raw)) => debug!(
             response_id = %id,
@@ -704,6 +748,7 @@ async fn drive_watching<F>(
                 status = raw["status"].as_str().unwrap_or(""),
                 "Background response was closed before its work started"
             );
+            retire_unstored(&storage, request_context, &id, &raw, UNSTORED_RETENTION);
             drop(slot);
             return;
         }
@@ -740,7 +785,7 @@ async fn drive_watching<F>(
                     "message": "The response ended without a stored result",
                 });
                 let write = |raw| with_status(raw, "failed", Some(error.clone()));
-                match transition_retrying(&storage, &id, "failed", request_context, watch, |_| true, write)
+                match close_or_retire(&storage, &id, "failed", request_context, watch, write)
                     .await
                 {
                     Ok(Transition::Terminal(_)) => debug!(response_id = %id, "Background response finished"),
@@ -801,11 +846,14 @@ async fn watch_stored_status(
                 record_seen = true;
                 let status = stored.raw_response["status"].as_str().unwrap_or("");
                 if is_terminal(status) {
-                    if !is_own_terminal(&stored.raw_response) {
+                    let raw = &stored.raw_response;
+                    if !is_own_terminal(raw) {
+                        retire_unstored(storage, request_context, id, raw, UNSTORED_RETENTION);
                         return (status.to_string(), false);
                     }
                     let read_at = *result_read_at.get_or_insert_with(tokio::time::Instant::now);
                     if read_at.elapsed() >= terminal_write_window(every) {
+                        retire_unstored(storage, request_context, id, raw, UNSTORED_RETENTION);
                         return (status.to_string(), true);
                     }
                 }
