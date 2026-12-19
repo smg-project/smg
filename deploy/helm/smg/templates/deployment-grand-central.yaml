@@ -1,11 +1,11 @@
 {{- if (.Values.grandCentral).enabled }}
 {{- /* The standalone Grand Central, a Deployment of its own: nothing here
-     points the router at it. With the election on the pod runs under the
-     controller's own service account and mounts its token, for the one
-     Lease; with it off the pod mounts none: the controller then calls no
-     Kubernetes API. The pod mounts the spec document's ConfigMap,
-     read-only, or the spec store's claim where one is named: the one
-     volume the controller writes. */}}
+     points the router at it. With the election or discovery on the pod
+     runs under the controller's own service account and mounts its token,
+     for the one Lease and the pods; with both off the pod mounts none: the
+     controller then calls no Kubernetes API. The pod mounts the spec
+     document's ConfigMap, read-only, or the spec store's claim where one is
+     named: the one volume the controller writes. */}}
 {{- $controller := .Values.grandCentral }}
 {{- $elected := include "smg.grandCentralElection" . }}
 {{- $store := include "smg.grandCentralSpecStore" . }}
@@ -76,12 +76,12 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- if $elected }}
+      {{- if include "smg.grandCentralAccount" . }}
       {{- /* The account by its field and by the field's deprecated alias.
            The server fills the alias on the live object and reads the name
            back from it, and an upgrade deletes only what a manifest named:
-           with both named here, turning the election off, or a rollback
-           past it, removes both. */}}
+           with both named here, turning the election and discovery off, or
+           a rollback past them, removes both. */}}
       serviceAccountName: {{ include "smg.grandCentralName" . }}
       serviceAccount: {{ include "smg.grandCentralName" . }}
       automountServiceAccountToken: true

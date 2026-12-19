@@ -77,6 +77,20 @@ ELECTION = "grandCentral.election.enabled=true"
 ELECTED = (*ON, ELECTION)
 # The spellings of an election that is off.
 OFF = ((), ("grandCentral.election.enabled=false",), ("grandCentral.election=null",))
+# The block with Kubernetes discovery turned on, for regular workers.
+DISCOVERY = (
+    *ON,
+    "grandCentral.discovery.enabled=true",
+    "grandCentral.discovery.selector=app=engine",
+)
+# The election's grant, and discovery's.
+LEASE_RULE = {
+    "apiGroups": ["coordination.k8s.io"],
+    "resources": ["leases"],
+    "resourceNames": [NAME],
+    "verbs": ["get", "update"],
+}
+POD_RULE = {"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list", "watch"]}
 # The strategy of a controller on a document with the election off: no pod
 # more at a time, so the old pod is told to stop before the new one is made.
 # The type is the rolling update's, as with the election on. A controller on
@@ -1226,6 +1240,346 @@ def test_turning_the_election_off_takes_the_account_off_the_live_pod_template():
 
 
 @needs_helm
+def test_discovery_passes_the_kubernetes_flags_and_grants_reading_the_namespaces_pods():
+    """On, the controller is passed the Kubernetes provider and each value of
+    the block, held to the release's namespace, ahead of the extra arguments.
+    It runs under its own account, whose Role reads pods there and nothing
+    else; every other object of the release is the same as with it off."""
+    off, on = render(*ON, namespace="serving"), render(*DISCOVERY, namespace="serving")
+    assert rest(on) == rest(off)
+    args = container(on)["args"]
+    start = args.index("--discovery-provider")
+    assert args[:start] == controller_args()
+    assert args[start:] == [
+        "--discovery-provider",
+        "kubernetes",
+        "--selector",
+        "app=engine",
+        "--service-discovery-port",
+        "80",
+        "--service-discovery-namespace",
+        "serving",
+        "--kv-connector-annotation",
+        "smg.ai/kv-connector",
+        "--kv-engine-id-annotation",
+        "smg.ai/kv-engine-id",
+        "--pairing-protocol-label",
+        "smg.ai/pairing-protocol",
+    ]
+    assert sorted(document["kind"] for document in of_the_controller(on)) == [
+        "ConfigMap",
+        "Deployment",
+        "Role",
+        "RoleBinding",
+        "Service",
+        "ServiceAccount",
+    ]
+    assert one(on, "Role")["rules"] == [POD_RULE]
+    binding = one(on, "RoleBinding")
+    assert binding["roleRef"]["name"] == NAME
+    assert binding["subjects"] == [{"kind": "ServiceAccount", "name": NAME, "namespace": "serving"}]
+    pod = one(on, "Deployment")["spec"]["template"]["spec"]
+    assert pod["serviceAccountName"] == pod["serviceAccount"] == NAME
+    assert pod["automountServiceAccountToken"] is True
+    assert "turning the election off while discovery is off" in (CHART / "README.md").read_text()
+    # With the election on, one Role holds both grants.
+    assert one(render(*DISCOVERY, ELECTION), "Role")["rules"] == [LEASE_RULE, POD_RULE]
+    # Every value of the block, the role selectors in place of the regular
+    # one, and the extra arguments last.
+    every = render(
+        *ON,
+        "grandCentral.discovery.enabled=true",
+        "grandCentral.discovery.prefillSelector=role=prefill",
+        "grandCentral.discovery.decodeSelector=role=decode",
+        "grandCentral.discovery.encodeSelector=role=encode",
+        "grandCentral.discovery.port=8000",
+        "grandCentral.discovery.modelIdFrom=label:model",
+        "grandCentral.discovery.kvConnectorAnnotation=example.com/kv-connector",
+        "grandCentral.discovery.kvEngineIdAnnotation=example.com/kv-engine-id",
+        "grandCentral.discovery.pairingProtocolLabel=example.com/pairing",
+        "grandCentral.extraArgs={--worker-startup-timeout-secs,600}",
+    )
+    args = container(every)["args"]
+    assert args[args.index("--discovery-provider") :] == [
+        "--discovery-provider",
+        "kubernetes",
+        "--encode-selector",
+        "role=encode",
+        "--prefill-selector",
+        "role=prefill",
+        "--decode-selector",
+        "role=decode",
+        "--service-discovery-port",
+        "8000",
+        "--service-discovery-namespace",
+        "default",
+        "--kv-connector-annotation",
+        "example.com/kv-connector",
+        "--kv-engine-id-annotation",
+        "example.com/kv-engine-id",
+        "--pairing-protocol-label",
+        "example.com/pairing",
+        "--model-id-from",
+        "label:model",
+        "--worker-startup-timeout-secs",
+        "600",
+    ]
+
+
+@needs_helm
+def test_with_discovery_off_the_controller_reads_no_pod():
+    """Off, in each spelling and whatever the block's other values hold, the
+    release renders what it renders with no discovery, byte for byte: no
+    flag of it, and no account unless the election grants its Lease."""
+    default = helm_template(ON)
+    elected = helm_template((*ON, ELECTION))
+    assert default.returncode == 0 and elected.returncode == 0
+    spellings = (
+        (),
+        ("grandCentral.discovery.enabled=false",),
+        ("grandCentral.discovery.enabled=null",),
+    )
+    for off in spellings:
+        valued = (
+            *off,
+            "grandCentral.discovery.selector=app=engine",
+            "grandCentral.discovery.port=8000",
+        )
+        assert helm_template((*ON, *valued)).stdout == default.stdout, off
+        assert helm_template((*ON, ELECTION, *valued)).stdout == elected.stdout, off
+    documents = render(*ON)
+    assert "--discovery-provider" not in container(documents)["args"]
+    kinds = {document["kind"] for document in of_the_controller(documents)}
+    assert not kinds & {"Role", "RoleBinding", "ServiceAccount"}
+    assert one(render(*ON, ELECTION), "Role")["rules"] == [LEASE_RULE]
+
+
+# The four selectors, by the flag each is passed as.
+SELECTOR_FLAGS = {
+    "selector": "--selector",
+    "prefillSelector": "--prefill-selector",
+    "decodeSelector": "--decode-selector",
+    "encodeSelector": "--encode-selector",
+}
+NO_POD = "grandCentral.discovery selects no pod"
+UNREAD = "grandCentral.discovery.selector beside"
+NEEDS_BOTH = "grandCentral.discovery.encodeSelector needs"
+# Every set of the four: taken where the controller starts on it and reads
+# each selector of it, else the chart's refusal.
+SELECTOR_SETS = {
+    "": NO_POD,
+    "selector": None,
+    "prefillSelector": None,
+    "decodeSelector": None,
+    "prefillSelector decodeSelector": None,
+    "prefillSelector decodeSelector encodeSelector": None,
+    "encodeSelector": NO_POD,
+    "selector encodeSelector": NEEDS_BOTH,
+    "prefillSelector encodeSelector": NEEDS_BOTH,
+    "decodeSelector encodeSelector": NEEDS_BOTH,
+    "selector prefillSelector": UNREAD,
+    "selector decodeSelector": UNREAD,
+    "selector prefillSelector decodeSelector": UNREAD,
+    "selector prefillSelector encodeSelector": UNREAD,
+    "selector decodeSelector encodeSelector": UNREAD,
+    "selector prefillSelector decodeSelector encodeSelector": UNREAD,
+}
+
+
+@needs_helm
+def test_a_discovery_the_controller_refuses_is_refused_at_render():
+    """Every set of the four selectors, and a port the controller refuses."""
+    assert len(SELECTOR_SETS) == 2 ** len(SELECTOR_FLAGS)
+    on = (*ON, "grandCentral.discovery.enabled=true")
+    for names, refusal in SELECTOR_SETS.items():
+        settings = [f"grandCentral.discovery.{name}=role={name}" for name in names.split()]
+        if refusal:
+            assert refusal in render_error(*on, *settings), names
+        else:
+            args = container(render(*on, *settings))["args"]
+            passed = {name for name, flag in SELECTOR_FLAGS.items() if flag in args}
+            assert passed == set(names.split()), names
+    zero = render_error(*DISCOVERY, "grandCentral.discovery.port=0")
+    assert re.search(r"grandCentral\W+discovery\W+port", zero), zero
+
+
+def discovery_answer(directory: Path, field: str, text: str, **beside: str) -> tuple[list, str]:
+    """The arguments rendered with discovery on and ``field`` set to
+    ``text``, or the chart's refusal."""
+    values = directory / "discovery.yaml"
+    discovery = {"enabled": True, "selector": "app=engine", **beside, field: text}
+    values.write_text(yaml.safe_dump({"grandCentral": {"discovery": discovery}}))
+    completed = helm_template(ON, files=(values,))
+    if completed.returncode:
+        return [], completed.stderr
+    return container(list(yaml.safe_load_all(completed.stdout)))["args"], ""
+
+
+NO_LABEL = "is no key=value label"
+NO_NAME = "is no name of a label or an annotation"
+TWICE = "stands twice"
+# Kubernetes labels between spaces: the controller reads each as one label.
+LABELS_TAKEN = (
+    "app=engine",
+    " app=engine  tier=gpu ",
+    "app=engine\u00a0\ttier=gpu",
+    "example.com/role=prefill",
+    "app=",
+    "app=" + 63 * "a",
+)
+# Text it refuses at start, or reads as a label no pod carries, or in part.
+LABELS_REFUSED = {
+    " ": NO_LABEL,
+    "app": NO_LABEL,
+    "=engine": NO_LABEL,
+    "app=engine,tier=gpu": NO_LABEL,
+    "app==engine": NO_LABEL,
+    "app=-engine": NO_LABEL,
+    "app=" + 64 * "a": NO_LABEL,
+    "app!=engine": NO_NAME,
+    "Example.com/role=prefill": NO_NAME,
+    254 * "a" + "/role=prefill": NO_NAME,
+    "app=blue app=green": TWICE,
+}
+
+
+@needs_helm
+def test_a_selector_is_kubernetes_labels_between_spaces_each_key_once(tmp_path):
+    roles = {"prefillSelector": "role=prefill", "decodeSelector": "role=decode"}
+    for field, flag in SELECTOR_FLAGS.items():
+        beside = {"selector": "", **(roles if field == "encodeSelector" else {})}
+        for text in LABELS_TAKEN:
+            args, refusal = discovery_answer(tmp_path, field, text, **beside)
+            assert not refusal and args[args.index(flag) + 1] == text, (field, text, refusal)
+        for text, reason in LABELS_REFUSED.items():
+            _, refusal = discovery_answer(tmp_path, field, text, **beside)
+            assert f"grandCentral.discovery.{field}: " in refusal and reason in refusal, (
+                field,
+                text,
+                refusal,
+            )
+
+
+# Encode, prefill and decode selectors: a pod takes the first role it
+# matches, in that order. Each row names the role left no pod, and by which.
+ROLE_ORDER = {
+    ("", "role=prefill", "role=decode"): None,
+    ("", "app=engine role=prefill", "app=engine"): None,
+    ("", "app=engine", "app=other role=decode"): None,
+    ("", "app=", "app=engine"): None,
+    ("app=engine role=encode", "app=engine role=prefill", "app=engine"): None,
+    ("", "app=engine", "app=engine"): ("decodeSelector", "prefillSelector"),
+    ("", "app=engine", "role=decode  app=engine"): ("decodeSelector", "prefillSelector"),
+    ("app=engine", "app=engine role=prefill", "role=decode"): ("prefillSelector", "encodeSelector"),
+    ("app=engine", "role=prefill", "app=engine role=decode"): ("decodeSelector", "encodeSelector"),
+}
+
+
+@needs_helm
+def test_a_role_selector_whose_pods_an_earlier_role_takes_is_refused(tmp_path):
+    for (encode, prefill, decode), left in ROLE_ORDER.items():
+        beside = {"selector": "", "encodeSelector": encode, "prefillSelector": prefill}
+        args, refusal = discovery_answer(tmp_path, "decodeSelector", decode, **beside)
+        if left:
+            role, earlier = left
+            said = f"grandCentral.discovery.{role}: every pod it selects carries the labels of {earlier}"
+            assert said in refusal, (encode, prefill, decode, refusal)
+        else:
+            assert not refusal and "--decode-selector" in args, (encode, prefill, decode, refusal)
+
+
+# Where the block names a label or an annotation of a pod: the field, its
+# flag, what stands before the name in the value, and which of the two.
+NAME_PLACES = (
+    ("kvConnectorAnnotation", "--kv-connector-annotation", "", "annotation"),
+    ("kvEngineIdAnnotation", "--kv-engine-id-annotation", "", "annotation"),
+    ("pairingProtocolLabel", "--pairing-protocol-label", "", "label"),
+    ("modelIdFrom", "--model-id-from", "label:", "label"),
+    ("modelIdFrom", "--model-id-from", "annotation:", "annotation"),
+)
+# A name a pod's label or annotation can have, and text no pod carries.
+NAMES_TAKEN = ("model", "example.com/model", "Model_v2.final", 63 * "a", 253 * "a" + "/model")
+NAMES_REFUSED = (
+    "",
+    " model",
+    "model ",
+    "kv connector",
+    "example.com/",
+    "/model",
+    "a/b/c",
+    64 * "a",
+    254 * "a" + "/model",
+)
+# Kubernetes takes capitals before the slash in an annotation's name alone.
+CAPITAL_PREFIX = "Example.com/model"
+
+
+@needs_helm
+def test_a_name_the_block_hands_on_is_one_a_pod_can_carry(tmp_path):
+    for field, flag, before, kind in NAME_PLACES:
+        taken = (*NAMES_TAKEN, *((CAPITAL_PREFIX,) if kind == "annotation" else ()))
+        refused = (*NAMES_REFUSED, *((CAPITAL_PREFIX,) if kind == "label" else ()))
+        for name in taken:
+            args, refusal = discovery_answer(tmp_path, field, before + name)
+            assert not refusal and args[args.index(flag) + 1] == before + name, (field, name)
+        for name in refused:
+            _, refusal = discovery_answer(tmp_path, field, before + name)
+            assert f"grandCentral.discovery.{field}: " in refusal and NO_NAME in refusal, (
+                field,
+                before + name,
+                refusal,
+            )
+    # The source of the model's name is the namespace, in any case, or one
+    # of the two words above.
+    for source in ("namespace", "Namespace"):
+        args, refusal = discovery_answer(tmp_path, "modelIdFrom", source)
+        assert not refusal and args[args.index("--model-id-from") + 1] == source, source
+    for source in ("pod", "labels:model", "Label:model"):
+        _, refusal = discovery_answer(tmp_path, "modelIdFrom", source)
+        assert "grandCentral.discovery.modelIdFrom: " in refusal and "is none of" in refusal, source
+
+
+@needs_helm
+def test_the_workers_key_reaches_the_pod_as_a_secrets_name_as_the_readme_says(tmp_path):
+    key = {
+        "name": "SMG_API_KEY",
+        "valueFrom": {"secretKeyRef": {"name": "engine-key", "key": "api-key"}},
+    }
+    values = tmp_path / "key.yaml"
+    values.write_text(yaml.safe_dump({"grandCentral": {"extraEnv": [key]}}))
+    assert container(render(*DISCOVERY, files=(values,)))["env"] == [key]
+    (said,) = re.findall(r"^\*\*Discovery\.\*\* .*$", (CHART / "README.md").read_text(), re.M)
+    for named in ("`SMG_API_KEY`", "`grandCentral.extraEnv`", "`valueFrom.secretKeyRef`"):
+        assert named in said, named
+
+
+@needs_helm
+def test_with_discovery_on_a_flag_of_the_block_in_the_extra_arguments_is_refused():
+    """On, the block alone gives its flags: the controller refuses a second
+    port or namespace and adds a second selector's labels to the first. Off,
+    the extra arguments carry them as before."""
+    for flag in (
+        "--discovery-provider,kubernetes",
+        "--service-discovery",
+        "--selector,app=other",
+        "--selector=app=other",
+        "--prefill-selector,role=prefill",
+        "--service-discovery-port,8000",
+        "--service-discovery-namespace=other",
+        "--kv-connector-annotation,example.com/kv",
+        "--model-id-from,namespace",
+    ):
+        name = flag.partition(",")[0].partition("=")[0]
+        error = render_error(*DISCOVERY, f"grandCentral.extraArgs={{{flag}}}")
+        assert f"grandCentral.extraArgs names {name}" in error, flag
+    # A flag of discovery the block does not hold is taken.
+    render(*DISCOVERY, "grandCentral.extraArgs={--worker-startup-timeout-secs,600}")
+    by_hand = ("--discovery-provider", "kubernetes", "--selector", "app=engine")
+    off = render(*ON, f"grandCentral.extraArgs={{{','.join(by_hand)}}}")
+    assert container(off)["args"] == [*controller_args(), *by_hand]
+
+
+@needs_helm
 def test_a_name_yaml_reads_as_a_number_a_boolean_or_null_stays_text(tmp_path):
     """A Lease may be named 123, true or null, and so may a namespace: text
     the cluster admits, which YAML reads as a number, a boolean or null
@@ -1388,35 +1742,51 @@ def test_a_replica_count_the_schema_refuses_is_written_as_asked(tmp_path):
     assert one(number, "Deployment")["spec"]["replicas"] == 1.5
 
 
-@pytest.fixture
-def chart_with_no_election(tmp_path) -> Path:
-    """A copy of the chart whose controller block holds no election: what an
-    upgrade that reuses the values of a release from before the election
-    hands the templates."""
-    values = yaml.safe_load(VALUES.read_text())
-    del values["grandCentral"]["election"]
-    chart = tmp_path / "smg"
-    shutil.copytree(CHART, chart)
-    (chart / "values.yaml").write_text(yaml.safe_dump(values))
-    return chart
-
-
-@needs_helm
-def test_the_election_over_reused_values_renders_a_fresh_install(chart_with_no_election):
-    """Over values that hold no election the controller renders what a fresh
-    install renders, byte for byte: off with nothing set, and on at one
-    replica and at two, with the Lease under the controller's own name or a
-    given one."""
-    cells = (
-        ON,
+# Each block of the controller with a switch of its own, and settings that
+# turn it on. A release may add one to the block after the controller.
+SWITCHED_BLOCKS = {
+    "election": (
         ELECTED,
         (*ELECTED, "grandCentral.replicas=2"),
         (*ELECTED, "grandCentral.election.leaseName=routing"),
-    )
-    for settings in cells:
+    ),
+    "discovery": (
+        DISCOVERY,
+        (
+            *ON,
+            "grandCentral.discovery.enabled=true",
+            "grandCentral.discovery.prefillSelector=role=prefill",
+            "grandCentral.discovery.decodeSelector=role=decode",
+        ),
+    ),
+}
+
+
+@needs_helm
+@pytest.mark.parametrize("block", SWITCHED_BLOCKS)
+def test_a_switched_block_over_reused_values_from_before_it_renders_a_fresh_install(
+    block, tmp_path
+):
+    """Over values that lack the block, the controller renders a fresh
+    install, byte for byte. Turned on, the block is refused until each of its
+    values with a default is given, and then renders a fresh install too."""
+    values = yaml.safe_load(VALUES.read_text())
+    defaults = values["grandCentral"].pop(block)
+    chart = tmp_path / "smg"
+    shutil.copytree(CHART, chart)
+    (chart / "values.yaml").write_text(yaml.safe_dump(values))
+    held = {key: value for key, value in defaults.items() if not empty(value)}
+    given = tmp_path / "given.yaml"
+    given.write_text(yaml.safe_dump({"grandCentral": {block: held}}))
+    for settings in (ON, *SWITCHED_BLOCKS[block]):
+        files = ()
+        if settings != ON and held:
+            refusal = render_error(*settings, chart=chart)
+            assert all(key in refusal for key in held), refusal
+            files = (given,)
         fresh = helm_template(settings)
         assert fresh.returncode == 0, fresh.stderr
-        reused = helm_template(settings, chart=chart_with_no_election)
+        reused = helm_template(settings, files, chart)
         assert reused.returncode == 0, reused.stderr
         assert reused.stdout == fresh.stdout, settings
 
@@ -1582,6 +1952,22 @@ SAME_AS_THE_DEFAULT = {
     "election.leaseName",
     # No spec store: the document's form.
     "specStoreClaim",
+    # Discovery off, and no selector or source of the model's name.
+    "discovery.enabled",
+    "discovery.selector",
+    "discovery.prefillSelector",
+    "discovery.decodeSelector",
+    "discovery.encodeSelector",
+    "discovery.modelIdFrom",
+}
+# Read with discovery on alone: with it off their nulls render what the
+# defaults render, and with it on a null of a member is refused.
+READ_WITH_DISCOVERY = {
+    "discovery",
+    "discovery.port",
+    "discovery.kvConnectorAnnotation",
+    "discovery.kvEngineIdAnnotation",
+    "discovery.pairingProtocolLabel",
 }
 # These are legal too: each is a switch, and its null turns it off.
 SWITCHED_OFF_BY_A_NULL = {
@@ -1616,7 +2002,8 @@ def test_a_null_is_refused_or_renders_what_this_case_names(chart_with_no_block):
     replica count, the worker threads, the grace margin, a probe's timing or
     the Service's type to another default. A key added to the block fails
     here until it is one or the other, and a legal null is for an empty
-    default or a switch: a value that holds a default is refused."""
+    default or a switch: a value that holds a default is refused while the
+    chart reads it."""
     block = yaml.safe_load(VALUES.read_text())["grandCentral"]
     for key in SAME_AS_THE_DEFAULT:
         assert empty(default_of(block, key)), f"{key} holds a default: refuse its null"
@@ -1632,21 +2019,25 @@ def test_a_null_is_refused_or_renders_what_this_case_names(chart_with_no_block):
         "the chart's own values": {},
         "values with no block": {"files": (whole,), "chart": chart_with_no_block},
     }
+
+    def refused(settings: tuple[str, ...], key: str, side: str, over: dict) -> None:
+        parent, _, name = f"grandCentral.{key}".rpartition(".")
+        refusal = f"grandCentral.{key}: Invalid type" if over else f"{parent}: {name} is required"
+        error = render_error(*settings, f"grandCentral.{key}=null", **over)
+        assert refusal in error, f"{side}, {key}: {error}"
+
     for side, over in sides.items():
         assert of_the_controller(render(*switches, **over)) == default, side
         for key in block_keys(block, schema_block()):
             setting = f"grandCentral.{key}=null"
-            if key in SAME_AS_THE_DEFAULT:
+            if key in SAME_AS_THE_DEFAULT or key in READ_WITH_DISCOVERY:
                 assert of_the_controller(render(*switches, setting, **over)) == default, (side, key)
             elif key in SWITCHED_OFF_BY_A_NULL:
                 assert SWITCHED_OFF_BY_A_NULL[key](render(*switches, setting, **over)), (side, key)
             else:
-                parent, _, name = f"grandCentral.{key}".rpartition(".")
-                refusal = (
-                    f"grandCentral.{key}: Invalid type" if over else f"{parent}: {name} is required"
-                )
-                error = render_error(*switches, setting, **over)
-                assert refusal in error, f"{side}, {key}: {error}"
+                refused(switches, key, side, over)
+        for key in READ_WITH_DISCOVERY - {"discovery"}:
+            refused(DISCOVERY, key, side, over)
 
 
 def every_key(values: dict, prefix: str = "") -> list[str]:
@@ -1722,6 +2113,17 @@ ARGUMENT_SETS = {
         "grandCentral.election.leaseName=routing",
         "grandCentral.extraArgs={--lease-duration-ms,2000,--lease-renew-period-ms,500,"
         "--lease-renew-deadline-ms,1250}",
+    ),
+    "kubernetes-discovery": (
+        "grandCentral.discovery.enabled=true",
+        "grandCentral.discovery.selector=app=engine",
+    ),
+    "role-discovery": (
+        "grandCentral.discovery.enabled=true",
+        "grandCentral.discovery.prefillSelector=role=prefill",
+        "grandCentral.discovery.decodeSelector=role=decode",
+        "grandCentral.discovery.encodeSelector=role=encode",
+        "grandCentral.discovery.modelIdFrom=label:model",
     ),
 }
 
@@ -1966,6 +2368,19 @@ def test_the_binary_refuses_at_start_what_the_chart_refuses_at_render(binary, tm
         ],
     )
     assert 'no listener is named "admin"' in unknown
+    # A Kubernetes discovery that selects no pod, and an encode selector
+    # beside a prefill selector alone.
+    unselected = refusal(binary, [*source, "--discovery-provider", "kubernetes"])
+    assert "requires a non-empty selector" in unselected
+    encode = ["--encode-selector", "role=encode", "--prefill-selector", "role=prefill"]
+    partial = refusal(binary, [*source, "--discovery-provider", "kubernetes", *encode])
+    assert "EPD mode with service discovery requires" in partial
+    unlabelled = [*source, "--discovery-provider", "kubernetes", "--selector", "app"]
+    assert "expected 'key=value' selector entries" in refusal(binary, unlabelled)
+    # A flag of the block said again, as in the extra arguments.
+    selected = [*source, "--discovery-provider", "kubernetes", "--selector", "app=engine"]
+    twice = ["--service-discovery-port", "80", "--service-discovery-port", "8000"]
+    assert "cannot be used multiple times" in refusal(binary, [*selected, *twice])
 
 
 def first_ready(process: subprocess.Popen, url: str) -> dict | None:
