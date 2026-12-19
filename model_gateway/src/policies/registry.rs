@@ -25,7 +25,7 @@ use smg_worker::{
     },
     load::{monitor::LoadConsumer, state::LoadReceiver},
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tracing::{debug, info, warn};
 
 /// Policy Registry for managing model-to-policy mappings
@@ -438,6 +438,11 @@ pub struct PolicyRegistry {
     /// nothing bounds them here: with that bound off, and with no
     /// controller, where the spec's own check holds its caps under it.
     hold_room: Option<Arc<Semaphore>>,
+    /// Bumped when a standalone gateway's active policy changes (`put_pushed`,
+    /// worker `policy` labels, or classic per-model policy add/remove) so
+    /// existing workers' KV/load streams reconcile.
+    spec_changes: Arc<watch::Sender<u64>>,
+    spec_reconciler_started: Arc<AtomicBool>,
 }
 
 /// A sticky key with this many of its own requests already in flight on its
@@ -646,6 +651,8 @@ impl PolicyRegistry {
             labels: Arc::default(),
             callers: Arc::default(),
             hold_room: None,
+            spec_changes: Arc::new(watch::channel(0).0),
+            spec_reconciler_started: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1183,7 +1190,26 @@ impl PolicyRegistry {
         if let Some(owner) = trees.get() {
             owner.retire();
         }
+        self.notify_policy_change();
         Ok(())
+    }
+
+    fn notify_policy_change(&self) {
+        if !self.under_controller {
+            self.spec_changes.send_modify(|n| *n = n.wrapping_add(1));
+        }
+    }
+
+    pub(crate) fn spec_generation(&self) -> u64 {
+        *self.spec_changes.borrow()
+    }
+
+    pub(crate) fn subscribe_spec_changes(&self) -> watch::Receiver<u64> {
+        self.spec_changes.subscribe()
+    }
+
+    pub(crate) fn claim_spec_reconciler(&self) -> bool {
+        !self.spec_reconciler_started.swap(true, Ordering::AcqRel)
     }
 
     /// Hands the registry the maker of every later spec of this process,
@@ -1510,6 +1536,7 @@ impl PolicyRegistry {
                 .insert(model_id.to_string(), Arc::clone(&policy));
         });
         self.refresh_text_needs();
+        self.notify_policy_change();
 
         policy
     }
@@ -1536,6 +1563,7 @@ impl PolicyRegistry {
         };
         if self.labels.registered(engine, model_id, hint) {
             self.read_spec_again(engine);
+            self.notify_policy_change();
         }
     }
 
@@ -1579,6 +1607,7 @@ impl PolicyRegistry {
         if let Some(engine) = self.label_engine() {
             if self.labels.unserved(engine, model_id) {
                 self.read_spec_again(engine);
+                self.notify_policy_change();
             }
             return;
         }
@@ -1589,6 +1618,7 @@ impl PolicyRegistry {
                 model_id
             );
             self.refresh_text_needs();
+            self.notify_policy_change();
         }
     }
 
@@ -1730,6 +1760,7 @@ impl PolicyRegistry {
     pub fn clear(&self) {
         self.model_policies.clear();
         self.refresh_text_needs();
+        self.notify_policy_change();
     }
 
     /// Set the prefill policy for PD mode (set once at startup).

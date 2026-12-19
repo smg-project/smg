@@ -521,3 +521,1285 @@ async fn the_option_off_starts_no_watch() {
     let app = started_with(&file.path).await;
     assert!(app._spec_file_watch.is_some());
 }
+
+/// Under `--disable-load-monitoring`, a worker registered under `round_robin`
+/// gets no stream. Hot-reloading a policy that reads KV events via
+/// `put_pushed` must reconcile existing workers and open the events stream.
+#[tokio::test]
+async fn a_policy_reload_that_turns_on_events_opens_kv_streams() {
+    use smg_grand_central::document::PolicySpec;
+
+    use crate::workflow::steps::shared::UpdatePoliciesStep;
+
+    let settings = RouterConfig {
+        grand_central: true,
+        policy_spec: Some(PolicySpec::preset("round_robin").expect("round_robin preset")),
+        disable_load_monitoring: true,
+        ..RouterConfig::default()
+    };
+    let start = AppContext::from_config(settings, 60, None, None);
+    let app = Box::pin(start).await.expect("the gateway starts");
+    let monitor = app
+        .kv_event_monitor
+        .as_ref()
+        .expect("gateway keeps a KV event monitor");
+
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:1")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .build(),
+    );
+    app.worker_registry
+        .register(Arc::clone(&worker))
+        .expect("worker registers");
+    UpdatePoliciesStep::register(&app, std::slice::from_ref(&worker), None).await;
+    assert!(
+        monitor.get_indexer(MODEL).is_none(),
+        "round_robin under --disable-load-monitoring opens no KV-event stream"
+    );
+
+    let engine = app
+        .policy_registry
+        .engine()
+        .expect("gateway runs Grand Central");
+    let mut document = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+    document.generation = engine.spec().generation() + 1;
+    let spec = AppliedSpec::validate(&document).expect("valid cache_aware spec");
+    app.policy_registry
+        .put_pushed(engine, &app.worker_registry, document, spec)
+        .expect("put_pushed applies cache_aware");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while monitor.get_indexer(MODEL).is_none() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        monitor.get_indexer(MODEL).is_some(),
+        "policy hot-reload turning on events must open a KV-event stream for existing workers"
+    );
+    monitor.stop().await;
+}
+
+/// Under `--disable-load-monitoring`, policy hot-reloads via `put_pushed`
+/// reconcile existing workers across `None -> Loads -> Loads (idempotent) ->
+/// Events -> None` transitions.
+#[tokio::test]
+async fn a_policy_reload_reconciles_load_and_event_streams_idempotently() {
+    use smg_grand_central::document::PolicySpec;
+    use smg_worker::kv_events::SubscriptionKind;
+
+    use crate::workflow::steps::shared::UpdatePoliciesStep;
+
+    const URL: &str = "grpc://127.0.0.1:2";
+    let settings = RouterConfig {
+        grand_central: true,
+        policy_spec: Some(PolicySpec::preset("round_robin").expect("round_robin preset")),
+        disable_load_monitoring: true,
+        ..RouterConfig::default()
+    };
+    let start = AppContext::from_config(settings, 60, None, None);
+    let app = Box::pin(start).await.expect("the gateway starts");
+    let monitor = app
+        .kv_event_monitor
+        .as_ref()
+        .expect("gateway keeps a KV event monitor");
+    let engine = app
+        .policy_registry
+        .engine()
+        .expect("gateway runs Grand Central");
+
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(URL)
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .build(),
+    );
+    app.worker_registry
+        .register(Arc::clone(&worker))
+        .expect("worker registers");
+    UpdatePoliciesStep::register(&app, std::slice::from_ref(&worker), None).await;
+    assert_eq!(monitor.subscription_kind(URL).await, None);
+
+    let push = |preset: &str| {
+        let mut document = PolicySpec::preset(preset).expect("valid preset");
+        document.generation = engine.spec().generation() + 1;
+        let spec = AppliedSpec::validate(&document).expect("valid spec");
+        app.policy_registry
+            .put_pushed(engine, &app.worker_registry, document, spec)
+            .expect("put_pushed succeeds");
+    };
+
+    // None -> Loads
+    push("power_of_two");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while monitor.subscription_kind(URL).await != Some(SubscriptionKind::Loads)
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        monitor.subscription_kind(URL).await,
+        Some(SubscriptionKind::Loads)
+    );
+    assert!(monitor.get_indexer(MODEL).is_none());
+    let loads_id = monitor.slot_ids(URL).await.0.expect("loads stream opened");
+
+    // Loads -> Loads (idempotent: slot id unchanged)
+    push("power_of_two");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        monitor.slot_ids(URL).await,
+        (Some(loads_id), None),
+        "reconciling the same kind must not restart an active stream"
+    );
+
+    // Loads -> Events
+    push("cache_aware");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while monitor.subscription_kind(URL).await != Some(SubscriptionKind::Events)
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        monitor.subscription_kind(URL).await,
+        Some(SubscriptionKind::Events)
+    );
+    assert!(monitor.get_indexer(MODEL).is_some());
+
+    // Events -> None
+    push("round_robin");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while monitor.slot_ids(URL).await != (None, None) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(monitor.slot_ids(URL).await, (None, None));
+    assert!(monitor.get_indexer(MODEL).is_none());
+    monitor.stop().await;
+}
+
+/// Moving cache-aware routing from one PD side to the other when the model's
+/// KV index is at its 1,024-worker ceiling must retire obsolete event streams
+/// before opening new ones, so the new side takes the freed index slot instead
+/// of hitting `WorkerIdExhausted`.
+#[tokio::test]
+async fn a_policy_reload_swapping_events_between_sides_retires_before_opening() {
+    use smg_grand_central::document::PolicySpec;
+    use smg_worker::kv_events::SubscriptionKind;
+
+    use crate::workflow::steps::shared::UpdatePoliciesStep;
+
+    let build_spec = |prefill: &str, decode: &str, generation: u64| {
+        let mut doc = PolicySpec::pair_presets(prefill, decode).expect("pair spec");
+        let mut single = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+        let single_cache = single.profiles.remove("cache_aware").expect("profile");
+        doc.profiles.insert("cache_aware".into(), single_cache);
+        doc.bindings.push(single.bindings.remove(0));
+        doc.generation = generation;
+        doc
+    };
+
+    let settings = RouterConfig {
+        grand_central: true,
+        policy_spec: Some(build_spec("cache_aware", "round_robin", 1)),
+        disable_load_monitoring: true,
+        ..RouterConfig::default()
+    };
+    let start = AppContext::from_config(settings, 60, None, None);
+    let app = Box::pin(start).await.expect("the gateway starts");
+    let monitor = app
+        .kv_event_monitor
+        .as_ref()
+        .expect("gateway keeps a KV event monitor");
+    let engine = app
+        .policy_registry
+        .engine()
+        .expect("gateway runs Grand Central");
+
+    let make = |url: &str, worker_type: WorkerType| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new(MODEL))
+                .worker_type(worker_type)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+    const PREFILL_URL: &str = "grpc://127.0.0.1:21";
+    const DECODE_URL: &str = "grpc://127.0.0.1:22";
+    let keeper = make("grpc://127.0.0.1:20", WorkerType::Regular);
+    let prefill = make(PREFILL_URL, WorkerType::Prefill);
+    let decode = make(DECODE_URL, WorkerType::Decode);
+    for w in [&keeper, &prefill, &decode] {
+        app.worker_registry
+            .register(Arc::clone(w))
+            .expect("worker registers");
+    }
+
+    // Choose which side starts with Events so the opening side always precedes
+    // the retiring side in `workers.get_all()` iteration order.
+    let order = app.worker_registry.get_all();
+    let prefill_pos = order
+        .iter()
+        .position(|w| w.url() == PREFILL_URL)
+        .expect("prefill present");
+    let decode_pos = order
+        .iter()
+        .position(|w| w.url() == DECODE_URL)
+        .expect("decode present");
+    let (start_pair, swap_pair, retiring_url, opening_url) = if prefill_pos < decode_pos {
+        (
+            ("round_robin", "cache_aware"),
+            ("cache_aware", "round_robin"),
+            DECODE_URL,
+            PREFILL_URL,
+        )
+    } else {
+        (
+            ("cache_aware", "round_robin"),
+            ("round_robin", "cache_aware"),
+            PREFILL_URL,
+            DECODE_URL,
+        )
+    };
+
+    let doc = build_spec(start_pair.0, start_pair.1, engine.spec().generation() + 1);
+    let spec = AppliedSpec::validate(&doc).expect("valid start spec");
+    app.policy_registry
+        .put_pushed(engine, &app.worker_registry, doc, spec)
+        .expect("start spec applies");
+    UpdatePoliciesStep::register(&app, &[keeper, prefill, decode], None).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !monitor
+        .get_indexer(MODEL)
+        .is_some_and(|idx| idx.worker_id(retiring_url).is_some())
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let indexer = monitor.get_indexer(MODEL).expect("model indexer exists");
+    assert!(indexer.worker_id(retiring_url).is_some());
+    assert!(indexer.worker_id(opening_url).is_none());
+
+    // Fill the remaining slots up to CHAIN_INDEX_MAX_WORKERS (1,024).
+    let mut filled = 0usize;
+    while indexer.intern_worker(&format!("filler-{filled}")).is_ok() {
+        filled += 1;
+    }
+    assert!(indexer.intern_worker("overflow").is_err());
+
+    let swapped = build_spec(swap_pair.0, swap_pair.1, engine.spec().generation() + 1);
+    let spec = AppliedSpec::validate(&swapped).expect("valid swap spec");
+    app.policy_registry
+        .put_pushed(engine, &app.worker_registry, swapped, spec)
+        .expect("swap spec applies");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while (monitor.subscription_kind(retiring_url).await != Some(SubscriptionKind::Loads)
+        || monitor.subscription_kind(opening_url).await != Some(SubscriptionKind::Events)
+        || indexer.worker_id(opening_url).is_none())
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        monitor.subscription_kind(retiring_url).await,
+        Some(SubscriptionKind::Loads)
+    );
+    assert_eq!(
+        monitor.subscription_kind(opening_url).await,
+        Some(SubscriptionKind::Events)
+    );
+    // A refused open runs a loads-only stream under the `Events` slot: only
+    // the index row tells it from an enrolled feed.
+    assert!(
+        indexer.worker_id(opening_url).is_some(),
+        "opening side must intern into the freed slot, not stay on a loads-only stream"
+    );
+    monitor.stop().await;
+}
+
+/// If a policy reload lands while a bulk `reconcile_kv_streams` walk is
+/// mid-flight (for example during startup or lag recovery), the walk must
+/// notice the policy generation change and re-reconcile instead of leaving a
+/// stale stream open after the watcher finishes.
+#[tokio::test]
+async fn reconcile_kv_streams_rechecks_policy_generation_after_concurrent_reload() {
+    use smg_grand_central::document::PolicySpec;
+    use smg_worker::kv_events::SubscriptionKind;
+
+    use crate::workflow::steps::shared::reconcile_kv_streams;
+
+    const URL: &str = "grpc://127.0.0.1:23";
+    let settings = RouterConfig {
+        grand_central: true,
+        policy_spec: Some(PolicySpec::preset("power_of_two").expect("power_of_two preset")),
+        disable_load_monitoring: true,
+        ..RouterConfig::default()
+    };
+    let start = AppContext::from_config(settings, 60, None, None);
+    let app = Box::pin(start).await.expect("the gateway starts");
+    let monitor = app
+        .kv_event_monitor
+        .as_ref()
+        .expect("gateway keeps a KV event monitor");
+    let engine = app
+        .policy_registry
+        .engine()
+        .expect("gateway runs Grand Central");
+
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(URL)
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .build(),
+    );
+    app.worker_registry
+        .register(Arc::clone(&worker))
+        .expect("worker registers");
+    monitor
+        .on_worker_added(&worker, SubscriptionKind::Events)
+        .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while monitor.get_indexer(MODEL).is_none() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(monitor.get_indexer(MODEL).is_some());
+
+    // Start a bulk walk under gen 1 (`power_of_two` -> `Loads`). Its first poll
+    // begins retiring the `Events` stream and suspends while the old task exits.
+    let mut walk = Box::pin(reconcile_kv_streams(
+        &app.policy_registry,
+        &app.worker_registry,
+        monitor,
+        app.worker_monitor.as_deref(),
+    ));
+    assert!(
+        futures::poll!(walk.as_mut()).is_pending(),
+        "bulk walk suspends while retiring the previous Events stream"
+    );
+    assert!(
+        monitor.slot_ids(URL).await.1.is_some(),
+        "previous Events stream is in Removing state while walk is suspended"
+    );
+
+    // Push gen 2 (`round_robin` under --disable-load-monitoring -> `None`) and
+    // let the spec reconciler finish retiring the slot before `walk` resumes.
+    let mut rr = PolicySpec::preset("round_robin").expect("round_robin preset");
+    rr.generation = engine.spec().generation() + 1;
+    let rr_spec = AppliedSpec::validate(&rr).expect("valid round_robin spec");
+    app.policy_registry
+        .put_pushed(engine, &app.worker_registry, rr, rr_spec)
+        .expect("put_pushed applies round_robin");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while monitor.slot_ids(URL).await != (None, None) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(monitor.slot_ids(URL).await, (None, None));
+    // Give the spec reconciler task a chance to return to waiting on `changes`.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    walk.await;
+    assert_eq!(
+        monitor.subscription_kind(URL).await,
+        None,
+        "bulk walk must not leave a stale Loads stream open after a concurrent reload to None"
+    );
+    assert_eq!(monitor.slot_ids(URL).await, (None, None));
+    monitor.stop().await;
+}
+
+/// If a prefill worker joins after the reconciler took its worker snapshot and
+/// fills the model's last KV-index slot, a consecutive reload moving events to
+/// decode must retry with a fresh full-registry snapshot so the late prefill is
+/// retired before decode workers open event streams.
+#[tokio::test]
+async fn consecutive_reloads_refresh_registry_snapshot_before_opening_events() {
+    use smg_grand_central::document::PolicySpec;
+    use smg_worker::kv_events::{
+        SubscriptionKind, MAX_CONCURRENT_SINK_REMOVALS, SINK_REMOVAL_PERMITS,
+    };
+
+    use crate::workflow::steps::shared::UpdatePoliciesStep;
+
+    let build_spec = |prefill: &str, decode: &str, generation: u64| {
+        let mut doc = PolicySpec::pair_presets(prefill, decode).expect("pair spec");
+        let mut single = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+        let single_cache = single.profiles.remove("cache_aware").expect("profile");
+        doc.profiles.insert("cache_aware".into(), single_cache);
+        doc.bindings.push(single.bindings.remove(0));
+        doc.generation = generation;
+        doc
+    };
+
+    let settings = RouterConfig {
+        grand_central: true,
+        policy_spec: Some(build_spec("cache_aware", "cache_aware", 1)),
+        disable_load_monitoring: true,
+        ..RouterConfig::default()
+    };
+    let start = AppContext::from_config(settings, 60, None, None);
+    let app = Box::pin(start).await.expect("the gateway starts");
+    let monitor = app
+        .kv_event_monitor
+        .as_ref()
+        .expect("gateway keeps a KV event monitor");
+    let engine = app
+        .policy_registry
+        .engine()
+        .expect("gateway runs Grand Central");
+
+    let make = |url: &str, worker_type: WorkerType| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new(MODEL))
+                .worker_type(worker_type)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+    const DECODE_A_URL: &str = "grpc://127.0.0.1:24";
+    const DECODE_B_URL: &str = "grpc://127.0.0.1:25";
+    const LATE_PREFILL_URL: &str = "grpc://127.0.0.1:26";
+    let keeper = make("grpc://127.0.0.1:20", WorkerType::Regular);
+    let decode_a = make(DECODE_A_URL, WorkerType::Decode);
+    let decode_b = make(DECODE_B_URL, WorkerType::Decode);
+    let late_prefill = make(LATE_PREFILL_URL, WorkerType::Prefill);
+    for w in [&keeper, &decode_a, &decode_b] {
+        app.worker_registry
+            .register(Arc::clone(w))
+            .expect("worker registers");
+    }
+    // Open Events only on keeper and decode_a so 2 slots are taken initially.
+    UpdatePoliciesStep::register(&app, &[keeper, decode_a], None).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !monitor
+        .get_indexer(MODEL)
+        .is_some_and(|idx| idx.worker_id(DECODE_A_URL).is_some())
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let indexer = monitor.get_indexer(MODEL).expect("model indexer exists");
+    assert!(indexer.worker_id(DECODE_A_URL).is_some());
+
+    // Leave exactly one free slot out of CHAIN_INDEX_MAX_WORKERS (1,024) for late_prefill.
+    for i in 0..1021 {
+        indexer
+            .intern_worker(&format!("filler-{i}"))
+            .expect("filler fits");
+    }
+
+    // Hold sink-removal permits so gen 2 pauses while retiring decode_a after
+    // taking its snapshot (which does not contain late_prefill).
+    let permits = SINK_REMOVAL_PERMITS
+        .acquire_many(MAX_CONCURRENT_SINK_REMOVALS as u32)
+        .await
+        .expect("sink-removal semaphore open");
+
+    let push = |prefill: &str, decode: &str| {
+        let doc = build_spec(prefill, decode, engine.spec().generation() + 1);
+        let spec = AppliedSpec::validate(&doc).expect("valid spec");
+        app.policy_registry
+            .put_pushed(engine, &app.worker_registry, doc, spec)
+            .expect("put_pushed applies");
+    };
+    push("cache_aware", "round_robin");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while monitor.slot_ids(DECODE_A_URL).await.1.is_none() && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        monitor.slot_ids(DECODE_A_URL).await.1.is_some(),
+        "gen 2 reconciler paused while retiring decode_a"
+    );
+
+    // Register late_prefill while gen 2 is active and paused; it takes the
+    // 1,024th slot in the index.
+    app.worker_registry
+        .register(Arc::clone(&late_prefill))
+        .expect("late prefill registers");
+    UpdatePoliciesStep::register(&app, &[late_prefill], None).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while indexer.worker_id(LATE_PREFILL_URL).is_none() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(indexer.worker_id(LATE_PREFILL_URL).is_some());
+    assert!(indexer.intern_worker("overflow").is_err());
+
+    // Push gen 3 moving events from prefill to decode before releasing permits.
+    push("round_robin", "cache_aware");
+    drop(permits);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while (monitor.subscription_kind(LATE_PREFILL_URL).await != Some(SubscriptionKind::Loads)
+        || monitor.subscription_kind(DECODE_A_URL).await != Some(SubscriptionKind::Events)
+        || monitor.subscription_kind(DECODE_B_URL).await != Some(SubscriptionKind::Events)
+        || indexer.worker_id(DECODE_A_URL).is_none()
+        || indexer.worker_id(DECODE_B_URL).is_none())
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        monitor.subscription_kind(LATE_PREFILL_URL).await,
+        Some(SubscriptionKind::Loads),
+        "late prefill must downgrade to Loads under gen 3"
+    );
+    for url in [DECODE_A_URL, DECODE_B_URL] {
+        assert_eq!(
+            monitor.subscription_kind(url).await,
+            Some(SubscriptionKind::Events),
+            "{url} must hold an Events stream under gen 3"
+        );
+        assert!(
+            indexer.worker_id(url).is_some(),
+            "{url} must be interned, not left on a loads-only stream"
+        );
+    }
+    monitor.stop().await;
+}
+
+/// If a mesh peer replaces a retiring prefill worker in place while
+/// `retire_unheld` is paused on another model's removal, `reconcile_kv_streams`
+/// must still retire the superseded prefill's Events stream before decode
+/// workers enroll at the 1,024-worker cap.
+#[tokio::test]
+async fn in_place_mesh_replacement_during_sweep_retires_before_opening_events() {
+    use smg_grand_central::document::PolicySpec;
+    use smg_worker::{
+        identity::basic::RuntimeType,
+        kv_events::{SubscriptionKind, MAX_CONCURRENT_SINK_REMOVALS, SINK_REMOVAL_PERMITS},
+        registry::RemoteWorkerState,
+    };
+
+    use crate::workflow::steps::shared::UpdatePoliciesStep;
+
+    let build_spec = |prefill: &str, decode: &str, generation: u64| {
+        let mut doc = PolicySpec::pair_presets(prefill, decode).expect("pair spec");
+        let mut single = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+        let single_cache = single.profiles.remove("cache_aware").expect("profile");
+        doc.profiles.insert("cache_aware".into(), single_cache);
+        doc.bindings.push(single.bindings.remove(0));
+        doc.generation = generation;
+        doc
+    };
+
+    let settings = RouterConfig {
+        grand_central: true,
+        policy_spec: Some(build_spec("cache_aware", "round_robin", 1)),
+        disable_load_monitoring: true,
+        ..RouterConfig::default()
+    };
+    let start = AppContext::from_config(settings, 60, None, None);
+    let app = Box::pin(start).await.expect("the gateway starts");
+    let monitor = app
+        .kv_event_monitor
+        .as_ref()
+        .expect("gateway keeps a KV event monitor");
+    let engine = app
+        .policy_registry
+        .engine()
+        .expect("gateway runs Grand Central");
+
+    const OTHER_MODEL: &str = "other-model";
+    // Sorted URLs ensure `retire_unheld` spares `KEEPER_URL` and `PREFILL_URL`
+    // before pausing on `BLOCKER_URL`'s unheld removal.
+    const KEEPER_URL: &str = "grpc://127.0.0.1:30";
+    const PREFILL_URL: &str = "grpc://127.0.0.1:31";
+    const DECODE_URL: &str = "grpc://127.0.0.1:32";
+    const BLOCKER_URL: &str = "grpc://127.0.0.1:33";
+
+    let make = |url: &str, model: &str, worker_type: WorkerType| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new(model))
+                .worker_type(worker_type)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+    let import_prefill = |version: u64, priority: u32| {
+        let worker = BasicWorkerBuilder::new(PREFILL_URL)
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Prefill)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .priority(priority)
+            .health_config(no_health_check())
+            .build();
+        app.worker_registry
+            .on_remote_worker_state(&RemoteWorkerState {
+                worker_id: "peer-prefill".to_string(),
+                model_id: MODEL.to_string(),
+                url: PREFILL_URL.to_string(),
+                health: true,
+                version,
+                spec: serde_json::to_vec(&worker.metadata().spec).expect("serializable spec"),
+            });
+    };
+
+    let keeper = make(KEEPER_URL, MODEL, WorkerType::Regular);
+    let decode = make(DECODE_URL, MODEL, WorkerType::Decode);
+    let blocker = make(BLOCKER_URL, OTHER_MODEL, WorkerType::Prefill);
+    for w in [&keeper, &decode, &blocker] {
+        app.worker_registry
+            .register(Arc::clone(w))
+            .expect("worker registers");
+    }
+    import_prefill(1, 50);
+    let prefill_v1 = app
+        .worker_registry
+        .get_by_url(PREFILL_URL)
+        .expect("prefill imported");
+
+    UpdatePoliciesStep::register(&app, &[keeper, decode, blocker], None).await;
+    monitor
+        .on_worker_added(&prefill_v1, SubscriptionKind::Events)
+        .await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while (!monitor.get_indexer(MODEL).is_some_and(|idx| {
+        idx.worker_id(KEEPER_URL).is_some() && idx.worker_id(PREFILL_URL).is_some()
+    }) || !monitor
+        .get_indexer(OTHER_MODEL)
+        .is_some_and(|idx| idx.worker_id(BLOCKER_URL).is_some()))
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let indexer = monitor.get_indexer(MODEL).expect("model indexer exists");
+    assert!(indexer.worker_id(KEEPER_URL).is_some());
+    assert!(indexer.worker_id(PREFILL_URL).is_some());
+    assert!(monitor
+        .get_indexer(OTHER_MODEL)
+        .is_some_and(|idx| idx.worker_id(BLOCKER_URL).is_some()));
+
+    // Fill the remaining 1,022 slots up to CHAIN_INDEX_MAX_WORKERS (1,024).
+    for i in 0..1022 {
+        indexer
+            .intern_worker(&format!("filler-{i}"))
+            .expect("filler fits");
+    }
+    assert!(indexer.intern_worker("overflow").is_err());
+
+    // Pause `retire_unheld` on `BLOCKER_URL` (another model) after sparing `PREFILL_URL`.
+    let permits = SINK_REMOVAL_PERMITS
+        .acquire_many(MAX_CONCURRENT_SINK_REMOVALS as u32)
+        .await
+        .expect("sink-removal semaphore open");
+    app.worker_registry
+        .remove_by_url(BLOCKER_URL)
+        .expect("blocker removes");
+
+    let swapped = build_spec("round_robin", "cache_aware", engine.spec().generation() + 1);
+    let spec = AppliedSpec::validate(&swapped).expect("valid swap spec");
+    app.policy_registry
+        .put_pushed(engine, &app.worker_registry, swapped, spec)
+        .expect("swap spec applies");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while monitor.slot_ids(BLOCKER_URL).await.1.is_none() && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        monitor.slot_ids(BLOCKER_URL).await.1.is_some(),
+        "retire_unheld must pause on blocker after sparing prefill"
+    );
+    assert!(
+        monitor.slot_ids(PREFILL_URL).await.0.is_some(),
+        "prefill stream must still be active after retire_unheld spared it"
+    );
+
+    // Replace the mesh prefill worker in place while `retire_unheld` is paused on blocker.
+    import_prefill(2, 60);
+    let prefill_v2 = app
+        .worker_registry
+        .get_by_url(PREFILL_URL)
+        .expect("replaced prefill present");
+    assert!(
+        !std::ptr::addr_eq(Arc::as_ptr(&prefill_v1), Arc::as_ptr(&prefill_v2)),
+        "mesh update must replace the prefill worker object in place"
+    );
+    drop(permits);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while (monitor.slot_ids(BLOCKER_URL).await != (None, None)
+        || monitor.subscription_kind(DECODE_URL).await != Some(SubscriptionKind::Events)
+        || indexer.worker_id(DECODE_URL).is_none())
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(monitor.slot_ids(BLOCKER_URL).await, (None, None));
+    assert_eq!(
+        monitor.subscription_kind(DECODE_URL).await,
+        Some(SubscriptionKind::Events),
+        "decode must hold an Events stream after the swap"
+    );
+    assert!(
+        indexer.worker_id(DECODE_URL).is_some(),
+        "decode must be interned, not left on a loads-only stream"
+    );
+    assert_eq!(
+        monitor.subscription_kind(PREFILL_URL).await,
+        Some(SubscriptionKind::Loads),
+        "replaced prefill must downgrade to Loads before decode enrolls"
+    );
+    monitor.stop().await;
+}
+
+/// Unrelated model-card refreshes on another model must not discard the bulk
+/// reconciliation pass and starve stable workers from opening `Events` streams.
+#[tokio::test]
+async fn unrelated_model_refresh_churn_does_not_starve_event_stream_opening() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    use smg_grand_central::document::PolicySpec;
+    use smg_worker::kv_events::SubscriptionKind;
+
+    use crate::workflow::steps::shared::reconcile_kv_streams;
+
+    let settings = RouterConfig {
+        grand_central: true,
+        policy_spec: Some(PolicySpec::preset("cache_aware").expect("cache_aware preset")),
+        disable_load_monitoring: true,
+        ..RouterConfig::default()
+    };
+    let start = AppContext::from_config(settings, 60, None, None);
+    let app = Box::pin(start).await.expect("the gateway starts");
+    let monitor = app
+        .kv_event_monitor
+        .as_ref()
+        .expect("gateway keeps a KV event monitor");
+
+    const TARGET_URL: &str = "grpc://127.0.0.1:40";
+    let target: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(TARGET_URL)
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .build(),
+    );
+    app.worker_registry
+        .register(Arc::clone(&target))
+        .expect("target registers");
+
+    // Register enough non-streaming workers on an unrelated model so Pass 1
+    // exceeds Tokio's 128-poll cooperative budget and yields to the refresh task.
+    let mut unrelated = None;
+    for i in 0..150u16 {
+        let http: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(format!("http://127.0.0.1:{}", 5000 + i))
+                .model(ModelCard::new("other-model"))
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Http)
+                .health_config(no_health_check())
+                .build(),
+        );
+        app.worker_registry
+            .register(Arc::clone(&http))
+            .expect("http worker registers");
+        if unrelated.is_none() {
+            unrelated = Some(http);
+        }
+    }
+    let unrelated = unrelated.expect("unrelated worker registered");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let refreshes = Arc::new(AtomicU64::new(0));
+    let registry = Arc::clone(&app.worker_registry);
+    let stop_flag = Arc::clone(&stop);
+    let refresh_count = Arc::clone(&refreshes);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test task joined right after timeout"
+    )]
+    let churn = tokio::spawn(async move {
+        let mut generation = 0u64;
+        while !stop_flag.load(Ordering::Relaxed) {
+            generation += 1;
+            if registry.refresh_models(
+                &unrelated,
+                vec![ModelCard::new(format!("other-card-{generation}"))],
+            ) {
+                refresh_count.fetch_add(1, Ordering::Release);
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+
+    let refreshes_before = refreshes.load(Ordering::Acquire);
+    let completed = tokio::time::timeout(
+        Duration::from_secs(2),
+        reconcile_kv_streams(
+            &app.policy_registry,
+            &app.worker_registry,
+            monitor,
+            app.worker_monitor.as_deref(),
+        ),
+    )
+    .await;
+    let refreshes_after = refreshes.load(Ordering::Acquire);
+    stop.store(true, Ordering::Relaxed);
+    churn.await.expect("churn task must not panic");
+
+    assert!(
+        completed.is_ok(),
+        "unrelated model-card refreshes must not stall reconcile_kv_streams"
+    );
+    assert!(
+        refreshes_after > refreshes_before,
+        "at least one unrelated model-card refresh must publish during reconciliation"
+    );
+    assert_eq!(
+        monitor.subscription_kind(TARGET_URL).await,
+        Some(SubscriptionKind::Events),
+        "stable worker must open its Events stream despite unrelated fleet churn"
+    );
+    monitor.stop().await;
+}
+
+/// A registered worker whose URL names no binding, as after a `release_reservation`
+/// that raced its registration, must not trap `reconcile_kv_streams` in an endless retry.
+#[tokio::test]
+async fn worker_without_url_binding_does_not_trap_reconciliation() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use smg_grand_central::document::PolicySpec;
+    use smg_worker::{
+        connection::engine::EngineConnection,
+        health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+        identity::{
+            basic::{BasicWorker, WorkerMetadata},
+            error::WorkerResult,
+        },
+        kv_events::SubscriptionKind,
+    };
+
+    use crate::workflow::steps::shared::reconcile_kv_streams;
+
+    const UNBOUND_URL: &str = "http://127.0.0.1:43";
+
+    /// Answers its registered URL until `unbound` is set, then a URL that no binding
+    /// names, so the registry holds it by id alone whatever the order of a
+    /// registration's own steps.
+    #[derive(Debug)]
+    struct OrphanedUrlWorker {
+        inner: BasicWorker,
+        unbound: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl Worker for OrphanedUrlWorker {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn url(&self) -> &str {
+            if self.unbound.load(Ordering::Acquire) {
+                UNBOUND_URL
+            } else {
+                self.inner.url()
+            }
+        }
+        fn api_key(&self) -> Option<&String> {
+            self.inner.api_key()
+        }
+        fn worker_type(&self) -> &WorkerType {
+            self.inner.worker_type()
+        }
+        fn connection_mode(&self) -> &ConnectionMode {
+            self.inner.connection_mode()
+        }
+        fn status(&self) -> WorkerStatus {
+            self.inner.status()
+        }
+        fn set_status(&self, status: WorkerStatus) {
+            self.inner.set_status(status);
+        }
+        fn load(&self) -> usize {
+            self.inner.load()
+        }
+        fn increment_load(&self) {
+            self.inner.increment_load();
+        }
+        fn decrement_load(&self) {
+            self.inner.decrement_load();
+        }
+        fn routing_key_load(&self) -> usize {
+            self.inner.routing_key_load()
+        }
+        fn routing_key_inflight(&self, routing_key: &str) -> usize {
+            self.inner.routing_key_inflight(routing_key)
+        }
+        fn increment_routing_key_load(&self, routing_key: &str) {
+            self.inner.increment_routing_key_load(routing_key);
+        }
+        fn decrement_routing_key_load(&self, routing_key: &str) {
+            self.inner.decrement_routing_key_load(routing_key);
+        }
+        fn processed_requests(&self) -> usize {
+            self.inner.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.inner.increment_processed();
+        }
+        fn metadata(&self) -> &WorkerMetadata {
+            self.inner.metadata()
+        }
+        fn models(&self) -> Vec<ModelCard> {
+            self.inner.models()
+        }
+        fn circuit_breaker_state(&self) -> CircuitState {
+            self.inner.circuit_breaker_state()
+        }
+        fn circuit_breaker_can_execute(&self) -> bool {
+            self.inner.circuit_breaker_can_execute()
+        }
+        fn record_circuit_breaker_outcome(&self, success: bool) {
+            self.inner.record_circuit_breaker_outcome(success);
+        }
+        fn resilience(&self) -> &ResolvedResilience {
+            self.inner.resilience()
+        }
+        fn http_client(&self) -> Arc<Client> {
+            self.inner.http_client()
+        }
+        fn http_client_handle_if_initialized(&self) -> Option<Arc<Client>> {
+            self.inner.http_client_handle_if_initialized()
+        }
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.inner.check_health_async().await
+        }
+        async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+            self.inner.engine_connection().await
+        }
+    }
+
+    let settings = RouterConfig {
+        grand_central: true,
+        policy_spec: Some(PolicySpec::preset("cache_aware").expect("cache_aware preset")),
+        disable_load_monitoring: true,
+        ..RouterConfig::default()
+    };
+    let start = AppContext::from_config(settings, 60, None, None);
+    let app = Box::pin(start).await.expect("the gateway starts");
+    let monitor = app
+        .kv_event_monitor
+        .as_ref()
+        .expect("gateway keeps a KV event monitor");
+
+    const ORPHAN_URL: &str = "http://127.0.0.1:41";
+    const TARGET_URL: &str = "grpc://127.0.0.1:42";
+    let orphan = Arc::new(OrphanedUrlWorker {
+        inner: BasicWorkerBuilder::new(ORPHAN_URL)
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .health_config(no_health_check())
+            .build(),
+        unbound: AtomicBool::new(false),
+    });
+    let orphan_id = app
+        .worker_registry
+        .register(Arc::<OrphanedUrlWorker>::clone(&orphan))
+        .expect("orphan registers");
+    orphan.unbound.store(true, Ordering::Release);
+    assert!(
+        app.worker_registry.get(&orphan_id).is_some(),
+        "orphan worker must remain registered by id"
+    );
+    assert!(
+        app.worker_registry.get_by_url(orphan.url()).is_none(),
+        "the orphan's URL must name no binding"
+    );
+
+    let target: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(TARGET_URL)
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .build(),
+    );
+    app.worker_registry
+        .register(Arc::clone(&target))
+        .expect("target registers");
+
+    let completed = tokio::time::timeout(
+        Duration::from_secs(2),
+        reconcile_kv_streams(
+            &app.policy_registry,
+            &app.worker_registry,
+            monitor,
+            app.worker_monitor.as_deref(),
+        ),
+    )
+    .await;
+    assert!(
+        completed.is_ok(),
+        "missing URL binding must not trap reconcile_kv_streams in an endless retry"
+    );
+    assert_eq!(
+        monitor.subscription_kind(TARGET_URL).await,
+        Some(SubscriptionKind::Events),
+        "target worker must still open its Events stream"
+    );
+    monitor.stop().await;
+}
+
+/// During lag recovery at the 1,024-worker KV-index cap, if an already-queued
+/// prefill worker is removed while Pass 1 is still running and a not-yet-visited
+/// loads-only decode worker is replaced in place with a prefill worker,
+/// `reconcile_kv_streams` must retire the removed prefill before opening the
+/// replacement's `Events` feed so it does not fail with `WorkerIdExhausted`.
+#[tokio::test]
+async fn queued_prefill_removed_before_decode_replacement_frees_index_slot() {
+    use smg_grand_central::document::PolicySpec;
+    use smg_worker::{
+        identity::basic::RuntimeType,
+        kv_events::{SubscriptionKind, MAX_CONCURRENT_SINK_REMOVALS, SINK_REMOVAL_PERMITS},
+        registry::RemoteWorkerState,
+    };
+
+    use crate::workflow::steps::shared::reconcile_kv_streams;
+
+    let settings = RouterConfig {
+        grand_central: true,
+        policy_spec: Some(PolicySpec::pair_presets("cache_aware", "round_robin").expect("pair")),
+        disable_load_monitoring: false,
+        ..RouterConfig::default()
+    };
+    let start = AppContext::from_config(settings, 60, None, None);
+    let app = Arc::new(Box::pin(start).await.expect("the gateway starts"));
+    let monitor = app
+        .kv_event_monitor
+        .as_ref()
+        .expect("gateway keeps a KV event monitor");
+
+    const OTHER_MODEL: &str = "other-model";
+    let import_worker = |peer_id: &str, url: &str, model: &str, wt: WorkerType, version: u64| {
+        let worker = BasicWorkerBuilder::new(url)
+            .model(ModelCard::new(model))
+            .worker_type(wt)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .health_config(no_health_check())
+            .build();
+        app.worker_registry
+            .on_remote_worker_state(&RemoteWorkerState {
+                worker_id: peer_id.to_string(),
+                model_id: model.to_string(),
+                url: url.to_string(),
+                health: true,
+                version,
+                spec: serde_json::to_vec(&worker.metadata().spec).expect("serializable spec"),
+            });
+    };
+
+    let seeds = [
+        ("peer-0", "grpc://127.0.0.1:50"),
+        ("peer-1", "grpc://127.0.0.1:51"),
+        ("peer-2", "grpc://127.0.0.1:52"),
+        ("peer-3", "grpc://127.0.0.1:53"),
+    ];
+    for (peer_id, url) in seeds {
+        import_worker(peer_id, url, OTHER_MODEL, WorkerType::Decode, 1);
+    }
+
+    // Assign roles according to the registry's actual `get_all_with_ids()` order
+    // so Pass 1 deterministically visits keeper and prefill A, pauses on pauser,
+    // then visits decode B. Keeper holds an Events stream so retiring prefill A
+    // does not drop MODEL's KV index and its fillers.
+    let ordered: Vec<_> = app
+        .worker_registry
+        .get_all_with_ids()
+        .into_iter()
+        .map(|(id, w)| {
+            let url = w.url().to_string();
+            let peer_id = seeds
+                .iter()
+                .find_map(|(pid, u)| (*u == url).then_some(*pid))
+                .expect("seeded peer");
+            (id, peer_id, url)
+        })
+        .collect();
+    assert_eq!(ordered.len(), 4);
+    let (keeper_id, keeper_peer, keeper_url) = ordered[0].clone();
+    let (prefill_a_id, prefill_a_peer, prefill_a_url) = ordered[1].clone();
+    let (pauser_id, pauser_peer, pauser_url) = ordered[2].clone();
+    let (decode_b_id, decode_b_peer, decode_b_url) = ordered[3].clone();
+
+    import_worker(keeper_peer, &keeper_url, MODEL, WorkerType::Prefill, 2);
+    import_worker(
+        prefill_a_peer,
+        &prefill_a_url,
+        MODEL,
+        WorkerType::Prefill,
+        2,
+    );
+    import_worker(pauser_peer, &pauser_url, OTHER_MODEL, WorkerType::Decode, 2);
+    import_worker(decode_b_peer, &decode_b_url, MODEL, WorkerType::Decode, 2);
+
+    let after_ids: Vec<_> = app
+        .worker_registry
+        .get_all_with_ids()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(
+        after_ids,
+        vec![keeper_id, prefill_a_id, pauser_id, decode_b_id],
+        "in-place replacements must preserve get_all_with_ids iteration order"
+    );
+
+    let keeper = app
+        .worker_registry
+        .get_by_url(&keeper_url)
+        .expect("keeper registered");
+    let prefill_a = app
+        .worker_registry
+        .get_by_url(&prefill_a_url)
+        .expect("prefill A registered");
+    let pauser = app
+        .worker_registry
+        .get_by_url(&pauser_url)
+        .expect("pauser registered");
+    let decode_b = app
+        .worker_registry
+        .get_by_url(&decode_b_url)
+        .expect("decode B registered");
+
+    monitor
+        .on_worker_added(&keeper, SubscriptionKind::Events)
+        .await;
+    monitor
+        .on_worker_added(&prefill_a, SubscriptionKind::Events)
+        .await;
+    // Give pauser an Events stream so Pass 1 downgrades it to Loads and pauses on permits.
+    monitor
+        .on_worker_added(&pauser, SubscriptionKind::Events)
+        .await;
+    monitor
+        .on_worker_added(&decode_b, SubscriptionKind::Loads)
+        .await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while (!monitor.get_indexer(MODEL).is_some_and(|idx| {
+        idx.worker_id(&keeper_url).is_some() && idx.worker_id(&prefill_a_url).is_some()
+    }) || !monitor
+        .get_indexer(OTHER_MODEL)
+        .is_some_and(|idx| idx.worker_id(&pauser_url).is_some()))
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let indexer = monitor.get_indexer(MODEL).expect("model indexer exists");
+    assert!(indexer.worker_id(&keeper_url).is_some());
+    assert!(indexer.worker_id(&prefill_a_url).is_some());
+    assert!(monitor
+        .get_indexer(OTHER_MODEL)
+        .is_some_and(|idx| idx.worker_id(&pauser_url).is_some()));
+
+    // Fill the remaining 1,022 slots up to CHAIN_INDEX_MAX_WORKERS (1,024).
+    for i in 0..1022 {
+        indexer
+            .intern_worker(&format!("filler-{i}"))
+            .expect("filler fits");
+    }
+    assert!(indexer.intern_worker("overflow").is_err());
+
+    let permits = SINK_REMOVAL_PERMITS
+        .acquire_many(MAX_CONCURRENT_SINK_REMOVALS as u32)
+        .await
+        .expect("sink-removal semaphore open");
+
+    let reconcile_app = Arc::clone(&app);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test task joined right after permits drop"
+    )]
+    let reconcile = tokio::spawn(async move {
+        let monitor = reconcile_app
+            .kv_event_monitor
+            .as_ref()
+            .expect("monitor present");
+        reconcile_kv_streams(
+            &reconcile_app.policy_registry,
+            &reconcile_app.worker_registry,
+            monitor,
+            reconcile_app.worker_monitor.as_deref(),
+        )
+        .await;
+    });
+
+    // Wait until Pass 1 has queued prefill A and paused on pauser before visiting decode B.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while monitor.slot_ids(&pauser_url).await.1.is_none() && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        monitor.slot_ids(&pauser_url).await.1.is_some(),
+        "Pass 1 must pause on pauser after queuing prefill A"
+    );
+    assert!(
+        monitor.slot_ids(&prefill_a_url).await.0.is_some(),
+        "prefill A must still hold its Events stream when queued"
+    );
+
+    // Remove prefill A and replace decode B in place with a prefill worker.
+    app.worker_registry
+        .remove_by_url(&prefill_a_url)
+        .expect("prefill A removes");
+    import_worker(decode_b_peer, &decode_b_url, MODEL, WorkerType::Prefill, 3);
+    drop(permits);
+
+    tokio::time::timeout(Duration::from_secs(5), reconcile)
+        .await
+        .expect("reconcile_kv_streams finishes")
+        .expect("reconcile task does not panic");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while (monitor.subscription_kind(&decode_b_url).await != Some(SubscriptionKind::Events)
+        || indexer.worker_id(&decode_b_url).is_none())
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        monitor.subscription_kind(&decode_b_url).await,
+        Some(SubscriptionKind::Events),
+        "replaced decode B must hold an Events stream"
+    );
+    assert!(
+        indexer.worker_id(&decode_b_url).is_some(),
+        "replaced decode B must be interned, not left on a loads-only stream"
+    );
+    assert_eq!(
+        monitor.slot_ids(&prefill_a_url).await,
+        (None, None),
+        "removed prefill A must be retired before Pass 2 opens decode B's replacement"
+    );
+    assert!(
+        indexer.worker_id(&prefill_a_url).is_none(),
+        "removed prefill A must release its KV-index slot"
+    );
+    monitor.stop().await;
+}

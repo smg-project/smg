@@ -65,7 +65,10 @@ use crate::{
     },
     server::worker_client_builder,
     wasm::{config::WasmRuntimeConfig, module_manager::WasmModuleManager},
-    workflow::{data::RegistrationNotes, JobQueue, TokenizerLoadFailures, WorkflowEngines},
+    workflow::{
+        data::RegistrationNotes, steps::shared::spawn_spec_stream_reconciler, JobQueue,
+        TokenizerLoadFailures, WorkflowEngines,
+    },
 };
 
 /// The start's one line for the families of requests that the policy
@@ -1448,6 +1451,9 @@ impl AppContextBuilder {
             Self::engine_caches(&document, &spec, events, policies, registry, later),
         );
         Self::start_engine(spec, data, policies, registry, respec)?;
+        if !pushed {
+            spawn_spec_stream_reconciler(policies, registry, cache_events, Some(monitor));
+        }
         Ok(self)
     }
 

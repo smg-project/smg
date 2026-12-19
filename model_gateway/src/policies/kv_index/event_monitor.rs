@@ -286,6 +286,18 @@ impl KvEventMonitor {
         self.collector.on_worker_added_without_stream(worker).await;
     }
 
+    /// Reconcile a worker's stream with `kind` after a policy change: opens,
+    /// switches kind, stops, or leaves the active stream unchanged.
+    pub async fn reconcile_worker(&self, worker: &Arc<dyn Worker>, kind: Option<SubscriptionKind>) {
+        self.collector.reconcile_worker(worker, kind).await;
+    }
+
+    /// Retire every active subscription whose worker object the registry no
+    /// longer holds under its URL.
+    pub async fn retire_unheld(&self) {
+        self.collector.retire_unheld().await;
+    }
+
     /// Stop all subscriptions and clean up.
     pub async fn stop(&self) {
         self.collector.stop().await;
@@ -296,13 +308,19 @@ impl KvEventMonitor {
     /// The ids under a URL's slot: the active subscription's, or the
     /// reservation's of a removal under way.
     #[cfg(test)]
-    async fn slot_ids(&self, worker_url: &str) -> (Option<u64>, Option<u64>) {
+    pub(crate) async fn slot_ids(&self, worker_url: &str) -> (Option<u64>, Option<u64>) {
         self.collector.slot_ids(worker_url).await
+    }
+
+    /// Active subscription kind under `worker_url`, if any.
+    #[cfg(test)]
+    pub(crate) async fn subscription_kind(&self, worker_url: &str) -> Option<SubscriptionKind> {
+        self.collector.subscription_kind(worker_url).await
     }
 
     /// Whether the task under a URL's slot has ended.
     #[cfg(test)]
-    async fn task_ended(&self, worker_url: &str) -> bool {
+    pub(crate) async fn task_ended(&self, worker_url: &str) -> bool {
         self.collector.task_ended(worker_url).await
     }
 
