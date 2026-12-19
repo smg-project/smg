@@ -217,6 +217,307 @@ fn record_engine_load_sums_running_and_waiting_per_rank_for_annotated_rollups() 
     }
 }
 
+#[test]
+fn record_engine_load_skips_verdict_excluded_ranks() {
+    let single = WorkerLoadResponse {
+        timestamp: "t".to_string(),
+        dp_rank_count: 2,
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 9,
+                max_total_num_tokens: 4096,
+                verdict_excluded: true,
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                num_running_reqs: 2,
+                max_total_num_tokens: 8192,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let excluded_rank = SchedulerLoadSnapshot {
+        dp_rank: 2,
+        num_running_reqs: 7,
+        max_total_num_tokens: 4096,
+        verdict_excluded: true,
+        ..Default::default()
+    };
+    let rendered = render_with_recorder(|| {
+        let worker = held("http://w:1").0;
+        Metrics::record_engine_load(worker.as_ref(), "m", "null", &single);
+        Metrics::record_engine_rank_load(worker.as_ref(), "m", "null", &excluded_rank);
+    });
+    assert!(
+        !rendered.contains("dp_rank=\"0\""),
+        "verdict_excluded rank must not be exported:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("dp_rank=\"2\""),
+        "verdict_excluded rank load must not be exported:\n{rendered}"
+    );
+    assert!(
+        rendered.lines().any(|line| {
+            line == "smg_engine_running_requests{worker=\"http://w:1\",model=\"m\",dp_rank=\"1\",role=\"null\"} 2"
+        }),
+        "current rank missing:\n{rendered}"
+    );
+
+    let rollup = WorkerLoadResponse {
+        timestamp: "t".to_string(),
+        dp_rank_count: 3,
+        loads: vec![
+            SchedulerLoadSnapshot {
+                worker: Some("http://a:1".to_string()),
+                dp_rank: 0,
+                num_running_reqs: 3,
+                max_total_num_tokens: 1000,
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                worker: Some("http://b:1".to_string()),
+                dp_rank: 0,
+                num_running_reqs: 9,
+                max_total_num_tokens: 3000,
+                verdict_excluded: true,
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                worker: Some("http://c:1".to_string()),
+                dp_rank: 1,
+                num_running_reqs: 5,
+                verdict_excluded: true,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let rendered = render_with_recorder(|| {
+        Metrics::record_engine_load(held("http://gw:1").0.as_ref(), "m", "null", &rollup);
+    });
+    assert!(
+        !rendered.contains("dp_rank=\"1\""),
+        "verdict_excluded rollup rank must not be exported:\n{rendered}"
+    );
+    for expected in [
+        "smg_engine_running_requests{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 3",
+        "smg_engine_kv_capacity_tokens{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 1000",
+    ] {
+        assert!(
+            rendered.lines().any(|line| line == expected),
+            "missing {expected} in:\n{rendered}"
+        );
+    }
+}
+
+#[test]
+fn record_engine_load_aggregates_throughput_capacity_ratios_and_pd_queues_for_annotated_rollups() {
+    let row = |worker: &str,
+               dp_rank: i32,
+               running: i32,
+               waiting: i32,
+               token_usage: f64,
+               gen_throughput: f64,
+               cache_hit_rate: f64,
+               capacity: i32| SchedulerLoadSnapshot {
+        worker: Some(worker.to_string()),
+        dp_rank,
+        num_running_reqs: running,
+        num_waiting_reqs: waiting,
+        token_usage,
+        gen_throughput,
+        cache_hit_rate,
+        max_total_num_tokens: capacity,
+        ..Default::default()
+    };
+    let with_pd = |mut snap: SchedulerLoadSnapshot,
+                   mode: &str,
+                   latency: Option<f64>,
+                   speed: Option<f64>,
+                   prefill_q: Option<i32>,
+                   decode_q: Option<i32>| {
+        snap.disagg_mode = Some(mode.to_string());
+        snap.kv_transfer_latency_ms = latency;
+        snap.kv_transfer_speed_gb_s = speed;
+        snap.prefill_queue_reqs = prefill_q;
+        snap.decode_queue_reqs = decode_q;
+        snap
+    };
+    let a0 = with_pd(
+        row("http://a:1", 0, 3, 1, 0.25, 40.0, 0.5, 1000),
+        "prefill",
+        Some(2.0),
+        Some(10.0),
+        Some(4),
+        Some(1),
+    );
+    let b0 = with_pd(
+        row("http://b:1", 0, 9, 40, 0.75, 60.0, 1.0, 3000),
+        "prefill",
+        Some(6.0),
+        Some(20.0),
+        Some(6),
+        Some(3),
+    );
+    let a1 = with_pd(
+        row("http://a:1", 1, 2, 8, 0.4, 25.0, 0.25, 2000),
+        "decode",
+        Some(1.5),
+        Some(8.0),
+        None,
+        Some(5),
+    );
+    let full = WorkerLoadResponse {
+        timestamp: "t".to_string(),
+        dp_rank_count: 3,
+        loads: vec![a0.clone(), b0.clone(), a1.clone()],
+        ..Default::default()
+    };
+    let reordered = WorkerLoadResponse {
+        timestamp: "t".to_string(),
+        dp_rank_count: 3,
+        loads: vec![b0, a1, a0],
+        ..Default::default()
+    };
+    for keep in [false, true] {
+        for response in [&full, &reordered] {
+            let rendered = render_with_recorder(|| {
+                handles::force_on_this_thread(Some(keep));
+                Metrics::record_engine_load(held("http://gw:1").0.as_ref(), "m", "null", response);
+                handles::reset();
+            });
+            for expected in [
+                "smg_engine_running_requests{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 12",
+                "smg_engine_waiting_requests{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 41",
+                "smg_engine_token_usage{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 0.625",
+                "smg_engine_gen_throughput{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 100",
+                "smg_engine_cache_hit_rate{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 0.75",
+                "smg_engine_kv_capacity_tokens{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 4000",
+                "smg_engine_pd_kv_transfer_latency_ms{worker=\"http://gw:1\",role=\"prefill\",dp_rank=\"0\"} 4",
+                "smg_engine_pd_kv_transfer_speed_gb_s{worker=\"http://gw:1\",role=\"prefill\",dp_rank=\"0\"} 15",
+                "smg_engine_pd_prefill_queue_reqs{worker=\"http://gw:1\",role=\"prefill\",dp_rank=\"0\"} 10",
+                "smg_engine_pd_decode_queue_reqs{worker=\"http://gw:1\",role=\"prefill\",dp_rank=\"0\"} 4",
+                "smg_engine_running_requests{worker=\"http://gw:1\",model=\"m\",dp_rank=\"1\",role=\"null\"} 2",
+                "smg_engine_gen_throughput{worker=\"http://gw:1\",model=\"m\",dp_rank=\"1\",role=\"null\"} 25",
+                "smg_engine_kv_capacity_tokens{worker=\"http://gw:1\",model=\"m\",dp_rank=\"1\",role=\"null\"} 2000",
+                "smg_engine_pd_decode_queue_reqs{worker=\"http://gw:1\",role=\"decode\",dp_rank=\"1\"} 5",
+            ] {
+                assert!(
+                    rendered.lines().any(|line| line == expected),
+                    "keep={keep}: missing {expected} in:\n{rendered}"
+                );
+            }
+        }
+    }
+
+    // Partial capacity falls back to unweighted mean usage and omits capacity.
+    let partial = WorkerLoadResponse {
+        timestamp: "t".to_string(),
+        dp_rank_count: 2,
+        loads: vec![
+            row("http://a:1", 0, 3, 1, 0.25, 40.0, 0.5, 1000),
+            row("http://b:1", 0, 9, 40, 0.75, 60.0, 1.0, 0),
+        ],
+        ..Default::default()
+    };
+    let rendered = render_with_recorder(|| {
+        Metrics::record_engine_load(held("http://gw:1").0.as_ref(), "m", "null", &partial);
+    });
+    for expected in [
+        "smg_engine_token_usage{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 0.5",
+        "smg_engine_gen_throughput{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 100",
+        "smg_engine_cache_hit_rate{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 0.75",
+    ] {
+        assert!(
+            rendered.lines().any(|line| line == expected),
+            "missing {expected} in:\n{rendered}"
+        );
+    }
+    assert!(
+        !rendered.contains("smg_engine_kv_capacity_tokens"),
+        "partial capacity must not be exported:\n{rendered}"
+    );
+
+    // Distinct disagg roles sharing a rank aggregate separately per role.
+    let mixed_pd = |p2_q: i32, d1_q: i32| WorkerLoadResponse {
+        timestamp: "t".to_string(),
+        dp_rank_count: 3,
+        loads: vec![
+            with_pd(
+                row("http://p1:1", 0, 1, 0, 0.5, 10.0, 0.5, 1000),
+                "prefill",
+                Some(2.0),
+                None,
+                Some(3),
+                None,
+            ),
+            with_pd(
+                row("http://p2:1", 0, 2, 0, 0.5, 15.0, 0.5, 1000),
+                "prefill",
+                None,
+                None,
+                Some(p2_q),
+                None,
+            ),
+            with_pd(
+                row("http://d1:1", 0, 4, 0, 0.5, 25.0, 0.5, 1000),
+                "decode",
+                None,
+                None,
+                None,
+                Some(d1_q),
+            ),
+        ],
+        ..Default::default()
+    };
+    for keep in [false, true] {
+        let rendered = render_with_recorder(|| {
+            handles::force_on_this_thread(Some(keep));
+            let worker = held("http://gw:1").0;
+            Metrics::record_engine_load(worker.as_ref(), "m", "null", &mixed_pd(4, 9));
+            Metrics::record_engine_load(worker.as_ref(), "m", "null", &mixed_pd(8, 11));
+            handles::reset();
+        });
+        for expected in [
+            "smg_engine_pd_kv_transfer_latency_ms{worker=\"http://gw:1\",role=\"prefill\",dp_rank=\"0\"} 2",
+            "smg_engine_pd_prefill_queue_reqs{worker=\"http://gw:1\",role=\"prefill\",dp_rank=\"0\"} 11",
+            "smg_engine_pd_decode_queue_reqs{worker=\"http://gw:1\",role=\"decode\",dp_rank=\"0\"} 11",
+        ] {
+            assert!(
+                rendered.lines().any(|line| line == expected),
+                "keep={keep}: missing {expected} in:\n{rendered}"
+            );
+        }
+    }
+
+    // An excluded row does not dilute throughput/ratios or suppress capacity.
+    let mut excluded = row("http://b:1", 0, 9, 40, 0.75, 60.0, 1.0, 0);
+    excluded.verdict_excluded = true;
+    let with_excluded = WorkerLoadResponse {
+        timestamp: "t".to_string(),
+        dp_rank_count: 2,
+        loads: vec![row("http://a:1", 0, 3, 1, 0.25, 40.0, 0.5, 1000), excluded],
+        ..Default::default()
+    };
+    let rendered = render_with_recorder(|| {
+        Metrics::record_engine_load(held("http://gw:1").0.as_ref(), "m", "null", &with_excluded);
+    });
+    for expected in [
+        "smg_engine_running_requests{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 3",
+        "smg_engine_token_usage{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 0.25",
+        "smg_engine_gen_throughput{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 40",
+        "smg_engine_kv_capacity_tokens{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 1000",
+    ] {
+        assert!(
+            rendered.lines().any(|line| line == expected),
+            "missing {expected} in:\n{rendered}"
+        );
+    }
+}
+
 /// The `smg_engine_*` set recorded through kept handles renders exactly as
 /// it does with a key built per record: the same series with the same
 /// values, a capacity or PD series only where a load carried the figure,

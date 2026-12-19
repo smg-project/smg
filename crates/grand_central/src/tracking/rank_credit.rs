@@ -34,7 +34,7 @@ pub(crate) struct CompletionSlot(pub(crate) u32);
 impl CompletionSlot {
     #[inline(always)]
     pub(crate) fn swap_last(v: u32) -> Self {
-        Self(LAST_SLOT.with(|s| s.replace(v)))
+        Self(LAST_SLOT.replace(v))
     }
     #[inline(always)]
     pub(crate) fn record_completed(self) {
@@ -44,7 +44,6 @@ impl CompletionSlot {
         }
     }
 }
-
 /// The dispatches credited to one rank since its last load report, oldest first within each
 /// lane. The held token-work and requests ride one atomic word, so deciding threads read a row
 /// without a lock. The dispatches sit in [`DISPATCH_LANES`] lanes, each behind its own lock and
@@ -487,14 +486,13 @@ impl Default for RankCredit {
 
 impl Drop for RankCredit {
     fn drop(&mut self) {
-        let i = *self.completion_slot.get_mut();
+        let i = *self.completion_slot.get_mut() & 16_383;
         if i != 0 {
-            SLOTS[(i & 16_383) as usize].store(0, Ordering::Release);
+            SLOTS[i as usize].store(0, Ordering::Release);
             FREE_SLOTS.lock().0.push_back(i);
         }
     }
 }
-
 /// A dispatch on its way out of a row: the held word still counts it, and its price is out of
 /// the other two words ([`RankCredit::unprice`]: its estimate, and its mark in the count of no
 /// stated size). One that stated its size has no price ([`RankCredit::unpriced_stated`]). The
@@ -529,7 +527,7 @@ impl RankCredit {
         let s = self.completion_slot.load(Ordering::Relaxed);
         let s = if s != 0 { s } else { self.claim_slot() };
         if s != 0 {
-            let _ = CompletionSlot::swap_last(s | COMPLETION_TAG);
+            LAST_SLOT.set(s);
         }
     }
     #[cold]
@@ -543,12 +541,12 @@ impl RankCredit {
         };
         let Some(i) = next else { return 0 };
         SLOTS[(i & 16_383) as usize].store(0, Ordering::Release);
-        let c = &self.completion_slot;
-        if let Err(old) = c.compare_exchange(0, i, Ordering::AcqRel, Ordering::Acquire) {
+        let (c, t) = (&self.completion_slot, i | COMPLETION_TAG);
+        if let Err(old) = c.compare_exchange(0, t, Ordering::AcqRel, Ordering::Acquire) {
             f.0.push_back(i);
             return old;
         }
-        i
+        t
     }
     #[inline(always)]
     pub(crate) fn completed_count(&self) -> u32 {
@@ -565,7 +563,6 @@ impl RankCredit {
             SLOTS[i].swap(0, Ordering::AcqRel);
         }
     }
-
     /// Like [`Self::record`], marking the send born ended under the lane's lock when `ended` holds.
     #[cfg(feature = "controller")]
     #[inline(always)]

@@ -149,12 +149,13 @@ impl Bed {
             prior_receipts.len()
         );
         let program = worker.place.program();
-        self.stop_program(&program).await?;
+        let (at, running) = self.signal_program(&program)?;
+        // Commit before awaiting reap so cancelling beside an open request keeps the snapshot.
         let entry = self.worker_mut(name)?;
         entry.prior_received = total;
         entry.prior_receipts = prior_receipts;
         entry.alive = false;
-        Ok(())
+        self.reap_program(at, running).await
     }
 
     async fn spawn_worker_process(&mut self, name: &str) -> Result<()> {

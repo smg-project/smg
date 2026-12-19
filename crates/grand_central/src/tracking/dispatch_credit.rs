@@ -252,7 +252,6 @@ impl DispatchCredit {
     pub(crate) fn tracks_completions(&self) -> bool {
         self.tracks_completions.load(Ordering::Relaxed)
     }
-
     #[inline(always)]
     fn record_into(&self, r: &RankCredit, at: u64, sz: SendSize) {
         if self.tracks_completions() {

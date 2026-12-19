@@ -120,7 +120,7 @@
 //! document with more signals. After that, one rank costs no allocation
 //! for its values. Several ranks cost one list of the document's columns.
 
-use std::sync::Arc;
+use std::{mem, sync::Arc};
 
 use smg_worker::load::state::LoadSnapshot;
 
@@ -167,34 +167,66 @@ impl InProcess {
             let now = tokio::time::Instant::now().into_std();
             let _restated = self.held(|| self.admitted_loads(newest, now));
         }
-        let (keeps, tracks) = (engine.keeps_loads(), engine.completion_credits != 0);
-        if !keeps && !tracks {
+        if !engine.keeps_loads() && engine.completion_credits == 0 {
             return;
         }
         self.follow_so_far(members);
-        let Some(follow) = members.as_ref() else {
+        let Some(follow) = members.as_mut() else {
             return;
         };
-        for (id, worker) in follow.joined() {
-            if !keeps {
-                if newest
-                    .report(&worker.address)
-                    .is_some_and(|(r, at)| report_samples(r, at, &mut worker.told.borrow_mut()))
-                {
-                    engine.on_tracked_rank((id, worker.dp_rank), RankCredit::reset_completed);
+        let cursor = newest.cursor();
+        if !follow.tell_all {
+            if let Some(changed) = newest.changed_since(follow.told_cursor) {
+                let pending = mem::take(&mut follow.untold);
+                for object in &pending {
+                    if let Some((id, worker)) = follow.joined_object(object) {
+                        self.tell_one(&document, id, worker, newest, cells);
+                    }
                 }
-                continue;
+                for url in changed {
+                    for (id, worker) in follow.joined_at(url) {
+                        self.tell_one(&document, id, worker, newest, cells);
+                    }
+                }
+                follow.told_cursor = cursor;
+                return;
             }
-            let Some(report) = self.new_report(&document, id, worker, newest, cells) else {
-                continue;
-            };
-            if tracks {
+        }
+        follow.tell_all = false;
+        follow.untold.clear();
+        for (id, worker) in follow.joined() {
+            self.tell_one(&document, id, worker, newest, cells);
+        }
+        follow.told_cursor = cursor;
+    }
+
+    fn tell_one(
+        &self,
+        document: &InForce,
+        id: WorkerId,
+        worker: &Joined,
+        newest: &LoadSnapshot,
+        cells: &mut SignalCells,
+    ) {
+        let engine = document.spec.engine();
+        if !engine.keeps_loads() {
+            if newest
+                .report(&worker.address)
+                .is_some_and(|(r, at)| report_samples(r, at, &mut worker.told.borrow_mut()))
+            {
                 engine.on_tracked_rank((id, worker.dp_rank), RankCredit::reset_completed);
             }
-            engine.tell_loads(|tell| {
-                self.held(|| tell(&report));
-            });
+            return;
         }
+        let Some(report) = self.new_report(document, id, worker, newest, cells) else {
+            return;
+        };
+        if engine.completion_credits != 0 {
+            engine.on_tracked_rank((id, worker.dp_rank), RankCredit::reset_completed);
+        }
+        engine.tell_loads(|tell| {
+            self.held(|| tell(&report));
+        });
     }
 
     /// The new report of `worker`, known to the stages as `id`. Only a

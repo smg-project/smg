@@ -17,7 +17,7 @@ use super::*;
 use crate::bed::{
     controller::Controller,
     gateway::Gateway,
-    tests::{bed_of, gateway_of, serving, with_admin, writing},
+    tests::{bed_of, gateway_of, idle_admin, serving, with_admin, writing},
     topology::WorkerPlace,
     HOST,
 };
@@ -119,8 +119,7 @@ async fn join_starts_posts_and_waits_for_healthy_and_leave_deletes_until_absent(
     let worker_addr = serving(|_| json!({}));
     let worker_port = port_of(&worker_addr);
     let listener = format!("http:{worker_port}");
-    let admin_addr =
-        serving(move |_| json!({ "workers": [{ "worker": listener, "requests": 0 }] }));
+    let admin_addr = idle_admin(&listener, 0);
     let admin_port = port_of(&admin_addr);
 
     let registered = Arc::new(AtomicUsize::new(0));
@@ -405,8 +404,7 @@ async fn multi_gateway_join_and_leave_submit_to_every_gateway_before_polling() {
     let worker_addr = serving(|_| json!({}));
     let worker_port = port_of(&worker_addr);
     let listener = format!("http:{worker_port}");
-    let admin_addr =
-        serving(move |_| json!({ "workers": [{ "worker": listener, "requests": 0 }] }));
+    let admin_addr = idle_admin(&listener, 0);
     let admin_port = port_of(&admin_addr);
     let url = format!("http://{HOST}:{worker_port}");
 
@@ -765,8 +763,7 @@ async fn restart_waits_for_stalled_veto_to_clear_before_declaring_recovery() {
     let root = tempfile::tempdir().unwrap();
     let worker_port = 41055;
     let listener = format!("grpc:{worker_port}");
-    let admin_addr =
-        serving(move |_| json!({ "workers": [{ "worker": listener, "requests": 0 }] }));
+    let admin_addr = idle_admin(&listener, 0);
     let admin_port = port_of(&admin_addr);
     let worker_url = format!("grpc://{HOST}:{worker_port}");
 
@@ -921,12 +918,7 @@ async fn controller_join_leave_and_replace_publish_manifest_and_grpc_waits_for_r
     let root = tempfile::tempdir().unwrap();
     let worker_port = 41001;
     let listener = format!("grpc:{worker_port}");
-    let (admin_addr, _) = mock_server(move |first, _| {
-        if first.starts_with("GET /admin/received/") {
-            return ok(&receipts_page(0));
-        }
-        ok(&json!({ "workers": [{ "worker": listener, "requests": 0 }] }).to_string())
-    });
+    let admin_addr = idle_admin(&listener, 0);
     let admin_port = port_of(&admin_addr);
     let url_a = "grpc://127.0.0.1:41000".to_string();
     let url_b = format!("grpc://{HOST}:{worker_port}");
@@ -1019,4 +1011,97 @@ async fn controller_join_leave_and_replace_publish_manifest_and_grpc_waits_for_r
     assert!(seen
         .iter()
         .all(|line| !line.starts_with("POST ") && !line.starts_with("DELETE ")));
+}
+
+#[tokio::test]
+async fn cancelled_stop_during_reap_keeps_collected_receipts() {
+    use tokio::{sync::Notify, time::timeout};
+
+    use crate::receipts::Receipt;
+
+    let root = tempfile::tempdir().unwrap();
+    let listener = "http:7001";
+    let admin_dead = Arc::new(AtomicBool::new(false));
+    let server_dead = Arc::clone(&admin_dead);
+    let (admin_addr, _) = mock_server(move |first, _| {
+        if server_dead.load(Ordering::SeqCst) {
+            return String::new();
+        }
+        if first.starts_with("GET /admin/received/") {
+            return ok(&receipts_page(2));
+        }
+        ok(&json!({ "workers": [{ "worker": listener, "requests": 2 }] }).to_string())
+    });
+    let mock = stand_in(root.path(), "mock", "exec sleep 60");
+
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    with_admin(&mut bed, "a", &admin_addr, listener);
+    bed.workers[0].prior_received = 1;
+    bed.workers[0].prior_receipts = vec![Receipt {
+        worker: "a".to_string(),
+        role: None,
+        seq: 1,
+        arrived_unix_ns: 50,
+        request_id: String::new(),
+        x_request_id: Some("req-0".to_string()),
+    }];
+    bed.spawn(
+        "worker-a".to_string(),
+        tokio::process::Command::new(&mock),
+        root.path(),
+    )
+    .await
+    .unwrap();
+
+    // Pause `kill_worker` deterministically on entry to the reap await and drop it there.
+    let reap_entered = Arc::new(Notify::new());
+    bed.before_reap = Some(Arc::clone(&reap_entered));
+    timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            res = bed.kill_worker("a") => panic!("kill_worker finished before reap pause: {res:?}"),
+            () = reap_entered.notified() => {}
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(bed.programs.len(), 1, "cancelled stop left program to reap");
+
+    // Simulate the killed worker's dead admin port when run teardown collects receipts.
+    admin_dead.store(true, Ordering::SeqCst);
+    let client = http::client().unwrap();
+    let (records, status) = bed.collect_receipts(&client).await;
+    let ids: Vec<Option<String>> = records.into_iter().map(|r| r.x_request_id).collect();
+    assert_eq!(
+        ids,
+        vec![
+            Some("req-0".to_string()),
+            Some("req-1".to_string()),
+            Some("req-2".to_string()),
+        ]
+    );
+    status.expect("cancelled stop should not probe dead admin port");
+    assert_eq!(bed.received(&client, &bed.workers[0]).await.unwrap(), 3);
+    assert!(!bed.workers[0].alive);
+
+    bed.stop().await;
+}
+
+#[tokio::test]
+async fn stop_failure_before_kill_leaves_worker_state_unchanged() {
+    let listener = "http:7001";
+    let (admin_addr, _) = mock_server(move |first, _| {
+        if first.starts_with("GET /admin/received/") {
+            return ok(&receipts_page(2));
+        }
+        ok(&json!({ "workers": [{ "worker": listener, "requests": 2 }] }).to_string())
+    });
+
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    with_admin(&mut bed, "a", &admin_addr, listener);
+
+    let err = format!("{:#}", bed.kill_worker("a").await.unwrap_err());
+    assert!(err.contains("no running program `worker-a`"), "{err}");
+    assert!(bed.workers[0].alive);
+    assert_eq!(bed.workers[0].prior_received, 0);
+    assert!(bed.workers[0].prior_receipts.is_empty());
 }

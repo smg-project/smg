@@ -296,12 +296,12 @@ impl SendOwed {
     /// out of line: as a call of its own the test cost a request 42 instructions (Callgrind).
     #[inline]
     fn let_go(&mut self) {
-        let ends = self.ends as i32;
-        if ends < 0 {
-            self.ends = 0;
-            CompletionSlot(ends as u32).record_completed();
-        } else if ends > 0 {
-            self.end_said();
+        if self.ends != 0 {
+            if (self.ends as i32) < 0 {
+                CompletionSlot(std::mem::take(&mut self.ends)).record_completed();
+            } else {
+                self.end_said();
+            }
         }
     }
 

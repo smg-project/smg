@@ -330,12 +330,14 @@ pub(crate) fn single<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side
                 };
                 send_ended(hearers.sends, held.decision, sent);
             }
-            let tracks = hearers.count_completions && hearers.sends.completion_credits != 0;
-            if tracks && ends_a_send(&hearers.dispatched, held.decision, SINGLE_SEND) {
+            let s = hearers.sends;
+            if hearers.count_completions
+                && s.completion_credits != 0
+                && stages_hear(held.decision, SINGLE_SEND)
+                && ends_a_send(&hearers.dispatched, held.decision, SINGLE_SEND)
+            {
                 let r = (held.target.id, held.target.dp_rank);
-                hearers
-                    .sends
-                    .on_tracked_rank(r, RankCredit::record_completed);
+                s.on_tracked_rank(r, RankCredit::record_completed);
             }
             let Some(engine) = hearers.issuing else {
                 return;
@@ -571,7 +573,9 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
             // first, behind one test of its byte. A side that no count took
             // ends none (`ends_a_send`).
             let counts = hearers.sends.ends_sends();
-            let tracks = hearers.count_completions && hearers.sends.completion_credits != 0;
+            let tracks = hearers.count_completions
+                && hearers.sends.completion_credits != 0
+                && stages_hear(held.decision, outcome.side);
             // The stages hear the end where one of the issuing engine takes
             // completions. An end that no count and no stage takes stops here,
             // ahead of building the decode's lent lease.
@@ -607,9 +611,8 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
                     _ => None,
                 };
                 if let Some(r) = rank {
-                    hearers
-                        .sends
-                        .on_tracked_rank(r, RankCredit::record_completed);
+                    let s = hearers.sends;
+                    s.on_tracked_rank(r, RankCredit::record_completed);
                 }
             }
             match (stages, outcome.side) {
