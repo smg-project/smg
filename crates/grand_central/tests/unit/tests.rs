@@ -1,4 +1,6 @@
-use super::Draw;
+use std::{env, process::Command, thread};
+
+use super::{fresh_seed, same_seeds_each_run, Draw};
 use crate::engine::fingerprint;
 
 #[cfg(feature = "operator")]
@@ -46,4 +48,40 @@ fn two_names_open_two_streams_and_one_name_replays() {
         assert_ne!(first("pack"), first("spread"), "seed {seed}");
         assert_eq!(first("pack"), first("pack"), "seed {seed}");
     }
+}
+
+/// Each run is a process of its own: only two processes show that their seeds agree.
+#[test]
+#[expect(
+    clippy::print_stdout,
+    reason = "a run reports its seeds to the case that started it"
+)]
+fn two_runs_draw_the_same_seeds_only_where_the_program_asks() {
+    const NAME: &str = "tests::two_runs_draw_the_same_seeds_only_where_the_program_asks";
+    const RUN: &str = "SMG_POLICY_SEEDS_RUN";
+
+    if let Some(asked) = env::var_os(RUN) {
+        if asked == "same" {
+            same_seeds_each_run();
+        }
+        let (own, next) = (fresh_seed(), fresh_seed());
+        let other = thread::spawn(fresh_seed).join().expect("the thread ends");
+        assert_ne!(own, other, "two threads start apart");
+        println!("seeds {own} {next} {other}");
+        return;
+    }
+    let seeds = |asked| {
+        let this = env::current_exe().expect("this executable");
+        let run = Command::new(this)
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(RUN, asked)
+            .output()
+            .expect("the run's own process");
+        let said = String::from_utf8_lossy(&run.stdout).into_owned();
+        assert!(run.status.success() && said.contains("1 passed"), "{said}");
+        let (_, seeds) = said.split_once("seeds ").expect("the run's seeds");
+        seeds.lines().next().map(str::to_owned)
+    };
+    assert_eq!(seeds("same"), seeds("same"));
+    assert_ne!(seeds("random"), seeds("random"));
 }

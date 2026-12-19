@@ -2378,6 +2378,8 @@ fn warm_stack() {
 }
 
 fn main() {
+    // So two runs draw alike: the perf gate compares their allocator calls and instructions.
+    smg_grand_central::same_seeds_each_run();
     let run = run();
     admitted::fits(&run);
     waited::fits(&run);
