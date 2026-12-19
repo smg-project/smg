@@ -248,8 +248,8 @@ It reads record A through two small traits that the host implements over its own
 For what it sent itself it keeps a record of its own: a hash table behind one lock for each model (`tracking/prefix_predictor.rs`), not a tree.
 That record has three faults, each seen on a cluster (section 13.3):
 
-1. It holds at most the first 256 blocks of a prompt (4,096 tokens by default).
-   A match needs a 0.3 share of the prompt, so past 13,653 tokens a prompt stops matching.
+1. It holds at most the first `view.max_block_hashes` blocks of a prompt: 4,096 by default, 65,536 tokens at 16 tokens a block.
+   A match needs a 0.3 share of the prompt, so past 218,453 tokens a prompt stops matching (the cluster saw this at the earlier default of 256 blocks, past 13,653 tokens).
 
 2. Its write waits for no lock.
    On the cluster a write that met the lock held was lost, so writes were lost when many requests arrived at once.
@@ -288,9 +288,9 @@ That record has three faults, each seen on a cluster (section 13.3):
    Under a registered size of 16 and a page of 64, a prompt of 48 tokens sent again stays on its pair here and goes by load in classic.
    Under 64 and 16 it is the reverse.
 
-One more limit is in its reading of record A: it asks the index by at most the first 256 blocks of a prompt, where classic asks by every block.
-Two conversations alike in their first 4,096 tokens then tie.
-A local probe showed it (18 of 32 next turns kept, where classic kept every one); the cluster run did not.
+One more limit is in its reading of record A: it asks the index by at most the first 4,096 blocks of a prompt, where classic asks by every block.
+Two conversations alike in their first 65,536 tokens then tie.
+A local probe showed the cap at the earlier default of 256 blocks (18 of 32 next turns kept, where classic kept every one).
 
 **The engine as designed [partly].**
 It follows classic's rule above: one request reads one record.
@@ -463,7 +463,7 @@ The engine decides inside the lent tree's one walk, as classic does, and the wal
   At a side's phase the tree is the side's own: such a request asked alone and the pair's side read there what the other sent.
   Every other request of such a profile keeps its road: one that carries its list of hashes, a request given as text, one whose host names no entry, and each beside an index that holds a block.
   The road follows what the request carries: a host that hashed ahead reads the hash table by its hashes, and one that hashed nothing pays the tree's walk.
-  So a host that hashes ahead keeps two stores, and its hash table still knows a prompt by its first 256 blocks.
+  So a host that hashes ahead keeps two stores, and its hash table still knows a prompt by its first 4,096 blocks.
   The crate's controller is such a host: every frame carries its block hashes.
 
 A decision of the engine publishes no insert to other gateways.
@@ -536,7 +536,7 @@ A spec that changes a model's `index` entry changes what the tree that stands is
 A replica that stops leading keeps its trees, and one that leads again reads what it wrote before.
 
 What it does not do.
-A prompt is matched by its hashed head alone, 256 blocks by default: two prompts alike that far tie.
+A prompt is matched by its hashed head alone, 4,096 blocks by default: two prompts alike that far tie.
 A frame can state a block so long that its blocks' tokens together pass 4,294,967,295: its match and its size are each read as that most.
 A frame that states another block size than the spec's is counted at the spec's by the size's pass.
 A frame of text whose window is no whole number of four bytes names no entry, and is named no holder.

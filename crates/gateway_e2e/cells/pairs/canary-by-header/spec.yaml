@@ -1,0 +1,20 @@
+# A header canary switches both prefill and decode from passthrough to round-robin.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-canary]
+profiles:
+  stable_p:
+    pick: passthrough
+  stable_d:
+    pick: passthrough
+  canary_p:
+    pick: round-robin
+  canary_d:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    plan: pd-pair
+    profile: { prefill: stable_p, decode: stable_d }
+    canary:
+      profile: { prefill: canary_p, decode: canary_d }
+      header: { name: x-canary, values: [blue] }

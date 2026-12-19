@@ -8,12 +8,12 @@ The [README](../README.md) shows a whole cell, and how to write and run one.
 | Word | What it is |
 |---|---|
 | `shows` | What the cell shows, in one sentence. |
-| `gateway.args` | Words added to the gateway's command line, starting with a flag. A flag the harness sets itself is refused. |
+| `gateway.args` | Words added to the gateway's command line, starting with a flag. A flag the harness sets itself is refused. `--epd-disaggregation` and `--encode`, the gateway's words of an encode worker, are not supported yet. |
 | `workers` | The mock workers, each a process of its own that speaks HTTP or gRPC. |
 | `workers[].name` | The cell's own name of the worker: small letters, digits and dashes. No worker is named `n`, which is the placeholder of a request's number. Nor is one named `since`, `until`, `each` or `fleet`, the words a map of counts by worker holds beside the names. |
 | `workers[].args` | Words added to that mock worker's command line: how the worker behaves. The mock worker's README lists them. A flag of an address, a port or a count of listeners is the harness's and refused. |
 | `workers[].wire` | `http` or `grpc`: the wire the worker speaks. Unwritten, `http`. Every worker in a cell speaks one wire. Over `grpc`, a send `to` a worker and an open send with a `body` are not supported yet. |
-| `workers[].role` | `single`, `prefill`, `decode` or `encode`: the part of a request the worker serves. Unwritten, `single`. Not supported yet. |
+| `workers[].role` | `single`, `prefill`, `decode` or `encode`: the part of a request the worker serves. Unwritten, `single`. A cell with `prefill` and `decode` workers starts each mock worker with `--worker-type` (and a bootstrap port on `prefill`) and starts the gateway with `--pd-disaggregation`, `--prefill` and `--decode`; mixing `single` with pair sides, `encode`, and disaggregated roles under `controller` are refused. |
 | `workers[].ranks` | The worker's data-parallel ranks, 2 and up. Not supported yet. |
 | `workers[].provider` | `openai`: the worker is registered as an external provider. Not supported yet. |
 | `workers[].joins` | `at-start` or `later`: `later` starts and registers the worker at a `join` step. Unwritten, `at-start`. |
@@ -46,7 +46,7 @@ Each step is a map of one key: `send`, `wait`, `until`, `state_load`, `mark`, `j
 | Word | What it is | Unwritten |
 |---|---|---|
 | `as` | The name the expected answers call these requests by. | Required |
-| `to` | A worker's name: the requests go to that worker itself, past the gateway. Refused with `via` or as `null`. | The gateway |
+| `to` | A worker's name: the requests go to that worker itself, past the gateway. Refused with `via` or as `null`. A send `to` a `prefill` or `decode` worker is not supported yet. | The gateway |
 | `count` | How many requests. | `1` |
 | `at_once` | `true`: the requests leave together. The requests of an open send always leave together. | Each leaves when the one before it was answered. |
 | `open` | `true`: the requests stay open, and no answer is read. The script goes on when the workers have counted them. | The script waits for every answer. |
@@ -75,11 +75,11 @@ So behind a held send, `expect` reads only the counters a decision moves and not
 A gauge is never on that list: a budget refills and a report ages with no request.
 The harness refuses a cell that reads another series there, so a series new to the cells is sorted before it is read.
 
-The step of an open send that is not held ends when the workers have counted its requests: the worker it names, or, for a send to the gateway, the workers together.
+The step of an open send that is not held ends when the workers have counted its requests: the worker it names, or, for a send to the gateway, the workers together, which for pairs means the prefill workers together and the decode workers together.
 So, but for held requests, no request of the script is on its way when a later step, or the script's end, reads a worker's count or the metrics page.
 A worker counts a generation request when it arrives, and no other request: an open send on another route fails its step.
 So does one whose requests the gateway holds back, since such a request reaches no worker: the step fails after ten seconds.
-For a send to the gateway, the wait counts on each request reaching one worker, once.
+For a send to the gateway, the wait counts on each request reaching one worker, once: for a pair, one worker of each side.
 A request that the gateway tried again at a second worker would be counted twice, and the step could end with another of its requests still on its way.
 So the harness holds the gateway of such a cell to one attempt a request.
 An open request that ends by itself with no answer at all, with a status that is no success, or with its answer cut, fails the cell.
@@ -193,6 +193,7 @@ A header's map may also hold `less_seconds_since`, a mark before the send that l
 Every send whose answers are read has an entry, and every entry states `status`.
 So no other rule passes answers whose status the cell did not name.
 The worker of an answer is the one the gateway names in the answer's `x-smg-routed-worker-id` header.
+For a pair that is the decode worker: `worker`, `one_worker` and `in_turn` read the decode side alone, and `received` and `attempts` read both sides.
 An answer that names none, as a refusal the gateway gives itself, counts for no worker.
 A request that got no answer at all fails the cell.
 
