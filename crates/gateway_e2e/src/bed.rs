@@ -44,7 +44,7 @@ use self::{
     controller::Controller,
     gateway::Gateway,
     ports::Source,
-    topology::{Topology, WorkerPlace},
+    topology::{ControllerPlace, Topology, WorkerPlace},
 };
 pub use self::{gateway::Load, worker::Worker};
 pub(crate) use self::{
@@ -141,6 +141,8 @@ pub struct Bed {
     gateways: Vec<Gateway>,
     /// The leading controller replica, where the cell states one.
     controller: Option<Controller>,
+    /// That replica's ports, kept for its `restart`.
+    controller_place: Option<ControllerPlace>,
     /// The workers that have started, in the order they did.
     pub workers: Vec<Worker>,
     /// The workers that start later, each on the ports kept for it.
@@ -315,6 +317,7 @@ impl Bed {
         Self {
             gateways: Vec::new(),
             controller: None,
+            controller_place: None,
             workers: Vec::new(),
             later: Vec::new(),
             programs: Vec::new(),
