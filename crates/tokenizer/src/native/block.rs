@@ -35,11 +35,11 @@ pub(super) const BLOCK: usize = 64;
 pub(super) const MIN_BYTES: usize = 8 * BLOCK;
 
 /// The farthest the scanner walks before it tries the pass again where the pass found no ASCII
-/// stretch. The walk doubles from two blocks to this cap: a long part beyond ASCII pays one test
-/// of two blocks per walk, and the ASCII behind such a part waits for the pass no longer than the
-/// cap. The cap is chosen, not tuned. Counted on mixed text: a cap of 8 blocks runs 1.7 to 2.3 %
-/// fewer instructions at 32k to 500k tokens and within 0.4 % either way at 2k tokens; 512 blocks
-/// runs 2.3 to 3.6 % more at 32k to 500k tokens and the same at 2k. Time was measured at neither.
+/// stretch. The walk doubles from two blocks to this cap: a long part beyond ASCII pays one
+/// two-block test per walk, and the ASCII behind it waits for the pass no longer than the cap.
+/// The cap is chosen, not tuned. Counted on mixed text: a cap of 8 blocks runs 1.7 to 2.3 %
+/// fewer instructions at 32k to 500k tokens and within 0.4 % either way at 2k; 512 blocks runs
+/// 2.3 to 3.6 % more at 32k to 500k and the same at 2k. Time was measured at neither.
 pub(super) const MAX_WALK: usize = 64 * BLOCK;
 
 /// Moves the flag in byte `i` of a word to bit `56 + i` of the product, no
@@ -79,7 +79,6 @@ fn gather(flags: &[u8; BLOCK]) -> u64 {
     mask
 }
 
-/// The class masks of one block.
 #[derive(Clone, Copy)]
 struct Masks {
     letters: u64,
@@ -156,7 +155,7 @@ impl Edge {
     /// ends) and `self`, the block before, which this block replaces. `None` when a run of
     /// blanks behind a line break ends at a character beyond ASCII, which may be whitespace too:
     /// the scanner's to say. `clitic_end(pos)` is the end of the clitic at `pos`, if one begins
-    /// there. `rules` are the template's own beside these ([`Rules`]), with what they keep.
+    /// there; `rules` are the template's own beside these ([`Rules`]).
     #[inline(always)]
     #[expect(clippy::too_many_arguments)]
     fn starts<const CHAIN: bool, C: Fn(usize) -> Option<usize>, R: Rules>(
@@ -450,12 +449,11 @@ impl Rules for Cased {
 /// Cuts the ASCII stretch of `text` that begins at `from`, a piece's start, by the template with
 /// the digit bound `digit_cap`: calls `piece` with the start and the end of each piece, in
 /// order, and returns the start of the piece it leaves open, which is the caller's to cut by its
-/// own matcher (`from` itself when the pass cut nothing). A block is cut with the masks of the
-/// next one in hand, so the pass stops before the last whole block ahead of the text's end or of
-/// a byte beyond ASCII, and where [`Edge::starts`] declines; it takes no stretch under two
-/// blocks. `clitic_end(pos)` is the end of the clitic at `pos`, if one begins there. `rules` are
-/// the template's own beside those of [`Edge::starts`] ([`Rules`]): `()` for a template with
-/// none.
+/// own matcher (`from` when the pass cut nothing). A block is cut with the masks of the next in
+/// hand, so the pass stops before the last whole block ahead of the text's end or of a byte
+/// beyond ASCII, and where [`Edge::starts`] declines; it takes no stretch under two blocks.
+/// `clitic_end(pos)` is the end of the clitic at `pos`, if one begins there. `rules` are the
+/// template's own beside those of [`Edge::starts`] ([`Rules`]): `()` for none.
 /// Compiled into its caller: as a routine of its own it took `piece` by reference, and the
 /// encoder's probe then kept its captures in memory through the caller's walk between two
 /// stretches as well (counted: 1.4 instructions per token on a Cyrillic text, 2 to 4 on long
@@ -554,7 +552,6 @@ where
 /// family's template but for three rules ([`Cased`]): a capital behind a small letter starts a
 /// piece; a clitic belongs to the letter piece before it and is no piece of its own; and, where
 /// `take_slash` is set, the run behind punctuation takes the slash as well as the line breaks.
-/// `clitic_end(pos)` is the end of the clitic at `pos`, if one begins there.
 #[inline(always)]
 pub(super) fn cased_pieces<C, F>(
     text: &[u8],
@@ -594,10 +591,9 @@ pub(super) fn chain_pieces<F: FnMut(usize, usize)>(
 /// ([`has_stretch`]), on a text of up to [`PLACES`] such steps.
 pub(super) const SAMPLE: usize = 64 * BLOCK;
 
-/// The most places a text is asked at: a longer text is asked at this many, further apart. A
-/// place of a long text is memory the scan has not reached yet, a cache miss ahead of the scan
-/// each (measured on 4 MB with no stretch, asked every [`SAMPLE`] bytes: 1,024 places, 0.5 to
-/// 2.3 % of the encode's time).
+/// The most places a text is asked at: a longer text is asked at this many, further apart. Each
+/// place of a long text is a cache miss ahead of the scan (measured on 4 MB with no stretch,
+/// asked every [`SAMPLE`] bytes: 1,024 places, 0.5 to 2.3 % of the encode's time).
 pub(super) const PLACES: usize = 64;
 
 /// Whether one of the places `text` is asked at begins a stretch [`pieces`] cuts (two blocks of

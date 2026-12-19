@@ -195,7 +195,7 @@ async fn a_starved_pair_of_its_controller_takes_the_room_ahead_of_a_higher_band(
 
 /// [`banded_spec`] whose load limit sizes a request by its tokens (ten tokens a worker, in the
 /// place of one send), on eight tickets a queue. Its queue of the band -100 has `order` and a
-/// threshold of half a minute, so no ticket of a case is starved: the threshold stands under the
+/// threshold of half a minute: no ticket of a case is starved. The threshold stands under the
 /// minute that a ticket waits at the longest, as the validator asks.
 fn sized_spec(order: &str) -> PolicySpec {
     let words = serde_json::json!({

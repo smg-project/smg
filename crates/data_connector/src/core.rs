@@ -2,6 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     fmt::{Display, Formatter, Write},
     sync::Arc,
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -9,8 +10,7 @@ use chrono::{DateTime, SubsecRound, Utc};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value};
-
-use crate::common::describe_error;
+use tokio::sync::oneshot;
 
 /// Generate 50 hex characters from 25 cryptographically random bytes.
 fn random_hex_id() -> String {
@@ -711,9 +711,69 @@ impl Failure {
     }
 }
 
+/// Pool errors wrap driver errors that may show only `db error`. Include the server message
+/// from the source chain, skipping causes whose text already ends the message.
+pub(crate) fn describe_error(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let cause_text = cause.to_string();
+        if !text.ends_with(&cause_text) {
+            text.push_str(": ");
+            text.push_str(&cause_text);
+        }
+        source = cause.source();
+    }
+    text
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/core/failure_tests.rs"]
 mod failure_tests;
+
+/// An unreachable history store prevents startup. Postgres and Redis allow `op_timeout_secs`
+/// for a connection and round trip. Oracle uses the pool wait for its synchronous login.
+/// A refusal fails immediately. A missed deadline reports the bound.
+#[derive(Debug)]
+pub(crate) enum StoreContactError {
+    Failed(String),
+    NoAnswer,
+}
+
+/// Run synchronous login or bootstrap on a dedicated thread. Runtime shutdown waits for
+/// `spawn_blocking` tasks, so a stalled driver could otherwise prevent exit after timeout.
+/// `None` waits indefinitely. A timeout returns `NoAnswer` while the thread can continue
+/// until the driver returns or the process exits. `Failed` carries the cause. Keep thread
+/// errors generic because either startup step can fail.
+pub(crate) async fn contact_blocking<T: Send + 'static>(
+    bound: Option<Duration>,
+    connect: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, StoreContactError> {
+    let (tx, rx) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("history-store-start-up".to_string())
+        .spawn(move || {
+            // The receiver is gone when the bound fired first: nothing to do.
+            let _ = tx.send(connect());
+        })
+        .map_err(|e| {
+            StoreContactError::Failed(format!("the start-up thread could not start: {e}"))
+        })?;
+    let answer = match bound {
+        Some(bound) => match tokio::time::timeout(bound, rx).await {
+            Ok(answer) => answer,
+            Err(_elapsed) => return Err(StoreContactError::NoAnswer),
+        },
+        None => rx.await,
+    };
+    match answer {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(cause)) => Err(StoreContactError::Failed(cause)),
+        Err(_gone) => Err(StoreContactError::Failed(
+            "the start-up thread ended without an answer".to_string(),
+        )),
+    }
+}
 
 /// Keep the newest records up to this limit on bounded walks without an explicit depth.
 pub(crate) const CHAIN_DEPTH_LIMIT: usize = 100;
@@ -883,7 +943,7 @@ pub trait ResponseStorage: Send + Sync {
     async fn expire_response(
         &self,
         response_id: &ResponseId,
-        after: std::time::Duration,
+        after: Duration,
     ) -> ResponseResult<()> {
         let _ = (response_id, after);
         Ok(())

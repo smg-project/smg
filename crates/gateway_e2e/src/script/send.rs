@@ -21,7 +21,7 @@ use super::{
 };
 use crate::{
     bed::Bed,
-    cell::SendStep,
+    cell::{Role, SendStep},
     http,
     receipts::{Receipts, REQUEST_ID_HEADER},
 };
@@ -40,7 +40,6 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 /// worker counts a request when the request arrives.
 const COUNT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Mutable script state updated while running a `send` step.
 pub(super) struct State<'a, 'b> {
     pub(super) started: Instant,
     pub(super) open: &'b mut JoinSet<Result<()>>,
@@ -60,14 +59,13 @@ pub(super) async fn run<'a>(
     client: &Client,
     state: &mut State<'a, '_>,
 ) -> Result<()> {
-    // What the workers this send's requests go to have counted
-    // so far: the worker a send names, or all of them together.
-    // A read send to the gateway is held against no count, and
-    // reads none.
+    // The count so far of the workers this send reaches: the worker it names, or all together.
+    // A read send to the gateway is held against no count, and reads none.
     let to = send.to.as_deref();
+    let target = CountTarget::of(to, bed);
     let before = match (to, send.open && !send.held) {
-        (None, false) => 0,
-        _ => counted(bed, client, to).await?,
+        (None, false) => (0, 0),
+        _ => counted(bed, client, target).await?,
     };
     let sent = u64::from(send.count);
     if send.held {
@@ -106,18 +104,14 @@ pub(super) async fn run<'a>(
                 Ok(())
             });
         }
-        // The requests are on their way: each is counted when it
-        // arrives, and the step ends when all are. So nothing of
-        // this script is on its way behind a step: a worker's
-        // count that is read later holds every request sent
-        // before it, and one that rises over a later step rises
-        // by that step's own requests alone. Held requests reach
-        // a worker when the gateway lets them, so the cell reads
-        // no worker's count behind them; the `until` behind their
-        // step waits for the count of held requests to rise by
-        // their number.
+        // Each request is counted when it arrives, and the step ends when all are: so nothing of
+        // this script is on its way behind a step. A worker's count read later holds every
+        // request sent before it, and one that rises over a later step rises by that step's own
+        // requests alone. Held requests reach a worker when the gateway lets them, so the cell
+        // reads no worker's count behind them; the `until` behind their step waits for the
+        // count of held requests to rise by their number.
         if !send.held {
-            until_counted(bed, client, state.open, to, before + sent, sent).await?;
+            until_counted(bed, client, state.open, target, before, sent).await?;
         }
     } else {
         let mut answers = if send.at_once.together() {
@@ -138,64 +132,106 @@ pub(super) async fn run<'a>(
         state.seen.answers.insert(send.name.clone(), answers);
     }
     if let Some(worker) = to {
-        // The script's own share of that worker's count: what
-        // the count rose by over the step. Every answer of a
-        // read send is in, so the worker has counted what it
-        // counts of the requests. One it refused ahead of its
-        // generation route, as a body over its size limit, is
-        // none of them, and its answer is still read against
-        // the cell.
-        let now = counted(bed, client, to).await?;
-        let rise = own_rise(worker, before, now, sent)?;
+        // The script's own share of that worker's count: its rise over the step. Every answer of
+        // a read send is in, so the worker has counted what it counts of the requests. One it
+        // refused ahead of its generation route, as a body over its size limit, is none of
+        // them, and its answer is still read against the cell.
+        let now = counted(bed, client, target).await?;
+        let rise = own_rise(worker, before.0, now.0, sent)?;
         *state.own.entry(worker).or_default() += rise;
     }
     Ok(())
 }
 
-/// What the workers have counted: the worker `to` names, or all of them
-/// together.
-async fn counted(bed: &Bed, client: &Client, to: Option<&str>) -> Result<u64> {
-    let mut all = 0;
-    for worker in &bed.workers {
-        if to.is_none_or(|name| name == worker.name) {
-            all += bed.received(client, worker).await?;
-        }
-    }
-    Ok(all)
+#[derive(Clone, Copy)]
+enum CountTarget<'a> {
+    Worker(&'a str),
+    SingleFleet,
+    PairFleet,
 }
 
-/// Waits until the workers have counted the open requests of a step: the
-/// worker the send names, or, for a send to the gateway, the workers
-/// together. A worker counts a generation request when it arrives, and a
-/// request on another route never. An open request that has failed fails
-/// the step at once: one that was refused reaches no worker. A request that
-/// the gateway holds back reaches none either, and fails the step when the
-/// time is up.
+impl<'a> CountTarget<'a> {
+    fn of(to: Option<&'a str>, bed: &Bed) -> Self {
+        match to {
+            Some(worker) => Self::Worker(worker),
+            None if bed
+                .workers
+                .iter()
+                .any(|worker| worker.role() != Role::Single) =>
+            {
+                Self::PairFleet
+            }
+            None => Self::SingleFleet,
+        }
+    }
+
+    fn reached(self, before: (u64, u64), now: (u64, u64), sent: u64) -> bool {
+        match self {
+            Self::Worker(_) | Self::SingleFleet => now.0 >= before.0 + sent,
+            Self::PairFleet => now.0 >= before.0 + sent && now.1 >= before.1 + sent,
+        }
+    }
+
+    fn describe(self) -> String {
+        match self {
+            Self::Worker(name) => format!("`{name}`"),
+            Self::SingleFleet => "the workers".to_string(),
+            Self::PairFleet => "the prefill and decode workers".to_string(),
+        }
+    }
+}
+
+/// What the workers have counted: the worker `target` names, every worker
+/// together on a single bed, or the prefill and decode totals apart on a
+/// disaggregated bed.
+async fn counted(bed: &Bed, client: &Client, target: CountTarget<'_>) -> Result<(u64, u64)> {
+    let mut primary = 0;
+    let mut secondary = 0;
+    for worker in &bed.workers {
+        match target {
+            CountTarget::Worker(name) if name == worker.name => {
+                primary += bed.received(client, worker).await?;
+            }
+            CountTarget::SingleFleet => {
+                primary += bed.received(client, worker).await?;
+            }
+            CountTarget::PairFleet => match worker.role() {
+                Role::Prefill => primary += bed.received(client, worker).await?,
+                Role::Decode => secondary += bed.received(client, worker).await?,
+                Role::Single | Role::Encode => {}
+            },
+            CountTarget::Worker(_) => {}
+        }
+    }
+    Ok((primary, secondary))
+}
+
+/// Waits until the workers have counted the open requests of a step: the worker the send names,
+/// all workers on a regular bed, or both sides on a disaggregated bed. A worker counts a
+/// generation request when it arrives, and a request on another route never. An open request
+/// that has failed fails the step at once: one that was refused reaches no worker. A request
+/// that the gateway holds back reaches none either, and fails the step when the time is up.
 ///
-/// For a send to the gateway the sum counts on each request reaching one
-/// worker, once. A request that the gateway tried again at a second worker
-/// would be counted twice, and the wait could end with another request of
-/// the step still on its way: so the bed holds the gateway of a cell with
-/// such a send to one attempt a request. A request to a pair would be
-/// counted twice as well, and no cell has a pair yet.
+/// For a send to the gateway the count assumes each request reaches one worker per side, once:
+/// so the bed holds the gateway of a cell with such a send to one attempt a request.
 async fn until_counted(
     bed: &mut Bed,
     client: &Client,
     open: &mut JoinSet<Result<()>>,
-    to: Option<&str>,
-    at_least: u64,
+    target: CountTarget<'_>,
+    before: (u64, u64),
     sent: u64,
 ) -> Result<()> {
     let deadline = Instant::now() + COUNT_TIMEOUT;
     let arrived = async {
         loop {
             // A failure read with the count fails the step, though the count was reached.
-            let count = beside_open(open, counted(bed, client, to)).await??;
+            let count = beside_open(open, counted(bed, client, target)).await??;
             while let Some(ended) = open.try_join_next() {
                 ended??;
             }
             // A count read after the step's time does not end the wait.
-            if count >= at_least && Instant::now() < deadline {
+            if target.reached(before, count, sent) && Instant::now() < deadline {
                 return Ok::<(), anyhow::Error>(());
             }
             bed.all_alive()?;
@@ -208,7 +244,7 @@ async fn until_counted(
             "within {} s {} did not count the {sent} open requests of the step: a worker counts \
              generation requests alone, and one that the gateway holds back reaches none",
             COUNT_TIMEOUT.as_secs(),
-            to.map_or_else(|| "the workers".to_string(), |name| format!("`{name}`"))
+            target.describe()
         ),
     }
 }
@@ -356,7 +392,6 @@ fn chat(prompt_tokens: Option<u32>) -> Value {
     })
 }
 
-/// A body with the placeholders of its texts filled.
 #[cfg(test)]
 fn filled(body: &Value, number: u32, bed: &Bed) -> Value {
     filled_with(body, number, &|text, n| fill(text, Some(n), bed))
@@ -377,8 +412,7 @@ fn filled_with(body: &Value, number: u32, fill: &dyn Fn(&str, u32) -> String) ->
     }
 }
 
-/// Sends the requests one after another, each when the one before it was
-/// answered.
+/// Sends the requests one after another, each when the one before it was answered.
 async fn in_turn(requests: Vec<(String, RequestBuilder)>, started: Instant) -> Vec<Answer> {
     let mut answers = Vec::with_capacity(requests.len());
     for (id, request) in requests {

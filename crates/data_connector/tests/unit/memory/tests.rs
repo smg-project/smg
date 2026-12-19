@@ -2171,10 +2171,10 @@ async fn an_item_read_copies_its_items_behind_the_lock() {
     );
 }
 
-/// A create copies the item it answers behind the lock, for a new id and for
-/// an id the store already holds.
+/// A create copies the item it answers and drops the item it built behind the
+/// lock, for a new id and for an id the store already holds.
 #[tokio::test]
-async fn a_create_copies_its_answer_behind_the_lock() {
+async fn a_create_copies_and_drops_its_items_behind_the_lock() {
     let store = MemoryConversationItemStorage::new();
     let new_item = |text: &str| NewConversationItem {
         id: Some(ConversationItemId::from("msg_copy_behind_the_lock")),
@@ -2189,6 +2189,7 @@ async fn a_create_copies_its_answer_behind_the_lock() {
     // store answers the item it holds, so both passes read the first content.
     for (held, text) in [(false, "first"), (true, "second")] {
         LOCK_FREE_AT_COPY.with(|free| free.set(None));
+        BUILT_ITEM_OUTLIVES_LOCK.with(|alive| alive.set(None));
         let created = store.create_item(new_item(text)).await.unwrap();
         assert_eq!(
             created.content,
@@ -2199,6 +2200,11 @@ async fn a_create_copies_its_answer_behind_the_lock() {
             LOCK_FREE_AT_COPY.with(std::cell::Cell::get),
             Some(true),
             "the write lock is free while the answer is copied (held: {held})"
+        );
+        assert_eq!(
+            BUILT_ITEM_OUTLIVES_LOCK.with(std::cell::Cell::get),
+            Some(true),
+            "the item the create built outlives the write lock (held: {held})"
         );
     }
     assert_eq!(

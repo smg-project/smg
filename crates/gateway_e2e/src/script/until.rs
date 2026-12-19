@@ -1,5 +1,5 @@
 //! The `until` step: a wait until the gateway reads a worker's load report,
-//! or until a series of its metrics page holds a value.
+//! until a series of its metrics page holds a value, or until it answers ready.
 
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,7 @@ use super::{beside_open, fill, held_so_far, page_beside, EVER_HELD, POLL};
 use crate::{
     bed::{Bed, Load},
     cell::{Condition, LoadRead, ReportRead, Until},
+    http,
     metrics::{self, Metric},
 };
 
@@ -34,6 +35,7 @@ pub(super) async fn run(
             let rise = held.take();
             until_metric(want, until.within_ms, rise, bed, client, open).await
         }
+        Condition::Ready(of) => until_ready(of, until.within_ms, bed, client, open).await,
         Condition::ReportRead(ReportRead::Every) => {
             bail!("`report_read: every` is not supported yet")
         }
@@ -169,6 +171,53 @@ async fn until_metric(
             "within {within_ms} ms {}",
             last.unwrap_or_else(|| "the series did not hold".to_string())
         ),
+    }
+}
+
+/// Waits until the gateway `of`, or each gateway under `each`, answers its
+/// readiness route with a success: under `each`, every one in the same round of
+/// reads, since a gateway that was ready can cease to be. An open request that
+/// has failed fails the step at once.
+async fn until_ready(
+    of: &str,
+    within_ms: u64,
+    bed: &mut Bed,
+    client: &Client,
+    open: &mut JoinSet<Result<()>>,
+) -> Result<()> {
+    let gateways = match of {
+        metrics::EACH_GATEWAY => bed.gateway_names(),
+        name => vec![name.to_string()],
+    };
+    // The gateway asked last, and the last answer that was not ready with its gateway.
+    let (mut asked, mut last) = (of, None);
+    let reads = async {
+        loop {
+            for name in &gateways {
+                asked = name;
+                let readiness = format!("{}/readiness", bed.gateway(Some(name))?);
+                match beside_open(open, http::get_text(client, &readiness)).await? {
+                    // A ready answer takes back what the same gateway answered before.
+                    Ok(_) => last = last.take().filter(|(unready, _)| *unready != name),
+                    Err(error) => {
+                        last = Some((name, format!("{error:#}")));
+                        break;
+                    }
+                }
+            }
+            if last.is_none() {
+                return Ok::<(), anyhow::Error>(());
+            }
+            bed.all_alive()?;
+            beside_open(open, sleep(POLL)).await?;
+        }
+    };
+    match timeout(Duration::from_millis(within_ms), reads).await {
+        Ok(read) => read,
+        Err(_) => match last {
+            Some((name, error)) => bail!("within {within_ms} ms `{name}` was not ready: {error}"),
+            None => bail!("within {within_ms} ms `{asked}` did not answer its readiness route"),
+        },
     }
 }
 

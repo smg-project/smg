@@ -1,7 +1,7 @@
 use super::*;
 
 /// An answer with a status, the worker that served it and how long it took.
-pub(crate) fn answer(status: u16, worker: Option<&str>, took_ms: u64) -> Answer {
+fn answer(status: u16, worker: Option<&str>, took_ms: u64) -> Answer {
     Answer {
         status,
         worker: worker.map(str::to_string),
@@ -49,10 +49,18 @@ fn beside_status(rule: &str) -> Vec<String> {
 /// The findings of what a run saw against the entries of a cell file's
 /// `expect` block.
 fn findings_of(seen: &Seen, expect: &str) -> Vec<String> {
-    let expected: Vec<Entry> =
-        serde_yaml::from_str(expect).unwrap_or_else(|error| panic!("{error:#}"));
+    findings_among("[{ name: idle }]", seen, expect)
+}
+
+/// The findings of what a run saw, in a cell of `workers`, against the
+/// entries of the cell file's `expect` block.
+fn findings_among(workers: &str, seen: &Seen, expect: &str) -> Vec<String> {
+    let cell: Cell = serde_yaml::from_str(&format!(
+        "shows: A cell.\nworkers: {workers}\nscript: []\nexpect:\n{expect}"
+    ))
+    .unwrap_or_else(|error| panic!("{error:#}"));
     let fill = |text: &str| text.replace("${idle}", "http://w1");
-    check(&expected, seen, &fill)
+    check(&cell, seen, &fill)
 }
 
 /// What a run saw of one send, `burst`, and nothing else.
@@ -389,6 +397,185 @@ fn answers_out_of_turn_must_name_workers_and_break_the_round() {
     assert_eq!(
         served(&[a, None, a]),
         vec!["`burst`: answer 2 names no worker, so the turn order cannot be read"]
+    );
+}
+
+/// Two prefill and two decode workers.
+const PAIR: &str = "[{ name: p1, role: prefill }, { name: p2, role: prefill }, \
+                    { name: d1, role: decode }, { name: d2, role: decode }]";
+
+/// What a run saw of `burst` on a pair: for each request the prefill workers
+/// that received it and the decode worker that received and answered it.
+fn seen_of_pair(served: &[(&[&str], &str)]) -> Seen {
+    use crate::receipts::{Receipt, Receipts};
+
+    let mut receipts = Receipts::default();
+    let mut records = Vec::new();
+    let mut burst = Vec::new();
+    let mut arrived = 0;
+    for (number, (prefill, decode)) in (0..).zip(served) {
+        let id = receipts.issue("burst", number, None, false, None, None);
+        for worker in prefill.iter().chain([decode]) {
+            arrived += 1;
+            records.push(Receipt {
+                worker: (*worker).to_string(),
+                role: None,
+                seq: arrived,
+                arrived_unix_ns: arrived,
+                request_id: String::new(),
+                x_request_id: Some(id.clone()),
+            });
+        }
+        burst.push(Answer {
+            id,
+            ..answer(200, Some(*decode), 2)
+        });
+    }
+    receipts.ingest(records);
+    Seen {
+        receipts,
+        ..seen_of(burst)
+    }
+}
+
+#[test]
+fn a_pairs_prefill_workers_are_held_to_their_turns_by_each_requests_receipts() {
+    let found = |workers: &str, served: &[(&[&str], &str)]| {
+        findings_among(
+            workers,
+            &seen_of_pair(served),
+            "  - answers: { of: burst, status: 200, in_turn: true }",
+        )
+    };
+    let (p1, p2): (&[&str], &[&str]) = (&["p1"], &["p2"]);
+    let broken = |answer: usize, received: &str| {
+        vec![format!(
+            "`burst`: the prefill workers did not serve in turn from answer {answer} \
+             (request `e2e-{answer}-burst`, prefill receipts of [{received}])"
+        )]
+    };
+    let both = [(p2, "d1"), (p1, "d2"), (p2, "d1"), (p1, "d2")];
+    assert_eq!(found(PAIR, &both), Vec::<String>::new());
+    // The decode workers serve in turn, and each worker of both sides serves twice.
+    let pairs = [(p1, "d1"), (p1, "d2"), (p2, "d1"), (p2, "d2")];
+    assert_eq!(found(PAIR, &pairs), broken(2, "\"p1\""));
+    let mirrored = [(p1, "d1"), (p2, "d2"), (p2, "d1"), (p1, "d2")];
+    assert_eq!(found(PAIR, &mirrored), broken(3, "\"p2\""));
+    // A request with no prefill receipt, or two, even two of one worker, has no turn.
+    let lost = [(p1, "d1"), (&[][..], "d2"), (p1, "d1")];
+    assert_eq!(found(PAIR, &lost), broken(2, ""));
+    let twice = [(p1, "d1"), (&["p2", "p1"][..], "d2")];
+    assert_eq!(found(PAIR, &twice), broken(2, "\"p2\", \"p1\""));
+    let again = [(p1, "d1"), (&["p1", "p1"][..], "d2")];
+    assert_eq!(found(PAIR, &again), broken(2, "\"p1\", \"p1\""));
+    // One prefill worker that serves every request serves rounds of one.
+    let alone = [(p1, "d1"), (p1, "d2"), (p1, "d1"), (p1, "d2")];
+    assert_eq!(found(PAIR, &alone), Vec::<String>::new());
+    // Each side is read alone: the decode workers out of turn are the answers' finding.
+    let decode = [(p1, "d1"), (p2, "d1"), (p1, "d2"), (p2, "d2")];
+    assert_eq!(
+        found(PAIR, &decode),
+        ["`burst`: the workers did not serve in turn from answer 2"]
+    );
+    // In a cell with no prefill worker the receipts are not read.
+    let single = "[{ name: p1 }, { name: p2 }, { name: d1 }, { name: d2 }]";
+    assert_eq!(found(single, &pairs), Vec::<String>::new());
+}
+
+#[test]
+fn a_pairs_prefill_turns_are_not_read_from_an_ambiguous_request_id() {
+    use crate::receipts::{Receipt, Receipts};
+
+    // Each request's send and ID, and each receipt's worker, header ID and gRPC wire ID.
+    let found = |sent: &[(&str, &str)], received: &[(&str, Option<&str>, &str)]| {
+        let mut receipts = Receipts::default();
+        for (number, (send, id)) in (0..).zip(sent) {
+            receipts.issue(send, number, None, false, Some(id), None);
+        }
+        let records = (1..)
+            .zip(received)
+            .map(|(arrived, (worker, header, wire))| Receipt {
+                worker: (*worker).to_string(),
+                role: None,
+                seq: arrived,
+                arrived_unix_ns: arrived,
+                request_id: (*wire).to_string(),
+                x_request_id: header.map(str::to_string),
+            });
+        receipts.ingest(records);
+        let burst = sent
+            .iter()
+            .filter(|(send, _)| *send == "burst")
+            .map(|(_, id)| Answer {
+                id: (*id).to_string(),
+                ..answer(200, Some("d1"), 2)
+            })
+            .collect();
+        findings_among(
+            PAIR,
+            &Seen {
+                receipts,
+                ..seen_of(burst)
+            },
+            "  - answers: { of: burst, status: 200, in_turn: true }",
+        )
+    };
+    let unread = |id: &str, why: &str| {
+        vec![format!(
+            "`burst`: answer 1 has an ambiguous request id, so `in_turn` cannot tell its prefill \
+             receipts apart (id `{id}`: {why})"
+        )]
+    };
+    // A gRPC request of two prompts: the receipt of its first prompt matches the other
+    // request too and is set aside, which leaves it the one receipt of its second prompt.
+    let first = "job-p0-01945a2b-1234-7def-89ab-cdef01234567";
+    let second = "job-p1-01945a2b-1234-7def-89ab-cdef01234567";
+    assert_eq!(
+        found(
+            &[("burst", "job"), ("other", "job-p0")],
+            &[("p1", None, first), ("p2", None, second)]
+        ),
+        unread(
+            "job",
+            &format!("receipt `{first}` matches multiple requests (job, job-p0)")
+        )
+    );
+    // Two requests of one ID, whose prefill workers p1 and p2 served in turn.
+    let same = Some("same");
+    assert_eq!(
+        found(
+            &[("burst", "same"), ("burst", "same")],
+            &[
+                ("p1", same, ""),
+                ("d1", same, ""),
+                ("p2", same, ""),
+                ("d1", same, "")
+            ]
+        ),
+        unread(
+            "same",
+            "request id `same` is shared by 2 requests (same, same)"
+        )
+    );
+}
+
+#[test]
+fn in_turn_false_reads_a_pairs_decode_workers_alone() {
+    let found = |served: &[(&[&str], &str)]| {
+        findings_among(
+            PAIR,
+            &seen_of_pair(served),
+            "  - answers: { of: burst, status: 200, in_turn: false }",
+        )
+    };
+    let (p1, p2): (&[&str], &[&str]) = (&["p1"], &["p2"]);
+    assert_eq!(
+        found(&[(p1, "d1"), (p1, "d2"), (p2, "d1"), (p2, "d2")]),
+        ["`burst`: the workers served in turn, where the cell expects the turns broken"]
+    );
+    assert_eq!(
+        found(&[(p1, "d1"), (p2, "d1"), (p1, "d2"), (p2, "d2")]),
+        Vec::<String>::new()
     );
 }
 

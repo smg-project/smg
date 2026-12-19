@@ -64,12 +64,10 @@ pub(super) fn recorded_model() -> Option<super::RecordedModel> {
     })
 }
 
-/// The one identity of a media batch: the feature hash it states, else a
-/// fold of its pixel tensor, as the gateway's request states none. It keys
-/// all the spans of the batch, as this wire's engine pads a request's images
-/// as one item, and it joins the key of a recorded line ([`asked`]). The
-/// tensor is tens of megabytes an image, so the fold takes eight bytes a
-/// step.
+/// The one identity of a media batch: the feature hash it states, else a fold of its pixel tensor,
+/// as the gateway's request states none. It keys all the spans of the batch (this wire's engine
+/// pads a request's images as one item) and joins the key of a recorded line ([`asked`]). The
+/// tensor is tens of megabytes an image, so the fold takes eight bytes a step.
 fn batch_identity(batch: &sg::MultimodalInputs) -> u64 {
     batch.feature_hash.unwrap_or_else(|| {
         let pixels = batch.pixel_values.as_ref();
@@ -83,19 +81,16 @@ fn batch_identity(batch: &sg::MultimodalInputs) -> u64 {
     })
 }
 
-/// What a `Generate` request asks beyond its prompt, under the names every
-/// wire's recorded lines use (`recorded.asked`): the recorder writes it and a
-/// replay keys on it ([`script::ask_fold`]). A media batch reads as the
-/// feature hash it states, else as the fold of its pixel values
-/// ([`batch_identity`]), and each
-/// reference in it as the fold of its modality and URL, in the batch's order
-/// ([`media_id`]): a reference can carry a credential, and a record file
-/// keeps what this returns. This wire carries no seed. The reasoning switch
-/// (`require_reasoning`), by which the engine counts reasoning tokens and
-/// holds a grammar back until the reasoning ends, is part of it only where
-/// the request sets it beside a constraint, as the vLLM wire keys a
-/// constraint started at the first token: a replay serves no reasoning
-/// count, so a request with no constraint keeps its key either way.
+/// What a `Generate` request asks beyond its prompt, under the names every wire's recorded lines
+/// use (`recorded.asked`): the recorder writes it and a replay keys on it ([`script::ask_fold`]). A
+/// media batch reads as the feature hash it states, else as the fold of its pixel values
+/// ([`batch_identity`]); each reference in it reads as the fold of its modality and URL, in the
+/// batch's order ([`media_id`]), as a reference can carry a credential and a record file keeps what
+/// this returns. This wire carries no seed. The reasoning switch (`require_reasoning`), by which
+/// the engine counts reasoning tokens and holds a grammar back until the reasoning ends, is part of
+/// it only where the request sets it beside a constraint, as the vLLM wire keys a constraint
+/// started at the first token: a replay serves no reasoning count, so a request with no constraint
+/// keeps its key either way.
 pub(super) fn asked(request: &sg::GenerateRequest) -> serde_json::Value {
     use sg::sampling_params::Constraint;
     let media: Vec<String> = request
@@ -180,20 +175,15 @@ pub(super) type Server = SglangSchedulerServer<MockScheduler>;
 pub(super) type EncoderServer = SglangEncoderServer<MockScheduler>;
 type GenStream = Pin<Box<dyn Stream<Item = Result<sg::GenerateResponse, Status>> + Send>>;
 
-/// Hold a request that asks hidden states to the cap this worker's server
-/// args state, as the engine holds it to the cap of its own launch. The
-/// entries are the engine's, a string `return_hidden_states_mode` and the
-/// earlier flag `enable_return_hidden_states`, in the engine's order:
-/// `last` refuses the ask, `full` or a true flag passes it, and any other
-/// stated value refuses it, each with the engine's text behind the
-/// mock's prefix. The flag is read in both forms a worker states it in: a
-/// boolean, and a string (every launch entry of this worker is a string),
-/// which is true as `true` or `1` in any case and false as any other
-/// string. An entry of another kind is read as not stated. A worker whose
-/// server args state neither entry passes the ask, as an engine without the
-/// cap does. The mock reads the server args it reports, at each request
-/// that asks hidden states, and reads no recorded server info. No answer of
-/// the mock carries hidden states.
+/// Hold a request that asks hidden states to the cap this worker's server args state, as the engine
+/// holds it to the cap of its own launch. The entries are the engine's, a string
+/// `return_hidden_states_mode` and the earlier flag `enable_return_hidden_states`, in the engine's
+/// order: `last` refuses the ask, `full` or a true flag passes it, any other stated value refuses
+/// it, each with the engine's text behind the mock's prefix. The flag is read as a boolean or as a
+/// string (every launch entry of this worker is a string), true as `true` or `1` in any case and
+/// false as any other string; an entry of another kind is read as not stated, and a worker stating
+/// neither entry passes the ask, as an engine without the cap does. The mock reads the reported
+/// server args at each request that asks hidden states, and no recorded server info.
 fn hidden_states(args: Option<&prost_types::Struct>) -> Result<(), Status> {
     use prost_types::value::Kind;
 
@@ -229,22 +219,17 @@ fn hidden_states(args: Option<&prost_types::Struct>) -> Result<(), Status> {
     }
 }
 
-/// A request's media batches (`mm_inputs` and `extra_mm_inputs`, one per
-/// modality) against the shape the engine's adapter requires before it
-/// places their embeddings; the gateway builds them, so a wrong batch is a
-/// gateway regression the canned answer would otherwise hide. The reference
-/// form (media URLs without a pixel tensor: what the gateway hands a worker
-/// that processes media itself, resolved by the worker's processor or an
-/// encoder) is the primary batch's alone and travels with no extra batch; it
-/// is accepted as it stands, as the mock has neither. Each tensor batch: one
-/// modality, image or video (an empty list is an image batch), placed once
-/// across the request, a video's placeholder token id, its pixel tensor read
-/// as the wire reads it (or a feature hash standing in for a validated
-/// identity) and its model-specific tensors read the same way, placeholder
-/// spans inside the prompt and disjoint across the request's batches, and,
-/// when the batch names its placeholder token id, that the prompt's tokens
-/// of that id are exactly the spans'. A batch without spans is left to the
-/// engine, which finds the placeholder tokens itself.
+/// A request's media batches (`mm_inputs` and `extra_mm_inputs`, one per modality) against the
+/// shape the engine's adapter requires before it places their embeddings; a wrong batch is a
+/// gateway regression the canned answer would otherwise hide. The reference form (media URLs
+/// without a pixel tensor, resolved by the worker's processor or an encoder) is the primary batch's
+/// alone, travels with no extra batch and is accepted as it stands, as the mock has neither. Each
+/// tensor batch: one modality, image or video (an empty list is an image batch), placed once across
+/// the request, a video's placeholder token id, its pixel tensor read as the wire reads it (or a
+/// feature hash standing in for a validated identity), its model-specific tensors read the same
+/// way, placeholder spans inside the prompt and disjoint across the request's batches, and, when
+/// the batch names its placeholder token id, the prompt's tokens of that id are exactly the spans'.
+/// A batch without spans is left to the engine, which finds the placeholder tokens itself.
 fn check_mm_inputs(req: &sg::GenerateRequest) -> Result<(), Status> {
     let Some(primary) = req.mm_inputs.as_deref() else {
         if req.extra_mm_inputs.is_empty() {
@@ -380,29 +365,25 @@ impl SglangScheduler for MockScheduler {
         }
         let traceparent = super::trace_context(request.metadata());
         let req = request.into_inner();
-        // The control is read ahead of the media batches, as the engine
-        // reads it: a request both refuse draws the refusal of its control.
+        // The control is read ahead of the media batches, as in the engine.
         let prepared = prepared(self.cfg.role, &req)?;
-        // The adapter is held ahead of the media batches too, as the engine
-        // resolves it ahead of its submit.
+        // The adapter is held ahead of the media batches too: the engine resolves it ahead of its
+        // submit.
         if !req.lora_id.is_empty() {
             adapter(self.server_args().as_ref(), &req.lora_id)?;
         }
-        // A cap on hidden states is held ahead of the media batches too, as
-        // the engine holds its own ahead of its submit.
+        // A cap on hidden states is held ahead of the media batches too, as the engine does.
         if req.return_hidden_states {
             hidden_states(self.server_args().as_ref())?;
         }
         check_mm_inputs(&req)?;
         let asked = script::recorded().then(|| asked(&req));
-        // One identity keys all the spans of a batch ([`batch_identity`]).
-        // Where the request states no hash it is a fold of the pixel tensor,
-        // which waits until the cache reads the spans: a prefill-role
-        // request, a request a hand-written script answers and the canned
-        // engine never pay for it, but a gRPC prefill worker under
-        // `--prefill-engine true` does. A worker that holds recorded lines
-        // pays it once a request, above, for the key of the line; the
-        // recorder pays it once as a call ends.
+        // One identity keys all the spans of a batch ([`batch_identity`]). Without a stated hash it
+        // is a fold of the pixel tensor, which waits until the cache reads the spans: a
+        // prefill-role request, a request a hand-written script answers and the canned engine never
+        // pay for it, but a gRPC prefill worker under `--prefill-engine true` does. A worker that
+        // holds recorded lines pays it once a request, above, for the key of the line; the recorder
+        // pays it once as a call ends.
         let (batch, extra) = (req.mm_inputs, req.extra_mm_inputs);
         let media = move || -> Vec<MediaSpan> {
             let batches = batch.as_deref().into_iter().chain(&extra);
@@ -699,20 +680,15 @@ impl SglangScheduler for MockScheduler {
     }
 }
 
-/// Hold a request's adapter selector to the adapters this worker's server
-/// args state, as the engine holds it to the ones its own server args
-/// preload. The entries are the engine's: where the server args this worker
-/// reports hold a boolean `enable_lora` (the admin API's info patch states
-/// one), `false` refuses every selector and `true` passes the `lora_name`
-/// or the `lora_id` of an entry of `lora_paths` and refuses every other,
-/// with the engine's text behind the mock's prefix. A worker whose server
-/// args hold no such boolean
-/// serves every selector, where an engine with no adapters refuses them
-/// all. The engine reads its entries once, at its start, and refuses a
-/// start whose table it cannot read; the mock reads them at each request
-/// that names a selector, reads no recorded server info, and an entry of
-/// another kind names no adapter. No answer of the mock differs by its
-/// adapter.
+/// Hold a request's adapter selector to the adapters this worker's server args state, as the engine
+/// holds it to the ones its own server args preload. Where the reported server args hold a boolean
+/// `enable_lora` (the admin API's info patch states one), `false` refuses every selector and `true`
+/// passes the `lora_name` or `lora_id` of an entry of `lora_paths` and refuses every other, with
+/// the engine's text behind the mock's prefix. A worker whose server args hold no such boolean
+/// serves every selector, where an engine with no adapters refuses them all. The engine reads its
+/// entries once, at its start, and refuses a start whose table it cannot read; the mock reads them
+/// at each request that names a selector and no recorded server info, and an entry of another kind
+/// names no adapter.
 fn adapter(args: Option<&prost_types::Struct>, selector: &str) -> Result<(), Status> {
     use prost_types::value::Kind;
 
@@ -756,37 +732,28 @@ enum Prepared {
     Import(Vec<u32>),
 }
 
-/// Read a request's prepared control as `role` takes it, refusing what the
-/// engine refuses of a gateway that slipped. A worker with no role takes no
-/// prepared input, and a request of the road is one the client crate's
-/// `validate_prepared_request` passes, as the engine holds it: its sampling
-/// parameters with at most one sequence asked, and no raw media (its encode
-/// worker took the references), input embeddings, media identity, LoRA name
-/// or hidden states asked. A prefill worker's request is the one
-/// its control's binding names as the prefill side, carries no layout, and
-/// names the encoder's endpoint where its control counts media; it exports
-/// a layout that carries the binding and its own prompt ids. A decode
-/// worker's request comes with its input ids cleared and the layout its
-/// prefill side exported: one with no layout, or with a layout that names
-/// another decode request or carries another version or binding than its
-/// control, is refused. A worker with a role refuses a layout that comes
-/// with no control, and reads a control in its engine's order: a control or
-/// a layout above the byte bound of the client crate's `Limits` is refused
-/// first, then a binding that is missing or not whole (the client crate's
-/// `validate_binding`), then another version than the wire's, then a request
-/// the road does not carry, then a timeout of zero; a prefill worker then
-/// holds the control's encode plan to the client crate's
-/// `validate_encode_plan`, as the engine does.
-/// Ahead of that rule it refuses a control that counts media and names no
-/// single endpoint, also where the control lists its encoders: the engine
-/// reads the single endpoint only where no list stands, so the mock refuses
-/// that one split plan the engine serves.
-/// The engine also holds the binding's contract names, the timeout's upper
-/// bound and a bound on the media items to its own configuration: the mock
-/// has none and reads none of them. A worker with no role reads no layout.
-/// `Generate` reads all of this ahead of the request's media batches
-/// (`check_mm_inputs`), as the engine does: a request both refuse draws the
-/// refusal of its control.
+/// Read a request's prepared control as `role` takes it, refusing what the engine refuses of a
+/// gateway that slipped. A worker with no role takes no prepared input and reads no layout. A
+/// request of the road is one the client crate's `validate_prepared_request` passes, as the engine
+/// holds it: its sampling parameters with at most one sequence asked, and no raw media (its encode
+/// worker took the references), input embeddings, media identity, LoRA name or hidden states asked.
+/// A prefill worker's request is the one its control's binding names as the prefill side, carries
+/// no layout, and names the encoder's endpoint where its control counts media; it exports a layout
+/// that carries the binding and its own prompt ids. A decode worker's request comes with its input
+/// ids cleared and the layout its prefill side exported: one with no layout, or with a layout that
+/// names another decode request or carries another version or binding than its control, is refused.
+/// A worker with a role refuses a layout that comes with no control, and reads a control in its
+/// engine's order: a control or a layout above the byte bound of the client crate's `Limits` is
+/// refused first, then a binding that is missing or not whole (the client crate's
+/// `validate_binding`), then another version than the wire's, then a request the road does not
+/// carry, then a timeout of zero; a prefill worker then holds the control's encode plan to the
+/// client crate's `validate_encode_plan`. Ahead of that rule it refuses a control that counts media
+/// and names no single endpoint, also where the control lists its encoders: the engine reads the
+/// single endpoint only where no list stands, so the mock refuses that one split plan the engine
+/// serves. The engine also holds the binding's contract names, the timeout's upper bound and a
+/// bound on the media items to its own configuration: the mock has none and reads none of them.
+/// `Generate` reads all of this ahead of the request's media batches (`check_mm_inputs`), as the
+/// engine does: a request both refuse draws the refusal of its control.
 fn prepared(role: Option<Role>, req: &sg::GenerateRequest) -> Result<Prepared, Status> {
     if req.prepared_control.is_empty() {
         if role.is_some() && !req.prepared_input.is_empty() {
@@ -930,13 +897,11 @@ fn prepared(role: Option<Role>, req: &sg::GenerateRequest) -> Result<Prepared, S
     }
 }
 
-/// The prompt ids a recorded `Generate` request is filed under: the ones a
-/// replaying worker looks it up under. A decode request of the
-/// prepared-input path comes with its input ids cleared and its prompt in
-/// the layout its prefill side exported: where the request has its
-/// control and a layout bound to it, as a decode worker reads them
-/// ([`prepared`]), they are the ids of that layout. Every other request
-/// holds its own: one with no control (no worker reads a layout beside
+/// The prompt ids a recorded `Generate` request is filed under: the ones a replaying worker looks
+/// it up under. A decode request of the prepared-input path comes with its input ids cleared and
+/// its prompt in the layout its prefill side exported: where the request has its control and a
+/// layout bound to it, as a decode worker reads them ([`prepared`]), they are the ids of that
+/// layout. Every other request holds its own: one with no control (no worker reads a layout beside
 /// it), a prefill worker's, and one [`prepared`] refuses.
 pub(super) fn recorded_prompt(request: sg::GenerateRequest) -> Vec<u32> {
     match prepared(Some(Role::Decode), &request) {
@@ -961,10 +926,8 @@ impl SglangEncoder for MockScheduler {
         request: Request<enc::EncodeRequest>,
     ) -> Result<Response<enc::EncodeResponse>, Status> {
         let req = request.into_inner();
-        // The request's own checks come first, as on the TokenSpeed wire: a
-        // malformed request spends no armed fault. The engine's encoder
-        // takes the references of one modality as one part of the request's
-        // parts, named by a request id.
+        // The request's own checks come first, as on the TokenSpeed wire: a malformed request
+        // spends no armed fault.
         if req.req_id.is_empty() {
             return Err(Status::invalid_argument(
                 "mock-worker: an encode request names its request id, got an empty one",
@@ -1189,9 +1152,8 @@ mod tests {
         }
     }
 
-    /// A scripted answer streams as this wire's chunks under the request's
-    /// id, with the logprobs the request's own fields ask for, and ends with
-    /// its completion; a request for two choices takes one answer per choice.
+    /// A scripted answer streams as this wire's chunks under the request's id, with the logprobs
+    /// its fields ask for, and ends with its completion; two choices take one answer per choice.
     #[tokio::test]
     async fn a_scripted_answer_takes_this_wires_shape() {
         let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_301);
@@ -1253,11 +1215,8 @@ mod tests {
         assert_eq!(completions, vec![(0, vec![11]), (1, vec![12, 13])]);
     }
 
-    /// A call that takes a scripted answer leaves what it asked under its
-    /// worker ([`script::asked`]): the request id, the prompt ids, the
-    /// choices as the request names them (none here: 0), the token limit,
-    /// the stream flag, the top logprobs as the request names them (-1
-    /// here, where the worker serves no alternative) and the ids to score.
+    /// A scripted call leaves its ask under its worker ([`script::asked`]): request id, prompt ids,
+    /// choices (none: 0), token limit, stream flag, top logprobs (-1), ids to score.
     #[tokio::test]
     async fn a_scripted_call_leaves_what_it_asked() {
         let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_473);
@@ -1317,11 +1276,8 @@ mod tests {
         assert_eq!(asked[0]["traceparent"], traceparent, "SGLang");
     }
 
-    /// A prefill-only scoring request (no new tokens, `token_ids_logprob` set)
-    /// reads a scripted answer's token-id logprobs as the one scores row of
-    /// its completion, in the request's order; an answer that scores another
-    /// count of ids is refused, so is one for a request that asks for no
-    /// logprobs, and so is one that scores with no number.
+    /// A prefill-only scoring request (no new tokens, `token_ids_logprob` set) reads a scripted
+    /// answer's scores as one row; another id count, no logprobs asked or no number is refused.
     #[tokio::test]
     async fn a_scoring_answer_carries_the_requested_ids_logprobs() {
         let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_304);
@@ -1450,10 +1406,8 @@ mod tests {
         assert_eq!(info.server_type, "grpc");
     }
 
-    /// A prefill or decode worker on this wire refuses a request without its
-    /// `disaggregated_params`, as the HTTP wire refuses a request without its
-    /// `bootstrap_room`, and a prefill worker one naming a port other than the
-    /// one it bound; with the rendezvous the gateway mints it answers.
+    /// A prefill or decode worker refuses a request without `disaggregated_params` (as HTTP without
+    /// `bootstrap_room`), a prefill worker one naming another port; the minted rendezvous answers.
     #[tokio::test]
     async fn a_disaggregated_worker_refuses_a_request_without_its_rendezvous() {
         let (prefill, _stop) = MockScheduler::for_tests(
@@ -1509,9 +1463,8 @@ mod tests {
         );
     }
 
-    /// A prefill worker answers the prompt side's completion alone and
-    /// advertises its role and bootstrap port in its server args, as the
-    /// TokenSpeed wire does.
+    /// A prefill worker answers the prompt side's completion alone and advertises its role and
+    /// bootstrap port in its server args, as the TokenSpeed wire does.
     #[tokio::test]
     async fn a_prefill_worker_advertises_its_role_and_port_in_the_server_args() {
         let (prefill, _stop) = MockScheduler::for_tests(
@@ -1591,11 +1544,8 @@ mod tests {
         );
     }
 
-    /// A worker whose server args state `enable_lora` holds a request's
-    /// adapter selector as the engine does: `false` refuses every selector,
-    /// `true` passes the name and the id of a stated adapter and refuses
-    /// every other, and a request that names none is served either way. A
-    /// worker that states no `enable_lora` serves every selector.
+    /// With `enable_lora` stated, `false` refuses every adapter selector and `true` passes a stated
+    /// adapter's name or id; a request naming none is served; unstated serves every selector.
     #[tokio::test]
     async fn a_worker_whose_server_args_state_its_adapters_holds_a_selector_to_them() {
         let (service, _stop) = media_service(65_365);
@@ -1638,13 +1588,8 @@ mod tests {
         }
     }
 
-    /// A worker whose server args state the engine's cap on hidden states
-    /// holds a request that asks them to it, as the engine does: `last` and
-    /// any stated value but `full` refuse the ask, `full` and the earlier
-    /// true flag pass it, and a request that asks none is served under
-    /// every cap. A worker that states neither entry serves the ask. The
-    /// flag is read as a boolean and as the string a launch entry is, and
-    /// an entry of another kind as not stated.
+    /// A worker whose server args state the hidden-states cap holds the ask to it: `last` and any
+    /// stated value but `full` refuse, `full` and the true flag pass; no ask or no entry is served.
     #[tokio::test]
     async fn a_worker_whose_server_args_state_a_hidden_states_cap_holds_an_ask_to_it() {
         const LAUNCH: &str = "Please launch with `--return-hidden-states-mode full` to allow \
@@ -1747,9 +1692,8 @@ mod tests {
         assert!(wrong.is_empty(), "launch entries read otherwise: {wrong:?}");
     }
 
-    /// The admin fan-out's three RPCs on this wire call the core's answers:
-    /// the flush succeeds, a profiling run starts and stops with one trace
-    /// file in the requested directory, and a second stop is refused.
+    /// The admin fan-out's three RPCs call the core's answers: the flush succeeds, profiling starts
+    /// and stops with one trace file in the requested directory, a second stop is refused.
     #[tokio::test]
     async fn the_admin_fan_out_rpcs_answer_on_this_wire() {
         let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_308);
@@ -1799,9 +1743,8 @@ mod tests {
         assert!(!again.success, "a stop with no run in progress is refused");
     }
 
-    /// The served worker answers this wire's health check and names its
-    /// service on the standard health service; another wire's check is
-    /// unimplemented there, which is how the gateway tells the runtime.
+    /// The served worker answers this wire's health check, naming its service on the health
+    /// service; another wire's check is unimplemented, which tells the gateway the runtime.
     #[tokio::test]
     async fn the_served_worker_answers_this_wires_health_check_alone() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -2069,9 +2012,8 @@ mod tests {
         assert!(status.message().contains("without a primary"), "{status:?}");
     }
 
-    /// One batch per modality: two image batches over disjoint spans pass
-    /// the overlap rule and the engine still takes one of them; an image
-    /// batch beside a video batch is the engine's shape.
+    /// One batch per modality: two image batches over disjoint spans pass the overlap rule and the
+    /// engine still takes one of them; an image batch beside a video batch is the engine's shape.
     #[tokio::test]
     async fn a_second_batch_of_a_placed_modality_is_refused() {
         let (service, _stop) = media_service(65_361);
@@ -2128,9 +2070,8 @@ mod tests {
         }
     }
 
-    /// A tensor is read as the wire's reader reads it: the bytes match the
-    /// shape at the dtype's width, the dtype is one the wire carries, the
-    /// model-specific tensors the same.
+    /// A tensor is read as the wire's reader reads it: bytes match the shape at the dtype's width,
+    /// the dtype is one the wire carries, and the model-specific tensors the same.
     #[tokio::test]
     async fn a_tensor_is_read_as_the_wire_reads_it() {
         let (service, _stop) = media_service(65_363);
@@ -2179,9 +2120,8 @@ mod tests {
         );
     }
 
-    /// The reference form is the primary batch's alone, whichever of its
-    /// three URL kinds names it: the adapter refuses extra batches beside it,
-    /// and a reference batch on the tensor path.
+    /// The reference form is the primary batch's alone, whichever of its three URL kinds names it:
+    /// the adapter refuses extra batches beside it, and a reference batch on the tensor path.
     #[tokio::test]
     async fn the_reference_form_travels_alone_as_the_primary_batch() {
         let (service, _stop) = media_service(65_364);
@@ -2226,10 +2166,8 @@ mod tests {
         );
     }
 
-    /// The realistic engine keys a batch's tokens by the batch: with no
-    /// feature hash on the request the fold of its pixel tensor stands in, so
-    /// the same pixels are served from the cache and other pixels under the
-    /// same placeholder id part the prompt at the batch's first token.
+    /// Without a feature hash the fold of a batch's pixel tensor keys its tokens: same pixels hit
+    /// the cache; other pixels under one placeholder id part the prompt at the batch's first token.
     #[tokio::test]
     async fn a_media_batchs_tokens_are_cached_by_the_batch() {
         let (service, _stop) = MockScheduler::for_tests(
@@ -2314,10 +2252,8 @@ mod tests {
         assert_ne!(float, asked_pixels(&["video"], &[0, 0, 128, 63]));
     }
 
-    /// The reasoning switch is part of what a request asks beside a
-    /// constraint: there it keys apart from the request that leaves it off,
-    /// and that request does not state it, as a line recorded before it was
-    /// read does not; with no constraint the switch leaves the key alone.
+    /// Beside a constraint the reasoning switch keys apart from the request that leaves it off,
+    /// which does not state it, as an older recorded line; with no constraint the key is unchanged.
     #[test]
     fn the_reasoning_switch_keys_apart() {
         let reasoning = |mut req: sg::GenerateRequest| {
@@ -2373,10 +2309,8 @@ mod tests {
         prepared_start(id, "127.0.0.1:9000").encode_to_vec()
     }
 
-    /// A prefill worker given `--encode-ms-per-item` holds a prepared request
-    /// whose control counts an image that long before its layout, as the
-    /// engine's prefill waits on the embedding its encoder sends; a request
-    /// with no control answers at once.
+    /// A prefill worker given `--encode-ms-per-item` holds a prepared request whose control counts
+    /// an image that long before its layout; a request with no control answers at once.
     #[tokio::test]
     async fn a_prepared_prefill_answers_behind_the_encode_of_its_media() {
         use std::time::Duration;
@@ -2405,10 +2339,8 @@ mod tests {
             .expect("a request with no control is not held");
     }
 
-    /// On the prepared-input road a prefill worker answers its layout before
-    /// any frame and a decode worker takes its prompt from that layout (a
-    /// gateway clears the decode request's input ids); a decode request with
-    /// no layout, or with the layout of another request, is refused.
+    /// A prefill worker answers its layout before any frame; a decode worker takes its prompt from
+    /// that layout (input ids cleared) and refuses a request with no layout or another request's.
     #[tokio::test]
     async fn the_prefill_side_exports_the_layout_the_decode_side_takes() {
         let (prefill, _stop) = MockScheduler::for_tests(
@@ -2498,13 +2430,8 @@ mod tests {
         );
     }
 
-    /// A prefill worker refuses the prepared request its engine refuses: one
-    /// its control does not name as the prefill side, one that carries a
-    /// layout, one that still carries raw media, and one whose control
-    /// counts media and names no endpoint of the encoder, has no binding or
-    /// one that is not whole, names a timeout of zero, or is of another
-    /// version than the wire's. A control of another version with no
-    /// binding is refused for its binding: the engine reads that first.
+    /// A prefill worker refuses a control not naming it, a layout, raw media, counted media with no
+    /// encoder endpoint, a bad binding, zero timeout or other version (binding read first).
     #[tokio::test]
     async fn a_prefill_worker_refuses_a_prepared_request_its_engine_refuses() {
         let (prefill, _stop) = MockScheduler::for_tests(
@@ -2626,13 +2553,8 @@ mod tests {
         );
     }
 
-    /// A decode worker refuses the prepared request its engine refuses: one
-    /// whose layout carries another binding or another version than its
-    /// control, one whose control carries a binding that is not whole or a
-    /// timeout of zero, though its layout agrees with it, one whose control
-    /// is of another version than the wire's, alone, with a layout that
-    /// agrees with it or with a timeout of zero, and a layout that comes
-    /// with no control; a worker with no role reads no layout.
+    /// A decode worker refuses a layout whose binding or version differs from its control's, a
+    /// partial binding, zero timeout, another version, or a layout with no control.
     #[tokio::test]
     async fn a_decode_worker_refuses_a_prepared_request_its_engine_refuses() {
         let (decode, _stop) = MockScheduler::for_tests(
@@ -2757,11 +2679,8 @@ mod tests {
         );
     }
 
-    /// A prefill worker holds the encode plan of a prepared control to the
-    /// client crate's `validate_encode_plan`, as its engine: a plan split
-    /// over two encoders is served where its count list is whole, and
-    /// refused where the list is missing, of another sum, or leaves an
-    /// encoder with no item.
+    /// A prefill worker holds the encode plan to `validate_encode_plan`: a two-encoder split passes
+    /// with a whole count list; a missing list, another sum or an empty encoder is refused.
     #[tokio::test]
     async fn a_prefill_worker_refuses_a_split_encode_plan_that_is_not_whole() {
         let (prefill, _stop) = MockScheduler::for_tests(
@@ -2810,12 +2729,8 @@ mod tests {
             .expect("a whole split plan is served");
     }
 
-    /// A worker with a role holds a prepared request to the client crate's
-    /// `validate_prepared_request`, as its engine: on either side a request
-    /// with no sampling parameters, with two sequences asked, with input
-    /// embeddings, a media identity, a LoRA name, hidden states asked, raw
-    /// media or extra media is refused in the engine's words behind the
-    /// mock's prefix, and the request with none of them is taken.
+    /// A prepared request is held to `validate_prepared_request` on either side: no sampling
+    /// parameters, two sequences, embeddings, identity, LoRA, hidden states or media is refused.
     #[test]
     fn a_worker_with_a_role_refuses_a_prepared_request_the_road_does_not_carry() {
         let mut whole = request("sw-e12-p", &[1, 9, 9, 2], false);
@@ -2890,11 +2805,8 @@ mod tests {
         );
     }
 
-    /// A worker with a role holds a prepared control and a layout to the
-    /// byte bound of the client crate's `Limits` ahead of any read of them,
-    /// as its engine: on either side a control or a layout one byte above
-    /// the bound is refused as exhausted in the engine's words behind the
-    /// mock's prefix, and one at the bound draws the refusal that follows.
+    /// A worker with a role holds a prepared control and layout to the byte bound of `Limits`
+    /// first: one byte above is refused as exhausted, one at it draws the next refusal.
     #[test]
     fn a_worker_with_a_role_refuses_a_control_or_a_layout_above_the_byte_bound() {
         let bound = Limits::default().manifest_bytes;
@@ -2948,11 +2860,8 @@ mod tests {
         }
     }
 
-    /// A worker reads a prepared control ahead of the request's media
-    /// batches, as its engine: where a request carries a control, or a
-    /// layout with no control, beside a tensor batch the media check
-    /// refuses, the refusal is the control's; with neither, the media check
-    /// answers.
+    /// A prepared control (or a layout with no control) is read before the media batches: beside a
+    /// tensor batch the media check refuses, the control's refusal wins.
     #[tokio::test]
     async fn a_prepared_control_is_read_ahead_of_the_media_batches() {
         let (prefill, _stop) = MockScheduler::for_tests(
@@ -3027,12 +2936,8 @@ mod tests {
         assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
     }
 
-    /// The encode role's `Encode` takes one part of a request's media and
-    /// counts it, under every index below the request's count of parts; a
-    /// part with no request id, no media, another modality, no prefill host
-    /// or an index at or above the count is refused and not counted;
-    /// `Generate` belongs to the pair and the two other calls of the encoder
-    /// service are not served.
+    /// `Encode` counts a part at any index below the count; a part with no request id, media or
+    /// prefill host, another modality, or an index at or past the count is refused uncounted.
     #[tokio::test]
     async fn an_encode_worker_takes_one_part_of_a_requests_media() {
         let (encode, _stop) = MockScheduler::for_tests(
@@ -3137,12 +3042,8 @@ mod tests {
         assert_eq!(send.code(), Code::Unimplemented, "{send:?}");
     }
 
-    /// The encode role's `Encode` counts the references of its part under
-    /// its modality in the admin answer and, under `encode_ms_per_item`,
-    /// waits for them before it answers: still pending at its first poll,
-    /// the references counted, its wait the cost of each times the
-    /// references counted, then answered. At the default 0 it answers at its
-    /// first poll.
+    /// Under `encode_ms_per_item`, `Encode` counts its part's references in the admin answer and
+    /// waits the cost of each before answering; at the default 0, at its first poll.
     #[tokio::test]
     async fn an_encode_worker_takes_its_references_at_the_cost_per_item() {
         use std::time::Duration;

@@ -121,7 +121,7 @@ This table says what each section of this page means for such a gateway:
 - It must also have gone 5 seconds with no change to a worker or a status.
 - It also counts as proven 120 seconds after the controller becomes the leader.
 - Once the list is proven, the controller decides again, and tells each held watch to start again: its gateway must then read the whole new list.
-- The controller's log says so in one line, and no series does: `the list of workers is proven: a held watch is told to start again`.
+- The controller's log says so in one line, `the list of workers is proven: a held watch is told to start again`, and `smg_grand_central_worker_list_unproven` falls from 1 to 0.
 - `smg_grand_central_state` reads `leader` before that, and `smg_grand_central_decide_busy_total` rises under `reason="unspecified"` while the controller decides nothing.
 - Other causes raise that reason too, and a second counter splits them by `cause`: `smg_grand_central_decide_no_decision_total`.
 - An unproven list is not among that counter's causes.
@@ -177,7 +177,7 @@ This table says what each section of this page means for such a gateway:
 - The new leader restores the listed requests and session pins whose workers it knows; it restores a pin only under a spec whose bindings name a sessions rule.
 - A listed request whose worker it does not know is not restored, as [after a restart](#the-controller-restarts).
 - For each gateway, the new leader writes one log line, `a gateway is welcomed`: its fields `leases_restored` and `pins_restored` count what it restored.
-- Its fields `leases` and `pins` count what the gateway listed, and no series counts either.
+- Its fields `leases` and `pins` count what the gateway listed, and `smg_grand_central_hello_leases_total` and `smg_grand_central_hello_pins_total` count both by `result`.
 - Each gateway also asks the new leader once for each [held request](#a-held-request), with its ticket.
 - The new leader keeps the number of a ticket that an older leader issued, so that request keeps its place among the held requests that have asked.
 - Under a new leader that copied no worker list, a held request can still lose its place, as [after a restart](#the-controller-restarts).

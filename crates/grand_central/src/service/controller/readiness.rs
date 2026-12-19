@@ -114,6 +114,8 @@ pub struct Readiness {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Sample {
     pub(crate) state: State,
+    /// Whether it leads: its fence is open and its serve does not drain.
+    pub(crate) leads: bool,
     /// The age of the last frame that left this replica at its leader's
     /// head; `None` while this replica leads and before any such frame.
     pub(crate) lag: Option<Duration>,
@@ -129,6 +131,7 @@ impl From<State> for Sample {
     fn from(state: State) -> Self {
         Self {
             state,
+            leads: state == State::Leader,
             lag: None,
             synced: false,
             restores: 0,
@@ -197,8 +200,7 @@ impl Readiness {
         let now = Instant::now();
         let (term, fence_turn) = self.fence.term_and_turn(now);
         let (sample, turn) = self.sample_under(term, fence_turn, now);
-        let leads = matches!(sample.state, State::Starting | State::Leader);
-        (term.filter(|_| leads), turn)
+        (term.filter(|_| sample.leads), turn)
     }
 
     fn sample_at(&self, now: Instant) -> (Sample, Option<Instant>) {
@@ -241,6 +243,7 @@ impl Readiness {
         let takeovers = self.steps.borrow().takeovers;
         let sample = Sample {
             state,
+            leads: leads && state != State::Draining,
             lag,
             synced,
             restores,

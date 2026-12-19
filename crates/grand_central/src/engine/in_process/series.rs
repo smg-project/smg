@@ -3,6 +3,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(feature = "follower")]
+use tokio::time::Instant;
+
+#[cfg(feature = "follower")]
 use super::unplaced::GivenUp;
 use super::InProcess;
 use crate::engine::{
@@ -162,6 +165,71 @@ impl PlacedByHost {
     }
 }
 
+/// What a host's link keeper last told its engine of the host's controller.
+#[cfg(feature = "follower")]
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Followed {
+    session: Session,
+    generation: u64,
+    list_written: Option<Instant>,
+}
+
+#[cfg(feature = "follower")]
+#[derive(Clone, Copy, Debug, Default)]
+enum Session {
+    /// No keeper told the engine anything: it writes neither gauge of a controller.
+    #[default]
+    Untold,
+    Stands,
+    /// None since this instant: the keeper's start, then each session's end.
+    Away(Instant),
+}
+
+#[cfg(feature = "follower")]
+impl InProcess {
+    /// The host's link keeper starts: no session from here. No request's road calls these three.
+    pub(crate) fn link_keeper_started(&self) {
+        self.followed.lock().session = Session::Away(Instant::now());
+    }
+
+    pub(crate) fn controller_session_started(&self) -> u64 {
+        let mut followed = self.followed.lock();
+        followed.session = Session::Stands;
+        followed.generation += 1;
+        followed.generation
+    }
+
+    /// An end that names a session older than the one started last changes nothing: a stopped
+    /// keeper's session, held by a request, can end behind the start of a later keeper's.
+    pub(crate) fn controller_session_ended(&self, generation: u64) {
+        let mut followed = self.followed.lock();
+        if followed.generation == generation {
+            followed.session = Session::Away(Instant::now());
+        }
+    }
+
+    /// The keeper's watch wrote the host's worker list: a whole list, or one change to it.
+    pub(crate) fn list_written(&self) {
+        self.followed.lock().list_written = Some(Instant::now());
+    }
+
+    fn render_followed(&self, out: &mut String) {
+        let Followed {
+            session,
+            list_written,
+            ..
+        } = *self.followed.lock();
+        let now = Instant::now();
+        let since = |then: Instant| now.saturating_duration_since(then).as_secs_f64();
+        let alone = match session {
+            Session::Untold => return,
+            Session::Stands => 0.0,
+            Session::Away(ended) => since(ended),
+        };
+        Engine::render_followed(alone, list_written.map(since), out);
+    }
+}
+
 impl InProcess {
     pub(super) fn spec_applied(&self) {
         self.spec_applies.applied.fetch_add(1, Ordering::Relaxed);
@@ -189,6 +257,8 @@ impl InProcess {
         self.render_admissions(out);
         self.render_hosts(out);
         self.render_sessions(out);
+        #[cfg(feature = "follower")]
+        self.render_followed(out);
         let generation = self.in_force().spec.generation();
         let applies = &self.spec_applies;
         let applied = applies.applied.load(Ordering::Relaxed);

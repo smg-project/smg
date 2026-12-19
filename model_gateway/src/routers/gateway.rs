@@ -125,6 +125,8 @@ const ROUTER_FAMILIES: [RouterFamily; 5] = [
     },
 ];
 
+const HTTP_REGULAR_FAMILY: usize = 4;
+
 /// The default router, resolved when it is set or mounted and read per
 /// request as it is: a single-router gateway reached its one router through
 /// a hash of the id and a probe of the map on every request (about 0.5 % of
@@ -749,6 +751,7 @@ impl Gateway {
                         ("http", RoutingPool::HttpRegular),
                         ("grpc", RoutingPool::GrpcPipelineRegular),
                     ],
+                    canonical: false,
                 },
                 None,
                 UNKNOWN_MODEL_ID,
@@ -1031,6 +1034,61 @@ impl Gateway {
             None => response,
         }
     }
+
+    /// The one router every request to the current fleet reaches without
+    /// reading its body. In IGW mode (including `--grand-central-address`
+    /// and service discovery), this holds when every registered worker belongs
+    /// to the non-external regular HTTP pool. `route` names the request path
+    /// (`None` means any route, so `request_body_policy` skips the `/generate`
+    /// untagged-fleet exception).
+    fn sole_body_router(&self, route: Option<&str>) -> Option<Arc<dyn RouterTrait>> {
+        if !self.enable_igw {
+            if self.router_count() != 1 {
+                return None;
+            }
+            return self
+                .default_router
+                .load()
+                .as_ref()
+                .and_then(|default| default.router.clone());
+        }
+        let fleet = self.worker_registry.global_generation();
+        if fleet.is_empty() {
+            return None;
+        }
+        let routing = fleet.routing();
+        let http_regular = routing.pool(RoutingPool::HttpRegular);
+        if http_regular.len() != fleet.len() || !routing.pool(RoutingPool::External).is_empty() {
+            return None;
+        }
+        // `route_generate` reads a model-less body to answer `missing_model` on
+        // an untagged fleet. The first worker speaks for the fleet: one mixing
+        // untagged and named workers counts two models and buffers in
+        // `Router::request_body_path` (`model_ambiguous`).
+        if route == Some("/generate")
+            && http_regular
+                .first()
+                .is_none_or(|worker| worker.model_id() == UNKNOWN_MODEL_ID)
+        {
+            return None;
+        }
+        self.family_routers.load()[HTTP_REGULAR_FAMILY].clone()
+    }
+
+    /// The forward-capable router that may stream a request on `route`, or
+    /// the reason the body must be buffered instead.
+    pub(crate) fn forward_capable_router(
+        &self,
+        route: &str,
+    ) -> Result<Arc<dyn RouterTrait>, &'static str> {
+        let router = self
+            .sole_body_router(Some(route))
+            .ok_or(REASON_MODEL_SELECTION)?;
+        match router.request_body_policy() {
+            BodyPolicy::ForwardCapable => Ok(router),
+            BodyPolicy::MustBuffer(reason) => Err(reason),
+        }
+    }
 }
 
 #[async_trait]
@@ -1040,12 +1098,10 @@ impl RouterTrait for Gateway {
     }
 
     fn request_body_policy(&self) -> BodyPolicy {
-        if self.router_count() == 1 {
-            if let Some(router) = self.select_router_for_request(None) {
-                return router.request_body_policy();
-            }
+        match self.sole_body_router(None) {
+            Some(router) => router.request_body_policy(),
+            None => BodyPolicy::MustBuffer(REASON_MODEL_SELECTION),
         }
-        BodyPolicy::MustBuffer(REASON_MODEL_SELECTION)
     }
 
     async fn health_generate(&self, req: Request<Body>) -> Response {
@@ -1942,12 +1998,134 @@ mod tests {
             BodyPolicy::MustBuffer("pd")
         );
 
-        let manager = test_gateway(true);
+        let manager = test_gateway(false);
         manager.register_router(router_ids::HTTP_PD, Arc::new(PdStubRouter));
         assert_eq!(
             manager.request_body_policy(),
             BodyPolicy::MustBuffer(REASON_MODEL_SELECTION)
         );
+    }
+
+    #[test]
+    fn igw_body_policy_resolves_http_regular_only_when_every_worker_is_non_external_http_regular() {
+        use smg_worker::identity::basic::BasicWorker;
+
+        #[derive(Debug)]
+        struct ForwardStubRouter;
+
+        #[async_trait]
+        impl RouterTrait for ForwardStubRouter {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+
+            fn request_body_policy(&self) -> BodyPolicy {
+                BodyPolicy::ForwardCapable
+            }
+
+            fn router_type(&self) -> &'static str {
+                "stub_forward"
+            }
+        }
+
+        assert_eq!(
+            ROUTER_FAMILIES[HTTP_REGULAR_FAMILY].router,
+            router_ids::HTTP_REGULAR
+        );
+
+        let igw_with = |workers: Vec<BasicWorker>| {
+            let registry = Arc::new(WorkerRegistry::new());
+            for worker in workers {
+                registry.register(Arc::new(worker)).expect("register");
+            }
+            let mut m = Gateway::new(registry);
+            m.enable_igw = true;
+            let m = Arc::new(m);
+            m.register_router(router_ids::HTTP_REGULAR, Arc::new(ForwardStubRouter));
+            m.register_router(router_ids::HTTP_PD, Arc::new(PdStubRouter));
+            m
+        };
+
+        let http_named = || {
+            BasicWorkerBuilder::new("http://10.0.0.1:8000")
+                .connection_mode(ConnectionMode::Http)
+                .model(ModelCard::new("m"))
+                .build()
+        };
+        let http_untagged = || {
+            BasicWorkerBuilder::new("http://10.0.0.2:8000")
+                .connection_mode(ConnectionMode::Http)
+                .build()
+        };
+        let grpc_regular = || {
+            BasicWorkerBuilder::new("grpc://10.0.0.3:8000")
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("m"))
+                .build()
+        };
+        let http_prefill = || {
+            BasicWorkerBuilder::new("http://10.0.0.4:8000")
+                .connection_mode(ConnectionMode::Http)
+                .worker_type(WorkerType::Prefill)
+                .model(ModelCard::new("m"))
+                .build()
+        };
+        let external = || {
+            BasicWorkerBuilder::new("https://api.example.com")
+                .connection_mode(ConnectionMode::Http)
+                .runtime_type(RuntimeType::External)
+                .model(ModelCard::new("m"))
+                .build()
+        };
+
+        let empty = igw_with(vec![]);
+        assert_eq!(
+            empty.request_body_policy(),
+            BodyPolicy::MustBuffer(REASON_MODEL_SELECTION)
+        );
+        assert!(empty
+            .forward_capable_router("/v1/chat/completions")
+            .is_err());
+
+        let named_only = igw_with(vec![http_named()]);
+        assert_eq!(named_only.request_body_policy(), BodyPolicy::ForwardCapable);
+        assert!(named_only
+            .forward_capable_router("/v1/chat/completions")
+            .is_ok());
+        assert!(named_only.forward_capable_router("/generate").is_ok());
+
+        // Untagged-only IGW fleet: chat streams, but `/generate` buffers so
+        // `route_generate` can still reject model-less requests with `missing_model`.
+        let untagged_only = igw_with(vec![http_untagged()]);
+        assert_eq!(
+            untagged_only.request_body_policy(),
+            BodyPolicy::ForwardCapable
+        );
+        assert!(untagged_only
+            .forward_capable_router("/v1/chat/completions")
+            .is_ok());
+        assert_eq!(
+            untagged_only.forward_capable_router("/generate").err(),
+            Some(REASON_MODEL_SELECTION)
+        );
+
+        for mixed in [
+            vec![http_named(), grpc_regular()],
+            vec![http_named(), http_prefill()],
+            vec![http_named(), external()],
+            vec![external()],
+            vec![grpc_regular()],
+        ] {
+            let gw = igw_with(mixed);
+            assert_eq!(
+                gw.request_body_policy(),
+                BodyPolicy::MustBuffer(REASON_MODEL_SELECTION)
+            );
+            assert_eq!(
+                gw.forward_capable_router("/v1/chat/completions").err(),
+                Some(REASON_MODEL_SELECTION)
+            );
+        }
     }
 
     fn test_tenant_meta() -> TenantRequestMeta {

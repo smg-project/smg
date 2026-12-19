@@ -1,7 +1,6 @@
-//! The cases of the frame decision: rules a decision holds on the served
-//! path. One case stands in this file. It asks frames of several kinds
-//! over workers that state demand facts. Every other case stands in the
-//! file of its subject, which reads this file's helpers:
+//! The cases of the frame decision: rules a decision holds on the served path. One case lives
+//! here: frames of several kinds over workers that state demand facts. Every other case lives in
+//! the file of its subject, which reads this file's helpers:
 //!
 //! - `single`: a single request's frame, and a frame that stands alone;
 //! - `canary`: a single request's frame under a binding that names a
@@ -117,10 +116,9 @@ const OTHER: GatewayId = GatewayId(12);
 /// The model of the cases that file a fleet's leases themselves.
 const BOOKED: &str = "model-http";
 
-/// The decision of `frame` as `gateway`'s, received and taken at the two
-/// instants, with the decider's `place` at the files of leases where the
-/// case lends one: what a deciding thread asks for a single request, over
-/// the objects of the rows the case wrote through the holder.
+/// What a deciding thread decides for a single request's `frame` as `gateway`'s, received and
+/// taken at the two instants, over the objects of the rows the case wrote through the holder.
+/// `place` is the decider's place at the files of leases, where the case gives one.
 fn served(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -132,8 +130,7 @@ fn served(
     served_booked(store, objects, frame, gateway, taken, place).0
 }
 
-/// [`served`] with what the lease of a pick takes of its frame, beside the
-/// decision.
+/// [`served`] with what the lease of a pick takes of its frame, beside the decision.
 fn served_booked(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -153,8 +150,7 @@ fn served_booked(
     decided.expect("the engine decides")
 }
 
-/// The `i`th ready member of [`BOOKED`] in `store`, on the HTTP wire,
-/// written through `objects`.
+/// The `i`th ready member of [`BOOKED`] in `store`, on the HTTP wire, written through `objects`.
 fn member(store: &MemoryStore, objects: &Objects<Members>, i: usize) -> WorkerId {
     let name = format!("h{i}");
     ready(store, objects, &name, BOOKED, Role::Single, WireModes::HTTP)
@@ -216,9 +212,8 @@ fn file_of(store: &MemoryStore, id: u64, target: WorkerId, session: Session, now
     assert_eq!(filed, Ok(()));
 }
 
-/// A store under `spec` with one ready member of [`BOOKED`] a count of
-/// `held`, each booked by its count of leases on file, and the holder of
-/// the store's worker objects: the store, the holder, the members in the
+/// A store under `spec` with one ready [`BOOKED`] member per count in `held`, each with that
+/// many leases on file. Returns the store, the holder of its worker objects, the members in the
 /// counts' order and the instant the leases were issued at.
 fn booked(
     spec: AppliedSpec,
@@ -245,7 +240,7 @@ fn booked(
     (store, objects, members, now)
 }
 
-/// `held` by the worker of `members` each count is of, by worker id.
+/// `held` paired with the `members` each count is of, sorted by worker id.
 fn by_id(members: &[WorkerId], held: &[u32]) -> Counts {
     let mut held: Counts = members.iter().copied().zip(held.to_vec()).collect();
     held.sort_unstable();
@@ -350,10 +345,9 @@ impl Picker for Which {
 /// The model of the pair's cases.
 const PAIRED: &str = "model-paired";
 
-/// The pair plan's document with the stages of `catalog`: a request of the
-/// prefill or the decode phase under one pair binding, and a single request
-/// beside it. Each side's profile keeps the workers `filter` keeps and
-/// draws among them by its own picker, the prefills' first of `picks`.
+/// The pair plan's document with the stages of `catalog`: a prefill or decode request under one
+/// pair binding, and a single request beside it. Each side's profile keeps the workers `filter`
+/// keeps and picks by its own picker (`picks`: the prefill side's first).
 fn pair_plan(catalog: &StageRegistry, filter: &str, picks: [&str; 2]) -> AppliedSpec {
     let [prefill, decode] = picks;
     let document = format!(
@@ -400,9 +394,8 @@ fn least_load_pair_plan() -> AppliedSpec {
     staged(&document, &StageRegistry::builtin())
 }
 
-/// What the leases on file book on the worker of the row `id`, as its
-/// object counts it. The holder is asked for the object, so the worker of
-/// a row the store holds no more reads too.
+/// What the leases on file book on the worker of row `id`, as its object counts it. The holder
+/// is asked for the object, so the worker of a row the store no longer holds reads too.
 fn load_of(objects: &Objects<Members>, id: WorkerId) -> usize {
     let held = objects
         .object(id)
@@ -410,9 +403,8 @@ fn load_of(objects: &Objects<Members>, id: WorkerId) -> usize {
     held.expect("its object").load()
 }
 
-/// A ready member `name` of [`PAIRED`] on `role`'s side, on the HTTP wire,
-/// written through `objects`: one `only` alone dials where it names a
-/// gateway.
+/// A ready member `name` of [`PAIRED`] on `role`'s side, on the HTTP wire, written through
+/// `objects`: one `only` alone dials where it names a gateway.
 fn side_member(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -423,8 +415,7 @@ fn side_member(
     stating_member(store, objects, name, role, only, DemandFacts::default())
 }
 
-/// [`side_member`] for a worker that states `stated` for a request's hard
-/// demands.
+/// [`side_member`] for a worker that states `stated` for a request's hard demands.
 fn stating_member(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -474,8 +465,8 @@ fn seeing_member(
     written_ready(store, objects, facts)
 }
 
-/// The `n`th frame for [`PAIRED`] at its prefill, with what its gateway
-/// states of itself: its wires as the wire carries them, and its hint.
+/// The `n`th frame for [`PAIRED`] at its prefill, with what its gateway states of itself: its
+/// wires as the wire carries them, and its hint.
 fn at_prefill(n: u8, wires: WireModes, hint: Option<u32>) -> proto::DecideRequest {
     let mut frame = frame_for(PAIRED, n, u64::from(n));
     let facts = frame.facts.as_mut().expect("the case's frame has facts");
@@ -488,9 +479,8 @@ fn at_prefill(n: u8, wires: WireModes, hint: Option<u32>) -> proto::DecideReques
     frame
 }
 
-/// The pair's decision of `frame` as `gateway`'s at `now`: what a deciding
-/// thread asks for a pair at its prefill. The load monitor published
-/// nothing: the request reads no report.
+/// What a deciding thread decides for a pair's `frame` at its prefill as `gateway`'s at `now`.
+/// The load monitor published nothing: the request reads no report.
 fn served_pair(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -519,10 +509,9 @@ fn served_pair_reading(
     decided.expect("the engine decides").0
 }
 
-/// One frame of [`GATEWAY`]'s decided and its pick leased under term 1, as
-/// a deciding thread does both under one load of the world: the decision,
-/// the prefill side's lease, and the decode side's where it was issued.
-/// The load monitor published nothing.
+/// One frame of [`GATEWAY`]'s decided and its pick leased under term 1, both under one load of
+/// the world as a deciding thread does: the decision, the prefill side's lease, and the decode
+/// side's where it was issued. The load monitor published nothing.
 fn leased_pair(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -574,10 +563,9 @@ fn shed_of(decision: &Decision) -> Shed {
     }
 }
 
-/// What each answer of a run named, or the one shed each of them was. An
-/// answer that names a worker beside one that is shed fails the case, and
-/// so do two sheds that differ in their reason or their stage: a demand
-/// holds every answer. The side a shed names is not compared.
+/// What each answer of a run named, or the one shed each of them was. A pick beside a shed fails
+/// the case, and so do two sheds that differ in reason or stage: a demand holds every answer. The
+/// side a shed names is not compared.
 fn together<A>(answers: impl Iterator<Item = Result<A, Shed>>) -> Result<Vec<A>, Shed> {
     let (mut picked, mut shed) = (Vec::new(), None);
     for (n, answer) in answers.enumerate() {
@@ -597,8 +585,8 @@ fn together<A>(answers: impl Iterator<Item = Result<A, Shed>>) -> Result<Vec<A>,
     Err(stage)
 }
 
-/// The `n`th frame for [`PAIRED`] at `phase` that names no lease and
-/// states nothing of its gateway.
+/// The `n`th frame for [`PAIRED`] at `phase` that names no lease and states nothing of its
+/// gateway.
 fn alone_at(n: u8, phase: proto::Phase) -> proto::DecideRequest {
     let mut frame = frame_for(PAIRED, n, u64::from(n));
     let facts = frame.facts.as_mut().expect("the case's frame has facts");
@@ -606,10 +594,9 @@ fn alone_at(n: u8, phase: proto::Phase) -> proto::DecideRequest {
     frame
 }
 
-/// The decision of `frame` as `gateway`'s at `now`: what a deciding
-/// thread asks for a frame that stands alone at a side's phase. The load
-/// monitor published nothing. With it goes the decider's place at the
-/// files of leases where the case lends one.
+/// What a deciding thread decides for a `frame` that stands alone at a side's phase, as
+/// `gateway`'s at `now`. The load monitor published nothing. `place` is the decider's place at
+/// the files of leases, where the case lends one.
 fn served_alone(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -626,8 +613,7 @@ fn served_alone(
     decided.expect("the engine decides").0
 }
 
-/// The `random` picker, as a stage that says it may refuse by a report of
-/// leases.
+/// The `random` picker, as a stage that says it may refuse by a report of leases.
 #[derive(Debug)]
 struct ByReports;
 
@@ -655,24 +641,22 @@ impl Picker for ByReports {
     }
 }
 
-/// A decode call's frame for [`PAIRED`]: the `n`th of [`at_prefill`]'s that
-/// names `lease`, which its reader takes at the decode phase.
+/// A decode call's frame for [`PAIRED`]: the `n`th of [`at_prefill`]'s that names `lease`, which
+/// its reader takes at the decode phase.
 fn at_call(n: u8, lease: LeaseId, wires: WireModes, hint: Option<u32>) -> proto::DecideRequest {
     let mut frame = at_prefill(n, wires, hint);
     frame.decode_of = Some(lease.0);
     frame
 }
 
-/// The decision of a decode call's `frame` as `gateway`'s at `now`, behind
-/// the pair `held`: what a deciding thread asks for the call once the store
-/// answered for its lease. With it go the snapshot the load monitor
-/// published, and the decider's place at the files of leases where the
-/// case lends one.
+/// What a deciding thread decides for a decode call's `frame` as `gateway`'s at `now`, behind
+/// the pair `held`, once the store answered for its lease. `loads` is the snapshot the load
+/// monitor published; `place` is the decider's place at the files of leases, where the case lends
+/// one.
 ///
-/// The case states the pair, no date of its lease and no word of its
-/// canary. Its word of the prefill's row is the one a first decision of
-/// this instant files: the call is held to the row as it stands. It is no
-/// word for a prefill the model's prefill list does not lend.
+/// The case states the pair, no date of its lease and no word of its canary. Its word of the
+/// prefill's row is the one a first decision of this instant files: the call is held to the row
+/// as it stands. It is no word for a prefill the model's prefill list does not lend.
 fn served_call(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -710,10 +694,9 @@ fn served_call(
     decided.expect("the engine decides").0
 }
 
-/// One decode call of [`GATEWAY`]'s decided and its pick issued, as a
-/// deciding thread does both under one load of the world: the store's
-/// answer for the lease the frame names first, the decision behind it, and
-/// for a pick the decode side's lease with its issue. The load monitor
+/// One decode call of [`GATEWAY`]'s decided and its pick issued, both under one load of the
+/// world as a deciding thread does: the store's answer for the lease the frame names first, the
+/// decision behind it, and for a pick the decode side's lease with its issue. The load monitor
 /// published nothing.
 fn leased_call(
     store: &MemoryStore,
@@ -756,8 +739,7 @@ fn leased_call_reading(
     })
 }
 
-/// The `random` picker, keeping each lease its engine tells it the issue
-/// of.
+/// The `random` picker, keeping each lease its engine tells it the issue of.
 #[derive(Debug)]
 struct Told(Arc<Mutex<Vec<Lease>>>);
 
@@ -836,13 +818,13 @@ impl Picker for Faulty {
     }
 }
 
-/// The `random` picker, keeping each word its engine tells it of a lease's
-/// side: the call, the side, and the worker the call names.
+/// The `random` picker, keeping each word its engine tells it of a lease's side: the call, the
+/// side, and the worker the call names.
 #[derive(Debug)]
 struct SideWords(Arc<Mutex<Vec<SideWord>>>);
 
-/// One call of a stage about a lease's side: the worker is the one the
-/// lease books at an issue or at an end, and the target of a dispatch.
+/// One call of a stage about a lease's side: the worker is the one the lease books at an issue
+/// or at an end, and the target of a dispatch.
 type SideWord = (&'static str, Side, WorkerId);
 
 impl Lifecycle for SideWords {
@@ -885,8 +867,7 @@ impl Picker for SideWords {
     }
 }
 
-/// A `Dispatched` frame of `lease` on `side`, on its pick's target at
-/// `index`.
+/// A `Dispatched` frame of `lease` on `side`, on its pick's target at `index`.
 fn sent(lease: &Lease, side: proto::Side, index: u32) -> proto::Dispatched {
     proto::Dispatched {
         side: side.into(),
@@ -895,8 +876,8 @@ fn sent(lease: &Lease, side: proto::Side, index: u32) -> proto::Dispatched {
     }
 }
 
-/// The keys the worker objects of `names` count, in the names' order: a
-/// key counts once on each worker that carries a request of it.
+/// The keys the worker objects of `names` count, in the names' order: a key counts once on each
+/// worker that carries a request of it.
 fn keys_on<const N: usize>(objects: &Objects<Members>, names: [&str; N]) -> [usize; N] {
     names.map(|name| {
         let url = format!("http://{name}:8000");
@@ -905,16 +886,14 @@ fn keys_on<const N: usize>(objects: &Objects<Members>, names: [&str; N]) -> [usi
     })
 }
 
-/// These frames state no demand, so what a row states for one changes no
-/// decision. One worker stands in each role. Each states
-/// a runtime, a pipeline for media by reference, a way to decide a
-/// constraint and a window of sixteen tokens, and every frame's prompt is
-/// 4,096 tokens long. A single request's frame, a pair's at its prefill, a
-/// decode call, a prefill and a decode frame that stand alone and a frame
-/// that names its worker are each answered a pick, and it is the pick they
-/// are answered over workers that state nothing.
+/// These frames state no demand, so what a row states for one changes no decision: each frame
+/// kind is answered the pick it is answered over workers that state nothing.
 #[test]
 fn a_frame_is_decided_over_rows_that_state_demand_facts_as_over_rows_that_state_none() {
+    // One worker per role. Each states a runtime, a pipeline for media by reference, a way to
+    // decide a constraint and a window of sixteen tokens; every frame's prompt is 4,096 tokens.
+    // The frames: a single request's, a pair's at its prefill, a decode call, a prefill and a
+    // decode frame that stand alone, and a frame that names its worker.
     let now = Instant::now();
     // A store under `plan` with one worker a role, and its prefill.
     let fleet = |plan: AppliedSpec, stated: DemandFacts<()>| {
@@ -945,8 +924,8 @@ fn a_frame_is_decided_over_rows_that_state_demand_facts_as_over_rows_that_state_
     };
     let answers = |stated: DemandFacts<()>| {
         let asking = (GATEWAY, now);
-        // Under the pair plan: a single request, a pair at its prefill and
-        // a decode call behind a prefill that was sent.
+        // Under the pair plan: a single request, a pair at its prefill and a decode call behind a
+        // prefill that was sent.
         let (store, objects, prefill) = fleet(stock_pair_plan(), stated);
         let frame = wide(frame_for(PAIRED, 1, 1));
         let single = served(&store, &objects, frame, GATEWAY, (now, now), None);
@@ -956,13 +935,12 @@ fn a_frame_is_decided_over_rows_that_state_demand_facts_as_over_rows_that_state_
         let frame = wide(at_call(3, LeaseId(1), WireModes::NONE, None));
         let held = (prefill, None);
         let call = served_call(&store, &objects, frame, asking, held, (&unread, None));
-        // Under a plan of one profile: a frame that stands alone at each
-        // side's phase.
+        // Under a plan of one profile: a frame that stands alone at each side's phase.
         let (store, objects, _) = fleet(preset("random", 1), stated);
         let [ahead, behind] = [proto::Phase::Prefill, proto::Phase::Decode]
             .map(|phase| served_alone(&store, &objects, wide(alone_at(4, phase)), asking, None));
-        // Under the stock hash ring document, whose view names a target
-        // source: a frame that names its worker.
+        // Under the stock hash ring document, whose view names a target source: a frame that
+        // names its worker.
         let (store, objects, _) = fleet(preset("consistent_hashing", 1), stated);
         let mut frame = wide(frame_for(PAIRED, 5, 5));
         frame.named_worker = Some(0);

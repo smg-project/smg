@@ -1,6 +1,11 @@
 #[cfg(test)]
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::{borrow::Cow, collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    sync::{atomic::Ordering, Arc},
+    time::Duration,
+};
 
 use llm_tokenizer::{
     cache::{cache_activity_stats, CacheActivityStats},
@@ -44,7 +49,10 @@ mod handles {
         cell::{OnceCell, RefCell},
         collections::HashMap,
         hash::Hash,
-        sync::Arc,
+        sync::{
+            atomic::{AtomicU64, Ordering},
+            Arc,
+        },
         thread::LocalKey,
     };
 
@@ -181,6 +189,65 @@ mod handles {
         }
     }
 
+    /// Policy specs put in force in this process ([`super::Metrics::policy_spec_applied`]).
+    pub(super) static SPECS_APPLIED: AtomicU64 = AtomicU64::new(0);
+
+    /// `smg_worker_selection_total` handles by static labels, then model. Profile names come
+    /// from the spec: a thread keeps at most [`MAX_KEPT_PER_MAP`] label sets, and drops them
+    /// all where it meets a new one behind a later spec. A thread whose first count under a new
+    /// name lands between the apply and the bump of [`SPECS_APPLIED`] drops the retired names one
+    /// spec late.
+    #[derive(Default)]
+    pub(super) struct SelectionCache {
+        by_labels: ByLabels<SelectionLabels, Counter>,
+        specs: u64,
+    }
+
+    impl SelectionCache {
+        #[inline]
+        pub(super) fn count(
+            &mut self,
+            labels: SelectionLabels,
+            model_id: &str,
+            build: impl FnOnce(Arc<str>) -> Counter,
+        ) {
+            let by_model = match self.by_labels.get_mut(&labels) {
+                Some(by_model) => by_model,
+                None => match self.under_new_labels(labels) {
+                    Some(by_model) => by_model,
+                    None => {
+                        build(intern_model_label(model_id)).increment(1);
+                        return;
+                    }
+                },
+            };
+            with_model_handle(by_model, model_id, build, |count| count.increment(1));
+        }
+
+        /// The one read of the spec count: counts under held labels skip it; growth follows it.
+        #[cold]
+        #[inline(never)]
+        fn under_new_labels(
+            &mut self,
+            labels: SelectionLabels,
+        ) -> Option<&mut HashMap<Arc<str>, Counter>> {
+            let specs = SPECS_APPLIED.load(Ordering::Relaxed);
+            if self.specs != specs {
+                *self = Self {
+                    specs,
+                    ..Self::default()
+                };
+            }
+            let room = self.by_labels.len() < MAX_KEPT_PER_MAP;
+            room.then(|| self.by_labels.entry(labels).or_default())
+        }
+
+        #[cfg(test)]
+        pub(super) fn len(&self) -> usize {
+            self.by_labels.values().map(HashMap::len).sum()
+        }
+    }
+
     /// For a series without dynamic labels, reuse the thread's first handle while caching is
     /// on. Otherwise build one per call.
     pub(super) fn with_single<H>(
@@ -224,7 +291,7 @@ mod handles {
         /// The stream-timing set by its static labels, then the model.
         pub(super) static STREAMS: RefCell<ByLabels<StreamLabels, StreamHandles>> = RefCell::new(FxHashMap::default());
         /// `smg_worker_selection_total` by its static labels, then the model.
-        pub(super) static WORKER_SELECTIONS: RefCell<ByLabels<SelectionLabels, Counter>> = RefCell::new(FxHashMap::default());
+        pub(super) static WORKER_SELECTIONS: RefCell<SelectionCache> = RefCell::new(SelectionCache::default());
         /// `smg_mm_request_images` by source class, then the model.
         pub(super) static MM_REQUEST_IMAGES: RefCell<ByLabels<&'static str, Histogram>> = RefCell::new(FxHashMap::default());
         /// `smg_cache_aware_policy_branch_total` by selection policy and branch.
@@ -269,7 +336,7 @@ mod handles {
         HTTP_RATE_LIMITS.with_borrow_mut(HashMap::clear);
         HTTP_CONNECTIONS_ACTIVE.set(None);
         STREAMS.with_borrow_mut(HashMap::clear);
-        WORKER_SELECTIONS.with_borrow_mut(HashMap::clear);
+        WORKER_SELECTIONS.set(SelectionCache::default());
         MM_REQUEST_IMAGES.with_borrow_mut(HashMap::clear);
         CACHE_AWARE_BRANCHES.with_borrow_mut(HashMap::clear);
         SELECTION_DECISIONS.with_borrow_mut(HashMap::clear);
@@ -681,7 +748,7 @@ pub(crate) fn init_metrics() {
     );
     describe_histogram!(
         CONTROLLER_ASK_DURATION_SECONDS,
-        "Time from the start of a controller ask until the answer or the end of the wait, once per newly queued frame, by kind (pair or decode) and outcome (answered for a readable decision or Busy, unanswered for a timeout, cancellation, session loss or unreadable reply)"
+        "Time from the start of a controller ask until the answer or the end of the wait, once per newly queued frame, by kind (single, pair or decode) and outcome (answered for a readable decision or Busy, unanswered for a timeout, cancellation, session loss or unreadable reply)"
     );
     describe_histogram!(
         "smg_router_tpot_seconds",
@@ -2228,14 +2295,14 @@ impl Metrics {
             connection_mode,
             policy,
         };
-        handles::WORKER_SELECTIONS.with_borrow_mut(|by_labels| {
-            handles::with_model_handle(
-                by_labels.entry(labels).or_default(),
-                model_id,
-                build,
-                |count| count.increment(1),
-            );
-        });
+        handles::WORKER_SELECTIONS
+            .with_borrow_mut(|selections| selections.count(labels, model_id, build));
+    }
+
+    /// A policy spec was put in force: a thread's next new selection labels drop its handles.
+    pub(crate) fn policy_spec_applied() {
+        // Relaxed: the count orders no other memory, and a late reader only drops later.
+        handles::SPECS_APPLIED.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_worker_error(

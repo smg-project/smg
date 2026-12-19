@@ -613,11 +613,16 @@ impl Cell {
                 );
             }
         }
+        // The gateway's own words of an encode worker, a role no cell runs yet.
+        if let Some(word) = first_named(&self.gateway.args, ["--epd-disaggregation", "--encode"]) {
+            return Err(not_supported_yet(&format!("`gateway.args` `{word}`")));
+        }
         ensure!(!self.workers.is_empty(), "`workers` names no worker");
         let mut workers = BTreeSet::new();
         for worker in &self.workers {
             worker.check(&mut workers, self.harness_flags())?;
         }
+        worker::check_roles(&self.workers, controller.is_some())?;
         self.programs()?;
         let gateways = self.gateway_names();
         let leader = self.leader();
@@ -666,6 +671,11 @@ impl Cell {
                         ensure!(named, "{}: no gateway is named `{via}`", at());
                     }
                     send.check(&known, &filled).with_context(at)?;
+                    // A pair worker asks a rendezvous of every request: the harness writes none.
+                    if send.to.is_some() && self.workers.iter().any(Worker::is_pair_side) {
+                        return Err(not_supported_yet("a send `to` a prefill or decode worker"))
+                            .with_context(at);
+                    }
                     let name = send.name.as_str();
                     let counts = send.to.is_some() || (send.open && !send.held);
                     if let Some(held) = held_at.filter(|_| counts) {
@@ -741,6 +751,11 @@ impl Cell {
                         }
                         metric.check(&filled, &known_page).with_context(at)?;
                     }
+                    Condition::Ready(of) => ensure!(
+                        of == EACH_GATEWAY || gateways.contains(of),
+                        "{}: no gateway is named `{of}`",
+                        at()
+                    ),
                     unbuilt => {
                         let word = format!("`{}`", unbuilt.word());
                         return Err(not_supported_yet(&word)).with_context(at);
@@ -793,6 +808,9 @@ impl Cell {
                         );
                     }
                 }
+                Step::Pause(process) | Step::Resume(process) => membership
+                    .freeze_or_wake(step, process, &known)
+                    .with_context(at)?,
                 Step::Kill(kill) => {
                     membership.kill(kill, &known).with_context(at)?;
                     if let Some(held) = held_at {
@@ -842,12 +860,20 @@ impl Cell {
                          for `in_turn`",
                         at()
                     );
+                    let answer_workers = if self.workers.iter().any(Worker::is_pair_side) {
+                        self.workers
+                            .iter()
+                            .filter(|worker| worker.role() == Role::Decode)
+                            .count()
+                    } else {
+                        self.workers.len()
+                    };
                     ensure!(
                         answers.in_turn != Some(Some(false))
                             || (send.count >= 3
                                 && send.to.is_none()
                                 && !answers.one_worker
-                                && self.workers.len() >= 2),
+                                && answer_workers >= 2),
                         "{}: no order of the answers of `{of}` breaks the turns",
                         at()
                     );
@@ -887,7 +913,11 @@ impl Cell {
                         at()
                     );
                     if answers.attempts.is_some() {
-                        self.check_attempts_ids(of, &at)?;
+                        self.check_receipt_ids(of, "attempts", &at)?;
+                    } else if answers.in_turn == Some(Some(true))
+                        && self.workers.iter().any(Worker::is_pair_side)
+                    {
+                        self.check_receipt_ids(of, "in_turn", &at)?;
                     }
                     for (word, order) in [
                         ("ended_before", &answers.ended_before),
@@ -1028,7 +1058,7 @@ impl Cell {
         request_id_headers(&self.gateway.args)
     }
 
-    fn check_attempts_ids(&self, of: &str, at: &impl Fn() -> String) -> Result<()> {
+    fn check_receipt_ids(&self, of: &str, word: &str, at: &impl Fn() -> String) -> Result<()> {
         let has_grpc = self.workers.iter().any(Worker::speaks_grpc);
         let id_headers = self.request_id_headers();
         let mut ids = Vec::new();
@@ -1061,7 +1091,7 @@ impl Cell {
                     Some(SelectedRequestId::Transport(name)) => {
                         bail!(
                             "{}: the gateway selects HTTP transport header `{name}` as its \
-                             request ID for send `{}`, so `attempts` cannot guarantee unique IDs \
+                             request ID for send `{}`, so `{word}` cannot guarantee unique IDs \
                              across requests",
                             at(),
                             send.name
@@ -1079,7 +1109,7 @@ impl Cell {
                                 send.name != of,
                                 "{}: the send `{of}` carries an empty `body.rid`, and gRPC \
                                  requests carry `body.rid` instead of `x-request-id`, so \
-                                 `attempts` cannot match its receipts",
+                                 `{word}` cannot match its receipts",
                                 at()
                             );
                         }
@@ -1094,7 +1124,7 @@ impl Cell {
                                 send.name != of,
                                 "{}: the send `{of}` carries a non-string `body.rid`, and gRPC \
                                  requests carry `body.rid` instead of `x-request-id`, so \
-                                 `attempts` cannot match its receipts",
+                                 `{word}` cannot match its receipts",
                                 at()
                             );
                         }
@@ -1113,7 +1143,7 @@ impl Cell {
                     ""
                 };
                 bail!(
-                    "{}: the send `{of}` sends one literal {} on every request, so `attempts` \
+                    "{}: the send `{of}` sends one literal {} on every request, so `{word}` \
                      cannot tell its requests apart{note}",
                     at(),
                     left.kind
@@ -1130,7 +1160,7 @@ impl Cell {
                         {
                             bail!(
                                 "{}: the send `{of}` reuses `{shared}` across {} and {}, so \
-                                 `attempts` cannot tell its requests apart",
+                                 `{word}` cannot tell its requests apart",
                                 at(),
                                 left.kind,
                                 right.kind
@@ -1147,7 +1177,7 @@ impl Cell {
                     };
                     bail!(
                         "{}: the send `{of}` shares `{shared}` ({}) with send `{}` ({}), so \
-                         `attempts` cannot tell their requests apart",
+                         `{word}` cannot tell their requests apart",
                         at(),
                         own.kind,
                         other.send,
