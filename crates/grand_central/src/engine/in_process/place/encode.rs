@@ -11,16 +11,13 @@
 //!   up by name, the encoder and each side that cannot be sent to join the workers the call's next
 //!   decision leaves out, and the call decides again, three decisions at most ([`asks`]).
 //! - A rule the request states is asked of the pair's two lists, of no encoder, and no item is
-//!   held to its places. It is asked once behind a first decision that takes no target or whose
-//!   shed or wait goes to the rule ([`pair::goes_to_the_rule`]), later decisions then held to the
-//!   workers it takes on each list ([`pair::again`]). Where a profile that may decide a side of the
-//!   pair holds it, it is asked ahead of the first decision too, every decision then held to the
-//!   workers it takes on a list it refuses a worker of ([`held_first`]). A shed made for the
-//!   encoders stands.
+//!   held to its places. It is asked as for a pair: once behind a first decision that takes no
+//!   target or whose shed or wait goes to the rule ([`pair::goes_to_the_rule`],
+//!   [`pair::again`]), and ahead of the first decision where a profile that may decide a side of
+//!   the pair holds it ([`held_first`]). A shed made for the encoders stands.
 //! - Three lists with no item stated are placed as their pair ([`super::pair`]).
 //! - Under a document that names a target source, a request that names its worker has its pair
-//!   held to that worker on each side that reads the number ([`super::target::encode`]). A pair
-//!   held on both sides is asked again behind an encoder alone, held as it was, with no rule asked.
+//!   held to that worker on each side that reads the number ([`super::target::encode`]).
 //!
 //! [`RequestMaker::sends_to_encoder`]: crate::engine::decision_engine::RequestMaker::sends_to_encoder
 
@@ -83,12 +80,11 @@ impl Drop for Kept {
 /// each item's encoder, and the first target both of whose workers can be sent to. `lent` is the
 /// request's own lists, or those with each side's places of the pair beside it ([`pair::again`]);
 /// the walk reads `lists`, as a place names the same worker in both. The placement names the
-/// routing value, the decode side's profile label (the canary's for a pair its binding's canary
-/// took, [`decode_label_under`]) and each item's encoder. `None` where an item's encoder cannot be
-/// sent to, or no target holds: the decision is given up by name, and each worker that could not
-/// be sent to (encoder, prefill, decode) joins the missed workers by its own id. `RULE` and
-/// `TURNLESS` are as for a pair ([`pair::ask`], [`asks_turnless`]); with no `RULE` each side of a
-/// target is read by its state alone ([`sides`]).
+/// routing value, the decode side's profile label ([`decode_label_under`]) and each item's
+/// encoder. `None` where an item's encoder cannot be sent to, or no target holds: each worker
+/// that could not be sent to (encoder, prefill, decode) joins the missed workers by its own id.
+/// `RULE` and `TURNLESS` are as for a pair ([`pair::ask`], [`asks_turnless`]); with no `RULE`
+/// each side of a target is read by its state alone ([`sides`]).
 ///
 /// # Errors
 ///
@@ -133,9 +129,8 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
     call: &mut Call,
     placed: &mut EncodePlaced,
 ) -> Result<Option<Placement<'a>>, Unplaced> {
-    // One budget a call, as a pair's ask counts it ([`pair::ask`]): an
-    // ask behind one given up for an encoder alone is an ask of the same
-    // call, and is given what that call has left.
+    // One budget a call, as for a pair: an ask behind one given up for an encoder alone is
+    // given what that call has left.
     let mut made = Made {
         lists: lent,
         // The number of a request named on its decode side alone, which
@@ -150,18 +145,16 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
         dated.set(Some(now));
         now
     };
-    // The word stands for this one decision, which takes it back with the
-    // thread's buffers, as a pair's does ([`pair::ask`]): the walk behind
-    // it runs under none.
+    // The word stands for this decision alone and is taken back with the thread's buffers, as
+    // a pair's is: the walk behind it runs under none.
     let _word = TURNLESS.then(|| pair::turnless_for(engine, request));
-    // The answer's room is this ask's own, as a pair's is ([`pair::ask`]): the decision writes it
-    // there and the walk reads it there. Handed back as a value, it was copied whole at each of
-    // its three moves to this ask: 27 to 29 instructions more a request, counted with Callgrind.
+    // The answer's room is this ask's own, as a pair's is: the decision writes it there and the
+    // walk reads it there. A value handed back is copied whole at each of its three moves
+    // (27 to 29 instructions a request, counted with Callgrind).
     let mut whole = None;
     let decided = engine.decide_encode_into(&made, items, placed, clock, Some(&made), &mut whole);
-    // What the decision was answered on the encoders it asked of. Taken
-    // here, so that every road of this ask puts back the room that its
-    // first answer took ([`Kept`]).
+    // Taken here so that every road of this ask puts back the room its first answer took
+    // ([`Kept`]).
     let answered = Kept(made.encoders.take());
     // The route's rule panicked inside the decision, at the question of
     // where the prompt goes: the panic is the caller's, as a pair's is.
@@ -209,8 +202,6 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
     // decision is given up as a panic passes. Behind one that cannot be sent to, no target is
     // taken: the walk notes each target's sides that cannot be sent to, and gives the decision up.
     let read = OnceCell::new();
-    // Whether a target's two sides could be sent to and an encoder could
-    // not: the call's word of an ask given up for an encoder alone.
     let past_encoder = Cell::new(false);
     // An encode request's pick is always leased: no send is owed apart.
     let (missed, no_send) = (&mut call.missed, |_| Encoders::default());
@@ -248,8 +239,6 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
     if let Some(placement) = walked {
         request.note_lifted(decided.decision.trace().lifted);
         placement.routing_key = key;
-        // The lookups by the request state the decode side's word on the
-        // key too, off the same cell, as a pair's do ([`pair::ask`]).
         let label = decode_label_under(engine, request, call, canary, from, placement);
         placement.decode_profile = Some(label);
         // A decision that placed no item names no encoder, and allocates
@@ -257,9 +246,8 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
         if !workers.is_empty() {
             placement.encoders = Encoders::named(workers, placed.one());
         }
-        // Under a spec a binding of which matches by a request's estimated uncached tokens,
-        // the call's one count goes with the pair's lease, as a pair's does ([`pair::ask`]):
-        // the decode decided again states it.
+        // The call's one count of estimated uncached tokens goes with the pair's lease, as a
+        // pair's does ([`pair::ask`]): the decode decided again states it.
         if engine.document.spec.engine().matches_by_estimate() {
             placement.keep_held_blocks(call.held_taken());
         }
@@ -267,16 +255,13 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
     taken
 }
 
-/// The asks of one call for an encode request over `lists` ([`asks`]),
-/// behind one test of whether the request states a route's rule
-/// ([`PlaceRequest::admits`]), as a pair's stand ([`pair::place`]). The
-/// first ask of a request that states none is lent the request's own
-/// lists, by the instance that asks no rule. One that states a rule opens
-/// its call out of line ([`held_first`]), under a document one of whose
+/// The asks of one call for an encode request over `lists` ([`asks`]), as a pair's stand
+/// ([`pair::place`]). The first ask of a request that states no route's rule
+/// ([`PlaceRequest::admits`]) is lent its own lists, by the instance that asks no rule. One that
+/// states a rule opens its call out of line ([`held_first`]), under a document one of whose
 /// profiles holds a pair
-/// ([`Engine::some_hold_a_pair`](crate::engine::framework::Engine::some_hold_a_pair)).
-/// Under any other no call is held ahead, and the request is asked at
-/// once by the instance that asks its rule.
+/// ([`Engine::some_hold_a_pair`](crate::engine::framework::Engine::some_hold_a_pair)). Under any
+/// other no call is held ahead, and it is asked at once by the instance that asks its rule.
 ///
 /// # Errors
 ///
@@ -294,11 +279,8 @@ pub(super) fn place<'a>(
     call: &mut Call,
 ) -> Result<Placement<'a>, Unplaced> {
     if request.admits.is_some() {
-        // Under a document none of whose profiles holds a pair no call is
-        // held ahead: one read of the build's mark, and the asks at once.
         if engine.document.spec.engine().some_hold_a_pair() {
-            // A request that lends a cell with its rule has an instance of
-            // its own: one that lends none runs the lines it ran.
+            // A request that lends a cell with its rule has an instance of its own.
             if request.admits_kept.is_some() {
                 return held_first::<true>(engine, request, lists, items, call);
             }
@@ -400,12 +382,10 @@ fn asks_turnless<'a>(
     asks::<true, true>(engine, request, lists, items, &lent, call)
 }
 
-/// The asks of one call for an encode request that names its worker where
-/// no prefill is counted for its pair: the pair leaves its hold, as a
-/// pair's own does ([`pair::unnamed`]). By the same test, the first
-/// decision of a request whose rule alone left that count nobody
-/// (`ruled_out`) takes no turn of a list of its pair
-/// ([`pair::nobody_named`], [`asks_turnless`]).
+/// The asks of one call for an encode request that names its worker where no prefill is
+/// counted for its pair: the pair leaves its hold, as a pair's own does ([`pair::unnamed`]).
+/// By the same test, the first decision of a request whose rule alone left that count nobody
+/// (`ruled_out`) takes no turn of a list of its pair ([`pair::nobody_named`], [`asks_turnless`]).
 pub(super) fn unnamed<'a>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
@@ -452,8 +432,9 @@ pub(super) fn asks<'a, const RULE: bool, const TURNLESS: bool>(
         asks::<RULE, false>(engine, request, lists, items, lent, call)
     };
     // An item's encoder is no part of a pair a request names on both sides: behind an ask given
-    // up for one alone the call asks again, held as it was. It says no word at any ask: a request
-    // that says one names no worker, or left its hold ahead of its first ask.
+    // up for one alone the call asks again, held as it was and with no rule asked. It says no
+    // word at any ask: a request that says one names no worker, or left its hold ahead of its
+    // first ask.
     if call.named == super::Named::Both && shed.is_none() && call.past_encoder {
         return call.again(|call| next(lent, call));
     }
@@ -492,8 +473,7 @@ pub(super) fn three<'a>(
 
 /// [`three`] in `call`, for a caller that holds the request's call: the
 /// placing of a request that names its profile states there the count its
-/// name's lookup took ([`super::overriding`]). Laid into both of its
-/// callers.
+/// name's lookup took ([`super::overriding`]).
 #[inline(always)]
 pub(super) fn three_in<'a>(
     engine: Loaded<'static, '_>,
