@@ -174,23 +174,10 @@ pub(super) async fn responses_handler(
         .unwrap()
         .as_secs() as i64;
 
-    // Background storage simulation
-    let is_background = payload
-        .get("background")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let req_id = payload
-        .get("request_id")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-    if is_background {
-        if let Some(id) = &req_id {
-            store_response_for_port(config.port, id);
-        }
-    }
+    let background_id = store_background_response(config.port, &payload);
 
     if is_stream {
-        let request_id = format!("resp-{}", Uuid::now_v7());
+        let request_id = background_id.unwrap_or_else(|| format!("resp-{}", Uuid::now_v7()));
 
         // Check if this is an MCP tool call scenario
         let has_tools = payload
@@ -603,8 +590,7 @@ pub(super) async fn responses_handler(
                 .keep_alive(KeepAlive::default())
                 .into_response()
         }
-    } else if is_background {
-        let rid = req_id.unwrap_or_else(|| format!("resp-{}", Uuid::now_v7()));
+    } else if let Some(rid) = background_id {
         Json(json!({
             "id": rid,
             "object": "response",
@@ -815,4 +801,96 @@ fn response_exists_for_port(port: u16, response_id: &str) -> bool {
     map.get(&port)
         .map(|set| set.contains(response_id))
         .unwrap_or(false)
+}
+
+/// Stores a background request's response id (its `request_id`, or a new
+/// one) under `port` and returns it; `None` for any other request.
+fn store_background_response(port: u16, payload: &serde_json::Value) -> Option<String> {
+    if payload.get("background").and_then(|v| v.as_bool()) != Some(true) {
+        return None;
+    }
+    let response_id = payload
+        .get("request_id")
+        .and_then(|v| v.as_str())
+        .map_or_else(|| format!("resp-{}", Uuid::now_v7()), str::to_string);
+    store_response_for_port(port, &response_id);
+    Some(response_id)
+}
+
+/// Runs from `Drop`, so a poisoned mutex is skipped rather than unwrapped.
+pub(super) fn clear_stored_responses(port: u16) {
+    if let Ok(mut map) = get_store().lock() {
+        map.remove(&port);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::to_bytes;
+
+    use super::*;
+    use crate::mock_worker::MockWorker;
+
+    /// The id an answer names; a stream names it in its first event.
+    async fn answered_id(answer: Response) -> String {
+        let body = to_bytes(answer.into_body(), usize::MAX)
+            .await
+            .expect("the answer's body");
+        let text = String::from_utf8(body.to_vec()).expect("a text body");
+        let first = text
+            .lines()
+            .find_map(|line| line.strip_prefix("data:"))
+            .unwrap_or(&text);
+        let answer: serde_json::Value = serde_json::from_str(first.trim()).expect("a JSON answer");
+        answer["id"].as_str().expect("the answer's id").to_string()
+    }
+
+    #[tokio::test]
+    async fn every_background_answer_names_an_id_its_worker_finds() {
+        let mut worker = MockWorker::new(MockWorkerConfig::default());
+        worker.start().await.expect("the worker starts");
+        let config = worker.config.clone();
+        for request in [
+            json!({"background": true}),
+            json!({"background": true, "request_id": "resp-chosen"}),
+            json!({"background": true, "stream": true}),
+            json!({"background": true, "stream": true, "request_id": "resp-chosen-streamed"}),
+        ] {
+            let answer = responses_handler(State(config.clone()), Json(request.clone())).await;
+            let id = answered_id(answer).await;
+            let found = responses_get_handler(State(config.clone()), Path(id.clone())).await;
+            assert_eq!(
+                found.status(),
+                StatusCode::OK,
+                "GET {id}, the answer to {request}"
+            );
+            let cancelled = responses_cancel_handler(State(config.clone()), Path(id.clone())).await;
+            assert_eq!(
+                cancelled.status(),
+                StatusCode::OK,
+                "cancel {id}, the answer to {request}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_later_worker_under_the_same_name_finds_no_id_of_the_one_before() {
+        let named = || MockWorkerConfig {
+            port: 18_991,
+            ..MockWorkerConfig::default()
+        };
+        let mut before = MockWorker::new(named());
+        before.start().await.expect("the first worker starts");
+        let request = json!({"background": true, "request_id": "resp-of-the-worker-before"});
+        let answer = responses_handler(State(before.config.clone()), Json(request)).await;
+        let id = answered_id(answer).await;
+        drop(before);
+        let mut later = MockWorker::new(named());
+        later
+            .start()
+            .await
+            .expect("the name is free once the first worker dropped");
+        let found = responses_get_handler(State(later.config.clone()), Path(id)).await;
+        assert_eq!(found.status(), StatusCode::NOT_FOUND);
+    }
 }

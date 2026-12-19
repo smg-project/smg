@@ -32,7 +32,9 @@ use uuid::Uuid;
 
 mod responses;
 
-use responses::{responses_cancel_handler, responses_get_handler, responses_handler};
+use responses::{
+    clear_stored_responses, responses_cancel_handler, responses_get_handler, responses_handler,
+};
 
 /// Test-controlled hold gate for the `/generate` endpoint.
 ///
@@ -305,9 +307,10 @@ pub struct StreamScript {
 static STREAM_SCRIPTS: OnceLock<Mutex<HashMap<u16, StreamScript>>> = OnceLock::new();
 
 /// The names (ports) of the workers live in this process. A name keys the
-/// scheduler controls, the request recorder and the stream script above, and
-/// a worker's drop clears them, so two live workers of one name would wipe
-/// each other's state mid-test: a second start under a live name is refused.
+/// scheduler controls, the request recorder and the stream script above and
+/// the stored response ids of `responses`, and a worker's drop clears them,
+/// so two live workers of one name would wipe each other's state mid-test: a
+/// second start under a live name is refused.
 static LIVE_NAMED_PORTS: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
 
 fn live_named_ports() -> &'static Mutex<HashSet<u16>> {
@@ -583,6 +586,7 @@ impl Drop for MockWorker {
             clear_scheduler_controls(port);
             clear_request_recorder(port);
             clear_stream_script(port);
+            clear_stored_responses(port);
             release_named_port(port);
         }
     }
