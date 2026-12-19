@@ -22,7 +22,7 @@ const ALIGNED_FLOOR: u32 = 168;
 /// Hard limit on aligned image pixels, checked before decoding.
 pub const IMAGE_MAX_TOTAL_PIXELS: u64 = 12_845_056;
 /// Hard limit on temporal-merged video pixels per request (MiniMax-M3 / M3.1-Flash API spec):
-/// `scaled_width * scaled_height * ceil(frames / 2)`; `temporal_patch_size = 2` merges frame pairs.
+/// `scaled_width * scaled_height * ceil(frames / 2)`, as `temporal_patch_size = 2` merges pairs.
 pub const VIDEO_MAX_TOTAL_PIXELS: u64 = 301_056_000;
 /// Default image long-side cap.
 pub const IMAGE_DEFAULT_LONG_SIDE: u32 = 2016;
@@ -39,8 +39,7 @@ const IMAGE_DETAIL_LONG_SIDE: [u32; 3] = [672, IMAGE_DEFAULT_LONG_SIDE, 3584];
 /// The same three caps for the frames of a clip (`low`, `default`/`auto`, `high`).
 const VIDEO_DETAIL_LONG_SIDE: [u32; 3] = [504, VIDEO_DEFAULT_LONG_SIDE, 1288];
 
-/// Map a per-image [`ImageDetail`] tier to MiniMax-M3's long-side pixel cap:
-/// `672` (`Low`), `2016` (`Auto`), or `3584` (`High`).
+/// Long-side pixel cap of an image [`ImageDetail`] tier.
 pub const fn image_detail_long_side(detail: ImageDetail) -> u32 {
     match detail {
         ImageDetail::Low => IMAGE_DETAIL_LONG_SIDE[0],
@@ -49,8 +48,7 @@ pub const fn image_detail_long_side(detail: ImageDetail) -> u32 {
     }
 }
 
-/// Map a per-video [`ImageDetail`] tier to MiniMax-M3's per-frame long-side
-/// pixel cap: `504` (`Low`), `672` (`Auto`), or `1288` (`High`).
+/// Per-frame long-side pixel cap of a video [`ImageDetail`] tier.
 pub const fn video_detail_long_side(detail: ImageDetail) -> u32 {
     match detail {
         ImageDetail::Low => VIDEO_DETAIL_LONG_SIDE[0],
@@ -59,9 +57,8 @@ pub const fn video_detail_long_side(detail: ImageDetail) -> u32 {
     }
 }
 
-/// Return an explicit per-frame long-side override for non-default video detail
-/// tiers (`Some(504)` for `Low`, `Some(1288)` for `High`), leaving `Auto` as
-/// `None` so the processor applies its default video cap.
+/// Explicit per-frame long-side cap for a non-default video tier; `Auto` is `None`, so the
+/// processor applies its default.
 pub(crate) const fn video_detail_long_side_override(detail: ImageDetail) -> Option<u32> {
     match detail {
         ImageDetail::Low => Some(VIDEO_DETAIL_LONG_SIDE[0]),
@@ -305,9 +302,9 @@ fn resized_hash(hash: &str, width: u32, height: u32, sglang: bool) -> String {
 }
 
 /// Include the size the processor gives a clip's frames in its identity, as [`image`] does for an
-/// image: a cache keyed off the identity then never answers for the same clip sized by another
-/// rule. Output pixel-budget admission is deferred to [`MiniMaxM3VisionProcessor`], which knows
-/// explicit `max_pixels` / `min_pixels` processor overrides.
+/// image, so a cache never answers for the same clip sized by another rule. Pixel-budget
+/// admission is left to [`MiniMaxM3VisionProcessor`], which knows explicit `max_pixels` /
+/// `min_pixels` overrides.
 pub(crate) fn clip(clip: &mut VideoClip, cap: Option<u32>) {
     let frame = clip
         .frames
