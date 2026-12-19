@@ -130,7 +130,7 @@ impl InProcess {
         }
     }
 
-    /// Restore the booking in the engine's shared live bookings.
+    /// Restore the booking under the pair's own document, as the engine keeps it.
     #[cold]
     #[inline(never)]
     fn decode_stands_again(&self, key: BookingKey) {

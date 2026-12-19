@@ -1437,7 +1437,8 @@ impl InProcess {
     /// that has room again, while a ticket waited. One test of the
     /// admissions' word, in line behind each such call
     /// ([`Admitted::takes_owed`]): under a document whose orders are owed
-    /// nothing it is all a request pays.
+    /// nothing it is all a request pays. Under an admission, a call of a document
+    /// that a later one replaced wakes that one's orders by their own word.
     ///
     /// [`Admitted::takes_owed`]: crate::engine::framework::admission::Admitted::takes_owed
     #[inline(always)]
@@ -1445,6 +1446,9 @@ impl InProcess {
         let admitted = document.spec.engine().admitted();
         if admitted.is_some_and(|admitted| admitted.takes_owed()) {
             self.woken(document);
+        }
+        if admitted.is_some() && document.thread_keeps_under != self.applied.load(Acquire) {
+            (self.in_flight_wake.0)();
         }
     }
 

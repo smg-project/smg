@@ -1144,18 +1144,17 @@ impl InProcess {
             self.word_caught(|| {
                 match said {
                     Said::Dispatched(d, _) => {
-                        if let Some(key) = lease_events::booked(held.decision, held.lease) {
-                            let holds = sends.admitted().is_some_and(|a| a.holds());
-                            let pool = if holds { 0 } else { booked::pool_of(d.side) };
-                            self.bookings.unbook(key, pool);
+                        if let Some((g, key)) = lease_events::booked(held.decision, held.lease) {
+                            self.bookings.of(g).unbook(key, booked::pool_of(d.side));
                         }
                     }
                     Said::Completed(o) if o.side == Side::Prefill && !sends.ends_sends() => {
-                        self.bookings.left(held);
+                        self.bookings.of(held.lease.generation).left(held);
                     }
                     _ => {}
                 }
-                self.wake_owed(document);
+                // The orders of the document in force are woken: `document` may be replaced.
+                (self.in_flight_wake.0)();
             });
             // The old engine took its charge with it. Don't consult the listing for that charge.
             self.lease_said(held, said, None);

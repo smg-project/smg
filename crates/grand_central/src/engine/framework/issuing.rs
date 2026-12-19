@@ -911,14 +911,14 @@ impl Issuing for &Engine {
     #[inline(always)]
     fn unbooked(self, held: &HeldDecision<'_>, pools: u8) {
         if let Some(admitted) = self.admitted().filter(|admitted| admitted.holds()) {
-            admitted.active().ended(held, pools);
+            admitted.bookings().ended(held, pools);
         }
     }
 
     #[inline(always)]
     fn left(self, held: &HeldDecision<'_>) {
         if let Some(admitted) = self.admitted().filter(|admitted| admitted.holds()) {
-            admitted.active().left(held);
+            admitted.bookings().left(held);
         }
     }
 
@@ -1017,13 +1017,13 @@ impl Issuing for Stood<'_> {
 
     fn unbooked(self, held: &HeldDecision<'_>, pools: u8) {
         if let Some(bookings) = self.bookings {
-            bookings.ended(held, pools);
+            bookings.of(held.lease.generation).ended(held, pools);
         }
     }
 
     fn left(self, held: &HeldDecision<'_>) {
         if let Some(bookings) = self.bookings {
-            bookings.left(held);
+            bookings.of(held.lease.generation).left(held);
         }
     }
 

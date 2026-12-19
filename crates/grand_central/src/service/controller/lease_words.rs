@@ -169,8 +169,8 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
 /// limits' part of a single's end or release ([`Settles`]). [`tell`] makes it ahead of the word,
 /// so both end behind the word, and all the same where a stage's call unwinds the telling. A
 /// value made for the limits alone names no pool. A single's lease ends its one pool at every
-/// word; a pair's has [`PairEnds`]. The engine in force is asked: a lease of an earlier document
-/// keeps no booking there, as that document's load limits went with it.
+/// word; a pair's has [`PairEnds`]. The engine's bookings are asked under the lease's own
+/// generation: a lease of an earlier document keeps its booking there, and it ends here too.
 struct Unbooks<'a>(&'a StoreSnapshot, (u64, LeaseId), u8, Option<Settles<'a>>);
 
 impl Drop for Unbooks<'_> {

@@ -1,20 +1,31 @@
 //! Booking and token charge counts for the hold and rate limit tests.
 
-use std::sync::atomic::Ordering::SeqCst;
+use std::sync::{atomic::Ordering::SeqCst, Arc};
 
 use rustc_hash::FxHashMap;
 
-use super::{Admitted, Standing, SHARDS};
+use super::{Admitted, Bookings, Standing, SHARDS};
+
+/// The bookings of the document of `admitted`, and each other document's that its engine keeps.
+fn kept(admitted: &Admitted) -> Vec<Arc<Bookings>> {
+    let documents = admitted.active().documents.read();
+    let others = documents.iter().map(|(_, kept)| Arc::clone(kept));
+    let others = others.filter(|kept| !Arc::ptr_eq(kept, &admitted.bookings));
+    others.chain([Arc::clone(&admitted.bookings)]).collect()
+}
+
+/// The documents whose bookings the engine of `admitted` keeps: no more for more documents gone.
+pub(crate) fn tables(admitted: &Admitted) -> usize {
+    admitted.active().documents.read().len()
+}
 
 /// Bookings that still hold a pool must end by the request's last word.
 pub(crate) fn booked(admitted: &Admitted) -> usize {
-    let Some(active) = admitted.active.get() else {
-        return 0;
-    };
     let mut parts = 0;
-    for kept in &active.0 {
+    for kept in kept(admitted).iter().flat_map(|kept| &kept.0) {
         let kept = kept.lock();
-        parts += kept.booked.values().filter(|b| b.pools != 0).count();
+        let booked = kept.booked.values();
+        parts += booked.filter(|booking| booking.pools != 0).count();
     }
     parts
 }
@@ -54,20 +65,16 @@ pub(crate) fn on_workers(admitted: &Admitted) -> (Vec<Vec<f64>>, u32) {
 /// A decode call may leave a pair's record with no pool booked until its next event.
 /// No booking record may outlive its pair.
 pub(crate) fn records(admitted: &Admitted) -> usize {
-    admitted.active.get().map_or(0, |active| {
-        active.0.iter().map(|kept| kept.lock().booked.len()).sum()
-    })
+    let kept = kept(admitted);
+    let shards = kept.iter().flat_map(|kept| &kept.0);
+    shards.map(|kept| kept.lock().booked.len()).sum()
 }
 
 /// Capacity in entries must stay zero until the first booking, even on a missed lookup.
 pub(crate) fn room(admitted: &Admitted) -> usize {
-    admitted.active.get().map_or(0, |active| {
-        active
-            .0
-            .iter()
-            .map(|kept| kept.lock().booked.capacity())
-            .sum()
-    })
+    let kept = kept(admitted);
+    let shards = kept.iter().flat_map(|kept| &kept.0);
+    shards.map(|kept| kept.lock().booked.capacity()).sum()
 }
 
 /// Pending charge records include chosen and issued decodes.
@@ -87,15 +94,14 @@ pub(crate) fn chosen(admitted: &Admitted) -> usize {
     shards.map(|kept| kept.lock().chosen.len()).sum()
 }
 
-/// Each shard holds three per-spec charge maps, even when empty; live bookings live in
-/// the engine-shared [`ActiveBookings`](super::ActiveBookings).
+/// Each shard holds one booking map and three charge maps, even when empty.
 #[test]
 fn an_engine_that_keeps_no_charge_holds_1536_bytes_for_the_words() {
     let map = size_of::<FxHashMap<u64, u64>>();
     assert_eq!(map, 32);
     // Controller builds add 512 bytes per engine for leases whose requests an arrival may evict.
     let kept_out = usize::from(cfg!(feature = "controller"));
-    assert_eq!(size_of::<Standing>(), (3 + kept_out) * map);
+    assert_eq!(size_of::<Standing>(), (4 + kept_out) * map);
     assert_eq!(3 * map * SHARDS, 1_536);
     assert_eq!(kept_out * map * SHARDS, 512 * kept_out);
 }

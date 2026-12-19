@@ -649,7 +649,10 @@ pub(crate) struct LoadLimits {
     share: AtomicU64,
     /// The admission's name in its document: a ticket stays with it.
     name: Box<str>,
-    model: Box<str>,
+    /// The admission's name and the model: each document's limits of them share their slots.
+    family: Arc<(Box<str>, Box<str>)>,
+    generation: u64,
+    slots: Arc<booked::Slots>,
     /// Process-unique identifier for the limits a ticket booked on.
     number: u64,
     counts: Arc<Counts>,
@@ -680,6 +683,7 @@ impl LoadLimits {
         hold: Hold,
         (counts, owes, first): (&Arc<Counts>, &Arc<AtomicBool>, &FirstPass),
         of: (&str, &Weak<Self>),
+        (generation, slots): (u64, &Arc<booked::Slots>),
     ) -> Self {
         let every = hold.entries.every_level();
         let banded = if hold.entries.banded() { BANDED } else { 0 };
@@ -725,7 +729,9 @@ impl LoadLimits {
             hold,
             share: AtomicU64::new(hold.share.to_bits()),
             name: name.into(),
-            model: of.0.into(),
+            family: Arc::new((name.into(), of.0.into())),
+            generation,
+            slots: Arc::clone(slots),
             number: MADE.fetch_add(1, Relaxed) + 1,
             counts: Arc::clone(counts),
             hears_no_report: AtomicBool::new(false),
@@ -1079,15 +1085,29 @@ pub(super) struct Since {
     last_unobservable_in_flight: AtomicI64,
 }
 
-/// One membership's counters. A waiting ticket and a listing may observe
-/// them without keeping the worker or its admission alive.
-#[derive(Debug)]
-struct WorkerLoad {
+/// What each document's member of one worker shares in one pool of an admission's load limits
+/// for a model ([`booked::Slots::of`]): a part booked under one document counts under the next.
+#[derive(Debug, Default)]
+pub(super) struct BookedSlot {
     /// Unsent picks plus sends since the last restate.
     on: Tally,
     /// Restating removes sends from both tallies. Unsent picks stay because reports
     /// cannot include them.
     sent: Tally,
+    /// Picks add one until the primary guard takes over, the request sends or it ends.
+    unsent_in_flight: AtomicI64,
+    tx_active: AtomicU32,
+    tx_epoch: AtomicU64,
+    /// The newest document a member joined under, and that member: it alone takes [`Self::sent`].
+    generation: AtomicU64,
+    newest: Mutex<Weak<Since>>,
+}
+
+/// One membership's counters. A waiting ticket and a listing may observe
+/// them without keeping the worker or its admission alive.
+#[derive(Debug)]
+struct WorkerLoad {
+    slot: Arc<BookedSlot>,
     /// Restates publish all marks and exclusions together. Picks and sends can set marks,
     /// releases may clear them. Only published transitions move the signed free counts.
     over: AtomicU64,
@@ -1095,18 +1115,22 @@ struct WorkerLoad {
     /// Below all thresholds, additions cannot reach the lowest mark (see [`LoadLimitRule::nears`]).
     /// Thresholds start above all counts because the member is uncounted until first restate.
     near: Tally,
-    /// Odd while the worker's restate holds its sends in neither [`Self::on`]
+    /// Odd while the worker's restate holds its sends in neither [`BookedSlot::on`]
     /// nor what it states: a look for a request to put out says no there.
     restating: AtomicU32,
     /// First-pool `sent.in_flight` only. A booking can outlive the worker without retaining it.
     live_worker: Option<Weak<dyn Worker>>,
-    /// Picks add one until the primary guard takes over, the request sends or it ends.
-    unsent_in_flight: AtomicI64,
-    tx_active: AtomicU32,
-    tx_epoch: AtomicU64,
     /// Set by a recheck that met a restate under way and left the worker
     /// to it ([`Since::rejudged`]): the restate rechecks it at its end.
     rejudge: AtomicBool,
+}
+
+impl std::ops::Deref for WorkerLoad {
+    type Target = BookedSlot;
+
+    fn deref(&self) -> &BookedSlot {
+        &self.slot
+    }
 }
 
 type DeferredObserverEvent = (Weak<Since>, Option<InFlightWake>, bool);
@@ -1250,9 +1274,6 @@ impl WorkerLoad {
 
     #[inline(always)]
     pub(super) fn add_unsent(&self, by: i64) {
-        if self.live_worker.is_none() {
-            return;
-        }
         let _tx = self.begin_in_flight_tx();
         self.unsent_in_flight.fetch_add(by, SeqCst);
     }
@@ -1392,7 +1413,7 @@ pub(crate) struct AheadState(Arc<AheadInner>);
 
 #[derive(Debug)]
 struct AheadInner {
-    member: Mutex<Arc<Since>>,
+    member: Arc<Since>,
     state: AtomicU8,
     outstanding: AtomicU32,
 }
@@ -1400,21 +1421,10 @@ struct AheadInner {
 impl AheadState {
     pub(super) fn new(member: Arc<Since>) -> Self {
         Self(Arc::new(AheadInner {
-            member: Mutex::new(member),
+            member,
             state: AtomicU8::new(AHEAD_ACTIVE),
             outstanding: AtomicU32::new(1),
         }))
-    }
-
-    pub(super) fn rebind(&self, new: Arc<Since>) {
-        let mut guard = self.0.member.lock();
-        let old = std::mem::replace(&mut *guard, Arc::clone(&new));
-        if self.0.state.load(SeqCst) == AHEAD_GUARD_RELEASED {
-            old.load.add_unsent(-1);
-            new.load.add_unsent(1);
-        }
-        drop(guard);
-        old.rejudged();
     }
 
     /// Join only while a guard still carries the booking's unit.
@@ -1458,12 +1468,9 @@ impl AheadState {
     /// Decrement before any completion sink. Restore the unit when due in the same transfer
     /// so readers cannot miss it (see [`AheadState`]).
     pub(crate) fn release_guard(&self, decrement: &mut dyn FnMut()) {
-        let member;
+        let load = &self.0.member.load;
         let ended = {
             let _defer = defer_in_flight_observers();
-            let guard = self.0.member.lock();
-            member = Arc::clone(&guard);
-            let load = &member.load;
             let _tx = load.begin_in_flight_tx();
             let last = self.0.outstanding.fetch_sub(1, SeqCst) == 1;
             if last
@@ -1483,7 +1490,6 @@ impl AheadState {
                     == AHEAD_BOOKING_ENDING_DURING_RELEASE;
                 if ended {
                     // The booking ended inside the release: its unit leaves.
-                    self.0.state.store(AHEAD_BOOKING_CANCELLED, SeqCst);
                     load.unsent_in_flight.fetch_sub(1, SeqCst);
                 }
                 ended
@@ -1493,7 +1499,7 @@ impl AheadState {
             }
         };
         if ended {
-            member.rejudged();
+            self.0.member.rejudged();
         }
     }
 }
@@ -1691,7 +1697,9 @@ impl Held {
             } else {
                 0
             };
-            load.on.less(load.sent.take());
+            if load_limits.generation == load.generation.load(SeqCst) {
+                load.on.less(load.sent.take());
+            }
             #[cfg(test)]
             tests::look::run_the_look_step();
             // Read `sent.in_flight` live at judgment when required. It stays out of the part.
@@ -1840,22 +1848,18 @@ impl Held {
         pool: usize,
         (id, first): Key,
         wake: Option<&InFlightWake>,
-    ) -> bool {
+    ) {
         let stands =
             |member: &Member| member.pool == pool && Arc::ptr_eq(&member.load_limits, load_limits);
         if !self.of.iter().any(stands) {
             let load = Arc::new(WorkerLoad {
-                on: Tally::default(),
-                sent: Tally::default(),
+                slot: load_limits.slots.of(load_limits, pool, (id, first)),
                 over: AtomicU64::new(UNCOUNTED | UNREPORTED),
                 stated: load_limits.unstated(),
                 near: Tally::default(),
                 restating: AtomicU32::new(0),
                 live_worker: (pool == 0 && load_limits.reads_in_flight())
                     .then(|| Arc::downgrade(&self.worker)),
-                unsent_in_flight: AtomicI64::new(0),
-                tx_active: AtomicU32::new(0),
-                tx_epoch: AtomicU64::new(0),
                 rejudge: AtomicBool::new(false),
             });
             load.near.state((i64::MAX, i64::MAX, i64::MAX));
@@ -1872,6 +1876,12 @@ impl Held {
                 unobservable,
                 last_unobservable_in_flight: AtomicI64::new(0),
             });
+            // A member of an earlier document that joins late leaves the newest in its place.
+            let (joins, mut newest) = (load_limits.generation, since.load.newest.lock());
+            if since.load.generation.fetch_max(joins, SeqCst) <= joins {
+                *newest = Arc::downgrade(&since);
+            }
+            drop(newest);
             let observer = runtime.map(|runtime| {
                 let obs: Arc<dyn WorkerLoadObserver> = Arc::new(InFlightMemberObserver {
                     since: Arc::downgrade(&since),
@@ -1892,16 +1902,7 @@ impl Held {
                 unobservable,
                 _observer: observer,
             });
-            return true;
         }
-        false
-    }
-
-    pub(super) fn since_in(&self, limits: &Arc<LoadLimits>, pool: usize) -> Option<&Arc<Since>> {
-        self.of
-            .iter()
-            .find(|m| m.since.stands_in(limits, pool))
-            .map(|m| &m.since)
     }
 
     fn leaving(&mut self, stands: impl FnMut(&Member) -> bool) -> Vec<Member> {
@@ -2107,7 +2108,7 @@ pub(crate) struct Admitted {
     generation: u64,
     active: OnceLock<Arc<booked::ActiveBookings>>,
     /// By request key until lease end, keep the booked part and the amount charged.
-    bookings: booked::Bookings,
+    bookings: Arc<booked::Bookings>,
     columns: Box<[SignalColumn]>,
     untold: Vec<(usize, Arc<DispatchCredit>)>,
     sized: bool,
@@ -2155,7 +2156,7 @@ impl Admitted {
             kept: Mutex::default(),
             generation: 0,
             active: OnceLock::new(),
-            bookings: booked::Bookings::default(),
+            bookings: Arc::default(),
             columns: Box::default(),
             untold: Vec::new(),
             sized: false,
@@ -2182,7 +2183,9 @@ impl Admitted {
     }
 
     pub(crate) fn share_bookings(&self, bookings: Arc<booked::ActiveBookings>) {
-        let _ = self.active.set(bookings);
+        bookings.keep(self.generation, &self.bookings);
+        let shared = self.active.set(bookings);
+        debug_assert!(shared.is_ok(), "shared once, ahead of the first booking");
     }
 
     pub(crate) fn share_in_flight_wake(&self, id: usize, wake: Arc<dyn Fn() + Send + Sync>) {
@@ -2559,6 +2562,7 @@ impl Admitted {
                     self.first.get_or_init(FirstPass::default),
                 ),
                 (model, own),
+                (self.generation, &self.active().slots),
             )
         };
         let load_limits = Arc::new_cyclic(made);
@@ -2616,7 +2620,6 @@ impl Admitted {
         let members: Vec<_> = listed.filter(|((place, _), _)| of_the_cut(place)).collect();
         let keys: Box<[(u32, Key)]> = members.iter().map(|(key, _)| *key).collect();
         let wake = self.in_flight_wake.get();
-        let mut joined = false;
         for ((_, key), worker) in members {
             let held = match held.entry(key) {
                 Entry::Occupied(entry) => {
@@ -2634,10 +2637,7 @@ impl Admitted {
                     entry.insert(Held::of(worker))
                 }
             };
-            joined |= held.join(load_limits, pool, key, wake);
-        }
-        if joined && load_limits.hold().keeps() {
-            self.active().attach(load_limits, pool, held, &self.owes);
+            held.join(load_limits, pool, key, wake);
         }
         // From the new generation on, placements whose lists include these IDs owe sends.
         self.list(keys.iter().map(|(_, (id, _))| *id));

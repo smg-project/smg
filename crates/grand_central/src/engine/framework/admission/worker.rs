@@ -521,6 +521,10 @@ impl Since {
 
     #[inline(always)]
     pub(super) fn left_of(&self, part: Part, held: Option<u32>) -> i64 {
+        // Limits that read none count the whole prompt, as a booking does: a later document may.
+        if self.pool == 0 && !self.load_limits.sized() {
+            return i64::from(part.tokens);
+        }
         let sized = |_: &u32| self.pool == 0 && self.load_limits.sized();
         let left = held.filter(sized);
         i64::from(left.map_or(0, |held| self.load_limits.left(part.tokens, held)))
@@ -559,6 +563,9 @@ impl Since {
     /// owes a wake.
     #[inline(always)]
     pub(super) fn judged(&self) -> bool {
+        if self.load_limits.generation != self.load.generation.load(SeqCst) {
+            return self.rejudged();
+        }
         if self.load.on.past(&self.load.near) || self.load.in_flight_past_near() {
             let newly_set = self.crossed();
             if newly_set != 0 && self.load.live_worker.is_some() {
@@ -632,6 +639,12 @@ impl Since {
     #[cold]
     #[inline(never)]
     pub(super) fn rejudged(&self) -> bool {
+        // A later document's member shares the slot that this one's word moved, a pick or a send
+        // among them ([`Self::judged`]): the newest member is judged by the word too.
+        if self.load_limits.generation != self.load.generation.load(SeqCst) {
+            let newest = self.load.newest.lock().upgrade();
+            newest.map(|newest| newest.rejudged());
+        }
         self.stabilize(true)
     }
 

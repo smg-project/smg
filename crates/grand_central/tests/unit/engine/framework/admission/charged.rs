@@ -310,7 +310,7 @@ fn a_word_ends_untrued_under_the_key_it_stands_under() {
     assert_eq!((spent(&admitted), kept(&admitted)), (Some(200.0), 0));
 
     admitted.charged(Key::Seed(10), charged(&admitted, 50));
-    admitted.active().rekey(admitted.generation, 10, 44);
+    admitted.bookings().rekey(10, 44);
     admitted.settled_under(Key::Lease(44), &late, || MINUTE);
     assert_eq!((spent(&admitted), kept(&admitted)), (Some(250.0), 1));
     admitted.given_up_under(Key::Seed(10));

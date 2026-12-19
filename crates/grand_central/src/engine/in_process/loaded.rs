@@ -86,7 +86,7 @@ impl<'d> Loaded<'_, 'd> {
 
     #[cfg(feature = "controller")]
     pub(crate) fn unbook(self, key: BookingKey, pools: u8) {
-        self.object.bookings.unbook(key, pools);
+        self.object.bookings.of(key.0).unbook(key.1, pools);
         self.wake_owed_orders();
     }
 
