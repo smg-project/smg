@@ -771,8 +771,8 @@ pub trait Scorer: Lifecycle + Debug {
         None
     }
 
-    /// Whether this scorer reads the active decision's session-table pins.
-    /// Built-in `session-affinity` answers `true`; the engine asks once at build.
+    /// Whether this scorer reads the active decision's session-table pins. The engine asks once
+    /// at build and arms them for the record it hands the scorer: a wrapper hands that record on.
     fn reads_session_pins(&self) -> bool {
         false
     }
@@ -1625,29 +1625,22 @@ impl Drop for ShadowRun {
 }
 
 thread_local! {
-    /// Session-table pins armed on the deciding thread while a profile that
-    /// weighs `session-affinity` runs, with the session they were read for.
-    static ACTIVE_SESSION_PINS: std::cell::Cell<(Session, SessionPins)> =
-        const { std::cell::Cell::new((Session::NONE, [WorkerId(0); 2])) };
+    /// The session-table pins armed on this thread and the address of the request record they name.
+    static ACTIVE_SESSION_PINS: std::cell::Cell<(usize, SessionPins)> =
+        const { std::cell::Cell::new((0, [WorkerId(0); 2])) };
 }
 
-/// Arms `pins`, read for `session`, on the deciding thread until dropped.
+/// Arms `pins` for the record `facts` on the deciding thread until dropped.
 pub(super) struct SessionPinsGuard {
-    was: (Session, SessionPins),
+    was: (usize, SessionPins),
 }
 
 impl SessionPinsGuard {
     #[inline]
-    pub(super) fn enter(session: Session, pins: SessionPins) -> Option<Self> {
-        // No pin arms no session: a scorer then hashes no request to find none.
-        let empty = pins == [WorkerId(0); 2];
-        let armed = (if empty { Session::NONE } else { session }, pins);
-        let was = ACTIVE_SESSION_PINS.get();
-        if was == armed {
-            return None;
-        }
-        ACTIVE_SESSION_PINS.set(armed);
-        Some(Self { was })
+    pub(super) fn enter(facts: &RequestFacts<'_>, pins: SessionPins) -> Self {
+        let armed = (std::ptr::from_ref(facts).addr(), pins);
+        let was = ACTIVE_SESSION_PINS.replace(armed);
+        Self { was }
     }
 }
 
@@ -1658,12 +1651,11 @@ impl Drop for SessionPinsGuard {
     }
 }
 
-/// The session-table pins armed on this thread for `facts`' own session, or
-/// empty: a decision made inside another reads no pin of the outer request.
+/// The pins armed for this very record, or empty: any other record, a copy of it too, reads none.
 #[inline]
 pub(crate) fn active_session_pins(facts: &RequestFacts<'_>) -> SessionPins {
-    let (session, pins) = ACTIVE_SESSION_PINS.get();
-    if session.is_none() || session != facts.session() {
+    let (armed, pins) = ACTIVE_SESSION_PINS.get();
+    if armed != std::ptr::from_ref(facts).addr() {
         return [WorkerId(0); 2];
     }
     pins
@@ -15716,8 +15708,7 @@ impl Engine {
         })
     }
 
-    /// Reads the live decision's session pins once, saves the snapshot
-    /// (including misses) when `keep` is true, and arms them on this thread.
+    /// Reads the live decision's pins once, saves them (misses too) under `keep`, and arms them.
     #[cold]
     #[inline(never)]
     fn arm_live_pins(
@@ -15725,7 +15716,7 @@ impl Engine {
         facts: &RequestFacts<'_>,
         keep: bool,
         scratch: &mut Scratch,
-    ) -> Option<SessionPinsGuard> {
+    ) -> SessionPinsGuard {
         let key = facts.session();
         let pins = self.sessions.pins_at(key, facts.now_micros);
         if keep {
@@ -15735,18 +15726,14 @@ impl Engine {
                 scratch.kept_last = true;
             }
         }
-        SessionPinsGuard::enter(key, pins)
+        SessionPinsGuard::enter(facts, pins)
     }
 
     /// Arms a shadow decision's session pins from the live decision's saved
     /// snapshot when it matches `facts`, otherwise from the session table.
     #[cold]
     #[inline(never)]
-    fn arm_shadow_pins(
-        &self,
-        facts: &RequestFacts<'_>,
-        scratch: &Scratch,
-    ) -> Option<SessionPinsGuard> {
+    fn arm_shadow_pins(&self, facts: &RequestFacts<'_>, scratch: &Scratch) -> SessionPinsGuard {
         let key = facts.session();
         let found = scratch.sessions_found;
         let pins = if found.is_of(key.get(), facts) {
@@ -15759,7 +15746,7 @@ impl Engine {
         } else {
             self.sessions.pins_at(key, facts.now_micros)
         };
-        SessionPinsGuard::enter(key, pins)
+        SessionPinsGuard::enter(facts, pins)
     }
 
     /// [`Self::decide_as`] for a keyed profile that weighs `session-affinity`.
@@ -15781,6 +15768,8 @@ impl Engine {
         cx: &Constraints<'_>,
         scratch: &mut Scratch,
     ) -> Decision {
+        // Handed an outer decision's record, this one reads none of its pins.
+        let _unarmed = SessionPinsGuard::enter(facts, [WorkerId(0); 2]);
         let marks = self.marks[usize::from(index)];
         if marks.scoped() && !cx.stalled.is_empty() {
             let bare = Trace {
@@ -16002,8 +15991,7 @@ impl Engine {
             if Self::at_cap(rule, c) {
                 let _pins = self.marks[usize::from(index)]
                     .session_affinity()
-                    .then(|| SessionPinsGuard::enter(key, pins))
-                    .flatten();
+                    .then(|| SessionPinsGuard::enter(facts, pins));
                 // At the cap: the stages place the request again, over every
                 // candidate the filters kept.
                 if let Some(respilled) = self.respill(
@@ -16052,9 +16040,7 @@ impl Engine {
             }
         }
         let session_affinity = self.marks[usize::from(index)].session_affinity();
-        let _pins = session_affinity
-            .then(|| SessionPinsGuard::enter(key, pins))
-            .flatten();
+        let _pins = session_affinity.then(|| SessionPinsGuard::enter(facts, pins));
         let mut decision = self.place(profile, index, placing, facts, pool, set, cx, buf);
         if let Decision::Pick(pick) = &mut decision {
             // Under any assignment but `delegate` the rule's own stage
@@ -16163,9 +16149,8 @@ impl Engine {
                             // over the buffers.
                             Self::drop_alternates_at_cap(rule, candidates, &mut pick.targets);
                             if Self::at_cap(rule, c) {
-                                let _standing_pins = session_affinity
-                                    .then(|| SessionPinsGuard::enter(key, held))
-                                    .flatten();
+                                let _standing_pins =
+                                    session_affinity.then(|| SessionPinsGuard::enter(facts, held));
                                 if let Some(handed) = self.hand_on::<KEPT>(
                                     profile, index, rule, placing, facts, pool, set, cx, buf,
                                     all_vetoed, owner,

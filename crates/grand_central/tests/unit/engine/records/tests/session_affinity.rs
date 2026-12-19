@@ -786,17 +786,25 @@ fn nested_epd_encode_decisions_do_not_inherit_outer_session_pins() {
     use std::sync::{Arc, Mutex};
 
     use crate::{
-        engine::framework::{
-            EncodeItems, EncodePlaced, EncodePool, EncoderFacts, PairPools, PairTable,
+        engine::{
+            decision::PairSide,
+            framework::{
+                EncodeItems, EncodePlaced, EncodePool, EncoderFacts, PairPools, PairTable,
+            },
         },
         store::EncodeHandoff,
     };
 
+    /// The worker each nested decision picked: the encode decision's encoder, the encode pair's
+    /// prefill, decode and encoder, the pair's prefill and decode, the prefill's shadow's, the
+    /// decode's shadow's, the decode decided again, that decode's shadow's, and the encoder of
+    /// an encode decision handed a copy of the record.
+    type Picks = [Option<WorkerId>; 11];
+
     #[derive(Debug)]
     struct ReenterEncode {
         inner: Arc<AppliedSpec>,
-        picked_decide: Arc<Mutex<Option<WorkerId>>>,
-        picked_pair: Arc<Mutex<[Option<WorkerId>; 3]>>,
+        picks: Arc<Mutex<Picks>>,
     }
     impl Lifecycle for ReenterEncode {}
     impl Filter for ReenterEncode {
@@ -804,7 +812,7 @@ fn nested_epd_encode_decisions_do_not_inherit_outer_session_pins() {
             "reenter-encode"
         }
 
-        fn keep(&self, _: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
+        fn keep(&self, outer: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
             if c.position != 0 {
                 return true;
             }
@@ -825,27 +833,25 @@ fn nested_epd_encode_decisions_do_not_inherit_outer_session_pins() {
                 generation: 1,
                 ..PoolFacts::default()
             };
+            let cx = Constraints::default();
             let mut scratch = Scratch::new();
+            let first = |decision: &Decision| Some(*decision.pick()?.targets.first()?);
 
-            let encode_facts = RequestFacts {
-                model: "model-a",
+            // Each nested decision is handed the outer request's own record where its entry takes
+            // a record at any phase, and where the outer request is an encode request. At the
+            // phase the two share, the nested request is the outer one, asked of another engine.
+            // The encode decision is asked of a copy too: the same key, model and phase.
+            let at_encode = RequestFacts {
                 phase: Phase::Encode,
-                session_key: Identity::plain("nested-encode"),
-                now_micros: 100,
-                ..RequestFacts::default()
+                ..*outer
             };
-            let decision = inner.decide(
-                &encode_facts,
-                &pool_facts,
-                &encoders,
-                &Constraints::default(),
-                &mut scratch,
-            );
-            let direct = decision
-                .pick()
-                .and_then(|pick| pick.targets.first())
-                .map(|target| target.id);
-            *self.picked_decide.lock().expect("lock") = direct;
+            let encode_facts = if outer.phase == Phase::Encode {
+                outer
+            } else {
+                &at_encode
+            };
+            let direct = inner.decide(encode_facts, &pool_facts, &encoders, &cx, &mut scratch);
+            let copied = inner.decide(&at_encode, &pool_facts, &encoders, &cx, &mut scratch);
 
             // Each side lists the outer pin's worker, busy, ahead of an idle one.
             let side = |role| {
@@ -857,13 +863,6 @@ fn nested_epd_encode_decisions_do_not_inherit_outer_session_pins() {
                 rows
             };
             let (prefills, decodes) = (side(Role::Prefill), side(Role::Decode));
-            let pair_facts = RequestFacts {
-                model: "model-a",
-                phase: Phase::Prefill,
-                session_key: Identity::plain("nested-pair"),
-                now_micros: 100,
-                ..RequestFacts::default()
-            };
             let pools = PairPools {
                 prefills: &prefills,
                 decodes: &decodes,
@@ -888,52 +887,92 @@ fn nested_epd_encode_decisions_do_not_inherit_outer_session_pins() {
                 prefill_classes: &[1, 1],
                 ..EncodePool::default()
             };
-            let keys = [Identity::plain("item-a")];
+            let keys = [outer.session_key];
             let items = EncodeItems {
                 keys: &keys,
                 ..EncodeItems::default()
             };
             let mut placed = EncodePlaced::new();
-            let pair = inner.decide_encode_pair(
-                &pair_facts,
+            let encoded = inner.decide_encode_pair(
+                outer,
                 &pool_facts,
                 pools,
                 encode,
                 items,
-                &Constraints::default(),
-                &Constraints::default(),
-                &Constraints::default(),
+                &cx,
+                &cx,
+                &cx,
                 &mut scratch,
                 &mut placed,
             );
-            let prefill = pair.pick().and_then(|pick| pick.targets.first().copied());
-            *self.picked_pair.lock().expect("lock") = [
-                prefill.map(|target| target.id),
-                prefill
-                    .and_then(|target| target.pair)
-                    .map(|pair| pair.decode_id),
-                placed.encoders().first().map(|target| target.id),
+            let encoder = placed.encoders().first().map(|target| target.id);
+
+            // The pair's own entry and each side's shadow behind it, then the decode decided
+            // again and that decode's shadow.
+            let pair = inner.decide_pair(outer, &pool_facts, pools, &cx, &cx, &mut scratch);
+            let shadows = PairSide::BOTH.map(|side| {
+                let shadow = inner.shadow_side(
+                    0,
+                    side,
+                    outer,
+                    &pool_facts,
+                    pools,
+                    &cx,
+                    &cx,
+                    pair.pick()?,
+                    &mut scratch,
+                    &|_| None,
+                );
+                first(&shadow?)
+            });
+            let held = (WorkerId(20), 1);
+            let again =
+                inner.decide_decode(outer, &pool_facts, pools, held, None, &cx, &mut scratch);
+            let later = inner.shadow_decode_later(
+                0,
+                outer,
+                &pool_facts,
+                pools,
+                held,
+                None,
+                &cx,
+                &mut scratch,
+                &|_| None,
+            );
+
+            let decode_of = |decision: &Decision| Some(first(decision)?.pair?.decode_id);
+            *self.picks.lock().expect("lock") = [
+                first(&direct).map(|target| target.id),
+                first(&encoded).map(|target| target.id),
+                decode_of(&encoded),
+                encoder,
+                first(&pair).map(|target| target.id),
+                decode_of(&pair),
+                shadows[0].map(|target| target.id),
+                shadows[1].map(|target| target.id),
+                decode_of(&again),
+                later.as_ref().and_then(first).map(|target| target.id),
+                first(&copied).map(|target| target.id),
             ];
             true
         }
     }
 
+    let weighted = serde_json::json!({
+        "filter": ["healthy"],
+        "score": [
+            { "session-affinity": { "weight": 3.0 } },
+            { "least-requests": { "weight": 1.0 } }
+        ],
+        "pick": "best"
+    });
     let inner_json = serde_json::json!({
         "apiVersion": "smg.policy/v1",
         "generation": 1,
         "view": {
             "routing_key": { "sources": [{ "header": "x-session-id" }] }
         },
-        "profiles": {
-            "weighted": {
-                "filter": ["healthy"],
-                "score": [
-                    { "session-affinity": { "weight": 3.0 } },
-                    { "least-requests": { "weight": 1.0 } }
-                ],
-                "pick": "best"
-            }
-        },
+        "profiles": { "weighted": weighted, "shadow": weighted },
         "bindings": [{
             "match": { "model": "*" },
             "plan": "epd",
@@ -941,26 +980,21 @@ fn nested_epd_encode_decisions_do_not_inherit_outer_session_pins() {
                 "encode": "weighted",
                 "prefill": "weighted",
                 "decode": "weighted"
-            }
+            },
+            "shadow": { "prefill": "shadow", "decode": "shadow" }
         }]
     });
     let inner_doc: PolicySpec = serde_json::from_value(inner_json).expect("inner spec parses");
     let inner = Arc::new(AppliedSpec::validate(&inner_doc).expect("inner spec validates"));
 
-    let picked_decide = Arc::new(Mutex::new(None));
-    let picked_pair = Arc::new(Mutex::new([None; 3]));
+    let picks = Arc::new(Mutex::new([None; 11]));
     let mut catalog = StageRegistry::builtin();
-    let (inner_clone, decide_clone, pair_clone) = (
-        Arc::clone(&inner),
-        Arc::clone(&picked_decide),
-        Arc::clone(&picked_pair),
-    );
+    let (inner_clone, picks_clone) = (Arc::clone(&inner), Arc::clone(&picks));
     catalog
         .filter("reenter-encode", move || {
             Box::new(ReenterEncode {
                 inner: Arc::clone(&inner_clone),
-                picked_decide: Arc::clone(&decide_clone),
-                picked_pair: Arc::clone(&pair_clone),
+                picks: Arc::clone(&picks_clone),
             })
         })
         .expect("custom filter registers");
@@ -986,50 +1020,48 @@ fn nested_epd_encode_decisions_do_not_inherit_outer_session_pins() {
     let outer_doc: PolicySpec = serde_json::from_value(outer_json).expect("outer spec parses");
     let outer = AppliedSpec::validate_in(&outer_doc, &catalog, &[]).expect("outer spec validates");
     let engine = outer.engine();
-    seed_two_pins(
-        engine,
-        Phase::Single,
-        "outer-talk",
-        WorkerId(10),
-        WorkerId(0),
-        100,
-    );
-
-    let mut rows = [
-        Candidate::ready(0, WorkerId(10), Role::Single),
-        Candidate::ready(1, WorkerId(20), Role::Single),
-    ];
-    rows[0].in_flight = 5;
-    let facts = RequestFacts {
-        now_micros: 100,
-        session_key: Identity::plain("outer-talk"),
-        ..single()
-    };
     let pool_facts = PoolFacts {
         pool_size: 2,
         generation: 1,
         ..PoolFacts::default()
     };
     let mut scratch = Scratch::new();
-    let decision = engine.decide(
-        &facts,
-        &pool_facts,
-        &rows,
-        &Constraints::default(),
-        &mut scratch,
-    );
+
+    // A binding of the single plan takes a request of every phase and arms its pin under that
+    // phase. So each outer request but the first is, in key, model and phase, a request the
+    // nested engine decides: its encode item, its pair's prefill or its pair's decode.
+    let phases = [
+        (Phase::Single, Role::Single),
+        (Phase::Encode, Role::Encode),
+        (Phase::Prefill, Role::Prefill),
+        (Phase::Decode, Role::Decode),
+    ];
+    let seen = phases.map(|(phase, role)| {
+        seed_two_pins(engine, phase, "item-a", WorkerId(10), WorkerId(0), 100);
+        let mut rows = [
+            Candidate::ready(0, WorkerId(10), role),
+            Candidate::ready(1, WorkerId(20), role),
+        ];
+        rows[0].in_flight = 5;
+        let facts = RequestFacts {
+            phase,
+            now_micros: 100,
+            session_key: Identity::plain("item-a"),
+            ..single()
+        };
+        let decision = engine.decide(
+            &facts,
+            &pool_facts,
+            &rows,
+            &Constraints::default(),
+            &mut scratch,
+        );
+        (phase, *picks.lock().expect("lock"), picked(&decision).0)
+    });
 
     assert_eq!(
-        (
-            *picked_decide.lock().expect("lock"),
-            *picked_pair.lock().expect("lock"),
-        ),
-        (Some(WorkerId(20)), [Some(WorkerId(20)); 3]),
-        "a nested encode decision, and a nested pair's prefill, decode and encoder, must ignore outer session pins"
-    );
-    assert_eq!(
-        picked(&decision).0,
-        0,
-        "outer decision must retain its own pin after nested EPD encode calls"
+        seen,
+        phases.map(|(phase, _)| (phase, [Some(WorkerId(20)); 11], 0)),
+        "each nested decision ignores the outer request's pin on worker 10, and the outer decision keeps it"
     );
 }
