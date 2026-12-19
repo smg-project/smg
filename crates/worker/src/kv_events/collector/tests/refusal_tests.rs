@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     sync::{atomic::AtomicUsize, mpsc},
     time::Instant,
 };
