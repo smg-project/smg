@@ -29,7 +29,7 @@ async fn let_go(bed: &Bed, gone: usize) {
 }
 
 /// Model a link that reads counts but has taken no document, so it states no generation.
-fn reading(name: &str) -> proto::GatewayFrame {
+pub(super) fn reading(name: &str) -> proto::GatewayFrame {
     let mut said = hello(name);
     if let Some(Frame::Hello(hello)) = said.frame.as_mut() {
         hello.reads_counts = true;

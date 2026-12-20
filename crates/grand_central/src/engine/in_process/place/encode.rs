@@ -171,7 +171,7 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
             placement.encoders = Encoders::named(workers, placed.one());
         }
         if engine.document.spec.engine().matches_by_estimate() {
-            placement.keep_held_blocks(call.held_taken());
+            placement.keep_held_tokens(call.held_tokens_taken());
         }
     }
     taken

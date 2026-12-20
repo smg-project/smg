@@ -46,6 +46,10 @@ clock, a lease's issue instant), and each file's comments name them.
   `Welcome` without the field its reader counts itself alone, whatever count
   it held. So does a reader that holds no count after one grace period with
   no session, until a frame states a count.
+  A `ControllerFrame` may state `hashing`, the block sizes of record that a
+  `Welcome` lists, told again whole where one moved, to a session whose
+  `Hello` says `reads_counts`. A reader that knows no such member keeps the
+  sizes its `Welcome` listed.
   An empty filter mask is a present, empty `survivors` message and
   sheds the request; it is never a decline. `Hello` carries the protocol
   range and `Welcome` the chosen version; the controller speaks N and N-1 and
