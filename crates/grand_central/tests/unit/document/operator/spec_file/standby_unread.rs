@@ -141,4 +141,15 @@ fn a_lead_that_opens_again_in_its_term_tells_a_failed_read_once() {
         "one line, one count"
     );
     assert_eq!(bed.generations.takes(), 1, "no take since the first");
+
+    let renewed = elector.tick(late);
+    assert!(matches!(renewed, Ok(TickOutcome::Renewed { .. })));
+    assert!(!bed.generations.source_writes(), "past its deadline again");
+    fails_twice(&mut file, NO_DESCRIPTOR);
+    assert_eq!(
+        (said(&lines, NO_DESCRIPTOR), bed.rejected()),
+        (2, 1),
+        "a line for each closed window, one count"
+    );
+    assert_eq!(bed.generations.takes(), 1, "still the first take");
 }
