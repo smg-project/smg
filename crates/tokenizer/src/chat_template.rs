@@ -10,7 +10,7 @@ use std::{
     ops::Range,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Mutex, OnceLock, PoisonError,
+        Arc, Mutex, Once, OnceLock, PoisonError,
     },
 };
 
@@ -1118,8 +1118,9 @@ impl PreparedTools {
     pub fn new(tools: Vec<JsonValue>) -> Self {
         let budget = Arc::new(TojsonBudget {
             tools,
-            limit: OnceLock::new(),
+            limit: AtomicUsize::new(0),
             used: AtomicUsize::new(0),
+            exact_once: Once::new(),
         });
         let items = budget
             .tools
@@ -1200,14 +1201,18 @@ impl PreparedTools {
 const RESERVED_TOOL_KEY_BYTES: usize = 8;
 
 /// Shared byte budget for one [`PreparedTools`] set, sized lazily on the first
-/// cold store that reserves against it so construction pays no pass.
+/// charge via an O(nodes) lower bound (`min_json_len`) and upgraded to exact
+/// `compact_json_len` only on overflow (`size_of == 48 B`, `+0 B` vs `OnceLock`).
 struct TojsonBudget {
     tools: Vec<JsonValue>,
-    /// Lazy byte cap: `KEPT_TOJSON_TEXTS_PER_TOOL * compact_json_len(&self.tools)`.
-    limit: OnceLock<usize>,
+    /// Monotone lazy cap: `0` unsized, else `4 * min_json_len` upgraded once to
+    /// `4 * compact_json_len` inside `exact_once`.
+    limit: AtomicUsize,
     /// Capped bytes reserved by list/nested texts and every entry's owned option
     /// keys (never exceeds `limit`); top-level tool texts sit outside this cap.
     used: AtomicUsize,
+    /// Ensures exact `compact_json_len` runs at most once across racing threads.
+    exact_once: Once,
 }
 
 /// Which cache node owns a [`TojsonCache`], deciding what bytes reserve budget.
@@ -1223,6 +1228,21 @@ enum CacheKind {
 }
 
 impl TojsonBudget {
+    fn ensure_exact_limit(&self, compact_list_len: Option<usize>) -> usize {
+        self.exact_once.call_once(|| {
+            let len = compact_list_len
+                .filter(|_| !self.tools.iter().any(has_float))
+                .unwrap_or_else(|| {
+                    #[cfg(test)]
+                    BUDGET_SIZE_CALLS.with(|c| c.set(c.get() + 1));
+                    compact_json_len(&self.tools)
+                });
+            let exact = len.saturating_mul(KEPT_TOJSON_TEXTS_PER_TOOL);
+            self.limit.fetch_max(exact, Ordering::Release);
+        });
+        self.limit.load(Ordering::Acquire)
+    }
+
     fn try_charge(
         &self,
         kind: CacheKind,
@@ -1239,35 +1259,91 @@ impl TojsonBudget {
         if charge == 0 {
             return true;
         }
-        let limit = *self.limit.get_or_init(|| {
-            let len = compact_list_len
-                .filter(|_| !self.tools.iter().any(has_float))
-                .unwrap_or_else(|| {
-                    #[cfg(test)]
-                    BUDGET_SIZE_CALLS.with(|c| c.set(c.get() + 1));
-                    compact_json_len(&self.tools)
-                });
-            len.saturating_mul(KEPT_TOJSON_TEXTS_PER_TOOL)
-        });
-        let cap = match kind {
-            CacheKind::Tool => limit,
-            CacheKind::List | CacheKind::Nested => limit.saturating_sub(
-                self.tools
-                    .len()
-                    .saturating_mul(KEPT_TOJSON_TEXTS_PER_TOOL * RESERVED_TOOL_KEY_BYTES),
-            ),
+        let reserve = match kind {
+            CacheKind::Tool => 0,
+            CacheKind::List | CacheKind::Nested => self
+                .tools
+                .len()
+                .saturating_mul(KEPT_TOJSON_TEXTS_PER_TOOL * RESERVED_TOOL_KEY_BYTES),
         };
-        let mut cur = self.used.load(Ordering::Relaxed);
-        while let Some(next) = cur.checked_add(charge).filter(|&n| n <= cap) {
-            match self
-                .used
-                .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
-            {
-                Ok(_) => return true,
-                Err(actual) => cur = actual,
+        let mut exact_checked = self.exact_once.is_completed();
+        let mut limit = if compact_list_len.is_some() && !exact_checked {
+            exact_checked = true;
+            self.ensure_exact_limit(compact_list_len)
+        } else {
+            let cur_lim = self.limit.load(Ordering::Acquire);
+            if cur_lim != 0 {
+                cur_lim
+            } else {
+                let min_lim = min_json_len(&self.tools).saturating_mul(KEPT_TOJSON_TEXTS_PER_TOOL);
+                self.limit.fetch_max(min_lim, Ordering::AcqRel);
+                self.limit.load(Ordering::Acquire)
             }
+        };
+        let mut cap = limit.saturating_sub(reserve);
+        let mut cur = self.used.load(Ordering::Relaxed);
+        loop {
+            if let Some(next) = cur.checked_add(charge).filter(|&n| n <= cap) {
+                match self.used.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => return true,
+                    Err(actual) => {
+                        cur = actual;
+                        continue;
+                    }
+                }
+            }
+            if exact_checked {
+                return false;
+            }
+            limit = self.ensure_exact_limit(compact_list_len);
+            cap = limit.saturating_sub(reserve);
+            exact_checked = true;
         }
-        false
+    }
+
+    #[cfg(test)]
+    fn exact_limit_opt(&self) -> Option<usize> {
+        self.exact_once
+            .is_completed()
+            .then(|| self.limit.load(Ordering::Acquire))
+    }
+}
+
+/// Sound O(nodes) lower bound on compact JSON byte length (no formatting or
+/// string scanning): every container, key, and scalar contributes at most its
+/// exact compact byte count, so `min_json_len(tools) <= compact_json_len(tools)`.
+fn min_json_len(tools: &[JsonValue]) -> usize {
+    let items: usize = tools.iter().map(min_json_len_value).sum();
+    2usize
+        .saturating_add(tools.len().saturating_sub(1))
+        .saturating_add(items)
+}
+
+fn min_json_len_value(value: &JsonValue) -> usize {
+    match value {
+        JsonValue::Null | JsonValue::Bool(true) => 4,
+        JsonValue::Bool(false) => 5,
+        JsonValue::Number(_) => 1,
+        JsonValue::String(s) => s.len().saturating_add(2),
+        JsonValue::Array(items) => 2usize
+            .saturating_add(items.len().saturating_sub(1))
+            .saturating_add(items.iter().map(min_json_len_value).sum::<usize>()),
+        JsonValue::Object(map) => 2usize
+            .saturating_add(map.len().saturating_sub(1))
+            .saturating_add(
+                map.iter()
+                    .map(|(k, v)| {
+                        k.len()
+                            .saturating_add(3)
+                            .saturating_add(min_json_len_value(v))
+                    })
+                    .sum::<usize>(),
+            ),
     }
 }
 
