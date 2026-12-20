@@ -157,6 +157,30 @@ pub(super) fn object_in<G: Generation>(
     Some((listed, at))
 }
 
+#[cold]
+#[inline(never)]
+fn half_snapshot<G: Generation>(
+    objects: &Objects<G>,
+    request: &PlaceRequest<'_>,
+    missing: WorkerId,
+    taken: WorkerId,
+    taken_worker: &dyn Worker,
+) -> bool {
+    if objects.reconciling() {
+        return true;
+    }
+    let Some((own, snap)) = objects.snapshot_entry(missing).filter(|(_, s)| *s != 0) else {
+        return false;
+    };
+    objects
+        .snapshot_entry(taken)
+        .is_some_and(|(_, taken_snap)| taken_snap == snap)
+        && own.worker_type() == taken_worker.worker_type()
+        && own.connection_mode() == taken_worker.connection_mode()
+        && (!request.demands.realtime || own.is_realtime_capable())
+        && own.supports_model(request.model)
+}
+
 pub(super) fn holds<G: Generation>(
     objects: &Objects<G>,
     link: &Link,
@@ -169,11 +193,20 @@ pub(super) fn holds<G: Generation>(
         link,
         list: list.workers,
     };
+    let mut missed = None;
     pick.targets.iter().enumerate().find_map(|(index, target)| {
         if target.pair.is_some() {
             return None;
         }
-        let (object, place) = object_in(objects, list, target.id)?;
+        let Some((object, place)) = object_in(objects, list, target.id) else {
+            if index == 0 {
+                missed = Some(target.id);
+            }
+            return None;
+        };
+        if missed.is_some_and(|m| half_snapshot(objects, request, m, target.id, &*object)) {
+            return None;
+        }
         let sent = sends(found, request, target.id, object.as_ref())
             && on_held_runtime(request, Role::Single, place);
         sent.then_some((index, object, None))
@@ -223,10 +256,32 @@ pub(super) fn pair_holds<G: Generation>(
         list,
     };
     let (prefills, decodes) = (found(lists.prefill.workers), found(lists.decode.workers));
+    let mut missed = (None, None);
     pick.targets.iter().enumerate().find_map(|(index, target)| {
-        let (prefill, at) = object_in(objects, lists.prefill, target.id)?;
         let decode_row = target.pair?.decode_id;
-        let (decode, decode_at) = object_in(objects, lists.decode, decode_row)?;
+        let prefill = object_in(objects, lists.prefill, target.id);
+        let decode = object_in(objects, lists.decode, decode_row);
+        let (prefill, at, decode, decode_at) = match (prefill, decode) {
+            (Some((p, a)), Some((d, da))) => (p, a, d, da),
+            (p, d) => {
+                if index == 0 {
+                    missed = (
+                        p.is_none().then_some(target.id),
+                        d.is_none().then_some(decode_row),
+                    );
+                }
+                return None;
+            }
+        };
+        if missed
+            .0
+            .is_some_and(|m| half_snapshot(objects, request, m, target.id, &*prefill))
+            || missed
+                .1
+                .is_some_and(|m| half_snapshot(objects, request, m, decode_row, &*decode))
+        {
+            return None;
+        }
         let both = opens(lists, at, decode_at, false)
             && sends(prefills, request, target.id, prefill.as_ref())
             && sends(decodes, request, decode_row, decode.as_ref())

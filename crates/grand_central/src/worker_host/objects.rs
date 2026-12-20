@@ -8,7 +8,7 @@ use std::{
     sync::{
         atomic::{
             AtomicBool, AtomicU32, AtomicU64,
-            Ordering::{Acquire, Relaxed, Release},
+            Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
         Arc,
     },
@@ -102,6 +102,11 @@ struct Laid {
     object: Arc<dyn Worker>,
     count: Arc<dyn HostCount>,
     since: Arc<Since>,
+    #[cfg_attr(
+        not(all(feature = "in-process", feature = "follower")),
+        expect(dead_code, reason = "read by a following gateway's placement")
+    )]
+    snapshot: u64,
 }
 
 #[cfg(feature = "follower")]
@@ -265,6 +270,8 @@ pub struct Objects<G> {
     /// Under it only the KV tables' or the sent trees' own lock is taken, each a leaf.
     held: RwLock<Held>,
     leaving: AtomicU32,
+    reconciling: AtomicU32,
+    snapshot_gen: AtomicU64,
     #[cfg(feature = "in-process")]
     unstated: AtomicU64,
     /// Behind a lock that is a leaf of the holder's order: held for a read or a write of this list
@@ -334,6 +341,8 @@ impl<G: Generation> Objects<G> {
             turn: Mutex::new(()),
             held: RwLock::new(Held::default()),
             leaving: AtomicU32::new(0),
+            reconciling: AtomicU32::new(0),
+            snapshot_gen: AtomicU64::new(0),
             #[cfg(feature = "in-process")]
             unstated: AtomicU64::new(0),
             #[cfg(feature = "in-process")]
@@ -367,6 +376,20 @@ impl<G: Generation> Objects<G> {
     )]
     pub(crate) fn leaving(&self) -> bool {
         self.leaving.load(Acquire) != 0
+    }
+
+    #[cfg(all(feature = "in-process", feature = "follower"))]
+    pub(crate) fn reconciling(&self) -> bool {
+        self.reconciling.load(SeqCst) != 0
+    }
+
+    #[cfg(all(feature = "in-process", feature = "follower"))]
+    pub(crate) fn snapshot_entry(&self, row: WorkerId) -> Option<(Arc<dyn Worker>, u64)> {
+        self.held
+            .read()
+            .objects
+            .get(&row)
+            .map(|(_, laid)| (Arc::clone(&laid.object), laid.snapshot))
     }
 
     /// Give every object the holder builds `connector`, which makes the object's engine connection.
@@ -492,7 +515,7 @@ impl<G: Generation> Objects<G> {
                 models: stood.models.clone(),
                 ..RowRemainder::of(&row)
             };
-            self.put_beside(&row, self.build_again(&row), beside, OldLife::Ends);
+            self.put_beside(&row, self.build_again(&row), beside, OldLife::Ends, 0);
             self.settle_row(store, row.id, row.revision, leads);
             laid += 1;
         }
@@ -725,20 +748,38 @@ impl<G: Generation> Objects<G> {
         } else {
             rows.iter().map(|row| row.facts.key.as_str()).collect()
         };
+        let built: Vec<Option<Arc<dyn Worker>>> = rows
+            .iter()
+            .map(|row| (!self.stands(row)).then(|| self.build(row)))
+            .collect();
+        let laid = built.iter().filter(|w| w.is_some()).count();
+        let snap = if laid > 1 {
+            self.snapshot_gen.fetch_add(1, Relaxed) + 1
+        } else {
+            0
+        };
         let replaced = |id: &WorkerId| self.object_of(*id).is_some_and(|w| taken.contains(w.url()));
+        struct Reset<'a>(&'a AtomicU32);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, SeqCst);
+            }
+        }
+        let _guard = (laid > 1).then(|| {
+            self.reconciling.fetch_add(1, SeqCst);
+            Reset(&self.reconciling)
+        });
         self.registry.batch_membership(rows.len() + gone.len(), || {
             let (replaced, gone): (Vec<_>, Vec<_>) = gone.into_iter().partition(replaced);
 
             for id in gone {
                 self.end(id);
             }
-            for row in rows {
-                if self.stands(row) {
-                    if self.remade(row) {
-                        self.restate(row);
-                    }
-                } else {
-                    self.lay(row, old);
+            for (row, worker) in rows.iter().zip(built) {
+                if let Some(worker) = worker {
+                    self.put_as(row, worker, old, snap);
+                } else if self.remade(row) {
+                    self.restate(row);
                 }
             }
             for id in replaced {
@@ -787,10 +828,6 @@ impl<G: Generation> Objects<G> {
             }
         }
         self.held.write().end(id);
-    }
-
-    fn lay(&self, row: &WorkerRow, old: OldLife) {
-        self.put(row, self.build(row), old);
     }
 
     fn restate(&self, row: &WorkerRow) {
@@ -893,11 +930,15 @@ impl<G: Generation> Objects<G> {
     }
 
     fn put(&self, row: &WorkerRow, object: Arc<dyn Worker>, old: OldLife) {
+        self.put_as(row, object, old, 0);
+    }
+
+    fn put_as(&self, row: &WorkerRow, object: Arc<dyn Worker>, old: OldLife, snapshot: u64) {
         // Read off the object as built: behind the registry's write it
         // reads the status it was handed.
         let anew = old == OldLife::HandsOn && object.status() == ObjectStatus::Pending;
         let old = if anew { OldLife::HandsOnAnew } else { old };
-        self.put_beside(row, object, RowRemainder::of(row), old);
+        self.put_beside(row, object, RowRemainder::of(row), old, snapshot);
     }
 
     fn put_beside(
@@ -906,6 +947,7 @@ impl<G: Generation> Objects<G> {
         object: Arc<dyn Worker>,
         beside: RowRemainder,
         old: OldLife,
+        snapshot: u64,
     ) {
         // The id first, then the entry, then the registry's write: its event finds the entry.
         let mut id = self.registry.reserve_id_for_url(&row.facts.key);
@@ -944,6 +986,7 @@ impl<G: Generation> Objects<G> {
             object: Arc::clone(&object),
             count: host_count::of(&object),
             since,
+            snapshot,
         };
         // An object another writer left under the id has no entry: the registry is asked for it
         // ahead of the entries' lock.
@@ -964,6 +1007,7 @@ impl<G: Generation> Objects<G> {
                 object: Arc::clone(&object),
                 count: Arc::clone(count.or(left.as_ref()).unwrap_or(&laid.count)),
                 since: Arc::clone(&laid.since),
+                snapshot,
             };
             entries.replace(row.id, Some((id.clone(), first)))
         };
@@ -1012,6 +1056,7 @@ impl<G: Generation> Objects<G> {
             count: host_count::of(&object),
             since: Arc::new(Since::new(object.status(), Instant::now())),
             object,
+            snapshot: 0,
         };
         self.held.write().replace(row.id, Some((id, laid)));
     }
