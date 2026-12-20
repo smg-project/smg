@@ -1035,6 +1035,105 @@ fn a_drawn_decode_pair_prices_active_kv_before_and_after_conversion() {
 }
 
 #[test]
+fn pinned_dp_decode_ranks_price_active_kv_in_grand_central() {
+    let prefills: Arc<[Arc<dyn Worker>]> = [worker(
+        "grpc://prefill-0:9000".to_owned(),
+        WorkerType::Prefill,
+    )]
+    .into_iter()
+    .collect();
+    let pinned_decodes = || -> Vec<Arc<dyn Worker>> {
+        (0..4)
+            .map(|rank| -> Arc<dyn Worker> {
+                Arc::new(
+                    <BasicWorkerBuilder>::new("grpc://decode:9000")
+                        .worker_type(WorkerType::Decode)
+                        .connection_mode(ConnectionMode::Grpc)
+                        .health_config(no_health_check())
+                        .dp_config(rank, 4)
+                        .build(),
+                )
+            })
+            .collect()
+    };
+    let rank_load = |rank: usize, verified: bool| {
+        let mut load = one_rank_load(0, if rank == 0 { 0.65 } else { 0.03 }, 0.0);
+        load.loads[0].dp_rank = rank as i32;
+        load.loads[0].num_running_reqs = if rank == 0 { 3 } else { 8 };
+        load.loads[0].max_total_num_tokens = 128_000;
+        load.loads[0].active_token_usage = Some(if rank == 0 { 0.65 } else { 0.03 });
+        load.dp_rank_count_unverified = rank == 0 && !verified;
+        load
+    };
+
+    for verified in [false, true] {
+        let host = Host::over(
+            (presets("least_load", "least_load"), Arc::default()),
+            Arc::clone(&prefills),
+            pinned_decodes().into(),
+        );
+        let classes = every(1, 4);
+        let loads = LoadSnapshot::from_loads_with_sources_for_test(
+            host.decodes
+                .iter()
+                .enumerate()
+                .map(|(rank, worker)| (worker.url().to_owned(), rank_load(rank, verified)))
+                .collect(),
+            |url| host.decodes.iter().find(|w| w.url() == url).cloned(),
+        );
+        assert_eq!(loads.all_decodes_measured(), verified);
+        let asks = host.asks_by(&classes, (7, false), Some(loads));
+        assert_eq!(
+            host.first(&asks).1 != 0,
+            verified,
+            "verified={verified} must control active-KV steering away from rank 0"
+        );
+    }
+
+    // Mixing a grouped DP decode peer disables active KV across the comparison.
+    let mut grouped_spec = WorkerSpec::new("grpc://grouped-decode:9000");
+    grouped_spec.worker_type = WorkerType::Decode;
+    grouped_spec.connection_mode = ConnectionMode::Grpc;
+    grouped_spec.dp_size = Some(4);
+    let grouped: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::from_spec(grouped_spec)
+            .health_config(no_health_check())
+            .build(),
+    );
+    let mut mixed_decodes = pinned_decodes();
+    mixed_decodes.push(Arc::clone(&grouped));
+    let mixed_host = Host::over(
+        (presets("least_load", "least_load"), Arc::default()),
+        prefills,
+        mixed_decodes.into(),
+    );
+    let mut grouped_load = rank_load(1, true);
+    grouped_load.dp_rank_count = 4;
+    for extra in 2..=4 {
+        let mut row = grouped_load.loads[0].clone();
+        row.dp_rank = extra;
+        grouped_load.loads.push(row);
+    }
+    let mut entries: Vec<_> = mixed_host.decodes[..4]
+        .iter()
+        .enumerate()
+        .map(|(rank, worker)| (worker.url().to_owned(), rank_load(rank, true)))
+        .collect();
+    entries.push((grouped.url().to_owned(), grouped_load));
+    let mixed_loads = LoadSnapshot::from_loads_with_sources_for_test(entries, |url| {
+        mixed_host.decodes.iter().find(|w| w.url() == url).cloned()
+    });
+    assert!(!mixed_loads.all_decodes_measured());
+    let mixed_classes = every(1, 5);
+    let mixed_asks = mixed_host.asks_by(&mixed_classes, (7, false), Some(mixed_loads));
+    assert_eq!(
+        mixed_host.first(&mixed_asks).1,
+        0,
+        "mixed pool with grouped DP peer must fall back to count scoring"
+    );
+}
+
+#[test]
 fn each_side_of_a_drawn_pair_pays_toward_its_own_lists_conversion() {
     for lengths in [[8_u32, 16], [16, 8]] {
         let host = drawing(lengths[0] as usize, lengths[1] as usize);
