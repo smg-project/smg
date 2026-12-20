@@ -71,9 +71,9 @@ pub struct BasicWorkerBuilder<D = NoConnector> {
     connect_signal_tx: Option<mpsc::UnboundedSender<WorkerSignal>>,
     overload_defaults: OverloadThresholds,
     discovered_labels: HashMap<String, String>,
-    /// The operator's raw card from registration; carried by `carrying`,
+    /// The operator's raw cards from registration; carried by `carrying`,
     /// cleared by `from_spec`.
-    pub(crate) operator_card: Option<Arc<ModelCard>>,
+    pub(crate) operator_cards: Option<Arc<[ModelCard]>>,
 }
 
 impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
@@ -106,7 +106,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             connect_signal_tx: None,
             overload_defaults: OverloadThresholds::default(),
             discovered_labels: HashMap::new(),
-            operator_card: None,
+            operator_cards: None,
         }
     }
 
@@ -139,7 +139,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             builder.key_check = previous.key_check.clone();
             builder = builder.circuit_breaker_config(previous.circuit_breaker_config());
             builder.zmq_rank_discovery = previous.zmq_rank_discovery.clone();
-            builder.operator_card.clone_from(&previous.operator_card);
+            builder.operator_cards.clone_from(&previous.operator_cards);
             builder
                 .http_request_base_url
                 .clone_from(&previous.http_request_base_url);
@@ -520,7 +520,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             resilience,
             completion_sink: Arc::new(std::sync::RwLock::new(None)),
             metric_handles,
-            operator_card: self.operator_card,
+            operator_cards: self.operator_cards,
         }
     }
 }

@@ -53,27 +53,27 @@ impl StepExecutor<WorkerWorkflowData> for CheckLocalWorkerStep {
         let first = workers
             .first()
             .ok_or_else(|| WorkflowError::ContextValueNotFound("workers".to_string()))?;
-        // Creation gives every rank the same card.
-        let model_card = first
-            .models()
-            .into_iter()
-            .next()
-            .ok_or_else(|| WorkflowError::ContextValueNotFound("model_card".to_string()))?;
+        // Creation gives every rank the same cards.
+        let model_cards = first.models();
         let config = &context.data.config;
         let connection_mode = first.connection_mode();
 
-        validate_parser_overrides(&model_card, &config.url).map_err(|message| {
-            WorkflowError::StepFailed {
-                step_id: StepId::new("create_worker"),
-                message,
-            }
-        })?;
+        for card in &model_cards {
+            validate_parser_overrides(card, &config.url).map_err(|message| {
+                WorkflowError::StepFailed {
+                    step_id: StepId::new("create_worker"),
+                    message,
+                }
+            })?;
+        }
+        for card in &model_cards {
+            warn_on_conflicting_parser_overrides(card, &config.url, &app_context.worker_registry);
+        }
 
-        warn_on_conflicting_parser_overrides(
-            &model_card,
-            &config.url,
-            &app_context.worker_registry,
-        );
+        let model_card = model_cards
+            .into_iter()
+            .next()
+            .ok_or_else(|| WorkflowError::ContextValueNotFound("model_card".to_string()))?;
 
         let flags = Names {
             table: None,

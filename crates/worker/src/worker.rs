@@ -542,12 +542,15 @@ impl WorkerModels {
         }
     }
 
-    /// Find a model by ID (checks aliases via `ModelCard::matches`).
+    /// Find a model by ID, preferring an exact canonical ID match over aliases.
     pub fn find(&self, id: &str) -> Option<&ModelCard> {
         match self {
             Self::Wildcard => None,
             Self::Single(card) => card.matches(id).then_some(card.as_ref()),
-            Self::Multi(cards) => cards.iter().find(|m| m.matches(id)),
+            Self::Multi(cards) => cards
+                .iter()
+                .find(|m| m.id == id)
+                .or_else(|| cards.iter().find(|m| m.aliases.iter().any(|a| a == id))),
         }
     }
 

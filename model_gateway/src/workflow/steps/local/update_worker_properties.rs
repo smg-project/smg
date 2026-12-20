@@ -370,6 +370,23 @@ fn models_for_labels(
             let (card, changed) = card_for_worker_labels(worker, card, labels_before, labels_now);
             (WorkerModels::Single(Box::new(card)), changed)
         }
+        WorkerModels::Multi(cards) if spec.runtime_type != RuntimeType::External => {
+            let mut changed = Vec::new();
+            let updated = cards
+                .iter()
+                .map(|card| {
+                    let (card, fields) =
+                        card_for_worker_labels(worker, card, labels_before, labels_now);
+                    for field in fields {
+                        if !changed.contains(&field) {
+                            changed.push(field);
+                        }
+                    }
+                    card
+                })
+                .collect();
+            (WorkerModels::Multi(updated), changed)
+        }
         models => (models.clone(), Vec::new()),
     }
 }

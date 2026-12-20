@@ -1878,25 +1878,12 @@ async fn create_local_worker_preserves_and_enriches_secondary_model_cards() {
 
 #[tokio::test]
 async fn create_local_worker_deduplicates_cards_and_keeps_alias_overlapping_secondary() {
-    async fn run(
-        models: WorkerModels,
-        mode: ConnectionMode,
-        model_path: Option<&str>,
-    ) -> Arc<dyn Worker> {
-        let settings = RegistrationSettings {
-            model_path: model_path.map(str::to_string),
-            ..registration_settings()
-        };
-        let host = ProbingHost::with_settings(settings, ScriptedConnector::default());
-        let url = match mode {
-            ConnectionMode::Zmq => "ipc:///tmp/worker-dedup.ipc",
-            _ => "http://worker-dedup:8000",
-        };
-        let mut spec = WorkerSpec::new(url);
+    async fn run(models: WorkerModels) -> Arc<dyn Worker> {
+        let mut spec = WorkerSpec::new("http://worker-dedup:8000");
         spec.models = models;
         let mut ctx = WorkflowContext::new(
             WorkflowInstanceId::new(),
-            local_data(spec, mode, Arc::clone(&host)),
+            local_data(spec, ConnectionMode::Http, ordinary_host()),
         );
         assert_eq!(
             CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
@@ -1905,17 +1892,13 @@ async fn create_local_worker_deduplicates_cards_and_keeps_alias_overlapping_seco
         ctx.data.actual_workers.unwrap().remove(0)
     }
 
-    let worker = run(
-        WorkerModels::Multi(vec![
-            ModelCard::new("a").with_context_length(1024),
-            ModelCard::new("b").with_context_length(2048),
-            ModelCard::new("a").with_context_length(9999),
-            ModelCard::new("c"),
-            ModelCard::new("b").with_context_length(8888),
-        ]),
-        ConnectionMode::Http,
-        None,
-    )
+    let worker = run(WorkerModels::Multi(vec![
+        ModelCard::new("a").with_context_length(1024),
+        ModelCard::new("b").with_context_length(2048),
+        ModelCard::new("a").with_context_length(9999),
+        ModelCard::new("c"),
+        ModelCard::new("b").with_context_length(8888),
+    ]))
     .await;
     assert!(matches!(
         worker.metadata().spec.models,
@@ -1929,14 +1912,10 @@ async fn create_local_worker_deduplicates_cards_and_keeps_alias_overlapping_seco
     assert_eq!(models[0].context_length, Some(1024));
     assert_eq!(models[1].context_length, Some(2048));
 
-    let collapsed = run(
-        WorkerModels::Multi(vec![
-            ModelCard::new("a").with_context_length(1024),
-            ModelCard::new("a").with_context_length(2048),
-        ]),
-        ConnectionMode::Http,
-        None,
-    )
+    let collapsed = run(WorkerModels::Multi(vec![
+        ModelCard::new("a").with_context_length(1024),
+        ModelCard::new("a").with_context_length(2048),
+    ]))
     .await;
     assert!(matches!(
         collapsed.metadata().spec.models,
@@ -1945,14 +1924,10 @@ async fn create_local_worker_deduplicates_cards_and_keeps_alias_overlapping_seco
     assert_eq!(collapsed.models().len(), 1);
     assert_eq!(collapsed.models()[0].context_length, Some(1024));
 
-    let alias_overlap = run(
-        WorkerModels::Multi(vec![
-            ModelCard::new("a").with_alias("b"),
-            ModelCard::new("b").with_context_length(4096),
-        ]),
-        ConnectionMode::Http,
-        None,
-    )
+    let alias_overlap = run(WorkerModels::Multi(vec![
+        ModelCard::new("a").with_alias("b"),
+        ModelCard::new("b").with_context_length(4096),
+    ]))
     .await;
     let models = alias_overlap.models();
     assert_eq!(
@@ -1961,40 +1936,85 @@ async fn create_local_worker_deduplicates_cards_and_keeps_alias_overlapping_seco
     );
     assert_eq!(models[0].aliases, ["b"]);
     assert_eq!(models[1].context_length, Some(4096));
-
-    let zmq_distinct = run(
-        WorkerModels::Multi(vec![
-            ModelCard::new(UNKNOWN_MODEL_ID),
-            ModelCard::new("secondary").with_context_length(4096),
-        ]),
-        ConnectionMode::Zmq,
-        Some("/models/local"),
-    )
-    .await;
-    let models = zmq_distinct.models();
+    assert_eq!(alias_overlap.context_length("b"), Some(4096));
     assert_eq!(
-        models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
-        ["/models/local", "secondary"]
+        alias_overlap
+            .metadata()
+            .find_model("b")
+            .map(|c| c.id.as_str()),
+        Some("b")
     );
-    assert_eq!(models[1].context_length, Some(4096));
+    assert_eq!(
+        alias_overlap
+            .metadata()
+            .find_model("a")
+            .map(|c| c.id.as_str()),
+        Some("a")
+    );
+}
 
-    let zmq_matching = run(
-        WorkerModels::Multi(vec![
-            ModelCard::new(UNKNOWN_MODEL_ID),
-            ModelCard::new("/models/local").with_context_length(4096),
-        ]),
-        ConnectionMode::Zmq,
-        Some("/models/local"),
-    )
-    .await;
-    assert!(matches!(
-        zmq_matching.metadata().spec.models,
-        WorkerModels::Single(_)
-    ));
-    let models = zmq_matching.models();
-    assert_eq!(models.len(), 1);
-    assert_eq!(models[0].id, "/models/local");
-    assert_eq!(models[0].context_length, Some(4096));
+#[tokio::test]
+async fn create_local_worker_keeps_single_card_for_grpc_and_zmq() {
+    for (mode, url, model_path, models, expected_id, expected_ctx) in [
+        (
+            ConnectionMode::Grpc,
+            "grpc://worker-grpc:50051",
+            None,
+            vec![
+                ModelCard::new("primary").with_context_length(1024),
+                ModelCard::new("secondary").with_context_length(4096),
+            ],
+            "primary",
+            Some(1024),
+        ),
+        (
+            ConnectionMode::Zmq,
+            "ipc:///tmp/worker-zmq.ipc",
+            Some("/models/local"),
+            vec![
+                ModelCard::new(UNKNOWN_MODEL_ID),
+                ModelCard::new("secondary").with_context_length(4096),
+            ],
+            "/models/local",
+            None,
+        ),
+        (
+            ConnectionMode::Zmq,
+            "ipc:///tmp/worker-zmq-match.ipc",
+            Some("/models/local"),
+            vec![
+                ModelCard::new(UNKNOWN_MODEL_ID),
+                ModelCard::new("/models/local").with_context_length(4096),
+            ],
+            "/models/local",
+            Some(4096),
+        ),
+    ] {
+        let settings = RegistrationSettings {
+            model_path: model_path.map(str::to_string),
+            ..registration_settings()
+        };
+        let host = ProbingHost::with_settings(settings, ScriptedConnector::default());
+        let mut spec = WorkerSpec::new(url);
+        spec.models = WorkerModels::Multi(models);
+        let mut ctx = WorkflowContext::new(
+            WorkflowInstanceId::new(),
+            local_data(spec, mode, Arc::clone(&host)),
+        );
+        assert_eq!(
+            CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+            StepResult::Success
+        );
+        let worker = ctx.data.actual_workers.unwrap().remove(0);
+        assert!(
+            matches!(worker.metadata().spec.models, WorkerModels::Single(_)),
+            "{mode:?} must stay Single until multi-model tokenizer autoload covers secondaries"
+        );
+        let built = worker.models();
+        assert_eq!(built.len(), 1);
+        assert_eq!(built[0].id, expected_id);
+        assert_eq!(built[0].context_length, expected_ctx);
+    }
 }
 
 #[tokio::test]

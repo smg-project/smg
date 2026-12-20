@@ -1,8 +1,4 @@
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use tokio::sync::OnceCell;
@@ -33,9 +29,7 @@ use crate::{
     model_card::ModelCard,
     model_type::ModelType,
     registry::WorkerOrigin,
-    worker::{
-        ConstrainedDecoding, GrammarStart, HealthCheckConfig, WorkerModels, WorkerSpec, WorkerType,
-    },
+    worker::{ConstrainedDecoding, GrammarStart, HealthCheckConfig, WorkerSpec, WorkerType},
     UNKNOWN_MODEL_ID,
 };
 
@@ -102,8 +96,9 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
             model_id
         };
 
-        let model_cards = build_model_cards(model_id, config, &labels, &settings.model_aliases);
-        let operator_card = config.models.find(model_id).cloned().map(Arc::new);
+        let model_cards = build_model_cards(model_id, *connection_mode, config, &labels, settings);
+        let operator_cards: Option<Arc<[ModelCard]>> =
+            (!config.models.is_wildcard()).then(|| Arc::from(config.models.all()));
         let runtime_type = match context.data.detected_runtime_type.as_deref() {
             Some(s) => s.parse::<RuntimeType>().unwrap_or(config.runtime_type),
             None => config.runtime_type,
@@ -275,7 +270,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
                 if let Some(ref slot) = zmq_rank_connection {
                     builder = builder.shared_engine_connection(Arc::clone(slot));
                 }
-                builder.operator_card.clone_from(&operator_card);
+                builder.operator_cards.clone_from(&operator_cards);
                 builder = builder.connect_signal_tx(registry.connect_signal_sender());
 
                 Arc::new(builder.build()) as Arc<dyn Worker>
@@ -496,8 +491,8 @@ pub fn resolve_model_id<'a>(
         .unwrap_or(UNKNOWN_MODEL_ID)
 }
 
-/// The card a worker is registered with: the spec's card for `model_id` completed from the labels,
-/// or one from the labels alone, plus the aliases `model_aliases` gives it.
+/// One model card for a worker: the spec's card for `model_id` completed from the labels, or one
+/// from the labels alone, plus the aliases `model_aliases` gives it.
 pub fn build_model_card(
     model_id: &str,
     config: &WorkerSpec,
@@ -505,53 +500,7 @@ pub fn build_model_card(
     model_aliases: &HashMap<String, String>,
 ) -> ModelCard {
     let name = config.redacted_url();
-    enrich_model_card(
-        config.models.find(model_id),
-        model_id,
-        labels,
-        model_aliases,
-        Some(&name),
-    )
-}
-
-fn build_model_cards(
-    model_id: &str,
-    config: &WorkerSpec,
-    labels: &HashMap<String, String>,
-    model_aliases: &HashMap<String, String>,
-) -> WorkerModels {
-    let primary = build_model_card(model_id, config, labels, model_aliases);
-    let configured = config.models.all();
-    if configured.len() <= 1 {
-        return WorkerModels::Single(Box::new(primary));
-    }
-
-    let name = config.redacted_url();
-    let mut cards = Vec::with_capacity(configured.len());
-    cards.push(primary);
-    let mut seen = HashSet::with_capacity(configured.len() - 1);
-    for card in &configured[1..] {
-        if card.id != cards[0].id && seen.insert(card.id.as_str()) {
-            cards.push(enrich_model_card(
-                Some(card),
-                &card.id,
-                labels,
-                model_aliases,
-                Some(&name),
-            ));
-        }
-    }
-    cards.into()
-}
-
-fn enrich_model_card(
-    operator_card: Option<&ModelCard>,
-    model_id: &str,
-    labels: &HashMap<String, String>,
-    model_aliases: &HashMap<String, String>,
-    worker: Option<&str>,
-) -> ModelCard {
-    let mut card = card_from_labels(operator_card, model_id, labels, worker);
+    let mut card = card_from_labels(config.models.find(model_id), model_id, labels, Some(&name));
 
     // Attach each new alias once. The map names an alias once, so only the card's own
     // aliases (searched here) can repeat one.
@@ -563,6 +512,31 @@ fn enrich_model_card(
     }
 
     card
+}
+
+fn build_model_cards(
+    model_id: &str,
+    connection_mode: ConnectionMode,
+    config: &WorkerSpec,
+    labels: &HashMap<String, String>,
+    settings: &crate::settings::RegistrationSettings,
+) -> crate::worker::WorkerModels {
+    let primary = build_model_card(model_id, config, labels, &settings.model_aliases);
+    let configured = config.models.all();
+    if connection_mode.uses_grpc_pipeline() || configured.len() <= 1 {
+        return crate::worker::WorkerModels::Single(Box::new(primary));
+    }
+
+    let mut cards = Vec::with_capacity(configured.len());
+    let mut seen = std::collections::HashSet::with_capacity(configured.len() - 1);
+    let aliases = &settings.model_aliases;
+    cards.push(primary);
+    for card in &configured[1..] {
+        if card.id != cards[0].id && seen.insert(card.id.as_str()) {
+            cards.push(build_model_card(&card.id, config, labels, aliases));
+        }
+    }
+    cards.into()
 }
 
 /// Re-derives label-backed fields of a model card by value alone: any field
@@ -611,8 +585,8 @@ pub fn card_for_worker_labels(
     if let Some(own) = worker
         .as_any()
         .downcast_ref::<BasicWorker>()
-        .and_then(|w| w.operator_card.as_deref())
-        .filter(|own| own.id == card.id)
+        .and_then(|w| w.operator_cards.as_deref())
+        .and_then(|cards| cards.iter().find(|own| own.id == card.id))
     {
         macro_rules! keep {
             ($($f:ident),+) => {$(

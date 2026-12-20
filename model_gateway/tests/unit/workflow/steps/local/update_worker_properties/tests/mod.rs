@@ -2338,3 +2338,81 @@ async fn a_rebuild_carries_the_card_record_and_a_replacement_drops_it() {
         Some(8192)
     );
 }
+
+#[tokio::test]
+async fn a_label_refresh_re_derives_every_card_of_a_multi_model_local_worker() {
+    use smg_worker::workflow::{CreateLocalWorkerStep, WorkerKind};
+
+    use crate::workflow::{data::WorkerRegistrationMode, steps::create_worker_workflow_data};
+
+    let url = "http://w-multi:8000";
+    let app_ctx = make_app_context(&[]);
+    let mut spec = WorkerSpec::new(url);
+    spec.models = WorkerModels::Multi(vec![
+        ModelCard::new("m1").with_tool_parser("json"),
+        ModelCard::new("m2").with_context_length(4096),
+    ]);
+    let mut data = create_worker_workflow_data(
+        spec,
+        WorkerRegistrationMode::Upsert,
+        Arc::clone(&app_ctx),
+        WorkerJobAsker::Api,
+    );
+    data.worker_kind = Some(WorkerKind::Local);
+    data.connection_mode = Some(ConnectionMode::Http);
+    data.http_client_handle = Some(Arc::new(http_client()));
+    data.discovered_labels = labels_of(&[("max_model_len", "4096")]);
+    let mut registration = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    assert_eq!(
+        CreateLocalWorkerStep
+            .execute(&mut registration)
+            .await
+            .unwrap(),
+        StepResult::Success
+    );
+    let worker = Arc::clone(&registration.data.actual_workers.as_ref().unwrap()[0]);
+    app_ctx
+        .worker_registry
+        .register(Arc::clone(&worker))
+        .unwrap();
+
+    let fresh = labels_of(&[
+        ("max_model_len", "32768"),
+        ("supports_vision", "true"),
+        ("tokenizer_path", "/models/shared"),
+    ]);
+    let mut refresh =
+        make_refresh_context(Arc::clone(&app_ctx), Arc::clone(&worker), fresh.clone());
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut refresh).await);
+
+    let rebuilt = app_ctx
+        .worker_registry
+        .get_by_url(url)
+        .expect("worker stays registered");
+    assert_eq!(rebuilt.context_length("m1"), Some(32768));
+    assert_eq!(rebuilt.context_length("m2"), Some(4096));
+    let cards = rebuilt.models();
+    assert_eq!(cards.len(), 2);
+    assert_eq!(cards[0].id, "m1");
+    assert!(cards[0].model_type.supports_vision());
+    assert_eq!(cards[0].tokenizer_path.as_deref(), Some("/models/shared"));
+    assert_eq!(cards[1].id, "m2");
+    assert!(cards[1].model_type.supports_vision());
+    assert_eq!(cards[1].tokenizer_path.as_deref(), Some("/models/shared"));
+
+    let mut invalid = make_context(
+        Arc::clone(&app_ctx),
+        Arc::clone(&rebuilt),
+        labels_of(&[("tool_parser", "definitely-not-a-parser")]),
+    );
+    let err = UpdateWorkerPropertiesStep
+        .execute(&mut invalid)
+        .await
+        .expect_err("unknown parser derived on secondary card must fail");
+    assert!(err.to_string().contains("definitely-not-a-parser"), "{err}");
+    let kept = app_ctx
+        .worker_registry
+        .get_by_url(url)
+        .expect("worker stays registered");
+    assert!(Arc::ptr_eq(&kept, &rebuilt));
+}
