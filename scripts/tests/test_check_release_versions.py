@@ -81,11 +81,26 @@ def test_rewrites_touch_only_the_version(mod):
 
 
 def test_bump_level_follows_conventional_commits(mod):
-    assert mod.bump_level([("fix(a): x", ""), ("refactor: y", "")]) == "patch"
-    assert mod.bump_level([("fix: x", ""), ("feat(a): y", "")]) == "minor"
-    assert mod.bump_level([("feat(a)!: y", "")]) == "major"
-    assert mod.bump_level([("fix: x", "body\n\nBREAKING CHANGE: z")]) == "major"
-    assert mod.bump_level([]) == "patch"
+    assert mod.bump_level([("fix(a): x", ""), ("refactor: y", "")], "1.2.0") == "patch"
+    assert mod.bump_level([("fix: x", ""), ("feat(a): y", "")], "1.2.0") == "minor"
+    assert mod.bump_level([("feat(a)!: y", "")], "1.2.0") == "major"
+    assert mod.bump_level([("fix: x", "body\n\nBREAKING CHANGE: z")], "1.2.0") == "major"
+    assert mod.bump_level([("feat(a): y", "body\n\nBREAKING CHANGE: z")], "1.2.0") == "major"
+    assert mod.bump_level([], "1.2.0") == "patch"
+    # below 1.0, breaking commits step by breaking_level (0.y -> minor, 0.0.z -> patch)
+    assert mod.bump_level([("feat(a)!: y", "")], "0.1.0") == "minor"
+    assert mod.bump_level([("fix: x", "body\n\nBREAKING CHANGE: z")], "0.1.0") == "minor"
+    assert mod.bump_level([("feat(a): y", "body\n\nBREAKING CHANGE: z")], "0.1.0") == "minor"
+    assert mod.bump_level([("feat(a)!: y", "")], "0.0.3") == "patch"
+    assert mod.bump_level([("fix: x", "body\n\nBREAKING CHANGE: z")], "0.0.3") == "patch"
+    assert mod.bump_level([("feat(a): y", "body\n\nBREAKING CHANGE: z")], "0.0.3") == "patch"
+    assert mod.bump_level([("feat(a): y", ""), ("fix(a)!: z", "")], "0.0.3") == "minor"
+    assert mod.bump_level([("fix(a)!: z", ""), ("feat(a): y", "")], "0.0.3") == "minor"
+    assert mod.bump_level([("feat(a)!: y", "")], "0.4.0-rc.1") == "minor"
+    assert mod.bump_level([("feat(a)!: y", "")], "0.0.3-rc.1") == "patch"
+    assert mod.bump_level([("feat(a)!: y", "")], "1.2.0-rc.1") == "major"
+    with pytest.raises(mod.Fatal):
+        mod.bump_level([("feat(a)!: y", "")], "1.2")
 
 
 def test_bumped_versions(mod):
@@ -1570,3 +1585,162 @@ def test_a_renamed_wire_file_does_not_hide_an_older_lines_copy(mod, tmp_path):
     code, out = check()
     assert code == 1, out
     assert "but v0.2.3 is inside ^0.2.1 [minor]" in out
+
+
+def test_breaking_commits_step_by_breaking_level(mod, tmp_path):
+    """A breaking commit (! or BREAKING CHANGE) steps a component by breaking_level(version):
+    0.y.z at minor, 0.0.z at patch, 1.x at major. A crate below 1.0 reaches 1.0.0 only when
+    bumped there by hand, and dependents carrying a 0.x crate still move when its step leaves
+    their published caret."""
+    root = tmp_path / "breaking"
+    root.mkdir()
+    git(root, "init", "-q", "-b", "main")
+    pins = {
+        "zy_bang": "0.1.0",
+        "zy_footer": "0.1.0",
+        "zz_bang": "0.0.3",
+        "zz_footer": "0.0.3",
+        "one_bang": "1.2.0",
+        "one_footer": "1.2.0",
+        "promoted": "0.1.0",
+        "dep_y": "0.2.0",
+        "dep_z": "0.0.5",
+    }
+    put(root, "Cargo.toml", root_manifest(pins))
+    for name in (
+        "zy_bang",
+        "zy_footer",
+        "zz_bang",
+        "zz_footer",
+        "one_bang",
+        "one_footer",
+        "promoted",
+    ):
+        put(root, f"crates/{name}/Cargo.toml", manifest(name, pins[name]))
+        put(root, f"crates/{name}/src/lib.rs", "pub struct Thing;\n")
+    put(
+        root,
+        "crates/dep_y/Cargo.toml",
+        manifest("dep_y", "0.2.0") + "\n[dependencies]\nzy_bang = { workspace = true }\n",
+    )
+    put(root, "crates/dep_y/src/lib.rs", "pub use zy_bang::Thing;\n")
+    put(
+        root,
+        "crates/dep_z/Cargo.toml",
+        manifest("dep_z", "0.0.5") + "\n[dependencies]\nzz_bang = { workspace = true }\n",
+    )
+    put(root, "crates/dep_z/src/lib.rs", "pub use zz_bang::Thing;\n")
+    put(root, "model_gateway/Cargo.toml", manifest("smg", "1.0.0"))
+    put(root, "model_gateway/src/main.rs", "fn main() {}\n")
+    put(root, "zpkg/pyproject.toml", '[project]\nname = "zpkg"\nversion = "0.1.0"\n')
+    put(root, "zpkg/pkg.py", "x = 1\n")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "chore: initial")
+    git(root, "tag", "v1.0.0")
+
+    changes = (
+        ("crates/zy_bang/src/lib.rs", "feat(zy_bang)!: breaking api"),
+        ("crates/zy_footer/src/lib.rs", "fix(zy_footer): drop field\n\nBREAKING CHANGE: removed"),
+        ("crates/zz_bang/src/lib.rs", "feat(zz_bang)!: breaking api"),
+        ("crates/zz_footer/src/lib.rs", "fix(zz_footer): drop field\n\nBREAKING CHANGE: removed"),
+        ("crates/one_bang/src/lib.rs", "feat(one_bang)!: breaking api"),
+        ("crates/one_footer/src/lib.rs", "fix(one_footer): drop field\n\nBREAKING CHANGE: removed"),
+        ("zpkg/pkg.py", "feat(zpkg)!: breaking api"),
+    )
+    for path, message in changes:
+        put(root, path, "pub struct Thing; // changed\n" if path.endswith(".rs") else "x = 2\n")
+        git(root, "add", path)
+        git(root, "commit", "-q", "-m", message)
+
+    # Explicit choice to promote a 0.x crate to 1.0.0 is accepted.
+    put(root, "crates/promoted/src/lib.rs", "pub struct Thing; // 1.0\n")
+    put(root, "crates/promoted/Cargo.toml", manifest("promoted", "1.0.0"))
+    pins["promoted"] = "1.0.0"
+    put(root, "Cargo.toml", root_manifest(pins))
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "feat(promoted)!: stabilize 1.0")
+
+    crates = (
+        mod.crate("smg", "model_gateway"),
+        *(mod.crate(name, f"crates/{name}", name) for name in pins),
+    )
+    packages = (mod.package("zpkg", "zpkg", "zpkg/pyproject.toml"),)
+
+    def check(mode="check"):
+        stream = io.StringIO()
+        code = mod.run(
+            root,
+            "v1.0.0",
+            mode,
+            None,
+            mod.Out(stream),
+            crates=crates,
+            packages=packages,
+            mirrors=(),
+        )
+        return code, stream.getvalue()
+
+    code, out = check()
+    assert code == 1, out
+    for name, version, level in (
+        ("zy_bang", "0.1.0", "minor"),
+        ("zy_footer", "0.1.0", "minor"),
+        ("zz_bang", "0.0.3", "patch"),
+        ("zz_footer", "0.0.3", "patch"),
+        ("one_bang", "1.2.0", "major"),
+        ("one_footer", "1.2.0", "major"),
+    ):
+        assert (
+            f"  ! {name} (crates/{name}/) — 1 file(s) changed but version not bumped"
+            f" (v{version}) [{level}]" in out
+        ), out
+    assert "  ! zpkg (zpkg/) — 1 file(s) changed but version not bumped (v0.1.0) [minor]" in out
+    assert "  ✓ promoted (crates/promoted/) — v0.1.0 → v1.0.0 (1 file(s) changed)" in out
+    assert (
+        "  ! dep_y (crates/dep_y/) — unchanged, but its published requirement zy_bang ^0.1.0"
+        " does not accept v0.2.0, carried in its public API [minor]" in out
+    )
+    assert (
+        "  ! dep_z (crates/dep_z/) — unchanged, but its published requirement zz_bang ^0.0.3"
+        " does not accept v0.0.4, carried in its public API [patch]" in out
+    )
+
+    code, out = check("plan")
+    assert code == 0, out
+    for line in (
+        "  minor zy_bang v0.1.0 → v0.2.0 (crates/zy_bang/Cargo.toml)",
+        "  minor zy_footer v0.1.0 → v0.2.0 (crates/zy_footer/Cargo.toml)",
+        "  patch zz_bang v0.0.3 → v0.0.4 (crates/zz_bang/Cargo.toml)",
+        "  patch zz_footer v0.0.3 → v0.0.4 (crates/zz_footer/Cargo.toml)",
+        "  major one_bang v1.2.0 → v2.0.0 (crates/one_bang/Cargo.toml)",
+        "  major one_footer v1.2.0 → v2.0.0 (crates/one_footer/Cargo.toml)",
+        "  minor dep_y v0.2.0 → v0.3.0 (crates/dep_y/Cargo.toml)",
+        "  patch dep_z v0.0.5 → v0.0.6 (crates/dep_z/Cargo.toml)",
+        "  minor zpkg v0.1.0 → v0.2.0 (zpkg/pyproject.toml)",
+    ):
+        assert line in out, out
+
+    code, out = check("fix")
+    assert code == 0, out
+    root_toml = (root / "Cargo.toml").read_text()
+    for name, expected in (
+        ("zy_bang", "0.2.0"),
+        ("zy_footer", "0.2.0"),
+        ("zz_bang", "0.0.4"),
+        ("zz_footer", "0.0.4"),
+        ("one_bang", "2.0.0"),
+        ("one_footer", "2.0.0"),
+        ("promoted", "1.0.0"),
+        ("dep_y", "0.3.0"),
+        ("dep_z", "0.0.6"),
+    ):
+        assert (
+            mod.read_version("cargo", (root / f"crates/{name}/Cargo.toml").read_text(), "")
+            == expected
+        ), name
+        assert mod.workspace_dep_version(root_toml, name) == expected, name
+    assert mod.read_version("pyproject", (root / "zpkg/pyproject.toml").read_text(), "") == "0.2.0"
+
+    code, out = check()
+    assert code == 0, out
+    assert "All versions consistent." in out

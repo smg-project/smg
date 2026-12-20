@@ -18,7 +18,8 @@ files that must mirror the gateway's version, and every tracked Cargo.lock outsi
 that records a workspace crate by path: it must record the crate's manifest version, or a
 ``--locked`` build of it fails (cargo refreshes it, not this check). Issues are listed with
 the bump conventional commits ask for (``feat!:`` or
-``BREAKING CHANGE``: major; ``feat:``: minor; otherwise patch), stepped past the
+``BREAKING CHANGE``: the version's breaking step — major from 1.0 on, minor at
+0.y, patch at 0.0.z; ``feat:``: minor; otherwise patch), stepped past the
 versions release tags carry, and, on request, applied.
 
 Usage:
@@ -251,14 +252,15 @@ BREAKING_SUBJECT = re.compile(r"^[a-z]+(\([^)]*\))?!:")
 FEAT_SUBJECT = re.compile(r"^feat(\([^)]*\))?:")
 
 
-def bump_level(commits: Iterable[tuple[str, str]]) -> str:
-    """major on a breaking subject or footer, minor on a feat, patch otherwise."""
+def bump_level(commits: Iterable[tuple[str, str]], version: str) -> str:
+    """Breaking step for ``version`` on a breaking subject or footer, minor on a feat,
+    patch otherwise."""
     level = "patch"
     for subject, body in commits:
         if BREAKING_SUBJECT.search(subject) or "BREAKING CHANGE" in body:
-            return "major"
-        if FEAT_SUBJECT.search(subject):
-            level = "minor"
+            level = max(level, breaking_level(version), key=LEVELS.index)
+        elif FEAT_SUBJECT.search(subject):
+            level = max(level, "minor", key=LEVELS.index)
     return level
 
 
@@ -626,7 +628,9 @@ def check(
     if verdict.unbumped:
         # The published copy of this version is the carrier's, the given tag or another line's.
         verdict.wire = wire_changed(repo, carrier, component)
-        verdict.level = bump_level(repo.commits_since(tag, component_paths(repo, component)))
+        verdict.level = bump_level(
+            repo.commits_since(tag, component_paths(repo, component)), verdict.version
+        )
         if verdict.wire:
             verdict.level = LEVELS[
                 max(LEVELS.index(verdict.level), LEVELS.index(breaking_level(verdict.version)))
@@ -823,10 +827,10 @@ LEVELS = ("patch", "minor", "major")
 def breaking_level(version: str) -> str:
     """The step that leaves a version's own caret: major from 1.0 on, minor at 0.y, patch at 0.0.z.
     A candidate steps as its line does (the suffix carries no level), so a plan from one candidate
-    to the next reads a carried dependency crossing its caret as a final would."""
+    to the next reads a breaking commit or a carried dependency as a final would."""
     if not CUT_VERSION.match(version):
         raise Fatal(
-            f"the dependency rule only steps X.Y.Z versions and their candidates, got: {version}"
+            f"breaking step only supports X.Y.Z versions and their candidates, got: {version}"
         )
     major, minor, _ = (int(part) for part in version.split("-")[0].split("."))
     return "major" if major else "minor" if minor else "patch"
