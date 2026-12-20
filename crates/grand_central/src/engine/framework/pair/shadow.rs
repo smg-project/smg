@@ -459,6 +459,11 @@ impl Engine {
                             scratch,
                         )
                     } else {
+                        // The decode the live side's call keeps, where this profile keeps one.
+                        let again = !decode_cx.excluded.is_empty();
+                        let kept =
+                            again.then(|| super::kept_decode(profile, decode_cx, Some(classes)));
+                        let first = kept.flatten().and_then(|place| decodes.get(place as usize));
                         run_side_lent(
                             profile,
                             index,
@@ -467,7 +472,7 @@ impl Engine {
                             partners,
                             decode_cx,
                             &mut scratch.decode,
-                            None,
+                            first.map(|row| (row.id, row.dp_rank)),
                             ahead,
                             &lent,
                         )

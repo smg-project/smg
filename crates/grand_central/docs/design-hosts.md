@@ -442,7 +442,9 @@ A pair's target holds where both its workers can be sent to.
 
 A profile's `not-tried` filter leaves those workers out while another worker remains, and a profile that lists no such filter decides over the whole list again, or over the workers the rule takes once a call is held to them.
 Of a pair's target they are the sides that could not be sent to: a side that held stays a candidate.
-Where a target's prefill alone could not be sent to, the next decision keeps that target's decode under a picker that takes turns, while the profile's filters keep it: the request takes one turn of the decode list.
+Where a target's prefill alone could not be sent to, the call's next decision keeps that target's decode under a picker that takes turns: the request takes one turn of the decode list.
+The decode is kept for a prefill that pairs with the same decode classes, while the decode profile's filters keep it.
+A document one of whose pair bindings names a canary keeps none: another profile may decide the next ask.
 A worker the rule refuses is left out like one that is not ready.
 
 Behind the first decision of a single request or of a pair none of whose targets holds, whether the rule refused them or they were not ready, a rule the request states is asked of every worker of the list once, ready or not, and the later decisions are held to the workers it takes.

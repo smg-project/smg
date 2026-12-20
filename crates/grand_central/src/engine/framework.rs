@@ -116,7 +116,7 @@ use engines::{run_engines, run_owned};
 pub(crate) use issuing::{Apart, Issuing, Stated, Stood};
 pub use keyed::PoolRows;
 #[cfg(feature = "in-process")]
-pub(crate) use pair::{prefill_row, FollowsBy};
+pub(crate) use pair::{partners_key, prefill_row, FollowsBy, Lend, Lent};
 pub use pair_pools::{FirstPartners, FirstPartnersError, PairPools, PairTable, PairTableError};
 #[cfg(feature = "in-process")]
 pub(crate) use request_match::TenantBands;
@@ -1777,8 +1777,6 @@ pub struct Scratch {
     /// this scratch shed its request over, where it says one
     /// ([`Self::shed_over`]).
     shed_over: Option<ShedOver>,
-    /// The place of the decode the next pair decision keeps (`Self::keep_decode`).
-    kept_decode: Option<u32>,
 }
 
 /// The list a decision shed its request over, by the decision's own word
@@ -2340,6 +2338,16 @@ impl Buffers {
     #[inline(always)]
     fn keep_front(&mut self, rows: usize) {
         self.kept.truncate(rows);
+    }
+
+    /// The pick `place` leads, a decode its call keeps, where it is one of the rows kept, which
+    /// stand in their order: a rotation's pick at that decode, under the mark `lifted`.
+    fn keep_place(&self, rows: &[Candidate], place: u32, lifted: LiftedVeto) -> Option<Decision> {
+        let turn = self.kept.binary_search(&place).ok()?;
+        let mut pick = Pick::default();
+        push_turn(rows, &self.kept, turn, &mut pick.targets);
+        pick.trace.lifted = lifted;
+        Some(Decision::Pick(pick))
     }
 
     /// The scorer's own pass over a pool, into the rows kept
@@ -3030,13 +3038,6 @@ impl Scratch {
     pub(crate) fn turnless(&mut self, sides: [bool; 2]) {
         self.single.turnless = sides[0];
         self.decode.turnless = sides[1];
-    }
-
-    /// Says the decode the next pair decision keeps, by its place, and answers the one that stood.
-    #[cfg(feature = "in-process")]
-    #[inline]
-    pub(crate) fn keep_decode(&mut self, place: Option<u32>) -> Option<u32> {
-        std::mem::replace(&mut self.kept_decode, place)
     }
 
     /// Whether the last decision of a pair made with this scratch kept a
@@ -4708,6 +4709,10 @@ fn run_profile_joined(
     turns: bool,
     room: &mut Decision,
 ) {
+    // A decision that leaves workers out is a call's later ask: it may keep a decode.
+    if !cx.excluded.is_empty() {
+        return pair::decode_again(profile, index, facts, pool, set, cx, buf, turns, room);
+    }
     run_side::<true, false>(profile, index, facts, pool, set, cx, buf, None, turns, room);
 }
 

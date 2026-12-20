@@ -33,12 +33,12 @@ use std::{
 
 use super::{
     pair::{self, decode_label_under, sides, under_canary},
-    raise, ready, states_key_read, walk, Call, Made, PlaceRequest, Unplaced,
+    raise, ready, states_key_read, walk_naming_side, Call, Made, PlaceRequest, Unplaced,
 };
 use crate::{
     engine::{
         decision_engine::DecisionRefused,
-        framework::{EncodeItems, EncodePlaced, PAIR_CANARIES},
+        framework::{EncodeItems, EncodePlaced, Lent, PAIR_CANARIES},
         in_process::{made::Answered, Loaded},
         prefills_full, EncodeLists, PairLists, WorkerLists,
     },
@@ -214,12 +214,14 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
     let past_encoder = Cell::new(false);
     // An encode request's pick is always leased: no send is owed apart.
     let (missed, no_send) = (&mut call.missed, |_| Encoders::default());
-    let mut taken = walk(
+    // The call names no side for a request with items: the walk's word of one is dropped.
+    let mut taken = walk_naming_side(
         engine,
         decided,
         *later,
         now,
         missed,
+        Some(&mut None),
         no_send,
         states,
         |target| {
@@ -456,6 +458,9 @@ pub(super) fn asks<'a, const RULE: bool, const TURNLESS: bool>(
     // that says one names no worker, or left its hold ahead of its first ask.
     if call.named == super::Named::Both && shed.is_none() && call.past_encoder {
         return call.again(|call| next(lent, call));
+    }
+    if TURNLESS {
+        Lent::leave(None);
     }
     pair::again(engine, request, &lists.pair, lent, call, shed, &next)
 }

@@ -1229,6 +1229,16 @@ pub(super) fn paired_decode(
     retry: bool,
 ) -> Decision {
     decode.keep_partners(classes, buf, retry);
+    // A later ask keeps the decode its call lent, where the profile would pick among these rows.
+    let picks = buf.lifted == LiftedVeto::Overload && !decode.placed;
+    let again = picks && !decode.cx.excluded.is_empty();
+    let kept = again.then(|| super::pair::kept_decode(decode.profile, decode.cx, Some(classes)));
+    let pick = kept
+        .flatten()
+        .and_then(|at| buf.keep_place(decode.rows, at, buf.lifted));
+    if let Some(pick) = pick {
+        return pick;
+    }
     if buf.is_empty() {
         let trace = trace_of(decode.index, decode.facts, pool, decode.rows, &[], &[]);
         return shed(reason_of(PARTNERS), PARTNERS, trace).of_side(PairSide::Decode);

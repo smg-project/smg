@@ -89,7 +89,6 @@ use super::{
     document::SingleFirst,
     encode::{splits, EncodeLists},
     made::{leads_a_prompt, ready, Made, Sent, Stated},
-    pair::KeptDecode,
     request::{matched_of, plain_of, shown, ByKeptName, PlaceRequest, Ticket},
     sheds::Owed,
     unplaced::{GivenUp, Turn, Unplaced},
@@ -108,7 +107,7 @@ use crate::{
             AlonePick, DecideOutcome, DecisionRefused, Plain, Request, RequestMaker, TextKey,
             TokenKey,
         },
-        framework::{admission::FIRST, AloneAsks},
+        framework::{admission::FIRST, AloneAsks, Lent},
         in_process::lists::LentList,
         prompt_hashes::{prompt_bytes_of, prompt_chars_of, PromptHashes},
         records::worker_id,
@@ -645,8 +644,9 @@ pub(super) fn walk<'a>(
 
 /// [`walk`], which names a side too. Where no target holds, `unsent` is told the side the walk
 /// could not send to ([`Call::unsent`]): the decode side where a target lost its decode alone,
-/// else the prefill side, and the first decode that held behind its prefill is said for the next
-/// decision ([`KeptDecode`]). A walk that takes a target or is handed no `unsent` writes nothing.
+/// its prefill being one that could be sent to, and the prefill side otherwise. It leaves its
+/// call the first target that lost its prefill alone too ([`Lent::leave`]). A walk that
+/// takes a target writes nothing, and a walk handed no `unsent` names no side.
 ///
 /// # Errors
 ///
@@ -709,10 +709,12 @@ pub(super) fn walk_naming_side<'a>(
             } else {
                 PairSide::Prefill
             });
-            KeptDecode::say(pick.targets.iter().zip(failed).find_map(|(target, ids)| {
-                let pair = target.pair.filter(|_| matches!(ids, [Some(_), None]))?;
-                Some(pair.decode_position)
-            }));
+            Lent::leave(
+                pick.targets
+                    .iter()
+                    .zip(failed)
+                    .find_map(|(target, ids)| matches!(ids, [Some(_), None]).then_some(*target)),
+            );
         }
         return Ok(None);
     };

@@ -38,12 +38,12 @@ use super::{
 };
 use crate::{
     engine::{
-        decision::{PairSide, ShedReason, Target},
+        decision::{PairSide, PlacedBy, ShedReason, Target},
         decision_engine::{DecideOutcome, DecisionRefused},
-        framework::{ShedOver, PAIR_CANARIES},
+        framework::{partners_key, Lend, Lent, ShedOver, PAIR_CANARIES},
         in_process::{
             lists::LentList,
-            pair::{shed_over, KeptDecode, Turnless},
+            pair::{shed_over, Turnless},
             request::{RuleCell, Taken},
             InProcess, Loaded,
         },
@@ -884,7 +884,25 @@ pub(super) fn asks<'a, const RULE: bool, const TURNLESS: bool>(
     let next = |lent: &WorkerLists<'_>, call: &mut Call| {
         asks::<RULE, false>(engine, request, lists, lent, call)
     };
+    // A pick that took no turn of a list names no decode to keep.
+    if TURNLESS {
+        Lent::leave(None);
+    }
     again(engine, request, lists, lent, call, shed, &next)
+}
+
+/// The decode of `lost` as its call lends it ([`Lent::of`]): its place, and the key of the
+/// partners it was named among. None where a sessions rule placed it or a canary may run.
+fn kept_of(engine: Loaded<'_, '_>, lost: Option<Target>, lists: &PairLists<'_>) -> Option<Lend> {
+    let (prefill, pair) = lost.and_then(|target| Some((target.position, target.pair?)))?;
+    let class = *lists.classes.prefills().get(prefill as usize)?;
+    let decode = *lists.classes.decodes().get(pair.decode_position as usize)?;
+    let read = Some(lists.classes.first().of(class))
+        .filter(|first| first.binary_search(&decode).is_ok())
+        .unwrap_or_else(|| lists.classes.table().of(&class));
+    let stages = pair.decode_placing.placed_by() == PlacedBy::Stages;
+    let canaries = engine.document.spec.engine().seat_flags() & PAIR_CANARIES != 0;
+    (stages && !canaries).then(|| (pair.decode_position, partners_key(read)))
 }
 
 /// Whether what an ask of `call` answered in a placement's stead (`shed`)
@@ -968,6 +986,7 @@ const fn sided(shed: Unplaced, side: Option<PairSide>) -> Unplaced {
 /// Behind the first ask it asks the rule of both `lists` ([`hold_to_rule`]) and holds `next`, the
 /// caller's own ask, to the workers it takes ([`Call::again`]). Places of the encoders alone, and
 /// an encode pass that leaves a prefill or a decode out, hold no part of the pair's lists.
+/// The decode of the target the walk lost by its prefill alone is lent to `next` ([`kept_of`]).
 ///
 /// Behind a refused named prefill the gateway, asking the rule of every prefill it can pair,
 /// judges the prefills left and can place the pair on one, by its fallback over a veto too; it
@@ -999,8 +1018,8 @@ pub(super) fn again<'a>(
             ..pair
         }
     }
-    // The last walk's word leaves the thread ahead of the rule, which may place a request here.
-    let kept = KeptDecode::say(None);
+    // Taken ahead of the rule, which may place a request on this thread.
+    let lost = Lent::left().filter(|_| shed.is_none());
     match call.named {
         super::Named::Both => return Err(shed.unwrap_or(Unplaced::NoWorkers)),
         super::Named::ByRule => {
@@ -1049,11 +1068,7 @@ pub(super) fn again<'a>(
         }
         _ => *lent,
     };
-    let next = |lent: &WorkerLists<'_>, call: &mut Call| {
-        KeptDecode::say(kept);
-        let _cleared = KeptDecode;
-        next(lent, call)
-    };
+    let _lent = Lent::of(kept_of(engine, lost, lists), &call.missed);
     // The next ask's answer is returned as it is made: a placement is not moved once more.
     let Some(told) = unjudged else {
         return call.again(|call| next(&lent, call));

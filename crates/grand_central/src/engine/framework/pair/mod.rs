@@ -21,12 +21,15 @@
 //! private fields of the engine and call private functions of that module
 //! as they stand.
 
+use std::cell::Cell;
+
 use super::{
     binding_labels::{debug_assert_held, debug_assert_sides_held},
-    carries_a_column, classed, counts_no_place, filter, keeps_its_first, live_sides,
-    number_not_counted, places, reason_of, rows_not_written, run_pair_side, run_profile_joined,
-    run_side, shed, target_missed, undecided, vetoed, written, AllVetoed, Count, Engine, Filter,
-    Half, PairPools, Planned, Scratch, Set, ShedOver, UNWRITTEN_ROOM,
+    carries_a_column, classed, counts_no_place, filter, fold_survivors, keeps_its_first,
+    live_sides, number_not_counted, places, reason_of, rows_not_written, run_pair_side,
+    run_profile_joined, run_side, score_survivors, shed, single_emptied, target_missed, undecided,
+    vetoed, written, AllVetoed, Buffers, Count, Engine, Filter, Half, PairPools, Planned, Scratch,
+    Set, ShedOver, UNWRITTEN_ROOM,
 };
 #[cfg(feature = "in-process")]
 use super::{
@@ -37,6 +40,8 @@ use super::{
 // module use.
 #[cfg(doc)]
 use super::{PairTable, Picker, Scorer};
+#[cfg(all(feature = "in-process", not(doc)))]
+use crate::engine::decision::Target;
 #[cfg(doc)]
 use crate::{document::spec::Needs, engine::decision::Target, tracking::lease::Lease};
 #[cfg(feature = "in-process")]
@@ -88,6 +93,111 @@ pub(crate) fn prefill_row(
         return Some(row);
     }
     prefills.iter().find(|row| row.id == id)
+}
+
+/// A decode a call lends: its place, and the key of the partner classes it was named among.
+pub(crate) type Lend = (u32, u64);
+
+thread_local! {
+    /// The target a failed walk leaves its call ([`Lent::leave`]): the first that lost its
+    /// prefill alone.
+    #[cfg(feature = "in-process")]
+    static LEFT: Cell<Option<Target>> = const { Cell::new(None) };
+    /// The decode a call lends its next ask ([`Lent::of`]), beside the call's list of missed
+    /// workers: a decision reads its own call's ([`kept_decode`]).
+    static LOST: Cell<Option<(Lend, *const [WorkerId])>> = const { Cell::new(None) };
+}
+
+/// What stood lent ahead of [`Lent::of`]: it stands again where this drops.
+#[cfg(feature = "in-process")]
+pub(crate) struct Lent(Option<(Lend, *const [WorkerId])>);
+
+#[cfg(feature = "in-process")]
+impl Lent {
+    /// A failed walk's word for its call. The call takes it at once ([`Self::left`]): no code
+    /// of its host runs between the two.
+    pub(crate) fn leave(lost: Option<Target>) {
+        LEFT.set(lost);
+    }
+
+    /// Takes the target the call's last walk left.
+    pub(crate) fn left() -> Option<Target> {
+        LEFT.take()
+    }
+
+    /// Lends `kept` to the decisions made beside `missed`. An ask that keeps none lends none,
+    /// so no ask's decode stands for a later ask.
+    pub(crate) fn of(kept: Option<Lend>, missed: &[WorkerId]) -> Self {
+        Self(LOST.replace(kept.map(|kept| (kept, std::ptr::from_ref(missed)))))
+    }
+}
+
+#[cfg(feature = "in-process")]
+impl Drop for Lent {
+    fn drop(&mut self) {
+        LOST.set(self.0);
+    }
+}
+
+/// The key of `classes`, the decode classes a prefill pairs with: what tells a lent decode
+/// whether a decision reads the partners it was named among ([`kept_decode`]).
+pub(crate) fn partners_key(classes: &[u32]) -> u64 {
+    let fold = |key: u64, class: &u32| key.wrapping_mul(0x0100_0000_01b3) ^ u64::from(*class);
+    classes.iter().fold(classes.len() as u64, fold)
+}
+
+/// The place of the decode a decision under `profile` keeps over the partners `classes`: the
+/// one lent by the call that leaves out `cx`'s workers. `None` unless the profile keeps a first
+/// decode ([`keeps_its_first`]) and the decode was named among these partners.
+#[cold]
+#[inline(never)]
+pub(super) fn kept_decode(
+    profile: Planned<'_>,
+    cx: &Constraints<'_>,
+    classes: Option<&[u32]>,
+) -> Option<u32> {
+    let ((place, key), missed) = LOST.get()?;
+    let own = std::ptr::eq(missed, cx.excluded) && keeps_its_first(profile);
+    (own && key == partners_key(classes?)).then_some(place)
+}
+
+/// The decode side's run in a decision that leaves workers out, a placing call's later ask
+/// ([`run_profile_joined`]). Where its pass keeps the decode its call keeps ([`kept_decode`]),
+/// that decode leads the targets and the picker takes no turn.
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a side's run and the room of its decision"
+)]
+pub(super) fn decode_again(
+    profile: Planned<'_>,
+    index: u16,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    set: Set<'_>,
+    cx: &Constraints<'_>,
+    buf: &mut Buffers,
+    turns: bool,
+    room: &mut Decision,
+) {
+    let Some(kept) = kept_decode(profile, cx, set.class) else {
+        return run_side::<true, false>(
+            profile, index, facts, pool, set, cx, buf, None, turns, room,
+        );
+    };
+    let rows = set.candidates;
+    let emptied = (!fold_survivors(facts, set, cx, buf))
+        .then(|| filter(profile, facts, cx, buf, set))
+        .flatten();
+    // Rows behind a stage's name are the rule's: the profile picks past overload alone.
+    let lifted = emptied.map_or(LiftedVeto::None, |_| buf.lifted);
+    let pick = buf.keep_place(rows, kept, lifted);
+    *room = match (pick.filter(|_| lifted != LiftedVeto::Liveness), emptied) {
+        (Some(pick), _) => pick,
+        (None, Some(by)) => single_emptied(profile, index, facts, pool, rows, by, buf, None),
+        (None, None) => score_survivors(profile, index, facts, pool, rows, buf, None),
+    };
 }
 
 /// What a decode decided again follows its pair's first decision by, under
@@ -838,16 +948,6 @@ impl Engine {
                     Some(&mut decode_full),
                     scratch,
                 );
-            } else if scratch.kept_decode.is_some() {
-                self.decode_keeping(
-                    (decode_index, decode_profile),
-                    &decode_facts,
-                    pool,
-                    partners,
-                    decode_cx,
-                    scratch,
-                    room,
-                );
             } else {
                 // The partners carry the decode profile's fold, as
                 // the prefill side carries its own. The side's pick
@@ -959,34 +1059,6 @@ impl Engine {
             None => shed(ShedReason::NoEndpoints, PARTNERS, prefill_pick.trace),
         }
         .of_side(PairSide::Decode);
-    }
-
-    /// The decode side's run where the scratch names a decode to keep (`Scratch::keep_decode`).
-    #[cold]
-    #[inline(never)]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the decode side's run, the scratch that names the decode and the room"
-    )]
-    fn decode_keeping(
-        &self,
-        (index, profile): (u16, Planned<'_>),
-        facts: &RequestFacts<'_>,
-        pool: &PoolFacts<'_>,
-        partners: Set<'_>,
-        cx: &Constraints<'_>,
-        scratch: &mut Scratch,
-        room: &mut Decision,
-    ) {
-        let at = usize::from(index);
-        let kept = scratch.kept_decode.filter(|_| keeps_its_first(profile));
-        let kept = kept.and_then(|place| partners.candidates.get(place as usize));
-        let first = kept.map(|row| (row.id, row.dp_rank));
-        let (partners, turns) = (partners.folded(self.row_tests[at]), self.set_turns[at]);
-        let buf = &mut scratch.decode;
-        run_side::<true, false>(
-            profile, index, facts, pool, partners, cx, buf, first, turns, room,
-        );
     }
 
     /// Whether some binding's pair may be asked by its draw: what a pair's

@@ -216,36 +216,98 @@ fn a_first_decode_a_filter_refuses_is_picked_again_by_one_turn() {
     assert_eq!((firsts, seconds), ([2; 3], [2; 3]));
 }
 
-/// A pair's decision keeps the decode its scratch names and leaves the list's rotation unturned.
+/// A pair keeps the decode its own call lent, among the partners that named it.
 #[cfg(feature = "in-process")]
 #[test]
-fn a_pair_decided_under_a_kept_decode_takes_no_turn_of_its_decodes() {
+fn a_pair_decided_beside_a_lent_decode_takes_no_turn_of_its_decodes() {
     let engine = pair_engine(round_robin_profile());
-    let (prefills, mut decodes) = (classed_rows(&[1]), classed_rows(&[1, 1, 1]));
+    let (prefills, mut decodes) = (classed_rows(&[1]), classed_rows(&[1; 5]));
     let (facts, pool, cx) = (request(7), PoolFacts::default(), Constraints::default());
+    let (missed, others) = ([WorkerId(77)], [WorkerId(78)]);
+    let leaving = |excluded| Constraints { excluded, ..cx };
     let mut scratch = Scratch::new();
-    let decided = |scratch: &mut Scratch, decodes: &[Candidate]| {
+    let mut decided = |cx: &Constraints<'_>, decodes: &[Candidate]| {
         let pools = PairPools {
             prefills: &prefills,
             decodes,
             ..PairPools::default()
         };
-        let decision = engine.decide_pair(&facts, &pool, pools, &cx, &cx, scratch);
+        let decision = engine.decide_pair(&facts, &pool, pools, cx, cx, &mut scratch);
         first_decode(&decision).expect("a pair")
     };
-    let first = decided(&mut scratch, &decodes);
-    scratch.keep_decode(Some(first));
-    assert_eq!(decided(&mut scratch, &decodes), first, "the kept decode");
+    let first = decided(&cx, &decodes);
+    let turn = |turns: u32| (first + turns) % 5;
+    // Named among the partners of class 1, which this prefill pairs with.
+    let kept = (first, partners_key(&[1]));
+    let lent = Lent::of(Some(kept), &missed);
+    assert_eq!(decided(&leaving(&missed), &decodes), first, "its call's");
+    assert_eq!(decided(&leaving(&others), &decodes), turn(1), "another's");
     decodes[first as usize].health.healthy = false;
-    assert_ne!(
-        decided(&mut scratch, &decodes),
-        first,
-        "a filter refuses it"
-    );
+    let refused = decided(&leaving(&missed), &decodes);
+    assert_ne!(refused, first, "a filter refuses it");
     decodes[first as usize].health.healthy = true;
-    scratch.keep_decode(None);
-    let next = decided(&mut scratch, &decodes);
-    assert_eq!(next, (first + 1) % 3, "the list's next turn");
+    let none = Lent::of(None, &missed);
+    assert_eq!(decided(&leaving(&missed), &decodes), turn(2), "a later ask");
+    drop((none, lent));
+    let _other = Lent::of(Some((first, partners_key(&[1, 2]))), &missed);
+    assert_eq!(
+        decided(&leaving(&missed), &decodes),
+        turn(3),
+        "other partners"
+    );
+}
+
+/// A decode shadow that keeps a first decode keeps the one its live side's call lent.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_decode_shadow_stays_in_step_with_a_live_side_that_keeps_its_calls_decode() {
+    let twin = Binding {
+        decode_shadow: Some(1),
+        ..pair_binding()
+    };
+    let profiles = vec![round_robin_profile(), round_robin_profile()];
+    let engine = Engine::new(profiles, vec![twin], 1, Needs::default());
+    let (prefills, decodes) = (classed_rows(&[1]), classed_rows(&[1; 5]));
+    let pools = PairPools {
+        prefills: &prefills,
+        decodes: &decodes,
+        ..PairPools::default()
+    };
+    let (facts, pool, cx) = (request(7), PoolFacts::default(), Constraints::default());
+    let missed = [WorkerId(77)];
+    let again = Constraints {
+        excluded: &missed,
+        ..cx
+    };
+    let mut scratch = Scratch::new();
+    // The decode the live side names, and the one its shadow names beside it.
+    let mut both = |cx: &Constraints<'_>| {
+        let live = engine.decide_pair(&facts, &pool, pools, cx, cx, &mut scratch);
+        let (pick, side) = (live.pick().expect("a pair"), PairSide::Decode);
+        let lends = |_| None;
+        let shadow = engine.shadow_side(
+            0,
+            side,
+            &facts,
+            &pool,
+            pools,
+            cx,
+            cx,
+            pick,
+            &mut scratch,
+            &lends,
+        );
+        let shadow = shadow.expect("the side's shadow");
+        let named = shadow.pick().and_then(|pick| pick.targets.first());
+        let first = first_decode(&live).expect("a decode");
+        (first, named.expect("a shadow's pick").position)
+    };
+    let (first, beside) = both(&cx);
+    let lent = Lent::of(Some((first, partners_key(&[1]))), &missed);
+    assert_eq!(both(&again), (first, first), "both keep it");
+    drop(lent);
+    let next = ((first + 1) % 5, (beside + 1) % 5);
+    assert_eq!(both(&cx), next, "both took one turn");
 }
 
 /// A picker that uses scores reevaluates even a healthy first decode.
