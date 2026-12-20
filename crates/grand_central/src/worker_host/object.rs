@@ -1,5 +1,3 @@
-//! Build worker objects from membership rows.
-
 use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 use smg_worker::{
@@ -17,24 +15,15 @@ use crate::{
     store::{HealthPolicy, HttpVersion, Overload, WorkerFacts, WorkerRow, WorkerStatus},
 };
 
-/// Fallback when the spec names no KV connector. [`facts()`](super::facts) uses this row label.
 pub(super) const KV_CONNECTOR_LABEL: &str = "kv_connector";
 
-/// Row label for the KV transfer engine id used to mint handoffs to this worker.
 pub(super) const KV_ENGINE_ID_LABEL: &str = "kv_engine_id";
 
 /// Start at the row's status without host aliases, credentials or an engine connector.
-/// The worker crate derives the bootstrap host when the transport provides a host address.
-/// Spec fields left at worker defaults include `provider`, `priority`, `cost`, `kv_role`,
-/// `pairing_protocol`, `constrained_decoding`, `max_connection_attempts`,
-/// `load_monitor_interval_secs`, `multimodal_tensor_transport`, `multimodal_shm_min_bytes`,
-/// `zmq_handshake_address` and the `health`, `http_pool` and `resilience` overrides.
-/// Labels with those names stay labels.
 pub fn object(row: &WorkerRow) -> Arc<dyn Worker> {
     Arc::new(builder(row, &HashMap::new()).build())
 }
 
-/// The holder can add its connector, credential and HTTP client before building.
 /// Destructure exhaustively so every new row fact requires a mapping decision.
 pub(super) fn builder(row: &WorkerRow, aliases: &HashMap<String, String>) -> BasicWorkerBuilder {
     let WorkerFacts {
@@ -70,8 +59,7 @@ pub(super) fn builder(row: &WorkerRow, aliases: &HashMap<String, String>) -> Bas
         .iter()
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
-    // Dispatch reads these fields. Registration drops empty values, but here they must
-    // remain labels so `facts` recovers them.
+    // Registration drops empty values, but here they must remain labels so `facts` recovers them.
     for (label, field) in [
         (KV_CONNECTOR_LABEL, &mut spec.kv_connector),
         (KV_ENGINE_ID_LABEL, &mut spec.kv_engine_id),
@@ -83,6 +71,12 @@ pub(super) fn builder(row: &WorkerRow, aliases: &HashMap<String, String>) -> Bas
         {
             *field = spec.labels.remove(label);
         }
+    }
+    // The base comes before the cards: a card's warning names the row by the spec's own mask.
+    let address = dial_address(&row.facts);
+    let ranked = address != key;
+    if ranked {
+        spec.dp_base_url = Some(address.to_owned());
     }
     // Rows hold no operator cards or aliases. Host aliases map to model ids. No ids means
     // a wildcard. Labels can supply card windows independently of the row's demand window.
@@ -104,11 +98,6 @@ pub(super) fn builder(row: &WorkerRow, aliases: &HashMap<String, String>) -> Bas
     spec.runtime_type = engine_kind.parse().unwrap_or_default();
     spec.kv_block_size = kv_block_size.and_then(|size| usize::try_from(size).ok());
     spec.bootstrap_port = *bootstrap_port;
-    let address = dial_address(&row.facts);
-    let ranked = address != key;
-    if ranked {
-        spec.dp_base_url = Some(address.to_owned());
-    }
     if *dp_size > 1 {
         // Rank zero at the engine's own address represents the whole engine at this width.
         let whole = !ranked && *dp_rank == 0;
@@ -120,13 +109,10 @@ pub(super) fn builder(row: &WorkerRow, aliases: &HashMap<String, String>) -> Bas
         .status(status(row.status))
 }
 
-/// Cap generated class labels across all cards at the byte limit of one row label value.
-/// A single explicit label map within that limit cannot exceed this count.
 const CLASS_LABELS_A_ROW: u64 = 4_096;
 
-/// Row limits bound bytes. Without nonempty `id2label_json` the worker conversion can expand
-/// `num_labels` entries per card without a count limit. Match its parser and omit invalid
-/// or excessive counts from card construction alone, leaving the object's labels intact.
+/// Without nonempty `id2label_json` the worker conversion expands `num_labels` entries per card
+/// unbounded, so omit invalid or excessive counts from card construction alone.
 fn card_labels(labels: &HashMap<String, String>, cards: usize) -> Cow<'_, HashMap<String, String>> {
     let Some(count) = labels.get("num_labels") else {
         return Cow::Borrowed(labels);
@@ -143,7 +129,6 @@ fn card_labels(labels: &HashMap<String, String>, cards: usize) -> Cow<'_, HashMa
     Cow::Owned(held)
 }
 
-/// Disable probes regardless of policy for a row the host cannot dial.
 pub(super) fn unchecked(row: &WorkerRow, aliases: &HashMap<String, String>) -> BasicWorkerBuilder {
     let facts = &row.facts;
     builder(row, aliases).health_config(HealthCheckConfig {
@@ -152,8 +137,7 @@ pub(super) fn unchecked(row: &WorkerRow, aliases: &HashMap<String, String>) -> B
     })
 }
 
-/// When [`Objects::with_overload_thresholds`](super::Objects::with_overload_thresholds) applies,
-/// convert usage from permille to the engine's ratio. `facts` must recover the same permille.
+/// Convert usage from permille to the engine's ratio; `facts` must recover the same permille.
 pub(super) fn thresholds(overload: &Overload) -> OverloadUpdate {
     OverloadUpdate {
         waiting_requests: overload
@@ -170,10 +154,8 @@ pub(super) fn external(engine_kind: &str) -> bool {
     engine_kind.parse() == Ok(smg_worker::worker::RuntimeType::External)
 }
 
-/// Pairing, encoding, controller family counts and registration scrape checks must agree on
-/// runtime names. Collapse known aliases and use the empty string for no runtime. Preserve
-/// unknown nonempty names as distinct by spelling, even though [`builder`] gives those
-/// objects an unspecified runtime.
+/// Pairing, encoding, controller family counts and registration scrape checks must agree on runtime
+/// names; unknown nonempty names stay distinct by spelling.
 #[cfg(feature = "in-process")]
 pub(crate) fn runtime(engine_kind: &str) -> &str {
     match engine_kind.parse::<smg_worker::worker::RuntimeType>() {
@@ -183,8 +165,6 @@ pub(crate) fn runtime(engine_kind: &str) -> &str {
     }
 }
 
-/// The host's overload switch affects only nonexternal rows missing a threshold for
-/// a signal the host supplies by default. Row thresholds still apply with the switch off.
 pub(super) fn takes_default(
     overload: Overload,
     engine_kind: &str,
@@ -203,7 +183,6 @@ pub(super) fn role(worker_type: WorkerType) -> Role {
     Role::from(worker_type)
 }
 
-/// Dial the engine address verbatim, falling back to the row key.
 pub(crate) fn dial_address(facts: &WorkerFacts) -> &str {
     if facts.engine.is_empty() {
         &facts.key
@@ -212,7 +191,6 @@ pub(crate) fn dial_address(facts: &WorkerFacts) -> &str {
     }
 }
 
-/// Prefer gRPC, then HTTP, then host-local. An empty set defaults to HTTP.
 fn wire(modes: WireModes) -> ConnectionMode {
     if modes.contains(WireModes::GRPC) {
         ConnectionMode::Grpc
@@ -227,15 +205,11 @@ fn wire(modes: WireModes) -> ConnectionMode {
 #[cfg(feature = "in-process")]
 pub(crate) const WIRE_NUMBERS_FROM: u32 = 1 << 24;
 
-/// For equality tests only. Two rows share a number exactly when [`builder`] gives their
-/// objects the same runtime and transport, including unspecified runtimes. The controller
-/// reports it with each row and uses it as the runtime number when registration gives none.
 /// Zero means absent and is outside the controller's range.
 #[cfg(feature = "in-process")]
 pub(crate) fn wire_number(engine_kind: &str, modes: WireModes) -> u32 {
     use smg_worker::worker::RuntimeType;
 
-    // The engine's exhaustive table must assign each new runtime or transport a number.
     let runtime = engine_kind.parse::<RuntimeType>().unwrap_or_default();
     WIRE_NUMBERS_FROM | crate::engine::wire_number(runtime, wire(modes))
 }
@@ -244,8 +218,7 @@ pub(super) fn dials_http(row: &WorkerRow) -> bool {
     wire(row.facts.wire_modes) == ConnectionMode::Http
 }
 
-/// A host configured for HTTP/2 upstreams can use prior knowledge on clear-text HTTP
-/// when the row reports HTTP/2. HTTPS negotiates regardless of the row.
+/// HTTPS negotiates regardless of the row.
 pub(super) fn answers_http2(row: &WorkerRow) -> bool {
     row.facts.http_version == HttpVersion::Http2
         && dials_http(row)
@@ -266,7 +239,6 @@ fn checks(policy: &HealthPolicy, drain_settle_secs: Option<u32>) -> HealthCheckC
     }
 }
 
-/// Round policy milliseconds up to whole seconds, with a one-second minimum even for zero.
 fn seconds(milliseconds: u32) -> u64 {
     u64::from(milliseconds).div_ceil(1_000).max(1)
 }

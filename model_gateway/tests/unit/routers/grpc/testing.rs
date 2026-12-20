@@ -1,6 +1,3 @@
-//! `GrpcRouter::new` builds a parser resolver in every mode. Regular and PD routers also
-//! need an initialized MCP orchestrator for `/v1/responses`.
-
 use std::{
     sync::{Arc, Mutex, OnceLock},
     thread::{self, ThreadId},
@@ -38,7 +35,6 @@ pub(crate) async fn grpc_ctx(mode: RoutingMode) -> Arc<AppContext> {
     grpc_ctx_with_tool_parser(mode, None).await
 }
 
-/// [`grpc_ctx`] with a tool-call format for models without worker overrides.
 pub(crate) async fn grpc_ctx_with_tool_parser(
     mode: RoutingMode,
     tool_parser: Option<&str>,
@@ -51,7 +47,6 @@ pub(crate) async fn grpc_ctx_with_tool_parser(
     grpc_ctx_from(&builder.build_unchecked(), mcp_orchestrator)
 }
 
-/// Random policy with a 60 s HTTP timeout and the default gRPC timeout.
 pub(crate) fn grpc_config(mode: RoutingMode) -> RouterConfigBuilder {
     RouterConfig::builder()
         .mode(mode)
@@ -93,7 +88,6 @@ pub(crate) fn grpc_ctx_from(
     )
 }
 
-/// Pass hooked stores to observe writes.
 pub(crate) fn grpc_ctx_over_stores(
     config: &RouterConfig,
     mcp_orchestrator: Arc<OnceLock<Arc<McpOrchestrator>>>,
@@ -119,7 +113,6 @@ pub(crate) fn grpc_ctx_over_stores(
     )
 }
 
-/// Stage and parser tests read decode labels from this single regular worker.
 pub(crate) fn worker(labels: &[(&str, &str)]) -> WorkerSelection {
     let mut builder =
         BasicWorkerBuilder::new("grpc://engine:50051").worker_type(WorkerType::Regular);
@@ -131,7 +124,6 @@ pub(crate) fn worker(labels: &[(&str, &str)]) -> WorkerSelection {
     }
 }
 
-/// Supply the format and replayed prompt when bypassing request preparation.
 pub(crate) fn output_assignment(
     asks: Asks<'_>,
     tool: Option<&str>,
@@ -166,11 +158,8 @@ pub(crate) fn tool(name: &str) -> Value {
     })
 }
 
-/// Encode and decode thread IDs in recording order.
 pub(crate) type ThreadRecord = Arc<Mutex<Vec<ThreadId>>>;
 
-/// Probes the offload policy. Inputs below the threshold run on the calling thread,
-/// those at or above it on the blocking pool.
 pub(crate) struct ThreadRecordingTokenizer {
     inner: MockTokenizer,
     ran_on: ThreadRecord,
@@ -236,8 +225,7 @@ impl Tokenizer for ThreadRecordingTokenizer {
     }
 }
 
-/// Bytes allocated by this thread during `f`. Frees do not subtract.
-/// The library tests use the executable's allocator where enabled (see `lib.rs`).
+/// Frees do not subtract.
 #[cfg(all(
     feature = "jemalloc-stats",
     not(target_env = "msvc"),
@@ -250,9 +238,8 @@ pub(crate) fn bytes_allocated_during(f: impl FnOnce()) -> u64 {
     allocated.get() - before
 }
 
-/// Register the tokenizer here to keep media config lookup local. Invalid JSON simulates an
-/// unreadable checkpoint. A missing file would mean no config was found. Keep the directory
-/// alive until requests finish.
+/// Invalid JSON simulates an unreadable checkpoint; a missing file would mean no config was found.
+/// Keep the directory alive until requests finish.
 pub(crate) fn unreadable_model_dir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("config.json"), "no model configuration").expect("config.json");

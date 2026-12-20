@@ -1,12 +1,6 @@
-//! With `override: allowed`, a nonempty name must be valid for both sides, even if one side
-//! already uses that profile. The engine declines under `PROFILE_OVERRIDE` if the binding
-//! rejects the name or a separate spec is needed and the name has no number for `decode_again`.
-//! An empty name or a locked binding (the default) gives the same choice as `place` and
-//! keeps no name. A locked binding also ignores a name kept under an earlier spec.
-//!
-//! Both `place_overriding` and `decode_again` must read each list under the active spec
-//! before a separate override spec. That leaves the active entry first in a fresh cell
-//! so `place` finds it in one comparison.
+//! With `override: allowed`, a nonempty name must be valid for both sides; the engine declines
+//! under `PROFILE_OVERRIDE` if the binding rejects it or a separate spec needs a number the name
+//! lacks.
 
 use super::*;
 use crate::engine::decision::PROFILE_OVERRIDE;
@@ -18,7 +12,6 @@ const DECLINED: Unplaced = Unplaced::Shed {
     side: None,
 };
 
-/// `shade` duplicates `first` for the shadow case. `sticky` delegates to the sessions rule.
 fn spec(binding: &str) -> PolicySpec {
     let text = format!(
         r#"{{
@@ -54,7 +47,6 @@ fn labels(placement: &Placement<'_>) -> (&'static str, Option<&'static str>) {
 const FIRST_ALLOWED: &str =
     r#""profile": { "prefill": "first", "decode": "first" }, "override": "allowed""#;
 
-/// Picks must match a binding with `turns` on both sides. Plain calls take no turn here.
 #[test]
 fn a_pair_that_names_a_profile_is_decided_by_it_on_both_sides() {
     let allowed = engine(FIRST_ALLOWED);
@@ -115,7 +107,6 @@ fn a_pair_that_names_one_sides_profile_is_decided_by_it_on_both_sides() {
     assert!(moved(&turned_prefills), "{turned_prefills:?}: by the name");
 }
 
-/// A match on both sides uses the active spec and keeps the name if allowed and numbered.
 #[test]
 fn a_name_both_sides_already_hold_names_nothing() {
     let sides = r#""profile": { "prefill": "turns", "decode": "turns" }"#;
@@ -162,7 +153,6 @@ fn a_name_both_sides_already_hold_names_nothing() {
     }
 }
 
-/// The validator rejects the shadow as a live override. `sticky` needs sessions on both sides.
 #[test]
 fn a_name_the_pairs_binding_cannot_take_declines_the_request() {
     let ruled = |sides: &str| {
@@ -200,7 +190,6 @@ fn a_name_the_pairs_binding_cannot_take_declines_the_request() {
     assert_eq!(labels(&sticky), ("sticky", Some("sticky")));
 }
 
-/// An unnumbered match on both sides keeps no name. A later decode uses the spec in force then.
 #[test]
 fn a_pair_whose_name_has_no_number_is_declined() {
     let engine = InProcess::new(validated(&spec(FIRST_ALLOWED)));
@@ -250,7 +239,6 @@ fn spec_later(binding: &str, generation: u64) -> PolicySpec {
     document
 }
 
-/// `decode_again` checks the kept name against the current binding. The host need not repeat it.
 #[test]
 fn a_decode_decided_again_for_a_named_pair_is_decided_by_the_name() {
     let allowed = hosted(InProcess::new(validated(&spec_later(FIRST_ALLOWED, 1))));
@@ -289,7 +277,6 @@ fn a_decode_decided_again_for_a_named_pair_is_decided_by_the_name() {
     );
 }
 
-/// Fresh cells expose the read order even when the first placement used the same workers.
 #[test]
 fn a_named_pairs_decode_decided_again_reads_each_list_under_the_spec_in_force_first() {
     let engine = hosted(InProcess::new(validated(&spec_later(FIRST_ALLOWED, 1))));
@@ -319,7 +306,6 @@ fn a_named_pairs_decode_decided_again_reads_each_list_under_the_spec_in_force_fi
     }
 }
 
-/// Rejecting the name leaves prefill sent and the original decode chosen for a possible retry.
 #[test]
 fn a_decode_decided_again_behind_a_newer_spec_goes_by_the_name_it_kept() {
     let engine = hosted(InProcess::new(validated(&spec_later(FIRST_ALLOWED, 1))));
@@ -356,7 +342,6 @@ fn a_decode_decided_again_behind_a_newer_spec_goes_by_the_name_it_kept() {
     assert_eq!(lists.places(&ignored).1, 0, "the binding's own decode side");
 }
 
-/// Keeping the name must match a controller call that repeats it after the binding changes.
 #[test]
 fn a_pair_that_names_its_bindings_own_profile_goes_by_the_name_behind_a_newer_spec() {
     let turns = r#""profile": { "prefill": "turns", "decode": "turns" }, "override": "allowed""#;
@@ -379,7 +364,6 @@ fn a_pair_that_names_its_bindings_own_profile_goes_by_the_name_behind_a_newer_sp
     let mut named: Vec<_> = (0..6).map(|_| placed(b"turns")).collect();
     let mut plain: Vec<_> = (0..6).map(|_| placed(b"")).collect();
     let (mut declined, mut ignored) = (placed(b"turns"), placed(b"turns"));
-    // Here round robin keeps the original decode. Nonzero picks distinguish it from `first`.
     let decode_of = |pair: &Placement<'_>| lists.places(pair).1;
     let turned: Vec<_> = named.iter().map(decode_of).collect();
     let plainly: Vec<_> = plain.iter().map(decode_of).collect();
@@ -408,7 +392,6 @@ fn a_pair_that_names_its_bindings_own_profile_goes_by_the_name_behind_a_newer_sp
     assert_eq!(decode_of(&ignored), 0, "the binding's own decode side");
 }
 
-/// Here each side needs all profiles' inputs if overrides are allowed and only its own if locked.
 #[test]
 fn the_spec_in_force_says_what_a_named_pair_reads() {
     let said = |word: &str| {
@@ -436,7 +419,6 @@ fn the_spec_in_force_says_what_a_named_pair_reads() {
     assert!(sides.iter().all(|needs| !needs.affinity), "{sides:?}");
 }
 
-/// The sides differ, so every override needs a separate spec that shares the active stages.
 #[test]
 fn a_pair_whose_binding_holds_no_name_declines_every_name() {
     use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
@@ -463,7 +445,6 @@ fn a_pair_whose_binding_holds_no_name_declines_every_name() {
         }
     }
 
-    // After registration and the active build, `refuses_by_reports` changes, ruling out sharing.
     let builds = AtomicU8::new(0);
     let mut catalog = StageRegistry::builtin().naming_profiles();
     let added = catalog.filter("guest", move || {

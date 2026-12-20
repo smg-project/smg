@@ -1,5 +1,3 @@
-//! MCP Connection Pool for dynamic servers.
-
 use std::{
     collections::{hash_map::DefaultHasher, HashMap},
     hash::{Hash, Hasher},
@@ -90,7 +88,6 @@ impl PoolKey {
 }
 
 /// The opener pools the connection before listing tools, so a `Pending` hit lists for itself.
-/// `Failed` carries the server's message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Listing {
     Pending,
@@ -98,7 +95,6 @@ pub(crate) enum Listing {
     Failed(String),
 }
 
-/// The listing and tools leave the pool with the connection.
 #[derive(Clone)]
 pub(crate) struct CachedConnection {
     pub client: Arc<McpClient>,
@@ -152,7 +148,6 @@ fn classify_url_match<'a>(keys: impl Iterator<Item = &'a PoolKey>, url: &str) ->
 /// Thread-safe LRU connection pool for dynamic MCP servers.
 pub struct McpConnectionPool {
     connections: Arc<Mutex<LruCache<PoolKey, CachedConnection>>>,
-    /// Lock-free connection count for fast `len()` / `is_empty()` / `stats()`.
     connection_count: AtomicUsize,
     max_connections: usize,
     global_proxy: Option<McpProxyConfig>,
@@ -184,9 +179,8 @@ impl McpConnectionPool {
         }
     }
 
-    /// The callback runs under the pool lock and may clear URL-wide state. It gets the evicted
-    /// key only when no earlier pooled connection to that URL remains. The incoming connection
-    /// doesn't count because it hasn't listed any tools.
+    /// The callback runs under the pool lock, on eviction and on `remove`, and gets the key
+    /// only when no earlier pooled connection to that URL remains.
     pub fn set_eviction_callback<F>(&mut self, callback: F)
     where
         F: Fn(&PoolKey) + Send + Sync + 'static,
@@ -263,9 +257,8 @@ impl McpConnectionPool {
         }
     }
 
-    /// Record the listing outcome and, on success, its tools only if `key` still holds this
-    /// exact `client`. Return whether `store` ran. It writes the listed tools to the inventory
-    /// under the pool lock so an evicted client cannot add tools that nothing would clear.
+    /// Records `listing` only if `key` still holds this exact `client`, and returns whether `store`
+    /// ran. `store` runs under the pool lock so an evicted client cannot add tools nothing clears.
     pub(crate) fn set_listing(
         &self,
         key: &PoolKey,
@@ -290,7 +283,6 @@ impl McpConnectionPool {
         true
     }
 
-    /// Read without LRU promotion. `None` means the key is absent.
     pub(crate) fn listed_tools(&self, key: &PoolKey) -> Option<Arc<[ToolEntry]>> {
         self.connections
             .lock()
@@ -298,8 +290,7 @@ impl McpConnectionPool {
             .map(|cached| Arc::clone(&cached.tools))
     }
 
-    /// Remove the connection and decrement the count only if `key` still holds this `client`.
-    /// See [`Self::set_eviction_callback`] for when the callback runs.
+    /// Remove and decrement the count only if `key` still holds this `client`.
     pub(crate) fn remove(&self, key: &PoolKey, client: &Arc<McpClient>) {
         let mut connections = self.connections.lock();
         if connections
@@ -317,7 +308,6 @@ impl McpConnectionPool {
         }
     }
 
-    /// Without LRU promotion, return false for absent keys and pending or failed listings.
     pub(crate) fn is_listed(&self, key: &PoolKey) -> bool {
         matches!(
             self.connections.lock().peek(key),
@@ -345,9 +335,7 @@ impl McpConnectionPool {
         self.connections.lock().contains(key)
     }
 
-    /// For URL-only callers. Returns a connection only for a unique match (see [`UrlLookup`]).
-    /// O(n) under the lock, where n ≤ `max_connections`. With a full [`PoolKey`], as in tool
-    /// execution, prefer [`Self::get`] for an unambiguous O(1) lookup.
+    /// O(n) under the lock; returns a connection only for a unique match (see [`UrlLookup`]).
     pub(crate) fn get_unique_by_url(&self, url: &str) -> UrlLookup {
         let connections = self.connections.lock();
         match classify_url_match(connections.iter().map(|(key, _)| key), url) {

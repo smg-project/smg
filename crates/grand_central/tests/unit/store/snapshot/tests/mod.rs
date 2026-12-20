@@ -1,8 +1,3 @@
-//! The fixtures over [`MemoryStore`] of the cases of a publication's
-//! reader of one gateway's standing vetoes ([`veto_reader`]) and of its
-//! list of members (`members`). Every instant is handed in but the one a
-//! leave reads off the clock.
-
 use super::StoreSnapshot;
 use crate::{
     engine::view::{Role, WorkerId},
@@ -28,13 +23,10 @@ fn facts(key: &str, role: Role, models: &[&str]) -> WorkerFacts {
     }
 }
 
-/// The tests' way to a member a world lists: registered. Its write lists
-/// it.
 fn admit(store: &MemoryStore, facts: WorkerFacts) -> WorkerId {
     store.upsert(facts).id()
 }
 
-/// A worker of the model, registered and not yet ready.
 fn member(store: &MemoryStore, key: &str) -> WorkerId {
     admit(store, facts(key, Role::Single, &[MODEL]))
 }

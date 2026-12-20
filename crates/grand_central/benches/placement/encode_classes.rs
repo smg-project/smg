@@ -1,14 +1,3 @@
-//! Measure encode class derivation separately from membership writes. The store
-//! derives neither encode nor pair classes, even for fleets with encoders.
-//!
-//! Each initial fleet uses one runtime and wire. Size `n` counts prefills and decodes
-//! per model, excluding encoders.
-//!
-//! - `none` measures the cost without an encode stage.
-//! - `silent` has no class until registration or handshake supplies handoff information.
-//! - `meeting` shares one rendezvous class.
-//! - `connectors` has one class per connector with an encoder, up to eight.
-//! - `apart` has one class per encoder, with prefills taking connectors in turn.
 #![expect(
     clippy::expect_used,
     reason = "a bench's setup has no caller to answer"
@@ -84,8 +73,6 @@ fn members(fleet: &[WorkerFacts], role: Role) -> Vec<EncodeMember<'_>> {
         .collect()
 }
 
-/// With no worker object holder, the bench supplies [`MemoryStore::follow`] with
-/// the complete offer a control registration would leave and tracks each write's epoch.
 fn row_of(facts: WorkerFacts, revision: u64, admitted_at: Instant) -> WorkerRow {
     WorkerRow {
         id: identity(&facts.key, facts.incarnation),
@@ -103,7 +90,6 @@ fn written_again(store: &MemoryStore, epoch: u64, row: WorkerRow) {
     store.follow(Position::default(), epoch, refreshed, Some(row));
 }
 
-/// The store stands at the epoch the bench counted: each write landed.
 fn landed(store: &MemoryStore, epoch: u64) {
     assert_eq!(MemoryStore::epoch(store), epoch, "a write did not land");
 }
@@ -167,7 +153,6 @@ fn derivation(c: &mut Criterion) {
     group.finish();
 }
 
-/// A membership write that moves no offer.
 fn membership_write(c: &mut Criterion) {
     let mut group = c.benchmark_group("policy_encodes/membership_write");
     for name in FLEETS {
@@ -196,7 +181,6 @@ fn membership_write(c: &mut Criterion) {
     group.finish();
 }
 
-/// Only the first model's first prefill changes runtime, even in the multi-model case.
 fn models_write(c: &mut Criterion) {
     let mut group = c.benchmark_group("policy_encodes/models_write");
     for models in [1, 8] {

@@ -1,10 +1,9 @@
-//! No-op RDMA exporter used when the `nixl` feature is disabled, so the gateway
-//! compiles and links identically in both build configs. Every `export` returns
-//! the bytes back for the caller's inline fallback.
+//! No-op RDMA exporter used when the `nixl` feature is disabled; every `export` returns the bytes
+//! for the inline fallback.
 
 use crate::RdmaConfig;
 
-/// Construction error, mirroring the real impl's signature. The stub never fails.
+/// Error type of [`RdmaExporter::new`]; a build without NIXL never returns it.
 #[derive(Debug)]
 pub struct RdmaError(());
 
@@ -38,7 +37,7 @@ impl RdmaExporter {
         Err(bytes)
     }
 
-    /// No-op: there is no arena in a build without NIXL.
+    /// Always `None`: a build without NIXL has no arena to stage into.
     #[expect(clippy::unused_self, reason = "match the NIXL exporter")]
     pub fn export_slice(&self, _slot_key: i64, _bytes: &[u8]) -> Option<Vec<u8>> {
         None

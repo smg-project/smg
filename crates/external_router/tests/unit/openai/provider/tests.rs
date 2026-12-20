@@ -1,11 +1,3 @@
-//! R1 contract: the OpenAI-compat Responses router MUST forward new
-//! content-part variants (`input_image`, `input_file`, `refusal`) to the
-//! upstream provider untouched. These tests lock that contract for both
-//! the default `OpenAIProvider` (pure pass-through) and the `XAIProvider`
-//! (which otherwise rewrites `output_text -> input_text`). The `rid` tests at
-//! the end pin the other half of a transform: the gateway-only fields leave
-//! the payload before a third-party API reads it.
-
 use openai_protocol::{
     common::Detail,
     model_type::Endpoint,
@@ -18,9 +10,6 @@ use serde_json::{json, to_value, Value};
 
 use super::{GeminiProvider, OpenAIProvider, Provider, SGLangProvider, XAIProvider};
 
-/// Build a `ResponsesRequest` whose single input message carries every
-/// variant `ResponseContentPart` exposes after P1, including a `refusal`
-/// that came back from a prior turn via `previous_response_id` replay.
 fn request_with_all_content_parts() -> ResponsesRequest {
     ResponsesRequest {
         model: "grok-4".to_string(),
@@ -69,8 +58,6 @@ fn first_content_array(payload: &Value) -> &Vec<Value> {
         .expect("content array present on first input item")
 }
 
-/// The first input message's content parts of `request_with_all_content_parts`
-/// after `provider` transformed the serialized request for `endpoint`.
 fn transformed_content(provider: impl Provider, endpoint: Endpoint) -> Vec<Value> {
     let mut payload = to_value(request_with_all_content_parts()).expect("serialize request");
     provider
@@ -161,18 +148,12 @@ fn xai_provider_passes_refusal_untouched() {
 
 #[test]
 fn xai_provider_still_rewrites_output_text_to_input_text_and_keeps_other_variants() {
-    // xAI's historical behavior: replayed assistant `output_text` parts
-    // are rewritten to `input_text` so xAI's Responses backend accepts
-    // them. That rewrite MUST NOT touch `input_image`, `input_file`, or
-    // `refusal` parts - this test pins both halves of the contract.
     let content = transformed_content(XAIProvider, Endpoint::Responses);
     assert_eq!(content[0]["type"], json!("input_text"));
     assert_eq!(content[1]["type"], json!("input_image"));
     assert_eq!(content[2]["type"], json!("input_file"));
     assert_eq!(content[3]["type"], json!("refusal"));
-    // output_text -> input_text rewrite kicks in on index 4.
     assert_eq!(content[4]["type"], json!("input_text"));
-    // The rewritten part still carries its annotations untouched.
     let annotations = content[4]["annotations"]
         .as_array()
         .expect("annotations survive type rewrite");
@@ -182,14 +163,10 @@ fn xai_provider_still_rewrites_output_text_to_input_text_and_keeps_other_variant
 
 #[test]
 fn xai_provider_is_noop_for_chat_endpoint() {
-    // `input` field is untouched because the Responses-specific rewrite
-    // only fires for `Endpoint::Responses`.
     let content = transformed_content(XAIProvider, Endpoint::Chat);
     assert_eq!(content[4]["type"], json!("output_text"));
 }
 
-/// A chat request carrying the gateway's own `rid`, the field a client sets
-/// to name its request and no third-party API accepts.
 fn chat_request_with_rid() -> Value {
     json!({
         "model": "m",
@@ -198,8 +175,6 @@ fn chat_request_with_rid() -> Value {
     })
 }
 
-/// `chat_request_with_rid` after `provider` transformed it for the chat
-/// endpoint.
 fn transformed_chat(provider: impl Provider) -> Value {
     let mut payload = chat_request_with_rid();
     provider
@@ -229,8 +204,6 @@ fn xai_provider_drops_the_gateway_rid() {
     assert_eq!(payload["messages"][0]["content"], json!("hi"));
 }
 
-/// The engine-shaped provider forwards the payload as sent: an engine reads
-/// `rid` for log correlation.
 #[test]
 fn sglang_provider_keeps_the_gateway_rid() {
     let payload = transformed_chat(SGLangProvider);

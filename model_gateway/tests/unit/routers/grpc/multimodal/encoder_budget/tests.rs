@@ -24,9 +24,6 @@ fn sampled(frames: usize) -> MediaItemInfo {
     }
 }
 
-/// One token over the budget is refused, with the item's size, its
-/// sampled frames and the budget in the message; at the budget, and
-/// under it, the item is admitted; no budget admits everything.
 #[test]
 fn an_item_one_token_over_the_budget_is_refused_naming_both_numbers() {
     let items = [sampled(600), sampled(900)];
@@ -56,7 +53,6 @@ fn an_item_one_token_over_the_budget_is_refused_naming_both_numbers() {
             .is_ok()
     );
     assert!(check_item_feature_budget(Modality::Video, &[156_600, 192_001], &items, None).is_ok());
-    // An image names no frames and asks for a smaller image.
     let error = check_item_feature_budget(
         Modality::Image,
         &[577],
@@ -69,7 +65,6 @@ fn an_item_one_token_over_the_budget_is_refused_naming_both_numbers() {
         "image item 1 of 1 is 577 feature tokens, above the 576-token encoder budget the \
              engine can place for one item; send a smaller image"
     );
-    // The refusal is found at any depth of an error chain.
     let wrapped = anyhow::Error::new(error).context("Failed to process the plan");
     assert!(ItemOverEncoderBudget::is(&wrapped));
     assert!(!ItemOverEncoderBudget::is(&anyhow::anyhow!(
@@ -77,9 +72,6 @@ fn an_item_one_token_over_the_budget_is_refused_naming_both_numbers() {
     )));
 }
 
-/// A model's budget is the smallest its workers advertise; a worker
-/// without the label (or with a value that is no count) does not count,
-/// and a model without any has no budget here.
 #[test]
 fn a_models_budget_is_the_smallest_its_workers_advertise() {
     let registry = registry_with(vec![
@@ -97,9 +89,6 @@ fn a_models_budget_is_the_smallest_its_workers_advertise() {
     assert_eq!(engine_encoder_budget(&unlabelled, MODEL), None);
 }
 
-/// A processor whose count is the image's pixel count, which refuses a
-/// zero side as a resize rule would, and which must never be asked to
-/// preprocess.
 struct PixelCounted;
 
 impl VisionPreProcessor for PixelCounted {
@@ -129,8 +118,6 @@ impl VisionPreProcessor for PixelCounted {
     }
 }
 
-/// A `width` x `height` frame whose bytes are empty: its header size is
-/// all there is, and a decode of it would fail, not count.
 fn header_only(width: u32, height: u32) -> Arc<ImageFrame> {
     Arc::new(ImageFrame::encoded(
         Default::default(),
@@ -142,11 +129,6 @@ fn header_only(width: u32, height: u32) -> Arc<ImageFrame> {
     ))
 }
 
-/// One token over the budget on the header's size alone is refused with
-/// the numbers and words of the check on the produced counts, before
-/// anything is decoded; at the budget, and under it, the image is
-/// admitted; no budget admits everything; a size the processor's own
-/// rule refuses is not counted here.
 #[test]
 fn an_image_over_the_budget_on_its_header_size_is_refused_before_preprocessing() {
     let images = [header_only(4, 4), header_only(64, 2)];
@@ -173,11 +155,8 @@ fn an_image_over_the_budget_on_its_header_size_is_refused_before_preprocessing()
     assert!(check_image_size_feature_budget(&PixelCounted, &refused_size, Some(1)).is_ok());
 }
 
-/// A batch whose planned pixel bytes would not ride in one message is
-/// refused on the header sizes alone, as the request's own size under
-/// `media_too_large`, one byte over the cap; at the cap it is admitted.
-/// The width is the wire's: four bytes under float32, one under uint8,
-/// two when the plan does not know it; the batch is summed.
+/// The width is the wire's: four bytes under float32, one under uint8, two when the plan does not
+/// know it; the batch is summed.
 #[test]
 fn a_batch_whose_pixels_would_not_fit_one_message_is_refused_before_preprocessing() {
     let one_over = |width: u32, height: u32, dtype: Option<EncoderDtype>| {
@@ -227,14 +206,11 @@ fn a_batch_whose_pixels_would_not_fit_one_message_is_refused_before_preprocessin
             "{width}x{height} {dtype:?}"
         );
     }
-    // The batch is summed: two images within the cap each, over it together.
     let pair = [header_only(32_767, 32_768), header_only(1, 32_768)];
     let cap = Some(WIRE_MESSAGE_CAP);
     assert!(check_image_wire_cap(&PixelCounted, &pair, Some(EncoderDtype::Float32), cap).is_err());
     assert!(check_image_wire_cap(&PixelCounted, &pair, Some(EncoderDtype::BFloat16), cap).is_ok());
     assert!(check_image_wire_cap(&PixelCounted, &[], Some(EncoderDtype::Float32), cap).is_ok());
-    // No bound where the pixels travel beside the message: nothing is
-    // refused here, the framing of the hop that carries them answers.
     assert!(check_image_wire_cap(&PixelCounted, &pair, Some(EncoderDtype::Float32), None).is_ok());
 }
 
@@ -254,10 +230,6 @@ impl llm_multimodal::registry::Tokenizer for NoTokens {
     }
 }
 
-/// A llama4 image is held to the embedding positions its prompt takes, the
-/// unit of the budget: 672 x 672 lands on two by two tiles and the global
-/// one, five tiles of 144, where the patches of those tiles before the pixel
-/// shuffle count 2,880.
 #[test]
 fn a_llama4_image_is_held_to_the_embedding_positions_of_its_prompt() {
     let config = serde_json::json!({"model_type": "llama4"});

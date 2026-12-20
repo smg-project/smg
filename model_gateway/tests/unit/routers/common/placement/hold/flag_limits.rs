@@ -1,7 +1,5 @@
-//! A gateway that runs the spec its flags mean judges overload by the load
-//! limits that spec writes from the two overload thresholds. No worker
-//! carries a threshold of its own here: each case's workers are built with
-//! none, so a worker passed over is passed over by its role's limits.
+//! A gateway that runs the spec its flags mean judges overload by the load limits that spec writes
+//! from the two overload thresholds.
 
 use std::{
     collections::HashMap,
@@ -26,9 +24,6 @@ use crate::{
     workflow::steps::local::test_support::serve_router,
 };
 
-/// The spec of a gateway that sets only its overload flags, round robin
-/// over its workers: the shed flag as `shed` says, the thresholds at their
-/// defaults of 8 waiting requests and a KV usage of 0.8.
 fn flags_spec(shed: bool) -> PolicySpec {
     let config = RouterConfig {
         grand_central: true,
@@ -39,8 +34,6 @@ fn flags_spec(shed: bool) -> PolicySpec {
     config.policy_document_in_force().expect("the flags' spec")
 }
 
-/// Each worker of `waiting` reporting that many waiting requests, under
-/// the usage threshold.
 fn reports(waiting: &[(&str, i32)]) -> HashMap<String, WorkerLoadResponse> {
     let report = |queued| one_rank_load_reqs_only(queued, 0.1, 100.0);
     let each = waiting
@@ -49,14 +42,12 @@ fn reports(waiting: &[(&str, i32)]) -> HashMap<String, WorkerLoadResponse> {
     each.collect()
 }
 
-/// The workers of `asks` placements in a row, by address.
 fn placed(registry: &WorkerRegistry, policies: &PolicyRegistry, asks: usize) -> Vec<String> {
     let placed = (0..asks).map(|_| ask(registry, policies, None));
     let urls = placed.map(|placed| placed.map(|placed| placed.worker().url().to_owned()));
     urls.collect::<Result<_, _>>().unwrap_or_default()
 }
 
-/// A gateway over `urls` under `spec`, its engine fed by the returned feed.
 fn gateway(urls: &[&str], spec: &PolicySpec) -> (Arc<WorkerRegistry>, PolicyRegistry, TestFeed) {
     let workers: Vec<_> = urls
         .iter()

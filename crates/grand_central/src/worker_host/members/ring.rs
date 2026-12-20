@@ -1,11 +1,5 @@
-//! Use the gateway's ring rules to walk from a position in `RequestFacts.ring_positions`.
-//! The wire contract uses 150 points per address (`Worker::url`, the row key).
-//! Hash `address#n` with decimal `n` starting at zero and no padding. Positions use the first
-//! eight BLAKE3 bytes as a little-endian integer. The wire leaves ties unspecified. Here the
-//! worker listed first wins a tie.
-//!
-//! The first point at or after a position owns it, wrapping to the lowest point. A walk asks
-//! each worker at most once, clockwise, until accepted or exhausted.
+//! Follows the gateway's ring wire contract: 150 points per address, hash `address#n` with decimal
+//! `n` from zero, no padding; position is the first eight BLAKE3 bytes little-endian.
 
 use std::fmt;
 
@@ -19,10 +13,8 @@ use crate::{
 
 const POINTS: u16 = 150;
 
-/// Larger rings allocate marks per walk.
 const MARKED_IN_PLACE: usize = 256;
 
-/// Sentinel for an old worker with no position in the new ring.
 const GONE: u32 = u32::MAX;
 
 fn position_of(hashed: &Hasher) -> u64 {
@@ -31,7 +23,6 @@ fn position_of(hashed: &Hasher) -> u64 {
     u64::from_le_bytes(first)
 }
 
-/// `number` must fit in three decimal digits.
 fn point_of(address: &str, number: u16) -> u64 {
     let digits = [number / 100, number / 10 % 10, number % 10].map(|digit| b'0' + digit as u8);
     let from = match number {
@@ -65,8 +56,6 @@ fn carried(before: &[(u64, u32)], moved: &[u32]) -> Vec<(u64, u32)> {
     points
 }
 
-/// Both inputs must be in ring order. Copy runs between joiners to avoid comparing
-/// each retained point when few workers join.
 fn merged(kept: Vec<(u64, u32)>, joined: Vec<(u64, u32)>) -> Box<[(u64, u32)]> {
     if kept.is_empty() {
         return joined.into();
@@ -86,12 +75,9 @@ fn merged(kept: Vec<(u64, u32)>, joined: Vec<(u64, u32)>) -> Box<[(u64, u32)]> {
     points.into()
 }
 
-/// One ring serves all lists in the generation. A decision skips workers outside its list.
-/// [`LentRing::walk`] uses addresses. [`LentRing::walk_ids`] must use the same ids as the
-/// list records so the decision can locate each row, falling back to [`WorkerId::from_address`]
-/// when the host supplies no id.
+/// [`LentRing::walk_ids`] must use the same ids as the list records so the decision can locate each
+/// row.
 pub(crate) struct MembersRing {
-    /// Sorted pairs of ring position and index into `workers`.
     points: Box<[(u64, u32)]>,
     /// Keep addresses and ids only. A ring retained beyond its generation must not keep
     /// departed worker objects alive.
@@ -109,9 +95,8 @@ impl fmt::Debug for MembersRing {
 }
 
 impl MembersRing {
-    /// Use each address once, taking its id from the first list that contains it. Points
-    /// depend only on the address, so reuse them from `before` and hash only new addresses.
-    /// The result must match a fresh ring point for point.
+    /// Points depend only on the address, so reuse them from `before`; the result must match a
+    /// fresh ring point for point.
     pub(super) fn over<'a>(
         lists: impl Iterator<Item = LentList<'a>>,
         before: Option<&Self>,
@@ -145,8 +130,6 @@ impl MembersRing {
         }
     }
 
-    /// Mark retained addresses in `stays` at their new indices and return their remapped
-    /// points in ring order.
     fn kept_for(&self, workers: &[(Box<str>, WorkerId)], stays: &mut [bool]) -> Vec<(u64, u32)> {
         let places: FxHashMap<&str, u32> = (0_u32..)
             .zip(workers)
@@ -158,7 +141,6 @@ impl MembersRing {
             .iter()
             .map(|(address, _)| place_of(address).unwrap_or(GONE))
             .collect();
-        // No worker stays: a carry would read every point to keep none.
         if moved.iter().all(|&at| at == GONE) {
             return Vec::new();
         }
