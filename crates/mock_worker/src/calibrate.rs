@@ -796,13 +796,18 @@ mod tests {
     async fn driver_round_trips_against_in_process_realistic_http_worker() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().expect("addr").port();
+        let worker_timing = TimingModel::fitted(
+            &Calibration::from_value(&json!({
+                "prefill_table_ms": [[32, 10], [256, 130], [1024, 250]],
+                "prefill_pass_ms": {"intercept_ms": 10.0, "ms_per_token": 0.25},
+                "decode_ms": [1.0, 0.0, 0.0],
+            }))
+            .expect("valid worker calibration"),
+        );
         let worker_cfg = Arc::new(Config {
             realistic: true,
             engine: EngineParams {
-                timing: TimingModel::Polynomial {
-                    prefill: [5.0, 0.12, 0.0],
-                    decode: TimingModel::POLY_DECODE,
-                },
+                timing: worker_timing,
                 kv_capacity_tokens: 4096,
                 ..EngineParams::default()
             },
@@ -816,7 +821,7 @@ mod tests {
             endpoint: format!("http://127.0.0.1:{port}"),
             model: "mock-model".into(),
             lengths: vec![32, 256, 1024],
-            repeats: 2,
+            repeats: 3,
             answer_tokens: DEFAULT_ANSWER_TOKENS,
             kv_capacity_tokens: Some(4096),
             timeout_secs: 30,
