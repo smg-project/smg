@@ -34,9 +34,8 @@ Where an apply builds that stage anew, the new stage of the plugin's name takes 
 A kept profile that names the plugin elsewhere forwards none.
 
 Stages read the headers and key the host supplies for each request.
-A validation's own stages read four values of the view: the block size, the boundaries, the bound of block hashes and the age limit of load reports (`check_profile`, `document/spec/validate/profile.rs`).
-A host's stage factory receives neither the header list nor the routing key.
-Of the view it is handed the age limit of load reports alone (`StageBuild::load_report_reader`, `stages/registry.rs`).
+A validation's own stages read three values of the view: the block size, the boundaries and the bound of block hashes (`check_profile`, `document/spec/validate/profile.rs`).
+A host's stage factory receives neither the header list nor the routing key, and no other value of the view (`StageBuild`, `stages/registry.rs`).
 The keep's own premise holds here too: a factory builds from what it is handed.
 
 A stage that reads a request's header reads it by its place in the list of the document its decision runs under.
@@ -897,10 +896,9 @@ Only a session key can use `session_key_keeps_overloaded_owner`.
    For a request held to places no worker is drawn first.
    Where its profile is one that draws and its filters are one test of a worker's record, over a list of 16 workers or more, and its places are a third of the list or fewer, the records of the workers at its places are written and no other worker is read: every stage of such a profile reads one record at a time, and the pass opens with the places.
    They are written over the records the thread wrote for its last decision that read the whole list, so the first such decision of a thread, and the first behind a new snapshot of load reports, writes every worker's record.
-   The decision's two looks at the list read the records at the places alone.
+   The decision's look at the list reads the records at the places alone.
    Where a hard filter refuses every place, its rule asks whether a worker at a place is over its thresholds or doubted.
-   Under a report age limit, a decision by rank asks whether every report at a place is current.
-   A worker at no place opens no pass of that rule and sends no request to the whole pass.
+   A worker at no place opens no pass of that rule.
    A host's own filter is handed the whole list, so a profile that holds one has every record written.
    A record written on its own costs about twice a record of the whole write, so a request held to more of its list is written whole.
    For every other request held to places every worker's record is written.

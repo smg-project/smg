@@ -101,10 +101,16 @@ impl LoadLimits {
     /// Says whether a ticket of the admission waits for the model: the
     /// word a request of a held band reads first ([`Self::open`]).
     pub(crate) fn waits(&self, any: bool) {
-        if any {
-            self.latch.fetch_or(WAITS, SeqCst);
+        let was = if any {
+            self.latch.fetch_or(WAITS, SeqCst)
         } else {
-            self.latch.fetch_and(!WAITS, SeqCst);
+            self.latch.fetch_and(!WAITS, SeqCst)
+        };
+        if self.takes_ends
+            && ((was & WAITS != 0) != any)
+            && self.pools.iter().any(|p| p.sizing.is_some())
+        {
+            self.owes.1.fetch_add(if any { 1 } else { -1 }, SeqCst);
         }
     }
 
@@ -335,7 +341,7 @@ impl LoadLimits {
                 return true;
             }
             let (held, cap) = stated.read();
-            let added = rule.added_on(load);
+            let (held, added) = rule.live(load, turn, held, stated);
             let marks = rule.marks(&self.hold.entries, level, cap);
             let asked = rule.added(counted);
             if fits(asked, cap, 0.0) {
@@ -364,12 +370,15 @@ impl LoadLimits {
             if !has_room(member.over.load(SeqCst) & self.queue_rules, level) {
                 continue;
             }
-            let ((used, _), cap) = member.stated.get(at)?.read();
+            let turn = member.restating.load(SeqCst);
+            let stated = member.stated.get(at)?;
+            let (held, cap) = stated.read();
             if cap.is_infinite() {
                 return None;
             }
             let mark = self.hold.entries.ceiling_of(level, cap);
-            let load = used + rule.added_on(&member);
+            let ((used, _), added) = rule.live(&member, turn, held, stated);
+            let load = used + added;
             let room = if reaches(load, mark, 0.0) {
                 (mark - load).min(0.0)
             } else {
@@ -644,19 +653,27 @@ impl Booking {
             return false;
         };
         let left = self.left_in(at);
+        if !member.owns_slot() {
+            return self.sent_taken_over(
+                member,
+                left,
+                release_in_flight,
+                generation,
+                went,
+                (part, held),
+                beside,
+            );
+        }
+        let memberships = member.memberships(went);
+        if member.load_limits.generation != generation || memberships == 0 {
+            member.unpicked(self.part, left, release_in_flight);
+            return false;
+        }
+        member.went((self.part, left), (part, member.left_of(part, held)));
         if release_in_flight && member.load.live_worker.is_some() {
             member.load.add_unsent(-1);
             member.rejudged();
         }
-        if !member.owns_slot() {
-            return self.sent_taken_over(member, left, generation, went, (part, held), beside);
-        }
-        let memberships = member.memberships(went);
-        if member.load_limits.generation != generation || memberships == 0 {
-            member.unpicked(self.part, left, false);
-            return false;
-        }
-        member.went((self.part, left), (part, member.left_of(part, held)));
         if memberships > 1 {
             beside(member);
         }
@@ -665,25 +682,39 @@ impl Booking {
 
     #[cold]
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn sent_taken_over(
         &self,
         member: &Since,
         left: i64,
+        release_in_flight: bool,
         generation: u64,
         went: (WorkerId, u16),
         (part, held): (Part, Option<u32>),
         beside: impl FnOnce(&Since),
     ) -> bool {
         let Some(owner) = member.owner_slow() else {
+            if release_in_flight && member.load.live_worker.is_some() {
+                member.load.add_unsent(-1);
+                member.rejudged();
+            }
             member.load.on.less(one(self.part, left));
             return false;
         };
         let memberships = owner.memberships(went);
         if owner.load_limits.generation != generation || memberships == 0 {
+            if release_in_flight && member.load.live_worker.is_some() {
+                member.load.add_unsent(-1);
+                member.rejudged();
+            }
             owner.unpicked(self.part, left, false);
             return false;
         }
         owner.went((self.part, left), (part, owner.left_of(part, held)));
+        if release_in_flight && member.load.live_worker.is_some() {
+            member.load.add_unsent(-1);
+            member.rejudged();
+        }
         if memberships > 1 {
             beside(&owner);
         }

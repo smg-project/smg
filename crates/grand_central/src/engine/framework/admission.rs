@@ -100,8 +100,10 @@ const UNCOUNTED: u64 =
 /// The engine holds no load record of the worker: the overload veto leaves
 /// out the load limits that read one ([`LoadLimits::report_rules`]).
 const UNREPORTED: u64 = uncounted_bit(put_out::RULES + 1);
+const OVER_MASK: u64 = (1 << (put_out::RULES * BandEntries::LEVELS)) - 1;
+const RETIRED: u64 = 1 << 63;
 
-const _: () = assert!(put_out::RULES * (BandEntries::LEVELS + 1) + 1 < 64);
+const _: () = assert!(put_out::RULES * (BandEntries::LEVELS + 1) + 1 < 63);
 
 const fn has_room(word: u64, level: usize) -> bool {
     word & (UNCOUNTED | OVER << level) == 0
@@ -176,11 +178,10 @@ pub(crate) enum OwnLimit {
     RunningWindow,
 }
 
-/// A fresh nonzero `load.max_running` takes precedence over ageless registration labels.
-/// `Worker::max_running_requests` can retain a window from a stale report.
+/// A nonzero `load.max_running` takes precedence over registration labels.
 #[inline(never)]
-fn running_window(worker: &dyn Worker, fresh: Option<&(LoadRow, u64)>) -> Option<u32> {
-    fresh
+fn running_window(worker: &dyn Worker, report: Option<&(LoadRow, u64)>) -> Option<u32> {
+    report
         .map(|(row, _)| row.max_running)
         .filter(|&window| window != 0)
         .or_else(|| worker.metadata().running_window.map(u32::from))
@@ -217,7 +218,7 @@ impl LoadLimitRule {
 
     /// Returns use, ceiling and the host's sends in that use for share accounting. Supply the
     /// worker's rank range and signal row. Only a running-window limit reads `window`.
-    /// `None` means a required fresh field or signal is missing or signal capacity is nonpositive.
+    /// `None` means a required field or fresh signal is missing or signal capacity is nonpositive.
     /// Under a running-window limit, a worker with no running window counts with no ceiling.
     ///
     /// # Invariants
@@ -237,15 +238,12 @@ impl LoadLimitRule {
         ranks: (u16, u16),
         (window, report): (Option<u32>, Option<&(LoadRow, u64)>),
         cells: &[SignalCell],
-        (now_micros, max_age_micros): (u64, u64),
-        before_end: Option<&put_out::Restated>,
+        now_micros: u64,
+        stated_out: &Stated,
     ) -> Option<(f64, f64, f64)> {
         let mut used = 0.0;
         if self.loads {
-            let (row, sampled_at_micros) = report?;
-            if now_micros.saturating_sub(*sampled_at_micros) > max_age_micros {
-                return None;
-            }
+            let (row, _) = report?;
             used = self.terms.report_sum(row)?;
         }
         let reported = used;
@@ -301,7 +299,8 @@ impl LoadLimitRule {
         } else {
             (used, self.bound, reported)
         };
-        if let Some(before_end) = before_end {
+        stated_out.reported.store(reported.to_bits(), SeqCst);
+        if let Some(before_end) = stated_out.before_end.as_deref() {
             before_end.state(reported, units);
         }
         Some((used, bound, sends))
@@ -382,6 +381,50 @@ impl LoadLimitRule {
         self.weighed_units([requests as f64, tokens as f64, left as f64, in_flight])
     }
 
+    fn live_units(&self, load: &WorkerLoad, turn: u32, sends: f64) -> Option<[f64; 3]> {
+        if turn & 1 != 0 || (self.sent.is_none() && self.left.is_none() && self.untold.is_none()) {
+            return None;
+        }
+        let (sent, on) = (load.sent.read(), load.on.read());
+        if sends == 0.0 && sent == (0, 0, 0) {
+            return None;
+        }
+        let at = self.loads.then(|| load.report_at.load(SeqCst));
+        let read = |c: &Option<Arc<DispatchCredit>>| match c {
+            None => Some((0.0, 0.0, false)),
+            Some(c) => c.takes_ends().then(|| c.flying_live(load.worker, at))?,
+        };
+        let (s, l, u) = (read(&self.sent)?, read(&self.left)?, read(&self.untold)?);
+        if (!(s.2 || l.2 || u.2) && sent != (0, 0, 0)) || load.restating.load(SeqCst) != turn {
+            return None;
+        }
+        let rem = l.1 + if self.uncached == 0.0 { 0.0 } else { u.1 };
+        Some([
+            s.0 + u.0 + (on.0 - sent.0).max(0) as f64,
+            s.1 + u.1 + (on.1 - sent.1).max(0) as f64,
+            rem + (on.2 - sent.2).max(0) as f64,
+        ])
+    }
+
+    fn live(
+        &self,
+        load: &WorkerLoad,
+        turn: u32,
+        held: (f64, f64),
+        stated: &Stated,
+    ) -> ((f64, f64), f64) {
+        let Some([r, t, l]) = self.live_units(load, turn, held.1) else {
+            return (held, self.added_on(load));
+        };
+        let in_f = if self.terms.in_flight == 0.0 {
+            0.0
+        } else {
+            live_count(load.in_flight())
+        };
+        let added = self.weighed_units([r, t, l, in_f]);
+        ((stated.reported(), 0.0), added)
+    }
+
     /// Eviction lookahead weighs in-flight requests separately from sent requests.
     #[inline(always)]
     pub(super) fn weighed_units(&self, [requests, tokens, left, in_flight]: [f64; 4]) -> f64 {
@@ -427,6 +470,7 @@ struct PoolRoom {
 struct Stated {
     load: AtomicU64,
     sends: AtomicU64,
+    reported: AtomicU64,
     /// Highest mark. Infinity prevents sends crossing a mark while the worker is uncounted.
     cap: AtomicU64,
     before_end: Option<Box<put_out::Restated>>,
@@ -540,7 +584,8 @@ pub(crate) struct LoadLimits {
     queue_rules: u64,
     report_rules: u64,
     counted: Box<[AtomicU32]>,
-    owes: Arc<AtomicBool>,
+    owes: Arc<(AtomicBool, AtomicI32)>,
+    takes_ends: bool,
     /// One plus all listed workers per pool, including uncounted ones. Zero before first use.
     members: [AtomicU32; POOLS],
     floor: u32,
@@ -572,7 +617,7 @@ impl LoadLimits {
         bands: (i32, i32),
         rules: &Arc<[LoadLimitRule]>,
         hold: Hold,
-        (counts, owes, first): (&Arc<Counts>, &Arc<AtomicBool>, &FirstPass),
+        (counts, owes, first): (&Arc<Counts>, &Arc<(AtomicBool, AtomicI32)>, &FirstPass),
         of: (&str, &Weak<Self>),
         (generation, slots): (u64, &Arc<booked::Slots>),
     ) -> Self {
@@ -615,6 +660,9 @@ impl LoadLimits {
             report_rules,
             counted: rules.iter().map(|_| AtomicU32::new(0)).collect(),
             owes: Arc::clone(owes),
+            takes_ends: rules
+                .iter()
+                .any(|r| r.reads_dispatch_credits() && r.counts_take_ends()),
             members: Default::default(),
             floor,
             hold,
@@ -864,7 +912,7 @@ impl LoadLimits {
 
     fn owe(&self) {
         if self.latch.load(SeqCst) & WAITS != 0 {
-            self.owes.store(true, SeqCst);
+            self.owes.0.store(true, SeqCst);
         }
     }
 
@@ -902,7 +950,7 @@ impl LoadLimits {
 
     fn resized(&self, pool: usize) -> bool {
         if self.sized_pool(pool) && self.latch.load(SeqCst) & WAITS != 0 {
-            self.owes.store(true, SeqCst);
+            self.owes.0.store(true, SeqCst);
             return true;
         }
         false
@@ -912,6 +960,7 @@ impl LoadLimits {
         let unstated = |rule: &LoadLimitRule| Stated {
             load: AtomicU64::new(0.0_f64.to_bits()),
             sends: AtomicU64::new(0.0_f64.to_bits()),
+            reported: AtomicU64::new(0.0_f64.to_bits()),
             cap: AtomicU64::new(f64::INFINITY.to_bits()),
             before_end: (self.outs.is_some() && rule.reads_sends()).then(Box::default),
         };
@@ -1005,6 +1054,8 @@ struct WorkerLoad {
     /// Set by a recheck that met a restate under way and left the worker
     /// to it ([`Since::rejudged`]): the restate rechecks it at its end.
     rejudge: AtomicBool,
+    worker: (WorkerId, u16, u16),
+    report_at: AtomicU64,
     /// Set when an admission or restate read of `worker.load()` panics; a usage scrape's panic
     /// leaves it unset. Only `Held::restate` retries and clears it.
     load_panicked: AtomicBool,
@@ -1599,18 +1650,10 @@ impl Held {
     /// and the part read can count twice until the next restate, but cannot slip between them.
     /// Workers unroutable before the overload veto have no room. For missing inputs see
     /// [`LoadLimitRule::part`] and the controller exception in [`LoadLimits::counts_nothing`].
-    fn restate(
-        &mut self,
-        (id, first): Key,
-        now_micros: u64,
-        max_age_micros: u64,
-        wake_sized: bool,
-    ) -> bool {
+    fn restate(&mut self, (id, first): Key, now_micros: u64, wake_sized: bool) -> bool {
         let worker = &self.worker;
         let ready = object_stated(&**worker).0.routable_ignoring_overload();
         let (ranks, report) = ((first, self.ranks), self.report);
-        let fresh_report =
-            report.filter(|(_, at)| now_micros.saturating_sub(*at) <= max_age_micros);
         let cells = self.cells.row(0).unwrap_or_default();
         let mut reopened_for_waiters = false;
         for member in &mut self.of {
@@ -1622,13 +1665,17 @@ impl Held {
             let needs_window = load_limits.limits().any(|(rule, _)| {
                 rule.pool == pool
                     && matches!(rule.capacity, Some(OwnLimit::RunningWindow))
-                    && (!rule.loads || fresh_report.is_some())
+                    && (!rule.loads || report.is_some())
             });
             let window = needs_window
-                .then(|| running_window(&**worker, fresh_report.as_ref()))
+                .then(|| running_window(&**worker, report.as_ref()))
                 .flatten();
             let was = load.over.load(SeqCst);
             let turn = worker::Turn::begin(&load.restating);
+            let at = report
+                .filter(|(r, _)| r.source != SignalSource::None)
+                .map_or(0, |(_, a)| a);
+            load.report_at.store(at, SeqCst);
             let mut try_live = true;
             let prev_on = load.on.read();
             let prev_in_flight = if sized_pool && load.live_worker.is_some() {
@@ -1668,8 +1715,8 @@ impl Held {
                     ranks,
                     (window, report.as_ref()),
                     cells,
-                    (now_micros, max_age_micros),
-                    stated.before_end.as_deref(),
+                    now_micros,
+                    stated,
                 );
                 let Some((used, cap, sends)) = *part else {
                     stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
@@ -1771,10 +1818,14 @@ impl Held {
             }
             let mut cleared = since.restated(was, is);
             drop(turn);
-            if load.rejudge.swap(false, SeqCst) {
+            let recheck = load.rejudge.swap(false, SeqCst);
+            let wake_recheck = recheck && sized_pool;
+            if recheck
+                || (is & !was & OVER_MASK != 0 && load_limits.takes_ends && since.has_sends())
+            {
                 cleared |= since.rejudged();
             }
-            if (cleared || (sized_pool && (wake_sized || freed_sized_room)))
+            if (cleared || (sized_pool && (wake_sized || wake_recheck || freed_sized_room)))
                 && load_limits.latch.load(SeqCst) & WAITS != 0
             {
                 reopened_for_waiters = true;
@@ -1839,6 +1890,8 @@ impl Held {
                 tx_active: AtomicU32::new(0),
                 tx_epoch: AtomicU64::new(0),
                 rejudge: AtomicBool::new(false),
+                worker: (id, first, self.ranks),
+                report_at: AtomicU64::new(0),
                 load_panicked: AtomicBool::new(false),
             });
             load.near.state((i64::MAX, i64::MAX, i64::MAX));
@@ -2067,7 +2120,7 @@ fn rebind_held(
 enum Update<'a> {
     Join(Option<&'a LoadSnapshot>),
     Publication,
-    /// A report or a named value aged out: restate those workers alone.
+    /// A named value aged out: restate those workers alone.
     Refresh,
     Sweep,
 }
@@ -2101,7 +2154,6 @@ pub(crate) struct Admitted {
     limited: Vec<Limited>,
     limited_of_binding: Vec<Option<usize>>,
     trues: bool,
-    max_age_micros: u64,
     valid_through: AtomicU64,
     senders: ArcSwap<Senders>,
     kept: Mutex<Kept>,
@@ -2113,6 +2165,7 @@ pub(crate) struct Admitted {
     untold: Vec<(usize, Arc<DispatchCredit>)>,
     sized: bool,
     reads_sends: bool,
+    takes_ends: bool,
     reads_in_flight: bool,
     reads_window: bool,
     listed: ArcSwap<FxHashSet<WorkerId>>,
@@ -2129,7 +2182,7 @@ pub(crate) struct Admitted {
     first: OnceLock<FirstPass>,
     waits: (AtomicU64, AtomicU64),
     turning: Mutex<()>,
-    owes: Arc<AtomicBool>,
+    owes: Arc<(AtomicBool, AtomicI32)>,
     in_flight_wake: OnceLock<InFlightWake>,
 }
 
@@ -2142,14 +2195,13 @@ impl Drop for Admitted {
 }
 
 impl Admitted {
-    pub(crate) fn new(bindings: usize, max_age_micros: u64) -> Self {
+    pub(crate) fn new(bindings: usize) -> Self {
         Self {
             admissions: Vec::new(),
             of_binding: vec![None; bindings],
             limited: Vec::new(),
             limited_of_binding: vec![None; bindings],
             trues: false,
-            max_age_micros,
             valid_through: AtomicU64::new(u64::MAX),
             senders: ArcSwap::default(),
             kept: Mutex::default(),
@@ -2160,6 +2212,7 @@ impl Admitted {
             untold: Vec::new(),
             sized: false,
             reads_sends: false,
+            takes_ends: false,
             reads_in_flight: false,
             reads_window: false,
             listed: ArcSwap::default(),
@@ -2393,6 +2446,9 @@ impl Admitted {
         }
         self.sized |= rules.iter().any(|rule| rule.left.is_some());
         self.reads_sends |= rules.iter().any(LoadLimitRule::reads_sends);
+        self.takes_ends |= rules
+            .iter()
+            .any(|r| r.reads_dispatch_credits() && r.counts_take_ends());
         self.reads_in_flight |= rules.iter().any(|rule| rule.terms.in_flight != 0.0);
         self.reads_window |= rules
             .iter()
@@ -2626,7 +2682,7 @@ impl Admitted {
         let _ = self.restated(&mut kept, Update::Publication, None, clock, now);
     }
 
-    /// Once a second, refresh health, report age and list membership. Sweep ended eviction
+    /// Once a second, refresh health and list membership. Sweep ended eviction
     /// entries after restating, even for lists nobody visits. Outside the restate lock,
     /// drop refilled rate counters and report once why a request passed uncounted.
     pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) -> DeferredDrops {
@@ -2872,13 +2928,8 @@ impl Admitted {
                         if let Some(held) = workers.get_mut(&key) {
                             let old = held.valid_through;
                             let new = held.read(None, published, clock, &self.columns);
-                            let (until, woke) = held.refresh_until(
-                                key,
-                                now_micros,
-                                self.max_age_micros,
-                                &self.columns,
-                                new,
-                            );
+                            let (until, woke) =
+                                held.refresh_until(key, now_micros, &self.columns, new);
                             update_expiry(expiries, key, old, until);
                             reopened |= woke;
                         }
@@ -2908,13 +2959,7 @@ impl Admitted {
                 let old = held.valid_through;
                 let new = held.read(given, published, clock, &self.columns);
                 let changed = new || force_all || (is_sweep && held.readiness_changed());
-                let (until, woke) = held.refresh_until(
-                    key,
-                    now_micros,
-                    self.max_age_micros,
-                    &self.columns,
-                    changed,
-                );
+                let (until, woke) = held.refresh_until(key, now_micros, &self.columns, changed);
                 if whole || published.is_some() {
                     update_expiry(expiries, key, old, until);
                     if is_sweep && old == until && until != u64::MAX {
@@ -2955,8 +3000,7 @@ impl Admitted {
             }
             expiries.pop_first();
             if let Some(held) = workers.get_mut(&key) {
-                let (until, woke) =
-                    held.refresh_until(key, now_micros, self.max_age_micros, &self.columns, false);
+                let (until, woke) = held.refresh_until(key, now_micros, &self.columns, false);
                 if until == 0 {
                     reinsert_zero.push(key);
                 } else if until != u64::MAX {
@@ -3026,8 +3070,7 @@ impl Admitted {
                 let key = (id, first);
                 let covers = |held: &&mut Held| rank - first < held.ranks;
                 if let Some(held) = workers.get_mut(&key).filter(covers) {
-                    reopened_for_waiters |=
-                        held.restate(key, now_micros, self.max_age_micros, wake_sized);
+                    reopened_for_waiters |= held.restate(key, now_micros, wake_sized);
                 }
             }
         }
@@ -3111,6 +3154,35 @@ impl Admitted {
         let pool = usize::from(side == crate::tracking::Side::Decode);
         for (_, count) in self.untold.iter().filter(|(of, _)| *of == pool) {
             count.send_ended(0, went, lease, side, 0);
+        }
+        self.ended_on(went);
+    }
+
+    #[inline(always)]
+    pub(crate) fn ended_on(&self, rank: (WorkerId, u16)) {
+        if self.takes_ends && self.owes.1.load(SeqCst) != 0 {
+            self.rejudge_ended(rank);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rejudge_ended(&self, rank: (WorkerId, u16)) {
+        if let Some(members) = self.senders.load().get(&rank) {
+            for since in &**members {
+                if !since.load_limits.takes_ends {
+                    continue;
+                }
+                let over = since.load.over.load(SeqCst);
+                if over & OVER_MASK != 0
+                    || since.load.restating.load(SeqCst) & 1 != 0
+                    || since.load.load_panicked.load(SeqCst)
+                {
+                    since.rejudged();
+                } else if over & ((UNCOUNTED & since.load_limits.queue_rules) | RETIRED) == 0 {
+                    since.load_limits.resized(since.pool);
+                }
+            }
         }
     }
 
@@ -3377,7 +3449,7 @@ impl Admitted {
     /// wake its ticket orders.
     #[inline(always)]
     pub(crate) fn takes_owed(&self) -> bool {
-        self.owes.load(Relaxed) && self.owes.swap(false, SeqCst)
+        self.owes.0.load(Relaxed) && self.owes.0.swap(false, SeqCst)
     }
 
     #[cfg(test)]

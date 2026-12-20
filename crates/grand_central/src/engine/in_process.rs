@@ -849,6 +849,7 @@ impl InProcess {
         let document = self.in_force();
         if document.ends_unleased == ends {
             self.word_caught(|| lease_events::sent_ended_of_host(document.spec.engine(), sent));
+            self.wake_owed(&document);
         }
         if self.reads_in_flight.load(Ordering::Acquire) {
             let ((worker, rank), _) = sent.counted();
@@ -997,6 +998,7 @@ impl InProcess {
             self.wake_owed(document);
             // The old engine took its charge with it. Don't consult the listing for that charge.
             self.lease_said(held, said, None);
+            self.wake_owed(document);
             return;
         }
         if document.settles_alone {
@@ -1020,18 +1022,26 @@ impl InProcess {
                 self.listings.mark_sent(held.lease.id.0, dispatch.side);
             }
         }
-        self.told_own(document, held, said);
+        self.told_taken(document, held, said);
         if !document.settles {
             self.lease_said(held, said, None);
+            self.wake_owed(document);
             return;
         }
         let admitted = document.spec.engine().admitted();
         let untrued = self.lease_said(held, said, admitted.map(|admitted| &**admitted));
+        self.wake_owed(document);
         self.settling(document, held, said, untrued);
     }
 
     #[inline(always)]
     fn told_own(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
+        self.told_taken(document, held, said);
+        self.wake_owed(document);
+    }
+
+    #[inline(always)]
+    fn told_taken(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
         let kind = match said {
             Said::Dispatched(..) => EventKind::Dispatched,
             Said::Completed(_) => EventKind::Completed,
@@ -1043,7 +1053,6 @@ impl InProcess {
         };
         if taken {
             self.told_held(document, held, said);
-            self.wake_owed(document);
         }
     }
 

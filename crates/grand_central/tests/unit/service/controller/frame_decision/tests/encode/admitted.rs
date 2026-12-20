@@ -56,7 +56,6 @@ fn holding_document(capacity: u32) -> PolicySpec {
         r#"{{
               "apiVersion": "smg.policy/v1",
               "generation": 1,
-              "view": {{ "max_report_age_ms": 60000 }},
               "profiles": {{ "p": {{ "pick": "random" }} }},
               "admissions": {{ "batch": {{
                 "load_limits": {{

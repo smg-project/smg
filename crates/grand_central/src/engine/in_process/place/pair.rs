@@ -20,10 +20,10 @@ use crate::{
     engine::{
         decision::{PairSide, ShedReason, Target},
         decision_engine::{DecideOutcome, DecisionRefused},
-        framework::{ShedOver, PAIR_CANARIES},
+        framework::{DecodeOrigin, DecodeTurn, Lent, ShedOver, PAIR_CANARIES},
         in_process::{
             lists::LentList,
-            pair::{shed_over, Turnless},
+            pair::{decode_turn, shed_over, Turnless},
             request::{RuleCell, Taken},
             InProcess, Loaded,
         },
@@ -184,7 +184,7 @@ pub(super) fn ask<'a, const RULE: bool, const TURNLESS: bool>(
     }
     let now = dated.unwrap_or_else(Instant::now);
     let held = |target: &Target| sides::<RULE>(request, lists, target, &kept);
-    let unsent = Some(&mut call.unsent);
+    let unsent = Some((&mut call.unsent, RULE.then(decode_turn)));
     // A pair's pick is leased wherever a count of sends takes a dispatch:
     // its placement owes no send of its own.
     let no_send = |_| Encoders::default();
@@ -652,6 +652,16 @@ pub(super) fn asks<'a, const RULE: bool, const TURNLESS: bool>(
     again(engine, request, lists, lent, call, shed, &next)
 }
 
+fn kept_of(lost: Option<((u32, u32), DecodeOrigin)>, lists: &PairLists<'_>) -> Option<DecodeTurn> {
+    let ((prefill, place), origin) = lost?;
+    let class = *lists.classes.prefills().get(prefill as usize)?;
+    let partners_id = lists.classes.partner_id(class, origin.among_first);
+    (partners_id != 0).then_some(DecodeTurn {
+        place,
+        profile: origin.profile,
+        partners_id,
+    })
+}
 #[inline(always)]
 pub(super) fn goes_to_the_rule(
     request: &PlaceRequest<'_>,
@@ -724,6 +734,7 @@ pub(super) fn again<'a>(
             ..pair
         }
     }
+    let lost = Lent::left().filter(|_| shed.is_none());
     match call.named {
         super::Named::Both => return Err(shed.unwrap_or(Unplaced::NoWorkers)),
         super::Named::ByRule => {
@@ -769,6 +780,7 @@ pub(super) fn again<'a>(
         }
         _ => *lent,
     };
+    let _lent = Lent::of(kept_of(lost, lists), &call.missed);
     // The next ask's answer is returned as it is made: a placement is not moved once more.
     let Some(told) = unjudged else {
         return call.again(|call| next(&lent, call));

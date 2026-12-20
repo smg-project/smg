@@ -115,7 +115,7 @@ pub struct CreateMessageRequest {
     pub output_format: Option<Box<OutputFormat>>,
 
     /// Additional fields not explicitly defined above (e.g. beta features like
-    /// context_management). Captured and forwarded to backends.
+    /// `context_management`), preserved across JSON serialization.
     #[serde(flatten)]
     pub other: Map<String, Value>,
 }
