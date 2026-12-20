@@ -91,8 +91,9 @@ script:
   - until:
       metric: { of: lead, name: smg_engine_running_requests, labels: { worker: "${b}" }, is: 2 }
   # Free one place on `b` (the reopen mark is under two): `waiting` has its
-  # turn once the first of the survivor's two ends, and ends as `waited` under
-  # the three-second alternative.
+  # turn once the controller reads `b`'s report of one. The step reads every
+  # end: under the three-second alternative the gateway timed out earlier and
+  # the controller recorded that release as `client`.
   - state_load: { worker: b, load: { num_running_reqs: 1 } }
   - until:
       metric:
