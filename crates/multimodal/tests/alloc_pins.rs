@@ -1152,16 +1152,21 @@ fn gemma4_refused_positions_returns_warm_f32_and_wire_buffers() {
                 let bad = DynamicImage::ImageRgb8(
                     RgbImage::from_raw(47, 48, vec![7_u8; 47 * 48 * 3]).unwrap(),
                 );
-                let bad_res = img_proc.preprocess_wire(&[&bad], EncoderDtype::BFloat16);
+                let (bad_res, bad_count) =
+                    counted(|| img_proc.preprocess_wire(&[&bad], EncoderDtype::BFloat16));
                 assert!(
                     matches!(bad_res, Some(Err(TransformError::ShapeError(_)))),
                     "encode_wire refusal must return ShapeError: {bad_res:?}"
+                );
+                assert_eq!(
+                    bad_count.large, 0,
+                    "positions refusal dropped the warm wire buffer: {bad_count:?}"
                 );
                 let (next_wire, wire_count) = counted(|| {
                     img_proc
                         .preprocess_wire(&[&img], EncoderDtype::BFloat16)
                         .expect("bf16 wire")
-                        .expect("valid wire after positions refusal")
+                        .expect("valid wire after encode_wire refusal")
                 });
                 let next_ptr = match &next_wire.encoder_input {
                     EncoderInput::Wire { bytes, .. } => bytes.as_ptr() as usize,
@@ -1175,7 +1180,7 @@ fn gemma4_refused_positions_returns_warm_f32_and_wire_buffers() {
                 );
                 assert_eq!(
                     wire_count.large, 0,
-                    "preprocess_into_wire dropped warm wire buffer on positions refusal: {wire_count:?}"
+                    "encode_wire refusal dropped warm wire buffer: {wire_count:?}"
                 );
                 assert_eq!(next_ptr, wire_ptr, "must reuse the same warm wire buffer");
             })
