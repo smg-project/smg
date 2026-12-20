@@ -1,5 +1,3 @@
-//! A sample is outstanding spending on the decision clock. Reporting totals stay local.
-
 use super::{tenants::SHARDS, Amount, Counter, Counters, Limit, RateLimitBy, Slot, TENANTS};
 
 impl Limit {
@@ -94,11 +92,8 @@ impl Limit {
     }
 }
 
-/// Read each shard separately. A sweep and new charges can cross a scan.
-/// Every counter is projected to one instant, last: `now`, or the latest
-/// refill the scan found where a charge refilled a counter after `now`. A
-/// counter dated earlier than its own refill would be paid that interval
-/// twice by the copy's age.
+/// Every counter is projected to one instant: `now`, or the latest refill the scan found after
+/// `now`; a counter dated before its own refill would be paid that interval twice.
 pub(crate) fn sample(limit: &Limit, now: u64) -> Option<(Vec<u64>, Vec<f64>, u32, u64)> {
     match &limit.state().counters {
         Slot::Plain(counters) => sample_from(counters, limit, now),
