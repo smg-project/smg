@@ -59,12 +59,15 @@ def clear_class_workers() -> None:
     _CLASS_WORKERS.clear()
 
 
-# The tokenizers that encoded an answer, by model directory.
-_TOKENIZERS: dict[str, Tokenizer] = {}
+# The tokenizers that encoded an answer, by model directory, each ready to
+# encode and decode (``_tokenizer``).
+_TOKENIZERS: dict[str, Any] = {}
 
 
-def _tokenizer(model_dir: str) -> Tokenizer:
-    """The model's ``tokenizer.json``, loaded once per directory."""
+def _tokenizer(model_dir: str) -> Any:
+    """The model's ``tokenizer.json``, loaded once per directory, ready to
+    encode and decode: tokenizers 1.x does both on ``Tokenizer.compile()``,
+    earlier releases on the loaded ``Tokenizer``."""
     tokenizer = _TOKENIZERS.get(model_dir)
     if tokenizer is None:
         path = os.path.join(model_dir, "tokenizer.json")
@@ -74,6 +77,9 @@ def _tokenizer(model_dir: str) -> Tokenizer:
                 "files from ROUTER_LOCAL_MODEL_PATH/<model id>"
             )
         tokenizer = Tokenizer.from_file(path)
+        compile_tokenizer = getattr(tokenizer, "compile", None)
+        if compile_tokenizer is not None:
+            tokenizer = compile_tokenizer()
         _TOKENIZERS[model_dir] = tokenizer
     return tokenizer
 
@@ -83,24 +89,63 @@ def _pieces(model_dir: str, text: str) -> tuple[list[int], list[str]]:
     tokens (the encode the mock worker does for an answer stated as text), and
     one piece of the text per id, so a text wire carries one logprob per piece.
 
-    A piece runs from where its token starts in ``text`` to where the next one
-    starts (decoding an id on its own loses a sentencepiece token's leading
-    space), so the pieces concatenate back to ``text`` for every tokenizer whose
-    offsets run forward; a character split over two ids leaves the second
-    piece empty. Refused when the text has no tokens or the offsets do not
-    partition it.
+    A piece is the text an id adds to the decode of the ids before it, as a
+    streaming detokenizer emits it (``DecodeStream``, and the gateway's own):
+    a sentencepiece token's leading space is its own, and a WordPiece
+    continuation joins the word before it. The pieces of the first ``k`` ids
+    are so their decode, what the token wire shows when the answer is cut
+    there.
+
+    Refused, the text wire and the token wire answering differently, when
+    the text has no tokens, when its ids do not decode back to it (a
+    normalizer that rewrites it, a character the vocabulary drops), when a
+    decode so far is not a monotonic prefix of the text (a decoder that
+    rewrites text a later id joins), or when a character is split over
+    several ids or the text holds U+FFFD: what a cut inside a character
+    shows depends on the decoder (a ByteFallback run decodes as a whole, a
+    ``Strip`` after the byte-level stage sees the cut first), which the
+    decode of the ids before the cut cannot tell.
     """
-    encoding = _tokenizer(model_dir).encode(text, add_special_tokens=False)
-    if not encoding.ids:
+    tokenizer = _tokenizer(model_dir)
+    ids: list[int] = tokenizer.encode(text, add_special_tokens=False).ids
+    if not ids:
         raise ValueError(f"{text!r}: no tokens to state a logprob for")
-    bounds = [0] + [start for start, _ in encoding.offsets[1:]] + [len(text)]
-    pieces = [text[start:end] for start, end in zip(bounds, bounds[1:])]
-    if "".join(pieces) != text:
+    advice = "state this answer as pieces (enqueue([...], output_ids=[...], logprobs=[...]))"
+    if "\ufffd" in text:
         raise ValueError(
-            f"{text!r}: the tokenizer's offsets {encoding.offsets} do not partition the text; "
-            "state this answer as pieces (enqueue([...], output_ids=[...], logprobs=[...]))"
+            f"{text!r}: it holds U+FFFD, which its decode cannot tell from a character "
+            f"split over several ids; {advice}"
         )
-    return encoding.ids, pieces
+    decoded: str = tokenizer.decode(ids, skip_special_tokens=False)
+    if decoded != text:
+        raise ValueError(
+            f"{text!r}: the model's tokenizer decodes its ids to {decoded!r}, so the text "
+            f"and token wires would answer differently; {advice}"
+        )
+    pieces: list[str] = []
+    emitted = 0
+    for end in range(1, len(ids)):
+        so_far: str = tokenizer.decode(ids[:end], skip_special_tokens=False)
+        # The text holds no U+FFFD: one here is a character not yet complete.
+        if "\ufffd" in so_far:
+            raise ValueError(
+                f"{text!r}: its first {end} ids decode to {so_far!r}, a character split over "
+                f"several ids; {advice}"
+            )
+        if len(so_far) < emitted:
+            raise ValueError(
+                f"{text!r}: the model's tokenizer decodes its first {end} ids to {so_far!r}, "
+                f"shorter than the {emitted} characters already decoded; {advice}"
+            )
+        if not text.startswith(so_far):
+            raise ValueError(
+                f"{text!r}: the model's tokenizer decodes its first {end} ids to {so_far!r}, "
+                f"where the text does not begin; {advice}"
+            )
+        pieces.append(so_far[emitted:])
+        emitted = len(so_far)
+    pieces.append(decoded[emitted:])
+    return ids, pieces
 
 
 HARMONY_FINAL_OPEN = "<|channel|>final<|message|>"

@@ -1,6 +1,7 @@
 """CPU-only checks for the answers a test states with a logprob per token."""
 
 import importlib
+import json
 import re
 from types import SimpleNamespace
 
@@ -15,46 +16,202 @@ from fixtures.mock_answers import (
 from infra.constants import WorkerType
 from infra.no_startup_profile import no_startup_profile  # noqa: F401
 from infra.worker import Worker
-from tokenizers import Tokenizer, decoders, pre_tokenizers
-from tokenizers.models import WordLevel
 
 # The module, not the fixture function fixtures.__init__ exports under the same name.
 answers_module = importlib.import_module("fixtures.mock_answers")
 
 
-def _save_model(path, tokenizer):
-    tokenizer.save(str(path / "tokenizer.json"))
+def _model_dir(path, model, pre_tokenizer, decoder=None, added_tokens=None):
+    """A model directory holding ``tokenizer.json`` of ``model``,
+    ``pre_tokenizer`` and ``decoder``, written as the file a model ships:
+    every tokenizers release loads it, where the Python API to build one
+    differs (1.x builds no byte-level or Metaspace pre-tokenizer)."""
+    tokenizer = {
+        "version": "1.0",
+        "truncation": None,
+        "padding": None,
+        "added_tokens": list(added_tokens or ()),
+        "normalizer": None,
+        "pre_tokenizer": pre_tokenizer,
+        "post_processor": None,
+        "decoder": decoder,
+        "model": model,
+    }
+    (path / "tokenizer.json").write_text(json.dumps(tokenizer))
     return str(path)
+
+
+def _byte_level_bpe(path, vocab, *, whole_words, added_tokens=None):
+    """A byte-level BPE over ``vocab`` with no merges. ``whole_words`` looks a
+    pre-tokenized word up whole (Llama 3's ``ignore_merges``); without it each
+    byte is its own token."""
+    byte_level = {"add_prefix_space": False, "trim_offsets": True, "use_regex": True}
+    model = {
+        "type": "BPE",
+        "dropout": None,
+        "unk_token": None,
+        "continuing_subword_prefix": None,
+        "end_of_word_suffix": None,
+        "fuse_unk": False,
+        "byte_fallback": False,
+        "ignore_merges": whole_words,
+        "vocab": vocab,
+        "merges": [],
+    }
+    return _model_dir(
+        path,
+        model,
+        {"type": "ByteLevel", **byte_level},
+        {"type": "ByteLevel", **byte_level},
+        added_tokens=added_tokens,
+    )
 
 
 @pytest.fixture
 def model_dir(tmp_path):
     """A model directory whose byte-level ``tokenizer.json`` knows a few words:
     the shape of the models' tokenizers, every id decoding to its own piece."""
-    vocab = {
-        "[UNK]": 0,
-        "the": 1,
-        "Ġcapital": 2,
-        "Ġof": 3,
-        "Ġfrance": 4,
-        "Ġis": 5,
-        "Ġparis": 6,
-        ".": 7,
+    vocab = {"the": 1, "Ġcapital": 2, "Ġof": 3, "Ġfrance": 4, "Ġis": 5, "Ġparis": 6, ".": 7}
+    return _byte_level_bpe(tmp_path, vocab, whole_words=True)
+
+
+@pytest.fixture
+def byte_model_dir(tmp_path):
+    """A model directory whose byte-level ``tokenizer.json`` holds single bytes
+    alone: ``é`` (``Ã`` ``©`` byte-level) is two ids, and U+FFFD (``ï`` ``¿``
+    ``½``) three."""
+    vocab = {"c": 0, "a": 1, "f": 2, "Ã": 3, "©": 4, "ï": 5, "¿": 6, "½": 7}
+    return _byte_level_bpe(tmp_path, vocab, whole_words=False)
+
+
+@pytest.fixture
+def fallback_model_dir(tmp_path):
+    """A model directory whose ``tokenizer.json`` spells every character as
+    ByteFallback byte tokens (``<0xC3>``), as Llama 2's spells one it lacks:
+    an incomplete run decodes as a whole to U+FFFD, the complete characters
+    before it included."""
+    vocab = {"<unk>": 0, **{f"<0x{byte:02X}>": byte + 1 for byte in range(256)}}
+    model = {
+        "type": "BPE",
+        "dropout": None,
+        "unk_token": "<unk>",
+        "continuing_subword_prefix": None,
+        "end_of_word_suffix": None,
+        "fuse_unk": False,
+        "byte_fallback": True,
+        "ignore_merges": False,
+        "vocab": vocab,
+        "merges": [],
     }
-    tokenizer = Tokenizer(WordLevel(vocab, unk_token="[UNK]"))
-    tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
-    tokenizer.decoder = decoders.ByteLevel()
-    return _save_model(tmp_path, tokenizer)
+    decoder = {"type": "Sequence", "decoders": [{"type": "ByteFallback"}, {"type": "Fuse"}]}
+    return _model_dir(tmp_path, model, None, decoder)
+
+
+@pytest.fixture
+def stripped_byte_model_dir(tmp_path):
+    """A model directory whose byte-level ``tokenizer.json`` strips a trailing
+    space after the byte-level stage and holds ``ĠÃ`` (a space and the first
+    byte of ``é``) as one id."""
+    byte_level = {"add_prefix_space": False, "trim_offsets": True, "use_regex": True}
+    model = {
+        "type": "BPE",
+        "dropout": None,
+        "unk_token": None,
+        "continuing_subword_prefix": None,
+        "end_of_word_suffix": None,
+        "fuse_unk": False,
+        "byte_fallback": False,
+        "ignore_merges": False,
+        "vocab": {"Ġ": 0, "Ã": 1, "©": 2, "ĠÃ": 3},
+        "merges": [["Ġ", "Ã"]],
+    }
+    strip = {"type": "Strip", "content": " ", "start": 0, "stop": 1}
+    decoder = {"type": "Sequence", "decoders": [{"type": "ByteLevel", **byte_level}, strip]}
+    return _model_dir(tmp_path, model, {"type": "ByteLevel", **byte_level}, decoder)
+
+
+@pytest.fixture
+def harmony_model_dir(tmp_path):
+    """A model directory whose byte-level ``tokenizer.json`` holds the Harmony
+    channel markers as special added tokens."""
+    vocab = {"final": 0, "The": 1, "Ġcapital": 2, ".": 3}
+    added = [
+        {
+            "id": token_id,
+            "content": marker,
+            "single_word": False,
+            "lstrip": False,
+            "rstrip": False,
+            "normalized": False,
+            "special": True,
+        }
+        for token_id, marker in [(4, "<|channel|>"), (5, "<|message|>"), (6, "<|return|>")]
+    ]
+    return _byte_level_bpe(tmp_path, vocab, whole_words=True, added_tokens=added)
 
 
 @pytest.fixture
 def word_model_dir(tmp_path):
-    """A model directory whose ``tokenizer.json`` splits on whitespace, the
-    spaces belonging to no token."""
+    """A model directory whose ``tokenizer.json`` splits on whitespace and has
+    no decoder: its ids decode with a space between every two tokens."""
     vocab = {"[UNK]": 0, "the": 1, "capital": 2, "of": 3, "france": 4, "is": 5, "paris": 6, ".": 7}
-    tokenizer = Tokenizer(WordLevel(vocab, unk_token="[UNK]"))
-    tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
-    return _save_model(tmp_path, tokenizer)
+    return _model_dir(
+        tmp_path,
+        {"type": "WordLevel", "vocab": vocab, "unk_token": "[UNK]"},
+        {"type": "Whitespace"},
+    )
+
+
+@pytest.fixture
+def sentencepiece_model_dir(tmp_path):
+    """A model directory whose ``tokenizer.json`` marks a word's leading space
+    with ``▁`` (Metaspace), as Llama 2, Mistral and Gemma's do."""
+    metaspace = {"replacement": "▁", "prepend_scheme": "first", "split": True}
+    vocab = {"<unk>": 0, "▁the": 1, "▁capital": 2, "▁of": 3, "▁france": 4, "▁is": 5, "▁paris": 6}
+    return _model_dir(
+        tmp_path,
+        {"type": "WordLevel", "vocab": vocab, "unk_token": "<unk>"},
+        {"type": "Metaspace", **metaspace},
+        {"type": "Metaspace", **metaspace},
+    )
+
+
+@pytest.fixture
+def wordpiece_model_dir(tmp_path):
+    """A model directory whose WordPiece ``tokenizer.json`` continues a word
+    with a ``##`` token, as BERT's does."""
+    vocab = {"[UNK]": 0, "token": 1, "##ization": 2, "is": 3, "fun": 4}
+    model = {
+        "type": "WordPiece",
+        "unk_token": "[UNK]",
+        "continuing_subword_prefix": "##",
+        "max_input_chars_per_word": 100,
+        "vocab": vocab,
+    }
+    return _model_dir(
+        tmp_path,
+        model,
+        {"type": "BertPreTokenizer"},
+        {"type": "WordPiece", "prefix": "##", "cleanup": True},
+    )
+
+
+def _posted_pieces(monkeypatch, model_dir, text, worker=None):
+    """The pieces and ids ``enqueue_with_logprobs`` posts for ``text`` on a
+    mock worker serving ``model_dir``."""
+    posted = []
+
+    def post(url, json, timeout):
+        posted.append(json)
+        return httpx.Response(200, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx, "post", post)
+    monkeypatch.setattr(answers_module, "get_model_spec", lambda model_id: {"model": model_dir})
+    if worker is None:
+        worker = Worker(model_id="twin", engine="mock", port=1, gpu_ids=[], admin_port=2)
+    MockAnswers(workers=[worker]).enqueue_with_logprobs(text)
+    (answer,) = posted
+    return answer["output_text"], answer["output_ids"]
 
 
 def test_an_answer_with_logprobs_states_its_pieces_and_ids_with_one_logprob_each(
@@ -87,42 +244,165 @@ def test_an_answer_with_logprobs_states_its_pieces_and_ids_with_one_logprob_each
     assert answers.enqueued == 1
 
 
-def test_the_pieces_carry_the_text_between_the_tokens(monkeypatch, word_model_dir):
-    posted = []
+def test_a_space_no_token_holds_rides_on_the_token_after_it(monkeypatch, word_model_dir):
+    # The decode of the ids puts the space before the next token, as an
+    # engine's detokenizer emits it.
+    pieces, ids = _posted_pieces(monkeypatch, word_model_dir, "the capital of france is paris")
+    assert pieces == ["the", " capital", " of", " france", " is", " paris"]
+    assert ids == [1, 2, 3, 4, 5, 6]
+    assert "".join(pieces) == "the capital of france is paris"
 
-    def post(url, json, timeout):
-        posted.append(json)
-        return httpx.Response(200, request=httpx.Request("POST", url))
 
-    monkeypatch.setattr(httpx, "post", post)
+def test_a_sentencepiece_tokens_leading_space_is_its_own(monkeypatch, sentencepiece_model_dir):
+    pieces, ids = _posted_pieces(
+        monkeypatch, sentencepiece_model_dir, "the capital of france is paris"
+    )
+    assert pieces == ["the", " capital", " of", " france", " is", " paris"]
+    assert ids == [1, 2, 3, 4, 5, 6]
+    assert "".join(pieces) == "the capital of france is paris"
+
+
+def test_a_wordpiece_continuation_joins_the_word_before_it(monkeypatch, wordpiece_model_dir):
+    pieces, ids = _posted_pieces(monkeypatch, wordpiece_model_dir, "tokenization is fun")
+    assert pieces == ["token", "ization", " is", " fun"]
+    assert ids == [1, 2, 3, 4]
+    assert "".join(pieces) == "tokenization is fun"
+
+
+def test_harmony_special_tokens_stay_as_their_own_pieces(monkeypatch, harmony_model_dir):
+    pieces, ids = _posted_pieces(
+        monkeypatch, harmony_model_dir, "The capital.", worker=_harmony_worker()
+    )
+    assert pieces == ["<|channel|>", "final", "<|message|>", "The", " capital", ".", "<|return|>"]
+    assert ids == [4, 0, 5, 1, 2, 3, 6]
+    assert "".join(pieces) == "<|channel|>final<|message|>The capital.<|return|>"
+
+
+@pytest.mark.parametrize(
+    ("model", "text", "split_at"),
+    [
+        # Byte-level, é as two ids.
+        ("byte_model_dir", "caf\u00e9", "first 4 ids decode to 'caf\ufffd'"),
+        # ByteFallback: the incomplete run turns the é before it to U+FFFD too.
+        ("fallback_model_dir", "\u00e9\U0001f600", "first 1 ids decode to '\ufffd'"),
+        # A Strip after the byte-level stage: a space and half of é in one id.
+        ("stripped_byte_model_dir", " \u00e9", "first 1 ids decode to ' \ufffd'"),
+    ],
+)
+def test_an_answer_that_splits_a_character_over_ids_is_refused(
+    monkeypatch, request, model, text, split_at
+):
+    # What a cut inside a character shows depends on the decoder, which the
+    # decode of the ids before the cut cannot tell.
+    model_dir = request.getfixturevalue(model)
+    monkeypatch.setattr(httpx, "post", lambda *args, **kwargs: pytest.fail("nothing to post"))
+    monkeypatch.setattr(answers_module, "get_model_spec", lambda model_id: {"model": model_dir})
+    worker = Worker(model_id="twin", engine="mock", port=1, gpu_ids=[], admin_port=2)
+    answers = MockAnswers(workers=[worker])
+
+    with pytest.raises(
+        ValueError,
+        match=re.escape(f"{split_at}, a character split over several ids; state this answer"),
+    ):
+        answers.enqueue_with_logprobs(text)
+
+    assert answers.enqueued == 0
+
+
+@pytest.mark.parametrize("text", ["caf\u00e9\ufffd", "\ufffda"])
+def test_an_answer_holding_a_replacement_character_is_refused(monkeypatch, byte_model_dir, text):
+    # Its decode cannot tell a complete U+FFFD from a character not yet
+    # complete, so a cut answer's text wire and token wire could differ.
+    monkeypatch.setattr(httpx, "post", lambda *args, **kwargs: pytest.fail("nothing to post"))
     monkeypatch.setattr(
-        answers_module, "get_model_spec", lambda model_id: {"model": word_model_dir}
+        answers_module, "get_model_spec", lambda model_id: {"model": byte_model_dir}
     )
     worker = Worker(model_id="twin", engine="mock", port=1, gpu_ids=[], admin_port=2)
     answers = MockAnswers(workers=[worker])
 
-    answers.enqueue_with_logprobs("the capital of france is paris.")
+    with pytest.raises(ValueError, match="it holds U\\+FFFD, .*; state this answer as pieces"):
+        answers.enqueue_with_logprobs(text)
 
-    assert posted[0]["output_text"] == ["the ", "capital ", "of ", "france ", "is ", "paris", "."]
-    assert posted[0]["output_ids"] == [1, 2, 3, 4, 5, 6, 7]
-    assert "".join(posted[0]["output_text"]) == "the capital of france is paris."
+    assert answers.enqueued == 0
 
 
-def test_an_answer_whose_token_offsets_do_not_partition_the_text_is_refused(monkeypatch):
-    class Backwards:
-        """A tokenizer whose third token starts before its second."""
+@pytest.mark.parametrize(
+    ("text", "decodes", "expected_error"),
+    [
+        # A Replace over ^a$: the first id alone decodes to X, both to af.
+        (
+            "af",
+            {(1,): "X", (1, 2): "af"},
+            "decodes its first 1 ids to 'X', where the text does not begin",
+        ),
+        # A Replace over ^af$, as long as what it rewrites: a, then X, then afc.
+        (
+            "afc",
+            {(1,): "a", (1, 2): "X", (1, 2, 3): "afc"},
+            "decodes its first 2 ids to 'X', where the text does not begin",
+        ),
+        # A decoder whose second id shrinks the prefix before the third completes it.
+        (
+            "afc",
+            {(1,): "af", (1, 2): "a", (1, 2, 3): "afc"},
+            "decodes its first 2 ids to 'a', shorter than the 2 characters already decoded",
+        ),
+    ],
+)
+def test_an_answer_a_later_id_rewrites_the_decode_of_is_refused(
+    monkeypatch, text, decodes, expected_error
+):
+    class Rewriting:
+        """A tokenizer whose decoder rewrites what the first ids decode to."""
 
         def encode(self, text, add_special_tokens):
-            return SimpleNamespace(ids=[1, 2, 3], offsets=[(0, 3), (5, 6), (3, 5)])
+            return SimpleNamespace(ids=list(range(1, len(text) + 1)))
+
+        def decode(self, ids, skip_special_tokens):
+            return decodes[tuple(ids)]
 
     monkeypatch.setattr(httpx, "post", lambda *args, **kwargs: pytest.fail("nothing to post"))
     monkeypatch.setattr(answers_module, "get_model_spec", lambda model_id: {"model": "unused"})
-    monkeypatch.setattr(answers_module, "_tokenizer", lambda model_dir: Backwards())
+    monkeypatch.setattr(answers_module, "_tokenizer", lambda model_dir: Rewriting())
     worker = Worker(model_id="twin", engine="mock", port=1, gpu_ids=[], admin_port=2)
     answers = MockAnswers(workers=[worker])
 
-    with pytest.raises(ValueError, match="do not partition the text; state this answer as pieces"):
-        answers.enqueue_with_logprobs("Paris.")
+    with pytest.raises(ValueError, match=re.escape(expected_error)):
+        answers.enqueue_with_logprobs(text)
+
+    assert answers.enqueued == 0
+
+
+@pytest.mark.parametrize(
+    ("text", "decoded"),
+    [
+        # A normalizer that lowercases the text.
+        ("Paris.", "paris."),
+        # A character the vocabulary drops.
+        ("Paris!", "Paris"),
+    ],
+)
+def test_an_answer_whose_ids_do_not_decode_back_to_it_is_refused(monkeypatch, text, decoded):
+    class Rewriting:
+        """A tokenizer whose ids decode to ``decoded``, not to the text."""
+
+        def encode(self, text, add_special_tokens):
+            return SimpleNamespace(ids=[1])
+
+        def decode(self, ids, skip_special_tokens):
+            return decoded
+
+    monkeypatch.setattr(httpx, "post", lambda *args, **kwargs: pytest.fail("nothing to post"))
+    monkeypatch.setattr(answers_module, "get_model_spec", lambda model_id: {"model": "unused"})
+    monkeypatch.setattr(answers_module, "_tokenizer", lambda model_dir: Rewriting())
+    worker = Worker(model_id="twin", engine="mock", port=1, gpu_ids=[], admin_port=2)
+    answers = MockAnswers(workers=[worker])
+
+    with pytest.raises(
+        ValueError,
+        match=re.escape(f"decodes its ids to {decoded!r}, so the text and token wires"),
+    ):
+        answers.enqueue_with_logprobs(text)
 
     assert answers.enqueued == 0
 
