@@ -389,3 +389,51 @@ fn reported_keeps_first_report_when_unrelated_worker_changes_membership() {
     );
     assert!(sent.credits().tally.load().get(&rank_d).is_none());
 }
+
+#[test]
+fn pre_resize_dispatch_cannot_credit_replacement_row_created_after_unlock() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    use crate::tracking::rank_credit::tests::on_next_insert_unlock_pause;
+
+    let rank = (WorkerId(51), 0);
+    let sent = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let writer_sent = Arc::clone(&sent);
+    let writer = thread::spawn(move || {
+        on_next_insert_unlock_pause(move || {
+            entered_tx.send(()).expect("main waiting");
+            let _ = resume_rx.recv();
+        });
+        writer_sent.dispatched(
+            &lease_at(10_000),
+            &target_of(rank.0, rank.1),
+            Side::Single,
+            0,
+            || true,
+        );
+    });
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("dispatch paused after insert_under unlocked dropped");
+    sent.membership_at(&Membership::Resized(rank.0), &|| 20_000);
+    sent.reported(rank, 7, || 25_000, 0, 25_100, || true);
+
+    resume_tx.send(()).expect("resume dispatch");
+    writer.join().expect("dispatch finished");
+
+    let replacement = sent
+        .credits()
+        .tally
+        .load()
+        .get(&rank)
+        .map(Arc::clone)
+        .expect("replacement row created by reported");
+    assert_eq!(
+        replacement.held_credit().requests,
+        0,
+        "pre-resize dispatch must not charge the post-resize replacement row"
+    );
+}

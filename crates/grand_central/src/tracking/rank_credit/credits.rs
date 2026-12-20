@@ -126,7 +126,7 @@ impl Credits {
             .map_or(0, |since| since.sends())
     }
 
-    /// `None` where a membership change took the rank away meanwhile.
+    /// Returns the row standing under `dropped` (never a post-unlock replacement row).
     pub(super) fn entry(&self, rank: RankKey) -> Option<Arc<RankCredit>> {
         if let Some(since) = self.tally.load().get(&rank) {
             return Some(Arc::clone(since));
@@ -188,8 +188,11 @@ impl Credits {
             next.insert(rank, Arc::new(row));
             Arc::new(next)
         });
+        let snapshot = self.tally.load();
         drop(dropped);
-        self.tally.load().get(&rank).map(Arc::clone)
+        #[cfg(test)]
+        super::tests::pause_after_insert_unlock();
+        snapshot.get(&rank).map(Arc::clone)
     }
 
     /// The notes' lock is held from the removal to the last note, and `now()` is read after the

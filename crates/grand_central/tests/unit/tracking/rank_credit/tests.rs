@@ -9,6 +9,7 @@ mod ended_requests;
 
 thread_local! {
     static BETWEEN_OLDEST: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    static AFTER_INSERT_UNLOCK: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
 }
 
 pub(super) fn pause_between_oldest_updates() {
@@ -17,9 +18,20 @@ pub(super) fn pause_between_oldest_updates() {
     }
 }
 
+pub(super) fn pause_after_insert_unlock() {
+    if let Some(hook) = AFTER_INSERT_UNLOCK.with(Cell::take) {
+        hook();
+    }
+}
+
 #[cfg(feature = "controller")]
 pub(super) fn on_next_oldest_pause(hook: impl FnOnce() + 'static) {
     BETWEEN_OLDEST.with(|slot| slot.set(Some(Box::new(hook))));
+}
+
+#[cfg(feature = "controller")]
+pub(crate) fn on_next_insert_unlock_pause(hook: impl FnOnce() + 'static) {
+    AFTER_INSERT_UNLOCK.with(|slot| slot.set(Some(Box::new(hook))));
 }
 
 /// Pins this thread's lane, so a test owns one lane per thread. A lane
