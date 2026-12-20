@@ -3015,7 +3015,7 @@ async fn request_context_add_dynamic_server_holds_tools_lock_across_client_inser
         let waiter = scope.spawn(|| handle.block_on(ctx.add_dynamic_server(&config)));
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut writer_queued = false;
-        while Instant::now() < deadline {
+        while Instant::now() < deadline && !waiter.is_finished() {
             if ctx.dynamic_clients.try_read().is_none() {
                 writer_queued = true;
                 break;
@@ -3030,8 +3030,8 @@ async fn request_context_add_dynamic_server_holds_tools_lock_across_client_inser
             waiter.join().unwrap(),
         )
     });
-    assert!(writer_queued, "timed out waiting for dynamic_clients write");
     result.expect("adding dynamic server succeeds");
+    assert!(writer_queued, "timed out waiting for dynamic_clients write");
     assert!(
         held_across_client_lock,
         "dynamic_tools lock was released before dynamic_clients was updated"
