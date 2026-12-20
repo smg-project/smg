@@ -38,6 +38,36 @@ use crate::{
     tracking::lease::Said,
 };
 
+/// Records caught restoration faults before releasing deferred drops unlocked, even on unwind.
+pub(super) struct FaultGuard<'a> {
+    engine: &'a InProcess,
+    drops: admission::DeferredDrops,
+    recorded: bool,
+}
+
+impl<'a> FaultGuard<'a> {
+    fn new(engine: &'a InProcess) -> Self {
+        Self {
+            engine,
+            drops: admission::DeferredDrops::default(),
+            recorded: false,
+        }
+    }
+
+    fn record(&mut self) {
+        if !self.recorded {
+            self.recorded = true;
+            self.engine.note_upkeep(self.drops.faults());
+        }
+    }
+}
+
+impl Drop for FaultGuard<'_> {
+    fn drop(&mut self) {
+        self.record();
+    }
+}
+
 /// `None` where no binding of the model names an admission that is on.
 pub(super) type LoadLimitsWord = Option<(Arc<LoadLimits>, bool)>;
 
@@ -129,11 +159,11 @@ impl PoolMembers {
         loads: Option<&LoadSnapshot>,
         now: Instant,
     ) -> Option<&(Box<str>, LoadLimitsWord)> {
-        let mut drops = admission::DeferredDrops::default();
+        let mut guard = FaultGuard::new(own.object);
         let mut reopened = false;
         let mut find = || {
             let (found, woke) =
-                self.load_limits_found(own, (model, phase), pool, loads, now, &mut drops);
+                self.load_limits_found(own, (model, phase), pool, loads, now, &mut guard.drops);
             reopened = woke;
             // An empty list may return before the lookup, so its answer is not kept.
             if !self.workers.is_empty() {
@@ -145,10 +175,11 @@ impl PoolMembers {
             .load_limits
             .get(pool)?
             .get_or_init(|| (model.into(), find()));
+        guard.record();
         if reopened {
             own.object.tickets.reported(own.document, now);
         }
-        drop(drops);
+        drop(guard);
         Some(entry)
     }
 
@@ -936,13 +967,15 @@ impl InProcess {
         }
     }
 
-    pub(super) fn admitted_swept(&self, now: Instant) -> admission::DeferredDrops {
+    pub(super) fn admitted_swept(&self, now: Instant) -> FaultGuard<'_> {
+        let mut guard = FaultGuard::new(self);
         let document = self.in_force();
         self.follow_hosts(&document, now);
         if let Some(admitted) = document.spec.engine().admitted() {
-            return admitted.swept(&self.clock, now);
+            admitted.swept_into(&self.clock, now, &mut guard.drops);
+            guard.record();
         }
-        admission::DeferredDrops::default()
+        guard
     }
 
     /// Call once ahead of the first request and at each change of the count. The engine states the

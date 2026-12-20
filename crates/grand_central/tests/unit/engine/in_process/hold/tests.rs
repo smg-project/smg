@@ -1882,3 +1882,120 @@ async fn a_deferred_drop_panic_in_join_or_sweep_still_delivers_ticket_wakes() {
         drop(list_standing);
     }
 }
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_panicking_restore_counts_upkeep_fault_on_join_and_sweep_and_still_places_and_wakes() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+    use crate::engine::framework::admission::on_worker_runtime_state;
+
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+    let spec = holding(stock("round_robin"), 1, load_limits, 8);
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("document validates");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+
+    let stand = ready_worker("http://restore-eng-a:8000", MODEL);
+    let temp = ready_worker("http://restore-eng-a:8000", MODEL);
+    let list_stand = PublishedList::new(Arc::from([Arc::clone(&stand)]));
+    let seed = request(-100, 0, None, WorkerLists::Single(list_stand.lent()));
+    drop(engine.place(&seed).expect("seed standing worker"));
+
+    let list_temp = PublishedList::new(Arc::from([Arc::clone(&temp)]));
+    let replace = request(-100, 0, None, WorkerLists::Single(list_temp.lent()));
+    drop(engine.place(&replace).expect("replace standing worker"));
+    drop(list_temp);
+    drop(temp);
+
+    let target = Arc::as_ptr(&stand).cast::<()>() as usize;
+    let armed = Arc::new(AtomicBool::new(true));
+    let armed_hook = Arc::clone(&armed);
+    let _hook = on_worker_runtime_state(move |w| {
+        if armed_hook.load(SeqCst) && (w as *const dyn Worker).cast::<()>() as usize == target {
+            std::panic::panic_any("injected restore runtime_state panic");
+        }
+    });
+
+    let busy = ready_worker("http://restore-eng-busy:8000", "model-b");
+    let spare = ready_worker("http://restore-eng-spare:8000", "model-b");
+    spare.set_status(WorkerStatus::NotReady);
+    let list_other = PublishedList::new(Arc::from([Arc::clone(&busy), Arc::clone(&spare)]));
+    let req_other = PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of("model-b", WorkerLists::Single(list_other.lent()))
+    };
+    let _held_busy = engine
+        .place(&req_other)
+        .expect("unrelated model join must place despite restore panic");
+    assert_eq!(
+        engine.faults(),
+        0,
+        "contained restore panic is no decision fault"
+    );
+    assert_eq!(
+        engine.upkeep_faults(),
+        1,
+        "join restore panic counts one upkeep fault"
+    );
+
+    let Err(Unplaced::Held(ticket)) = engine.place(&req_other) else {
+        panic!("second request must wait while busy is full and spare is not ready");
+    };
+    spare.set_status(WorkerStatus::Ready);
+    engine.upkeep(Instant::now() + std::time::Duration::from_secs(1));
+    assert_eq!(engine.faults(), 0);
+    assert_eq!(
+        engine.upkeep_faults(),
+        2,
+        "sweep restore panic counts one upkeep fault"
+    );
+    tokio::select! {
+        biased;
+        turn = engine.turn(ticket) => assert_eq!(turn, Turn::Now),
+        () = tokio::task::yield_now() => panic!("restore panic skipped tickets.sweep wake"),
+    }
+
+    armed.store(false, SeqCst);
+    drop(_hook);
+    drop(_held_busy);
+    drop(list_other);
+    drop(list_stand);
+
+    let a_old = ready_worker("http://unwind-eng-a:8000", "model-c");
+    let list_a_old = PublishedList::new(Arc::from([Arc::clone(&a_old)]));
+    let req_c_old = PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of("model-c", WorkerLists::Single(list_a_old.lent()))
+    };
+    drop(engine.place(&req_c_old).expect("seed model-c"));
+
+    let a_new = ready_worker("http://unwind-eng-a:8000", "model-c");
+    let b_new = ready_worker("http://unwind-eng-b:8000", "model-c");
+    let b_target = Arc::as_ptr(&b_new).cast::<()>() as usize;
+    let _b_hook = on_worker_runtime_state(move |w| {
+        if (w as *const dyn Worker).cast::<()>() as usize == b_target {
+            std::panic::panic_any("injected worker B runtime_state panic");
+        }
+    });
+    let list_ab_new = PublishedList::new(Arc::from([a_new, b_new]));
+    let req_c_new = PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of("model-c", WorkerLists::Single(list_ab_new.lent()))
+    };
+    assert_eq!(
+        engine.place(&req_c_new).unwrap_err(),
+        Unplaced::Refused(DecisionRefused::Faulted)
+    );
+    assert_eq!(engine.faults(), 1);
+
+    a_old.increment_load();
+    let held_after = engine.place(&req_c_old);
+    a_old.decrement_load();
+    assert!(
+        matches!(held_after, Err(Unplaced::Held(_))),
+        "worker A's published membership must still enforce sent.in_flight after worker B panics"
+    );
+}

@@ -124,8 +124,8 @@ impl InProcess {
         self.run_with(|now| self.sweep(now)).await;
     }
 
-    /// Counts caught panics in [`Self::run`] and in a host's own upkeep and admission
-    /// load reads when it runs no engine task.
+    /// Counts caught panics in [`Self::run`], admission membership restorations, and a host's
+    /// own upkeep and admission load reads when it runs no engine task.
     ///
     /// - An incomplete sweep can leave expired session keys while requests still get answers.
     /// - If host code panics on a registry event or read, the next upkeep retries a full read.
@@ -139,6 +139,12 @@ impl InProcess {
     #[must_use]
     pub fn upkeep_faults(&self) -> u64 {
         self.held.upkeep.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn note_upkeep(&self, faults: u64) {
+        if faults != 0 {
+            self.held.upkeep.fetch_add(faults, Ordering::Relaxed);
+        }
     }
 
     pub(super) fn held<R>(&self, step: impl FnOnce() -> R) -> Option<R> {

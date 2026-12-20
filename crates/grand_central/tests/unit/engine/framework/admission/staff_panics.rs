@@ -1,0 +1,709 @@
+//! Atomic worker-read preparation and restoration isolation for `Held::stand_as`,
+//! `Held::join`, `Admitted::staffed_into`, and whole-pass sweeps.
+
+use std::{
+    cell::RefCell,
+    panic::{catch_unwind, panic_any, AssertUnwindSafe},
+    rc::Rc,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+        Arc, Weak,
+    },
+    time::{Duration, Instant},
+};
+
+use smg_worker::{
+    identity::basic::Worker,
+    test_support::{ready_worker, without_runtime_state},
+};
+
+use super::{
+    index::index_matches_bindings, load_limit, measure, worker_id, Admitted, DecisionClock,
+    LoadLimitRule, LoadLimits, Role, WorkerId, WorkerVerdict, COUNT_ONLY, MAX_AGE, MODEL, QUEUED,
+};
+use crate::{
+    engine::framework::admission::{object, Held, WorkerLoad},
+    stages::cost_terms::CostTerm,
+};
+
+type WorkerStep = Rc<dyn Fn(&dyn Worker)>;
+
+thread_local! {
+    static URL_STEP: RefCell<Option<WorkerStep>> = const { RefCell::new(None) };
+    static METADATA_STEP: RefCell<Option<WorkerStep>> = const { RefCell::new(None) };
+    static RUNTIME_STATE_STEP: RefCell<Option<WorkerStep>> = const { RefCell::new(None) };
+}
+
+pub(crate) struct WorkerReadHookGuard {
+    slot: &'static std::thread::LocalKey<RefCell<Option<WorkerStep>>>,
+}
+
+impl Drop for WorkerReadHookGuard {
+    fn drop(&mut self) {
+        self.slot.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+pub(crate) fn on_worker_runtime_state(step: impl Fn(&dyn Worker) + 'static) -> WorkerReadHookGuard {
+    RUNTIME_STATE_STEP.with(|slot| *slot.borrow_mut() = Some(Rc::new(step)));
+    WorkerReadHookGuard {
+        slot: &RUNTIME_STATE_STEP,
+    }
+}
+
+fn on_worker_url(step: impl Fn(&dyn Worker) + 'static) -> WorkerReadHookGuard {
+    URL_STEP.with(|slot| *slot.borrow_mut() = Some(Rc::new(step)));
+    WorkerReadHookGuard { slot: &URL_STEP }
+}
+
+fn on_worker_metadata(step: impl Fn(&dyn Worker) + 'static) -> WorkerReadHookGuard {
+    METADATA_STEP.with(|slot| *slot.borrow_mut() = Some(Rc::new(step)));
+    WorkerReadHookGuard {
+        slot: &METADATA_STEP,
+    }
+}
+
+pub(in crate::engine::framework::admission) fn run_url_step(worker: &dyn Worker) {
+    let step = URL_STEP.with(|slot| slot.borrow().clone());
+    if let Some(step) = step {
+        step(worker);
+    }
+}
+
+pub(in crate::engine::framework::admission) fn run_metadata_step(worker: &dyn Worker) {
+    let step = METADATA_STEP.with(|slot| slot.borrow().clone());
+    if let Some(step) = step {
+        step(worker);
+    }
+}
+
+pub(in crate::engine::framework::admission) fn run_runtime_state_step(worker: &dyn Worker) {
+    let step = RUNTIME_STATE_STEP.with(|slot| slot.borrow().clone());
+    if let Some(step) = step {
+        step(worker);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ReadKind {
+    RuntimeState,
+    Url,
+    Metadata { on_call: usize },
+}
+
+fn matches_target(worker: &dyn Worker, target: usize) -> bool {
+    (worker as *const dyn Worker).cast::<()>() as usize == target
+}
+
+fn arm_read_panic(
+    worker: &Arc<dyn Worker>,
+    kind: ReadKind,
+    armed: &Arc<AtomicBool>,
+) -> WorkerReadHookGuard {
+    let target = object(worker) as usize;
+    let armed = Arc::clone(armed);
+    match kind {
+        ReadKind::RuntimeState => on_worker_runtime_state(move |w| {
+            if armed.load(SeqCst) && matches_target(w, target) {
+                panic_any("injected runtime_state panic");
+            }
+        }),
+        ReadKind::Url => on_worker_url(move |w| {
+            if armed.load(SeqCst) && matches_target(w, target) {
+                panic_any("injected url panic");
+            }
+        }),
+        ReadKind::Metadata { on_call } => {
+            let calls = AtomicUsize::new(0);
+            on_worker_metadata(move |w| {
+                if armed.load(SeqCst)
+                    && matches_target(w, target)
+                    && calls.fetch_add(1, SeqCst) + 1 >= on_call
+                {
+                    panic_any("injected metadata panic");
+                }
+            })
+        }
+    }
+}
+
+fn in_flight_rule(capacity: f64) -> LoadLimitRule {
+    load_limit(&[(CostTerm::InFlight, 1.0)], capacity, None)
+}
+
+fn queued_rule(capacity: f64) -> LoadLimitRule {
+    load_limit(&[(QUEUED, 1.0)], capacity, None)
+}
+
+fn sizing_entry(limits: &LoadLimits, key: (WorkerId, u16)) -> Option<Weak<WorkerLoad>> {
+    limits.pools[0]
+        .sizing
+        .as_deref()
+        .expect("sized pool")
+        .lock()
+        .get(&key)
+        .cloned()
+}
+
+struct PanicFixture {
+    admitted: Admitted,
+    plain: Arc<LoadLimits>,
+    sized_a: Arc<LoadLimits>,
+    sized_b: Arc<LoadLimits>,
+    clock: DecisionClock,
+    now: Instant,
+}
+
+impl PanicFixture {
+    fn new() -> Self {
+        let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
+        let mut admitted = Admitted::new(3, max_age);
+        admitted.admit(
+            "plain",
+            (i32::MIN, -1),
+            vec![queued_rule(5.0)],
+            COUNT_ONLY,
+            [0],
+        );
+        admitted.admit(
+            "sized-a",
+            (i32::MIN, -1),
+            vec![in_flight_rule(4.0)],
+            measure::sizing(COUNT_ONLY),
+            [1],
+        );
+        admitted.admit(
+            "sized-b",
+            (i32::MIN, -1),
+            vec![in_flight_rule(4.0)],
+            measure::sizing(COUNT_ONLY),
+            [2],
+        );
+        let plain = admitted.load_limits(0, MODEL).expect("plain");
+        let sized_a = admitted.load_limits(1, "model-a2").expect("sized-a");
+        let sized_b = admitted.load_limits(2, "model-b").expect("sized-b");
+        Self {
+            admitted,
+            plain,
+            sized_a,
+            sized_b,
+            clock: DecisionClock::new(),
+            now: Instant::now(),
+        }
+    }
+
+    fn staff(
+        &self,
+        limits: &Arc<LoadLimits>,
+        ids: &[WorkerId],
+        workers: &[Arc<dyn Worker>],
+    ) -> Arc<[Arc<dyn Worker>]> {
+        let list: Arc<[Arc<dyn Worker>]> = workers.iter().cloned().collect();
+        self.admitted
+            .staffed(limits, 0, (&list, ids, None), None, &self.clock, self.now);
+        list
+    }
+}
+
+#[test]
+fn stand_as_runtime_state_panic_keeps_old_registration_and_memberships() {
+    let f = PanicFixture::new();
+    let old_worker = without_runtime_state(ready_worker("http://stand-old:8000", MODEL));
+    let new_worker = ready_worker("http://stand-new:8000", MODEL);
+    let id = worker_id(&*old_worker);
+    let key = (id, 0);
+
+    let mut held = Held::of(&old_worker);
+    held.join(&f.plain, 0, key, None);
+    held.join(&f.sized_a, 0, key, None);
+    held.join(&f.sized_b, 0, key, None);
+    let _ = held.senders(key).count();
+    let old_sinces: Vec<_> = held.of.iter().map(|m| Arc::clone(&m.since)).collect();
+    assert_eq!(f.sized_a.unobservable_in_flight.load(SeqCst), 1);
+    assert_eq!(f.sized_b.unobservable_in_flight.load(SeqCst), 1);
+
+    let armed = Arc::new(AtomicBool::new(true));
+    let _hook = arm_read_panic(&new_worker, ReadKind::RuntimeState, &armed);
+    let incoming = Held::of(&new_worker);
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        held.stand_as(incoming, key, None);
+    }));
+    armed.store(false, SeqCst);
+
+    assert!(result.is_err(), "runtime_state panic must unwind stand_as");
+    assert!(
+        held.holds(&old_worker),
+        "stand_as panic must keep old registration"
+    );
+    assert_eq!(
+        held.of.len(),
+        3,
+        "stand_as panic must keep all three surviving memberships"
+    );
+    for (idx, since) in old_sinces.iter().enumerate() {
+        assert_eq!(
+            since.memberships(key),
+            3,
+            "membership {idx} must not be retired when stand_as panics"
+        );
+    }
+    let entry_a = sizing_entry(&f.sized_a, key).expect("sized-a entry stays");
+    let entry_b = sizing_entry(&f.sized_b, key).expect("sized-b entry stays");
+    assert!(
+        Weak::ptr_eq(&entry_a, &Arc::downgrade(&old_sinces[1].load)),
+        "sized-a sizing must still point to old WorkerLoad"
+    );
+    assert!(
+        Weak::ptr_eq(&entry_b, &Arc::downgrade(&old_sinces[2].load)),
+        "sized-b sizing must still point to old WorkerLoad"
+    );
+    assert_eq!(f.sized_a.unobservable_in_flight.load(SeqCst), 1);
+    assert_eq!(f.sized_b.unobservable_in_flight.load(SeqCst), 1);
+}
+
+#[test]
+fn join_runtime_state_panic_leaves_no_orphaned_size_on_or_binding() {
+    let f = PanicFixture::new();
+    let existing = ready_worker("http://join-existing:8000", MODEL);
+    let id_existing = worker_id(&*existing);
+    let key_existing = (id_existing, 0);
+    let mut held = Held::of(&existing);
+    held.join(&f.plain, 0, key_existing, None);
+
+    let armed = Arc::new(AtomicBool::new(true));
+    let _hook = arm_read_panic(&existing, ReadKind::RuntimeState, &armed);
+    let direct = catch_unwind(AssertUnwindSafe(|| {
+        held.join(&f.sized_a, 0, key_existing, None);
+    }));
+    armed.store(false, SeqCst);
+
+    assert!(direct.is_err());
+    assert_eq!(held.of.len(), 1, "existing membership must stay intact");
+    assert!(
+        sizing_entry(&f.sized_a, key_existing).is_none(),
+        "panicking join must not leave an orphaned size_on entry"
+    );
+
+    let vacant = ready_worker("http://join-vacant:8000", MODEL);
+    let id_vacant = worker_id(&*vacant);
+    let key_vacant = (id_vacant, 0);
+    let armed_vacant = Arc::new(AtomicBool::new(true));
+    let _hook_vacant = arm_read_panic(&vacant, ReadKind::RuntimeState, &armed_vacant);
+    let vacant_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&vacant)]);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        f.admitted.staffed(
+            &f.sized_a,
+            0,
+            (&vacant_list, &[id_vacant], None),
+            None,
+            &f.clock,
+            f.now,
+        );
+    }));
+    armed_vacant.store(false, SeqCst);
+
+    assert!(res.is_err());
+    assert!(
+        sizing_entry(&f.sized_a, key_vacant).is_none(),
+        "vacant staffed panic must not leave an orphaned size_on entry"
+    );
+    let kept = f.admitted.kept.lock();
+    assert!(
+        !kept.workers.contains_key(&key_vacant),
+        "vacant staffed panic must leave no memberless registration"
+    );
+    assert!(
+        kept.by_url.is_empty(),
+        "vacant staffed panic must leave no URL index entry"
+    );
+    drop(kept);
+    assert!(index_matches_bindings(&f.admitted));
+}
+
+#[test]
+fn staffed_rebind_then_join_runtime_state_panic_keeps_old_registration() {
+    let f = PanicFixture::new();
+    let old_w = ready_worker("http://rebind-join-old:8000", MODEL);
+    let new_w = ready_worker("http://rebind-join-new:8000", MODEL);
+    let id = worker_id(&*old_w);
+    let key = (id, 0);
+    let _keep_plain = f.staff(&f.plain, &[id], &[Arc::clone(&old_w)]);
+    assert_eq!(
+        f.admitted
+            .verdicts(&f.plain, None)
+            .overloaded(Role::Single, key),
+        Some(false)
+    );
+
+    let armed = Arc::new(AtomicBool::new(true));
+    let _hook = arm_read_panic(&new_w, ReadKind::RuntimeState, &armed);
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&new_w)]);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        f.admitted
+            .staffed(&f.sized_a, 0, (&list, &[id], None), None, &f.clock, f.now);
+    }));
+    armed.store(false, SeqCst);
+
+    assert!(res.is_err());
+    assert_eq!(
+        f.admitted
+            .verdicts(&f.plain, None)
+            .overloaded(Role::Single, key),
+        Some(false),
+        "old plain membership must stay active and observable"
+    );
+    assert!(
+        sizing_entry(&f.sized_a, key).is_none(),
+        "failed rebind+join must leave no sizing entry"
+    );
+    let kept = f.admitted.kept.lock();
+    let held = kept.workers.get(&key).expect("old binding stays");
+    assert!(
+        held.holds(&old_w),
+        "old worker registration must remain intact"
+    );
+    assert_eq!(held.of.len(), 1);
+    assert!(kept.by_url.contains_key(old_w.url()));
+    assert!(!kept.by_url.contains_key(new_w.url()));
+    drop(kept);
+    assert!(index_matches_bindings(&f.admitted));
+}
+
+#[test]
+fn staffed_two_workers_later_read_panic_keeps_earlier_published_membership_active() {
+    for kind in [
+        ReadKind::RuntimeState,
+        ReadKind::Url,
+        ReadKind::Metadata { on_call: 2 },
+    ] {
+        for vacant_b in [false, true] {
+            let f = PanicFixture::new();
+            let a_old = ready_worker("http://two-a-old:8000", MODEL);
+            let b_old = ready_worker("http://two-b-old:8000", MODEL);
+            let id_a = worker_id(&*a_old);
+            let id_b = worker_id(&*b_old);
+            let key_a = (id_a, 0);
+            let key_b = (id_b, 0);
+
+            let _initial = if vacant_b {
+                f.staff(&f.sized_a, &[id_a], &[Arc::clone(&a_old)])
+            } else {
+                f.staff(
+                    &f.sized_a,
+                    &[id_a, id_b],
+                    &[Arc::clone(&a_old), Arc::clone(&b_old)],
+                )
+            };
+            assert_eq!(
+                f.admitted
+                    .verdicts(&f.sized_a, None)
+                    .overloaded(Role::Single, key_a),
+                Some(false)
+            );
+
+            let a_new = ready_worker("http://two-a-new:8000", MODEL);
+            let b_new = ready_worker("http://two-b-new:8000", MODEL);
+            let armed = Arc::new(AtomicBool::new(true));
+            let _hook = arm_read_panic(&b_new, kind, &armed);
+            let next_list: Arc<[Arc<dyn Worker>]> =
+                Arc::from([Arc::clone(&a_new), Arc::clone(&b_new)]);
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                f.admitted.staffed(
+                    &f.sized_a,
+                    0,
+                    (&next_list, &[id_a, id_b], None),
+                    None,
+                    &f.clock,
+                    f.now,
+                );
+            }));
+            armed.store(false, SeqCst);
+
+            assert!(res.is_err(), "{kind:?} vacant_b={vacant_b}: must unwind");
+            assert_eq!(
+                f.admitted
+                    .verdicts(&f.sized_a, None)
+                    .overloaded(Role::Single, key_a),
+                Some(false),
+                "{kind:?} vacant_b={vacant_b}: worker A's published membership must stay active"
+            );
+            let kept = f.admitted.kept.lock();
+            let held_a = kept.workers.get(&key_a).expect("worker A stays bound");
+            assert!(
+                held_a.holds(&a_old),
+                "{kind:?} vacant_b={vacant_b}: worker A must keep its old registration"
+            );
+            assert_eq!(held_a.of[0].since.memberships(key_a), 1);
+            if vacant_b {
+                assert!(!kept.workers.contains_key(&key_b));
+            } else {
+                assert!(kept
+                    .workers
+                    .get(&key_b)
+                    .expect("worker B stays")
+                    .holds(&b_old));
+            }
+            drop(kept);
+            assert!(index_matches_bindings(&f.admitted));
+        }
+    }
+}
+
+#[test]
+fn sweep_two_workers_restore_panic_keeps_both_active_retires_leaving_and_counts_fault() {
+    for kind in [
+        ReadKind::RuntimeState,
+        ReadKind::Url,
+        ReadKind::Metadata { on_call: 1 },
+    ] {
+        for panic_first in [false, true] {
+            let f = PanicFixture::new();
+            let a_stand = ready_worker("http://sweep-a-stand:8000", MODEL);
+            let b_stand = ready_worker("http://sweep-b-stand:8000", MODEL);
+            let a_temp = ready_worker("http://sweep-a-temp:8000", MODEL);
+            let b_temp = ready_worker("http://sweep-b-temp:8000", MODEL);
+            let c_drop = ready_worker("http://sweep-c-drop:8000", MODEL);
+            let id_a = worker_id(&*a_stand);
+            let id_b = worker_id(&*b_stand);
+            let id_c = worker_id(&*c_drop);
+            let (key_a, key_b, key_c) = ((id_a, 0), (id_b, 0), (id_c, 0));
+
+            let _keep_stand = f.staff(
+                &f.sized_a,
+                &[id_a, id_b],
+                &[Arc::clone(&a_stand), Arc::clone(&b_stand)],
+            );
+            let temp_list = f.staff(
+                &f.sized_a,
+                &[id_a, id_b],
+                &[Arc::clone(&a_temp), Arc::clone(&b_temp)],
+            );
+            let drop_list = f.staff(&f.plain, &[id_c], &[Arc::clone(&c_drop)]);
+            let c_since = f
+                .admitted
+                .member_of(&f.plain, 0, key_c)
+                .expect("worker C active");
+            drop(temp_list);
+            drop(drop_list);
+
+            let (panicker, healthy) = if panic_first {
+                (&a_stand, &b_stand)
+            } else {
+                (&b_stand, &a_stand)
+            };
+            let (panicker_key, healthy_key) = if panic_first {
+                (key_a, key_b)
+            } else {
+                (key_b, key_a)
+            };
+            let panicker_temp = if panic_first { &a_temp } else { &b_temp };
+
+            let armed = Arc::new(AtomicBool::new(true));
+            let _hook = arm_read_panic(panicker, kind, &armed);
+            let d1 = f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
+            assert_eq!(
+                d1.faults(),
+                1,
+                "{kind:?} panic_first={panic_first}: sweep must count one restore fault"
+            );
+            drop(d1);
+
+            let verdicts = f.admitted.verdicts(&f.sized_a, None);
+            assert_eq!(
+                verdicts.overloaded(Role::Single, healthy_key),
+                Some(false),
+                "{kind:?}: healthy restored worker must be active and observable"
+            );
+            assert_eq!(
+                verdicts.overloaded(Role::Single, panicker_key),
+                Some(false),
+                "{kind:?}: panicking restore must keep old membership active and observable"
+            );
+            assert_eq!(
+                c_since.memberships(key_c),
+                0,
+                "{kind:?}: dropped list's worker C must be retired"
+            );
+            {
+                let kept = f.admitted.kept.lock();
+                assert!(kept.workers[&healthy_key].holds(healthy));
+                assert!(kept.workers[&panicker_key].holds(panicker_temp));
+                assert!(!kept.workers.contains_key(&key_c));
+            }
+            assert!(index_matches_bindings(&f.admitted));
+
+            let d2 = f.admitted.swept(&f.clock, f.now + Duration::from_secs(2));
+            assert_eq!(d2.faults(), 1, "persistent restore panic keeps counting");
+            drop(d2);
+
+            armed.store(false, SeqCst);
+            let d3 = f.admitted.swept(&f.clock, f.now + Duration::from_secs(3));
+            assert_eq!(
+                d3.faults(),
+                0,
+                "recovered restore succeeds with zero faults"
+            );
+            drop(d3);
+            {
+                let kept = f.admitted.kept.lock();
+                assert!(kept.workers[&panicker_key].holds(panicker));
+            }
+            assert!(index_matches_bindings(&f.admitted));
+        }
+    }
+}
+
+#[test]
+fn sweep_retires_leaving_member_when_same_key_restore_panics() {
+    let f = PanicFixture::new();
+    let stand = ready_worker("http://same-key-stand:8000", MODEL);
+    let temp = ready_worker("http://same-key-temp:8000", MODEL);
+    let id = worker_id(&*stand);
+    let key = (id, 0);
+
+    let _keep_a = f.staff(&f.sized_a, &[id], &[Arc::clone(&stand)]);
+    let temp_b = f.staff(&f.sized_b, &[id], &[Arc::clone(&temp)]);
+    let leaving_since = f
+        .admitted
+        .member_of(&f.sized_b, 0, key)
+        .expect("sized-b member exists");
+    drop(temp_b);
+
+    let armed = Arc::new(AtomicBool::new(true));
+    let _hook = arm_read_panic(&stand, ReadKind::RuntimeState, &armed);
+    let deferred = f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
+    armed.store(false, SeqCst);
+    assert_eq!(deferred.faults(), 1);
+    drop(deferred);
+
+    assert_eq!(
+        leaving_since.memberships(key),
+        0,
+        "leaving membership must be retired even when same-key restore panics"
+    );
+    assert!(
+        sizing_entry(&f.sized_b, key).is_none(),
+        "leaving membership's size_on entry must be removed"
+    );
+    assert_eq!(
+        f.admitted
+            .verdicts(&f.sized_a, None)
+            .overloaded(Role::Single, key),
+        Some(false),
+        "surviving sized-a membership must remain active"
+    );
+    assert!(index_matches_bindings(&f.admitted));
+}
+
+#[test]
+fn restore_panic_payload_drops_after_kept_unlocks_and_allows_reentrant_sweep() {
+    struct ReentrantPayload {
+        admitted: &'static Admitted,
+        clock: DecisionClock,
+        at: Instant,
+        dropped_unlocked: Arc<AtomicBool>,
+    }
+
+    impl Drop for ReentrantPayload {
+        fn drop(&mut self) {
+            assert!(
+                !self.admitted.kept.is_locked(),
+                "caught restore panic payload must drop after kept unlocks"
+            );
+            let _ = self.admitted.swept(&self.clock, self.at);
+            self.dropped_unlocked.store(true, SeqCst);
+        }
+    }
+
+    let f: &'static PanicFixture = Box::leak(Box::new(PanicFixture::new()));
+    let stand = ready_worker("http://payload-stand:8000", MODEL);
+    let temp = ready_worker("http://payload-temp:8000", MODEL);
+    let id = worker_id(&*stand);
+
+    let _keep = f.staff(&f.sized_a, &[id], &[Arc::clone(&stand)]);
+    drop(f.staff(&f.sized_a, &[id], &[Arc::clone(&temp)]));
+
+    let dropped_unlocked = Arc::new(AtomicBool::new(false));
+    let armed = Arc::new(AtomicBool::new(true));
+    let target = object(&stand) as usize;
+    let armed_hook = Arc::clone(&armed);
+    let flag_hook = Arc::clone(&dropped_unlocked);
+    let reenter_at = f.now + Duration::from_secs(2);
+    let _hook = on_worker_runtime_state(move |w| {
+        if armed_hook.swap(false, SeqCst) && matches_target(w, target) {
+            panic_any(ReentrantPayload {
+                admitted: &f.admitted,
+                clock: DecisionClock::new(),
+                at: reenter_at,
+                dropped_unlocked: Arc::clone(&flag_hook),
+            });
+        }
+    });
+
+    let deferred = f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
+    assert_eq!(deferred.faults(), 1);
+    assert!(
+        !dropped_unlocked.load(SeqCst),
+        "payload must wait for DeferredDrops to drop"
+    );
+    drop(deferred);
+    assert!(
+        dropped_unlocked.load(SeqCst),
+        "payload must drop unlocked and allow reentrant sweep"
+    );
+    assert!(index_matches_bindings(&f.admitted));
+}
+
+#[test]
+fn staffed_duplicate_keys_in_single_list_commits_last_worker_atomically() {
+    let f = PanicFixture::new();
+    let a_old = ready_worker("http://dup-a-old:8000", MODEL);
+    let a_first = ready_worker("http://dup-a-first:8000", MODEL);
+    let a_second = ready_worker("http://dup-a-second:8000", MODEL);
+    let b_new = ready_worker("http://dup-b-new:8000", MODEL);
+    let id_a = worker_id(&*a_old);
+    let id_b = worker_id(&*b_new);
+    let key_a = (id_a, 0);
+
+    let _keep = f.staff(&f.sized_a, &[id_a], &[Arc::clone(&a_old)]);
+
+    let armed = Arc::new(AtomicBool::new(true));
+    let _hook = arm_read_panic(&b_new, ReadKind::RuntimeState, &armed);
+    let dup_list: Arc<[Arc<dyn Worker>]> = Arc::from([
+        Arc::clone(&a_first),
+        Arc::clone(&a_second),
+        Arc::clone(&b_new),
+    ]);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        f.admitted.staffed(
+            &f.sized_a,
+            0,
+            (&dup_list, &[id_a, id_a, id_b], None),
+            None,
+            &f.clock,
+            f.now,
+        );
+    }));
+    armed.store(false, SeqCst);
+
+    assert!(res.is_err());
+    assert_eq!(
+        f.admitted
+            .verdicts(&f.sized_a, None)
+            .overloaded(Role::Single, key_a),
+        Some(false)
+    );
+    assert!(f.admitted.kept.lock().workers[&key_a].holds(&a_old));
+    assert!(index_matches_bindings(&f.admitted));
+
+    f.admitted.staffed(
+        &f.sized_a,
+        0,
+        (&dup_list, &[id_a, id_a, id_b], None),
+        None,
+        &f.clock,
+        f.now,
+    );
+    assert!(f.admitted.kept.lock().workers[&key_a].holds(&a_second));
+    assert!(index_matches_bindings(&f.admitted));
+}

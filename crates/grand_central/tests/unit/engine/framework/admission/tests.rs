@@ -53,6 +53,7 @@ mod ranks;
 mod reserved;
 mod shared;
 mod signals;
+pub(super) mod staff_panics;
 mod starting;
 mod window;
 pub(super) use interleaved::run_the_crossing_step;
@@ -61,6 +62,27 @@ const MODEL: &str = "model-a";
 const QUEUED: CostTerm = CostTerm::Load(LoadField::Queued);
 const MAX_AGE: Duration = Duration::from_secs(15);
 const COUNT_ONLY: Hold = Hold::NONE;
+
+impl super::Held {
+    fn stand_as(
+        &mut self,
+        new: Self,
+        key: super::Key,
+        wake: Option<&super::InFlightWake>,
+    ) -> Arc<dyn Worker> {
+        self.stand_as_with(new, key, wake, None)
+    }
+
+    fn join(
+        &mut self,
+        load_limits: &Arc<LoadLimits>,
+        pool: usize,
+        key: super::Key,
+        wake: Option<&super::InFlightWake>,
+    ) {
+        self.join_with(load_limits, pool, key, wake, None);
+    }
+}
 
 impl Admitted {
     pub(crate) fn staffed(
@@ -81,6 +103,12 @@ impl Admitted {
             (clock, now),
             &mut deferred,
         )
+    }
+
+    pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) -> super::DeferredDrops {
+        let mut deferred = super::DeferredDrops::default();
+        self.swept_into(clock, now, &mut deferred);
+        deferred
     }
 
     pub(crate) fn untold_counts(&self) -> usize {

@@ -567,7 +567,7 @@ It is read from the engine at each scrape.
 
 - `event` is a stage that panicked at a lease event or a change of membership (`InProcess::unheard`).
 
-- `upkeep` is a step of the engine's upkeep that panicked: its sweep, the registry's follow, a load report or a fill of worker lists (`InProcess::upkeep_faults`).
+- `upkeep` is a step of the engine's upkeep that panicked: its sweep, an admission membership restoration, the registry's follow, a load report or a fill of worker lists (`InProcess::upkeep_faults`).
 
 - A classic gateway publishes no such family.
 
