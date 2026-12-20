@@ -329,8 +329,8 @@ pub(crate) fn indexed_under(row: &WorkerRow) -> Option<&String> {
 pub struct KvTables {
     table: Mutex<Table>,
     resyncs: [AtomicU64; REASONS],
-    /// Bumped whenever `block_sizes` changes so [`super::kv::KvAdapter`] can skip its `learn()`
-    /// lock path without missing updates.
+    /// Bumped inside `table` lock on every `block_sizes` change so [`super::kv::KvAdapter`] skips
+    /// `learn()` and [`Self::block_sizes`] reads `(epoch, sizes)` atomically.
     block_sizes_epoch: AtomicU32,
 }
 
@@ -579,16 +579,19 @@ impl KvTables {
         self.table.lock().block_sizes.get(model).copied()
     }
 
+    /// Returns `(block_sizes_epoch, sizes)` under one `table` lock for `Welcome`, `HashingPush`
+    /// and `unlike_block_sizes`; writers must bump `block_sizes_epoch` inside that lock.
     #[cfg(feature = "controller")]
-    pub(crate) fn block_sizes(&self) -> Vec<(String, u32)> {
+    pub(crate) fn block_sizes(&self) -> (u32, Vec<(String, u32)>) {
         let table = self.table.lock();
         let sizes = table.block_sizes.iter();
-        sizes.map(|(model, size)| (model.clone(), *size)).collect()
+        let sizes = sizes.map(|(model, size)| (model.clone(), *size)).collect();
+        (self.block_sizes_epoch.load(Ordering::Acquire), sizes)
     }
 
     /// Monotonic counter bumped whenever `block_sizes` is updated or cleared.
     #[inline]
-    pub(super) fn block_sizes_epoch(&self) -> u32 {
+    pub(crate) fn block_sizes_epoch(&self) -> u32 {
         self.block_sizes_epoch.load(Ordering::Acquire)
     }
 
@@ -603,8 +606,10 @@ impl KvTables {
 
     /// Drop the size of record so a returning model can set it anew.
     pub(super) fn forget_block_size(&self, model: &str) {
-        self.table.lock().block_sizes.remove(model);
-        self.block_sizes_epoch.fetch_add(1, Ordering::Release);
+        let mut table = self.table.lock();
+        if table.block_sizes.remove(model).is_some() {
+            self.block_sizes_epoch.fetch_add(1, Ordering::Release);
+        }
     }
 
     fn note(&self, reason: ResyncReason) {
