@@ -340,8 +340,16 @@ impl Listed {
         (by != UNNAMED).then_some(by)
     }
 
-    fn stands(&self) -> bool {
+    pub(crate) fn stands(&self) -> bool {
         self.mark.stands()
+    }
+
+    pub(crate) fn restore_decode(&self) {
+        if self.pools & DECODES == 0 {
+            return;
+        }
+        self.parts[1].store(Self::packed(self.part), Relaxed);
+        self.holding.fetch_or(DECODES, AcqRel);
     }
 
     fn take(&self, to: u8) -> bool {

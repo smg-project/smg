@@ -3,6 +3,7 @@ use std::task::{Wake, Waker};
 use std::{
     any::Any,
     cell::{Cell, RefCell},
+    collections::hash_map::Entry,
     fmt,
     future::poll_fn,
     ptr,
@@ -29,9 +30,7 @@ use super::{
 use crate::engine::framework::admission::put_out::Mark;
 #[cfg(feature = "controller")]
 use crate::{
-    engine::framework::admission::put_out::OfLease,
-    store::GatewayId,
-    tracking::lease::{Dispatch, ReleaseReason},
+    engine::framework::admission::put_out::OfLease, store::GatewayId, tracking::lease::Dispatch,
 };
 use crate::{
     engine::{
@@ -39,13 +38,13 @@ use crate::{
         decision_engine::{DecideOutcome, HeldDecision},
         framework::admission::{
             put_out::{Carried, Handoff, List, Listed},
-            suppress_in_flight_decrement, Admitted, LoadLimits, Part,
+            suppress_in_flight_decrement, Admitted, LoadLimits, Part, DECODES, FIRST,
         },
         lease_events,
         view::WorkerId,
     },
     tracking::{
-        lease::{Said, Side, TransportClass},
+        lease::{Outcome, ReleaseReason, Said, Side, TransportClass},
         placement::Placement,
     },
 };
@@ -123,6 +122,7 @@ const SHARDS: usize = 16;
 struct Listing {
     room: Arc<LoadLimits>,
     listed: Arc<Listed>,
+    sides: u8,
     owes: bool,
 }
 
@@ -143,6 +143,7 @@ impl Listings {
         let listing = Listing {
             room: Arc::clone(room),
             listed: Arc::clone(listed),
+            sides: listed.pools(),
             owes: false,
         };
         self.put(lease, listing)
@@ -165,6 +166,54 @@ impl Listings {
             self.kept.fetch_sub(1, Ordering::Relaxed);
         }
         taken
+    }
+
+    fn take_on_end(
+        &self,
+        lease: u64,
+        ended_pools: u8,
+        keep_side: Option<Side>,
+        keep_unqueued: bool,
+    ) -> Option<Listing> {
+        if self.kept.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let mut shard = self.of(lease)?.lock();
+        let Entry::Occupied(mut entry) = shard.entry(lease) else {
+            return None;
+        };
+        let listing = entry.get_mut();
+        listing.sides &= !ended_pools;
+        if let Some(side) = keep_side {
+            let keep = listing.sides != 0
+                && !listing.owes
+                && !listing.listed.was_put_out()
+                && (keep_unqueued || listing.sides & listing.room.enforced_queue_pools() != 0);
+            if keep {
+                listing.room.sent_listed(&listing.listed, side, None);
+                if !listing.listed.was_put_out() && listing.listed.stands() {
+                    return None;
+                }
+            }
+        }
+        let taken = entry.remove();
+        self.kept.fetch_sub(1, Ordering::Relaxed);
+        Some(taken)
+    }
+
+    pub(super) fn decode_stands_again(&self, lease: u64) {
+        if self.kept.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let Some(shard) = self.of(lease) else {
+            return;
+        };
+        if let Some(listing) = shard.lock().get_mut(&lease) {
+            if !listing.owes && !listing.listed.was_put_out() && listing.listed.stands() {
+                listing.sides |= DECODES;
+                listing.listed.restore_decode();
+            }
+        }
     }
 
     /// Marks `lease`'s listing sent on `side`; call it ahead of recording the dispatch credit.
@@ -534,6 +583,35 @@ fn ends_untrued(admitted: &Admitted, held: &HeldDecision<'_>, said: Said, listed
     !listed.trues()
 }
 
+fn ended_pair_side(held: &HeldDecision<'_>, said: Said) -> (u8, Option<Side>, bool) {
+    match said {
+        Said::Completed(Outcome {
+            side: Side::Prefill,
+            ..
+        })
+        | Said::Released(Some(Side::Prefill), _) => {
+            let pools = if held.decode.chosen {
+                FIRST | DECODES
+            } else {
+                FIRST
+            };
+            (pools, Some(Side::Prefill), false)
+        }
+        Said::Completed(outcome) if outcome.side == Side::Decode => {
+            let no_byte = outcome.class == TransportClass::Cancelled && outcome.ttft_micros == 0;
+            (DECODES, no_byte.then_some(Side::Decode), false)
+        }
+        Said::Released(Some(Side::Decode), reason) => (
+            DECODES,
+            Some(Side::Decode),
+            matches!(reason, ReleaseReason::CommitFailed),
+        ),
+        Said::Completed(_) | Said::Released(..) | Said::Dispatched(..) => {
+            (FIRST | DECODES, None, false)
+        }
+    }
+}
+
 impl InProcess {
     /// `placing` must make its call on the thread that runs it; the wait is `None` for a request
     /// the call did not place, and a host that reads `None` owes no word of the first byte.
@@ -669,16 +747,24 @@ impl InProcess {
             }
             return false;
         }
-        let Some(mut listing) = self.listings.take(lease) else {
+        let pair = held.lease.side != Side::Single;
+        let (ended_pools, keep_side, keep_unqueued) = if pair {
+            ended_pair_side(held, said)
+        } else {
+            (FIRST, None, false)
+        };
+        let Some(mut listing) =
+            self.listings
+                .take_on_end(lease, ended_pools, keep_side, keep_unqueued)
+        else {
             return false;
         };
         let owes = self.ended(&listing, Some(held.target));
-        let pair = held.lease.side != Side::Single;
         let listed = &listing.listed;
         let untrued = settling.is_some_and(|admitted| {
             listed.sent_none() && (pair || ends_untrued(admitted, held, said, listed))
         });
-        if owes && pair {
+        if owes && listing.sides & listing.room.enforced_queue_pools() != 0 {
             listing.owes = true;
             drop(self.listings.put(lease, listing));
         }
