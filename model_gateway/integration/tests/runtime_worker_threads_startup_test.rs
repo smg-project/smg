@@ -155,3 +155,19 @@ fn a_runtime_worker_thread_count_of_one_serves() {
     assert_eq!(sized["worker_threads"], 1, "{sized}");
     assert_eq!(sized["pinned"], true, "{sized}");
 }
+
+/// The line gives rayon's own thread count. A pool that rayon's first use built, and not the
+/// start, holds one thread for each CPU and writes no such line.
+#[test]
+fn a_gateway_builds_rayons_pool_at_its_start_with_a_thread_for_each_runtime_worker() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let gateway = serving(
+        &["--runtime-worker-threads", "3", "--log-json"],
+        &dir.path().join("pool.log"),
+    );
+    let sized = logged(&gateway, |message| message == "Rayon pool sized")
+        .unwrap_or_else(|| panic!("the pool's size did not reach the log\n{}", gateway.log()));
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    assert_eq!(sized["threads"], cpus.min(3), "{sized}");
+}

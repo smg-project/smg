@@ -48,6 +48,7 @@ use super::{
     },
     spec::{MessagesTools, ResponseSpec},
     utils::{Names, ParserResolver, WorkerDecoding},
+    wire::Wire,
 };
 use crate::{
     middleware::{RequestStarted, TenantRequestMeta},
@@ -216,6 +217,8 @@ pub(crate) struct ProcessingState {
     /// derivation of their own (the constraint's tool-call reading, request building, the
     /// response spec). `None` on the other endpoints; a read then derives it itself.
     pub provider: Option<ProviderProfile>,
+    /// MiniMax aliases can name a different stream contract from the served model.
+    pub alias_wire: Option<Wire>,
     /// The table's replay of the rendered prompt, as preparation read it for the forced call's
     /// tag (`reading::prepare`): request building's reasoning decision takes it in place of a
     /// second replay of the same prompt (`reading::reasoning_decision`). `None` where the
@@ -1176,22 +1179,33 @@ impl RequestContext {
         Self::new(RequestType::Chat(request), headers, model_id, components)
     }
 
-    /// Create context for a chat request whose `model_id` was already resolved
-    /// once by the caller, with the `provider` profile of that resolution.
+    /// Keep the alias's wire, then put the resolved `model_id` in the body for parser
+    /// selection and response metadata. Matching names avoid copying a shared request.
     pub(crate) fn for_resolved_chat(
-        request: Arc<ChatCompletionRequest>,
+        mut request: Arc<ChatCompletionRequest>,
         headers: Option<HeaderMap>,
         model_id: String,
         provider: ProviderProfile,
         components: Arc<SharedComponents>,
     ) -> Self {
-        Self::new_inner(
+        let mut alias_wire = None;
+        if request.model != model_id {
+            if request.stream
+                && ProviderProfile::for_model(&request.model) == ProviderProfile::Minimax
+            {
+                alias_wire = Some(Wire::of(ProviderProfile::Minimax, &request.model));
+            }
+            Arc::make_mut(&mut request).model.clone_from(&model_id);
+        }
+        let mut ctx = Self::new_inner(
             RequestType::Chat(request),
             headers,
             model_id,
             components,
             Some(provider),
-        )
+        );
+        ctx.state.alias_wire = alias_wire;
+        ctx
     }
 
     pub fn for_transcription(

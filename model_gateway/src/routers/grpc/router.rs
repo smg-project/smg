@@ -245,10 +245,7 @@ impl GrpcRouter {
         response
     }
 
-    /// The chat request as the pipeline takes it: validated, canonical `model`,
-    /// in its `Arc`, with the resolved provider profile. Done before the async
-    /// hops of [`Self::route_chat_impl`], so only the handle travels through
-    /// their state machines, not a copy of the 1 KiB request per hop.
+    /// Resolve the route once. Keep the requested name until the chat context selects its wire.
     fn chat_request_for_pipeline(
         &self,
         mut body: Arc<ChatCompletionRequest>,
@@ -260,13 +257,6 @@ impl GrpcRouter {
 
         debug!("Processing chat completion request for model: {}", model_id);
 
-        // Canonicalize once, up front, so every dispatch attempt (and the
-        // reservation) targets the same model -- see
-        // `resolve_canonical_model_id`'s doc comment. The body's own `model`
-        // field is rewritten to match: by this point `model_id_cloned` is
-        // already canonical, so `RequestContext::new`'s own alias resolve
-        // would no-op and otherwise leave the alias sitting in the body for
-        // response metadata and parser selection to read.
         let canonical = self.worker_registry.resolve_model_alias(model_id);
         let provider = ProviderProfile::for_resolved_model(model_id, canonical.as_deref());
         if let Err(err) =
@@ -275,9 +265,6 @@ impl GrpcRouter {
             return Err(openai_protocol::validated::validation_error_response(&err));
         }
         let model_id_cloned = canonical.as_deref().unwrap_or(model_id).to_string();
-        if body.model != model_id_cloned {
-            Arc::make_mut(&mut body).model.clone_from(&model_id_cloned);
-        }
         Ok((body, model_id_cloned, provider))
     }
 

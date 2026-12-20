@@ -258,12 +258,78 @@ enum InRun<'b> {
     AtCap,
 }
 
+#[derive(Clone, Copy)]
 struct Placed {
     run: u32,
     offset: u32,
     start: usize,
     count: usize,
     conflicts: usize,
+}
+
+enum InlineTwo<T: Copy> {
+    Empty,
+    One(T),
+    Two([T; 2]),
+    Many(Vec<T>),
+}
+
+type PendingRuns = InlineTwo<Placed>;
+type FreedRuns = InlineTwo<u32>;
+
+#[cold]
+#[inline(never)]
+fn spill_two<T>(first: T, second: T, third: T) -> Vec<T> {
+    let mut many = Vec::with_capacity(4);
+    many.push(first);
+    many.push(second);
+    many.push(third);
+    many
+}
+
+impl<T: Copy> InlineTwo<T> {
+    #[inline]
+    fn push(&mut self, item: T) {
+        match self {
+            Self::Empty => *self = Self::One(item),
+            Self::One(first) => *self = Self::Two([*first, item]),
+            Self::Two([first, second]) => *self = Self::Many(spill_two(*first, *second, item)),
+            Self::Many(many) => many.push(item),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Empty => &[],
+            Self::One(one) => std::slice::from_ref(one),
+            Self::Two(two) => two,
+            Self::Many(many) => many,
+        }
+    }
+
+    #[inline]
+    fn drain_into(&mut self, mut sink: impl FnMut(T)) {
+        match self {
+            Self::Empty => {}
+            Self::One(first) => {
+                let first = *first;
+                *self = Self::Empty;
+                sink(first);
+            }
+            Self::Two([first, second]) => {
+                let (first, second) = (*first, *second);
+                *self = Self::Empty;
+                sink(first);
+                sink(second);
+            }
+            Self::Many(many) => {
+                for item in many.drain(..) {
+                    sink(item);
+                }
+            }
+        }
+    }
 }
 
 fn engine_conflicts(stored: &[StoredBlock], engines: &[AtomicU64]) -> usize {
@@ -756,14 +822,16 @@ impl ChainIndex {
         }
     }
 
-    fn discard_run(&self, run_id: u32, worker: u32, freed: &mut Vec<u32>) {
+    fn discard_run(&self, run_id: u32, worker: u32) {
         let (run, coverage) = self.slab.run_and_coverage(run_id);
         let mut meta = run.meta.lock();
         clear(coverage, worker);
-        self.kill(run_id, &mut meta, freed);
+        self.kill(run_id, &mut meta);
+        drop(meta);
+        self.slab.free.push(run_id);
     }
 
-    fn kill(&self, run_id: u32, meta: &mut RunMeta, freed: &mut Vec<u32>) {
+    fn kill(&self, run_id: u32, meta: &mut RunMeta) {
         let run = self.slab.run(run_id);
         let block = run.block.load(Ordering::Relaxed);
         let engine = run.engine.load(Ordering::Relaxed);
@@ -784,15 +852,12 @@ impl ChainIndex {
         self.arena.free_table(forwards);
         meta.dead = true;
         self.runs_died.fetch_add(1, Ordering::Relaxed);
-        freed.push(run_id);
     }
 
     /// Dead ids go back to the slab only after their locks are released, so a thread holding a live
     /// run's lock and reviving a dead id never waits on the dead id's lock.
-    fn recycle(&self, freed: &mut Vec<u32>) {
-        for id in freed.drain(..) {
-            self.slab.free.push(id);
-        }
+    fn recycle(&self, freed: &mut FreedRuns) {
+        freed.drain_into(|id| self.slab.free.push(id));
     }
 
     fn holding(&self, run_id: u32, worker: u32) -> Holding {
@@ -1098,7 +1163,7 @@ impl ChainIndex {
     }
 
     /// The caller holds the run's lock, and the run must be an uncovered leaf.
-    fn unlink_locked(&self, run_id: u32, meta: &mut RunMeta, freed: &mut Vec<u32>) {
+    fn unlink_locked(&self, run_id: u32, meta: &mut RunMeta, freed: &mut FreedRuns) {
         if is_root(run_id) || meta.dead {
             return;
         }
@@ -1113,7 +1178,8 @@ impl ChainIndex {
                 continue;
             }
             self.unlink_child(parent_id, parent, run_id);
-            self.kill(run_id, meta, freed);
+            self.kill(run_id, meta);
+            freed.push(run_id);
             if !is_root(parent_id)
                 && parent.children.load(Ordering::Relaxed) == NONE
                 && !self.has_holders(parent_id)
@@ -1167,18 +1233,20 @@ impl ChainIndex {
         origin: Option<(SequenceHash, BlockRef)>,
         map: &mut ChainBlockMap,
     ) -> Walk {
-        let mut pending: Vec<Placed> = Vec::new();
+        let mut pending = PendingRuns::Empty;
         let outcome = self.store_walk_locked(worker, blocks, origin, map, &mut pending);
-        let placed = pending
-            .iter()
-            .map(|placed| placed.start + placed.count)
-            .max()
-            .unwrap_or(0);
-        if self.write_placements(worker, blocks, pending, map) {
+        if self.write_placements(worker, blocks, pending.as_slice(), map) {
             return Walk::AtCap(0);
         }
         match outcome {
-            Walk::AtCap(_) => Walk::AtCap(placed),
+            Walk::AtCap(_) => Walk::AtCap(
+                pending
+                    .as_slice()
+                    .iter()
+                    .map(|placed| placed.start + placed.count)
+                    .max()
+                    .unwrap_or(0),
+            ),
             other => other,
         }
     }
@@ -1189,7 +1257,7 @@ impl ChainIndex {
         &self,
         worker: u32,
         blocks: &[StoredBlock],
-        pending: Vec<Placed>,
+        pending: &[Placed],
         map: &mut ChainBlockMap,
     ) -> bool {
         let mut moved: Vec<BlockRef> = Vec::new();
@@ -1215,8 +1283,7 @@ impl ChainIndex {
         }
         if !moved.is_empty() {
             self.moved_hashes.fetch_add(moved.len(), Ordering::Relaxed);
-            let work = group_by_run(moved);
-            if self.apply_removals(worker, work) {
+            if self.apply_removals(worker, moved) {
                 self.apply_cleared(worker, map);
                 return true;
             }
@@ -1230,7 +1297,7 @@ impl ChainIndex {
         blocks: &[StoredBlock],
         origin: Option<(SequenceHash, BlockRef)>,
         map: &mut ChainBlockMap,
-        pending: &mut Vec<Placed>,
+        pending: &mut PendingRuns,
     ) -> Walk {
         let (mut run_id, mut offset, mut expected) = match origin {
             None => {
@@ -1340,23 +1407,17 @@ impl ChainIndex {
                             return Walk::Done;
                         }
                         Claim::Exists(child, generation) => {
-                            let mut freed = Vec::new();
-                            self.discard_run(new_id, worker, &mut freed);
-                            self.recycle(&mut freed);
+                            self.discard_run(new_id, worker);
                             run_id = child;
                             expected = generation;
                             offset = 0;
                         }
                         Claim::Full => {
-                            let mut freed = Vec::new();
-                            self.discard_run(new_id, worker, &mut freed);
-                            self.recycle(&mut freed);
+                            self.discard_run(new_id, worker);
                             force_lock = true;
                         }
                         Claim::Changed => {
-                            let mut freed = Vec::new();
-                            self.discard_run(new_id, worker, &mut freed);
-                            self.recycle(&mut freed);
+                            self.discard_run(new_id, worker);
                             return Walk::Restart;
                         }
                     }
@@ -1523,7 +1584,7 @@ impl ChainIndex {
         offset: usize,
         remaining: &'b [StoredBlock],
         block_start: usize,
-        pending: &mut Vec<Placed>,
+        pending: &mut PendingRuns,
     ) -> InRun<'b> {
         let run = self.slab.run(run_id);
         let len = run.len();
@@ -1585,7 +1646,7 @@ impl ChainIndex {
         offset: usize,
         remaining: &[StoredBlock],
         block_start: usize,
-        pending: &mut Vec<Placed>,
+        pending: &mut PendingRuns,
     ) -> Result<Option<(u32, u32)>, AtCap> {
         let (run, coverage) = self.slab.run_and_coverage(run_id);
         let head = remaining[0].content_hash.0;
@@ -1648,15 +1709,11 @@ impl ChainIndex {
             match self.link_child(run_id, run, offset, head, new_id) {
                 Ok(None) => {}
                 Ok(Some(existing)) => {
-                    let mut freed = Vec::new();
-                    self.discard_run(new_id, worker, &mut freed);
-                    self.recycle(&mut freed);
+                    self.discard_run(new_id, worker);
                     return Ok(Some(existing));
                 }
                 Err(AtCap) => {
-                    let mut freed = Vec::new();
-                    self.discard_run(new_id, worker, &mut freed);
-                    self.recycle(&mut freed);
+                    self.discard_run(new_id, worker);
                     return Err(AtCap);
                 }
             }
@@ -1750,25 +1807,66 @@ impl ChainIndex {
     pub fn apply_removed(&self, worker: u32, hashes: &[SequenceHash], map: &mut ChainBlockMap) {
         let mut refs: Vec<BlockRef> = Vec::with_capacity(hashes.len());
         map.remove_all(hashes, |at| refs.push(at));
-        let work = group_by_run(refs);
-        if self.apply_removals(worker, work) {
+        if self.apply_removals(worker, refs) {
             self.apply_cleared(worker, map);
         }
     }
 
     /// `true` where the index forgot blocks the worker still holds; the caller then forgets every
     /// block of the worker.
-    fn apply_removals(&self, worker: u32, mut work: Vec<Removal>) -> bool {
-        for removal in &work {
-            if removal.run != GONE {
-                prefetch_read(std::ptr::from_ref(self.slab.run(removal.run)));
+    fn apply_removals(&self, worker: u32, mut refs: Vec<BlockRef>) -> bool {
+        if refs.is_empty() {
+            return false;
+        }
+        refs.sort_unstable_by_key(|at| at.run);
+        let mut groups: InlineTwo<(BlockRef, &[BlockRef])> = InlineTwo::Empty;
+        let mut rest = refs.as_slice();
+        while let Some((first, tail)) = rest.split_first() {
+            let run = first.run;
+            if run != GONE {
+                prefetch_read(std::ptr::from_ref(self.slab.run(run)));
+            }
+            let (same, next) = if tail.last().is_none_or(|at| at.run == run) {
+                (tail, &[][..])
+            } else {
+                let count = tail.iter().take_while(|at| at.run == run).count();
+                tail.split_at(count)
+            };
+            groups.push((*first, same));
+            rest = next;
+        }
+        let mut offsets: Vec<u32> = Vec::with_capacity(refs.len());
+        let mut work: Vec<Removal> = Vec::new();
+        let mut freed = FreedRuns::Empty;
+        let mut forgot = false;
+        for &(first, same) in groups.as_slice().iter().rev() {
+            offsets.clear();
+            offsets.push(first.offset);
+            offsets.extend(same.iter().map(|at| at.offset));
+            forgot |=
+                self.remove_from_run(worker, first.run, None, &mut offsets, &mut work, &mut freed);
+            self.recycle(&mut freed);
+            if !work.is_empty() {
+                forgot |= self.drain_forwarded(worker, &mut work, &mut freed);
             }
         }
-        let mut freed = Vec::new();
+        forgot
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drain_forwarded(&self, worker: u32, work: &mut Vec<Removal>, freed: &mut FreedRuns) -> bool {
         let mut forgot = false;
-        while let Some(removal) = work.pop() {
-            forgot |= self.remove_from_run(worker, removal, &mut work, &mut freed);
-            self.recycle(&mut freed);
+        while let Some(mut removal) = work.pop() {
+            forgot |= self.remove_from_run(
+                worker,
+                removal.run,
+                removal.generation,
+                &mut removal.offsets,
+                work,
+                freed,
+            );
+            self.recycle(freed);
         }
         forgot
     }
@@ -1776,34 +1874,30 @@ impl ChainIndex {
     fn remove_from_run(
         &self,
         worker: u32,
-        removal: Removal,
+        run_id: u32,
+        generation: Option<u32>,
+        offsets: &mut Vec<u32>,
         work: &mut Vec<Removal>,
-        freed: &mut Vec<u32>,
+        freed: &mut FreedRuns,
     ) -> bool {
-        if removal.run == GONE {
+        if run_id == GONE {
             return false;
         }
-        let run = self.slab.run(removal.run);
-        let mut meta = self.lock_run(removal.run);
-        if meta.dead
-            || removal
-                .generation
-                .is_some_and(|generation| generation != run.generation())
-        {
+        let run = self.slab.run(run_id);
+        let mut meta = self.lock_run(run_id);
+        if meta.dead || generation.is_some_and(|expected| expected != run.generation()) {
             return false;
         }
-        let offsets = reforward(
-            &self.arena,
-            run.forwards.load(Ordering::Relaxed),
-            removal.offsets,
-            work,
-        );
-        if offsets.is_empty() || self.held_by(removal.run, worker) == 0 {
+        let forwards = run.forwards.load(Ordering::Relaxed);
+        if forwards != NONE {
+            reforward(&self.arena, forwards, offsets, work);
+        }
+        if offsets.is_empty() || self.held_by(run_id, worker) == 0 {
             return false;
         }
-        let forgot = self.remove_ranges(worker, removal.run, &mut meta, offsets);
-        if !self.has_holders(removal.run) && run.children.load(Ordering::Relaxed) == NONE {
-            self.unlink_locked(removal.run, &mut meta, freed);
+        let forgot = self.remove_ranges(worker, run_id, &mut meta, offsets);
+        if !self.has_holders(run_id) && run.children.load(Ordering::Relaxed) == NONE {
+            self.unlink_locked(run_id, &mut meta, freed);
         }
         forgot
     }
@@ -1813,19 +1907,21 @@ impl ChainIndex {
         worker: u32,
         run_id: u32,
         meta: &mut RunMeta,
-        mut offsets: Vec<u32>,
+        offsets: &mut [u32],
     ) -> bool {
         offsets.sort_unstable();
-        offsets.dedup();
         let mut held = self.held_by(run_id, worker);
-        offsets.retain(|&offset| (offset as usize) < held);
         // Contiguous ranges, highest first, so earlier ranges keep their offsets after the splits
         // a later range causes.
+        // Sorted offsets: stop at `held`; `offset <= *high + 1` absorbs repeats too.
         let mut ranges: Vec<(usize, usize)> = Vec::new();
-        for &offset in &offsets {
+        for &offset in &*offsets {
             let offset = offset as usize;
+            if offset >= held {
+                break;
+            }
             match ranges.last_mut() {
-                Some((_, high)) if *high + 1 == offset => *high = offset,
+                Some((_, high)) if offset <= *high + 1 => *high = offset,
                 _ => ranges.push((offset, offset)),
             }
         }
@@ -1881,7 +1977,7 @@ impl ChainIndex {
             }
         }
         drop(map);
-        let mut freed = Vec::new();
+        let mut freed = FreedRuns::Empty;
         while let Some((run_id, generation)) = work.pop() {
             if run_id == GONE {
                 continue;
@@ -2056,35 +2152,9 @@ impl ChainIndex {
     }
 }
 
-fn group_by_run(mut refs: Vec<BlockRef>) -> Vec<Removal> {
-    refs.sort_unstable_by_key(|at| at.run);
-    let mut work: Vec<Removal> = Vec::new();
-    let mut index = 0;
-    while index < refs.len() {
-        let run = refs[index].run;
-        let end = refs[index..]
-            .iter()
-            .position(|at| at.run != run)
-            .map_or(refs.len(), |count| index + count);
-        work.push(Removal {
-            run,
-            generation: None,
-            offsets: refs[index..end].iter().map(|at| at.offset).collect(),
-        });
-        index = end;
-    }
-    work
-}
-
-fn reforward(
-    arena: &WordArena,
-    forwards: u32,
-    mut offsets: Vec<u32>,
-    work: &mut Vec<Removal>,
-) -> Vec<u32> {
-    if forwards == NONE {
-        return offsets;
-    }
+#[cold]
+#[inline(never)]
+fn reforward(arena: &WordArena, forwards: u32, offsets: &mut Vec<u32>, work: &mut Vec<Removal>) {
     let mut forwarded: FxHashMap<(u32, u32), Vec<u32>> = FxHashMap::default();
     offsets.retain(|&offset| match arena.forwards_find(forwards, offset) {
         Some((next, generation)) => {
@@ -2107,5 +2177,4 @@ fn reforward(
                 offsets,
             }),
     );
-    offsets
 }

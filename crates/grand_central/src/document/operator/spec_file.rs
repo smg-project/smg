@@ -90,13 +90,6 @@ enum Seen {
     Unreadable(String),
 }
 
-impl Seen {
-    /// No state of the file. No look answers it: a look's error has a text.
-    fn none_read() -> Self {
-        Self::Unreadable(String::new())
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Identity {
     resolved: PathBuf,
@@ -242,6 +235,104 @@ struct Unread {
     standby: Option<String>,
 }
 
+#[derive(Eq, PartialEq)]
+enum FileState {
+    Bytes(Identity, [u8; 32]),
+    /// A regular file with no read bytes: oversized when settled, or a failed read while pending.
+    WithoutBytes(Identity),
+    Unreadable(String),
+}
+
+impl FileState {
+    fn of(seen: Seen, digest: Option<[u8; 32]>) -> Self {
+        match (seen, digest) {
+            (Seen::File(identity), Some(digest)) => Self::Bytes(identity, digest),
+            (Seen::File(identity), None) => Self::WithoutBytes(identity),
+            (Seen::Unreadable(error), _) => Self::Unreadable(error),
+        }
+    }
+
+    fn identity(&self) -> Option<&Identity> {
+        match self {
+            Self::Bytes(identity, _) | Self::WithoutBytes(identity) => Some(identity),
+            Self::Unreadable(_) => None,
+        }
+    }
+}
+
+/// Last settled file state by who recorded it; `under` is `None` only for startup.
+enum Recorded {
+    None,
+    Read {
+        state: FileState,
+        took: u64,
+        under: Option<Leading>,
+    },
+    Shown(FileState),
+}
+
+impl Recorded {
+    fn state(&self) -> Option<&FileState> {
+        match self {
+            Self::None => None,
+            Self::Read { state, .. } | Self::Shown(state) => Some(state),
+        }
+    }
+
+    fn awaits(&self, leading: Leading, takes: u64) -> bool {
+        match self {
+            Self::None => false,
+            Self::Shown(_) => true,
+            // A fence shows a take's term ahead of its count; a lead alone has only the count.
+            Self::Read { took, under, .. } => {
+                takes != *took && (leading == Leading::Alone || Some(leading) != *under)
+            }
+        }
+    }
+}
+
+/// A state seen since `recorded`, held until a matching look settles it or read retries succeed.
+enum Pending {
+    File {
+        identity: Identity,
+        digest: Option<[u8; 32]>,
+        unread: Unread,
+    },
+    Unreadable(String),
+}
+
+impl Pending {
+    fn of(state: FileState) -> Self {
+        match state {
+            FileState::Bytes(identity, digest) => Self::File {
+                identity,
+                digest: Some(digest),
+                unread: Unread::default(),
+            },
+            FileState::WithoutBytes(identity) => Self::File {
+                identity,
+                digest: None,
+                unread: Unread::default(),
+            },
+            FileState::Unreadable(error) => Self::Unreadable(error),
+        }
+    }
+
+    fn matches(&self, state: &FileState) -> bool {
+        match (self, state) {
+            (
+                Self::File {
+                    identity, digest, ..
+                },
+                FileState::Bytes(id, d),
+            ) => identity == id && *digest == Some(*d),
+            (Self::File { identity, .. }, FileState::WithoutBytes(id)) => identity == id,
+            (Self::Unreadable(a), FileState::Unreadable(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
 /// Only a leader reconsiders an unchanged state. It does so when [`Door::source_stood`]
 /// is false and either a take came after its last leader read or a follower last showed
 /// the state.
@@ -252,14 +343,9 @@ pub(crate) struct SpecFile {
     path: PathBuf,
     format: Format,
     door: Arc<dyn Door>,
-    read: Seen,
-    read_digest: Option<[u8; 32]>,
-    took: u64,
-    read_under: Option<Leading>,
-    shown: bool,
-    moved: Option<(Seen, Option<[u8; 32]>)>,
+    recorded: Recorded,
+    pending: Option<Pending>,
     unsettled: u32,
-    unread: Option<Unread>,
 }
 
 impl SpecFile {
@@ -288,14 +374,9 @@ impl SpecFile {
             format: Format::of(&path),
             path,
             door,
-            read: Seen::none_read(),
-            read_digest: None,
-            took: 0,
-            read_under: None,
-            shown: false,
-            moved: None,
+            recorded: Recorded::None,
+            pending: None,
             unsettled: 0,
-            unread: None,
         }
     }
 
@@ -325,14 +406,13 @@ impl SpecFile {
                     path,
                     format,
                     door,
-                    read: found,
-                    read_digest,
-                    took,
-                    read_under: None,
-                    shown: false,
-                    moved: None,
+                    recorded: Recorded::Read {
+                        state: FileState::of(found, read_digest),
+                        took,
+                        under: None,
+                    },
+                    pending: None,
                     unsettled: 0,
-                    unread: None,
                 });
             }
         }
@@ -355,9 +435,8 @@ impl SpecFile {
         self.door.deferred_now();
         let now = look(&self.path);
         let takes = self.door.takes();
-        // A fence shows a take's term ahead of its count; a lead alone has only the count.
-        let taken = takes != self.took && (lead == Some(Leading::Alone) || lead != self.read_under);
-        let again = lead.is_some() && (self.shown || taken) && !self.door.source_stood();
+        let again = lead.is_some_and(|leading| self.recorded.awaits(leading, takes))
+            && !self.door.source_stood();
         // Settling requires the same identity or lookup error. When bytes are available,
         // their digest must also match. A read error on a stable file preserves any pending digest.
         let document = match &now {
@@ -365,9 +444,10 @@ impl SpecFile {
             Seen::File(identity) => match read(identity) {
                 Some(document) => document,
                 None => {
-                    if self.moved.as_ref().is_none_or(|(seen, _)| *seen != now) {
-                        self.moved = None;
-                        self.unread = None;
+                    // If the same identity returns, avoid restarting settling or reporting the same read error twice.
+                    if !matches!(&self.pending, Some(Pending::File { identity: p, .. }) if p == identity)
+                    {
+                        self.pending = None;
                     }
                     return self.settling(lead.is_some());
                 }
@@ -378,41 +458,38 @@ impl SpecFile {
             (Seen::File(_), Err(SpecRejected::Unreadable(_)))
         );
         let digest = document.as_deref().ok().map(digest_of);
-        if !failed && now == self.read && digest == self.read_digest && !again {
-            self.moved = None;
+        let state = FileState::of(now, digest);
+        if !failed && self.recorded.state() == Some(&state) && !again {
+            self.pending = None;
             self.unsettled = 0;
-            self.unread = None;
             return Look::Same;
         }
-        let stood = self.moved.as_ref().is_some_and(|(seen, pending)| {
-            *seen == now && (digest.is_none() || *pending == digest)
-        });
-        if !stood {
-            self.moved = Some((now, digest));
-            self.unread = None;
+        if self.pending.as_ref().is_none_or(|p| !p.matches(&state)) {
+            self.pending = Some(Pending::of(state));
             return self.settling(lead.is_some());
         }
-        if matches!(now, Seen::File(_)) {
-            let after = look(&self.path);
-            if after != now {
-                self.moved = None;
-                self.unread = None;
-                return self.settling(lead.is_some());
-            }
+        if state.identity().is_some_and(
+            |identity| !matches!(look(&self.path), Seen::File(after) if after == *identity),
+        ) {
+            self.pending = None;
+            return self.settling(lead.is_some());
         }
         // A failed lookup or an oversized file is a state. A read can fail even on a
         // stable file (e.g. descriptor exhaustion), so retry while the error repeats.
-        if let (Seen::File(_), Err(SpecRejected::Unreadable(error))) = (&now, &document) {
+        if let (
+            Some(identity),
+            Err(SpecRejected::Unreadable(error)),
+            Some(Pending::File { unread, .. }),
+        ) = (state.identity(), &document, &mut self.pending)
+        {
             self.unsettled = 0;
             // Keep the last state and the door's verdict only at the same identity.
             // Otherwise a return to the old file must count as a change.
-            if now != self.read {
-                self.read = Seen::none_read();
-                self.read_digest = None;
+            if self.recorded.state().and_then(FileState::identity) != Some(identity) {
+                self.recorded = Recorded::None;
                 self.door.shown(None, self.format);
             }
             let failed = SpecRejected::Unreadable(error.clone());
-            let unread = self.unread.get_or_insert_default();
             let Some(leading) = lead else {
                 if unread.standby.as_ref() != Some(error) {
                     debug!(%failed, "policy spec file not read on a standby: its take tells it");
@@ -428,21 +505,18 @@ impl SpecFile {
             unread.leader = Some(told);
             return Look::Unread(self.door.reject(failed));
         }
-        self.moved = None;
+        self.pending = None;
         self.unsettled = 0;
-        self.unread = None;
-        if lead.is_none() {
+        let Some(leading) = lead else {
             if let Err(unread) = &document {
                 debug!(%unread, "policy spec file not read on a standby: its take tells it");
             }
             self.door.shown(document.as_deref().ok(), self.format);
-            self.read = now;
-            self.read_digest = digest;
-            self.shown = true;
+            self.recorded = Recorded::Shown(state);
             return Look::Shown;
-        }
+        };
         let outcome = match document {
-            Ok(document) => self.door.apply_under(lead, document, self.format),
+            Ok(document) => self.door.apply_under(Some(leading), document, self.format),
             Err(unread) => {
                 self.door.shown(None, self.format);
                 Err(unread)
@@ -451,11 +525,11 @@ impl SpecFile {
         if let Ok(ApplyOutcome::Waits(standing)) = outcome {
             return Look::Waits(standing);
         }
-        self.read = now;
-        self.read_digest = digest;
-        self.took = takes;
-        self.read_under = lead;
-        self.shown = false;
+        self.recorded = Recorded::Read {
+            state,
+            took: takes,
+            under: Some(leading),
+        };
         Look::Read(outcome.map_err(|rejected| self.door.reject(rejected)))
     }
 
