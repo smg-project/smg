@@ -24,6 +24,9 @@ expect:
       only: 429
       status: 429
       code: policy_rate_limit_exceeded
+      headers:
+        # Eight a minute frees one request each 7.5 seconds.
+        retry-after: { min: 7, max: 8 }
   - answers:
       of: burst-g2
       status: { 200: 8, 429: 2 }
@@ -33,6 +36,8 @@ expect:
       only: 429
       status: 429
       code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 7, max: 8 }
   # Twice the budget: neither gateway counts the other.
   - received: { a: 16 }
   # Neither states a count of hosts.

@@ -24,6 +24,9 @@ expect:
       only: 429
       status: 429
       code: policy_rate_limit_exceeded
+      headers:
+        # Half of eight a minute frees one request each 15 seconds.
+        retry-after: { min: 14, max: 15 }
   - answers:
       of: burst-g2
       status: { 200: 4, 429: 6 }
@@ -33,6 +36,8 @@ expect:
       only: 429
       status: 429
       code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 14, max: 15 }
   # The budget and no more: the two halves add up to it.
   - received: { a: 8 }
   - metric:
