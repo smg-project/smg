@@ -88,7 +88,7 @@ fn allows_legacy_multimodal_key(version: Option<&str>) -> bool {
 /// Derive Mistral3/Pixtral `(model_config, preprocessor_config)` from `tekken.json` when
 /// `config.json` is absent. Returns `Ok(None)` for text-only files (no `image` or <= v11
 /// `multimodal` block) and `Err` on malformed JSON, deprecated `multimodal` in v12+, zero fields,
-/// or merged-patch / rounded-size overflow.
+/// a merged patch that overflows or exceeds `max_image_size`, or a rounded-size overflow.
 pub fn mistral3_config_from_tekken_json(
     json: &str,
 ) -> anyhow::Result<Option<(Value, PreProcessorConfig)>> {

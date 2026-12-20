@@ -344,7 +344,8 @@ impl HubRepo {
 
 /// Cached path of `filename` in `repo`, or fetched bounded by [`MAX_HUB_FILE_BYTES`] with both
 /// requests awaited directly so dropping at a timeout leaves no detached download tasks behind.
-/// Rejects announced sizes above the ceiling and mismatched body lengths without caching.
+/// Rejects announced sizes above the ceiling and mismatched body lengths without caching, since
+/// a cut close-delimited answer would otherwise be cached under the etag.
 async fn fetch_into(
     api: &Api,
     repo: &ApiRepo,
