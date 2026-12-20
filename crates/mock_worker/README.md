@@ -285,7 +285,12 @@ mock vLLM `EngineCore` ranks on the `engine-zmq-client` wire. Unlike the HTTP
 and gRPC workers, which bind and are dialed, each rank dials the frontend's
 handshake address, registers, takes `EngineCoreRequest`s and pushes
 `EngineCoreOutputs` with the engine's load as `scheduler_stats`; the admin API
-sees it as worker `zmq:<index>`. `--zmq-step-ms <ms>` has the ranks send an
+sees it as worker `zmq:<index>`. In its handshake ready response, each rank
+states its own engine limits (`max_num_seqs` from `--max-running`, `block_size`
+from `--block-size`, `max_num_batched_tokens` from `--max-batched-tokens`,
+`kv_cache_size_tokens` from `--kv-tokens`/`--kv-blocks` after
+`--worker-kv-tokens`, and `num_gpu_blocks` as whole blocks of `block_size`), in
+both canned and realistic modes. `--zmq-step-ms <ms>` has the ranks send an
 engine's steps: one message per period carrying the next token of every
 running request (a request that produced faster than the period waits its
 turn, one output per step), instead of one message per token;

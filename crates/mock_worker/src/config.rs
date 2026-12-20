@@ -658,6 +658,14 @@ impl Config {
 
 impl Config {
     pub fn engine_for(&self, worker: &str) -> EngineParams {
+        let mut params = self.engine_params_for(worker);
+        if !worker.starts_with("http:") {
+            params.output_table = crate::script::output_table(self);
+        }
+        params
+    }
+
+    pub(crate) fn engine_params_for(&self, worker: &str) -> EngineParams {
         let mut params = self.engine.clone();
         if let Some(&tokens) = self.worker_kv_tokens.get(worker) {
             params
@@ -667,9 +675,6 @@ impl Config {
         }
         if let Some(&scale) = self.worker_pass_time_scale.get(worker) {
             params.pass_time_scale = scale;
-        }
-        if !worker.starts_with("http:") {
-            params.output_table = crate::script::output_table(self);
         }
         params
     }
