@@ -1283,10 +1283,10 @@ replay --trace trace.jsonl --words-per-block 64 --max-output 200 --speedup 1 --l
 
 The `fidelity` binary (`cargo run --release -p mock-worker --bin fidelity`)
 compares two `replay` output folders (`--reference <dir>` against
-`--candidate <dir>`) by joining their `requests.csv` files on `trace_row` when
-both sides carry that column (falling back to `row` when either side lacks it,
-and reporting the join key on stderr) and printing one
-`RESULT metric=<name> value=<number> unit=<unit> noise=<number|na>`
+`--candidate <dir>`) by joining their `requests.csv` files on `row` (and
+validating `trace_row`, `trace_ts_ms` and `trace_input_length` equality when
+present so runs from different traces or `--skip` windows fail with exit `2`)
+and printing one `RESULT metric=<name> value=<number> unit=<unit> noise=<number|na>`
 line per measure on stdout (row counts, dropped rows, comparability warnings
 and gate failures go to stderr):
 
@@ -1315,15 +1315,17 @@ fidelity --reference ref-out/ --candidate cand-out/ \
   because timing comparisons are then unsound), and `status_mismatch` (share of
   all joined rows disagreeing on `status == "ok"` vs failure).
 - **Noise floor**: `--reference-repeat <dir>` runs the same measures between
-  the reference and its repeat and prints their absolute values as `noise=`
-  (`noise=na` without it). Every measure is zero at perfection, so a candidate
-  with `|value| <= noise` is within run-to-run variance and not a real fidelity
-  gap; investigate measures clearly above `noise`.
+  the reference and its repeat over the exact rows matched by `--candidate`
+  (printing `noise=na` if the repeat does not cover them all, or when omitted)
+  and prints their absolute values as `noise=`. Every measure is zero at
+  perfection, so a candidate with `|value| <= noise` is within run-to-run
+  variance and not a real fidelity gap; investigate measures clearly above
+  `noise`.
 - **Exit codes**: `--max <metric>=<value>` (repeatable) bounds `|value|` and
   exits `1` after printing every `RESULT` line if any named measure exceeds its
   bound or is `na`. An unknown metric name, unreadable/malformed CSV, empty
-  join, or mismatched `trace_ts_ms`/`trace_input_length` across joined rows
-  exits `2`.
+  join, or mismatched `trace_row`/`trace_ts_ms`/`trace_input_length` across
+  joined rows exits `2`.
 
 ### Long runs
 

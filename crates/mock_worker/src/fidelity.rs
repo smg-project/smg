@@ -1,6 +1,6 @@
 //! Compare two `replay` output folders (reference vs candidate) and score fidelity.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 const U32_COLS: [&str; 3] = ["prompt_tokens", "completion_tokens", "cached_tokens"];
 const F64_COLS: [&str; 3] = ["ttft_ms", "latency_ms", "itl_mean_ms"];
@@ -39,15 +39,10 @@ const SPECS: &[(&str, &str, Kind)] = &[
     ("status_mismatch", "ratio", Status),
 ];
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct Rows {
-    pub has_trace_row: bool,
-    pub rows: Vec<RequestRow>,
-}
+pub type Rows = BTreeMap<usize, RequestRow>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RequestRow {
-    pub row: usize,
     pub trace_row: Option<usize>,
     pub trace_ts_ms: Option<u64>,
     pub trace_input_length: Option<u32>,
@@ -58,7 +53,6 @@ pub struct RequestRow {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowCounts {
-    pub join_key: &'static str,
     pub reference_rows: usize,
     pub candidate_rows: usize,
     pub joined_rows: usize,
@@ -109,9 +103,7 @@ pub fn parse_requests_csv(text: &str, label: &str) -> Result<Rows, String> {
     let u_idx = [col(U32_COLS[0])?, col(U32_COLS[1])?, col(U32_COLS[2])?];
     let f_idx = [col(F64_COLS[0])?, col(F64_COLS[1])?, col(F64_COLS[2])?];
 
-    let hlen = hcols.len();
-    let (mut seen_row, mut seen_trace) = (HashSet::new(), HashSet::new());
-    let mut rows = Vec::new();
+    let (hlen, mut seen_trace, mut rows) = (hcols.len(), HashSet::new(), BTreeMap::new());
     for (i, line) in lines.enumerate() {
         let (ln, c): (_, Vec<_>) = (i + 2, line.split(',').collect());
         if c.len() != hlen {
@@ -123,7 +115,7 @@ pub fn parse_requests_csv(text: &str, label: &str) -> Result<Rows, String> {
         let bad = |col, s| format!("{label}:{ln}: invalid {col} '{s}'");
         let raw = c[row_i].trim();
         let row: usize = raw.parse().map_err(|_| bad("row", raw))?;
-        if !seen_row.insert(row) {
+        if rows.contains_key(&row) {
             return Err(format!("{label}:{ln}: duplicate row {row}"));
         }
         let trace_row = match trace_row_i {
@@ -167,20 +159,19 @@ pub fn parse_requests_csv(text: &str, label: &str) -> Result<Rows, String> {
         if ok == Some(true) && u32s[0] == Some(0) {
             u32s[0] = None;
         }
-        rows.push(RequestRow {
+        rows.insert(
             row,
-            trace_row,
-            trace_ts_ms,
-            trace_input_length,
-            ok,
-            u32s,
-            f64s,
-        });
+            RequestRow {
+                trace_row,
+                trace_ts_ms,
+                trace_input_length,
+                ok,
+                u32s,
+                f64s,
+            },
+        );
     }
-    Ok(Rows {
-        has_trace_row: trace_row_i.is_some(),
-        rows,
-    })
+    Ok(rows)
 }
 
 pub fn compare(
@@ -188,51 +179,50 @@ pub fn compare(
     candidate: &Rows,
     repeat: Option<&Rows>,
 ) -> Result<Report, String> {
-    let mut main = compare_pair(reference, candidate, "candidate")?;
+    let (mut main, matched_keys) = compare_pair(reference, candidate, "candidate", true)?;
     if let Some(rep) = repeat {
-        let noise = compare_pair(reference, rep, "reference-repeat")?;
-        for (m, n) in main.measures.iter_mut().zip(&noise.measures) {
-            m.noise = n.value.map(f64::abs);
+        let matched_ref: Rows = matched_keys
+            .into_iter()
+            .filter_map(|k| Some((k, reference.get(&k)?.clone())))
+            .collect();
+        let (noise, _) = compare_pair(&matched_ref, rep, "reference-repeat", false)?;
+        if noise.counts.joined_rows == matched_ref.len() {
+            for (m, n) in main.measures.iter_mut().zip(&noise.measures) {
+                m.noise = n.value.map(f64::abs);
+            }
         }
         main.repeat_counts = Some(noise.counts);
     }
     Ok(main)
 }
 
-fn compare_pair(reference: &Rows, candidate: &Rows, other: &str) -> Result<Report, String> {
-    let (rl, cl) = (reference.rows.len(), candidate.rows.len());
-    let join_key = if reference.has_trace_row && candidate.has_trace_row {
-        "trace_row"
-    } else {
-        "row"
-    };
-    let key_of = |r: &RequestRow| {
-        if join_key == "trace_row" {
-            r.trace_row.unwrap_or(r.row)
-        } else {
-            r.row
-        }
-    };
-    let cand_map: HashMap<usize, &RequestRow> =
-        candidate.rows.iter().map(|r| (key_of(r), r)).collect();
-    let mut joined: Vec<_> = reference
-        .rows
+fn compare_pair(
+    reference: &Rows,
+    candidate: &Rows,
+    other: &str,
+    require_non_empty: bool,
+) -> Result<(Report, Vec<usize>), String> {
+    let (rl, cl) = (reference.len(), candidate.len());
+    let joined: Vec<_> = reference
         .iter()
-        .filter_map(|r| {
-            let k = key_of(r);
-            Some((k, r, *cand_map.get(&k)?))
-        })
+        .filter_map(|(&k, r)| Some((k, r, candidate.get(&k)?)))
         .collect();
-    joined.sort_by_key(|&(k, _, _)| k);
-    if joined.is_empty() {
+    if require_non_empty && joined.is_empty() {
         return Err(format!(
-            "no joined rows between reference ({rl}) and {other} ({cl}) on {join_key}; check that both folders replayed overlapping rows of the same trace"
+            "no joined rows between reference ({rl}) and {other} ({cl}); check that both folders contain requests.csv rows"
         ));
     }
     let (mut st_pairs, mut st_diff, mut st_miss, mut prompt_mismatch) = (0, 0, 0, 0);
     let (mut u_miss, mut f_miss, mut zero_ref) = ([0usize; 3], [0usize; 3], [0usize; 3]);
     let mut both_ok = Vec::new();
     for &(row, r, c) in &joined {
+        if let (Some(a), Some(b)) = (r.trace_row, c.trace_row) {
+            if a != b {
+                return Err(format!(
+                    "row {row}: trace_row {a} vs {b} (reference vs {other}); inputs replayed different trace windows (same --skip?)"
+                ));
+            }
+        }
         if let (Some(a), Some(b)) = (r.trace_ts_ms, c.trace_ts_ms) {
             if a != b {
                 return Err(format!(
@@ -287,7 +277,6 @@ fn compare_pair(reference: &Rows, candidate: &Rows, other: &str) -> Result<Repor
         })
         .collect();
     let counts = RowCounts {
-        join_key,
         reference_rows: rl,
         candidate_rows: cl,
         joined_rows: joined.len(),
@@ -296,11 +285,15 @@ fn compare_pair(reference: &Rows, candidate: &Rows, other: &str) -> Result<Repor
         missing_cells,
         zero_ref_timing,
     };
-    Ok(Report {
-        counts,
-        repeat_counts: None,
-        measures,
-    })
+    let keys = joined.iter().map(|&(k, _, _)| k).collect();
+    Ok((
+        Report {
+            counts,
+            repeat_counts: None,
+            measures,
+        },
+        keys,
+    ))
 }
 
 fn eval(kind: Kind, both_ok: &[(&RequestRow, &RequestRow)], status: Option<f64>) -> Option<f64> {
@@ -515,7 +508,6 @@ mod tests {
             "w3.csv",
         )
         .expect("w3");
-        assert_eq!(rep.counts.join_key, "row");
         assert!(compare(&w1, &w1, Some(&w1)).is_ok());
         assert!(compare(&w1, &w2, None)
             .expect_err("ts")
@@ -527,7 +519,7 @@ mod tests {
             .expect_err("repeat")
             .contains("(reference vs reference-repeat)"));
 
-        // Identical timestamp and input length at different `--skip` offsets stay distinct via `trace_row`.
+        // Different `--skip` offsets are rejected via `trace_row` even with colliding timestamp/length or overlap.
         let trh = format!("trace_ts_ms,trace_input_length,{H},trace_row");
         let off_a = parse_requests_csv(
             &format!("{trh}\n61285,3584,0,ok,100,10,0,10.0,50.0,2.0,1724\n"),
@@ -540,10 +532,10 @@ mod tests {
         )
         .expect("b");
         assert!(compare(&off_a, &off_b, None)
-            .expect_err("disjoint trace_row")
-            .contains("on trace_row"));
+            .expect_err("offset mismatch")
+            .contains("row 0: trace_row 1724 vs 1725"));
 
-        // Overlapping offset windows join on `trace_row`, and mixed old/new files fall back to `row`.
+        // Overlapping offset windows also fail because shared rows ran after different traffic.
         let ov_a = parse_requests_csv(
             &format!(
                 "{trh}\n60000,512,0,ok,100,10,0,10.0,50.0,2.0,1723\n\
@@ -560,18 +552,47 @@ mod tests {
             "ovb.csv",
         )
         .expect("ovb");
-        let ov = compare(&ov_a, &ov_b, None).expect("overlap");
-        assert_eq!(
-            (ov.counts.join_key, ov.counts.joined_rows),
-            ("trace_row", 1)
-        );
-        approx(val(&ov, "ttft_p50_rel_err"), 100.0);
+        assert!(compare(&ov_a, &ov_b, None)
+            .expect_err("overlap offset")
+            .contains("row 0: trace_row 1723 vs 1724"));
 
-        let mixed = compare(&off_a, &parse("0,ok,100,10,0,10.0,50.0,2.0\n"), None).expect("mixed");
-        assert_eq!(
-            (mixed.counts.join_key, mixed.counts.joined_rows),
-            ("row", 1)
+        // Same `--skip` with shorter `--limit` joins cleanly; repeat noise uses only the matched rows, or `na` if incomplete.
+        let short_cand = parse_requests_csv(
+            &format!("{trh}\n61285,3584,1,ok,100,10,0,40.0,200.0,8.0,1724\n"),
+            "short.csv",
+        )
+        .expect("short");
+        let noisy_unmatched_rep = parse_requests_csv(
+            &format!(
+                "{trh}\n60000,512,0,ok,100,10,0,50.0,50.0,2.0,1723\n\
+                 61285,3584,1,ok,100,10,0,20.0,100.0,4.0,1724\n"
+            ),
+            "rep.csv",
+        )
+        .expect("rep");
+        let scoped = compare(&ov_a, &short_cand, Some(&noisy_unmatched_rep)).expect("scoped");
+        approx(val(&scoped, "ttft_mape"), 100.0);
+        approx(
+            scoped
+                .measures
+                .iter()
+                .find(|m| m.metric == "ttft_mape")
+                .and_then(|m| m.noise),
+            0.0,
         );
+
+        let partial_rep = parse_requests_csv(
+            &format!("{trh}\n60000,512,0,ok,100,10,0,10.0,50.0,2.0,1723\n"),
+            "prep.csv",
+        )
+        .expect("prep");
+        let uncovered = compare(&ov_a, &ov_a, Some(&partial_rep)).expect("uncovered");
+        assert_eq!(uncovered.measures[0].noise, None);
+        assert_eq!(uncovered.repeat_counts.expect("rc").joined_rows, 1);
+
+        // One side with `trace_row` and an older side without it still joins on `row`.
+        let mixed = compare(&off_a, &parse("0,ok,100,10,0,10.0,50.0,2.0\n"), None).expect("mixed");
+        assert_eq!(mixed.counts.joined_rows, 1);
     }
 
     #[test]

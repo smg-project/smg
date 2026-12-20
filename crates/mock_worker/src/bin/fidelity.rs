@@ -38,8 +38,8 @@ fn load(dir: &Path) -> Result<Rows, String> {
 
 fn log_counts(label: &str, n: &RowCounts) {
     eprintln!(
-        "{label} rows (join={}): reference={} {label}={} joined={} both_ok={} dropped(ref_only={} other_only={} failed_either={})",
-        n.join_key, n.reference_rows, n.candidate_rows, n.joined_rows, n.both_ok_rows,
+        "{label} rows: reference={} {label}={} joined={} both_ok={} dropped(ref_only={} other_only={} failed_either={})",
+        n.reference_rows, n.candidate_rows, n.joined_rows, n.both_ok_rows,
         n.reference_rows - n.joined_rows, n.candidate_rows - n.joined_rows, n.joined_rows - n.both_ok_rows
     );
     let fmt_pairs = |xs: &[(&str, usize)]| {
@@ -81,6 +81,12 @@ fn run(args: &Args) -> Result<ExitCode, String> {
     log_counts("candidate", &report.counts);
     if let Some(rc) = &report.repeat_counts {
         log_counts("reference-repeat", rc);
+        if rc.joined_rows < rc.reference_rows {
+            eprintln!(
+                "warning (reference-repeat): covered only {} of {} candidate-matched rows; noise reported as na",
+                rc.joined_rows, rc.reference_rows
+            );
+        }
     }
     for m in &report.measures {
         println!("{}", fidelity::format_result_line(m));
