@@ -31,7 +31,7 @@ fn request_metrics() -> Arc<RequestMetrics> {
 
 struct Scripted {
     inner: Option<Script>,
-    parked: Option<&'static str>,
+    parked: Option<Result<&'static str, Status>>,
     metrics: ChoiceMetrics,
 }
 
@@ -46,7 +46,14 @@ impl Scripted {
 
     fn parked(items: &[&'static str], terminal: &'static str) -> Self {
         Self {
-            parked: Some(terminal),
+            parked: Some(Ok(terminal)),
+            ..Self::open(items)
+        }
+    }
+
+    fn parked_err(items: &[&'static str], status: Status) -> Self {
+        Self {
+            parked: Some(Err(status)),
             ..Self::open(items)
         }
     }
@@ -81,7 +88,7 @@ impl Stream for Script {
 impl HeldTerminal for Scripted {
     type Response = &'static str;
 
-    fn finished(&mut self) -> Option<&'static str> {
+    fn finished(&mut self) -> Option<Result<&'static str, Status>> {
         let terminal = self.parked.take()?;
         self.inner = None;
         Some(terminal)
@@ -93,9 +100,9 @@ impl HeldTerminal for Scripted {
 }
 
 impl Choice for Scripted {
-    fn abort(&mut self) -> Option<&'static str> {
+    fn abort(&mut self) -> Option<Result<&'static str, Status>> {
         self.inner.take()?;
-        Some(self.parked.take().unwrap_or("abort"))
+        Some(self.parked.take().unwrap_or(Ok("abort")))
     }
 }
 
@@ -266,6 +273,38 @@ async fn a_shutdown_with_nothing_open_ends_the_stream_without_a_status() {
 }
 
 #[tokio::test]
+async fn abort_and_shutdown_yield_valid_terminals_before_a_terminal_error() {
+    let (registry, mut stream) = request(vec![
+        Scripted::parked_err(&[], Status::internal("bad handle")),
+        Scripted::parked(&[], "length"),
+    ]);
+    assert_eq!(registry.abort(&["r1".to_string()]).unwrap(), 1);
+    assert_eq!(stream.next().await.unwrap().unwrap(), "length");
+    let status = stream
+        .next()
+        .await
+        .unwrap()
+        .expect_err("terminal error ends the stream");
+    assert_eq!(status.code(), Code::Internal);
+    assert_eq!(status.message(), "bad handle");
+    assert!(stream.next().await.is_none());
+
+    let (registry, mut stream) = request(vec![
+        Scripted::parked_err(&[], Status::internal("bad handle")),
+        Scripted::open(&[]),
+    ]);
+    registry.cancel_all().unwrap();
+    let status = stream
+        .next()
+        .await
+        .unwrap()
+        .expect_err("held terminal error takes precedence over shutdown cut");
+    assert_eq!(status.code(), Code::Internal);
+    assert_eq!(status.message(), "bad handle");
+    assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
 async fn what_the_stream_holds_lives_as_long_as_it_does() {
     struct Held(Arc<AtomicBool>);
     impl Drop for Held {
@@ -295,7 +334,7 @@ mod shutdown {
     }
 
     struct Inner {
-        parked: Option<&'static str>,
+        parked: Option<Result<&'static str, Status>>,
     }
 
     impl Choice {
@@ -317,7 +356,16 @@ mod shutdown {
             Self {
                 pending: None,
                 inner: Some(Inner {
-                    parked: Some(terminal),
+                    parked: Some(Ok(terminal)),
+                }),
+            }
+        }
+
+        fn parked_err(status: Status) -> Self {
+            Self {
+                pending: None,
+                inner: Some(Inner {
+                    parked: Some(Err(status)),
                 }),
             }
         }
@@ -342,10 +390,10 @@ mod shutdown {
     impl HeldTerminal for Choice {
         type Response = &'static str;
 
-        fn finished(&mut self) -> Option<&'static str> {
+        fn finished(&mut self) -> Option<Result<&'static str, Status>> {
             if let Some(terminal) = self.pending.take() {
                 self.inner = None;
-                return Some(terminal);
+                return Some(Ok(terminal));
             }
             let parked = self.inner.as_mut()?.parked.take()?;
             self.inner = None;
@@ -368,8 +416,9 @@ mod shutdown {
     #[test]
     fn a_held_terminal_goes_out_and_an_open_choice_is_cut() {
         let mut all = choices(vec![Choice::queued("length"), Choice::open()]);
-        let (finished, cut) = settle_shutdown(&mut all);
+        let (finished, error, cut) = settle_shutdown(&mut all);
         assert_eq!(finished, ["length"]);
+        assert!(error.is_none());
         assert!(cut, "the choice still open is what the shutdown cuts");
         assert_eq!(all.iter().count(), 0, "the choices are dropped afterwards");
     }
@@ -377,11 +426,12 @@ mod shutdown {
     #[test]
     fn a_request_whose_every_choice_had_finished_is_not_cut() {
         let mut all = choices(vec![Choice::queued("stop"), Choice::parked("length")]);
-        let (finished, cut) = settle_shutdown(&mut all);
+        let (finished, error, cut) = settle_shutdown(&mut all);
         // `SelectAll` has no order of its own; both completions are there.
         let mut finished: Vec<_> = finished.into_iter().collect();
         finished.sort_unstable();
         assert_eq!(finished, ["length", "stop"]);
+        assert!(error.is_none());
         assert!(
             !cut,
             "nothing was open: the stream ends with its completions, no status"
@@ -391,8 +441,9 @@ mod shutdown {
     #[test]
     fn an_ended_choice_neither_yields_nor_cuts() {
         let mut all = choices(vec![Choice::done()]);
-        let (finished, cut) = settle_shutdown(&mut all);
+        let (finished, error, cut) = settle_shutdown(&mut all);
         assert!(finished.is_empty());
+        assert!(error.is_none());
         assert!(!cut);
     }
 
@@ -404,8 +455,18 @@ mod shutdown {
     #[test]
     fn a_choice_whose_completion_already_went_out_is_not_cut() {
         let mut mixed = choices(vec![Choice::done(), Choice::open()]);
-        let (finished, cut) = settle_shutdown(&mut mixed);
+        let (finished, error, cut) = settle_shutdown(&mut mixed);
         assert!(finished.is_empty());
+        assert!(error.is_none());
         assert!(cut, "the choice still generating is the one cut");
+    }
+
+    #[test]
+    fn a_failing_held_terminal_surfaces_its_error_and_closes_its_choice() {
+        let mut all = choices(vec![Choice::parked_err(Status::internal("missing handle"))]);
+        let (finished, error, cut) = settle_shutdown(&mut all);
+        assert!(finished.is_empty());
+        assert_eq!(error.expect("terminal error").code(), Code::Internal);
+        assert!(!cut);
     }
 }
