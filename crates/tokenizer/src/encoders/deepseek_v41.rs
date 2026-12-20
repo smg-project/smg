@@ -2024,18 +2024,40 @@ mod tests {
             );
         }
 
-        let rewrite_then_reasoning_placeholder = [
-            json!({ "role": "user", "content": [{ "type": "text", "text": "q" }] }),
+        let leading_array = json!({ "role": "user", "content": [{ "type": "text", "text": "q" }] });
+        for (i, after_rewrite) in [
             json!({ "role": "assistant", "content": "ok", "reasoning_content": IMAGE_PLACEHOLDER }),
+            json!({ "role": "user", "content": IMAGE_PLACEHOLDER }),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let msgs = [leading_array.clone(), after_rewrite];
+            assert!(
+                image_messages_need_rewrite(&msgs).unwrap(),
+                "after_rewrite case {i}"
+            );
+            let err = encode_messages(&msgs, ThinkingMode::Chat, &params(None)).unwrap_err();
+            assert!(
+                matches!(err, DsEncodingError::PlaceholderInText),
+                "after_rewrite case {i}: {err}"
+            );
+        }
+        let rewrite_then_no_source = [
+            leading_array,
+            json!({ "role": "user", "content": "ok", "content_blocks": [{ "type": "image" }] }),
         ];
-        assert!(image_messages_need_rewrite(&rewrite_then_reasoning_placeholder).unwrap());
-        let err = encode_messages(
-            &rewrite_then_reasoning_placeholder,
-            ThinkingMode::Chat,
-            &params(None),
-        )
-        .unwrap_err();
-        assert!(matches!(err, DsEncodingError::PlaceholderInText), "{err}");
+        assert!(image_messages_need_rewrite(&rewrite_then_no_source).unwrap());
+        let err = encode_messages(&rewrite_then_no_source, ThinkingMode::Chat, &params(None))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DsEncodingError::InvalidMessage { ref role, ref msg }
+                    if role == "user" && msg == "Image block does not contain a valid source"
+            ),
+            "{err}"
+        );
     }
 
     /// The image step edits the conversation it consumes in place: a message
