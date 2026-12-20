@@ -87,9 +87,8 @@
 //! batches may follow the first (empty) answer, a subscription from zero
 //! that finds the relay still holding nothing asks the replay once more.
 //! What the replay no longer reaches back to is counted as unknown before
-//! the record's start (`unknown_before_start`), and every unrecovered loss
-//! adds to `unknown_before` (clearing pre-gap live state past `GAP_CLEAR_THRESHOLD`)
-//! until a later `AllBlocksCleared` or restart resets it to zero.
+//! the record's start (`unknown_before_start`); any unrecovered loss adds to
+//! `unknown_before` (clearing live state past `GAP_CLEAR_THRESHOLD`) until clear or restart.
 //!
 //! A publisher restart is read the same way on every wire, from three signs
 //! (vLLM and SGLang count from 0 per process; SGLang's first batch after a

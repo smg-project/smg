@@ -786,8 +786,7 @@ pub struct SnapshotChunks {
     /// Per rank, one unit per physical copy in emission order: parents
     /// before children, store order otherwise, copies adjacent.
     ranks: Vec<(Option<i32>, Vec<Arc<LiveBlock>>)>,
-    /// The units of each chunk, `(rank index, start, end)`, in order; empty
-    /// for an empty state, whose one chunk is the clear.
+    /// Block-bearing chunks `(rank index, start, end)`; trailing `stamps` hold blockless chunks.
     cuts: Vec<(usize, usize, usize)>,
     /// Each chunk's rank, sequence stamp and `unknown_before`, in chunk order.
     stamps: Vec<(Option<i32>, u64, u64)>,
@@ -801,9 +800,8 @@ impl SnapshotChunks {
     /// Order `snapshot` and size its chunks so that each rank's can be
     /// stamped `through - chunks + 1 ..= through` of that rank's cut in
     /// `cuts` (a rank without one is cut at 0); `timestamp` is what the
-    /// chunks carry (the gateway reads it as the publish time). An empty
-    /// state is one chunk, the clear, stamped with the first cut and carrying
-    /// its rank (the stamp moves that rank's cursor at the gateway).
+    /// chunks carry (the gateway reads it as the publish time). Chunk 0 carries
+    /// the clear; blockless ranks in `cuts` get chunks, or one rankless clear at 0 if both empty.
     pub fn new(snapshot: Snapshot, cuts: &BTreeMap<Option<i32>, RankCut>, timestamp: f64) -> Self {
         let blocks = snapshot.blocks;
         let mut ranks: Vec<(Option<i32>, Vec<Arc<LiveBlock>>)> = snapshot
@@ -868,16 +866,16 @@ impl SnapshotChunks {
             })
             .collect();
         for (&rank, &cut) in cuts {
-            if cut.unknown_before > 0 && !ranks.iter().any(|(present, _)| *present == rank) {
+            if !ranks
+                .iter()
+                .enumerate()
+                .any(|(index, (present, _))| *present == rank && per_rank[index] > 0)
+            {
                 stamps.push((rank, cut.through, cut.unknown_before));
             }
         }
         if stamps.is_empty() {
-            let (rank, first) = match cuts.iter().next() {
-                Some((rank, cut)) => (*rank, *cut),
-                None => (None, RankCut::default()),
-            };
-            stamps.push((rank, first.through, first.unknown_before));
+            stamps.push((None, 0, 0));
         }
         let count = u32::try_from(stamps.len()).unwrap_or(u32::MAX);
         Self {

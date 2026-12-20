@@ -961,7 +961,7 @@ fn two_stepped_snapshots_in_flight_are_each_the_state_at_their_own_cut() {
 }
 
 #[test]
-fn a_populated_snapshot_still_emits_a_chunk_for_an_empty_degraded_rank() {
+fn a_populated_snapshot_emits_chunks_for_all_empty_cut_ranks() {
     let mut state = LiveState::new();
     state.apply(&batch(
         11,
@@ -993,7 +993,7 @@ fn a_populated_snapshot_still_emits_a_chunk_for_an_empty_degraded_rank() {
     ]);
     let chunks: Vec<common::KvEventBatch> =
         SnapshotChunks::new(state.snapshot(), &cuts, 2.0).collect();
-    assert_eq!(chunks.len(), 2);
+    assert_eq!(chunks.len(), 3);
     assert_eq!(
         (
             chunks[0].dp_rank,
@@ -1005,7 +1005,7 @@ fn a_populated_snapshot_still_emits_a_chunk_for_an_empty_degraded_rank() {
             11,
             Some(common::KvSnapshotChunk {
                 index: 0,
-                count: 2,
+                count: 3,
                 blocks: 1,
                 unknown_before: 0,
             }),
@@ -1024,9 +1024,28 @@ fn a_populated_snapshot_still_emits_a_chunk_for_an_empty_degraded_rank() {
             0,
             Some(common::KvSnapshotChunk {
                 index: 1,
-                count: 2,
+                count: 3,
                 blocks: 1,
                 unknown_before: 1_025,
+            }),
+        )
+    );
+    assert_eq!(
+        (
+            chunks[2].dp_rank,
+            chunks[2].sequence_number,
+            chunks[2].events.len(),
+            chunks[2].snapshot
+        ),
+        (
+            Some(2),
+            5,
+            0,
+            Some(common::KvSnapshotChunk {
+                index: 2,
+                count: 3,
+                blocks: 1,
+                unknown_before: 0,
             }),
         )
     );
@@ -1034,4 +1053,92 @@ fn a_populated_snapshot_still_emits_a_chunk_for_an_empty_degraded_rank() {
         SnapshotChunks::at(state.snapshot(), 11, 2.0, 5).collect();
     assert_eq!(at_chunks.len(), 1);
     assert_eq!(at_chunks[0].dp_rank, Some(0));
+}
+
+#[test]
+fn an_empty_multi_rank_snapshot_emits_chunks_for_whole_and_partial_ranks() {
+    let cuts = BTreeMap::from([
+        (
+            Some(0),
+            RankCut {
+                through: 10,
+                unknown_before: 0,
+            },
+        ),
+        (
+            Some(1),
+            RankCut {
+                through: 1_036,
+                unknown_before: 1_025,
+            },
+        ),
+    ]);
+    let chunks: Vec<common::KvEventBatch> =
+        SnapshotChunks::new(LiveState::new().snapshot(), &cuts, 2.0).collect();
+    assert_eq!(chunks.len(), 2);
+    assert_eq!(
+        (
+            chunks[0].dp_rank,
+            chunks[0].sequence_number,
+            chunks[0].events.len(),
+            chunks[0].snapshot,
+        ),
+        (
+            Some(0),
+            10,
+            1,
+            Some(common::KvSnapshotChunk {
+                index: 0,
+                count: 2,
+                blocks: 0,
+                unknown_before: 0,
+            }),
+        )
+    );
+    assert!(matches!(
+        chunks[0].events[0].data,
+        Some(kv_cache_event::Data::Cleared(_))
+    ));
+    assert_eq!(
+        (
+            chunks[1].dp_rank,
+            chunks[1].sequence_number,
+            chunks[1].events.len(),
+            chunks[1].snapshot,
+        ),
+        (
+            Some(1),
+            1_036,
+            0,
+            Some(common::KvSnapshotChunk {
+                index: 1,
+                count: 2,
+                blocks: 0,
+                unknown_before: 1_025,
+            }),
+        )
+    );
+
+    let fallback: Vec<common::KvEventBatch> =
+        SnapshotChunks::new(LiveState::new().snapshot(), &BTreeMap::new(), 2.0).collect();
+    assert_eq!(fallback.len(), 1);
+    assert_eq!(
+        (
+            fallback[0].dp_rank,
+            fallback[0].sequence_number,
+            fallback[0].events.len(),
+            fallback[0].snapshot,
+        ),
+        (
+            None,
+            0,
+            1,
+            Some(common::KvSnapshotChunk {
+                index: 0,
+                count: 1,
+                blocks: 0,
+                unknown_before: 0,
+            }),
+        )
+    );
 }

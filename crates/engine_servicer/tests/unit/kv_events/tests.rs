@@ -5365,9 +5365,10 @@ async fn a_start_replay_with_an_interior_hole_marks_later_snapshots_partial() {
 }
 
 /// On a single-rank relay with default history capacity, an unrecovered gap
-/// above `GAP_CLEAR_THRESHOLD` clears pre-gap blocks from the fresh degraded
-/// snapshot (even when a pre-gap snapshot is held), while a loss at the
-/// threshold keeps live blocks and marks them partial.
+/// above the gateway's 1,024-batch boundary clears pre-gap blocks from the
+/// fresh degraded snapshot (even when a pre-gap snapshot is held), while a
+/// 1,025-batch original gap whose replay recovers 1 batch (leaving 1,024 lost)
+/// keeps live blocks and marks them partial.
 #[tokio::test]
 async fn a_large_lost_gap_clears_pre_gap_blocks_in_fresh_snapshot_while_keeping_threshold_losses() {
     let empty =
@@ -5402,60 +5403,59 @@ async fn a_large_lost_gap_clears_pre_gap_blocks_in_fresh_snapshot_while_keeping_
     );
     assert_eq!(stored_hashes(&held_chunk), vec![(None, vec![42])]);
 
-    // Sequences 11..=1035 (GAP_CLEAR_THRESHOLD + 1 = 1,025 batches) are lost;
-    // empty batch 1036 arrives. History still reaches back to 10, yet the new
-    // joiner gets a fresh degraded snapshot without pre-gap block 42.
-    let after_large = 10 + GAP_CLEAR_THRESHOLD + 2;
-    lab.publish(after_large, &empty(after_large as f64)).await;
+    // Jump 10 -> 1036 without replay: 11..=1035 (1,025 lost > 1,024) clears block 42.
+    lab.publish(1_036, &empty(1_036.0)).await;
     lab.answer_replay(11, &[]).await;
     wait_relayed(&lab.relay, 10).await;
 
     let mut fresh = lab.subscribe(0).expect("fresh degraded snapshot");
     assert_eq!(lab.relay.counts().snapshots_built, 2);
     let chunk = read(&mut fresh).await;
-    assert_eq!(chunk.sequence_number, after_large);
+    assert_eq!(chunk.sequence_number, 1_036);
     assert_eq!(
         chunk
             .snapshot
             .as_ref()
             .map(|c| (c.blocks, c.unknown_before)),
-        Some((0, GAP_CLEAR_THRESHOLD + 1)),
-        "pre-gap block 42 must be cleared after a lost gap above GAP_CLEAR_THRESHOLD"
+        Some((0, 1_025)),
+        "pre-gap block 42 must be cleared after 1,025 lost batches (> 1,024)"
     );
     assert!(stored_hashes(&chunk).is_empty());
     drop(fresh);
     drop(held);
 
-    // A block stored after the large gap survives into later snapshots.
-    let store_seq = after_large + 1;
-    lab.publish(store_seq, &store_payload(store_seq as f64, &[99], None))
+    // Store block 99 at seq 1037, then jump 1037 -> 2063 (1,025-batch original gap
+    // 1038..=2062) with replay returning only seq 2062: 1038..=2061 loses 1,024 -> kept.
+    lab.publish(1_037, &store_payload(1_037.0, &[99], None))
         .await;
     wait_relayed(&lab.relay, 11).await;
 
-    // A second loss of exactly GAP_CLEAR_THRESHOLD (1,024) batches keeps block 99.
-    let after_threshold = store_seq + GAP_CLEAR_THRESHOLD + 1;
-    lab.publish(after_threshold, &empty(after_threshold as f64))
-        .await;
-    lab.answer_replay(store_seq + 1, &[]).await;
-    wait_relayed(&lab.relay, 12).await;
+    lab.publish(2_063, &empty(2_063.0)).await;
+    lab.answer_replay(1_038, &[(2_062, empty(2_062.0))]).await;
+    wait_relayed(&lab.relay, 13).await;
+    let counts = lab.relay.counts();
+    assert_eq!(
+        (counts.gap_batches_recovered, counts.gap_batches_lost),
+        (1, 2 + 1_025 + 1_024)
+    );
 
     let mut kept = lab.subscribe(0).expect("snapshot after threshold loss");
     let chunk = read(&mut kept).await;
-    assert_eq!(chunk.sequence_number, after_threshold);
+    assert_eq!(chunk.sequence_number, 2_063);
     assert_eq!(
         chunk
             .snapshot
             .as_ref()
             .map(|c| (c.blocks, c.unknown_before)),
-        Some((1, 2 * GAP_CLEAR_THRESHOLD + 1)),
-        "losses at GAP_CLEAR_THRESHOLD keep existing live blocks while remaining partial"
+        Some((1, 2_049)),
+        "unrecovered loss of 1,024 batches keeps block 99 while adding 1,024 to unknown_before"
     );
     assert_eq!(stored_hashes(&chunk), vec![(None, vec![99])]);
 }
 
-/// On a multi-rank relay, a lost gap above `GAP_CLEAR_THRESHOLD` on rank 1
-/// clears only rank 1's pre-gap blocks while emitting an empty degraded chunk
-/// for rank 1 and leaving rank 0 whole with its live blocks intact.
+/// On a multi-rank relay, a lost gap above 1,024 batches on rank 1 clears only
+/// rank 1's pre-gap blocks while emitting an empty degraded chunk for rank 1
+/// and leaving rank 0 whole with its live blocks intact.
 #[tokio::test]
 async fn a_large_lost_gap_on_one_rank_clears_only_that_rank_and_emits_a_degraded_chunk() {
     let empty =
@@ -5479,12 +5479,10 @@ async fn a_large_lost_gap_on_one_rank_clears_only_that_rank_and_emits_a_degraded
     let held = lab.subscribe(0).expect("held multi-rank snapshot");
     assert_eq!(lab.relay.counts().snapshots_built, 1);
 
-    // Rank 0 advances contiguously; rank 1 loses GAP_CLEAR_THRESHOLD + 1 batches
-    // (no replay socket) and relays empty batch 1036.
-    let after_large = 10 + GAP_CLEAR_THRESHOLD + 2;
+    // Rank 0 advances contiguously; rank 1 loses 1,025 batches (no replay socket)
+    // and relays empty batch 1036.
     lab.publish(0, 11, &store_payload(11.0, &[110], None)).await;
-    lab.publish(1, after_large, &empty(after_large as f64))
-        .await;
+    lab.publish(1, 1_036, &empty(1_036.0)).await;
     wait_relayed(&lab.relay, 23).await;
 
     let mut fresh = lab.subscribe(0).expect("fresh multi-rank snapshot");
@@ -5509,7 +5507,7 @@ async fn a_large_lost_gap_on_one_rank_clears_only_that_rank_and_emits_a_degraded
         by_rank,
         BTreeMap::from([
             (Some(0), (11, 0, vec![(None, vec![100]), (None, vec![110])])),
-            (Some(1), (after_large, GAP_CLEAR_THRESHOLD + 1, Vec::new())),
+            (Some(1), (1_036, 1_025, Vec::new())),
         ])
     );
     drop(held);
