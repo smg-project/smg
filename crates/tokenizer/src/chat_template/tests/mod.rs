@@ -3044,6 +3044,122 @@ fn prepared_tools_tojson_cache_separates_marked_and_unmarked_templates() {
     }
 }
 
+#[test]
+fn prepared_tools_tojson_cache_separates_item_separator() {
+    let tools = vec![serde_json::json!({
+        "type": "function",
+        "function": {"name": "f", "description": "d"}
+    })];
+    let messages = [serde_json::json!({"role": "user", "content": "hi"})];
+    // Vary only `separators.item` (`,` vs `, `) while keeping `separators.key` (`: `) fixed.
+    let a = ChatTemplateState::new(Some(
+        "{{ tools[0].function | tojson(separators=[',', ': ']) }}".to_owned(),
+    ))
+    .unwrap();
+    let b = ChatTemplateState::new(Some(
+        "{{ tools[0].function | tojson(separators=[', ', ': ']) }}".to_owned(),
+    ))
+    .unwrap();
+    let raw_a = a
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(&tools),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let raw_b = b
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(&tools),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_ne!(raw_a, raw_b);
+    for rev in [false, true] {
+        let prep = PreparedTools::new(tools.clone());
+        let order: [(&ChatTemplateState, &str); 2] = if rev {
+            [(&b, &raw_b), (&a, &raw_a)]
+        } else {
+            [(&a, &raw_a), (&b, &raw_b)]
+        };
+        for (st, exp) in order {
+            let p = || ChatTemplateParams {
+                tools: Some(prep.tools()),
+                prepared_tools: Some(&prep),
+                ..Default::default()
+            };
+            for _ in 0..3 {
+                assert_eq!(st.apply(&messages, p()).unwrap(), *exp);
+            }
+            let s0 = TOJSON_STORE_CALLS.with(std::cell::Cell::get);
+            assert_eq!(st.apply(&messages, p()).unwrap(), *exp);
+            assert_eq!(TOJSON_STORE_CALLS.with(std::cell::Cell::get), s0);
+        }
+    }
+}
+
+#[test]
+fn prepared_tools_tojson_cache_separates_key_separator() {
+    let tools = vec![serde_json::json!({
+        "type": "function",
+        "function": {"name": "f", "description": "d"}
+    })];
+    let messages = [serde_json::json!({"role": "user", "content": "hi"})];
+    // Vary only `separators.key` (`:` vs `: `) while keeping `separators.item` (`, `) fixed.
+    let a = ChatTemplateState::new(Some(
+        "{{ tools[0].function | tojson(separators=[', ', ':']) }}".to_owned(),
+    ))
+    .unwrap();
+    let b = ChatTemplateState::new(Some(
+        "{{ tools[0].function | tojson(separators=[', ', ': ']) }}".to_owned(),
+    ))
+    .unwrap();
+    let raw_a = a
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(&tools),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let raw_b = b
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(&tools),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_ne!(raw_a, raw_b);
+    for rev in [false, true] {
+        let prep = PreparedTools::new(tools.clone());
+        let order: [(&ChatTemplateState, &str); 2] = if rev {
+            [(&b, &raw_b), (&a, &raw_a)]
+        } else {
+            [(&a, &raw_a), (&b, &raw_b)]
+        };
+        for (st, exp) in order {
+            let p = || ChatTemplateParams {
+                tools: Some(prep.tools()),
+                prepared_tools: Some(&prep),
+                ..Default::default()
+            };
+            for _ in 0..3 {
+                assert_eq!(st.apply(&messages, p()).unwrap(), *exp);
+            }
+            let s0 = TOJSON_STORE_CALLS.with(std::cell::Cell::get);
+            assert_eq!(st.apply(&messages, p()).unwrap(), *exp);
+            assert_eq!(TOJSON_STORE_CALLS.with(std::cell::Cell::get), s0);
+        }
+    }
+}
+
 /// Property check: `min_json_len` never exceeds exact compact JSON length
 /// (both UTF-8 and `ensure_ascii=true`) across 10,000 generated JSON values.
 #[test]
