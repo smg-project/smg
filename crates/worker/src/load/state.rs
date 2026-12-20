@@ -861,9 +861,9 @@ impl<G: Generation> LoadState<G> {
         self.tx.borrow().clone()
     }
 
-    /// Only the current Ready registration may change a URL's load; mirror scored changes to the
-    /// engine gauges once the watch lock is released. Returns the rank rows of exact push replays
-    /// it left unpublished.
+    /// Only the current Ready registration may change a URL's load, checked under the writer lock;
+    /// mirror scored changes to the engine gauges once the watch lock is released. Returns the
+    /// rank rows of exact push replays it left unpublished.
     pub(super) fn publish(&self, mut outcomes: Vec<(Arc<dyn Worker>, LoadOutcome)>) -> usize {
         if outcomes.is_empty() {
             return 0;
