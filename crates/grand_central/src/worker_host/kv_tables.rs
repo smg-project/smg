@@ -754,10 +754,11 @@ impl KvTables {
     /// once: what a controller's sweep holds its standing document's block
     /// size against.
     #[cfg(feature = "controller")]
-    pub(crate) fn block_sizes(&self) -> Vec<(String, u32)> {
+    pub(crate) fn block_sizes(&self) -> (u32, Vec<(String, u32)>) {
         let table = self.table.lock();
         let sizes = table.block_sizes.iter();
-        sizes.map(|(model, size)| (model.clone(), *size)).collect()
+        let sizes = sizes.map(|(model, size)| (model.clone(), *size)).collect();
+        (self.block_sizes_epoch.load(Ordering::Acquire), sizes)
     }
 
     /// Monotonic counter bumped whenever `block_sizes` is updated or cleared.
@@ -779,7 +780,8 @@ impl KvTables {
 
     /// Drop the size of record so a returning model can set it anew.
     pub(super) fn forget_block_size(&self, model: &str) {
-        if self.table.lock().block_sizes.remove(model).is_some() {
+        let mut table = self.table.lock();
+        if table.block_sizes.remove(model).is_some() {
             self.block_sizes_epoch.fetch_add(1, Ordering::Release);
         }
     }

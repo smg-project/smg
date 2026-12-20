@@ -1,10 +1,7 @@
-//! A `Welcome` lists each model's block size of record. A size that moves behind it is told at
-//! the sweep's next pass, the list whole, to a session whose `Hello` says `reads_counts`.
-
 use super::{counts::reading, *};
 use crate::worker_host::{tests::block_size_of_record, KvTables};
 
-/// A leading bed and its KV tables. Inside its first grace period a frame states a count of 0.
+/// Leading bed in its first grace period, where frames state gateway count 0.
 async fn leading() -> (Bed, Arc<KvTables>) {
     let mut bed = bed(PATIENT).await;
     bed.leads(1);
@@ -33,7 +30,6 @@ fn sizes_told(seq: u64, models: &[(&str, u32)]) -> proto::ControllerFrame {
     }
 }
 
-/// The `Welcome` of a session whose `Hello` says `reads_counts`.
 async fn welcomed_reading(session: &mut Opened, name: &str) -> proto::Welcome {
     session.send(reading(name)).await;
     match session.frame().await.frame {
@@ -54,9 +50,6 @@ async fn a_welcome_lists_each_models_block_size_of_record() {
     assert_eq!(welcome.hashing, listed(&sorted));
 }
 
-/// A size learned, one corrected and one dropped are each told at the next pass, the list whole,
-/// an empty one too. A pass that finds no size moved tells nothing, and neither does one behind
-/// a `Welcome` that stated the move. A session that does not say `reads_counts` is told none.
 #[tokio::test]
 async fn a_block_size_that_moves_behind_a_welcome_is_told_at_the_sweeps_next_pass() {
     let (mut bed, tables) = leading().await;
@@ -70,7 +63,6 @@ async fn a_block_size_that_moves_behind_a_welcome_is_told_at_the_sweeps_next_pas
 
     block_size_of_record(&tables, "model-b", Some(64));
     block_size_of_record(&tables, "model-a", Some(256));
-    // Welcomed behind the move and ahead of the pass that finds it: its welcome states the sizes.
     let mut late = open_as(bed.addr, "gateway-c").await;
     let welcome = welcomed_reading(&mut late, "gateway-c").await;
     pass();
@@ -78,8 +70,7 @@ async fn a_block_size_that_moves_behind_a_welcome_is_told_at_the_sweeps_next_pas
     assert_eq!(session.frame().await, sizes_told(2, &learned));
     assert_eq!(welcome.hashing, listed(&learned));
 
-    // No frame for the pass that found no size moved: the next frames bear the next numbers,
-    // the late session's too, which the first pass told nothing.
+    // Unchanged pass sends nothing, so sequence numbers stay consecutive.
     pass();
     block_size_of_record(&tables, "model-a", None);
     block_size_of_record(&tables, "model-a", Some(16));
@@ -98,7 +89,6 @@ async fn a_block_size_that_moves_behind_a_welcome_is_told_at_the_sweeps_next_pas
     assert_eq!(unread.frame().await, not_leader(2, 1, ""));
 }
 
-/// The end of a model's last events subscription drops its size: with none of record, none moved.
 #[tokio::test]
 async fn a_model_that_leaves_with_no_block_size_of_record_tells_no_gateway() {
     let (mut bed, tables) = leading().await;
@@ -132,12 +122,9 @@ async fn a_pass_under_a_later_term_ends_the_session_and_tells_it_no_size() {
     assert_eq!(session.status().await, (Code::Aborted, ended.to_owned()));
 }
 
-/// The test's reader takes 4 MiB a message at the most, as a gateway does. Each list is cut
-/// where one more model would pass that, and a warning counts the models left out.
 #[tokio::test]
 async fn a_welcome_and_a_push_bound_hashing_within_the_session_frame_limit() {
     const LIMIT: usize = 4 * 1024 * 1024;
-    // More than a frame's envelope and one model of the list take.
     const ROOM: usize = 512;
     let logs = CapturedLogs::start();
     let (bed, tables) = leading().await;
@@ -147,7 +134,7 @@ async fn a_welcome_and_a_push_bound_hashing_within_the_session_frame_limit() {
         block_size_of_record(&tables, &format!("m-{model:06}-{pad}"), Some(256));
     }
     let left_out = |total: usize, told: usize| {
-        let line = format!("gateway=gateway-a told={told} left_out={}", total - told);
+        let line = format!("told={told} left_out={}", total - told);
         logs.text().matches(&line).count()
     };
 
@@ -163,15 +150,60 @@ async fn a_welcome_and_a_push_bound_hashing_within_the_session_frame_limit() {
     assert!(size <= LIMIT && size > LIMIT - ROOM, "{size}");
     assert_eq!(left_out(total, told), 1);
 
+    let mut second = open_as(bed.addr, "gateway-b").await;
+    welcomed_reading(&mut second, "gateway-b").await;
+
     block_size_of_record(&tables, "m-000000", Some(16));
     bed.shared.gateways.sweep(Instant::now());
     let push = session.frame().await;
+    let second_push = second.frame().await;
     let Some(controller_frame::Frame::Hashing(pushed)) = &push.frame else {
         panic!("a size that moved is told: {push:?}");
     };
+    assert_eq!(second_push.frame, push.frame);
     assert_eq!(pushed.models[..1], listed(&[("m-000000", 16)]));
     let told = pushed.models.len();
     let size = push.encoded_len();
     assert!(size <= LIMIT && size > LIMIT - ROOM, "{size}");
     assert_eq!(left_out(total + 1, told), 1);
+}
+
+#[tokio::test]
+async fn a_complete_list_near_the_frame_limit_is_not_cut() {
+    const LIMIT: usize = 4 * 1024 * 1024;
+    let logs = CapturedLogs::start();
+    let (bed, tables) = leading().await;
+    let mut session = open(bed.addr).await;
+    welcomed_reading(&mut session, GATEWAY).await;
+
+    let total = 16_777;
+    let pad = "a".repeat(230);
+    for model in 0..total {
+        block_size_of_record(&tables, &format!("m-{model:06}-{pad}"), Some(256));
+    }
+    bed.shared.gateways.sweep(Instant::now());
+    let push = session.frame().await;
+    let Some(controller_frame::Frame::Hashing(pushed)) = &push.frame else {
+        panic!("a size that moved is told: {push:?}");
+    };
+    assert_eq!(pushed.models.len(), total);
+    assert_eq!(push.encoded_len(), 4_194_261);
+    assert!(push.encoded_len() <= LIMIT);
+    assert_eq!(logs.text().matches("left_out=").count(), 0);
+
+    // Swap the last 239-byte entry for a 190-byte one so the Welcome frame sits between
+    // 4 MiB - 64 and 4 MiB.
+    block_size_of_record(&tables, &format!("m-{:06}-{pad}", total - 1), None);
+    let shorter = format!("m-{:06}-{}", total - 1, "a".repeat(181));
+    block_size_of_record(&tables, &shorter, Some(256));
+    let mut second = open_as(bed.addr, "gateway-b").await;
+    second.send(reading("gateway-b")).await;
+    let welcome = second.frame().await;
+    let Some(controller_frame::Frame::Welcome(welcomed)) = &welcome.frame else {
+        panic!("a Welcome answers a Hello: {welcome:?}");
+    };
+    assert_eq!(welcomed.hashing.len(), total);
+    let size = welcome.encoded_len();
+    assert!(size <= LIMIT && size > LIMIT - 64, "{size}");
+    assert_eq!(logs.text().matches("left_out=").count(), 0);
 }

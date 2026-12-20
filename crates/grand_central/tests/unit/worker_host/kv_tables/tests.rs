@@ -1198,6 +1198,33 @@ fn the_count_of_block_size_changes_moves_only_where_a_size_is_set_or_dropped() {
     assert_eq!(moves(), 2, "a size dropped");
 }
 
+#[cfg(feature = "controller")]
+#[test]
+fn block_sizes_and_its_epoch_are_read_under_one_lock() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let tables = KvTables::default();
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..5_000 {
+                tables.set_block_size("m", 64);
+                tables.forget_block_size("m");
+            }
+            done.store(true, Ordering::Release);
+        });
+        while !done.load(Ordering::Acquire) {
+            let (epoch, sizes) = tables.block_sizes();
+            let expected = if epoch % 2 == 1 {
+                vec![("m".to_owned(), 64)]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(sizes, expected, "epoch {epoch} disagreed with sizes");
+        }
+    });
+}
+
 #[test]
 fn a_cached_lane_refuses_admission_as_soon_as_forget_retires_it() {
     let store = Kept::new();

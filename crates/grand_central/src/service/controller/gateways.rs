@@ -57,6 +57,7 @@ use tokio::{
 };
 use tracing::{info, warn};
 
+use super::session::{self, HashingSnapshot};
 use crate::{
     engine::view::WorkerId,
     service::{elector::Fence, proto::gateway_veto::Kind, protocol::frame_ranges::VETOES_MAX},
@@ -208,8 +209,8 @@ pub(crate) struct Gateways {
     /// Counts sweep passes that found the count changed. Sessions whose gateway reads counts
     /// wait on it ([`Self::counts`]); no other session is woken.
     passes: watch::Sender<u64>,
-    /// The tables' count of block-size changes at the sweep's last pass ([`Self::resized`]).
-    resized: watch::Sender<u32>,
+    /// The shared `HashingPush` snapshot from the sweep's last pass ([`Self::resized`]).
+    resized: watch::Sender<HashingSnapshot>,
 }
 
 #[derive(Default)]
@@ -490,7 +491,7 @@ impl Gateways {
             said: Mutex::default(),
             stated: AtomicU32::new(0),
             passes: watch::Sender::new(0),
-            resized: watch::Sender::new(0),
+            resized: watch::Sender::new(HashingSnapshot::default()),
         }
     }
 
@@ -535,9 +536,8 @@ impl Gateways {
         self.passes.subscribe()
     }
 
-    /// A receiver of the tables' count of block-size changes, sent by each sweep pass that finds
-    /// it moved. A session that told the sizes under another count tells them again, once a pass.
-    pub(crate) fn resized(&self) -> watch::Receiver<u32> {
+    /// Receiver of the sweep's shared block-size snapshot, updated once per moved pass.
+    pub(crate) fn resized(&self) -> watch::Receiver<HashingSnapshot> {
         self.resized.subscribe()
     }
 
@@ -749,8 +749,8 @@ impl Gateways {
     /// ([`Self::counts`]).
     ///
     /// The pass also warns, once a model, where the standing document
-    /// counts a prompt's blocks by another size than the model's block
-    /// size of record ([`Self::unlike_block_sizes`]).
+    /// differs from a model's block size of record ([`Self::unlike_block_sizes`]),
+    /// and updates [`Self::resized`] when the block-size change count moved.
     pub(crate) fn sweep(&self, now: Instant) -> usize {
         let mut table = self.table.lock();
         if !self.observe(&mut table, self.fence.leader_term(now), now) {
@@ -788,11 +788,14 @@ impl Gateways {
         }
         // The block sizes are read and said with the table's lock let go:
         // no `Hello` waits for the read or for a line.
+        let (term, stated) = (table.led.unwrap_or(0), self.stated());
         drop(table);
         if let Some(sizes) = self.sizes.as_ref() {
-            let moves = sizes.block_sizes_epoch();
-            self.resized
-                .send_if_modified(|last| std::mem::replace(last, moves) != moves);
+            if sizes.block_sizes_epoch() != self.resized.borrow().0 {
+                let snap = session::hashing_snapshot(sizes, term, stated);
+                self.resized
+                    .send_if_modified(|w| session::newer(snap.0, w.0).then(|| *w = snap).is_some());
+            }
         }
         for (model, spec, recorded) in self.unlike_block_sizes() {
             warn!(
@@ -840,7 +843,7 @@ impl Gateways {
             self.said.lock().clear();
             return Vec::new();
         };
-        let of_record = sizes.block_sizes();
+        let (_, of_record) = sizes.block_sizes();
         let mut said = self.said.lock();
         // What was said goes whole, and the walk keeps anew each model that
         // differs now: one that left the tables, or whose size is the

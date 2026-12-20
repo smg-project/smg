@@ -707,8 +707,8 @@ message ModelHashing {
 // list takes the place of the one its reader held: a model it omits is
 // told no size from there on, and an empty list tells none at all. Like a
 // Welcome's, the list is cut where its frame would pass the transport's
-// limit of 4 MiB a message. A reader that knows no such frame reads its
-// term and nothing more of it: the sizes its Welcome told stand.
+// limit of 4 MiB a message. A reader that knows no such member reads the
+// known envelope fields (term, gateways) and ignores the member.
 message HashingPush {
   repeated ModelHashing models = 1;
 }

@@ -18,8 +18,8 @@
 //! again counts generations anew). From there it pushes each generation that enters while it
 //! stands, once, under the fence's verdict at that instant ([`push`]); one whose spec the door does
 //! not hold yet is pushed once it does. A `SpecAck` is kept with the seat and ends nothing
-//! ([`acked`]); no push waits for one. Ticket turns and leases to put out go out as `Turns` and
-//! `Preempt` ([`tell_turns`], [`tell_named`]); each frame states the count of present gateways
+//! ([`acked`]); no push waits for one. Turns, preempts and moved block sizes go out as `Turns`,
+//! `Preempt` and `HashingPush` ([`tell_turns`], [`tell_named`]); each frame states the count
 //! ([`Answers`]). The lifecycle's three frames are served in [`lifecycle`](super::lifecycle).
 //!
 //! # Invariants
@@ -42,7 +42,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use prost::{encoding::message, Message as _};
+use prost::{encoding, Message as _};
 use tokio::{sync::mpsc, time};
 use tonic::{codegen::tokio_stream::Stream, Code, Status, Streaming};
 use tracing::{debug, info, warn};
@@ -67,6 +67,7 @@ use crate::{
         protocol::{frame_ranges::VETOES_MAX, SESSION_REPLACED, TAKES_TICKETS},
     },
     tracking::lease::DISPATCH_TTL,
+    worker_host::KvTables,
 };
 
 /// How long a gateway stays present after its session ended with no new `Hello`; a session a
@@ -265,26 +266,31 @@ async fn push(shared: &Shared, term: u64, pushed: u64, answers: &mut Answers) ->
     }
 }
 
-/// The bytes a session frame's member holds at most: the transport's limit of 4 MiB a message,
-/// less the frame's own number, term, count and member key.
-const MEMBER_MAX: usize = 4 * 1024 * 1024 - 64;
+type Hashing = Vec<proto::ModelHashing>;
 
-/// Each model's block size of record, by model, for the `Welcome` or `HashingPush` of `subject`,
-/// behind the tables' count of size changes: read first, so a size that moves later moves it. The
-/// list is cut where the member, `used` bytes beside it, would pass [`MEMBER_MAX`].
-fn model_hashing(
-    shared: &Shared,
-    subject: &str,
-    mut used: usize,
-) -> (u32, Vec<proto::ModelHashing>) {
-    let Some(tables) = shared.objects.kv_tables() else {
-        return (0, Vec::new());
-    };
-    let moves = tables.block_sizes_epoch();
-    let mut sizes = tables.block_sizes();
+/// A sweep pass's shared `HashingPush`: `(epoch, total, encoded_bytes, models)`.
+#[derive(Clone, Default)]
+pub(crate) struct HashingSnapshot(pub(crate) u32, usize, usize, Arc<[proto::ModelHashing]>);
+
+pub(crate) fn newer(epoch: u32, told: u32) -> bool {
+    epoch.wrapping_sub(told).cast_signed() > 0
+}
+
+fn max_member(seq: u64, term: u64, gw: u32) -> usize {
+    let v = encoding::encoded_len_varint;
+    // Tags 1, 2, 8 and 3/9 take 1 byte each; a 4 MiB member length varint takes 4 bytes.
+    4 * 1024 * 1024 - 8 - v(seq) - v(term) - v(u64::from(gw))
+}
+
+fn warn_cut(gateway: &str, told: usize, total: usize) {
+    if let Some(left_out) = total.checked_sub(told).filter(|&n| n > 0) {
+        warn!(gateway, told, left_out, "Session frame hit 4 MiB");
+    }
+}
+
+fn hashing_of(mut sizes: Vec<(String, u32)>, mut used: usize, cap: usize) -> (Hashing, usize) {
     sizes.sort_unstable();
-    let total = sizes.len();
-    let mut models = Vec::with_capacity(total);
+    let mut models = Vec::with_capacity(sizes.len());
     for (model, block_size) in sizes {
         let entry = proto::ModelHashing {
             model,
@@ -292,20 +298,30 @@ fn model_hashing(
             kind: proto::HashKind::Token.into(),
             seed_rule: String::new(),
         };
-        // An entry's key is one byte in a `Welcome` and in a `HashingPush`.
-        used = used.saturating_add(message::encoded_len(1, &entry));
-        if used > MEMBER_MAX {
-            warn!(
-                gateway = %subject,
-                told = models.len(),
-                left_out = total - models.len(),
-                "the block sizes of record pass a Session frame's 4 MiB: the gateway is told no size for the models left out"
-            );
+        // Tags 6 (`Welcome.hashing`) and 1 (`HashingPush.models`) both use a 1-byte key.
+        let next = used.saturating_add(encoding::message::encoded_len(1, &entry));
+        if next > cap {
             break;
         }
+        used = next;
         models.push(entry);
     }
-    (moves, models)
+    (models, used)
+}
+
+fn trim_hashing(models: &mut Hashing, mut used: usize, cap: usize) {
+    while used > cap {
+        let Some(dropped) = models.pop() else { break };
+        used = used.saturating_sub(encoding::message::encoded_len(1, &dropped));
+    }
+}
+
+pub(crate) fn hashing_snapshot(tables: &KvTables, term: u64, gw: u32) -> HashingSnapshot {
+    let (epoch, sizes) = tables.block_sizes();
+    let total = sizes.len();
+    let (models, bytes) = hashing_of(sizes, 0, max_member(1, term, gw));
+    warn_cut("", models.len(), total);
+    HashingSnapshot(epoch, total, bytes, Arc::from(models))
 }
 
 /// The `SpecAck` arm: keeps the answer with the seat ([`SessionPlace::answered`]), its reason cut
@@ -602,13 +618,23 @@ async fn session(
         pins_restored,
         vetoes_restored: u32::try_from(vetoes_restored).unwrap_or(u32::MAX),
     };
-    let (mut sizes_told, hashing) =
-        model_hashing(shared, &principal.subject, welcome.encoded_len());
-    welcome.hashing = hashing;
-    if let Err(why) = seat.send_welcome(term, |gateways| answers.welcome(term, gateways, welcome)) {
+    let (mut sizes_told, mut total, mut bytes) = (0, 0, welcome.encoded_len());
+    if let Some(tables) = shared.objects.kv_tables() {
+        let (moves, sizes) = tables.block_sizes();
+        let cap = max_member(1, term, shared.gateways.stated());
+        (sizes_told, total) = (moves, sizes.len());
+        (welcome.hashing, bytes) = hashing_of(sizes, bytes, cap);
+    }
+    let mut kept = 0;
+    if let Err(why) = seat.send_welcome(term, |gateways| {
+        trim_hashing(&mut welcome.hashing, bytes, max_member(1, term, gateways));
+        kept = welcome.hashing.len();
+        answers.welcome(term, gateways, welcome);
+    }) {
         hand.back();
         return Some(refused_hello(shared, answers, why).await);
     }
+    warn_cut(&principal.subject, kept, total);
     let leases = pages.as_ref().map_or(0, Pages::leases);
     let pins = pages.as_ref().map_or(0, Pages::pins);
     shared
@@ -688,16 +714,21 @@ async fn session(
                 }
             }
             moved = resized.changed(), if counting => {
+                let HashingSnapshot(epoch, total, bytes, shared_models) = resized.borrow().clone();
                 if moved.is_err() {
                     counting = false;
-                } else if *resized.borrow() != sizes_told {
+                } else if newer(epoch, sizes_told) {
                     if let Some(status) = fenced(shared, term, Instant::now(), answers).await {
                         break Some(status);
                     }
-                    let (moves, models) = model_hashing(shared, &principal.subject, 0);
-                    sizes_told = moves;
+                    sizes_told = epoch;
+                    let (gw, mut models) = (answers.gateways.stated(), shared_models.to_vec());
+                    trim_hashing(&mut models, bytes, max_member(answers.seq + 1, term, gw));
+                    if models.len() < shared_models.len() {
+                        warn_cut(&principal.subject, models.len(), total);
+                    }
                     let push = controller_frame::Frame::Hashing(proto::HashingPush { models });
-                    answers.frame(term, push).await;
+                    answers.envelope(term, gw, Some(push)).await;
                 }
             }
             () = told(turns.as_deref()), if turns.is_some() => {
