@@ -1,50 +1,29 @@
-//! The URI names a peer may carry.
-//!
-//! A peer is known by the one URI subject alternative name of its
-//! certificate (a SPIFFE ID, for example), never by a host name: workers are
-//! dialed by address.
+//! A peer is known by the one URI name of its certificate (a SPIFFE ID, for example), never by a
+//! host name: workers are dialed by address.
 
 use std::{fmt, str::FromStr};
 
-/// The placeholder of a [`NameRule::Model`] pattern.
 const MODEL: &str = "{model}";
 
-/// One URI name a peer may carry, as a setting writes it.
-///
-/// - `spiffe://example/router` is an exact name.
-/// - `spiffe://example/engine/*` is every name that starts with the text
-///   before the `*`.
-/// - `spiffe://example/engine/{model}` is every name with some text in the
-///   place of `{model}`. That text is the peer's model ([`Peer::model`]), so
-///   a caller can hold it against the model the peer says it serves.
-///
-/// [`Peer::model`]: crate::Peer::model
+/// One URI name a peer may carry, as a setting writes it: an exact name, a prefix that ends in `*`,
+/// or a pattern with `{model}`, whose text in that place is the peer's model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NameRule {
-    /// The name is this text.
     Exact(String),
-    /// The name starts with this text.
     Prefix(String),
-    /// The name starts with `before`, ends with `after`, and holds a model
-    /// between them.
     Model {
-        /// The text before the model.
         before: String,
-        /// The text after the model. It may be empty.
+        /// May be empty.
         after: String,
     },
 }
 
-/// Why a text is no [`NameRule`].
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum NameRuleError {
-    /// The text is empty.
     #[error("a URI name rule cannot be empty")]
     Empty,
-    /// A `*` stands elsewhere than at the end, or alone.
     #[error("'{0}': a '*' is read only at the end of a URI name, after some text")]
     Star(String),
-    /// `{model}` stands more than once, or with no text before it.
     #[error("'{0}': '{{model}}' is read once, after some text")]
     Model(String),
 }
@@ -84,13 +63,11 @@ impl fmt::Display for NameRule {
 }
 
 impl NameRule {
-    /// Whether `name` passes the rule.
     pub fn matches(&self, name: &str) -> bool {
         self.admits(name).is_some()
     }
 
-    /// Whether `name` passes the rule: `None` when it does not, and the
-    /// model the name holds when it does and the rule is a pattern.
+    /// `None` when `name` does not pass; the model the name holds when the rule is a pattern.
     pub(crate) fn admits<'a>(&self, name: &'a str) -> Option<Option<&'a str>> {
         match self {
             Self::Exact(exact) => (name == exact).then_some(None),
@@ -104,21 +81,16 @@ impl NameRule {
     }
 }
 
-/// Which URI names a peer may carry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Names {
-    /// Any certificate that passes the other checks, whatever its names.
     Any,
-    /// A certificate with exactly one URI name, which passes one of the
-    /// rules. An empty list admits nobody. A name that passes a pattern
-    /// with `{model}` holds that model, whatever other rules it passes and
-    /// in whatever order they are listed; of two such patterns, the first
-    /// in the list reads the model.
+    /// The certificate has exactly one URI name, which passes one of the rules; an empty list
+    /// admits nobody. Of two `{model}` patterns a name passes, the first in the list reads the
+    /// model.
     OneOf(Vec<NameRule>),
 }
 
 impl Names {
-    /// The names of a list of settings, each a [`NameRule`] as text.
     pub fn one_of<T: AsRef<str>>(
         rules: impl IntoIterator<Item = T>,
     ) -> Result<Self, NameRuleError> {
@@ -129,8 +101,6 @@ impl Names {
             .map(Self::OneOf)
     }
 
-    /// The one URI name of a certificate and the model it holds, when the
-    /// certificate's names pass. `None` when they do not.
     pub(crate) fn admit(&self, uri_names: Vec<String>) -> Option<(Option<String>, Option<String>)> {
         let mut uri_names = uri_names.into_iter();
         let one = match (uri_names.next(), uri_names.next()) {
@@ -141,12 +111,8 @@ impl Names {
             (Self::Any, one) => Some((one, None)),
             (Self::OneOf(_), None) => None,
             (Self::OneOf(rules), Some(name)) => {
-                // Every rule is asked, not the first that passes alone: a
-                // name that passes a pattern holds its model wherever the
-                // pattern stands in the list. A prefix ahead of the
-                // pattern would otherwise leave the peer with no model,
-                // and its caller with nothing to hold against the model
-                // the peer serves.
+                // Every rule is asked, not the first that passes alone: a prefix ahead of a pattern
+                // would leave the peer with no model.
                 let mut passed = false;
                 let mut model = None;
                 for rule in rules {

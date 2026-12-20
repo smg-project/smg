@@ -15,10 +15,8 @@ use crate::{
 
 const ENGINES: &str = "spiffe://example/engine/{model}";
 
-/// With file events, a connection is closed within this of the change.
 const WITH_EVENTS: Duration = Duration::from_secs(1);
 
-/// The watch is a task of its runtime. Dropped, it ends.
 #[tokio::test]
 async fn the_watch_ends_when_it_is_dropped() {
     let pair = Pair::new();
@@ -29,8 +27,6 @@ async fn the_watch_ends_when_it_is_dropped() {
     assert!(task.is_finished());
 }
 
-/// Without file events the interval alone finds a change, within one
-/// interval of it.
 #[tokio::test(start_paused = true)]
 async fn without_file_events_a_change_is_found_at_the_interval() {
     let pair = Pair::new();
@@ -40,7 +36,6 @@ async fn without_file_events_a_change_is_found_at_the_interval() {
     let (_far, far_live) = accepted.expect("an accept that passes");
 
     let _watch = pair.listener_trust.watch_with(false, RECHECK_INTERVAL);
-    // Past the read the watch makes as it starts.
     sleep(Duration::from_millis(1)).await;
     pair.listener_files
         .put("deny.txt", &lines(&[&pair.dialer.serial]));
@@ -51,13 +46,9 @@ async fn without_file_events_a_change_is_found_at_the_interval() {
     assert!(took > POLL_INTERVAL - SETTLE, "{took:?}: an event was read");
 }
 
-/// A certificate runs out of date with no file changed. The watch finds it
-/// at its check of the live connections, and the connection is retired:
-/// open still, for what it has in flight.
 #[tokio::test]
 async fn a_certificate_that_runs_out_of_date_retires_its_connection() {
-    /// How long the router's certificate is good for. A certificate's end
-    /// is a whole second, so the handshake has two seconds at the least.
+    /// A certificate's end is a whole second, so the handshake has two seconds at the least.
     const GOOD_FOR: Duration = Duration::from_secs(3);
     const RECHECK: Duration = Duration::from_millis(100);
 
@@ -79,18 +70,11 @@ async fn a_certificate_that_runs_out_of_date_retires_its_connection() {
         .expect("a connection retired once its peer's certificate ran out of date");
     assert!(far_live.is_retired());
     assert_eq!(far_live.refusal(), None);
-    // No file changed: the reload has nothing to say.
     assert_eq!(pair.listener_trust.reload(), Reloaded::Unchanged);
 }
 
-/// Changes of a mounted volume, each by one rename of `..data`. Each takes
-/// one more router off the allow list, and the live connection to that
-/// router closes within the limit of its rename.
-///
-/// On Linux it is a hundred changes, each found by its file event. Other
-/// systems deliver file events late or in bursts (on macOS a busy host
-/// delivered none for 20 seconds in a run of this test), so there the
-/// interval is the limit, and ten changes show it.
+/// On Linux it is a hundred changes, each found by its file event. Other systems deliver file
+/// events late or in bursts, so there the interval is the limit, and ten changes show it.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_of_the_files_closes_the_connection_within_the_limit() {
@@ -104,7 +88,6 @@ async fn a_change_of_the_files_closes_the_connection_within_the_limit() {
     let authority = Authority::new();
     let engine = authority.issue(ENGINE);
     let routers: Vec<_> = (0..CHANGES).map(|_| authority.issue(ROUTER)).collect();
-    // The files once the first `gone` routers are off the allow list.
     let put = |mounted: Option<&MountedFiles>, gone: usize| {
         let listed: Vec<&str> = routers[gone..]
             .iter()

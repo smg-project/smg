@@ -1,6 +1,5 @@
-//! The two ends of a connection under the rules: the dialer and the
-//! acceptor. Both speak TLS 1.3 only, resume no session, present this
-//! side's certificate, and check the peer's by the rule.
+//! The dialer and the acceptor. Both speak TLS 1.3 only, resume no session, present this side's
+//! certificate, and check the peer's by the rule.
 
 use std::{
     io,
@@ -27,8 +26,7 @@ use crate::{
     verify::{refused, Identity, Rule, Verifier},
 };
 
-/// The name a dial hands rustls. The rule asks for no host name and the
-/// dial sends none, so it is an address that names nobody.
+/// The rule asks for no host name and the dial sends none, so this is an address that names nobody.
 fn no_name() -> ServerName<'static> {
     ServerName::IpAddress(IpAddr::V4(Ipv4Addr::UNSPECIFIED).into())
 }
@@ -41,12 +39,10 @@ fn configuration(error: rustls::Error) -> LoadError {
     LoadError::Configuration(error.to_string())
 }
 
-/// A refusal met after the handshake, as the error a refusal inside it is.
 fn refused_io(refusal: Refusal) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, refused(refusal))
 }
 
-/// Dials under the rules.
 #[derive(Clone, Debug)]
 pub struct Connector {
     config: Arc<ClientConfig>,
@@ -75,26 +71,20 @@ impl Connector {
         })
     }
 
-    /// The configuration, for a caller that runs the handshake itself. Such
-    /// a caller lists the connection with [`Connector::list`].
+    /// For a caller that runs the handshake itself ([`Connector::list`]).
     pub fn config(&self) -> Arc<ClientConfig> {
         Arc::clone(&self.config)
     }
 
-    /// The TLS handshake over `io`, as the side that dialed. The connection
-    /// is on the list of live connections for as long as the [`Live`] is
-    /// held. [`refusal_of`](crate::refusal_of) reads the reason of an error
-    /// that is this side's refusal of the peer.
-    ///
-    /// While this side's files do not read, the dial is refused before a
-    /// byte of the handshake is sent ([`Refusal::Unreadable`]).
+    /// The connection is on the list of live connections for as long as the [`Live`] is held. While
+    /// this side's files do not read, the dial is refused before a byte of the handshake is sent
+    /// ([`Refusal::Unreadable`]).
     pub async fn connect<IO>(&self, io: IO) -> io::Result<(client::TlsStream<IO>, Live)>
     where
         IO: AsyncRead + AsyncWrite + Unpin,
     {
-        // Read before the handshake: should the files change under it,
-        // the connection is listed as one that presented the older
-        // certificate, and is retired at once whichever it presented.
+        // Read before the handshake: should the files change under it, the connection is listed as
+        // one that presented the older certificate, and is retired at once.
         let presented = self.presented().map_err(refused_io)?;
         let stream = TlsConnector::from(self.config())
             .connect(no_name(), io)
@@ -104,24 +94,16 @@ impl Connector {
         Ok((stream, live))
     }
 
-    /// Lists a connection whose handshake passed, by its peer's chain (the
-    /// peer's certificate first). `Err` when the peer no longer passes.
-    ///
-    /// The connection is listed as one that presented the certificate this
-    /// side holds at the call, so the caller lists it as soon as its
-    /// handshake ends.
+    /// `chain` is the peer's, its certificate first; `Err` when the peer no longer passes. The
+    /// connection is listed as one that presented the certificate this side holds at the call.
     pub fn list(&self, chain: &[CertificateDer<'_>]) -> Result<Live, Refusal> {
         let presented = self.presented()?;
         Live::list(Arc::clone(&self.rule), chain, presented)
     }
 
-    /// The certificate a dial of now presents. A side whose files do not
-    /// read has none, and dials nobody.
-    ///
-    /// A dial listed with no certificate would be taken for a connection
-    /// this side accepted, which a renewal of its own certificate never
-    /// retires. The files can read again while the handshake runs, so the
-    /// rule's own refusal of that dial is not enough.
+    /// The certificate a dial of now presents; a side whose files do not read has none, and dials
+    /// nobody. A dial listed with no certificate would be taken for a connection this side
+    /// accepted, which a renewal of its own certificate never retires.
     fn presented(&self) -> Result<Option<Arc<CertifiedKey>>, Refusal> {
         match self.rule.trust.identity() {
             Some(identity) => Ok(Some(identity)),
@@ -130,7 +112,7 @@ impl Connector {
     }
 }
 
-/// Accepts under the rules. A peer with no certificate is refused.
+/// A peer with no certificate is refused.
 #[derive(Clone, Debug)]
 pub struct Acceptor {
     config: Arc<ServerConfig>,
@@ -158,15 +140,12 @@ impl Acceptor {
         })
     }
 
-    /// The configuration, for a caller that runs the handshake itself. Such
-    /// a caller lists the connection with [`Acceptor::list`].
+    /// For a caller that runs the handshake itself ([`Acceptor::list`]).
     pub fn config(&self) -> Arc<ServerConfig> {
         Arc::clone(&self.config)
     }
 
-    /// The TLS handshake over `io`, as the side that was dialed. The
-    /// connection is on the list of live connections for as long as the
-    /// [`Live`] is held. The caller bounds the handshake in time.
+    /// The caller bounds the handshake in time.
     pub async fn accept<IO>(&self, io: IO) -> io::Result<(server::TlsStream<IO>, Live)>
     where
         IO: AsyncRead + AsyncWrite + Unpin,
@@ -177,8 +156,6 @@ impl Acceptor {
         Ok((stream, live))
     }
 
-    /// Lists a connection whose handshake passed, by its peer's chain (the
-    /// peer's certificate first). `Err` when the peer no longer passes.
     pub fn list(&self, chain: &[CertificateDer<'_>]) -> Result<Live, Refusal> {
         Live::list(Arc::clone(&self.rule), chain, None)
     }

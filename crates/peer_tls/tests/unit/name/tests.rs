@@ -119,10 +119,6 @@ fn names_ask_for_exactly_one_uri_name_that_passes_a_rule() {
     );
 }
 
-/// A list may hold a prefix and a pattern that one name passes both. The
-/// name holds the pattern's model whichever of the two is listed first: a
-/// prefix ahead of the pattern must not leave the peer with no model, and
-/// so with no check of the model it serves.
 #[test]
 fn a_name_holds_the_model_of_a_pattern_wherever_the_pattern_stands() {
     let engine = "spiffe://example/engine/llama";
@@ -136,7 +132,6 @@ fn a_name_holds_the_model_of_a_pattern_wherever_the_pattern_stands() {
             Some((Some(engine.to_owned()), Some("llama".to_owned()))),
             "{rules:?}"
         );
-        // A name that passes the prefix alone holds no model.
         let router = "spiffe://example/router";
         assert_eq!(
             names.admit(vec![router.to_owned()]),
@@ -145,7 +140,6 @@ fn a_name_holds_the_model_of_a_pattern_wherever_the_pattern_stands() {
         );
     }
 
-    // Of two patterns a name passes, the first in the list reads the model.
     let names = Names::one_of([
         "spiffe://example/engine/{model}",
         "spiffe://example/{model}",

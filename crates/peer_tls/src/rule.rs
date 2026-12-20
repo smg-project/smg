@@ -1,16 +1,6 @@
-//! The peer rule: the checks a peer's certificate chain passes, and what is
-//! read from the certificate.
-//!
-//! A peer passes when all of these hold. The first that fails is the reason.
-//!
-//! 1. Its chain ends at one of the trust roots, for the use of its side of
-//!    the connection, and every certificate of the chain is in date
-//!    (`not_chained`, `not_in_date`).
-//! 2. Its serial number is not on the deny list (`denied`).
-//! 3. Where an allow list is set, its serial number is on it
-//!    (`not_allowed`). An empty allow list admits nobody.
-//! 4. Where names are set, its one URI name passes one of them
-//!    (`wrong_name`).
+//! A peer passes when all of these hold, and the first that fails is the reason: its chain ends at
+//! a trust root for its side's use and is in date, its serial is not on the deny list, it is on the
+//! allow list where one is set, and its one URI name passes one of the names set.
 
 use std::{collections::HashSet, fmt, path::Path, time::Duration};
 
@@ -19,40 +9,31 @@ use rustls::pki_types::{
 };
 use webpki::{anchor_from_trusted_cert, EndEntityCert, KeyUsage};
 
-/// How far ahead of this reader's clock a certificate may start. A peer
-/// whose certificate was issued a moment ago, by an issuer whose clock runs
-/// a little ahead, is not refused for it.
+/// How far ahead of this reader's clock a certificate may start: an issuer's clock may run a little
+/// ahead.
 pub const START_AHEAD_ALLOWANCE: Duration = Duration::from_secs(60);
 
-/// The side of the connection the peer is on.
+/// The side the peer is on: `Client` dialed and is checked for client use, `Server` was dialed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PeerSide {
-    /// The peer dialed: its certificate is checked for client use.
     Client,
-    /// The peer was dialed: its certificate is checked for server use.
     Server,
 }
 
-/// Why a peer does not pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Refusal {
     /// The files of the rules do not read, so nobody is admitted.
     Unreadable,
-    /// The chain does not end at a trust root, or is no chain at all.
     NotChained,
-    /// A certificate of the chain has ended or has not started.
     NotInDate,
-    /// The serial number is on the deny list.
     Denied,
-    /// An allow list is set and the serial number is not on it.
     NotAllowed,
-    /// The certificate's URI name is none of the names set, or it has no
-    /// URI name, or more than one.
+    /// The URI name is none of the names set, or the certificate has none, or more than one.
     WrongName,
 }
 
 impl Refusal {
-    /// The reason as one word, for a log line, a metric label and an error.
+    /// One word, for a log line, a metric label and an error.
     pub const fn code(self) -> &'static str {
         match self {
             Self::Unreadable => "unreadable",
@@ -73,26 +54,22 @@ impl fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
-/// A peer that passed, as its certificate names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Peer {
-    /// The serial number of its certificate, in lowercase hexadecimal,
-    /// without the zero bytes at its front.
+    /// In lowercase hexadecimal, without the zero bytes at its front.
     pub serial: String,
-    /// The URI name of its certificate, where it has exactly one.
+    /// Set where the certificate has exactly one.
     pub uri_name: Option<String>,
-    /// The model its name holds, where the name passed a `{model}` pattern.
+    /// Set where the name passed a `{model}` pattern.
     pub model: Option<String>,
 }
 
-/// What the first three checks read from a certificate that passed them.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Facts {
     pub(crate) serial: String,
     pub(crate) uri_names: Vec<String>,
 }
 
-/// The trust roots and the two lists of one set of files.
 pub(crate) struct Checks {
     anchors: Vec<TrustAnchor<'static>>,
     deny: HashSet<String>,
@@ -100,10 +77,8 @@ pub(crate) struct Checks {
 }
 
 impl Checks {
-    /// The checks of these file contents. `Err` is why they do not read: a
-    /// roots file with no certificate, or a line of a list that is no serial
-    /// number. A list is never read in part: a line that a human wrote in
-    /// another form would otherwise deny, or allow, nobody without a word.
+    /// `Err` is why the contents do not read. A list is never read in part: a line in another form
+    /// would otherwise deny, or allow, nobody without a word.
     pub(crate) fn parse(
         roots: &[(&Path, &[u8])],
         deny: Option<(&Path, &[u8])>,
@@ -133,8 +108,6 @@ impl Checks {
         })
     }
 
-    /// The first three checks of the rule for a peer on `side` at `now`:
-    /// the chain and its dates, the deny list, the allow list.
     pub(crate) fn check(
         &self,
         leaf: &CertificateDer<'_>,
@@ -160,9 +133,8 @@ impl Checks {
             )
             .map(drop)
         };
-        // A certificate that has not started is asked again at the far end
-        // of the allowance. The second ask checks the whole chain at that
-        // time, so a chain that ends inside the allowance is refused too.
+        // A certificate that has not started is asked again at the far end of the allowance, with
+        // its whole chain: one that ends inside the allowance is refused too.
         let ahead = UnixTime::since_unix_epoch(Duration::from_secs(
             now.as_secs()
                 .saturating_add(START_AHEAD_ALLOWANCE.as_secs()),
@@ -187,8 +159,7 @@ impl Checks {
         })
     }
 
-    /// The second and third checks alone, the deny list and the allow
-    /// list, of a certificate whose chain and dates are not asked here.
+    /// The two lists alone: the chain and the dates are not asked here.
     pub(crate) fn lists(&self, leaf: &CertificateDer<'_>) -> Result<(), Refusal> {
         let end = EndEntityCert::try_from(leaf).map_err(|_| Refusal::NotChained)?;
         self.listed(&shown_serial(end.serial()))
@@ -210,14 +181,9 @@ impl Checks {
     }
 }
 
-/// The last moment `certificate` is in date, as the certificate says it.
-/// `None` for one that does not read as a certificate, or whose dates do
-/// not.
-///
-/// webpki reads a certificate's dates ahead of everything about its issuer,
-/// and names the end it read when asked at a time past it. It hands out no
-/// other reading of the dates. So the question is put at the end of time,
-/// with no trust root and no algorithm: the answer is the dates' alone.
+/// The last moment `certificate` is in date; `None` for one that does not read. webpki hands out no
+/// reading of the dates, but names the end it read when asked at a time past it, ahead of
+/// everything about the issuer. So the question is put at the end of time, with no trust root.
 pub(crate) fn in_date_until(certificate: &CertificateDer<'_>) -> Option<UnixTime> {
     let end = EndEntityCert::try_from(certificate).ok()?;
     let end_of_time = UnixTime::since_unix_epoch(Duration::from_secs(u64::MAX));
@@ -236,9 +202,7 @@ pub(crate) fn in_date_until(certificate: &CertificateDer<'_>) -> Option<UnixTime
     }
 }
 
-/// The serial numbers of a list file: one a line, in lowercase hexadecimal.
-/// A line is kept as the number it writes ([`without_leading_zeros`]), so
-/// it may hold any count of digits. An empty line is skipped.
+/// One serial a line; an empty line is skipped.
 fn serials((path, text): (&Path, &[u8])) -> Result<HashSet<String>, String> {
     let text =
         std::str::from_utf8(text).map_err(|_| format!("{}: not a text file", path.display()))?;
@@ -262,11 +226,8 @@ fn serials((path, text): (&Path, &[u8])) -> Result<HashSet<String>, String> {
     Ok(serials)
 }
 
-/// The serial `bytes`, in lowercase hexadecimal of whole bytes, without
-/// the zero bytes at its front: the form a peer's serial is shown in
-/// ([`Peer::serial`]). A certificate holds a zero byte in front of a serial
-/// whose first bit is set, and the tools that print a serial leave that
-/// byte out.
+/// Without the zero bytes at the front: a certificate holds one in front of a serial whose first
+/// bit is set, and tools that print a serial leave it out.
 pub(crate) fn shown_serial(mut bytes: &[u8]) -> String {
     while let [0, rest @ ..] = bytes {
         if rest.is_empty() {
@@ -277,11 +238,8 @@ pub(crate) fn shown_serial(mut bytes: &[u8]) -> String {
     hexadecimal(bytes)
 }
 
-/// `serial`, in hexadecimal, without the zeros at its front: the one form
-/// a certificate's serial and a list's line are compared in, which is the
-/// number itself. Some tools print a serial in whole bytes, and some as a
-/// number, with no zero at its front: for one serial in sixteen the two
-/// differ by a digit. A line names a certificate either way.
+/// The one form a certificate's serial and a list's line are compared in. Some tools print a serial
+/// in whole bytes and some as a number: for one serial in sixteen the two differ by a digit.
 fn without_leading_zeros(serial: &str) -> &str {
     match serial.trim_start_matches('0') {
         "" if !serial.is_empty() => "0",
@@ -289,7 +247,6 @@ fn without_leading_zeros(serial: &str) -> &str {
     }
 }
 
-/// `bytes` in lowercase hexadecimal.
 fn hexadecimal(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut text = String::with_capacity(bytes.len() * 2);

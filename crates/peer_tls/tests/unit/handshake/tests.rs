@@ -19,9 +19,8 @@ use crate::{
 
 const ENGINES: &str = "spiffe://example/engine/{model}";
 
-/// Whether the dialing side saw the other side refuse it. In TLS 1.3 the
-/// dialer's handshake ends before the acceptor has read its certificate, so
-/// the refusal reaches it in the handshake or at its first read.
+/// In TLS 1.3 the dialer's handshake ends before the acceptor has read its certificate, so the
+/// refusal reaches the dialer in the handshake or at its first read.
 async fn was_turned_away(dialed: Dialed) -> bool {
     match dialed {
         Err(_) => true,
@@ -83,7 +82,6 @@ async fn a_peer_that_passes_connects_and_is_named() {
 async fn a_peer_with_another_uri_name_is_refused_at_the_handshake() {
     let pair = Pair::new();
     let router_only = pair.acceptor(&[ROUTER]);
-    // The engine passes the three checks, and is none of these names.
     for names in [
         vec![GATEWAY],
         vec!["spiffe://example/engine/org/model-b"],
@@ -97,7 +95,6 @@ async fn a_peer_with_another_uri_name_is_refused_at_the_handshake() {
         assert_eq!(refusal_of(&error), Some(Refusal::WrongName), "{names:?}");
         assert!(accepted.is_err(), "{names:?}");
     }
-    // The router passes the three checks, and is no gateway.
     let engines = pair.connector(&[ENGINES]);
     let gateway_only = pair.acceptor(&[GATEWAY]);
     let (dialed, accepted) = handshake(&engines, &gateway_only).await;
@@ -110,7 +107,6 @@ async fn a_peer_with_another_uri_name_is_refused_at_the_handshake() {
 
 #[tokio::test]
 async fn a_certificate_with_no_subject_and_an_unknown_extension_passes() {
-    // 1.3.6.1.4.1.55555.7.1, the extension every test certificate carries.
     const UNKNOWN_EXTENSION: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x83, 0xb2, 0x03, 0x07, 0x01];
     let pair = Pair::new();
     for issued in [&pair.dialer, &pair.listener] {
@@ -134,7 +130,6 @@ async fn a_denied_serial_and_an_unlisted_serial_are_refused_at_the_handshake() {
     let acceptor = pair.acceptor(&[ROUTER]);
     let both = lines(&[&pair.dialer.serial, &pair.listener.serial]);
 
-    // The dialing side refuses the engine.
     pair.dialer_files
         .put("deny.txt", &lines(&[&pair.listener.serial]));
     pair.dialer_trust.reload();
@@ -155,7 +150,6 @@ async fn a_denied_serial_and_an_unlisted_serial_are_refused_at_the_handshake() {
     pair.dialer_files.put("allow.txt", &both);
     pair.dialer_trust.reload();
 
-    // The accepting side refuses the router.
     pair.listener_files
         .put("deny.txt", &lines(&[&pair.dialer.serial]));
     pair.listener_trust.reload();
@@ -186,7 +180,6 @@ async fn a_peer_under_another_root_or_with_no_certificate_is_refused() {
     let pair = Pair::new();
     let acceptor = pair.acceptor(&[ROUTER]);
 
-    // A router of another authority, which itself trusts this one's engine.
     let stranger = Authority::new().issue(ROUTER);
     let stranger_files = PlainFiles::new(
         &pair.authority,
@@ -209,7 +202,6 @@ async fn a_peer_under_another_root_or_with_no_certificate_is_refused() {
     );
     assert!(was_turned_away(dialed).await);
 
-    // A client that presents no certificate at all.
     let (near, far) = duplex(64 * 1024);
     let (dialed, accepted) = tokio::join!(
         TlsConnector::from(bare_client()).connect(no_name(), near),
@@ -270,7 +262,6 @@ async fn no_session_is_resumed() {
     let acceptor = pair.acceptor(&[ROUTER]);
     assert_eq!(acceptor.config().send_tls13_tickets, 0);
 
-    // Its own two ends, one configuration each, three connections in a row.
     for _ in 0..3 {
         let (dialed, accepted) = handshake(&connector, &acceptor).await;
         let (near, _near_live) = dialed.expect("a dial that passes");
@@ -279,7 +270,6 @@ async fn no_session_is_resumed() {
         assert_eq!(far.get_ref().1.handshake_kind(), Some(HandshakeKind::Full));
     }
 
-    // A stock client that keeps every ticket it is sent gets none to keep.
     let provider = Arc::new(crate::provider());
     let stock_client = stock_client(&pair.dialer);
     for _ in 0..3 {
@@ -300,7 +290,6 @@ async fn no_session_is_resumed() {
         assert_eq!(near.get_ref().1.handshake_kind(), Some(HandshakeKind::Full));
     }
 
-    // A stock server that sends tickets has none of them used.
     let stock_server = Arc::new(
         ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&TLS13])
@@ -359,8 +348,6 @@ async fn a_new_set_is_used_at_the_next_handshake() {
     assert_eq!(live.peer().serial, pair.listener.serial);
     drop(live);
 
-    // The engine gets a new certificate and key, and the router's new allow
-    // list holds its serial. Neither side builds anything again.
     let renewed = pair.authority.issue(ENGINE);
     pair.listener_files.put("chain.pem", &renewed.chain_pem);
     pair.listener_files.put("key.pem", &renewed.key_pem);
@@ -392,9 +379,6 @@ async fn a_set_that_does_not_read_admits_nobody() {
     let (_near, near_live) = dialed.expect("a dial that passes");
     let (_far, far_live) = accepted.expect("an accept that passes");
 
-    // The dialing side's files stop reading, and still do not read when
-    // the set in use is held no longer: its connection closes, and it
-    // dials nobody.
     let stopped = std::time::Instant::now();
     pair.dialer_files.put("allow.txt", "Not A Serial\n");
     assert!(matches!(
@@ -414,8 +398,6 @@ async fn a_set_that_does_not_read_admits_nobody() {
         Some(Refusal::Unreadable)
     );
 
-    // The accepting side's files stop reading the same way: it accepts
-    // nobody.
     std::fs::remove_file(pair.listener_files.path("roots.pem")).expect("a removal");
     assert!(matches!(
         pair.listener_trust.reload_at(stopped),
@@ -436,7 +418,6 @@ async fn a_set_that_does_not_read_admits_nobody() {
     assert!(was_turned_away(dialed).await);
     assert_eq!(pair.listener_trust.live_connections(), 0);
 
-    // Files that read again are used, with the configurations of before.
     pair.listener_files
         .put("roots.pem", &pair.authority.root_pem);
     assert!(matches!(
@@ -447,10 +428,6 @@ async fn a_set_that_does_not_read_admits_nobody() {
     assert!(dialed.is_ok() && accepted.is_ok());
 }
 
-/// A dial begun while this side's files do not read is refused before the
-/// handshake, even when the files read again while the peer answers. Such
-/// a dial has no certificate to be listed with: it would be taken for a
-/// connection this side accepted, and no renewal would retire it.
 #[tokio::test]
 async fn a_dial_begun_under_files_that_do_not_read_is_refused() {
     let pair = Pair::new();
@@ -464,8 +441,8 @@ async fn a_dial_begun_under_files_that_do_not_read_is_refused() {
         Reloaded::Unreadable { .. }
     ));
 
-    // In this order: the dial begins, the peer answers its first flight,
-    // and the files read again before the dial reads that answer.
+    // In this order: the dial begins, the peer answers its first flight, and the files read again
+    // before the dial reads that answer.
     let (near, far) = duplex(64 * 1024);
     let (dialed, accepted, reloaded) = tokio::join!(
         biased;
@@ -485,7 +462,6 @@ async fn a_dial_begun_under_files_that_do_not_read_is_refused() {
     assert!(accepted.is_err(), "the peer met a handshake");
     assert_eq!(pair.dialer_trust.live_connections(), 0);
 
-    // The next dial is under the files that read.
     let (dialed, accepted) = handshake(&connector, &acceptor).await;
     assert!(dialed.is_ok() && accepted.is_ok());
 }
@@ -498,7 +474,6 @@ async fn a_connection_to_a_peer_that_no_longer_passes_is_closed() {
     let (_near, near_live) = dialed.expect("a dial that passes");
     let (_far, far_live) = accepted.expect("an accept that passes");
 
-    // A change that does not concern the peer leaves the connection alone.
     pair.listener_files
         .put("deny.txt", &lines(&[&pair.listener.serial]));
     assert_eq!(
@@ -513,7 +488,6 @@ async fn a_connection_to_a_peer_that_no_longer_passes_is_closed() {
         .await
         .is_err());
 
-    // The accepting side's new deny list holds the router.
     pair.listener_files
         .put("deny.txt", &lines(&[&pair.dialer.serial]));
     assert_eq!(
@@ -532,7 +506,6 @@ async fn a_connection_to_a_peer_that_no_longer_passes_is_closed() {
         "each side closes by its own files"
     );
 
-    // The dialing side's new allow list no longer holds the engine.
     pair.dialer_files
         .put("allow.txt", &lines(&[&pair.dialer.serial]));
     assert_eq!(
@@ -600,18 +573,12 @@ async fn a_caller_that_runs_the_handshake_itself_lists_its_connection() {
             model: None,
         })
     );
-    // Each end's list holds the other end's kind of peer alone.
     assert_eq!(connector.list(router).err(), Some(Refusal::WrongName));
     assert_eq!(acceptor.list(&[]).err(), Some(Refusal::NotChained));
     assert_eq!(pair.dialer_trust.live_connections(), 1);
     assert_eq!(pair.listener_trust.live_connections(), 0);
 }
 
-/// A guarded stream carries bytes while its peer passes. Once the peer
-/// passes no more, a task that waits in a read with nothing to read is
-/// woken and its read fails with the refusal, and so does a later write.
-/// The connection stays listed for as long as the stream lives: the task
-/// that accepted it may be gone, as after an HTTP upgrade.
 #[tokio::test]
 async fn a_guarded_stream_fails_once_its_peer_passes_no_more() {
     let pair = Pair::new();
@@ -631,8 +598,8 @@ async fn a_guarded_stream_fails_once_its_peer_passes_no_more() {
     near.read_exact(&mut four).await.expect("a read");
     assert_eq!(&four, b"pong");
 
-    // The read ends at the refusal. A read that nothing woke would end
-    // where its time limit polls it once more, at the limit itself.
+    // The read ends at the refusal. A read that nothing woke would end where its time limit polls
+    // it once more, at the limit itself.
     const LIMIT: Duration = Duration::from_secs(6);
     const WOKEN_WITHIN: Duration = Duration::from_secs(3);
     let asked = std::time::Instant::now();
@@ -641,7 +608,6 @@ async fn a_guarded_stream_fails_once_its_peer_passes_no_more() {
         timeout(LIMIT, far.read(&mut byte)).await
     };
     let denying = async {
-        // The read is waiting by now, with nothing to read.
         sleep(Duration::from_millis(50)).await;
         pair.listener_files
             .put("deny.txt", &lines(&[&pair.dialer.serial]));
@@ -672,7 +638,6 @@ async fn a_guarded_stream_fails_once_its_peer_passes_no_more() {
     assert_eq!(far.live().refusal(), Some(Refusal::Denied));
 }
 
-/// What a read or a write of a refused peer's stream fails with.
 fn refused_as(error: &io::Error) -> (io::ErrorKind, Option<Refusal>) {
     (
         error.kind(),
@@ -683,11 +648,6 @@ fn refused_as(error: &io::Error) -> (io::ErrorKind, Option<Refusal>) {
     )
 }
 
-/// The two halves of a guarded stream may be held by two tasks, as the
-/// reader and the writer of an upgraded connection are. A refusal wakes
-/// each of them. A reader that waits with nothing to read is woken though
-/// the writer's task polled the stream after it: with one wait between the
-/// two, the writer's poll would take the reader's place in it.
 #[tokio::test]
 async fn a_refusal_wakes_the_reader_of_a_split_stream_after_its_writer_wrote() {
     const LIMIT: Duration = Duration::from_secs(6);
@@ -708,8 +668,6 @@ async fn a_refusal_wakes_the_reader_of_a_split_stream_after_its_writer_wrote() {
         let mut byte = [0_u8; 1];
         timeout(LIMIT, reader.read(&mut byte)).await
     });
-    // The reader waits by now, with nothing to read. The writer's task
-    // then polls the stream: a write and a flush that go through.
     sleep(Duration::from_millis(50)).await;
     writer.write_all(b"pong").await.expect("a write");
     writer.flush().await.expect("a flush");
@@ -738,9 +696,6 @@ async fn a_refusal_wakes_the_reader_of_a_split_stream_after_its_writer_wrote() {
     );
 }
 
-/// A task that waits in a write is woken by the refusal as one that waits
-/// in a read is: its peer reads nothing, so the pipe is full and the write
-/// has nowhere to go.
 #[tokio::test]
 async fn a_refusal_wakes_a_task_that_waits_in_a_write() {
     const LIMIT: Duration = Duration::from_secs(6);
@@ -767,7 +722,6 @@ async fn a_refusal_wakes_a_task_that_waits_in_a_write() {
         .await
     };
     let denying = async {
-        // The write is waiting by now: nobody reads the other end.
         sleep(Duration::from_millis(200)).await;
         pair.listener_files
             .put("deny.txt", &lines(&[&pair.dialer.serial]));

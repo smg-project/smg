@@ -99,10 +99,6 @@ fn a_set_is_read_from_the_directory_that_the_link_names() {
     );
 }
 
-/// The link moves between the read of the certificate and the read of
-/// its key. The key still comes from the directory the certificate came
-/// from: a reader that followed each file's own link would hold the
-/// certificate of one set with the key of the next.
 #[cfg(unix)]
 #[test]
 fn the_link_is_taken_once_for_all_the_files_of_a_directory() {
@@ -127,11 +123,6 @@ fn the_link_is_taken_once_for_all_the_files_of_a_directory() {
     );
 }
 
-/// A volume that projects its files under a directory links the directory
-/// into `..data`, and each file below it is a plain file. The link is
-/// still taken once: the key comes from the set its certificate came from
-/// though the link moved between the two reads. The directory to watch is
-/// the volume's, where the link moves.
 #[cfg(unix)]
 #[test]
 fn a_file_below_a_linked_directory_is_read_in_its_volumes_set() {

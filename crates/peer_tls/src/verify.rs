@@ -1,6 +1,5 @@
-//! The rule as rustls asks it: one verifier for the certificate of either
-//! side, and the resolver of this side's own certificate. Both read the set
-//! in use at each handshake, so a new set needs no new configuration.
+//! One verifier for the certificate of either side, and the resolver of this side's own. Both read
+//! the set in use at each handshake, so a new set needs no new configuration.
 
 use std::{fmt, io, sync::Arc};
 
@@ -26,8 +25,6 @@ use crate::{
     trust::Inner,
 };
 
-/// The rule of one kind of peer: the set in use, the side the peer is on,
-/// and the names it may carry.
 pub(crate) struct Rule {
     pub(crate) trust: Arc<Inner>,
     pub(crate) side: PeerSide,
@@ -44,7 +41,6 @@ impl fmt::Debug for Rule {
 }
 
 impl Rule {
-    /// Whether a peer with this chain passes at `now`, under the set in use.
     pub(crate) fn admit(
         &self,
         leaf: &CertificateDer<'_>,
@@ -71,14 +67,9 @@ impl Rule {
         })
     }
 
-    /// What refuses a peer whose certificate is out of date, apart from
-    /// its dates: a list of the set in use. `None` when neither list does.
-    ///
-    /// [`Self::admit`] stops at the dates, its first check, and so never
-    /// asks the lists of such a certificate. The names are not asked here:
-    /// neither they nor the certificate's own changed since the handshake.
-    /// Nor is the chain: a root taken away under a certificate out of date
-    /// is found at the next handshake.
+    /// The list of the set in use that refuses a peer whose certificate is out of date; `None` when
+    /// neither does. [`Self::admit`] stops at the dates, its first check, and never asks the lists
+    /// of such a certificate.
     pub(crate) fn refused_by_a_list(&self, leaf: &CertificateDer<'_>) -> Option<Refusal> {
         let set = self.trust.set.load();
         match (**set).as_ref() {
@@ -127,15 +118,13 @@ impl Rule {
     }
 }
 
-/// `refusal` as the error a handshake ends with. One certificate error for
-/// every reason: the peer learns that it was refused, not why.
+/// One certificate error for every reason: the peer learns that it was refused, not why.
 pub(crate) fn refused(refusal: Refusal) -> rustls::Error {
     rustls::Error::InvalidCertificate(CertificateError::Other(OtherError(Arc::new(refusal))))
 }
 
-/// The reason this side refused its peer, when `error` is a handshake that
-/// ended so. `None` for every other failure, the peer's refusal of this side
-/// included: that arrives as an alert with no reason.
+/// The reason this side refused its peer; `None` for every other failure, the peer's refusal of
+/// this side included, which arrives as an alert with no reason.
 pub fn refusal_of(error: &io::Error) -> Option<Refusal> {
     let error = error.get_ref()?.downcast_ref::<rustls::Error>()?;
     match error {
@@ -146,8 +135,7 @@ pub fn refusal_of(error: &io::Error) -> Option<Refusal> {
     }
 }
 
-/// The verifier of a peer's certificate, for either side of a connection.
-/// It asks for no host name: the peer is known by its URI name.
+/// Asks for no host name: the peer is known by its URI name.
 #[derive(Debug)]
 pub(crate) struct Verifier(pub(crate) Arc<Rule>);
 
@@ -229,8 +217,7 @@ impl ClientCertVerifier for Verifier {
     }
 }
 
-/// This side's own certificate and key, of the set in use. None while the
-/// files do not read, which ends the handshake.
+/// `None` while the files do not read, which ends the handshake.
 #[derive(Debug)]
 pub(crate) struct Identity(pub(crate) Arc<Inner>);
 

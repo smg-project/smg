@@ -8,8 +8,6 @@ use time::{Duration as Span, OffsetDateTime};
 use super::*;
 use crate::testing::{lines, Authority, ROUTER};
 
-/// The cases of the rule, shared with the writer of the files: each gives
-/// the three files, a peer's chain and side, a time, and the result.
 const CASES: &str = include_str!("../../fixtures/trust-files.json");
 
 #[derive(Deserialize)]
@@ -205,9 +203,6 @@ fn a_chain_without_its_intermediate_or_under_another_root_is_not_chained() {
     );
 }
 
-/// A certificate may carry an extension this reader does not know, as long
-/// as it is not marked critical: a critical one is the issuer's word that a
-/// reader who does not know it must not go on.
 #[test]
 fn an_unknown_extension_passes_unless_it_is_marked_critical() {
     let authority = Authority::new();
@@ -226,10 +221,6 @@ fn an_unknown_extension_passes_unless_it_is_marked_critical() {
     );
 }
 
-/// A certificate holds a zero byte in front of a serial whose first bit is
-/// set, and the tools that print a serial leave that byte out. Some leave
-/// out a zero digit too. A line names the certificate by its number, with
-/// the zeros at its front or without them.
 #[test]
 fn a_serial_is_listed_with_or_without_the_zeros_at_its_front() {
     let authority = Authority::new();
@@ -270,9 +261,7 @@ fn a_serial_is_listed_with_or_without_the_zeros_at_its_front() {
         checks(&authority.root_pem, &lines(&[&"a0".repeat(16)]), None).expect("a list that reads");
     assert!(check_at(&other, &small_first_byte.chain_pem, PeerSide::Client, now()).is_ok());
 
-    // A tool that prints the serial as a number leaves that zero digit out,
-    // and its line has an odd count of digits. It names the same
-    // certificate, and so does a line with more zeros at its front.
+    // A tool that prints the serial as a number leaves that zero digit out: an odd count of digits.
     for line in [&own[1..], &format!("000{own}")] {
         let deny = checks(&authority.root_pem, &lines(&[line]), None).expect("a list that reads");
         assert_eq!(
@@ -281,7 +270,6 @@ fn a_serial_is_listed_with_or_without_the_zeros_at_its_front() {
             "{line}"
         );
     }
-    // The serial zero is the line `0`, and any count of zeros.
     let zero = numbered(&[0x00]);
     for line in ["0", "00", "000"] {
         let deny = checks(&authority.root_pem, &lines(&[line]), None).expect("a list that reads");
