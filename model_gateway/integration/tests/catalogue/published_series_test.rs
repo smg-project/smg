@@ -1,6 +1,6 @@
-//! Keep every described or statically named record family and each distinct set of label keys.
-//! Use `-` for no labels and `?` for unseen calls or keys hidden by helpers or expressions.
-//! Variable family names and hand-written pages' keys cannot be traced.
+//! Keep the kind and distinct label sets of each resolved record, even without a description.
+//! Use `-` for no labels and `?` for unknown keys, including those on hand-written pages.
+//! We follow a local closure's first parameter once. Other unresolved names leave no mark.
 //! The gateway's exporter supplies the buckets for histograms described by macro.
 
 #![expect(clippy::expect_used, reason = "test failures should panic")]
@@ -34,6 +34,13 @@ struct Family {
 }
 
 impl Family {
+    fn record(&mut self, kind: Option<&str>, labels: String) {
+        if let Some(kind) = kind {
+            self.recorded_types.insert(kind.to_owned());
+        }
+        self.label_sets.insert(labels);
+    }
+
     fn line(&self, name: &str) -> String {
         let join = |values: &BTreeSet<String>, separator: &str| {
             if values.is_empty() {
@@ -123,6 +130,36 @@ fn each_record_contributes_its_own_label_set() {
         (r#"counter!("requests", "rank" => value(a, b),)"#, "rank"),
         (r#"counter!("requests", "rank" => ",[]")"#, "rank"),
         (
+            r#"counter!("requests", "worker" => w);
+               let publish = |name, labels| {
+                   recorder.register_counter(&Key::from_parts(name, labels), &meta)
+               };
+               publish("requests", labels)"#,
+            "?|worker",
+        ),
+        (
+            r#"let emit = |name| { counter!(name, "model" => id) };
+               emit("requests")"#,
+            "model",
+        ),
+        (
+            r#"let emit = |name| { r.register_counter(&Key::from_name(name), &meta) };
+               emit("requests")"#,
+            "-",
+        ),
+        (
+            r#"counter!("requests");
+               let publish = |other| { counter!(name, other) };
+               publish("requests")"#,
+            "-",
+        ),
+        (
+            r#"counter!("requests");
+               { let emit = |name| { counter!(name, labels) }; emit("other"); }
+               emit("requests")"#,
+            "-",
+        ),
+        (
             r#"counter!("requests", "worker" => w, "endpoint" => e);
                counter!("requests", "endpoint" => e, "worker" => w);
                counter!("requests", "worker" => w)"#,
@@ -141,6 +178,39 @@ fn each_record_contributes_its_own_label_set() {
             format!("requests counter labels={expected}"),
             "{records}"
         );
+    }
+}
+
+#[test]
+fn registrations_keep_the_kind_and_the_name_after_a_rename() {
+    for (record, expected) in [
+        (
+            "r.register_gauge(&Key::from_name(NEW), &meta)",
+            "new recorded=gauge labels=-",
+        ),
+        (
+            r#"r.register_counter(&Key::from_parts("new", vec![Label::new("kind", k)]), &meta)"#,
+            "new recorded=counter labels=kind",
+        ),
+        (
+            "r.register_histogram(&metrics::Key::from_parts(NEW, labels), &meta)",
+            "new recorded=histogram labels=?",
+        ),
+        (
+            "let emit = |metric: &'static str| {
+                   r.register_counter(&Key::from_parts(metric, labels), &meta)
+               };
+               emit(NEW)",
+            "new recorded=counter labels=?",
+        ),
+    ] {
+        let code = format!(r#"describe_gauge!("old", "help"); const NEW: &str = "new"; {record}"#);
+        let families = families_in_sources(&[(PathBuf::new(), code)]);
+        let rows: Vec<_> = families
+            .iter()
+            .map(|(name, family)| family.line(name))
+            .collect();
+        assert_eq!(rows, [expected, "old gauge labels=?"], "{record}");
     }
 }
 
@@ -321,30 +391,59 @@ fn families_in_sources(sources: &[(PathBuf, String)]) -> BTreeMap<String, Family
         "descriptions whose family is neither a literal nor a constant of one value: {unread:?}"
     );
     let record = Regex::new(
-        r"\b(counter|gauge|histogram)!\(|\bKey::from_parts\(|\.(counter|gauge|histogram)\(",
+        r"(?x) \b(counter|gauge|histogram)!\(
+             | \.(counter|gauge|histogram)\(
+             | (?:\.register_(counter|gauge|histogram)\(\s*&\s*(?:\w+::)*)?
+               \bKey::from_(?:name|parts)\(",
     )
     .expect("a valid pattern");
+    let closure = Regex::new(r"\blet\s+(\w+)\s*=\s*(?:move\s*)?\|\s*(\w+)\b[^|]*\|\s*\{[^{}]*\z")
+        .expect("a valid pattern");
     let label_key = Regex::new(r#"^(?:(?:Label::new)?\(\s*)?"([a-z_][a-z0-9_]*)"\s*(?:=>|,)"#)
         .expect("a valid pattern");
     for (file, (_, code)) in sources.iter().enumerate() {
         for call in record.captures_iter(code) {
-            let arguments = &code[call.get(0).expect("record call").end()..];
-            let Some(name) = resolve(file, arguments) else {
-                continue;
+            let site = call.get(0).expect("record call");
+            let arguments = &code[site.end()..];
+            let inside = &arguments[..closing_delimiter(arguments, '(', ')')];
+            let (first, labels) = inside.split_once(',').unwrap_or((inside, ""));
+            let names = if passed_through.is_match(arguments) {
+                closure_calls(&closure, &code[..site.start()], first.trim(), arguments)
+            } else {
+                vec![first]
             };
-            let family = families.entry(name).or_default();
             let method = call.get(2);
-            if let Some(kind) = call.get(1).or(method) {
-                family.recorded_types.insert(kind.as_str().to_owned());
+            let kind = call
+                .get(1)
+                .or(method)
+                .or_else(|| call.get(3))
+                .map(|m| m.as_str());
+            for name in names.into_iter().filter_map(|arg| resolve(file, arg)) {
+                families
+                    .entry(name)
+                    .or_default()
+                    .record(kind, label_set(labels, method.is_some(), &label_key));
             }
-            let inside = &arguments[..closing_paren(arguments)];
-            let labels = inside.split_once(',').map_or("", |(_, labels)| labels);
-            family
-                .label_sets
-                .insert(label_set(labels, method.is_some(), &label_key));
         }
     }
     families
+}
+
+fn closure_calls<'a>(
+    closure: &Regex,
+    before: &str,
+    parameter: &str,
+    after: &'a str,
+) -> Vec<&'a str> {
+    let Some(binding) = closure.captures(before).filter(|m| &m[2] == parameter) else {
+        return Vec::new();
+    };
+    let rest = after
+        .get(closing_delimiter(after, '{', '}') + 1..)
+        .unwrap_or_default();
+    let scope = &rest[..closing_delimiter(rest, '{', '}')];
+    let call = Regex::new(&format!(r"(?:^|[^\w.:]){}\s*\(", &binding[1])).expect("a closure name");
+    call.find_iter(scope).map(|m| &scope[m.end()..]).collect()
 }
 
 fn label_set(labels: &str, wrapper: bool, label_key: &Regex) -> String {
@@ -383,19 +482,17 @@ fn label_set(labels: &str, wrapper: bool, label_key: &Regex) -> String {
     }
 }
 
-/// The offset of the `)` that closes a call whose `(` stands just before `text`.
-fn closing_paren(text: &str) -> usize {
+/// The first unmatched closing delimiter, or the end of the source.
+fn closing_delimiter(text: &str, open: char, close: char) -> usize {
     let mut depth = 1usize;
     for (offset, c) in text.char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return offset;
-                }
+        if c == open {
+            depth += 1;
+        } else if c == close {
+            depth -= 1;
+            if depth == 0 {
+                return offset;
             }
-            _ => {}
         }
     }
     text.len()
