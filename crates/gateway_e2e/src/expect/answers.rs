@@ -5,7 +5,9 @@ use std::{
 
 use super::{broken, tally};
 use crate::{
-    cell::{Answers, Bound, Cell, EndOrder, HeaderRule, Role, Statuses, Step, Worker},
+    cell::{
+        media_item_count, Answers, Bound, Cell, EndOrder, HeaderRule, Role, Statuses, Step, Worker,
+    },
     receipts::Receipts,
     script::{Answer, Seen},
 };
@@ -75,7 +77,24 @@ pub(super) fn answers(
             .collect();
         parts.join(", ")
     };
+    let encoded = tally(
+        got.iter()
+            .flat_map(|a| a.encodes.iter().map(String::as_str)),
+    );
     for (worker, bound) in &want.worker {
+        if workers
+            .iter()
+            .any(|w| w.name == *worker && w.role() == Role::Encode)
+        {
+            let count = encoded.get(worker.as_str()).copied().unwrap_or(0);
+            if !bound.holds(count) {
+                findings.push(format!(
+                    "`{of}`: `{worker}` encoded {count} of the {} answers, where the cell expects {bound} (by worker: {encoded:?})",
+                    got.len(),
+                ));
+            }
+            continue;
+        }
         let count = served.get(&Some(worker.as_str())).copied().unwrap_or(0);
         if !bound.holds(count) {
             findings.push(format!(
@@ -313,26 +332,14 @@ fn prefill_out_of_turn(
     ))
 }
 
-fn carries_media(cell: &Cell, of: &str) -> bool {
-    cell.script.iter().any(|s| match s {
-        Step::Send(s) if s.name == of => s.body.as_ref().is_some_and(|b| {
-            b["messages"].as_array().into_iter().flatten().any(|m| {
-                m["content"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|p| p["type"].as_str().is_some_and(|t| t != "text"))
-            })
-        }),
-        _ => false,
-    })
-}
-
 fn encode_out_of_turn(of: &str, got: &[Answer], cell: &Cell) -> Option<String> {
     if !cell.workers.iter().any(|w| w.role() == Role::Encode) {
         return None;
     }
-    if !carries_media(cell, of) {
+    let has_media = cell.script.iter().any(
+        |s| matches!(s, Step::Send(s) if s.name == of && media_item_count(s.body.as_ref()) > 0),
+    );
+    if !has_media {
         return broken(of, got, "ran an encode for a text request", |a| {
             a.came() && !a.encodes.is_empty()
         });

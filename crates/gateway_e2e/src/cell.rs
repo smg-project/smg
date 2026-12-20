@@ -313,6 +313,27 @@ fn is_cell(dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
+pub(crate) fn media_item_count(body: Option<&Value>) -> usize {
+    fn count(parts: &[Value]) -> usize {
+        parts
+            .iter()
+            .map(|p| match p["type"].as_str() {
+                Some("image_url" | "audio_url" | "input_audio" | "video_url" | "image") => 1,
+                Some("tool_result") => p["content"].as_array().map_or(0, |c| count(c)),
+                _ => 0,
+            })
+            .sum()
+    }
+    let Some(msgs) = body.and_then(|b| b["messages"].as_array()) else {
+        return 0;
+    };
+    msgs.iter()
+        .filter(|m| !matches!(m["role"].as_str(), Some("assistant" | "function")))
+        .filter_map(|m| m["content"].as_array())
+        .map(|p| count(p))
+        .sum()
+}
+
 pub fn placeholders(text: &str) -> Vec<&str> {
     let mut names = Vec::new();
     let mut rest = text;
@@ -776,6 +797,8 @@ impl Cell {
                             at()
                         );
                     }
+                    let has_encode = self.workers.iter().any(|w| w.role() == Role::Encode);
+                    let mut names_encode = false;
                     for (worker, count) in &answers.worker {
                         known(worker).with_context(at)?;
                         ensure!(
@@ -783,6 +806,32 @@ impl Cell {
                             "{}: the count of `{worker}` holds of every number",
                             at()
                         );
+                        if self
+                            .workers
+                            .iter()
+                            .any(|w| w.name == *worker && w.role() == Role::Encode)
+                        {
+                            names_encode = true;
+                            ensure!(
+                                !send.at_once.together(),
+                                "{}: the send `{of}` goes at once, so per-request encode counts for `{worker}` cannot be read",
+                                at()
+                            );
+                        }
+                    }
+                    let turn = has_encode && answers.in_turn == Some(Some(true));
+                    let non_ts = has_encode && self.workers.iter().any(Worker::non_tokenspeed_wire);
+                    if let Some(word) = first_written([
+                        (
+                            non_ts && (turn || names_encode),
+                            "EPD per-request encode checks on a non-tokenspeed `--grpc-wire`",
+                        ),
+                        (
+                            turn && media_item_count(send.body.as_ref()) > 1,
+                            "`in_turn: true` on an EPD send with more than one media item",
+                        ),
+                    ]) {
+                        return Err(not_supported_yet(word)).with_context(at);
                     }
                     ensure!(
                         !answers.took_ms.is_some_and(|bound| bound.holds_of_all()),

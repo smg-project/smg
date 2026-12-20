@@ -43,13 +43,14 @@ script:
                   url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKElEQVR4nO3NsQ0AAAzCMP5/un0CNkuZ41wybXsHAAAAAAAAAAAAxR4yw/wuPL6QkAAAAABJRU5ErkJggg=="
   - until:
       metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup, role: encode }, is: 2 }
+  - state_load: { worker: e1, load: { num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000 } }
   - state_load: { worker: e2, load: { num_waiting_reqs: 8, num_waiting_uncached_tokens: 80000 } }
-  # 2 - 8/32 = 1.75 holds once Grand Central's engine has ingested e2's pushed queue beside e1's idle report.
+  # 2 - (1 + 8)/32 = 1.71875 holds once Grand Central's engine has ingested both pushed queues.
   - until:
       metric:
         name: smg_policy_admission_load_limit_workers{admission="setup",role="encode"} - smg_policy_admission_load_limit_use_ratio
         labels: { admission: setup, role: encode }
-        is: 1.75
+        is: 1.71875
   - send:
       as: stable
       count: 4
@@ -80,7 +81,7 @@ script:
                   url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKElEQVR4nO3NsQ0AAAzCMP5/un0CNkuZ41wybXsHAAAAAAAAAAAAxR4yw/wuPL6QkAAAAABJRU5ErkJggg=="
 
 expect:
-  - answers: { of: prime, status: 200, worker: { d1: 2 }, in_turn: true, attempts: 2 }
-  - answers: { of: stable, status: 200, worker: { d1: 4 }, attempts: 2 }
-  - answers: { of: trial, status: 200, worker: { d1: 6 }, in_turn: true, attempts: 2 }
+  - answers: { of: prime, status: 200, worker: { e1: 1, e2: 1, d1: 2 }, in_turn: true, attempts: 2 }
+  - answers: { of: stable, status: 200, worker: { e1: 4, e2: 0, d1: 4 }, attempts: 2 }
+  - answers: { of: trial, status: 200, worker: { e1: 3, e2: 3, d1: 6 }, in_turn: true, attempts: 2 }
   - received: { e1: 8, e2: 4, p1: 12, d1: 12 }

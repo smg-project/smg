@@ -107,6 +107,18 @@ impl Worker {
     pub(crate) fn needs_bootstrap_port(&self) -> bool {
         matches!(self.role(), Role::Prefill | Role::Encode)
     }
+
+    pub(crate) fn non_tokenspeed_wire(&self) -> bool {
+        let (mut wire, mut args) = (None, self.args.iter());
+        while let Some(arg) = args.next() {
+            if arg == "--grpc-wire" {
+                wire = args.next().map(String::as_str);
+            } else if let Some(v) = arg.strip_prefix("--grpc-wire=") {
+                wire = Some(v);
+            }
+        }
+        wire.is_some_and(|w| w != "tokenspeed")
+    }
 }
 
 pub(super) fn check_roles(workers: &[Worker], has_controller: bool) -> Result<()> {

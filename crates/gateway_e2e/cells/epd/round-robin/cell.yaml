@@ -46,13 +46,13 @@ expect:
   - answers:
       of: text
       status: 200
-      worker: { d1: 1, d2: 1 }
+      worker: { e1: 0, e2: 0, d1: 1, d2: 1 }
       in_turn: true
       attempts: 2
   - answers:
       of: images
       status: 200
-      worker: { d1: 3, d2: 3 }
+      worker: { e1: 3, e2: 3, d1: 3, d2: 3 }
       in_turn: true
       attempts: 2
   - received: { e1: 3, e2: 3, p1: 4, p2: 4, d1: 4, d2: 4 }

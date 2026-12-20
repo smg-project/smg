@@ -3190,3 +3190,64 @@ expect:
         assert!(got.contains(want), "expected `{want}`, got `{got}`");
     }
 }
+
+#[test]
+fn epd_refuses_multi_item_in_turn_non_tokenspeed_wire_and_at_once_encode_worker() {
+    let base = "
+shows: EPD send checks.
+workers:
+  - { name: e1, wire: grpc, role: encode }
+  - { name: p1, wire: grpc, role: prefill }
+  - { name: d1, wire: grpc, role: decode }
+script:
+  - send:
+      as: one
+      count: 2
+      body:
+        model: mock-model
+        messages:
+          - role: assistant
+            content:
+              - { type: refusal, refusal: no }
+          - role: user
+            content:
+              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }
+expect:
+  - answers: { of: one, status: 200, worker: { e1: 2, d1: 2 }, in_turn: true }
+";
+    parse(base).unwrap();
+    parse(&base.replace(
+        "role: encode }",
+        "role: encode, args: [--grpc-wire, tokenspeed] }",
+    ))
+    .unwrap();
+
+    let multi_image = base.replace(
+        "              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }",
+        "              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }\n\
+         \x20             - { type: image_url, image_url: { url: \"data:image/png;base64,BB==\" } }",
+    );
+    let sglang_space = base.replace(
+        "role: encode }",
+        "role: encode, args: [--grpc-wire, sglang] }",
+    );
+    let sglang_eq = base.replace(
+        "role: prefill }",
+        "role: prefill, args: [--grpc-wire=sglang] }",
+    );
+    let sglang_worker_only = sglang_space.replace(", in_turn: true", "");
+    let at_once_encode_worker = base
+        .replace("      count: 2", "      count: 2\n      at_once: true")
+        .replace(", in_turn: true", "");
+
+    for (text, want) in [
+        (multi_image, "more than one media item"),
+        (sglang_space, "non-tokenspeed `--grpc-wire`"),
+        (sglang_eq, "non-tokenspeed `--grpc-wire`"),
+        (sglang_worker_only, "non-tokenspeed `--grpc-wire`"),
+        (at_once_encode_worker, "goes at once"),
+    ] {
+        let got = refusal(&text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}

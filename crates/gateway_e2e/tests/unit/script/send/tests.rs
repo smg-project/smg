@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     bed::tests::{
         add_gateway, bed_of, gateway_of, hanging_up, idle_admin, serving, with_admin, with_role,
+        writing,
     },
     script::tests::bed,
 };
@@ -704,4 +705,99 @@ async fn in_turn_records_per_request_encode_deltas_on_epd_beds() {
     assert_eq!(got[0].encodes, ["e1"]);
     assert_eq!(got[1].encodes, ["e2"]);
     assert!(got[2].encodes.is_empty());
+}
+
+#[tokio::test]
+async fn failed_encode_counter_read_keeps_sent_answers_and_skips_unsent_receipts() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let client = http::client().unwrap();
+    let send: SendStep = serde_yaml::from_str("{ as: burst, count: 3 }").unwrap();
+
+    // Case 1: baseline encoder counter read fails before any request is sent.
+    let mut bed = bed_of(&[
+        ("e1", "grpc://127.0.0.1:7001"),
+        ("p1", "grpc://127.0.0.1:7003"),
+        ("d1", "grpc://127.0.0.1:7004"),
+    ]);
+    with_role(&mut bed, "e1", Role::Encode);
+    with_role(&mut bed, "p1", Role::Prefill);
+    with_role(&mut bed, "d1", Role::Decode);
+    with_admin(&mut bed, "e1", &hanging_up(""), "grpc:7001");
+    *gateway_of(&mut bed) = serving(|_| json!({ "ok": true }));
+
+    let mut open = JoinSet::new();
+    let open_ended = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+    let mut own = BTreeMap::new();
+    let mut held = None;
+    let mut seen = Seen::default();
+    let mut state = State {
+        started: Instant::now(),
+        open: &mut open,
+        open_ended: &open_ended,
+        own: &mut own,
+        held: &mut held,
+        seen: &mut seen,
+        id_headers: &[],
+    };
+    assert!(run(&send, &mut bed, &client, &mut state).await.is_err());
+    assert!(
+        seen.receipts.sent.is_empty(),
+        "baseline failure must register no unsent requests: {:?}",
+        seen.receipts.sent
+    );
+    assert!(seen.answers.is_empty());
+
+    // Case 2: encoder counter read succeeds for baseline + req 0, then fails after req 1.
+    let e1_count = Arc::new(AtomicU64::new(0));
+    let e1_gw = Arc::clone(&e1_count);
+    let gw = writing(move |hit| {
+        e1_gw.fetch_add(1, Ordering::SeqCst);
+        let body = r#"{"ok":true}"#;
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+             x-request-id: echoed-{hit}\r\n\
+             x-smg-routed-worker-id: grpc://127.0.0.1:7004\r\n\
+             content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let e1_rd = Arc::clone(&e1_count);
+    let e1_admin = writing(move |hit| {
+        if hit >= 2 {
+            return "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                .to_string();
+        }
+        let body = json!({
+            "workers": [{ "worker": "grpc:7001", "requests": 0, "encodes": e1_rd.load(Ordering::SeqCst) }]
+        })
+        .to_string();
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+             content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    with_admin(&mut bed, "e1", &e1_admin, "grpc:7001");
+    *gateway_of(&mut bed) = gw;
+
+    let mut seen = Seen::default();
+    let mut state = State {
+        started: Instant::now(),
+        open: &mut open,
+        open_ended: &open_ended,
+        own: &mut own,
+        held: &mut held,
+        seen: &mut seen,
+        id_headers: &[],
+    };
+    assert!(run(&send, &mut bed, &client, &mut state).await.is_err());
+    assert_eq!(seen.receipts.sent.len(), 2, "req 2 was never sent");
+    assert_eq!(seen.receipts.sent[0].effective_id(), "echoed-0");
+    assert_eq!(seen.receipts.sent[1].effective_id(), "echoed-1");
+    let got = &seen.answers["burst"];
+    assert_eq!(got.len(), 2, "both completed replies must be persisted");
+    assert_eq!(got[0].worker.as_deref(), Some("d1"));
+    assert_eq!(got[0].encodes, ["e1"]);
+    assert_eq!(got[1].worker.as_deref(), Some("d1"));
 }
