@@ -1,66 +1,5 @@
-//! The output grammar for a whole assistant turn of a table whose calls are addressed to a tool,
-//! from the first
-//! token the model writes: its thought, then either an answer or its calls.
-//!
-//! A call is addressed to a tool where the table gives it as data ([`CallSyntax::Shaped`]) in one
-//! shape: after the region's terminal, the tool's name, read up to whitespace or `<`, and a
-//! literal that closes the header; then the parameters, each a literal that opens the key, the
-//! key, the key's close and a newline, the value as raw text (`.*?`), then a newline and the
-//! value's close, or, where the next key closes a value too, a newline before the next key's
-//! opening. In a neutral spelling, a turn is
-//!
-//! ```text
-//! <|via|>notes<|body|>THOUGHT<|stop|><|head|>assistant
-//! ( <|via|>reply<|body|>ANSWER<|done|>
-//! | CALL (<|stop|><|head|>assistant CALL)* <eos> )
-//! ```
-//!
-//! where `CALL` is ` to=NAME<|via|>tool<|body|>` and then the parameters, each the key's tag
-//! `<arg name="KEY">`, a newline, the value, a newline and `</arg>`, a newline allowed before
-//! each. Every text of that comes from the table's rows and the call's shape
-//! ([`Format::output_spelling`]), none from a model:
-//! - **the thought** is the markers into the reasoning state from the turn's own state, then text
-//!   that is not empty and does not start with a character any of its closes starts with, ended
-//!   by any close of the reasoning state (every row out of it but a stop's), longest first; a stop
-//!   token never ends a turn inside its thought, so the text holds none of the table's stops;
-//! - **the answer** is the markers into the content state from where the thought's closes leave
-//!   the turn, then the request's answer format (JSON of its schema, its strings free) or free
-//!   text, which holds none of the content state's closes but the stop a call ends on, then,
-//!   optional, the close that is a stop no call ends on;
-//! - **a call** is the markers into the arguments state from there, the tool's name, the header's
-//!   close, then the parameters; between two calls the row out of a call that is no stop, after
-//!   the last, optional, the one that is: the engine stops there, and where its matcher stops on
-//!   that token too, the token ends the call without the text;
-//! - **values**: a string is raw text that holds no call terminator (each row out of a call
-//!   without the turn opener it may end with), no value close and, where the next key closes a
-//!   value, no next key's opening; a string `pattern` xgrammar compiles is that regex instead; a
-//!   string constant is itself, left out when it holds one of those; every other value is JSON of
-//!   its part of the schema, its keys in the schema's order, with the call terminators left out
-//!   of its strings, carrying the tool's definitions it reaches through its `$ref`s, and without
-//!   the annotations (`title`, `description`, `examples`) that constrain nothing.
-//!
-//! The parameters are the schema's own, each at most once, required ones always, in the schema's
-//! order or in the order of their names; free keys where `additionalProperties` allows them or
-//! the schema declares none. Where the next key closes a value, a value but the last may end
-//! there, and the lists are built by halving, so a call of n parameters holds each value O(log n)
-//! times.
-//!
-//! Under a choice that leaves the model the answer (`auto`), a call may also name any tool other
-//! than the request's declared ones, with any arguments: the table reads it back and the client
-//! can tell the model the tool does not exist.
-//!
-//! Where the prompt leaves the model ([`Format::output_position`]) decides where the grammar starts:
-//! at the turn's start, inside a thought the prompt opened, after a thought the prompt closed (a
-//! continued message: the turn holds one thought), inside an answer the prompt opened (the rest of
-//! a free answer), or inside a call the prompt opened (the rest of that call is free text, and
-//! each call after it is held). Anywhere else (past text no field holds) no grammar starts.
-//!
-//! A tool that asks for its calls to follow its schema (`strict`) may hold parts of it the grammar
-//! takes more loosely ([`OutputSpelling::unenforced`]), and a tool or parameter may have a name the
-//! calls cannot carry ([`OutputSpelling::check_names`]).
-//!
-//! A gateway asks for the grammar with one call, [`Format::turn_grammar`], which applies those
-//! checks and refuses what the grammar cannot hold.
+//! The output grammar for a whole assistant turn of a table whose calls are addressed to a tool
+//! ([`CallSyntax::Shaped`]): its thought, then either an answer or its calls.
 
 mod build;
 mod strict;
@@ -82,18 +21,16 @@ use crate::{
     shape::{Arguments, Atom, CallShape, Class, End, NameSource, Slot, ValueParser},
 };
 
-/// What a newline written between two parameters is: the template's.
 const BETWEEN_PARAMETERS: &str = "\n";
 
 /// The keys a schema that declares none takes, as xgrammar's XML styles write them.
 const FREE_KEY: &str = "[a-zA-Z_][a-zA-Z0-9_]*";
 
-/// The characters a call's name never holds, past which the header's close follows it: the name
-/// is read up to whitespace or `<`. The whitespace is the set xgrammar's regex reads for `\s`,
-/// spelled in the escapes of its EBNF, whose character classes take no `\s`.
+/// The characters a call's name never holds: `<` and the whitespace of xgrammar's regex `\s`,
+/// spelled in its EBNF escapes, whose character classes take no `\s`.
 const NAME_STOPS: &str = r"\f\n\r\t\v\u0020\u00a0<";
 
-/// The texts of a turn the table's rows declare; see the module documentation.
+/// The texts of a turn that the table's rows declare.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutputSpelling {
     thought: Option<Thought>,
@@ -108,8 +45,6 @@ pub struct OutputSpelling {
     call_end: String,
     call_terminators: Vec<String>,
     stops: Vec<String>,
-    /// What a tool's name, a parameter's key or a string constant may not hold: the value's close,
-    /// the marker tokens, and the rows out of a call.
     delimiters: Vec<String>,
 }
 
@@ -123,47 +58,33 @@ struct Thought {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Answer {
     open: String,
-    /// What free text in the answer holds none of: each close of the content state that holds no
-    /// shorter one, but the stop a call ends on, where the engine stops wherever it is written.
     closes: Vec<String>,
     end: Option<String>,
-    /// How much whitespace the answer's JSON may hold between its tokens
-    /// ([`Format::bounds_answer_whitespace`]).
     whitespace: Whitespace,
 }
 
 /// Where the prompt leaves the model's turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputPosition {
-    /// Nothing written past the turn's opener.
     Start,
-    /// Inside a thought the prompt opened.
     InThought,
-    /// Past a thought the prompt closed, in a message it continues.
     AfterThought,
-    /// Inside an answer the prompt opened.
     InAnswer,
-    /// Inside a call the prompt opened.
     InCall,
-    /// Anywhere else: a marker cut short, text no field holds.
     Elsewhere,
 }
 
 /// How the request's tool choice shapes the output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputChoice {
-    /// An answer or calls (`auto`, or `none` with nothing callable).
     Auto,
-    /// One or more calls.
     Required,
-    /// Exactly one call.
     One,
 }
 
 /// The request's own constraint on the answer.
 #[derive(Clone, Copy, Debug)]
 pub enum OutputAnswer<'a> {
-    /// JSON of the schema.
     Json(&'a Value),
     Regex(&'a str),
     /// An EBNF grammar; only xgrammar's own syntax (`::=`) composes into a turn.
@@ -184,12 +105,9 @@ impl OutputAnswer<'_> {
 #[derive(Clone, Copy, Debug)]
 pub struct Output<'a> {
     pub position: OutputPosition,
-    /// Every tool the request declares: an undeclared call names none of them.
     pub declared: &'a [Tool],
-    /// The tools the choice lets the model call.
     pub callable: &'a [Tool],
     pub choice: OutputChoice,
-    /// More than one call may be made (ignored for [`OutputChoice::One`]).
     pub parallel: bool,
     pub answer: Option<OutputAnswer<'a>>,
 }
@@ -197,40 +115,19 @@ pub struct Output<'a> {
 /// What one request asks of a whole turn's grammar ([`Format::turn_grammar`]).
 #[derive(Clone, Copy, Debug)]
 pub struct Turn<'a> {
-    /// The rendered prompt: where it leaves the model is where the grammar starts
-    /// ([`Format::output_position`]).
     pub prompt: &'a str,
-    /// The prompt continues the final assistant message.
     pub continued: bool,
-    /// Every tool the request declares.
     pub declared: &'a [Tool],
-    /// The tools the choice lets the model call (none under `none`).
     pub callable: &'a [Tool],
     pub choice: OutputChoice,
-    /// More than one call may be made (ignored for [`OutputChoice::One`]).
     pub parallel: bool,
-    /// The request's own constraint on the answer.
     pub answer: Option<OutputAnswer<'a>>,
 }
 
 impl Format {
-    /// The grammar of a whole turn for `turn`, from the model's first token, where this table's
-    /// calls spell one ([`Format::output_spelling`]): the thought, then the answer (the request's
-    /// format, or free text) or calls to the tools the choice lets the model call. A forced call
-    /// writes no answer, so it leaves the answer's format out.
-    ///
-    /// `Ok(None)` where no grammar of the table's starts: its calls spell no turn; the prompt
-    /// leaves the model past text no field holds, or inside an answer while a call is forced or
-    /// the answer has a format; the tools are over [`OutputSpelling::check_parameter_counts`]'s
-    /// limits, or the grammar over [`OutputSpelling::MAX_TAG_BYTES`] (worked out before it is
-    /// built). Where one starts, the error refuses what it cannot hold:
-    /// - a declared tool or parameter whose name a call cannot carry, whatever the choice
-    ///   ([`OutputSpelling::check_names`]);
-    /// - under `auto`, a strict tool or `parallel: false` with the request's own regex or ebnf,
-    ///   which no grammar of the calls holds;
-    /// - an answer's ebnf in Lark's syntax ([`OutputAnswer::composes`]);
-    /// - a callable strict tool whose calls the grammar would hold to its schema more loosely
-    ///   ([`OutputSpelling::unenforced`]).
+    /// `Ok(None)` where no grammar starts, or the tools pass the parameter limits or the grammar
+    /// [`OutputSpelling::MAX_TAG_BYTES`], those two before any check; `Err` refuses what no grammar
+    /// holds.
     pub fn turn_grammar(&self, turn: &Turn<'_>) -> Result<Option<Grammar>, String> {
         let Ok(spelling) = self.output_spelling() else {
             return Ok(None);
@@ -251,8 +148,7 @@ impl Format {
             parallel: turn.parallel,
             answer: turn.answer.filter(|_| !forced),
         };
-        // The grammar's length comes before the grammar: one over the bound is never built, and
-        // its values are measured only until those measured pass the bound.
+        // The grammar's length comes before the grammar: one over the bound is never built.
         let bound = OutputSpelling::MAX_TAG_BYTES;
         if spelling
             .measure(&Length::up_to(bound), &output)
@@ -290,18 +186,15 @@ impl Format {
     }
 }
 
-/// How an addressed call is spelled, read off its shape (see the module documentation).
 struct Addressed<'s> {
     header_close: &'s str,
     key_open: &'s str,
     key_close: &'s str,
     value_close: &'s str,
-    /// A newline and the next key's opening close a value too.
     next_key_closes: bool,
 }
 
 impl<'s> Addressed<'s> {
-    /// The spelling of `shape`'s calls, or what keeps them from being addressed to a tool.
     fn of(shape: &'s CallShape) -> Result<Self, String> {
         let not = |what: &str| format!("the table's calls are not addressed to a tool: {what}");
         let [Atom::Run {
@@ -381,8 +274,6 @@ impl<'s> Addressed<'s> {
     }
 }
 
-/// Whether a name's run reads a tool's name up to whitespace or `<`: it holds neither, and it
-/// holds the characters a tool's name is made of.
 fn reads_names(class: &Class) -> bool {
     let stops = [' ', '\t', '\n', '\r', '<'];
     let names = [
@@ -392,9 +283,7 @@ fn reads_names(class: &Class) -> bool {
 }
 
 impl Format {
-    /// The texts of this table's turns, or why its rows give none, naming what is missing: calls
-    /// that are not addressed, no turn opener or anchor, a thought whose closes lead to different
-    /// states, no row out of a call on a stop token or toward another call.
+    /// The texts of this table's turns, or an error naming what its rows miss to give them.
     pub fn output_spelling(&self) -> Result<OutputSpelling, String> {
         let Some(CallSyntax::Shaped(shape)) = self.call_syntax() else {
             return Err("the table's calls are not given as data".to_string());
@@ -545,11 +434,8 @@ impl Format {
         })
     }
 
-    /// Where `prompt`, the rendered prompt, leaves the model's turn: the text past the turn's
-    /// opener or the last anchor, its markers replayed over the table from the state the output
-    /// starts in there. A prompt that ends at that opener starts the turn, unless it `continued`
-    /// the final assistant message and the message the opener ends was a thought: the turn is
-    /// past its thought then.
+    /// Where `prompt`, the rendered prompt, leaves the model's turn, by replaying its markers past
+    /// the turn's opener or last anchor.
     pub fn output_position(&self, prompt: &str, continued: bool) -> OutputPosition {
         let Some((at, tail, from)) = self.turn_start(prompt) else {
             return OutputPosition::Elsewhere;
@@ -578,7 +464,6 @@ impl Format {
         }
     }
 
-    /// The states `text`'s markers move the engine through from `from`, that state first.
     fn walk(&self, text: &str, from: usize) -> Vec<usize> {
         let mut scanner = self.scanner();
         let mut states = vec![from];
@@ -597,25 +482,19 @@ impl Format {
 }
 
 impl OutputSpelling {
-    /// The most bytes of JSON text an output grammar may take: a gateway leaves a turn whose grammar
-    /// is longer unconstrained, or refuses it where the request asked for a constraint. A call
-    /// holds each parameter's value once, or at most 1 + ⌈log₂ n⌉ times among n parameters none
-    /// of which is required, but each JSON value carries the definitions it refers to, as a
-    /// structural tag cannot refer to a schema written elsewhere.
+    /// Each JSON value carries the definitions it refers to, as a structural tag cannot refer to a
+    /// schema written elsewhere.
     pub const MAX_TAG_BYTES: usize = 4 << 20;
 
-    /// The most parameters (keys of its schema's `properties`) a tool may declare for a turn's
-    /// grammar ([`Self::check_parameter_counts`]). Tools declare tens; a tool's body compiles in a
-    /// time that grows with the square of its parameters.
+    /// A tool's body compiles in a time that grows with the square of its parameters.
     pub const MAX_TOOL_PARAMETERS: usize = 1024;
 
     /// The most parameters the tools of one turn may declare together
-    /// ([`Self::check_parameter_counts`]). Agent tool sets declare up to about 1,100.
+    /// ([`Self::check_parameter_counts`]).
     pub const MAX_TOTAL_PARAMETERS: usize = 4096;
 
     /// Refuses a tool that declares more than [`Self::MAX_TOOL_PARAMETERS`] parameters, naming it
     /// and the limit, then tools that declare more than [`Self::MAX_TOTAL_PARAMETERS`] together.
-    /// Only a tool's own parameters count, not the fields of a parameter's value.
     pub fn check_parameter_counts(tools: &[Tool]) -> Result<(), String> {
         let mut total: usize = 0;
         for tool in tools {
@@ -645,11 +524,8 @@ impl OutputSpelling {
         Ok(())
     }
 
-    /// Refuses tools whose calls the grammar cannot write so that the table reads them back: a
-    /// name the call's header does not read whole (empty, with whitespace or `<`, or holding a
-    /// delimiter or the header's close), a parameters schema that is not an object, a required
-    /// parameter it does not declare, a parameter name the key's tag cannot carry, an empty enum,
-    /// and a string enum value holding a delimiter.
+    /// Refuses tools whose calls the grammar cannot write so that the table reads them back, such
+    /// as a name the call's header cannot read whole or a parameters schema that is not an object.
     pub fn check_tools(&self, tools: &[Tool]) -> Result<(), String> {
         for tool in tools {
             let name = &tool.function.name;
@@ -701,9 +577,8 @@ impl OutputSpelling {
         Ok(())
     }
 
-    /// Refuses tools a call cannot name so that the table reads the name back, or whose parameter
-    /// a call cannot name: the name and parameter checks of [`Self::check_tools`], for any tool a
-    /// request declares, whatever its choice.
+    /// Refuses a tool whose name the table cannot read back, or a parameter a call cannot name, for
+    /// every tool the request declares.
     pub fn check_names(&self, tools: &[Tool]) -> Result<(), String> {
         for tool in tools {
             let name = &tool.function.name;
@@ -747,8 +622,6 @@ impl OutputSpelling {
         Ok(())
     }
 
-    /// The name's run takes the whole name (no whitespace, no `<`), and the header's close
-    /// follows it.
     fn readable_name(&self, name: &str) -> bool {
         !name.is_empty()
             && !name.chars().any(|c| c == '<' || c.is_whitespace())
@@ -763,7 +636,6 @@ impl OutputSpelling {
     }
 }
 
-/// The values of a string `enum` (or a string `const`).
 fn string_enum(schema: &Value) -> Option<Vec<&String>> {
     if let Some(Value::String(value)) = schema.get("const") {
         return Some(vec![value]);
@@ -780,7 +652,6 @@ fn string_enum(schema: &Value) -> Option<Vec<&String>> {
     (!values.is_empty()).then_some(values)
 }
 
-/// `c` inside a regex class.
 fn class_char(c: char) -> String {
     if r"\]^-[".contains(c) {
         format!("\\{c}")
@@ -790,24 +661,18 @@ fn class_char(c: char) -> String {
 }
 
 impl OutputSpelling {
-    /// The output grammar `request` asks for, or `None` where none starts: anywhere the position
-    /// is [`OutputPosition::Elsewhere`]; inside an answer the request gives a format, which applies
-    /// to the answer's start; and where a call is asked for and none is callable, or the turn
-    /// could only answer and the table has no answer. Inside an answer the rest of a free one is
-    /// the grammar whatever the choice, since no call follows an answer; inside a call the rest of
-    /// it is free, then calls follow where more than one may be made.
+    /// The output grammar `request` asks for, or `None` where none starts, as at
+    /// [`OutputPosition::Elsewhere`] or where a call is asked for and none is callable.
     pub fn grammar(&self, request: &Output<'_>) -> Option<Grammar> {
         self.build(&Tree::default(), request)
     }
 
     /// The length of the text [`Grammar::payload_text`] writes for [`OutputSpelling::grammar`], or
-    /// `None` where that is `None`, worked out without building the grammar: a turn over a size
-    /// bound is refused in about the time it takes to read its tools.
+    /// `None` where that is `None`, worked out without building the grammar.
     pub fn payload_len(&self, request: &Output<'_>) -> Option<usize> {
         self.measure(&Length::new(), request)
     }
 
-    /// [`OutputSpelling::payload_len`] as `length` measures it.
     fn measure(&self, length: &Length, request: &Output<'_>) -> Option<usize> {
         let format = self.build(length, request)?;
         let payload = json_len(&serde_json::json!({"format": null})) - json_len(&Value::Null);
@@ -848,7 +713,6 @@ impl OutputSpelling {
         Some(sequence(b, thought.into_iter().chain([output]).collect()))
     }
 
-    /// The thought's text: anything but the table's stop tokens.
     fn thought_text(&self) -> Grammar {
         Grammar::AnyText {
             excludes: self.stops.clone(),
@@ -875,9 +739,6 @@ impl OutputSpelling {
         }
     }
 
-    /// The rest of a call the prompt opened, free text up to the row toward another call, then,
-    /// where more than one call may be made, calls held as at the turn's start; then the last
-    /// call's end.
     fn rest_of_call<B: Build>(&self, b: &B, request: &Output<'_>) -> B::Node {
         let mut rest = vec![b.leaf(Grammar::AnyText {
             excludes: vec![self.separator.clone()],
@@ -889,7 +750,6 @@ impl OutputSpelling {
         b.sequence(rest)
     }
 
-    /// Any number of calls more, each after the row toward it.
     fn more_calls<B: Build>(&self, b: &B, call: B::Node) -> B::Node {
         b.star(b.sequence(vec![
             b.leaf(Grammar::ConstString(self.separator.clone())),
@@ -897,14 +757,11 @@ impl OutputSpelling {
         ]))
     }
 
-    /// The stop the table closes a call on, where the engine stops, optional: an engine whose
-    /// matcher stops on its token takes it as the grammar's end, not as its text.
+    /// An engine whose matcher stops on its token takes it as the grammar's end, not as its text.
     fn call_end<B: Build>(&self, b: &B) -> B::Node {
         b.optional(b.leaf(Grammar::ConstString(self.call_end.clone())))
     }
 
-    /// One call to a tool the choice lets the model call, or under `auto` to a tool the request
-    /// does not declare; `None` when nothing is callable.
     fn call<B: Build>(&self, b: &B, request: &Output<'_>) -> Option<B::Node> {
         if request.callable.is_empty() {
             return None;
@@ -927,7 +784,6 @@ impl OutputSpelling {
                 .iter()
                 .map(|tool| tool.function.name.as_str())
                 .collect();
-            // The undeclared name and the header's close: one grammar (see `other_names`).
             let header = b.sequence(vec![
                 b.leaf(Grammar::ConstString(self.call_lead.clone())),
                 b.leaf(Grammar::Ebnf(other_names(&names, &self.header_close))),
@@ -937,15 +793,12 @@ impl OutputSpelling {
         Some(one_of(b, calls))
     }
 
-    /// An answer: its markers, then `format` or free text, then its end.
     fn answer<B: Build>(&self, b: &B, format: Option<OutputAnswer<'_>>) -> Option<B::Node> {
         let open = b.leaf(Grammar::ConstString(self.answer.as_ref()?.open.clone()));
         let rest = self.answer_rest(b, format)?;
         Some(b.sequence([vec![open], rest].concat()))
     }
 
-    /// The rest of an open answer: `format`, or text that holds none of the answer's closes, then
-    /// the close that ends it, optional.
     fn answer_rest<B: Build>(
         &self,
         b: &B,
@@ -970,7 +823,6 @@ impl OutputSpelling {
         Some(rest)
     }
 
-    /// The arguments under `schema`, the tool's parameters schema.
     #[cfg(test)]
     fn arguments(&self, schema: &Value) -> Grammar {
         self.arguments_in(&Tree::default(), schema)
@@ -986,9 +838,6 @@ impl OutputSpelling {
         }
     }
 
-    /// What a raw string value holds none of, for one of the three ways a parameter is written:
-    /// the call terminators, the value's close, and the next key's opening where it closes a
-    /// value.
     fn raw_excludes(&self, syntax: Syntax) -> Vec<String> {
         let mut excludes = self.call_terminators.clone();
         excludes.push(self.value_close.clone());
@@ -998,7 +847,6 @@ impl OutputSpelling {
         excludes
     }
 
-    /// The parameters of one call under `schema`, each written as `syntax` writes it.
     #[cfg(test)]
     fn parameters(&self, schema: &Value, syntax: Syntax) -> Parameters<Grammar> {
         self.parameters_in(&Tree::default(), schema, syntax)
@@ -1065,7 +913,6 @@ impl OutputSpelling {
         }
     }
 
-    /// One parameter whose value is `value`, as `syntax` writes it.
     fn parameter<B: Build>(&self, b: &B, key: Key<'_>, value: B::Node, syntax: Syntax) -> B::Node {
         let key_close = format!("{}{BETWEEN_PARAMETERS}", self.key_close);
         let close = format!("{BETWEEN_PARAMETERS}{}", self.value_close);
@@ -1087,9 +934,6 @@ impl OutputSpelling {
         }
     }
 
-    /// One option of a value: a string as raw text that holds none of `raw` (its `pattern` when
-    /// xgrammar compiles it; a constant as itself, left out when it holds one), anything else as
-    /// JSON ([`Build::value`]).
     fn value<B: Build>(
         &self,
         b: &B,
@@ -1129,9 +973,6 @@ impl OutputSpelling {
     }
 }
 
-/// The three ways a parameter is written: with its own opening and close (`Closed`); where the
-/// next key closes a value, past its opening and ended by the next one's (`Joined`), or as the
-/// last, past its opening and ended by its close (`Last`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Syntax {
     Closed,
@@ -1139,7 +980,6 @@ enum Syntax {
     Last,
 }
 
-/// A parameter's key: one the schema declares, or any free key.
 #[derive(Clone, Copy, Debug)]
 enum Key<'a> {
     Declared(&'a str),
@@ -1147,8 +987,6 @@ enum Key<'a> {
 }
 
 impl Key<'_> {
-    /// `prefix KEY suffix`, `content`, `end`: a tag for a declared key, a sequence around a free
-    /// one.
     fn tag<B: Build>(
         &self,
         b: &B,
@@ -1179,8 +1017,6 @@ impl Key<'_> {
     }
 }
 
-/// A call's parameters: the declared ones in the schema's order, and one free parameter when
-/// the schema allows any number of them.
 struct Parameters<N> {
     declared: Vec<Parameter<N>>,
     additional: Option<N>,
@@ -1192,7 +1028,6 @@ struct Parameter<N> {
     required: bool,
 }
 
-/// Arguments whose every value ends with its close.
 fn closed<B: Build>(
     b: &B,
     Parameters {
@@ -1220,7 +1055,6 @@ fn closed<B: Build>(
     }
 }
 
-/// A declared parameter written with another after it, `joined`, and as the last, `last`.
 struct Lenient<N> {
     key: String,
     joined: N,
@@ -1234,16 +1068,12 @@ impl<N: Clone> Lenient<N> {
     }
 }
 
-/// Arguments whose values but the last end where the next one opens, `key_open` written once
-/// before the first: the last present one is a declared one past every required one, or a free
-/// one.
 fn lenient<B: Build>(
     b: &B,
     joined: Parameters<B::Node>,
     last: Parameters<B::Node>,
     key_open: &str,
 ) -> B::Node {
-    // Both lists have the same parameters: the same options survive the same exclusions.
     let declared: Vec<Lenient<B::Node>> = joined
         .declared
         .into_iter()
@@ -1288,8 +1118,6 @@ fn lenient<B: Build>(
     }
 }
 
-/// `parameters`, at least one, in order, the last present one written last: it is in the first
-/// half, or past all of it. Halving keeps the grammar O(n log n) long and O(log n) deep.
 fn last_present<B: Build>(b: &B, parameters: &[&Lenient<B::Node>]) -> B::Node {
     if let [only] = parameters {
         return only.last.clone();
@@ -1300,8 +1128,7 @@ fn last_present<B: Build>(b: &B, parameters: &[&Lenient<B::Node>]) -> B::Node {
     b.or(vec![last_present(b, head), b.sequence(after_head)])
 }
 
-/// `parameters` in the schema's order, and in the order of their keys when that differs: the
-/// model writes them sorted.
+/// The model writes them in the schema's order or sorted by key.
 fn orders<P>(parameters: &[P], key: impl Fn(&P) -> &str) -> Vec<Vec<&P>> {
     let declared: Vec<&P> = parameters.iter().collect();
     let mut sorted = declared.clone();
@@ -1317,7 +1144,6 @@ fn orders<P>(parameters: &[P], key: impl Fn(&P) -> &str) -> Vec<Vec<&P>> {
     }
 }
 
-/// `parameter`, optional unless `required`.
 fn listed<B: Build>(b: &B, parameter: B::Node, required: bool) -> B::Node {
     if required {
         parameter
@@ -1326,12 +1152,10 @@ fn listed<B: Build>(b: &B, parameter: B::Node, required: bool) -> B::Node {
     }
 }
 
-/// The newline the template may write before a parameter.
 fn separator<B: Build>(b: &B) -> B::Node {
     b.optional(b.leaf(Grammar::ConstString(BETWEEN_PARAMETERS.to_string())))
 }
 
-/// The elements one after another; one element stands as it is.
 fn sequence<B: Build>(b: &B, mut elements: Vec<B::Node>) -> B::Node {
     if elements.len() == 1 {
         return elements.remove(0);
@@ -1339,7 +1163,6 @@ fn sequence<B: Build>(b: &B, mut elements: Vec<B::Node>) -> B::Node {
     b.sequence(elements)
 }
 
-/// One of the elements; one element stands as it is.
 fn one_of<B: Build>(b: &B, mut elements: Vec<B::Node>) -> B::Node {
     if elements.len() == 1 {
         return elements.remove(0);
@@ -1347,25 +1170,15 @@ fn one_of<B: Build>(b: &B, mut elements: Vec<B::Node>) -> B::Node {
     b.or(elements)
 }
 
-/// An EBNF grammar of the names a call's header can spell other than `names`, each followed by
-/// `close`, the header's close: none whitespace or `<`, and none exactly one of `names`. Its rules
-/// walk a trie of the names, one rule a node: a character that leaves every name and then any
-/// name's rest (`t`, one rule for every node, the close at its end), a character that follows a
-/// name further, or, where no name ends, the close. The close inside the name's own rules lets
-/// the engine tell a token that ends the name and opens the close without looking past the
-/// grammar, which keeps the mask of each token in the name a few microseconds. The trie is one
-/// vector whose nodes stand in the order of their rules, so writing the rules and dropping the
-/// trie take the same stack for a name of any length.
+/// The close inside the name's own rules lets the engine tell a token that ends the name and opens
+/// the close without looking past the grammar.
 fn other_names(names: &[&str], close: &str) -> String {
-    /// A node of the trie: the characters that follow it, in order, each with the index of its
-    /// node, and whether a name ends here.
     #[derive(Default)]
     struct Node {
         children: Vec<(char, usize)>,
         end: bool,
     }
 
-    /// `c` as EBNF writes it where the characters of `meta` and control characters are escaped.
     fn escaped(c: char, meta: &str) -> String {
         if c.is_control() || meta.contains(c) {
             format!("\\U{:08x}", u32::from(c))
@@ -1379,10 +1192,8 @@ fn other_names(names: &[&str], close: &str) -> String {
         format!("\"{text}\"")
     }
 
-    // Taken in order, each name parts from the one before it at a character greater than the
-    // last child of the node where they part, so the nodes it adds go at the end of the trie and
-    // at the end of that node's children: the trie stands in the order the rules number it (a
-    // node, then the nodes under it, child by child) and a name follows only last children.
+    // Taken in order, each name parts from the one before it at a character greater than the last
+    // child of the node, so the trie is in rule order and a name follows only last children.
     let mut sorted = names.to_vec();
     sorted.sort_unstable();
     let mut trie = vec![Node::default()];

@@ -1,18 +1,5 @@
-//! The payload limit of the HTTP edge: a cap on the request body, and
-//! nothing on the response.
-//!
-//! A declared `Content-Length` over `--max-payload-size` is refused before
-//! any layer inside runs, with the gateway's 413 envelope and the code
-//! `request_body_too_large`. A body without a declared length, or declared
-//! within the limit, is capped on its way in by `http_body_util::Limited`,
-//! whose `LengthLimitError` the JSON extractor and the streaming relays turn
-//! into the same 413 the moment a chunked upload crosses the limit; no
-//! frame past the limit is pulled from the client.
-//!
-//! The layer is the gateway's own. `tower_http`'s request-body limit types
-//! every response it relays as a body of its own, a boxed `poll_frame` more
-//! on every streamed frame, to carry a refusal the response side never
-//! needs; this one hands the inner response back as it is.
+//! Caps request bodies only: a declared `Content-Length` over the limit is refused with 413 up
+//! front, and other bodies are cut at the limit by `http_body_util::Limited`.
 
 use std::task::{Context, Poll};
 
@@ -23,7 +10,7 @@ use tower::{Layer, Service};
 
 use super::body_timeout::request_body_too_large_response;
 
-/// Caps every request body at a number of bytes: see the module docs.
+/// Caps every request body at the byte limit given to `new`.
 #[derive(Clone, Copy, Debug)]
 pub struct RequestBodyLimitLayer {
     limit: usize,

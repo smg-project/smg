@@ -1,9 +1,10 @@
 //! Each membership tracks its own load, overload marks and remaining room.
 
 use std::{
+    any::Any,
     sync::{
         atomic::{
-            fence, AtomicI64, AtomicU32, AtomicU64,
+            fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8,
             Ordering::{Acquire, Relaxed, SeqCst},
         },
         Arc,
@@ -12,15 +13,17 @@ use std::{
 };
 
 use arc_swap::Guard;
+use smg_worker::identity::basic::Worker;
 use tracing::warn;
 
 use super::{
     fits, has_room, member_among, over_bit, reaches, uncounted_bit, under, Admitted, BandEntries,
     Held, Key, LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, Since, Stated, Tally, Update,
-    NOT_READY, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED,
+    NOT_READY, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED, USAGE_FAILED, USAGE_WARNED,
 };
 use crate::{
     engine::{
+        framework::{contained, release},
         records::{DecisionClock, WorkerVerdict},
         view::{Role, WorkerId},
     },
@@ -60,7 +63,7 @@ impl Admitted {
         if due(self.valid_through.load(Acquire)) {
             let mut kept = self.kept.lock();
             if due(self.valid_through.load(Relaxed)) {
-                return self.restated(&mut kept, Update::Refresh, clock, now);
+                return self.restated(&mut kept, Update::Refresh, None, clock, now);
             }
         }
         false
@@ -193,9 +196,8 @@ impl Stated {
 }
 
 impl LoadLimits {
-    /// Count local sends at full weight and the rest at the host's share.
-    /// For an automatic share of 1/n, multiply both sides by n to keep integral
-    /// boundaries exact. No subtraction of nearly equal loads enters the test.
+    /// For an automatic share of 1/n, both sides are multiplied by n to keep integral boundaries
+    /// exact.
     #[inline(always)]
     pub(super) fn sides(
         &self,
@@ -226,9 +228,6 @@ impl LoadLimits {
         }
     }
 
-    /// Weight of the `reported` term inside [`Self::own_sides`]: `share` under
-    /// an explicit fractional share when local sends stand beside the report,
-    /// and `1.0` otherwise (whole share, auto-share, or no local sends).
     pub(super) fn report_weight(&self, held: (f64, f64), added: f64) -> f64 {
         if self.hold.share < 1.0 && (added != 0.0 || held.1 != 0.0) {
             let share = f64::from_bits(self.share.load(Relaxed));
@@ -245,8 +244,6 @@ impl LoadLimits {
         reaches(load, bound, beside)
     }
 
-    /// An empty local share can take the request that reaches it. Apply the
-    /// worker's own ceiling until the host has work there.
     #[inline(always)]
     fn own_sides(&self, mark: f64, held: (f64, f64), added: f64) -> (f64, f64, f64) {
         if mark.is_infinite() || (added == 0.0 && held.1 == 0.0) {
@@ -272,8 +269,6 @@ impl LoadLimits {
         }
     }
 
-    /// A marked worker must be below the ceiling and at or below the reopen
-    /// mark. An eviction puts the released part on the bound's side, without slack.
     #[inline(always)]
     pub(super) fn is_back(
         &self,
@@ -441,13 +436,8 @@ impl Drop for PendingFree<'_> {
 /// Result of one lock-free CAS step in [`Since::rejudged_step`].
 #[derive(Clone, Copy, Debug)]
 struct RecheckStep {
-    /// Overload bits cleared by this step (their `+free` deltas are held in
-    /// `PendingFree` until stabilization completes).
     cleared: u64,
-    /// Overload bits newly set by this step (already applied through
-    /// `PendingFree::apply_closing`).
     added: u64,
-    /// True when an active restate (`restating` odd) was in flight and took over.
     deferred: bool,
 }
 
@@ -472,26 +462,37 @@ impl Since {
             self.load.add_unsent(1);
         }
         if self.unobservable {
-            struct UndoOnUnwind<F: FnMut()> {
-                undo: F,
-                armed: bool,
-            }
-            impl<F: FnMut()> Drop for UndoOnUnwind<F> {
-                fn drop(&mut self) {
-                    if self.armed {
-                        (self.undo)();
-                    }
-                }
-            }
-            let mut rollback = UndoOnUnwind {
-                undo: || self.unpicked_without_rejudge(part, left, true),
-                armed: true,
-            };
-            self.judged();
-            rollback.armed = false;
+            self.judged_unobservable(part, left);
         } else {
             self.judged();
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn judged_unobservable(&self, part: Part, left: i64) {
+        struct UndoOnUnwind<'a> {
+            since: &'a Since,
+            part: Part,
+            left: i64,
+            armed: bool,
+        }
+        impl Drop for UndoOnUnwind<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.since
+                        .unpicked_without_rejudge(self.part, self.left, true);
+                }
+            }
+        }
+        let mut rollback = UndoOnUnwind {
+            since: self,
+            part,
+            left,
+            armed: true,
+        };
+        self.judged();
+        rollback.armed = false;
     }
 
     #[inline(always)]
@@ -501,8 +502,6 @@ impl Since {
         self.judged();
     }
 
-    /// Transfer the pick to the send tally. The worker already holds the estimate.
-    /// Only a difference in size can change its marks.
     #[inline(always)]
     pub(super) fn went(&self, booked: (Part, i64), sent: (Part, i64)) {
         if booked.0.tokens != sent.0.tokens || booked.1 != sent.1 {
@@ -534,10 +533,8 @@ impl Since {
         self.rejudged();
     }
 
-    /// Unwind-safe variant of [`Self::unpicked`] used during panic rollback:
-    /// decrements local tallies using only atomics without calling custom
-    /// `Worker::load()`, and marks unobservable capacity stale so the next
-    /// successful recheck or restate recomputes marks cleanly.
+    /// Unwind-safe for non-`load()` rollback: uses only atomics and marks unobservable
+    /// capacity stale.
     pub(super) fn unpicked_without_rejudge(&self, part: Part, left: i64, release_in_flight: bool) {
         self.load.on.less(one(part, left));
         if release_in_flight && self.load.live_worker.is_some() {
@@ -621,14 +618,8 @@ impl Since {
         newly_set
     }
 
-    /// Recheck after clearing a mark. A concurrent send may have observed the
-    /// old mark and skipped its own write. Answers whether this recheck left at
-    /// least one overload mark net-cleared or flushed restored capacity.
-    ///
-    /// A restate under way holds its sends in neither the tally nor what it
-    /// states, so the recheck reads only a worker no restate is moving: it
-    /// leaves one under way to recheck the worker at its end
-    /// ([`Self::leave_to_restate`]).
+    /// A concurrent send may have seen the old mark and skipped its write; returns whether at least
+    /// one overload mark was net-cleared or restored capacity flushed.
     #[cold]
     #[inline(never)]
     pub(super) fn rejudged(&self) -> bool {
@@ -646,6 +637,9 @@ impl Since {
         let cleared = self.stabilize(false);
         let after = self.load.in_flight();
         self.last_unobservable_in_flight.store(after, SeqCst);
+        if after == i64::MAX {
+            return self.stabilize(false);
+        }
         if cleared {
             return true;
         }
@@ -698,6 +692,7 @@ impl Since {
         let mut was = self.load.over.load(SeqCst);
         loop {
             let turn = self.load.restating.load(SeqCst);
+            // A restate under way holds its sends in neither the tally nor what it states.
             if turn & 1 != 0 {
                 if self.leave_to_restate(turn) {
                     return RecheckStep {
@@ -739,6 +734,13 @@ impl Since {
                 continue;
             }
             if next == was {
+                if self.load.load_panicked.load(SeqCst) {
+                    let now = self.load.over.load(SeqCst);
+                    if now != was {
+                        was = now;
+                        continue;
+                    }
+                }
                 // A smaller part can let a ticket fit without clearing a mark.
                 if notify_resized {
                     let _ = load_limits.resized(self.pool);
@@ -775,10 +777,9 @@ impl Since {
         }
     }
 
-    /// Asks the restate of `turn` to recheck the worker at its end: true
-    /// where that restate is still under way, so it will. The ask is
-    /// stored ahead of the second read, and the restate takes it behind
-    /// its own end.
+    /// Returns true when the restate of `turn` is still under way and will recheck the worker at
+    /// its end; the ask is stored before rereading `restating`, which the restate bumps before
+    /// taking the ask.
     fn leave_to_restate(&self, turn: u32) -> bool {
         self.load.rejudge.store(true, SeqCst);
         self.load.restating.load(SeqCst) == turn
@@ -826,6 +827,56 @@ impl Since {
 impl LoadLimitRule {
     pub(super) fn unbound(&self, cap: f64) -> bool {
         cap.is_infinite() && matches!(self.capacity, Some(OwnLimit::RunningWindow))
+    }
+}
+
+/// Ends a restate's turn on [`super::WorkerLoad::restating`] even if the turn unwinds.
+pub(super) struct Turn<'a>(&'a AtomicU32);
+
+impl<'a> Turn<'a> {
+    pub(super) fn begin(restating: &'a AtomicU32) -> Self {
+        restating.fetch_add(1, SeqCst);
+        Self(restating)
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, SeqCst);
+    }
+}
+
+/// Contains a panic from [`Worker::load`]: latches `panicked` (electing the single logger per
+/// failure episode), releases the payload, and warns once with the worker's masked address.
+#[cold]
+#[inline(never)]
+pub(super) fn unread(worker: &dyn Worker, panicked: &AtomicBool, panic: Box<dyn Any + Send>) {
+    let first = !panicked.swap(true, SeqCst);
+    release(panic);
+    if first {
+        contained(|| {
+            warn!(
+                worker = %worker.redacted_url(),
+                "a worker's load read panicked: it reads as full"
+            );
+        });
+    }
+}
+
+/// Contains a scrape-only [`Worker::load`] panic without latching admission, marking the scrape
+/// pass failed and warning once per failure episode with the worker's masked address.
+#[cold]
+#[inline(never)]
+pub(super) fn usage_unread(worker: &dyn Worker, state: &AtomicU8, panic: Box<dyn Any + Send>) {
+    let prev = state.fetch_or(USAGE_WARNED | USAGE_FAILED, Relaxed);
+    release(panic);
+    if prev & USAGE_WARNED == 0 {
+        contained(|| {
+            warn!(
+                worker = %worker.redacted_url(),
+                "a worker's load read panicked during a usage scrape: it reports ceiling"
+            );
+        });
     }
 }
 

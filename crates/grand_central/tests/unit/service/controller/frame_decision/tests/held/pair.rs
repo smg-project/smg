@@ -1,26 +1,15 @@
-//! A queued pair books neither pool. A pick books both. Filing moves the booking under the
-//! lease, and each counted send replaces its side's booking so the limit counts it once.
-//! A prefill counts as a send on dispatch to a picked target. A dispatch outside the pick marks
-//! it dispatched but reports no send. Release and completion must respect that distinction.
-//! A decode placed by the profile counts at issue, so completion can end it before dispatch.
-//! See `kept` for the session exception.
-//! A later decode can be issued by a call or by dispatch to its chosen target. A still-chosen
-//! decode loses its booking at prefill end. Releasing it alone preserves any prefill booking.
-
 use super::*;
 
+mod earlier;
 mod kept;
 mod put_out;
 
-/// A preset whose profile takes turns: a side under it reads no number.
 const TURNS: &str = "round_robin";
 
-/// The ring reads the worker number named by the frame.
 const RING: &str = "consistent_hashing";
 
 type Bed = (Arc<MemoryStore>, Arc<Objects<Members>>);
 
-/// `capacity` is measured in sends per worker.
 fn pool_load_limits(capacity: u32) -> serde_json::Value {
     serde_json::json!({
         "prefill": [{ "limit": capacity, "metrics": [{ "name": "sent.requests" }] }],
@@ -28,12 +17,10 @@ fn pool_load_limits(capacity: u32) -> serde_json::Value {
     })
 }
 
-/// Every gateway can dial these `PAIRED` workers. Leases use term 1.
 fn pair_bed(document: AppliedSpec) -> Bed {
     bed_of(document, (&["p0", "p1"], &["d0", "d1"]))
 }
 
-/// With one worker per role, a per-worker limit covers the whole pool.
 fn one_each_bed(document: AppliedSpec) -> Bed {
     bed_of(document, (&["p0"], &["d0"]))
 }
@@ -52,7 +39,6 @@ fn bed_of(document: AppliedSpec, (prefills, decodes): (&[&str], &[&str])) -> Bed
     (store, objects)
 }
 
-/// Negative priorities can wait. Each pool fits twice `capacity` pairs.
 fn held_pairs((prefill, decode): (&str, &str), capacity: u32) -> Bed {
     let mut document = PolicySpec::pair_presets(prefill, decode).expect("presets of this build");
     document.generation = 1;
@@ -68,7 +54,6 @@ fn pair_frame(n: u8, later: bool) -> proto::DecideRequest {
     frame
 }
 
-/// `older` has the same meaning as in `answered`.
 fn pair_answered((store, objects): &Bed, frame: proto::DecideRequest, older: bool) -> Decision {
     let mut request = Checked::new(frame).expect("a frame the record holds");
     if older {
@@ -278,7 +263,6 @@ fn a_later_decode_books_until_its_dispatch_its_decode_call_or_its_prefills_end()
     assert_eq!(booked_on(store), (vec![3.0, 2.0], 0));
 }
 
-/// No completion follows a dispatched prefill's release. Dropping the gateway ends both sends.
 #[test]
 fn a_pairs_prefill_released_behind_its_dispatch_ends_its_send() {
     let bed = held_pairs((TURNS, TURNS), 4);
@@ -424,7 +408,6 @@ fn a_held_pair_takes_a_ticket_under_its_term_on_each_road() {
     }
 }
 
-/// At the cap a pair can still reuse its ticket, just like a single request.
 #[test]
 fn a_pair_that_would_wait_at_the_admissions_cap_is_shed() {
     let bed = held_pairs((TURNS, TURNS), 1);
@@ -444,7 +427,6 @@ fn a_pair_that_would_wait_at_the_admissions_cap_is_shed() {
     assert_eq!(ticket_of(&stands), tickets[0], "a ticket it holds stands");
 }
 
-/// The ordering tested with `Unwinds` must let release clear the booking on both pools.
 #[test]
 fn a_stage_that_unwinds_a_pairs_filing_leaves_its_booking_under_the_lease() {
     let first = filed_pair(&held_pairs((TURNS, TURNS), 4), (1, true), 1);

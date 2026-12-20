@@ -327,7 +327,6 @@ fn a_backend_that_changes_pools_is_replaced_by_the_reconciler() {
     }];
     assert!(compute_actions(&before, &registered).add.is_empty());
 
-    // A pool whose key sorts first now selects the same Pod and port.
     let after = DesiredState::from_workers(inference_pool_workers(
         project_inference_pool_endpoints(&[zeta, alpha], &pods),
     ));
@@ -467,8 +466,6 @@ fn reconcile_inference_pools_adds_updates_removes_and_isolates_foreign_workers()
         .expect("runtime");
     let (host, _jobs) = TestHost::applying();
 
-    // 1. Pre-register a classic Kubernetes worker at another address and a manual
-    //    worker colliding with one pool Pod's address.
     host.registry.register_or_replace(Arc::new(
         BasicWorkerBuilder::new("http://10.0.0.99:8000")
             .label(DISCOVERY_PROVIDER_LABEL, "kubernetes")
@@ -493,7 +490,6 @@ fn reconcile_inference_pools_adds_updates_removes_and_isolates_foreign_workers()
         ));
     });
 
-    // Owned pool worker registered with pool label + provider="inference-pool".
     let w1 = host
         .registry
         .get_by_url("http://10.0.0.1:8000")
@@ -523,7 +519,6 @@ fn reconcile_inference_pools_adds_updates_removes_and_isolates_foreign_workers()
         Some("ml/llama-a:uid-p1:8000")
     );
 
-    // Foreign manual worker at 10.0.0.2 was NOT overwritten, and conflict skip recorded.
     let w2 = host
         .registry
         .get_by_url("http://10.0.0.2:8000")
@@ -544,10 +539,8 @@ fn reconcile_inference_pools_adds_updates_removes_and_isolates_foreign_workers()
         "1",
     );
 
-    // Classic Kubernetes worker at 10.0.0.99 untouched.
     assert!(host.registry.get_by_url("http://10.0.0.99:8000").is_some());
 
-    // 2. Pod becomes unready -> pool worker removed; classic K8s + manual stay.
     let mut unready = (*pod_a).clone();
     if let Some(status) = unready.status.as_mut() {
         status.conditions = None;
@@ -561,7 +554,6 @@ fn reconcile_inference_pools_adds_updates_removes_and_isolates_foreign_workers()
     assert!(host.registry.get_by_url("http://10.0.0.99:8000").is_some());
     assert!(host.registry.get_by_url("http://10.0.0.2:8000").is_some());
 
-    // 3. Re-add ready pod, then clear targets -> owned worker removed, foreign untouched.
     rt.block_on(reconcile_inference_pools(
         &pools,
         &[Arc::clone(&pod_a)],
@@ -604,7 +596,6 @@ fn tls_transport_projects_https_endpoints_and_tags_fingerprint_without_digest_la
     let expected_tag = "0123456789abcdeffedcba9876543210";
     for worker in &workers {
         assert_eq!(worker.transport_tag.as_deref(), Some(expected_tag));
-        // No compatibility label carries any TLS policy digest.
         assert!(!worker
             .compat_labels
             .values()
@@ -612,8 +603,6 @@ fn tls_transport_projects_https_endpoints_and_tags_fingerprint_without_digest_la
         assert_eq!(worker.compat_labels.len(), 3);
     }
 
-    // Rotating the policy digest moves the worker's fingerprint while keeping
-    // the same endpoint and discovery_id, triggering an in-place Upsert.
     let mut rotated_digest = digest;
     rotated_digest[0] ^= 0x80;
     let rotated_pool =
@@ -646,8 +635,6 @@ fn invalid_and_grpc_tls_transports_fail_closed_with_zero_endpoints() {
     .with_transport(PoolTransport::Tls { digest: [0xaa; 32] });
     assert!(project_inference_pool_endpoints(&[tls_grpc], &pods).is_empty());
 
-    // Defense in depth: manually constructed invalid or gRPC+TLS endpoints are
-    // also rejected by inference_pool_workers.
     let bogus = vec![
         InferencePoolEndpoint {
             pool: key("ml/invalid"),
@@ -694,7 +681,6 @@ fn reconcile_inference_pools_upserts_on_tls_rotation_and_removes_on_invalid_or_g
     let pool_v2 = target("ml/llama", &[("app", "llama")], &[8000], None)
         .with_transport(PoolTransport::Tls { digest: digest_v2 });
 
-    // 1. Initial TLS registration registers https:// worker without any digest label.
     rt.block_on(reconcile_inference_pools(
         slice::from_ref(&pool_v1),
         slice::from_ref(&pod_a),
@@ -726,8 +712,6 @@ fn reconcile_inference_pools_upserts_on_tls_rotation_and_removes_on_invalid_or_g
         .values()
         .any(|v| v.contains("1111111111111111")));
 
-    // 2. Rotating TLS digest emits an in-place Upsert (no remove job) carrying
-    //    the expected policy digest and updates spec hash.
     let initial_jobs = jobs.queued();
     let before_count = initial_jobs.len();
     assert_eq!(before_count, 1);
@@ -768,7 +752,6 @@ fn reconcile_inference_pools_upserts_on_tls_rotation_and_removes_on_invalid_or_g
         .expect("updated spec hash");
     assert_ne!(hash_v1, hash_v2);
 
-    // 3. Policy becomes Invalid -> owned https worker removed (fail closed).
     let pool_invalid = target("ml/llama", &[("app", "llama")], &[8000], None)
         .with_transport(PoolTransport::Invalid);
     rt.block_on(reconcile_inference_pools(
@@ -778,7 +761,6 @@ fn reconcile_inference_pools_upserts_on_tls_rotation_and_removes_on_invalid_or_g
     ));
     assert!(host.registry.get_by_url("https://10.0.0.1:8000").is_none());
 
-    // 4. Plaintext gRPC pool transitions to TLS -> fails closed and removes grpc:// worker.
     let grpc_plain = target(
         "ml/llama",
         &[("app", "llama")],
@@ -821,7 +803,6 @@ fn inference_pool_http_to_https_transition_uses_create_only_not_upsert() {
     let pod_a = pod("p1", "ml", "10.0.0.1", &[("app", "llama")]);
     let digest_v1 = [0x33u8; 32];
 
-    // 1. Register discovery-owned plaintext http:// worker first.
     let pool_plain = target("ml/llama", &[("app", "llama")], &[8000], None);
     rt.block_on(reconcile_inference_pools(
         slice::from_ref(&pool_plain),
@@ -830,11 +811,8 @@ fn inference_pool_http_to_https_transition_uses_create_only_not_upsert() {
     ));
     assert!(host.registry.get_by_url("http://10.0.0.1:8000").is_some());
 
-    // 2. Pass 1 of http:// -> https:// transition at the same EndpointKey
-    //    (10.0.0.1:8000): submits https://10.0.0.1:8000 with CreateOnly (NOT
-    //    Upsert), because the exact URL https://10.0.0.1:8000 is not yet owned
-    //    by discovery (so a concurrent manual registration at https:// cannot
-    //    be overwritten at commit time).
+    // The first pass submits https:// with CreateOnly, not Upsert, because that exact URL is not
+    // yet owned by discovery, so a concurrent manual registration there is not overwritten.
     let before = jobs.queued().len();
     let pool_tls = target("ml/llama", &[("app", "llama")], &[8000], None)
         .with_transport(PoolTransport::Tls { digest: digest_v1 });
@@ -860,8 +838,6 @@ fn inference_pool_http_to_https_transition_uses_create_only_not_upsert() {
     );
     assert!(host.registry.get_by_url("https://10.0.0.1:8000").is_some());
 
-    // 3. Pass 2 once https://10.0.0.1:8000 is current removes the stale
-    //    http://10.0.0.1:8000 sibling left behind by the scheme change.
     let before_cleanup = jobs.queued().len();
     rt.block_on(reconcile_inference_pools(
         slice::from_ref(&pool_tls),
@@ -882,7 +858,6 @@ fn inference_pool_http_to_https_transition_uses_create_only_not_upsert() {
     );
     assert!(host.registry.get_by_url("https://10.0.0.1:8000").is_some());
 
-    // 4. Subsequent TLS digest rotation at the SAME exact https:// URL uses Upsert.
     let before_rotate = jobs.queued().len();
     let digest_v2 = [0x44u8; 32];
     let pool_tls_v2 = target("ml/llama", &[("app", "llama")], &[8000], None)

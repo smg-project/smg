@@ -1,9 +1,3 @@
-//! A model read through the table its tokenizer's `response_template` compiles into, end to end
-//! through the gRPC router and a scripted worker: the `hf` response-template format.
-//! The tokenizer ships transformers' `serve` template for Qwen 3.5 and the Qwen3.5-9B chat
-//! template, so the table has a layout and writes structural tags. Every `<|...|>` chunk is a
-//! special token and `<|im_end|>` is the EOS token, which the stop decoder removes.
-
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -41,9 +35,7 @@ use crate::{common, scripted_tokenizer, scripted_worker};
 
 const MODEL: &str = "response-template-model";
 const EOS: &str = "<|im_end|>";
-/// Where the chat template leaves the assistant message: thinking is open.
 const THINKING: &str = "<|im_start|>assistant\n<think>\n";
-/// A Qwen 3.5 output in the template's format: a thought, text, and one call.
 const OUTPUT: &str = concat!(
     "plan the call\n</think>\n\nChecking.\n",
     "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n",
@@ -64,12 +56,10 @@ fn fixture(rows: &str, id: &str) -> Value {
         .expect("the fixture row")
 }
 
-/// transformers' `serve` response template for Qwen 3.5 checkpoints.
 fn qwen3_5() -> Value {
     fixture(COMPILED, "serve/qwen3_5")["template"].clone()
 }
 
-/// The Qwen3.5-9B chat template.
 #[expect(clippy::expect_used, reason = "test fixture")]
 fn qwen3_5_chat_template() -> String {
     fixture(CHAT, "Qwen/Qwen3.5-9B")["template"]
@@ -79,27 +69,18 @@ fn qwen3_5_chat_template() -> String {
 }
 
 struct Setup {
-    /// The tokenizer config's `response_template`, if it ships one.
     template: Option<Value>,
-    /// Whether the tokenizer renders prompts with the Qwen3.5-9B chat template, which gives the
-    /// table its layout; the mock's own rendering otherwise.
     chat_template: bool,
     prompt_tail: &'static str,
     output: &'static str,
     finish: &'static str,
     reasoning_parser: Option<&'static str>,
     tool_parser: Option<&'static str>,
-    /// The worker's constrained-decoding policy, set on its spec.
     constrained_decoding: Option<ConstrainedDecoding>,
-    /// The worker's labels (where its engine starts a grammar, say).
     labels: Vec<(&'static str, &'static str)>,
-    /// The text of the vocabulary's end-of-sequence token.
     eos: &'static str,
-    /// The tokenizer reports the rendered prompt as ending inside the model's thought.
     think_in_prefill: bool,
-    /// Selection takes the workers in turn (round robin) instead of at random.
     round_robin: bool,
-    /// The optional fields of the access-log record (`access_log_fields`).
     access_log_fields: Vec<AccessLogField>,
 }
 
@@ -123,9 +104,6 @@ impl Default for Setup {
     }
 }
 
-/// One scripted worker of the model: the labels on its registry entry (where its engine starts a
-/// grammar, say) and the finish reasons it scripts, one per generation
-/// (`scripted_worker::ScriptedWorker::finish_reasons`).
 struct Engine {
     labels: Vec<(&'static str, &'static str)>,
     finish_reasons: Vec<&'static str>,
@@ -133,10 +111,8 @@ struct Engine {
 
 struct Gateway {
     router: Box<dyn RouterTrait>,
-    /// The context the router was built from, for a test that runs the production app over it.
     context: Arc<AppContext>,
     workers: Vec<JoinHandle<()>>,
-    /// Every request each worker received, one log per worker in the order they were served.
     requests: Vec<Arc<Mutex<Vec<ts::GenerateRequest>>>>,
 }
 
@@ -149,7 +125,6 @@ impl Drop for Gateway {
 }
 
 impl Gateway {
-    /// The constraint of the last request the first worker received, as `(kind, value)`.
     #[expect(clippy::unwrap_used, reason = "test helper")]
     fn last_constraint(&self) -> Option<(String, String)> {
         let requests = self.requests[0].lock().unwrap();
@@ -157,10 +132,6 @@ impl Gateway {
     }
 }
 
-/// The prompt the Qwen3.5-9B chat template renders for the request [`chat_request`] builds from
-/// `extra`, its messages with its `chat_template_kwargs`: where the template leaves the model. A
-/// precondition of a case, rendered by the fixture's template as the gateway renders it; the
-/// engine's request is not read back (it carries token ids).
 #[expect(clippy::expect_used, reason = "test helper")]
 fn rendered(extra: &Value) -> String {
     let request = chat_request(extra.clone());
@@ -181,7 +152,6 @@ fn rendered(extra: &Value) -> String {
         .expect("a rendered prompt")
 }
 
-/// A request's constraint as `(kind, value)`.
 fn constraint_of(request: &ts::GenerateRequest) -> Option<(String, String)> {
     let params = request.sampling_params.as_ref()?;
     params.constraint.as_ref().map(|constraint| {
@@ -195,7 +165,6 @@ fn constraint_of(request: &ts::GenerateRequest) -> Option<(String, String)> {
     })
 }
 
-/// The gateway over one worker, with the setup's labels and finish reason.
 async fn serve(mut setup: Setup) -> Gateway {
     let engine = Engine {
         labels: std::mem::take(&mut setup.labels),
@@ -204,8 +173,6 @@ async fn serve(mut setup: Setup) -> Gateway {
     serve_engines(setup, vec![engine]).await
 }
 
-/// The gateway over one scripted worker per engine; the setup's own labels and finish reason are
-/// those of [`serve`]'s one worker and are not read here.
 #[expect(
     clippy::unwrap_used,
     clippy::disallowed_methods,
@@ -307,7 +274,6 @@ fn tenant() -> TenantRequestMeta {
     TenantRequestMeta::new(TenantKey::new("test-tenant"))
 }
 
-/// The status and `error` object of a response the gateway refuses.
 #[expect(clippy::unwrap_used, clippy::expect_used, reason = "test helper")]
 async fn refusal(response: impl std::future::Future<Output = Response>) -> (StatusCode, Value) {
     let response = timeout(Duration::from_secs(30), response)
@@ -329,7 +295,6 @@ fn tools() -> Value {
     ])
 }
 
-/// A chat response in one shape for unary and streaming requests.
 #[derive(Debug, Default, PartialEq)]
 struct Chat {
     reasoning: String,
@@ -442,8 +407,6 @@ fn read_chat() -> Chat {
     }
 }
 
-/// A Messages response as `[type, text or tool input]` per content block, rebuilt from the
-/// deltas for a streaming request, and its stop reason.
 #[expect(clippy::unwrap_used, reason = "test helper")]
 async fn messages(gateway: &Gateway, stream: bool) -> (Vec<Value>, Value) {
     let tools = json!([
@@ -510,7 +473,6 @@ async fn messages(gateway: &Gateway, stream: bool) -> (Vec<Value>, Value) {
     (blocks, stop_reason)
 }
 
-/// A Responses response, or the response of a stream's terminal event.
 #[expect(clippy::unwrap_used, reason = "test helper")]
 async fn responses(gateway: &Gateway, stream: bool) -> Value {
     let parameters = &tools()[0]["function"]["parameters"];
@@ -538,8 +500,6 @@ async fn hf_reads_chat_through_the_templates_table_whole_and_streamed() {
         let chat = chat(&gateway, json!({"stream": stream, "tools": tools()})).await;
         assert_eq!(chat, read_chat(), "stream={stream}");
     }
-    // Without tools nothing is constrained, and the call the model writes anyway is content,
-    // as the older path shows it when it runs no tool parser.
     let chat = chat(&gateway, json!({})).await;
     assert!(chat.calls.is_empty(), "{chat:?}");
     assert!(chat.content.starts_with("Checking."), "{chat:?}");
@@ -548,14 +508,12 @@ async fn hf_reads_chat_through_the_templates_table_whole_and_streamed() {
     assert_eq!(gateway.last_constraint(), None);
 }
 
-/// A Qwen 3.5 output that calls a tool the request never declared.
 const UNDECLARED_CALL: &str = concat!(
     "plan the call\n</think>\n\nChecking.\n",
     "<tool_call>\n<function=get_wind>\n<parameter=city>\nParis\n</parameter>\n",
     "</function>\n</tool_call><|im_end|>",
 );
 
-/// The bytes a test's log layer wrote.
 #[derive(Clone, Default)]
 struct Capture(Arc<Mutex<Vec<u8>>>);
 
@@ -579,7 +537,6 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
     }
 }
 
-/// The lines the gateway's own JSON line format wrote into `capture`, each parsed.
 #[expect(clippy::unwrap_used, reason = "test helper")]
 fn json_lines(capture: &Capture) -> Vec<Value> {
     let text = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
@@ -588,19 +545,11 @@ fn json_lines(capture: &Capture) -> Vec<Value> {
         .collect()
 }
 
-/// The access log of a streamed request through the production app. The finish line goes out
-/// with the headers, before the reader has read the output, so it never carries the reading.
-/// The stream's end line, written where `access_log_fields` names `response_bytes`, is written
-/// after the output ended and carries the reading's `symphony.*` fields; a clean output leaves
-/// none on it.
 #[tokio::test]
 async fn a_streamed_outputs_reading_is_on_the_streams_end_line() {
-    // The process's default subscriber, so tracing reads a callsite's interest from a
-    // subscriber on every thread. It reads the interest once, at the callsite's first
-    // hit, and with this test's capture the one live dispatcher it asks the hitting
-    // thread's subscriber: a line another test's thread reached first was cached as
-    // never interesting, and the capture missed it for good (the access log's head
-    // line in a whole-binary run, while its start and end lines stayed).
+    // Install the process's default subscriber: tracing caches a callsite's interest at its first
+    // hit, and without it a line another test's thread hit first is cached as never interesting,
+    // so the capture misses it.
     let _ = tracing_subscriber::registry().try_init();
     for (output, outcome) in [(OUTPUT, None), (UNDECLARED_CALL, Some("unknown_tool"))] {
         let gateway = serve(Setup {
@@ -680,7 +629,6 @@ async fn hf_gives_a_forced_call_and_a_json_answer_the_tables_tags() {
     assert_eq!(kind, "structural_tag");
     let tag: Value = serde_json::from_str(&tag).expect("the tag as JSON");
     assert!(tag["format"].is_object(), "{tag}");
-    // The answer's tag stands in for the response_format: the engine sees the tag alone.
     chat(
         &gateway,
         json!({"response_format": {"type": "json_object"}}),
@@ -696,9 +644,6 @@ async fn hf_gives_a_forced_call_and_a_json_answer_the_tables_tags() {
     assert!(request.is_some());
 }
 
-/// A worker on `constrained_decoding: always` gets the table's tag for the calls a request
-/// allows under `auto`, in Chat and in Messages; a request with no tools or `tool_choice: none`
-/// stays free, as every request does on a worker that says nothing.
 #[tokio::test]
 async fn always_constrains_the_calls_a_request_allows_under_auto() {
     let gateway = serve(Setup {
@@ -725,10 +670,6 @@ async fn always_constrains_the_calls_a_request_allows_under_auto() {
     chat(&requested, json!({"tools": tools()})).await;
     assert_eq!(requested.last_constraint(), None);
 
-    // On a registry table too. A JSON response_format is the request's own constraint, which
-    // the auto tag never displaces: the answer's constraint is sent instead; on a worker that
-    // names no grammar start that is the engine's own schema, whatever the prompt
-    // (`a_registry_tables_json_answer_follows_the_thought_the_prompt_leaves_open`).
     let registry = serve(Setup {
         constrained_decoding: Some(ConstrainedDecoding::Always),
         tool_parser: Some("qwen3"),
@@ -751,17 +692,6 @@ async fn always_constrains_the_calls_a_request_allows_under_auto() {
     assert_eq!(schema, json!({"type": "object"}));
 }
 
-/// A registry table's JSON `response_format` under `always` follows the prompt as the table and
-/// the engine read it (`regular::symphony::reasoning_open`), not the thinking switch alone. The
-/// Qwen 3.5 chat template's generation prompt ends in `<think>\n`, so the model writes its thought
-/// first and the answer after its close. The engine's own schema constraint is sent wherever the
-/// tag would be the schema alone: an engine that does not say where it starts the grammar (free
-/// text before the schema would constrain nothing: the model may write a fence and prose around
-/// its JSON, with the end of the turn masked until a whole JSON follows), one that starts it
-/// after its reasoning parser has seen the close, and a request with thinking off, whose prompt
-/// closes the thought (`<think>\n\n</think>\n\n`); an engine that runs the grammar from the first
-/// token gets the closed thought, then the schema, so the JSON is not forced inside the thought,
-/// which the table reads as reasoning.
 #[tokio::test]
 async fn a_registry_tables_json_answer_follows_the_thought_the_prompt_leaves_open() {
     let answer = json!({"tools": tools(), "response_format": {"type": "json_object"}});
@@ -772,8 +702,6 @@ async fn a_registry_tables_json_answer_follows_the_thought_the_prompt_leaves_ope
         labels,
         ..Setup::default()
     };
-    // The template's default leaves the thought open: for an engine that does not say where it
-    // starts the grammar, the schema alone, the engine's own constraint.
     let prompt = rendered(&answer);
     assert!(prompt.ends_with(THINKING), "{prompt:?}");
     let gateway = serve(registry(Vec::new())).await;
@@ -784,8 +712,6 @@ async fn a_registry_tables_json_answer_follows_the_thought_the_prompt_leaves_ope
     assert_eq!(kind, "json_schema");
     let schema: Value = serde_json::from_str(&schema).expect("the schema as JSON");
     assert_eq!(schema, json!({"type": "object"}));
-    // Thinking off closes the thought in the prompt: the tag would be the schema alone, and the
-    // engine's own constraint is sent, as before.
     let off = HashMap::from([("enable_thinking".to_string(), json!(false))]);
     let mut request = answer.clone();
     request["chat_template_kwargs"] = json!(off);
@@ -794,9 +720,6 @@ async fn a_registry_tables_json_answer_follows_the_thought_the_prompt_leaves_ope
     chat(&gateway, request).await;
     let (kind, _) = gateway.last_constraint().expect("the schema constraint");
     assert_eq!(kind, "json_schema");
-    // An engine that starts the grammar after its reasoning parser has consumed the thought: the
-    // schema alone, the engine's own constraint; one that runs it from the first token: the
-    // thought closed by its own marker, then the schema.
     let after = ("constrained_decoding_start", "after_reasoning");
     let gateway = serve(registry(vec![after])).await;
     chat(&gateway, answer.clone()).await;
@@ -811,10 +734,6 @@ async fn a_registry_tables_json_answer_follows_the_thought_the_prompt_leaves_ope
     assert_eq!(block_of(&tag), "json_schema", "{tag}");
 }
 
-/// The kind of the block a tag's format writes after what leads it (the free text or the closed
-/// thought of a prompt that leaves the thought open, and the text the template writes after the
-/// thought's close where the table carries one): the calls' `triggered_tags`, or an answer's
-/// `json_schema`, the sequence's last element.
 #[expect(clippy::expect_used, reason = "test helper")]
 fn block_of(tag: &str) -> String {
     let tag: Value = serde_json::from_str(tag).expect("a tag");
@@ -826,10 +745,6 @@ fn block_of(tag: &str) -> String {
         .to_string()
 }
 
-/// Which engine a tag under `auto`, or an answer's, is shaped for, the prompt leaving the thought
-/// open: the free text before the block for an engine that does not say where it starts the
-/// grammar, the block alone for one that starts it after its reasoning parser's gate, the closed
-/// thought then the block for one that starts it at the first token.
 #[expect(clippy::expect_used, reason = "test helper")]
 fn shape_of(constraint: Option<(String, String)>) -> &'static str {
     let Some((kind, tag)) = constraint else {
@@ -849,13 +764,6 @@ fn shape_of(constraint: Option<(String, String)>) -> &'static str {
     }
 }
 
-/// Two workers of the model under `always`, whose engines start the grammar at different places
-/// (one after its reasoning parser's gate, one that does not say): the `auto` tag reaches each in
-/// the shape its own start takes, on the first attempt and on a retry alike. Each worker refuses
-/// its first `Generate`, so the request crosses to the other worker and back before it is served:
-/// three attempts, every one carrying the tag shaped for the worker it reached. On a registry
-/// table whose block takes the free-text prefix (Qwen 3.5's tagged calls), the prompt leaving
-/// the thought open, so the two shapes differ.
 #[tokio::test]
 async fn a_retry_takes_the_auto_tag_in_the_shape_its_own_workers_start_needs() {
     let gateway = serve_engines(
@@ -884,7 +792,6 @@ async fn a_retry_takes_the_auto_tag_in_the_shape_its_own_workers_start_needs() {
     assert_eq!(served.calls, vec![weather()]);
     assert_eq!(served.finish, "tool_calls");
     assert_eq!(served.reasoning.trim(), "plan the call");
-    // What each worker received: the shape of every tag, and the tags themselves for the message.
     let received = |log: &Arc<Mutex<Vec<ts::GenerateRequest>>>| {
         let log = log.lock().expect("the worker's log");
         let shapes: Vec<&'static str> = log
@@ -910,8 +817,6 @@ async fn a_retry_takes_the_auto_tag_in_the_shape_its_own_workers_start_needs() {
     );
 }
 
-/// What one worker received: the shape of every request's constraint, and the constraints
-/// themselves for the message.
 type Received = (Vec<&'static str>, Vec<Option<(String, String)>>);
 
 #[expect(clippy::expect_used, reason = "test helper")]
@@ -925,13 +830,6 @@ fn received(log: &Arc<Mutex<Vec<ts::GenerateRequest>>>) -> Received {
     (shapes, constraints)
 }
 
-/// Two workers of the model whose engines start the grammar at different places, one at the first
-/// token and one that does not say, and a JSON `response_format` on a prompt that leaves the
-/// thought open: selection takes the two in turn, and every request's constraint takes the shape
-/// of the worker it reaches, the closed thought then the schema on the first, the schema alone
-/// (the engine's own constraint) on the other. No request carries the free-text prefix, which
-/// fits neither: the first-token engine would let the model write around its JSON, the other
-/// cannot be told where the schema begins. On a registry table (Qwen 3.5's).
 #[tokio::test]
 async fn a_mixed_pools_json_answer_takes_the_shape_of_the_worker_each_request_reaches() {
     const REQUESTS: usize = 6;
@@ -976,7 +874,6 @@ async fn a_mixed_pools_json_answer_takes_the_shape_of_the_worker_each_request_re
         "{wrong} of {REQUESTS} requests in a shape not the worker's own; first token: {first:?} \
          {first_tags:?}; does not say: {unsaid:?} {unsaid_tags:?}"
     );
-    // The worker that does not say gets the request's own schema, as the engine takes it.
     for constraint in &unsaid_tags {
         let (kind, schema) = constraint.clone().expect("the schema constraint");
         assert_eq!(kind, "json_schema");
@@ -989,12 +886,6 @@ async fn a_mixed_pools_json_answer_takes_the_shape_of_the_worker_each_request_re
     }
 }
 
-/// The same two kinds of worker, each refusing its first `Generate`, so a JSON answer's request
-/// crosses to the other worker and back before it is served: three attempts, every one carrying
-/// the answer's constraint in the shape of the worker it reached, the schema alone behind the
-/// reasoning parser's gate and the closed thought then the schema from the first token, whichever
-/// kind the first attempt took. A retry re-derives the constraint for its worker, the one shape
-/// standing in for the other.
 #[tokio::test]
 async fn a_retry_takes_the_json_answers_tag_in_the_shape_its_own_workers_start_needs() {
     let gateway = serve_engines(
@@ -1057,7 +948,6 @@ async fn a_retry_takes_the_json_answers_tag_in_the_shape_its_own_workers_start_n
 
 #[tokio::test]
 async fn hf_refuses_what_the_templates_table_cannot_constrain() {
-    // No layout: the mock's own chat template renders no probe.
     let gateway = serve(Setup {
         chat_template: false,
         ..Setup::default()
@@ -1081,10 +971,8 @@ async fn hf_refuses_what_the_templates_table_cannot_constrain() {
             .contains("no structural tag for a forced tool choice"),
         "{error}"
     );
-    // The table still reads a free turn.
     let chat = chat(&gateway, json!({"tools": tools()})).await;
     assert_eq!(chat, read_chat());
-    // A model whose tokenizer ships no template is refused outright.
     let gateway = serve(Setup {
         template: None,
         ..Setup::default()
@@ -1143,9 +1031,6 @@ async fn hf_reads_messages_and_responses_through_the_templates_table() {
     }
 }
 
-/// A response template whose calls spell a whole turn (Beam's shape): a call's header names the
-/// tool, its parameters are tags around raw text, and a row out of a call goes on to the next or
-/// stops; `<|eos|>` is its end-of-sequence token.
 fn turn_template() -> Value {
     json!({
       "start_anchor_pattern": "<\\|head\\|>assistant",
@@ -1170,8 +1055,6 @@ fn turn_template() -> Value {
     })
 }
 
-/// What a worker serving [`turn_template`]'s model under `policy`, with `labels`, received for a
-/// chat request: the constraint's kind and the tag's format, or the refusal's status and message.
 #[expect(clippy::expect_used, reason = "test helper")]
 async fn turn_sent(
     policy: Option<ConstrainedDecoding>,
@@ -1216,7 +1099,6 @@ async fn turn_sent(
     }))
 }
 
-/// Whether a tag's format is the whole turn's grammar: it opens with the thought.
 fn is_whole_turn(sent: Option<&(String, Value)>) -> bool {
     sent.is_some_and(|(kind, format)| {
         kind == "structural_tag" && format["elements"][0]["begin"] == "<|via|>notes<|body|>"
@@ -1239,7 +1121,6 @@ async fn a_worker_on_always_from_the_first_token_takes_the_whole_turns_grammar()
             "{extra}: {sent:?}"
         );
     }
-    // An ebnf in xgrammar's syntax is the answer's; the engine's request carries the tag alone.
     let sent = turn_sent(always, vec![first], json!({"ebnf": "root ::= \"y\""}))
         .await
         .expect("served");
@@ -1256,8 +1137,6 @@ async fn the_selected_workers_policy_decides_and_what_no_grammar_holds_is_refuse
     let no_tag = "no structural tag for a forced tool choice";
     let mut wrong = Vec::new();
     for (policy, labels, extra, why) in [
-        // `requested`, set or not, is the behaviour before the policy: the table has no tag
-        // for a forced call.
         (None, vec![first], required.clone(), no_tag),
         (
             Some(ConstrainedDecoding::Requested),
@@ -1271,8 +1150,6 @@ async fn the_selected_workers_policy_decides_and_what_no_grammar_holds_is_refuse
             required.clone(),
             no_tag,
         ),
-        // `always` on an engine that starts the grammar after the reasoning, or does not say,
-        // takes the tags: a forced call is refused, never sent free.
         (
             Some(ConstrainedDecoding::Always),
             vec![after],
@@ -1285,7 +1162,6 @@ async fn the_selected_workers_policy_decides_and_what_no_grammar_holds_is_refuse
             required.clone(),
             no_tag,
         ),
-        // What the whole turn's grammar cannot hold.
         (
             Some(ConstrainedDecoding::Always),
             vec![first],
@@ -1313,9 +1189,6 @@ async fn the_selected_workers_policy_decides_and_what_no_grammar_holds_is_refuse
     assert!(wrong.is_empty(), "not refused as expected: {wrong:#?}");
 }
 
-/// A `structural_tag` response format is a grammar of the request's own: the table shapes nothing
-/// over it (no answer's tag, no `auto` tag over the tools under `always`, no whole turn from the
-/// first token), and the engine receives the client's object as its structural tag, key for key.
 #[tokio::test]
 async fn a_structural_tag_response_format_is_the_engines_constraint_as_sent() {
     let tag = json!({
@@ -1332,7 +1205,6 @@ async fn a_structural_tag_response_format_is_the_engines_constraint_as_sent() {
         assert_eq!(kind, "structural_tag");
         serde_json::from_str(&text).expect("the tag as JSON")
     };
-    // The registry table, requested and always: without and with tools.
     for policy in [None, Some(ConstrainedDecoding::Always)] {
         let gateway = serve(Setup {
             constrained_decoding: policy,
@@ -1347,7 +1219,6 @@ async fn a_structural_tag_response_format_is_the_engines_constraint_as_sent() {
             assert_eq!(sent_tag(&gateway), tag, "{policy:?} {extra}");
         }
     }
-    // A table whose calls spell a whole turn, on a worker that takes it from the first token.
     let gateway = serve(Setup {
         template: Some(turn_template()),
         chat_template: false,
@@ -1363,12 +1234,6 @@ async fn a_structural_tag_response_format_is_the_engines_constraint_as_sent() {
     assert_eq!(sent_tag(&gateway), tag);
 }
 
-/// A client-provided `structural_tag` beside a forced call, on an engine
-/// whose builder lets the body's format outrank the forced call's
-/// grammar (TokenSpeed's, as TensorRT-LLM's and SGLang's; vLLM's lets the call win): every worker
-/// receives the client's tag, on the first attempt and on the retries alike, never the grammar the
-/// builder dropped. Each worker refuses its first `Generate`, so the request crosses to the other
-/// worker and back: three attempts.
 #[tokio::test]
 async fn a_retry_keeps_the_clients_structural_tag_over_the_forced_calls() {
     let tag = json!({

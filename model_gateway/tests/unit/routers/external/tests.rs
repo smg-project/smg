@@ -10,9 +10,6 @@ use crate::{
     routers::grpc::backend_client::BasicWorkerBuilder,
 };
 
-/// A provider router of the kind the adapter mounts, keeping the
-/// Messages request it was handed as the JSON it would post: the trait's
-/// two required methods, every other route its default.
 #[derive(Debug, Default)]
 struct RecordingProvider {
     posted: Mutex<Option<Value>>,
@@ -41,9 +38,8 @@ impl ExternalRouter for RecordingProvider {
     }
 }
 
-/// A Messages request reaches its provider without the gateway's `rid`:
-/// a thread turn carries the id the gateway minted, a plain request the
-/// client's own, and a provider refuses the unknown field.
+/// A provider refuses the unknown `rid` field, so a Messages request must reach it without the
+/// gateway's `rid`.
 #[tokio::test]
 async fn a_provider_gets_no_rid() {
     let provider = Arc::new(RecordingProvider::default());
@@ -76,9 +72,6 @@ async fn a_provider_gets_no_rid() {
     assert_eq!(posted["messages"][0]["content"], "q");
 }
 
-/// The adapter holds a worker's load under the request's routing key:
-/// the key the header names counts on the worker until the hold drops,
-/// and a request without the header holds unkeyed load.
 #[test]
 fn a_hold_counts_the_requests_routing_key() {
     let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://external:8000").build());

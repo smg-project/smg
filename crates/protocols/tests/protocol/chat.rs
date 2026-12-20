@@ -35,9 +35,6 @@ fn empty_messages_are_invalid() {
     assert_eq!(errors.field_errors()["messages"][0].code, "empty_array");
 }
 
-/// The three rules the public API answers with the bound crossed: the code
-/// names it (`error.code`), the field is the param, as the gateway's own
-/// range and length rules already do.
 #[test]
 fn bounds_crossed_are_named_as_the_public_api_names_them() {
     let base = json!({"model": "test-model", "messages": [{"role": "user", "content": "hi"}]});
@@ -107,8 +104,6 @@ fn bounds_crossed_are_named_as_the_public_api_names_them() {
     }
 }
 
-/// An assistant message with the given reasoning keys: `reasoning_content`,
-/// `reasoning`, or both.
 fn assistant(spellings: Value) -> Value {
     let mut message = json!({"role": "assistant", "content": ""});
     if let (Value::Object(message), Value::Object(spellings)) = (&mut message, spellings) {
@@ -121,8 +116,6 @@ fn request(messages: Vec<Value>) -> Result<ChatCompletionRequest, serde_json::Er
     serde_json::from_value(json!({"model": "test-model", "messages": messages}))
 }
 
-/// Issue #5092: an agent client sends the model's reasoning under both keys.
-/// A serde alias between the two keys refused the message as a duplicate field.
 #[test]
 fn assistant_reasoning_is_read_from_either_spelling_or_both() {
     const TEXT: &str = "I should run ls.";
@@ -133,7 +126,6 @@ fn assistant_reasoning_is_read_from_either_spelling_or_both() {
             json!({"reasoning": TEXT, "reasoning_content": TEXT}),
             Some(TEXT),
         ),
-        // An empty text does not count and cannot disagree.
         (
             json!({"reasoning": "", "reasoning_content": TEXT}),
             Some(TEXT),
@@ -162,16 +154,13 @@ fn assistant_reasoning_in_both_spellings_with_different_text_is_refused() {
     }))])
     .unwrap_err()
     .to_string();
-    // Opens with serde's words, so the public code is `invalid_value`. The
-    // HTTP path to the message is tested in `validated.rs`.
+    // Opens with serde's words, so the public code is `invalid_value`.
     assert!(
         error.starts_with("invalid value: `reasoning_content` and `reasoning` disagree"),
         "{error}"
     );
 }
 
-/// A repeated reasoning key is refused, as a repeated key of any other field
-/// of the message is. A raw body, because `json!` cannot hold a repeated key.
 #[test]
 fn a_repeated_reasoning_key_is_refused() {
     for key in ["reasoning_content", "reasoning"] {
@@ -205,8 +194,7 @@ fn assistant_reasoning_round_trips_as_reasoning_content_only() {
 
 #[test]
 fn a_provider_extension_survives_beside_both_reasoning_spellings() {
-    // The reasoning reader takes only its two keys, so the Kimi extension
-    // still reads `tools`.
+    // The reasoning reader takes only its two keys, so the Kimi extension still reads `tools`.
     let request = request(vec![assistant(json!({
         "reasoning": "x",
         "reasoning_content": "x",
@@ -220,7 +208,6 @@ fn a_provider_extension_survives_beside_both_reasoning_spellings() {
     assert!(ext.tools.is_some(), "{:?}", ext.tools);
 }
 
-/// The object schemas in `value` whose `role` constant is `role`.
 fn message_schemas<'a>(value: &'a Value, role: &str, found: &mut Vec<&'a Value>) {
     match value {
         Value::Object(object) => {
@@ -244,9 +231,6 @@ fn message_schemas<'a>(value: &'a Value, role: &str, found: &mut Vec<&'a Value>)
     }
 }
 
-/// The published schema, the source of the generated clients, keeps
-/// `reasoning_content` on the assistant message. It shows neither the
-/// `reasoning` key (input only, as before) nor the Rust field name.
 #[test]
 fn the_schema_keeps_reasoning_content_on_the_assistant_message() {
     let schema = serde_json::to_value(schemars::schema_for!(ChatCompletionRequest)).unwrap();
@@ -263,10 +247,6 @@ fn the_schema_keeps_reasoning_content_on_the_assistant_message() {
     assert!(!properties.contains_key("text"), "{properties:?}");
 }
 
-/// A replayed assistant turn keeps its refusal, its audio reference and its
-/// deprecated function call when the request is written back for an upstream.
-/// The crate dropped all three while reading the message, so a provider
-/// received a refused turn as a bare `{"role": "assistant"}`.
 #[test]
 fn an_assistant_turns_refusal_audio_and_function_call_are_written_back() {
     let turn = json!({
@@ -309,9 +289,6 @@ fn an_assistant_turns_refusal_audio_and_function_call_are_written_back() {
     }
 }
 
-/// The public API requires an audio reference's id and a function call's
-/// name: a turn that carries either without it is refused while the request
-/// is read, where the crate used to drop the key unread.
 #[test]
 fn an_audio_reference_without_its_id_or_a_function_call_without_its_name_is_refused() {
     for (turn, missing) in [
@@ -328,8 +305,6 @@ fn an_audio_reference_without_its_id_or_a_function_call_without_its_name_is_refu
     }
 }
 
-/// An assistant turn without them is written back as before: none of the
-/// three keys appears, not even as a null.
 #[test]
 fn an_assistant_turn_without_them_is_written_back_unchanged() {
     let request = request(vec![
@@ -343,8 +318,6 @@ fn an_assistant_turn_without_them_is_written_back_unchanged() {
     );
 }
 
-/// The published schema names the three fields on the assistant message, so
-/// the generated clients can send them.
 #[test]
 fn the_schema_carries_the_assistant_turns_refusal_audio_and_function_call() {
     let schema = serde_json::to_value(schemars::schema_for!(ChatCompletionRequest)).unwrap();
@@ -357,9 +330,6 @@ fn the_schema_carries_the_assistant_turns_refusal_audio_and_function_call() {
     }
 }
 
-/// A `json_schema` response format keeps its description when the request is
-/// written back for an upstream; the crate dropped it while reading the
-/// format. Without one, the format is written as before.
 #[test]
 fn a_json_schema_response_formats_description_is_written_back() {
     let with = json!({"type": "json_schema", "json_schema": {
@@ -387,19 +357,11 @@ fn a_json_schema_response_formats_description_is_written_back() {
     }
 }
 
-/// Under every provider profile, a request that sends the deprecated
-/// `functions` and `function_call` normalizes to exactly the request that
-/// sends `tools` and the matching `tool_choice`. That holds with one tool, an
-/// empty list or none, and for `none`, `auto`, a named function or no choice.
-/// `normalize` migrates the deprecated fields before the profile's rewrites,
-/// so a profile rule reads the tools and the choice in one spelling. No
-/// profile reads these fields yet, so the old order, the migration after the
-/// profile, passes too. It pins the order that profile rules reading the
-/// tools rely on.
+/// `normalize` migrates the deprecated fields before the profile's rewrites, so a profile rule
+/// reads the tools and the choice in one spelling.
 #[test]
 fn deprecated_tool_fields_normalize_as_their_replacements_under_every_profile() {
     let get_time = json!({"name": "get_time", "parameters": {"type": "object", "properties": {}}});
-    // Each deprecated spelling beside its replacement. `None` sends neither.
     let tool_lists = [
         Some((
             json!([get_time]),
@@ -459,6 +421,67 @@ fn deprecated_tool_fields_normalize_as_their_replacements_under_every_profile() 
             }
         }
     }
+}
+
+/// A function declared with both an empty name and non-object parameters is
+/// refused for its empty name first; once named, the parameters rule refuses
+/// the non-object schema, and an object schema passes.
+#[test]
+fn an_unnamed_function_is_refused_for_its_name_before_its_parameters() {
+    let tool = |name: &str, parameters: Value| json!({"type": "function", "function": {"name": name, "parameters": parameters}});
+    let valid_params = json!({"type": "object", "properties": {}});
+    for (tools, at) in [
+        (json!([tool("", json!("not-an-object"))]), 0),
+        (
+            json!([
+                tool("f", valid_params.clone()),
+                tool("", json!("not-an-object"))
+            ]),
+            1,
+        ),
+    ] {
+        let req: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": tools
+        }))
+        .unwrap();
+        let errors = req.validate().unwrap_err();
+        let error = &errors.field_errors()["__all__"][0];
+        let field = format!("tools[{at}].function.name");
+        assert_eq!(error.code, "empty_string", "{field}");
+        assert_eq!(error.params["field"], field.as_str(), "{field}");
+        assert_eq!(
+            error.message.as_deref(),
+            Some(
+                format!(
+                    "Invalid '{field}': empty string. Expected a string with minimum length 1, \
+                     but got an empty string instead."
+                )
+                .as_str()
+            ),
+            "{field}"
+        );
+    }
+
+    let named_bad_params: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [tool("f", json!("not-an-object"))]
+    }))
+    .unwrap();
+    let errors = named_bad_params.validate().unwrap_err();
+    let error = &errors.field_errors()["__all__"][0];
+    assert_eq!(error.code, "invalid_type");
+    assert_eq!(error.params["field"], "tools[0].function.parameters");
+
+    let valid: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [tool("f", valid_params)]
+    }))
+    .unwrap();
+    assert!(valid.validate().is_ok());
 }
 
 #[test]

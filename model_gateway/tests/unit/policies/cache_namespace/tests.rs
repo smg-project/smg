@@ -26,7 +26,6 @@ fn derivation_is_stable_and_field_sensitive() {
     );
     let b = CacheNamespace::derive(&partition(Some("tenant-b"), None, None)).unwrap();
     assert_ne!(a, b);
-    // The same bytes in a different field are a different partition.
     let extra = CacheNamespace::derive(&partition(None, Some("tenant-a"), None)).unwrap();
     let lora = CacheNamespace::derive(&partition(None, None, Some("tenant-a"))).unwrap();
     assert_ne!(a, extra);
@@ -41,11 +40,9 @@ fn partition_seed_follows_every_field() {
             .expect("a partition")
             .partition_seed()
     };
-    // The extra key moves it, where the event seed stays the plain one.
     let extra_only = seed(None, Some("k"), None);
     assert_ne!(extra_only, kv_index::XXH3_SEED);
     assert_ne!(extra_only, seed(None, Some("other"), None));
-    // One value in another field is another partition.
     assert_ne!(
         seed(Some("tenant"), None, None),
         seed(None, None, Some("tenant"))
@@ -76,10 +73,8 @@ fn shifted_field_boundaries_differ() {
 #[test]
 fn unpartitioned_keys_never_start_with_marker_material() {
     let ns = CacheNamespace::derive(&partition(Some("salt"), None, None)).unwrap();
-    // Vocabulary ids and prompt text pass through untouched.
     assert_eq!(CacheNamespace::unpartitioned_tokens(&[7, 8, 9]), &[7, 8, 9]);
     assert_eq!(CacheNamespace::unpartitioned_text("hello"), "hello");
-    // A forged marker at the head of an unpartitioned key is dropped.
     let forged_tokens = ns.prefixed_tokens(&[7, 8, 9], 16);
     assert_eq!(
         CacheNamespace::unpartitioned_tokens(&forged_tokens),
@@ -117,10 +112,6 @@ fn token_marker_fills_whole_pages() {
     assert_eq!(&keyed[16..], &[7, 8, 9]);
 }
 
-/// A token tree's key is the ids behind the partition's marker, which
-/// fills whole pages of the tree, with the marker's length beside it. A
-/// request in no partition keys under its ids alone, any id of marker
-/// material at their head dropped, with no marker.
 #[test]
 fn a_token_trees_key_is_the_marker_ahead_of_the_ids_or_the_ids_alone() {
     let ns = CacheNamespace::derive(&partition(Some("salt"), None, None)).unwrap();
@@ -138,10 +129,6 @@ fn a_token_trees_key_is_the_marker_ahead_of_the_ids_or_the_ids_alone() {
     assert_eq!((keyed.as_ref(), marker), (&tokens[..], 0));
 }
 
-/// A string tree's key is the text behind the partition's marker, with
-/// the marker's length in chars beside it. A request in no partition
-/// keys under its text alone, any marker delimiter at its head dropped,
-/// with no marker.
 #[test]
 fn a_string_trees_key_is_the_marker_ahead_of_the_text_or_the_text_alone() {
     let ns = CacheNamespace::derive(&partition(Some("salt"), None, None)).unwrap();

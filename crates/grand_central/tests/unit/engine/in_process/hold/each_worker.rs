@@ -1,5 +1,3 @@
-//! Role limits steer placement. Those that count sends can also hold requests.
-
 use std::{collections::HashMap, time::Duration};
 
 use smg_worker::{load::state::one_rank_load_reqs_only, worker::WorkerLoadResponse};
@@ -10,35 +8,24 @@ use crate::engine::in_process::task::tests::{asks, monitor, publish_reports, set
 /// One report a worker, under the worker's address.
 type Reports = HashMap<String, WorkerLoadResponse>;
 
-/// The load limits of the role of a request that one worker answers. This
-/// function and [`limit`] write a load limit as the spec reads it: no case
-/// writes one itself.
 fn single(limits: &[Value]) -> Value {
     json!({ "single": limits })
 }
 
-/// One load limit: `limit` for each worker, on the sum of `metrics`. It
-/// reopens at the limit itself: a worker has room again as soon as its
-/// load stands under it.
 fn limit(limit: u64, metrics: &[&str]) -> Value {
     let metrics: Vec<Value> = metrics.iter().map(|name| json!({ "name": name })).collect();
     json!({ "limit": limit, "metrics": metrics, "reopen_at_percent": 100 })
 }
 
-/// `document` whose reports stay fresh for a minute.
 fn fresh(mut document: PolicySpec) -> PolicySpec {
     document.view.max_report_age_ms = Some(60_000);
     document
 }
 
-/// The engine of the preset `round_robin` under an admission that holds
-/// every priority under zero, with `load_limits` and room for 8 tickets.
 fn engine_of(load_limits: Value) -> &'static InProcess {
     hosted(&fresh(holding(stock("round_robin"), 1, load_limits, 8)))
 }
 
-/// One report a worker of the list, sampled now: `report` makes the one of
-/// the worker at each place from that place's entry of `loads`.
 fn stating<T>(loads: &[T], report: impl Fn(&T) -> WorkerLoadResponse) -> Reports {
     let sampled_at = Some(tokio::time::Instant::now().into_std());
     let stated = loads.iter().map(report).enumerate();
@@ -58,14 +45,11 @@ fn stating_queued_and_running(loads: &[(i32, i32)]) -> Reports {
     })
 }
 
-/// [`stating_queued_and_running`] where no worker runs a request.
 fn stating_queued(queued: &[i32]) -> Reports {
     let loads: Vec<_> = queued.iter().map(|&queued| (queued, 0)).collect();
     stating_queued_and_running(&loads)
 }
 
-/// One report a worker of the list, sampled now: the worker at each place
-/// states that many resident tokens, and no request.
 fn stating_tokens(tokens: &[i64]) -> Reports {
     stating(tokens, |&tokens| {
         let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
@@ -74,10 +58,6 @@ fn stating_tokens(tokens: &[i64]) -> Reports {
     })
 }
 
-/// Has `count` requests of the band -100 arrive at once at `engine`: each
-/// takes its admission's step, and none has picked a worker when `read`
-/// reads the engine. Whether each one passed with a part to put on its
-/// worker, and what `read` answers.
 fn arrived_at_once<R>(
     engine: &InProcess,
     count: usize,
@@ -102,7 +82,6 @@ fn arrived_at_once<R>(
     (steps.iter().map(passed).collect(), read())
 }
 
-/// Prime the list, then give up the first placement before any arrivals.
 fn roomy(workers: usize, capacity: u64) -> (&'static InProcess, PublishedList) {
     let load_limits = single(&[limit(capacity, &["sent.requests"])]);
     let engine = hosted(&fresh(holding(stock("round_robin"), 1, load_limits, 1)));
@@ -263,7 +242,7 @@ async fn one_request_goes_where_one_worker_has_room() {
     let turned = |ticket: Ticket| engine.tickets.turned_for(ticket.id, MODEL, 1);
     let tickets = [(); 4].map(|()| waits(place(None)));
 
-    // The total stays at 32. Only the third worker has room.
+    // The total stays at 32: only the third worker has room.
     feed.publish(&stating_queued(&[8, 8, 7, 9]));
     settle().await;
     assert_eq!(
@@ -484,7 +463,6 @@ fn a_queue_of_one_ticket_refuses_no_arrival_while_a_worker_has_room() {
 
 #[tokio::test(start_paused = true)]
 async fn an_arrival_waits_while_a_turn_is_out_for_the_one_worker_with_room() {
-    // A queue for each of the two priorities: one queue goes by arrival.
     let queues = json!([
         { "priority": -100, "size": 8, "timeout_ms": 1000 },
         { "priority": -1, "size": 8, "timeout_ms": 1000 },

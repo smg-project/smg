@@ -1,6 +1,4 @@
 // OpenAI Realtime API response types: https://platform.openai.com/docs/api-reference/realtime
-// Session configuration and audio types live in `realtime_session`, event type constants in
-// `event_types`.
 
 use std::collections::HashMap;
 
@@ -149,10 +147,8 @@ pub struct RealtimeResponseUsage {
     pub total_tokens: Option<u64>,
 }
 
-/// `"auto"`, `"none"`, or a conversation ID string.
-///
-/// Variant order matters for `#[serde(untagged)]`: serde tries `Mode` first.
-/// `"auto"` and `"none"` match `Mode`; any other string falls through to `Id`.
+/// Variant order matters for `#[serde(untagged)]`: `"auto"` and `"none"` match `Mode`; any other
+/// string falls through to `Id`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ResponseConversation {
@@ -160,7 +156,6 @@ pub enum ResponseConversation {
     Id(String),
 }
 
-/// Which conversation the response is added to.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ResponseConversationMode {
@@ -169,9 +164,8 @@ pub enum ResponseConversationMode {
     None,
 }
 
-/// An item of a `response.create` input (`RealtimeResponseCreateParamsWithReferencesParam.input`):
-/// a conversation item, or a reference by id to an item already in the session. A reference is
-/// taken here only, not as a new conversation item.
+/// A reference by id to an item already in the session is taken here only, not as a new
+/// conversation item.
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum RealtimeResponseInputItem {
@@ -198,13 +192,10 @@ impl<'de> Deserialize<'de> for RealtimeResponseInputItem {
     }
 }
 
-/// A reference to an item already in the session (SDK
-/// `ResponseItemReferenceParam`): `{"type": "item_reference", "id": ...}`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RealtimeItemReference {
     #[serde(rename = "type")]
     pub r#type: RealtimeItemReferenceType,
-    /// The id of an item already in the same session
     pub id: String,
 }
 
@@ -218,7 +209,6 @@ pub enum RealtimeItemReferenceType {
 fn validate_response_create_params(
     request: &RealtimeResponseCreateParams,
 ) -> Result<(), ValidationError> {
-    // A reference names an item the session already holds, so only new items are checked.
     if let Some(items) = &request.input {
         for item in items {
             if let RealtimeResponseInputItem::Item(item) = item {
@@ -229,10 +219,6 @@ fn validate_response_create_params(
     Ok(())
 }
 
-/// Checks each content part of a `Message` against its role (OpenAI spec); other variants pass.
-/// - `system` → `input_text` only
-/// - `user` → `input_text`, `input_audio`, `input_image`
-/// - `assistant` → `output_text`, `output_audio`
 fn validate_conversation_item(item: &RealtimeConversationItem) -> Result<(), ValidationError> {
     let (role, content) = match item {
         RealtimeConversationItem::Message { role, content, .. } => (role, content),
@@ -284,8 +270,6 @@ mod tests {
 
     use super::*;
 
-    /// A reference beside new items in a `response.create` input reads, passes the rules and is
-    /// written back as sent; a new item keeps its rules, and a reference without an id is refused.
     #[test]
     fn a_response_create_input_takes_an_item_reference() {
         let params = json!({
@@ -338,7 +322,6 @@ mod tests {
             "an unknown type keeps the conversation item's refusal: {unknown}"
         );
 
-        // the path a client takes: the params inside a response.create event
         let event: crate::realtime_events::ClientEvent =
             serde_json::from_value(json!({"type": "response.create", "response": params}))
                 .expect("a response.create event with a reference");

@@ -1,60 +1,5 @@
-//! Events from one call given as data, a [`CallShape`], as its bytes arrive.
-//!
-//! A table whose call syntax is [`CallSyntax::Shaped`] hands this assembler what follows the
-//! region's terminal. A Hugging Face response template writes a call's region as patterns: the
-//! open (`\s*<tool_call>\s*<function=(?P<name>[^>\n]+)>` in the `transformers serve` template
-//! for Qwen 3.5), the arguments, and the close (`</function>\s*</tool_call>`). The table's
-//! terminals are the open's first literal and the close's last one; the shape holds the rest: the
-//! header after the open's terminal, which may capture the tool's name, the way the arguments are
-//! written, and the trailer before the close's terminal.
-//!
-//! - **The header** is read first, with a [`Matcher`], before the call opens: the engine holds the
-//!   terminal and everything after it, and moves nothing, until the header is decided. When it
-//!   matches ([`Header::Matched`]), `Assembler::start` starts the call (named by the header, by
-//!   the template, or later by the arguments' own object) and gives back the bytes that followed
-//!   the header, for the engine to read again in the call. When it cannot match
-//!   ([`Header::Failed`]), the terminal opened no call: the engine takes back what the header
-//!   read (`Assembler::into_header_bytes`) and reads the terminal and those bytes again from the
-//!   terminal's second character, as a regular expression's search goes on from the place after
-//!   one where its pattern failed. A header holds at most the shape's cap of bytes undecided; past
-//!   it, it is no match.
-//! - **The arguments** follow: one JSON value ([`json::Arguments`], the model's bytes streamed as
-//!   fragments), one object that names the call ([`json::Assembler`]), or tagged parameters, read
-//!   as `finditer` reads them, each written as a JSON member when its value ends. What comes after
-//!   a value or an object is the trailer, or text that belongs to no part of the call; between
-//!   parameters it is skipped.
-//! - **The trailer** is checked when a closing terminal comes ([`Assembler::closes`]): the region
-//!   closes there only when the trailer ends right before the terminal, starting no earlier than
-//!   the end of what the arguments took, and the earliest such start is the trailer's
-//!   ([`Suffix`]). A terminal the trailer does not end at closes nothing: the engine hands it to
-//!   the call as its text, as the template's closing pattern reads past it. An empty trailer ends
-//!   wherever the terminal comes. Until the region closes, the bytes after the arguments are
-//!   held, since they may turn out to be the trailer; with an empty trailer they are classified as
-//!   they arrive. The stream's stop, where the table says it closes the call, is checked the same
-//!   way for one JSON value or object, whose text the template's reader parses whole; tagged
-//!   parameters close there wherever the trailer stands, since that reader closes the region at the
-//!   end of its text and `finditer` passes over what no parameter takes.
-//!
-//! Every byte lands in one event. The header's bytes are the start's source (dropped as wrapping
-//! when the arguments' object names the call, since its start carries that object's head); the
-//! arguments' bytes are their fragments' sources; the trailer and the closing terminal are the
-//! end's source. Whitespace after the arguments that is not the trailer is dropped as wrapping
-//! before the first run of other text and after the last; between two runs it is the model's and
-//! rides in the second run's `Malformed` event, so that where the chunks were cut changes
-//! nothing. A region the stream cut is ended with what arrived. Tagged parameters close as the
-//! template's reader closes a region at the end of its text: the arguments' object is closed over
-//! the parameters that finished, and the cut is said once before the call's end by a `Malformed`
-//! with `UnterminatedRegion` that carries the bytes of a parameter the cut left open (none when
-//! it fell between parameters). One JSON value or object is not closed for the client, and what
-//! was held after it comes back as `Malformed` with `UnterminatedRegion`, the whitespace between
-//! its words kept and the runs before the first word and after the last dropped as wrapping. A
-//! value that never began,
-//! the cut or the region's close right after the header, is said to be none the same way a
-//! value cut short is, by a `Malformed` event of no bytes before the call's end
-//! ([`json::Arguments::finish`]), so that a call is never handed over whole with an empty string
-//! for its arguments.
-//!
-//! [`CallSyntax::Shaped`]: crate::CallSyntax::Shaped
+//! Events from one call given as data, a [`CallShape`], as its bytes arrive; the engine holds the
+//! terminal and moves nothing until the header is decided.
 
 use super::params::Params;
 use crate::{
@@ -71,9 +16,6 @@ use crate::{
     Declared,
 };
 
-/// The call's id as `header` wrote it: the header's text without the literal that ends
-/// `pattern` (when a literal does) and without the whitespace around it; `None` when nothing is
-/// left.
 fn header_id(header: &str, pattern: &Pattern) -> Option<String> {
     let written = match pattern.0.last() {
         Some(Atom::Lit(lit)) => header.strip_suffix(&**lit).unwrap_or(header),
@@ -86,9 +28,7 @@ fn header_id(header: &str, pattern: &Pattern) -> Option<String> {
 /// What a call's header says, once the bytes fed after the terminal decide it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Header {
-    /// More bytes can still change the answer.
     Pending,
-    /// The header matched: `Assembler::start` starts the call.
     Matched,
     /// The header cannot match: the terminal opened no call, and
     /// `Assembler::into_header_bytes` gives back what the header read.
@@ -100,10 +40,8 @@ pub enum Header {
 pub struct Assembler {
     index: u32,
     id: String,
-    /// Where the call's id comes from: the one minted for it, or its header as written.
     call_id: CallId,
     shape: &'static CallShape,
-    /// How the call's values read.
     values: Values,
     /// The terminal's last character, which a `\b` at the header's start reads.
     before: Option<char>,
@@ -112,62 +50,38 @@ pub struct Assembler {
 
 #[derive(Clone, Debug)]
 enum Stage {
-    /// The header is being read; the matcher holds every byte after the terminal.
     Header(Box<Matcher<'static>>),
-    /// The header matched: what it read, where it ended, and the name it gave; the call starts
-    /// when the engine has moved into it.
     Matched { held: String, found: Match },
-    /// The call has started: its arguments, and what follows them.
     Body(Body),
-    /// The call has ended.
     Done,
 }
 
-/// A started call: its arguments, and what follows them.
 #[derive(Clone, Debug)]
 enum Body {
-    /// One JSON value or one object.
     Value(Box<Value>),
-    /// Tagged parameters, which keep their own trailer's search, since the text after the last
-    /// parameter moves with every parameter.
     Params(Box<Params>),
 }
 
-/// Arguments written as one JSON value or one object, and what follows them.
 #[derive(Clone, Debug)]
 struct Value {
     reader: JsonReader,
-    /// The call's name, whose tool's schema types a member the table's reader holds; empty while an
-    /// object that names the call has not done so.
     name: String,
     /// The last character the call took, which a `\b` at the start of the trailer reads.
     before: Option<char>,
-    /// Bytes after the arguments, held until the region closes, since they may be the trailer.
     after: String,
-    /// The trailer's search over `after`, from the arguments' end on.
     tail: Option<Suffix<'static>>,
-    /// Where the trailer starts in `after`, once a closing terminal was found to end it.
     trailer_at: Option<usize>,
-    /// Under a shape with no trailer, where text after the arguments is classified as it arrives:
-    /// the whitespace held since the last run of text, the model's if more text follows and the
-    /// template's spacing before the terminal otherwise ([`release_between`]).
     carried: String,
-    /// Under a shape with no trailer: whether text after the arguments was released.
     released: bool,
 }
 
-/// How the arguments are read.
 #[derive(Clone, Debug)]
 enum JsonReader {
-    /// One JSON value, the call already started.
     Json(json::Arguments),
-    /// One object that names the call and holds its arguments.
     Envelope(json::Assembler),
 }
 
 impl JsonReader {
-    /// Whether the arguments are over: the value is whole or ended where refused, or the object is
-    /// done.
     fn over(&self) -> bool {
         match self {
             Self::Json(arguments) => arguments.over(),
@@ -175,8 +89,6 @@ impl JsonReader {
         }
     }
 
-    /// The bytes a refused value or object took before the refusal was known, handed back once
-    /// with the character before them: what follows the arguments, for the trailer to read.
     fn refused_tail(&mut self) -> Option<(String, Option<char>)> {
         match self {
             Self::Json(arguments) => arguments.refused_tail(),
@@ -184,9 +96,6 @@ impl JsonReader {
         }
     }
 
-    /// Why text after the arguments that is not whitespace is malformed: for a value or an object
-    /// that ended where its arguments were refused, its invalid arguments, since the text continues
-    /// them; else text after the arguments.
     fn surplus(&self) -> MalformedReason {
         let ended_where_refused = match self {
             Self::Json(arguments) => arguments.ended_where_refused(),
@@ -200,9 +109,6 @@ impl JsonReader {
 }
 
 impl Assembler {
-    /// An assembler for the call at `index`, with the id the format minted for it, of `shape`,
-    /// whose values read with `values`, right after its region's terminal, whose last character is
-    /// `before`.
     pub(crate) fn new(
         index: u32,
         id: impl Into<String>,
@@ -223,17 +129,15 @@ impl Assembler {
         }
     }
 
-    /// Where the call's id comes from; the minted one unless the table says otherwise. A
-    /// header's id goes out as written: the engine holds the ids the output's earlier calls
-    /// were given, and puts the minted one in its place where it repeats one of them.
+    /// A header's id goes out as written: the engine holds the ids the output's earlier calls were
+    /// given, and puts the minted one in its place where it repeats one of them.
     #[must_use]
     pub(crate) fn with_call_id(mut self, source: CallId) -> Self {
         self.call_id = source;
         self
     }
 
-    /// Read the next bytes after the terminal into the header, and say what they decide. Once
-    /// decided, the answer stands, and more bytes are not read.
+    /// Read the next bytes after the terminal into the header, and say what they decide.
     pub fn header(&mut self, bytes: &str) -> Header {
         match &mut self.stage {
             Stage::Header(matcher) => {
@@ -244,9 +148,6 @@ impl Assembler {
         }
     }
 
-    /// Read `opener`, the terminal this call came after, written again after it, into the header,
-    /// and say what the bytes decide. A header that fails later can start again behind it
-    /// ([`restart_header`](Self::restart_header)).
     pub(crate) fn header_opener(&mut self, opener: &str) -> Header {
         match &mut self.stage {
             Stage::Header(matcher) => {
@@ -257,12 +158,6 @@ impl Assembler {
         }
     }
 
-    /// The header failed: start it again behind the first opener it read
-    /// ([`header_opener`](Self::header_opener)) behind which it came to stand as a new call's
-    /// header does, without reading again what follows it ([`Matcher::restart`]). Returns the
-    /// bytes before that place, the opener's included, which are given back; the assembler is
-    /// then the one a call opened there has once its header has read every byte after it. `None`
-    /// where the header read no such opener: nothing changes.
     pub(crate) fn restart_header(&mut self) -> Option<String> {
         match &mut self.stage {
             Stage::Header(matcher) => matcher.restart(),
@@ -307,11 +202,8 @@ impl Assembler {
         }
     }
 
-    /// The header matched and the engine has moved into the call: push its start, named by the
-    /// header or the template, with the header's bytes as its source (or the header's bytes as
-    /// wrapping, when the arguments' own object names the call and its start comes with that
-    /// object's head). Returns the bytes that followed the header, which the engine reads again,
-    /// now inside the call.
+    /// Returns the bytes that followed the header, which the engine reads again, now inside the
+    /// call.
     pub fn start(&mut self, out: &mut Events) -> String {
         let Stage::Matched { held, found } = std::mem::replace(&mut self.stage, Stage::Done) else {
             return String::new();
@@ -330,12 +222,9 @@ impl Assembler {
                     why: DropReason::Wrapper,
                 });
             }
-            // With a trailer, an object ends where its bytes stop being a call's object (its
-            // arguments refused as JSON, or its outline stopped short of the close) and the trailer
-            // reads what follows; without one, the region's terminal closes the call wherever the
-            // object stands, and the object's bytes after a break stay the call's fragments, the
-            // break said once. The name and the arguments are read at the shape's keys alone,
-            // one key at the top each by the shape's check.
+            // With a trailer, an object ends where its bytes stop being a call's object and the
+            // trailer reads what follows; without one, the region's terminal closes the call
+            // wherever the object stands.
             let mut assembler = json::Assembler::new(self.index, self.id.clone());
             if let ([name], [arguments]) = (&*name.0, &*arguments.0) {
                 assembler = assembler.keyed(name, arguments);
@@ -356,9 +245,6 @@ impl Assembler {
                 .map(|span| held[span].to_string())
                 .unwrap_or_default(),
         };
-        // The call's id: the one minted for it, or the header's as the model wrote it; a header
-        // that leaves nothing after its literal falls back to the minted one. Whether the
-        // output gave that id already is the engine's to settle, which holds the ids given.
         let id = match self.call_id {
             CallId::Minted => self.id.clone(),
             CallId::Header => header_id(header, &shape.header).unwrap_or_else(|| self.id.clone()),
@@ -377,7 +263,6 @@ impl Assembler {
                 (name, self.values.clone()),
                 before,
             ))),
-            // As for an envelope above: only a trailer needs the value to end where refused.
             Arguments::Json(_) | Arguments::Envelope { .. } => {
                 let arguments = json::Arguments::new(self.index);
                 let reader = JsonReader::Json(if shape.trailer.0.is_empty() {
@@ -392,9 +277,8 @@ impl Assembler {
         held[end..].to_string()
     }
 
-    /// Append the next bytes of the call, after its start, and push the events they complete,
-    /// a parameter's value typed by `declared`. Every byte is the call's until the engine closes
-    /// the region.
+    /// Append the next bytes of the call, after its start, and push the events they complete, a
+    /// parameter's value typed by `declared`.
     pub fn feed<'d>(&mut self, bytes: &'d str, declared: &Declared, out: &mut Events<'d>) {
         let shape = self.shape;
         let Stage::Body(body) = &mut self.stage else {
@@ -406,11 +290,8 @@ impl Assembler {
         }
     }
 
-    /// Whether the region closes at `terminal`, a closing terminal that just came (empty for the
-    /// stream's stop): whether the trailer ends right before it, starting no earlier than where
-    /// the arguments' bytes end. When it does not, the terminal closes nothing, and the engine
-    /// feeds it to the call as its text. The stream's stop closes tagged parameters wherever the
-    /// trailer stands.
+    /// Whether the region closes at `terminal` (empty for the stream's stop); when it does not, the
+    /// engine feeds the terminal to the call as its text.
     pub fn closes(&mut self, terminal: &str) -> bool {
         let shape = self.shape;
         let Stage::Body(body) = &mut self.stage else {
@@ -422,16 +303,9 @@ impl Assembler {
         }
     }
 
-    /// The region closed at `terminal` (empty for the stream's stop), which [`closes`] said it
-    /// does: the call ends. Bytes after a value or an object and before the trailer are malformed
-    /// run by run, the whitespace before the first run and after the last dropped as the
-    /// template's and the whitespace between two runs kept as the model's, and parameters still
-    /// undecided are decided as at the end of the call's text; the trailer and the terminal are
-    /// the end's source. Returns whether the terminal was taken so; when the arguments' own
-    /// object named the call, its close was the call's end, and the trailer and the terminal are
-    /// the region's.
-    ///
-    /// [`closes`]: Self::closes
+    /// Only after [`Self::closes`] said yes for `terminal`, since it finds the trailer. Returns
+    /// whether the terminal was taken; when the arguments' own object named the call, its close
+    /// was the call's end, and the trailer and the terminal are the region's.
     pub fn close(mut self, terminal: &str, declared: &Declared, out: &mut Events) -> bool {
         let Stage::Body(body) = std::mem::replace(&mut self.stage, Stage::Done) else {
             return false;
@@ -451,15 +325,7 @@ impl Assembler {
         true
     }
 
-    /// The stream was cut inside the region: the call ends with what arrived. One JSON value or
-    /// object is not closed for the client, and what was held after it comes back as `Malformed`
-    /// with `UnterminatedRegion`, the whitespace around it dropped and the whitespace between its
-    /// words kept; a value that never began is said to be none before the end, as one cut short
-    /// is. Tagged parameters close as at the end of the text: those still undecided are decided
-    /// there, the bytes no parameter took are dropped as wrapping, the arguments' object is
-    /// closed, and the cut is said once before the call's end, as the tagged and JSON syntaxes say
-    /// theirs: `Malformed` with `UnterminatedRegion`, its text the bytes of a parameter the cut
-    /// left open (a tag the stream ended inside), none when the cut fell between parameters.
+    /// The stream was cut inside the region: the call ends with what arrived.
     pub fn finish(mut self, declared: &Declared, out: &mut Events) {
         let Stage::Body(body) = std::mem::replace(&mut self.stage, Stage::Done) else {
             return;
@@ -485,7 +351,6 @@ impl Assembler {
     }
 }
 
-/// The table's reader, asked about the members of one call's JSON arguments.
 struct Typing<'a> {
     values: &'a Values,
     declared: &'a Declared,
@@ -536,8 +401,7 @@ impl Value {
     ) {
         let mut rest = bytes;
         let handed_back;
-        // What the call took before this piece: the character before a value refused at its first
-        // byte, which has none of its own.
+        // The character before a value refused at its first byte, which has none of its own.
         let before_feed = self.before;
         if !self.reader.over() {
             let typing = Typing {
@@ -560,9 +424,8 @@ impl Value {
             if !self.reader.over() {
                 return;
             }
-            // A reader that ends where its bytes stop being a value or an object hands the bytes it
-            // took past that point back: they lead what follows, so the trailer reads them too,
-            // after the character before them.
+            // A reader that ends where its bytes stop being a value hands back the bytes it took
+            // past that point, so the trailer reads them too.
             if let Some((tail, before)) = self.reader.refused_tail() {
                 self.before = before.or(before_feed);
                 handed_back = format!("{tail}{rest}");
@@ -598,12 +461,6 @@ impl Value {
         at.is_some()
     }
 
-    /// Text after the arguments under a shape with no trailer, as it arrives: whitespace before
-    /// the first run of text is the template's and is dropped; a run is malformed with the
-    /// reader's reason, with the whitespace held since the last run in front of it, the model's
-    /// between two pieces of its text ([`release_between`]); the whitespace after a run is held,
-    /// the next run's when one follows and the template's spacing before the terminal otherwise,
-    /// which the close or the stream's end drops. The same wherever the chunks were cut.
     fn surplus(&mut self, text: &str, out: &mut Events) {
         let why = self.reader.surplus();
         for (run, space) in runs(text) {
@@ -626,9 +483,6 @@ impl Value {
         }
     }
 
-    /// The region closed: the bytes after the arguments and before the trailer are classified,
-    /// and the trailer is returned for the call's end; or, for an object that named the call and
-    /// ended it at its close, the trailer is the region's wrapping and nothing is returned.
     fn close(self, out: &mut Events) -> Option<String> {
         let Self {
             reader,
@@ -664,9 +518,8 @@ impl Value {
         Some(trailer.to_string())
     }
 
-    /// The stream was cut: what was held after the arguments is malformed, and the call's end is
-    /// the caller's to push, unless the arguments' object ended the call. Returns whether the
-    /// caller ends it.
+    /// Returns whether the caller pushes the call's end; it does not when the arguments' object
+    /// ended the call.
     fn finish(self, out: &mut Events) -> bool {
         let Self {
             reader,
@@ -690,10 +543,6 @@ impl Value {
     }
 }
 
-/// Bytes after a call's arguments that are no part of the call, classified whole: whitespace
-/// before the first run of text and after the last is the template's wrapping, dropped; each run
-/// of anything else is `Malformed` for `why`, with the whitespace between it and the run before it
-/// in front of it, which is the model's ([`release_between`]).
 fn wrapping(text: &str, why: MalformedReason, out: &mut Events) {
     let (mut carried, mut released) = (String::new(), false);
     for (run, space) in runs(text) {
@@ -734,7 +583,6 @@ mod tests {
         Atom::Lit(text.into())
     }
 
-    /// `<n=NAME>` on abstract tags: the header of the shapes here.
     fn named_header() -> Pattern {
         Pattern(
             [
@@ -752,8 +600,6 @@ mod tests {
         )
     }
 
-    /// A call named by `<n=NAME>` after its terminal, its arguments one JSON value, with
-    /// `trailer` before its closing terminal.
     fn named(trailer: Pattern) -> &'static CallShape {
         intern(CallShape {
             header: named_header(),
@@ -765,7 +611,6 @@ mod tests {
         })
     }
 
-    /// `</f>` and the whitespace after it: a trailer on abstract tags.
     fn closing_f() -> Pattern {
         Pattern(
             [
@@ -782,8 +627,6 @@ mod tests {
         )
     }
 
-    /// A call region between `<c>` and `</c>` beside a thought between `<t>` and `</t>`, the
-    /// calls given by `shape`.
     fn table(shape: &'static CallShape) -> Format {
         Format::new("shaped")
             .terminal("think_open", "<t>")
@@ -801,7 +644,6 @@ mod tests {
             .calls(CallSyntax::Shaped(shape))
     }
 
-    /// Events with adjacent text of one kind joined, so that chunkings compare by what they say.
     fn joined(events: Vec<Event<'static>>) -> Vec<Event<'static>> {
         let mut out: Vec<Event<'static>> = Vec::new();
         for event in events {
@@ -845,8 +687,6 @@ mod tests {
         out
     }
 
-    /// The events of `output` after `prompt`, the same whole, cut once at every place and a
-    /// character at a time, every byte accounted for.
     fn run_after(
         format: &Format,
         prompt: &str,
@@ -856,7 +696,6 @@ mod tests {
         run_declared(format, &Declared::default(), prompt, output, finish)
     }
 
-    /// [`run_after`] for a request whose tools are `declared`.
     fn run_declared(
         format: &Format,
         declared: &Declared,
@@ -868,7 +707,6 @@ mod tests {
         run_engine(engine, prompt, output, finish)
     }
 
-    /// [`run_declared`] over the engines `engine` makes, one a chunking.
     fn run_engine(
         engine: impl Fn() -> Engine,
         prompt: &str,
@@ -973,7 +811,6 @@ mod tests {
         }
     }
 
-    /// The end, of no bytes, of a call the output's end found open: by the stop or by a cut.
     fn left_open(ended: CallEnd) -> Event<'static> {
         Event::ToolCallEnd {
             index: 0,
@@ -1085,8 +922,6 @@ mod tests {
 
     #[test]
     fn a_call_whose_value_never_began_says_so_before_its_end() {
-        // The region's close right after the header: the call ends with the region's reason, and
-        // its arguments are no empty string handed over as whole.
         let format = table(named(Pattern::default()));
         assert_eq!(
             run(&format, "<c><n=f></c>"),
@@ -1101,8 +936,6 @@ mod tests {
                 finish(1),
             ]
         );
-        // The same with the whitespace the value allows before it, which is the region's wrapping
-        // when no value comes.
         assert_eq!(
             run(&format, "<c><n=f>\n</c>"),
             [
@@ -1221,8 +1054,6 @@ mod tests {
         );
     }
 
-    /// [`named`] with any characters but `!` before the name (`[^!]*?<n=NAME>`): the header reads
-    /// its own terminal written again as its bytes and starts again behind it, and a `!` fails it.
     fn skipping() -> &'static CallShape {
         intern(CallShape {
             header: Pattern(
@@ -1256,9 +1087,6 @@ mod tests {
 
     #[test]
     fn a_header_started_again_is_read_again_where_its_terminal_takes_no_call() {
-        // In each output the header of a `<c>` reads the next `<c>` and fails at `!`: it starts
-        // again behind that one, the next terminal taken, which takes no call here, so the `!`
-        // the new header read follows the terminal as text.
         let in_a_string = table(skipping());
         let engine = || {
             Engine::with_call_ids(Arc::new(in_a_string.clone()), Declared::default(), ids())
@@ -1269,8 +1097,6 @@ mod tests {
             [content("<c>\"<c>!\""), finish(0)],
             "inside a string of the JSON answer the terminal is the answer's text"
         );
-        // The call's row leaves the first state only: the text given back started the turn in
-        // the start row's state, which has no row for the terminal.
         let starts_in_thought = Format::new("shaped")
             .terminal("think_close", "</t>")
             .terminal("call_open", "<c>")
@@ -1298,8 +1124,6 @@ mod tests {
 
     #[test]
     fn the_end_of_the_stream_decides_a_header_that_started_again() {
-        // The end fails the header of the first `<c>`, which starts again behind the second: the
-        // end fails that header too, and every byte is the content it came in.
         let format = table(skipping());
         assert_eq!(run(&format, "<c>x<c>y"), [content("<c>x<c>y"), finish(0)]);
     }
@@ -1337,8 +1161,6 @@ mod tests {
                 finish(1),
             ]
         );
-        // Words between the arguments and the trailer keep the model's whitespace between them;
-        // the whitespace before the first and after the last is the template's.
         assert_eq!(
             run(&format, "<c><n=f>{\"a\": 1} x y </f>\n</c>Done."),
             [
@@ -1400,11 +1222,6 @@ mod tests {
         );
     }
 
-    /// A value the JSON reader refuses is over where it was refused: what follows is the
-    /// trailer's to read, so the closing terminal the trailer ends before closes the call, and the
-    /// text after it is content. Without this, the refused value took every byte to the stream's
-    /// stop and the close came back as the call's text (#3145's unresolved finding). The value
-    /// the trailer cut is no whole one, which a `Malformed` event of no bytes says before the end.
     #[test]
     fn a_refused_value_hands_what_follows_to_the_trailer() {
         let no_whole_value = || Event::Malformed {
@@ -1424,9 +1241,6 @@ mod tests {
                 finish(1),
             ]
         );
-        // A value refused at its first byte has no character of its own before the tail: the
-        // header's last character, or the whitespace before the value, stands before the trailer,
-        // which a `\b` at its start reads.
         let format = table(named(Pattern([Atom::Boundary, lit("END")].into())));
         assert_eq!(
             run(&format, "<c><n=f>END</c>Done."),
@@ -1456,10 +1270,6 @@ mod tests {
         );
     }
 
-    /// The same for an object that names the call: refused inside its arguments, or its outline
-    /// stopped short of its close (the brace left off, text where a member should be, a literal
-    /// in another member running into the trailer), the call ends there, the trailer and the
-    /// terminal are the region's wrapping, and the text after is content.
     #[test]
     fn a_refused_envelope_hands_what_follows_to_the_trailer() {
         let envelope = intern(CallShape {
@@ -1488,7 +1298,6 @@ mod tests {
             .position(|event| matches!(event, Event::Content(_)))
             .expect("the text after the call is content");
         assert!(ended < content_at, "{events:#?}");
-        // The arguments the trailer cut are no whole value: said once, before the end.
         let said: Vec<usize> = events
             .iter()
             .enumerate()
@@ -1550,9 +1359,6 @@ mod tests {
             ],
             "text where a member should be"
         );
-        // More in the region behind the refused member than the piece an object takes of one
-        // delta: the object hands back what it took past its stop, so the call reads the same
-        // however much that was.
         let long = " Done.".repeat(500);
         assert_eq!(
             run(
@@ -1607,8 +1413,6 @@ mod tests {
         }));
         let mut at_name = Declared::default();
         at_name.start_calls_at_name();
-        // Every cut starts the call at its name, and what stands between the name and the value
-        // leaves with the value's first fragment.
         assert_eq!(
             run_declared(
                 &format,
@@ -1785,8 +1589,6 @@ mod tests {
         }
     }
 
-    /// Parameters on abstract tags: `<k=KEY>` and the value, ended by `ends`, in a call named
-    /// `f` by the template, with `trailer` before its closing terminal.
     fn tagged(ends: Vec<End>, trailer: Pattern) -> &'static CallShape {
         intern(CallShape {
             header: Pattern::default(),
@@ -2229,9 +2031,6 @@ mod tests {
         );
     }
 
-    /// A reader stricter than the default: a `text` value stripped when its parser says, a value
-    /// or a JSON member the schema declares an integer written as the integer it spells (the
-    /// member held until whole), any other value a string, and the first of two values for a key.
     #[derive(Debug)]
     struct Strict;
 
@@ -2396,11 +2195,6 @@ mod tests {
         );
     }
 
-    /// A key is found among the keys written before it in one step once they are many: the
-    /// steps of the search are the walk of the few keys the list holds and one a later parameter.
-    /// A reader that keeps the first of two refuses a key written again wherever its first
-    /// stands: in the list, among the keys moved into the set, or past the list. A reader that
-    /// writes a key again is asked first, and its call searches no key.
     #[test]
     fn a_key_is_found_among_the_keys_written_before_it_in_one_step() {
         use crate::{
@@ -2410,8 +2204,6 @@ mod tests {
 
         let format =
             table(tagged(closed_by_tag(), Pattern::default())).reads_values_with(Arc::new(Strict));
-        // One call of `parameters` parameters and then `more`, through the engine in one piece:
-        // its arguments and what was refused.
         let read = |format: &Format, parameters: usize, more: &str| {
             let members: String = (0..parameters)
                 .map(|at| format!("<k=k{at}>1</k>"))
@@ -2525,9 +2317,6 @@ mod tests {
         );
     }
 
-    /// What a parameter leaves behind it stays within a piece: a call handed in one delta is
-    /// taken in pieces, so the bytes split off behind its parameters grow with the call. Its
-    /// arguments read as they do piece by piece.
     #[test]
     fn what_a_parameter_leaves_behind_it_stays_within_a_piece() {
         use crate::{
@@ -2536,7 +2325,6 @@ mod tests {
         };
 
         let format = table(tagged(closed_by_tag(), Pattern::default()));
-        // One call through the engine in the pieces given: its arguments.
         let read = |pieces: &[&str]| {
             arguments(&drive(
                 &mut Engine::new(format.clone(), tools()),
