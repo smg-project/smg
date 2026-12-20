@@ -1,6 +1,3 @@
-// OpenAI Responses API types
-// https://platform.openai.com/docs/api-reference/responses
-
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -31,10 +28,6 @@ use crate::{
     profile::is_openai_vendor_model,
     validated::Normalizable,
 };
-
-// ============================================================================
-// Responses API Tool Choice
-// ============================================================================
 
 /// Simple tool-choice option strings supported by the Responses API.
 ///
@@ -149,11 +142,8 @@ impl<'de> Deserialize<'de> for ResponsesFunctionToolChoice {
     where
         D: serde::Deserializer<'de>,
     {
-        // Accept either the spec-flat `{type, name}` or the legacy
-        // Chat-nested `{type, function: {name}}` shape. The helper lets
-        // both fields be absent so serde can bind whichever wire form
-        // the caller sent; we then pick one and fail loudly if neither
-        // provides a function name.
+        // Accepts either the spec-flat `{type, name}` or the legacy Chat-nested `{type, function:
+        // {name}}` shape, and fails if neither provides a function name.
         #[derive(Deserialize)]
         struct Helper {
             #[serde(rename = "type")]
@@ -336,8 +326,7 @@ impl ResponsesToolChoice {
                 mode: mode.clone(),
                 tools: tools.clone(),
             },
-            // The regular router downgrades custom tools to function tools
-            // (single `input` string parameter), so pinning the chat
+            // The regular router downgrades custom tools to function tools, so pinning the chat
             // tool_choice by name preserves the forcing semantics.
             Self::Custom { name, .. } => ChatToolChoice::Function {
                 tool_type: "function".to_string(),
@@ -352,10 +341,6 @@ impl ResponsesToolChoice {
         }
     }
 }
-
-// ============================================================================
-// Response Tools (MCP and others)
-// ============================================================================
 
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(tag = "type")]
@@ -880,9 +865,6 @@ pub enum CustomToolGrammarSyntax {
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(tag = "type")]
 #[serde(rename_all = "snake_case")]
-// Variant names intentionally mirror the spec's `input_*` tag set; the shared
-// prefix communicates the input-only restriction that justifies this enum's
-// existence (see type-level docs above).
 #[expect(
     clippy::enum_variant_names,
     reason = "variant names mirror spec `input_*` tags by design"
@@ -1217,9 +1199,6 @@ pub struct ShellExit {
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(tag = "type", deny_unknown_fields)]
 #[serde(rename_all = "snake_case")]
-// Variant names intentionally mirror the spec's `*_file` tag set; the shared
-// `File` postfix tracks the spec verbatim and keeps the type discriminator
-// symmetric with the JSON wire shape.
 #[expect(
     clippy::enum_variant_names,
     reason = "variant names mirror spec `create_file` / `delete_file` / `update_file` tags by design"
@@ -1563,10 +1542,6 @@ pub struct RequireApprovalFilter {
     pub read_only: Option<bool>,
 }
 
-// ============================================================================
-// Computer Tool
-// ============================================================================
-
 /// Computer-use preview tool payload.
 ///
 /// Spec (openai-responses-api-spec.md §tools): `ComputerUsePreview
@@ -1721,10 +1696,6 @@ pub enum ComputerCallOutputContent {
     },
 }
 
-// ============================================================================
-// Reasoning Parameters
-// ============================================================================
-
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct ResponseReasoningParam {
@@ -1832,10 +1803,6 @@ impl ReasoningSummary {
         }
     }
 }
-
-// ============================================================================
-// Input/Output Items
-// ============================================================================
 
 /// Content can be either a simple string or array of content parts (for SimpleInputMessage)
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
@@ -2500,12 +2467,9 @@ impl<'de> Deserialize<'de> for InputItem {
         let has = |name: &str| fields.get(name).is_some();
         let item_type = fields.get("type");
         let kind = item_type.and_then(Value::as_str);
-        // A message without a `type` carries a role and a content, or one
-        // of them and no `id`: an `{id, content}` or `{id, role}` stays the
-        // item reference the derived reader reads it as. A `message` with an
-        // `id` and a string `content` is the untagged shape too (the derived
-        // reader drops the `id`), read field by field so its refusal names
-        // the field and not the `content` the shape takes.
+        // A message without a `type` carries a role and a content, or one of them and no `id`; a
+        // `message` with an `id` and string `content` is read field by field so its refusal names
+        // the field.
         let by_field = if has("type") {
             kind == Some("message")
                 && (!has("id") || fields.get("content").is_some_and(Value::is_string))
@@ -3746,10 +3710,6 @@ pub enum ResponseOutputItem {
     },
 }
 
-// ============================================================================
-// Built-in Tool Call Types
-// ============================================================================
-
 /// Status for web search tool calls (`WebSearchCallStatus` in the spec).
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -4010,10 +3970,6 @@ impl From<&ResponseReasoningParam> for ReasoningInfo {
     }
 }
 
-// ============================================================================
-// Text Format (structured outputs)
-// ============================================================================
-
 /// Text configuration for structured output requests
 #[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct TextConfig {
@@ -4090,10 +4046,6 @@ pub enum IncludeField {
     #[serde(rename = "web_search_call.results")]
     WebSearchCallResults,
 }
-
-// ============================================================================
-// Usage Types (Responses API format)
-// ============================================================================
 
 /// OpenAI Responses API usage format (different from standard UsageInfo).
 ///
@@ -4223,10 +4175,6 @@ impl ResponsesUsage {
     }
 }
 
-// ============================================================================
-// Helper Functions for Defaults
-// ============================================================================
-
 fn default_top_k() -> i32 {
     -1
 }
@@ -4242,10 +4190,6 @@ fn default_repetition_penalty() -> f32 {
 fn default_temperature() -> Option<f32> {
     Some(1.0)
 }
-
-// ============================================================================
-// Request/Response Types
-// ============================================================================
 
 /// The body of `POST /v1/responses`.
 ///
@@ -4966,7 +4910,6 @@ impl Normalizable for ResponsesRequest {
     fn normalize(&mut self) {
         let has_declared_tools = all_declared_tools(self).next().is_some();
 
-        // 1. Apply tool_choice defaults (preserve any caller-supplied value)
         if self.tool_choice.is_none() {
             if has_declared_tools {
                 self.tool_choice = Some(ResponsesToolChoice::Options(ToolChoiceOptions::Auto));
@@ -4980,12 +4923,10 @@ impl Normalizable for ResponsesRequest {
             }
         }
 
-        // 2. Apply default for parallel_tool_calls if tools are present
         if self.parallel_tool_calls.is_none() && (self.tools.is_some() || has_declared_tools) {
             self.parallel_tool_calls = Some(true);
         }
 
-        // 3. Ensure store defaults to true if not specified
         if self.store.is_none() {
             self.store = Some(true);
         }
@@ -5107,7 +5048,6 @@ pub fn validate_conversation_id(conv: &ConversationRef) -> Result<(), Validation
         ));
     }
 
-    // Check if the conversation ID contains only valid characters
     let is_valid = conv_id
         .chars()
         .all(|c| c.is_alphanumeric() || c == '_' || c == '-');
@@ -5257,10 +5197,8 @@ fn validate_tool_choice_with_tools(request: &ResponsesRequest) -> Result<(), Val
         return Ok(());
     };
 
-    // `none` and `auto` name no tool, so they stand without tools (with nothing
-    // to call, `auto` answers in text as an omitted `tool_choice` does); Codex
-    // sends `tools: []` with `tool_choice: "auto"` when it compacts a
-    // conversation.
+    // `none` and `auto` name no tool, so they stand without tools; Codex sends `tools: []` with
+    // `tool_choice: "auto"` when it compacts a conversation.
     if matches!(
         tool_choice,
         ResponsesToolChoice::Options(ToolChoiceOptions::None | ToolChoiceOptions::Auto)
@@ -5281,12 +5219,8 @@ fn validate_tool_choice_with_tools(request: &ResponsesRequest) -> Result<(), Val
             .map(|(tool, inline)| (tool.as_ref(), *inline))
     };
 
-    // Validate tool references exist
     match tool_choice {
         ResponsesToolChoice::Function(choice) => {
-            // Accessor goes through `function_name()` so we stay agnostic to
-            // the underlying wire shape (flat vs. legacy nested) — both are
-            // normalized at deserialize time.
             if let Some(name) = tool_choice.function_name() {
                 let found = tools().any(|(tool, from_inline)| {
                     match (tool, choice.namespace.as_deref()) {
@@ -5321,7 +5255,6 @@ fn validate_tool_choice_with_tools(request: &ResponsesRequest) -> Result<(), Val
             tools: allowed_tools,
             ..
         } => {
-            // Validate mode is "auto" or "required"
             if mode != "auto" && mode != "required" {
                 return Err(invalid(
                     "tool_choice_invalid_mode",
@@ -5331,12 +5264,6 @@ fn validate_tool_choice_with_tools(request: &ResponsesRequest) -> Result<(), Val
                 ));
             }
 
-            // Validate that all function tool references exist. A short list
-            // searches the declarations for each reference; a longer one
-            // reads each declared name once for all its references, so its
-            // work grows with the references plus the declarations.
-            // Note: MCP and hosted tools don't need existence validation here
-            // as they are resolved dynamically at runtime
             let undeclared = if allowed_tools.len() > SEARCHED_ALLOWED_REFERENCES {
                 first_undeclared_function(allowed_tools, bare_function_names(tools()))
             } else {
@@ -5371,9 +5298,7 @@ fn validate_tool_choice_with_tools(request: &ResponsesRequest) -> Result<(), Val
                 ));
             }
         }
-        // Remaining variants have no cross-field existence constraints —
-        // hosted built-ins, MCP server selection, custom tool names, and
-        // `apply_patch` / `shell` are resolved at routing time.
+        // Hosted, MCP, custom, `apply_patch` and `shell` choices are resolved at routing time.
         ResponsesToolChoice::Options(_)
         | ResponsesToolChoice::Types { .. }
         | ResponsesToolChoice::Mcp { .. }
@@ -5387,14 +5312,11 @@ fn validate_tool_choice_with_tools(request: &ResponsesRequest) -> Result<(), Val
 
 /// Schema-level validation for cross-field dependencies
 fn validate_responses_cross_parameters(request: &ResponsesRequest) -> Result<(), ValidationError> {
-    // 1. Validate tool_choice requires tools (enhanced)
     validate_tool_choice_with_tools(request)?;
 
-    // 2. `top_logprobs` without `include: ["message.output_text.logprobs"]` is
-    //    accepted as the public API accepts it: the logprobs are simply not
-    //    attached to the output text.
+    // `top_logprobs` without `include: ["message.output_text.logprobs"]` is accepted as the public
+    // API accepts it; the logprobs are simply not attached.
 
-    // 3. Validate conversation and previous_response_id are mutually exclusive
     if request.conversation.is_some() && request.previous_response_id.is_some() {
         return Err(invalid(
             "mutually_exclusive_parameters",
@@ -5402,20 +5324,14 @@ fn validate_responses_cross_parameters(request: &ResponsesRequest) -> Result<(),
         ));
     }
 
-    // 4. The public OpenAI API's rules on request content beyond the schema
-    //    hold for OpenAI's own models only; a self-hosted model passes these
-    //    shapes through to the engine, whose grammar compiler decides what it
-    //    can constrain (see `profile::is_openai_vendor_model`).
+    // The public API's content rules hold for OpenAI's own models only; a self-hosted model passes
+    // these shapes to the engine, whose grammar compiler decides.
     if is_openai_vendor_model(&request.model) {
         validate_openai_structured_output_rules(request)?;
     }
 
-    // 5. `background: true` with `store: false` is a valid pair, as in the
-    //    public API: the gateway keeps such a response for its polling
-    //    window, then retains nothing of it.
-
-    // Tool-result-only continuations are valid; validate_response_input checks
-    // individual items without requiring a message already held in history.
+    // `background: true` with `store: false` is valid, as in the public API: the response is kept
+    // for its polling window, then nothing is retained.
 
     Ok(())
 }
@@ -5606,10 +5522,6 @@ pub fn validate_input_message_role(role: &str) -> Result<(), ValidationError> {
     ))
 }
 
-// ============================================================================
-// Field-Level Validation Functions
-// ============================================================================
-
 /// Validates response input is not empty and has valid content
 fn validate_response_input(input: &ResponseInput) -> Result<(), ValidationError> {
     match input {
@@ -5622,7 +5534,6 @@ fn validate_response_input(input: &ResponseInput) -> Result<(), ValidationError>
             if items.is_empty() {
                 return Err(invalid("input_items_empty", "Input items cannot be empty"));
             }
-            // Validate each item has valid content
             for (item_idx, item) in items.iter().enumerate() {
                 validate_input_item(item, item_idx)?;
             }
@@ -5689,10 +5600,8 @@ fn validate_input_item(
         ResponseInputOutputItem::Compaction { .. } => {}
         ResponseInputOutputItem::ComputerCall { .. } => {}
         ResponseInputOutputItem::ComputerCallOutput { .. } => {}
-        // CustomToolCall is model-generated and echoed back on multi-turn
-        // replay; matches the FunctionToolCall arm above with no content
-        // validation so a parameterless custom tool with empty input can
-        // round-trip cleanly.
+        // No content validation, so a parameterless custom tool with empty input can round-trip on
+        // replay.
         ResponseInputOutputItem::CustomToolCall { .. } => {}
         ResponseInputOutputItem::CustomToolCallOutput { output, .. } => match output {
             CustomToolCallOutputContent::Text(s) if s.is_empty() => {
@@ -5709,41 +5618,20 @@ fn validate_input_item(
             }
             _ => {}
         },
-        // ShellCall is model-generated and echoed back on multi-turn replay;
-        // mirrors FunctionToolCall above with no content validation so a
-        // parameterless shell call can round-trip cleanly.
         ResponseInputOutputItem::ShellCall { .. } => {}
         ResponseInputOutputItem::ShellCallOutput { .. } => {
-            // The router returns 501 for shell calls, so SMG never synthesises
-            // a ShellCallOutput itself. Skip content validation here so
-            // round-tripping a previously-recorded response (even with an
-            // empty chunk list) stays lossless — the cross-turn replay
-            // contract is the motivating use case for keeping this arm
-            // content-agnostic.
+            // SMG never synthesises a ShellCallOutput (shell calls get 501); content is not
+            // validated so a recorded response, even with an empty chunk list, replays.
         }
-        // A bare reference to a prior item; no content to validate.
         ResponseInputOutputItem::ItemReference { .. } => {}
-        // ApplyPatchCall is model-generated and echoed back on multi-turn
-        // replay; matches the FunctionToolCall / CustomToolCall arms with no
-        // diff/path validation — the operation payload is structurally
-        // enforced by the `ApplyPatchOperation` enum, and accepting empty
-        // diffs for `create_file` / `update_file` preserves round-trip
-        // fidelity with items emitted by upstream providers.
+        // Empty diffs for `create_file` / `update_file` are accepted to round-trip items emitted by
+        // upstream providers.
         ResponseInputOutputItem::ApplyPatchCall { .. } => {}
-        // ApplyPatchCallOutput.output is optional log text per spec
-        // (openai-responses-api-spec.md §ApplyPatchCallOutput L251); an
-        // absent or empty log is spec-legal (a clean `completed` with no
-        // output, or a `failed` where the executor had nothing to log) so
-        // no emptiness check applies here.
         ResponseInputOutputItem::ApplyPatchCallOutput { .. } => {}
-        // Validation mirrors `ComputerCall` / `ImageGenerationCall` above
-        // (no payload-level content checks).
         ResponseInputOutputItem::LocalShellCall { .. } => {}
         ResponseInputOutputItem::LocalShellCallOutput { .. } => {}
-        // MCP call/list-tools input items replayed for stateless multi-turn.
-        // Matches `McpApprovalRequest` above with no content validation so an
-        // abridged or in-flight call (output / error absent) can round-trip
-        // cleanly.
+        // No content validation, so an abridged or in-flight call (output / error absent) can
+        // round-trip.
         ResponseInputOutputItem::McpCall { .. } => {}
         ResponseInputOutputItem::McpListTools { .. } => {}
         ResponseInputOutputItem::ToolSearchCall { .. }
@@ -5846,15 +5734,10 @@ pub fn validate_response_tools_at(
     tools: &[ResponseTool],
     prefix: &str,
 ) -> Result<(), ValidationError> {
-    // MCP server_label must be present and unique (case-insensitive).
     let mut seen_mcp_labels: HashSet<String> = HashSet::new();
 
     for (idx, tool) in tools.iter().enumerate() {
         match tool {
-            // A function has a name, and its parameters are a JSON Schema
-            // object (the strict-mode pin on additionalProperties is a
-            // public-API rule applied under the OpenAI vendor profile in the
-            // cross-parameter validation).
             ResponseTool::Function(function_tool) => {
                 let function = &function_tool.function;
                 if function.name.is_empty() {
@@ -5864,17 +5747,11 @@ pub fn validate_response_tools_at(
                 validate_function_parameters(function, at)?;
                 validate_function_tool_keys(function, at)?;
             }
-            // A custom tool has a name: the model is given a function of that
-            // name for it.
             ResponseTool::Custom(custom) => {
                 if custom.name.is_empty() {
                     return Err(empty_tool_name(&format!("{prefix}[{idx}].name")));
                 }
             }
-            // A namespace has a name, and so has each of its members: the
-            // model addresses a member as `namespace.member`. A function
-            // member is handed to the model as a function of its own, so its
-            // parameters are held to a top-level function's rule.
             ResponseTool::Namespace(namespace) => {
                 if namespace.name.is_empty() {
                     return Err(empty_tool_name(&format!("{prefix}[{idx}].name")));
@@ -5915,8 +5792,6 @@ pub fn validate_response_tools_at(
                 ));
             }
 
-            // OpenAI spec-compatible validation: require a non-empty label that starts with a
-            // letter and contains only letters, digits, '-' and '_'.
             let valid = raw_label.starts_with(|c: char| c.is_ascii_alphabetic())
                 && raw_label
                     .chars()
@@ -5940,9 +5815,6 @@ pub fn validate_response_tools_at(
                 ));
             }
 
-            // One of `server_url` or `connector_id` is required, and the two
-            // are mutually exclusive. Reject payloads that set both so
-            // downstream target resolution is unambiguous.
             if mcp.server_url.is_some() && mcp.connector_id.is_some() {
                 return Err(invalid(
                     "mcp_tool_conflicting_targets",
@@ -6831,11 +6703,6 @@ mod tests {
     /// lacks, shows here, where the compiler cannot see it.
     #[test]
     fn the_tagged_mirror_reads_every_variant_as_the_public_reader_does() {
-        // The kinds the public schema lists: every object shape whose `type`
-        // is pinned to one word, under the variants and not under the
-        // definitions (the named types the fields refer to, tagged in their
-        // own right); the two untagged shapes left out, whatever the
-        // generator makes of them.
         fn pinned_kinds(schema: &Value, kinds: &mut std::collections::BTreeSet<String>) {
             match schema {
                 Value::Object(fields) => {
@@ -7803,13 +7670,11 @@ mod tests {
             ))
         };
 
-        // 40 declared names, in the order of the declarations and against it.
         let declared = members[..40].to_vec();
         assert_eq!(refusal(&declared), None);
         let reversed: Vec<String> = declared.iter().rev().cloned().collect();
         assert_eq!(refusal(&reversed), None);
 
-        // One name nothing declares is among the last references.
         for at in [0, 20, 39] {
             let mut asked = declared.clone();
             asked[at] = "undeclared".to_owned();
@@ -7820,15 +7685,11 @@ mod tests {
             );
         }
 
-        // Two names nothing declares: the list is refused for the one it
-        // names first.
         let mut asked = declared.clone();
         asked[3] = "first_missing".to_owned();
         asked[39] = "later_missing".to_owned();
         assert_eq!(refusal(&asked), not_found("first_missing"));
 
-        // 20 names nothing declares: the declared names run out while more
-        // than 16 references are looked for.
         let mut asked = declared.clone();
         for (at, name) in asked.iter_mut().enumerate() {
             if at % 2 == 1 {
@@ -7876,8 +7737,6 @@ mod tests {
         let names = |names: &[&str]| -> Vec<String> {
             names.iter().map(|name| (*name).to_owned()).collect()
         };
-        // The inline `functions` namespace holds a function member and a
-        // custom member.
         let mut inline_functions = namespace_tool("functions", &names(&["inline_member"]));
         inline_functions["tools"]
             .as_array_mut()
@@ -7918,9 +7777,6 @@ mod tests {
                 "a list of {length} declared names"
             );
 
-            // A member of a top-level namespace, a member of another inline
-            // namespace, a custom member of the inline `functions` namespace
-            // and a name nothing declares.
             for missing in ["top_member", "elsewhere", "inline_custom", "undeclared"] {
                 for at in [0, length - 1] {
                     let mut asked = declared.clone();

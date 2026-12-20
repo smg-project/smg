@@ -1,13 +1,3 @@
-//! Worker management integration tests
-//!
-//! Tests for dynamic worker add/remove operations via management API.
-//! The actual worker management API uses:
-//! - POST /workers - create a worker
-//! - GET /workers - list workers
-//! - PUT /workers/{worker_id} - replace a worker
-//! - PATCH /workers/{worker_id} - update a worker
-//! - DELETE /workers/{worker_id} - remove a worker
-
 use axum::{
     body::Body,
     extract::Request,
@@ -80,7 +70,6 @@ mod dp_removal_tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::ACCEPTED);
 
-        // 202 only acknowledges submission. Wait for actual registry removal.
         tokio::time::timeout(Duration::from_secs(10), async {
             while context.worker_registry.get(&id).is_some() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -130,7 +119,6 @@ mod dp_removal_tests {
         }
     }
 
-    /// Snapshot `(worker id, revision)` for each worker, as discovery does.
     fn guards(context: &AppContext, workers: &[&Arc<dyn Worker>]) -> HashMap<String, Option<u64>> {
         workers
             .iter()
@@ -165,12 +153,6 @@ mod dp_removal_tests {
             .await
     }
 
-    /// A DP group collapses to one removal job but holds independent
-    /// revisions per rank. Guarding it with a single revision retained only
-    /// the ranks that happened to share that value and silently left the
-    /// others registered against a Pod that was already gone. Per-rank
-    /// guards drain the ranks still at their observed revision and skip only
-    /// the one that moved.
     #[tokio::test]
     async fn dp_group_removal_skips_only_the_rank_whose_revision_moved() {
         let context = create_test_context(RouterConfig {
@@ -182,9 +164,6 @@ mod dp_removal_tests {
         let rank0 = register(&context, &base, WorkerType::Decode, Some(0));
         let rank1 = register(&context, &base, WorkerType::Decode, Some(1));
 
-        // Both ranks sit at the same revision, which is exactly the case a
-        // scalar guard could not distinguish. Claim rank1 moved on since the
-        // snapshot; rank0 is still current.
         let mut expected = guards(&context, &[&rank0]);
         let rank1_id = context
             .worker_registry
@@ -206,8 +185,6 @@ mod dp_removal_tests {
         );
     }
 
-    /// A rank registered after the snapshot has no guard entry at all, so it
-    /// is a different incarnation and must be left for the next pass.
     #[tokio::test]
     async fn dp_group_removal_leaves_ranks_absent_from_the_snapshot() {
         let context = create_test_context(RouterConfig {
@@ -219,7 +196,6 @@ mod dp_removal_tests {
         let rank0 = register(&context, &base, WorkerType::Decode, Some(0));
         let rank1 = register(&context, &base, WorkerType::Decode, Some(1));
 
-        // Snapshot rank0 only, as if rank1 appeared afterwards.
         run_removal(&context, "worker:30000", Some(guards(&context, &[&rank0])))
             .await
             .unwrap();
@@ -231,10 +207,6 @@ mod dp_removal_tests {
         );
     }
 
-    /// A worker registered behind a path prefix must still be removable.
-    /// Rejecting those addresses in the lookup made `DELETE` fail as "not
-    /// found", and made a guarded removal report success while removing
-    /// nothing.
     #[tokio::test]
     async fn path_prefixed_workers_are_removable() {
         let context = create_test_context(RouterConfig {
@@ -292,7 +264,6 @@ mod dp_removal_tests {
                 None,
             );
 
-            // A mismatched revision must preserve every current registration.
             let stale: HashMap<String, Option<u64>> = guards(&context, &[&plain, &rank0, &rank1])
                 .into_iter()
                 .map(|(id, revision)| (id, revision.map(|revision| revision + 1)))
@@ -312,7 +283,6 @@ mod dp_removal_tests {
             assert!(context.worker_registry.get_by_url(other.url()).is_some());
             assert_eq!(context.worker_registry.len(), 1);
 
-            // Discovery removal is idempotent; an explicit missing target errors.
             run_removal(&context, "worker:30000", Some(HashMap::new()))
                 .await
                 .unwrap();
@@ -325,7 +295,6 @@ mod dp_removal_tests {
 mod worker_management_tests {
     use super::*;
 
-    /// Test listing workers via API
     #[tokio::test]
     async fn test_list_workers() {
         let config = TestRouterConfig::round_robin(3900);
@@ -341,7 +310,6 @@ mod worker_management_tests {
 
         let app = ctx.create_app();
 
-        // List workers via GET /workers
         let req = Request::builder()
             .method("GET")
             .uri("/workers")
@@ -358,7 +326,6 @@ mod worker_management_tests {
         ctx.shutdown().await;
     }
 
-    /// Test that routing continues to work with multiple workers
     #[tokio::test]
     async fn test_routing_with_multiple_workers() {
         let config = TestRouterConfig::round_robin(3901);
@@ -375,7 +342,6 @@ mod worker_management_tests {
         let app = ctx.create_app();
         let mut success_count = 0;
 
-        // Verify routing distributes across workers
         for i in 0..20 {
             let payload = json!({
                 "text": format!("Test request {}", i),
@@ -403,7 +369,6 @@ mod worker_management_tests {
         ctx.shutdown().await;
     }
 
-    /// Test that requests continue to work during worker operations
     #[tokio::test]
     async fn test_requests_during_worker_changes() {
         let config = TestRouterConfig::round_robin(3902);
@@ -413,7 +378,6 @@ mod worker_management_tests {
 
         let app = ctx.create_app();
 
-        // Send requests and verify they succeed
         let mut success_count = 0;
         for i in 0..10 {
             let payload = json!({
@@ -442,12 +406,6 @@ mod worker_management_tests {
         ctx.shutdown().await;
     }
 
-    /// PUT /workers/{id} must actually apply the new spec.
-    ///
-    /// The handler returns 202 and runs the registration workflow in the
-    /// background. Before the registration mode existed, that workflow always
-    /// rejected an already-registered URL, so the replace failed after the
-    /// caller had already seen 202.
     #[tokio::test]
     async fn test_replace_worker_applies_new_spec() {
         let config = TestRouterConfig::round_robin(3903);
@@ -487,7 +445,6 @@ mod worker_management_tests {
         let old_priority = worker["priority"].as_u64().unwrap();
         let new_priority = old_priority + 7;
 
-        // Same URL (required by the handler), different priority.
         let body = json!({ "url": url, "priority": new_priority });
         let req = Request::builder()
             .method("PUT")
@@ -502,7 +459,6 @@ mod worker_management_tests {
             "PUT /workers/{{id}} should be accepted"
         );
 
-        // The workflow runs in the background, so poll for the new value.
         let mut applied = false;
         for _ in 0..40 {
             tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
@@ -539,11 +495,6 @@ mod discovery_ownership_tests {
     use super::*;
     use crate::common::{create_test_context, test_app::create_test_app_with_context};
 
-    /// Through the HTTP API a worker can neither be handed to discovery nor
-    /// edited behind its provider's back: a label under the reserved prefix
-    /// is a 400 on POST, PUT and PATCH; a PUT, or a PATCH of labels, of a
-    /// discovered worker is a 409 naming its provider; a PATCH of what no
-    /// provider publishes is applied, and a DELETE is taken and removes it.
     #[tokio::test]
     async fn the_worker_api_stays_out_of_discovery_ownership() {
         let context = create_test_context(RouterConfig {
@@ -665,8 +616,6 @@ mod discovery_ownership_tests {
     }
 }
 
-/// One request to the worker API: the status and the JSON answer (`Null`
-/// for an empty body).
 #[expect(
     clippy::unwrap_used,
     reason = "test helper: the request is well-formed"
@@ -696,7 +645,6 @@ async fn send(
     )
 }
 
-/// The JSON a GET of `uri` answers on the production route table.
 #[expect(clippy::unwrap_used, reason = "test helper: the answer is JSON")]
 async fn json_of(app: &axum::Router, uri: &str) -> serde_json::Value {
     let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
@@ -708,9 +656,6 @@ async fn json_of(app: &axum::Router, uri: &str) -> serde_json::Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
-/// `GET /workers?format=manifest` answers the registered fleet in the file
-/// provider's manifest shape; the default answer keeps its records, and
-/// `?origin=` tells the locally registered workers from the discovered ones.
 #[tokio::test]
 async fn the_manifest_format_exports_the_registered_fleet() {
     let config = TestRouterConfig::round_robin(3916);
@@ -766,8 +711,6 @@ mod pending_registration_tests {
         test_app::create_test_app_with_context,
     };
 
-    /// `GET /workers/{id}` until `settled` holds of its answer or `wait` runs
-    /// out: the last answer.
     async fn get_until(
         app: &axum::Router,
         id: &str,
@@ -784,9 +727,6 @@ mod pending_registration_tests {
         }
     }
 
-    /// A registration whose engine is unreachable polls it for the startup
-    /// timeout; a DELETE in that time ends the poll: the id reads gone, the
-    /// registration's task is over and the URL takes a new registration.
     #[tokio::test]
     async fn deleting_a_registration_still_polling_its_engine_ends_the_poll_and_frees_the_url() {
         let context = create_test_context(RouterConfig {
@@ -815,8 +755,6 @@ mod pending_registration_tests {
             .expect("the 202 names the id")
             .to_string();
 
-        // The registration is in its poll: its workflow runs and the worker
-        // reads pending.
         for _ in 0..250 {
             if engine.active_workflow_count() > 0 {
                 break;
@@ -827,10 +765,6 @@ mod pending_registration_tests {
         let (status, body) = send(&app, "GET", &format!("/workers/{id}"), None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["status"], json!("pending"), "{body}");
-        // The registration is polled or ended, not edited: a PATCH of its id
-        // is told to poll it and queues no update job (one would have taken
-        // the registration's entry in the job queue, and a second POST the
-        // same id).
         let (status, body) = send(
             &app,
             "PATCH",
@@ -844,7 +778,6 @@ mod pending_registration_tests {
             body["error"].as_str().unwrap_or_default().contains(&id),
             "the PATCH is told which id to poll: {body}"
         );
-        // The URL is held by the poll: a second registration is told to poll it.
         let (status, body) = send(&app, "POST", "/workers", Some(json!({"url": url}))).await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body["code"], json!("WORKER_CREATE_IN_PROGRESS"), "{body}");
@@ -856,10 +789,8 @@ mod pending_registration_tests {
         let (status, body) = send(&app, "DELETE", &format!("/workers/{id}"), None).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
 
-        // A client's retry of the DELETE before the cancelled job has ended
-        // is 202 as well (404 once it has) and queues no removal, so a POST
-        // in that window is still told to poll the registration, and never
-        // lands under the cancelled id.
+        // A retried DELETE before the cancelled job has ended is 202 (404 once it has) and queues
+        // no removal.
         let (status, body) = send(&app, "DELETE", &format!("/workers/{id}"), None).await;
         assert!(
             status == StatusCode::ACCEPTED || status == StatusCode::NOT_FOUND,
@@ -867,8 +798,6 @@ mod pending_registration_tests {
         );
         let (status, body) = send(&app, "POST", "/workers", Some(json!({"url": url}))).await;
         if status == StatusCode::ACCEPTED {
-            // The cancelled job had ended: a new registration under a new id,
-            // ended here as the first one is below.
             let third = body["worker_id"].as_str().unwrap_or_default().to_string();
             assert_ne!(third, id, "the POST landed under the cancelled id: {body}");
             let (status, body) = send(&app, "DELETE", &format!("/workers/{third}"), None).await;
@@ -883,7 +812,6 @@ mod pending_registration_tests {
             assert_eq!(body["code"], json!("WORKER_CREATE_IN_PROGRESS"), "{body}");
         }
 
-        // The poll ends: the id reads gone and no registration task is left.
         let (status, body) = get_until(&app, &id, Duration::from_secs(10), |status, _| {
             status == StatusCode::NOT_FOUND
         })
@@ -905,8 +833,6 @@ mod pending_registration_tests {
             "the deleted registration's task is over"
         );
 
-        // The URL takes a new registration under a new id, which a DELETE ends
-        // the same way.
         let (status, body) = send(&app, "POST", "/workers", Some(json!({"url": url}))).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         let second = body["worker_id"]
@@ -929,9 +855,6 @@ mod pending_registration_tests {
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     }
 
-    /// A DELETE straight after the 202, before the registration's job has
-    /// started its workflow, ends the registration as well: the id reads
-    /// gone, no task is left and the URL takes a new registration.
     #[tokio::test]
     async fn deleting_a_registration_before_its_job_starts_ends_it_too() {
         let context = create_test_context(RouterConfig {
@@ -948,8 +871,6 @@ mod pending_registration_tests {
             .get()
             .expect("the harness starts the engines")
             .worker_registration;
-        // The engine's address, refused for the whole case: no other test of
-        // the binary can be handed the port and answer in its place.
         let closed = RefusedAddress::reserve();
         let url = closed.http_url();
 
@@ -999,10 +920,6 @@ mod pending_registration_tests {
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     }
 
-    /// A registration whose engine comes up during the poll: a DELETE in the
-    /// poll wins, and the engine never registers under the deleted id.
-    /// Without the change the removal was lost on "not found", and the next
-    /// attempt registered the engine, which then served.
     #[tokio::test]
     async fn deleting_a_registration_in_its_poll_wins_over_the_engine_coming_up() {
         let context = create_test_context(RouterConfig {
@@ -1019,9 +936,7 @@ mod pending_registration_tests {
             .get()
             .expect("the harness starts the engines")
             .worker_registration;
-        // The engine's address, refused until the engine comes up on it: the
-        // port is held from here on, so no other test of the binary can be
-        // handed it.
+        // The port is held from here on, so no other test in the binary can be handed it.
         let closed = RefusedAddress::reserve();
         let port = closed.port();
         let url = closed.http_url();
@@ -1033,8 +948,6 @@ mod pending_registration_tests {
             .expect("the 202 names the id")
             .to_string();
 
-        // The first probe failed on the closed port: the step waits out its
-        // interval before the next attempt.
         let probe = StepId::new("detect_connection_mode");
         let mut retrying = false;
         for _ in 0..250 {
@@ -1057,8 +970,6 @@ mod pending_registration_tests {
         }
         assert!(retrying, "the registration's probe waits out its interval");
 
-        // The engine comes up on that port, on the held socket itself, in
-        // time for the next attempt.
         let mut mock = MockWorker::new(MockWorkerConfig {
             port,
             worker_type: WorkerType::Regular,
@@ -1123,10 +1034,6 @@ mod under_a_controller_tests {
 
     const FOLLOWED: &str = "http://followed:30000";
 
-    /// A gateway under the controller at `address`, with the admin key
-    /// `api_key` or with none: its routes and its context. The context is
-    /// the start's own, with the start's job queue and workflow engines
-    /// laid behind it, so a worker write that reaches its handler is taken.
     async fn under_a_controller(
         address: &RefusedAddress,
         api_key: Option<&str>,
@@ -1150,18 +1057,10 @@ mod under_a_controller_tests {
         (app, context)
     }
 
-    /// A gateway under a controller (`--grand-central-address`) refuses
-    /// every worker write on its admin routes: the controller owns the
-    /// worker list. POST, PUT, PATCH and DELETE answer 409
-    /// `WORKER_CONTROLLER_OWNED` in the routes' error body, ahead of the
-    /// request's body, and the list stays as it was. The reads answer as on
-    /// any gateway. The refusal stands behind the routes' authentication.
     #[tokio::test]
     async fn a_gateway_under_a_controller_refuses_worker_writes() {
-        // Nothing listens at the address: the follower dials and waits.
         let unserved = RefusedAddress::reserve();
         let (app, context) = under_a_controller(&unserved, None).await;
-        // A worker of the list, as the follower lays one.
         let followed = BasicWorkerBuilder::new(FOLLOWED)
             .worker_type(WorkerType::Regular)
             .health_config(HealthCheckConfig {
@@ -1212,15 +1111,8 @@ mod under_a_controller_tests {
         assert_eq!(status, StatusCode::UNAUTHORIZED, "no key: {answer}");
     }
 
-    /// A gateway under a controller (`--grand-central-address`) polls no
-    /// worker's load, and its two loads routes say so: `GET /loads` and its
-    /// alias `GET /get_loads` answer 409 `LOADS_CONTROLLER_OWNED` in the
-    /// worker routes' error body, with a query or with none. The public
-    /// route answers a caller that shows no key. The alias is an admin
-    /// route: its refusal stands behind the routes' authentication.
     #[tokio::test]
     async fn a_gateway_under_a_controller_refuses_a_read_of_the_loads() {
-        // Nothing listens at the address: the follower dials and waits.
         let unserved = RefusedAddress::reserve();
         let refusal = json!({
             "error": "This gateway is under a Grand Central controller \
@@ -1263,10 +1155,6 @@ mod under_a_controller_tests {
         assert_eq!(answer, refusal, "the alias, keyed");
     }
 
-    /// The refusal is the follower's alone. A classic gateway, and one with
-    /// Grand Central in its own process (`--grand-central on` and no
-    /// controller's address), answer both loads routes with their usual
-    /// object, as before: here with no worker polled, so with no load in it.
     #[tokio::test]
     async fn a_gateway_under_no_controller_answers_the_loads_as_before() {
         for grand_central in [false, true] {

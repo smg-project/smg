@@ -1,7 +1,3 @@
-//! A controller can issue a ticket only if the session accepts tickets and the frame says its
-//! host holds requests. Otherwise admission ignores any stated ticket and sheds would-be waiters
-//! as at the cap. Requests that fit can still be placed.
-
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use super::*;
@@ -18,6 +14,7 @@ use crate::{
     store::LeaseRefused,
 };
 
+mod earlier;
 mod left;
 mod pair;
 mod put_out;
@@ -29,7 +26,6 @@ fn holding() -> (Arc<MemoryStore>, Arc<Objects<Members>>) {
     held_under("round_robin")
 }
 
-/// The first binding's admission can hold negative priorities. One send per worker fills the limit.
 fn held_under(name: &str) -> (Arc<MemoryStore>, Arc<Objects<Members>>) {
     bed_of(holding_under(name, 1))
 }
@@ -62,7 +58,6 @@ fn asked(
     answered(bed, frame_of(id, ticket), gateway, older)
 }
 
-/// `older` models a session that cannot take tickets.
 fn answered(
     (store, objects): &(Arc<MemoryStore>, Arc<Objects<Members>>),
     frame: proto::DecideRequest,
@@ -144,7 +139,6 @@ fn a_frame_that_states_no_hold_is_shed_where_it_would_be_held() {
     assert_eq!(next, ticket + 1, "no ticket was filed for either");
 }
 
-/// Only the ring uses the named worker here, and it falls back when all workers are overloaded.
 #[test]
 fn a_frame_that_names_its_worker_takes_its_ticket_at_its_gateways_word() {
     let roads = [
@@ -174,7 +168,6 @@ fn a_frame_that_names_its_worker_takes_its_ticket_at_its_gateways_word() {
     }
 }
 
-/// A stale release cannot cancel the new ticket issued on retry.
 #[test]
 fn a_released_ticket_leaves_the_file_at_its_own_gateways_word() {
     let bed = holding();
@@ -202,6 +195,48 @@ fn a_released_ticket_leaves_the_file_at_its_own_gateways_word() {
     release(GATEWAY, u64::MAX);
     let kept = asked(&bed, (3, GATEWAY), Some(anew), false);
     assert_eq!(ticket_of(&kept), anew, "nothing more was given up");
+}
+
+fn read_row(store: &MemoryStore, row: &str) -> String {
+    let mut page = String::new();
+    store.with_snapshot(|world| world.applied().render_series(&mut page));
+    let reads = |line: &str| Some(line.strip_prefix(row)?.strip_prefix(' ')?.to_owned());
+    let found = page.lines().find_map(reads);
+    found.unwrap_or_else(|| panic!("no row {row}: {page}"))
+}
+
+fn ended_as(store: &MemoryStore, end: &str) -> u64 {
+    let labels = format!(r#"{{admission="batch",band="-100",end="{end}"}}"#);
+    let row = format!("smg_policy_admission_tickets_total{labels}");
+    read_row(store, &row).parse().expect("a count")
+}
+
+/// Only `Expired` counts `waited`; an early expiry counts the time stood here.
+#[test]
+fn a_released_ticket_counts_as_waited_under_expired_and_as_client_under_any_other_reason() {
+    let bed = holding();
+    for id in 1..=2 {
+        asked(&bed, (id, GATEWAY), None, false);
+    }
+    let hand = open(&bed.0, GATEWAY);
+    let released = |reason: Reason| {
+        let ticket = ticket_of(&asked(&bed, (3, GATEWAY), None, false));
+        let frame = proto::Released {
+            what: Some(What::Ticket(ticket)),
+            reason: reason.into(),
+            side: proto::Side::Unspecified.into(),
+        };
+        lifecycle::released(&bed.0, &hand, &frame).expect("the frame reads");
+        (ended_as(&bed.0, "waited"), ended_as(&bed.0, "client"))
+    };
+    let began = Instant::now();
+    assert_eq!(released(Reason::Expired), (1, 0), "its wait ran out");
+    let waited = r#"smg_policy_admission_wait_seconds_sum{admission="batch"}"#;
+    let stood: f64 = read_row(&bed.0, waited).parse().expect("a sum");
+    let passed = began.elapsed().as_secs_f64();
+    assert!(stood <= passed, "{stood} s counted, {passed} s old");
+    assert_eq!(released(Reason::ClientGone), (1, 1), "its client left");
+    assert_eq!(released(Reason::Abandoned), (1, 2), "its wait was dropped");
 }
 
 /// Two files under the same term draw separate counts, so an unknown ticket joins at the back.
@@ -258,7 +293,6 @@ fn filed(
     })
 }
 
-/// The count is per booking. One pair can contribute to both pools' usage.
 pub(super) fn booked_on(store: &MemoryStore) -> (Vec<f64>, usize) {
     store.with_snapshot(|world| {
         let mut used = Vec::new();
@@ -270,7 +304,6 @@ pub(super) fn booked_on(store: &MemoryStore) -> (Vec<f64>, usize) {
     })
 }
 
-/// Dispatch to a picked target replaces the booking with a send so the request counts once.
 #[test]
 fn the_words_of_a_filed_lease_end_the_booking_of_its_request() {
     let bed = holding();
@@ -341,7 +374,6 @@ fn a_pick_that_is_filed_no_lease_ends_its_booking() {
     assert_eq!(booked_on(&bed.0), (vec![0.0], 0));
 }
 
-/// Seeds and lease IDs need separate keys until the seeded decision is filed.
 #[test]
 fn a_seed_that_reads_as_a_leases_number_keeps_its_own_booking() {
     let first = filed(&holding(), 1, 1).expect("the store files the lease");
@@ -399,8 +431,6 @@ fn a_booked_lease_of_an_earlier_document_moves_no_booking_of_the_next() {
     assert_eq!(booked_on(store), (vec![1.0], 0));
 }
 
-/// Filing must move the booking under the lease before issue callbacks run. An issue panic
-/// leaves the lease on file. Release clears the booking even if its callback also panics.
 #[derive(Debug)]
 struct Unwinds;
 
@@ -501,4 +531,71 @@ fn a_controller_reads_no_share_and_hands_out_the_whole_room() {
     assert_eq!(turns.take(), [ticket], "one worker has room again");
     let turned = asked(&bed, (9, GATEWAY), Some(ticket), false);
     assert!(turned.pick().is_some(), "by the whole room: {turned:?}");
+}
+
+#[test]
+fn controller_for_ticket_keeps_aged_reserved_headroom_after_close_admission() {
+    let mut document = PolicySpec::preset("round_robin").expect("a preset of this build");
+    document.generation = 1;
+    let written = serde_json::json!({
+        "share": 1.0,
+        "load_limits": {
+            "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }]
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [
+                { "priority": -100, "size": 4, "timeout_ms": 60_000, "starvation_threshold_ms": 50 },
+                { "priority": -1, "size": 4, "timeout_ms": 60_000, "reserved_share": 0.75 },
+            ],
+        },
+    });
+    let admission = serde_json::from_value(written).expect("a well-formed admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    document.bindings[0]
+        .overload
+        .get_or_insert_default()
+        .shed_when_all_vetoed = true;
+    let catalog = StageRegistry::builtin().holding_requests();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[])
+        .expect("the document validates for a host that holds requests");
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store.apply(spec).expect("above the unbound start");
+    member(&store, &objects, 0);
+    MemoryStore::set_term(&store, 1);
+    let bed = (store, objects);
+
+    let first = asked(&bed, (1, GATEWAY), None, false);
+    assert!(
+        first.pick().is_some(),
+        "first request fills worker to 1: {first:?}"
+    );
+    let ticket = ticket_of(&asked(&bed, (2, GATEWAY), None, false));
+
+    let aged_at = Instant::now() + Duration::from_millis(60);
+    bed.0.with_snapshot(|world| world.applied().sweep(aged_at));
+    let ungranted = ticket_of(&asked(&bed, (3, GATEWAY), None, false));
+
+    bed.0
+        .with_snapshot(|world| world.applied().front().close_admission());
+
+    let closed = asked(&bed, (3, GATEWAY), Some(ungranted), false);
+    assert!(
+        matches!(closed, Decision::Shed(_)),
+        "ungranted waiting ticket must shed after close: {closed:?}"
+    );
+    let wrong_gateway = asked(&bed, (4, OTHER), Some(ticket), false);
+    assert!(
+        matches!(wrong_gateway, Decision::Shed(_)),
+        "wrong gateway must not claim aged headroom after close: {wrong_gateway:?}"
+    );
+    let turned = asked(&bed, (2, GATEWAY), Some(ticket), false);
+    assert!(
+        turned.pick().is_some(),
+        "already-granted aged turn must pick reserved headroom after close_admission: {turned:?}"
+    );
 }

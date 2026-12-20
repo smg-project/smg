@@ -45,7 +45,6 @@ fn test_simple_chat_template() {
 
 #[test]
 fn test_chat_template_with_tokens() {
-    // Template that uses template kwargs for tokens
     let template = r"
 {%- if bos_token -%}{{ bos_token }}{%- endif -%}
 {%- for message in messages -%}
@@ -67,7 +66,6 @@ fn test_chat_template_with_tokens() {
         .map(|msg| serde_json::to_value(msg).unwrap())
         .collect();
 
-    // Use template_kwargs to pass tokens
     let mut template_kwargs = std::collections::HashMap::new();
     template_kwargs.insert(
         "bos_token".to_string(),
@@ -129,13 +127,11 @@ fn test_llama_style_template() {
         },
     ];
 
-    // Convert to JSON values
     let json_messages: Vec<serde_json::Value> = messages
         .iter()
         .map(|msg| serde_json::to_value(msg).unwrap())
         .collect();
 
-    // Use template_kwargs to pass the token
     let mut template_kwargs = std::collections::HashMap::new();
     template_kwargs.insert(
         "bos_token".to_string(),
@@ -151,7 +147,6 @@ fn test_llama_style_template() {
         .apply_chat_template(&json_messages, params)
         .unwrap();
 
-    // Check that the result contains expected markers
     assert!(result.contains("<|begin_of_text|>"));
     assert!(result.contains("<|start_header_id|>system<|end_header_id|>"));
     assert!(result.contains("You are a helpful assistant"));
@@ -196,7 +191,6 @@ fn test_chatml_template() {
         },
     ];
 
-    // Convert to JSON values
     let json_messages: Vec<serde_json::Value> = messages
         .iter()
         .map(|msg| serde_json::to_value(msg).unwrap())
@@ -212,7 +206,6 @@ fn test_chatml_template() {
         )
         .unwrap();
 
-    // Check ChatML format
     assert!(result.contains("<|im_start|>user\nHello<|im_end|>"));
     assert!(result.contains("<|im_start|>assistant\nHi there!<|im_end|>"));
     assert!(result.contains("<|im_start|>user\nHow are you?<|im_end|>"));
@@ -274,11 +267,8 @@ fn test_empty_messages_template() {
     assert_eq!(result, "");
 }
 
-/// Test that tojson filter accepts ensure_ascii kwarg (HuggingFace compatibility)
-/// This is the fix for: "unknown keyword argument 'ensure_ascii'"
 #[test]
 fn test_tojson_with_ensure_ascii() {
-    // Template that uses tojson(ensure_ascii=False) like HuggingFace templates do
     let template = r"
 {%- for message in messages -%}
 {{ message.role }}: {{ message.content }}
@@ -302,7 +292,6 @@ Tools: {{ message.tool_calls|tojson(ensure_ascii=False) }}
         .map(|msg| serde_json::to_value(msg).unwrap())
         .collect();
 
-    // This should NOT fail with "unknown keyword argument 'ensure_ascii'"
     let result = processor
         .apply_chat_template(&json_messages, ChatTemplateParams::default())
         .unwrap();
@@ -310,10 +299,8 @@ Tools: {{ message.tool_calls|tojson(ensure_ascii=False) }}
     assert!(result.contains("user: Test with Unicode: 日本語"));
 }
 
-/// Test tojson with all HuggingFace kwargs
 #[test]
 fn test_tojson_with_all_huggingface_kwargs() {
-    // Template using all the kwargs that HuggingFace's custom tojson accepts
     let template = r#"
 Unsorted: {{ data|tojson }}
 Sorted: {{ data|tojson(sort_keys=True) }}
@@ -332,7 +319,6 @@ All: {{ data|tojson(ensure_ascii=False, sort_keys=True, indent=2, separators=(',
         serde_json::json!({"z_key": 1, "a_key": 2, "m_key": 3}),
     );
 
-    // This should NOT fail - all kwargs should be accepted
     let result = processor
         .apply_chat_template(
             &messages,
@@ -343,7 +329,6 @@ All: {{ data|tojson(ensure_ascii=False, sort_keys=True, indent=2, separators=(',
         )
         .unwrap();
 
-    // Verify sorted output contains keys in alphabetical order
     assert!(result.contains("Sorted:"));
     // By default, HuggingFace delegates to Python json.dumps, which preserves
     // insertion order and uses spaces after ',' and ':'.
@@ -351,7 +336,6 @@ All: {{ data|tojson(ensure_ascii=False, sort_keys=True, indent=2, separators=(',
         result.contains(r#"Unsorted: {"z_key": 1, "a_key": 2, "m_key": 3}"#),
         "default JSON should preserve insertion order and Python separators: {result}"
     );
-    // The sorted output should have a_key before m_key before z_key
     let sorted_line = result.lines().find(|l| l.starts_with("Sorted:")).unwrap();
     let a_pos = sorted_line.find("a_key").unwrap();
     let m_pos = sorted_line.find("m_key").unwrap();
@@ -362,7 +346,6 @@ All: {{ data|tojson(ensure_ascii=False, sort_keys=True, indent=2, separators=(',
         "explicit separators should be honored: {result}"
     );
 
-    // Verify indented output is pretty-printed with newlines
     assert!(
         result.contains("Indented: {\n"),
         "Indented JSON should be pretty-printed with newlines"
@@ -505,7 +488,6 @@ fn test_template_with_multimodal_content() {
         .apply_chat_template(&json_messages, ChatTemplateParams::default())
         .unwrap();
 
-    // Should contain both text and image parts
     assert!(result.contains("user:"));
     assert!(result.contains("Look at this:"));
     assert!(result.contains("[IMAGE]"));
@@ -513,7 +495,6 @@ fn test_template_with_multimodal_content() {
 
 #[test]
 fn test_bos_token_injected_via_special_tokens() {
-    // Simplified Llama-style template that uses {{ bos_token }}
     let template = r"{{- bos_token }}{%- for message in messages %}<|start_header_id|>{{ message.role }}<|end_header_id|>
 
 {{ message.content }}<|eot_id|>
@@ -556,7 +537,6 @@ fn test_bos_token_injected_via_special_tokens() {
 
 #[test]
 fn test_bos_token_missing_without_special_tokens() {
-    // Same template but without special tokens — bos_token should be empty/undefined
     let template = r"{{- bos_token }}{%- for message in messages %}{{ message.role }}: {{ message.content }}
 {%- endfor %}";
 
@@ -571,7 +551,6 @@ fn test_bos_token_missing_without_special_tokens() {
         .apply_chat_template(&messages, ChatTemplateParams::default())
         .unwrap();
 
-    // Without special tokens, bos_token is undefined and renders as empty
     assert!(
         !result.contains("<|begin_of_text|>"),
         "Should NOT contain BOS without special tokens"

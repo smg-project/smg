@@ -1,5 +1,3 @@
-//! Static per-engine capability table, overridable with `rl.*` worker labels.
-
 use std::collections::HashMap;
 
 use openai_protocol::{
@@ -68,7 +66,7 @@ fn bool_label(labels: &HashMap<String, String>, key: &str) -> Option<bool> {
         .map(|v| v.trim().eq_ignore_ascii_case("true"))
 }
 
-/// Static table row for `runtime`, with any `rl.*` label overrides applied.
+/// The built-in RL capabilities of `runtime`, with any `rl.*` label overrides applied.
 pub fn capabilities_for(runtime: RuntimeType, labels: &HashMap<String, String>) -> RlCapabilities {
     let mut caps = static_for(runtime);
     let mut overridden = false;

@@ -1,7 +1,5 @@
-//! The KV-transfer samples a connector-equipped engine piggybacks on its
-//! scheduler stats: kept as the connector records them, folded per rank
-//! between two of the servicer's stats ticks, and reduced in the words the
-//! engine's own frontend logs after `KV Transfer metrics: `.
+//! The KV-transfer samples a connector-equipped engine piggybacks on its scheduler stats, folded
+//! per rank between stats ticks.
 
 use std::collections::BTreeMap;
 
@@ -9,12 +7,8 @@ use crate::codec::OpaqueValue;
 
 const MIB: f64 = 1024.0 * 1024.0;
 
-/// What a connector recorded since its last report, keyed as the connector keys it: sample lists
-/// the engine's frontend reduces (`transfer_duration` in seconds, `bytes_transferred`,
-/// `num_descriptors`, one entry per `num_failed_*` and `num_kv_expired_reqs` event) or, for an
-/// engine that stacks connectors, each named connector's own series (sent as the series map, or
-/// as the stats dataclass whose one `data` entry holds it). A key the summary does not read is
-/// kept as is.
+/// What a KV connector recorded since its last report: sample lists keyed as the connector keys
+/// them or, for an engine that stacks connectors, each named connector's own stats.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct KvTransferStats {
     series: BTreeMap<String, KvTransferSeries>,
@@ -23,17 +17,13 @@ pub struct KvTransferStats {
 /// One keyed entry of [`KvTransferStats`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum KvTransferSeries {
-    /// A connector's samples under one key, in the order recorded.
     Samples(Vec<f64>),
-    /// A stacked connector's own series, under the connector's name.
     Connector(KvTransferStats),
 }
 
 impl KvTransferStats {
-    /// The stats as the engine sent them: a map of sample lists (a lone
-    /// number counts as one sample) or of named connectors' maps. A value
-    /// that is neither (a string, a flag) is no sample and is dropped; a
-    /// report that is no map at all yields no series.
+    /// The stats as the engine sent them: a map of sample lists (a lone number counts as one
+    /// sample) or of named connectors' maps; any value but a map reads as empty.
     pub fn from_wire(value: &OpaqueValue) -> Self {
         let OpaqueValue::Map(entries) = value else {
             return Self::default();
@@ -76,22 +66,21 @@ impl KvTransferStats {
         )
     }
 
-    /// Samples under one key, in the order recorded.
+    /// Sets the sample list under `key`, in the order recorded, replacing what the key held.
     pub fn with_samples(mut self, key: &str, samples: Vec<f64>) -> Self {
         self.series
             .insert(key.to_string(), KvTransferSeries::Samples(samples));
         self
     }
 
-    /// A stacked connector's series under its name.
+    /// Sets a stacked connector's stats under `name`, replacing what the key held.
     pub fn with_connector(mut self, name: &str, stats: Self) -> Self {
         self.series
             .insert(name.to_string(), KvTransferSeries::Connector(stats));
         self
     }
 
-    /// Whether no series holds a sample: as the engine's own `is_empty`, a report of empty lists
-    /// is empty.
+    /// As the engine's own `is_empty`, a report of empty lists is empty.
     pub fn is_empty(&self) -> bool {
         self.series.values().all(|series| match series {
             KvTransferSeries::Samples(samples) => samples.is_empty(),
@@ -99,9 +88,7 @@ impl KvTransferStats {
         })
     }
 
-    /// Fold a later report into this one, key by key: samples append, a
-    /// stacked connector's series fold into its namesake's, and a key whose
-    /// shape changed between the reports takes the later shape.
+    /// A key whose shape changed between the reports takes the later shape.
     pub fn merge(&mut self, later: Self) {
         for (key, series) in later.series {
             match (self.series.get_mut(&key), series) {
@@ -126,13 +113,8 @@ impl KvTransferStats {
         }
     }
 
-    /// The reduction the engine's frontend logs after `KV Transfer metrics: `, in the keys every
-    /// connector of the engine shares, in their order and spelling. Timing and size figures cover
-    /// the successful transfers (one `transfer_duration` sample each); the failure count sums every
-    /// `num_failed_*` series, as the engine's connectors group transport failures; the expiry count
-    /// stands apart. A stack of connectors is written one per name as `name={k=v, ...}`: this
-    /// side's own rendering (the frontend writes each name's reduction as a Python dict). A single
-    /// connector's line is in the frontend's words.
+    /// One connector's line mirrors the engine frontend's after `KV Transfer metrics: `; the
+    /// failure count sums every `num_failed_*` series, the expiry count stands apart.
     pub fn summary(&self) -> String {
         let stacked: Vec<String> = self
             .series
@@ -193,9 +175,8 @@ impl KvTransferStats {
     }
 }
 
-/// A stacked connector's series map as the engine's `to_dict` sends it, or,
-/// from an engine that sends the stats dataclass itself, the one `data` entry
-/// that holds the map.
+/// From an engine that sends the stats dataclass itself, the stacked connector's map is the one
+/// `data` entry.
 fn unwrap_data(value: &OpaqueValue) -> &OpaqueValue {
     if let OpaqueValue::Map(entries) = value {
         if let [(key, inner @ OpaqueValue::Map(_))] = entries.as_slice() {
@@ -207,7 +188,6 @@ fn unwrap_data(value: &OpaqueValue) -> &OpaqueValue {
     value
 }
 
-/// A wire number as a sample; anything else is none.
 fn as_sample(value: &OpaqueValue) -> Option<f64> {
     match value {
         OpaqueValue::Integer(integer) => integer.as_f64(),
@@ -217,7 +197,6 @@ fn as_sample(value: &OpaqueValue) -> Option<f64> {
     }
 }
 
-/// The arithmetic mean; zero of nothing.
 fn mean(samples: &[f64]) -> f64 {
     if samples.is_empty() {
         return 0.0;
@@ -225,8 +204,7 @@ fn mean(samples: &[f64]) -> f64 {
     samples.iter().sum::<f64>() / samples.len() as f64
 }
 
-/// The 90th percentile with linear interpolation between the two nearest
-/// ranks (the engine's `percentile` default); zero of nothing.
+/// Linear interpolation between the two nearest ranks, as the engine's `percentile` default.
 fn percentile_90(samples: &[f64]) -> f64 {
     if samples.is_empty() {
         return 0.0;
@@ -238,9 +216,7 @@ fn percentile_90(samples: &[f64]) -> f64 {
     sorted[low] + (sorted[high] - sorted[low]) * (rank - low as f64)
 }
 
-/// A figure rounded to `places` decimals and written as the engine's
-/// frontend writes a rounded float (`200.0`, `0.333`); a zero is written
-/// unsigned, as the frontend's sums start from an unsigned zero (an empty
+/// A zero is written unsigned, as the engine's frontend sums start from an unsigned zero (an empty
 /// `f64` sum here is `-0.0`).
 fn rounded(value: f64, places: i32) -> String {
     let scale = 10f64.powi(places);
@@ -265,8 +241,6 @@ mod tests {
         OpaqueValue::Array(values.iter().copied().map(OpaqueValue::from).collect())
     }
 
-    /// Lists of floats and integers, a lone number (one sample) and a stacked connector's map are
-    /// kept; a value that is no sample is dropped.
     #[test]
     fn the_wire_map_becomes_series_as_the_connector_keyed_them() {
         let wire = map(vec![
@@ -310,8 +284,6 @@ mod tests {
         );
     }
 
-    /// A stack sent as stats dataclasses (one `data` entry each) reads as one sent as series
-    /// maps.
     #[test]
     fn a_stack_sent_as_dataclasses_reads_as_the_series_maps() {
         let series = map(vec![("transfer_duration", numbers(&[0.5]))]);
@@ -378,8 +350,6 @@ mod tests {
         );
     }
 
-    /// Transfers of 0.1 s / 1 MiB / 2 descriptors and 0.3 s / 3 MiB / 4, one failed transfer and
-    /// two failed handshakes: the engine's line, figure for figure.
     #[test]
     fn the_summary_spells_the_engines_line() {
         let stats = KvTransferStats::default()

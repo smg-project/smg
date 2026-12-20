@@ -1,7 +1,5 @@
-//! A KV event stream's message can be larger than tonic's default 4 MiB
-//! decode limit: a servicer's state snapshot chunk carries 2,048 blocks with
-//! their token ids, about 4.8 MB at 1,152-token blocks. The client must decode
-//! such a message instead of failing the stream at every reconnect.
+//! A servicer's state snapshot chunk carries 2,048 blocks with token ids, about 4.8 MB at
+//! 1,152-token blocks, above tonic's default 4 MiB decode limit; the client must decode it.
 
 use std::{
     pin::Pin,
@@ -17,15 +15,11 @@ use smg_grpc_client::{
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{transport::Server, Request, Response, Status};
 
-/// Blocks per snapshot chunk, as the servicer cuts them.
 const CHUNK_BLOCKS: usize = 2_048;
-/// A hybrid model's attention block, in tokens.
 const BLOCK_SIZE: usize = 1_152;
 
 type ServerStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 
-/// One snapshot chunk: `CHUNK_BLOCKS` blocks of `BLOCK_SIZE` token ids each,
-/// the ids spread over a vocabulary so they encode as an engine's would.
 fn snapshot_chunk() -> common::KvEventBatch {
     let blocks = (0..CHUNK_BLOCKS)
         .map(|block| common::KvBlock {
@@ -58,8 +52,6 @@ fn snapshot_chunk() -> common::KvEventBatch {
     }
 }
 
-/// An engine whose KV event stream begins with one snapshot chunk; it notes
-/// every subscribe request it is sent.
 #[derive(Clone)]
 struct SnapshotEngine {
     chunk: Arc<common::KvEventBatch>,
@@ -207,12 +199,6 @@ async fn a_snapshot_chunk_over_the_default_decode_limit_is_decoded() {
     assert_eq!(stream.message().await.unwrap(), None);
 }
 
-/// The three subscribe methods differ in what they ask the servicer for.
-/// The plain one leaves the record field unset, for a caller that dedupes by
-/// sequence number alone; the second asks for the load records before the
-/// publisher's first batch, for a caller that skips `load_only` batches
-/// before any sequence check; the third asks for the records alone, from
-/// sequence 0, for a caller that keeps no KV index.
 #[tokio::test]
 async fn the_subscribe_methods_differ_in_the_records_they_ask_for() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

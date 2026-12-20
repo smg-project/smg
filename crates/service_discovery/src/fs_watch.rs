@@ -1,11 +1,5 @@
-//! A watch on one directory for files a running host rereads when they change: the file
-//! provider's manifest and the host's own files, such as mounted key files.
-//!
-//! - The directory is watched, not the file: a rename over the file replaces its inode, and a
-//!   watch on the old inode never reports it.
-//! - Kubernetes updates a mounted ConfigMap or Secret by swapping a `..data` symlink beside the
-//!   files, never touching their names, so that swap wakes the watch too.
-//! - A burst of events settles into one wake.
+//! The directory is watched, not the file: a rename over the file replaces its inode, and a watch
+//! on the old inode never reports it.
 
 use std::{
     ffi::OsString,
@@ -17,14 +11,10 @@ use std::{
     time::Duration,
 };
 
-/// The watcher crate. [`DirectoryWatch::start`] returns its error type, so a host reads that
-/// error through this re-export and pins no version of its own.
 pub use notify;
 use notify::{event::ModifyKind, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::{sync::mpsc, time};
 
-/// How long a burst of filesystem events settles before the one reread it causes. A rename, or
-/// an editor's several writes, arrive as a handful of events within a few milliseconds.
 pub(crate) const SETTLE: Duration = Duration::from_millis(200);
 
 /// The directory a file is watched in: its parent, or `.` for a bare name.
@@ -35,29 +25,23 @@ pub fn directory_of(path: &Path) -> &Path {
     }
 }
 
-/// A watch on a directory for the named files in it. Dropping it stops the watch.
+/// A watch on a directory for the named files in it.
 pub struct DirectoryWatch {
     _watcher: RecommendedWatcher,
-    /// Set once the watched directory is removed or moved away; the watch then reports
-    /// nothing more, even for a directory recreated at the same path.
+    /// Once set, the watch reports nothing more, even for a directory recreated at the same path.
     lost: Arc<AtomicBool>,
 }
 
 impl DirectoryWatch {
-    /// The watch for one file: its directory, for its name. Built only with the file provider
-    /// and tests.
     #[cfg(any(test, feature = "file"))]
     pub(crate) fn of_file(path: &Path, wake: mpsc::Sender<()>) -> notify::Result<Self> {
         let names = path.file_name().map(OsString::from).into_iter().collect();
         Self::start(directory_of(path), names, wake)
     }
 
-    /// Watch `dir` and send on `wake` whenever one of the `names` in it may have changed, or
-    /// the watch stopped working. A send that finds the channel full is dropped: a wake is already
-    /// pending and its reread sees the latest files.
+    /// Watch `dir` and send on `wake` whenever one of the `names` in it may have changed, or the
+    /// watch stopped working.
     pub fn start(dir: &Path, names: Vec<OsString>, wake: mpsc::Sender<()>) -> notify::Result<Self> {
-        // Absolute: inotify names the directory so in an event about itself. FSEvents names it
-        // resolved, hence `dir_names` below.
         let dir = std::path::absolute(dir).map_err(notify::Error::io)?;
         // Checked first: on Linux building the watcher starts an inotify instance and a thread
         // even when the watch then fails.
@@ -79,7 +63,6 @@ impl DirectoryWatch {
                     true
                 }
                 Ok(event) => concerns(&event, &names),
-                // A failed watch may have dropped a change, so it rereads too.
                 Err(_) => true,
             };
             if wakes {
@@ -93,14 +76,12 @@ impl DirectoryWatch {
         })
     }
 
-    /// Whether the watched directory was removed or moved away. The watch reports nothing
-    /// more then, so its owner starts a new one.
+    /// Whether the watched directory was removed or moved away.
     pub fn is_lost(&self) -> bool {
         self.lost.load(Ordering::Relaxed)
     }
 }
 
-/// Whether an event says the watched directory itself was removed or moved away.
 fn removes_directory(event: &Event, dir_names: &[PathBuf]) -> bool {
     matches!(
         event.kind,
@@ -108,7 +89,6 @@ fn removes_directory(event: &Event, dir_names: &[PathBuf]) -> bool {
     ) && event.paths.iter().any(|path| dir_names.contains(path))
 }
 
-/// Whether an event in the watched directory may have changed one of the named files.
 fn concerns(event: &Event, names: &[OsString]) -> bool {
     if event.need_rescan() {
         return true;

@@ -1,8 +1,3 @@
-//! The order inside a queue for a pair that is sized by its estimate,
-//! against one prefill's own room. Under `first-fit` or `best-fit`, a pair
-//! whose estimate fits there passes a waiting ticket of the same queue
-//! whose whole prompt does not.
-
 use super::*;
 use crate::engine::framework::admission::booked::{DECODES, FIRST};
 
@@ -62,7 +57,6 @@ async fn a_pair_whose_estimate_fits_passes_a_waiting_ticket_under_an_order_that_
         let reads = (loads(engine), stood(engine).1);
         assert_eq!(reads, full, "{order:?}: both wait");
 
-        // The send at the floor ends: the prefill has the floor free.
         drop(sent.remove(2));
         engine.sweep(Instant::now());
         let sized = matches!(order, Some("first-fit" | "best-fit"));

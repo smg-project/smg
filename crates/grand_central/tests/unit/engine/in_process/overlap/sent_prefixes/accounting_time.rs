@@ -1,15 +1,9 @@
-//! For these profiles, timed accounting applies only to token hashes with a positive
-//! `accounting_ttl_ms`, a tree index and at least one indexed event block. The deadline is
-//! inclusive. After expiry the index alone decides these single requests hashed by token IDs.
-
 use super::*;
 
-/// `shared` and `more` count prefix and suffix blocks respectively.
 fn sibling(first: u32, shared: u32, more: u32) -> PromptHashes {
     hashed(&[tokens(first, shared), tokens(first + 500_000, more)].concat())
 }
 
-/// With a nonempty index, zero and omission both disable record reads and writes for this request.
 #[test]
 fn with_no_accounting_time_the_index_decides_alone_and_the_record_stands_empty() {
     let asked = prompt(1_000, 4);
@@ -25,8 +19,6 @@ fn with_no_accounting_time_the_index_decides_alone_and_the_record_stands_empty()
     }
 }
 
-/// Resending the same prompt to the same worker within the accounting time renews the last
-/// block's timestamp even when the index holds none of the prompt.
 #[test]
 fn under_an_accounting_time_an_equal_prompt_names_the_first_ones_worker() {
     let bed = accounting_bed(Some(200));
@@ -57,7 +49,6 @@ fn under_an_accounting_time_a_prompt_names_the_worker_at_the_blocks_it_shares() 
         [(2, 0, 1)]
     );
     assert!(bed.holders(&prompt(7_000, 6), NOW + 50 * MS).is_empty());
-    // A worker named by both sources gets one row carrying both counts.
     let (affinity, _, index) = hosted(true);
     let whole = prompt(1_000, 6);
     let index = index.expect("the index");
@@ -73,8 +64,6 @@ fn under_an_accounting_time_a_prompt_names_the_worker_at_the_blocks_it_shares() 
     assert_eq!(bed.holders(&whole, NOW + 201 * MS), [(0, 2, 0), (2, 1, 0)]);
 }
 
-/// A spill adds the new worker to each shared block. Refreshing the block's one timestamp
-/// can make earlier workers in that group visible again.
 #[test]
 fn under_an_accounting_time_a_spill_names_the_new_worker_over_blocks_that_stood() {
     let bed = accounting_bed(Some(200));
@@ -93,8 +82,6 @@ fn under_an_accounting_time_a_spill_names_the_new_worker_over_blocks_that_stood(
     assert!(bed.holders(&shares_four, later + 201 * MS).is_empty());
 }
 
-/// When a worker gets a longer prompt within the deadline, the write starts after its last
-/// held block. One store refreshes that block's timestamp. Shallower blocks keep their deadlines.
 #[test]
 fn under_an_accounting_time_a_write_stamps_the_block_it_starts_behind() {
     let bed = accounting_bed(Some(200));
@@ -108,12 +95,9 @@ fn under_an_accounting_time_a_write_stamps_the_block_it_starts_behind() {
     assert_eq!(bed.holders(&two, NOW + 200 * MS), [(1, 0, 2)]);
 }
 
-/// A write deferred by the record lock keeps the pick's timestamp both for the thread's own
-/// reads and when the write reaches the record.
 #[test]
 fn under_an_accounting_time_a_kept_write_speaks_by_its_picks_instant() {
     let bed = accounting_bed(Some(200));
-    // A first pick makes the model's record, which a reader then holds.
     bed.decide(&request(&prompt(7_000, 4), 7, NOW), Some(0));
     assert_eq!(recorded_blocks(&bed), 4);
     let asked = prompt(1_000, 4);
@@ -123,7 +107,6 @@ fn under_an_accounting_time_a_kept_write_speaks_by_its_picks_instant() {
         assert_eq!(bed.holders(&asked, NOW + 100 * MS), [(2, 0, 4)]);
         assert!(bed.holders(&asked, NOW + 201 * MS).is_empty());
     });
-    // The next pick's write carries the kept one on, with its own stamp.
     bed.decide(&request(&prompt(5_000, 4), 7, NOW + 150 * MS), Some(3));
     assert_eq!(recorded_blocks(&bed), 12);
     assert_eq!(bed.holders(&asked, NOW + 200 * MS), [(2, 0, 4)]);
@@ -131,8 +114,6 @@ fn under_an_accounting_time_a_kept_write_speaks_by_its_picks_instant() {
     assert_eq!(bed.affinity.left_out(), 0);
 }
 
-/// For the same prompt, the newer pick writes first. Its timestamp applies to both workers
-/// even after the thread flushes the older write.
 #[test]
 fn under_an_accounting_time_a_kept_write_moves_no_later_stamp_back() {
     let bed = accounting_bed(Some(200));
@@ -157,7 +138,6 @@ fn under_an_accounting_time_a_kept_write_moves_no_later_stamp_back() {
     assert_eq!(bed.affinity.left_out(), 0);
 }
 
-/// Text hashes use no accounting time. In tree mode these picks neither read nor write the record.
 #[test]
 fn under_an_accounting_time_a_request_hashed_by_its_text_is_named_nobody() {
     let said = text(1_000, 4);
@@ -172,8 +152,6 @@ fn under_an_accounting_time_a_request_hashed_by_its_text_is_named_nobody() {
     }
 }
 
-/// The host-filled column uses the side's own accounting time. This indexed prefill records a
-/// send only with a positive time. Classic also accounts for each side's dispatch.
 #[test]
 fn under_an_accounting_time_a_pairs_side_reads_what_it_sent_inside_the_time() {
     use crate::document::spec::{Bounds, ScoreSpec};
@@ -221,8 +199,6 @@ fn under_an_accounting_time_a_pairs_side_reads_what_it_sent_inside_the_time() {
     }
 }
 
-/// An unreported placement may be deeper than any sampled holder. Row-by-row scoring keeps
-/// the profile's sample while exposing all holders from both sources.
 #[test]
 fn under_an_accounting_time_the_profile_keeps_its_sample_and_is_named_every_holder() {
     let timed = accounted(Some(200));
@@ -240,7 +216,6 @@ fn under_an_accounting_time_the_profile_keeps_its_sample_and_is_named_every_hold
     };
     let table = standing.as_deref().expect("the list's table");
     assert_eq!(table.reader, Reader(200));
-    // Hash mode ignores the time. Here the index decides alone. Classic skips dispatch accounting.
     let (affinity, _, index) = hosted(true);
     store(
         &index.expect("the index"),
