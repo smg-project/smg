@@ -13,7 +13,7 @@ use std::{
         },
     },
     path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{Child, ChildStderr, Command, ExitStatus, Stdio},
     sync::{mpsc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -736,17 +736,58 @@ fn read_line_with_timeout(
     }
 }
 
-fn assert_signal_interrupts_blocked_report(
+struct BlockedStdoutHarness {
+    guard: ChildGuard,
+    stderr: ChildStderr,
+    pipe_read: File,
+    pipe_write: Option<File>,
+    out: PathBuf,
+    pid_file: PathBuf,
+    worker_pid: i32,
+}
+
+impl BlockedStdoutHarness {
+    fn fill_stdout(&mut self) -> Result<()> {
+        let mut pipe_write = self.pipe_write.take().context("stdout already filled")?;
+        fill_pipe_preserving_blocking(&mut pipe_write)
+    }
+
+    fn wait_for_teardown(&self, timeout: Duration, context: &str) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        while self.guard.owns_alive(self.worker_pid) || self.pid_file.exists() {
+            ensure!(Instant::now() < deadline, "{context}");
+            thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    }
+
+    fn wait_for_exit(&mut self, timeout: Duration) -> Result<()> {
+        if let Err(error) = self.guard.wait_until_exited(timeout) {
+            let _ = self.guard.kill_group_and_reap();
+            let mut stderr = String::new();
+            let _ = self.stderr.read_to_string(&mut stderr);
+            bail!("{error} (stderr: {stderr:?})");
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(ExitStatus, String)> {
+        let status = self.guard.reap_clean()?;
+        drop(self.pipe_read);
+        let mut stderr = String::new();
+        self.stderr.read_to_string(&mut stderr)?;
+        Ok((status, stderr))
+    }
+}
+
+fn start_with_blocked_stdout(
+    root: &Path,
     subcommand: &str,
     mutant: Option<&str>,
-    signal: i32,
-    expected_code: i32,
-) -> Result<()> {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let root = tempfile::tempdir()?;
-    let cells = root.path().join("cells");
+    explicit_out: bool,
+    stand_in_tail: &str,
+) -> Result<BlockedStdoutHarness> {
+    let cells = root.join("cells");
     let cell = cells.join("signal/blocked");
     fs::create_dir_all(&cell)?;
     let mutant_block = mutant.map_or_else(String::new, |name| {
@@ -772,25 +813,17 @@ fn assert_signal_interrupts_blocked_report(
     )?;
     fs::write(cell.join("spec.yaml"), "apiVersion: smg.policy/v1\n")?;
 
-    let out = root.path().join("out");
-    let started_fifo = root.path().join("started");
-    let release_fifo = root.path().join("release");
+    let started_fifo = root.join("started");
     ensure!(Command::new("mkfifo")
         .arg(&started_fifo)
         .status()?
         .success());
-    ensure!(Command::new("mkfifo")
-        .arg(&release_fifo)
-        .status()?
-        .success());
-
-    let stand_in = root.path().join("stand-in");
+    let stand_in = root.join("stand-in");
     fs::write(
         &stand_in,
         format!(
-            "#!/bin/sh\necho \"$$\" >> '{}'\nread _ < '{}'\nexit 1\n",
-            started_fifo.display(),
-            release_fifo.display()
+            "#!/bin/sh\necho \"$$\" >> '{}'\n{stand_in_tail}\n",
+            started_fifo.display()
         ),
     )?;
     fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755))?;
@@ -799,10 +832,6 @@ fn assert_signal_interrupts_blocked_report(
         .read(true)
         .write(true)
         .open(&started_fifo)?;
-    let mut release_file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&release_fifo)?;
     let (started_tx, started_rx) = mpsc::channel();
     thread::spawn(move || {
         let mut line = String::new();
@@ -811,33 +840,36 @@ fn assert_signal_interrupts_blocked_report(
         }
     });
 
-    let (mut pipe_read, mut pipe_write) = create_pipe()?;
+    let (mut pipe_read, pipe_write) = create_pipe()?;
     let child_stdout = pipe_write.try_clone()?;
 
-    let mut guard = {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_gateway-e2e"));
-        command
-            .args([subcommand, "--jobs", "1", "--cells"])
-            .arg(&cells)
-            .arg("--out")
-            .arg(&out)
-            .arg("--gateway-bin")
-            .arg(&stand_in)
-            .arg("--mock-worker-bin")
-            .arg(&stand_in)
-            .stdout(Stdio::from(child_stdout))
-            .stderr(Stdio::piped());
-        ChildGuard::new(spawn_harness(&mut command)?)?
-    };
-    let mut harness_stderr = guard.harness.stderr.take().context("missing stderr")?;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gateway-e2e"));
+    command
+        .args([subcommand, "--jobs", "1", "--cells"])
+        .arg(&cells)
+        .arg("--gateway-bin")
+        .arg(&stand_in)
+        .arg("--mock-worker-bin")
+        .arg(&stand_in)
+        .stdout(Stdio::from(child_stdout))
+        .stderr(Stdio::piped());
+    if explicit_out {
+        command.arg("--out").arg(root.join("out"));
+    } else {
+        let tmp = root.join("tmp");
+        fs::create_dir(&tmp)?;
+        command.env("TMPDIR", &tmp);
+    }
+    let mut guard = ChildGuard::new(spawn_harness(&mut command)?)?;
+    let stderr = guard.harness.stderr.take().context("missing stderr")?;
 
     // Drain the banner line so the harness is inside the signal-installed run.
     let banner =
         read_line_with_timeout(&mut pipe_read, guard.harness.id(), Duration::from_secs(15))?;
-    ensure!(
-        banner.contains("the run folder:"),
-        "unexpected banner: {banner:?}"
-    );
+    let (_, run_folder) = banner
+        .split_once("the run folder: ")
+        .with_context(|| format!("unexpected banner: {banner:?}"))?;
+    let out = PathBuf::from(run_folder.trim());
 
     let worker_pid: i32 = started_rx
         .recv_timeout(Duration::from_secs(15))
@@ -846,42 +878,77 @@ fn assert_signal_interrupts_blocked_report(
         .parse()?;
     guard.pids.push(worker_pid);
 
-    // Fill stdout completely while keeping blocking mode, then release the stand-in
-    // so bed teardown finishes and reporting blocks on the undrained pipe.
-    fill_pipe_preserving_blocking(&mut pipe_write)?;
-    drop(pipe_write);
-    writeln!(release_file, "go")?;
-    release_file.flush()?;
-
     let pid_file = match mutant {
         Some(name) => out.join("signal/blocked").join(name).join("worker-a.pid"),
         None => out.join("signal/blocked/worker-a.pid"),
     };
-    let teardown_deadline = Instant::now() + Duration::from_secs(10);
-    while guard.owns_alive(worker_pid) || pid_file.exists() {
+    let pid_deadline = Instant::now() + Duration::from_secs(15);
+    while !pid_file.is_file() {
         ensure!(
-            Instant::now() < teardown_deadline,
-            "bed did not finish tearing down before reporting"
+            Instant::now() < pid_deadline,
+            "pid file {} was never written",
+            pid_file.display()
         );
         thread::sleep(Duration::from_millis(20));
     }
+    ensure!(read_pid_file(&pid_file)? == worker_pid);
+    ensure!(
+        guard.owns_alive(worker_pid),
+        "stand-in worker {worker_pid} died before the signal"
+    );
+
+    Ok(BlockedStdoutHarness {
+        guard,
+        stderr,
+        pipe_read,
+        pipe_write: Some(pipe_write),
+        out,
+        pid_file,
+        worker_pid,
+    })
+}
+
+fn assert_signal_interrupts_blocked_report(
+    subcommand: &str,
+    mutant: Option<&str>,
+    signal: i32,
+    expected_code: i32,
+) -> Result<()> {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = tempfile::tempdir()?;
+    let release_fifo = root.path().join("release");
+    ensure!(Command::new("mkfifo")
+        .arg(&release_fifo)
+        .status()?
+        .success());
+    let mut release_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&release_fifo)?;
+    let stand_in_tail = format!("read _ < '{}'\nexit 1", release_fifo.display());
+    let mut harness =
+        start_with_blocked_stdout(root.path(), subcommand, mutant, true, &stand_in_tail)?;
+
+    // Fill stdout completely while keeping blocking mode, then release the stand-in
+    // so bed teardown finishes and reporting blocks on the undrained pipe.
+    harness.fill_stdout()?;
+    writeln!(release_file, "go")?;
+    release_file.flush()?;
+    harness.wait_for_teardown(
+        Duration::from_secs(10),
+        "bed did not finish tearing down before reporting",
+    )?;
     thread::sleep(Duration::from_millis(100));
     ensure!(
-        !has_exited(guard.harness.id())?,
+        !has_exited(harness.guard.harness.id())?,
         "harness exited instead of blocking on the full stdout pipe"
     );
 
-    send_signal(guard.pgid, signal)?;
-    if let Err(error) = guard.wait_until_exited(Duration::from_secs(5)) {
-        let _ = guard.kill_group_and_reap();
-        let mut stderr = String::new();
-        let _ = harness_stderr.read_to_string(&mut stderr);
-        bail!("{error} (stderr: {stderr:?})");
-    }
-    let status = guard.reap_clean()?;
-    drop(pipe_read);
-    let mut stderr = String::new();
-    harness_stderr.read_to_string(&mut stderr)?;
+    send_signal(harness.guard.pgid, signal)?;
+    harness.wait_for_exit(Duration::from_secs(5))?;
+    let (status, stderr) = harness.finish()?;
     ensure!(
         status.code() == Some(expected_code),
         "unexpected exit status interrupting blocked {subcommand} report: {status} (stderr: {stderr:?})"
@@ -924,141 +991,30 @@ fn assert_single_signal_exits_with_full_stdout(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let root = tempfile::tempdir()?;
-    let cells = root.path().join("cells");
-    let cell = cells.join("signal/blocked-stop");
-    fs::create_dir_all(&cell)?;
-    let mutant_block = mutant.map_or_else(String::new, |name| {
-        format!(
-            "mutants:\n\
-             \x20 - name: {name}\n\
-             \x20   spec:\n\
-             \x20     apiVersion: v2\n"
-        )
-    });
-    fs::write(
-        cell.join("cell.yaml"),
-        format!(
-            "shows: Stop cleanly when stdout is full.\n\
-             workers:\n\
-             \x20 - name: a\n\
-             script:\n\
-             \x20 - send: {{ as: probe }}\n\
-             expect:\n\
-             \x20 - answers: {{ of: probe, status: 200 }}\n\
-             {mutant_block}"
+    let mut harness =
+        start_with_blocked_stdout(root.path(), subcommand, mutant, false, "exec sleep 60")?;
+    let out = harness.out.clone();
+
+    harness.fill_stdout()?;
+    let signaled = Instant::now();
+    send_signal(harness.guard.pgid, signal)?;
+    harness.wait_for_teardown(
+        Duration::from_secs(10),
+        &format!(
+            "{signal_name} did not finish tearing down worker {} within 10 s",
+            harness.worker_pid
         ),
     )?;
-    fs::write(cell.join("spec.yaml"), "apiVersion: smg.policy/v1\n")?;
-
-    let out = root.path().join("out");
-    let started_fifo = root.path().join("started");
-    ensure!(Command::new("mkfifo")
-        .arg(&started_fifo)
-        .status()?
-        .success());
-
-    let stand_in = root.path().join("stand-in");
-    fs::write(
-        &stand_in,
-        format!(
-            "#!/bin/sh\necho \"$$\" >> '{}'\nexec sleep 60\n",
-            started_fifo.display()
-        ),
-    )?;
-    fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755))?;
-
-    let started_file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&started_fifo)?;
-    let (started_tx, started_rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut line = String::new();
-        if BufReader::new(started_file).read_line(&mut line).is_ok() {
-            let _ = started_tx.send(line);
-        }
-    });
-
-    let (mut pipe_read, mut pipe_write) = create_pipe()?;
-    let child_stdout = pipe_write.try_clone()?;
-
-    let mut guard = {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_gateway-e2e"));
-        command
-            .args([subcommand, "--jobs", "1", "--cells"])
-            .arg(&cells)
-            .arg("--out")
-            .arg(&out)
-            .arg("--gateway-bin")
-            .arg(&stand_in)
-            .arg("--mock-worker-bin")
-            .arg(&stand_in)
-            .stdout(Stdio::from(child_stdout))
-            .stderr(Stdio::piped());
-        ChildGuard::new(spawn_harness(&mut command)?)?
-    };
-    let mut harness_stderr = guard.harness.stderr.take().context("missing stderr")?;
-
-    let banner =
-        read_line_with_timeout(&mut pipe_read, guard.harness.id(), Duration::from_secs(15))?;
+    let teardown_done = Instant::now();
+    harness.wait_for_exit(Duration::from_secs(10))?;
+    let post_teardown = teardown_done.elapsed();
     ensure!(
-        banner.contains("the run folder:"),
-        "unexpected banner: {banner:?}"
+        post_teardown >= Duration::from_millis(1000)
+            && signaled.elapsed() >= Duration::from_millis(1500),
+        "harness exited before the 2 s grace ({post_teardown:?} after teardown), so its final line never blocked"
     );
 
-    let worker_pid: i32 = started_rx
-        .recv_timeout(Duration::from_secs(15))
-        .context("stand-in worker never started")?
-        .trim()
-        .parse()?;
-    guard.pids.push(worker_pid);
-
-    let pid_file = match mutant {
-        Some(name) => out
-            .join("signal/blocked-stop")
-            .join(name)
-            .join("worker-a.pid"),
-        None => out.join("signal/blocked-stop/worker-a.pid"),
-    };
-    let pid_deadline = Instant::now() + Duration::from_secs(15);
-    while !pid_file.is_file() {
-        ensure!(
-            Instant::now() < pid_deadline,
-            "pid file {} was never written",
-            pid_file.display()
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
-    ensure!(read_pid_file(&pid_file)? == worker_pid);
-    ensure!(
-        guard.owns_alive(worker_pid),
-        "stand-in worker {worker_pid} died before the signal"
-    );
-
-    fill_pipe_preserving_blocking(&mut pipe_write)?;
-    drop(pipe_write);
-
-    send_signal(guard.pgid, signal)?;
-    if let Err(error) = guard.wait_until_exited(Duration::from_secs(5)) {
-        let _ = guard.kill_group_and_reap();
-        let mut stderr = String::new();
-        let _ = harness_stderr.read_to_string(&mut stderr);
-        bail!("{error} (stderr: {stderr:?})");
-    }
-    ensure!(
-        !guard.owns_alive(worker_pid),
-        "{signal_name} left stand-in worker {worker_pid} running"
-    );
-    ensure!(
-        !pid_file.exists(),
-        "pid file {} remained after clean stop",
-        pid_file.display()
-    );
-
-    let status = guard.reap_clean()?;
-    drop(pipe_read);
-    let mut stderr = String::new();
-    harness_stderr.read_to_string(&mut stderr)?;
+    let (status, stderr) = harness.finish()?;
     ensure!(
         status.code() == Some(expected_code),
         "unexpected exit status for stopped {subcommand} with full stdout: {status} (stderr: {stderr:?})"

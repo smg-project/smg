@@ -594,7 +594,7 @@ impl StopSignal {
 struct Signals {
     interrupt: Signal,
     terminate: Signal,
-    stopped: Option<(StopSignal, Instant)>,
+    stopped: Option<(StopSignal, Option<Instant>)>,
 }
 
 impl Signals {
@@ -607,13 +607,20 @@ impl Signals {
     }
 
     async fn next(&mut self) -> StopSignal {
-        tokio::select! {
+        let signal = tokio::select! {
             _ = self.interrupt.recv() => StopSignal::Interrupt,
             _ = self.terminate.recv() => StopSignal::Terminate,
-        }
+        };
+        self.stopped.get_or_insert((signal, None));
+        signal
     }
 
-    async fn record_stop(&mut self, signal: StopSignal) {
+    /// Drops any signal that came during teardown, so it cannot cut the final lines
+    /// short, and gives those lines `STOP_REPORT_GRACE` to be written.
+    async fn finish_stop(&mut self) {
+        let Some((signal, None)) = self.stopped else {
+            return;
+        };
         tokio::select! {
             biased;
             _ = self.interrupt.recv() => {}
@@ -624,7 +631,7 @@ impl Signals {
             _ = self.terminate.recv() => {}
             () = std::future::ready(()) => {}
         }
-        self.stopped = Some((signal, Instant::now() + STOP_REPORT_GRACE));
+        self.stopped = Some((signal, Some(Instant::now() + STOP_REPORT_GRACE)));
     }
 
     /// Runs `work` on a blocking thread until it returns, a signal comes, or a stop's
@@ -635,7 +642,7 @@ impl Signals {
     ) -> Result<Result<T, tokio::task::JoinError>, StopSignal> {
         let stopped = self.stopped;
         let grace = async {
-            let Some((signal, deadline)) = stopped else {
+            let Some((signal, Some(deadline))) = stopped else {
                 return std::future::pending().await;
             };
             sleep_until(deadline).await;
@@ -657,9 +664,7 @@ async fn run_until_signal(
 ) -> Result<(Signals, Result<Run<StopSignal>>)> {
     let mut signals = Signals::install()?;
     let result = suite::run_until(cells, names, settings, signals.next()).await;
-    if let Ok(Run::Stopped { signal, .. }) = &result {
-        signals.record_stop(*signal).await;
-    }
+    signals.finish_stop().await;
     Ok((signals, result))
 }
 
@@ -670,9 +675,7 @@ async fn run_mutants_until_signal(
 ) -> Result<(Signals, Result<mutants::Run<StopSignal>>)> {
     let mut signals = Signals::install()?;
     let result = mutants::run_plan_until(cells, plan, settings, signals.next()).await;
-    if let Ok(mutants::Run::Stopped { signal, .. }) = &result {
-        signals.record_stop(*signal).await;
-    }
+    signals.finish_stop().await;
     Ok((signals, result))
 }
 
