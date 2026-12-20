@@ -178,6 +178,29 @@ impl KvEventMonitor {
             degraded_changed |= !state.saw_unranked;
             state.saw_unranked = true;
         }
+        let degraded = &mut degraded_changed;
+        let outcome = Self::admit_live_batch(
+            batch, facts, worker_url, worker_id, indexer, state, on_batch, degraded,
+        );
+        if degraded_changed && (state.targets.is_none() || state.indexes(batch)) {
+            let url = state.target_url(worker_url, rank);
+            Metrics::set_kv_event_degraded_ranks(url, state.degraded_for(rank));
+        }
+        outcome
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "hot-path plumbing, not state")]
+    fn admit_live_batch(
+        batch: &KvEventBatch,
+        facts: BatchFacts,
+        worker_url: &str,
+        worker_id: u32,
+        indexer: &KvIndex,
+        state: &mut WorkerStreamState,
+        on_batch: &mut impl FnMut(&KvEventBatch),
+        degraded_changed: &mut bool,
+    ) -> BatchOutcome {
+        let rank = batch.dp_rank.unwrap_or(0);
         let seq = facts.sequence;
         let clears = facts.clears;
         // A clear reaches the index only if the batch's rank is one this worker indexes:
@@ -211,7 +234,7 @@ impl KvEventMonitor {
                 // with the old publisher and counts as missed once, as in `reset_worker`.
                 Metrics::record_kv_event_missed_batches(url, pending + dropped);
                 Metrics::record_kv_event_resync(url, ResyncReason::PublisherRestart.as_str());
-                degraded_changed = true;
+                *degraded_changed = true;
             }
             Admission::Restart => {
                 // Another rank's publisher restarted: its cursor started over in `admit`
@@ -226,7 +249,7 @@ impl KvEventMonitor {
                     "KV event publisher of another rank restarted; this worker's index is kept"
                 );
                 Metrics::record_kv_event_missed_batches(worker_url, pending);
-                degraded_changed = true;
+                *degraded_changed = true;
             }
             Admission::Replay { .. } if shared_unattached => {
                 // No target indexes this rank: skip replay reconnect and advance its cursor.
@@ -269,7 +292,7 @@ impl KvEventMonitor {
                     },
                     missed,
                 );
-                degraded_changed = true;
+                *degraded_changed = true;
             }
         }
 
@@ -278,9 +301,6 @@ impl KvEventMonitor {
             // Another rank's batch: its cursor moved, but its blocks are that rank's
             // cache, not this worker's. Counted, not indexed.
             Metrics::record_kv_event_batch(worker_url, "other_rank");
-            if degraded_changed && state.targets.is_none() {
-                Metrics::set_kv_event_degraded_ranks(worker_url, state.degraded_ranks());
-            }
             return BatchOutcome::Skipped;
         }
         let took = Self::apply_indexed_batch(
@@ -288,9 +308,6 @@ impl KvEventMonitor {
         );
         let url = state.target_url(worker_url, rank);
         Metrics::record_kv_event_apply(url, took.as_secs_f64());
-        if degraded_changed {
-            Metrics::set_kv_event_degraded_ranks(url, state.degraded_for(rank));
-        }
         BatchOutcome::Applied
     }
 
@@ -357,6 +374,7 @@ impl KvEventMonitor {
                 }
             } else {
                 apply_cleared(worker_id, indexer, &mut state.index);
+                Metrics::set_kv_index_blocks(worker_url, 0);
                 Metrics::record_kv_event_resync(worker_url, ResyncReason::Snapshot.as_str());
             }
             for cursor in state.ranks.values_mut() {
