@@ -650,6 +650,7 @@ async fn the_engine_hears_an_embedding_by_its_one_sample() {
 async fn embedding_batch_invalid_argument_does_not_mask_later_transport_failure() {
     use smg_worker::runtime::StallReason;
     use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
         sync::watch,
     };
@@ -665,26 +666,48 @@ async fn embedding_batch_invalid_argument_does_not_mask_later_transport_failure(
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
     let proxy_port = listener.local_addr().expect("proxy addr").port();
-    let (kill_tx, mut kill_rx) = watch::channel(false);
+    let (both_seen_tx, both_seen_rx) = watch::channel(false);
     let accept_task = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = kill_rx.changed() => break,
-                accepted = listener.accept() => {
-                    let Ok((mut inbound, _)) = accepted else { break };
-                    let mut rx = kill_rx.clone();
-                    tokio::spawn(async move {
-                        if let Ok(mut outbound) = TcpStream::connect(backend).await {
-                            tokio::select! {
-                                _ = rx.changed() => {}
-                                _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
-                            }
-                        }
-                        drop(inbound);
-                    });
-                }
+        let Ok((inbound, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(outbound) = TcpStream::connect(backend).await else {
+            return;
+        };
+        let (mut in_r, mut in_w) = inbound.into_split();
+        let (mut out_r, mut out_w) = outbound.into_split();
+        let req_fwd = tokio::spawn(async move {
+            let _ = tokio::io::copy(&mut in_r, &mut out_w).await;
+        });
+        let mut seen_rx = both_seen_rx.clone();
+        let mut saw_end_headers = false;
+        let mut hdr = [0u8; 9];
+        while out_r.read_exact(&mut hdr).await.is_ok() {
+            let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+            let ftype = hdr[3];
+            let flags = hdr[4];
+            let mut payload = vec![0u8; len];
+            if len > 0 && out_r.read_exact(&mut payload).await.is_err() {
+                break;
+            }
+            if in_w.write_all(&hdr).await.is_err()
+                || (!payload.is_empty() && in_w.write_all(&payload).await.is_err())
+                || in_w.flush().await.is_err()
+            {
+                break;
+            }
+            if ftype == 0x01 && (flags & 0x01) != 0 {
+                saw_end_headers = true;
+                while !*seen_rx.borrow() && seen_rx.changed().await.is_ok() {}
+                let _ = in_w.shutdown().await;
+                break;
             }
         }
+        assert!(
+            saw_end_headers,
+            "proxy must flush InvalidArgument HEADERS(END_STREAM) before closing"
+        );
+        req_fwd.abort();
         drop(listener);
     });
 
@@ -751,7 +774,7 @@ async fn embedding_batch_invalid_argument_does_not_mask_later_transport_failure(
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
 
-    let _ = kill_tx.send(true);
+    let _ = both_seen_tx.send(true);
     let _ = accept_task.await;
     let _ = let_go.send(true);
 

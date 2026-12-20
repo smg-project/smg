@@ -1282,21 +1282,32 @@ impl BasicWorker {
         self.publish_state_under(&self.runtime.load(), false);
     }
 
+    pub(crate) fn publish_liveness_state(&self, rt: &WorkerRuntime) {
+        self.publish_state_under(rt, false);
+        self.signal_liveness();
+    }
+
+    pub(crate) fn expire_unreachable(&self, rt: &WorkerRuntime, bound: Duration) -> bool {
+        if self.metadata.spec.connection_mode != ConnectionMode::Http
+            || !self.metadata.health_config.disable_health_check
+            || !rt.try_expire_request_veto(bound)
+        {
+            return false;
+        }
+        liveness::finish_reentry(self.url(), self.redacted_url(), rt);
+        self.publish_liveness_state(rt);
+        true
+    }
+
     fn stall_reason_under(&self, rt: &WorkerRuntime) -> Option<StallReason> {
         let stall = rt.stall_reason();
         if stall == Some(StallReason::Unreachable)
-            && self.metadata.health_config.disable_health_check
-            && !rt.pushes_load_records()
-            && rt.take_expired_transport_failure(liveness::reentry_bound())
+            && self.expire_unreachable(rt, liveness::reentry_bound(None))
         {
-            if rt.set_stall(None) {
-                Metrics::set_worker_stalled(self.url(), StallReason::Unreachable.as_str(), false);
-                self.publish_state_under(rt, false);
-                self.signal_liveness();
-            }
-            return rt.stall_reason();
+            rt.stall_reason()
+        } else {
+            stall
         }
-        stall
     }
 
     /// Record an outcome on `breaker` only while its circuit is closed, and return whether it was

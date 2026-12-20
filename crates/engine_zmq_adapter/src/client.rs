@@ -2304,13 +2304,14 @@ pub fn is_zmq_transport_failure(status: &tonic::Status) -> bool {
 
 fn is_zmq_link_failure(error: &engine_zmq_client::Error) -> bool {
     use engine_zmq_client::Error;
-    match error {
-        Error::EngineCoreDead | Error::Io(_) | Error::Transport(_) | Error::ClientClosed { .. } => {
-            true
-        }
-        Error::Shared(inner) => is_zmq_link_failure(inner),
-        _ => false,
-    }
+    matches!(
+        error,
+        Error::EngineCoreDead
+            | Error::Io(_)
+            | Error::Transport(_)
+            | Error::ClientClosed { .. }
+            | Error::Shared(_)
+    )
 }
 
 fn zmq_status_of(error: &engine_zmq_client::Error) -> tonic::Status {
@@ -2928,6 +2929,29 @@ mod tests {
                 "capacity pushback must not classify as transport failure: {status}"
             );
         }
+    }
+
+    #[test]
+    fn terminal_shared_decode_failure_keeps_internal_status_and_classifies_as_transport_failure() {
+        use engine_zmq_client::Error;
+
+        let decode = || Error::Decode {
+            target_type: "recv",
+            message: "corrupt frame".to_string(),
+        };
+        let single = zmq_status(decode());
+        assert_eq!(single.code(), Code::Internal);
+        assert!(
+            !is_zmq_transport_failure(&single),
+            "single non-terminal decode error must not veto worker"
+        );
+
+        let terminal = zmq_status(Error::Shared(Arc::new(decode())));
+        assert_eq!(terminal.code(), Code::Internal);
+        assert!(
+            is_zmq_transport_failure(&terminal),
+            "terminal Shared(Decode) after fail_all must classify as transport failure"
+        );
     }
 
     async fn connected_client(dir: &Path, prefix: &str, eos: EosTokenIds) -> ZmqEngineClient {

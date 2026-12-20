@@ -2171,11 +2171,7 @@ impl Router {
                     response
                 }
                 Err(mut error_response) => {
-                    if extract_error_code_from_response(&error_response)
-                        == "read_response_body_failed"
-                    {
-                        liveness::on_transport_failure(source.worker_arc(), "http body");
-                    }
+                    note_http_body_cut(source.worker_arc(), &error_response);
                     if status.is_success() {
                         if let Some(target) = usage {
                             InterruptedUsage::mark(&mut error_response, target);
@@ -2859,10 +2855,7 @@ async fn buffer_transcription_response(
                 (response, error_reason_from_status(status), true)
             }
             Err(error_response) => {
-                if extract_error_code_from_response(&error_response) == "read_response_body_failed"
-                {
-                    liveness::on_transport_failure(placed.worker(), "http body");
-                }
+                note_http_body_cut(placed.worker(), &error_response);
                 let reason = error_reason_for_response(&error_response);
                 (error_response, reason, false)
             }
@@ -2918,6 +2911,12 @@ fn note_http_transport_failure(worker: &Arc<dyn Worker>, e: &reqwest::Error) {
     let net = e.is_connect() || e.is_request() || e.is_body();
     if net && e.status().is_none() && !is_request_timeout(e) {
         liveness::on_transport_failure(worker, "http request");
+    }
+}
+
+fn note_http_body_cut(worker: &Arc<dyn Worker>, response: &Response) {
+    if extract_error_code_from_response(response) == "read_response_body_failed" {
+        liveness::on_transport_failure(worker, "http body");
     }
 }
 

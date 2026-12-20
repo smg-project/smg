@@ -577,6 +577,10 @@ impl LoadTimeline {
     }
 }
 
+const STALL_MASK: u64 = 0b11;
+const REQUEST_ONLY_BIT: u64 = 1 << 2;
+const FAILED_MS_SHIFT: u32 = 3;
+
 /// Shared mutable worker state preserved across same-URL replacements.
 #[derive(Debug)]
 pub struct WorkerRuntime {
@@ -599,8 +603,9 @@ pub struct WorkerRuntime {
     revision: AtomicU64,
     drained_at: AtomicU64,
     overloaded: AtomicBool,
-    /// Liveness veto, a [`StallReason`] as `u8` (0 = none).
-    stall: AtomicU8,
+    /// Packed liveness state: stall reason (bits 0..2), request-only veto flag (bit 2), and
+    /// failure timestamp in `now_ms()` milliseconds (bits 3..64).
+    liveness_word: AtomicU64,
     liveness_signalled: AtomicBool,
     /// Series table index plus one (0 = none yet), with `BREAKER_OPEN_BIT` when the breaker is open
     /// and `STALE_BIT` when a retired instance marked it.
@@ -614,7 +619,6 @@ pub struct WorkerRuntime {
     last_contact_ms: AtomicU64,
     last_token_ms: AtomicU64,
     last_waiting_reqs: AtomicI64,
-    transport_failed_ms: AtomicU64,
     pushed_loads: AtomicBool,
     engine_stalled: AtomicBool,
     last_load_sample: AtomicUsize,
@@ -955,7 +959,7 @@ impl WorkerRuntime {
             revision: AtomicU64::new(0),
             drained_at: AtomicU64::new(0),
             overloaded: AtomicBool::new(false),
-            stall: AtomicU8::new(0),
+            liveness_word: AtomicU64::new(0),
             liveness_signalled: AtomicBool::new(false),
             published_state: AtomicU8::new(0),
             publish_lock: Mutex::new(()),
@@ -964,7 +968,6 @@ impl WorkerRuntime {
             last_contact_ms: AtomicU64::new(super::health::liveness::now_ms()),
             last_token_ms: AtomicU64::new(super::health::liveness::now_ms()),
             last_waiting_reqs: AtomicI64::new(0),
-            transport_failed_ms: AtomicU64::new(0),
             pushed_loads: AtomicBool::new(false),
             engine_stalled: AtomicBool::new(false),
             last_load_sample: AtomicUsize::new(0),
@@ -1019,33 +1022,73 @@ impl WorkerRuntime {
         indexed - base
     }
 
+    fn update_liveness(&self, f: impl FnMut(u64) -> Option<u64>) -> Result<u64, u64> {
+        self.liveness_word
+            .try_update(Ordering::AcqRel, Ordering::Acquire, f)
+    }
+
     pub fn note_transport_failure(&self) {
-        self.transport_failed_ms
-            .store(super::health::liveness::now_ms().max(1), Ordering::Relaxed);
+        let now = super::health::liveness::now_ms().max(1);
+        let _ = self.update_liveness(|old| Some((old & STALL_MASK) | (now << FAILED_MS_SHIFT)));
     }
 
     pub fn transport_failure_pending(&self) -> bool {
-        self.transport_failed_ms.load(Ordering::Relaxed) != 0
+        (self.liveness_word.load(Ordering::Relaxed) >> FAILED_MS_SHIFT) != 0
     }
 
-    pub(crate) fn take_expired_transport_failure(&self, bound: Duration) -> bool {
-        let stamp = self.transport_failed_ms.load(Ordering::Relaxed);
-        if stamp == 0 || Self::age_of(stamp) < bound {
-            return false;
-        }
-        self.transport_failed_ms
-            .compare_exchange(stamp, 0, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
+    pub(crate) fn note_request_transport_failure(&self) -> Option<Option<StallReason>> {
+        let (now, u) = (
+            super::health::liveness::now_ms().max(1),
+            StallReason::Unreachable as u64,
+        );
+        let prev = self
+            .update_liveness(|old| {
+                let mon = (old & STALL_MASK) == u && old & REQUEST_ONLY_BIT == 0;
+                Some(u | if mon { 0 } else { REQUEST_ONLY_BIT } | (now << FAILED_MS_SHIFT))
+            })
+            .unwrap_or(0);
+        let stall = StallReason::from_u8((prev & STALL_MASK) as u8);
+        (stall != Some(StallReason::Unreachable)).then_some(stall)
+    }
+
+    pub(crate) fn clear_stall_for_contact(
+        &self,
+        only_unreach: bool,
+    ) -> Option<(StallReason, bool)> {
+        let prev = self
+            .update_liveness(|old| {
+                let s = StallReason::from_u8((old & STALL_MASK) as u8)?;
+                (!only_unreach || s == StallReason::Unreachable).then_some(0)
+            })
+            .ok()?;
+        let s = StallReason::from_u8((prev & STALL_MASK) as u8)?;
+        Some((s, prev & REQUEST_ONLY_BIT != 0))
+    }
+
+    pub(crate) fn try_expire_request_veto(&self, bound: Duration) -> bool {
+        let w = self.liveness_word.load(Ordering::Acquire);
+        let stamp = w >> FAILED_MS_SHIFT;
+        (w & (STALL_MASK | REQUEST_ONLY_BIT))
+            == (StallReason::Unreachable as u64 | REQUEST_ONLY_BIT)
+            && stamp != 0
+            && Self::age_of(stamp) >= bound
+            && self
+                .liveness_word
+                .compare_exchange(w, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
     }
 
     pub fn stall_reason(&self) -> Option<StallReason> {
-        StallReason::from_u8(self.stall.load(Ordering::Acquire))
+        StallReason::from_u8((self.liveness_word.load(Ordering::Acquire) & STALL_MASK) as u8)
     }
 
     /// Set or clear the veto; `true` when it changed.
     pub fn set_stall(&self, reason: Option<StallReason>) -> bool {
-        let next = reason.map_or(0, |reason| reason as u8);
-        self.stall.swap(next, Ordering::AcqRel) != next
+        let next = reason.map_or(0, |reason| reason as u64);
+        let prev = self
+            .update_liveness(|old| Some((old & !(STALL_MASK | REQUEST_ONLY_BIT)) | next))
+            .unwrap_or(0);
+        (prev & STALL_MASK) != next
     }
 
     /// Returns `true` when no signal was waiting, which is when the caller sends one.
@@ -1219,7 +1262,8 @@ impl WorkerRuntime {
     pub fn note_contact(&self) {
         self.last_contact_ms
             .store(super::health::liveness::now_ms(), Ordering::Relaxed);
-        self.transport_failed_ms.store(0, Ordering::Relaxed);
+        self.liveness_word
+            .fetch_and(STALL_MASK | REQUEST_ONLY_BIT, Ordering::AcqRel);
         self.contact_wake.notify_one();
     }
 
@@ -1232,13 +1276,14 @@ impl WorkerRuntime {
         // A token within the stamped millisecond returns after one load; otherwise per-token stores
         // and the notifier would bounce cache lines between cores.
         if self.last_token_ms.load(Ordering::Relaxed) == now
-            && self.transport_failed_ms.load(Ordering::Relaxed) == 0
+            && (self.liveness_word.load(Ordering::Relaxed) >> FAILED_MS_SHIFT) == 0
         {
             return;
         }
         self.last_token_ms.store(now, Ordering::Relaxed);
         self.last_contact_ms.store(now, Ordering::Relaxed);
-        self.transport_failed_ms.store(0, Ordering::Relaxed);
+        self.liveness_word
+            .fetch_and(STALL_MASK | REQUEST_ONLY_BIT, Ordering::AcqRel);
         self.contact_wake.notify_one();
     }
 

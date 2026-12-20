@@ -158,9 +158,6 @@ impl RelaySource {
             "Stream ended by the worker before completion: {}",
             cut.cause
         );
-        if cut.code != Some(REQUEST_TIMEOUT_CODE) {
-            liveness::on_transport_failure(&self.worker, "http stream");
-        }
         self.worker.record_outcome(cut.status.as_u16());
         Metrics::record_worker_error(
             self.worker_type,
