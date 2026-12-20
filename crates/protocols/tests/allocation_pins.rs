@@ -665,7 +665,7 @@ fn reading_structured_requests_through_the_entry_check() {
         } if matches!(parts.as_slice(), [ResponseContentPart::InputText { .. }])
     ));
 
-    assert_entry_check_pin("chat-structured", chat_calls, chat_bytes, 40);
+    assert_entry_check_pin("chat-structured", chat_calls, chat_bytes, 39);
     assert_entry_check_pin("messages-structured", msg_calls, msg_bytes, 40);
     assert_entry_check_pin("responses-structured", resp_calls, resp_bytes, 121);
 }
@@ -954,5 +954,73 @@ fn draining_an_ignored_part_holds_a_chunk_not_the_part() {
     assert!(
         sixteen <= one + FRAME as isize,
         "a part sixteen times larger holds no more than one frame more: {sixteen} against {one}"
+    );
+}
+
+/// Deserializing each of the six `Arc<String>` media fields allocates directly
+/// into `Arc::new` without serde's intermediate `Box<String>` allocation.
+#[test]
+fn deserializing_media_arc_strings_skips_the_temporary_box() {
+    use openai_protocol::{
+        common::{AudioUrl, ImageUrl, InputAudio, VideoUrl},
+        messages::ImageSource,
+    };
+
+    let (img, img_calls) = allocations_during(|| {
+        serde_json::from_str::<ImageUrl>(r#"{"url":"https://example.com/a.jpg"}"#)
+            .expect("image_url deserializes")
+    });
+    let (aud, aud_calls) = allocations_during(|| {
+        serde_json::from_str::<AudioUrl>(r#"{"url":"https://example.com/a.wav"}"#)
+            .expect("audio_url deserializes")
+    });
+    let (in_aud, in_aud_calls) = allocations_during(|| {
+        serde_json::from_str::<InputAudio>(r#"{"data":"UklGRg==","format":"wav"}"#)
+            .expect("input_audio deserializes")
+    });
+    let (vid, vid_calls) = allocations_during(|| {
+        serde_json::from_str::<VideoUrl>(r#"{"url":"https://example.com/a.mp4"}"#)
+            .expect("video_url deserializes")
+    });
+    let (src_b64, src_b64_calls) = allocations_during(|| {
+        serde_json::from_str::<ImageSource>(
+            r#"{"type":"base64","media_type":"image/png","data":"iVBORw=="}"#,
+        )
+        .expect("base64 image source deserializes")
+    });
+    let (src_url, src_url_calls) = allocations_during(|| {
+        serde_json::from_str::<ImageSource>(r#"{"type":"url","url":"https://example.com/i.png"}"#)
+            .expect("url image source deserializes")
+    });
+
+    eprintln!(
+        "allocation calls per media Arc<String> read: image_url {img_calls}, audio_url {aud_calls}, input_audio {in_aud_calls}, video_url {vid_calls}, image_source_base64 {src_b64_calls}, image_source_url {src_url_calls}"
+    );
+    assert_eq!(img.url.as_str(), "https://example.com/a.jpg");
+    assert_eq!(aud.url.as_str(), "https://example.com/a.wav");
+    assert_eq!(in_aud.data.as_str(), "UklGRg==");
+    assert_eq!(in_aud.format, "wav");
+    assert_eq!(vid.url.as_str(), "https://example.com/a.mp4");
+    assert!(
+        matches!(src_b64, ImageSource::Base64 { ref data, ref media_type } if data.as_str() == "iVBORw==" && media_type == "image/png")
+    );
+    assert!(
+        matches!(src_url, ImageSource::Url { ref url } if url.as_str() == "https://example.com/i.png")
+    );
+
+    assert_eq!(img_calls, 2, "String buffer + ArcInner, no temporary Box");
+    assert_eq!(aud_calls, 2, "String buffer + ArcInner, no temporary Box");
+    assert_eq!(
+        in_aud_calls, 3,
+        "data buffer + ArcInner + format buffer, no temporary Box"
+    );
+    assert_eq!(vid_calls, 2, "String buffer + ArcInner, no temporary Box");
+    assert_eq!(
+        src_b64_calls, 4,
+        "tagged Content buffer + media_type + data + ArcInner, no temporary Box"
+    );
+    assert_eq!(
+        src_url_calls, 3,
+        "tagged Content buffer + url + ArcInner, no temporary Box"
     );
 }

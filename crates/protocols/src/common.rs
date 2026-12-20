@@ -672,10 +672,19 @@ impl ContentPart {
     }
 }
 
+/// Deserializes an `Arc<String>` directly through `Arc::new`, skipping serde's
+/// default intermediate `Box<String>` allocation.
+pub(crate) fn deserialize_arc_string<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Arc<String>, D::Error> {
+    String::deserialize(deserializer).map(Arc::new)
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
 pub struct ImageUrl {
     /// The image's URL or `data:` URL, shared with every reader of the
     /// request (the media plan among them) instead of copied.
+    #[serde(deserialize_with = "deserialize_arc_string")]
     pub url: Arc<String>,
     /// Detail hint (`"auto"`, `"default"`, `"low"`, or `"high"`).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -702,12 +711,14 @@ pub struct ImageUrl {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
 pub struct AudioUrl {
     /// The clip's URL or `data:` URL, shared with its readers.
+    #[serde(deserialize_with = "deserialize_arc_string")]
     pub url: Arc<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
 pub struct InputAudio {
     /// Base64-encoded audio bytes, shared with the readers that decode them.
+    #[serde(deserialize_with = "deserialize_arc_string")]
     pub data: Arc<String>,
     /// Encoded audio format. The OpenAI Chat API supports `wav` and `mp3`.
     pub format: String,
@@ -716,6 +727,7 @@ pub struct InputAudio {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
 pub struct VideoUrl {
     /// The clip's URL or `data:` URL, shared with its readers.
+    #[serde(deserialize_with = "deserialize_arc_string")]
     pub url: Arc<String>,
     /// Detail hint (`"auto"`, `"default"`, `"low"`, or `"high"`).
     ///
