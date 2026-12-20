@@ -186,7 +186,7 @@ pub(super) fn unsupported_over_grpc(workers: &[Worker], script: &[Step]) -> Opti
         ),
     ])
     .or_else(|| {
-        let pair = workers.iter().any(Worker::is_pair_side);
+        let pair = workers.iter().any(Worker::is_disaggregated);
         sends()
             .filter(|send| send.open)
             .find_map(|s| unsupported_open_body(s.path.as_deref(), s.body.as_ref()?, pair))
