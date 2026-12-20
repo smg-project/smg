@@ -115,6 +115,7 @@ fn a_snapshot_reads_the_memory_after_its_wait_and_the_clock_and_the_cpu_time_bef
 
 /// The read after a window waits `STATUS_SETTLE` between its scrape and its memory
 /// read, on the process's own `/proc` entry.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_settled_snapshot_waits_out_the_purge_its_scrape_starts() {
     let dir = tempfile::tempdir().unwrap();

@@ -146,6 +146,32 @@ fn a_fleet_names_its_default_paths_and_refuses_the_ones_it_does_not_serve() {
 }
 
 #[test]
+fn the_http_fleet_refuses_the_generate_paths_and_every_fleet_drives_the_same_defaults() {
+    for path in ["generate_stream", "generate_stream_spaced_long"] {
+        assert!(!Fleet::Http.serves(path), "{path}");
+        assert!(Fleet::PrefillDecode.serves(path), "{path}");
+    }
+    for path in [
+        "chat",
+        "stream",
+        "tools",
+        "json",
+        "completion_stream",
+        "stream_logprobs",
+        "messages",
+        "messages_stream",
+        "messages_stream_spaced",
+    ] {
+        assert!(Fleet::Http.serves(path), "{path}");
+    }
+    assert!(!Fleet::Http.serves("generate_stream_spaced"));
+    assert!(Fleet::Grpc.serves("messages") && Fleet::PrefillDecode.serves("messages_stream"));
+    assert_eq!(Fleet::Http.default_paths(), DEFAULT_PATHS);
+    assert_eq!(Fleet::Grpc.default_paths(), DEFAULT_PATHS);
+    assert_eq!(Fleet::PrefillDecode.default_paths(), DEFAULT_PATHS);
+}
+
+#[test]
 fn the_spaced_streams_pace_their_frames_and_the_burst_paths_do_not() {
     for name in [
         "generate_stream_spaced",

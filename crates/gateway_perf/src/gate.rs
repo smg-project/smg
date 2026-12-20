@@ -3,7 +3,7 @@ use std::{fs, path::Path};
 use anyhow::{anyhow, bail, Context, Result};
 use fancy_regex::Regex;
 
-use crate::{cells::Results, median, py_float, py_g, report::per_side, round3};
+use crate::{median, py_float, py_g, report::per_side, results::Results, round3};
 
 #[derive(Clone, Debug)]
 pub struct Gate {

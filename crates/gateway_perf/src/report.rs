@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use crate::{cells::Results, median, SIDES};
+use crate::{median, results::Results, SIDES};
 
 /// (max - min) / |median| of a sample; None for an empty sample or a zero median.
 pub fn spread(values: &[f64]) -> Option<f64> {

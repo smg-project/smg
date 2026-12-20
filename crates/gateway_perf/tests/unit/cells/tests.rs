@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    bed::Fleet,
-    paths::{path_named, DEFAULT_GW_ARGS},
+    bed::{Fleet, DEFAULT_GW_ARGS},
+    paths::path_named,
 };
 
 pub(crate) fn results_of(base: &[(&str, &[f64])], pr: &[(&str, &[f64])]) -> Results {

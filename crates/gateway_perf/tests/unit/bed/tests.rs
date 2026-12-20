@@ -249,30 +249,7 @@ fn the_http_fleet_keeps_the_regular_block_and_keys_its_engines_by_the_http_wire(
         "4 scripted mock engines on the HTTP wire"
     );
     assert_eq!((Fleet::Http.as_str(), Fleet::Http.wire()), ("http", "http"));
-    for path in ["generate_stream", "generate_stream_spaced_long"] {
-        assert!(!Fleet::Http.serves(path), "{path}");
-        assert!(Fleet::PrefillDecode.serves(path), "{path}");
-    }
-    for path in [
-        "chat",
-        "stream",
-        "tools",
-        "json",
-        "completion_stream",
-        "stream_logprobs",
-        "messages",
-        "messages_stream",
-        "messages_stream_spaced",
-    ] {
-        assert!(Fleet::Http.serves(path), "{path}");
-    }
     assert_eq!(Fleet::PrefillDecode.wire(), "grpc");
-    assert!(Fleet::Http.serves("chat") && Fleet::Http.serves("completion_stream"));
-    assert!(Fleet::Http.serves("messages") && !Fleet::Http.serves("generate_stream_spaced"));
-    assert!(Fleet::Grpc.serves("messages") && Fleet::PrefillDecode.serves("messages_stream"));
-    assert_eq!(Fleet::Http.default_paths(), DEFAULT_PATHS);
-    assert_eq!(Fleet::Grpc.default_paths(), DEFAULT_PATHS);
-    assert_eq!(Fleet::PrefillDecode.default_paths(), DEFAULT_PATHS);
     let bed = Bed::new(&cfg, Path::new("/h"), Path::new("/run"), true);
     let env: BTreeMap<String, String> = bed.env().into_iter().collect();
     assert_eq!(env["FLEET"], "http");

@@ -11,8 +11,9 @@ use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+pub use crate::results::{Results, SideResults};
 use crate::{
-    bed::{enqueue, script_counts, Bed, BedConfig, ScriptCounts},
+    bed::{enqueue, Bed, BedConfig, ScriptCounts},
     counters::{parse_jemalloc, settled_snapshot, snapshot, PerfStat, Snapshot},
     gate, hms, loadavg, now_seconds,
     paths::{answers, interleaved_order, PathSpec},
@@ -90,42 +91,6 @@ impl Settings {
             String::new()
         } else {
             format!("; gateway flags before `{base}`, after `{head}`")
-        }
-    }
-}
-
-/// One side of `results.json`.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SideResults {
-    pub binary: String,
-    pub runs: Vec<BTreeMap<String, f64>>,
-    pub seconds: Vec<f64>,
-}
-
-/// `results.json`: the shape `scripts/bench_gate.py compare` reads. Per side one run per
-/// repeat, each run a map of `<path>/<metric>` to its per-request value; `unit` is ""
-/// (the ids carry their units) where a criterion file has none (nanoseconds).
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Results {
-    pub base: SideResults,
-    pub bench_args: Vec<String>,
-    pub filter: Option<String>,
-    pub note: String,
-    pub order: Vec<String>,
-    pub pr: SideResults,
-    pub repeats: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub unit: Option<String>,
-}
-
-impl Results {
-    pub fn side(&self, side: &str) -> &SideResults {
-        if side == "base" {
-            &self.base
-        } else {
-            &self.pr
         }
     }
 }
@@ -310,7 +275,7 @@ fn measure(
     // The memory after the window is the gated figure: it is read once the purge this
     // snapshot's scrape starts has ended.
     let s1 = settled_snapshot(bed)?;
-    let script = spec.map(|_| script_counts(bed));
+    let script = spec.map(|_| bed.script_counts());
     Ok(Measured {
         summary,
         s0,
@@ -888,7 +853,7 @@ fn soak_windows(
     Ok(SoakMeasured {
         rows,
         summaries,
-        script: script_counts(bed),
+        script: bed.script_counts(),
     })
 }
 
@@ -1047,7 +1012,7 @@ fn smoke_paths(settings: &Settings, bed: &Bed, paths: &[PathSpec]) -> Result<i32
                 threads: 2,
             },
         )?;
-        let counts = script_counts(bed);
+        let counts = bed.script_counts();
         let first = fs::read_to_string(sdir.join("client.err"))
             .unwrap_or_default()
             .lines()
