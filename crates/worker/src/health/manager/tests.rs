@@ -3980,6 +3980,27 @@ struct FlushGate {
     release: watch::Receiver<bool>,
 }
 
+impl FlushGate {
+    async fn pass(&self) {
+        self.pass_counting(None).await;
+    }
+
+    async fn pass_counting(&self, transport_in_flight: Option<&AtomicUsize>) {
+        if let Some(counter) = transport_in_flight {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+        let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(now, Ordering::SeqCst);
+        self.entered.send_modify(|n| *n += 1);
+        let mut release = self.release.clone();
+        let _ = release.wait_for(|&go| go).await;
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        if let Some(counter) = transport_in_flight {
+            counter.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
 /// An engine connection that carries the admin calls and counts the cache flushes it is
 /// asked for. Each flush fails with `status` when it is set; otherwise the first
 /// `timed_out` of them time out, and each later one passes.
@@ -4028,12 +4049,7 @@ impl EngineConnection for FlushedEngine {
 
     async fn flush_cache(&self, _timeout_s: f32) -> Result<AdminAnswer, tonic::Status> {
         if let Some(gate) = &self.gate {
-            let now = gate.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-            gate.peak.fetch_max(now, Ordering::SeqCst);
-            gate.entered.send_modify(|n| *n += 1);
-            let mut release = gate.release.clone();
-            let _ = release.wait_for(|&go| go).await;
-            gate.in_flight.fetch_sub(1, Ordering::SeqCst);
+            gate.pass().await;
         }
         let n = self.flushes.fetch_add(1, Ordering::SeqCst);
         if let Some(status) = &self.status {
@@ -4076,7 +4092,7 @@ impl EngineConnection for FlushedEngine {
     }
 }
 
-fn shared_zmq_slot(engine: &FlushedEngine) -> Arc<EngineConnectionCache> {
+fn shared_zmq_slot<E: EngineConnection + Clone>(engine: &E) -> Arc<EngineConnectionCache> {
     let connection: Arc<dyn EngineConnection> = Arc::new(engine.clone());
     Arc::new(EngineConnectionCache::new(tokio::sync::OnceCell::from(
         connection,
@@ -4097,7 +4113,7 @@ fn zmq_rank_workers_on(base: &str, shared: &Arc<EngineConnectionCache>) -> [Arc<
 
 /// The two rank workers of the ZMQ engine at `base`, with the one connection `engine`
 /// between them, as a registration builds them.
-fn zmq_rank_workers(base: &str, engine: &FlushedEngine) -> [Arc<dyn Worker>; 2] {
+fn zmq_rank_workers<E: EngineConnection + Clone>(base: &str, engine: &E) -> [Arc<dyn Worker>; 2] {
     zmq_rank_workers_on(base, &shared_zmq_slot(engine))
 }
 
@@ -5783,6 +5799,7 @@ struct ProfiledEngine {
     fail_first_start: bool,
     fail_first_stop_answer: bool,
     gate: Option<Arc<FlushGate>>,
+    transport_in_flight: Option<Arc<AtomicUsize>>,
 }
 
 impl ProfiledEngine {
@@ -5796,12 +5813,8 @@ impl ProfiledEngine {
 
     async fn pass_gate(&self) {
         if let Some(gate) = &self.gate {
-            let now = gate.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-            gate.peak.fetch_max(now, Ordering::SeqCst);
-            gate.entered.send_modify(|n| *n += 1);
-            let mut release = gate.release.clone();
-            let _ = release.wait_for(|&go| go).await;
-            gate.in_flight.fetch_sub(1, Ordering::SeqCst);
+            gate.pass_counting(self.transport_in_flight.as_deref())
+                .await;
         }
     }
 }
@@ -5876,32 +5889,6 @@ impl EngineConnection for ProfiledEngine {
     }
 }
 
-fn shared_profile_zmq_slot(engine: &ProfiledEngine) -> Arc<EngineConnectionCache> {
-    let connection: Arc<dyn EngineConnection> = Arc::new(engine.clone());
-    Arc::new(EngineConnectionCache::new(tokio::sync::OnceCell::from(
-        connection,
-    )))
-}
-
-fn zmq_profile_rank_workers_on(
-    base: &str,
-    shared: &Arc<EngineConnectionCache>,
-) -> [Arc<dyn Worker>; 2] {
-    [0, 1].map(|rank| {
-        Arc::new(
-            BasicWorkerBuilder::new(base)
-                .connection_mode(ConnectionMode::Zmq)
-                .dp_config(rank, 2)
-                .shared_engine_connection(Arc::clone(shared))
-                .build(),
-        ) as Arc<dyn Worker>
-    })
-}
-
-fn zmq_profile_rank_workers(base: &str, engine: &ProfiledEngine) -> [Arc<dyn Worker>; 2] {
-    zmq_profile_rank_workers_on(base, &shared_profile_zmq_slot(engine))
-}
-
 #[tokio::test]
 #[expect(
     clippy::disallowed_methods,
@@ -5944,7 +5931,7 @@ async fn a_fleet_profile_asks_a_shared_zmq_connection_once_and_names_each_rank_w
     let cred_base = "tcp://user:profsecret@10.0.0.1:5555?token=qprof";
     let registry = WorkerRegistry::new();
     for (engine, base) in shared.iter().zip(["ipc:///tmp/prof-a", cred_base]) {
-        for worker in zmq_profile_rank_workers(base, engine) {
+        for worker in zmq_rank_workers(base, engine) {
             registry.register(worker).unwrap();
         }
     }
@@ -6020,20 +6007,38 @@ async fn a_fleet_profile_asks_a_shared_zmq_connection_once_and_names_each_rank_w
 #[tokio::test]
 async fn a_failed_profile_of_a_shared_zmq_connection_fails_each_rank_worker_once_with_redacted_urls(
 ) {
-    let shared = ProfiledEngine {
+    let shared_fail = ProfiledEngine {
+        fail_first_start: true,
+        fail_first_stop_answer: true,
+        ..Default::default()
+    };
+    let shared_ok = ProfiledEngine::default();
+    let digit_fail = ProfiledEngine {
         fail_first_start: true,
         fail_first_stop_answer: true,
         ..Default::default()
     };
     let registry = WorkerRegistry::new();
-    for worker in
-        zmq_profile_rank_workers("tcp://user:failsecret@10.0.0.2:5555?token=qfail", &shared)
-    {
+    for worker in zmq_rank_workers(
+        "tcp://user:failsecret@10.0.0.2:5555?token=qfail",
+        &shared_fail,
+    ) {
+        registry.register(worker).unwrap();
+    }
+    for worker in zmq_rank_workers("tcp://okuser:oksecret@10.0.0.6:5555?token=qok", &shared_ok) {
         registry.register(worker).unwrap();
     }
     registry
         .register(Arc::new(
             BasicWorkerBuilder::new("tcp://pebble@2130706433")
+                .connection_mode(ConnectionMode::Zmq)
+                .engine_connection(digit_fail.clone())
+                .build(),
+        ))
+        .unwrap();
+    registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("tcp://unsupported:badpass@10.0.0.5:5555?token=qunsup")
                 .connection_mode(ConnectionMode::Zmq)
                 .engine_connection(NoEngine)
                 .build(),
@@ -6047,12 +6052,29 @@ async fn a_failed_profile_of_a_shared_zmq_connection_fails_each_rank_worker_once
         ))
         .unwrap();
 
+    let secrets = [
+        "failsecret",
+        "qfail",
+        "oksecret",
+        "qok",
+        "pebble",
+        "badpass",
+        "qunsup",
+        "secret2",
+        "v2",
+    ];
+    let expected_ok = ["tcp://***@10.0.0.6:5555@0", "tcp://***@10.0.0.6:5555@1"];
+
     let options = ProfileOptions::default();
     let started = WorkerManager::start_profile_all(&registry, &options, None).await;
     assert_eq!(
-        shared.starts(),
-        1,
-        "shared ZMQ failure must not retry rank 1"
+        (
+            shared_fail.starts(),
+            shared_ok.starts(),
+            digit_fail.starts()
+        ),
+        (1, 1, 1),
+        "each shared ZMQ connection must be called once"
     );
     assert_eq!(
         (
@@ -6060,15 +6082,20 @@ async fn a_failed_profile_of_a_shared_zmq_connection_fails_each_rank_worker_once
             started.successful.len(),
             started.failed.len()
         ),
-        (4, 0, 4)
+        (7, 2, 5)
     );
+    assert_eq!(started.message, "Profile start: 2 succeeded, 5 failed");
+    let mut ok = started.successful;
+    ok.sort();
+    assert_eq!(ok, expected_ok);
     let mut failed = started.failed;
     failed.sort();
     assert_eq!(failed[0].0, "tcp://***@10.0.0.2:5555@0");
     assert_eq!(failed[1].0, "tcp://***@10.0.0.2:5555@1");
     assert_eq!(failed[2].0, "tcp://***@10.0.0.4:5555");
-    assert_eq!(failed[3].0, "tcp://***@2130706433");
-    for (worker, err) in &failed[..2] {
+    assert_eq!(failed[3].0, "tcp://***@10.0.0.5:5555");
+    assert_eq!(failed[4].0, "tcp://***@2130706433");
+    for (worker, err) in [&failed[0], &failed[1], &failed[4]] {
         assert!(
             err.starts_with(&format!("start_profile failed for worker {worker}: ")),
             "{err}"
@@ -6084,7 +6111,7 @@ async fn a_failed_profile_of_a_shared_zmq_connection_fails_each_rank_worker_once
         failed[3].1
     );
     for (worker, err) in &failed {
-        for secret in ["failsecret", "qfail", "pebble", "secret2", "v2"] {
+        for secret in secrets {
             assert!(
                 !worker.contains(secret) && !err.contains(secret),
                 "leaked `{secret}` in ({worker}, {err})"
@@ -6094,9 +6121,9 @@ async fn a_failed_profile_of_a_shared_zmq_connection_fails_each_rank_worker_once
 
     let stopped = WorkerManager::stop_profile_all(&registry, None).await;
     assert_eq!(
-        shared.stops(),
-        1,
-        "shared ZMQ stop failure must not retry rank 1"
+        (shared_fail.stops(), shared_ok.stops(), digit_fail.stops()),
+        (1, 1, 1),
+        "each shared ZMQ connection must be stopped once"
     );
     assert_eq!(
         (
@@ -6104,11 +6131,16 @@ async fn a_failed_profile_of_a_shared_zmq_connection_fails_each_rank_worker_once
             stopped.successful.len(),
             stopped.failed.len()
         ),
-        (4, 0, 4)
+        (7, 2, 5)
     );
+    assert_eq!(stopped.message, "Profile stop: 2 succeeded, 5 failed");
+    let mut ok = stopped.successful;
+    ok.sort();
+    assert_eq!(ok, expected_ok);
     let mut failed = stopped.failed;
     failed.sort();
-    for (worker, err) in &failed[..2] {
+    assert_eq!(failed[4].0, "tcp://***@2130706433");
+    for (worker, err) in [&failed[0], &failed[1], &failed[4]] {
         assert!(
             err.starts_with(&format!("stop_profile failed for worker {worker}: ")),
             "{err}"
@@ -6116,7 +6148,7 @@ async fn a_failed_profile_of_a_shared_zmq_connection_fails_each_rank_worker_once
         assert!(err.contains("profiler is not running"), "{err}");
     }
     for (worker, err) in &failed {
-        for secret in ["failsecret", "qfail", "pebble", "secret2", "v2"] {
+        for secret in secrets {
             assert!(
                 !worker.contains(secret) && !err.contains(secret),
                 "leaked `{secret}` in ({worker}, {err})"
@@ -6148,7 +6180,7 @@ async fn a_fleet_profile_during_zmq_rank_expansion_and_removal_calls_once_and_re
             gate: Some(gate),
             ..Default::default()
         };
-        let shared = shared_profile_zmq_slot(&engine);
+        let shared = shared_zmq_slot(&engine);
         let registry = Arc::new(WorkerRegistry::new());
         let source = Arc::new(
             BasicWorkerBuilder::new(base)
@@ -6157,7 +6189,7 @@ async fn a_fleet_profile_during_zmq_rank_expansion_and_removal_calls_once_and_re
                 .build(),
         );
         registry.register(source).unwrap();
-        let rank_workers = zmq_profile_rank_workers_on(base, &shared);
+        let rank_workers = zmq_rank_workers_on(base, &shared);
         let raw_urls: Vec<String> = std::iter::once(base.to_string())
             .chain(rank_workers.iter().map(|w| w.url().to_string()))
             .collect();
@@ -6215,6 +6247,8 @@ async fn a_fleet_profile_during_zmq_rank_expansion_and_removal_calls_once_and_re
 #[tokio::test]
 async fn a_mixed_fleet_profile_holds_one_concurrency_cap_across_grpc_and_zmq() {
     let options = ProfileOptions::default();
+    let grpc_count = MAX_CONCURRENT / 2;
+    let zmq_count = MAX_CONCURRENT + 2;
     for is_start in [true, false] {
         let (entered_tx, mut entered_rx) = watch::channel(0usize);
         let (release_tx, release_rx) = watch::channel(false);
@@ -6224,11 +6258,13 @@ async fn a_mixed_fleet_profile_holds_one_concurrency_cap_across_grpc_and_zmq() {
             entered: entered_tx,
             release: release_rx,
         });
+        let grpc_in_flight = Arc::new(AtomicUsize::new(0));
+        let zmq_in_flight = Arc::new(AtomicUsize::new(0));
         let registry = WorkerRegistry::new();
-        let mut zmq_engines = Vec::with_capacity(MAX_CONCURRENT);
-        for i in 0..MAX_CONCURRENT {
+        for i in 0..grpc_count {
             let grpc_engine = ProfiledEngine {
                 gate: Some(Arc::clone(&gate)),
+                transport_in_flight: Some(Arc::clone(&grpc_in_flight)),
                 ..Default::default()
             };
             let grpc = BasicWorkerBuilder::new(format!("grpc://prof-{i}:9000"))
@@ -6236,12 +6272,15 @@ async fn a_mixed_fleet_profile_holds_one_concurrency_cap_across_grpc_and_zmq() {
                 .engine_connection(grpc_engine)
                 .build();
             registry.register(Arc::new(grpc)).unwrap();
-
+        }
+        let mut zmq_engines = Vec::with_capacity(zmq_count);
+        for i in 0..zmq_count {
             let zmq_engine = ProfiledEngine {
                 gate: Some(Arc::clone(&gate)),
+                transport_in_flight: Some(Arc::clone(&zmq_in_flight)),
                 ..Default::default()
             };
-            for worker in zmq_profile_rank_workers(&format!("ipc:///tmp/prof-{i}"), &zmq_engine) {
+            for worker in zmq_rank_workers(&format!("ipc:///tmp/prof-{i}"), &zmq_engine) {
                 registry.register(worker).unwrap();
             }
             zmq_engines.push(zmq_engine);
@@ -6265,14 +6304,17 @@ async fn a_mixed_fleet_profile_holds_one_concurrency_cap_across_grpc_and_zmq() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             let held = gate.in_flight.load(Ordering::SeqCst);
+            let grpc_held = grpc_in_flight.load(Ordering::SeqCst);
+            let zmq_held = zmq_in_flight.load(Ordering::SeqCst);
             let _ = release_tx.send(true);
-            (reached, held)
+            (reached, held, grpc_held, zmq_held)
         };
-        let (result, (reached, held)) = tokio::time::timeout(Duration::from_secs(10), async {
-            tokio::join!(call, driver)
-        })
-        .await
-        .expect("mixed profile fan-out must not stall");
+        let (result, (reached, held, grpc_held, zmq_held)) =
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(call, driver)
+            })
+            .await
+            .expect("mixed profile fan-out must not stall");
 
         assert!(
             reached,
@@ -6280,8 +6322,14 @@ async fn a_mixed_fleet_profile_holds_one_concurrency_cap_across_grpc_and_zmq() {
             gate.peak.load(Ordering::SeqCst)
         );
         assert_eq!(held, MAX_CONCURRENT);
+        assert_eq!(grpc_held, grpc_count, "gRPC calls held at gate");
+        assert_eq!(
+            zmq_held,
+            MAX_CONCURRENT - grpc_count,
+            "ZMQ calls held concurrently with gRPC at gate"
+        );
         assert!(gate.peak.load(Ordering::SeqCst) <= MAX_CONCURRENT);
-        assert_eq!(result.successful.len(), 3 * MAX_CONCURRENT);
+        assert_eq!(result.successful.len(), grpc_count + 2 * zmq_count);
         assert!(result.failed.is_empty(), "{:?}", result.failed);
         for engine in &zmq_engines {
             assert_eq!(
