@@ -19,8 +19,6 @@ use serde_json::{json, Value};
 // API, and `pub(super)` items are not reachable from outside `encoders` on
 // their own.
 pub use super::deepseek_common::DsEncodingError;
-#[cfg(test)]
-use super::deepseek_common::SMALL_SCAN_HITS;
 use super::deepseek_common::{
     drop_thinking_would_change_keeping, field, merge_tool_messages_would_change,
     tool_results_need_sorting, SMALL_OBJECT_MAX,
@@ -317,7 +315,7 @@ fn image_messages_need_rewrite(messages: &[Value]) -> Result<bool, DsEncodingErr
             None => ("", None, None, None),
             Some(obj) if obj.len() <= SMALL_OBJECT_MAX => {
                 #[cfg(test)]
-                SMALL_SCAN_HITS.with(|c| c.set(c.get() + 1));
+                super::deepseek_common::SMALL_SCAN_HITS.with(|c| c.set(c.get() + 1));
                 let (mut role, mut content, mut reasoning, mut blocks) = ("", None, None, None);
                 for (k, v) in obj {
                     match k.as_str() {
@@ -2015,10 +2013,10 @@ mod tests {
                 m.insert(format!("p{i}"), json!(i));
             }
             let msgs = [Value::Object(m)];
-            SMALL_SCAN_HITS.with(|c| c.set(0));
+            super::super::deepseek_common::SMALL_SCAN_HITS.with(|c| c.set(0));
             assert!(!image_messages_need_rewrite(&msgs).unwrap());
             assert_eq!(
-                SMALL_SCAN_HITS.with(|c| c.get()),
+                super::super::deepseek_common::SMALL_SCAN_HITS.with(|c| c.get()),
                 usize::from(len <= SMALL_OBJECT_MAX),
                 "image_messages_need_rewrite len={len} scan gate"
             );
