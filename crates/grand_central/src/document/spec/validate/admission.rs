@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, fmt, ops::RangeInclusive};
 use super::{
     check_bounds, named_as_a_signal, named_term,
     profile::capacity_of,
-    refusal::{check_one_block_an_amount, check_refusal, written_at},
+    refusal::{check_one_block_an_amount, check_refusal, written_at, BLOCK_WITH_NO_ANSWER},
     At, Deferred, Named, SIGNAL_NAME_FORM,
 };
 use crate::{
@@ -22,8 +22,6 @@ use crate::{
 const ADMISSION_ON: &str = "an admission that a binding names";
 
 const ENFORCE_WITH_NO_HOLD: &str = "an admission in `enforce`, under a host that holds no request";
-
-const BLOCK_WITH_NO_ANSWER: &str = "a `refusal` block, under a host that does not answer by it";
 
 /// A host that counts no worker load would read `sent.in_flight` as zero without load guards.
 const IN_FLIGHT_WITHOUT_WORKER_LOAD: &str =

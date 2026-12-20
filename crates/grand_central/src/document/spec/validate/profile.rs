@@ -3,7 +3,9 @@ use std::{cmp::Ordering, sync::Arc};
 use super::{
     above_zero,
     admission::{CAPACITY_LEFT, NO_CAPACITY, UNSET, WINDOW_ELSEWHERE},
-    at_least_one, at_or_above_zero, named_term, unit_interval, At, Named, NamedHold, StageInputs,
+    at_least_one, at_or_above_zero, named_term,
+    refusal::{check_capacity_refusals, check_refusal},
+    unit_interval, At, Named, NamedHold, StageInputs,
 };
 use crate::{
     document::spec::{
@@ -666,7 +668,10 @@ fn filter_of(
         FilterStage::HasRoom(p) => {
             has_room_of(p, from.signals, sent, from.reports.max_age_ms(), at)
         }
-        FilterStage::HasCapacity(_) => Ok(Box::new(HasCapacity)),
+        FilterStage::HasCapacity(p) => {
+            check_refusal(&p.refusal, at)?;
+            Ok(Box::new(HasCapacity))
+        }
     }
 }
 
@@ -980,6 +985,7 @@ pub(super) fn check_profile(
         };
         filters.push(filter);
     }
+    check_capacity_refusals(p, &at)?;
     let backend_queue = has_backend_queue(&p.score);
     let mut scorers = Vec::with_capacity(p.score.len());
     let mut by_key = false;

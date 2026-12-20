@@ -392,6 +392,15 @@ pub(super) fn picked(decision: &Decision) -> Result<&Pick, Unplaced> {
     }
 }
 
+pub(super) fn picked_local(decision: &Decision) -> Result<&Pick, Unplaced> {
+    if let Decision::Shed(shed) = decision {
+        if shed.reason == ShedReason::Saturated {
+            super::refusal::note_overload_profile(shed.trace.profile);
+        }
+    }
+    picked(decision)
+}
+
 fn picked_own(decision: &Decision) -> Result<&Pick, Unplaced> {
     match decision {
         Decision::Pick(pick) => Ok(pick),
@@ -399,7 +408,7 @@ fn picked_own(decision: &Decision) -> Result<&Pick, Unplaced> {
             id: queue.ticket,
             max_wait_micros: queue.max_wait_micros,
         })),
-        Decision::Shed(_) => picked(decision),
+        Decision::Shed(_) => picked_local(decision),
     }
 }
 
@@ -781,7 +790,12 @@ impl InProcess {
             return Err(declined(ENCODE_ITEMS));
         }
         let document = self.in_force();
-        placed_under(self.under(&document).for_request(request), request)
+        let own = self.under(&document).for_request(request);
+        let placed = placed_under(own, request);
+        if let Err(ref unplaced) = placed {
+            super::refusal::told_overload(own, request, unplaced);
+        }
+        placed
     }
 
     /// Dropped before it ends (even before its first poll), the wait gives the ticket up.

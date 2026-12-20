@@ -11,6 +11,7 @@ use self::{
     },
     canary::{canary_by, canary_lacks, canary_sides, check_canary, check_shadow},
     profile::{accounting_of, check_own_rings, check_profile},
+    refusal::{capacity_written_at, BLOCK_WITH_NO_ANSWER},
     sessions::{check_issued_id, check_session_rules, check_sessions, session_rule},
 };
 use super::{
@@ -1735,6 +1736,17 @@ impl PolicySpec {
             counts_worker_load: catalog.counts_worker_load(),
         };
         check_admissions(self, &signal_columns, host, &mut deferred)?;
+        if !host.answers_refusal_blocks {
+            let active = (!self.bindings.is_empty()).then(|| Reached::by(&self.bindings));
+            for (name, profile) in &self.profiles {
+                if active.as_ref().is_none_or(|reached| reached.takes(name)) {
+                    let at = At::new(format!("profiles.{name}"));
+                    if let Some(path) = capacity_written_at(profile, &at) {
+                        deferred.note(path, BLOCK_WITH_NO_ANSWER);
+                    }
+                }
+            }
+        }
         check_tenants(self, stated.tenants, &mut deferred)?;
         check_tenants_listed(self)?;
         // The sticky rules, each by its own shape, ahead of the bindings that name them.

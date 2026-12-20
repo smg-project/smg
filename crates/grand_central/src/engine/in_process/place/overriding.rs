@@ -76,6 +76,9 @@ impl InProcess {
             None => placed_under(own, request),
             Some(held) => placed_by_count(own, request, held),
         };
+        if let Err(ref unplaced) = placed {
+            super::super::refusal::told_overload(own, request, unplaced);
+        }
         #[cfg(feature = "follower")]
         let placed = self.marked(request.without_controller, placed);
         // A match, not `?`: a shed is counted on the other arm.

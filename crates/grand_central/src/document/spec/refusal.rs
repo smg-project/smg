@@ -27,7 +27,7 @@ use super::{MAX_KEY_BYTES, MAX_LABELS};
 pub struct RefusalSpec {
     /// The answer's status: a client's error or a server's, from 400 to
     /// 599. Left out, it is the place's own: 429 for a rate limit and
-    /// for a scheduler.
+    /// for a scheduler, 503 for `has-capacity`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = RefusalSpec::LEAST_STATUS, "maximum" = RefusalSpec::MOST_STATUS))]
     pub status: Option<u16>,
@@ -76,6 +76,9 @@ impl RefusalSpec {
         )
     )]
     pub(crate) const SCHEDULER_STATUS: u16 = 429;
+
+    /// The status of an overload refusal whose block states none.
+    pub(crate) const OVERLOAD_STATUS: u16 = 503;
 
     /// The header names that no block states, because the answer's host
     /// writes each itself: the retry hint, which the engine counts at the

@@ -228,6 +228,12 @@ fn the_committed_schema_admits_a_filter_by_its_name_and_by_its_name_with_paramet
     }
     assert_eq!(names[1]["pattern"], SIGNAL_TERM);
     assert_eq!(defs["Capacity"]["anyOf"][1]["pattern"], SIGNAL_TERM);
+    let capacity = &defs["HasCapacityParams"];
+    assert_eq!(capacity["additionalProperties"], false);
+    assert_eq!(
+        capacity["properties"]["refusal"]["$ref"],
+        "#/$defs/RefusalSpec"
+    );
 }
 
 fn objects_are_closed(value: &Value, at: &str, open: &mut Vec<String>) {

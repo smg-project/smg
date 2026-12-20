@@ -15,8 +15,8 @@ use serde::{
 };
 
 use super::{
-    keyed_once, PolicySpec, COST_PARAMETER_LIMIT, FILTERS, PICKERS, RELATIVE_MARGIN_LIMIT, SCORERS,
-    SIGNAL_NAME_PATTERN, TYPED_PICKERS,
+    is_default, keyed_once, PolicySpec, RefusalSpec, COST_PARAMETER_LIMIT, FILTERS, PICKERS,
+    RELATIVE_MARGIN_LIMIT, SCORERS, SIGNAL_NAME_PATTERN, TYPED_PICKERS,
 };
 use crate::stages::{
     cost_terms::{CostTerm, SIGNAL_FAMILY},
@@ -914,6 +914,13 @@ impl FilterStage {
             Self::HasRoom(_) => None,
         }
     }
+
+    pub(crate) fn overload_refusal(&self) -> Option<&RefusalSpec> {
+        match self {
+            Self::HasCapacity(p) => Some(&p.refusal),
+            Self::HasRoom(_) => None,
+        }
+    }
 }
 
 /// The name of the filter that keeps a worker under its role limits.
@@ -938,6 +945,9 @@ pub struct HasCapacityParams {
     )]
     #[schemars(with = "bool")]
     pub refuse_when_all_overloaded: Option<bool>,
+    /// Status (503 by default) and headers added to an overload refusal.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub refusal: RefusalSpec,
 }
 
 /// `has-room` by a rule: a worker has room where what it holds is at most

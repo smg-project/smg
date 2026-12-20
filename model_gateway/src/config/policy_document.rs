@@ -321,9 +321,13 @@ impl RouterConfig {
     }
 
     fn check_refusal_headers(document: &PolicySpec) -> Result<(), SpecError> {
-        use smg_grand_central::document::RefusalSpec;
+        use smg_grand_central::document::{
+            FilterSpec, FilterStage, Override, ProfileNames, RefusalSpec, ShadowSpec,
+        };
 
         use crate::middleware::request_id::REQUEST_ID;
+
+        const RESERVED: &str = "a header a refusal may set (the gateway reserves this name)";
 
         // Every `x-smg-` name is the gateway's own, including any it adds later; a refused request
         // reached no worker, so a block may not claim one.
@@ -344,7 +348,7 @@ impl RouterConfig {
             let conflict = |field: &str, header: &str| SpecError::BadField {
                 path: format!("admissions.{name}.{field}.refusal.headers"),
                 value: header.to_owned(),
-                reason: "a header a refusal may set (the gateway reserves this name)",
+                reason: RESERVED,
             };
             for (index, limit) in admission.rate_limits.iter().enumerate() {
                 if let Some(header) = reserved(&limit.refusal) {
@@ -354,6 +358,42 @@ impl RouterConfig {
             let scheduler = admission.scheduler.as_ref();
             if let Some(header) = scheduler.and_then(|scheduler| reserved(&scheduler.refusal)) {
                 return Err(conflict("scheduler", header));
+            }
+        }
+        let every = document.bindings.is_empty()
+            || document
+                .bindings
+                .iter()
+                .any(|b| b.profile_override == Override::Allowed);
+        let has = |p: &ProfileNames, t: &str| p.one() == Some(t) || p.sides().any(|(_, n)| n == t);
+        let reached = |t: &str| {
+            every
+                || document.bindings.iter().any(|b| {
+                    b.profile
+                        .iter()
+                        .chain(b.canary.iter().map(|c| &c.profile))
+                        .any(|p| has(p, t))
+                        || match &b.shadow {
+                            Some(ShadowSpec::Profile(s)) => s == t,
+                            Some(ShadowSpec::Sides(s)) => s.values().any(|v| v == t),
+                            _ => false,
+                        }
+                })
+        };
+        for (name, profile) in document.profiles.iter().filter(|(n, _)| reached(n)) {
+            for (index, filter) in profile.filter.iter().enumerate() {
+                let FilterSpec::Params(FilterStage::HasCapacity(p)) = filter else {
+                    continue;
+                };
+                if let Some(header) = reserved(&p.refusal) {
+                    let path =
+                        format!("profiles.{name}.filter[{index}].has-capacity.refusal.headers");
+                    return Err(SpecError::BadField {
+                        path,
+                        value: header.to_owned(),
+                        reason: RESERVED,
+                    });
+                }
             }
         }
         Ok(())

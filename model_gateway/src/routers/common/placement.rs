@@ -343,16 +343,19 @@ impl PrefillCandidateError for PairFailure {
 /// An encoder can saturate before the pair is checked. Building the 503 counts a shed.
 pub(crate) enum EngineMiss {
     Pair(Box<PairFailure>),
-    Saturated,
+    Saturated(Option<RefusalBlock>),
 }
 
 impl EngineMiss {
     pub(crate) fn into_failure(self, model_id: &str) -> Box<PairFailure> {
         match self {
             Self::Pair(failure) => failure,
-            Self::Saturated => Box::new(PairFailure {
+            Self::Saturated(block) => Box::new(PairFailure {
                 role: WorkerRole::Decode,
-                verdict: PlacementFailure::AllOverloaded(overload::selection_shed(model_id)),
+                verdict: PlacementFailure::AllOverloaded(overload::selection_shed_with(
+                    model_id,
+                    block.as_ref(),
+                )),
             }),
         }
     }
@@ -466,6 +469,7 @@ pub(crate) enum Unnamed {
     Unbound,
     Profile,
     Refused,
+    Overloaded(RefusalBlock),
     Typed(EngineRefusal, Option<RefusalDetails>),
 }
 
@@ -497,6 +501,10 @@ impl SingleMiss {
         matches!(self.reason(), Some(Unnamed::Typed(..)))
     }
 
+    pub(crate) fn is_shed(&self) -> bool {
+        matches!(self, Self::Shed(_)) || matches!(self.reason(), Some(Unnamed::Overloaded(_)))
+    }
+
     fn of(unplaced: &Unplaced) -> Self {
         Self::from_call(unplaced, None)
     }
@@ -508,7 +516,10 @@ impl SingleMiss {
             (_, Some(Declined::Unbound), _) => Self::unnamed(Unnamed::Unbound),
             (_, Some(Declined::Profile), _) => Self::unnamed(Unnamed::Profile),
             (_, None, Unplaced::Shed { reason, .. }) if *reason == ShedReason::Saturated => {
-                Self::Shed(NotOverloaded.name())
+                match details.and_then(|details| details.block) {
+                    Some(block) => Self::unnamed(Unnamed::Overloaded(block)),
+                    None => Self::Shed(NotOverloaded.name()),
+                }
             }
             (_, _, Unplaced::Shed { emptied_by, .. }) => Self::Shed(emptied_by),
             (_, _, Unplaced::Refused(_)) => Self::unnamed(Unnamed::Refused),
@@ -1466,7 +1477,7 @@ pub(crate) fn single_failure(
 }
 
 pub(crate) enum MissVerdict {
-    AllOverloaded,
+    AllOverloaded(Option<RefusalBlock>),
     Other(PlacementFailure),
 }
 
@@ -1478,7 +1489,9 @@ pub(crate) fn miss_failure(
 ) -> PlacementFailure {
     use MissVerdict::{AllOverloaded, Other};
     match classify_miss(miss, candidates, model_id, shedding) {
-        AllOverloaded => PlacementFailure::AllOverloaded(overload::selection_shed(model_id)),
+        AllOverloaded(block) => {
+            PlacementFailure::AllOverloaded(overload::selection_shed_with(model_id, block.as_ref()))
+        }
         Other(failure) => failure,
     }
 }
@@ -1501,7 +1514,7 @@ pub(crate) fn classify_miss(
     }
     let by_pool = |stage: Option<&'static str>, saturated: bool| {
         if (saturated || shedding) && overload::selection_overloaded(candidates, saturated) {
-            AllOverloaded
+            AllOverloaded(None)
         } else {
             Other(stage.map_or(Unavailable, ShedUnder))
         }
@@ -1516,6 +1529,10 @@ pub(crate) fn classify_miss(
             Unnamed::Unbound => Other(NoPlanBound(no_plan_bound(model_id, "single-request"))),
             Unnamed::Profile => Other(Refused(unknown_profile())),
             Unnamed::Refused => Other(DecisionFailed(decision_failed(model_id))),
+            Unnamed::Overloaded(block) => match by_pool(Some(NotOverloaded.name()), true) {
+                AllOverloaded(_) => AllOverloaded(Some(block)),
+                Other(failure) => Other(failure),
+            },
             Unnamed::Typed(refusal, details) => refusal_answer(refusal, details.as_ref())
                 .map_or_else(|| by_pool(None, false), |answer| Other(Refused(answer))),
         },
@@ -3093,7 +3110,11 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
                     PlacementFailure::NoPlanBound(no_plan_bound(model_id, "encode"))
                 }
                 Some(Declined::Profile) => PlacementFailure::Refused(unknown_profile()),
-                _ if refuses_overloaded(&refused) => return Err(EngineMiss::Saturated),
+                _ if refuses_overloaded(&refused) => {
+                    return Err(EngineMiss::Saturated(
+                        details.and_then(|details| details.block),
+                    ));
+                }
                 _ => return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable)),
             };
             return Err(fail(WorkerRole::Single, verdict));
@@ -3284,7 +3305,8 @@ fn pair_unplaced(
         {
             let role = named.unwrap_or(WorkerRole::Decode);
             row(role);
-            let refusal = overload::selection_shed(model_id);
+            let block = details.and_then(|details| details.block.as_ref());
+            let refusal = overload::selection_shed_with(model_id, block);
             return fail(role, PlacementFailure::AllOverloaded(refusal));
         }
         _ => {}

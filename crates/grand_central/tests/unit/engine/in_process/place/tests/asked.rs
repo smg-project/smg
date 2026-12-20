@@ -739,7 +739,7 @@ async fn a_controllers_refusal_writes_no_block() {
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     let engine = InProcess::new(applied.expect("the document validates"));
 
-    let mut peer = Peer::new(3);
+    let mut peer = Peer::new(4);
     peer.read_hello().await;
     let host = Host::of(engine, 2, &peer);
     let kept: [Cell<Option<RefusalBlock>>; 2] = Default::default();
@@ -750,13 +750,30 @@ async fn a_controllers_refusal_writes_no_block() {
     let own = request.refusal_block().map(|block| block.status().as_u16());
     assert_eq!(own, Some(529), "the block of the host's own limit");
     request.refusal_block_kept = Some(&kept[1]);
-    for (name, sent) in [
-        (ADMISSION_LIMIT, proto::LimitAmount::Requests),
-        (ADMISSION, proto::LimitAmount::Unspecified),
-        ("capacity", proto::LimitAmount::Unspecified),
+    for (reason, name, sent) in [
+        (
+            proto::ShedReason::FlowLimit,
+            ADMISSION_LIMIT,
+            proto::LimitAmount::Requests,
+        ),
+        (
+            proto::ShedReason::FlowLimit,
+            ADMISSION,
+            proto::LimitAmount::Unspecified,
+        ),
+        (
+            proto::ShedReason::FlowLimit,
+            "capacity",
+            proto::LimitAmount::Unspecified,
+        ),
+        (
+            proto::ShedReason::Saturated,
+            "not-overloaded",
+            proto::LimitAmount::Unspecified,
+        ),
     ] {
         let shed = proto::Shed {
-            reason: proto::ShedReason::FlowLimit.into(),
+            reason: reason.into(),
             emptied_by: name.to_owned(),
             retry_after_secs: 7,
             amount: sent.into(),
