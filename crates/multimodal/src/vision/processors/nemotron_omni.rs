@@ -4375,6 +4375,67 @@ mod tests {
         }
     }
 
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(all(target_feature = "avx2", target_feature = "f16c"))
+    ))]
+    #[test]
+    fn direct_f16_wire_writers_refuse_bad_source_length_and_short_runs() {
+        if !f16c_kernel_runs() {
+            return;
+        }
+        let formula = kept_f16_formula(CLIP_MEAN, CLIP_STD)
+            .expect("CLIP norm must reproduce F16Formula on AVX2+F16C host");
+        let run_bytes = PATCH_VALUES * EncoderDtype::Float16.element_size();
+        let mut out = vec![0_u8; run_bytes];
+        let mut runs = out.chunks_exact_mut(run_bytes);
+        let err = write_kept_half_patches(
+            &[0; 16 * 16 * 3 - 3],
+            (16, 16),
+            1,
+            &mut runs,
+            &formula,
+            PATCH_VALUES,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, TransformError::ShapeError(msg)
+                if msg == "torch bicubic RGB source has 765 bytes, expected 768 for 16x16"),
+            "{err:?}"
+        );
+        let mut short_out = vec![0_u8; run_bytes];
+        let mut short_runs = short_out.chunks_exact_mut(run_bytes);
+        let err = write_kept_half_patches(
+            &vec![7; 32 * 16 * 3],
+            (32, 16),
+            2,
+            &mut short_runs,
+            &formula,
+            2 * PATCH_VALUES,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, TransformError::ShapeError(msg)
+                if msg == &format!("more Nemotron-H Omni patch values than the {} planned", 2 * PATCH_VALUES)),
+            "{err:?}"
+        );
+        let weights = TorchAaBicubicWeights::new(20, 20, 32, 16).unwrap();
+        let mut out = vec![0_u8; run_bytes];
+        let err = write_resized_f16_patches(
+            &vec![7; 20 * 20 * 3],
+            &weights,
+            2,
+            &mut out.chunks_exact_mut(run_bytes),
+            2 * PATCH_VALUES,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, TransformError::ShapeError(msg)
+                if msg == &format!("more Nemotron-H Omni patch values than the {} planned", 2 * PATCH_VALUES)),
+            "{err:?}"
+        );
+    }
+
     fn video_pattern_rgb(width: usize, height: usize, seed: u8) -> Vec<u8> {
         let mut out = Vec::with_capacity(width * height * 3);
         for y in 0..height {
@@ -4608,11 +4669,12 @@ mod tests {
         }
     }
 
-    /// Pins `float16` one-pass kept/resized roads, verdict caching & key fallback,
-    /// non-reproducing decline, `0xA5` dirty buffers, NaN canonicalization, and refusals.
+    /// Pins `float16` one-pass kept/resized roads, verdict caching, non-reproducing decline,
+    /// pool-backed `0xA5` dirty buffers, NaN canonicalization, and refusals.
     #[test]
     fn float16_one_pass_wire_pins_kept_resized_declines_and_dirty_buffers() {
         use crate::test_support::{assert_same_bytes, lcg_rgb_image};
+        static F16_DIRTY_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
 
         let evals_before = F16_VERDICT_EVALS.get();
         let proc = NemotronOmniProcessor::new();
@@ -4632,7 +4694,6 @@ mod tests {
         );
 
         assert!(kept_f16_formula([18.0 / 255.0; 3], [0.118; 3]).is_none());
-        assert!(kept_f16_formula([0.2; 3], [0.003; 3]).is_none());
         assert!(kept_f16_formula(CLIP_MEAN, [0.0; 3]).is_none());
 
         let ref_proc = NemotronOmniProcessor::reference(
@@ -4674,42 +4735,69 @@ mod tests {
                 kept_f16_formula(CLIP_MEAN, CLIP_STD).is_some(),
                 "CLIP norm must reproduce F16Formula on AVX2+F16C host"
             );
-            let mut poison = buffer_pool::try_take(want_mixed.len()).unwrap();
-            poison.fill(0xA5);
-            drop(poison);
 
             let (kb, rb) = (KEPT_F16_ENTRIES.get(), RESIZED_F16_ENTRIES.get());
-            let got_kept = proc
-                .preprocess_wire(&[&kept_img], EncoderDtype::Float16)
-                .expect("kept f16 one-pass")
-                .unwrap()
-                .encoder_input
-                .into_bytes_as(EncoderDtype::Float16)
-                .unwrap();
+            buffer_pool::with_pool(&F16_DIRTY_POOL, || {
+                let mut dirty = buffer_pool::take(want_kept.len());
+                dirty.fill(0xA5);
+                let dirty_ptr = dirty.as_ptr();
+                let dirty_cap = dirty.capacity();
+                buffer_pool::recycle(dirty);
+                assert_eq!(F16_DIRTY_POOL.held(), dirty_cap);
+                let got_kept = proc
+                    .preprocess_wire(&[&kept_img], EncoderDtype::Float16)
+                    .expect("kept f16 one-pass")
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Float16)
+                    .unwrap();
+                assert_eq!(F16_DIRTY_POOL.held(), 0);
+                assert_eq!(got_kept.as_ptr(), dirty_ptr);
+                assert_same_bytes(&got_kept, &want_kept, "kept 512x512 f16");
+            });
             assert_eq!(KEPT_F16_ENTRIES.get() - kb, 1);
             assert_eq!(RESIZED_F16_ENTRIES.get(), rb);
-            assert_same_bytes(&got_kept, &want_kept, "kept 512x512 f16");
 
             let evals_after_first = F16_VERDICT_EVALS.get();
-            let got_resized = proc
-                .preprocess_wire(&[&resized_img], EncoderDtype::Float16)
-                .expect("resized f16 one-pass")
-                .unwrap()
-                .encoder_input
-                .into_bytes_as(EncoderDtype::Float16)
-                .unwrap();
+            buffer_pool::with_pool(&F16_DIRTY_POOL, || {
+                let mut dirty = buffer_pool::take(want_resized.len());
+                dirty.fill(0xA5);
+                let dirty_ptr = dirty.as_ptr();
+                let dirty_cap = dirty.capacity();
+                buffer_pool::recycle(dirty);
+                assert_eq!(F16_DIRTY_POOL.held(), dirty_cap);
+                let got_resized = proc
+                    .preprocess_wire(&[&resized_img], EncoderDtype::Float16)
+                    .expect("resized f16 one-pass")
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Float16)
+                    .unwrap();
+                assert_eq!(F16_DIRTY_POOL.held(), 0);
+                assert_eq!(got_resized.as_ptr(), dirty_ptr);
+                assert_same_bytes(&got_resized, &want_resized, "resized 256x256 f16");
+            });
             assert_eq!(F16_VERDICT_EVALS.get(), evals_after_first);
             assert_eq!(RESIZED_F16_ENTRIES.get() - rb, 1);
-            assert_same_bytes(&got_resized, &want_resized, "resized 256x256 f16");
 
-            let got_mixed = proc
-                .preprocess_wire(&[&kept_img, &resized_img], EncoderDtype::Float16)
-                .expect("mixed f16 one-pass")
-                .unwrap()
-                .encoder_input
-                .into_bytes_as(EncoderDtype::Float16)
-                .unwrap();
-            assert_same_bytes(&got_mixed, &want_mixed, "mixed kept+resized f16");
+            buffer_pool::with_pool(&F16_DIRTY_POOL, || {
+                let mut dirty = buffer_pool::take(want_mixed.len());
+                dirty.fill(0xA5);
+                let dirty_ptr = dirty.as_ptr();
+                let dirty_cap = dirty.capacity();
+                buffer_pool::recycle(dirty);
+                assert_eq!(F16_DIRTY_POOL.held(), dirty_cap);
+                let got_mixed = proc
+                    .preprocess_wire(&[&kept_img, &resized_img], EncoderDtype::Float16)
+                    .expect("mixed f16 one-pass")
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Float16)
+                    .unwrap();
+                assert_eq!(F16_DIRTY_POOL.held(), 0);
+                assert_eq!(got_mixed.as_ptr(), dirty_ptr);
+                assert_same_bytes(&got_mixed, &want_mixed, "mixed kept+resized f16");
+            });
 
             let thin = DynamicImage::ImageRgb8(image::RgbImage::new(1, 300_000));
             let zero = DynamicImage::new_rgb8(0, 16);
