@@ -969,31 +969,6 @@ impl<P: EngineProtocol> ClientInner<P> {
     /// A pinned rank is matched against the engine's ZMQ index, since not every vLLM version sends
     /// `data_parallel_rank`; every failed submit path must release its reservation via
     /// `Self::release_one`.
-    fn select_engine_by_id(
-        &self,
-        id: &EngineId,
-        request_id: &str,
-        retention: KvRetention,
-    ) -> Result<(usize, u64)> {
-        let position = self
-            .engines
-            .iter()
-            .position(|engine| &engine.engine_id == id)
-            .ok_or(Error::InvalidDataParallelRank {
-                rank: id.engine_index().unwrap_or(u32::MAX),
-                num_engines: self.engines.len() as u32,
-            })?;
-        let mut routing = self.routing.lock();
-        let seq = id.engine_index().map_or(0, |rank| {
-            routing
-                .ranks
-                .entry(rank)
-                .or_default()
-                .reserve(request_id, retention)
-        });
-        Ok((position, seq))
-    }
-
     fn select_engine(
         &self,
         data_parallel_rank: Option<u32>,
@@ -2261,19 +2236,14 @@ impl<P: EngineProtocol> Client<P> {
             }
             // Reserve before releasing the registry lock so an abort can
             // never retire the registration before its slot exists.
-            let retention = KvRetention {
-                on_finish: P::retains_kv_on_finish(&request),
-                on_abort: P::retains_kv_on_abort(&request),
-            };
-            let selected = match P::target_engine_id(&request) {
-                Some(id) => self.inner.select_engine_by_id(id, &request_id, retention),
-                None => self.inner.select_engine(
-                    P::data_parallel_rank(&request),
-                    &request_id,
-                    retention,
-                ),
-            };
-            let (position, seq) = match selected {
+            let (position, seq) = match self.inner.select_engine(
+                P::data_parallel_rank(&request),
+                &request_id,
+                KvRetention {
+                    on_finish: P::retains_kv_on_finish(&request),
+                    on_abort: P::retains_kv_on_abort(&request),
+                },
+            ) {
                 Ok(selected) => selected,
                 Err(error) => {
                     registry.retire(&request_id);

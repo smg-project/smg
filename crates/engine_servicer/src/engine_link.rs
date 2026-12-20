@@ -124,6 +124,7 @@ pub(crate) async fn connect_engine(
                 "{} connected",
                 words.peer
             );
+            let _ = link.managed_ranks.set(RankTable::of(&client));
             let _ = link.client.set(client);
             link.load_signal.bump();
         }
@@ -170,6 +171,21 @@ struct RankTable {
     ranks: Vec<i32>,
     mask: Option<u64>,
     by_id: HashMap<EngineId, i32>,
+}
+
+impl RankTable {
+    fn of(client: &ZmqEngineClient) -> Self {
+        let (ranks, mask) = client_managed_ranks(client);
+        let mut by_id = HashMap::with_capacity(client.engines().len());
+        for engine in client.engines() {
+            let rank = match engine.engine_id.engine_index() {
+                Some(index) => client.rank_of_engine(index).unwrap_or(index),
+                None => engine.ready_response.data_parallel_rank,
+            };
+            by_id.insert(engine.engine_id.clone(), i32::try_from(rank).unwrap_or(0));
+        }
+        Self { ranks, mask, by_id }
+    }
 }
 
 #[derive(Default)]
@@ -220,18 +236,7 @@ impl EngineLink {
 
     fn rank_table(&self) -> Option<&RankTable> {
         let client = self.client.get()?;
-        Some(self.managed_ranks.get_or_init(|| {
-            let (ranks, mask) = client_managed_ranks(client);
-            let mut by_id = HashMap::with_capacity(client.engines().len());
-            for engine in client.engines() {
-                let rank = match engine.engine_id.engine_index() {
-                    Some(index) => client.rank_of_engine(index).unwrap_or(index),
-                    None => engine.ready_response.data_parallel_rank,
-                };
-                by_id.insert(engine.engine_id.clone(), i32::try_from(rank).unwrap_or(0));
-            }
-            RankTable { ranks, mask, by_id }
-        }))
+        Some(self.managed_ranks.get_or_init(|| RankTable::of(client)))
     }
 
     pub(crate) fn connected_ranks(&self) -> Option<(&[i32], Option<u64>)> {

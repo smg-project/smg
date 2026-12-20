@@ -60,11 +60,13 @@ pub(super) async fn generate(
         .generate_tokenspeed_streams_for_model(req, state.model.grid_tensors())
         .await?;
     // Prefill is sampled on the servicer's clock because this wire carries no engine timing.
-    let first_pos = subs.iter().position(|sub| sub.index() == 0).unwrap_or(0);
-    let (first_rank, probe, loads, metrics) = match origin {
+    let (probe, loads, metrics) = match origin {
         RequestOrigin::Client => {
             let at = Instant::now();
-            let first = subs.get(first_pos);
+            let first = subs
+                .iter()
+                .find(|sub| sub.index() == 0)
+                .or_else(|| subs.first());
             let rank = first.map_or(0, |sub| {
                 state.shared.engine.rank_for_engine(sub.engine_id())
             });
@@ -72,7 +74,6 @@ pub(super) async fn generate(
                 .and_then(TokenSpeedGenerateStream::engine_index)
                 .and_then(|_| u32::try_from(rank).ok());
             (
-                rank,
                 state.shared.loads.submit(Submission {
                     request_id: &request_id,
                     rank,
@@ -87,26 +88,22 @@ pub(super) async fn generate(
             )
         }
         RequestOrigin::HealthProbe => (
-            0,
             PrefillProbe::default(),
             None,
             state.shared.metrics.uncounted(),
         ),
     };
     let mut choices = Choices::new();
-    for (pos, sub) in subs.into_iter().enumerate() {
+    for sub in subs {
         let decoder = stop_rules.as_ref().map(RequestStops::decoder);
         // Each choice's engine request went to its own rank (an unpinned
         // fan-out is placed per choice): its tokens are credited there.
         let load = match origin {
-            RequestOrigin::Client => {
-                let choice_rank = if pos == first_pos {
-                    first_rank
-                } else {
-                    state.shared.engine.rank_for_engine(sub.engine_id())
-                };
-                ChoiceLoad::new(choice_rank, sub.index(), probe)
-            }
+            RequestOrigin::Client => ChoiceLoad::new(
+                state.shared.engine.rank_for_engine(sub.engine_id()),
+                sub.index(),
+                probe,
+            ),
             RequestOrigin::HealthProbe => ChoiceLoad::uncounted(),
         };
         choices.push(StopMatched::new(

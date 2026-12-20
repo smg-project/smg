@@ -596,7 +596,23 @@ impl ZmqEngineClient {
             .iter()
             .all(|engine| takes_dispatch_notices(&engine.ready_response));
         let tokenspeed = match dialect {
-            ZmqDialect::TokenSpeed => TokenSpeedHandshakes::declared(&transport.engines),
+            ZmqDialect::TokenSpeed => {
+                if let Some(engine) = transport
+                    .engines
+                    .iter()
+                    .find(|engine| engine.engine_id.engine_index().is_none())
+                {
+                    return Err(engine_zmq_client::Error::UnexpectedHandshakeMessage {
+                        message: format!(
+                            "TokenSpeed engine connected with non-indexed ZMQ identity {:?}; \
+                             every TokenSpeed peer must use a two-byte engine index",
+                            engine.engine_id
+                        ),
+                    }
+                    .into());
+                }
+                TokenSpeedHandshakes::declared(&transport.engines)
+            }
             ZmqDialect::Vllm | ZmqDialect::Sglang | ZmqDialect::Trtllm => {
                 TokenSpeedHandshakes::declared(&[])
             }

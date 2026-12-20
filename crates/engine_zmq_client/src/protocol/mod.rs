@@ -150,10 +150,6 @@ pub trait EngineProtocol: Send + Sync + 'static {
     /// The data-parallel rank SMG pinned the request to; `None` lets the client pick the least
     /// loaded rank.
     fn data_parallel_rank(request: &Self::Request) -> Option<u32>;
-    /// Exact engine identity pinned by the adapter when routing across mixed indexed/opaque peers.
-    fn target_engine_id(_request: &Self::Request) -> Option<&crate::EngineId> {
-        None
-    }
     /// Whether `request` can leave KV blocks pinned in the engine past its terminal output, as a
     /// disaggregated prefill that hands its KV to a remote decode worker does.
     fn retains_kv_on_finish(_request: &Self::Request) -> bool {

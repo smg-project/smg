@@ -145,9 +145,6 @@ pub struct TokenizedGenerateReqInput {
     /// Not a wire field: the engine index, the DP rank already mapped through `RankIndices`; an
     /// unmapped rank selects the wrong engine where handshake order differs from rank order.
     pub data_parallel_rank: Option<u32>,
-    /// Not a wire field: exact target engine identity mapped through `RankIndices` (supports opaque
-    /// ZMQ identities alongside two-byte indexed ones).
-    pub target_engine_id: Option<crate::EngineId>,
 }
 
 impl Default for TokenizedGenerateReqInput {
@@ -169,7 +166,6 @@ impl Default for TokenizedGenerateReqInput {
             bootstrap_port: None,
             bootstrap_room: None,
             data_parallel_rank: None,
-            target_engine_id: None,
         }
     }
 }
@@ -344,7 +340,6 @@ impl<'de> Deserialize<'de> for TokenizedGenerateReqInput {
                     bootstrap_port: None,
                     bootstrap_room: None,
                     data_parallel_rank: None,
-                    target_engine_id: None,
                 };
                 // Indices 11-15 (`input_embeds` .. `created_time`), then the
                 // rendezvous at 16-18; a short (text) array ends before them.
