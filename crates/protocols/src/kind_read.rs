@@ -1065,7 +1065,9 @@ mod tests {
         assert_eq!(read.ok(), Some(Wrapped::Numbers { list: vec![1, 2] }));
     }
 
-    #[cfg(feature = "axum")]
+    /// `DirectGuard` turns direct reading on for `ChatCompletionRequest`, turns
+    /// it off for nested non-chat types, and restores the prior setting on both
+    /// normal drop and panic unwind.
     #[test]
     fn direct_guard_restores_switch_on_drop_nesting_and_unwind() {
         assert!(!super::DIRECT.get());
@@ -1083,7 +1085,12 @@ mod tests {
                 assert!(!super::DIRECT.get());
                 panic!("unwind inside nested guard");
             });
-            assert!(nested_unwind.is_err());
+            let Err(payload) = nested_unwind;
+            assert_eq!(
+                payload.downcast_ref::<&str>(),
+                Some(&"unwind inside nested guard"),
+                "closure must reach its planned panic so the inner assertion held"
+            );
             assert!(super::DIRECT.get());
             drop(outer);
         }
@@ -1094,7 +1101,12 @@ mod tests {
             assert!(super::DIRECT.get());
             panic!("unwind inside chat guard");
         });
-        assert!(unwind.is_err());
+        let Err(payload) = unwind;
+        assert_eq!(
+            payload.downcast_ref::<&str>(),
+            Some(&"unwind inside chat guard"),
+            "closure must reach its planned panic so the inner assertion held"
+        );
         assert!(!super::DIRECT.get());
     }
 }

@@ -1100,7 +1100,7 @@ where
                 if bytes.len() >= PARSE_OFFLOAD_MIN_BYTES {
                     return read_on_pool(bytes, typed::<T>).await;
                 }
-                typed(&bytes)
+                typed(bytes)
             } else {
                 // Boxed: axum's extractor future is the largest of the three
                 // here, and only a body under another content type takes it.
@@ -1114,7 +1114,7 @@ where
                 if bytes.len() >= PARSE_OFFLOAD_MIN_BYTES {
                     return read_on_pool(bytes, stock::<T>).await;
                 }
-                stock(&bytes)
+                stock(bytes)
             }
         }
     }
@@ -1252,23 +1252,26 @@ fn parse_permits() -> &'static tokio::sync::Semaphore {
 #[cfg(feature = "axum")]
 #[inline(always)]
 fn typed<T: DeserializeOwned + Validate + Normalizable + 'static>(
-    bytes: &[u8],
+    bytes: Bytes,
 ) -> Result<ValidatedJson<T>, Response> {
     // The body is checked as text once, as a whole: a parse from bytes
     // checks every key and every string on its own.
-    if let Ok(text) = std::str::from_utf8(bytes) {
+    if let Ok(text) = std::str::from_utf8(&bytes) {
         let mut de = serde_json::Deserializer::from_str(text);
         let guard = crate::kind_read::enter_direct::<T>();
         let mut parsed = T::deserialize(&mut de);
         drop(guard);
         if let Ok(data) = &mut parsed {
             if de.end().is_ok() {
-                // Release the deserializer's unescape scratch buffer before validation.
+                // Release the deserializer's scratch buffer and raw body bytes
+                // before normalization and validation.
                 drop(de);
+                drop(bytes);
                 check(data)?;
                 if let Ok(data) = parsed {
                     return Ok(ValidatedJson(data));
                 }
+                return stock(Bytes::new());
             }
         }
     }
@@ -1295,11 +1298,12 @@ async fn json_type_taken(content_type: Option<HeaderValue>) -> Result<(), JsonRe
 /// and plain-JSON fallback), then normalized and validated.
 #[cfg(feature = "axum")]
 fn stock<T: DeserializeOwned + Validate + Normalizable>(
-    bytes: &[u8],
+    bytes: Bytes,
 ) -> Result<ValidatedJson<T>, Response> {
-    let mut data = Json::<T>::from_bytes(bytes)
+    let mut data = Json::<T>::from_bytes(&bytes)
         .map(|Json(data)| data)
         .map_err(json_rejection)?;
+    drop(bytes);
     check(&mut data)?;
     Ok(ValidatedJson(data))
 }
@@ -1342,7 +1346,7 @@ fn check<T: Validate + Normalizable>(data: &mut T) -> Result<(), Response> {
 #[cfg(feature = "axum")]
 async fn read_on_pool<T>(
     bytes: Bytes,
-    read: fn(&[u8]) -> Result<ValidatedJson<T>, Response>,
+    read: fn(Bytes) -> Result<ValidatedJson<T>, Response>,
 ) -> Result<ValidatedJson<T>, Response>
 where
     T: Send + 'static,
@@ -1354,13 +1358,13 @@ where
     let job = tokio::task::spawn_blocking(move || {
         let _entered = span.enter();
         let _permit = permit;
-        read(&shared)
+        read(shared)
     });
     match job.await {
-        Ok(read) => read,
+        Ok(answer) => answer,
         Err(failed) => match failed.try_into_panic() {
             Ok(panic) => std::panic::resume_unwind(panic),
-            Err(_) => read(&bytes),
+            Err(_) => read(bytes),
         },
     }
 }
