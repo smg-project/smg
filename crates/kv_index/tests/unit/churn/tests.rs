@@ -1,13 +1,5 @@
 use super::*;
 
-/// Two workers whose chains all share a first block, under a cap of twelve children per
-/// run, one of them restarting cold every three hundred requests and taking the requests
-/// until the next restart, so the other holds every live child when it goes cold: its first
-/// store matches the shared block in the run at the cap and is declined past it, the shared
-/// block placed for it and the rest not. Checked after every step, the index and the
-/// reference agree (they did not while the generator took a declined store as nothing
-/// stored; the worker's next store closed the gap within a request or two, so a sparser
-/// check misses it).
 #[test]
 fn the_index_and_the_reference_agree_under_refusals() {
     let mut index = ShardedChainIndex::new(1, 8);

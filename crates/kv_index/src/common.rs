@@ -9,37 +9,25 @@ use rustc_hash::FxBuildHasher;
 /// Interned tenant identifier: `Arc<str>` gives O(1) cloning and pointer-based equality checks.
 pub type TenantId = Arc<str>;
 
-/// The tenant string intern pool both trees share: one `Arc<str>` per tenant
-/// name, whichever tree saw it first.
 static TENANT_INTERN_POOL: Lazy<DashMap<Arc<str>, (), FxBuildHasher>> =
     Lazy::new(|| DashMap::with_hasher(FxBuildHasher));
 
-/// The interned `TenantId` for `tenant`: the pooled `Arc<str>` when the name
-/// was seen before, otherwise the one the pool holds after this call entered
-/// it (one `Arc` per name even when two callers race on it).
 #[inline]
 pub(super) fn intern_tenant(tenant: &str) -> TenantId {
     if let Some(entry) = TENANT_INTERN_POOL.get(tenant) {
         return Arc::clone(entry.key());
     }
-    // A miss goes through the entry: when two callers race on a new name,
-    // both get the key the pool holds and the loser's allocation is dropped.
+    // A miss goes through the entry so racing callers both get the key the pool holds.
     let entry = TENANT_INTERN_POOL.entry(Arc::from(tenant)).or_insert(());
     Arc::clone(entry.key())
 }
 
 #[cfg(test)]
 thread_local! {
-    /// Tenant rows the trees wrote on this thread: the count the read-first
-    /// cases of both trees read.
     pub(super) static TENANT_ROW_WRITES: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
 }
 
-/// Ensure `tenant` holds a row in `rows`, leaving an existing row untouched: read first, and take
-/// the write-locked entry (with its clone of the handle) only when the row is missing. Every
-/// insert of both trees ensures its tenant's two root rows, so a tenant that holds them costs two
-/// shared reads and no write to the map or to the handle's count.
 #[inline]
 pub(super) fn ensure_tenant_row<V: Default>(
     rows: &DashMap<TenantId, V, FxBuildHasher>,
@@ -54,13 +42,10 @@ pub(super) fn ensure_tenant_row<V: Default>(
 
 /// Prefix match results of both the string-based and the token-based radix tree.
 pub trait MatchResult {
-    /// Get the tenant that owns the matched prefix.
     fn tenant(&self) -> &TenantId;
 
-    /// Get the number of units (chars or tokens) that matched.
     fn matched_count(&self) -> usize;
 
-    /// Get the total number of units in the input.
     fn input_count(&self) -> usize;
 
     /// Cache hit ratio (matched / input): 0.0 if the input is empty, otherwise in [0.0, 1.0].

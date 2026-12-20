@@ -11,7 +11,6 @@ pub(crate) fn inverse(odd: u64) -> u64 {
     inv
 }
 
-/// `count` words drawn by splitmix64 from a fixed seed, so every run reads the same.
 pub(crate) fn words(count: usize) -> Vec<u64> {
     let mut state = 0x5EED_u64;
     (0..count)
@@ -31,8 +30,7 @@ fn two_maps_built_by_default_draw_two_words() {
 
 #[test]
 fn the_mix_is_the_murmur3_finalizer() {
-    // The values the reference fmix64 of MurmurHash3 gives for 1 and for the word of all
-    // ones, whose high half reads every shift.
+    // The values the reference fmix64 of MurmurHash3 gives for 1 and for the word of all ones.
     assert_eq!(finalize(1), 0xB456_BCFC_34C2_CB2C);
     assert_eq!(finalize(u64::MAX), 0x64B5_720B_4B82_5F21);
 }

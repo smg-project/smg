@@ -22,16 +22,11 @@ fn at(n: u64) -> BlockRef {
     }
 }
 
-/// Random inserts, replacements, single and batched removals (present and absent keys), and
-/// batched runs of inserts against a hash map model; the table must agree after every step
-/// and at the end, entry for entry.
 #[test]
 fn matches_a_hash_map_under_random_operations() {
     let mut rng = Rng(20261005);
     let mut table = ChainBlockMap::default();
     let mut model: FxHashMap<SequenceHash, BlockRef> = FxHashMap::default();
-    // Keys from a small universe so the same ones come back after removal and probe runs
-    // overlap; a few structured keys (multiples of a power of two) stress the home hash.
     let key = |r: &mut Rng| {
         let n = r.next() % 6000;
         SequenceHash(if n.is_multiple_of(7) {
@@ -96,8 +91,6 @@ fn matches_a_hash_map_under_random_operations() {
     assert_eq!(drained, model);
 }
 
-/// Probe lengths at the load the table runs at: how many slots a hit walks and how many an
-/// insert walks to its empty slot, for uniform keys at just under three quarters full.
 #[test]
 fn probe_lengths_at_three_quarters_load() {
     let mut rng = Rng(7);
@@ -128,7 +121,6 @@ fn probe_lengths_at_three_quarters_load() {
     let tail = |h: &[usize; 65], d: usize| {
         h[d..].iter().sum::<usize>() as f64 / h.iter().sum::<usize>() as f64
     };
-    // Measured on this layout: hits 1.37 slots, inserts 6.16 with 11% past 16 slots.
     assert!(
         mean(&hit) < 4.0,
         "hit probe mean {:.2} (>4: {:.1}%, >16: {:.2}%)",
@@ -161,10 +153,6 @@ fn empty_map_answers_without_slots() {
     assert_eq!(table.len(), 1);
 }
 
-/// Keys whose product with the multiplier of the unkeyed home slot is small share every top bit
-/// of that product, so they would share one home slot at every table size. Under each of a
-/// fixed set of map words the keyed mix spreads them over the table, and every one stays
-/// findable.
 #[test]
 fn a_home_slot_does_not_follow_from_the_key_alone() {
     let inv = keyed::cases::inverse(0x9E37_79B9_7F4A_7C15);

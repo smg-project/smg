@@ -1,18 +1,4 @@
-//! Lanes steal whole workers so one lane at a time applies each engine rank's events in
-//! FIFO order. Worker state follows the claim, which ends at the batch limit or an empty
-//! queue. Callers supply the threads for [`LanePool::run_lane`].
-//! Replay harnesses control thread counts, pinning and per-lane CPU accounting.
-//!
-//! Producers must handle [`QueueFull`] from [`LanePool::enqueue`]. Losing an event can leave
-//! the index wrong for the block's lifetime.
-//!
-//! - For gateway handoff, enqueue by rank and advance its cursor only after the whole batch
-//!   is queued. On refusal, pause that stream for flow control and retry once
-//!   [`LanePool::depth`] falls, or mark the rank stale and resync. The slot holds the
-//!   interned ID and the rank's `WorkerIndexState`, including its block map. Queue worker
-//!   removal so `apply` takes the state in order.
-//! - Replay adapters keep the refused event in the lane backlog. The queue-depth row
-//!   measures the rest in the harness queue.
+//! Lanes steal whole workers so one lane at a time applies each engine rank's events in FIFO order.
 
 use std::{
     collections::VecDeque,
@@ -27,29 +13,20 @@ use std::{
 
 use crossbeam_utils::CachePadded;
 
-/// No queued events and not in any ready list.
 const IDLE: u8 = 0;
-/// In exactly one lane's ready list.
 const READY: u8 = 1;
-/// One lane is applying the worker's events.
 const RUNNING: u8 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LanePoolConfig {
-    /// Threads that will call [`LanePool::run_lane`], each with its own ready list.
     pub lanes: usize,
-    /// Worker slots; `enqueue` and `depth` take a slot index below this.
     pub max_workers: usize,
-    /// Queued events a worker may hold; `enqueue` refuses the next one.
     pub depth_cap: usize,
-    /// Limit events per claim so a stolen backlog cannot starve the lane's own workers.
     pub batch: usize,
-    /// Minimum queued events on the first ready worker for stealing from a non-serving lane.
-    /// Zero (default) disables this fallback for stalled lanes.
+    /// Zero disables this fallback for stalled lanes.
     pub steal_after: usize,
 }
 
-/// The event handed back by [`LanePool::enqueue`] when the worker's queue is at its cap.
 pub struct QueueFull<E>(pub E);
 
 impl<E> fmt::Debug for QueueFull<E> {
@@ -58,7 +35,6 @@ impl<E> fmt::Debug for QueueFull<E> {
     }
 }
 
-/// What a lane does after its `pump` or `wait` hook.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Control {
     Continue,
@@ -71,18 +47,13 @@ pub struct Claimed<'a, W> {
     pub state: &'a mut Option<W>,
 }
 
-/// Hooks for [`LanePool::run_lane`], also accepted as an `(apply, pump, wait)` tuple.
 pub trait LaneHooks<W, E> {
-    /// Apply one event with exclusive access to this worker's state.
     fn apply(&mut self, claimed: Claimed<'_, W>, event: E);
 
-    /// Accept input without blocking at the start of each turn. The default just continues.
     fn pump(&mut self) -> Control {
         Control::Continue
     }
 
-    /// If the lane finds no work locally or by stealing, it may block for a bounded time
-    /// on ingress or in [`LanePool::park_lane`].
     fn wait(&mut self) -> Control;
 }
 
@@ -109,23 +80,16 @@ where
 pub struct PoolMetrics {
     pub enqueued: u64,
     pub applied: u64,
-    /// Total [`QueueFull`] responses across lanes.
     pub rejected: u64,
-    /// Ready workers taken from another lane's list.
     pub steals: u64,
     /// Events waiting now (those being applied by a lane count until the batch ends).
     pub queued: usize,
-    /// Deepest queue one worker reached.
     pub max_depth: usize,
-    /// Peak total queued, sampled when a lane's batch crosses a multiple of 256 events.
     pub max_queued: usize,
-    /// Time spent serving batches, including queue and state access.
     pub busy_ns: u64,
-    /// Time lanes spent inside their `wait` hook.
     pub idle_ns: u64,
 }
 
-/// Queue capacity a worker keeps once its burst has drained.
 const KEEP_CAPACITY: usize = 256;
 
 struct WorkerSlot<W, E> {
@@ -136,12 +100,9 @@ struct WorkerSlot<W, E> {
     held: Mutex<Option<W>>,
 }
 
-/// Sum event and time counters across lanes so each lane can update its own cache lines.
 struct Lane {
     ready: Mutex<VecDeque<u32>>,
     parked: AtomicBool,
-    /// Inside `serve`. Prefer stealing from serving lanes to avoid moving state between
-    /// cores when the owner could soon take its own work.
     serving: AtomicBool,
     thread: Mutex<Option<Thread>>,
     busy_ns: AtomicU64,
@@ -154,15 +115,13 @@ struct Lane {
     max_queued: AtomicUsize,
 }
 
-/// Sample periodically because computing pool depth reads every lane's counters.
 const SAMPLE_EVERY: u64 = 256;
 
 pub struct LanePool<W, E> {
     config: LanePoolConfig,
     workers: Box<[CachePadded<WorkerSlot<W, E>>]>,
     lanes: Box<[CachePadded<Lane>]>,
-    /// One bit per lane hints that it is serving with more workers ready. A stale bit can cost an
-    /// empty probe and a missed bit can delay a steal by a batch.
+    /// A stale bit can cost an empty probe and a missed bit can delay a steal by a batch.
     stealable: Box<[CachePadded<AtomicU64>]>,
 }
 
@@ -171,9 +130,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl<W: Send, E: Send> LanePool<W, E> {
-    /// # Panics
-    ///
-    /// When the configuration has no lanes, no workers, a zero cap or a zero batch.
     #[must_use]
     pub fn new(config: LanePoolConfig) -> Self {
         assert!(config.lanes > 0, "a lane pool needs at least one lane");
@@ -226,16 +182,8 @@ impl<W: Send, E: Send> LanePool<W, E> {
         &self.config
     }
 
-    /// An idle worker joins `lane`'s ready list. Enqueue never waits for queue space.
-    /// The caller must keep a refused event (see the module's producer rules).
-    ///
-    /// # Errors
-    ///
-    /// [`QueueFull`] with the event when the worker's queue is at the cap.
-    ///
-    /// # Panics
-    ///
-    /// When `lane` or `worker` is out of range.
+    /// Enqueue never waits for queue space; the caller must keep a refused event (see the module's
+    /// producer rules).
     pub fn enqueue(&self, lane: usize, worker: u32, event: E) -> Result<(), QueueFull<E>> {
         let slot = &self.workers[worker as usize];
         let me = &self.lanes[lane];
@@ -266,7 +214,6 @@ impl<W: Send, E: Send> LanePool<W, E> {
         lock(&self.workers[worker as usize].queue).len()
     }
 
-    /// Events queued across all workers now (enqueued minus applied, summed over lanes).
     #[must_use]
     pub fn queued(&self) -> usize {
         let (mut enqueued, mut applied) = (0u64, 0u64);
@@ -311,8 +258,6 @@ impl<W: Send, E: Send> LanePool<W, E> {
         if target.parked.swap(false, Ordering::SeqCst) {
             Self::unpark(target);
         } else {
-            // Clear the parked flag for the potential thief so successive wakes can
-            // reach different sleepers.
             for (index, other) in self.lanes.iter().enumerate() {
                 if index != lane && other.parked.swap(false, Ordering::SeqCst) {
                     Self::unpark(other);
@@ -328,12 +273,6 @@ impl<W: Send, E: Send> LanePool<W, E> {
         }
     }
 
-    /// Take the oldest local ready worker or, if none, try stealing another lane's oldest.
-    /// Stop when [`LaneHooks::pump`] or [`LaneHooks::wait`] returns [`Control::Stop`].
-    ///
-    /// # Panics
-    ///
-    /// When `lane` is out of range.
     pub fn run_lane(&self, lane: usize, hooks: &mut impl LaneHooks<W, E>) {
         let me = &self.lanes[lane];
         *lock(&me.thread) = Some(std::thread::current());
@@ -360,8 +299,6 @@ impl<W: Send, E: Send> LanePool<W, E> {
         *lock(&me.thread) = None;
     }
 
-    /// Park for up to `timeout`. An enqueue can wake this lane for local work or to try
-    /// stealing. A long fallback timeout avoids polling an idle pool.
     pub fn park_lane(&self, lane: usize, timeout: Duration) {
         let me = &self.lanes[lane];
         me.parked.store(true, Ordering::SeqCst);
@@ -373,7 +310,6 @@ impl<W: Send, E: Send> LanePool<W, E> {
         me.parked.store(false, Ordering::SeqCst);
     }
 
-    /// Hint for idle lanes about serving lanes with more work. Excludes the `steal_after` scan.
     #[must_use]
     pub fn has_stealable(&self) -> bool {
         self.stealable
@@ -426,8 +362,6 @@ impl<W: Send, E: Send> LanePool<W, E> {
         if self.config.steal_after == 0 {
             return None;
         }
-        // Only after a failed steal, try each other non-serving lane's ready lock at most
-        // once. Queue depth can expose a stalled lane without timing it.
         let count = self.lanes.len();
         let start = (*seed % count as u64) as usize;
         for step in 0..count {

@@ -1,5 +1,3 @@
-//! One Python tokenizer process per checkpoint that needs its Python renderer.
-
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -41,9 +39,8 @@ const DEFAULT_TIMING: Timing = Timing {
 #[error("{0}")]
 pub(crate) struct NoCustomRenderer(pub(crate) String);
 
-/// A loaded AutoTokenizer with a custom `apply_chat_template`. The process
-/// runs one render at a time. Its owner finishes reading each reply even if
-/// the HTTP caller disconnects, so the next request cannot read that reply.
+/// The process runs one render at a time; its owner finishes reading each reply even if the HTTP
+/// caller disconnects, so the next request cannot read that reply.
 pub struct PythonChatRenderer {
     requests: mpsc::Sender<Render>,
     parameters: Arc<HashSet<String>>,
@@ -187,8 +184,7 @@ async fn serve(
         if reply.is_closed() || Instant::now() >= deadline {
             continue;
         }
-        // Give each exchange its full budget and drain the reply even if the
-        // caller's deadline expires while the child is working.
+        // Drain the reply even if the caller's deadline expires while the child is working.
         let response = timeout(timing.request, child.exchange(&request))
             .await
             .map_err(|_| anyhow!("Python chat renderer timed out"))
@@ -250,7 +246,6 @@ impl PythonChatRenderer {
         })
     }
 
-    /// Whether the task that owns the worker has stopped and cannot restart it.
     pub fn is_closed(&self) -> bool {
         self.requests.is_closed()
     }
@@ -267,7 +262,6 @@ impl PythonChatRenderer {
             .find(|key| self.declares(key.as_kwarg()))
     }
 
-    /// Render a single text conversation using the loaded Python tokenizer.
     pub async fn render(
         &self,
         messages: &[Value],
