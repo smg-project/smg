@@ -4,7 +4,10 @@ use lru::LruCache;
 use tokio::sync::oneshot::error::TryRecvError;
 
 use super::*;
-use crate::{config::WasmRuntimeConfig, spec::smg::gateway::middleware_types::Response};
+use crate::{
+    config::WasmRuntimeConfig,
+    spec::smg::gateway::middleware_types::{Action, Request, Response},
+};
 
 #[test]
 fn test_get_cpu_info() {
@@ -193,4 +196,333 @@ async fn a_task_whose_caller_stopped_waiting_is_not_run() {
         }
     }
     assert_eq!(ran_with_no_caller, 0);
+}
+
+/// Both hooks return address 0 (`Action::Continue`), which stays zero because `cabi_realloc`
+/// allocates past the first kibibyte.
+fn middleware_component(
+    start_body: &str,
+    on_request_body: &str,
+    on_response_body: &str,
+) -> Vec<u8> {
+    format!(
+        r#"
+        (component
+            (core module $guest
+                (memory (export "memory") 1)
+                (global $next (mut i32) (i32.const 1024))
+                (func $spin
+                    (local $n i64)
+                    (local.set $n (i64.const 5000000000))
+                    (loop $again
+                        (i32.store (i32.const 512) (i32.wrap_i64 (local.get $n)))
+                        (br_if $again
+                            (i64.gt_u
+                                (local.tee $n (i64.sub (local.get $n) (i64.const 1)))
+                                (i64.const 0)))))
+                (func $start
+                    {start_body})
+                (start $start)
+                (func (export "cabi_realloc")
+                    (param i32 i32) (param $align i32) (param $size i32) (result i32)
+                    (local $at i32)
+                    (local.set $at
+                        (i32.and
+                            (i32.add (global.get $next) (i32.sub (local.get $align) (i32.const 1)))
+                            (i32.sub (i32.const 0) (local.get $align))))
+                    (global.set $next (i32.add (local.get $at) (local.get $size)))
+                    (local.get $at))
+                (func (export "on-request")
+                    (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i64) (result i32)
+                    {on_request_body})
+                (func (export "on-response")
+                    (param i32 i32 i32 i32 i32) (result i32)
+                    {on_response_body}))
+            (core instance $instance (instantiate $guest))
+
+            (component $types
+                (type $header (record (field "name" string) (field "value" string)))
+                (export $header_named "header" (type $header))
+                (type $request (record
+                    (field "method" string)
+                    (field "path" string)
+                    (field "query" string)
+                    (field "headers" (list $header_named))
+                    (field "body" (list u8))
+                    (field "request-id" string)
+                    (field "now-epoch-ms" u64)))
+                (export "request" (type $request))
+                (type $response (record
+                    (field "status" u16)
+                    (field "headers" (list $header_named))
+                    (field "body" (list u8))))
+                (export "response" (type $response))
+                (type $modify_action (record
+                    (field "status" (option u16))
+                    (field "headers-set" (list $header_named))
+                    (field "headers-add" (list $header_named))
+                    (field "headers-remove" (list string))
+                    (field "body-replace" (option (list u8)))))
+                (export $modify_action_named "modify-action" (type $modify_action))
+                (type $action (variant
+                    (case "continue")
+                    (case "reject" u16)
+                    (case "modify" $modify_action_named)))
+                (export "action" (type $action)))
+            (instance $types_instance (instantiate $types))
+            (export $shared "smg:gateway/middleware-types" (instance $types_instance))
+            (alias export $shared "request" (type $request))
+            (alias export $shared "response" (type $response))
+            (alias export $shared "action" (type $action))
+
+            (type $on_request_type (func (param "req" $request) (result $action)))
+            (func $on_request (type $on_request_type)
+                (canon lift (core func $instance "on-request")
+                    (memory (core memory $instance "memory"))
+                    (realloc (core func $instance "cabi_realloc"))))
+            (instance $on_request_instance (export "on-request" (func $on_request)))
+            (export "smg:gateway/middleware-on-request" (instance $on_request_instance))
+
+            (type $on_response_type (func (param "resp" $response) (result $action)))
+            (func $on_response (type $on_response_type)
+                (canon lift (core func $instance "on-response")
+                    (memory (core memory $instance "memory"))
+                    (realloc (core func $instance "cabi_realloc"))))
+            (instance $on_response_instance (export "on-response" (func $on_response)))
+            (export "smg:gateway/middleware-on-response" (instance $on_response_instance)))
+        "#
+    )
+    .into_bytes()
+}
+
+fn sample_request() -> WasmComponentInput {
+    WasmComponentInput::MiddlewareRequest(Request {
+        method: "GET".to_string(),
+        path: "/v1/models".to_string(),
+        query: String::new(),
+        headers: Vec::new(),
+        body: Vec::new(),
+        request_id: "req-1".to_string(),
+        now_epoch_ms: 0,
+    })
+}
+
+fn sample_response() -> WasmComponentInput {
+    WasmComponentInput::MiddlewareResponse(Response {
+        status: 200,
+        headers: Vec::new(),
+        body: Vec::new(),
+    })
+}
+
+fn single_worker_runtime(max_execution_time_ms: u64) -> WasmRuntime {
+    WasmRuntime::new(WasmRuntimeConfig {
+        max_execution_time_ms,
+        thread_pool_size: 1,
+        ..WasmRuntimeConfig::default()
+    })
+}
+
+#[tokio::test]
+async fn infinite_loop_in_on_request_reports_timeout() {
+    let runtime = single_worker_runtime(50);
+    let wasm = Arc::new(middleware_component(
+        "",
+        "(call $spin) (i32.const 0)",
+        "(i32.const 0)",
+    ));
+
+    let err = runtime
+        .execute_component_async(
+            [11; 32],
+            wasm,
+            WasmModuleAttachPoint::Middleware(MiddlewareAttachPoint::OnRequest),
+            sample_request(),
+        )
+        .await
+        .expect_err("a long-running loop must time out");
+
+    assert!(
+        matches!(err, WasmError::Runtime(WasmRuntimeError::Timeout(50))),
+        "expected Timeout(50), got {err:?} ({err})"
+    );
+    assert_eq!(err.to_string(), "execution timeout after 50ms");
+}
+
+#[tokio::test]
+async fn infinite_loop_in_on_response_reports_timeout() {
+    let runtime = single_worker_runtime(50);
+    let wasm = Arc::new(middleware_component(
+        "",
+        "(i32.const 0)",
+        "(call $spin) (i32.const 0)",
+    ));
+
+    let err = runtime
+        .execute_component_async(
+            [12; 32],
+            wasm,
+            WasmModuleAttachPoint::Middleware(MiddlewareAttachPoint::OnResponse),
+            sample_response(),
+        )
+        .await
+        .expect_err("a long-running loop must time out");
+
+    assert!(
+        matches!(err, WasmError::Runtime(WasmRuntimeError::Timeout(50))),
+        "expected Timeout(50), got {err:?} ({err})"
+    );
+    assert_eq!(err.to_string(), "execution timeout after 50ms");
+}
+
+#[tokio::test]
+async fn infinite_loop_in_start_reports_timeout() {
+    let runtime = single_worker_runtime(50);
+    let wasm = Arc::new(middleware_component(
+        "(call $spin)",
+        "(i32.const 0)",
+        "(i32.const 0)",
+    ));
+
+    let err = runtime
+        .execute_component_async(
+            [13; 32],
+            wasm,
+            WasmModuleAttachPoint::Middleware(MiddlewareAttachPoint::OnRequest),
+            sample_request(),
+        )
+        .await
+        .expect_err("a long-running start must time out");
+
+    assert!(
+        matches!(err, WasmError::Runtime(WasmRuntimeError::Timeout(50))),
+        "expected Timeout(50), got {err:?} ({err})"
+    );
+    assert_eq!(err.to_string(), "execution timeout after 50ms");
+}
+
+#[tokio::test]
+async fn normal_middleware_execution_returns_action() {
+    let runtime = single_worker_runtime(5_000);
+    let wasm = Arc::new(middleware_component("", "(i32.const 0)", "(i32.const 0)"));
+
+    let on_req = runtime
+        .execute_component_async(
+            [14; 32],
+            Arc::clone(&wasm),
+            WasmModuleAttachPoint::Middleware(MiddlewareAttachPoint::OnRequest),
+            sample_request(),
+        )
+        .await
+        .expect("normal on-request execution must succeed");
+    assert!(matches!(
+        on_req,
+        WasmComponentOutput::MiddlewareAction(Action::Continue)
+    ));
+
+    let on_resp = runtime
+        .execute_component_async(
+            [14; 32],
+            wasm,
+            WasmModuleAttachPoint::Middleware(MiddlewareAttachPoint::OnResponse),
+            sample_response(),
+        )
+        .await
+        .expect("normal on-response execution must succeed");
+    assert!(matches!(
+        on_resp,
+        WasmComponentOutput::MiddlewareAction(Action::Continue)
+    ));
+}
+
+#[tokio::test]
+async fn explicit_middleware_trap_reports_call_failed() {
+    let runtime = single_worker_runtime(5_000);
+    let wasm = Arc::new(middleware_component("", "(unreachable)", "(i32.const 0)"));
+
+    let err = runtime
+        .execute_component_async(
+            [15; 32],
+            wasm,
+            WasmModuleAttachPoint::Middleware(MiddlewareAttachPoint::OnRequest),
+            sample_request(),
+        )
+        .await
+        .expect_err("an unreachable trap must fail");
+
+    assert!(
+        matches!(
+            err,
+            WasmError::Runtime(WasmRuntimeError::CallFailed(ref msg)) if msg.contains("unreachable")
+        ),
+        "expected CallFailed naming unreachable, got {err:?} ({err})"
+    );
+}
+
+#[tokio::test]
+async fn explicit_start_trap_reports_instance_create_failed() {
+    let runtime = single_worker_runtime(5_000);
+    let wasm = Arc::new(middleware_component(
+        "(unreachable)",
+        "(i32.const 0)",
+        "(i32.const 0)",
+    ));
+
+    let err = runtime
+        .execute_component_async(
+            [16; 32],
+            wasm,
+            WasmModuleAttachPoint::Middleware(MiddlewareAttachPoint::OnRequest),
+            sample_request(),
+        )
+        .await
+        .expect_err("an unreachable trap in start must fail");
+
+    assert!(
+        matches!(
+            err,
+            WasmError::Runtime(WasmRuntimeError::InstanceCreateFailed(ref msg))
+                if msg.contains("unreachable")
+        ),
+        "expected InstanceCreateFailed naming unreachable, got {err:?} ({err})"
+    );
+}
+
+#[tokio::test]
+async fn worker_serves_normal_call_after_timeout() {
+    let runtime = single_worker_runtime(200);
+    let slow = Arc::new(middleware_component(
+        "",
+        "(call $spin) (i32.const 0)",
+        "(i32.const 0)",
+    ));
+    let fast = Arc::new(middleware_component("", "(i32.const 0)", "(i32.const 0)"));
+
+    let err = runtime
+        .execute_component_async(
+            [17; 32],
+            slow,
+            WasmModuleAttachPoint::Middleware(MiddlewareAttachPoint::OnRequest),
+            sample_request(),
+        )
+        .await
+        .expect_err("the long-running loop must time out");
+    assert!(
+        matches!(err, WasmError::Runtime(WasmRuntimeError::Timeout(200))),
+        "expected Timeout(200), got {err:?} ({err})"
+    );
+
+    let ok = runtime
+        .execute_component_async(
+            [18; 32],
+            fast,
+            WasmModuleAttachPoint::Middleware(MiddlewareAttachPoint::OnRequest),
+            sample_request(),
+        )
+        .await
+        .expect("the worker must serve a normal call after a timeout");
+    assert!(matches!(
+        ok,
+        WasmComponentOutput::MiddlewareAction(Action::Continue)
+    ));
 }

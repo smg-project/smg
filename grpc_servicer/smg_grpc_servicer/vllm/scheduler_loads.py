@@ -7,9 +7,8 @@ from datetime import datetime, timezone
 from smg_grpc_proto import vllm_engine_pb2 as pb
 
 from smg_grpc_servicer.load_record import dp_rank_mask, engine_load_from, stamp_dp_ranks
-from smg_grpc_servicer.vllm.loads import scheduler_load_fields
+from smg_grpc_servicer.vllm.loads import MAX_INT32, scheduler_load_fields
 
-_MAX_INT32 = 2**31 - 1
 _MISSING = object()
 
 
@@ -30,7 +29,7 @@ def managed_ranks(engine):
         {
             rank
             for rank in ranks
-            if isinstance(rank, int) and not isinstance(rank, bool) and 0 <= rank <= _MAX_INT32
+            if isinstance(rank, int) and not isinstance(rank, bool) and 0 <= rank <= MAX_INT32
         }
     )
 
@@ -121,7 +120,7 @@ def _scheduler_stats_by_rank(engine, ranks):
 
 def _is_nonnegative_int32(value):
     """Accept only counts representable by the protobuf int32 fields."""
-    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= _MAX_INT32
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_INT32
 
 
 def _engine_capacity(engine):
@@ -155,7 +154,7 @@ def _scheduler_load_from_stats(rank, stats, *, capacity, max_running, trackers=N
         return None
     waiting += skipped
     total = running + waiting
-    if waiting > _MAX_INT32 or total > _MAX_INT32:
+    if waiting > MAX_INT32 or total > MAX_INT32:
         return None
 
     estimate = trackers.estimate(waiting, rank=rank) if trackers is not None else None
