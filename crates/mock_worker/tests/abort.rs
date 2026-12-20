@@ -1,5 +1,3 @@
-//! Drive cancellation on both wires and read the worker's load and aborts.
-
 use std::{future::ready, pin::pin, time::Duration};
 
 use anyhow::Context as _;
@@ -88,7 +86,6 @@ async fn load(
 
 #[tokio::test]
 async fn abort_ends_generation_without_affecting_another_request() {
-    // Delayed delivery must keep tokens before the abort completion.
     let client = start(2, 50.0).await.expect("the worker starts");
     let mut cancelled = client
         .generate(request("cancelled", 4096, true))
@@ -110,7 +107,6 @@ async fn abort_ends_generation_without_affecting_another_request() {
     assert_eq!(done.output_ids.len(), done.completion_tokens as usize);
     assert_eq!(done.prompt_tokens, 64);
 
-    // Repeated and unknown IDs are harmless; a completed request stays done.
     for id in ["cancelled", "missing"] {
         client
             .abort_request(id.into(), String::new())
@@ -353,7 +349,6 @@ async fn http_counts_streams_closed_by_the_client_once_each() -> anyhow::Result<
         .as_u64()
         .context("abort count")?;
 
-    // Messages sends its opening events even while the engine is paused.
     http.post(format!("{fault}/pause"))
         .send()
         .await?
@@ -386,7 +381,6 @@ async fn http_counts_streams_closed_by_the_client_once_each() -> anyhow::Result<
     assert!(other.text().await?.contains("event: message_stop"));
     assert_eq!(get_json(&http, &ops).await?["in_flight"], 0);
 
-    // The first choice holds its second piece until after the client leaves.
     let script = format!("{admin}/script/{worker}");
     http.post(&script)
         .json(&json!([

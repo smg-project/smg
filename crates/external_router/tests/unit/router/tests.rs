@@ -14,7 +14,6 @@ impl ExternalRouter for StubRouter {
     }
 }
 
-/// The status of an answer and the code and message of its JSON error object.
 async fn error_shape(answer: Response) -> (http::StatusCode, String, String) {
     let status = answer.status();
     let body = axum::body::to_bytes(answer.into_body(), usize::MAX)
@@ -34,8 +33,6 @@ fn body<T: serde::de::DeserializeOwned>(json: serde_json::Value) -> T {
     serde_json::from_value(json).expect("a request body")
 }
 
-/// Every default answer of the trait is the JSON error object, a 501
-/// under the endpoint's own code, like the refusals the routers write.
 #[tokio::test]
 async fn every_default_answer_is_the_json_error_object_under_its_code() {
     use serde_json::json;
@@ -179,8 +176,6 @@ fn a_specific_router_beats_the_fallback() {
         spec_for_provider(Some(&ProviderType::XAI)).map(|s| s.backend),
         Some("openai")
     );
-    // A future provider-specific router wins over the fallback even
-    // though the fallback also takes custom providers.
     let mut specs = known::all().to_vec();
     let oci = ExternalRouterSpec {
         router_id: "http-oci",

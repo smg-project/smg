@@ -8,8 +8,6 @@ fn on_runtime(runtime: u32) -> DemandFacts {
     }
 }
 
-/// An encode request held to one runtime is taken on that runtime alone: by
-/// an encoder standing alone or beside a pair, and by each side of the pair.
 #[test]
 fn an_encode_request_held_to_a_runtime_is_taken_on_that_runtime_alone() {
     let held = Demands {
@@ -37,8 +35,6 @@ fn an_encode_request_held_to_a_runtime_is_taken_on_that_runtime_alone() {
     }
 }
 
-/// Vision on the prefill alone holds the prefill to images and spares every
-/// other role.
 #[test]
 fn vision_on_the_prefill_alone_binds_the_prefill_and_no_other_role() {
     let demands = Demands {

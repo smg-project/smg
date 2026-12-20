@@ -15,7 +15,6 @@ use crate::{
     workflow::{host::testing::ProbingHost, runtimes::GRPC_RUNTIMES},
 };
 
-/// A host whose connector reaches no engine.
 fn host(upstream_http2: bool) -> Arc<ProbingHost> {
     ProbingHost::new(upstream_http2, ScriptedConnector::default())
 }
@@ -46,9 +45,6 @@ async fn spawn_dual_protocol_server() -> String {
     serve(axum::Router::new().route("/health", axum::routing::get(|| async { "ok" }))).await
 }
 
-/// [`spawn_dual_protocol_server`] for a worker whose health route asks for
-/// `key`: it answers 401 to a request that does not carry the key as a
-/// bearer token.
 async fn spawn_keyed_server(key: &'static str) -> String {
     let health = move |headers: HeaderMap| async move {
         let sent = headers.get(AUTHORIZATION);
@@ -62,7 +58,6 @@ async fn spawn_keyed_server(key: &'static str) -> String {
     serve(axum::Router::new().route("/health", axum::routing::get(health))).await
 }
 
-/// `app` served on a listener of its own, at the URL answered.
 async fn serve(app: axum::Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -78,15 +73,10 @@ async fn serve(app: axum::Router) -> String {
     format!("http://{addr}")
 }
 
-/// HTTP/1.1-only server: drops a connection that opens with the HTTP/2
-/// preface and answers every HTTP/1.1 request 200.
 async fn spawn_http1_only_server() -> String {
     spawn_http1_only_server_asking(None).await
 }
 
-/// [`spawn_http1_only_server`] for a worker that asks for `key`, where it
-/// is one: an HTTP/1.1 request that does not carry the key as a bearer
-/// token is answered 401.
 async fn spawn_http1_only_server_asking(key: Option<&'static str>) -> String {
     const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
     const REFUSED: &[u8] =
@@ -203,11 +193,6 @@ async fn declared_http2_true_fails_against_an_http1_worker() {
     assert_eq!(ctx.data.http2, None);
 }
 
-/// The step's lines and its failure message name the worker masked: a
-/// worker registered with credentials at a port nobody listens on fails
-/// its probe, and neither the failure message nor any line the step
-/// wrote carries the credentials. The capture is the tracing subscriber
-/// itself, so the rendering is read as a log reader would.
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn a_failed_probe_names_the_worker_masked_in_its_lines_and_its_message() {
@@ -233,12 +218,6 @@ async fn a_failed_probe_names_the_worker_masked_in_its_lines_and_its_message() {
     assert!(logs_contain(&format!("http://***@127.0.0.1:{port}")));
 }
 
-/// An engine whose health route asks for the worker's API key is reached:
-/// each probe sends the key the registration states, as every later request
-/// to the worker does. The three probes are the one of a fixed version and
-/// the two a negotiation sends, and each row holds one of them. With no key
-/// or with another the step fails as it did, by the status, and neither its
-/// message nor a line it wrote holds a key. Both keys are made up.
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn an_engine_whose_health_asks_for_the_key_is_reached_with_it() {
@@ -288,9 +267,6 @@ async fn bare_host_port_negotiates_too() {
     assert_eq!(ctx.data.http2, Some(true));
 }
 
-/// A bare address that no HTTP server answers and a gRPC engine does is
-/// detected as gRPC, through the host's connector, and settles no HTTP
-/// version.
 #[tokio::test]
 async fn a_bare_address_only_a_grpc_engine_answers_is_detected_as_grpc() {
     let refused = RefusedAddress::reserve();
@@ -318,8 +294,6 @@ fn grpc_engine(healthy: bool) -> ScriptedConnector {
     ScriptedConnector::default().with_engine(GRPC_RUNTIMES[0], engine)
 }
 
-/// The host's own key is withheld from a bare address that answers gRPC, which registers as
-/// gRPC. A key given through the API is refused there, and the refusal is not retried.
 #[tokio::test]
 async fn a_bare_grpc_address_registers_without_the_hosts_key_and_refuses_an_api_key() {
     let refused = RefusedAddress::reserve();
@@ -428,7 +402,6 @@ async fn a_silent_port_gets_neither_the_key_nor_the_userinfo() {
     }
 }
 
-/// The request heads a silent port receives during keyed registration, in lower case.
 async fn keyed_heads_of_a_silent_port(userinfo: &str) -> Vec<String> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -461,7 +434,6 @@ async fn keyed_heads_of_a_silent_port(userinfo: &str) -> Vec<String> {
     received.try_iter().collect()
 }
 
-/// When no health RPC answers, the HTTP response headers can still identify gRPC.
 #[tokio::test]
 async fn a_grpc_answer_at_a_bare_address_is_never_sent_a_credential() {
     for upstream_http2 in [false, true] {
@@ -501,10 +473,6 @@ async fn a_grpc_answer_at_a_bare_address_is_never_sent_a_credential() {
     }
 }
 
-/// At a keyed bare address with a path, the keyed request goes to the route the keyless request
-/// found an HTTP server at, `/health` joined to the path, as the worker's later health checks do.
-/// A keyed bare address with a query or a fragment is refused before any request: the keyless
-/// request may not carry either, so it could not show where the keyed one goes.
 #[tokio::test]
 async fn a_keyed_bare_address_sends_the_key_to_the_route_it_identified() {
     let (sent, received) = mpsc::channel();
@@ -627,9 +595,6 @@ async fn an_http_worker_keeps_its_prefix_and_query_after_registration() {
     }
 }
 
-/// A worker that speaks HTTP/2 prior knowledge alone and asks for the key registers from a
-/// bare address under `upstream_http2`: the keyless request that finds an HTTP server there
-/// goes over HTTP/2 too.
 #[tokio::test]
 async fn a_keyed_http2_only_worker_registers_from_a_bare_address() {
     const KEY: &str = "made-up-key-of-this-case";
@@ -673,8 +638,6 @@ async fn a_keyed_http2_only_worker_registers_from_a_bare_address() {
     assert_eq!(ctx.data.http2, Some(true));
 }
 
-/// An explicit gRPC address is asked over gRPC alone. With no engine that
-/// answers there the step fails, and its message names the address masked.
 #[tokio::test]
 async fn an_explicit_grpc_address_no_engine_answers_at_fails_the_step() {
     let spec = WorkerSpec::new("grpc://user:secret@worker-a:9000");
@@ -954,7 +917,6 @@ async fn https_inference_pool_probe_enforces_mtls_and_fails_closed_without_polic
         spec
     };
 
-    // 1. Missing policy fails closed without contacting the server.
     let host = host(false);
     let mut ctx = local_context(Arc::clone(&host), make_spec());
     let err = DetectConnectionModeStep
@@ -967,7 +929,6 @@ async fn https_inference_pool_probe_enforces_mtls_and_fails_closed_without_polic
         "{err}"
     );
 
-    // 2. Wrong client cert fails the mTLS handshake.
     let (bad_client_cert, bad_client_key) =
         issue_leaf(&wrong_ca, &wrong_ca_key, "wrong-client", false, None);
     let mut bad_client_pem = bad_client_cert.to_pem().unwrap();
@@ -984,7 +945,6 @@ async fn https_inference_pool_probe_enforces_mtls_and_fails_closed_without_polic
     let mut ctx = local_context(Arc::clone(&host), make_spec());
     assert!(DetectConnectionModeStep.execute(&mut ctx).await.is_err());
 
-    // 3. Valid CA + sni_hostname + trusted client identity succeeds over mTLS.
     let (good_client_cert, good_client_key) =
         issue_leaf(&client_ca, &client_ca_key, "smg-gateway", false, None);
     let mut good_client_pem = good_client_cert.to_pem().unwrap();
@@ -1035,8 +995,6 @@ async fn superseded_pool_tls_and_plaintext_refusal_are_non_retryable() {
     host.pool_backend_tls()
         .replace(HashMap::from([(pool_key, Arc::clone(&policy_b))]));
 
-    // 1. Queued https:// registration stamped for an old digest fails with a
-    //    non-retryable error so discovery can immediately enqueue the new policy.
     let mut https_spec = WorkerSpec::new("https://127.0.0.1:9");
     https_spec.labels.insert(
         DISCOVERY_PROVIDER_LABEL.to_string(),
@@ -1056,8 +1014,6 @@ async fn superseded_pool_tls_and_plaintext_refusal_are_non_retryable() {
         "superseded digest error must be non-retryable: {err:?}"
     );
 
-    // 2. Queued plaintext http:// InferencePool registration is refused with a
-    //    non-retryable error once the pool requires TLS (never dials plaintext).
     let mut http_spec = WorkerSpec::new("http://127.0.0.1:9");
     http_spec.labels.insert(
         DISCOVERY_PROVIDER_LABEL.to_string(),
@@ -1076,8 +1032,6 @@ async fn superseded_pool_tls_and_plaintext_refusal_are_non_retryable() {
         "plaintext-refused-under-TLS error must be non-retryable: {plain_err:?}"
     );
 
-    // 3. Queued plaintext grpc:// InferencePool registration is also refused
-    //    with a non-retryable error when the pool is not explicitly plaintext.
     let mut grpc_spec = WorkerSpec::new("grpc://127.0.0.1:9");
     grpc_spec.labels.insert(
         DISCOVERY_PROVIDER_LABEL.to_string(),
@@ -1098,8 +1052,6 @@ async fn superseded_pool_tls_and_plaintext_refusal_are_non_retryable() {
         "gRPC plaintext-refused error must be non-retryable: {grpc_err:?}"
     );
 
-    // 4. Down-pipeline steps (DetectRuntimeStep, DiscoverMetadataStep,
-    //    DiscoverDpInfoStep) also treat superseded guard errors as non-retryable.
     assert!(!<DetectRuntimeStep as StepExecutor<
         WorkerRegistrationWorkflowData<ProbingHost>,
     >>::is_retryable(&DetectRuntimeStep, &err));
@@ -1110,7 +1062,6 @@ async fn superseded_pool_tls_and_plaintext_refusal_are_non_retryable() {
         WorkerRegistrationWorkflowData<ProbingHost>,
     >>::is_retryable(&DiscoverDpInfoStep, &err));
 
-    // 5. Transient probe failures remain retryable.
     let transient = WorkflowError::StepFailed {
         step_id: StepId::new(DETECT_CONNECTION_MODE_STEP),
         message: "HTTP health check failed: connection refused".to_string(),

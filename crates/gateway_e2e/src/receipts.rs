@@ -1,10 +1,7 @@
-//! Per-request IDs sent by the harness and worker receipts read per ID.
-
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 
-/// The HTTP header carrying each request's harness-assigned or explicit ID.
 pub const REQUEST_ID_HEADER: &str = "x-request-id";
 const MAX_SLUG_BYTES: usize = 32;
 const UUID_LEN: usize = 36;
@@ -19,7 +16,6 @@ pub(crate) fn is_acceptable_inbound_id(value: &str) -> bool {
         && value.bytes().all(|byte| (b'!'..=b'~').contains(&byte))
 }
 
-/// One request sent by a script step, with the ID it carried.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sent {
     pub id: String,
@@ -38,7 +34,6 @@ pub struct Sent {
 }
 
 impl Sent {
-    /// The gateway's effective request ID: echoed if different, else the sent ID.
     pub fn effective_id(&self) -> &str {
         self.echoed_id.as_deref().unwrap_or(&self.id)
     }
@@ -53,7 +48,6 @@ impl Sent {
     }
 }
 
-/// One generation-request arrival recorded by a mock worker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
     pub worker: String,
@@ -67,7 +61,6 @@ pub struct Receipt {
     pub x_request_id: Option<String>,
 }
 
-/// Every request the script sent and every worker receipt indexed by request ID.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "ReceiptsRepr")]
 pub struct Receipts {
@@ -122,7 +115,6 @@ impl From<ReceiptsRepr> for Receipts {
 }
 
 impl Receipts {
-    /// Reserves an explicit ID and its derived wire base prefixes so generated IDs will not collide.
     pub fn reserve(&mut self, id: impl Into<String>) {
         let id = id.into();
         for base in derived_bases(&id) {
@@ -131,7 +123,6 @@ impl Receipts {
         self.reserved.insert(id);
     }
 
-    /// Registers one request and returns its ID (explicit if given, else generated).
     pub fn issue(
         &mut self,
         send: &str,
@@ -177,7 +168,6 @@ impl Receipts {
         id
     }
 
-    /// Records the gateway a request was sent through.
     pub fn set_via(&mut self, send: &str, number: u32, via: Option<&str>) {
         if let Some(entry) = self
             .sent
@@ -206,7 +196,6 @@ impl Receipts {
         }
     }
 
-    /// Indexes worker receipts against `sent` IDs, ordered by arrival time per request.
     pub fn ingest(&mut self, receipts: impl IntoIterator<Item = Receipt>) {
         self.by_id.clear();
         self.by_sent.clear();
@@ -253,7 +242,6 @@ impl Receipts {
         }
     }
 
-    /// Reason why `id`'s receipts cannot be unambiguously attributed, if any.
     pub fn ambiguity(&self, id: &str) -> Option<String> {
         if self.ambiguous_by_sent.len() == self.sent.len() {
             let mut first: Option<usize> = None;
@@ -303,17 +291,14 @@ impl Receipts {
         self.ambiguous.get(id).cloned()
     }
 
-    /// Worker receipts recorded for `id`, in arrival order.
     pub fn of(&self, id: &str) -> &[Receipt] {
         self.by_id.get(id).map_or(&[], Vec::as_slice)
     }
 
-    /// Number of worker arrivals recorded for `id`.
     pub fn attempts(&self, id: &str) -> usize {
         self.of(id).len()
     }
 
-    /// Worker names that received `id`, in arrival order.
     pub fn workers_of(&self, id: &str) -> Vec<&str> {
         self.of(id)
             .iter()
@@ -321,7 +306,6 @@ impl Receipts {
             .collect()
     }
 
-    /// Every request of `send` paired with its worker receipts.
     pub fn of_send<'a>(&'a self, send: &'a str) -> impl Iterator<Item = (&'a Sent, &'a [Receipt])> {
         let has_indexed = self.by_sent.len() == self.sent.len();
         self.sent
@@ -338,12 +322,10 @@ impl Receipts {
             })
     }
 
-    /// Every request sent to a gateway (excluding direct `send.to` worker requests).
     pub fn gateway_sent(&self) -> impl Iterator<Item = &Sent> {
         self.sent.iter().filter(|entry| entry.to.is_none())
     }
 
-    /// Every request sent to `gateway` (`is_first` includes requests without an explicit `via`).
     pub fn gateway_sent_via<'a>(
         &'a self,
         gateway: &'a str,
@@ -356,7 +338,6 @@ impl Receipts {
             })
     }
 
-    /// Total worker receipts recorded across matched and unmatched entries.
     pub fn total_received(&self) -> usize {
         let matched: usize = self.by_id.values().map(Vec::len).sum();
         matched + self.unmatched.len()
@@ -805,8 +786,6 @@ fn resolve_wire_id<'s, 'r>(
     }
 }
 
-/// Strictly shorter base IDs that SMG's gRPC routers can derive `text` from
-/// by appending pair, sub-request, UUID, encode, or batch suffixes.
 pub(crate) fn derived_bases<'a>(text: &'a str) -> Vec<&'a str> {
     let mut bases = Vec::new();
     let mut push = |candidate: &'a str| {

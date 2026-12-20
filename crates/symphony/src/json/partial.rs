@@ -28,20 +28,16 @@
 
 use serde_json::{Map, Number, Value};
 
-/// Why a parse stopped with an error rather than a value.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PartialJsonError {
-    /// The value nests deeper than the parser allows.
     #[error("JSON nests deeper than {0} levels")]
     TooDeep(usize),
-    /// The input is not JSON, and the parser was not asked to accept a prefix.
     #[error("not JSON: {0}")]
     Invalid(&'static str),
 }
 
 type Parsed<T> = Result<T, PartialJsonError>;
 
-/// Parses JSON prefixes. Cheap to construct and stateless between calls.
 #[derive(Clone, Copy, Debug)]
 pub struct PartialJson {
     max_depth: usize,
@@ -49,11 +45,8 @@ pub struct PartialJson {
 }
 
 impl PartialJson {
-    /// The nesting depth [`PartialJson::default`] allows.
     pub const DEFAULT_MAX_DEPTH: usize = 32;
 
-    /// A parser that rejects values nesting deeper than `max_depth` and, with `allow_incomplete`,
-    /// accepts an input cut at any point; without it an incomplete input is an error.
     pub fn new(max_depth: usize, allow_incomplete: bool) -> Self {
         Self {
             max_depth,
@@ -61,11 +54,8 @@ impl PartialJson {
         }
     }
 
-    /// Parse `input` and return the value determined so far and the bytes consumed.
-    ///
-    /// With `allow_partial_strings` an unfinished string is returned as written; without it the
-    /// parse stops before the string, and an object leaves out the key whose value it was, which
-    /// is how an argument stream avoids emitting a string fragment that may still grow.
+    /// Without `allow_partial_strings` the parse stops before an unfinished string and an object
+    /// leaves out its key, so an argument stream emits no string fragment that may still grow.
     pub fn parse(&self, input: &str, allow_partial_strings: bool) -> Parsed<(Value, usize)> {
         let mut cursor = Cursor {
             chars: input.chars().peekable(),
@@ -78,7 +68,6 @@ impl PartialJson {
         Ok((value, cursor.position))
     }
 
-    /// The nesting depth this parser allows.
     pub fn max_depth(&self) -> usize {
         self.max_depth
     }
@@ -90,7 +79,6 @@ impl Default for PartialJson {
     }
 }
 
-/// One pass over the input.
 struct Cursor<'a> {
     chars: std::iter::Peekable<std::str::Chars<'a>>,
     position: usize,
@@ -165,8 +153,6 @@ impl Cursor<'_> {
             let value = match self.value(depth) {
                 Ok(value) => value,
                 Err(_) if self.allow_incomplete => {
-                    // The value is unfinished. With partial strings allowed it stands as `null`;
-                    // without them the key is left out, so the caller sees nothing that may grow.
                     if self.allow_partial_strings {
                         object.insert(key, Value::Null);
                     }
@@ -276,11 +262,8 @@ impl Cursor<'_> {
         }
     }
 
-    /// The character after `\u`: four hex digits, or a surrogate pair written as two `\u` escapes.
-    ///
-    /// Fewer than four digits, or a pair cut after its first half, is an unfinished escape: U+FFFD
-    /// in prefix mode, where the string is still arriving, and an error otherwise. A surrogate
-    /// without its other half is invalid in both modes.
+    /// Fewer than four digits, or a pair cut after its first half, is U+FFFD in prefix mode and an
+    /// error otherwise; a lone surrogate is invalid in both modes.
     fn unicode_escape(&mut self) -> Parsed<char> {
         let Some(high) = self.hex_unit() else {
             return self.unfinished_escape();
@@ -374,15 +357,8 @@ impl Cursor<'_> {
         }
     }
 
-    /// `true`, `false` or `null` (`expected`), or in prefix mode a prefix of it.
-    ///
     /// The whole run of letters is looked at before anything is consumed, so a word that is no
-    /// literal leaves the position where it was and the enclosing value closes before it:
-    /// `[1, truex`, `[1, falsex` and `[1, nullx` all give `[1]` after four bytes. The original
-    /// looked ahead over at most the longest literal of the kind (five bytes for either boolean,
-    /// four for `null`), which let `false` or `null` followed by letters advance the cursor before
-    /// the word was rejected; that is one of the two behaviours this port changes, and the module
-    /// doc names both.
+    /// literal leaves the position where it was and the enclosing value closes before it.
     fn literal(&mut self, expected: &'static str, value: Value) -> Parsed<Value> {
         let word: String = self
             .chars
@@ -551,9 +527,6 @@ mod tests {
 
     #[test]
     fn a_word_that_is_no_literal_is_left_unconsumed_and_closes_the_enclosing_value() {
-        // The whole word is checked before anything is consumed, so the array closes before it.
-        // The original agreed for `truex` and `trué` but consumed `falsex` (ten bytes) because its
-        // look-ahead stopped at the literal's length; this port treats every word alike.
         assert_eq!(prefix("[1, truex"), (json!([1]), 4));
         assert_eq!(prefix("[1, trué"), (json!([1]), 4));
         assert_eq!(prefix("[1, truex]"), (json!([1]), 4));

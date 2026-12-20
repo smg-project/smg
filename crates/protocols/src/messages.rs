@@ -32,10 +32,6 @@ use crate::{
     validated::Normalizable,
 };
 
-// ============================================================================
-// Request Types
-// ============================================================================
-
 /// Request to create a message using the Anthropic Messages API.
 ///
 /// This is the main request type for `/v1/messages` endpoint.
@@ -89,7 +85,6 @@ pub struct CreateMessageRequest {
     /// Use nucleus sampling.
     pub top_p: Option<f64>,
 
-    // Beta features
     /// The container for code execution to reuse (beta): its id, or its
     /// configuration.
     pub container: Option<MessagesContainer>,
@@ -390,8 +385,6 @@ impl CreateMessageRequest {
 impl GenerationRequest for CreateMessageRequest {
     fn cache_partition(&self) -> CachePartition<'_> {
         CachePartition {
-            // Engine extensions in the passthrough map, forwarded to the
-            // backend as-is.
             cache_salt: self.other.get("cache_salt").and_then(Value::as_str),
             extra_key: self.other.get("extra_key").and_then(Value::as_str),
             lora_path: self.other.get("lora_path").and_then(Value::as_str),
@@ -586,9 +579,8 @@ fn fold_document_block(state: u64, doc: &DocumentBlock, budget: &mut usize) -> u
             match content {
                 DocumentContent::String(text) => fold_sampled(fnv1a(state, &[0]), text, budget),
                 DocumentContent::Blocks(blocks) => {
-                    // Reserve at least 16 bytes per sampled block (8 bytes for
-                    // node/recursion overhead + at least 8 bytes for payload) so
-                    // high block counts never starve block content to zero bytes.
+                    // Reserve at least 16 bytes per sampled block (8 for node/recursion overhead, 8
+                    // for payload) so high block counts never starve block content to zero bytes.
                     const MIN_BLOCK_BUDGET: usize = 16;
                     let length = u64::try_from(blocks.len()).unwrap_or(u64::MAX);
                     let mut state = fnv1a(fnv1a(state, &[1]), &length.to_le_bytes());
@@ -675,9 +667,8 @@ fn validate_message_request(req: &CreateMessageRequest) -> Result<(), validator:
         return Ok(());
     };
 
-    // A continue request of a message thread sends no tools: the thread
-    // keeps the create request's, and the choice is judged against them on
-    // the conversation the gateway rebuilds.
+    // A continue request of a message thread sends no tools: the thread keeps the create request's,
+    // and the choice is judged against them on the conversation the gateway rebuilds.
     if matches!(req.thread, Some(MessageThread::Continue { .. })) {
         return Ok(());
     }
@@ -852,10 +843,6 @@ impl<'de> Deserialize<'de> for InputContent {
         )
     }
 }
-
-// ============================================================================
-// Input Content Blocks
-// ============================================================================
 
 /// Input content block types
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1355,10 +1342,6 @@ pub struct SearchResultLocationCitation {
     pub end_block_index: u32,
 }
 
-// ============================================================================
-// Tool Definitions
-// ============================================================================
-
 /// Tool definition
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
@@ -1416,9 +1399,8 @@ pub struct CustomTool {
     pub extra: Map<String, Value>,
 }
 
-// The maps keep the client's key order: the schema is rendered into the
-// prompt, so a reordered schema changes the prompt (and its prefix-cache key)
-// from one request to the next.
+// The maps keep the client's key order: the schema is rendered into the prompt, so a reordered
+// schema changes the prompt and its prefix-cache key.
 /// JSON Schema for tool input
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1584,10 +1566,6 @@ pub struct UserLocation {
     pub timezone: Option<String>,
 }
 
-// ============================================================================
-// Tool Choice
-// ============================================================================
-
 /// How the model should use the provided tools
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1643,10 +1621,6 @@ impl From<&ToolChoice> for common::ToolChoice {
         }
     }
 }
-
-// ============================================================================
-// Thinking Configuration
-// ============================================================================
 
 /// Configuration for extended thinking
 #[serde_with::skip_serializing_none]
@@ -1779,10 +1753,6 @@ impl<'de> Deserialize<'de> for ThinkingDisplay {
         deserializer.deserialize_str(DisplayVisitor)
     }
 }
-
-// ============================================================================
-// Response Types
-// ============================================================================
 
 /// Response message from the API
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -2056,10 +2026,6 @@ pub struct ServerToolUsage {
     pub web_search_requests: u32,
 }
 
-// ============================================================================
-// Streaming Event Types
-// ============================================================================
-
 /// Server-sent event wrapper
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -2176,10 +2142,6 @@ pub enum ContentBlockDelta {
     CitationsDelta { citation: Citation },
 }
 
-// ============================================================================
-// Error Types
-// ============================================================================
-
 /// Error response
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[schemars(rename = "MessagesErrorResponse")]
@@ -2262,10 +2224,6 @@ pub enum ApiError {
     ApiError { message: String },
     OverloadedError { message: String },
 }
-
-// ============================================================================
-// Count Tokens Types
-// ============================================================================
 
 /// Request to count tokens in a message
 #[serde_with::skip_serializing_none]
@@ -2388,10 +2346,6 @@ impl GenerationRequest for CountMessageTokensRequest {
 pub struct CountMessageTokensResponse {
     pub input_tokens: u32,
 }
-
-// ============================================================================
-// Model Info Types
-// ============================================================================
 
 /// A model entry of the Anthropic-shaped inventory, the public API's
 /// `ModelInfo`: every field of the contract, the ones a served model has no
@@ -2640,10 +2594,6 @@ impl ListModelsResponse {
     }
 }
 
-// ============================================================================
-// Beta Features - Container & MCP Configuration
-// ============================================================================
-
 /// The request's container (beta), in either form the public API takes: the
 /// id of a container to reuse, or its configuration. It is read by hand, as
 /// [`SystemContent`] is, so a malformed container is refused with the error
@@ -2730,10 +2680,6 @@ pub struct McpToolConfiguration {
     pub allowed_tools: Option<Vec<String>>,
 }
 
-// ============================================================================
-// Beta Features - MCP Tool Types
-// ============================================================================
-
 /// MCP tool use block (beta) - for assistant messages
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct McpToolUseBlock {
@@ -2813,10 +2759,6 @@ pub struct McpToolConfig {
     /// Whether to defer loading
     pub defer_loading: Option<bool>,
 }
-
-// ============================================================================
-// Beta Features - Code Execution Types
-// ============================================================================
 
 /// Code execution tool (beta)
 #[serde_with::skip_serializing_none]
@@ -3045,10 +2987,6 @@ pub enum TextEditorCodeExecutionToolResultErrorCode {
     ContainerExpired,
 }
 
-// ============================================================================
-// Beta Features - Web Fetch Types
-// ============================================================================
-
 /// Web fetch tool (beta)
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -3128,10 +3066,6 @@ pub enum WebFetchToolResultErrorCode {
     FetchFailed,
     ContentTooLarge,
 }
-
-// ============================================================================
-// Beta Features - Tool Search Types
-// ============================================================================
 
 /// Tool search tool (beta). The untagged [`Tool`] reads every
 /// Anthropic-defined tool (web search, web fetch, computer use, bash, the text
@@ -3230,10 +3164,6 @@ pub struct ToolSearchToolResultBlock {
     pub cache_control: Option<CacheControl>,
 }
 
-// ============================================================================
-// Beta Features - Container Upload Types
-// ============================================================================
-
 /// Container upload block (beta)
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ContainerUploadBlock {
@@ -3250,10 +3180,6 @@ pub struct ContainerUploadBlock {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_path: Option<String>,
 }
-
-// ============================================================================
-// Beta Features - Memory Tool Types
-// ============================================================================
 
 /// Memory tool (beta)
 #[serde_with::skip_serializing_none]
@@ -3280,10 +3206,6 @@ pub struct MemoryTool {
     pub cache_control: Option<CacheControl>,
 }
 
-// ============================================================================
-// Beta Features - Computer Use Tool Types
-// ============================================================================
-
 /// Computer use tool (beta)
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -3309,15 +3231,10 @@ pub struct ComputerUseTool {
     pub cache_control: Option<CacheControl>,
 }
 
-// ============================================================================
-// Beta Features - Extended Input Content Block Enum
-// ============================================================================
-
 /// Beta input content block types (extends InputContentBlock)
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BetaInputContentBlock {
-    // Standard types
     Text(TextBlock),
     Image(ImageBlock),
     Document(DocumentBlock),
@@ -3329,23 +3246,18 @@ pub enum BetaInputContentBlock {
     SearchResult(SearchResultBlock),
     WebSearchToolResult(WebSearchToolResultBlock),
 
-    // Beta MCP types
     McpToolUse(McpToolUseBlock),
     McpToolResult(McpToolResultBlock),
 
-    // Beta code execution types
     CodeExecutionToolResult(CodeExecutionToolResultBlock),
     BashCodeExecutionToolResult(BashCodeExecutionToolResultBlock),
     TextEditorCodeExecutionToolResult(TextEditorCodeExecutionToolResultBlock),
 
-    // Beta web fetch types
     WebFetchToolResult(WebFetchToolResultBlock),
 
-    // Beta tool search types
     ToolSearchToolResult(ToolSearchToolResultBlock),
     ToolReference(ToolReferenceBlock),
 
-    // Beta container types
     ContainerUpload(ContainerUploadBlock),
 }
 
@@ -3354,7 +3266,6 @@ pub enum BetaInputContentBlock {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BetaContentBlock {
-    // Standard types
     Text {
         text: String,
         citations: Option<Vec<Citation>>,
@@ -3381,7 +3292,6 @@ pub enum BetaContentBlock {
         content: WebSearchToolResultContent,
     },
 
-    // Beta MCP types
     McpToolUse {
         id: String,
         name: String,
@@ -3394,7 +3304,6 @@ pub enum BetaContentBlock {
         is_error: Option<bool>,
     },
 
-    // Beta code execution types
     CodeExecutionToolResult {
         tool_use_id: String,
         content: CodeExecutionToolResultContent,
@@ -3408,13 +3317,11 @@ pub enum BetaContentBlock {
         content: TextEditorCodeExecutionToolResultContent,
     },
 
-    // Beta web fetch types
     WebFetchToolResult {
         tool_use_id: String,
         content: WebFetchToolResultContent,
     },
 
-    // Beta tool search types
     ToolSearchToolResult {
         tool_use_id: String,
         content: ToolSearchToolResultContent,
@@ -3424,7 +3331,6 @@ pub enum BetaContentBlock {
         description: Option<String>,
     },
 
-    // Beta container types
     ContainerUpload {
         file_id: String,
         file_name: String,
@@ -3436,13 +3342,11 @@ pub enum BetaContentBlock {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum BetaTool {
-    // Standard tools
     Custom(CustomTool),
     Bash(BashTool),
     TextEditor(TextEditorTool),
     WebSearch(WebSearchTool),
 
-    // Beta tools
     CodeExecution(CodeExecutionTool),
     McpToolset(McpToolset),
     WebFetch(WebFetchTool),
@@ -3635,7 +3539,6 @@ mod tests {
             "{number}"
         );
 
-        // The same for the system prompt and a tool result's content.
         let system = serde_json::from_value::<SystemContent>(json!([{"type": "image"}]))
             .expect_err("refused")
             .to_string();
@@ -3662,7 +3565,6 @@ mod tests {
             "{result}"
         );
 
-        // Both shapes still read, and round-trip as they are written.
         for content in [json!("hi"), json!([{"type": "text", "text": "hi"}])] {
             let message: InputMessage =
                 serde_json::from_value(json!({"role": "user", "content": content}))
@@ -3961,8 +3863,6 @@ mod tests {
 
     #[test]
     fn tool_use_block_carries_the_caller_the_public_api_reports() {
-        // A block built without a caller (every engine-issued call) leaves
-        // with the model as its caller, as the public API's blocks do.
         let block: ContentBlock = serde_json::from_value(json!({
             "type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {"q": "x"}
         }))
@@ -3971,7 +3871,6 @@ mod tests {
         assert_eq!(value["caller"], json!({"type": "direct"}), "{value}");
         assert_eq!(value["input"], json!({"q": "x"}));
 
-        // A caller an upstream reported is kept as it came.
         let block: ContentBlock = serde_json::from_value(json!({
             "type": "tool_use", "id": "toolu_2", "name": "lookup", "input": {},
             "caller": {"type": "code_execution_20250825", "tool_id": "srvtoolu_1"}
@@ -4286,8 +4185,6 @@ mod tests {
                 serde_json::from_value(start.clone()).unwrap_or_else(|e| panic!("{block}: {e}"));
             assert_eq!(serde_json::to_value(&event).unwrap(), start);
         }
-        // A content block is always an object: a value of another JSON type
-        // is no block at all, not one this build does not read.
         for not_a_block in [json!("text"), json!(1), json!(null), json!([])] {
             assert!(
                 serde_json::from_value::<ContentBlock>(not_a_block.clone()).is_err(),
@@ -4538,7 +4435,6 @@ mod tests {
             assert_eq!(written["container"], container);
         }
 
-        // a malformed container is refused with the error of the form it took
         for (container, expected) in [
             (
                 json!(5),
@@ -4988,7 +4884,6 @@ mod tests {
 
     #[test]
     fn test_full_message_with_tool_search_flow_deserialization() {
-        // Simulates the full response from Anthropic API with tool search flow
         let json = r#"{
             "id": "msg_01TEST",
             "type": "message",
@@ -5039,9 +4934,6 @@ mod tests {
 
     #[test]
     fn test_system_role_in_messages_is_accepted_and_preserved() {
-        // Claude Code sends a `system`-role message in `messages[]` (in addition
-        // to the top-level `system`). It must parse (not 400) and stay in place
-        // so inline-`system` templates render it where it was sent.
         let body = json!({
             "model": "m",
             "max_tokens": 16,
@@ -5094,8 +4986,6 @@ mod tests {
             .map(String::as_str)
             .collect();
         assert_eq!(keys, names);
-        // Serialized again, as for a passthrough upstream, the schema is the
-        // client's, byte for byte.
         assert_eq!(
             serde_json::to_string(&tool.input_schema).unwrap(),
             serde_json::to_string(&schema).unwrap()
@@ -5510,7 +5400,6 @@ mod tests {
             |id: &str| json!({"type": "document", "source": {"type": "file", "file_id": id}});
         let upload = |id: &str| json!({"type": "container_upload", "file_id": id});
 
-        // Plain text keeps exact parity with extract_text_for_routing.
         let plain = make(json!([text, text]));
         assert_eq!(
             plain.extract_text_for_routing(),
@@ -5518,7 +5407,6 @@ mod tests {
         );
         assert_eq!(plain.routing_text(), plain.extract_text_for_routing());
 
-        // Image-only: extract_text_for_routing stays empty; routing_text is one 256-char marker.
         let img_a = make(json!([image_url("https://example.com/a.png")]));
         let img_b = make(json!([image_url("https://example.com/b.png")]));
         assert_eq!(img_a.extract_text_for_routing(), "");
@@ -5528,7 +5416,6 @@ mod tests {
         assert_eq!(key_a, key_a[..16].repeat(16));
         assert_ne!(key_a, key_b);
 
-        // Text around an image preserves prefix/suffix order and places the marker in slot.
         let wrapped = make(json!([text, image_url("https://example.com/a.png"), text]));
         assert_eq!(
             wrapped.extract_text_for_routing(),
@@ -5540,8 +5427,6 @@ mod tests {
         );
         assert_eq!(wrapped_key.len(), 14 + 256 + 14);
 
-        // Large base64 payload (>1 MiB) differing only in last byte diverges;
-        // an oversized media_type does not starve payload sampling.
         let big_a = format!("{}B", "A".repeat(1 << 20));
         let big_b = format!("{}C", "A".repeat(1 << 20));
         assert_ne!(
@@ -5558,7 +5443,6 @@ mod tests {
             make(json!([image_b64("image/jpeg", "AAAA")])).routing_text()
         );
 
-        // Distinct file IDs and cross-kind tags never collide.
         let img_f1 = make(json!([image_file("file_1")])).routing_text();
         let img_f2 = make(json!([image_file("file_2")])).routing_text();
         let doc_f1 = make(json!([doc_file("file_1")])).routing_text();
@@ -5570,7 +5454,6 @@ mod tests {
         assert_ne!(img_f1, up_f1);
         assert_ne!(doc_f1, up_f1);
 
-        // All document source variants and optional title/context metadata diverge.
         assert_ne!(
             make(json!([doc_b64("JVBERi0xLjQKAAAA")])).routing_text(),
             make(json!([doc_b64("JVBERi0xLjQKBBBB")])).routing_text()
@@ -5610,8 +5493,6 @@ mod tests {
             .routing_text()
         );
 
-        // Multi-block DocumentContent partitions budget across blocks so a large
-        // shared leading block (>1 KiB) does not starve later chunks or pages.
         let shared_preamble = json!({"type": "text", "text": "P".repeat(1200)});
         assert_ne!(
             make(json!([{
@@ -5653,9 +5534,7 @@ mod tests {
             .routing_text()
         );
 
-        // High block counts (113, 114, 128, 129) keep non-zero payload budget
-        // on sampled blocks so equal-length differences at the first or last
-        // block still diverge.
+        // High block counts (113, 114, 128, 129) keep non-zero payload budget on sampled blocks.
         for n in [113usize, 114, 128, 129] {
             let make_chunks = |first: &str, last_chunk: &str| -> Value {
                 let blocks: Vec<Value> = (0..n)
@@ -5684,7 +5563,6 @@ mod tests {
             );
         }
 
-        // Replayed McpToolResult and WebFetchToolResult documents emit markers too.
         let mcp_img = |url: &str| {
             make(json!([
                 text,
@@ -5733,7 +5611,6 @@ mod tests {
             web_fetch("beta").routing_text()
         );
 
-        // Deeply nested DocumentContent::Blocks stays bounded by PART_DIGEST_BYTES.
         let mut nested = DocumentBlock {
             source: DocumentSource::Text {
                 data: "leaf".to_string(),
@@ -5761,7 +5638,6 @@ mod tests {
         }];
         assert_eq!(deep_req.routing_text().len(), 256);
 
-        // Nested ToolResult images and documents emit markers without altering extract_text.
         let tool_block = |item: Value| {
             make(json!([
                 text,
@@ -5788,7 +5664,6 @@ mod tests {
             tool_block(doc_text("doc-b")).routing_text()
         );
 
-        // CountMessageTokensRequest shares the exact same routing_text behavior.
         let count_req: CountMessageTokensRequest = serde_json::from_value(json!({
             "model": "claude-sonnet-4-5-20250929",
             "messages": [{"role": "user", "content": [image_url("https://example.com/a.png")]}]
@@ -5797,8 +5672,7 @@ mod tests {
         assert_eq!(count_req.extract_text_for_routing(), "");
         assert_eq!(count_req.routing_text(), key_a);
 
-        // 32-marker cap: 32nd image still parts two keys, 33rd does not, and
-        // appending a later turn keeps the earlier key as a prefix.
+        // 32-marker cap: the 32nd image still parts two keys, the 33rd does not.
         let forty = |changed: usize| -> Vec<Value> {
             (0..40)
                 .map(|i| image_url(&format!("https://example.com/cap-{i}-{}.png", i == changed)))

@@ -1,5 +1,3 @@
-//! The runtime detection's cases.
-
 use std::sync::Arc;
 
 use axum::{
@@ -20,10 +18,6 @@ use crate::{
     workflow::host::testing::{worker_client, ProbingHost},
 };
 
-/// A runtime that answers its health RPC with `healthy: false` (its engine
-/// still loading) is identified all the same, and none is asked behind it.
-/// Where no runtime's service answers, the failure names every runtime's
-/// reason in the order asked, and the address masked.
 #[tokio::test]
 async fn grpc_detection_identifies_a_runtime_that_reports_not_healthy() {
     let runtime = GRPC_DETECTION_ORDER[3];
@@ -82,8 +76,6 @@ fn models_route(payload: serde_json::Value) -> Router {
 
 #[tokio::test]
 async fn http_detection_falls_back_to_generic_for_unrecognized_owned_by() {
-    // A gateway that stands in front of an engine reports an owner of its
-    // own and serves no row's path.
     let (url, server) = serve_router(models_route(json!({
         "object": "list",
         "data": [{"id": "kimi-k3-256k", "object": "model", "created": 0, "owned_by": "self_hosted"}]
@@ -116,8 +108,6 @@ async fn http_detection_falls_back_to_generic_when_owned_by_missing() {
 
 #[tokio::test]
 async fn http_detection_prefers_version_probe_over_generic_fallback() {
-    // Unrecognized owned_by but a live /version endpoint: that row's
-    // runtime, not generic.
     let router = models_route(json!({
         "object": "list",
         "data": [{"id": "m", "object": "model", "owned_by": "self_hosted"}]
@@ -139,11 +129,6 @@ async fn http_detection_prefers_version_probe_over_generic_fallback() {
     assert_eq!(runtime, RuntimeType::Vllm);
 }
 
-/// A worker registered with credentials at a port nobody listens on: the
-/// detector's error text and every line it wrote name the address masked,
-/// never the secret (the probes' failures end in the step's failure
-/// message, which a log line carries). The capture is the tracing
-/// subscriber itself.
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn http_detection_failures_name_the_worker_masked() {
@@ -172,9 +157,7 @@ async fn http_detection_failures_name_the_worker_masked() {
     )));
 }
 
-/// An address registered with a query, at a port nobody listens on: the
-/// failure does not repeat the query. The HTTP client's own error text
-/// ends with the request URL, the query kept.
+/// The HTTP client's own error text ends with the request URL, query included.
 #[tokio::test]
 async fn http_detection_failures_go_without_the_clients_url() {
     let refused = RefusedAddress::reserve();
@@ -187,9 +170,6 @@ async fn http_detection_failures_go_without_the_clients_url() {
     assert!(!err.contains("s3cret"), "{err}");
 }
 
-/// An address registered with a query whose `/v1/models` answers a body
-/// that is no JSON: the failure does not repeat the query. The HTTP
-/// client's text of a failed body read ends with the request URL too.
 #[tokio::test]
 async fn an_unparsed_models_answer_goes_without_the_clients_url() {
     let (url, server) = serve_router(Router::new().fallback(|uri: Uri| async move {
@@ -218,8 +198,7 @@ async fn an_unparsed_models_answer_goes_without_the_clients_url() {
 
 #[tokio::test]
 async fn http_detection_fails_when_models_endpoint_unreachable() {
-    // A port that refuses connections: a backend that is not up must stay
-    // an error so the retryable step keeps polling.
+    // A backend that is not up must stay an error so the retryable step keeps polling.
     let refused = RefusedAddress::reserve();
     let addr = refused.addr();
 
@@ -278,7 +257,6 @@ fn local_context(
     WorkflowContext::new(WorkflowInstanceId::new(), data)
 }
 
-/// A runtime the spec declares is taken as it is: nothing is probed.
 #[tokio::test]
 async fn a_declared_runtime_is_taken_without_a_probe() {
     let declared = GRPC_DETECTION_ORDER[4];
@@ -297,8 +275,6 @@ async fn a_declared_runtime_is_taken_without_a_probe() {
     assert_eq!(host.connects(), 0);
 }
 
-/// A gRPC worker's runtime is detected through the host's connector and
-/// written by its id.
 #[tokio::test]
 async fn a_grpc_workers_runtime_is_written_by_its_id() {
     let runtime = GRPC_DETECTION_ORDER[1];
@@ -322,8 +298,6 @@ async fn a_grpc_workers_runtime_is_written_by_its_id() {
     );
 }
 
-/// An HTTP worker's runtime is detected with the host's worker client and
-/// written by its id.
 #[tokio::test]
 async fn an_http_workers_runtime_is_written_by_its_id() {
     let row = &HTTP_RUNTIMES[1];
@@ -348,8 +322,6 @@ async fn an_http_workers_runtime_is_written_by_its_id() {
     );
 }
 
-/// A failed detection fails the step under its own id, with the worker named
-/// masked, and writes no runtime.
 #[tokio::test]
 async fn a_failed_detection_fails_the_step_naming_the_worker_masked() {
     let spec = WorkerSpec::new("grpc://user:secret@worker-a:9000");
@@ -370,8 +342,6 @@ async fn a_failed_detection_fails_the_step_naming_the_worker_masked() {
     assert_eq!(ctx.data.detected_runtime_type, None);
 }
 
-/// A ZMQ link tells no runtime apart: a worker whose spec declares none
-/// keeps none, for its host to settle.
 #[tokio::test]
 async fn a_zmq_worker_that_declares_no_runtime_keeps_none() {
     let mut ctx = local_context(
@@ -386,8 +356,6 @@ async fn a_zmq_worker_that_declares_no_runtime_keeps_none() {
     assert_eq!(ctx.data.detected_runtime_type, None);
 }
 
-/// The step reads the connection mode that the detection before it settled:
-/// with none it fails naming it. A worker that is not local is skipped.
 #[tokio::test]
 async fn the_step_wants_a_local_worker_and_its_connection_mode() {
     let mut ctx = local_context(
@@ -439,7 +407,6 @@ async fn http_detection_aborts_before_fallback_probes_when_policy_guard_goes_sta
                 let registry = registry_for_handler.clone();
                 let key = pool_key_for_handler.clone();
                 async move {
-                    // Simulate TLS becoming required while `/v1/models` is in flight.
                     let policy = Arc::new(BackendTlsPolicyConfig {
                         ca_certificates: vec![b"ca-v1".to_vec()],
                         sni_hostname: Some("llama.ml.svc".to_string()),

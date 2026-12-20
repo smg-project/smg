@@ -1,9 +1,5 @@
-//! Mesh Gossip Protocol and Distributed State Synchronization
-//!
-//! This crate provides mesh networking capabilities for distributed cluster state management:
-//! - Gossip protocol for node discovery and failure detection
-//! - CRDT-based state synchronization across cluster nodes
-//! - Partition detection and recovery
+//! Mesh gossip protocol for node discovery, failure detection and partition recovery, with
+//! CRDT-based state synchronization across cluster nodes.
 
 mod crdt_kv;
 mod dialer;
@@ -18,12 +14,10 @@ mod service;
 mod transport;
 mod types;
 
-// Internal tests module with full access to private types
 #[cfg(test)]
 #[path = "../tests/unit/tests/mod.rs"]
 mod tests;
 
-// Re-export commonly used types
 pub use crdt_kv::{
     decode as decode_epoch_count, encode as encode_epoch_count, CrdtChange, CrdtOrMap, EpochCount,
     MergeStrategy, OperationLog, EPOCH_MAX_WINS_ENCODED_LEN,

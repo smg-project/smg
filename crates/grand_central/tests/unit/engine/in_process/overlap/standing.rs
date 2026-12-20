@@ -1,7 +1,3 @@
-//! A thread reuses its column for the same table and list length if time has not gone
-//! backwards, even across a side shown no rows. Each fill must undo the previous request's
-//! index and record writes to the copy and track only the rows it writes.
-
 use super::*;
 
 fn fill(
@@ -35,7 +31,6 @@ fn holds(
     held(copy.rows())
 }
 
-/// Only rows present in both the table and the list are writable.
 #[test]
 fn a_copy_that_stands_reads_as_one_made_anew() {
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
@@ -50,7 +45,6 @@ fn a_copy_that_stands_reads_as_one_made_anew() {
     let (mut rows, mut later) = (0usize, 0u32);
     let mut reached = [0u32; 2];
     for round in 0..6_000u32 {
-        // Exercise admission ages near saturation in milliseconds.
         let read = round == 0 || next(8) == 0;
         if read {
             serial += 1;
@@ -183,7 +177,6 @@ fn a_copy_that_stands_holds_its_own_requests_holders_alone() {
     assert!(copy.wrote.is_empty(), "nobody holds the third prompt");
     let later = request(&first, 7, NOW + 8_000);
     assert_eq!(holds(&bed, 4, &later, &mut copy), by_first);
-    // Rows beyond the table always read as newly admitted with no holdings.
     for micros in [8_000, 20_000] {
         let later = request(&first, 7, NOW + micros);
         let longer = holds(&bed, 5, &later, &mut copy);

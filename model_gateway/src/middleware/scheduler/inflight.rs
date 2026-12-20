@@ -11,15 +11,12 @@ use tokio_util::sync::CancellationToken;
 
 use super::Class;
 
-/// `first_byte_at` settles the race between preemption and the first data frame with one
-/// CAS per contender. Only the transition from zero (pending) can succeed. `u64::MAX`
-/// means preempted. Other nonzero values are TTFT in milliseconds since admission,
-/// clamped to `1..=u64::MAX - 1` to avoid both sentinels.
+/// Only the transition from zero (pending) can succeed; `u64::MAX` means preempted, other nonzero
+/// values are TTFT in ms since admission.
 #[derive(Debug)]
 pub struct InflightHandle {
     class: Class,
     request_id: RequestId,
-    /// TTFT starts here. Victim selection uses admission order, independent of this instant.
     admitted_at: Instant,
     first_byte_at: AtomicU64,
     /// Scheduler preemption token, distinct from the client cancellation token `admit` waits on.
@@ -63,13 +60,11 @@ impl InflightHandle {
         self.cancel.cancel();
     }
 
-    /// Eligible until either the first byte or preemption wins.
     pub fn is_preemptible(&self) -> bool {
         self.first_byte_at.load(Ordering::Acquire) == 0
     }
 
-    /// Returns `true` only for the winning CAS. Never roll back the mark, since a first byte
-    /// could arrive concurrently. See [`Self::cancel`].
+    /// Never roll back the mark, since a first byte could arrive concurrently.
     pub fn try_mark_preempted(&self) -> bool {
         self.first_byte_at
             .compare_exchange(
@@ -81,10 +76,8 @@ impl InflightHandle {
             .is_ok()
     }
 
-    /// Pass milliseconds since admission. Returns `true` only if this call wins the race.
-    /// A successful direct mark leaves the request counted until release. Victim search may
-    /// visit it once but cannot select it. Use [`super::SchedulerPermit::try_mark_first_byte`]
-    /// to update the count too.
+    /// Pass milliseconds since admission; use [`super::SchedulerPermit::try_mark_first_byte`] to
+    /// update the count too.
     pub fn try_mark_first_byte(&self, now_ms: u64) -> bool {
         let value = now_ms.clamp(1, Self::PREEMPTED_SENTINEL - 1);
         self.first_byte_at
@@ -98,19 +91,14 @@ impl InflightHandle {
         self.counted_ahead.swap(false, Ordering::AcqRel)
     }
 
-    /// Production code should use the handle's methods to interpret the sentinels.
     #[cfg(test)]
     fn first_byte_at_raw(&self, ord: Ordering) -> u64 {
         self.first_byte_at.load(ord)
     }
 }
 
-/// Ends a chain of places.
 const NO_PLACE: usize = usize::MAX;
 
-/// One doubly linked admission order per class, newest first. A handle keeps its index
-/// until release, even when [`Self::newest_kept`] detaches a run into a separate chain.
-/// Reusing released places bounds the vector length by peak class inflight count.
 #[derive(Debug)]
 pub(super) struct AdmissionOrder {
     places: Vec<Place>,
@@ -121,7 +109,6 @@ pub(super) struct AdmissionOrder {
 
 #[derive(Debug)]
 struct Place {
-    /// `None` while the place is free.
     handle: Option<Arc<InflightHandle>>,
     older: usize,
     newer: usize,
@@ -136,7 +123,6 @@ impl AdmissionOrder {
         }
     }
 
-    /// Register `handle` as the newest of its class and return its place.
     pub(super) fn push(&mut self, handle: Arc<InflightHandle>) -> usize {
         let entry = Place {
             handle: Some(handle),
@@ -162,7 +148,6 @@ impl AdmissionOrder {
         place
     }
 
-    /// Release `place` only if it still holds this exact handle.
     pub(super) fn remove(&mut self, place: usize, handle: &InflightHandle) {
         let holds = |held: &Arc<InflightHandle>| std::ptr::eq(Arc::as_ptr(held), handle);
         let held = self.places.get(place).and_then(|live| live.handle.as_ref());
