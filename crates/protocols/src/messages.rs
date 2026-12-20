@@ -969,10 +969,14 @@ pub enum ImageSource {
     /// that decode it, never re-encoded into a data URL.
     Base64 {
         media_type: String,
+        #[serde(deserialize_with = "crate::common::deserialize_arc_string")]
         data: Arc<String>,
     },
     /// A URL or `data:` URL, shared with its readers.
-    Url { url: Arc<String> },
+    Url {
+        #[serde(deserialize_with = "crate::common::deserialize_arc_string")]
+        url: Arc<String>,
+    },
     /// A file uploaded through the public API's Files API, by its id.
     File { file_id: String },
 }
