@@ -53,13 +53,11 @@ fn at(name: &str, port: u16) -> NodeState {
 }
 
 impl GossipController {
-    /// The table's targets, as a round reads them with no join entry left to seek.
     fn probe_targets(&self) -> BTreeMap<String, NodeState> {
         self.round_targets(&mut HashSet::new())
     }
 }
 
-/// The round's peer, as `event_loop` picks it.
 fn round_peer(
     node: &GossipController,
     round: u64,
@@ -406,7 +404,6 @@ async fn a_member_reached_before_its_first_round_still_dials_its_join_peer() {
     assert_eq!(held(&c_table), ["A", "B", "C"], "C after B's probe of it");
 }
 
-/// Answering the first join peer leaves a second unheld join peer in `unprobed` for the next round.
 #[tokio::test]
 async fn a_successful_first_join_still_dials_a_second_unheld_join_peer() {
     let (_, _, a_addr) = serving_member("A", Vec::new()).await;
@@ -433,7 +430,6 @@ async fn a_successful_first_join_still_dials_a_second_unheld_join_peer() {
     assert_eq!(held(&d_table), ["A", "B", "D"]);
 }
 
-/// A failed join dial returns its direct error without asking live members to relay `PingReq`.
 #[tokio::test]
 async fn a_failed_join_dial_skips_ping_req_through_live_members() {
     use crate::tests::test_utils::bind_node;
@@ -481,7 +477,10 @@ async fn a_failed_join_dial_skips_ping_req_through_live_members() {
         "failed join dial relayed PingReq to live member C"
     );
     let err = result.expect_err("dial to non-listening join peer must fail");
-    assert!(!err.to_string().contains("ping-req"), "{err}");
+    let msg = err.to_string();
+    let expected = format!("Failed to dial join peer init_peer at {dead_addr}: ");
+    assert!(msg.starts_with(&expected), "{msg}");
+    assert!(!msg.contains("ping-req"), "{msg}");
 }
 
 /// C, B's only live member and its join peer, is gone: B's first round probes
@@ -537,7 +536,6 @@ async fn a_join_peer_held_as_a_live_member_is_probed_as_that_member() {
     assert_eq!(rounds, [1, 2], "B's rounds until it holds C Suspected");
 }
 
-/// The entry left `unprobed` while C was held at its socket, so C's move brings no join dial.
 #[test]
 fn a_member_that_answers_at_a_join_entry_and_advertises_elsewhere_is_not_dialed_as_a_join_peer() {
     use super::NodeUpdate;
@@ -558,7 +556,6 @@ fn a_member_that_answers_at_a_join_entry_and_advertises_elsewhere_is_not_dialed_
     assert_eq!([first.node.name, next.node.name], ["C", "C"], "B's dials");
 }
 
-/// The entry left `unprobed` while L was live at its socket, so the round after L's end is M's.
 #[test]
 fn a_join_entry_whose_member_goes_down_is_not_dialed_in_another_members_place() {
     use super::{write_member, Write};
@@ -578,7 +575,6 @@ fn a_join_entry_whose_member_goes_down_is_not_dialed_in_another_members_place() 
     assert_eq!(next.node.name, "M", "B's dial after L is Down");
 }
 
-/// C's probe goes to its ready pod's socket, and both of C's sockets left `unprobed`.
 #[test]
 fn a_join_entry_whose_member_is_checked_at_a_ready_pod_is_not_dialed_in_its_place() {
     let (b, table, _) = controller_with_peer(at("C", 3));
@@ -590,7 +586,6 @@ fn a_join_entry_whose_member_is_checked_at_a_ready_pod_is_not_dialed_in_its_plac
     assert!(unprobed.is_empty(), "{unprobed:?}");
 }
 
-/// The restart probe's end took the entry out of `unprobed`, so the next round is live N's.
 #[test]
 fn a_join_entry_a_restart_probe_reached_is_not_dialed_in_a_members_place() {
     let gone = NodeState {
@@ -611,7 +606,6 @@ fn a_join_entry_a_restart_probe_reached_is_not_dialed_in_a_members_place() {
     );
 }
 
-/// The text a join peer is dialed by has no IPv6 flow label, and neither has a member's address.
 #[test]
 fn a_join_peer_typed_with_a_flow_label_is_the_socket_its_text_names() {
     use std::net::{Ipv6Addr, SocketAddrV6};

@@ -637,7 +637,9 @@ impl GossipController {
             }
             Err(e) => {
                 if matches!(target.key, PeerKey::Join(_)) {
-                    return Err(e.into());
+                    return Err(anyhow::anyhow!(
+                        "Failed to dial join peer {peer_name} at {peer_addr}: {e}"
+                    ));
                 }
                 log::warn!(
                     "Failed to connect to peer {} at {}: {}, now try ping-req",
