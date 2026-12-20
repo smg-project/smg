@@ -1,10 +1,5 @@
-//! Sticky routing on one grouped worker. For hash placement the gateway uses the worker's
-//! engine count or, if absent, the connection's pinnable rank count. Replay chooses the
-//! key's owner on the `consistent_hashing` ring of listed ranks or draws a rank without a key.
-//!
-//! The hashes can differ, so compare rank presence per request and consistency per key.
-//! Rank numbers and collisions between keys may differ. Pairs must match counts and
-//! spreads must match shares. `APART` lists the exceptions.
+//! For hash placement the gateway uses the worker's engine count or, if absent, the connection's
+//! pinnable rank count.
 
 use std::{sync::Arc, time::Instant};
 
@@ -56,9 +51,7 @@ enum Outcome {
 #[derive(Debug, Deserialize)]
 struct Row {
     name: String,
-    /// Engine count reported by the worker.
     ranks: Option<u16>,
-    /// Number of ranks the connection can pin.
     pinnable: Option<u16>,
     #[serde(default)]
     steps: Vec<Step>,
@@ -67,7 +60,6 @@ struct Row {
 }
 
 impl Row {
-    /// Each known count limits the ranks the host can pin. If neither is known, list one row.
     fn listed(&self) -> u16 {
         match (self.ranks, self.pinnable) {
             (Some(ranks), Some(pinnable)) => ranks.min(pinnable),
@@ -168,8 +160,6 @@ impl Bed {
     }
 }
 
-/// An exception must still give every request a listed rank and each key a single rank.
-/// If the recorded outcome matches, the entry is stale and must fail.
 struct Apart {
     row: &'static str,
     rule: &'static str,
@@ -318,7 +308,6 @@ pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
     (sheet.rows.len(), defects)
 }
 
-/// Keep exceptions inline so runs without a sheet still exercise their rules.
 #[test]
 fn every_sticky_rank_row_decided_apart_is_an_inline_row() {
     let sheet: Sheet = serde_json::from_str(INLINE).expect("the inline rows");

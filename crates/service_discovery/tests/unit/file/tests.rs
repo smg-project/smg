@@ -42,7 +42,6 @@ fn every_field_reaches_the_record() {
     assert!(worker.compat_labels.is_empty());
 }
 
-/// Every EPD role in one manifest, over IPv4, IPv6, gRPC and IPC.
 #[test]
 fn all_worker_types_and_endpoint_forms_parse() {
     let workers = parse(
@@ -72,9 +71,6 @@ fn an_empty_fleet_is_valid() {
     assert!(parse(&manifest(""), Roles::Regular).unwrap().is_empty());
 }
 
-/// Without an id the endpoint names the instance, rendered with any
-/// userinfo masked: the id is written to a label. Two entries at one
-/// address that differ only in their credentials need explicit ids.
 #[test]
 fn a_missing_id_defaults_to_the_redacted_endpoint() {
     let workers = parse(
@@ -91,8 +87,6 @@ fn regular_routing_defaults_the_worker_type() {
     assert_eq!(workers[0].worker_type, WorkerType::Regular);
 }
 
-/// Each malformed manifest is rejected whole, with a reason that names
-/// the problem.
 #[test]
 fn malformed_manifests_are_rejected_with_the_reason() {
     let cases: [(&str, String, Roles, &str); 18] = [
@@ -227,12 +221,6 @@ fn malformed_manifests_are_rejected_with_the_reason() {
     );
 }
 
-/// The worker URL door is asked before the reader's own parse: an
-/// address the worker API refuses is refused here in the door's words,
-/// which name no part of it behind its scheme. The parse names the host
-/// or the port as it reads them: it read the password of the second
-/// spelling as a port, and it took the first, which is stored and named
-/// without its slash.
 #[test]
 fn an_address_the_worker_url_door_refuses_is_refused_with_no_part_named() {
     let entry = |url: &str| manifest(&format!(r#"{{"url": "{url}"}}"#));
@@ -262,9 +250,6 @@ fn an_address_the_worker_url_door_refuses_is_refused_with_no_part_named() {
              though a URL client can: write it as scheme://host:port, with a port from 1 to 65535",
     );
 
-    // The controls: a userinfo before a host and a port, a plain address,
-    // a known scheme in upper case, an address with no scheme, and one
-    // with blanks around it.
     for (url, stored) in [
         (
             "http://adm1n:s3cret@10.0.0.11:8000",
@@ -280,12 +265,6 @@ fn an_address_the_worker_url_door_refuses_is_refused_with_no_part_named() {
     }
 }
 
-/// The door is asked of the address as it is kept, too. The registration
-/// is handed the endpoint as it renders, without a path's trailing
-/// slashes, and the door reads an address less its slashes under `http`
-/// and `https` alone. The first spelling is a userinfo and a host as
-/// written, and a host and its rank as kept: it was listed, and named
-/// with the token as its host.
 #[test]
 fn an_address_the_door_refuses_as_it_is_kept_is_refused_with_no_part_named() {
     let entry = |url: &str| manifest(&format!(r#"{{"url": "{url}"}}"#));
@@ -321,8 +300,6 @@ fn an_address_the_door_refuses_as_it_is_kept_is_refused_with_no_part_named() {
         }
     }
 
-    // The controls: a trailing slash refuses nothing by itself, and the
-    // address is kept without it.
     for (url, stored) in [
         (
             "grpc://decode.internal:9000/",
@@ -340,14 +317,6 @@ fn an_address_the_door_refuses_as_it_is_kept_is_refused_with_no_part_named() {
     }
 }
 
-/// A scheme is a known one at the start of an address, as the address
-/// type reads it and the registration keeps it. An address with none
-/// may hold a `://` further in, in a path, in a query or behind a
-/// userinfo: it is listed and kept as written. Read as the end of a
-/// scheme, that `://` had the door refuse the address, and the manifest
-/// whole. A scheme the gateway does not know is no scheme: the address
-/// is read as one with none, and refused in the door's words, which
-/// name no part of it.
 #[test]
 fn a_scheme_is_read_at_the_start_of_a_listed_address_alone() {
     let entry = |url: &str| manifest(&format!(r#"{{"url": "{url}"}}"#));
@@ -422,8 +391,6 @@ fn discovery_checking_every(path: &Path, check_interval: Duration) -> FileDiscov
     FileDiscovery::new(config, TestHost::without_a_queue())
 }
 
-/// The endpoints of the last good snapshot, `None` before the first good
-/// read.
 fn listed(discovery: &FileDiscovery) -> Option<Vec<String>> {
     discovery.last_good.desired().map(|desired| {
         desired
@@ -434,9 +401,6 @@ fn listed(discovery: &FileDiscovery) -> Option<Vec<String>> {
     })
 }
 
-/// A read that fails leaves the last good snapshot in place, so a
-/// half-written, broken or missing manifest never removes a worker; a
-/// valid empty fleet does replace it.
 #[tokio::test]
 async fn a_failed_read_keeps_the_last_good_snapshot() {
     let dir = tempfile::tempdir().unwrap();
@@ -471,10 +435,6 @@ async fn a_failed_read_keeps_the_last_good_snapshot() {
     assert_eq!(listed(&discovery), Some(vec![]), "an empty fleet is valid");
 }
 
-/// One entry the worker URL door refuses refuses its manifest whole, as
-/// any entry the reader cannot take does: at a first read the worker
-/// listed beside it is not listed either. The warning names the entry's
-/// index and the door's reason, and no line names a part of its address.
 #[tokio::test]
 #[tracing_test::traced_test]
 async fn one_entry_the_door_refuses_refuses_its_manifest_whole() {
@@ -505,9 +465,6 @@ async fn one_entry_the_door_refuses_refuses_its_manifest_whole() {
     }
 }
 
-/// Until the manifest's directory exists the provider polls only: the
-/// watch is retried after the one warning, and starts once the directory
-/// is there.
 #[tokio::test]
 async fn an_unwatchable_directory_leaves_the_provider_polling() {
     let root = tempfile::tempdir().unwrap();
@@ -528,11 +485,6 @@ async fn an_unwatchable_directory_leaves_the_provider_polling() {
     assert!(!discovery.warned, "the watch starting is logged in turn");
 }
 
-/// A watch lost with its directory is tried again on its own cadence,
-/// under a check interval no longer than that cadence too: the loop, as
-/// it runs, sees the directory removed (the watch reports its own loss)
-/// and recreated, and has the watch back within a few passes. A retry
-/// rebuilt on every pass lost to the tick on every pass and never fired.
 #[tokio::test]
 async fn a_lost_watch_is_retried_under_a_check_interval_as_short_as_the_retry() {
     for check_interval in [Duration::from_millis(250), REWATCH] {
@@ -569,9 +521,6 @@ async fn a_lost_watch_is_retried_under_a_check_interval_as_short_as_the_retry() 
     }
 }
 
-/// The export of a fleet, fed back through the parser, yields the same
-/// endpoints, types and settings; a key and an address's credentials
-/// stay behind and are named in the warnings.
 #[test]
 fn an_exported_fleet_parses_back_without_its_credentials() {
     use openai_protocol::model_card::ModelCard;
@@ -666,8 +615,6 @@ fn an_exported_fleet_parses_back_without_its_credentials() {
     assert_eq!(parsed[0].kv_engine_id.as_deref(), Some("engine-a"));
 }
 
-/// A data-parallel group was registered at one address; its export is
-/// that one record, not one per rank.
 #[test]
 fn a_data_parallel_group_exports_as_one_record_at_its_base_address() {
     use smg_worker::{
@@ -697,8 +644,6 @@ fn a_data_parallel_group_exports_as_one_record_at_its_base_address() {
     assert_eq!(parse(&text, Roles::Regular).unwrap().len(), 1);
 }
 
-/// An export with warnings is still a manifest: the field is known and
-/// ignored on read, so the fleet registers minus what was not carried.
 #[test]
 fn warnings_in_a_manifest_are_read_past() {
     let workers = parse(

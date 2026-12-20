@@ -82,52 +82,24 @@ use self::connection::{Connection, DialFailure, End, KeepAliveTimeout};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// The status header a trailers-only response carries in its head; a static
-/// name, so the per-response check does not parse the key.
 static GRPC_STATUS: HeaderName = HeaderName::from_static("grpc-status");
 
-/// Default ceiling on a single TCP connect attempt.
-///
-/// Without a bound of its own, a dial to a black-holing peer (SYN dropped
-/// rather than refused, a pod IP whose container is not listening yet) sits
-/// in `SYN_SENT` until the kernel gives up: `net.ipv4.tcp_syn_retries`
-/// defaults to 6, i.e. ~127s. Bounding the attempt here keeps those sockets
-/// from accumulating faster than they drain. Matches the upstream HTTP
-/// client's connect timeout in `AppContext`.
+/// Without its own bound, a dial to a black-holing peer sits in `SYN_SENT` until the kernel gives
+/// up, about 127s with default `tcp_syn_retries`.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The `user-agent` of every call, in place of the one tonic's channel
-/// wrote: engines log it with the request.
 const USER_AGENT_VALUE: &str = concat!("smg-grpc-client/", env!("CARGO_PKG_VERSION"));
 
-/// One HTTP/2 connection to an engine, shared by every clone of the channel.
-///
-/// A call opens its stream on the connection from the task that makes it,
-/// writes the request body under the stream's send window (a one-message
-/// body, which every call of this crate has, is one DATA frame that ends the
-/// stream) and awaits the response head; the connection's task wakes it for
-/// the head and the body hands tonic every frame as the socket task reads
-/// it. No task is spawned per call and nothing relays the answer.
-///
-/// A connection that died (the peer went away, a GOAWAY, a keep-alive ping
-/// unanswered) fails the calls in flight on it and is re-dialled under the
-/// next call: one dial at a time, and the callers that find the connection
-/// dead meanwhile wait for that dial and share its connection, or its
-/// failure, so N callers on a dead engine cost one dial, not N, and one
-/// connect timeout, not N, when the engine black-holes. The gateway caches
-/// a worker's client once, so this is the client's only recovery.
+/// A dead connection is re-dialled under the next call, one dial at a time; callers that find it
+/// dead meanwhile share that dial's connection or failure.
 #[derive(Clone)]
 pub struct Channel {
     shared: Arc<Shared>,
     policy: Option<Arc<dyn GrpcSendPolicy>>,
 }
 
-/// The response's body: h2's receive stream as an HTTP body, each data
-/// frame's bytes released back to the stream's window as it is read, the
-/// trailers last. A request still being written when the response head
-/// arrived (a peer that answers before it has read the whole request and
-/// keeps reading) is written from here, as the body is read: no task for
-/// that either.
+/// The response's body: h2's receive stream as an HTTP body, each data frame's bytes released back
+/// to the stream's window as it is read, the trailers last.
 #[derive(Debug)]
 pub struct RecvBody {
     stream: RecvStream,
@@ -140,18 +112,14 @@ impl Service<Request<tonic::body::Body>> for Channel {
     type Error = BoxError;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
-    /// Always ready: whether the connection takes a stream is asked under
-    /// the call, where a dead connection is re-dialled, because tonic's
-    /// generated clients report a readiness error as an `Unknown` status
-    /// without its source, which would lose the fault's nature.
+    /// Always ready because tonic's generated clients report a readiness error as `Unknown` without
+    /// its source; a dead connection is re-dialled under the call.
     fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         Poll::Ready(Ok(()))
     }
 
     fn call(&mut self, request: Request<tonic::body::Body>) -> Self::Future {
         let (mut parts, body) = request.into_parts();
-        // The origin in front of the call's own path (what tonic's AddOrigin
-        // layer wrote).
         let mut uri = self.shared.origin.clone().into_parts();
         uri.path_and_query = parts.uri.path_and_query().cloned();
         parts.uri = match Uri::from_parts(uri) {
@@ -205,11 +173,6 @@ pub async fn connect_channel(
 }
 
 /// Same as [`connect_channel`], but with an explicit connect timeout.
-///
-/// Callers that already bound the dial with their own deadline (health and
-/// reachability probes) should pass that deadline through, so the socket of
-/// a dial that runs past it is closed with the attempt rather than left to
-/// the outer future being dropped.
 pub async fn connect_channel_with_timeout(
     endpoint: &str,
     connect_timeout: Duration,
@@ -217,8 +180,7 @@ pub async fn connect_channel_with_timeout(
     connect_channel_with(endpoint, connect_timeout, &EngineDial::default()).await
 }
 
-/// Like [`connect_channel_with_timeout`], with one sensitive bearer header for every call.
-/// An empty key clears it. An invalid key fails before dialing without exposing the key.
+/// An empty key clears the header; an invalid key fails before dialing without exposing the key.
 pub async fn connect_channel_with(
     endpoint: &str,
     connect_timeout: Duration,
@@ -379,18 +341,13 @@ pub fn is_transport_failure(status: &tonic::Status) -> bool {
     sources(status).any(|error| error.is::<h2::Error>())
 }
 
-/// Whether `status` is this client's own for a call whose connection it
-/// dropped at the keep-alive timeout ([`keep_alive_timeout_status`]): the
-/// peer answered no ping, so the status is no answer of the worker's. Its
-/// source says so; a worker's own `UNAVAILABLE` has none, whatever its
-/// words.
+/// A worker's own `UNAVAILABLE` never has the `KeepAliveTimeout` source, whatever its words.
 pub fn is_keep_alive_timeout(status: &tonic::Status) -> bool {
     sources(status).any(|error| error.is::<KeepAliveTimeout>())
 }
 
-/// The status of a call whose connection this side dropped at the keep-alive
-/// timeout: `UNAVAILABLE` "keep-alive timed out", the answer tonic gave that
-/// case, over the timeout as its source (see [`is_keep_alive_timeout`]).
+/// The `UNAVAILABLE` status of a call whose connection this side dropped at the keep-alive timeout,
+/// which [`is_keep_alive_timeout`] recognizes.
 #[must_use]
 pub fn keep_alive_timeout_status() -> tonic::Status {
     let mut status = tonic::Status::unavailable("keep-alive timed out");
@@ -431,7 +388,8 @@ fn redact_grpc_status(fields: &mut HeaderMap) -> bool {
     true
 }
 
-/// The client gets a local dial or policy failure without the peer address kept for logs.
+/// The words of a local dial or policy failure behind `status`, without the peer address the logs
+/// keep; `None` when `status` has no such cause.
 pub fn dial_failure_without_peer(status: &tonic::Status) -> Option<&str> {
     sources(status)
         .find_map(DialFailure::of)
@@ -479,10 +437,8 @@ fn sources(status: &tonic::Status) -> impl Iterator<Item = &(dyn std::error::Err
     std::iter::successors(std::error::Error::source(status), |error| error.source())
 }
 
-/// Convert a `grpc://` or `grpcs://` endpoint to a tonic-compatible
-/// `http://` or `https://` URI. Other schemes (or schemeless inputs) are
-/// returned unchanged so callers can mix `http(s)://` and `grpc(s)://`
-/// freely.
+/// Convert a `grpc://` or `grpcs://` endpoint to a tonic-compatible `http://` or `https://` URI;
+/// any other endpoint comes back unchanged.
 pub fn normalize_grpc_endpoint(endpoint: &str) -> String {
     match endpoint.split_once("://") {
         Some(("grpc", rest)) => format!("http://{rest}"),
@@ -490,8 +446,6 @@ pub fn normalize_grpc_endpoint(endpoint: &str) -> String {
         _ => endpoint.to_string(),
     }
 }
-
-// --- the channel's own machinery --------------------------------------------
 
 pub(crate) struct Shared {
     /// The origin: the scheme (`http`, or `https` under TLS) and authority
@@ -516,10 +470,8 @@ pub(crate) struct Shared {
     /// The connection the clones share: the latest dial's, `None` before
     /// the first.
     live: Mutex<Option<Connection>>,
-    /// Held for the length of a dial, so a dead connection is re-dialled
-    /// once however many callers find it dead; the guard carries the
-    /// failure the last dial ended in (`None` after a connection), for the
-    /// callers that queued behind that dial.
+    /// Held for the length of a dial; the guard carries the failure the last dial ended in (`None`
+    /// after a connection), for callers queued behind it.
     dial: tokio::sync::Mutex<Option<DialFailure>>,
     /// Dials finished so far: a caller reads it before queuing for the
     /// lock and knows, once it holds the lock, whether a dial ended while
@@ -596,7 +548,6 @@ impl Channel {
         }
     }
 
-    /// The peer as the diagnostics name it: host and port.
     pub(crate) fn peer(&self) -> String {
         peer_of(&self.shared.origin)
     }
@@ -721,8 +672,6 @@ fn origin_of(endpoint: &str) -> Result<Uri, BoxError> {
         )
         .into());
     }
-    // The authority as the calls write it: what follows the userinfo, when
-    // the endpoint carries one.
     let host_port = match origin.authority().map(|a| a.as_str().rsplit_once('@')) {
         None => return Err("the endpoint names no host".into()),
         Some(None) => return Ok(origin),
@@ -742,9 +691,6 @@ pub(crate) fn checked_key(dial: &EngineDial) -> Result<Option<&Arc<str>>, &'stat
     Ok(dial.shared_api_key())
 }
 
-/// `key` as an `authorization` header value, `Bearer KEY`, as an HTTP
-/// worker's key goes on every request to it, marked sensitive. The error
-/// names no part of the key.
 fn bearer(key: &str) -> Result<HeaderValue, BoxError> {
     // A field value ends in no space or tab (RFC 9113 8.2.1).
     if key.ends_with([' ', '\t']) {
@@ -830,7 +776,6 @@ impl Shared {
         }))
     }
 
-    /// The connection the clones share, if there is one.
     fn live(&self) -> Option<Connection> {
         self.live
             .lock()
@@ -902,10 +847,6 @@ impl Shared {
         Ok(connection)
     }
 
-    /// A connection for a call that found none alive: the one another caller
-    /// dialled meanwhile, else this caller's own dial, under the dial lock so
-    /// a dead engine is dialled once however many callers queue. A dial that
-    /// fails is the call's `UNAVAILABLE`, as tonic reads its connect errors.
     async fn connected(&self) -> Result<Connection, BoxError> {
         let dials_before = self.dials.load(Ordering::Acquire);
         let mut last_dial = self.dial.lock().await;
@@ -917,9 +858,8 @@ impl Shared {
                 return Ok(live);
             }
         }
-        // A dial that ended in a failure while this caller waited for the
-        // lock is this caller's answer too: the callers behind a dial that
-        // times out pay one connect timeout between them, not one each.
+        // A dial that failed while this caller waited for the lock is its answer too, so queued
+        // callers pay one connect timeout between them.
         let dialled_meanwhile = self.dials.load(Ordering::Acquire) != dials_before;
         if let (true, Some(failure)) = (dialled_meanwhile, last_dial.as_ref()) {
             return Err(ConnectError(std::io::Error::other(failure.clone()).into()).into());
@@ -1070,13 +1010,8 @@ impl Shared {
     }
 }
 
-/// The call once its stream is open: the request body written, the response
-/// head awaited, the response body handed over as it arrives. The write and
-/// the head are polled together, so a peer that answers before it has read
-/// the whole request is heard: an answer that ends the stream, or carries
-/// the gRPC status, is the call's whole answer and the rest of the body
-/// stays unwritten; any other early head hands the write to the response
-/// body, which finishes it as it is read.
+/// The write and the head are polled together so a peer that answers before reading the whole
+/// request is heard.
 async fn exchange(
     response: client::ResponseFuture,
     stream: SendStream<Bytes>,
@@ -1106,13 +1041,8 @@ async fn exchange(
     Ok(Response::from_parts(parts, RecvBody { stream, write, end }))
 }
 
-/// How a request body's write ended short of the stream's end.
 enum Unwritten {
-    /// The body itself failed (its encoder refused a message): the stream is
-    /// reset and the body's error is the call's.
     Body(BoxError),
-    /// The stream ended under the write (the peer reset it, the connection
-    /// went away): the response says how.
     Stream,
 }
 
@@ -1121,31 +1051,17 @@ fn stream_ended(error: impl fmt::Display) -> Unwritten {
     Unwritten::Stream
 }
 
-/// How much of the body's first data goes to h2 with no wait for send
-/// capacity: one DATA frame of the protocol's default size. h2 grants a
-/// stream no capacity before it has written the stream's HEADERS, so a
-/// wait there lets the connection write the HEADERS alone and the data in
-/// a second write; data handed over first goes out with the HEADERS in one
-/// write, still under the stream's window.
+/// h2 grants no capacity before writing the stream's HEADERS, so data handed over first goes out
+/// with the HEADERS in one write.
 const FIRST_DATA: usize = 16 * 1024;
 
-/// The request body's write to its stream, under the stream's send window:
-/// one DATA frame per message, the one the body ends with flagged as the
-/// stream's end (so a one-message body is one frame), the trailers last when
-/// the body has them. A future the call polls with the response head, and
-/// the response body after it when the head came first; it holds no
-/// reference, so it moves between the two. Past its first [`FIRST_DATA`]
-/// bytes, the body waits for capacity.
 #[derive(Debug)]
 struct BodyWrite {
     stream: SendStream<Bytes>,
     body: tonic::body::Body,
-    /// The frame read ahead of the one being written, to learn whether that
-    /// one is the body's last (`Some(None)`: it is).
+    /// `Some(None)` means the frame being written is the body's last.
     next: Option<Option<Result<Frame<Bytes>, tonic::Status>>>,
-    /// The data waiting for the window, and whether it ends the stream.
     pending: Option<(Bytes, bool)>,
-    /// Whether the body's first data went to h2 (with no wait).
     started: bool,
 }
 
@@ -1160,7 +1076,6 @@ impl BodyWrite {
         }
     }
 
-    /// The next frame of the body, read ahead or awaited.
     fn poll_next_frame(
         &mut self,
         cx: &mut Context<'_>,
@@ -1188,9 +1103,6 @@ impl Future for BodyWrite {
                         this.stream.reserve_capacity(data.len());
                         match ready!(this.stream.poll_capacity(cx)) {
                             Some(granted) => granted.map_err(stream_ended)?,
-                            // The send side closed under the write: the peer
-                            // reset the stream, or the connection failed. The
-                            // response says how.
                             None => {
                                 return Poll::Ready(Err(
                                     match ready!(this.stream.poll_reset(cx)) {
@@ -1220,21 +1132,15 @@ impl Future for BodyWrite {
                 }
             }
             match ready!(this.poll_next_frame(cx)) {
-                // The body ended without a frame flagged as its last: an
-                // empty frame ends the stream.
                 None => this.pending = Some((Bytes::new(), true)),
-                // The body failed, not the stream: nothing of the peer's
-                // will end it, so the call does, and its error is the
-                // body's.
+                // The body failed, not the stream, so nothing of the peer's will end it and the
+                // call resets it.
                 Some(Err(e)) => {
                     this.stream.send_reset(Reason::CANCEL);
                     return Poll::Ready(Err(Unwritten::Body(e.into())));
                 }
                 Some(Ok(frame)) => match frame.into_data() {
                     Ok(data) => {
-                        // A look at what follows, without waiting for it: a
-                        // body that is already at its end makes this frame
-                        // the stream's last.
                         let last = match Pin::new(&mut this.body).poll_frame(cx) {
                             Poll::Ready(None) => true,
                             Poll::Ready(following) => {
@@ -1299,20 +1205,14 @@ impl http_body::Body for RecvBody {
     }
 }
 
-/// For the tests that need a dial to fail.
 #[cfg(test)]
 pub(crate) mod testing {
     use std::net::{Ipv4Addr, SocketAddr};
 
     use tokio::net::TcpSocket;
 
-    /// A loopback endpoint whose dial is refused at once on any host: the
-    /// port is bound, so nothing else can take it while this value lives, and
-    /// not listening, so the host's own stack answers the connect with a
-    /// reset. No name is resolved and nothing leaves the host. (A made-up
-    /// scheme such as `invalid://endpoint` is no such endpoint: it is dialled
-    /// as plain HTTP/2 at port 80 of the host `endpoint`, and the connect
-    /// succeeds wherever that name resolves to a listener.)
+    /// The port is bound but not listening, so the host answers the connect with a reset; a made-up
+    /// scheme such as `invalid://endpoint` is dialled as HTTP/2 instead.
     pub(crate) struct RefusedEndpoint {
         _reservation: TcpSocket,
         pub(crate) url: String,
@@ -1330,10 +1230,8 @@ pub(crate) mod testing {
         }
     }
 
-    /// A loopback endpoint whose dials black-hole: a listener whose accept
-    /// queue is full drops the SYNs that follow (Linux), so a connect runs
-    /// into its timeout. The queued connections live as long as this value
-    /// and nothing leaves the host. Linux only, as its one test is.
+    /// On Linux a listener whose accept queue is full drops the following SYNs, so a connect runs
+    /// into its timeout.
     #[cfg(target_os = "linux")]
     pub(crate) struct BlackHoleEndpoint {
         _listener: tokio::net::TcpListener,
@@ -1350,7 +1248,6 @@ pub(crate) mod testing {
         let address = socket.local_addr().expect("the bound address");
         let listener = socket.listen(1).expect("a listener");
         let mut queued = Vec::new();
-        // The queue is full once a connect no longer completes.
         while let Ok(Ok(stream)) = tokio::time::timeout(
             std::time::Duration::from_millis(250),
             tokio::net::TcpStream::connect(address),

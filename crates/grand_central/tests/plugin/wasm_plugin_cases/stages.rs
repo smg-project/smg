@@ -1,6 +1,3 @@
-//! Plugin stage answers and tie bands, fallbacks, request views, declared needs, pair resources
-//! and breaker accounting.
-
 use std::{
     ops::Range,
     sync::{
@@ -84,7 +81,6 @@ fn the_honest_guest_picks_the_least_in_flight_through_either_world() {
 
 const BAND_SEEDS: Range<u64> = 129..193;
 
-/// Distinct scores leave only the two highest within the guest's band.
 fn band_pool() -> Vec<Candidate> {
     let mut candidates = pool(4);
     for (candidate, in_flight) in candidates.iter_mut().zip([87, 63, 29, 11]) {
@@ -138,7 +134,6 @@ fn a_guests_band_widens_the_tie_the_built_in_picker_draws_from() {
     assert_eq!(leads, [tied.clone(), tied], "record and packed leads");
 }
 
-/// With no band answered the default band applies: the best row leads at every seed.
 #[test]
 fn a_guest_that_answers_no_band_decides_as_before() {
     let runtime = runtime();
@@ -186,8 +181,6 @@ fn a_band_that_is_no_value_from_0_to_1_is_an_invalid_answer() {
     }
 }
 
-/// On one instance each decision with a band is followed by one with none (its clock reads zero),
-/// which must draw within the default band.
 #[test]
 fn a_band_is_not_carried_to_the_next_decision() {
     let runtime = runtime();
@@ -215,7 +208,6 @@ fn a_band_is_not_carried_to_the_next_decision() {
     }
 }
 
-/// Re-reading the cached answer must preserve the band without re-entering the guest.
 #[test]
 fn a_score_answer_keeps_its_band_with_its_scores() {
     let runtime = runtime();
@@ -287,7 +279,6 @@ fn a_declined_filter_keeps_the_instance_and_takes_its_fallback() {
     assert_eq!(stats.instantiations, 1, "a decline keeps the instance");
     assert!(plugin.is_warm());
 
-    // Without a fallback: open keeps every row, closed empties the pool.
     let open = load(
         &runtime,
         "open",
@@ -399,8 +390,6 @@ fn an_exhausted_budget_is_a_fuel_fault_and_the_scorer_falls_back_in_a_try(made: 
     the_close_rebuilt(CASE, &plugin, held, made)
 }
 
-/// A request that states no budget (`u32::MAX`) leaves a guest that states none the default frame:
-/// its spin is cut at that frame's fuel as `fuel_exhausted`, not as `budget_spent`.
 #[test]
 fn a_guest_with_no_budget_is_cut_at_the_default_frame_under_a_request_with_none() {
     tried(a_guest_with_no_budget_is_cut_at_the_default_frame_in_a_try);
@@ -409,7 +398,6 @@ fn a_guest_with_no_budget_is_cut_at_the_default_frame_under_a_request_with_none(
 fn a_guest_with_no_budget_is_cut_at_the_default_frame_in_a_try(made: u32) -> bool {
     const CASE: &str = "a guest with no budget";
     let runtime = runtime();
-    // Slow calibration: fuel ends the spin long before the frame's bound on the clock.
     let mut unset = spec("unbudgeted", guest::record_guest(), mode::SPIN_IN_SCORE);
     unset.fuel_per_micro = SLOW_CALIBRATION;
     unset.budget_micros = 0;
@@ -493,7 +481,6 @@ fn a_declined_pick_takes_the_fallback_picker_or_sheds_when_closed() {
     );
     assert_eq!(plugin.stats().declined, 1);
 
-    // Without a fallback: open ranks by the combined scores, closed sheds.
     let open = load(
         &runtime,
         "open-pick",
@@ -518,7 +505,6 @@ fn a_declined_pick_takes_the_fallback_picker_or_sheds_when_closed() {
     }
 }
 
-/// A declined scorer with no fallback contributes a flat score, even under `closed`.
 #[test]
 fn a_declined_score_has_no_veto_under_either_failure_mode() {
     let runtime = runtime();
@@ -557,8 +543,6 @@ fn a_declined_score_has_no_veto_under_either_failure_mode() {
     }
 }
 
-/// A first rebuild the host ended at the init frame's deadline leaves the slot cold, so the second
-/// decision would instantiate once more than the case counts: such a try is made again.
 #[test]
 fn the_breaker_opens_on_the_failure_threshold_and_bypasses_the_guest() {
     tried(the_breaker_opens_on_the_failure_threshold_and_bypasses_the_guest_in_a_try);
@@ -601,8 +585,6 @@ fn the_breaker_opens_on_the_failure_threshold_and_bypasses_the_guest_in_a_try(ma
     true
 }
 
-/// An opening writes one line with the plugin, the rule and the cool-down; the decisions it
-/// bypasses write none.
 #[test]
 fn an_opening_under_the_failure_rule_writes_one_line() {
     said();
@@ -723,8 +705,6 @@ fn the_packed_form_skips_a_request_it_cannot_carry() {
     assert!(plugin.is_warm());
 }
 
-/// A row sees the request's block hashes when it declares token or text hashes, and none when it
-/// declares neither.
 #[test]
 fn a_view_carries_block_hashes_to_a_row_that_declares_them_alone() {
     let hashes: Vec<u64> = (1..=300).collect();
@@ -792,7 +772,6 @@ fn a_pair_decision_opens_one_resource_per_side() {
     assert_eq!(stats.instantiations, 1);
 }
 
-/// Open decisions are keyed by phase even when the profile is shared.
 #[test]
 fn one_profile_on_both_pair_sides_opens_a_resource_per_side() {
     let runtime = runtime();
@@ -830,8 +809,6 @@ fn assert_pair_pick(pick: &Pick) {
     );
 }
 
-/// The alternates follow the lead by row position, so another data-parallel rank of the lead's
-/// worker (same id, another row) stays in the answer.
 #[test]
 fn the_alternates_keep_the_lead_workers_other_ranks() {
     let runtime = runtime();
@@ -877,7 +854,6 @@ fn a_profile_of_built_ins_holds_no_scope_and_a_plugin_profile_does() {
     assert!(plugin_profile(&plugin, None, None, None).scoped());
 }
 
-/// The partner scan asks row by row, so it must reuse the cached decline.
 #[test]
 fn a_declined_filter_declines_once_per_side_of_a_pair() {
     let runtime = runtime();
@@ -938,8 +914,6 @@ fn each_open_decision_of_a_pair_draws_its_own_sequence() {
     );
 }
 
-/// A decode fault drops the instance both sides' resources live on. The prefill side's close finds
-/// its resource's store gone and drops nothing through the rebuilt instance: one trap, one rebuild.
 #[test]
 fn a_fault_on_one_side_of_a_two_profile_pair_rebuilds_once() {
     tried(a_fault_on_one_side_of_a_two_profile_pair_rebuilds_once_in_a_try);
@@ -1001,8 +975,6 @@ fn a_fault_on_one_side_of_a_two_profile_pair_rebuilds_once_in_a_try(made: u32) -
     true
 }
 
-/// The decision is the breaker's unit: a refused cold `init` counts one failure for both sides of a
-/// pair, and the other side makes no second `init`. The next decision tries the `init` again.
 #[test]
 fn a_refused_cold_init_fails_its_decision_once_on_a_pair() {
     let (clock, _runtime, plugin) = plugin_whose_init_asks(0, |row| {
@@ -1066,15 +1038,11 @@ fn a_gone_budget_fails_its_decision_once_on_a_pair() {
     );
 }
 
-/// A stage trap counts one failure; the refused rebuild of the slot it emptied is no second one of
-/// that decision. The next decision's open tries the `init` again, and that failure is the second.
 #[test]
 fn a_rebuild_refused_after_a_counted_trap_is_no_second_failure() {
     tried(a_rebuild_refused_after_a_counted_trap_is_no_second_failure_in_a_try);
 }
 
-/// A thread held off the CPU half the decision's wall-clock budget can find it spent where its
-/// call was due.
 fn a_rebuild_refused_after_a_counted_trap_is_no_second_failure_in_a_try(made: u32) -> bool {
     const CASE: &str = "a rebuild refused after a counted trap";
     let clock = Arc::new(AtomicU8::new(0));
@@ -1140,7 +1108,6 @@ fn a_rebuild_refused_after_a_counted_trap_is_no_second_failure_in_a_try(made: u3
     true
 }
 
-/// A prefill constructor trap bars decode from reopening the slot until the decision closes.
 #[test]
 fn a_decision_that_emptied_the_slot_makes_no_instance_before_its_close() {
     tried(a_decision_that_emptied_the_slot_makes_no_instance_before_its_close_in_a_try);
@@ -1200,8 +1167,6 @@ fn a_plugin_bound_as_a_filter_or_a_picker_alone_counts_in_the_profiles_needs() {
     assert!(as_picker.needs().affinity, "the plugin as the picker alone");
 }
 
-/// A fallback answers when its plugin fails, so each adapter (filter, scorer, picker) reports its
-/// fallback's needs: a plugin that declares none, over a fallback that reads affinity, needs it.
 #[test]
 fn a_plugin_stages_fallback_counts_in_the_stages_needs() {
     use smg_grand_central::engine::{Filter, Picker, Scorer, Targets, TieBand};

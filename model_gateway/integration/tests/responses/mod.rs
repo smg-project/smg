@@ -1,5 +1,3 @@
-//! Responses API integration tests
-
 mod gpt_oss_loop_harness;
 mod gpt_oss_loop_turn_end_test;
 mod gpt_oss_loop_usage_test;

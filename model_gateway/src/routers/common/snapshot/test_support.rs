@@ -1,9 +1,3 @@
-//! What the gateway's tests build their workers with. What stands here
-//! names the gateway's own builder and registry: a worker of a given role, a
-//! labelled gRPC worker, the registry holding a test's workers, a worker that
-//! counts its metadata reads, and the KV cache event that clears a worker's
-//! cache.
-
 use std::{
     any::Any,
     sync::{
@@ -30,8 +24,6 @@ use smg_worker::{
 
 use crate::routers::{common::snapshot::WorkerRegistry, grpc::backend_client::BasicWorkerBuilder};
 
-/// A worker of `worker_type` at `url` with no health checker behind it: what
-/// a test fills a pool with when no health checker may run.
 pub fn worker_of(url: &str, worker_type: WorkerType) -> Arc<dyn Worker> {
     Arc::new(
         BasicWorkerBuilder::new(url)
@@ -41,9 +33,6 @@ pub fn worker_of(url: &str, worker_type: WorkerType) -> Arc<dyn Worker> {
     )
 }
 
-/// A regular gRPC worker of `runtime` at `url` serving `model`, with
-/// `labels` and no health checker behind it: what the multimodal router
-/// tests put in their pools.
 pub fn grpc_worker(
     url: &str,
     model: &str,
@@ -75,8 +64,6 @@ pub fn registry_with(workers: Vec<Arc<dyn Worker>>) -> WorkerRegistry {
     registry
 }
 
-/// The KV cache event that clears a worker's whole cache: the state the KV
-/// event monitor's and the index backends' tests start over from.
 pub fn kv_cache_cleared() -> KvCacheEvent {
     KvCacheEvent {
         event_id: 0,
@@ -84,8 +71,6 @@ pub fn kv_cache_cleared() -> KvCacheEvent {
     }
 }
 
-/// `inner` behind a count, in `reads`, of its metadata reads: what a test
-/// counts the workers a read touches with.
 pub fn counted(inner: BasicWorker, reads: Arc<AtomicUsize>) -> Arc<dyn Worker> {
     Arc::new(CountedWorker { inner, reads })
 }

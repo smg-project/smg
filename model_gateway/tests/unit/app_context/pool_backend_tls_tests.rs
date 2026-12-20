@@ -1,6 +1,3 @@
-//! Unit and end-to-end registration tests for `AppContext::pool_backend_tls`
-//! and `WorkflowHost::pool_backend_tls`.
-
 use std::{collections::HashMap, net::TcpListener as StdTcpListener, sync::Arc, time::Duration};
 
 use axum::{
@@ -308,7 +305,6 @@ async fn e2e_app_context_registers_mtls_inference_pool_worker_and_rejects_untrus
         spec
     };
 
-    // 1. Missing policy fails closed during DetectConnectionModeStep; worker is never registered.
     {
         let cfg = fast_config();
         let registry = Arc::new(WorkerRegistry::new());
@@ -346,7 +342,6 @@ async fn e2e_app_context_registers_mtls_inference_pool_worker_and_rejects_untrus
         );
     }
 
-    // 2. Untrusted client certificate fails mTLS handshake; worker stays unregistered.
     {
         let cfg = fast_config();
         let registry = Arc::new(WorkerRegistry::new());
@@ -384,7 +379,6 @@ async fn e2e_app_context_registers_mtls_inference_pool_worker_and_rejects_untrus
         assert!(registry.is_empty());
     }
 
-    // 3. Valid CA + sni_hostname + trusted client cert registers the worker AND passes health check.
     {
         let cfg = fast_config();
         let registry = Arc::new(WorkerRegistry::new());
@@ -443,8 +437,6 @@ async fn e2e_app_context_registers_mtls_inference_pool_worker_and_rejects_untrus
             .await
             .expect("registered worker health check must reuse mTLS + wire-SNI client");
 
-        // Inference requests sent through `worker.endpoint_url(...)` on `worker.http_client()`
-        // must carry the pinned wire SNI and succeed against the SNI-enforcing server.
         let chat_resp = worker
             .http_client()
             .post(worker.endpoint_url("/v1/chat/completions"))
@@ -469,9 +461,6 @@ async fn e2e_app_context_registers_mtls_inference_pool_worker_and_rejects_untrus
             models_resp.status()
         );
 
-        // InferencePool outbound resolution with an attached BackendTLSPolicy
-        // must compose cleanly with an SNI-pinned worker whose `http_base_url()`
-        // differs from its canonical Pod-IP `base_url()`.
         #[cfg(feature = "gateway-api")]
         {
             use crate::routers::inference_pool::{outbound, InferencePoolScope, PoolTlsContext};
@@ -506,8 +495,6 @@ async fn e2e_app_context_registers_mtls_inference_pool_worker_and_rejects_untrus
             );
         }
 
-        // Post-registration native `/v1/loads` polling must also dial via the SNI origin
-        // while indexing the resulting load snapshot under the canonical Pod-IP URL.
         worker.set_status(WorkerStatus::Ready);
         let monitor = Arc::new(
             WorkerMonitor::new(

@@ -5,7 +5,6 @@ pub use llm_multimodal::jpeg_turbo::TurboJpegPolicy;
 use openai_protocol::worker::HealthCheckConfig as ProtocolHealthCheckConfig;
 pub use openai_protocol::worker::{MmProcessingMode, TransportMode};
 use serde::{de, Deserialize, Deserializer, Serialize};
-// Re-export storage config types from data_connector
 pub use smg_data_connector::{
     HistoryBackend, MemoryConfig, OracleConfig, PostgresConfig, RedisConfig, SchemaConfig,
 };
@@ -16,7 +15,6 @@ pub use smg_service_discovery::{
     deserialize_discovery, ConsulDiscoveryConfig, DiscoveryConfig, FileDiscoveryConfig,
     KubernetesDiscoveryConfig, SlurmDiscoveryConfig, DEFAULT_DISCOVERY_CHECK_INTERVAL_SECS,
 };
-// The worker's settings vocabulary lives in the worker crate.
 pub use smg_worker::settings::{
     PdPairingMode, RetryConfig, UnhealthyRemovalScope, DEFAULT_CB_FAILURE_THRESHOLD,
     DEFAULT_CB_SUCCESS_THRESHOLD, DEFAULT_CB_TIMEOUT_DURATION_SECS,
@@ -2763,7 +2761,6 @@ mod tests {
         assert_eq!(back.worker_overload_waiting_requests, None);
         assert_eq!(back.worker_overload_token_usage, None);
 
-        // A document that does not mention the signals still gets the defaults.
         let mut without = value;
         without
             .as_object_mut()
@@ -2791,8 +2788,6 @@ mod tests {
 
     #[test]
     fn test_health_check_port_serde_roundtrip_and_backward_compat() {
-        // Default: dedicated probe listener off, and `skip_serializing_if`
-        // keeps the key out of serialized output entirely.
         let config = RouterConfig::default();
         assert_eq!(config.health_check_port, None);
         let json = serde_json::to_string(&config).unwrap();
@@ -2806,7 +2801,6 @@ mod tests {
         let without: RouterConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(without.health_check_port, None);
 
-        // When set, the value round-trips.
         let config = RouterConfig::builder()
             .regular_mode(vec![])
             .health_check_port(Some(8081))
@@ -2855,7 +2849,6 @@ mod tests {
 
     #[test]
     fn test_admin_listener_serde_roundtrip_and_backward_compat() {
-        // Default: no admin listener, and neither key is serialized.
         let config = RouterConfig::default();
         assert_eq!(
             (config.admin_port, config.admin_host.as_deref()),
@@ -2864,11 +2857,9 @@ mod tests {
         let json = serde_json::to_string(&config).unwrap();
         assert!(!json.contains("admin_port") && !json.contains("admin_host"));
 
-        // Config files predating the fields deserialize to the default.
         let without: RouterConfig = serde_json::from_str(&json).unwrap();
         assert_eq!((without.admin_port, without.admin_host), (None, None));
 
-        // When set, both round-trip.
         let config = RouterConfig::builder()
             .regular_mode(vec![])
             .admin_port(Some(9001))
@@ -2883,7 +2874,6 @@ mod tests {
     #[test]
     /// Old configs preserve defaults and explicit media settings round-trip.
     fn test_multimodal_settings_serde_roundtrip_and_backward_compat() {
-        // Unset by default, and the optional ones stay out of serialized output.
         let config = RouterConfig::default();
         let json = serde_json::to_string(&config).unwrap();
         for key in [
@@ -2902,7 +2892,6 @@ mod tests {
             assert!(!json.contains(key), "unset {key} must be omitted");
         }
 
-        // Config files predating the fields deserialize to the defaults.
         let mut without: serde_json::Value = serde_json::from_str(&json).unwrap();
         let object = without.as_object_mut().unwrap();
         object.remove("mm_pixel_rdma").unwrap();
@@ -2924,7 +2913,6 @@ mod tests {
         assert_eq!(without.rdma_slot_ttl_s, None);
         assert!(!without.log_mm_timing);
 
-        // When set, every value round-trips, the mode as its lowercase name.
         let config = RouterConfig::builder()
             .regular_mode(vec![])
             .mm_processing(Some(MmProcessingMode::Worker))
@@ -2967,7 +2955,6 @@ mod tests {
 
     #[test]
     fn test_max_buffered_request_bytes_serde_default_and_roundtrip() {
-        // Config files predating the field deserialize to the 1MiB default.
         let mut json: serde_json::Value = serde_json::to_value(RouterConfig::default()).unwrap();
         json.as_object_mut()
             .unwrap()
@@ -2987,7 +2974,6 @@ mod tests {
 
     #[test]
     fn test_job_queue_sizing_serde_default_and_roundtrip() {
-        // Config files predating the fields deserialize to today's values.
         let mut json: serde_json::Value = serde_json::to_value(RouterConfig::default()).unwrap();
         let obj = json.as_object_mut().unwrap();
         obj.remove("job_queue_capacity").unwrap();
@@ -2996,7 +2982,6 @@ mod tests {
         assert_eq!(without.job_queue_capacity, 1000);
         assert_eq!(without.job_queue_concurrency, 200);
 
-        // When set, the values round-trip.
         let config = RouterConfig::builder()
             .regular_mode(vec![])
             .job_queue_capacity(20_000)
@@ -3010,9 +2995,8 @@ mod tests {
 
     #[test]
     fn test_job_queue_sizing_rejects_zero() {
-        // Config-file values bypass the CLI parsers, so validation is the
-        // backstop against a zero-capacity channel panic at startup and
-        // mirrors the CLI upper bounds.
+        // Config-file values bypass the CLI parsers, so validation guards against a zero-capacity
+        // channel panic and mirrors the CLI upper bounds.
         for (capacity, concurrency) in [(0, 200), (1000, 0), (1_000_001, 200), (1000, 100_001)] {
             let config = RouterConfig::builder()
                 .regular_mode(vec![])
@@ -3025,7 +3009,6 @@ mod tests {
 
     #[test]
     fn test_connection_timeouts_serde_default_and_roundtrip() {
-        // Config files predating the fields deserialize to the defaults.
         let mut json: serde_json::Value = serde_json::to_value(RouterConfig::default()).unwrap();
         let object = json.as_object_mut().unwrap();
         object.remove("header_read_timeout_secs").unwrap();
@@ -3034,7 +3017,6 @@ mod tests {
         assert_eq!(without.header_read_timeout_secs, 30);
         assert_eq!(without.idle_connection_timeout_secs, 90);
 
-        // The disabling zero round-trips instead of reverting to the default.
         let config = RouterConfig::builder()
             .regular_mode(vec![])
             .header_read_timeout_secs(0)
@@ -3048,7 +3030,6 @@ mod tests {
 
     #[test]
     fn test_max_connections_serde_default_and_roundtrip() {
-        // Config files predating the field deserialize to no bound.
         let mut json: serde_json::Value = serde_json::to_value(RouterConfig::default()).unwrap();
         json.as_object_mut()
             .unwrap()
@@ -3068,7 +3049,6 @@ mod tests {
 
     #[test]
     fn test_admin_max_connections_serde_default_and_roundtrip() {
-        // Config files predating the field deserialize to no bound.
         let mut json: serde_json::Value = serde_json::to_value(RouterConfig::default()).unwrap();
         json.as_object_mut()
             .unwrap()
@@ -3088,7 +3068,6 @@ mod tests {
 
     #[test]
     fn test_sse_keepalive_serde_default_and_roundtrip() {
-        // Config files predating the field deserialize to the 15 s default.
         let mut json: serde_json::Value = serde_json::to_value(RouterConfig::default()).unwrap();
         json.as_object_mut()
             .unwrap()
@@ -3097,7 +3076,6 @@ mod tests {
         let without: RouterConfig = serde_json::from_value(json).unwrap();
         assert_eq!(without.sse_keepalive_secs, 15);
 
-        // The disabling zero round-trips instead of reverting to the default.
         let config = RouterConfig::builder()
             .regular_mode(vec![])
             .sse_keepalive_secs(0)
@@ -3109,7 +3087,6 @@ mod tests {
 
     #[test]
     fn test_stream_body_stall_timeout_serde_default_and_roundtrip() {
-        // Config files predating the field deserialize to the 300s default.
         let mut json: serde_json::Value = serde_json::to_value(RouterConfig::default()).unwrap();
         json.as_object_mut()
             .unwrap()
@@ -3118,7 +3095,6 @@ mod tests {
         let without: RouterConfig = serde_json::from_value(json).unwrap();
         assert_eq!(without.stream_body_stall_timeout_secs, 300);
 
-        // The disabling zero round-trips instead of reverting to the default.
         let config = RouterConfig::builder()
             .regular_mode(vec![])
             .stream_body_stall_timeout_secs(0)
@@ -3130,7 +3106,6 @@ mod tests {
 
     #[test]
     fn test_pd_admission_wait_serde_default_and_roundtrip() {
-        // Config files predating the field deserialize to the 30s default.
         let mut json: serde_json::Value = serde_json::to_value(RouterConfig::default()).unwrap();
         json.as_object_mut()
             .unwrap()
@@ -3139,7 +3114,6 @@ mod tests {
         let without: RouterConfig = serde_json::from_value(json).unwrap();
         assert_eq!(without.pd_admission_wait_secs, 30);
 
-        // The shed-immediately zero round-trips instead of reverting.
         let config = RouterConfig::builder()
             .regular_mode(vec![])
             .pd_admission_wait_secs(0)
@@ -3177,7 +3151,6 @@ mod tests {
         assert_eq!(scope(Some(false), true), Disabled);
         assert_eq!(scope(Some(false), false), Disabled);
 
-        // A configuration file that leaves it out keeps it unset.
         let mut json = serde_json::to_value(RouterConfig::default()).unwrap();
         json["health_check"]
             .as_object_mut()
@@ -3189,8 +3162,6 @@ mod tests {
 
     #[test]
     fn alias_field_spellings_deserialize_and_serialize_canonically() {
-        // Config files may use the intent-revealing spellings; alias in,
-        // canonical out.
         let mut json = serde_json::to_value(RouterConfig::default()).unwrap();
         let obj = json.as_object_mut().unwrap();
         let v = obj.remove("routing_key_override").unwrap();
@@ -3259,7 +3230,6 @@ mod tests {
 
     #[test]
     fn test_routing_key_override_serde_default_and_roundtrip() {
-        // Config files with only `enabled` deserialize to the defaults.
         let json: serde_json::Value = serde_json::json!({ "enabled": true });
         let cfg: RoutingKeyOverrideConfig = serde_json::from_value(json).unwrap();
         assert!(cfg.enabled);
@@ -3300,8 +3270,6 @@ mod tests {
 
     #[test]
     fn assignment_mode_defaults_split_by_context() {
-        // Manual policy standalone keeps random; the override sticky map
-        // defaults to delegate. Both are operator-visible defaults.
         assert_eq!(
             ManualAssignmentMode::default(),
             ManualAssignmentMode::Random
@@ -3314,15 +3282,12 @@ mod tests {
 
     #[test]
     fn grouped_dp_sticky_is_off_unless_configured_and_spelled_as_the_flag() {
-        // A configuration file that leaves the key out pins nothing.
         let mut json = serde_json::to_value(RouterConfig::default()).unwrap();
         assert_eq!(json["grouped_dp_sticky"], "off");
         json.as_object_mut().unwrap().remove("grouped_dp_sticky");
         let read: RouterConfig = serde_json::from_value(json).unwrap();
         assert_eq!(read.grouped_dp_sticky, GroupedDpSticky::Off);
 
-        // One spelling everywhere: the flag's values are the file's, and a
-        // parse outside clap takes them as the flag does, exactly.
         let flag_values: Vec<String> = GroupedDpSticky::value_variants()
             .iter()
             .filter_map(GroupedDpSticky::to_possible_value)
@@ -3492,8 +3457,6 @@ mod tests {
 
     #[test]
     fn test_cache_aware_pressure_knobs_default_off_when_absent() {
-        // Config files written before the knobs existed must keep parsing,
-        // with both knobs off (behavior-preserving defaults).
         let json = r#"{
             "type": "cache_aware",
             "cache_threshold": 0.5,
@@ -3518,8 +3481,6 @@ mod tests {
 
     #[test]
     fn test_cache_aware_prefix_margin_defaults_to_unpriced_and_round_trips() {
-        // Config files written before the key existed leave held prefixes
-        // unpriced, as before; a set value survives a round trip.
         let json = r#"{
             "type": "cache_aware",
             "cache_threshold": 0.5,
@@ -3596,8 +3557,6 @@ mod tests {
 
     #[test]
     fn test_cache_aware_index_fields_default_when_absent() {
-        // Config files written before the hash index existed must keep
-        // parsing as tree mode with the default TTL and no boundaries.
         let json = r#"{
             "type": "cache_aware",
             "cache_threshold": 0.5,
@@ -3657,7 +3616,6 @@ mod tests {
 
     #[test]
     fn test_router_config_cache_boundaries_default_and_skip() {
-        // Absent in old configs → empty; empty is skipped on serialize.
         let config = RouterConfig::default();
         assert!(config.cache_boundaries.is_empty());
         let json = serde_json::to_string(&config).unwrap();

@@ -1,12 +1,9 @@
-//! Session pins are independent of the model filter.
-
 use super::*;
 use crate::{
     document::spec::{Assignment, Recovery, RulePlaced},
     engine::sticky_sessions::{SessionRule, SessionSides},
 };
 
-/// Keys expire on the first 100 ms boundary at or after one second of inactivity.
 const RULE: SessionRule = SessionRule {
     assignment: Assignment::Delegate,
     inflight_cap: 2,
@@ -37,7 +34,6 @@ fn refusal(request: proto::SnapshotRequest) -> String {
     refused.message().to_owned()
 }
 
-/// With `Recovery::Latest`, a new pin takes the lead and the prior leader becomes its failover.
 fn served_on(store: &MemoryStore, key: u64, worker: WorkerId, at: Instant) {
     let (key, at) = (Session::from_raw(key), store.micros(at));
     store.deciding(|world| {
@@ -75,7 +71,6 @@ fn row(key: u64, worker: WorkerId, dp_rank: u32, idle_ms: u32) -> proto::Session
     }
 }
 
-/// The limit applies before deduplication. Each key keeps its first position.
 #[test]
 fn the_sessions_slice_is_asked_by_128_keys_at_most() {
     let most = asked(asking((1..=128).collect())).expect("the bound itself is served");
@@ -117,8 +112,6 @@ fn the_sessions_slice_is_asked_by_128_keys_at_most() {
     assert!(asked(naming(&[Slice::Workers])).is_ok_and(|rows| rows.sessions.is_empty()));
 }
 
-/// A missing worker row gives the pin rank zero. Idle time runs from the last decision
-/// that read the key, across all its pins.
 #[test]
 fn a_key_tells_where_it_is_pinned_its_preferred_worker_first() {
     let (objects, store) = (holder(), Arc::new(MemoryStore::new()));
@@ -167,7 +160,6 @@ fn a_key_tells_where_it_is_pinned_its_preferred_worker_first() {
     assert_eq!(named.sessions, answer.sessions);
 }
 
-/// A snapshot skips expired keys without removing them.
 #[test]
 fn a_take_renews_no_key_and_a_key_past_its_end_tells_no_row() {
     let (objects, store) = (holder(), Arc::new(MemoryStore::new()));
@@ -184,7 +176,6 @@ fn a_take_renews_no_key_and_a_key_past_its_end_tells_no_row() {
     assert_eq!(keys_held(&store), 1, "the take forgets no key");
 }
 
-/// The limit counts rows, so it can split a key's pins.
 #[test]
 fn a_limit_keeps_the_first_session_rows_and_says_so() {
     let (objects, store) = (holder(), Arc::new(MemoryStore::new()));

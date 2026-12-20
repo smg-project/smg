@@ -42,8 +42,6 @@ async fn probe_models_owned_by_accepts_nvidia_as_local() {
     assert_eq!(owned_by.as_deref(), Some("nvidia"));
 }
 
-/// A `/v1/models` route that answers every request with `status`, a
-/// `Location` and a list a local backend would serve.
 async fn models_route_answering(status: StatusCode) -> String {
     let app = Router::new().fallback(move || async move {
         (
@@ -64,9 +62,6 @@ async fn models_route_answering(status: StatusCode) -> String {
     format!("http://{addr}")
 }
 
-/// A worker client follows no redirect, so a redirect answer of the models
-/// route lists no model: the probe reads no owner from its body, and reads
-/// the owner from the same body under a 2xx.
 #[tokio::test]
 async fn a_redirect_answer_of_the_models_route_names_no_owner() {
     let client = worker_client_builder().build().unwrap();

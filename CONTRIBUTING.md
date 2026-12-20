@@ -113,12 +113,12 @@ In a package without that folder, unit tests sit in `#[cfg(test)] mod tests` at 
 
 ## Comments
 
-A comment says what the code cannot: an invariant, a lock or ordering rule, a duty of the caller, a unit, a reason the code cannot show. Cut a comment that restates the code, tells the history of a change (the commit and the pull request hold that), or records what was measured on which day.
+A comment says what the code cannot: an invariant, a lock or ordering rule, a duty of the caller, a unit, a reason the code cannot show. Most code needs none, and one sentence is the usual size. Cut a comment that restates the code, tells the history of a change (the commit and the pull request hold that), or records what was measured on which day.
 
 `scripts/check_comment_limit.py` holds the amount for `.rs` files on every pull request:
 
-- **Amount.** Net new comment lines (added minus removed) may be at most 20, plus 10 for every 100 net new code lines (a net loss of code counts as zero). A comment line holds a comment and nothing else; a blank line counts as neither. A moved file counts only for what changed in it.
-- **Length.** A comment block may be at most 25 lines for a `//!` header, 12 for `///` and 5 for `//`. A block over its cap is reported when it is longer than what it takes of the old blocks of its kind whose lines it keeps, as git's diff of the file shows them: the whole old block if, of the blocks that keep its lines, it holds most of them by their text, whitespace ignored (then keeps the most, then comes first), else only the lines it keeps; of several old blocks, the longest. Only a line that counts towards the length on both sides is taken. So a block the change leaves alone, shortens or splits is never reported, and one that was over its cap before is reported only when it grows. A block that keeps no counted line of an old block of its kind, because it is new, moved or rewritten whole, is held to its cap: over it, shorten it or ask for the `comments-ok` label. A renamed file counts only for the lines the rename changed. A line whose whitespace alone changed is kept.
+- **Amount.** Net new comment lines (added minus removed) may be at most 5, plus 5 for every 100 net new code lines (a net loss of code counts as zero). A comment line holds a comment and nothing else; a blank line counts as neither. A moved file counts only for what changed in it.
+- **Length.** A comment block may be at most 8 lines for a `//!` header, 5 for `///` and 3 for `//`. A block over its cap is reported when it is longer than what it takes of the old blocks of its kind whose lines it keeps, as git's diff of the file shows them: the whole old block if, of the blocks that keep its lines, it holds most of them by their text, whitespace ignored (then keeps the most, then comes first), else only the lines it keeps; of several old blocks, the longest. Only a line that counts towards the length on both sides is taken. So a block the change leaves alone, shortens or splits is never reported, and one that was over its cap before is reported only when it grows. A block that keeps no counted line of an old block of its kind, because it is new, moved or rewritten whole, is held to its cap: over it, shorten it or ask for the `comments-ok` label. A renamed file counts only for the lines the rename changed. A line whose whitespace alone changed is kept.
 - The lines of a fenced code block in a doc comment count for neither rule. A `// SAFETY:` comment and the `# Safety`, `# Errors` and `# Panics` sections of a doc comment do not count towards a block's length. A file marked `@generated` is left out.
 
 Run it with `python3 scripts/check_comment_limit.py origin/main`; the pre-push hook `comment-limit` runs it too. It prints the arithmetic, the files that add the most comment lines and each block over its cap, by `path:line`. In CI it only warns for now (`COMMENT_LIMIT: warn` in the `pre-commit` job). Once it blocks, a maintainer can let one pull request through with the label `comments-ok` and a rerun of the failed `pre-commit` job.
@@ -192,7 +192,9 @@ edits, so upstream syncs stay conflict-free.
 | `SMG_RUN_AMD_PR_BENCHMARK` | `false` | Advisory AMD performance measurements of `PR Test (SMG)`; also requires `SMG_RUN_AMD_LEGS=true` and a manual run that asks for the [model benchmarks](#benchmark-workflows). Keep off until the native environment, performance budget and shared-host admission are qualified |
 
 GitHub-hosted labels (`ubuntu-latest`, `macos-latest`) are left as-is — every
-fork already has those.
+fork already has those. Hosted jobs queue per label, and the
+[`benchmark-*` workflows](#benchmark-workflows) hold `ubuntu-latest` for up to
+two hours, so a short check that a pull request waits for runs on `ubuntu-24.04`.
 
 Nightly and release gateway images use GitHub-hosted `ubuntu-latest` runners.
 Engine builds default to the same runner. Set `SMG_RUNNER_DOCKER_ENGINE` to

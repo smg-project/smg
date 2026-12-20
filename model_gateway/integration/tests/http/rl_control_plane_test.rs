@@ -1,5 +1,3 @@
-//! Gateway-level tests for the RL control plane (`/v1/rl/*`).
-
 use axum::{
     body::Body,
     http::{Request, StatusCode, Version},
@@ -63,7 +61,6 @@ async fn flag_off_leaves_v1_rl_unmounted() {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method} {uri}");
-        // An unmounted route answers the JSON not-found envelope, never an empty body.
         let body = json_of(resp).await;
         assert_eq!(
             body["error"]["code"], "unknown_url",
@@ -136,9 +133,8 @@ async fn proxy_forwards_body_verbatim() {
 #[tokio::test]
 async fn fanout_hits_every_worker_and_reports_failures_without_touching_breakers() {
     let mut ctx = ctx(true, vec![mock(18905, 0.0), mock(18906, 0.0)]).await;
-    // Take the second engine down *after* registration: a mock with
-    // `fail_rate: 1.0` would also fail its registration probes, so that
-    // worker would never reach the registry at all.
+    // Take the second engine down after registration: a mock with `fail_rate: 1.0` would also fail
+    // its registration probes and never reach the registry.
     ctx.workers[1].stop().await;
     let app = ctx.create_app();
     let resp = app
@@ -158,8 +154,6 @@ async fn fanout_hits_every_worker_and_reports_failures_without_touching_breakers
     assert!(body["failed"][0]["url"].as_str().unwrap().contains("18906"));
     assert_eq!(body["failed"][0]["error"], "upstream_unreachable");
 
-    // Control calls borrow each worker's HTTP client but bypass its breaker
-    // and load counter, however the engine answered.
     for worker in ctx.app_context.worker_registry.get_all() {
         assert!(worker.circuit_breaker_can_execute(), "{}", worker.url());
         assert_eq!(worker.load(), 0, "{}", worker.url());
@@ -195,9 +189,6 @@ async fn control_plane_auth_guards_v1_rl() {
     ctx.shutdown().await;
 }
 
-/// Control calls go through each worker's own negotiated HTTP client, so a
-/// worker that resolved to HTTP/1.1 under `--upstream-http2` is spoken to
-/// on HTTP/1.1 while a worker that negotiated h2c gets HTTP/2.
 #[tokio::test]
 async fn control_calls_follow_each_worker_negotiated_http_version() {
     let mut config = TestRouterConfig::round_robin(0);
@@ -209,8 +200,6 @@ async fn control_calls_follow_each_worker_negotiated_http_version() {
     let pinned = RequestRecorder::new();
     set_request_recorder(18909, pinned.clone());
 
-    // 18908 registers at startup and negotiates h2c; 18909 is registered
-    // afterwards with `http_pool.http2 = false`, which pins it to HTTP/1.1.
     let ctx = AppTestContext::new_with_config(config, vec![mock(18908, 0.0)]).await;
     let app = ctx.create_app();
     let mut pinned_worker = MockWorker::new(mock(18909, 0.0));
@@ -229,7 +218,6 @@ async fn control_calls_follow_each_worker_negotiated_http_version() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
 
-    // Registration runs in the background; wait until discovery lists both.
     let mut workers = Vec::new();
     for _ in 0..50 {
         let resp = app

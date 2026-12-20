@@ -1,16 +1,5 @@
-//! The counted modes of the wire crate, for a counter-based reading (`perf stat`): each runs a
-//! decode or an encode of the allocation pins' inputs `n` times and exits; the count at `2n` less
-//! the count at `n`, over `n`, is the instructions of one.
-//!
-//! A separate executable without the pins' counting allocator, so a count holds the work on the
-//! system allocator with no counter update per allocation and free.
-//!
-//! - `ZMQ_DECODE_COUNTED=<n>` decodes one vLLM output with inline logprobs.
-//! - `ZMQ_STEP_COUNTED=<n>` and `ZMQ_ADD_COUNTED=<n>` do the same for a plain step's decode and
-//!   the add-request's encode on the wire `ZMQ_COUNTED_WIRE` names.
-//!
-//! Without its variable a mode returns at once; a value that is not a whole number fails the run
-//! by name.
+//! Counted modes for a counter-based reading (`perf stat`): each runs a decode or encode `n` times
+//! and exits; the count at `2n` less the count at `n`, over `n`, is the instructions of one.
 
 #![expect(clippy::expect_used, reason = "tests that stop on a broken setup")]
 
@@ -31,7 +20,6 @@ use engine_zmq_client::protocol::{
     EngineProtocol,
 };
 
-/// `ZMQ_DECODE_COUNTED=<n>`: the decode `n` times, for a counter-based reading.
 #[test]
 fn counted_decodes() {
     let Some(count) = counted("ZMQ_DECODE_COUNTED") else {
@@ -43,8 +31,6 @@ fn counted_decodes() {
     }
 }
 
-/// The count a counted mode's variable holds, `None` while it is unset. A value that is not a
-/// whole number fails the run by name.
 #[expect(
     clippy::panic,
     reason = "a count that does not parse fails the run by name"
@@ -55,8 +41,6 @@ fn counted(variable: &str) -> Option<u64> {
     Some(count.unwrap_or_else(|| panic!("{variable}={}: a number of runs", value.display())))
 }
 
-/// The child run, `counted_steps` alone with `ZMQ_STEP_COUNTED=10_000`, fails and prints the
-/// variable and value; skipped when a count variable is set, so no count holds the child.
 #[test]
 fn a_count_that_is_not_a_whole_number_fails_the_run_by_name() {
     let counts = ["ZMQ_DECODE_COUNTED", "ZMQ_STEP_COUNTED", "ZMQ_ADD_COUNTED"];
@@ -91,14 +75,10 @@ fn a_count_that_is_not_a_whole_number_fails_the_run_by_name() {
     );
 }
 
-/// The wire of the counted step and add, `vllm` by default.
 fn counted_wire() -> String {
     std::env::var("ZMQ_COUNTED_WIRE").unwrap_or_else(|_| "vllm".to_string())
 }
 
-/// `ZMQ_STEP_COUNTED=<n>`: the decode of a step of `ZMQ_STEP_OUTPUTS` plain outputs (one by
-/// default) `n` times on the wire `ZMQ_COUNTED_WIRE` names. TensorRT-LLM reads SGLang's slim
-/// frames.
 #[test]
 fn counted_steps() {
     let Some(count) = counted("ZMQ_STEP_COUNTED") else {
@@ -126,8 +106,6 @@ fn counted_steps() {
     }
 }
 
-/// `ZMQ_ADD_COUNTED=<n>`: the encode of the encode pin's add-request (8,192 token ids) `n` times
-/// on the wire `ZMQ_COUNTED_WIRE` names; SGLang in its default layout.
 #[test]
 fn counted_adds() {
     let Some(count) = counted("ZMQ_ADD_COUNTED") else {
@@ -144,14 +122,12 @@ fn counted_adds() {
     }
 }
 
-/// One step's decode `count` times on wire `P`.
 fn count_decodes<P: EngineProtocol>(count: u64, frames: &[Bytes], layout: &P::Layout) {
     for _ in 0..count {
         black_box(P::decode_batch(black_box(frames), black_box(layout)).expect("decode"));
     }
 }
 
-/// One add-request's encode `count` times on wire `P`.
 fn count_encodes<P: EngineProtocol>(count: u64, request: &P::Request, layout: &P::Layout) {
     for _ in 0..count {
         black_box(P::encode_add(black_box(request), black_box(layout)).expect("encode"));

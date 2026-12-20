@@ -1,7 +1,3 @@
-//! Here a token count is a single request to the prefill pool. Pairs also face prefill
-//! admission. Neither request states a band. Engine upkeep grants a turn after the preceding
-//! request ends. Cases that reach servers use real time. Hold timeouts need no listeners.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -17,7 +13,6 @@ use crate::{
 
 const DECODE: &str = "http://127.0.0.1:9721";
 
-/// `holding_engine` holds a single request behind one send for at most `wait_ms`.
 fn holding_router(prefill: &str, wait_ms: u32) -> PDRouter {
     let router = create_test_pd_router();
     register_fleet(&router, Shape::Parallel, prefill, &[DECODE]);
@@ -26,7 +21,6 @@ fn holding_router(prefill: &str, wait_ms: u32) -> PDRouter {
     router
 }
 
-/// Holds the prefill worker's only send until drop.
 fn ahead_of(router: &PDRouter) -> Placed {
     placement::select_single(
         &router.worker_registry,
@@ -77,9 +71,6 @@ async fn a_held_token_count_whose_wait_runs_out_is_answered_429() {
     assert_eq!(hint.and_then(|sent| sent.to_str().ok()), Some("3"));
 }
 
-/// `holding_engine` holds a pair behind one prefill send for at most `wait_ms`.
-/// Prefill admission has one seat per worker and one queue slot. Its queue timeout
-/// outlasts the test.
 fn holding_pair_router(prefill: &str, decode: &str, wait_ms: u32) -> PDRouter {
     let admission = PrefillAdmission::new(1, 1, PENDING_ANSWER);
     let router = PDRouter {
@@ -92,7 +83,6 @@ fn holding_pair_router(prefill: &str, decode: &str, wait_ms: u32) -> PDRouter {
     router
 }
 
-/// Holds both the prefill send and the admission seat until drop.
 async fn pair_ahead_of(router: &PDRouter) -> (PdPair, PdLoadGuards) {
     let selecting = router.select_pd_pair_with_admission(
         UNKNOWN_MODEL_ID,
@@ -115,7 +105,6 @@ fn seen_by<T>(stub: &std::sync::Mutex<Vec<T>>) -> usize {
     stub.lock().map_or(0, |seen| seen.len())
 }
 
-/// The pair waits outside the prefill queue and takes the seat when it returns with its ticket.
 #[tokio::test]
 async fn a_held_pair_waits_for_its_turn_and_reaches_both_workers() {
     let (prefill, prefill_seen) = spawn_recording_stub("{}").await;
@@ -149,7 +138,6 @@ async fn a_held_pair_whose_wait_runs_out_is_answered_429() {
     assert_eq!(hint.and_then(|sent| sent.to_str().ok()), Some("3"));
 }
 
-/// Sum admission rows in `family` whose labels end in `last`.
 fn counted(router: &PDRouter, family: &str, last: &str) -> u64 {
     let engine = router.policy_registry.engine().expect("the engine runs");
     let mut page = String::new();
@@ -164,8 +152,6 @@ fn counted(router: &PDRouter, family: &str, last: &str) -> u64 {
     counts.sum()
 }
 
-/// Beside a supplied spec the gateway keeps no prefill admission of its own. The spec's load
-/// limit of the `prefill` role then bounds the prefill worker, and its ticket is the one wait.
 #[tokio::test]
 async fn with_no_prefill_admission_a_pair_waits_on_its_ticket_alone() {
     let (prefill, prefill_seen) = spawn_recording_stub("{}").await;

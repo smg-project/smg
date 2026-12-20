@@ -1,12 +1,5 @@
-//! The labels a host keeps of a worker, as its engine reports them: each
-//! engine family's model info and server info answers as one flat map of
-//! strings. Every host of the worker runtime reads a worker's labels through
-//! these conversions, so a worker carries the same labels whichever process
-//! registered it.
-//!
-//! [`ModelInfo`] and [`ServerInfo`] hold one family's answer each. A flat
-//! answer is serialised field by field ([`flat_labels`]); an answer that
-//! carries the engine's whole configuration gives up a picked list of keys.
+//! The labels a host keeps of a worker, as its engine reports them: each engine family's model info
+//! and server info answers as one flat map of strings.
 
 use std::collections::HashMap;
 
@@ -20,10 +13,6 @@ use crate::{
     media_identity::sglang as media_contract, mlx_proto, sglang_proto, tokenspeed_proto,
     trtllm_proto, vllm_proto,
 };
-
-// ---------------------------------------------------------------------------
-// Metadata wrappers
-// ---------------------------------------------------------------------------
 
 /// One engine family's model info answer.
 pub enum ModelInfo {
@@ -44,17 +33,11 @@ pub enum ServerInfo {
 }
 
 impl ModelInfo {
-    /// Convert to labels. A vision field that reads `false` stays a label only
-    /// where the family's servicer computes the field itself.
     pub fn to_labels(&self) -> HashMap<String, String> {
         match self {
-            // The vLLM servicer computes `supports_vision` itself (the
-            // engine's own verdict; `false` = `--language-model-only` or a
-            // text model), so its `false` is a fact worth a label. One
-            // caveat: when that computation fails on an unexpected config
-            // shape, the servicer logs a warning and reports `false` as
-            // well, and a vision model in that state is refused images
-            // with the label's message instead of being served.
+            // The vLLM servicer computes `supports_vision` itself, so its `false` is a fact; when
+            // that computation fails it also reports `false`, and the vision model is refused
+            // images.
             ModelInfo::Vllm(info) => flat_labels(info),
             ModelInfo::Sglang(info) => without_unset_vision(flat_labels(info)),
             ModelInfo::Trtllm(info) => without_unset_vision(flat_labels(info)),
@@ -64,15 +47,8 @@ impl ModelInfo {
     }
 }
 
-/// A proto3 `bool` cannot tell "unset" from `false`. The SGLang Python
-/// servicer reads `supports_vision` from its scheduler info with a default
-/// of `false` (a vision model served by it was refused images on that
-/// default), and a servicer that predates the field sends the proto default;
-/// TokenSpeed's servicer derives the field from its static modality list, an
-/// accurate answer, but the field cannot tell that derivation from an older
-/// servicer's default. For every runtime but vLLM a `false` is therefore
-/// dropped as no verdict: no label, so nothing downstream reads a refusal
-/// into it; a `true` is kept.
+/// A proto3 `bool` cannot tell "unset" from `false`, and SGLang's and TokenSpeed's servicers may
+/// send a default `false`; for every runtime but vLLM a `false` is dropped as no verdict.
 fn without_unset_vision(mut labels: HashMap<String, String>) -> HashMap<String, String> {
     if labels
         .get(SUPPORTS_VISION_LABEL)
@@ -84,8 +60,7 @@ fn without_unset_vision(mut labels: HashMap<String, String>) -> HashMap<String, 
 }
 
 impl ServerInfo {
-    /// Convert to labels. SGLang needs special handling because its `server_args`
-    /// is a `prost_types::Struct` (not Serialize). vLLM/TRT-LLM are plain structs.
+    /// SGLang's `server_args` is a `prost_types::Struct` (not Serialize), so its keys are picked.
     pub fn to_labels(&self) -> HashMap<String, String> {
         match self {
             ServerInfo::Sglang(info) => {
@@ -111,19 +86,13 @@ impl ServerInfo {
                 if !info.tokenspeed_version.is_empty() {
                     labels.insert("version".to_string(), info.tokenspeed_version.clone());
                 }
-                // The engine's declared constrained-decoding policy, a field of
-                // its own rather than a `server_args` key: the `constrained_decoding`
-                // label the gateway follows per worker. "" is no declaration.
+                // "" is no declaration.
                 if !info.constrained_decoding.is_empty() {
                     labels.insert(
                         ConstrainedDecoding::LABEL.to_string(),
                         info.constrained_decoding.clone(),
                     );
                 }
-                // Carry the worker's /dev/shm namespace identity (advertised in
-                // scheduler_info). The router compares it to its own to decide the
-                // SHM tensor transport by *verifying* a shared /dev/shm rather than
-                // inferring it from the worker URL. See `worker_shares_dev_shm`.
                 if let Some(ref sched) = info.scheduler_info {
                     pick_prost_fields(&mut labels, sched, &["shm_namespace_id"]);
                     if let Some(prost_types::Value {
@@ -156,7 +125,6 @@ impl ServerInfo {
     }
 }
 
-/// Keys worth extracting from SGLang gRPC `server_args` (which contains the full config).
 const SGLANG_GRPC_KEYS: &[&str] = &[
     prepared_input::CAPABILITY_LABEL,
     prepared_input::PAIRING_KEY_LABEL,
@@ -173,10 +141,6 @@ const SGLANG_GRPC_KEYS: &[&str] = &[
     "context_length",
     "max_total_tokens",
     "max_running_requests",
-    // Whether the engine splits `max_running_requests` across its
-    // attention-DP workers (the flag, or the width its newer releases resolve
-    // it into): each rank worker of such an engine then gets its share of
-    // the window (see `create_worker::labels_for_rank`).
     "enable_dp_attention",
     "attn_dp_size",
     "load_balance_method",
@@ -184,8 +148,6 @@ const SGLANG_GRPC_KEYS: &[&str] = &[
     "is_embedding",
     "vocab_size",
     "weight_version",
-    // PD pairing protocol: the transport and KV layout a prefill and a decode
-    // must share for a handoff to work (the engines validate TP themselves).
     "disaggregation_transfer_backend",
     "disaggregation_bootstrap_port",
     "kv_cache_dtype",
@@ -194,45 +156,21 @@ const SGLANG_GRPC_KEYS: &[&str] = &[
     "dsv4_attn_backend",
     "dtype",
     "model_dtype",
-    // The operator's explicit protocol, which the servicer reads from the
-    // engine's SMG_PAIRING_PROTOCOL environment.
     "pairing_protocol",
-    // The engine's own per-request media limits (`--limit-mm-data-per-request`),
-    // flattened by the servicer to `image=1,video=1`: the gateway's own media
-    // pipeline holds requests to them, as the engine's front end would.
     "mm_item_limits",
-    // The engine's reasoning parser, under a name of its own (`reasoning_parser`
-    // is the per-model parser override read off a worker's labels), and where
-    // the engine starts a request's grammar on a thinking prompt, which shapes
-    // a forced tool call's grammar (`utils::tool_constraints_for_worker`); the
-    // servicer writes both.
+    // `reasoning_parser` is the per-model parser override, so the engine's reasoning parser has a
+    // name of its own.
     "engine_reasoning_parser",
     "constrained_decoding_start",
-    // The vocabulary of structural-tag nodes the engine's grammar compiler
-    // takes (`older` for an xgrammar that predates the `optional`, `plus`,
-    // `star` and `token` nodes), which the servicer reads off the installed
-    // xgrammar: the label by which a worker's structural tags are spelled
-    // without `optional`, `plus` and `star` (`TagVocabulary::Older`; a `token`
-    // node stays as derived).
     "structural_tag_vocabulary",
-    // A servicer's own vision verdict. `GetModelInfo.supports_vision` is a
-    // proto3 bool, so a `false` there cannot be told from a field the servicer
-    // never set and is dropped for this runtime (`ModelInfo::to_labels`); a
-    // servicer that knows it carries no media to its engine writes the
-    // verdict here on purpose, and the gateway refuses image and video input
-    // for the worker at its gate instead of after fetching it.
+    // In `server_args` a servicer's `false` vision verdict is deliberate, unlike the proto3
+    // `GetModelInfo.supports_vision` bool.
     "supports_vision",
-    // The fields of `GenerateRequest.cache_partition` that the servicer gives
-    // to the scheduler (`cache_salt,extra_key`). A servicer that does not read
-    // them does not write the key.
     "cache_partition_fields",
 ];
 
-/// Keys worth extracting from TokenSpeed gRPC `server_args` (post-rename: bare
-/// names, not `_path` variants — TokenSpeed dropped the legacy suffixes).
-/// TokenSpeed spells its parallelism `attn_tp_size` / `pipeline_parallel_size`
-/// / `data_parallel_size`; `normalize_grpc_keys` folds those into the
-/// canonical `tp_size` / `pp_size` / `dp_size`.
+/// TokenSpeed spells its parallelism `attn_tp_size` / `pipeline_parallel_size` /
+/// `data_parallel_size`; `normalize_grpc_keys` folds those into `tp_size` / `pp_size` / `dp_size`.
 const TOKENSPEED_GRPC_KEYS: &[&str] = &[
     "model",
     "served_model_name",
@@ -253,31 +191,17 @@ const TOKENSPEED_GRPC_KEYS: &[&str] = &[
     "is_embedding",
     "vocab_size",
     "weight_version",
-    // PD pairing protocol (see SGLANG_GRPC_KEYS). TokenSpeed has no page
-    // size: its KV layout is the cache contract exchanged at rendezvous.
+    // TokenSpeed has no page size: its KV layout is the cache contract exchanged at rendezvous.
     "disaggregation_mode",
     "disaggregation_transfer_backend",
     "disaggregation_bootstrap_port",
     "kv_cache_dtype",
     "attention_backend",
     "pairing_protocol",
-    // The engine's own per-request media limits, flattened by the servicer as
-    // for SGLang (`image=4`); TokenSpeed's engine has none to advertise today.
     "mm_item_limits",
-    // The engine's reasoning parser and where it starts a request's grammar
-    // on a thinking prompt, as for SGLang above; the servicer writes both.
     "engine_reasoning_parser",
     "constrained_decoding_start",
-    // The vocabulary of structural-tag nodes the engine's grammar compiler
-    // takes (`older` for an xgrammar that predates the `optional`, `plus`,
-    // `star` and `token` nodes), which the servicer reads off the installed
-    // xgrammar: the label by which a worker's structural tags are spelled
-    // without `optional`, `plus` and `star` (`TagVocabulary::Older`; a `token`
-    // node stays as derived).
     "structural_tag_vocabulary",
-    // RL control plane (crates/rl): where the engine's SGLang-compatible
-    // control app listens and what it implements. The engine advertises
-    // these; SMG's discovery turns them into the labels the RL crate reads.
     "rl.control_url",
     "rl.pause_modes",
     "rl.update_from",
@@ -287,11 +211,6 @@ const TOKENSPEED_GRPC_KEYS: &[&str] = &[
     "rl.reports_weight_version",
 ];
 
-// ---------------------------------------------------------------------------
-// Label helpers
-// ---------------------------------------------------------------------------
-
-/// Pick specific keys from a `prost_types::Struct`.
 fn pick_prost_fields(labels: &mut HashMap<String, String>, s: &prost_types::Struct, keys: &[&str]) {
     for key in keys {
         if let Some(val) = s.fields.get(*key) {
@@ -325,7 +244,6 @@ mod tests {
     use super::{pick_prost_fields, ModelInfo, ServerInfo, SUPPORTS_VISION_LABEL};
     use crate::{sglang_proto, tokenspeed_proto, trtllm_proto, vllm_proto};
 
-    /// EC compatibility fields survive discovery as routing labels.
     #[test]
     fn vllm_ec_capabilities_flatten_into_labels() {
         let info = ServerInfo::Vllm(Box::new(vllm_proto::GetServerInfoResponse {
@@ -339,7 +257,6 @@ mod tests {
         assert_eq!(labels["ec_role"], "ec_producer");
     }
 
-    /// A vLLM servicer that reads no cache partition field has no label.
     #[test]
     fn vllm_cache_partition_fields_flatten_into_a_label() {
         let info = ServerInfo::Vllm(Box::new(vllm_proto::GetServerInfoResponse {
@@ -351,11 +268,6 @@ mod tests {
         assert!(!older.contains_key("cache_partition_fields"));
     }
 
-    /// A vLLM worker that applies a media reference's per-item hints or detail
-    /// says so as `mm_item_hints` / `mm_item_detail` (`"true"`), the spellings
-    /// the router reads; one that does not (any processor but `smg`, the
-    /// Python servicer) reads `"false"`, which the router treats as no
-    /// capability.
     #[test]
     fn vllm_item_hints_flatten_into_a_label() {
         let info = ServerInfo::Vllm(Box::new(vllm_proto::GetServerInfoResponse {
@@ -371,10 +283,6 @@ mod tests {
         assert_eq!(without["mm_item_detail"], "false");
     }
 
-    /// A vLLM worker's `GetServerInfo` fields flatten into labels as they
-    /// are: the engine's per-prompt media limits arrive as `mm_item_limits`
-    /// and its encoder budget as `mm_encoder_budget`, and an engine without
-    /// them (a text model) sets no such labels.
     #[test]
     fn server_info_to_labels_vllm_carries_the_engines_item_limits() {
         let info = ServerInfo::Vllm(Box::new(vllm_proto::GetServerInfoResponse {
@@ -397,12 +305,6 @@ mod tests {
         assert!(!text_only.contains_key("mm_encoder_budget"));
     }
 
-    /// A servicer's reasoning-parser facts flatten into the
-    /// `engine_reasoning_parser` and `constrained_decoding_start` labels the
-    /// forced tool-call grammar is shaped by, and never into
-    /// `reasoning_parser`, the per-model parser override registration
-    /// validates against the router's own registry; an engine whose servicer
-    /// reports neither (the proto default) sets no such labels.
     #[test]
     fn server_info_to_labels_carries_where_the_engine_starts_a_grammar() {
         let info = ServerInfo::Vllm(Box::new(vllm_proto::GetServerInfoResponse {
@@ -424,7 +326,6 @@ mod tests {
         assert!(!silent.contains_key("engine_reasoning_parser"));
         assert!(!silent.contains_key("constrained_decoding_start"));
 
-        // The TensorRT-LLM server info names the start in a field of its own.
         let trtllm = ServerInfo::Trtllm(trtllm_proto::GetServerInfoResponse {
             constrained_decoding_start: "first_token".to_string(),
             ..Default::default()
@@ -439,11 +340,6 @@ mod tests {
             .contains_key("constrained_decoding_start"));
     }
 
-    /// The vocabulary of structural-tag nodes a worker's grammar compiler
-    /// takes becomes the `structural_tag_vocabulary` label on every runtime
-    /// whose servicer reports it: a field of the vLLM and TensorRT-LLM server
-    /// info, a `server_args` key of SGLang's and TokenSpeed's; a servicer
-    /// that says nothing (the proto default, no key) sets no label.
     #[test]
     fn server_info_to_labels_carries_the_structural_tag_vocabulary() {
         let vllm = ServerInfo::Vllm(Box::new(vllm_proto::GetServerInfoResponse {
@@ -520,10 +416,6 @@ mod tests {
         );
     }
 
-    /// A TokenSpeed servicer's declared constrained-decoding policy travels as
-    /// a field of its own and becomes the `constrained_decoding` label the
-    /// gateway follows per worker; an engine that declares none (the proto
-    /// default) sets no such label.
     #[test]
     fn server_info_to_labels_carries_the_engines_constrained_decoding_policy() {
         let info = ServerInfo::TokenSpeed(Box::new(tokenspeed_proto::GetServerInfoResponse {
@@ -540,10 +432,6 @@ mod tests {
         assert!(!silent.contains_key("constrained_decoding"));
     }
 
-    /// An SGLang servicer's own vision verdict travels in `server_args`,
-    /// where a `false` is deliberate (the proto3 `GetModelInfo` bool cannot
-    /// say so): kept as the label either way, absent when the servicer wrote
-    /// none.
     #[test]
     fn server_info_to_labels_sglang_keeps_the_servicers_own_vision_verdict() {
         let info = |verdict: Option<bool>| {
@@ -580,11 +468,6 @@ mod tests {
         assert_eq!(silent.get("tp_size").map(String::as_str), Some("2"));
     }
 
-    /// `supports_vision` is a label only when a servicer set it on purpose:
-    /// vLLM's `false` stays (language-model-only / text model); the SGLang
-    /// and TokenSpeed protos carry the same `bool`, which their servicers may
-    /// leave at the proto default even for a vision model, so their `false`
-    /// yields no label (unknown) and their `true` is kept.
     #[test]
     fn model_info_to_labels_keeps_only_a_deliberate_vision_verdict() {
         let vllm_text = ModelInfo::Vllm(vllm_proto::GetModelInfoResponse {
@@ -628,7 +511,6 @@ mod tests {
         assert!(!tokenspeed_unset
             .to_labels()
             .contains_key(SUPPORTS_VISION_LABEL));
-        // Other booleans keep flattening as before, `false` included.
         assert_eq!(
             ModelInfo::Sglang(Box::new(sglang_proto::GetModelInfoResponse {
                 is_generation: false,
@@ -653,9 +535,6 @@ mod tests {
         }
     }
 
-    /// The vLLM servicer's running window flattens into the `max_num_seqs`
-    /// label the PD admission gate and the capacity tracker read; an engine
-    /// that reports none (the proto default) leaves no label, as before.
     #[test]
     fn server_info_to_labels_vllm_carries_the_running_window() {
         let info = ServerInfo::Vllm(Box::new(vllm_proto::GetServerInfoResponse {
@@ -674,9 +553,6 @@ mod tests {
         assert!(!unknown.to_labels().contains_key("max_num_seqs"));
     }
 
-    /// The `/workers` metadata path for TokenSpeed: curated `server_args` keys
-    /// become labels, everything else (unlisted keys, scheduler_info, runtime
-    /// state) stays out.
     #[test]
     fn server_info_to_labels_tokenspeed_picks_curated_keys_and_version() {
         let info = ServerInfo::TokenSpeed(Box::new(tokenspeed_proto::GetServerInfoResponse {
@@ -711,7 +587,6 @@ mod tests {
                         string_value("true"),
                     ),
                     ("mm_item_limits".to_string(), string_value("image=4")),
-                    // Not in TOKENSPEED_GRPC_KEYS — must not become a label.
                     ("host".to_string(), string_value("127.0.0.1")),
                 ]),
             }),
@@ -750,7 +625,6 @@ mod tests {
             labels.get("tokenizer").map(String::as_str),
             Some("Qwen/Qwen3-8B")
         );
-        // Integral numbers are formatted without a decimal point.
         assert_eq!(labels.get("tp_size").map(String::as_str), Some("2"));
         assert_eq!(
             labels.get("max_total_tokens").map(String::as_str),
@@ -762,8 +636,6 @@ mod tests {
             Some(r#"["replica-one","replica-two"]"#)
         );
         assert!(!labels.contains_key("host"));
-        // The pairing-protocol facts survive, under the engine's own names;
-        // the discovery step canonicalises the parallelism spellings.
         assert_eq!(
             labels.get("disaggregation_mode").map(String::as_str),
             Some("prefill")
@@ -804,21 +676,15 @@ mod tests {
             labels.get("rl.reports_weight_version").map(String::as_str),
             Some("true")
         );
-        // The engine's per-request media limits, for the media pipeline.
         assert_eq!(
             labels.get("mm_item_limits").map(String::as_str),
             Some("image=4")
         );
-        // scheduler_info and transient runtime state never become labels.
         assert!(!labels.contains_key("status"));
         assert!(!labels.contains_key("active_requests"));
         assert!(!labels.contains_key("uptime_seconds"));
     }
 
-    /// The TokenSpeed servicer's grammar-start facts ride with the server args
-    /// and become the `engine_reasoning_parser` and `constrained_decoding_start`
-    /// labels, as for SGLang; the engine's own `reasoning_parser` argument is
-    /// not the router's parser override and stays out.
     #[test]
     fn server_info_to_labels_tokenspeed_carries_where_the_engine_starts_a_grammar() {
         let info = ServerInfo::TokenSpeed(Box::new(tokenspeed_proto::GetServerInfoResponse {
@@ -850,8 +716,6 @@ mod tests {
         );
         assert!(!labels.contains_key("reasoning_parser"));
 
-        // A servicer that writes neither key: no label, the router keeps the
-        // grammar shape that fits either engine.
         let silent = ServerInfo::TokenSpeed(Box::new(tokenspeed_proto::GetServerInfoResponse {
             server_args: Some(prost_types::Struct {
                 fields: BTreeMap::from([(
@@ -905,7 +769,6 @@ mod tests {
                         "cache_partition_fields".to_string(),
                         string_value("cache_salt,extra_key"),
                     ),
-                    // Not in SGLANG_GRPC_KEYS — must not become a label.
                     ("api_key".to_string(), string_value("secret")),
                 ]),
             }),
@@ -931,7 +794,6 @@ mod tests {
             labels.get("multimodal_encoder_dtype").map(String::as_str),
             Some("bfloat16")
         );
-        // The pairing-protocol facts survive: transport, bootstrap port, KV layout.
         assert_eq!(
             labels
                 .get("disaggregation_transfer_backend")
@@ -953,12 +815,10 @@ mod tests {
             labels.get("attention_backend").map(String::as_str),
             Some("fa3")
         );
-        // The explicit protocol the servicer read from the engine's environment.
         assert_eq!(
             labels.get("pairing_protocol").map(String::as_str),
             Some("kv-v1")
         );
-        // The engine's per-request media limits, for the media pipeline.
         assert_eq!(
             labels.get("mm_item_limits").map(String::as_str),
             Some("image=1,video=1")
@@ -969,10 +829,6 @@ mod tests {
         );
     }
 
-    /// The servicer's grammar-start facts ride with the server args and become
-    /// the `engine_reasoning_parser` and `constrained_decoding_start` labels. The
-    /// engine's own `reasoning_parser` argument, which the server args carry
-    /// as well, is not the router's parser override and stays out.
     #[test]
     fn server_info_to_labels_sglang_carries_where_the_engine_starts_a_grammar() {
         let info = ServerInfo::Sglang(Box::new(sglang_proto::GetServerInfoResponse {
@@ -1004,8 +860,6 @@ mod tests {
             "the engine's parser argument is not the router's parser override"
         );
 
-        // A servicer that writes neither key (one from before the facts): no
-        // label, so the router keeps the grammar shape that fits either engine.
         let silent = ServerInfo::Sglang(Box::new(sglang_proto::GetServerInfoResponse {
             server_args: Some(prost_types::Struct {
                 fields: BTreeMap::from([("reasoning_parser".to_string(), string_value("qwen3"))]),
@@ -1018,10 +872,6 @@ mod tests {
         assert!(!silent.contains_key("reasoning_parser"));
     }
 
-    /// `GetModelInfoResponse` is flat for every backend, so it serializes via
-    /// `flat_labels`: empty strings and zero numbers are skipped, booleans are
-    /// kept (except a non-vLLM `supports_vision: false`, which is no verdict),
-    /// arrays are JSON-encoded.
     #[test]
     fn model_info_to_labels_tokenspeed_flat_serializes_skipping_empty_and_zero() {
         let info = ModelInfo::TokenSpeed(Box::new(tokenspeed_proto::GetModelInfoResponse {
@@ -1056,9 +906,7 @@ mod tests {
             labels.get("architectures").map(String::as_str),
             Some(r#"["Qwen3ForCausalLM"]"#)
         );
-        // A proto-default `false` is no vision verdict on this runtime...
         assert!(!labels.contains_key("supports_vision"));
-        // ...while other booleans flatten as before, `false` included.
         assert_eq!(
             labels.get("supports_multimodal").map(String::as_str),
             Some("false")
@@ -1067,8 +915,6 @@ mod tests {
         assert!(!labels.contains_key("pad_token_id"));
     }
 
-    /// A picked number that is zero is left out; a whole number is written with
-    /// no point and a fraction in full.
     #[test]
     fn a_picked_zero_is_left_out_and_a_fraction_is_kept_whole() {
         let number = |n: f64| prost_types::Value {

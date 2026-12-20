@@ -17,13 +17,8 @@ use super::{
 };
 use crate::worker_tls_reload::combine_client_identity_pem;
 
-/// A policy document's bytes from its opened source, where `stated` is the
-/// size the file's metadata states. A file over the controller's bound on
-/// a document ([`MAX_DOCUMENT_BYTES`]) is refused by that size, unread, in
-/// the controller's words. A file may grow behind its metadata, and a
-/// source that is no regular file states no size: the read takes one byte
-/// past the bound and no more. The Grand Central crate's read ([`Format::read`])
-/// then refuses a source that reaches past the bound, by its size.
+/// A file over [`MAX_DOCUMENT_BYTES`] is refused by its stated size, unread; a file may grow behind
+/// its metadata, so the read takes one byte past the bound for [`Format::read`] to refuse.
 fn bounded_document(stated: u64, source: impl Read) -> std::io::Result<Vec<u8>> {
     if stated > MAX_DOCUMENT_BYTES {
         return Err(std::io::Error::new(
@@ -38,12 +33,11 @@ fn bounded_document(stated: u64, source: impl Read) -> std::io::Result<Vec<u8>> 
     Ok(bytes)
 }
 
-/// Builder for RouterConfig that wraps the config itself
-/// This eliminates field duplication and stays in sync automatically
+/// Builds a [`RouterConfig`] by setting its fields in place; [`RouterConfigBuilder::build`] also
+/// reads the files it names.
 #[derive(Debug, Clone, Default)]
 pub struct RouterConfigBuilder {
     config: RouterConfig,
-    // Temporary fields for certificate paths (read during build)
     client_cert_path: Option<String>,
     client_key_path: Option<String>,
     ca_cert_paths: Vec<String>,
@@ -60,8 +54,6 @@ impl RouterConfigBuilder {
     pub fn new() -> Self {
         Self::default()
     }
-
-    // ==================== Routing Mode ====================
 
     pub fn regular_mode(mut self, worker_urls: Vec<String>) -> Self {
         self.config.mode = RoutingMode::Regular { worker_urls };
@@ -92,14 +84,12 @@ impl RouterConfigBuilder {
         self
     }
 
-    // ==================== Policy ====================
-
     pub fn policy(mut self, policy: PolicyConfig) -> Self {
         self.config.policy = policy;
         self
     }
 
-    /// Choose Grand Central for the whole process when `on`.
+    /// Routes with Grand Central instead of the classic policies when `on`.
     pub fn grand_central(mut self, on: bool) -> Self {
         self.config.grand_central = on;
         self
@@ -169,10 +159,8 @@ impl RouterConfigBuilder {
         self
     }
 
-    // ==================== Connection ====================
-
-    /// Explicit runtime for startup workers over ZMQ (`None` keeps
-    /// auto-detection for HTTP/gRPC; see `RouterConfig::startup_worker_runtime_type`).
+    /// Declares the startup workers' runtime, which a ZMQ connection cannot probe; other HTTP and
+    /// gRPC workers detect theirs.
     pub fn startup_worker_runtime_type(mut self, runtime: Option<RuntimeType>) -> Self {
         self.config.startup_worker_runtime_type = runtime;
         self
@@ -241,8 +229,7 @@ impl RouterConfigBuilder {
         self
     }
 
-    /// The admin listener's port; `None` keeps the control plane on the
-    /// data listener.
+    /// `None` keeps the control plane on the data listener.
     pub fn admin_port(mut self, admin_port: Option<u16>) -> Self {
         self.config.admin_port = admin_port;
         self
@@ -258,8 +245,6 @@ impl RouterConfigBuilder {
         self.config.runtime_worker_threads = threads;
         self
     }
-
-    // ==================== Request ====================
 
     pub fn max_payload_size(mut self, size: usize) -> Self {
         self.config.max_payload_size = size;
@@ -286,8 +271,7 @@ impl RouterConfigBuilder {
         self
     }
 
-    /// Most client connections the HTTP listener holds open at once; `0` is
-    /// no bound.
+    /// `0` is no bound.
     pub fn max_connections(mut self, max_connections: usize) -> Self {
         self.config.max_connections = max_connections;
         self
@@ -298,8 +282,7 @@ impl RouterConfigBuilder {
         self
     }
 
-    /// Most client connections the admin listener holds open at once; `0`
-    /// is no bound.
+    /// `0` is no bound.
     pub fn admin_max_connections(mut self, admin_max_connections: usize) -> Self {
         self.config.admin_max_connections = admin_max_connections;
         self
@@ -315,8 +298,7 @@ impl RouterConfigBuilder {
         self
     }
 
-    /// The bound on a request to a gRPC worker, from its dispatch to its last
-    /// message; `0` arms no deadline.
+    /// Bounds a request from its dispatch to its last message; `0` arms no deadline.
     pub fn grpc_request_timeout_secs(mut self, secs: u64) -> Self {
         self.config.grpc_request_timeout_secs = secs;
         self
@@ -504,29 +486,27 @@ impl RouterConfigBuilder {
         self
     }
 
-    /// Serve cached pixels over RDMA (legacy switch for the RDMA lane).
+    /// Serves cached pixels over RDMA, as `multimodal_tensor_transport` set to `rdma` also does.
     pub fn mm_pixel_rdma(mut self, enabled: bool) -> Self {
         self.config.mm_pixel_rdma = enabled;
         self
     }
 
-    /// What the router's own media pipeline does when libjpeg-turbo cannot be
-    /// loaded: `prefer` (the fallback decoder) or `require` (no start-up).
+    /// What the router's own media pipeline does when libjpeg-turbo cannot be loaded: `prefer` (the
+    /// fallback decoder) or `require` (no start-up).
     pub fn mm_turbojpeg(mut self, policy: Option<TurboJpegPolicy>) -> Self {
         self.config.mm_turbojpeg = policy;
         self
     }
 
-    /// Hosts the router's own media pipeline may fetch client-supplied media
-    /// URLs from, by name (every redirect hop included); `None` is any host
-    /// the address policy passes.
+    /// Matched by name on every redirect hop; `None` is any host the address policy passes.
     pub fn mm_allowed_media_domains(mut self, domains: Option<Vec<String>>) -> Self {
         self.config.mm_allowed_media_domains = domains;
         self
     }
 
-    /// Allow client-supplied media URLs on loopback, link-local or private
-    /// addresses (a deployment whose media origin is internal).
+    /// Allow client-supplied media URLs on loopback, link-local or private addresses (a deployment
+    /// whose media origin is internal).
     pub fn mm_allow_private_media_hosts(mut self, allowed: bool) -> Self {
         self.config.mm_allow_private_media_hosts = allowed;
         self
@@ -549,8 +529,6 @@ impl RouterConfigBuilder {
         self.config.log_mm_timing = enabled;
         self
     }
-
-    // ==================== Rate Limiting ====================
 
     pub fn max_concurrent_requests(mut self, max: i32) -> Self {
         self.config.max_concurrent_requests = max;
@@ -593,8 +571,6 @@ impl RouterConfigBuilder {
         self
     }
 
-    // ==================== Priority Scheduler ====================
-
     pub fn priority_scheduler_enabled(mut self, enabled: bool) -> Self {
         self.config.priority_scheduler_enabled = enabled;
         self
@@ -615,8 +591,6 @@ impl RouterConfigBuilder {
         self
     }
 
-    // ==================== Tenant Rate Limit ====================
-
     pub fn tenant_rate_limit_enabled(mut self, enabled: bool) -> Self {
         self.config.tenant_rate_limit_enabled = enabled;
         self
@@ -631,8 +605,6 @@ impl RouterConfigBuilder {
         self.config.tenant_token_metrics_enabled = enabled;
         self
     }
-
-    // ==================== Security & CORS ====================
 
     pub fn api_key<S: Into<String>>(mut self, key: S) -> Self {
         self.config.api_key = Some(key.into());
@@ -649,8 +621,6 @@ impl RouterConfigBuilder {
         self
     }
 
-    // ==================== Retry ====================
-
     pub fn retry_config(mut self, retry: RetryConfig) -> Self {
         self.config.retry = retry;
         self
@@ -660,8 +630,6 @@ impl RouterConfigBuilder {
         self.config.disable_retries = true;
         self
     }
-
-    // ==================== Circuit Breaker ====================
 
     pub fn circuit_breaker_config(mut self, circuit_breaker: CircuitBreakerConfig) -> Self {
         self.config.circuit_breaker = circuit_breaker;
@@ -673,22 +641,16 @@ impl RouterConfigBuilder {
         self
     }
 
-    // ==================== Health Check ====================
-
     pub fn health_check_config(mut self, health_check: HealthCheckConfig) -> Self {
         self.config.health_check = health_check;
         self
     }
 
-    // ==================== Discovery ====================
-
-    /// Kubernetes discovery with default settings
+    /// Kubernetes discovery with default settings.
     pub fn enable_discovery(mut self) -> Self {
         self.config.discovery = Some(KubernetesDiscoveryConfig::default().into());
         self
     }
-
-    // ==================== Metrics ====================
 
     pub fn metrics_config(mut self, metrics: MetricsConfig) -> Self {
         self.config.metrics = Some(metrics);
@@ -703,8 +665,6 @@ impl RouterConfigBuilder {
         self
     }
 
-    // ===================== Otel Trace ====================
-
     pub fn enable_trace<S: Into<String>>(mut self, endpoint: S) -> Self {
         self.config.trace_config = Some(TraceConfig {
             enable_trace: true,
@@ -712,8 +672,6 @@ impl RouterConfigBuilder {
         });
         self
     }
-
-    // ==================== Logging ====================
 
     pub fn log_dir<S: Into<String>>(mut self, dir: S) -> Self {
         self.config.log_dir = Some(dir.into());
@@ -731,8 +689,7 @@ impl RouterConfigBuilder {
         self
     }
 
-    /// Send the debug response headers: the routed worker and the parser (off
-    /// by default).
+    /// Send the debug response headers: the routed worker and the parser (off by default).
     pub fn debug_headers(mut self, enabled: bool) -> Self {
         self.config.debug_headers = enabled;
         self
@@ -758,8 +715,6 @@ impl RouterConfigBuilder {
         self
     }
 
-    // ==================== IGW Mode ====================
-
     pub fn enable_igw(mut self) -> Self {
         self.config.enable_igw = true;
         self
@@ -769,8 +724,6 @@ impl RouterConfigBuilder {
         self.config.upstream_http2 = enable;
         self
     }
-
-    // ==================== WASM ====================
 
     pub fn enable_wasm(mut self, enable: bool) -> Self {
         self.config.enable_wasm = enable;
@@ -787,7 +740,7 @@ impl RouterConfigBuilder {
         self
     }
 
-    /// Overrides model_path tokenizer
+    /// The tokenizer to load in place of the one at `model_path`.
     pub fn tokenizer_path<S: Into<String>>(mut self, path: S) -> Self {
         self.config.tokenizer_path = Some(path.into());
         self
@@ -803,7 +756,7 @@ impl RouterConfigBuilder {
         self
     }
 
-    /// Alias → canonical model ID map applied to locally created workers.
+    /// Alias → canonical model ID map applied to the workers of startup URLs and of discovery.
     pub fn model_aliases(mut self, aliases: HashMap<String, String>) -> Self {
         self.config.model_aliases = aliases;
         self
@@ -813,8 +766,6 @@ impl RouterConfigBuilder {
         self.config.disable_tokenizer_autoload = disable;
         self
     }
-
-    // ==================== History Backend ====================
 
     pub fn history_backend(mut self, backend: HistoryBackend) -> Self {
         self.config.history_backend = backend;
@@ -827,8 +778,6 @@ impl RouterConfigBuilder {
         self
     }
 
-    // ==================== Parsers ====================
-
     pub fn reasoning_parser<S: Into<String>>(mut self, parser: S) -> Self {
         self.config.reasoning_parser = Some(parser.into());
         self
@@ -839,17 +788,12 @@ impl RouterConfigBuilder {
         self
     }
 
-    // ==================== Tokenizer Cache ====================
-
     pub fn tokenizer_cache(mut self, cache: TokenizerCacheConfig) -> Self {
         self.config.tokenizer_cache = cache;
         self
     }
 
-    // ==================== Boolean Setters ====================
-    // Accept bool parameters to conditionally set flags without if statements
-
-    /// Deprecated global DP-awareness switch, kept for existing callers.
+    /// The deprecated global DP-awareness switch, which only makes start-up warn.
     pub fn dp_aware(mut self, enable: bool) -> Self {
         self.config.dp_aware = enable;
         self
@@ -888,13 +832,13 @@ impl RouterConfigBuilder {
         self
     }
 
-    /// Inverse of disable_retries field
+    /// Turns retries on or off: `disable_retries` becomes `!enable`.
     pub fn retries(mut self, enable: bool) -> Self {
         self.config.disable_retries = !enable;
         self
     }
 
-    /// Inverse of disable_circuit_breaker field
+    /// Turns the circuit breaker on or off: `disable_circuit_breaker` becomes `!enable`.
     pub fn circuit_breaker(mut self, enable: bool) -> Self {
         self.config.disable_circuit_breaker = !enable;
         self
@@ -914,9 +858,6 @@ impl RouterConfigBuilder {
         self.config.dp_minimum_tokens_scheduler = enable;
         self
     }
-
-    // ==================== Option Setters ====================
-    // Accept Option<T> and only set if Some
 
     pub fn maybe_api_key(mut self, key: Option<impl Into<String>>) -> Self {
         if let Some(k) = key {
@@ -1028,9 +969,7 @@ impl RouterConfigBuilder {
         self
     }
 
-    // ==================== mTLS ====================
-
-    /// Files read during build()
+    /// Paths of the client certificate and key the gateway presents to workers, read by `build()`.
     pub fn maybe_client_cert_and_key(
         mut self,
         cert_path: Option<impl Into<String>>,
@@ -1132,7 +1071,7 @@ impl RouterConfigBuilder {
         self
     }
 
-    /// Config file loaded during build()
+    /// Path of the MCP configuration file, if any, loaded by `build()`.
     pub fn maybe_mcp_config_path(mut self, path: Option<impl Into<String>>) -> Self {
         self.mcp_config_path = path.map(|p| p.into());
         self
@@ -1144,8 +1083,6 @@ impl RouterConfigBuilder {
         self
     }
 
-    // ==================== Build ====================
-
     pub fn build(self) -> ConfigResult<RouterConfig> {
         self.build_with_validation(true)
     }
@@ -1154,10 +1091,7 @@ impl RouterConfigBuilder {
         self.into()
     }
 
-    /// The configuration of a builder that holds the routing part alone,
-    /// checked by the validator's routing rules alone. No file is read: no
-    /// certificate, no key, no MCP configuration and no policy document.
-    /// What `--print-policy-spec` converts.
+    /// No file is read: no certificate, no key, no MCP configuration and no policy document.
     pub fn build_routing(self) -> ConfigResult<RouterConfig> {
         let config: RouterConfig = self.into();
         ConfigValidator::validate_routing(&config)?;
@@ -1165,13 +1099,10 @@ impl RouterConfigBuilder {
     }
 
     pub fn build_with_validation(mut self, validate: bool) -> ConfigResult<RouterConfig> {
-        // Read mTLS certificates from paths if provided
         self = self.read_mtls_certificates()?;
 
-        // Read Server TLS certificates from paths if provided
         self = self.read_server_certificates()?;
 
-        // Read MCP config from path if provided
         self = self.read_mcp_config()?;
         self = self.read_policy_spec()?;
 
@@ -1182,7 +1113,6 @@ impl RouterConfigBuilder {
         Ok(config)
     }
 
-    /// Internal method to read mTLS certificates from paths
     fn read_mtls_certificates(mut self) -> ConfigResult<Self> {
         let pair = cert_and_key(
             self.client_cert_path.as_deref(),
@@ -1199,8 +1129,7 @@ impl RouterConfigBuilder {
             let cert = read_file(cert_path, "client certificate")?;
             let key = read_file(key_path, "client key")?;
 
-            // Combine cert and key into single PEM for reqwest::Identity
-            // (when using rustls, certificate must come first, then key).
+            // With rustls the certificate must come first, then the key.
             self.config.client_identity = Some(combine_client_identity_pem(cert, &key));
             tls_sources.client_cert_path = Some(cert_path.to_string());
             tls_sources.client_key_path = Some(key_path.to_string());
@@ -1257,7 +1186,6 @@ impl RouterConfigBuilder {
         Ok(self)
     }
 
-    /// Internal method to read Server TLS certificates and inbound client CA bundles from paths
     fn read_server_certificates(mut self) -> ConfigResult<Self> {
         let pair = cert_and_key(
             self.server_cert_path.as_deref(),
@@ -1349,7 +1277,6 @@ impl RouterConfigBuilder {
         Ok(self)
     }
 
-    /// Internal method to read MCP config from path
     fn read_mcp_config(mut self) -> ConfigResult<Self> {
         if let Some(mcp_config_path) = &self.mcp_config_path {
             let contents = std::fs::read_to_string(mcp_config_path).map_err(|e| {
@@ -1367,11 +1294,6 @@ impl RouterConfigBuilder {
         Ok(self)
     }
 
-    /// Reads the supplied policy document by the Grand Central crate's own read
-    /// ([`Format::read`]), the one an apply passes too, in the form the
-    /// file's name states ([`Format::of`]). A refusal names the file and
-    /// stands in that read's words: the field by its path, or the line and
-    /// column where the file itself does not read.
     fn read_policy_spec(mut self) -> ConfigResult<Self> {
         if let Some(path) = &self.config.policy_spec_path {
             let refused = |reason: String| ConfigError::ValidationFailed {
@@ -1445,7 +1367,6 @@ impl From<RouterConfigBuilder> for RouterConfig {
 }
 
 impl RouterConfig {
-    /// Create a builder for RouterConfig
     pub fn builder() -> RouterConfigBuilder {
         RouterConfigBuilder::new()
     }
