@@ -288,6 +288,7 @@ impl LoadTracker {
             None => (0.0, 0.0, None),
         };
         let waiting = usize::try_from(num_waiting_reqs).unwrap_or(0);
+        // The youngest: the engine admits FCFS, so the older pending ones are in prefill.
         let queued: f64 = inner
             .pending
             .iter()

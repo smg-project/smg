@@ -416,6 +416,7 @@ fn a_deciders_read_of_the_term_takes_the_turn_of_its_own_file_alone() {
     });
 }
 
+/// A shorter wait could miss a read that answers before the turn it must wait for is dropped.
 const WATCHED: Duration = Duration::from_millis(50);
 
 #[test]

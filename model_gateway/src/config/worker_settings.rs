@@ -1,5 +1,3 @@
-//! The settings the worker modules take, filled from the gateway's configuration.
-
 use std::time::Duration;
 
 use smg_worker::{
@@ -28,6 +26,8 @@ impl RouterConfig {
         })
     }
 
+    /// The worker liveness budgets of this configuration: the stall, wedge and stale thresholds and
+    /// the warm-up settings.
     pub fn worker_liveness_budgets(&self) -> Budgets {
         Budgets {
             stall: Duration::from_secs(self.worker_stall_secs),
@@ -41,6 +41,8 @@ impl RouterConfig {
         }
     }
 
+    /// What every worker-directed HTTP client takes from this configuration: the TLS material, the
+    /// HTTP/2 tuning switch and the two timeouts a worker's own pool settings may replace.
     pub fn worker_http_client_settings(&self) -> WorkerHttpClientSettings {
         WorkerHttpClientSettings {
             client_identity: self.client_identity.clone(),
@@ -60,6 +62,7 @@ impl RouterConfig {
         }
     }
 
+    /// The settings the worker's detection and creation steps read.
     pub fn registration_settings(&self) -> RegistrationSettings {
         let breaker = self.effective_circuit_breaker_config();
         RegistrationSettings {

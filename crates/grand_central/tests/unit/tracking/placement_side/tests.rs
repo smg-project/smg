@@ -388,6 +388,7 @@ fn each_side_of_a_pair_says_its_dispatch_and_its_end_at_its_drop() {
     assert_eq!(host.words(), issued);
     prefill.sent();
     decode.sent();
+    // A second word of a side says nothing.
     prefill.sent();
     assert_eq!(host.words(), [("sent", P), ("sent", D)]);
     drop(prefill);
@@ -827,6 +828,7 @@ fn a_pairs_words_stand_where_no_stage_takes_an_end() {
     assert!(told(&prefill) && told(&decode), "the cases above share it");
 }
 
+/// Its side, worker and span are not the side's own: the side writes all three over.
 fn read(status: u16, class: TransportClass) -> Outcome {
     Outcome {
         side: Side::Encode,
@@ -1521,6 +1523,7 @@ fn the_cached_tokens_a_sides_readers_state_ride_its_outcome() {
     end.reported(wrote);
     drop((side, end));
     let heard = one_end(&host);
+    // Cached tokens add with saturation and are not clamped to the input tokens.
     assert_eq!((heard.tokens_in, heard.tokens_cached), (0, 13));
 
     let mut side = host.single();

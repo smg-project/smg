@@ -21,18 +21,9 @@ pub struct PrefillStats {
     pub num_cache_creation_tokens: u32,
 }
 
-/// The scheduler stats piggybacked on every output batch, as far as this
-/// client reads them: the per-rank load signal. Mirrors the load fields of
-/// Python `SchedulerStats`.
-///
-/// `num_running_reqs` / `num_waiting_reqs` are SMG's per-rank DP load signal —
-/// fresher than any polled `GetLoads`, and the reason the connector consumes
-/// these instead of the reference's client-side load balancer. The engine's
-/// map carries more: the connector's KV-transfer samples ride boxed beside
-/// these (`RequestBatchOutputs::kv_transfer`); nothing on the receiving side
-/// reads the rest (prefix-cache and connector-cache hit counts, eviction
-/// samples, speculative-decoding, graph and performance stats), so the decoder
-/// skips it and the load rides the batch unboxed.
+/// The load fields of Python `SchedulerStats`, SMG's per-rank DP load signal. Nothing reads the
+/// engine's other stats, so the decoder skips them and the load rides the batch unboxed; the KV
+/// connector's samples ride boxed beside it (`RequestBatchOutputs::kv_transfer`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct SchedulerStats {
     pub num_running_reqs: u64,

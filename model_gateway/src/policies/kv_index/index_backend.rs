@@ -15,6 +15,8 @@ const CHAIN_INDEX_MAX_WORKERS: usize = 1024;
 /// With one shard the sharded type is the plain chain index, with the same ids.
 const CHAIN_INDEX_SHARDS: usize = 1;
 
+/// The gateway's KV index: one per model, written by the workers' event subscriptions and read by
+/// the cache-aware policy.
 pub enum KvIndex {
     Chain(ChainBackend),
     #[cfg(test)]
@@ -134,6 +136,7 @@ impl WorkerBlocks {
         self.len() == 0
     }
 
+    /// The engine's hashes of the blocks the worker holds, in no order.
     pub fn hashes(&self) -> Vec<SequenceHash> {
         if let Some(map) = &self.chain {
             return map.iter().map(|(seq_hash, _)| seq_hash).collect();
@@ -270,6 +273,7 @@ impl KvIndex {
         caps
     }
 
+    /// Score every worker by how many leading blocks of the request it holds.
     #[inline]
     pub fn find_matches(&self, content_hashes: &[ContentHash], early_exit: bool) -> OverlapScores {
         match self {

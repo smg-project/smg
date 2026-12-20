@@ -60,8 +60,9 @@ impl Loaded<'_, '_> {
         makes.then(|| self.make_band(request, first))
     }
 
-    /// The caller must have a first attempt without a ticket; pass `None` if an earlier call made
-    /// the band, so this call counts no cut.
+    /// Make `made` with `first = false`, or the cut counts twice. The caller must have a first
+    /// attempt without a ticket; pass `None` if an earlier call made the band, so this call counts
+    /// no cut.
     #[cfg(feature = "follower")]
     pub(super) fn count_cut(self, made: Option<&MadeBand<'_>>) {
         if made.is_some_and(|made| made.cut) {

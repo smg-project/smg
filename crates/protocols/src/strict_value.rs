@@ -59,7 +59,8 @@ pub(crate) fn strict_fields<'de, A: MapAccess<'de>>(
     Ok(fields)
 }
 
-/// More keys than any object read by [`strict_fields`] has by its shape.
+/// More keys than any object read by [`strict_fields`] has by its shape; past it a hashed set
+/// finds a repeat, so a client's object of many keys cannot make the check quadratic.
 const WALKED_KEYS: usize = 16;
 
 pub(crate) struct StrictValue;

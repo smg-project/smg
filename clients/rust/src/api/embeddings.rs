@@ -2,6 +2,7 @@ use openai_protocol::embedding::{EmbeddingRequest, EmbeddingResponse};
 
 use crate::{transport::Transport, SmgError};
 
+/// Embeddings API (`/v1/embeddings`).
 pub struct Embeddings {
     transport: Transport,
 }
@@ -11,6 +12,7 @@ impl Embeddings {
         Self { transport }
     }
 
+    /// Create embeddings for the given input.
     pub async fn create(&self, request: &EmbeddingRequest) -> Result<EmbeddingResponse, SmgError> {
         let resp = self.transport.post("/v1/embeddings", request).await?;
         let body = resp.text().await.map_err(SmgError::Connection)?;

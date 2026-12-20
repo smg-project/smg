@@ -775,7 +775,6 @@ fn keys_on<const N: usize>(objects: &Objects<Members>, names: [&str; N]) -> [usi
 
 #[test]
 fn a_frame_is_decided_over_rows_that_state_demand_facts_as_over_rows_that_state_none() {
-    // Each worker states a window of sixteen tokens while every frame's prompt is 4,096 tokens.
     let now = Instant::now();
     let fleet = |plan: AppliedSpec, stated: DemandFacts<()>| {
         let store = Arc::new(MemoryStore::new());

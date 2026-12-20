@@ -15,6 +15,7 @@ use tokio::{
     task::JoinSet,
 };
 
+/// What the worker answers, and the words it was asked.
 #[derive(Debug)]
 pub struct Told {
     pub model: &'static str,
@@ -25,6 +26,7 @@ pub struct Told {
 }
 
 impl Told {
+    /// A worker of `model` that can serve, with `running` requests running and `waiting` waiting.
     pub fn of(model: &'static str, running: u32, waiting: u32) -> Arc<Self> {
         Arc::new(Self {
             model,
@@ -34,11 +36,14 @@ impl Told {
         })
     }
 
+    /// How often the worker was asked `word`.
     pub fn asked(&self, word: &str) -> usize {
         let asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
         asked.iter().filter(|line| line.as_str() == word).count()
     }
 
+    /// How many lines the worker was asked that are no word of the protocol: a call of another
+    /// protocol would be one.
     pub fn asked_no_word(&self) -> usize {
         let asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
         let words = ["health", "model", "load"];
@@ -60,6 +65,8 @@ impl Told {
     }
 }
 
+/// Serves `told` on a loopback port of the system's choice, one caller at a time, until the
+/// returned task drops.
 pub async fn serve(told: Arc<Told>) -> io::Result<(SocketAddr, JoinSet<()>)> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let address = listener.local_addr()?;

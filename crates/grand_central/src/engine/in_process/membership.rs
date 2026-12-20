@@ -34,11 +34,15 @@ use crate::{
     tracking::lease::Membership,
 };
 
-/// All three methods run on the engine's task, so a blocking call delays upkeep and load snapshots;
-/// under `telling` they must not call forget, joined or apply.
+/// The engine's task calls all three, so a blocking call delays upkeep and load snapshots.
+/// [`InProcess::apply`] calls the last two on its caller's thread under `telling`: neither may call
+/// [`InProcess::forget`], [`InProcess::joined`] or [`InProcess::apply`]. A host that wraps each
+/// worker anew must hand on [`Worker::runtime_state`], else a whole read takes it for a new worker.
 pub trait Members: Send + Sync {
+    /// A subscription to the registry's events from this call on.
     fn events(&self) -> Receiver<WorkerEvent>;
 
+    /// Every worker in the registry, whatever its status, with the registry's own id of it.
     fn standing(&self) -> Vec<(ObjectId, Arc<dyn Worker>)>;
 
     /// Asked on the engine's task after the registry's write, so the object may have been replaced

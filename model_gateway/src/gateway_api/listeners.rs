@@ -62,6 +62,7 @@ use crate::server::{
     install_crypto_provider,
 };
 
+/// Errors returned when validating certificates/hostnames or reconciling listeners.
 #[derive(Debug, Error)]
 pub enum ListenerError {
     #[error("certificate PEM contains no certificates")]
@@ -100,6 +101,7 @@ fn format_listener_errors(errors: &[ListenerError]) -> String {
         .join("; ")
 }
 
+/// PEM-encoded TLS certificate chain and private key pair.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PemKeyPair {
     pub cert_pem: Vec<u8>,
@@ -115,6 +117,8 @@ impl fmt::Debug for PemKeyPair {
     }
 }
 
+/// Desired SNI certificate table (and optional frontend client-certificate validation) for an HTTPS
+/// listener.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SniTableConfig {
     pub certificates: BTreeMap<String, PemKeyPair>,
@@ -122,6 +126,8 @@ pub struct SniTableConfig {
     pub client_validation: Option<CompiledClientValidation>,
 }
 
+/// Verified peer client-certificate identity extracted once per mTLS connection and injected into
+/// request extensions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClientCertIdentity {
     pub subject: String,
@@ -131,6 +137,7 @@ pub struct ClientCertIdentity {
 }
 
 impl ClientCertIdentity {
+    /// Parses a verified leaf certificate's DER bytes into a [`ClientCertIdentity`].
     pub fn from_der(der: &[u8]) -> Result<Self, ListenerError> {
         let (rem, cert) = X509Certificate::from_der(der)
             .map_err(|err| ListenerError::InvalidCertificatePem(err.to_string()))?;
@@ -168,6 +175,7 @@ impl ClientCertIdentity {
         })
     }
 
+    /// Returns the first SPIFFE URI SAN (`spiffe://...`), if present.
     pub fn spiffe_uri(&self) -> Option<&str> {
         self.uri_sans
             .iter()
@@ -175,6 +183,7 @@ impl ClientCertIdentity {
             .find(|uri| uri.starts_with("spiffe://"))
     }
 
+    /// Returns the lowercase hexadecimal form of `sha256`.
     pub fn sha256_hex(&self) -> String {
         let mut out = String::with_capacity(64);
         for byte in self.sha256 {
@@ -277,8 +286,8 @@ impl StaleCloseHandle {
     }
 }
 
-/// Arms [`StaleCloseHandle`] only on drop, after hyper has queued the final `END_STREAM` frame, and
-/// waits for a post-arm transport flush.
+/// Arms [`StaleCloseHandle`] only on drop, after hyper has queued the final `END_STREAM` frame; the
+/// close then waits for a post-arm transport flush or [`STALE_H2_FORCE_CLOSE_DEADLINE`].
 struct ArmCloseOnDropBody {
     inner: Body,
     close: Arc<StaleCloseHandle>,
@@ -702,6 +711,8 @@ impl SniTable {
     }
 }
 
+/// Lock-free `ArcSwap`-backed [`ResolvesServerCert`] with Gateway API SNI precedence (`exact >
+/// longest *.wildcard > optional default`) and fail-closed live certificate rotation.
 #[derive(Debug)]
 pub struct DynamicSniResolver {
     table: ArcSwap<SniTable>,
@@ -734,6 +745,8 @@ impl DynamicSniResolver {
         self.table.load().resolve(sni)
     }
 
+    /// Builds a rustls [`ServerConfig`] backed by this dynamic SNI resolver and optional frontend
+    /// client-certificate validation (`AllowValidOnly`).
     pub fn build_server_config(
         self: &Arc<Self>,
         alpn_protocols: Vec<Vec<u8>>,
@@ -775,18 +788,23 @@ impl ResolvesServerCert for DynamicSniResolver {
     }
 }
 
+/// Logical listener port injected into request extensions on every socket of [`ListenerManager`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ListenerPort(pub u16);
 
+/// Transport security (`true` for HTTPS/TLS, `false` for plaintext HTTP) injected into request
+/// extensions on every socket of [`ListenerManager`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ListenerSocketTls(pub bool);
 
+/// Protocol served by a dynamic Gateway API listener.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ListenerProtocol {
     Http,
     Https(SniTableConfig),
 }
 
+/// Desired listener binding reconciled by [`ListenerManager`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListenerBinding {
     /// Port to bind (`0` requests an ephemeral OS-assigned port).
@@ -794,6 +812,7 @@ pub struct ListenerBinding {
     pub protocol: ListenerProtocol,
 }
 
+/// Shared runtime configuration applied to every managed listener.
 #[derive(Clone, Debug)]
 pub struct ListenerSetConfig {
     pub bind_ip: IpAddr,
@@ -906,7 +925,7 @@ struct ActiveListener {
         )
     )]
     bind_generation: u64,
-    /// Once graceful shutdown has been signaled, dropping this must NOT call immediate
+    /// Once graceful shutdown has been signaled, dropping the listener must NOT call immediate
     /// `Handle::shutdown()` and abort in-flight work.
     draining: bool,
 }
@@ -976,6 +995,7 @@ struct PendingDrain {
     done_rx: watch::Receiver<bool>,
 }
 
+/// Manages a dynamic set of HTTP and SNI-aware HTTPS listeners backed by a shared Axum [`Router`].
 pub struct ListenerManager {
     router: Router,
     config: ListenerSetConfig,
@@ -991,6 +1011,7 @@ pub struct ListenerManager {
 }
 
 impl ListenerManager {
+    /// Creates a new manager serving `router` on every dynamically reconciled port.
     pub fn new(router: Router, config: ListenerSetConfig) -> Self {
         Self {
             router,
@@ -1003,6 +1024,8 @@ impl ListenerManager {
         }
     }
 
+    /// Binds, rebinds and drains listeners until the running set matches `desired`; an error when a
+    /// binding is invalid or its port cannot be bound.
     pub async fn reconcile(&self, desired: Vec<ListenerBinding>) -> Result<(), ListenerError> {
         let ReconcilePlan {
             prepared,
@@ -1255,6 +1278,7 @@ impl ListenerManager {
         Ok(())
     }
 
+    /// Returns the actual bound socket address for `port`, if currently active.
     pub async fn active_addr(&self, port: u16) -> Option<SocketAddr> {
         self.active.lock().await.get(&port).map(|l| l.local_addr)
     }
@@ -1268,6 +1292,7 @@ impl ListenerManager {
             .map(|l| l.bind_generation)
     }
 
+    /// Gracefully drains and stops all managed listeners concurrently.
     pub async fn shutdown_all(&self) {
         let timeout = Some(self.config.graceful_shutdown_timeout);
         // Signal active listeners before awaiting `lifecycle` so untouched ports stop accepting

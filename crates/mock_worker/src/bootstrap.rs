@@ -180,7 +180,7 @@ async fn handle_encode_bootstrap_conn(
 }
 
 /// To support synthetic test ports, allow prefill on connect, header write or ack read errors, or
-/// an ack other than `W`. After `W`, require `K`.
+/// an ack other than `W`. After `W`, require `K`. A timeout is an error.
 pub(crate) async fn await_encode_room(host: &str, port: u16, room: i64) -> Result<(), String> {
     tokio::time::timeout(ENCODE_RENDEZVOUS_TIMEOUT, async {
         let Ok(mut conn) = TcpStream::connect((host, port)).await else {

@@ -14,9 +14,13 @@ use super::{
 use crate::settings::RegistrationSettings;
 
 pub const WORKER_REGISTRATION_WORKFLOW: &str = "worker_registration";
+/// The id of the step that settles how a worker is spoken to: HTTP (and which version) or gRPC.
 pub const DETECT_CONNECTION_MODE_STEP: &str = "detect_connection_mode";
+/// The id of the step that tells which runtime a worker runs.
 pub const DETECT_RUNTIME_STEP: &str = "detect_backend";
+/// The id of the step that reads what a worker's engine reports about itself.
 pub const DISCOVER_METADATA_STEP: &str = "discover_metadata";
+/// The id of the step that reads a worker's data-parallel (DP) shape.
 pub const DISCOVER_DP_STEP: &str = "discover_dp_info";
 
 /// The engine refuses a definition whose gate names a step nobody added.
@@ -44,8 +48,8 @@ pub fn startup_attempts(settings: &RegistrationSettings) -> u32 {
     ((effective_timeout / interval_secs).ceil() as u32).max(MIN_ATTEMPTS)
 }
 
-/// The engine writes each step's whole data copy back, so a host hangs each data-writing step in
-/// this chain, never beside one of these steps.
+/// The engine writes each step's whole data copy back unless the step skipped, so a host hangs each
+/// data-writing step in this chain; one beside it may touch only workers these steps skip.
 pub fn worker_registration_workflow<H: WorkflowHost>(
     settings: &RegistrationSettings,
     gates: RegistrationGates,

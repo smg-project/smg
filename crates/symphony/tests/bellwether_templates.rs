@@ -62,7 +62,7 @@ fn python_word(patterns: &Path) -> Class {
 }
 
 /// `<|call|>` closes a call and is a stop token, so the stream's stop closes it; the stop tokens
-/// are `<|return|>`, `<|endoftext|>` and `<|call|>`.
+/// are those of `openai/gpt-oss-20b`'s `generation_config.json`.
 fn gpt_oss(word: &Class) -> Format {
     let shape = shape::intern(CallShape {
         header: Pattern(
@@ -116,8 +116,9 @@ fn gpt_oss(word: &Class) -> Format {
         .stop_tokens(["<|return|>", "<|endoftext|>", "<|call|>"])
 }
 
-/// `<turn|>` and `<eos>` are stop tokens with no row; a stream that does not stop on
-/// `<|tool_response>` carries it, so a row back into the content drops the marker.
+/// The stop tokens are those of `google/gemma-4-31B-it`; `<turn|>` and `<eos>` are no terminals
+/// here, and a stream that does not stop on `<|tool_response>` carries it, so a row back into the
+/// content drops the marker.
 fn gemma4() -> Format {
     Format::new("gemma 4 template")
         .terminal("think_open", "<|channel>thought\n")

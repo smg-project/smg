@@ -45,6 +45,7 @@ impl WasiView for StorageHookWasiState {
 
 type StoreLimits = wasmtime::StoreLimits;
 
+/// A [`StorageHook`] backed by a WASM component.
 pub struct WasmStorageHook {
     engine: Engine,
     /// `Err` holds why the component does not link; every call fails with it.

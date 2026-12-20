@@ -12,6 +12,8 @@ use serde_json::Value;
 use super::super::{Bound, Grammar, Tag};
 use crate::format::Whitespace;
 
+/// The added tokens of a worker's vocabulary, by text, with its end-of-sequence token: the tokens
+/// the llguidance backend reads as special.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AddedTokens {
     ids: HashMap<String, u32>,
@@ -20,6 +22,8 @@ pub struct AddedTokens {
 }
 
 impl AddedTokens {
+    /// The tokens from (text, id) pairs and the end-of-sequence id; an empty text is dropped, a
+    /// repeated text keeps its first id.
     pub fn new(tokens: impl IntoIterator<Item = (String, u32)>, eos: Option<u32>) -> Self {
         let mut ids: HashMap<String, u32> = HashMap::new();
         for (text, id) in tokens {
@@ -36,14 +40,17 @@ impl AddedTokens {
         }
     }
 
+    /// The token's id, when the vocabulary has `text` as one token.
     pub fn id(&self, text: &str) -> Option<u32> {
         self.ids.get(text).copied()
     }
 
+    /// How many tokens the vocabulary adds.
     pub fn len(&self) -> usize {
         self.ids.len()
     }
 
+    /// Whether the vocabulary adds no token.
     pub fn is_empty(&self) -> bool {
         self.ids.is_empty()
     }
@@ -223,6 +230,8 @@ pub struct Lark {
 }
 
 impl Grammar {
+    /// The grammar as one Lark text for the llguidance backend, spelled for the vocabulary's added
+    /// `tokens`; the error names what the Lark cannot carry.
     pub fn to_lark(&self, tokens: &AddedTokens) -> Result<Lark, Inexpressible> {
         let mut lowering = Lowering::new(tokens);
         let (start, _) = lowering.lower(self, None, &[])?;
@@ -552,8 +561,8 @@ impl Piece {
 struct Classes {
     free: Vec<u32>,
     prefix: BTreeMap<String, Vec<String>>,
-    /// The text before the token may not end with one of the leading bytes, or, in the state after
-    /// the preceding token (`None` when none), may not be one.
+    /// Per token, the leading bytes of the words it ends: the text before the token may not end
+    /// with one, or, in the state after the word's token before them (`None` when none), be one.
     suffix: Suffixes,
 }
 
@@ -976,8 +985,8 @@ impl<'a> Lowering<'a> {
                 _ => None,
             };
             if let Some(mut excludes) = text {
-                // The lexer ends a text at one following word, so the text holds an optional word
-                // it may not hold, and what follows the word follows the text.
+                // An optional word the text may not hold follows it: the lexer ends a text at that
+                // word, so the text holds it here, and what follows the word follows the text.
                 if let Some(words) = nodes.get(i + 1).and_then(|next| left_out(next.as_ref())) {
                     let held = |excluded: &String, word: &Part| match word {
                         Part::Bytes(text) | Part::Token(text) => excluded == text,

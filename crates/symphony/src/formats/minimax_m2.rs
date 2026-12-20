@@ -5,6 +5,7 @@ use crate::{
     tagged::attributed,
 };
 
+/// The MiniMax M2 table.
 pub fn minimax_m2() -> Format {
     Format::new("minimax_m2")
         .terminal("think_open", "<think>")

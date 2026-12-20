@@ -137,8 +137,6 @@ impl Order {
         self.leave_first_unsized(ticket);
     }
 
-    /// The record is checked in a debug build alone: a use of the removed key in every build
-    /// changed how the compiler lays the turn's loop.
     #[inline(always)]
     pub(super) fn leave_first_unsized(&mut self, ticket: Option<&Ticket>) {
         debug_assert!(
@@ -152,8 +150,6 @@ impl Order {
         );
     }
 
-    /// The key is read ahead of the removal: reading the key the removal returns made every removal
-    /// of the order of arrival write its key out.
     #[cold]
     #[inline(never)]
     fn leave_first_aside(&mut self, ticket: Option<&Ticket>) {

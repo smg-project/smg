@@ -38,6 +38,8 @@ pub struct FormatSetAside {
     pub grammar: bool,
 }
 
+/// The tool constraint on the output (its kind and its text), if any, and which of the chat body's
+/// own format fields it sets aside.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OutputConstraint {
     pub tool: Option<(String, String)>,
@@ -45,6 +47,7 @@ pub struct OutputConstraint {
 }
 
 impl OutputConstraint {
+    /// A tool constraint that answers none of the body's own format fields.
     pub fn tool(tool: Option<(String, String)>) -> Self {
         Self {
             tool,
@@ -53,12 +56,15 @@ impl OutputConstraint {
     }
 }
 
+/// A chat body's own format constraints: its `response_format` constraint, its `ebnf` and its
+/// `regex`, each `None` when set aside.
 pub struct BodyFormat<'a> {
     pub format: Option<(ConstraintKind, String)>,
     pub ebnf: Option<&'a str>,
     pub regex: Option<&'a str>,
 }
 
+/// The body's own format constraints less what `set_aside` names.
 pub fn body_format(
     request: &ChatCompletionRequest,
     set_aside: FormatSetAside,
@@ -74,6 +80,8 @@ pub fn body_format(
     })
 }
 
+/// The stop sequences as the engines take them: one string or several, none when the request has no
+/// `stop`.
 pub fn stop_strings(stop: Option<&StringOrArray>) -> Vec<String> {
     stop.map_or_else(Vec::new, StringOrArray::to_vec)
 }
@@ -87,10 +95,14 @@ pub fn logit_bias_by_token_id(bias: Option<&HashMap<String, f32>>) -> HashMap<i3
     })
 }
 
+/// A request's `logit_bias` for a proto keyed by the token id's text: the map as sent, empty when
+/// the request has none.
 pub fn logit_bias_by_token_text(bias: Option<&HashMap<String, f32>>) -> HashMap<String, f32> {
     bias.map_or_else(HashMap::new, HashMap::clone)
 }
 
+/// The kind of structured constraint a request names: a JSON schema, a regex, an EBNF grammar or a
+/// structural tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConstraintKind {
     JsonSchema,
@@ -99,6 +111,8 @@ pub enum ConstraintKind {
     StructuralTag,
 }
 
+/// The one structured constraint among `json_schema`, `regex` and `ebnf`, with its text: `None`
+/// when none is named, an error when more than one is.
 pub fn single_constraint(
     json_schema: Option<&str>,
     regex: Option<&str>,
@@ -118,6 +132,7 @@ pub fn single_constraint(
     }
 }
 
+/// A completion request's structured constraint, by [`single_constraint`].
 pub fn completion_constraint(
     request: &CompletionRequest,
 ) -> Result<Option<(ConstraintKind, String)>, String> {
@@ -128,6 +143,7 @@ pub fn completion_constraint(
     )
 }
 
+/// A plain generate request's structured constraint, by [`single_constraint`].
 pub fn plain_constraint(
     params: &GenerateSamplingParams,
 ) -> Result<Option<(ConstraintKind, String)>, String> {
@@ -161,6 +177,8 @@ pub struct PlainSampling {
 }
 
 impl PlainSampling {
+    /// Reads a plain generate request's sampling parameters; a value not named defaults to neutral
+    /// sampling, one sequence and special tokens skipped.
     pub fn read(params: Option<&GenerateSamplingParams>) -> Self {
         let Some(p) = params else {
             return Self::default();
@@ -209,16 +227,20 @@ impl Default for PlainSampling {
     }
 }
 
+/// An OpenAI-compatible `seed` (any int64) as an unsigned 64-bit word of the seed's own bits, so
+/// distinct seeds stay distinct; a negative seed lands in the upper half.
 pub fn seed_bits(seed: i64) -> u64 {
     seed as u64
 }
 
-/// The two halves of the bits are folded into one so distinct seeds stay distinct; a saturating
-/// cast would send every seed past 2^31 to one value.
+/// The two halves of the bits are folded into one: a saturating cast would send every seed past
+/// 2^31 to one value.
 pub fn seed_folded_i32(seed: u64) -> i32 {
     ((seed ^ (seed >> 32)) as u32) as i32
 }
 
+/// An OpenAI-compatible `seed` (any int64) as a signed 32-bit word: the seed itself when it fits,
+/// else its bits folded by [`seed_folded_i32`].
 pub fn legacy_seed_i32(seed: i64) -> i32 {
     i32::try_from(seed).unwrap_or_else(|_| seed_folded_i32(seed_bits(seed)))
 }
@@ -228,14 +250,19 @@ pub fn non_negative_seed_i32(seed: i64) -> i32 {
     legacy_seed_i32(seed) & i32::MAX
 }
 
+/// A 64-bit seed as a non-negative 32-bit word: its fold by [`seed_folded_i32`], sign bit cleared.
 pub fn non_negative_folded_i32(seed: u64) -> i32 {
     seed_folded_i32(seed) & i32::MAX
 }
 
+/// A seed for an engine that reads `-1` as "no seed": [`legacy_seed_i32`] with `-1` moved to
+/// `i32::MIN`, so a seeded request never runs unseeded.
 pub fn seeded_i32(seed: i64) -> i32 {
     seeded_word(legacy_seed_i32(seed))
 }
 
+/// A 64-bit seed for an engine that reads `-1` as "no seed": its fold by [`seed_folded_i32`], with
+/// `-1` moved to `i32::MIN`.
 pub fn seeded_folded_i32(seed: u64) -> i32 {
     seeded_word(seed_folded_i32(seed))
 }

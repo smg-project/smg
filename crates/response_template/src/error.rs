@@ -1,16 +1,20 @@
 use std::fmt;
 
+/// Why loading or reading failed, or why a read template cannot run
+/// ([`ResponseTemplate::unsupported`](crate::ResponseTemplate::unsupported)).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum LoadError {
     /// transformers rejects this template too.
     #[error("{scope}: {message}")]
     Invalid { scope: String, message: String },
-    /// transformers may accept the template or reject it for another reason.
+    /// The template uses a feature this crate does not reproduce; transformers may accept it or
+    /// reject it for another reason.
     #[error("{scope}: unsupported {feature}")]
     Unsupported { scope: String, feature: Unsupported },
 }
 
+/// What a template uses that this crate does not reproduce.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Unsupported {
@@ -33,6 +37,7 @@ impl fmt::Display for Unsupported {
     }
 }
 
+/// The class of the Python exception transformers raises while parsing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum PyErrorKind {
@@ -57,6 +62,7 @@ impl fmt::Display for PyErrorKind {
     }
 }
 
+/// Errors from `ResponseParser` and [`parse_response`](crate::parse_response).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ParseError {

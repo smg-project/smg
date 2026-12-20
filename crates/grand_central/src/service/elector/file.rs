@@ -19,6 +19,7 @@ pub struct FileLease {
 }
 
 impl FileLease {
+    /// A lease kept in the file at `path`, whose directory must exist.
     pub fn new(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
         let lock = with_suffix(&path, ".lock");

@@ -41,6 +41,8 @@ pub fn parse_routing_tokens_hint(headers: Option<&HeaderMap>) -> Option<Vec<u32>
     Some(ids)
 }
 
+/// The value of header `name` as a routing-key hint; `None` unless it is non-empty UTF-8 of at most
+/// [`ROUTING_KEY_HINT_MAX_BYTES`] bytes.
 pub fn extract_routing_key_hint_named<'a>(
     headers: Option<&'a HeaderMap>,
     name: &HeaderName,
@@ -52,6 +54,7 @@ pub fn extract_routing_key_hint_named<'a>(
     std::str::from_utf8(value).ok()
 }
 
+/// Extract the `x-smg-routing-key` hint (the default routing-key header).
 pub fn extract_routing_key_hint(headers: Option<&HeaderMap>) -> Option<&str> {
     extract_routing_key_hint_named(headers, &HEADER_ROUTING_KEY)
 }
@@ -68,6 +71,7 @@ pub fn anthropic_beta_named(headers: &HeaderMap, name: &str) -> bool {
     )
 }
 
+/// Declared size of the incoming raw body; pre-sizes reserialization buffers.
 pub fn content_length(headers: Option<&HeaderMap>) -> Option<usize> {
     headers?
         .get(http::header::CONTENT_LENGTH)?
@@ -99,6 +103,7 @@ pub fn is_smg_mcp_enabled(headers: Option<&HeaderMap>) -> bool {
         .is_some_and(|v| v.eq_ignore_ascii_case("enabled"))
 }
 
+/// Copy request headers for worker forwarding, skipping values that fail `to_str`.
 pub fn copy_request_headers(req: &Request<Body>) -> Vec<(String, String)> {
     req.headers()
         .iter()
@@ -226,6 +231,8 @@ impl ApiProvider {
         extract_auth_header(headers, worker_api_key)
     }
 
+    /// Add the provider's auth header: `x-api-key` (Anthropic) or `x-goog-api-key` (Gemini) with
+    /// any `Bearer ` prefix stripped, else `Authorization` as it is.
     pub fn apply_headers(
         self,
         mut req: reqwest::RequestBuilder,
@@ -283,6 +290,8 @@ pub fn apply_provider_headers(
     ApiProvider::from_url(url).apply_headers(req, auth_header)
 }
 
+/// The caller's `Authorization` header unchanged, else `Bearer <worker_api_key>`; `None` when
+/// neither is there.
 pub fn extract_auth_header(
     headers: Option<&HeaderMap>,
     worker_api_key: Option<&String>,
@@ -322,6 +331,8 @@ pub fn apply_forwarded_request_headers(
     builder
 }
 
+/// The headers allowed for forwarding, for internal calls such as MCP tool calls; repeated headers
+/// are joined with `, `.
 pub fn extract_forwardable_request_headers(headers: Option<&HeaderMap>) -> HashMap<String, String> {
     let Some(headers) = headers else {
         return HashMap::new();

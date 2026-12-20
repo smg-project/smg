@@ -82,6 +82,8 @@ impl ConsistentHashingPolicy {
         };
 
         if let Some(ref ring) = info.hash_ring {
+            // At a URL listed twice the last eligible worker wins, as Grand Central's replay
+            // expects.
             let eligible_at = |url: &str| {
                 workers
                     .iter()

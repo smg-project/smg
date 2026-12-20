@@ -1,3 +1,4 @@
+/// The header facts of one batch, read by the cursor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BatchFacts {
     /// The publisher's sequence number: monotonic per rank, each rank its own counter.
@@ -6,6 +7,8 @@ pub struct BatchFacts {
     pub snapshot: Option<SnapshotChunk>,
 }
 
+/// One chunk of a relay's in-band snapshot, stamped with a sequence the relay chose so live batches
+/// continue after the last one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SnapshotChunk {
     /// The snapshot could not cover the engine's whole life: the rank's
@@ -13,6 +16,7 @@ pub struct SnapshotChunk {
     pub unknown_before: bool,
 }
 
+/// What the sink did with a batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BatchOutcome {
     /// The cursor advanced; the batch was applied to the index where its rank is one
@@ -23,9 +27,11 @@ pub enum BatchOutcome {
     Skipped,
     /// `expected` is the first sequence the rank is missing; not applied, the collector
     /// resubscribes from rank 0's cursor (servicers replay rank 0's publisher), which resends it.
+    /// Only a rank's first gap; a second is applied as lost history ([`KvCursor::degraded`]).
     Gap { expected: u64, received: u64 },
 }
 
+/// Why a rank's cursor was reset or its blocks replaced, and the label the resync is counted under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResyncReason {
     OutOfRange,
@@ -37,6 +43,7 @@ pub enum ResyncReason {
 }
 
 impl ResyncReason {
+    /// The metric label of the reason.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::OutOfRange => "out_of_range",
@@ -49,6 +56,7 @@ impl ResyncReason {
     }
 }
 
+/// One rank's cursor as a subscriber reads it before it (re)subscribes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KvCursor {
     pub applied: u64,
@@ -56,11 +64,17 @@ pub struct KvCursor {
     pub degraded: bool,
 }
 
+/// Where KV event batches are admitted and applied.
 pub trait KvEventSink: Send + Sync {
+    /// The batch as the collector's wire crate defines it; a sink reads of it what its own index
+    /// needs.
     type Batch: ?Sized;
 
+    /// The sink's name for what one subscription feeds.
     type Id: Copy + Send + Sync + 'static;
 
+    /// Run one batch of `rank` through its cursor and, when admitted, apply it to the worker's
+    /// blocks.
     fn admit(
         &self,
         id: Self::Id,
@@ -69,16 +83,23 @@ pub trait KvEventSink: Send + Sync {
         batch: &Self::Batch,
     ) -> BatchOutcome;
 
+    /// A new stream connection was made for the worker: the first batch on it shows where the
+    /// publisher stands.
     fn reconnected(&self, id: Self::Id);
 
+    /// Reset the id's cursors for `reason`: its blocks go with them, and the next stream is taken
+    /// from wherever it starts.
     fn resync(&self, id: Self::Id, rank: Option<u16>, reason: ResyncReason);
 
+    /// The cursor of one rank, when the rank has been heard from.
     fn cursor(&self, id: Self::Id, rank: u16) -> Option<KvCursor>;
 
     /// A same-key successor is interned only after this returns.
     fn removed(&self, id: Self::Id);
 
+    /// The block size of record for a model, once a stored block or a registration named it.
     fn block_size(&self, model: &str) -> Option<u32>;
 
+    /// Name a model's block size at a registration: provisional until a stored block confirms it.
     fn set_block_size(&self, model: &str, size: u32);
 }

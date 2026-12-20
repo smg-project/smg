@@ -64,9 +64,13 @@ pub fn cache_partition_support(worker: &dyn Worker) -> (bool, bool) {
 /// The label carries the media processor a worker advertises (`GetServerInfo.mm_processor`); a
 /// worker with no such label processes none.
 pub const MM_PROCESSOR_LABEL: &str = "mm_processor";
+/// `true` where the worker applies a reference's pixel limit and frame rate.
 pub const MM_ITEM_HINTS_LABEL: &str = "mm_item_hints";
+/// `true` where the worker applies a reference's image detail (`MediaRef.detail`).
 pub const MM_ITEM_DETAIL_LABEL: &str = "mm_item_detail";
 
+/// The [`MM_PROCESSOR_LABEL`] value of a worker that runs the gateway's own media pipeline in place
+/// of the engine's processor.
 pub const GATEWAY_PIPELINE_PROCESSOR: &str = "smg";
 
 /// Only vLLM counts: the SGLang wire carries a reference's URL alone.
@@ -120,6 +124,8 @@ pub fn worker_takes_stripped_refs_side(worker: &dyn Worker) -> bool {
         && worker.metadata().spec.kv_connector.as_deref() == Some(NIXL_CONNECTOR)
 }
 
+/// Whether `worker` processes media references itself: a gRPC vLLM worker with any
+/// [`MM_PROCESSOR_LABEL`], or a gRPC SGLang worker whose label is [`GATEWAY_PIPELINE_PROCESSOR`].
 #[cfg(feature = "runtime")]
 pub fn accepts_media_refs(worker: &dyn Worker) -> bool {
     let spec = &worker.metadata().spec;
@@ -136,6 +142,8 @@ pub fn accepts_media_refs(worker: &dyn Worker) -> bool {
             })
 }
 
+/// Whether `worker` processes media references with the gateway's own pipeline
+/// ([`GATEWAY_PIPELINE_PROCESSOR`]) rather than the engine's.
 #[cfg(feature = "runtime")]
 pub fn runs_gateway_pipeline(worker: &dyn Worker) -> bool {
     accepts_media_refs(worker)

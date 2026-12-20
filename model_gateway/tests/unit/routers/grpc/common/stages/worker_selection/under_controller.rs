@@ -1201,6 +1201,7 @@ async fn a_controllers_answer_behind_a_full_prefill_is_given_up_and_the_queue_is
     following(&app, 3).await;
 
     let image = [vec![7]];
+    // A late answer is decided here and reads (0, 1) too, so four rounds make one in time likely.
     for _ in 0..4 {
         let (first, held) = the_controller_places_held(&stage).await;
         assert_eq!(first.placed, (1, 0), "the controller's, on the one prefill");
@@ -1993,6 +1994,7 @@ async fn a_gateway_that_starts_again_gives_back_the_request_it_left(mode: Worker
         let _its_sends = say_sent(&mut running);
         let left = leases_the_controller_holds(control, "the running lease", &dispatched).await;
 
+        // Port 0 gives this gateway a stated name of its own.
         let settings = RouterConfig {
             port: 0,
             ..RouterConfig::default()
@@ -2135,6 +2137,7 @@ async fn a_gateway_that_starts_again_gives_back_the_decode_a_sessions_rule_kept(
         let left = leases_the_controller_holds(control, "the kept pair's lease", &dispatched).await;
         assert_ne!(left, pinned, "a lease of its own");
 
+        // Port 0 gives this gateway a stated name of its own.
         let settings = RouterConfig {
             port: 0,
             ..RouterConfig::default()
@@ -2142,6 +2145,7 @@ async fn a_gateway_that_starts_again_gives_back_the_decode_a_sessions_rule_kept(
         let (other, asked) = stage_at(address, settings, pushed, TOLD, mode).await;
         let (mut beside, placed) = one_turn(&asked, &other).await;
         assert!(placed, "the load limit has one place left");
+        // Said sent and kept past the turn, so only the restart's release makes room.
         let beside_sends = say_sent(&mut beside);
         let turn = || Box::pin(one_turn(&asked, &other));
         let (ahead, held) = until_one_waits(turn).await;
@@ -2318,6 +2322,7 @@ async fn asked_until_refused(
                 }
                 Err(_) if counted_here(app, "refused") != refused_here => {
                     passed_over += 1;
+                    // A turn decided here may not yield; the sleep lets the link and timeout run.
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
                 Err(refusal) => break refusal,
@@ -2707,8 +2712,8 @@ const CANARY_HEADER: &str = "x-canary";
 
 const SESSION_HEADER: &str = "x-session";
 
-/// A share is drawn by the session's key alone, so this key falls on the taken side at every run
-/// and at every controller replica.
+/// A share is drawn by the session's key alone, so under `percent: 50` this key is taken at every
+/// run and at every controller replica, and those of [`LEFT`] are not.
 const TAKEN: &str = "talk-01";
 
 const LEFT: [&str; 2] = ["talk-00", "talk-03"];
@@ -2824,6 +2829,7 @@ async fn asked_once(
     assert!(placed.is_ok(), "ask {asked} is refused: {placed:?}");
     let answered = placed == Ok(true);
     if !answered {
+        // A turn decided here may not yield; the sleep lets the link and timeout run.
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     answered
@@ -2855,6 +2861,7 @@ async fn a_limit_its_controller_counts_under_count_only_refuses_no_grpc_request(
     use crate::app_context::worker_follower_tests::limit_counted;
 
     const BUDGET: u32 = 3;
+    // Past the budget and the one refill (one in 20 s) that fits in `WITHIN`.
     const ANSWERED: u64 = 5;
     let served = served_under(counting_to(BUDGET)).await;
     let (app, stage) = single_under(&served, "grpc://127.0.0.1:8444").await;

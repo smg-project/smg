@@ -122,6 +122,7 @@ thread_local! {
 fn a_guard_kept_or_entered_past_its_threads_list_names_the_thread_while_it_lives() {
     let (report, reported) = mpsc::channel();
     std::thread::spawn(move || {
+        // Used first, so the thread's guard list is gone when `AT_END` drops.
         AT_END.with_borrow_mut(|at_end| *at_end = Some(AtEnd { kept: None, report }));
         let kept = DecisionSlot::new(4).enter();
         AT_END.with_borrow_mut(|at_end| {

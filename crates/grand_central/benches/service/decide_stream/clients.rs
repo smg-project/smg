@@ -43,6 +43,7 @@ const BLOCK_TOKENS: u64 = 16;
 const BODY: u32 = 64;
 const TOKENS_IN: u32 = 64;
 const TOKENS_OUT: u32 = 16;
+/// The load limit's admission (`served::sending`) must cover this priority.
 const HELD_BAND: i32 = -100;
 const WINDOW: u64 = 128;
 const LATE: Duration = Duration::from_micros(100);

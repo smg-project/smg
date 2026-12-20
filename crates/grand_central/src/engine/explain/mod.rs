@@ -46,6 +46,7 @@ pub struct DecisionRecord {
     request: u64,
 }
 
+/// The plan, profile, picker, filter and scorer names a decision ran under, from its generation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DecisionNames {

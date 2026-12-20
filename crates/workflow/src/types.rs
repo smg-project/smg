@@ -6,9 +6,11 @@ use uuid::Uuid;
 
 /// Persistence and recovery require serializable state except for fields marked `#[serde(skip)]`.
 pub trait WorkflowData: Serialize + DeserializeOwned + Send + Sync + Clone + 'static {
+    /// A short name that tells this kind of workflow apart from the others.
     fn workflow_type() -> &'static str;
 }
 
+/// Unique identifier for a workflow definition.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct WorkflowId(String);
 
@@ -24,6 +26,7 @@ impl fmt::Display for WorkflowId {
     }
 }
 
+/// Unique identifier for a workflow instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct WorkflowInstanceId(Uuid);
 
@@ -45,6 +48,7 @@ impl fmt::Display for WorkflowInstanceId {
     }
 }
 
+/// Unique identifier for a workflow step.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct StepId(String);
 
@@ -89,6 +93,7 @@ pub enum BackoffStrategy {
 pub enum FailureAction {
     /// Fails the workflow once it settles. Independent steps can still run.
     FailWorkflow,
+    /// Records the failed step as Skipped, so its dependents run and the workflow can complete.
     ContinueNextStep,
     /// Replaces the policy limit with `u32::MAX` attempts. Only retryable failures
     /// qualify, and cancellation stops further attempts.
@@ -170,6 +175,7 @@ impl<D: WorkflowData> WorkflowState<D> {
     }
 }
 
+/// What a step runs on: the instance's ID and the data `D` that its steps share.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(bound(
     serialize = "D: Serialize",

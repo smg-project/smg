@@ -137,6 +137,7 @@ fn the_pools_one_pass_dtype_read_allocates_nothing() {
     let pools = Mode::Regular.multimodal_wire_pools();
     let plain = DtypeOverrides::default();
     let walk = || image_wire_facts_over(&registry, "qwen3-vl", pools, Some(&plain), &|| false);
+    // The first read after the membership change builds its snapshots; only the next is measured.
     assert_eq!(walk().dtype, Some(EncoderDtype::BFloat16));
     let bytes = bytes_allocated_during(|| {
         assert_eq!(walk().dtype, Some(EncoderDtype::BFloat16));

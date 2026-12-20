@@ -7,6 +7,7 @@ use crate::tenant::{
     is_canonical_serving_tenant_key, is_header_tenant_key, TenantKey, MAX_TENANT_ID_LEN,
 };
 
+/// The scheduler settings of one priority class, as the YAML file gives them.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClassConfig {
@@ -25,6 +26,7 @@ pub struct ClassConfig {
 }
 
 impl ClassConfig {
+    /// Returns the built-in settings of `class`, used when the YAML file does not override it.
     pub fn default_for(class: Class) -> Self {
         match class {
             Class::System => Self {
@@ -63,6 +65,8 @@ impl ClassConfig {
     }
 }
 
+/// The queue timeout, starvation threshold and preemption right of one class, as admission and
+/// dispatch use them.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ClassRuntimeConfig {
     pub queue_timeout: Duration,
@@ -80,12 +84,15 @@ impl ClassRuntimeConfig {
     }
 }
 
+/// A tenant's scheduler policy: the highest priority class its requests may take.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TenantPolicyConfig {
     pub max_class: Class,
 }
 
+/// The contents of the optional `--priority-scheduler-config` file: class overrides and tenant
+/// policies.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PrioritySchedulerYaml {
@@ -95,6 +102,7 @@ pub struct PrioritySchedulerYaml {
     pub tenant_policies: HashMap<String, TenantPolicyConfig>,
 }
 
+/// Why the scheduler settings are invalid, judged from the settings alone.
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum SettingsValidationError {
     #[error("class {class:?}: queue_timeout_secs must be > 0")]
@@ -113,6 +121,7 @@ pub enum SettingsValidationError {
     UnreachableTenantKeys { keys: Vec<String> },
 }
 
+/// The priority scheduler's settings, fixed at startup.
 #[derive(Debug, Clone)]
 pub struct SchedulerSettings {
     pub enabled: bool,
@@ -131,6 +140,8 @@ impl SchedulerSettings {
         &self.classes[class as usize]
     }
 
+    /// Builds the settings, each class in the YAML replacing that class's defaults; errors on an
+    /// invalid class setting or a tenant key no request can match.
     pub fn from_cli_and_yaml(
         enabled: bool,
         default_max_class: Class,

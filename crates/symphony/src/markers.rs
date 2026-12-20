@@ -3,6 +3,7 @@
 
 use std::{borrow::Cow, sync::Arc};
 
+/// What a piece of the model's text turned out to be.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Piece<'a> {
     Text(Cow<'a, str>),
@@ -10,6 +11,7 @@ pub enum Piece<'a> {
 }
 
 impl Piece<'_> {
+    /// This piece with its text copied, to keep past the bytes it was read from.
     pub fn into_owned(self) -> Piece<'static> {
         match self {
             Piece::Text(text) => Piece::Text(Cow::Owned(text.into_owned())),
@@ -18,6 +20,7 @@ impl Piece<'_> {
     }
 }
 
+/// Splits a growing text into content and markers, holding back only what may still be a marker.
 #[derive(Clone, Debug)]
 pub struct Scanner {
     markers: Arc<[String]>,
@@ -35,6 +38,8 @@ enum Span {
     Marker(usize),
 }
 
+/// What one feed gave: the pieces, as slices of the bytes fed or of the scanner's join of the held
+/// bytes and them.
 #[derive(Debug)]
 pub struct Scanned<'a> {
     bytes: &'a str,
@@ -43,6 +48,7 @@ pub struct Scanned<'a> {
 }
 
 impl<'a> Scanned<'a> {
+    /// The pieces, in order: text that cannot be part of a marker, and the markers found.
     pub fn pieces(&self) -> impl Iterator<Item = Piece<'_>> + '_ {
         let bytes: &'a str = self.bytes;
         let joined = (!self.joined.is_empty()).then_some(self.joined.as_str());
@@ -64,6 +70,8 @@ impl<'a> Scanned<'a> {
         })
     }
 
+    /// The text, when the pieces are one piece of text and nothing else, so a caller takes it
+    /// without walking the pieces.
     pub fn whole_text(&self) -> Option<Cow<'a, str>> {
         match *self.spans.as_slice() {
             [Span::Text { start, end }] => Some(self.text_of_delta(start, end)),
@@ -140,6 +148,7 @@ impl Scanner {
         Self::sharing(markers.into_iter().map(Into::into).collect())
     }
 
+    /// As [`Self::new`], for a list built once and shared: nothing of the list is copied.
     pub fn sharing(markers: Arc<[String]>) -> Self {
         let mut starts = Starts::default();
         for marker in markers.iter() {
@@ -163,6 +172,7 @@ impl Scanner {
         &self.markers[index]
     }
 
+    /// The bytes held back because they may still become a marker.
     pub fn held(&self) -> &str {
         &self.held
     }
@@ -183,11 +193,15 @@ impl Scanner {
         self.held = held;
     }
 
+    /// Whether `bytes`, fed now, would be text whole: nothing is held, and a marker may begin at
+    /// none of them, so none can be found in them or held at their end.
     #[inline]
     pub fn reads_as_text(&self, bytes: &str) -> bool {
         self.held.is_empty() && !self.may_begin_anywhere(bytes.as_bytes())
     }
 
+    /// Appends the next bytes and gives what is now certain, in order: text that cannot be part of
+    /// a marker, and the markers found.
     pub fn feed<'a>(&mut self, bytes: &'a str) -> Scanned<'a> {
         let mut joined = std::mem::take(&mut self.joined);
         let mut spans = std::mem::take(&mut self.spans);

@@ -6,8 +6,11 @@ use xxhash_rust::xxh3::Xxh3;
 
 const DOMAIN: &[u8] = b"smg/cache-namespace/v1";
 
+/// Distinct token ids in a namespace marker ([`CacheNamespace::token_marker`]); the token-tree
+/// marker is padded to the page size ([`CacheNamespace::token_marker_len`]).
 pub const TOKEN_MARKER_LEN: usize = 2;
 
+/// Width in chars of the string-tree marker ([`CacheNamespace::text_marker`]).
 pub const TEXT_MARKER_LEN: usize = 18;
 
 /// Vocabularies are far smaller than 2^31, so a marker can never collide with a prompt token.
@@ -17,7 +20,8 @@ const MARKER_PAD_TOKEN: u32 = MARKER_TOKEN_BIT;
 
 const TEXT_MARKER_DELIM: char = '\u{1}';
 
-/// The XXH3 seed under which the engines' KV events for that partition are hashed.
+/// A request's cache partition: its routing-key marker, and the XXH3 seed the engines hash its
+/// KV events under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CacheNamespace {
     marker: u64,
@@ -59,10 +63,14 @@ impl CacheNamespace {
         self.event_seed
     }
 
+    /// The partition's whole identity as an XXH3 seed, including the `extra_key` that
+    /// [`Self::event_seed`] leaves out.
     pub fn partition_seed(self) -> u64 {
         self.marker
     }
 
+    /// The namespace as token ids for the token tree and hash mode: two ids with the reserved high
+    /// bit set, so they never match prompt tokens.
     pub fn token_marker(self) -> [u32; TOKEN_MARKER_LEN] {
         [
             (self.marker >> 32) as u32 | MARKER_TOKEN_BIT,
@@ -70,15 +78,19 @@ impl CacheNamespace {
         ]
     }
 
+    /// The namespace as a fixed-width text prefix for the string tree.
     pub fn text_marker(self) -> String {
         format!("{d}{:016x}{d}", self.marker, d = TEXT_MARKER_DELIM)
     }
 
+    /// Length of the token-tree marker for `page_size`-token pages: the marker fills whole pages,
+    /// so the prompt's page grid, and its match count, are unchanged.
     pub fn token_marker_len(page_size: usize) -> usize {
         let page_size = page_size.max(1);
         TOKEN_MARKER_LEN.div_ceil(page_size) * page_size
     }
 
+    /// `tokens` behind the marker, the marker padded to whole `page_size` pages.
     pub fn prefixed_tokens(self, tokens: &[u32], page_size: usize) -> Vec<u32> {
         let marker_len = Self::token_marker_len(page_size);
         let mut keyed = Vec::with_capacity(marker_len + tokens.len());
@@ -88,6 +100,7 @@ impl CacheNamespace {
         keyed
     }
 
+    /// `text` with the marker at its head.
     pub fn prefixed_text(self, text: &str) -> String {
         let mut keyed = String::with_capacity(TEXT_MARKER_LEN + text.len());
         keyed.push_str(&self.text_marker());
@@ -95,6 +108,8 @@ impl CacheNamespace {
         keyed
     }
 
+    /// The routing key of an unpartitioned request: leading ids that carry the marker bit are
+    /// dropped so the key can never enter a namespace's subtree.
     pub fn unpartitioned_tokens(tokens: &[u32]) -> &[u32] {
         let start = tokens
             .iter()
@@ -120,10 +135,14 @@ impl CacheNamespace {
         }
     }
 
+    /// The routing key of an unpartitioned request: leading marker delimiters are dropped so the
+    /// key can never enter a namespace's subtree.
     pub fn unpartitioned_text(text: &str) -> &str {
         text.trim_start_matches(TEXT_MARKER_DELIM)
     }
 
+    /// The string tree's key for `text` under `namespace`, and the length in chars of the marker at
+    /// its head, to subtract from a match count read from the tree.
     #[inline]
     pub fn keyed_text(namespace: Option<Self>, text: &str) -> (Cow<'_, str>, usize) {
         match namespace {

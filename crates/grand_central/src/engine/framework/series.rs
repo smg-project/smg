@@ -269,8 +269,7 @@ pub(crate) fn render_session_table_full(turned_away: u64, out: &mut String) {
     let _ = writeln!(out, "{name} {turned_away}");
 }
 
-/// With no counted workers the ratio is 1; [`Engine::render_series`] writes 0 for an encoder pool
-/// with no list holding a worker.
+/// With no counted workers the ratio is 1.
 fn ratio(used: f64, ceiling: f64) -> f64 {
     if ceiling > 0.0 {
         used / ceiling
