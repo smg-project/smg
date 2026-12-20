@@ -31,7 +31,7 @@ A build holds its folder alone until the side names it: named by its own path be
 A later build removes the builds that no run holds, and no other folder: a build's folder holds the harness's `held.lock`.
 Every file the harness keeps beside programs has a dot in its name, or is `commit`: a table gives no program such a name.
 
-A run writes `cells.json`, `results.json`, `results.txt`, `summary.md`, `numbers.md`, `scaling.md`, `gate.md`, `bars.md` and `failures.md` under `target/grand-central-perf/<stamp>/`.
+A run writes `cells.json`, `head-cells.json`, `results.json`, `results.txt`, `summary.md`, `numbers.md`, `scaling.md`, `gate.md`, `bars.md` and `failures.md` under `target/grand-central-perf/<stamp>/`.
 It holds the folder by `run.lock` while it runs: a second run that names the folder stops.
 `summary.md` is the table a reviewer reads first: the gated metrics of each cell at each pool size, the rows over a gate first.
 `numbers.md` holds the tables for a pull request's `## Numbers` section.

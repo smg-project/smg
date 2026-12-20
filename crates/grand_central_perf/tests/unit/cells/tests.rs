@@ -1690,3 +1690,148 @@ fn a_filtered_run_accepts_an_explicit_growth_bound_for_another_head_table_cell()
     let code = run_cells(&asked, None, Some(&no_bars), Some(&good_growth)).unwrap();
     assert_eq!(code, 0);
 }
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a run with no memory read fails; only Linux has /proc"
+)]
+fn a_filtered_custom_head_run_replays_its_explicit_growth_file_through_finished() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_cells = [cell("plain", "", ""), cell("custom-cell", "", "")].concat();
+    let program = stand_in("1.0000");
+    let base = side("base", &dir.path().join("base"), &table_cells, &program);
+    let head = side("pr", &dir.path().join("head"), &table_cells, &program);
+    let out = dir.path().join("out");
+    let no_bars = dir.path().join("no-bars.toml");
+    let bound_growth = dir.path().join("bound-growth.toml");
+    let full_pass_growth = dir.path().join("full-pass-growth.toml");
+    let bad_full_pass = dir.path().join("bad-full-pass.toml");
+    let other_table_growth = dir.path().join("other-table-growth.toml");
+    fs::write(&no_bars, "").unwrap();
+    fs::write(
+        &bound_growth,
+        "[[bound]]\ncell = \"custom-cell\"\nunder = 1.12\n",
+    )
+    .unwrap();
+    fs::write(
+        &full_pass_growth,
+        "per_candidate_under = 1.02\nfull_pass = [\"custom-cell\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        &bad_full_pass,
+        "per_candidate_under = 1.02\nfull_pass = [\"custom-cel\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        &other_table_growth,
+        "[[bound]]\ncell = \"cache-aware-held\"\nunder = 1.12\n",
+    )
+    .unwrap();
+
+    let asked = Settings {
+        cells: vec!["plain".to_string()],
+        repeats: 1,
+        ..settings(&out, base.clone(), head.clone())
+    };
+    let code = run_cells(&asked, None, Some(&no_bars), Some(&bound_growth)).unwrap();
+    assert_eq!(code, 0);
+
+    let failing = FailingMetrics::default();
+    let (replayed, warned) =
+        finished(&out, None, Some(&no_bars), Some(&bound_growth), &failing).unwrap();
+    assert_eq!((replayed.code, warned), (0, 0));
+
+    let (replayed_full, warned) = finished(
+        &out,
+        None,
+        Some(&no_bars),
+        Some(&full_pass_growth),
+        &failing,
+    )
+    .unwrap();
+    assert_eq!((replayed_full.code, warned), (0, 0));
+
+    let (replayed_default, warned) = finished(&out, None, Some(&no_bars), None, &failing).unwrap();
+    assert_eq!((replayed_default.code, warned), (0, 0));
+
+    let other_err = format!(
+        "{:#}",
+        finished(
+            &out,
+            None,
+            Some(&no_bars),
+            Some(&other_table_growth),
+            &failing
+        )
+        .err()
+        .unwrap()
+    );
+    assert!(
+        other_err.contains("cache-aware-held") && other_err.contains("bound"),
+        "{other_err}"
+    );
+
+    let bad_fp_err = format!(
+        "{:#}",
+        finished(&out, None, Some(&no_bars), Some(&bad_full_pass), &failing)
+            .err()
+            .unwrap()
+    );
+    assert!(
+        bad_fp_err.contains("custom-cel") && bad_fp_err.contains("full_pass"),
+        "{bad_fp_err}"
+    );
+
+    let bad_out = dir.path().join("bad-out");
+    let bad_asked = Settings {
+        cells: vec!["plain".to_string()],
+        repeats: 1,
+        ..settings(&bad_out, base, head)
+    };
+    let run_err = format!(
+        "{:#}",
+        run_cells(&bad_asked, None, Some(&no_bars), Some(&bad_full_pass)).unwrap_err()
+    );
+    assert!(
+        run_err.contains("custom-cel") && run_err.contains("full_pass"),
+        "{run_err}"
+    );
+    assert!(!bad_out.exists());
+
+    fs::write(out.join(HEAD_CELLS_FILE), "not json").unwrap();
+    let corrupt_err = format!(
+        "{:#}",
+        finished(&out, None, Some(&no_bars), Some(&bound_growth), &failing)
+            .err()
+            .unwrap()
+    );
+    assert!(corrupt_err.contains(HEAD_CELLS_FILE), "{corrupt_err}");
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a run with no memory read fails; only Linux has /proc"
+)]
+fn failed_initial_head_cells_write_does_not_publish_results_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_cells = cell("plain", "", "");
+    let program = stand_in("1.0000");
+    let base = side("base", &dir.path().join("base"), &table_cells, &program);
+    let head = side("pr", &dir.path().join("head"), &table_cells, &program);
+    let out = dir.path().join("out");
+    fs::create_dir_all(out.join(HEAD_CELLS_FILE).join("keep")).unwrap();
+    let asked = Settings {
+        repeats: 1,
+        ..settings(&out, base, head)
+    };
+    let gates = report::gates_of(None).unwrap();
+    let bars = Bars::default();
+    let growth = Growth::default();
+    let no_counts = |_: &Count, _: &Path| -> Result<(Executed, f64)> { bail!("no counters") };
+    assert!(run_cells_with(&asked, &gates, &bars, &growth, &no_counts).is_err());
+    assert!(!out.join(CELLS_FILE).exists());
+    assert!(!out.join(RESULTS_FILE).exists());
+}

@@ -153,21 +153,30 @@ impl Growth {
         Self::parse(&text).map_err(|err| anyhow!("{}: {err:#}", path.display()))
     }
 
-    pub fn check_bounds(&self, path: &Path, mut known: impl FnMut(&str) -> bool) -> Result<()> {
-        if let Some(entry) = self.bound.iter().find(|e| !known(&e.cell)) {
+    pub fn load_for_run(path: Option<&Path>, head: &crate::table::Table) -> Result<Self> {
+        path.map_or_else(Self::builtin, |p| {
+            Self::load_checked(p, |c| head.cell(c).is_some())
+        })
+    }
+
+    pub(crate) fn load_checked(path: &Path, mut has: impl FnMut(&str) -> bool) -> Result<Self> {
+        let growth = Self::load(path)?;
+        if let Some(entry) = growth.bound.iter().find(|e| !has(&e.cell)) {
             bail!("{}: bound: unknown cell {:?}", path.display(), entry.cell);
         }
-        Ok(())
+        if let Some(cell) = growth.full_pass.iter().find(|c| !has(c)) {
+            bail!("{}: full_pass: unknown cell {cell:?}", path.display());
+        }
+        Ok(growth)
     }
 
     pub(crate) fn load_for_report(path: &Path, order: &[&str], run: &Results) -> Result<Self> {
-        let (growth, table) = (Self::load(path)?, crate::table::Table::current()?);
+        let table = crate::table::Table::current()?;
         let has = |c: &str| {
             let seen = |r: &BTreeMap<String, f64>| r.keys().any(|k| k.split('/').next() == Some(c));
             table.cell(c).is_some() || order.contains(&c) || run.pr.runs.iter().any(seen)
         };
-        growth.check_bounds(path, has)?;
-        Ok(growth)
+        Self::load_checked(path, has)
     }
 
     pub fn is_enabled(&self) -> bool {

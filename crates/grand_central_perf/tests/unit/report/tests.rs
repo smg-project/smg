@@ -1109,3 +1109,94 @@ fn report_refuses_an_explicit_growth_bound_for_an_unknown_cell() {
     .unwrap();
     assert_eq!(custom_ok.code, 0);
 }
+
+#[test]
+fn report_refuses_an_explicit_growth_full_pass_for_an_unknown_cell() {
+    let dir = tempfile::tempdir().unwrap();
+    let no_bars = dir.path().join("no-bars.toml");
+    let bad_full_pass = dir.path().join("bad-full-pass.toml");
+    let good_full_pass = dir.path().join("good-full-pass.toml");
+    let custom_full_pass = dir.path().join("custom-full-pass.toml");
+    fs::write(&no_bars, "").unwrap();
+    fs::write(
+        &bad_full_pass,
+        "per_candidate_under = 1.02\nfull_pass = [\"admited\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        &good_full_pass,
+        "per_candidate_under = 1.02\nfull_pass = [\"admitted\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        &custom_full_pass,
+        "per_candidate_under = 1.02\nfull_pass = [\"custom-cell\"]\n",
+    )
+    .unwrap();
+    let over = results(
+        &[],
+        &[
+            ("admitted/64/valgrind_instructions_per_decision", &[1_000.0]),
+            (
+                "admitted/512/valgrind_instructions_per_decision",
+                &[8_800.0],
+            ),
+        ],
+    );
+    let err = match pages(
+        &over,
+        &["admitted"],
+        &[],
+        None,
+        Some(&no_bars),
+        Some(&bad_full_pass),
+        &FailingMetrics::default(),
+    ) {
+        Ok(out) => panic!(
+            "misspelled full_pass must fail, got code {}:\n{}",
+            out.code, out.scaling
+        ),
+        Err(err) => format!("{err:#}"),
+    };
+    assert!(
+        err.contains("admited") && err.contains("full_pass"),
+        "{err}"
+    );
+
+    let failed = pages(
+        &over,
+        &["admitted"],
+        &[],
+        None,
+        Some(&no_bars),
+        Some(&good_full_pass),
+        &FailingMetrics::default(),
+    )
+    .unwrap();
+    assert_eq!(failed.code, 1);
+
+    let custom = results(
+        &[],
+        &[
+            (
+                "custom-cell/64/valgrind_instructions_per_decision",
+                &[1_000.0],
+            ),
+            (
+                "custom-cell/512/valgrind_instructions_per_decision",
+                &[8_000.0],
+            ),
+        ],
+    );
+    let custom_ok = pages(
+        &custom,
+        &[],
+        &[],
+        None,
+        Some(&no_bars),
+        Some(&custom_full_pass),
+        &FailingMetrics::default(),
+    )
+    .unwrap();
+    assert_eq!(custom_ok.code, 0);
+}

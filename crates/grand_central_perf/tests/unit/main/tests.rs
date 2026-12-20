@@ -289,4 +289,93 @@ fn report_subcommand_refuses_a_misspelled_explicit_growth_bound() {
         err.contains("cache-aware-hled") && err.contains("bound"),
         "{err}"
     );
+
+    let bad_full_pass = dir.path().join("bad-full-pass.toml");
+    fs::write(
+        &bad_full_pass,
+        "per_candidate_under = 1.02\nfull_pass = [\"admited\"]\n",
+    )
+    .unwrap();
+    let fp_cmd = ReportCmd {
+        out: dir.path().to_path_buf(),
+        gates: None,
+        bars: None,
+        growth: Some(bad_full_pass),
+        fail_on: Vec::new(),
+    };
+    let fp_err = format!("{:#}", run_report(&fp_cmd).unwrap_err());
+    assert!(
+        fp_err.contains("admited") && fp_err.contains("full_pass"),
+        "{fp_err}"
+    );
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a run with no memory read fails; only Linux has /proc"
+)]
+fn run_and_report_subcommands_round_trip_a_filtered_custom_head_growth_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let table = "sizes = [4]\ncounts = [100, 300]\n\
+                 [program.engine]\npackage = \"p\"\nbench = \"b\"\ncounted = \"decisions\"\n\
+                 allocations = \"allocations_per_decision\"\nnanos = \"ns_per_decision\"\n\
+                 [[cell]]\nname = \"plain\"\npart = \"A part.\"\nprogram = \"engine\"\n\
+                 args = \"--workers {workers} --decisions {count}\"\n\
+                 [[cell]]\nname = \"custom-cell\"\npart = \"Custom.\"\nprogram = \"engine\"\n\
+                 args = \"--workers {workers} --decisions {count}\"\n";
+    let script = "#!/bin/sh\ncount=0\nwhile [ $# -gt 0 ]; do\n  \
+                  case \"$1\" in --decisions) count=$2; shift ;; esac\n  shift\ndone\n\
+                  sleep 0.05\n\
+                  echo \"cell=stand_in decisions=$count allocations_per_decision=1.0000 ns_per_decision=100.0\"\n";
+    let base = dir.path().join("base");
+    let head = dir.path().join("head");
+    for side in [&base, &head] {
+        fs::create_dir_all(side).unwrap();
+        fs::write(side.join("cells.toml"), table).unwrap();
+        let exe = side.join("engine");
+        fs::write(&exe, script).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let no_bars = dir.path().join("no-bars.toml");
+    let custom_growth = dir.path().join("custom-growth.toml");
+    fs::write(&no_bars, "").unwrap();
+    fs::write(
+        &custom_growth,
+        "[[bound]]\ncell = \"custom-cell\"\nunder = 1.12\n",
+    )
+    .unwrap();
+    let out = dir.path().join("out");
+    let cli = Cli::try_parse_from([
+        "grand-central-perf",
+        "run",
+        "--base",
+        base.to_str().unwrap(),
+        "--head",
+        head.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+        "--cells",
+        "plain",
+        "--repeats",
+        "1",
+        "--counters",
+        "off",
+        "--bars",
+        no_bars.to_str().unwrap(),
+        "--growth",
+        custom_growth.to_str().unwrap(),
+    ])
+    .unwrap();
+    assert_eq!(run(cli).unwrap(), 0);
+    let report_cmd = ReportCmd {
+        out,
+        gates: None,
+        bars: Some(no_bars),
+        growth: Some(custom_growth),
+        fail_on: Vec::new(),
+    };
+    assert_eq!(run_report(&report_cmd).unwrap(), 0);
 }
