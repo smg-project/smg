@@ -34,18 +34,15 @@ fn admitting_under(document: PolicySpec, requests: u32, capacity: u32, share: f6
 }
 
 fn admitting_by_its_encoders(encoders: usize) -> Host {
-    let mut document = stock();
-    document.view.max_report_age_ms = Some(15_000);
     let load_limits = json!({
         "prefill": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
         "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
     });
-    admitting_over(document, load_limits, (100, 1.0), encoders)
+    admitting_over(stock(), load_limits, (100, 1.0), encoders)
 }
 
 fn admitting_another_model_by_its_encoders() -> Host {
     let mut document = stock();
-    document.view.max_report_age_ms = Some(15_000);
     let mut other = document.bindings[0].clone();
     "model-b".clone_into(&mut other.matcher.model);
     let Some(ProfileNames::Sides(sides)) = &mut other.profile else {
@@ -721,7 +718,6 @@ fn an_encode_request_under_a_document_with_no_signal_asks_no_side_for_its_cells(
 
 fn decided_behind_a_pick(passed: bool) -> (Decision, usize) {
     let mut document = stock();
-    document.view.max_report_age_ms = Some(15_000);
     let queued = json!([{ "limit": 4, "metrics": [{ "name": "load.queued" }] }]);
     let written = json!({ "load_limits": { "prefill": queued, "decode": queued } });
     let admission = serde_json::from_value(written).expect("an admission");
