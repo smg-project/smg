@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::{
     audio::{
         decode::audio_max_decoded_bytes,
-        reserve_refused,
+        finite, reserve_refused,
         transforms::{
             bandlimited_resample, ensure_resampled_within_cap, hann_window, mel_bands, mel_basis,
         },
@@ -222,7 +222,7 @@ impl Qwen3AudioProcessor {
                     "decoded audio contains no samples".to_string(),
                 ));
             }
-            if !all_samples_finite(&clip.samples) {
+            if !finite::all_finite_f32(&clip.samples) {
                 return Err(TransformError::ShapeError(
                     "decoded audio contains a non-finite sample".to_string(),
                 ));
@@ -452,16 +452,6 @@ impl AudioPreProcessor for Qwen3AudioProcessor {
 const MAX_N_FFT: usize = 1 << 16;
 const MAX_N_MELS: usize = 1 << 12;
 const MAX_MIN_LENGTH: usize = 1 << 24;
-
-#[cfg_attr(
-    target_arch = "x86_64",
-    multiversion::multiversion(targets("x86_64+avx2"))
-)]
-fn all_samples_finite(samples: &[f32]) -> bool {
-    samples
-        .chunks(256)
-        .all(|chunk| chunk.iter().fold(true, |ok, s| ok & s.is_finite()))
-}
 
 fn pad_with_zeros(samples: Cow<'_, [f32]>, len: usize) -> Result<Cow<'_, [f32]>, TransformError> {
     if samples.len() >= len {
