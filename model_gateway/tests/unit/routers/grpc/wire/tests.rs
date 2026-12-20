@@ -8,8 +8,6 @@ fn options(include_usage: Option<bool>, continuous: Option<bool>) -> StreamOptio
     }
 }
 
-/// The profile alone selects the wire: DeepSeek and MiniMax their own,
-/// every other profile the OpenAI wire.
 #[test]
 fn wire_follows_the_profile_alone() {
     assert_eq!(Wire::of(ProviderProfile::DeepSeek), Wire::DeepSeek);
@@ -32,8 +30,6 @@ fn wire_follows_the_profile_alone() {
     }
 }
 
-/// The OpenAI stream reads the client's options: no usage and no
-/// placeholder unless asked, the running usage only with `include_usage`.
 #[test]
 fn openai_stream_reads_the_clients_options() {
     let shape = |reports_usage, continuous_usage| StreamShape {
@@ -61,9 +57,6 @@ fn openai_stream_reads_the_clients_options() {
     assert!(!FinalUsageOn::UsageChunk.carries(2, 2));
 }
 
-/// DeepSeek closes the usage on the last finish chunk whatever the
-/// client asked, writes the null placeholder only when it asked for
-/// usage, and never sends the running usage or a usage-only chunk.
 #[test]
 fn deepseek_stream_closes_on_the_last_finish_chunk() {
     for (include, placeholder) in [(None, false), (Some(false), false), (Some(true), true)] {
@@ -85,7 +78,6 @@ fn deepseek_stream_closes_on_the_last_finish_chunk() {
     assert!(!FinalUsageOn::LastFinish.carries(1, 2));
 }
 
-/// Only MiniMax re-slices its stream, by its own numbers.
 #[test]
 fn rechunk_names_its_vendor() {
     for wire in [Wire::OpenAi, Wire::DeepSeek, Wire::Minimax] {
