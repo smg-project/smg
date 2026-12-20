@@ -705,10 +705,10 @@ async fn wasi_sleep_in_start_reports_timeout() {
 
 #[tokio::test]
 async fn wasi_sleep_split_across_start_and_hook_shares_timeout_budget() {
-    let runtime = single_worker_runtime(500);
+    let runtime = single_worker_runtime(1_000);
     let wasm = Arc::new(wasi_sleep_middleware_component(
-        "(call $sleep_block (i64.const 300000000))",
-        "(call $block (call $subscribe (i64.const 300000000))) (i32.const 0)",
+        "(call $sleep_block (i64.const 700000000))",
+        "(call $block (call $subscribe (i64.const 700000000))) (i32.const 0)",
         "(i32.const 0)",
     ));
 
@@ -726,10 +726,10 @@ async fn wasi_sleep_split_across_start_and_hook_shares_timeout_budget() {
     .expect_err("combined start + hook WASI sleep past the timeout must time out");
 
     assert!(
-        matches!(err, WasmError::Runtime(WasmRuntimeError::Timeout(500))),
-        "expected Timeout(500), got {err:?} ({err})"
+        matches!(err, WasmError::Runtime(WasmRuntimeError::Timeout(1_000))),
+        "expected Timeout(1000), got {err:?} ({err})"
     );
-    assert_eq!(err.to_string(), "execution timeout after 500ms");
+    assert_eq!(err.to_string(), "execution timeout after 1000ms");
 }
 
 #[tokio::test]
@@ -772,7 +772,7 @@ async fn short_wasi_sleep_within_budget_returns_action() {
 
 #[tokio::test]
 async fn worker_recovers_and_reclaims_pool_after_repeated_wasi_timeouts() {
-    let runtime = single_worker_runtime(25);
+    let runtime = single_worker_runtime(200);
     let slow = Arc::new(wasi_sleep_middleware_component(
         "",
         "(call $sleep_poll (i64.const 10000000000)) (i32.const 0)",
@@ -780,8 +780,8 @@ async fn worker_recovers_and_reclaims_pool_after_repeated_wasi_timeouts() {
     ));
     let fast = Arc::new(middleware_component("", "(i32.const 0)", "(i32.const 0)"));
 
-    // Exceed PoolingAllocationConfig's total_core_instances(20) to verify cancelled stores drop cleanly.
-    for iteration in 0..25 {
+    // Each WASI store takes 2 core instances ($mem_mod, $guest), so 11 runs exceed total_core_instances(20).
+    for iteration in 0..11 {
         let err = tokio::time::timeout(
             Duration::from_secs(3),
             runtime.execute_component_async(
@@ -795,8 +795,8 @@ async fn worker_recovers_and_reclaims_pool_after_repeated_wasi_timeouts() {
         .unwrap_or_else(|_| panic!("iteration {iteration} outlived outer timeout"))
         .expect_err("timed-out WASI poll must return an error");
         assert!(
-            matches!(err, WasmError::Runtime(WasmRuntimeError::Timeout(25))),
-            "iteration {iteration}: expected Timeout(25), got {err:?} ({err})"
+            matches!(err, WasmError::Runtime(WasmRuntimeError::Timeout(200))),
+            "iteration {iteration}: expected Timeout(200), got {err:?} ({err})"
         );
     }
 
@@ -822,9 +822,9 @@ async fn worker_recovers_and_reclaims_pool_after_repeated_wasi_timeouts() {
     assert!(
         matches!(
             slow_res,
-            Err(WasmError::Runtime(WasmRuntimeError::Timeout(25)))
+            Err(WasmError::Runtime(WasmRuntimeError::Timeout(200)))
         ),
-        "expected Timeout(25) for slow call, got {slow_res:?}"
+        "expected Timeout(200) for slow call, got {slow_res:?}"
     );
     assert!(
         matches!(
