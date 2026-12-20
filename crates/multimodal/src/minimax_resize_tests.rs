@@ -1,35 +1,26 @@
-//! Source geometry, pixel identity and lazy decode regressions.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use super::*;
 use crate::{test_support::http_client_builder, ImageDetail, ImageSource};
-/// The aligned size against the model processor's arithmetic, row for row:
-/// both floors, a float product that lands above the floor, the grid rounded
-/// up, a cap rounded down to the grid and the scale back under it.
 #[test]
 fn aligned_sizes_match_the_model_processor() {
     for ((w, h, cap), expected) in [
-        // The default cap: a floor, the grid alone, the scale back.
         ((1, 1, 2016), (168, 168)),
         ((500, 400, 2016), (504, 420)),
         ((512, 512, 2016), (532, 532)),
         ((2000, 2000, 2016), (2016, 2016)),
         ((2000, 1334, 2016), (2016, 1344)),
         ((4284, 5712, 2016), (1512, 2016)),
-        // The area floor, then the short-side floor on what it left.
         ((224, 112, 2016), (336, 168)),
         ((167, 168, 2016), (168, 196)),
         // 153 * (168.0 / 153) lands above 168: one grid step more.
         ((153, 153, 2016), (196, 196)),
-        // A floor first, then the cap on the enlarged long side.
         ((1000, 50, 2016), (2016, 112)),
         ((50, 1000, 1000), (56, 980)),
-        // A cap off the grid is rounded down; a cap on it stands.
         ((1000, 500, 1000), (980, 504)),
         ((1000, 500, 1009), (1008, 504)),
         // 2016 * 2016 / 2044 = 1988.38 is cut to 1988, on the grid already.
         ((2017, 2016, 2016), (2016, 1988)),
         ((3600, 3600, 3600), (3584, 3584)),
-        // A side the scale takes to nothing keeps one cell.
         ((33600, 168, 140), (140, 28)),
         ((100, 100, 27), (28, 28)),
     ] {
@@ -50,7 +41,6 @@ fn aligned_sizes_match_the_model_processor() {
     assert_eq!(error.code(), crate::MediaErrorCode::InvalidRequest);
 }
 
-/// Ensure planned grids bypass legacy short-side staging and area shrinking.
 #[test]
 fn processor_does_not_repeat_resize_or_shrink_to_legacy_area_budget() {
     use crate::vision::{processors::minimax_m3::MiniMaxM3VisionProcessor, VisionPreProcessor};
@@ -73,9 +63,6 @@ fn processor_does_not_repeat_resize_or_shrink_to_legacy_area_budget() {
     }
 }
 
-/// No aligned size is planned over the processor's 200:1 aspect limit, nor
-/// for a source over it: the nearest-grid size stands, and the processor
-/// serves or refuses it as before.
 #[test]
 fn a_planned_size_stays_within_the_processors_aspect_limit() {
     use crate::vision::{processors::minimax_m3::MiniMaxM3VisionProcessor, VisionPreProcessor};
@@ -85,11 +72,9 @@ fn a_planned_size_stays_within_the_processors_aspect_limit() {
         .insert(RESIZED_KEY.into(), serde_json::json!(true));
     let processor = MiniMaxM3VisionProcessor::from_preprocessor_config(&config).unwrap();
     for ((w, h, cap), planned) in [
-        // Aligned 5628x28 is 201:1; the nearest-grid size keeps 199:1.
         ((5572, 28, 5640), (22_288, 112)),
         ((28, 5572, 5640), (112, 22_288)),
         ((4095, 21, 5628), (21_840, 112)),
-        // Aligned 5600x28 is 200:1 and stands.
         ((5600, 28, 5600), (5600, 28)),
     ] {
         let size = image(encoded(w, h), cap).unwrap().size();
@@ -102,14 +87,11 @@ fn a_planned_size_stays_within_the_processors_aspect_limit() {
             vec![(size.width as usize / 28) * (size.height as usize / 28)]
         );
     }
-    // The model processor sizes no source over 200:1: the plan is the
-    // nearest-grid one, which the processor refuses as before.
     let size = image(encoded(1, 499), 2016).unwrap().size();
     assert_eq!((size.width, size.height), (112, 55_888));
     assert!(processor.calculate_num_tokens(112, 55_888).is_err());
 }
 
-/// Encode a small source fixture for lazy decode.
 fn encoded(w: u32, h: u32) -> Arc<ImageFrame> {
     let mut bytes = std::io::Cursor::new(Vec::new());
     DynamicImage::new_rgb8(w, h)
@@ -125,7 +107,6 @@ fn encoded(w: u32, h: u32) -> Arc<ImageFrame> {
     ))
 }
 
-/// Check lazy decode dimensions and cache identities for equivalent grids.
 #[test]
 fn lazy_pixels_match_header_and_cache_identity() {
     let original = encoded(2000, 100);
@@ -142,7 +123,6 @@ fn lazy_pixels_match_header_and_cache_identity() {
     assert_eq!(resized.hash, image(original, 1007).unwrap().hash);
 }
 
-/// Reject oversized headers before trying to decode an empty payload.
 #[test]
 fn rejects_image_budget_before_decoding_pixels() {
     let frame = Arc::new(ImageFrame::encoded(
@@ -163,14 +143,8 @@ fn rejects_image_budget_before_decoding_pixels() {
     assert!(budget(IMAGE_MAX_TOTAL_PIXELS, IMAGE_MAX_TOTAL_PIXELS, "image").is_ok());
 }
 
-/// Check source planning across both rules. The aligned size, where the
-/// budget and the aspect limit admit it, is on the grid, holds one cell at
-/// least and stays under the cap rounded down to the grid. Everywhere else the
-/// nearest-grid size stands to the pixel, half-grid ties included.
 #[test]
 fn geometry_matrix_and_ties_obey_the_source_contract() {
-    // Calculate the branch's rational scale separately, including caps exactly
-    // halfway between grid points after shrinking and sub-patch inputs.
     let round_grid = |side: u64, numerator: u64, denominator: u64| {
         let n = side * numerator;
         let d = denominator * 28;
@@ -227,7 +201,6 @@ fn geometry_matrix_and_ties_obey_the_source_contract() {
     assert_eq!(nearest, 297);
 }
 
-/// Check direct kernel pixels for each supported encoded format and alpha policy.
 #[tokio::test]
 async fn encoded_pixels_match_direct_resize_after_transparency() {
     use image::{ImageFormat, Rgba, RgbaImage};
@@ -284,7 +257,6 @@ async fn encoded_pixels_match_direct_resize_after_transparency() {
     }
 }
 
-/// Duplicate requests share fetching; equivalent grids share pixel-cache identities.
 #[tokio::test]
 async fn tracker_deduplicates_without_confusing_effective_sizes() {
     use base64::{engine::general_purpose::STANDARD, Engine};
@@ -330,7 +302,6 @@ async fn tracker_deduplicates_without_confusing_effective_sizes() {
     assert_eq!(frames[3].size(), ImageSize::new(2016, 112));
 }
 
-/// A custom grid must not silently resize already planned source pixels again.
 #[test]
 fn source_policy_rejects_an_incompatible_processor_grid() {
     use crate::vision::processors::MiniMaxM3VisionProcessor;
@@ -340,17 +311,12 @@ fn source_policy_rejects_an_incompatible_processor_grid() {
     assert!(MiniMaxM3VisionProcessor::from_preprocessor_config(&config).is_err());
 }
 
-/// The exact fixed area is admitted using only headers; one grid step more is
-/// refused. Where the aligned size passes the budget the nearest-grid size
-/// stands, and a source that fits the budget with it is admitted.
 #[test]
 fn image_budget_boundary_needs_no_decode() {
     for ((w, h, cap), planned) in [
         ((3584, 3584, 3584), Some((3584, 3584))),
         ((3612, 3612, 3612), None),
-        // The cap is rounded down to the grid, so the aligned size fits.
         ((3600, 3600, 3600), Some((3584, 3584))),
-        // Aligned 3612x3612, 3556x3640 and 168x78820 pass the budget.
         ((3590, 3590, 4000), Some((3584, 3584))),
         ((3557, 3656, 3640), Some((3528, 3640))),
         ((1, 499, 100_000), Some((112, 55_888))),
@@ -371,7 +337,6 @@ fn image_budget_boundary_needs_no_decode() {
     }
 }
 
-/// Day-0 clamps the short-side raise and keeps engine-specific pixel identities.
 #[test]
 fn sglang_day0_geometry_and_cache_identity() {
     for ((w, h, cap), expected) in [
@@ -393,7 +358,6 @@ fn sglang_day0_geometry_and_cache_identity() {
     assert_ne!(vllm.hash, sglang.hash);
 }
 
-/// Preserve vLLM's source geometry, exact cache key and Torch-AA pixels.
 #[test]
 fn vllm_source_contract_is_unchanged_by_sglang_opt_in() {
     let frame = encoded(1000, 50);
@@ -415,10 +379,6 @@ fn vllm_source_contract_is_unchanged_by_sglang_opt_in() {
         .contains("multiple of 28 within 112..=3584"));
 }
 
-/// The frame holds the resized image, so the decoder's buffer is back in the
-/// pool when the resize returns, with or without an alpha channel; the pixels
-/// are the same as from a buffer the pool does not keep. A frame already at
-/// its planned size keeps its buffer.
 #[test]
 fn a_resized_frame_returns_the_decoders_buffer() {
     static MINE: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
@@ -456,8 +416,6 @@ fn a_resized_frame_returns_the_decoders_buffer() {
     });
 }
 
-/// A clip's identity carries the size its frames take: a cap that gives
-/// another size is another identity, and one that gives the same size is not.
 #[test]
 fn a_clip_identity_carries_its_aligned_size() {
     let identity = |cap: Option<u32>| {
@@ -470,13 +428,10 @@ fn a_clip_identity_carries_its_aligned_size() {
         clip(&mut video, cap);
         video.hash
     };
-    // 816x720 takes 672x588 under the default cap and 840x728 under 1008.
     assert_ne!(identity(None), "source");
     assert_ne!(identity(None), identity(Some(1008)));
-    // 672 is the default cap, and 2016 leaves the 840x728 of 1008.
     assert_eq!(identity(None), identity(Some(672)));
     assert_eq!(identity(Some(1008)), identity(Some(2016)));
-    // Frames a decoder left in its shared buffer give the same identity.
     let frame = crate::types::DecodedRgbFrame {
         width: 816,
         height: 720,
@@ -493,9 +448,6 @@ fn a_clip_identity_carries_its_aligned_size() {
     assert_eq!(shared.hash, identity(None));
 }
 
-/// A request's size words give each modality its long side: `detail` picks a
-/// tier, a stated cap goes ahead of it unless it equals that modality's
-/// default, and what the processor refuses or no part is sized by is no cap.
 #[test]
 fn a_requests_size_words_give_each_modality_its_long_side() {
     for (detail, cap, image, video) in [
@@ -507,21 +459,17 @@ fn a_requests_size_words_give_each_modality_its_long_side() {
         (Some("high"), None, Some(3584), Some(1288)),
         (None, Some(1008), Some(1008), Some(1008)),
         (Some("low"), Some(1008), Some(1008), Some(1008)),
-        // A cap equal to one modality's default is unstated there alone.
         (Some("low"), Some(2016), Some(672), Some(2016)),
         (Some("high"), Some(672), Some(672), Some(1288)),
         (None, Some(2016), None, Some(2016)),
         (None, Some(672), Some(672), None),
-        // Off the patch grid an image keeps the word and a clip is cut to it.
         (None, Some(1000), Some(1000), Some(980)),
         (None, Some(690), Some(690), None),
-        // No part is sized by these.
         (None, Some(0), None, None),
         (None, Some(27), None, None),
         (None, Some(140), Some(140), None),
         (None, Some(3612), None, None),
         (None, Some(u32::MAX), None, None),
-        // A word the processor refuses binds neither modality.
         (Some("LOW"), Some(1008), None, None),
         (Some("medium"), None, None, None),
     ] {
@@ -533,8 +481,6 @@ fn a_requests_size_words_give_each_modality_its_long_side() {
     }
 }
 
-/// Per-item detail helpers map image and video tiers to their documented caps
-/// and accept `"default"` as an alias for `ImageDetail::Auto`.
 #[test]
 fn per_item_detail_tiers_and_parse_match_minimax_rules() {
     assert_eq!(ImageDetail::parse("auto"), Some(ImageDetail::Auto));
@@ -560,11 +506,8 @@ fn per_item_detail_tiers_and_parse_match_minimax_rules() {
     );
 }
 
-/// Video pixel budget enforces `scaled_w * scaled_h * ceil(frames / 2) <= 301,056,000`
-/// across exact boundaries, even/odd frame counts, and documented 16:9 durations.
 #[test]
 fn video_pixel_budget_uses_temporal_patch_divisor_and_rejects_excess() {
-    // Exact boundary: 896 * 672 * (1000 / 2) == 602,112 * 500 == 301,056,000.
     assert!(check_video_pixel_budget(896, 672, 1000).is_ok());
     // 1001 and 1002 frames both require 501 temporal pairs (301,658,112 > 301,056,000).
     for frames in [1001, 1002] {
@@ -582,15 +525,10 @@ fn video_pixel_budget_uses_temporal_patch_divisor_and_rejects_excess() {
     }
     // Single-frame clip counts as one temporal group, not zero.
     assert!(check_video_pixel_budget(672, 392, 1).is_ok());
-    // 19 min @ 2fps 16:9 default (672x392, 2280 frames) and 5 min @ 2fps high
-    // (1288x728, 600 frames) both fit under the `/ 2` temporal-merge rule
-    // (the raw un-halved product exceeded 301,056,000 for both).
     assert!(check_video_pixel_budget(672, 392, 2280).is_ok());
     assert!(check_video_pixel_budget(1288, 728, 600).is_ok());
     assert!(check_video_pixel_budget(1288, 728, 644).is_err());
 
-    // `clip()` hashes aligned identity without prematurely rejecting clips whose
-    // processor config (e.g. explicit `max_pixels`) will downscale them.
     let frame = crate::types::DecodedRgbFrame {
         width: 1288,
         height: 1288,
@@ -607,9 +545,6 @@ fn video_pixel_budget_uses_temporal_patch_divisor_and_rejects_excess() {
     assert_ne!(clip_over_default.hash, "over");
 }
 
-/// Tracker applies per-image `detail` (`low` = 672, `auto` = 2016, `high` = 3584)
-/// on both aligned and SGLang MiniMax paths, with explicit `max_long_side_pixel`
-/// taking precedence over `detail`.
 #[tokio::test]
 async fn tracker_applies_per_image_detail_tiers_for_minimax() {
     use base64::{engine::general_purpose::STANDARD, Engine};
@@ -622,7 +557,6 @@ async fn tracker_applies_per_image_detail_tiers_for_minimax() {
     let connector = Arc::new(
         MediaConnector::new(http_client_builder(), MediaConnectorConfig::default()).unwrap(),
     );
-    // 4000x2000 source is above every image tier so each tier yields a distinct size.
     let source = encoded(4000, 2000);
     let url = format!(
         "data:image/png;base64,{}",
@@ -659,7 +593,6 @@ async fn tracker_applies_per_image_detail_tiers_for_minimax() {
                 _ => panic!("image expected"),
             })
             .collect();
-        // Long side matches 672 (low), 2016 (auto), 3584 (high), and 1008 (explicit cap).
         assert_eq!(frames[0].size().width, 672, "sglang={sglang} low");
         assert_eq!(frames[1].size().width, 2016, "sglang={sglang} auto");
         assert_eq!(frames[2].size().width, 3584, "sglang={sglang} high");

@@ -1,0 +1,44 @@
+shows: Under power-of-two when every worker is overloaded, near-full KV pressure does not steer traffic onto a much deeper queue.
+
+gateway:
+  # One runtime thread: no scrape or pick runs between the engine's restating
+  # of the load limit and its storing of the loads that placement reads.
+  args: [--runtime-worker-threads, "1"]
+
+workers:
+  - name: deep
+  - name: shallow
+
+script:
+  # Until the load limit counts both workers: see the README (#11676).
+  - send: { as: prime, count: 2, headers: { x-setup: "on" } }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: worker_load, load_limit: "0" }
+        is: 2
+  # Both workers cross the overload thresholds (waiting >= 8, active KV >= 0.8),
+  # so not-overloaded lifts and least-load orders the pair. `deep` holds 70
+  # more queued requests at 0.935 KV than `shallow` at 0.997 KV.
+  - state_load: { worker: deep, load: { num_running_reqs: 48, num_waiting_reqs: 650, token_usage: 0.935 } }
+  - state_load: { worker: shallow, load: { num_running_reqs: 48, num_waiting_reqs: 580, token_usage: 0.997 } }
+  # Both reports have reached the engine once queued use is (650 + 580) / 16 = 76.875.
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: worker_load, load_limit: "0" }
+        is: 76.875
+  - send: { as: steered, count: 6 }
+
+expect:
+  - answers: { of: prime, status: 200, worker: { deep: 1, shallow: 1 } }
+  - answers: { of: steered, status: 200, worker: { shallow: 6 } }
+  - received: { deep: 1, shallow: 7 }
+  - metric:
+      name: smg_worker_overload_fallback_total
+      labels: { stage: selection }
+      is: 6
+  - metric:
+      name: smg_worker_overload_shed_total
+      labels: { stage: selection }
+      is: 0

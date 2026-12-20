@@ -1,16 +1,7 @@
-//! An admission's `share`: a number or the word `auto`, and what each host reads of it.
-
 use serde_json::json;
 
 use super::*;
 
-/// An admission's `share` is a number above 0, at most 1, or the word
-/// `auto`, which a `share` left out reads as too. Under `auto` the field
-/// reads 0, and the admission says that its part follows the count of
-/// hosts. A number reads as itself, and 1 is the whole. A number outside
-/// the range is refused at the admission's `share` under every host,
-/// whether a binding names the admission or none does. The read of the key
-/// takes no other word, and no written 0, which would read as the word.
 #[test]
 fn a_share_is_a_number_or_auto_which_a_share_left_out_is_too() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
@@ -49,8 +40,6 @@ fn a_share_is_a_number_or_auto_which_a_share_left_out_is_too() {
             }
         }
     }
-    // The read takes no word but `auto`, no 0 in any of its forms, and
-    // nothing that is neither a number nor a word.
     let takes = "expected a number above 0, at most 1, or the word `auto`";
     for other in [
         json!("half"),
@@ -71,13 +60,6 @@ fn a_share_is_a_number_or_auto_which_a_share_left_out_is_too() {
     }
 }
 
-/// No host refuses `auto`. A host that states its count of hosts follows
-/// it: an admission that is on and has the share, the word written or the
-/// key left out, awaits the first count. A host that states none is one
-/// host alone: the admission is built at the whole and awaits nothing, and
-/// the engine keeps the word that the host stands alone. A host that reads
-/// no share judges at the whole, and keeps no such word. A `share` that is
-/// a number asks nothing of any host.
 #[cfg(feature = "in-process")]
 #[test]
 fn no_host_refuses_auto_and_a_host_that_states_no_count_is_alone() {
@@ -86,8 +68,6 @@ fn no_host_refuses_auto_and_a_host_that_states_no_count_is_alone() {
     let left_out = holding(json!({ "rate_limits": limits }));
     let held = holding(admission(json!({ "share": "auto" })));
     let numbered = holding(admission(json!({ "share": 0.5 })));
-    // Whether the engine awaits a count under `document`, and whether it
-    // holds that its host stands alone.
     let kept = |document: &PolicySpec, host: StageRegistry| {
         let built = document.validate_in(&host, &[]);
         let built = built.expect("no host refuses the share");
@@ -113,11 +93,6 @@ fn no_host_refuses_auto_and_a_host_that_states_no_count_is_alone() {
     assert!(off.validate().is_ok());
 }
 
-/// The check of a limit in `enforce` whose amount times `share` is under 1
-/// reads a number alone. Under `auto`, written or left out, no count is
-/// known where a document is checked: such a limit is taken, and passes
-/// one request on each full counter where the count brings its part under
-/// one.
 #[test]
 fn a_limit_in_enforce_under_auto_is_not_held_to_one_request_a_host() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }]);
@@ -134,11 +109,6 @@ fn a_limit_in_enforce_under_auto_is_not_held_to_one_request_a_host() {
     assert_eq!(refused.expect_err("under one request a host"), told);
 }
 
-/// A document writes its `share` back as it stands: a number, or nothing
-/// under `auto`, which is the default. The word and a key left out read
-/// as one admission. A program states a number by writing it into the
-/// field: 1 is the whole, and it stays written. A program that writes 0
-/// there states `auto`.
 #[test]
 fn a_share_is_written_back_as_it_stands() {
     let read = |share: Option<Value>| {
@@ -163,8 +133,6 @@ fn a_share_is_written_back_as_it_stands() {
     let again: Admission = serde_json::from_value(again).expect("an admission");
     assert_eq!(again, auto);
     assert!(again.share_is_auto());
-    // A program states the whole by writing 1, and any other part by its
-    // number.
     let mut whole = auto.clone();
     whole.share = 1.0;
     assert!(!whole.share_is_auto());
@@ -174,7 +142,6 @@ fn a_share_is_written_back_as_it_stands() {
     moved.share = 0.5;
     assert!(!moved.share_is_auto());
     assert_eq!(written(&moved), Some(json!(0.5)));
-    // And `auto` by writing 0.
     let mut numbered = read(Some(json!(0.25)));
     numbered.share = 0.0;
     assert!(numbered.share_is_auto());

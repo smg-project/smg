@@ -1,8 +1,3 @@
-//! In `by_ring`, a pair side using `ring` takes the first worker in its list reached on
-//! the caller's ring, even with the loads here. An allowed `ring` override applies to
-//! both pair sides by prompt prefix or key. Items still use the binding's encode profile,
-//! walking from each item's text when that profile reads the ring.
-
 use super::{
     super::{
         lent_ring_shadows::Walked,
@@ -14,10 +9,8 @@ use super::{
 
 const UNREAD: &str = r#""encode":"turns","prefill":"turns","decode":"idle""#;
 
-/// The labels of the profiles that decided a pair's two sides.
 type Labels = (&'static str, Option<&'static str>);
 
-/// Returns prefill and decode positions and labels for lists of two workers each.
 fn asked(
     engine: &'static InProcess,
     three: &Three,
@@ -119,7 +112,6 @@ fn an_encode_requests_items_are_lent_the_ring_by_their_bindings_encode_profile()
 const LONG: &[u32] = &[7; 1024];
 const SHORT: &[u32] = &[7; 64];
 
-/// Only prefill is pinned. Each decode walk starts at the key from that call's binding.
 #[test]
 fn an_encode_requests_decode_side_walks_the_lent_ring_from_its_sessions_key() {
     let sides = r#""encode":"turns","prefill":"turns","decode":"ring""#;
@@ -200,12 +192,10 @@ fn an_encode_request_that_names_the_ring_profile_is_placed_by_it_on_its_pairs_si
         assert_eq!(named, ((1, 1), ringed), "{form}: over the lent ring");
         let walked = walks(&ring);
         assert!(walked > 0, "{form}: the named pair's sides walk the ring");
-        // A key keeps its pin under either profile: this request states none.
         let (pair, labels) = asked(engine, &three, Some(&ring), 1024, &(), None);
         assert_eq!(labels, ("turns", Some("idle")), "{form}: no name");
         assert_eq!(pair.1, 0, "{form}: the idle decode");
         assert_eq!(walks(&ring), walked, "{form}: no name walks no ring");
-        // A fresh key avoids an existing pin when each stage falls back to its own ring.
         let other = [("x-talk", "t-2")];
         let own = asked(engine, &three, None, 1024, &other, Some("ring"));
         assert_eq!(own.1, ringed, "{form}: the stage's own ring");

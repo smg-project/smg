@@ -1,6 +1,3 @@
-//! The gateway's side of the external-router contract: what a third-party
-//! router gets to see of the gateway, and how one is mounted as a router.
-
 use std::{any::Any, fmt, future::Future, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
@@ -50,11 +47,6 @@ impl GatewayWorker {
         Arc::new(Self(worker))
     }
 
-    /// The handle of the worker Grand Central placed a realtime session on.
-    /// The session's load guard is made here, of the engine's answer
-    /// ([`Placed::guard`]): the engine hears the dispatch now, and the
-    /// handle keeps the guard to its own end ([`PlacedWorker`]). It keeps
-    /// the count the session owes too, for the external router's send.
     pub(crate) fn placed(placed: &Placed, headers: Option<&HeaderMap>) -> Arc<dyn ExternalWorker> {
         let guard = placed.guard(extract_routing_key(headers));
         Arc::new(PlacedWorker {
@@ -114,16 +106,8 @@ impl ExternalWorker for GatewayWorker {
     }
 }
 
-/// A gateway worker with the load guard of the realtime session Grand
-/// Central placed on it ([`GatewayWorker::placed`]). The handle is all a
-/// session keeps of its set-up, and it keeps it to its end: the relay of a
-/// REST call returns, a WebSocket's proxy ends, a WebRTC bridge ends. The
-/// guard falls there with the handle, and the engine hears that the session
-/// ended, as an end nobody reported. It hears no outcome: the handle reports
-/// the upstream status to the worker alone.
-///
-/// The hold a session asks of its worker ([`ExternalWorker::hold_load`]) is
-/// an empty one here: the handle's own guard counts the session once.
+/// The hold a session asks of its worker is an empty one here: the handle's own guard counts the
+/// session once.
 struct PlacedWorker {
     worker: GatewayWorker,
     _guard: WorkerLoadGuard,
@@ -255,17 +239,12 @@ pub fn external_context(ctx: &AppContext) -> ExternalContext {
 pub struct ExternalRouterAdapter {
     spec: ExternalRouterSpec,
     inner: Arc<dyn ExternalRouter>,
-    /// The tenant rate limiter, when configured: every route that charges a
-    /// tenant reserves through it before the router dispatches
-    /// ([`Self::route_reserved`]).
     rate_limit_manager: Option<Arc<RateLimitManager>>,
-    /// The registry, for the canonical name of the model a route names
-    /// ([`Self::route_reserved`]).
     worker_registry: Arc<WorkerRegistry>,
 }
 
 impl ExternalRouterAdapter {
-    /// Build the router `spec` describes against this gateway.
+    /// Builds the router `spec` describes against this gateway, or gives the build's error.
     pub async fn mount(
         spec: ExternalRouterSpec,
         ctx: &AppContext,
@@ -283,15 +262,6 @@ impl ExternalRouterAdapter {
         &self.spec
     }
 
-    /// Route `request` through the provider router under the tenant's
-    /// reservation, as the gateway's own HTTP routers route theirs: reserved
-    /// once before the dispatch, resolved once on the router's answer
-    /// (`tenant_rate_limit`). A denied request never reaches the provider
-    /// router, so its request and its refusal are counted here. The
-    /// reservation is keyed by the canonical name of `model_id`, an alias
-    /// resolved through the registry as the other routers resolve theirs;
-    /// the count carries the name as the route gave it, like the provider
-    /// router's own series.
     async fn route_reserved<T, F, Fut>(
         &self,
         tenant_meta: &TenantRequestMeta,
@@ -311,13 +281,9 @@ impl ExternalRouterAdapter {
             ));
         }
         let is_stream = request.is_stream();
-        // Resolve once, here, so the reservation is keyed by the canonical
-        // model ID, as on the regular and the disaggregated routers: the
-        // limiter's per-model rules match the name, and an alias (configured,
-        // or a provider's discovered variant) is registered against the
-        // served one. The provider router gets the name the route gave it,
-        // as before, and so does a refusal's count, which sits next to that
-        // router's own series.
+        // Resolve once here so the reservation is keyed by the canonical model ID, which the
+        // limiter's per-model rules match; the provider router and a refusal's count get the
+        // requested name.
         let requested_model = model_id;
         let canonical_model = self.worker_registry.resolve_model_alias(model_id);
         let model_id = canonical_model.as_deref().unwrap_or(model_id);
@@ -344,18 +310,8 @@ impl ExternalRouterAdapter {
             .await
     }
 
-    /// Count a request the tenant limit refused ahead of the provider
-    /// router, which counts the ones it dispatches: the request under the
-    /// router's type (`router_type`, the name the router gives itself) with
-    /// backend `external` and the route's endpoint, and the refusal under its
-    /// class and reason. The OpenAI-compatible router counts its dispatched
-    /// traffic under that same type; the Anthropic router counts its own
-    /// under the HTTP router's type and the Gemini router counts none, so a
-    /// refusal of theirs is the first series under their own name. `model_id`
-    /// is the name the route gave, as those routers label their own series
-    /// (an alias stays an alias), under the gateway's label bound: a name the
-    /// registry does not know counts as `other`, where the provider router's
-    /// own bound keeps the name.
+    /// A denied request never reaches the provider router, so its request and refusal are counted
+    /// here; a model name the registry does not know counts as `other`.
     fn record_denied(&self, model_id: &str, route: &str, is_stream: bool, denied: &Response) {
         let router_type = self.inner.router_type();
         let endpoint = route_to_endpoint(route);
@@ -455,11 +411,8 @@ impl RouterTrait for ExternalRouterAdapter {
         body: Arc<CreateMessageRequest>,
         model_id: &str,
     ) -> Response {
-        // `rid` is this gateway's extension, forwarded to an engine for log
-        // correlation; a provider refuses an unknown top-level field. The
-        // OpenAI-compatible providers drop the gateway-only fields from
-        // their JSON payload (`strip_sglang_fields`); a Messages provider
-        // posts the typed request, so the field is cleared here.
+        // A provider refuses an unknown top-level field, and a Messages provider posts the typed
+        // request, so the gateway's `rid` extension is cleared here.
         let mut body = Arc::unwrap_or_clone(body);
         body.rid = None;
         self.route_reserved(tenant_meta, body, "/v1/messages", model_id, |body| {
@@ -476,8 +429,6 @@ impl RouterTrait for ExternalRouterAdapter {
         body: InteractionsRequest,
         model_id: Option<&str>,
     ) -> Response {
-        // The charge is keyed by the model the route named, else the one the
-        // request names.
         let model = model_id
             .or_else(|| body.get_model())
             .unwrap_or_default()
@@ -489,7 +440,6 @@ impl RouterTrait for ExternalRouterAdapter {
         .await
     }
 
-    // A provider's realtime set-up reads no caller: no engine places it.
     async fn route_realtime_session(
         &self,
         headers: Option<&HeaderMap>,

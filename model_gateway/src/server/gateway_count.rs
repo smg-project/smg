@@ -3,36 +3,28 @@
 use std::{cell::Cell, collections::HashSet, num::NonZeroU32, time::Duration};
 
 use smg_mesh::{gossip::NodeStatus, is_discovered, ClusterState};
-use tokio::{task, time};
+use tokio::{sync::watch, task, time};
 use tracing::info;
 
 use crate::mesh::discovery::MeshDiscoveryConfig;
 
-/// The mesh crate's gossip round.
-const MESH_READ_PERIOD: Duration = Duration::from_secs(1);
+/// Slow safety read in case a membership notice is missed.
+const MESH_SAFETY_READ_PERIOD: Duration = Duration::from_secs(30);
 
-/// Who states this gateway's count of gateways to its engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CountSource {
-    /// The controller at the gateway's address, for the specs it pushes.
     Controller,
-    /// The watch of router pods: the Ready pods under its selector.
     Pods,
-    /// The mesh: its live members, one per address.
     Mesh,
-    /// No one: the gateway is one host alone.
     Alone,
 }
 
 impl CountSource {
-    /// Whether the gateway itself counts: by its watch or by its mesh.
     pub(crate) fn is_own(self) -> bool {
         matches!(self, Self::Pods | Self::Mesh)
     }
 }
 
-/// The one source of the count, from whether a controller's address is set,
-/// the watch of router pods the gateway would run, and whether a mesh runs.
 pub(crate) fn count_source(
     controller: bool,
     watch: Option<&MeshDiscoveryConfig>,
@@ -49,7 +41,6 @@ pub(crate) fn count_source(
     }
 }
 
-/// Tells the engine each new count of one source, `by`; none before its first.
 pub(crate) struct GatewayCount {
     by: &'static str,
     tell: Box<dyn Fn(NonZeroU32) + Send>,
@@ -112,17 +103,38 @@ pub(crate) fn count_by_mesh(
     state: ClusterState,
     self_name: String,
     sought: impl Fn() -> bool + Send + 'static,
+    mut changes: watch::Receiver<u64>,
 ) -> task::JoinHandle<()> {
     #[expect(
         clippy::disallowed_methods,
         reason = "the mesh's count runs for the lifetime of the server; shutdown aborts the handle"
     )]
     task::spawn(async move {
-        // The mesh crate offers no notice of a membership change.
-        let mut rounds = time::interval(MESH_READ_PERIOD);
+        let mut safety = time::interval_at(
+            time::Instant::now() + MESH_SAFETY_READ_PERIOD,
+            MESH_SAFETY_READ_PERIOD,
+        );
+        safety.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+        let mut watch_open = true;
+
+        let _ = changes.borrow_and_update();
+        count.mesh_count(&state, &self_name, sought());
+
         loop {
-            rounds.tick().await;
-            count.mesh_count(&state, &self_name, sought());
+            tokio::select! {
+                changed = changes.changed(), if watch_open => {
+                    if changed.is_err() {
+                        watch_open = false;
+                        continue;
+                    }
+                    count.mesh_count(&state, &self_name, sought());
+                    safety.reset();
+                }
+                _ = safety.tick() => {
+                    let _ = changes.borrow_and_update();
+                    count.mesh_count(&state, &self_name, sought());
+                }
+            }
         }
     })
 }

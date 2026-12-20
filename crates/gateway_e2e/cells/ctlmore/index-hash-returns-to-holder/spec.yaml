@@ -1,0 +1,21 @@
+# Mock workers send no cache events, so the index is the controller's own
+# record of where it sent each prefix. Each request names its token ids in
+# the x-smg-routing-tokens header, and its gateway sends the controller the
+# hashes of their blocks of 16. A hash index keys a request's head at
+# token 32 alone.
+apiVersion: smg.policy/v1
+view:
+  boundaries: [32]
+index:
+  mock-model: { kind: hash }
+profiles:
+  cache:
+    filter: [healthy]
+    score:
+      # Weighed four times least-load, as the cache_aware preset weighs it.
+      - prefix-affinity: { weight: 4 }
+      - least-load
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: cache

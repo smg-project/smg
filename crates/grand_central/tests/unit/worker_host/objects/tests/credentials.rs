@@ -1,6 +1,3 @@
-//! The host's own discovery identifies rows eligible for its found credential and clients,
-//! including ranks. The writer can be a door or a standby applier.
-
 use smg_worker::connection::http_client::WorkerHttpClientSettings;
 
 use super::*;
@@ -12,7 +9,6 @@ fn found_by_discovery(key: &str) -> Registrant {
     Registrant::provider(DISCOVERY, key).expect("a whole maker")
 }
 
-/// `identity` supplies the client certificate and key.
 fn clients_with(identity: Option<&[u8]>) -> Arc<WorkerHttpClientCache> {
     clients_built(identity, false)
 }
@@ -31,7 +27,6 @@ fn plain_clients() -> Arc<WorkerHttpClientCache> {
     clients_with(None)
 }
 
-/// The default pool leaves the HTTP version unforced here.
 fn holds_client_of(
     registry: &WorkerRegistry<Members>,
     url: &str,
@@ -44,7 +39,6 @@ fn holds_client_of(
     held.is_some_and(|held| Arc::ptr_eq(&held, &theirs))
 }
 
-/// The worker's own slot builds its client on first use.
 fn holds_no_client(registry: &WorkerRegistry<Members>, url: &str) -> bool {
     let object = registry.get_by_url(url).expect("an object");
     object.http_client_handle_if_initialized().is_none()
@@ -97,7 +91,6 @@ fn a_found_rows_object_takes_the_hosts_found_http_client_and_no_other_row_does()
     }
 }
 
-/// An unspecified wire defaults to HTTP here. gRPC takes precedence even when HTTP is also listed.
 #[test]
 fn an_http_rows_object_takes_the_hosts_http_client_and_no_other_wires_does() {
     let wired = |key, wire_modes| WorkerFacts {
@@ -140,7 +133,6 @@ fn an_http_rows_object_takes_the_hosts_http_client_and_no_other_wires_does() {
     }
 }
 
-/// For HTTP calls to workers the host discovered, its found client takes precedence.
 #[test]
 fn a_found_rows_object_keeps_its_found_client_where_the_host_handed_both() {
     let registry = Arc::new(WorkerRegistry::<Members>::new());
@@ -160,7 +152,6 @@ fn a_found_rows_object_keeps_its_found_client_where_the_host_handed_both() {
     );
 }
 
-/// If the host client fails to build, the object keeps the worker's lazy client slot.
 #[test]
 fn a_hosts_clients_that_build_none_leave_an_object_the_worker_crates_own() {
     let unbuilt = clients_with(Some(b"no PEM"));
@@ -171,7 +162,6 @@ fn a_hosts_clients_that_build_none_leave_an_object_the_worker_crates_own() {
     assert!(holds_no_client(&registry, A));
 }
 
-/// The old object must keep the client alive until the cache supplies it to the new object.
 #[test]
 fn a_row_laid_again_takes_the_same_client_of_the_hosts() {
     let clients = plain_clients();
@@ -194,7 +184,6 @@ fn a_row_laid_again_takes_the_same_client_of_the_hosts() {
     assert!(holds_client_of(replica.objects.registry(), A, &clients));
 }
 
-/// Prior knowledge needs cleartext HTTP, reported HTTP/2 and the host's HTTP/2 switch.
 #[test]
 fn a_row_that_states_http2_is_dialed_so_under_its_hosts_own_switch() {
     const TLS: &str = "https://tls:8000";

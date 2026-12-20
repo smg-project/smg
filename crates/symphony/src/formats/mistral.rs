@@ -1,24 +1,6 @@
-//! Mistral, the list: the calls as one JSON list after `[TOOL_CALLS]`, each object the tool's
-//! name and its arguments, the content before the marker; no thought. As Mistral 7B v0.3's chat
-//! template renders it (a space after the marker and an `id` of nine characters after each call's
-//! arguments, which the model may or may not write):
-//!
-//! ```text
-//! [TOOL_CALLS] [{"name": "get_weather", "arguments": {"city": "Paris"}, "id": "call00000"}]
-//! ```
-//!
-//! The spelling of the Mistral tokenizers before v11, the gateway's older `mistral` parser's:
-//! Mistral 7B v0.3 writes it through its template, and Mistral Small 3 (2501), Small 3.1 and
-//! Devstral Small 2505 through their own tokenizer, since their templates render no tool call
-//! (Magistral Small 2506 writes its thought as plain `<think>` text, which this table has no rows
-//! for: it stays out until a table reads it). The v11 and v13 tokenizers write a call's name and
-//! `[ARGS]` instead, which the [`mistral_v13`](super::mistral_v13()) table reads; the two names
-//! keep the two spellings apart. The list reads framed, as Llama Nemotron's does: text in place of
-//! it is malformed. The generation prompt ends at `[/INST]`, whatever the request says, so the
-//! prompt's replay starts there. Recorded as `mistral-small-24b-instruct-2501`, whose sets hold
-//! content alone; the calls stand on the turns 7B v0.3's template renders, held in the tests below.
-//!
-//! Notes on this table, and on what it leaves open: `docs/tables.md`.
+//! Mistral before v11: the calls as one JSON list after `[TOOL_CALLS]`, each object holding, after
+//! its `arguments`, an `id` member the model may or may not write. The generation prompt ends at
+//! `[/INST]` whatever the request says.
 
 use crate::format::{CallSyntax, Emits, Format};
 
@@ -45,7 +27,6 @@ mod tests {
         Declared,
     };
 
-    /// The generation prompt's tail: the user turn's close, and nothing more.
     const PROMPT: &str = "[/INST]";
 
     fn run(prompt: &str, pieces: &[&str]) -> Vec<Event<'static>> {
@@ -80,7 +61,6 @@ mod tests {
         out.into_owned().drain()
     }
 
-    /// The malformed text, whole: the events that carry it depend on the cuts, the text does not.
     fn malformed(events: &[Event]) -> String {
         events
             .iter()
@@ -91,15 +71,12 @@ mod tests {
             .collect()
     }
 
-    /// A turn as Mistral 7B v0.3's chat template renders it, and the message it rendered.
     struct Turn {
         output: &'static str,
         content: &'static str,
         calls: &'static [(&'static str, &'static str)],
     }
 
-    /// The turns the template renders, and the spellings the model writes beyond it: no space
-    /// after the marker, no `id`.
     const TURNS: &[Turn] = &[
         Turn {
             output: "[TOOL_CALLS] [{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}, \"id\": \"call00000\"}]",
@@ -210,14 +187,11 @@ mod tests {
             event,
             Event::ToolCallStart { index: 2, name, .. } if name == "get_stock_price"
         )));
-        // The `id` member is the object's: it is in no call's arguments, and its bytes are the
-        // call's source, not content and not malformed.
         assert!(calls(&events)
             .iter()
             .all(|(_, arguments)| !arguments.contains("call0000")));
         assert_eq!(content(&events), "");
         assert_eq!(malformed(&events), "");
-        // A second marker opens another list: two regions, three calls.
         let events = run(
             PROMPT,
             &["[TOOL_CALLS] [{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}][TOOL_CALLS] [{\"name\": \"get_stock_price\", \"arguments\": {}}, {\"name\": \"get_stock_price\", \"arguments\": {\"ticker\": \"MSFT\"}}]"],
@@ -239,8 +213,6 @@ mod tests {
                 ..
             }
         )));
-        // The marker quoted in prose is a marker, as every marker parser reads it; the prose
-        // after it is text in place of the list.
         let events = run(
             PROMPT,
             &["The marker is [TOOL_CALLS]; the list follows it."],
@@ -259,8 +231,6 @@ mod tests {
         assert_eq!(finish(&events).0, FinishReason::Length);
     }
 
-    /// A call list written without the marker is content, at the output's start and behind prose:
-    /// the table enters its calls at the marker alone.
     #[test]
     fn a_call_list_written_without_the_marker_is_content() {
         let list = "[{\"name\": \"get_stock_price\", \"arguments\": {\"ticker\": \"ACME\"}}]";
@@ -275,9 +245,6 @@ mod tests {
 
     #[test]
     fn the_prompt_after_a_tool_result_leaves_the_output_in_content() {
-        // After a tool result the prompt ends in `[/TOOL_RESULTS]`, and its last `[/INST]` stands
-        // before the previous turn's list: the replay walks into the call state, which the prompt
-        // never enters, so the output starts in content.
         let prompt = "[INST] Weather in Paris?[/INST][TOOL_CALLS] [{\"name\": \"get_weather\", \
                       \"arguments\": {\"city\": \"Paris\"}, \"id\": \"call00000\"}]</s>\
                       [TOOL_RESULTS] {\"content\": {\"temperature\": 18}, \"call_id\": \"call00000\"}\
@@ -289,7 +256,6 @@ mod tests {
         let events = run(prompt, &["It is 18 degrees."]);
         assert_eq!(content(&events), "It is 18 degrees.");
         assert!(calls(&events).is_empty());
-        // A marker quoted in an earlier turn moves nothing.
         let quoted = "[INST] What does [TOOL_CALLS] do?[/INST] It opens the list.</s>\
                       [INST] Thanks.[/INST]";
         let events = run(quoted, &["You are welcome."]);

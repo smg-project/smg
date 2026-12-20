@@ -1,6 +1,3 @@
-//! Gateway sessions drain turns in grant order. Local hosts wait on tickets directly,
-//! so their turns never enter a gateway list.
-
 #[cfg(feature = "controller")]
 use std::{sync::mpsc, thread};
 
@@ -52,8 +49,6 @@ fn a_turn_at_a_later_document_is_listed_for_its_gateway() {
     assert_eq!(turns.take(), [id]);
 }
 
-/// A session may drain turns its stream never sends. Replay the gateway's outstanding turns
-/// immediately when a session starts.
 #[tokio::test]
 async fn a_session_that_starts_is_told_every_turn_that_stands() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -84,7 +79,6 @@ async fn a_session_that_starts_is_told_every_turn_that_stands() {
     assert_eq!(turns, [second, waits], "in the order the turns came");
 }
 
-/// Leave the list undrained so stale entries survive until the final check if cleanup fails.
 #[test]
 fn a_ticket_that_leaves_the_file_leaves_its_gateways_list() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -108,7 +102,6 @@ fn a_ticket_that_leaves_the_file_leaves_its_gateways_list() {
     };
     let passed = tickets.admit(&asks, spec.pool(), &spec, later);
     assert!(matches!(passed, Admitted::Passed { .. }), "{passed:?}");
-    // The third turn expires without a follow-up request, freeing room for the fourth.
     let fourth = waits(4, later);
     tickets.sweep(&spec, later + DISPATCH_TTL);
     let left = ids.map(|id| tickets.waiter(id).is_none());
@@ -116,8 +109,6 @@ fn a_ticket_that_leaves_the_file_leaves_its_gateways_list() {
     assert_eq!(turns.take(), [fourth], "and the list with it");
 }
 
-/// Remove the list last. Releasing a booking can grant another ticket of the same gateway.
-/// Vary which ticket wins so one case can remove the booked ticket before the waiting one.
 #[test]
 fn a_gateway_that_is_let_go_takes_its_tickets_with_it() {
     for second in [-100, -10] {
@@ -155,7 +146,6 @@ fn a_gateway_that_is_let_go_takes_its_tickets_with_it() {
     }
 }
 
-/// Under the current spec a replaced session's call returns true, so the caller does not retry.
 #[test]
 fn a_replaced_sessions_word_takes_no_ticket_off() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -185,8 +175,6 @@ fn a_replaced_sessions_word_takes_no_ticket_off() {
     assert_eq!(spec.pool().booked.get(), 0, "no part stays booked");
 }
 
-/// When a current session reports no holdings, the gateway stays. Its existing list must still
-/// receive later turns after the tickets are removed.
 #[test]
 fn a_gateway_that_stays_keeps_its_list_of_turns() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -211,8 +199,6 @@ fn a_gateway_that_stays_keeps_its_list_of_turns() {
     assert_eq!(turns.take(), [next], "the list it holds hears that turn");
 }
 
-/// Like local give-up, both calls reject specs older than the file's last apply. Those specs
-/// cannot release current bookings. On rejection the caller retries once with the active spec.
 #[cfg(feature = "controller")]
 #[test]
 fn a_gateways_tickets_stay_where_a_call_is_lent_an_earlier_document() {
@@ -231,7 +217,7 @@ fn a_gateways_tickets_stay_where_a_call_is_lent_an_earlier_document() {
     assert_eq!(after.pool().booked.get(), 1, "the turn, booked in force");
 
     assert!(
-        !tickets.give_up_of(north, turned, &before, now),
+        !tickets.give_up_of(north, turned, TicketEnd::Client, &before, now),
         "not taken"
     );
     assert!(!tickets.let_go(north, &before, now), "not taken");
@@ -240,7 +226,8 @@ fn a_gateways_tickets_stay_where_a_call_is_lent_an_earlier_document() {
     assert_eq!(after.pool().booked.get(), 1, "the booking stands");
     assert_eq!(tickets.turned_of(north).take(), [turned], "and the list");
 
-    assert!(tickets.give_up_of(north, turned, &after, now), "taken");
+    let taken = tickets.give_up_of(north, turned, TicketEnd::Client, &after, now);
+    assert!(taken, "taken");
     assert!(tickets.waiter(turned).is_none(), "given up in force");
     let given_up = (-100, TicketEnd::Client, Duration::ZERO);
     assert_eq!(ended(after.pool()), [given_up], "counted as its host's");
@@ -249,6 +236,45 @@ fn a_gateways_tickets_stay_where_a_call_is_lent_an_earlier_document() {
     assert!(tickets.waiter(waiting).is_none(), "let go in force");
     assert_eq!(ended(after.pool()), [given_up; 2], "and the one let go");
     assert_eq!(after.pool().booked.get(), 0, "no part stays booked");
+}
+
+/// An expiry ahead of the deadline counts to `now`; a turned ticket counts `waited` to its turn.
+#[cfg(feature = "controller")]
+#[test]
+fn an_expired_ticket_counts_the_wait_it_stood_to_its_deadline_at_most_or_to_its_turn() {
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+    let north = GatewayId(7);
+    let theirs = |seed| Asked {
+        gateway: north,
+        ..asked(-100, seed)
+    };
+    let waits = |seed, at| held(tickets.admit(&theirs(seed), spec.pool(), &spec, at));
+    let [turned, early, next] = [1, 2, 3].map(|seed| waits(seed, now));
+    let turn = now + Duration::from_millis(50);
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), turn);
+    assert_eq!(stands(&tickets, turned), Some(Wait::Now), "its turn came");
+    let late = waits(4, turn);
+    let expired = |id, at| tickets.give_up_of(north, id, TicketEnd::Waited, &spec, at);
+
+    let stood = Duration::from_millis(200);
+    assert!(expired(early, now + stood), "ahead of its deadline");
+    assert!(expired(turned, now + stood), "behind its turn");
+    let held_turn = (stands(&tickets, next), spec.pool().booked.get());
+    assert_eq!(
+        held_turn,
+        (Some(Wait::Now), 1),
+        "the next holds the booking"
+    );
+    let past = turn + TERMS.queue_timeout + Duration::from_secs(1);
+    assert!(expired(late, past), "behind its deadline");
+    let waited =
+        [stood, turn - now, TERMS.queue_timeout].map(|wait| (-100, TicketEnd::Waited, wait));
+    assert_eq!(
+        ended(spec.pool()),
+        waited,
+        "to the word, the turn, the deadline"
+    );
 }
 
 #[cfg(feature = "controller")]
@@ -265,8 +291,6 @@ fn a_door_asks_once_more_where_its_ask_was_not_taken() {
     assert_eq!(asks.get(), 1, "taken at once");
 }
 
-/// As for local tickets, taking a turn under another admission frees the original booking.
-/// Switching admissions before the turn discards the ticket and starts a new arrival.
 #[test]
 fn a_gateways_ticket_under_another_admission_passes_at_its_turn_and_is_new_before_it() {
     let next = "daily";
@@ -301,8 +325,6 @@ fn a_gateways_ticket_under_another_admission_passes_at_its_turn_and_is_new_befor
     assert!(tickets.waiter(third).is_none(), "the ticket left the file");
 }
 
-/// Sessions check for evictions on every wake, usually for a turn. With no leases named, one
-/// flag read suffices. Once named, leases drain on the next take, which clears the flag.
 #[cfg(feature = "controller")]
 #[test]
 fn a_take_with_no_lease_named_takes_no_lock() {

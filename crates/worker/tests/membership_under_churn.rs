@@ -1,18 +1,5 @@
-//! The membership promises under churn: writers register, upsert, replace
-//! and remove workers over a pool of URLs that outlives them, while readers
-//! read and a subscriber follows the events, at 1,024 workers over 16
-//! models, a seventeenth that comes and goes and an eighteenth that one
-//! writer lays and removes. Every round holds the
-//! writers still and checks the promises; a promise counts a round only
-//! where what it claims occurred in that round. A run fails where a check
-//! breaks, or where what a check claims occurred in none of its rounds.
-//!
-//! The seed fixes each thread's choices, not the interleaving. `CHURN_SEED`
-//! (hex after `0x`, as a run prints it) repeats the first run's choices;
-//! `CHURN_RUNS` (2) and `CHURN_SECS` (5 a run) set the runs. A value set
-//! that does not read fails the test. The last line, `RESULT metric=...`,
-//! gives the promises held in every round of every run, and their spread
-//! over the runs.
+//! `CHURN_SEED` (hex after `0x`), `CHURN_RUNS` (2) and `CHURN_SECS` (5 a run) set the runs; a value
+//! that does not read fails the test.
 
 #![cfg(feature = "test-util")]
 #![expect(
@@ -44,48 +31,26 @@ use tokio::sync::broadcast::{error::TryRecvError, Receiver};
 
 const WORKERS: usize = 1_024;
 const MODELS: usize = 16;
-/// The model that comes and goes: one write in `RARE_ONE_IN` lays a worker
-/// of it on a hot URL, where a later write soon ends it, so the model is
-/// often left without workers (promise 4's retry settings).
 const RARE: usize = MODELS;
 const RARE_ONE_IN: usize = 128;
-/// URLs a worker can take: more than the workers that stand at once, fewer
-/// than the workers that come and go, so every URL is taken by several lives.
 const URLS: usize = 1_280;
-/// URLs three writes in four go to, so that writers meet on one URL.
 const HOT_URLS: usize = 64;
-/// Two URLs past the others, that no other write takes. Writer 0 moves one
-/// worker of `PAIR_MODEL` between them, one write in `PAIR_ONE_IN` of its
-/// own: its removal from one returns before its registration at the other
-/// starts, so no membership holds workers at both (promise 1).
 const PAIR: [usize; 2] = [URLS, URLS + 1];
 const PAIR_MODEL: usize = 0;
 const PAIR_ONE_IN: u64 = 2;
-/// A model of its own at a URL of its own: writer 1 lays a worker of it and
-/// removes it, one write in `EMPTIED_ONE_IN` of its own, so every round
-/// leaves a model without workers (promise 4's retry settings).
 const EMPTIED: usize = MODELS + 1;
 const EMPTIED_URL: usize = URLS + PAIR.len();
 const EMPTIED_ONE_IN: u64 = 8;
-/// The retry count every worker carries (promise 4).
 const RETRIES: u32 = 3;
-/// The port of the first URL. The URLs are names only: nothing listens.
 const PORT_BASE: usize = 30_000;
 const WRITERS: usize = 6;
 const READERS: usize = 3;
 const ROUND: Duration = Duration::from_millis(250);
-/// What one call may take (promise 6).
 const CALL_BOUND: Duration = Duration::from_secs(2);
-/// What the writers may take to park, the subscriber to read a round's
-/// events and every thread to stop (promise 6).
 const WAIT_BOUND: Duration = Duration::from_secs(10);
-/// The label that tells one life of a URL from the next.
 const LIFE: &str = "life";
-/// The breaks of each check that a run prints.
 const NOTES_A_CHECK: u64 = 4;
 
-/// The checks, by index: the six promises of the goal, and at 0 one more,
-/// that a worker an upsert hands in enters.
 const CHECKS: [&str; 7] = [
     "U  a worker an upsert hands in enters (a Registered or Replaced event carries it)",
     "P1 a generation is a membership that existed: it holds every worker that stood through \
@@ -100,7 +65,6 @@ const CHECKS: [&str; 7] = [
     "P6 every call returns within its bound, nothing panics, every thread parks and stops",
 ];
 
-/// What each check claims occurred in a round it counts.
 const CLAIMS: [&str; 7] = [
     "an upsert ran and every event was read",
     "a read saw its model change and the pair moved",
@@ -111,28 +75,21 @@ const CLAIMS: [&str; 7] = [
     "a call ran",
 ];
 
-/// What occurs in a round: the checks' claims are read from these.
 #[derive(Clone, Copy)]
 enum Occurrence {
     Write,
     Upsert,
-    /// A removal that returned a worker.
     Removal,
-    /// A write that started while another was on its URL.
     Meeting,
-    /// A move of the pair's worker.
     Move,
-    /// The model `EMPTIED` laid and emptied.
     Emptied,
     Read,
-    /// A read that saw its model change.
     ChangedRead,
     Event,
 }
 
 const OCCURRENCES: usize = 9;
 
-/// splitmix64.
 struct Rng(u64);
 
 impl Rng {
@@ -149,31 +106,20 @@ impl Rng {
     }
 }
 
-/// What the subscriber learned from the events.
 #[derive(Default)]
 struct Events {
-    /// Lives a `Registered` or `Replaced` event carried this round.
     installed: HashSet<u64>,
-    /// Ids registered and not removed, each with the life its last event
-    /// left it at.
     live: HashMap<WorkerId, Option<u64>>,
-    /// Ids removed in the run: no event registers one again.
     removed: HashSet<WorkerId>,
-    /// Whether the subscriber fell behind this round.
     lagged_round: bool,
     lagged: u64,
 }
 
-/// The membership a check found and the round it opened: a reader holds
-/// each generation it takes against the view it loaded before the read.
 #[derive(Default)]
 struct View {
     round: usize,
-    /// The first life laid after the check. A life below it that is not in
-    /// `lives` was gone before the round, and comes back nowhere.
     floor: u64,
     lives: HashSet<u64>,
-    /// The life and URL of each worker the check found, by model and in all.
     by_model: Vec<Vec<(u64, usize)>>,
     all: Vec<(u64, usize)>,
 }
@@ -183,31 +129,23 @@ struct Shared {
     urls: Vec<String>,
     models: Vec<String>,
     stop: AtomicBool,
-    /// Writers park at their next write while set.
     hold: AtomicBool,
     parked: AtomicUsize,
-    /// Set by the coordinator to the round whose writers are parked; the
-    /// subscriber answers in `drained_round` once it read every event.
     quiet_round: AtomicUsize,
     drained_round: AtomicUsize,
-    /// The round the writers write in; 0 is the setup.
     round: AtomicUsize,
     view: RwLock<Arc<View>>,
     next_life: AtomicU64,
-    /// Writers on a URL.
     on_url: Vec<AtomicUsize>,
-    /// What occurred, by round and kind.
     occurred: Vec<[AtomicU64; OCCURRENCES]>,
     slowest_call_us: AtomicU64,
     failed: [AtomicU64; 7],
     notes: Mutex<Vec<String>>,
-    /// The lives each writer's upserts handed in this round.
     upserted: Vec<Mutex<Vec<u64>>>,
     events: Mutex<Events>,
 }
 
 impl Shared {
-    /// Counts occurrences up to round `last_round`.
     fn new(last_round: usize) -> Self {
         Self {
             registry: WorkerRegistry::new(),
@@ -243,9 +181,6 @@ impl Shared {
         }
     }
 
-    /// Counts `what` to `round`, the round it occurred in: a write's round,
-    /// or the round of the view a read was held against. A count that lands
-    /// after its round was checked counts to no round's claims.
     fn count(&self, what: Occurrence, round: usize) {
         self.occurred[round][what as usize].fetch_add(1, Ordering::SeqCst);
     }
@@ -280,9 +215,6 @@ impl Shared {
         answer
     }
 
-    /// Every registry write a writer makes, and nothing else, runs through
-    /// here: it is timed, counts as a write of `round`, and as a meeting
-    /// where another write is on its URL.
     fn write_at<T>(&self, url: usize, round: usize, call: impl FnOnce() -> T) -> T {
         if self.on_url[url].fetch_add(1, Ordering::SeqCst) > 0 {
             self.count(Occurrence::Meeting, round);
@@ -295,9 +227,6 @@ impl Shared {
 
     fn worker(&self, url: usize, model: usize) -> Arc<dyn Worker> {
         let life = self.next_life.fetch_add(1, Ordering::Relaxed);
-        // Every worker carries a retry override, resolved as a registration
-        // resolves it, so a model with workers has their retry count, and
-        // one left without workers must lose its settings.
         let mut spec = WorkerSpec::new(self.urls[url].as_str());
         spec.resilience.max_retries = Some(RETRIES);
         let (resilience, _breaker) = resolve_resilience(
@@ -319,7 +248,6 @@ impl Shared {
         Arc::new(worker)
     }
 
-    /// Waits until `done`, within `WAIT_BOUND`; past it, promise 6 breaks.
     fn wait_for(&self, stalled: &str, done: impl Fn() -> bool) -> bool {
         let start = Instant::now();
         while !done() {
@@ -346,7 +274,6 @@ fn url_of(worker: &Arc<dyn Worker>) -> Option<usize> {
     port.checked_sub(PORT_BASE)
 }
 
-/// Promise 3 on what a removal returned; whether it returned a worker.
 fn removed(shared: &Shared, round: usize, gone: Option<Arc<dyn Worker>>) -> bool {
     let Some(gone) = gone else {
         return false;
@@ -358,15 +285,12 @@ fn removed(shared: &Shared, round: usize, gone: Option<Arc<dyn Worker>>) -> bool
     true
 }
 
-/// A write a writer makes at a URL.
 #[derive(Clone, Copy, Debug)]
 enum Form {
     Register,
-    /// One of the four upserts, by index.
     Upsert(usize),
     Replace,
     Remove,
-    /// A removal of the worker found at the URL, where it still stands.
     RemoveIf,
     RemoveByUrl,
 }
@@ -442,12 +366,7 @@ fn write_as(shared: &Shared, me: usize, url: usize, model: usize, form: Form) {
     }
 }
 
-/// Moves the worker of the pair from the URL of the pair at `at` to the
-/// other: the removal returns before the registration starts, so no
-/// membership holds workers at both. The first call only lays the worker at
-/// the first URL. The new worker is built first, so that its registration
-/// follows the removal at once. A move that does not take place breaks
-/// promise 1, whose pair check it leaves empty; one that does is counted.
+/// The new worker is built first, so that its registration follows the removal at once.
 fn move_pair(shared: &Shared, at: &mut Option<usize>) {
     let to = at.map_or(0, |at| 1 - at);
     let worker = shared.worker(PAIR[to], PAIR_MODEL);
@@ -478,9 +397,6 @@ fn move_pair(shared: &Shared, at: &mut Option<usize>) {
     *at = Some(to);
 }
 
-/// Lays a worker of `EMPTIED` at its URL and removes it, so that the model
-/// holds no worker when the writers park. Either write failing breaks
-/// promise 4.
 fn empty_model(shared: &Shared) {
     let worker = shared.worker(EMPTIED_URL, EMPTIED);
     let round = shared.round.load(Ordering::SeqCst);
@@ -530,9 +446,6 @@ fn whose(model: Option<usize>) -> String {
     )
 }
 
-/// Promise 1 on one generation a reader took for `model` (`None`: the
-/// global generation), against `view`, loaded before the read; the lives
-/// it holds.
 fn check_members(
     shared: &Shared,
     view: &View,
@@ -611,11 +524,6 @@ fn check_members(
     lives
 }
 
-/// Promise 1 on a read of `model`'s entry: its generation, then the list
-/// `list` takes, whose first member is asked if it is routable. Where their
-/// lives differ, a write that changed the model landed between the two
-/// snapshots, during the read: it counts a changed read to the round of
-/// `view`, the round the read was held against.
 fn read_model(
     shared: &Shared,
     view: &View,
@@ -741,7 +649,6 @@ fn subscriber(shared: &Shared, mut events: Receiver<WorkerEvent>) {
         let quiet = shared.quiet_round.load(Ordering::SeqCst);
         match events.try_recv() {
             Ok(event) => {
-                // The round's events are read before the next round opens.
                 shared.count(Occurrence::Event, shared.round.load(Ordering::SeqCst));
                 take_event(shared, &mut shared.events.lock(), event);
             }
@@ -764,7 +671,6 @@ fn subscriber(shared: &Shared, mut events: Receiver<WorkerEvent>) {
     }
 }
 
-/// The view a reader holds its generations against from `round` on.
 fn view_of(shared: &Shared, live: &[(WorkerId, Arc<dyn Worker>)], round: usize) -> View {
     let mut view = View {
         round,
@@ -787,22 +693,16 @@ fn view_of(shared: &Shared, live: &[(WorkerId, Arc<dyn Worker>)], round: usize) 
     view
 }
 
-/// What a check found beside the breaks it counted.
 struct Checked {
-    /// Whether every event of the round was read (U and P5 count the round
-    /// only then).
     complete: bool,
     live: usize,
-    /// The view of the round the check opens.
     view: View,
 }
 
-/// The checks of a round, with every writer parked and every event read.
 fn check_round(shared: &Shared, next_round: usize) -> Checked {
     let registry = &shared.registry;
     let live = registry.get_all_with_ids();
 
-    // P2: one live worker a URL, and the URL reaches it.
     let mut by_url: HashMap<&str, &WorkerId> = HashMap::with_capacity(live.len());
     for (id, worker) in &live {
         if let Some(other) = by_url.insert(worker.url(), id) {
@@ -830,8 +730,6 @@ fn check_round(shared: &Shared, next_round: usize) -> Checked {
         }
     }
 
-    // P4: every member of a model's entry stands at its URL, and every live
-    // worker is a member of its model's entry.
     let mut members = 0;
     for name in &shared.models {
         for member in registry.get_by_model(name).iter() {
@@ -867,8 +765,6 @@ fn check_round(shared: &Shared, next_round: usize) -> Checked {
         );
     }
 
-    // P4: a model left without workers has no retry settings, and one with
-    // workers has the retry count they carry.
     let mut by_model = vec![0_usize; shared.models.len()];
     for (_, worker) in &live {
         if let Some(count) = model_of(worker).and_then(|model| by_model.get_mut(model)) {
@@ -892,7 +788,6 @@ fn check_round(shared: &Shared, next_round: usize) -> Checked {
         }
     }
 
-    // U and P5 from the events.
     let lives: HashMap<WorkerId, Option<u64>> = live
         .iter()
         .map(|(id, worker)| (id.clone(), life_of(worker)))
@@ -949,19 +844,13 @@ fn check_round(shared: &Shared, next_round: usize) -> Checked {
     }
 }
 
-/// How a round's check went.
 #[derive(Clone, Copy, PartialEq)]
 enum Checkpoint {
-    /// The writers did not park or the subscriber did not read the events:
-    /// no check ran.
     Unsettled,
-    /// The check ran, and the subscriber fell behind in the round.
     Lagged,
-    /// The check ran, and every event of the round was read.
     Complete,
 }
 
-/// What occurred in one round, by kind.
 #[derive(Clone, Copy)]
 struct Counts([u64; OCCURRENCES]);
 
@@ -970,8 +859,6 @@ impl Counts {
         self.0[what as usize]
     }
 
-    /// Whether each check counts the round: its check ran and all it claims
-    /// occurred in it. The one place a round is counted to a check.
     fn claims(self, checkpoint: Checkpoint) -> [bool; 7] {
         if checkpoint == Checkpoint::Unsettled {
             return [false; 7];
@@ -990,15 +877,10 @@ impl Counts {
     }
 }
 
-/// What one run found.
 struct Run {
     seed: u64,
     rounds: usize,
-    /// Promises of the six that broke in no round, with what they claim
-    /// occurring in at least one.
     kept: usize,
-    /// The checks, U among them, that the run did not exercise: what they
-    /// claim occurred in no round.
     uncovered: Vec<&'static str>,
     breaks: u64,
     interleaved: bool,
@@ -1011,8 +893,6 @@ fn churn(seed: u64, run_for: Duration, run: usize, runs: usize) -> Run {
          pair's two and the emptied model's one, \
          {WRITERS} writers, {READERS} readers, {run_for:?}"
     );
-    // Every round sleeps a whole `ROUND`, and the writers go on into the
-    // round after the last.
     let last_round = run_for.as_nanos().div_ceil(ROUND.as_nanos()) as usize + 1;
     let shared = Arc::new(Shared::new(last_round));
 
@@ -1024,8 +904,7 @@ fn churn(seed: u64, run_for: Duration, run: usize, runs: usize) -> Run {
         );
     }
     let start = shared.registry.get_all_with_ids();
-    // Subscribed once the setup stands, which the subscriber starts from: the
-    // setup's events need not fit the event channel.
+    // Subscribed once the setup stands: the setup's events need not fit the event channel.
     let events = shared.registry.subscribe_events();
     shared.events.lock().live = start
         .iter()
@@ -1085,8 +964,6 @@ fn churn(seed: u64, run_for: Duration, run: usize, runs: usize) -> Run {
             *shared.view.write() = Arc::new(checked.view);
         }
         let claims = shared.counts_of(rounds).claims(checkpoint);
-        // One reading serves this round and is the next round's baseline:
-        // a reader's break between two readings would count to neither.
         let failed = shared.failures();
         for (check, (now, before)) in failed.iter().zip(failed_before).enumerate() {
             if claims[check] {
@@ -1196,9 +1073,6 @@ fn churn(seed: u64, run_for: Duration, run: usize, runs: usize) -> Run {
     }
 }
 
-/// The value of `name` where it is set, as `read` reads it. A value set
-/// that does not read fails the test: the variables are there to repeat a
-/// run.
 fn from_env<T>(name: &str, read: impl FnOnce(&str) -> Option<T>) -> Option<T> {
     let value = std::env::var_os(name)?;
     let read = value.to_str().and_then(|value| read(value.trim()));
@@ -1263,11 +1137,8 @@ fn membership_promises_hold_under_churn() {
     }
 }
 
-/// A read sees a change only where a write between its snapshots changed its model.
 #[test]
 fn a_read_sees_a_change_only_where_its_model_changed_during_it() {
-    // (the URL written between the read's snapshots of model 3 and the model
-    // upserted there, `None` for a removal; whether the read saw a change)
     let rows = [
         (None, false),
         (Some((5, Some(3))), true),
@@ -1301,7 +1172,6 @@ fn a_read_sees_a_change_only_where_its_model_changed_during_it() {
     }
 }
 
-/// A check counts a round only where its check ran and all it claims occurred in it.
 #[test]
 fn a_check_counts_a_round_only_where_its_check_ran_and_all_it_claims_occurred() {
     let all = Counts([1; OCCURRENCES]);
@@ -1309,7 +1179,6 @@ fn a_check_counts_a_round_only_where_its_check_ran_and_all_it_claims_occurred() 
     let lagged = [false, true, true, true, true, false, true];
     assert_eq!(all.claims(Checkpoint::Lagged), lagged);
     assert_eq!(all.claims(Checkpoint::Unsettled), [false; 7]);
-    // (what did not occur in the round, the checks that then do not count it)
     let rows: [(&[Occurrence], &[usize]); 9] = [
         (&[Occurrence::Upsert], &[0]),
         (&[Occurrence::ChangedRead], &[1]),
@@ -1337,7 +1206,6 @@ fn a_check_counts_a_round_only_where_its_check_ran_and_all_it_claims_occurred() 
     }
 }
 
-/// A read counts to the round of its view, also where it ends in the next.
 #[test]
 fn a_changed_read_counts_to_the_round_of_its_view() {
     let shared = Shared::new(2);
@@ -1349,7 +1217,6 @@ fn a_changed_read_counts_to_the_round_of_its_view() {
         ..View::default()
     };
     read_model(&shared, &view, 3, || {
-        // Round 2 opens during the read, and its writers move the pair.
         shared.round.store(2, Ordering::SeqCst);
         shared.count(Occurrence::Move, 2);
         shared.registry.register_or_replace(shared.worker(5, 3));
@@ -1360,10 +1227,8 @@ fn a_changed_read_counts_to_the_round_of_its_view() {
     assert!(!shared.counts_of(2).claims(Checkpoint::Complete)[1]);
 }
 
-/// A write counts, and meets one on its URL, only where it calls the registry.
 #[test]
 fn a_write_counts_and_meets_only_where_it_calls_a_registry_write() {
-    // (the write, whether its URL holds a worker, whether it calls a write)
     let rows = [
         (Form::Register, false, true),
         (Form::Register, true, true),
@@ -1384,7 +1249,6 @@ fn a_write_counts_and_meets_only_where_it_calls_a_registry_write() {
         if taken {
             assert!(shared.registry.register(shared.worker(3, 3)).is_some());
         }
-        // Another write is on the URL.
         shared.on_url[3].store(1, Ordering::SeqCst);
         write_as(&shared, 0, 3, 3, form);
         let round = shared.counts_of(1);
@@ -1396,11 +1260,8 @@ fn a_write_counts_and_meets_only_where_it_calls_a_registry_write() {
     }
 }
 
-/// A worker its URL still holds after a read stood through the read.
 #[test]
 fn a_read_missing_a_worker_breaks_promise_1_only_where_its_url_still_holds_it() {
-    // (the write of the round at the worker's URL; whether a read that
-    // misses the worker breaks promise 1)
     let rows = [
         (Form::Register, true),
         (Form::Replace, false),

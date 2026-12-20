@@ -1,7 +1,5 @@
-//! Self-contained tracker benchmark; no model, network, or image fixtures needed.
-//! Run on base and candidate with the same file and build profile:
-//! `cargo test -p llm-multimodal --test image_data_url_bench --release -- --ignored --nocapture`
-//! Fixture creation, warmup, and output hashing are outside the measured region.
+//! Run: `cargo test -p llm-multimodal --test image_data_url_bench --release -- --ignored
+//! --nocapture`.
 #![allow(clippy::expect_used, clippy::print_stdout)]
 
 use std::{sync::Arc, time::Instant};

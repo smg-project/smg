@@ -159,7 +159,7 @@
           "format": "uint32",
           "minimum": 1,
           "maximum": 8190,
-          "default": 256
+          "default": 4096
         },
         "max_report_age_ms": {
           "description": "With this limit in milliseconds set, `least-load`, `resident-work`,\n`least-cost` and the KV-pressure gates of `prefix-affinity` and\n`warmup-slice` treat older reports as missing. A report exactly at\nthe limit still counts. Registered stages can use their build context's\n`load_report_reader()` for the same bound or read rows at any age.\nLoad limits reject older `load.` readings. A standalone controller's\nworker thresholds can still use them. Plugins interpret report age\nthemselves. Omit this field to use reports of any age.",
@@ -1766,6 +1766,20 @@
           "description": "Whether the limit refuses a request over its budget, or judges and\ncounts alone (default `count-only`).",
           "$ref": "#/$defs/AdmissionMode"
         },
+        "tenants": {
+          "description": "Named tenants' own amounts, by tenant id: an entry's amount where it\nstates one, and the limit's own where it states none. An entry states\nonly amounts that the limit states. Each id is listed under the\ndocument's `tenants`. None under `shared: true`.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/TenantRateLimit"
+          },
+          "maxProperties": 65536,
+          "propertyNames": {
+            "minLength": 1,
+            "not": {
+              "const": "*"
+            }
+          }
+        },
         "refusal": {
           "description": "How a request over a budget of the limit is answered: the status,\n429 where none is written, and the headers added to the answer.\nThe limits in `enforce` of one admission that state one amount\nanswer alike: a refusal is answered by the amount it names.",
           "$ref": "#/$defs/RefusalSpec"
@@ -1821,6 +1835,32 @@
           "const": "enforce"
         }
       ]
+    },
+    "TenantRateLimit": {
+      "description": "One entry of a rate limit's `tenants`: a named tenant's own amounts for\na minute, each as the limit's amount of that name, from 1 to 4294967295.\nAn entry states only amounts that the limit states; the limit's amount\nstands where the entry states none.",
+      "type": "object",
+      "properties": {
+        "requests_per_minute": {
+          "$ref": "#/$defs/RateLimitAmount"
+        },
+        "tokens_per_minute": {
+          "$ref": "#/$defs/RateLimitAmount"
+        },
+        "uncached_tokens_per_minute": {
+          "$ref": "#/$defs/RateLimitAmount"
+        },
+        "cached_tokens_per_minute": {
+          "$ref": "#/$defs/RateLimitAmount"
+        },
+        "output_tokens_per_minute": {
+          "$ref": "#/$defs/RateLimitAmount"
+        },
+        "input_tokens_per_minute": {
+          "$ref": "#/$defs/RateLimitAmount"
+        }
+      },
+      "additionalProperties": false,
+      "minProperties": 1
     },
     "RefusalSpec": {
       "description": "The `refusal` block of a rate limit or of a scheduler: the status of\nthe answer to a request that the place refuses, and the headers added\nto that answer. The validator holds its shape.",

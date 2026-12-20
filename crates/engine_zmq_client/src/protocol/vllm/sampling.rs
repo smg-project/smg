@@ -1,9 +1,6 @@
 // Ported from the Apache-2.0 reference `vllm-engine-core-client`
 // (vllm-project/vllm): protocol/sampling.rs.
 
-//! The sampling parameters a generate request carries to the engine, repetition detection
-//! included.
-
 use std::collections::{BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
@@ -28,7 +25,6 @@ fn default_max_tokens() -> u32 {
 }
 
 /// Parameters for detecting repetitive N-gram patterns in output tokens.
-/// Mirrors Python `RepetitionDetectionParams`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RepetitionDetectionParams {
     /// Maximum N-gram size to check. 0 disables detection.
@@ -46,30 +42,21 @@ impl RepetitionDetectionParams {
     }
 }
 
-/// Engine-core-facing sampling parameters for text generation.
-///
-/// The normalized southbound subset the frontend sends to Python engine-core. User-facing
-/// semantics (`stop` strings, `n`, `ignore_eos`, output aggregation) are handled by higher layers
-/// before values reach this DTO. Python's `SamplingParams` is `omit_defaults=True`, so msgpack
-/// drops default-valued keys; the whole struct defaults, with per-field fns for the non-zero
-/// defaults.
+/// Python's `SamplingParams` is `omit_defaults=True`, so msgpack drops default-valued keys;
+/// per-field fns supply the non-zero defaults.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, DefaultFromSerde)]
 #[serde(default)]
 pub struct EngineCoreSamplingParams {
-    /// Controls randomness. Lower is more deterministic; zero means greedy.
     #[serde(default = "default_temperature")]
     pub temperature: f32,
-    /// Cumulative probability threshold for nucleus sampling.
     #[serde(default = "default_top_p")]
     pub top_p: f32,
     /// Maximum number of top tokens to consider. `0` means all tokens.
     pub top_k: u32,
     pub seed: Option<i64>,
-    /// Maximum number of tokens to generate per output sequence.
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
-    /// Minimum number of tokens to generate before EOS or stop-token handling.
     pub min_tokens: u32,
     /// Reasoning ("thinking") token limit before the section is force-closed; enforced engine-side
     /// when a reasoning parser is configured. `None` is unlimited (`-1` is normalized upstream).
@@ -78,39 +65,24 @@ pub struct EngineCoreSamplingParams {
     pub logprobs: Option<i32>,
     /// Log probabilities per prompt token. `None` disables; `-1` requests the full vocabulary.
     pub prompt_logprobs: Option<i32>,
-    /// Minimum probability threshold for token sampling.
     pub min_p: f32,
     pub frequency_penalty: f32,
     pub presence_penalty: f32,
     #[serde(default = "default_repetition_penalty")]
     pub repetition_penalty: f32,
-    /// Repetitive N-gram detection params. `None` disables detection.
     pub repetition_detection: Option<RepetitionDetectionParams>,
     pub stop_token_ids: Vec<u32>,
-    /// Primary EOS token ID for engine-core's dedicated EOS stop path. Mirrors Python's
-    /// `_eos_token_id`, derived by the frontend from tokenizer/model metadata, not from end users.
     #[serde(rename = "_eos_token_id")]
     pub eos_token_id: Option<u32>,
-    /// Complete stop-token set used by engine-core for `min_tokens` masking.
-    /// Mirrors Python's internal `_all_stop_token_ids`.
     #[serde(rename = "_all_stop_token_ids")]
     pub all_stop_token_ids: BTreeSet<u32>,
-    /// Logit biases to apply during sampling; keys are token IDs.
     pub logit_bias: Option<HashMap<u32, f32>>,
-    /// Restrict output to these token IDs only.
     pub allowed_token_ids: Option<Vec<u32>>,
-    /// Tokenized bad words to avoid during generation.
     #[serde(rename = "_bad_words_token_ids")]
     pub bad_words_token_ids: Option<Vec<Vec<u32>>>,
-    /// Structured outputs (guided decoding). `None` (serialized `nil`) on the unconstrained path.
     pub structured_outputs: Option<StructuredOutputsParams>,
-    /// Token IDs whose log probabilities are returned at each position, besides the sampled or
-    /// scored token.
     pub logprob_token_ids: Option<Vec<u32>>,
-    /// If `Some(true)`, skip reading the prefix cache (newly computed blocks may still populate
-    /// it). `None` defers to engine-core defaults.
     pub skip_reading_prefix_cache: Option<bool>,
-    /// Additional request parameters for custom extensions (`vllm_xargs`).
     pub extra_args: Option<HashMap<String, serde_json::Value>>,
 }
 
@@ -152,8 +124,6 @@ mod tests {
 
     use crate::{codec::decode_msgpack, protocol::vllm::request::EngineCoreRequest};
 
-    /// A real `sampling_params` is a sparse `omit_defaults` map; absent fields fall back to
-    /// defaults.
     #[test]
     fn decodes_sampling_params_with_omitted_defaults() {
         let sampling_params = Value::Map(vec![
@@ -188,7 +158,6 @@ mod tests {
         assert_eq!(sampling.stop_token_ids, vec![151643]);
         assert_eq!(sampling.skip_reading_prefix_cache, Some(false));
 
-        // Omitted fields -> Python defaults.
         assert_eq!(sampling.temperature, 1.0);
         assert_eq!(sampling.top_p, 1.0);
         assert_eq!(sampling.top_k, 0);
