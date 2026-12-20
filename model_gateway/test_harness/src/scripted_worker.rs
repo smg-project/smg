@@ -15,12 +15,10 @@ use crate::engine_answers::{TokenSpeedAnswers, TokenSpeedGenerateStream};
 
 pub struct ScriptedWorker {
     pub output_tokens: u32,
-    /// One finish reason per generation, the last standing for the rest; `"unavailable"` in a
-    /// generation's place refuses that `Generate` with the gRPC status instead of answering, the
-    /// request recorded all the same.
+    /// `"unavailable"` in a generation's place refuses that `Generate` with the gRPC status instead
+    /// of answering; the request is still recorded.
     pub finish_reasons: Vec<&'static str>,
     pub generation: AtomicUsize,
-    /// Every generate request received, for a test to read what the gateway sent.
     pub requests: Arc<Mutex<Vec<ts::GenerateRequest>>>,
 }
 
@@ -63,10 +61,6 @@ impl TokenSpeedAnswers for ScriptedWorker {
         let top_logprobs = usize::try_from(request.top_logprobs_num).unwrap_or(0);
         let ids: Vec<u32> = (0..self.output_tokens).map(|i| 100 + i).collect();
         let count = ids.len();
-        // When asked, token `100 + i` reports logprob `-(i + 1)`; with
-        // `top_logprobs_num` candidates asked for, a row per token leads with
-        // the token itself, then the generated tokens after it in turn, each
-        // half a nat below the one before.
         let logprobs = |ids: &[u32]| {
             return_logprob.then(|| ts::OutputLogProbs {
                 token_logprobs: ids.iter().map(|id| 99.0 - *id as f32).collect(),

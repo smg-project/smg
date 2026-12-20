@@ -1,13 +1,3 @@
-//! End-to-end check of the gRPC PD n>1 fan-out against a mock TokenSpeed
-//! prefill/decode pair.
-//!
-//! The mock worker in canned mode answers every generate request with one
-//! index-0 completion whatever `n` says, which is what a rendezvous-room
-//! engine effectively does with a sample count it cannot serve from a single
-//! room. So `n` choices can only come back if the gateway fans the request
-//! out into `n` single-sample pairs and restamps each pair's index, which is
-//! what these tests pin, non-streaming and streaming.
-
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use common::{
@@ -29,11 +19,8 @@ use smg_worker::identity::basic::{RuntimeType, WorkerType};
 use crate::common;
 
 const MODEL: &str = "pd-fanout-test-model";
-/// Tokens the canned mock emits per request; every sample reports exactly this.
 const OUTPUT_TOKENS: u32 = 3;
 
-/// The canned backend emits IDs starting at 100, outside MockTokenizer's
-/// vocabulary. Decode those IDs as visible text so chat tests exercise deltas.
 struct CannedTokenizer(MockTokenizer);
 
 impl Encoder for CannedTokenizer {
@@ -96,8 +83,6 @@ impl Tokenizer for CannedTokenizer {
     }
 }
 
-/// Spawn a canned mock gRPC worker in-process: one index-0 completion of
-/// `OUTPUT_TOKENS` tokens per request, `n` ignored.
 async fn start_mock_grpc_worker() -> u16 {
     serve_canned_worker(Canned {
         model: MODEL,
@@ -107,8 +92,6 @@ async fn start_mock_grpc_worker() -> u16 {
     .await
 }
 
-/// A PD gRPC router over one mock prefill and one mock decode worker, both
-/// registered as TokenSpeed so the dispatch takes the rendezvous-room path.
 async fn build_pd_router(prefill_port: u16, decode_port: u16) -> Box<dyn RouterTrait> {
     let config = grpc_router_config()
         .prefill_decode_mode(vec![], vec![])
@@ -146,8 +129,6 @@ fn tenant() -> TenantRequestMeta {
     TenantRequestMeta::new(TenantKey::new("pd-fanout-test-tenant"))
 }
 
-/// Three samples through one rendezvous-room PD pair: the fan-out runs three
-/// single-sample pairs and the merged stream carries choices 0, 1 and 2.
 #[tokio::test]
 async fn n_samples_come_back_as_n_choices_through_a_room_based_pd_pair() {
     let (prefill, decode) = (
@@ -171,8 +152,6 @@ async fn n_samples_come_back_as_n_choices_through_a_room_based_pd_pair() {
         .collect();
     assert_eq!(indices, BTreeSet::from([0, 1, 2]), "{body}");
     assert_eq!(choices.len(), 3, "{body}");
-    // Every sample reports the full prompt once and its own completion:
-    // prompt tokens are counted once, completion tokens add up.
     let usage = &json["usage"];
     assert_eq!(usage["prompt_tokens"].as_u64().unwrap(), 1, "{body}");
     assert_eq!(
@@ -182,8 +161,6 @@ async fn n_samples_come_back_as_n_choices_through_a_room_based_pd_pair() {
     );
 }
 
-/// The same request streamed: every choice index shows up in the SSE events
-/// and the stream still terminates with `[DONE]`.
 #[tokio::test]
 async fn streamed_samples_carry_every_choice_index() {
     let (prefill, decode) = (
@@ -218,7 +195,6 @@ async fn streamed_samples_carry_every_choice_index() {
     assert!(done, "stream did not terminate with [DONE]: {body}");
 }
 
-/// A single sample takes the plain single-pair path unchanged.
 #[tokio::test]
 async fn a_single_sample_is_one_choice() {
     let (prefill, decode) = (
@@ -242,8 +218,6 @@ async fn a_single_sample_is_one_choice() {
     );
 }
 
-/// Both the single-pair and n>1 merged chat paths must attach a cumulative
-/// snapshot to every JSON chunk, including role and finish events.
 #[tokio::test]
 async fn chat_continuous_usage_is_opt_in_for_single_and_multiple_choices() {
     let prefill = start_mock_grpc_worker().await;

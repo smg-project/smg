@@ -1,5 +1,3 @@
-//! Start-up integration tests: the gateway binary, started with a configuration, accepts or refuses it
-
 mod admin_listener_startup_test;
 mod allocator_artifact_test;
 mod connection_limit_startup_test;
