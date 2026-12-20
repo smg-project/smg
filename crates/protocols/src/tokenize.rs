@@ -3,10 +3,19 @@
 //! These types mirror the serving engine's Python implementation for compatibility.
 //! See: its srt/entrypoints/openai/protocol.py
 
-use serde::{Deserialize, Serialize};
+use serde::{
+    de::{self, SeqAccess, Visitor},
+    Deserialize, Deserializer, Serialize,
+};
 use validator::Validate;
 
-use super::validated::Normalizable;
+use super::{
+    common::{
+        cautious_capacity, deserialize_string_or_array, drain_seq, drain_seq_and_untagged_err,
+        untagged_enum_err, untagged_reject_other, FromStringOrArray,
+    },
+    validated::Normalizable,
+};
 
 /// Request schema for the /v1/tokenize endpoint
 ///
@@ -73,13 +82,156 @@ pub struct DetokenizeRequest {
 impl Normalizable for DetokenizeRequest {}
 
 /// Token input - either single sequence or batch
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum TokensInput {
     /// Single sequence of token IDs
     Single(Vec<u32>),
     /// Batch of token sequences
     Batch(Vec<Vec<u32>>),
+}
+
+macro_rules! u32_id_visitors {
+    ($ok:path, $inv:path) => {
+        #[inline]
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(u32::try_from(v).map_or($inv, $ok))
+        }
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(u32::try_from(v).map_or($inv, $ok))
+        }
+        fn visit_u128<E: de::Error>(self, v: u128) -> Result<Self::Value, E> {
+            Ok(u32::try_from(v).map_or($inv, $ok))
+        }
+        fn visit_i128<E: de::Error>(self, v: i128) -> Result<Self::Value, E> {
+            Ok(u32::try_from(v).map_or($inv, $ok))
+        }
+    };
+}
+
+enum TokenIdOrInvalid {
+    Id(u32),
+    Invalid,
+}
+
+impl<'de> Deserialize<'de> for TokenIdOrInvalid {
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TokenIdVisitor;
+
+        impl<'de> Visitor<'de> for TokenIdVisitor {
+            type Value = TokenIdOrInvalid;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a u32 token id")
+            }
+
+            u32_id_visitors!(TokenIdOrInvalid::Id, TokenIdOrInvalid::Invalid);
+            untagged_reject_other!(Ok(TokenIdOrInvalid::Invalid), str, seq);
+        }
+
+        deserializer.deserialize_any(TokenIdVisitor)
+    }
+}
+
+fn read_u32_vec<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<Option<Vec<u32>>, A::Error> {
+    let mut ids = Vec::with_capacity(cautious_capacity::<u32>(seq.size_hint(), 0));
+    while let Some(elem) = seq.next_element::<TokenIdOrInvalid>()? {
+        match elem {
+            TokenIdOrInvalid::Id(id) => ids.push(id),
+            TokenIdOrInvalid::Invalid => {
+                drain_seq(seq)?;
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(ids))
+}
+
+enum TokenInputElem {
+    Id(u32),
+    Ids(Vec<u32>),
+    Invalid,
+}
+
+impl<'de> Deserialize<'de> for TokenInputElem {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TokenInputElemVisitor;
+
+        impl<'de> Visitor<'de> for TokenInputElemVisitor {
+            type Value = TokenInputElem;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a token id or an array of token ids")
+            }
+
+            u32_id_visitors!(TokenInputElem::Id, TokenInputElem::Invalid);
+
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                Ok(read_u32_vec(seq)?.map_or(TokenInputElem::Invalid, TokenInputElem::Ids))
+            }
+
+            untagged_reject_other!(Ok(TokenInputElem::Invalid), str);
+        }
+
+        deserializer.deserialize_any(TokenInputElemVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for TokensInput {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TokensInputVisitor;
+
+        impl<'de> Visitor<'de> for TokensInputVisitor {
+            type Value = TokensInput;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an array of token ids or an array of token id arrays")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                // Empty array matches Single first, preserving untagged variant order.
+                let Some(first) = seq.next_element::<TokenInputElem>()? else {
+                    return Ok(TokensInput::Single(Vec::new()));
+                };
+                match first {
+                    TokenInputElem::Id(id) => {
+                        let mut ids =
+                            Vec::with_capacity(cautious_capacity::<u32>(seq.size_hint(), 1));
+                        ids.push(id);
+                        while let Some(elem) = seq.next_element::<TokenIdOrInvalid>()? {
+                            match elem {
+                                TokenIdOrInvalid::Id(v) => ids.push(v),
+                                TokenIdOrInvalid::Invalid => {
+                                    return drain_seq_and_untagged_err(seq, "TokensInput");
+                                }
+                            }
+                        }
+                        Ok(TokensInput::Single(ids))
+                    }
+                    TokenInputElem::Ids(head) => {
+                        let mut seqs =
+                            Vec::with_capacity(cautious_capacity::<Vec<u32>>(seq.size_hint(), 1));
+                        seqs.push(head);
+                        while let Some(elem) = seq.next_element::<TokenInputElem>()? {
+                            match elem {
+                                TokenInputElem::Ids(v) => seqs.push(v),
+                                TokenInputElem::Id(_) | TokenInputElem::Invalid => {
+                                    return drain_seq_and_untagged_err(seq, "TokensInput");
+                                }
+                            }
+                        }
+                        Ok(TokensInput::Batch(seqs))
+                    }
+                    TokenInputElem::Invalid => drain_seq_and_untagged_err(seq, "TokensInput"),
+                }
+            }
+
+            untagged_reject_other!(Err(untagged_enum_err("TokensInput")), ints, str);
+        }
+
+        deserializer.deserialize_any(TokensInputVisitor)
+    }
 }
 
 impl TokensInput {
@@ -172,12 +324,31 @@ pub struct RemoveTokenizerResponse {
 }
 
 /// String or array of strings (for flexible input)
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[schemars(rename = "TokenizeStringOrArray")]
 #[serde(untagged)]
 pub enum StringOrArray {
     Single(String),
     Array(Vec<String>),
+}
+
+impl FromStringOrArray for StringOrArray {
+    #[inline]
+    fn from_string(s: String) -> Self {
+        Self::Single(s)
+    }
+
+    #[inline]
+    fn from_array(v: Vec<String>) -> Self {
+        Self::Array(v)
+    }
+}
+
+impl<'de> Deserialize<'de> for StringOrArray {
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_string_or_array(deserializer)
+    }
 }
 
 impl StringOrArray {
@@ -264,5 +435,170 @@ mod tests {
         let json = serde_json::to_string(&resp).unwrap();
         assert!(json.contains("[[1,2],[3,4,5]]"));
         assert!(json.contains("[2,3]"));
+    }
+
+    #[test]
+    fn test_direct_deserialize_parity_edges() {
+        let rev: TokenizeRequest =
+            serde_json::from_str(r#"{"extra":{"k":[1,2]},"prompt":[],"model":"m"}"#).unwrap();
+        assert_eq!(rev.model, "m");
+        assert!(matches!(rev.prompt, StringOrArray::Array(ref v) if v.is_empty()));
+
+        let tuple: TokenizeRequest = serde_json::from_str(r#"["m","hi"]"#).unwrap();
+        assert_eq!(tuple.model, "m");
+        assert!(matches!(tuple.prompt, StringOrArray::Single(ref s) if s == "hi"));
+
+        let escaped: TokenizeRequest =
+            serde_json::from_str(r#"{"\u006dodel":"m","prompt":"a\nb"}"#).unwrap();
+        assert_eq!(escaped.model, "m");
+        assert!(matches!(escaped.prompt, StringOrArray::Single(ref s) if s == "a\nb"));
+
+        for bad in [
+            r#"{"model":"a","model":"b","prompt":"x"}"#,
+            r#"{"model":"m","prompt":"a","prompt":"b"}"#,
+            r#"{"model":"m"}"#,
+            r#"{"model":"m","prompt":null}"#,
+            r#"{"model":"m","prompt":123}"#,
+            r#"{"model":"m","prompt":{"a":1}}"#,
+            r#"{"model":"m","prompt":[123]}"#,
+            r#"{"model":"m","prompt":["ok",null]}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<TokenizeRequest>(bad).is_err(),
+                "{bad}"
+            );
+        }
+
+        let empty_tokens: TokensInput = serde_json::from_str("[]").unwrap();
+        assert!(matches!(empty_tokens, TokensInput::Single(ref v) if v.is_empty()));
+
+        let nested_empty: TokensInput = serde_json::from_str("[[]]").unwrap();
+        assert!(
+            matches!(nested_empty, TokensInput::Batch(ref v) if v.len() == 1 && v[0].is_empty())
+        );
+
+        let max_u32: TokensInput = serde_json::from_str("[0,4294967295]").unwrap();
+        assert!(matches!(max_u32, TokensInput::Single(ref v) if v == &[0, u32::MAX]));
+
+        for bad in [
+            "null",
+            "123",
+            r#""abc""#,
+            "{}",
+            "[-1]",
+            "[4294967296]",
+            "[1.5]",
+            r#"["1"]"#,
+            "[1,-1]",
+            "[1,[2]]",
+            "[[1],2]",
+            "[[1],[-1]]",
+            "[[[1]]]",
+        ] {
+            let err = serde_json::from_str::<TokensInput>(bad).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("data did not match any variant of untagged enum TokensInput"),
+                "{bad}: {err}"
+            );
+        }
+
+        let common_str: crate::common::StringOrArray = serde_json::from_str(r#""stop""#).unwrap();
+        assert_eq!(
+            common_str,
+            crate::common::StringOrArray::String("stop".into())
+        );
+        let common_arr: crate::common::StringOrArray =
+            serde_json::from_str(r#"["a","b"]"#).unwrap();
+        assert_eq!(
+            common_arr,
+            crate::common::StringOrArray::Array(vec!["a".into(), "b".into()])
+        );
+        for bad in ["null", "1", "true", "{}", "[1]", r#"["a",false]"#] {
+            let err = serde_json::from_str::<crate::common::StringOrArray>(bad).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("data did not match any variant of untagged enum StringOrArray"),
+                "{bad}: {err}"
+            );
+        }
+
+        // Draining after a mismatched element must preserve JSON syntax errors.
+        for bad in [
+            r#"{"model":"m","tokens":[-1,1e400]}"#,
+            r#"{"model":"m","tokens":[1,"x","\udc00"]}"#,
+        ] {
+            let err = serde_json::from_str::<DetokenizeRequest>(bad).unwrap_err();
+            assert_eq!(
+                err.classify(),
+                serde_json::error::Category::Syntax,
+                "{bad}: {err}"
+            );
+        }
+        for bad in [
+            r#"{"model":"m","prompt":[1,1e400]}"#,
+            r#"{"model":"m","prompt":["ok","\udc00"]}"#,
+            r#"{"model":"m","prompt":{"a":1e400}}"#,
+        ] {
+            let err = serde_json::from_str::<TokenizeRequest>(bad).unwrap_err();
+            assert_eq!(
+                err.classify(),
+                serde_json::error::Category::Syntax,
+                "{bad}: {err}"
+            );
+        }
+        for bad in ["[1,1e400]", r#"["ok","\udc00"]"#, r#"{"a":1e400}"#] {
+            let err = serde_json::from_str::<crate::common::StringOrArray>(bad).unwrap_err();
+            assert_eq!(
+                err.classify(),
+                serde_json::error::Category::Syntax,
+                "{bad}: {err}"
+            );
+        }
+
+        assert_eq!(cautious_capacity::<u32>(Some(1024), 1), 1024);
+        assert_eq!(cautious_capacity::<u32>(Some(usize::MAX), 1), 1024);
+        assert_eq!(cautious_capacity::<u32>(Some(10), 1), 11);
+        assert_eq!(cautious_capacity::<u32>(None, 1), 0);
+    }
+
+    #[cfg(feature = "axum")]
+    #[tokio::test]
+    async fn drained_syntax_errors_keep_invalid_json_code() {
+        use axum::{
+            body::{to_bytes, Body},
+            extract::FromRequest,
+            http::{header::CONTENT_TYPE, Request, StatusCode},
+        };
+
+        use crate::validated::ValidatedJson;
+
+        async fn rejection_code<T>(body: &'static str) -> String
+        where
+            T: de::DeserializeOwned + Validate + Normalizable + Send + 'static,
+        {
+            let req = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let resp = ValidatedJson::<T>::from_request(req, &())
+                .await
+                .err()
+                .expect("malformed body must be rejected");
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let bytes = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            v["error"]["code"].as_str().unwrap().to_owned()
+        }
+
+        assert_eq!(
+            rejection_code::<DetokenizeRequest>(r#"{"model":"m","tokens":[-1,1e400]}"#).await,
+            "invalid_json"
+        );
+        assert_eq!(
+            rejection_code::<TokenizeRequest>(r#"{"model":"m","prompt":["ok","\udc00"]}"#).await,
+            "invalid_json"
+        );
     }
 }
