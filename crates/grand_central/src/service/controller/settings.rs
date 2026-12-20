@@ -19,6 +19,7 @@ impl Mismatches {
         peer: &str,
         received: &[u8],
         local: &[u8],
+        spec_only: impl FnOnce() -> bool,
     ) -> Option<Mismatch> {
         // A SHA-256 digest; anything else is skipped like an empty one.
         if received.len() != 32 || received == local {
@@ -32,7 +33,10 @@ impl Mismatches {
             "peer and controller settings differ"
         );
         self.0.fetch_add(1, Ordering::Relaxed);
-        Some(Mismatch(Arc::clone(&self.0)))
+        Some(Mismatch {
+            count: Arc::clone(&self.0),
+            spec_only: spec_only(),
+        })
     }
 }
 
@@ -45,10 +49,19 @@ fn short(digest: &[u8]) -> String {
 }
 
 /// Cancelling the stream must release its count too.
-pub(super) struct Mismatch(Arc<AtomicU64>);
+pub(super) struct Mismatch {
+    count: Arc<AtomicU64>,
+    spec_only: bool,
+}
+
+impl Mismatch {
+    pub(super) const fn is_spec_only(&self) -> bool {
+        self.spec_only
+    }
+}
 
 impl Drop for Mismatch {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.count.fetch_sub(1, Ordering::Relaxed);
     }
 }

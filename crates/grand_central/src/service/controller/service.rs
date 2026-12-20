@@ -10,7 +10,7 @@ use std::{
 };
 
 use prost::Message as _;
-use smg_worker::load::state::LoadReceiver;
+use smg_worker::{health::circuit_breaker::CircuitBreakerConfig, load::state::LoadReceiver};
 use tokio::sync::watch;
 use tonic::{
     codegen::http,
@@ -284,6 +284,23 @@ impl Shared {
         Metrics::observing(self.mismatches.clone(), self.restores.clone())
     }
 
+    fn spec_only_mismatch(
+        &self,
+        received: &[u8],
+        breaker: &CircuitBreakerConfig,
+        replica_flags: &[u8],
+    ) -> bool {
+        let matches = |state| settings_digest(state, breaker, replica_flags) == received;
+        if matches(SpecState::Unapplied) || matches(SpecState::Running(None)) {
+            return true;
+        }
+        self.generations
+            .known_digests()
+            .into_iter()
+            .rev()
+            .any(|digest| matches(SpecState::Running(Some(digest))))
+    }
+
     pub(super) fn compare_gateway(&self, hello: &proto::Hello) -> (u64, Option<Mismatch>) {
         let (generation, spec) = self.generations.standing();
         let breaker = self.objects.breaker_settings();
@@ -300,6 +317,7 @@ impl Shared {
             &hello.gateway_id,
             &hello.settings_digest,
             &digest,
+            || self.spec_only_mismatch(&hello.settings_digest, &breaker, &[]),
         );
         (generation, mismatch)
     }
@@ -313,11 +331,21 @@ impl Shared {
     }
 
     pub(super) fn compare_replica(&self, hello: &proto::ReplicaHello) -> Option<Mismatch> {
+        let breaker = self.objects.breaker_settings();
+        let local = settings_digest(
+            spec_once_applied(
+                hello.last_applied_seq,
+                self.generations.applied_or_file_digest(),
+            ),
+            &breaker,
+            &self.replica_flags,
+        );
         self.mismatches.compare(
             "replica",
             &hello.replica_id,
             &hello.settings_digest,
-            &self.replica_digest(hello.last_applied_seq),
+            &local,
+            || self.spec_only_mismatch(&hello.settings_digest, &breaker, &self.replica_flags),
         )
     }
 
