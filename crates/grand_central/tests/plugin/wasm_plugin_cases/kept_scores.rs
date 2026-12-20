@@ -1,5 +1,3 @@
-//! A plugin's pick of a kept row, whatever score a host's own scorer wrote for it.
-
 use std::sync::Arc;
 
 use smg_grand_central::{
@@ -13,7 +11,6 @@ use crate::{
     support::wasm_guest::{self as guest, mode},
 };
 
-/// A host's own scorer: `value` on the first row, one on the others.
 #[derive(Debug)]
 struct FirstRowScores {
     value: f32,
@@ -40,8 +37,6 @@ impl Scorer for FirstRowScores {
     }
 }
 
-/// No filter drops a row; the guest names the first one whatever it is shown: `COUNT_MEMBERS`
-/// answers its member count, and no membership is told here.
 fn picking_the_first_row(plugin: &Arc<Plugin>, first_row: f32) -> Profile {
     let mut profile = Profile::of(
         "plugin".into(),

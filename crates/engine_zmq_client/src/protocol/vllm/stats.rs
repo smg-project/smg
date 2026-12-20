@@ -1,16 +1,10 @@
 // Ported from the Apache-2.0 reference `vllm-engine-core-client`
 // (vllm-project/vllm): protocol/stats.rs.
 
-//! The scheduler statistics an engine piggybacks on every output batch, as far as this client
-//! reads them (the per-rank load signal), and the per-request prefill counters an output carries
-//! when its prefill is newly scheduled.
-
 use serde::{Deserialize, Serialize};
 
-/// Breakdown of a scheduled prefill computation.
-///
-/// Python models this as a plain `@dataclass`, so msgspec serializes it as a
-/// map (named fields), not the array-like form used by `EngineCoreOutput`.
+/// Python models this as a plain `@dataclass`, so msgspec serializes it as a map, not the
+/// array-like form.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrefillStats {
     #[serde(default)]
@@ -41,11 +35,8 @@ pub struct PrefillStats {
 /// skips it and the load rides the batch unboxed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct SchedulerStats {
-    /// Number of requests in model execution batches.
     pub num_running_reqs: u64,
-    /// Length of the "waiting" request queue.
     pub num_waiting_reqs: u64,
-    /// Length of the "skipped waiting" queue.
     #[serde(default)]
     pub num_skipped_waiting_reqs: u64,
     /// KV-cache usage. `1.0` means 100% usage.

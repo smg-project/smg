@@ -4,7 +4,6 @@ use serde_json::json;
 
 use super::*;
 
-/// A cell file that uses every word once.
 const CELL: &str = r#"
 shows: A sentence that says what the cell shows.
 gateway:
@@ -39,13 +38,11 @@ expect:
   - metric: { name: smg_worker_requests_total, labels: { worker: "${idle}" }, is: 20 }
 "#;
 
-/// The base cell's step that waits for a report the gateway reads.
 const REPORT_READ: &str = "  - until:
       report_read: { worker: busy, running: 1, waiting: { min: 5 } }
       within_ms: 2000
 ";
 
-/// A whole cell whose one send is held.
 const HELD: &str = "shows: A held send.
 workers: [{ name: a }]
 script:
@@ -56,13 +53,11 @@ expect:
   - metric: { name: smg_policy_admission_requests_total, labels: { result: held }, is: 1 }
 ";
 
-/// The cell file with one text of it replaced.
 fn edited(from: &str, to: &str) -> String {
     assert!(CELL.contains(from), "the cell file holds no `{from}`");
     CELL.replacen(from, to, 1)
 }
 
-/// The refusal of a cell file, as one line.
 fn refusal(text: &str) -> String {
     format!("{:#}", parse(text).expect_err("the cell file is refused"))
 }
@@ -201,8 +196,6 @@ expect: [{ answers: { of: one, status: 200 } }]
     };
     assert_eq!(answers.status, Statuses::Every(200));
 
-    // A body that is written is sent as written, a `null` among them: the
-    // default chat stands for a body that is not written, and for no other.
     let written = parse(&text.replace("as: one }", "as: one, body: null }")).unwrap();
     let Step::Send(send) = &written.script[0] else {
         panic!("the step is a send");
@@ -235,7 +228,6 @@ fn a_word_the_file_format_does_not_have_is_refused_by_name() {
     }
 }
 
-/// Cells written before the rename keep running.
 #[test]
 fn a_wait_on_gateway_reads_reads_as_report_read() {
     let old = parse(&edited("report_read:", "gateway_reads:")).unwrap();
@@ -336,7 +328,6 @@ fn a_name_that_nothing_defines_is_refused_where_it_stands() {
             "the placeholder `${gone}`",
         ),
         ("key-${n}", "key-${gone}", "the placeholder `${gone}`"),
-        // A request's number fills a request's own text, and no label of a metric.
         (
             "worker: \"${idle}\" }, is: 20",
             "worker: \"${n}\" }, is: 20",
@@ -448,8 +439,6 @@ fn a_cell_that_cannot_mean_what_it_says_is_refused() {
             "retry-after: { min: .nan }",
             "the header `retry-after` is bound by a value that is no number",
         ),
-        // An expectation that holds of every answer: a count with no side,
-        // wherever a count stands, and a header's rule of no word.
         (
             "worker: { idle: { min: 18 } }",
             "worker: { idle: {} }",
@@ -460,7 +449,6 @@ fn a_cell_that_cannot_mean_what_it_says_is_refused() {
             "- received: { idle: {} }",
             "a count with neither `min` nor `max` holds of every number",
         ),
-        // A count of answers from none up holds of every number too.
         (
             "- received: { idle: 20 }",
             "- received: { idle: { min: 0 } }",
@@ -502,8 +490,6 @@ fn a_cell_that_cannot_mean_what_it_says_is_refused() {
             "path: \"@other.example/v1/completions\"",
             "does not begin with `/`",
         ),
-        // A header that no request can carry, by its name: such a request
-        // would never leave.
         (
             "headers: { x-key: \"key-${n}\" }",
             "headers: { \"x key\": \"key-${n}\" }",
@@ -513,8 +499,7 @@ fn a_cell_that_cannot_mean_what_it_says_is_refused() {
         let refusal = refusal(&edited(from, to));
         assert!(refusal.contains(said), "{to}: {refusal}");
     }
-    // And by its value, which the refusal does not repeat: it may be a
-    // credential.
+    // The refusal does not repeat a header's value, which may be a credential.
     let by_value = refusal(&edited(
         "headers: { x-key: \"key-${n}\" }",
         "headers: { authorization: \"a word kept close\\n\" }",
@@ -524,8 +509,6 @@ fn a_cell_that_cannot_mean_what_it_says_is_refused() {
         "{by_value}"
     );
     assert!(!by_value.contains("kept close"), "{by_value}");
-    // An entry that states no status would pass whatever the answers carry,
-    // and so would a read send that no entry reads.
     let no_status = "
 shows: A cell.
 workers: [{ name: only }]
@@ -546,10 +529,6 @@ expect: [{ answers: { of: one, one_worker: true } }, { answers: { of: two, statu
 
 #[test]
 fn a_send_to_a_worker_and_a_count_stand_behind_an_open_send_to_the_gateway() {
-    // An open send's step ends when its requests have arrived, so nothing
-    // of the gateway is on its way behind it: a worker's count tells the
-    // script's own requests, and what the script's end reads has settled.
-    // So the cell file asks for no step between them.
     let text = "
 shows: A cell.
 gateway: { args: [--log-level, debug] }
@@ -565,11 +544,8 @@ expect:
     let cell = parse(text).unwrap();
     assert_eq!((cell.script.len(), cell.expect.len()), (2, 3));
 
-    // The arrival of such requests is read off the workers' counts, where
-    // a request tried again at a second worker would count twice: the
-    // harness holds the gateway of this cell to one attempt itself. The
-    // cell may turn the retries off in the gateway's other word, and it
-    // names no attempt limit of its own, which would stand there twice.
+    // Arrival is read off the workers' counts, where a retry at a second worker would count twice,
+    // so the harness holds the gateway to one attempt.
     assert!(cell.opens_to_gateway());
     let with = |words: &str| text.replace("--log-level, debug", words);
     assert!(parse(&with("--disable-retries"))
@@ -584,15 +560,11 @@ expect:
             ),
             "{words}: {refused}"
         );
-        // A cell whose open requests go to a worker itself keeps the
-        // retries its own words name.
         let to_a_worker = with(words).replace("count: 2, open", "to: only, count: 2, open");
         assert!(!parse(&to_a_worker).unwrap().opens_to_gateway(), "{words}");
     }
 }
 
-/// The harness sets one attempt for a cell that opens requests to the
-/// gateway and its tokenizer for a cell of gRPC workers.
 #[test]
 fn the_gateway_flags_the_harness_sets_follow_the_cell() {
     let text = |wire: &str, steps: &str| {
@@ -623,8 +595,6 @@ expect: [{{ answers: {{ of: read, status: 200 }} }}]
     }
 }
 
-/// What the harness sets for a cell is its alone: a word of the cell's own
-/// that sets it too is refused, on the gateway or on a worker.
 #[test]
 fn a_cell_names_nothing_that_sets_what_the_harness_sets_for_it() {
     let text = |wire: &str, gateway: &str, worker: &str| {
@@ -677,7 +647,6 @@ expect: [{{ answers: {{ of: read, status: 200 }} }}]
                 "the worker `only` names in its `args` `--tokenizer`: the harness sets {tokenizer}"
             )),
         ),
-        // A flag that only begins like one, and an HTTP cell's own tokenizer.
         (grpc, "--model-alias, x", "", None),
         ("", "--model-path, /t", "--tokenizer, /t", None),
     ];
@@ -692,8 +661,6 @@ expect: [{{ answers: {{ of: read, status: 200 }} }}]
 
 #[test]
 fn a_count_from_none_up_is_read_where_it_says_something() {
-    // Among a send's statuses it says that a status may be carried, and in
-    // a step that waits it says that a report was read.
     let cell = parse(
         "
 shows: A cell.
@@ -775,7 +742,6 @@ expect: [{ answers: { of: one, status: 200 } }]
         .collect();
     assert_eq!(names, ["limits/deep/one", "plans/pair", "plans/single"]);
 
-    // A cell with no spec beside it is refused; with one it is read, under its folder's name.
     let single = root.path().join("plans/single");
     let refusal = format!("{:#}", load(root.path(), &single).unwrap_err());
     assert!(
@@ -787,16 +753,11 @@ expect: [{ answers: { of: one, status: 200 } }]
     assert_eq!(loaded.name, "plans/single");
     assert_eq!(loaded.spec(), single.join(SPEC_FILE));
 
-    // A cell file that is refused is named by its path.
     fs::write(single.join(CELL_FILE), "shows: 1\nworkers: []\n").unwrap();
     let refusal = format!("{:#}", load(root.path(), &single).unwrap_err());
     assert!(refusal.contains("plans/single/cell.yaml"), "{refusal}");
 }
 
-/// A cell file that stands but is no file to read fails the search by its
-/// path: a link that leads to nothing, and a folder of that name. Left out,
-/// its cell would be missing from a run of every cell, and the run would
-/// pass.
 #[test]
 fn a_cell_file_that_cannot_be_read_fails_the_search_by_its_path() {
     use std::os::unix::fs::symlink;
@@ -820,14 +781,10 @@ fn a_cell_file_that_cannot_be_read_fails_the_search_by_its_path() {
         format!("the cell file {} is no file", file.display())
     );
 
-    // With the folder gone, nothing stands there: the folder holds no cell.
     fs::remove_dir(&file).unwrap();
     assert!(find(root.path()).unwrap().is_empty());
 }
 
-/// A link that leads to nothing where a cell folder could stand fails the
-/// search by its path: a run of every cell would leave out what it stands
-/// for. A link that leads to a file is no folder, and is passed over.
 #[test]
 fn a_link_to_nothing_among_the_cell_folders_fails_the_search_by_its_path() {
     use std::os::unix::fs::symlink;
@@ -848,8 +805,6 @@ fn a_link_to_nothing_among_the_cell_folders_fails_the_search_by_its_path() {
     );
 }
 
-/// A link to a folder above it would have the search find the same cells
-/// again and again: the search fails and names the folder.
 #[test]
 fn a_link_that_leads_back_up_its_own_path_fails_the_search() {
     use std::os::unix::fs::symlink;
@@ -869,7 +824,6 @@ fn a_link_that_leads_back_up_its_own_path_fails_the_search() {
         )
     );
 
-    // A link to a folder beside its path is no cycle: the search ends.
     fs::remove_file(&back).unwrap();
     symlink(&single, root.path().join("again")).unwrap();
     assert_eq!(find(root.path()).unwrap().len(), 2);
@@ -889,14 +843,11 @@ expect: [{ answers: { of: one, status: 200 } }]
     fs::write(only.join(CELL_FILE), cell_file).unwrap();
     fs::write(only.join(SPEC_FILE), "apiVersion: smg.policy/v1\n").unwrap();
 
-    // The folder is found as itself. Its cell has the folder's own name and
-    // never an empty one, which would make the run folder the cell's own.
     assert_eq!(find(&only).unwrap(), std::slice::from_ref(&only));
     assert_eq!(load(&only, &only).unwrap().name, "only-cell");
     let dotted = only.join(".");
     assert_eq!(load(&dotted, &dotted).unwrap().name, "only-cell");
 
-    // A folder outside the cells folder has no name under it.
     let refusal = format!("{:#}", load(&only.join("deeper"), &only).unwrap_err());
     assert!(refusal.contains("is not under"), "{refusal}");
 }
@@ -916,9 +867,6 @@ fn every_cell_of_the_crate_reads_and_checks() {
     }
 }
 
-/// A rule of an answer's header whose name no header can carry: no answer
-/// holds such a header, so a rule that asks for none would hold of every
-/// answer.
 #[test]
 fn an_answers_header_that_no_answer_can_carry_is_refused() {
     for rule in ["{ present: false }", "\"1\""] {
@@ -933,8 +881,6 @@ fn an_answers_header_that_no_answer_can_carry_is_refused() {
     }
 }
 
-/// A header that must be absent and is bound by a number: the bound would
-/// never be read.
 #[test]
 fn an_absent_header_bound_by_a_number_is_refused() {
     for bound in ["min: 1", "max: 15"] {
@@ -947,7 +893,6 @@ fn an_absent_header_bound_by_a_number_is_refused() {
             "{bound}: {refused}"
         );
     }
-    // Absence alone, and a number alone, stand.
     parse(&edited(
         "retry-after: { min: 1, max: 15 }",
         "retry-after: { present: false }",
@@ -960,9 +905,8 @@ fn an_absent_header_bound_by_a_number_is_refused() {
     .unwrap();
 }
 
-/// A worker's `args` may not name a flag the harness sets for it: the mock
-/// worker takes the last value of a flag, so the cell's would replace the
-/// harness's address, ports or listener count.
+/// The mock worker takes the last value of a flag, so the cell's would replace the harness's
+/// address, ports or listener count.
 #[test]
 fn a_workers_args_that_name_a_flag_the_harness_sets_are_refused() {
     for flag in ["--host", "--http-base-port", "--http-count", "--admin-port"] {
@@ -977,8 +921,6 @@ fn a_workers_args_that_name_a_flag_the_harness_sets_are_refused() {
     }
 }
 
-/// A cell file over the size the harness reads whole is refused, though
-/// what it holds would parse.
 #[test]
 fn a_cell_file_over_the_size_the_harness_reads_is_refused() {
     let root = tempfile::tempdir().unwrap();
@@ -996,8 +938,6 @@ fn a_cell_file_over_the_size_the_harness_reads_is_refused() {
     assert!(refused.contains("over 131072 bytes"), "{refused}");
 }
 
-/// A worker's `args` may not open a listener of its own or move one: its
-/// address, ports and listeners are the harness's.
 #[test]
 fn a_workers_args_that_open_or_move_a_listener_are_refused() {
     for flag in [
@@ -1018,8 +958,6 @@ fn a_workers_args_that_open_or_move_a_listener_are_refused() {
     }
 }
 
-/// A step or an expectation that names a second kind as null is refused:
-/// the file would read as one of the two kinds alone.
 #[test]
 fn a_second_kind_written_as_null_is_refused() {
     let refused = refusal(&edited(
@@ -1034,8 +972,6 @@ fn a_second_kind_written_as_null_is_refused() {
     assert!(refused.contains("an expectation is one of"), "{refused}");
 }
 
-/// A cell's name that is no UTF-8 is refused with its path: two such names
-/// would read as one.
 #[test]
 fn a_cell_name_that_is_no_utf8_is_refused() {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
@@ -1046,8 +982,7 @@ fn a_cell_name_that_is_no_utf8_is_refused() {
     assert!(refused.contains("is not UTF-8"), "{refused}");
 }
 
-/// A spec that is no file, a pipe here, is refused at load and does not
-/// hold the load: a pipe's open would wait for a writer.
+/// A pipe's open would wait for a writer.
 #[test]
 fn a_spec_that_is_a_pipe_is_refused_without_a_wait() {
     use std::{process::Command, sync::mpsc, thread, time::Duration};
@@ -1067,9 +1002,6 @@ fn a_spec_that_is_a_pipe_is_refused_without_a_wait() {
     assert!(refused.contains("is no file"), "{refused}");
 }
 
-/// `in_turn` reads the order of answers sent one after another: answers of
-/// a send at once come in no order, and the rule is refused there, whether
-/// `true` or `false`; a `null` value is refused too.
 #[test]
 fn in_turn_of_a_send_at_once_is_refused() {
     for value in ["true", "false"] {
@@ -1094,9 +1026,6 @@ fn in_turn_of_a_send_at_once_is_refused() {
     );
 }
 
-/// `in_turn: false` can never hold when fewer than three requests are sent,
-/// when the send goes to one worker, when `one_worker: true` is also set,
-/// or when the cell declares one worker.
 #[test]
 fn in_turn_false_where_turns_cannot_break_is_refused() {
     let cell = |workers: &str, send: &str, rule: &str| {
@@ -1231,7 +1160,6 @@ expect:
 
 #[test]
 fn behind_a_held_send_expect_reads_only_what_a_decision_counts() {
-    // Three shapes in which a wait does not order the read at the end.
     let text = |steps: &str, read: &str| {
         format!(
             "
@@ -1332,15 +1260,11 @@ expect:
     );
 }
 
-/// A leading controller and named gateways are run; a send goes `via` a
-/// gateway the cell names, and `metric.of` names a gateway, the controller or
-/// `each`.
 #[test]
 fn a_cell_under_a_leading_controller_with_named_gateways_is_accepted() {
     let top = "controller: { replicas: [lead] }\ngateways: [g1, g2]\nworkers:\n";
     let accepted = edited(REPORT_READ, "  - wait: { ms: 5 }\n").replacen("workers:\n", top, 1);
     parse(&accepted).unwrap();
-    // Valid `send.via` and `metric.of` across gateways, the controller and `each`.
     for (via, of) in [("g1", "g2"), ("g2", "lead"), ("g2", "each")] {
         let text = accepted
             .replacen("count: 20\n", &format!("count: 20\n      via: {via}\n"), 1)
@@ -1352,7 +1276,6 @@ fn a_cell_under_a_leading_controller_with_named_gateways_is_accepted() {
             );
         parse(&text).unwrap();
     }
-    // Default gateway name is `gateway`.
     parse(&edited(
         "      count: 20\n",
         "      count: 20\n      via: gateway\n",
@@ -1429,7 +1352,6 @@ fn a_cell_under_a_leading_controller_with_named_gateways_is_accepted() {
             top("controller: { replicas: [] }"),
             "`controller.replicas` names no replica",
         ),
-        // A null run word is told apart from a word the harness cannot run.
         (top("gateways: ~"), "`gateways` is null"),
         (top("controller:"), "`controller` is null"),
         (top("not_under: null"), "`not_under` is null"),
@@ -1481,7 +1403,6 @@ fn a_cell_under_a_leading_controller_with_named_gateways_is_accepted() {
         let refused = refusal(&text);
         assert!(refused.contains(says), "{says}: {refused}");
     }
-    // A held send via `g2` followed by an `until` of `g2` is accepted.
     parse(
         &held_two
             .replacen("open: true", "via: g2, open: true", 1)
@@ -1490,11 +1411,8 @@ fn a_cell_under_a_leading_controller_with_named_gateways_is_accepted() {
     .unwrap();
 }
 
-/// A key of the format that the harness cannot run yet is read, and refused
-/// by name where it stands, before any program starts.
 #[test]
 fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
-    // The held cell is whole: its row is refused for its controller alone.
     parse(HELD).unwrap();
     let top = |key: &str| edited("workers:\n", &format!("{key}\nworkers:\n"));
     let worker = |key: &str| edited("  - name: idle\n", &format!("  - name: idle\n    {key}\n"));
@@ -1538,7 +1456,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             top("controller: { replicas: [lead], dial: ~ }"),
             "`controller.dial`",
         ),
-        // The controller, not a gateway under it, reads load and holds requests.
         (
             top("controller: { replicas: [lead] }"),
             "step 2 of the script: `until.report_read` under `controller`",
@@ -1583,7 +1500,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             worker("role: encode"),
             "the worker `idle`: `workers[].role` `encode`",
         ),
-        // The gateway's own words of an encode worker.
         (
             edited("args: [--log-level, debug]", "args: [--epd-disaggregation]"),
             "`gateway.args` `--epd-disaggregation`",
@@ -1709,7 +1625,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             received("- received: { idle: 20, fleet: 20 }"),
             "entry 2 of the expected answers: `received.fleet`",
         ),
-        // Written as `null`, a key is still written.
         (worker("ranks: ~"), "the worker `idle`: `workers[].ranks`"),
         (
             worker("provider: ~"),
@@ -1770,7 +1685,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
     check(received("- peak: null"), "`peak`");
 }
 
-/// The later value would stand, and a word of the earlier one never be checked.
 #[test]
 fn a_header_or_a_label_written_twice_is_refused() {
     let headers = |rules: &str| edited("retry-after: { min: 1, max: 15 }", rules);
@@ -2054,7 +1968,6 @@ expect:
         assert!(msg.contains("body.rid"), "{name}: {msg}");
     }
 
-    // Distinct gRPC body.rid values and HTTP shared body.rid with unique x-request-id stay valid.
     parse(
         r#"
 shows: gRPC distinct rids.
@@ -2134,7 +2047,6 @@ expect:
         assert!(msg.contains("job"), "{name}: {msg}");
     }
 
-    // HTTP workers match exact x-request-id headers and never append gRPC suffixes.
     parse(
         "
 shows: HTTP job and job-p0 stay distinct.
@@ -2204,7 +2116,6 @@ expect:
         assert!(msg.contains("4096"), "{name}: {msg}");
     }
 
-    // One small templated send against a large send can still be checked exhaustively on HTTP.
     parse(
         r#"
 shows: Disjoint small-vs-large templated sends on HTTP stay valid.
@@ -2330,7 +2241,6 @@ expect:
 ";
     parse(valid).unwrap();
 
-    // Membership steps are accepted over gRPC and under a remote controller.
     let valid_controller = "
 shows: Membership under controller.
 controller: { replicas: [lead] }
@@ -2584,7 +2494,6 @@ expect:
     fs::write(dir.join(CELL_FILE), cell_yaml).unwrap();
     fs::write(dir.join(SPEC_FILE), b"first\n").unwrap();
     fs::write(dir.join("spec-2.yaml"), b"second\n").unwrap();
-    // Missing `bad.yaml` fails at load before anything starts.
     let missing = format!("{:#}", load(root.path(), &dir).unwrap_err());
     assert!(missing.contains("bad.yaml"), "{missing}");
 
@@ -2646,7 +2555,6 @@ fn load_refuses_a_spec_step_that_repeats_the_spec_in_force() {
         );
     }
 
-    // Returning to `spec.yaml` after an accepted edit changes the spec in force.
     write_script("  - spec: { file: spec-2.yaml }\n  - spec: { file: spec.yaml }\n");
     let loaded = load(root.path(), &dir).unwrap();
     assert_eq!(loaded.specs[SPEC_FILE], b"first\n");
@@ -2701,7 +2609,6 @@ fn load_refuses_canonical_noop_spec_edits_and_allows_malformed_refusals() {
         );
     }
 
-    // Intentionally malformed refusal fixtures stay allowed at load.
     for (file, body) in [
         ("bad-syntax.yaml", "broken: [\n"),
         (
@@ -2764,7 +2671,6 @@ fn load_normalizes_view_runtimes_alias_and_empty_optional_sections() {
         );
     }
 
-    // Specifying both `engines` and `runtimes` is a refusal fixture, not a no-op.
     fs::write(
         dir.join("both-keys.yaml"),
         "apiVersion: smg.policy/v1\nview:\n  engines: [sglang]\n  runtimes: [sglang]\nprofiles: { rr: { pick: round-robin } }\n",
@@ -2773,7 +2679,6 @@ fn load_normalizes_view_runtimes_alias_and_empty_optional_sections() {
     write_cell("both-keys.yaml", true);
     load(root.path(), &dir).unwrap_or_else(|e| panic!("both-keys.yaml should load: {e:#}"));
 
-    // An empty `view: {}` matches an omitted `view`, while an empty `profiles: {}` is refused.
     fs::write(
         dir.join(SPEC_FILE),
         b"apiVersion: smg.policy/v1\nprofiles: { rr: { pick: round-robin } }\n",
@@ -2844,8 +2749,6 @@ fn load_allows_locally_tagged_key_and_value_refusal_fixtures() {
     }
 }
 
-/// Every gateway flag the harness sets itself is refused in `gateway.args`,
-/// whether given as a single-value flag, with `=`, or as `--worker-urls`.
 #[test]
 fn a_cells_gateway_args_that_repeat_a_harness_flag_are_refused() {
     let cases = [
@@ -2902,7 +2805,6 @@ fn a_cells_gateway_args_that_repeat_a_harness_flag_are_refused() {
         let refused = refusal(&text);
         assert!(refused.contains(expected), "{args}: {refused}");
     }
-    // A flag that only begins like a harness flag stays allowed.
     let prefixed = edited(
         "args: [--log-level, debug]",
         "args: [--grand-central-answer-wait-ms, \"50\"]",
@@ -2910,9 +2812,8 @@ fn a_cells_gateway_args_that_repeat_a_harness_flag_are_refused() {
     parse(&prefixed).unwrap();
 }
 
-/// A cell's `gateway.args` cannot start with a bare word: on a standalone
-/// gateway `--worker-urls` is last before it and clap would take that word as
-/// another worker URL.
+/// On a standalone gateway `--worker-urls` is last before the cell's args, and clap would take a
+/// bare first word as another worker URL.
 #[test]
 fn a_cells_gateway_args_must_start_with_a_flag() {
     for (args, first) in [
@@ -2976,17 +2877,14 @@ expect: [{ answers: { of: one, status: 200 } }]
     assert!(loaded.files().contains(&dir.join("neighbor.yaml")));
     loaded.check().unwrap();
 
-    // Missing from loaded specs is refused by `Loaded::check`.
     loaded.specs.remove("neighbor.yaml");
     let err = format!("{:#}", loaded.check().unwrap_err());
     assert!(err.contains("loaded no spec file `neighbor.yaml`"), "{err}");
 
-    // Identical to spec.yaml (even with extra comment) is refused at load.
     fs::write(dir.join("neighbor.yaml"), format!("# comment\n{primary}")).unwrap();
     let err = format!("{:#}", load(root.path(), &dir).unwrap_err());
     assert!(err.contains("matches `spec.yaml`"), "{err}");
 
-    // Malformed YAML is refused at load.
     fs::write(
         dir.join("neighbor.yaml"),
         "apiVersion: !bad smg.policy/v1\n",
@@ -2995,7 +2893,6 @@ expect: [{ answers: { of: one, status: 200 } }]
     let err = format!("{:#}", load(root.path(), &dir).unwrap_err());
     assert!(err.contains("not a valid YAML spec"), "{err}");
 
-    // Missing file on disk is refused at load.
     fs::remove_file(dir.join("neighbor.yaml")).unwrap();
     let err = format!("{:#}", load(root.path(), &dir).unwrap_err());
     assert!(err.contains("neighbor.yaml"), "{err}");

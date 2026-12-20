@@ -1,19 +1,9 @@
-//! For picks made by the binding's sessions rule alone, `Told` (the default) records the prompt
-//! like a stage pick. `Untold` writes it to neither the hashed record nor the host's token tree.
-//! The gateway's sticky map bypasses the policy when it places a request itself (`select_sticky`).
-//! A followed pin already has an answer. Lookup can change only the first target's overlap.
-//! In the tree, a `Told` pick reports its worker's match row. An `Untold` pick states no overlap.
-
 use super::*;
 
-/// Both record paths use the first target accepted by `sends_to`, if any, for picks they record.
 #[test]
 fn a_pick_the_sessions_rule_placed_is_recorded_by_the_rules_word_at_both_writes() {
     for whole in [false, true] {
         let spec = if whole {
-            // The hash case uses named rows. Here different warm-up windows force a whole
-            // column. The live prefix stage reads sent prefixes, so the pool keeps the record
-            // with or without the shadow, which uses named rows.
             let mut document = PolicySpec::preset("cache_aware").expect("the preset");
             document.generation = 1;
             let twin = document.profiles["cache_aware"].clone();

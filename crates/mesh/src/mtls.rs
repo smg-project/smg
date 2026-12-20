@@ -1,5 +1,3 @@
-//! Optional mutual TLS for mesh gRPC connections using rustls.
-
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -12,9 +10,7 @@ use crate::transport::limits::TLS_HANDSHAKE_TIMEOUT;
 pub struct MTLSConfig {
     pub ca_cert_path: PathBuf,
     pub server_cert_path: PathBuf,
-    /// Path to server private key file
     pub server_key_path: PathBuf,
-    /// Client certificates are required by default.
     pub require_client_cert: bool,
 }
 
@@ -30,19 +26,15 @@ impl Default for MTLSConfig {
 }
 
 /// Strip URL brackets so TLS checks an IPv6 literal against the certificate's IP SAN.
-/// IPv4 literals and DNS names pass through unchanged.
 pub(crate) fn tls_server_name(host: &str) -> &str {
     host.strip_prefix('[')
         .and_then(|rest| rest.strip_suffix(']'))
         .unwrap_or(host)
 }
 
-/// The listener and outgoing connections share the node's certificate, private key and CA.
 #[derive(Debug)]
 pub struct MTLSManager {
     config: MTLSConfig,
-    /// Load on the first listener or dial request. Cache success for the manager's lifetime
-    /// so new TLS endpoints need no further reads of the three files.
     material: OnceCell<Material>,
 }
 
@@ -75,8 +67,6 @@ impl MTLSManager {
             .await
     }
 
-    /// When client certificates are required, they must chain to the configured CA.
-    /// Connections close if the handshake exceeds `TLS_HANDSHAKE_TIMEOUT`.
     pub async fn server_tls_config(&self) -> Result<ServerTlsConfig> {
         let material = self.material().await?;
         let mut tls = ServerTlsConfig::new()
@@ -88,7 +78,6 @@ impl MTLSManager {
         Ok(tls)
     }
 
-    /// Trust the configured CA for `server_name` and present this node's certificate.
     pub async fn client_tls_config(&self, server_name: &str) -> Result<ClientTlsConfig> {
         let material = self.material().await?;
         Ok(ClientTlsConfig::new()

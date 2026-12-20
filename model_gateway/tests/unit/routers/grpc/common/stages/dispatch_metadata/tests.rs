@@ -22,9 +22,6 @@ fn class(outcome: &'static str) -> PickClass {
     }
 }
 
-/// Each attempt's metadata carries the class of the pick that chose its own
-/// worker: a retry's reselection reads its own pick, never the failed
-/// attempt's, and a worker no cache-aware decision chose reads none.
 #[tokio::test]
 async fn an_attempt_carries_the_class_of_the_pick_that_chose_its_worker() {
     let plan = ExecutionPlan::generate(
@@ -38,7 +35,6 @@ async fn an_attempt_carries_the_class_of_the_pick_that_chose_its_worker() {
     let selection = |workers: &WorkerSelection| {
         prepare_dispatch_metadata(&plan, "m", Some(workers), 0).selection
     };
-    // Outside the pipeline's scope no pick is noted.
     selection_tag::note(&first, class(DEEPEST_HOLDER));
     assert_eq!(selection(&single(&first)), None);
     let attempts = selection_tag::scope(async {
@@ -66,8 +62,6 @@ async fn an_attempt_carries_the_class_of_the_pick_that_chose_its_worker() {
     );
 }
 
-/// A pair's attempt carries the class of its prefill's pick: the prefill is
-/// where its prompt is computed.
 #[tokio::test]
 async fn a_pairs_attempt_carries_the_class_of_its_prefills_pick() {
     let plan = ExecutionPlan::generate(

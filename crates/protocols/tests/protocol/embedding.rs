@@ -1,12 +1,6 @@
-//! The embeddings types against the public API's shape.
-
 use openai_protocol::embedding::EmbeddingResponse;
 use serde_json::json;
 
-/// The public API's embeddings usage has `prompt_tokens` and `total_tokens`
-/// only. An answer written that way parses, with no completion tokens, and its
-/// usage is written back with `completion_tokens: 0`, as the gateway writes
-/// its own.
 #[test]
 fn an_embeddings_usage_without_completion_tokens_parses() {
     let answer: EmbeddingResponse = serde_json::from_value(json!({

@@ -1,6 +1,3 @@
-//! Checks that routing flags and the policy spec printed by `--print-policy-spec`
-//! produce identical placement decisions on real mock workers.
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroUsize,
@@ -28,12 +25,8 @@ use crate::{
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const POLL: Duration = Duration::from_millis(50);
-// On `--runtime-worker-threads 1`, the monitor asks an engine again only after
-// publishing its last answer, and awaits each fetch before it asks the next.
-// So the 2nd `/v1/loads` call counted after `/workers` shows the stated loads
-// (the 3rd after a mid-run POST, whose 1st may read the old statement) means
-// the monitor yielded after that publish, and the one worker thread ran Grand
-// Central's woken `keep_loads` task at that yield.
+// On `--runtime-worker-threads 1`, the 2nd `/v1/loads` call counted after `/workers` (the 3rd after
+// a mid-run POST) means the monitor yielded and Grand Central's woken `keep_loads` task ran.
 const STARTUP_LOAD_POLLS: u64 = 2;
 const UPDATE_LOAD_POLLS: u64 = 3;
 

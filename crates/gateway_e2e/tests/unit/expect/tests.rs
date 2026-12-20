@@ -1,6 +1,5 @@
 use super::*;
 
-/// An answer with a status, the worker that served it and how long it took.
 fn answer(status: u16, worker: Option<&str>, took_ms: u64) -> Answer {
     Answer {
         status,
@@ -10,8 +9,6 @@ fn answer(status: u16, worker: Option<&str>, took_ms: u64) -> Answer {
     }
 }
 
-/// What a run saw: twenty answers of `burst`, eighteen by `idle` with 200
-/// and two by `busy` with 429 and its envelope.
 fn seen() -> Seen {
     let mut burst: Vec<Answer> = (0..18).map(|_| answer(200, Some("idle"), 12)).collect();
     for _ in 0..2 {
@@ -32,28 +29,20 @@ fn seen() -> Seen {
     }
 }
 
-/// The findings of `seen()` against the entries of a cell file's `expect`
-/// block.
 fn findings(expect: &str) -> Vec<String> {
     findings_of(&seen(), expect)
 }
 
-/// The findings of `seen()` against one entry of `burst`: the statuses its
-/// answers carry, which every entry states, and one more rule.
 fn beside_status(rule: &str) -> Vec<String> {
     findings(&format!(
         "  - answers: {{ of: burst, status: {{ 200: 18, 429: 2 }}, {rule} }}"
     ))
 }
 
-/// The findings of what a run saw against the entries of a cell file's
-/// `expect` block.
 fn findings_of(seen: &Seen, expect: &str) -> Vec<String> {
     findings_among("[{ name: idle }]", seen, expect)
 }
 
-/// The findings of what a run saw, in a cell of `workers`, against the
-/// entries of the cell file's `expect` block.
 fn findings_among(workers: &str, seen: &Seen, expect: &str) -> Vec<String> {
     let cell: Cell = serde_yaml::from_str(&format!(
         "shows: A cell.\nworkers: {workers}\nscript: []\nexpect:\n{expect}"
@@ -63,7 +52,6 @@ fn findings_among(workers: &str, seen: &Seen, expect: &str) -> Vec<String> {
     check(&cell, seen, &fill)
 }
 
-/// What a run saw of one send, `burst`, and nothing else.
 fn seen_of(burst: Vec<Answer>) -> Seen {
     Seen {
         answers: BTreeMap::from([("burst".to_string(), burst)]),
@@ -136,7 +124,6 @@ fn a_code_and_a_header_are_held_against_every_answer() {
             "{header:?}"
         );
     }
-    // Absent on the two answers that carry it; a range the value is outside of.
     let absent = beside_status("headers: { retry-after: { present: false } }");
     assert!(
         absent[0].starts_with("`burst`: 2 of 20 answers"),
@@ -171,7 +158,6 @@ fn a_workers_share_of_the_answers_is_named_with_every_workers_share() {
 
 #[test]
 fn answers_that_name_no_worker_are_served_by_no_one_worker() {
-    // Three refusals that carry no routed-worker header.
     let unnamed = seen_of((0..3).map(|_| answer(503, None, 2)).collect());
     assert_eq!(
         findings_of(
@@ -192,8 +178,6 @@ fn answers_that_name_no_worker_are_served_by_no_one_worker() {
 
 #[test]
 fn an_answer_that_names_no_worker_counts_for_none_and_its_status_is_read_beside() {
-    // Three refusals of the gateway itself: `busy` served none of them, as
-    // the cell says, and the status that every entry states fails the cell.
     let refused = seen_of((0..3).map(|_| answer(503, None, 2)).collect());
     assert_eq!(
         findings_of(
@@ -202,8 +186,6 @@ fn an_answer_that_names_no_worker_counts_for_none_and_its_status_is_read_beside(
         ),
         ["`burst`: 3 of 3 answers do not carry status 200; the first is answer 1: status 503 ()"]
     );
-    // A send of which the gateway refuses a part: a worker's share is a
-    // count of the answers that name it.
     let mut partly = vec![answer(200, Some("idle"), 2), answer(200, Some("idle"), 2)];
     partly.push(answer(429, None, 1));
     assert_eq!(
@@ -225,7 +207,6 @@ fn a_request_with_no_answer_fails_whatever_the_cell_expects_and_is_named_once() 
     let did_not_come =
         "`burst`: 1 of 2 answers did not come; the first is answer 2: no answer (connection refused)";
     for expect in [
-        // A header that is absent of an answer that never came is no pass.
         "  - answers: { of: burst, status: 200, headers: { retry-after: { present: false } } }",
         "  - answers: { of: burst, status: 200 }",
         "  - answers: { of: burst, status: { 200: { min: 1 } } }",
@@ -234,8 +215,6 @@ fn a_request_with_no_answer_fails_whatever_the_cell_expects_and_is_named_once() 
         assert_eq!(findings_of(&seen, expect), [did_not_come], "{expect}");
     }
 
-    // A send that no entry reads, which no cell file holds: its lost
-    // request is a finding all the same.
     let mut seen = seen_of(vec![answer(200, Some("idle"), 2)]);
     let lost = Answer {
         body: "connection refused".to_string(),
@@ -331,8 +310,6 @@ fn a_metric_is_held_against_its_value_its_least_and_its_greatest() {
     );
 }
 
-/// Answers served in turn repeat one round of distinct workers, from any
-/// worker; a run of one worker, a broken round or an unnamed worker fails.
 #[test]
 fn answers_in_turn_repeat_one_round_of_workers() {
     let served = |workers: &[Option<&str>]| {
@@ -352,22 +329,16 @@ fn answers_in_turn_repeat_one_round_of_workers() {
             "`burst`: the workers did not serve in turn from answer {answer}"
         )]
     };
-    // `a` serves twice before `b` and `c` have served once.
     assert_eq!(served(&[a, a, b, b, c, c]), broken(2));
     assert_eq!(served(&[a, b, c, a, c, b]), broken(5));
     assert_eq!(served(&[a, b, None, a, b, None]), broken(3));
-    // `a` serves two rounds of one worker; the unnamed answer breaks them.
     assert_eq!(served(&[a, a, None]), broken(3));
-    // Fewer answers than workers, or a worker of the cell that serves
-    // none, is a round of the workers that served: their counts pin which.
     assert!(served(&[a, b]).is_empty());
     assert!(served(&[a, b, a, b]).is_empty());
     assert!(served(&[a, a, a]).is_empty());
     assert!(served(&[]).is_empty());
 }
 
-/// `in_turn: false` requires every answer to name a worker and the sequence
-/// to break the turn order.
 #[test]
 fn answers_out_of_turn_must_name_workers_and_break_the_round() {
     let served = |workers: &[Option<&str>]| {
@@ -396,12 +367,9 @@ fn answers_out_of_turn_must_name_workers_and_break_the_round() {
     );
 }
 
-/// Two prefill and two decode workers.
 const PAIR: &str = "[{ name: p1, role: prefill }, { name: p2, role: prefill }, \
                     { name: d1, role: decode }, { name: d2, role: decode }]";
 
-/// What a run saw of `burst` on a pair: for each request the prefill workers
-/// that received it and the decode worker that received and answered it.
 fn seen_of_pair(served: &[(&[&str], &str)]) -> Seen {
     use crate::receipts::{Receipt, Receipts};
 
@@ -452,28 +420,23 @@ fn a_pairs_prefill_workers_are_held_to_their_turns_by_each_requests_receipts() {
     };
     let both = [(p2, "d1"), (p1, "d2"), (p2, "d1"), (p1, "d2")];
     assert_eq!(found(PAIR, &both), Vec::<String>::new());
-    // The decode workers serve in turn, and each worker of both sides serves twice.
     let pairs = [(p1, "d1"), (p1, "d2"), (p2, "d1"), (p2, "d2")];
     assert_eq!(found(PAIR, &pairs), broken(2, "\"p1\""));
     let mirrored = [(p1, "d1"), (p2, "d2"), (p2, "d1"), (p1, "d2")];
     assert_eq!(found(PAIR, &mirrored), broken(3, "\"p2\""));
-    // A request with no prefill receipt, or two, even two of one worker, has no turn.
     let lost = [(p1, "d1"), (&[][..], "d2"), (p1, "d1")];
     assert_eq!(found(PAIR, &lost), broken(2, ""));
     let twice = [(p1, "d1"), (&["p2", "p1"][..], "d2")];
     assert_eq!(found(PAIR, &twice), broken(2, "\"p2\", \"p1\""));
     let again = [(p1, "d1"), (&["p1", "p1"][..], "d2")];
     assert_eq!(found(PAIR, &again), broken(2, "\"p1\", \"p1\""));
-    // One prefill worker that serves every request serves rounds of one.
     let alone = [(p1, "d1"), (p1, "d2"), (p1, "d1"), (p1, "d2")];
     assert_eq!(found(PAIR, &alone), Vec::<String>::new());
-    // Each side is read alone: the decode workers out of turn are the answers' finding.
     let decode = [(p1, "d1"), (p2, "d1"), (p1, "d2"), (p2, "d2")];
     assert_eq!(
         found(PAIR, &decode),
         ["`burst`: the workers did not serve in turn from answer 2"]
     );
-    // In a cell with no prefill worker the receipts are not read.
     let single = "[{ name: p1 }, { name: p2 }, { name: d1 }, { name: d2 }]";
     assert_eq!(found(single, &pairs), Vec::<String>::new());
 }
@@ -577,14 +540,11 @@ fn in_turn_false_reads_a_pairs_decode_workers_alone() {
 
 #[test]
 fn an_entry_of_one_status_holds_its_rules_of_those_answers_alone() {
-    // The code, the header and the time hold of the two refusals, not of
-    // the 18 answers served.
     let refusals = "{ 429: 2 }, only: 429, code: rate_limited, headers: { retry-after: \"7\" }";
     let held = findings(&format!(
         "  - answers: {{ of: burst, status: {refusals}, took_ms: {{ max: 5 }} }}"
     ));
     assert!(held.is_empty(), "{held:?}");
-    // Read whole, the same rules break on the answers served.
     let whole = beside_status("code: rate_limited");
     assert_eq!(whole.len(), 1, "{whole:?}");
     let short = findings("  - answers: { of: burst, status: { 429: 3 }, only: 429 }");
@@ -638,7 +598,6 @@ fn attempts_catches_a_lost_and_a_duplicate_request_whose_counts_cancel_out() {
         receipts,
         ..Seen::default()
     };
-    // Aggregate worker counts look balanced (1 each), yet attempts: 1 catches both.
     assert!(findings_of(
         &seen,
         "  - answers: { of: burst, status: 200 }\n  - received: { a: 1, b: 1 }"
@@ -663,8 +622,6 @@ fn shared_echoed_id_does_not_merge_receipts_or_pass_attempts() {
     let mut receipts = Receipts::default();
     let id_a = receipts.issue("burst", 0, None, false, None, None);
     let id_b = receipts.issue("burst", 1, None, false, None, None);
-    // Simulates `--request-id-headers x-correlation-id` with `x-correlation-id: shared`:
-    // gateway echoes `shared` on both answers while forwarding each harness `x-request-id`.
     receipts.rebind("burst", 0, "shared");
     receipts.rebind("burst", 1, "shared");
     receipts.ingest([
@@ -793,7 +750,6 @@ fn ended_before_and_ended_after_compare_recorded_end_instants() {
     );
     assert_eq!(held, Vec::<String>::new());
 
-    // Broken orderings and an open request that has not ended.
     let broken = findings_of(
         &seen,
         "
@@ -840,14 +796,12 @@ fn header_less_seconds_since_reads_elapsed_time_from_a_mark() {
         marks: BTreeMap::from([("start".to_string(), Duration::from_millis(1000))]),
         ..Seen::default()
     };
-    // 5500 ms since `start` -> 6 whole seconds -> min 30 becomes 24.
     let ok = findings_of(
         &seen,
         "  - answers: { of: over, status: 429, headers: { retry-after: { min: 30, max: 30, less_seconds_since: start } } }",
     );
     assert_eq!(ok, Vec::<String>::new());
 
-    // With min 31 -> lowered to 25 -> 24 breaks it.
     let low = findings_of(
         &seen,
         "  - answers: { of: over, status: 429, headers: { retry-after: { min: 31, max: 31, less_seconds_since: start } } }",
@@ -858,15 +812,12 @@ fn header_less_seconds_since_reads_elapsed_time_from_a_mark() {
         "{low:?}"
     );
 
-    // A mark that never ran fails with its name.
     let missing = findings_of(
         &seen,
         "  - answers: { of: over, status: 429, headers: { retry-after: { min: 30, less_seconds_since: gone } } }",
     );
     assert_eq!(missing, ["`over`: the mark `gone` did not run"]);
 
-    // At 4.1 s after `start`, min 5 lowers to 0; pairing with a separate min 1
-    // entry rejects a zero Retry-After while accepting 1.
     let at_boundary = |hint: &str| {
         let mut answer = answer(429, None, 100);
         answer.ended_at = Duration::from_millis(5100);
