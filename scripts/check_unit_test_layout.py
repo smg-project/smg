@@ -99,6 +99,7 @@ CONST_TRUE = ("const", True)
 CONST_FALSE = ("const", False)
 TEST_ATOM = ("test", None)
 SAT_STEP_LIMIT = 256
+INV_NODE_LIMIT = 64
 _OPAQUE_COUNTER = itertools.count()
 # No leading `\b`, so a search scans for the word fast; `Source` checks where it starts.
 INCLUDE = re.compile(r'include\s*!\s*[({\[]\s*(?=r#*"|")')
@@ -736,7 +737,10 @@ class Source:
                         posixpath.normpath(posixpath.join(parent, raw(name))), prev_idx, uncovered
                     )
             layers.append(next_layer)
-            invs = [_merge_inv(terms, env) for terms in next_terms]
+            invs = [
+                _merge_inv(terms, [g for _, g in edges], env)
+                for (_, edges), terms in zip(next_layer, next_terms)
+            ]
         return layers
 
     def in_macro(self, at):
@@ -855,20 +859,35 @@ def _expr_size(expr):
     return 1 + sum(_expr_size(item) for item in payload)
 
 
-def _merge_inv(terms, env):
-    """Sound necessary condition for reaching a folder via any guard in `terms`."""
+def _merge_inv(terms, edge_guards, env):
+    """Sound necessary condition for reaching a folder via any guard in `terms`.
+    Factors shared top-level conjuncts before capping the remaining disjunction
+    at `INV_NODE_LIMIT`, falling back to the layer's own `edge_guards` when the
+    factored remainder exceeds the cap."""
     if len(terms) == 1:
         return terms[0]
-    merged = simplify(("any", tuple(terms)), env)
-    if _expr_size(merged) <= 64:
-        return merged
-    common = None
-    for term in terms:
-        parts = set(term[1]) if term[0] == "all" else {term}
-        common = parts if common is None else common & parts
-        if not common:
-            return CONST_TRUE
-    return simplify(("all", tuple(sorted(common, key=repr))), env)
+    conj_sets = [set(term[1]) if term[0] == "all" else {term} for term in terms]
+    common = set.intersection(*conj_sets)
+    rems = []
+    for parts in conj_sets:
+        diff = parts - common
+        if not diff:
+            rems = []
+            break
+        rems.append(next(iter(diff)) if len(diff) == 1 else ("all", tuple(sorted(diff, key=repr))))
+    out = list(common)
+    if rems:
+        rem_any = simplify(("any", tuple(rems)), env)
+        if rem_any != CONST_TRUE:
+            if _expr_size(rem_any) <= INV_NODE_LIMIT:
+                out.append(rem_any)
+            else:
+                edge_any = simplify(("any", tuple(edge_guards)), env)
+                if edge_any != CONST_TRUE and _expr_size(edge_any) <= INV_NODE_LIMIT:
+                    out.append(edge_any)
+    if not out:
+        return CONST_TRUE
+    return simplify(("all", tuple(sorted(out, key=repr))), env)
 
 
 def _dag_reaches(layers, target_idx, start_guard, child_guard, env):

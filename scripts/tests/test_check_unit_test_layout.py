@@ -2263,6 +2263,82 @@ def test_repeated_flag_nested_inline_modules_prune_unreachable_folders(tmp_path)
     assert sum(len(edges) for layer in disj_layers for _, edges in layer) == 3 * depth
 
 
+def test_shared_predecessor_conjuncts_factor_before_invariant_size_cutoff(tmp_path):
+    def xnor_level(p, q, idx):
+        return (
+            f'#[cfg_attr(all({p}, {q}), path = "x")]\n'
+            f'#[cfg_attr(all(not({p}), not({q})), path = "x")]\n'
+            f'#[cfg_attr(all({p}, not({q})), path = "y")]\n'
+            f'#[cfg_attr(all(not({p}), {q}), path = "y")]\n'
+            f"mod m{idx} {{\n"
+        )
+
+    levels = [("a", "b")] * 3 + [("c", "d")] * 8
+    code = (
+        "".join(xnor_level(p, q, i) for i, (p, q) in enumerate(levels))
+        + "mod cases;\n"
+        + "}\n" * len(levels)
+    )
+    src = layout.Source(code)
+    at = src.mods[-1][0]
+    layers = src.inline_layers(at, "tests/suite", "tests/suite")
+    assert len(layers[-1]) == 4
+    targets = layout.mod_targets(
+        src,
+        at,
+        "cases",
+        [f"m{i}" for i in range(len(levels))],
+        "tests/suite",
+        "tests/suite",
+        False,
+        layout.CONST_TRUE,
+    )
+    expected_folders = [
+        "tests/suite/" + "/".join([first] * 3 + [second] * 8)
+        for first in ("x", "y")
+        for second in ("x", "y")
+    ]
+    assert {path for path, _ in targets} == {
+        f"{folder}/cases{suffix}" for folder in expected_folders for suffix in (".rs", "/mod.rs")
+    }
+
+    unreachable = "tests/suite/" + "/".join(["x"] * 4 + ["y"] + ["x"] * 6) + "/cases.rs"
+    files = {
+        "tests/suite/main.rs": code,
+        **{f"{folder}/cases.rs": "" for folder in expected_folders},
+        unreachable: "",
+    }
+    assert faults(tmp_path / "xnor", files) == [f"{unreachable}: {UNBUILT}"]
+
+    # Even with a >64-node outer guard, factoring preserves the repeated XNOR condition.
+    big_guard = ", ".join(f"f{i}" for i in range(70))
+    big_code = f"#[cfg(all({big_guard}))]\n" + code
+    big_src = layout.Source(big_code)
+    big_at = big_src.mods[-1][0]
+    _, big_in_test, big_gate = big_src.item_gate(big_at)
+    big_layers = big_src.inline_layers(big_at, "tests/suite", "tests/suite", big_in_test, big_gate)
+    assert len(big_layers[-1]) == 4
+
+    # Distinct large predecessors converging on one folder still retain the new layer's edge guard.
+    g1 = ", ".join(f"g{i}" for i in range(40))
+    g2 = ", ".join(f"h{i}" for i in range(40))
+    converge = (
+        f'#[cfg_attr(all({g1}), path = "p")]\n'
+        f'#[cfg_attr(all({g2}), path = "q")]\n'
+        "mod m0 {\n"
+        '#[cfg_attr(all(c, d), path = "../m")]\n'
+        '#[cfg_attr(all(not(c), not(d)), path = "../m")]\n'
+        "mod m1 {\n"
+        + "".join(xnor_level("c", "d", i + 2) for i in range(6))
+        + "mod cases;\n"
+        + "}\n" * 8
+    )
+    conv_src = layout.Source(converge)
+    conv_layers = conv_src.inline_layers(conv_src.mods[-1][0], "tests/suite", "tests/suite")
+    m_finals = [place for place, _ in conv_layers[-1] if place.startswith("tests/suite/m/")]
+    assert m_finals == ["tests/suite/m/" + "/".join(["x"] * 6)]
+
+
 def test_solver_budget_exhaustion_falls_back_conservatively(tmp_path, monkeypatch):
     # Unsatisfiable 2-variable 4-clause CNF requires branching; SAT_STEP_LIMIT = 0 accepts safely.
     four_clause = {
