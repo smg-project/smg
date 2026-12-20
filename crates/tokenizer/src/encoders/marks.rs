@@ -530,6 +530,7 @@ pub(crate) struct TemplateInputs<'a> {
     documents: Option<Cow<'a, [Value]>>,
     template_kwargs: Option<Cow<'a, HashMap<String, Value>>>,
     special_tokens: Cow<'a, SpecialTokens>,
+    messages_rewritten: bool,
 }
 
 impl<'a> TemplateInputs<'a> {
@@ -552,16 +553,20 @@ impl<'a> TemplateInputs<'a> {
                 documents: params.documents.map(Cow::Borrowed),
                 template_kwargs: params.template_kwargs.map(Cow::Borrowed),
                 special_tokens: Cow::Borrowed(params.special_tokens.unwrap_or(special_tokens)),
+                messages_rewritten: false,
             };
             return Ok((messages, inputs));
         };
-        let messages = if control_spans.is_empty() {
+        let (messages, messages_rewritten) = if control_spans.is_empty() {
             match without_marks(&messages) {
-                Cow::Owned(unmarked) => Cow::Owned(unmarked),
-                Cow::Borrowed(_) => messages,
+                Cow::Owned(unmarked) => (Cow::Owned(unmarked), true),
+                Cow::Borrowed(_) => (messages, false),
             }
         } else {
-            strip_and_mark_controls(messages, control_spans, controls)?
+            (
+                strip_and_mark_controls(messages, control_spans, controls)?,
+                true,
+            )
         };
         Ok((
             messages,
@@ -573,8 +578,14 @@ impl<'a> TemplateInputs<'a> {
                     Some(given) => Cow::Owned(marked_special_tokens(given)),
                     None => Cow::Borrowed(marked_tokens),
                 },
+                messages_rewritten,
             },
         ))
+    }
+
+    /// Whether mark stripping or control-span marking copied `messages` into a new vector.
+    pub(crate) fn messages_rewritten(&self) -> bool {
+        self.messages_rewritten
     }
 
     /// `params` with its strings replaced by these (a prepared form of the
