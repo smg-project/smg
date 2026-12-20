@@ -312,3 +312,80 @@ fn reported_rejects_insertion_when_membership_forgets_during_present_check() {
     );
     assert!(sent.credits().tally.load().get(&rank).is_none());
 }
+
+#[test]
+fn reported_keeps_first_report_when_unrelated_worker_changes_membership() {
+    let rank_a = (WorkerId(41), 0);
+    let worker_b = WorkerId(42);
+    let rank_c = (WorkerId(43), 0);
+    let rank_d = (WorkerId(44), 0);
+    let sent = DispatchCredit::new(SentSettings::default());
+
+    sent.reported(
+        rank_a,
+        7,
+        || 10_000,
+        0,
+        10_100,
+        || {
+            sent.membership(&Membership::Removed(worker_b));
+            true
+        },
+    );
+    sent.dispatched(
+        &lease_at(8_000),
+        &target_of(rank_a.0, rank_a.1),
+        Side::Single,
+        0,
+        || true,
+    );
+    sent.completed(rank_a, 8_000, 10_500);
+    let row_a = candidate_of(rank_a.0, rank_a.1, 10_000, 7);
+    let pass = sent.reads_unlimited();
+    let rows = pass.rows();
+    let (entry_a, _) = rows.entry(&row_a).expect("rank A present");
+    assert_eq!(
+        entry_a.release_counting(10_000, 7),
+        1,
+        "removing unrelated worker B must not discard A's first report"
+    );
+
+    // A snapshot keeping C must not discard C's report; one dropping D must reject D's insertion.
+    sent.reported(
+        rank_c,
+        8,
+        || 10_000,
+        0,
+        10_100,
+        || {
+            sent.membership(&Membership::Snapshot(&[rank_a.0, rank_c.0]));
+            true
+        },
+    );
+    sent.dispatched(
+        &lease_at(8_000),
+        &target_of(rank_c.0, rank_c.1),
+        Side::Single,
+        0,
+        || true,
+    );
+    sent.completed(rank_c, 8_000, 10_500);
+    let row_c = candidate_of(rank_c.0, rank_c.1, 10_000, 8);
+    let pass = sent.reads_unlimited();
+    let rows = pass.rows();
+    let (entry_c, _) = rows.entry(&row_c).expect("rank C present");
+    assert_eq!(entry_c.release_counting(10_000, 8), 1);
+
+    sent.reported(
+        rank_d,
+        9,
+        || 10_000,
+        0,
+        10_100,
+        || {
+            sent.membership(&Membership::Snapshot(&[rank_a.0, rank_c.0]));
+            true
+        },
+    );
+    assert!(sent.credits().tally.load().get(&rank_d).is_none());
+}
