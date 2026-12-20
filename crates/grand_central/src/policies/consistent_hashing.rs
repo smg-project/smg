@@ -89,6 +89,9 @@ pub struct Ring {
     index: FxHashMap<WorkerId, u32>,
     /// `(position, member index)`, sorted by position.
     entries: Vec<(u64, u32)>,
+    /// `buckets[b]`: the first entry whose `position >> bucket_shift` is `b` or more. The last
+    /// slot holds `entries.len()`; a lookup binary searches when it does not, so every change to
+    /// `entries` calls `rebuild_buckets`.
     buckets: Vec<u32>,
     bucket_shift: u8,
     fence: RetiredWorkers,
@@ -266,7 +269,8 @@ impl Ring {
         members: impl Iterator<Item = (WorkerId, u32)> + Clone,
         now: Instant,
     ) {
-        self.show_as((epoch, pool, u8::from(ordered) * 3), members, now);
+        let flags = u8::from(ordered) * (SHOWN_WALKABLE | SHOWN_ORDERED);
+        self.show_as((epoch, pool, flags), members, now);
     }
 
     fn show_as(
@@ -278,7 +282,7 @@ impl Ring {
         self.learn(members.clone(), now);
         let rows = members.clone();
         let mut members = members;
-        let flags = u8::from(members.all(|(id, _)| self.contains(id))) * flags;
+        let flags = u8::from(flags != 0 && members.all(|(id, _)| self.contains(id))) * flags;
         if epoch < self.shown_epoch {
             return;
         }
@@ -338,7 +342,7 @@ impl Ring {
     /// `None` when it noted nothing of that pool.
     pub fn shown(&self, epoch: u64, pool: u32) -> Option<bool> {
         self.shown_flags(epoch, pool)
-            .map(|f| f & SHOWN_WALKABLE != 0)
+            .map(|f| f & SHOWN_ORDERED != 0)
     }
 
     /// Whether `id` was pruned within [`RETIRED_WORKER_TTL`](crate::stages::RETIRED_WORKER_TTL) of
@@ -795,7 +799,7 @@ fn walk_pool<const BY: u8>(
     kept: &mut Vec<u32>,
 ) -> bool {
     let mut met = [FREE; MAX_TARGETS + DRAW_BOUND as usize];
-    let (mut asked, mut refused) = (0, 0);
+    let (mut asked, mut refused, mut missed) = (0, 0, 0u32);
     let mut members = ring.around(key);
     loop {
         let next = if BY == ALONE {
@@ -809,18 +813,36 @@ fn walk_pool<const BY: u8>(
         if met[..asked].contains(&member) {
             continue;
         }
-        let id = ring.member_id(member);
-        // A ring of one pool names a member by its row's position: members and rows both stand
-        // in id order. The row there is read first, its id compared.
-        let row = id.and_then(|id| match candidates.get(member as usize) {
+        let Some(id) = ring.member_id(member) else {
+            return false;
+        };
+        // An ordered single-pool ring aligns member indices with rows; otherwise look up by map
+        // or binary search.
+        let row = match candidates.get(member as usize) {
             Some(row) if row.id == id => Some(member as usize),
             _ => match places {
-                Some(map) => map.get(&id).copied().map(|p| p as usize),
+                Some(map) => match map.get(&id) {
+                    Some(&p) if candidates.get(p as usize).is_some_and(|r| r.id == id) => {
+                        Some(p as usize)
+                    }
+                    Some(_) => return false,
+                    None => None,
+                },
                 None => candidates.binary_search_by_key(&id, |row| row.id).ok(),
             },
-        });
-        let (Some(row), Some(slot)) = (row, met.get_mut(asked)) else {
+        };
+        let Some(row) = row else {
+            missed += 1;
+            if BY != SHARED
+                || marks.get(member as usize) != Some(&MANY_POOLS)
+                || missed == DRAW_BOUND
+            {
+                return false;
+            }
             continue;
+        };
+        let Some(slot) = met.get_mut(asked) else {
+            return false;
         };
         *slot = member;
         asked += 1;
