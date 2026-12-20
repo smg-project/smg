@@ -8,10 +8,6 @@ use validator::Validate;
 
 use super::validated::Normalizable;
 
-// ============================================================================
-// Tokenize API
-// ============================================================================
-
 /// Request schema for the /v1/tokenize endpoint
 ///
 /// Supports both single string and batch tokenization. It declares no
@@ -56,10 +52,6 @@ pub enum CountResult {
     Single(i32),
     Batch(Vec<i32>),
 }
-
-// ============================================================================
-// Detokenize API
-// ============================================================================
 
 /// Request schema for the /v1/detokenize endpoint
 ///
@@ -120,10 +112,6 @@ pub enum TextResult {
     Batch(Vec<String>),
 }
 
-// ============================================================================
-// Tokenizer Management API
-// ============================================================================
-
 /// Request schema for adding a tokenizer
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct AddTokenizerRequest {
@@ -183,10 +171,6 @@ pub struct RemoveTokenizerResponse {
     pub message: String,
 }
 
-// ============================================================================
-// Helper Types
-// ============================================================================
-
 /// String or array of strings (for flexible input)
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[schemars(rename = "TokenizeStringOrArray")]
@@ -210,10 +194,6 @@ impl StringOrArray {
         }
     }
 }
-
-// ============================================================================
-// Default Functions
-// ============================================================================
 
 fn default_true() -> bool {
     true

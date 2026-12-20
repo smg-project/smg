@@ -1,17 +1,8 @@
-//! NoOp storage implementations
-//!
-//! These implementations do nothing - useful for when persistence is disabled.
-
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
 use super::core::*;
 
-// ============================================================================
-// PART 1: NoOpConversationStorage
-// ============================================================================
-
-/// No-op implementation that synthesizes conversation responses without persistence
 #[derive(Default, Debug, Clone)]
 pub(super) struct NoOpConversationStorage;
 
@@ -50,11 +41,6 @@ impl ConversationStorage for NoOpConversationStorage {
     }
 }
 
-// ============================================================================
-// PART 2: NoOpConversationItemStorage
-// ============================================================================
-
-/// No-op conversation item storage (does nothing)
 #[derive(Clone, Copy, Default)]
 pub(super) struct NoOpConversationItemStorage;
 
@@ -127,11 +113,6 @@ impl ConversationItemStorage for NoOpConversationItemStorage {
     }
 }
 
-// ============================================================================
-// PART 3: NoOpResponseStorage
-// ============================================================================
-
-/// No-op implementation of response storage (does nothing)
 pub(super) struct NoOpResponseStorage;
 
 impl NoOpResponseStorage {

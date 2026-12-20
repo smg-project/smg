@@ -1,13 +1,6 @@
-//! Tool annotations for approval decisions.
-//!
-//! We maintain [`ToolAnnotations`] separate from [`rmcp::model::ToolAnnotations`] because:
-//! - rmcp uses `Option<bool>` requiring unwrapping everywhere
-//! - We use `bool` with conservative defaults (destructive=true, read_only=false)
-
 use rmcp::model::ToolAnnotations as RmcpToolAnnotations;
 use serde::{Deserialize, Serialize};
 
-/// Tool behavior hints for approval decisions.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolAnnotations {
     pub read_only: bool,
@@ -21,7 +14,6 @@ impl ToolAnnotations {
         Self::default()
     }
 
-    /// Convert from rmcp's optional annotations with conservative defaults.
     pub fn from_rmcp(rmcp: &RmcpToolAnnotations) -> Self {
         Self {
             read_only: rmcp.read_only_hint.unwrap_or(false),
@@ -59,7 +51,6 @@ impl ToolAnnotations {
     }
 }
 
-/// Annotation types for pattern matching in policy rules.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AnnotationType {
     Destructive,

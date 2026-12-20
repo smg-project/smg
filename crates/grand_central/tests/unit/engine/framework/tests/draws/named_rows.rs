@@ -1,12 +1,5 @@
-//! A draw the rows a host named join: the join and its mean, a pool read
-//! whole, the stages a sampled `best` draws under, and the cap of those rows.
-
 use super::*;
 
-/// Behind the draw of a `best` that takes a sample, the rows a host
-/// named join the rows drawn: the deepest named holder leads whether the
-/// draw reached it or not, one a filter refuses leaves the lead to the
-/// next, and a named row the draw reached too is handed out once.
 #[test]
 fn the_rows_a_host_named_join_the_rows_a_sampled_best_drew() {
     let engine = preset("cache_aware");
@@ -27,13 +20,6 @@ fn the_rows_a_host_named_join_the_rows_a_sampled_best_drew() {
     }
 }
 
-/// The resident-work stage answers row by row, as the least-load stage
-/// does, so a `best` that takes a sample draws under it: over a pool of
-/// more than twice the sample and of sixteen rows or more, the decision
-/// draws whether or not the host names rows, and the stage costs the
-/// drawn (and any named) rows among themselves. The row of least work
-/// among the rows handed leads, so the pool's least row leads where the
-/// sample reached it and not otherwise.
 #[test]
 fn a_sampled_best_draws_under_the_resident_work_stage() {
     let engine = Engine::new(
@@ -54,9 +40,6 @@ fn a_sampled_best_draws_under_the_resident_work_stage() {
         1,
         Needs::default(),
     );
-    // Every row holds one request and reports its resident tokens, fewer
-    // the further its place: no two rows hold the same work, and the
-    // last row holds the least of the pool.
     let pool: Vec<Candidate> = pool_of(64, |_| false)
         .into_iter()
         .map(|row| Candidate {
@@ -96,9 +79,6 @@ fn a_sampled_best_draws_under_the_resident_work_stage() {
     assert_eq!(handed.first(), handed.iter().max());
 }
 
-/// A host caps each list of rows it names at the picker's sample. Past
-/// it a decision reads dearer and is never wrong, so a debug build
-/// alone stops, by the assertion's own words.
 #[cfg(debug_assertions)]
 #[test]
 #[should_panic(expected = "at or under the profile's sample")]
@@ -109,25 +89,19 @@ fn rows_named_past_the_sample_stop_a_debug_build_where_the_picker_draws() {
     panic!("seventeen rows named answered {decision:?}");
 }
 
-/// A pool of at most twice the sample is read whole, rows named or not,
-/// and so is a larger pool whose host names none: the draw is for the
-/// pools a host names rows in.
 #[test]
 fn a_sampled_best_reads_a_small_pool_and_a_pool_with_no_rows_named_whole() {
     let (engine, twin) = (preset("cache_aware"), preset("cache_aware"));
     let holders = [holding(3, 12)];
     for seed in 0..40u64 {
-        // Twice the sample, rows named: the whole pass, row for row.
         let pool = pool_of(32, |i| i % 17 == 5);
         let facts = naming(seed, &holders);
         let got = drawn(&engine, &facts, &pool);
         assert!(!got.trace().drew_first(), "seed {seed}");
         assert_eq!(got, whole_pass(&twin, &facts, &pool), "seed {seed}");
-        // One row more: the decision draws.
         let pool = pool_of(33, |i| i % 17 == 5);
         let got = drawn(&engine, &facts, &pool);
         assert!(got.trace().drew_first(), "seed {seed}");
-        // No rows named: the whole pass, whatever the pool's size.
         let pool = pool_of(257, |i| i % 17 == 5);
         let facts = request(seed);
         let got = drawn(&engine, &facts, &pool);
@@ -136,12 +110,8 @@ fn a_sampled_best_reads_a_small_pool_and_a_pool_with_no_rows_named_whole() {
     }
 }
 
-/// The joined mark stands only beside the draw's: under a filter that is
-/// not row-wise a `best` that takes a sample reads its pool whole,
-/// whatever rows the host names.
 #[test]
 fn a_joined_picker_under_a_stage_that_is_not_row_wise_never_draws() {
-    /// Keeps every row, and its word on one row is not its whole word.
     #[derive(Debug)]
     struct Whole;
     impl Filter for Whole {
@@ -164,7 +134,6 @@ fn a_joined_picker_under_a_stage_that_is_not_row_wise_never_draws() {
         1,
         Needs::default(),
     );
-    // It says no sample: a stage that is not row-wise reads the pool whole.
     assert_eq!(engine.needs().sample, 0);
     let holders = [holding(3, 12)];
     let pool = pool_of(64, |_| false);
@@ -175,10 +144,6 @@ fn a_joined_picker_under_a_stage_that_is_not_row_wise_never_draws() {
     }
 }
 
-/// The mean the spill gate reads behind a draw is the drawn rows': four
-/// named holders with seven in flight spill against rows drawn at two,
-/// where the mean of the rows handed, the holders among them, would
-/// keep each of them in the lead.
 #[test]
 fn the_rows_named_do_not_move_the_mean_they_are_judged_against() {
     let engine = preset("cache_aware");
@@ -201,7 +166,6 @@ fn the_rows_named_do_not_move_the_mean_they_are_judged_against() {
     assert!(led < 20, "{led} of 200 decisions were led by a busy holder");
 }
 
-/// The mean the join hands on is of the drawn rows' own counts.
 #[test]
 fn the_join_hands_on_the_mean_of_the_drawn_rows_counts() {
     let pool: Vec<Candidate> = (0..)
@@ -225,9 +189,6 @@ fn the_join_hands_on_the_mean_of_the_drawn_rows_counts() {
     assert_eq!(mean, (4.0, false));
 }
 
-/// A named row past the pool names no candidate: the join passes over
-/// it in every build and asks no filter about it. A decision of a debug
-/// build stops before the join ([`debug_assert_named`]).
 #[test]
 fn the_join_passes_over_a_row_named_past_the_pool() {
     let pool = pool_of(4, |i| i == 2);
@@ -259,10 +220,6 @@ fn the_join_passes_over_a_row_named_past_the_pool() {
     );
 }
 
-/// A host caps the rows it names by the sample of the profile that
-/// decides, which [`Engine::sample_for`] says; the engine's summary
-/// holds the largest sample of every profile. The cache-aware preset
-/// says sixteen for a model's single decision.
 #[test]
 fn a_host_reads_the_cap_of_the_rows_it_names_from_the_profile_that_decides() {
     let engine = two_samples();
@@ -283,9 +240,6 @@ fn a_host_reads_the_cap_of_the_rows_it_names_from_the_profile_that_decides() {
     assert_eq!(cache_aware.sample_for("m", Phase::Single), 16);
 }
 
-/// Capped by the engine's summary instead, the rows a host names under
-/// the narrower profile stand past its picker's sample: a debug build
-/// stops, by the assertion's own words.
 #[cfg(debug_assertions)]
 #[test]
 #[should_panic(expected = "at or under the profile's sample")]
@@ -312,8 +266,6 @@ fn sampled_doc(profile: &str) -> Engine {
         .expect("policy validates")
 }
 
-/// Without an affinity stage, `best{sample}` draws its sample on every request once the pool
-/// holds at least `DRAW_FROM` rows and more than twice the sample, keeping record writes flat.
 #[test]
 fn non_affinity_sampled_best_draws_sample_without_named_rows_and_stays_flat() {
     let profiles = [
@@ -416,8 +368,6 @@ fn non_affinity_sampled_best_draws_sample_without_named_rows_and_stays_flat() {
     }
 }
 
-/// Every non-affinity sampled pick is a row the whole pass keeps, an empty draw widens to the
-/// whole pass, and a scorerless sample stays uniform over open rows.
 #[test]
 fn non_affinity_sampled_best_keeps_whole_pass_rows_and_falls_back_when_empty() {
     let scored = sampled_doc(
@@ -476,7 +426,6 @@ fn non_affinity_sampled_best_keeps_whole_pass_rows_and_falls_back_when_empty() {
         }
     }
 
-    // One ready worker in 64: many draws keep nobody and widen to the whole pass.
     let sparse = pool_of(64, |i| i != 29);
     let mut widened = 0u32;
     for seed in 0..64u64 {
@@ -488,7 +437,6 @@ fn non_affinity_sampled_best_keeps_whole_pass_rows_and_falls_back_when_empty() {
     }
     assert!(widened > 0, "at least one empty draw must widen");
 
-    // All overloaded or all unhealthy widen to the whole pass (lift overload or shed).
     let overloaded: Vec<Candidate> = (0..64u32)
         .map(|i| Candidate {
             health: Health {
@@ -507,7 +455,6 @@ fn non_affinity_sampled_best_keeps_whole_pass_rows_and_falls_back_when_empty() {
     let got_down = drawn(&scored, &request(3), &down);
     assert!(matches!(got_down, Decision::Shed(_)));
 
-    // Scorerless sampled best over 64 rows with 16 refused (48 open): uniform over open rows.
     let plain = sampled_doc(r#"{"filter":["healthy"],"pick":{"best":{"sample":16}}}"#);
     let open_pool = pool_of(64, |i| i % 4 == 0);
     const TRIALS: u32 = 19_200;
@@ -530,7 +477,6 @@ fn non_affinity_sampled_best_keeps_whole_pass_rows_and_falls_back_when_empty() {
     }
 }
 
-/// A profile with an affinity stage keeps its whole-pass fallback when the host names no rows.
 #[test]
 fn affinity_sampled_best_keeps_whole_pass_when_host_names_no_rows() {
     let engines = [
@@ -588,7 +534,6 @@ fn affinity_sampled_best_keeps_whole_pass_when_host_names_no_rows() {
     }
 }
 
-/// Samples under `MAX_TARGETS` stay on the bounded sampler on both decision paths.
 #[test]
 fn non_affinity_sampled_best_under_max_targets_bounds_targets_and_writes() {
     for sample in [1usize, 2, 3] {
@@ -641,7 +586,6 @@ fn non_affinity_sampled_best_under_max_targets_bounds_targets_and_writes() {
     }
 }
 
-/// A custom `joined_by_named` picker with default `Needs` draws only when the request names rows.
 #[test]
 fn a_custom_joined_picker_without_affinity_draws_only_for_named_rows() {
     use std::sync::{

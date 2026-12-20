@@ -1,5 +1,3 @@
-//! Unified gRPC client wrapper for SGLang, vLLM, and TensorRT-LLM backends
-
 use std::sync::Arc;
 
 use openai_protocol::{
@@ -31,7 +29,6 @@ use crate::{
     },
 };
 
-/// Health check response (common across backends)
 #[derive(Debug, Clone)]
 pub struct HealthCheckResponse {
     pub healthy: bool,
@@ -91,8 +88,6 @@ impl GrpcClient {
         }
     }
 
-    /// Whether the client has a wire for `runtime`: [`Self::connect`] takes
-    /// its name. Any other runtime is refused there ahead of a dial.
     pub fn has_wire(runtime: RuntimeType) -> bool {
         match runtime {
             RuntimeType::Sglang
@@ -111,16 +106,11 @@ impl GrpcClient {
         Self::connect_with(url, runtime_type, &EngineDial::default()).await
     }
 
-    /// [`Self::connect`] over a channel that sends the worker's API key of
-    /// `dial` on every call.
     pub async fn connect_with(
         url: &str,
         runtime_type: &str,
         dial: &EngineDial,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        // Every RPC carries the current span's W3C trace context in its
-        // metadata, so the engine side can continue the gateway's trace (a
-        // no-op while tracing is off).
         let traces: BoxedTraceInjector = Arc::new(OtelTraceInjector);
         match runtime_type {
             "sglang" => Ok(Self::Sglang(
@@ -195,8 +185,6 @@ impl GrpcClient {
         }
     }
 
-    /// Get the full load response from the backend.
-    /// Returns `Unimplemented` for backends without scheduler load metrics.
     pub async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
         let include = || {
             smg_grpc_client::engine_load::LOAD_SECTIONS
@@ -227,8 +215,6 @@ impl GrpcClient {
         }
     }
 
-    /// Flush the KV cache on the backend. Returns `Unimplemented` for
-    /// backends without the FlushCache RPC.
     pub async fn flush_cache(
         &self,
         timeout_s: f32,
@@ -243,8 +229,6 @@ impl GrpcClient {
         }
     }
 
-    /// Start the profiler on the backend. Returns `Unimplemented` for
-    /// backends without the StartProfile RPC.
     pub async fn start_profile(
         &self,
         req: common_proto::StartProfileRequest,
@@ -259,8 +243,6 @@ impl GrpcClient {
         }
     }
 
-    /// Stop the profiler on the backend. Returns `Unimplemented` for
-    /// backends without the StopProfile RPC.
     pub async fn stop_profile(&self) -> Result<common_proto::ProfileResponse, tonic::Status> {
         match self {
             Self::Sglang(client) => client.stop_profile().await,
@@ -272,12 +254,9 @@ impl GrpcClient {
         }
     }
 
-    /// Subscribe to KV cache events, asking the servicer for its load records
-    /// before the publisher's first batch: the gateway's stream reader skips a
-    /// `load_only` batch before any sequence check (the KV-event monitor's
-    /// `process_stream`), so the records numbered 0 cost it nothing and a
-    /// worker's first request is judged like any later one. Returns
-    /// `Unimplemented` on backends without KV-event streaming.
+    /// Asks the servicer for load records before the first batch: the stream reader skips a
+    /// `load_only` batch before any sequence check, so a worker's first request is judged like any
+    /// later one.
     pub async fn subscribe_kv_events(
         &self,
         start_seq: u64,
@@ -309,11 +288,7 @@ impl GrpcClient {
         }
     }
 
-    /// The servicer's load records alone, no events (`SubscribeKvEvents`
-    /// with `loads_only`): what a worker streams when routing reads its load
-    /// and keeps no KV index. A servicer that predates the field streams its
-    /// events too; the subscriber drops them. `Unimplemented` on backends
-    /// without the stream.
+    /// A servicer that predates `loads_only` streams its events too; the subscriber drops them.
     pub async fn subscribe_load_records(
         &self,
     ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
@@ -342,7 +317,6 @@ impl GrpcClient {
         }
     }
 
-    /// Fetch tokenizer bundle from backend runtime and validate integrity/safety.
     pub async fn get_tokenizer(
         &self,
     ) -> Result<StreamBundle, Box<dyn std::error::Error + Send + Sync>> {
@@ -364,13 +338,6 @@ impl GrpcClient {
         Ok(bundle)
     }
 
-    /// Generate streaming response from request
-    ///
-    /// Dispatches to the appropriate backend client and wraps the result in ProtoStream.
-    /// Returns `tonic::Status` on error so callers can inspect the gRPC status code directly.
-    /// A request in another runtime's message type than the client's is
-    /// answered `UNIMPLEMENTED` with both runtimes named, as an RPC absent
-    /// on a backend's wire is.
     pub async fn generate(
         &mut self,
         req: ProtoGenerateRequest,
@@ -408,15 +375,8 @@ impl GrpcClient {
                     }
                 }
             }
-            // A request in another runtime's message type than this client's.
-            // The pair index keeps known runtimes apart on this wire and a
-            // single placement builds its request with the client that sends
-            // it, so nothing is known to reach this arm. A pair that did is
-            // one this wire has no call for: the status is the caller's to
-            // answer, where a panic ended the request's task with no answer.
-            // No worker receives the request, so its shared-memory segments
-            // are unlinked here, as the arms above unlink theirs on a send
-            // error.
+            // No worker receives this request, so its shared-memory segments are unlinked here; the
+            // status is the caller's to answer, where a panic ended the task with no answer.
             (client, req) => {
                 cleanup_generate_request_shm(&req);
                 Err(tonic::Status::unimplemented(format!(
@@ -444,11 +404,6 @@ impl GrpcClient {
             (Self::Mlx(_), _) => Err(tonic::Status::unimplemented(
                 "MLX backend does not support embedding",
             )),
-            // A request in another runtime's message type than this client's,
-            // or a backend with no embedding call. The embedding stage builds
-            // each request with the client that sends it, so nothing is known
-            // to reach this arm; one that did is answered as the generate
-            // dispatch answers it.
             (client, req) => Err(tonic::Status::unimplemented(format!(
                 "a {} embedding request cannot be sent to a {} worker",
                 req.runtime_type(),
@@ -457,7 +412,6 @@ impl GrpcClient {
         }
     }
 
-    /// Build the engine's generate request for a chat completion body.
     pub fn build_chat_request(
         &self,
         request_id: String,
@@ -482,7 +436,6 @@ impl GrpcClient {
         )
     }
 
-    /// Build the engine's generate request for a Messages body.
     pub fn build_messages_request(
         &self,
         request_id: String,
@@ -507,7 +460,6 @@ impl GrpcClient {
         )
     }
 
-    /// Build the engine's generate request for a completion body.
     pub fn build_completion_request(
         &self,
         request_id: String,
@@ -530,7 +482,6 @@ impl GrpcClient {
         )
     }
 
-    /// Build the engine's generate request for a plain generate body.
     pub fn build_generate_request(
         &self,
         request_id: String,
@@ -553,11 +504,8 @@ impl GrpcClient {
         )
     }
 
-    /// The per-engine dispatch of a request kind that carries multimodal inputs
-    /// and tool constraints: the engine's own multimodal variant out of the
-    /// assembled data, its options, its builder, and the boxing into the
-    /// request enum. vLLM and TokenSpeed build through the wrappers that unlink
-    /// the `/dev/shm` segments of a request that fails to build.
+    /// vLLM and TokenSpeed build through wrappers that unlink the `/dev/shm` segments of a request
+    /// that fails to build.
     fn build_engine_request<B>(
         &self,
         request_id: String,
@@ -638,7 +586,6 @@ impl GrpcClient {
                 )?;
                 Ok(ProtoGenerateRequest::Trtllm(Box::new(req)))
             }
-            // MLX: the assembly stage rejects multimodal before this path.
             Self::Mlx(client) => {
                 let req = mlx(
                     client,
@@ -664,8 +611,6 @@ impl GrpcClient {
         Ok(request)
     }
 
-    /// The per-engine dispatch of a request kind with neither multimodal inputs
-    /// nor tool constraints: the engine's builder, boxed into the request enum.
     fn build_engine_plain_request<B, T>(
         &self,
         request_id: String,
@@ -701,9 +646,6 @@ impl GrpcClient {
     }
 }
 
-/// A vLLM builder for a request kind carrying multimodal inputs and tool
-/// constraints (chat, Messages). The ZMQ dispatch in `backend_client` builds
-/// through the same functions.
 pub(crate) type VllmMmBuilder<B> = fn(
     String,
     &B,
@@ -713,7 +655,6 @@ pub(crate) type VllmMmBuilder<B> = fn(
     OutputConstraint,
 ) -> Result<vllm_proto::GenerateRequest, String>;
 
-/// The TokenSpeed counterpart of [`VllmMmBuilder`].
 pub(crate) type TokenSpeedMmBuilder<B> = fn(
     String,
     &B,
@@ -723,8 +664,6 @@ pub(crate) type TokenSpeedMmBuilder<B> = fn(
     OutputConstraint,
 ) -> Result<tokenspeed_proto::GenerateRequest, String>;
 
-/// The SGLang counterpart of [`VllmMmBuilder`] on the connected client; its
-/// builders take the multimodal inputs and constraints bundled as options.
 type SglangClientMmBuilder<B> = fn(
     &SglangSchedulerClient,
     String,
@@ -734,7 +673,6 @@ type SglangClientMmBuilder<B> = fn(
     SglangGenerateRequestOptions,
 ) -> Result<sglang_proto::GenerateRequest, String>;
 
-/// The TRT-LLM counterpart of [`VllmMmBuilder`] on the connected client.
 type TrtllmClientMmBuilder<B> = fn(
     &TrtllmServiceClient,
     String,
@@ -745,8 +683,6 @@ type TrtllmClientMmBuilder<B> = fn(
     OutputConstraint,
 ) -> Result<trtllm_proto::GenerateRequest, String>;
 
-/// The MLX counterpart of [`VllmMmBuilder`] on the connected client; MLX
-/// takes no multimodal inputs (the assembly stage refuses them earlier).
 type MlxClientMmBuilder<B> = fn(
     &MlxEngineClient,
     String,
@@ -756,18 +692,12 @@ type MlxClientMmBuilder<B> = fn(
     OutputConstraint,
 ) -> Result<mlx_proto::GenerateRequest, String>;
 
-/// A vLLM builder for a request kind with neither multimodal inputs nor tool
-/// constraints (completion, plain generate); `T` is the builder's text
-/// parameter. The ZMQ dispatch in `backend_client` builds through the same
-/// functions.
 pub(crate) type VllmPlainBuilder<B, T> =
     fn(String, &B, T, Vec<u32>) -> Result<vllm_proto::GenerateRequest, String>;
 
-/// The TokenSpeed counterpart of [`VllmPlainBuilder`].
 pub(crate) type TokenSpeedPlainBuilder<B, T> =
     fn(String, &B, T, Vec<u32>) -> Result<tokenspeed_proto::GenerateRequest, String>;
 
-/// The SGLang counterpart of [`VllmPlainBuilder`] on the connected client.
 type SglangClientPlainBuilder<B, T> = fn(
     &SglangSchedulerClient,
     String,
@@ -776,7 +706,6 @@ type SglangClientPlainBuilder<B, T> = fn(
     Vec<u32>,
 ) -> Result<sglang_proto::GenerateRequest, String>;
 
-/// The TRT-LLM counterpart of [`VllmPlainBuilder`] on the connected client.
 type TrtllmClientPlainBuilder<B, T> = fn(
     &TrtllmServiceClient,
     String,
@@ -785,15 +714,9 @@ type TrtllmClientPlainBuilder<B, T> = fn(
     Vec<u32>,
 ) -> Result<trtllm_proto::GenerateRequest, String>;
 
-/// The MLX counterpart of [`VllmPlainBuilder`] on the connected client.
 type MlxClientPlainBuilder<B, T> =
     fn(&MlxEngineClient, String, &B, T, Vec<u32>) -> Result<mlx_proto::GenerateRequest, String>;
 
-/// The engines' builders of one request kind that carries multimodal inputs and
-/// tool constraints (chat, Messages): the only thing that differs between the
-/// two build surfaces, so the per-engine dispatch lives once in
-/// [`GrpcClient::build_engine_request`]. SGLang, TRT-LLM and MLX build on their
-/// client; vLLM and TokenSpeed on the type.
 struct EngineBuilders<B> {
     sglang: SglangClientMmBuilder<B>,
     vllm: VllmMmBuilder<B>,
@@ -802,11 +725,6 @@ struct EngineBuilders<B> {
     tokenspeed: TokenSpeedMmBuilder<B>,
 }
 
-/// The engines' builders of one request kind with neither multimodal inputs nor
-/// tool constraints (completion, plain generate); `T` is the builders' text
-/// parameter (`String` for completion, `Option<String>` for plain generate).
-/// The per-engine dispatch lives once in
-/// [`GrpcClient::build_engine_plain_request`].
 struct EnginePlainBuilders<B, T> {
     sglang: SglangClientPlainBuilder<B, T>,
     vllm: VllmPlainBuilder<B, T>,
@@ -815,9 +733,6 @@ struct EnginePlainBuilders<B, T> {
     tokenspeed: TokenSpeedPlainBuilder<B, T>,
 }
 
-/// The assembled multimodal data as the proto of the worker's engine, `own`
-/// picking the engine's variant. The assembly stage builds the variant of the
-/// worker's engine, so any other variant is a gateway bug.
 #[expect(
     clippy::unreachable,
     reason = "assembly stage guarantees matching MultimodalData variant for each backend"

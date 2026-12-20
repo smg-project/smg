@@ -69,7 +69,6 @@ fn events_facts(url: &str, model: &str, events: bool) -> WorkerFacts {
     }
 }
 
-/// Match the gateway's KV series names, descriptions, types and label order.
 #[test]
 fn the_kv_series_read_as_the_worker_crates_own_writes() {
     let store = MemoryStore::new();
@@ -90,7 +89,6 @@ fn the_kv_series_read_as_the_worker_crates_own_writes() {
     rt.record_kv_event_gap(KvGapOutcome::UnrecoveredKept, 3);
     rt.record_kv_event_stream_error(tonic::Code::Unavailable);
 
-    // Store two distinct blocks and trigger an unrecovered kept gap to degrade the lane.
     let blocks = [
         kv_index::StoredBlock {
             seq_hash: kv_index::SequenceHash(10),
@@ -115,7 +113,6 @@ fn the_kv_series_read_as_the_worker_crates_own_writes() {
             *lane.map() = map;
         },
     );
-    // Gap replay_requested then unrecovered_kept (missed 3) -> degraded = true.
     tables.admit_through(
         row,
         0,
@@ -169,7 +166,6 @@ fn the_kv_series_read_as_the_worker_crates_own_writes() {
     };
     assert_eq!(of(&rendered), of(&recorder.handle().render()));
 
-    // Removing the worker drops every KV series on the next scrape.
     let revision = objects.read_row(row).expect("row").revision;
     objects.remove(&store, row, revision).expect("removed");
     let after = scrape(&metrics);
@@ -225,7 +221,6 @@ fn dp_ranks_export_per_rank_index_gauges_and_rank_zero_stream_counters() {
     rt0.init_kv_event_stats(true);
     rt0.record_kv_event_gap(KvGapOutcome::UnrecoveredKept, 2);
 
-    // Degrade rank 1's lane and store a block on rank 1 only.
     let block = [kv_index::StoredBlock {
         seq_hash: kv_index::SequenceHash(20),
         content_hash: kv_index::ContentHash(200),

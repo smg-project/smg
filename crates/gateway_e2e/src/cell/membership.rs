@@ -1,6 +1,3 @@
-//! Checks of membership steps (`join`, `leave`, `restart`, `replace`, `kill`) and `joins: later`,
-//! and of the steps that end, freeze and wake the controller replica.
-
 use std::collections::BTreeSet;
 
 use anyhow::{ensure, Context, Result};
@@ -10,7 +7,6 @@ use super::{
     REQUEST_NUMBER,
 };
 
-/// What the script has left of the controller replica's process.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Replica {
     Running,
@@ -64,8 +60,6 @@ impl<'a> Tracker<'a> {
         })
     }
 
-    /// A `pause` freezes the controller replica and a `resume` wakes it: no
-    /// other process yet.
     pub(super) fn freeze_or_wake(
         &mut self,
         step: &Step,

@@ -1,6 +1,3 @@
-//! Each scope refills token and request counters independently using the continuous refill
-//! formula from `middleware::token_bucket::TokenBucket`. Excess completion tokens can cause debt.
-
 use std::{
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -36,7 +33,6 @@ pub(crate) struct ScopeBucket {
     created_at: Instant,
     /// Nanoseconds since `created_at` at last touch. The sweep reads it without locking `state`.
     last_touched_ns: AtomicU64,
-    /// The first replacement wins. See [`Self::settle_live`] for in-flight settlements.
     successor: OnceLock<Arc<ScopeBucket>>,
 }
 
@@ -69,10 +65,8 @@ impl ScopeBucket {
         let _first_name_stands = self.successor.set(successor);
     }
 
-    /// Apply the signed token delta to the live bucket. Read each successor under the same
-    /// lock [`Self::with_limits`] holds when setting it, so a waiting settlement follows the
-    /// replacement once spending has been copied. Refill first or a later refill can erase
-    /// the adjustment at capacity.
+    /// Read each successor under the lock [`Self::with_limits`] holds when setting it. Refill first
+    /// or a later refill can erase the adjustment at capacity.
     pub fn settle_live(self: &Arc<Self>, delta: f64) {
         let mut bucket = Arc::clone(self);
         loop {
@@ -86,10 +80,7 @@ impl ScopeBucket {
         }
     }
 
-    /// The replacement starts untouched, with the old bucket's final refill time. Deduct the
-    /// spending left after that refill from each new capacity. Higher limits add headroom at once.
-    /// A lower limit preserves any settlement debt but creates none, so a debt-free counter
-    /// can refill within one window.
+    /// A lower limit preserves any settlement debt but creates none.
     pub fn with_limits(self: &Arc<Self>, limits: ScopeLimits) -> Arc<Self> {
         let replacement = Arc::new(Self::new(limits));
         let state = self.lock_and_refill();
@@ -109,7 +100,6 @@ impl ScopeBucket {
         replacement
     }
 
-    /// Touches the bucket but leaves refill to the caller.
     #[cfg(test)]
     pub fn lock(&self) -> MutexGuard<'_, BucketState> {
         self.touch_at(Instant::now());
@@ -136,14 +126,11 @@ impl ScopeBucket {
         self.last_touched_ns.load(Ordering::Relaxed)
     }
 
-    /// Time since last touch or creation, clamped to zero for a touch after `now`.
     pub fn idle_at(&self, now: Instant) -> Duration {
         now.saturating_duration_since(self.created_at)
             .saturating_sub(Duration::from_nanos(self.last_touched_ns()))
     }
 
-    /// Refill without recording a touch. Both counters must reach capacity, so a bucket
-    /// still paying off settlement debt cannot pass this check.
     pub fn is_full(&self) -> bool {
         let mut state = self.state.lock();
         self.refill(&mut state);
@@ -151,7 +138,6 @@ impl ScopeBucket {
             && state.available_requests >= self.request_capacity
     }
 
-    /// Refill under lock before `dry_run` or `debit` (see [`Self::lock_and_refill`]).
     pub fn refill(&self, state: &mut BucketState) {
         self.refill_at(state, Instant::now());
     }
@@ -216,8 +202,6 @@ impl ScopeBucket {
         state.available_requests -= requests;
     }
 
-    /// Signed delta to the token counter only — requests aren't trued up.
-    /// Can push tokens negative (debt) but never above capacity.
     pub fn settle_tokens(&self, state: &mut BucketState, delta: f64) {
         state.available_tokens = (state.available_tokens - delta).min(self.token_capacity);
     }
