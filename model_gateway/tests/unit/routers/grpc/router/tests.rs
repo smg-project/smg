@@ -3010,3 +3010,85 @@ async fn retry_reselection_refuses_repointed_alias_after_attempt_one_fails() {
         "attempt 1 must reach prod, whose generate hook swaps the registry"
     );
 }
+
+#[tokio::test]
+async fn grpc_router_responses_refuses_glm53_none_effort_including_card_aliases_and_background() {
+    const GLM53: &str = "zai-org/GLM-5.3";
+    const GLM53_ALIAS: &str = "glm53-card-alias";
+    const OPAQUE_SERVED: &str = "opaque-glm53-card-target";
+    const VENDOR_CARD_ALIAS: &str = "zai-org/GLM-5.3-card-only";
+    const GLM52: &str = "zai-org/GLM-5.2";
+
+    let ctx = grpc_ctx(routing_mode(Mode::Regular)).await;
+    for model in [GLM53, OPAQUE_SERVED, GLM52] {
+        register_tokenizer_for(&ctx, model, V13_CHAT_TEMPLATE, ("ok", 101)).await;
+    }
+    let port_53 = spawn_engine(vec![101]).await;
+    register_worker(
+        &ctx,
+        &format!("grpc://127.0.0.1:{port_53}"),
+        WorkerType::Regular,
+        ModelCard::new(GLM53).with_alias(GLM53_ALIAS),
+    );
+    let port_opaque = spawn_engine(vec![101]).await;
+    register_worker(
+        &ctx,
+        &format!("grpc://127.0.0.1:{port_opaque}"),
+        WorkerType::Regular,
+        ModelCard::new(OPAQUE_SERVED).with_alias(VENDOR_CARD_ALIAS),
+    );
+    let port_52 = spawn_engine(vec![101]).await;
+    register_worker(
+        &ctx,
+        &format!("grpc://127.0.0.1:{port_52}"),
+        WorkerType::Regular,
+        ModelCard::new(GLM52),
+    );
+
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("router");
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-glm53"));
+
+    for (model, stream, background) in [
+        (GLM53, false, false),
+        (GLM53, true, false),
+        (GLM53, false, true),
+        (GLM53_ALIAS, false, false),
+        (GLM53_ALIAS, false, true),
+        (VENDOR_CARD_ALIAS, false, false),
+    ] {
+        let req: ResponsesRequest = serde_json::from_value(json!({
+            "model": model,
+            "input": "hi",
+            "stream": stream,
+            "background": background,
+            "reasoning": {"effort": "none"}
+        }))
+        .expect("responses request");
+        let response = router.route_responses(None, &tenant, req, model).await;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json error");
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{model} stream={stream} bg={background}: {body}"
+        );
+        assert_eq!(
+            body["error"]["code"], "reasoning_effort_not_allowed",
+            "{model} stream={stream} bg={background}: {body}"
+        );
+    }
+
+    let glm52_req: ResponsesRequest = serde_json::from_value(json!({
+        "model": GLM52,
+        "input": "hi",
+        "reasoning": {"effort": "none"}
+    }))
+    .expect("responses request");
+    let ok = router
+        .route_responses(None, &tenant, glm52_req, GLM52)
+        .await;
+    assert_eq!(ok.status(), StatusCode::OK);
+}

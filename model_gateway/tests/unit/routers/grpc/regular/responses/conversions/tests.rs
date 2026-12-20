@@ -2369,3 +2369,68 @@ fn a_text_tool_loop_whose_requests_come_back_folds_the_new_items_alone() {
         folded.take_back(sent);
     }
 }
+
+#[test]
+fn glm53_responses_to_chat_refuses_none_and_maps_vendor_efforts() {
+    for model in ["zai-org/GLM-5.3", "zai-org/GLM-5.3-Flash"] {
+        let none_req: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": model,
+            "input": "hi",
+            "reasoning": {"effort": "none"}
+        }))
+        .expect("responses request");
+        let err = responses_to_chat(&none_req)
+            .expect_err("GLM-5.3 Responses conversion must refuse reasoning.effort none");
+        assert_eq!(err.code(), "reasoning_effort_not_allowed", "{model}: {err}");
+
+        for (wire, expected) in [
+            ("minimal", "low"),
+            ("low", "low"),
+            ("medium", "high"),
+            ("high", "high"),
+            ("xhigh", "max"),
+            ("max", "max"),
+        ] {
+            let req: ResponsesRequest = serde_json::from_value(serde_json::json!({
+                "model": model,
+                "input": "hi",
+                "reasoning": {"effort": wire}
+            }))
+            .expect("responses request");
+            let chat = responses_to_chat(&req).expect("valid effort converts");
+            assert_eq!(
+                chat.reasoning_effort.as_deref(),
+                Some(expected),
+                "{model} {wire}"
+            );
+        }
+
+        let default_req: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": model,
+            "input": "hi",
+            "reasoning": {}
+        }))
+        .expect("responses request");
+        let chat = responses_to_chat(&default_req).expect("default reasoning converts");
+        assert_eq!(chat.reasoning_effort.as_deref(), Some("high"), "{model}");
+
+        let bare_req: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": model,
+            "input": "hi"
+        }))
+        .expect("responses request");
+        let chat = responses_to_chat(&bare_req).expect("bare request converts");
+        assert_eq!(chat.reasoning_effort, None, "{model}");
+    }
+
+    for model in ["zai-org/GLM-5.2", "gpt-4o"] {
+        let req: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": model,
+            "input": "hi",
+            "reasoning": {"effort": "none"}
+        }))
+        .expect("responses request");
+        let chat = responses_to_chat(&req).expect("non-GLM-5.3 allows none");
+        assert_eq!(chat.reasoning_effort.as_deref(), Some("none"), "{model}");
+    }
+}

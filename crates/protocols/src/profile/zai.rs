@@ -55,8 +55,12 @@ fn is_series(model: &str, markers: &[&str]) -> bool {
     super::served_under(model, |name| model_matches(name, markers))
 }
 
-fn is_glm53(model: &str) -> bool {
+pub(super) fn is_glm53(model: &str) -> bool {
     is_series(model, &GLM53_MARKERS)
+}
+
+pub(super) fn is_glm53_name(model: &str) -> bool {
+    model_matches(model, &GLM53_MARKERS)
 }
 
 pub(super) fn is_glm53_flash(model: &str) -> bool {
@@ -65,7 +69,7 @@ pub(super) fn is_glm53_flash(model: &str) -> bool {
 
 /// z.ai reads minimal as low, medium as high and xhigh as max; `none` gives `None` because the
 /// series cannot switch thinking off.
-fn glm53_level(effort: &str) -> Option<&'static str> {
+pub(super) fn glm53_level(effort: &str) -> Option<&'static str> {
     match effort {
         "low" | "minimal" => Some("low"),
         "high" | "medium" => Some("high"),
@@ -647,5 +651,81 @@ mod tests {
         let mut req = request(json!({"model": ALIAS, "reasoning_effort": "medium"}));
         ProviderProfile::for_model(&req.model).normalize_chat(&mut req);
         assert_eq!(req.reasoning_effort.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn resolve_responses_effort_handles_glm53_aliases_and_card_aliases() {
+        use crate::responses::ReasoningEffort;
+
+        const CONFIGURED_ALIAS: &str = "resolve-effort-configured-alias";
+        const INACTIVE_ALIAS: &str = "resolve-effort-inactive-alias";
+        const SHADOWED_SERVED: &str = "resolve-effort-shadowed-served";
+        const MIXED_OPAQUE: &str = "resolve-effort-mixed-opaque";
+        ProviderProfile::register_model_aliases([
+            (CONFIGURED_ALIAS, "zai-org/GLM-5.3-Flash"),
+            (INACTIVE_ALIAS, "zai-org/GLM-5.3"),
+            (SHADOWED_SERVED, "MiniMax-M3"),
+            ("zai-org/GLM-5.3-mixed-a", MIXED_OPAQUE),
+            ("zai-org/GLM-5.2-mixed-b", MIXED_OPAQUE),
+        ]);
+
+        let code = |requested: &str, canonical: Option<&str>, effort: ReasoningEffort| {
+            ProviderProfile::resolve_responses_effort(requested, canonical, effort)
+                .map_err(|err| err.code.to_string())
+        };
+
+        for (requested, canonical) in [
+            ("zai-org/GLM-5.3", None),
+            ("zai-org/GLM-5.3-Flash", None),
+            (CONFIGURED_ALIAS, None),
+            (CONFIGURED_ALIAS, Some("zai-org/GLM-5.3-Flash")),
+            ("card-fast", Some("zai-org/GLM-5.3")),
+            ("kimi-k2", Some("zai-org/GLM-5.3")),
+            ("zai-org/GLM-5.2", Some("zai-org/GLM-5.3")),
+            ("zai-org/GLM-5.3", Some("opaque-ckpt")),
+            ("zai-org/GLM-5.3", Some(SHADOWED_SERVED)),
+            ("zai-org/GLM-5.3-mixed-a", Some(MIXED_OPAQUE)),
+        ] {
+            assert_eq!(
+                code(requested, canonical, ReasoningEffort::None),
+                Err("reasoning_effort_not_allowed".into()),
+                "{requested} -> {canonical:?}"
+            );
+            assert_eq!(
+                code(requested, canonical, ReasoningEffort::Minimal),
+                Ok(ReasoningEffort::Low),
+                "{requested} -> {canonical:?}"
+            );
+            assert_eq!(
+                code(requested, canonical, ReasoningEffort::Medium),
+                Ok(ReasoningEffort::High),
+                "{requested} -> {canonical:?}"
+            );
+            assert_eq!(
+                code(requested, canonical, ReasoningEffort::Xhigh),
+                Ok(ReasoningEffort::Max),
+                "{requested} -> {canonical:?}"
+            );
+        }
+
+        for (requested, canonical) in [
+            ("zai-org/GLM-5.2", None),
+            (MIXED_OPAQUE, None),
+            ("zai-org/GLM-5.3", Some("deepseek-v4-pro")),
+            (INACTIVE_ALIAS, Some("gpt-4o")),
+            ("gpt-5.4", None),
+            ("local-model", None),
+        ] {
+            assert_eq!(
+                code(requested, canonical, ReasoningEffort::None),
+                Ok(ReasoningEffort::None),
+                "{requested} -> {canonical:?}"
+            );
+            assert_eq!(
+                code(requested, canonical, ReasoningEffort::Medium),
+                Ok(ReasoningEffort::Medium),
+                "{requested} -> {canonical:?}"
+            );
+        }
     }
 }

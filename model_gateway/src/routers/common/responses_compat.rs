@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use axum::response::Response;
 use openai_protocol::{
     common::ToolReference,
+    profile::ProviderProfile,
     responses::{
         generate_id, validate_response_tools_at, AgentMessageContentPart, NamespaceTool,
         ResponseContentPart, ResponseInput, ResponseInputOutputItem, ResponseTool,
@@ -14,7 +15,7 @@ use openai_protocol::{
     },
 };
 
-use crate::routers::error;
+use crate::routers::{common::snapshot::WorkerRegistry, error};
 
 /// Codex Responses Lite groups top-level functions and custom tools here in `additional_tools`.
 const DEFAULT_FUNCTION_NAMESPACE: &str = "functions";
@@ -97,6 +98,25 @@ pub(crate) fn format_agent_message_text(
     }
     out.push_str(&body);
     Ok(out)
+}
+
+pub(crate) fn prepare_responses_effort(
+    workers: &WorkerRegistry,
+    model_id: &str,
+    req: &mut ResponsesRequest,
+    rewrite: bool,
+) -> Result<(), Response> {
+    let Some(effort) = req.reasoning.as_mut().and_then(|r| r.effort.as_mut()) else {
+        return Ok(());
+    };
+    let canonical = workers.resolve_model_alias(model_id);
+    let resolved =
+        ProviderProfile::resolve_responses_effort(model_id, canonical.as_deref(), *effort)
+            .map_err(|e| error::bad_request(e.code, e.message.unwrap_or_default()))?;
+    if rewrite {
+        *effort = resolved;
+    }
+    Ok(())
 }
 
 pub(crate) fn lower_responses_request_for_local_backend(

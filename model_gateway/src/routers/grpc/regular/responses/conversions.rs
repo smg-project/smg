@@ -60,6 +60,8 @@ pub(crate) enum ConversionError {
     NoMessages,
     #[error("No tool call found for function call output with call_id '{0}'")]
     UnansweredToolResult(String),
+    #[error("{0}")]
+    ReasoningEffortNotAllowed(String),
 }
 
 impl ConversionError {
@@ -71,6 +73,7 @@ impl ConversionError {
             Self::UnsupportedItem | Self::NoMessages | Self::UnansweredToolResult(_) => {
                 "convert_request_failed"
             }
+            Self::ReasoningEffortNotAllowed(_) => "reasoning_effort_not_allowed",
         }
     }
 }
@@ -224,7 +227,19 @@ fn chat_request_over(
         return Err(ConversionError::UnansweredToolResult(call_id.to_string()));
     }
 
-    Ok(chat_request(req, model, messages, tools, tool_choice))
+    let mut chat = chat_request(req, model, messages, tools, tool_choice);
+    if let Some(effort) = req.reasoning.as_ref().and_then(|r| r.effort) {
+        let resolved = ProviderProfile::resolve_responses_effort(&chat.model, None, effort)
+            .map_err(|e| {
+                ConversionError::ReasoningEffortNotAllowed(
+                    e.message.map(Cow::into_owned).unwrap_or_default(),
+                )
+            })?;
+        if resolved != effort {
+            chat.reasoning_effort = Some(resolved.as_str().to_string());
+        }
+    }
+    Ok(chat)
 }
 
 /// Defer `McpCall` results while an unanswered client call is open in the

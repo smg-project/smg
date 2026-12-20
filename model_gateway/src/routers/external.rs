@@ -24,6 +24,7 @@ use smg_worker::identity::basic::{RuntimeType, Worker, WorkerLoadGuard};
 use super::{
     common::{
         placement::{CountAtSend, Placed},
+        responses_compat::prepare_responses_effort,
         worker_selection::WorkerSelector,
     },
     grpc::utils::{error_reason_for_response, error_type_for_response, route_to_endpoint},
@@ -394,9 +395,14 @@ impl RouterTrait for ExternalRouterAdapter {
         &self,
         headers: Option<&HeaderMap>,
         tenant_meta: &TenantRequestMeta,
-        body: ResponsesRequest,
+        mut body: ResponsesRequest,
         model_id: &str,
     ) -> Response {
+        if let Err(resp) =
+            prepare_responses_effort(&self.worker_registry, model_id, &mut body, true)
+        {
+            return resp;
+        }
         self.route_reserved(tenant_meta, body, "/v1/responses", model_id, |body| {
             self.inner
                 .route_responses(headers, tenant_meta, body, model_id)

@@ -27,8 +27,9 @@ use std::{
 
 use crate::{
     chat::{thinking_from_reasoning_effort, ChatCompletionRequest, ChatMessage},
-    common::{invalid, Tool, ToolChoice},
+    common::{invalid, invalid_at, Tool, ToolChoice},
     ext::retain_if,
+    responses::ReasoningEffort,
 };
 
 /// What the configured model aliases record for a name. An alias is resolved
@@ -636,6 +637,42 @@ impl ProviderProfile {
             }
             ProviderProfile::Generic => reject_root(req),
         }
+    }
+
+    /// Validate and resolve a Responses `reasoning.effort` for `requested` and `canonical`.
+    pub fn resolve_responses_effort(
+        requested: &str,
+        canonical: Option<&str>,
+        effort: ReasoningEffort,
+    ) -> Result<ReasoningEffort, validator::ValidationError> {
+        let glm53 = match canonical {
+            None => Self::for_model(requested) == Self::Zai && zai::is_glm53(requested),
+            Some(s) if Self::for_model(s) == Self::Zai && zai::is_glm53(s) => true,
+            Some(s)
+                if Self::from_model_segments(requested) == Self::Zai
+                    && zai::is_glm53_name(requested) =>
+            {
+                let map = registry().read().unwrap_or_else(|e| e.into_inner());
+                let own = match map.get(s) {
+                    Some(Registered::Contract { profile, .. }) => *profile,
+                    _ => Self::from_model_segments(s),
+                };
+                own == Self::Zai || !own.is_vendor_contract()
+            }
+            Some(_) => false,
+        };
+        if !glm53 {
+            return Ok(effort);
+        }
+        zai::glm53_level(effort.as_str())
+            .and_then(ReasoningEffort::parse)
+            .ok_or_else(|| {
+                invalid_at(
+                    "reasoning.effort",
+                    "reasoning_effort_not_allowed",
+                    "invalid reasoning.effort: only low, high or max, or minimal, medium or xhigh is allowed for this model",
+                )
+            })
     }
 }
 

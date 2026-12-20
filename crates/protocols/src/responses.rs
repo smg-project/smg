@@ -25,7 +25,7 @@ use super::{
 use crate::{
     builders::ResponsesResponseBuilder,
     common::{deserialize_null_as_empty_map, invalid},
-    profile::is_openai_vendor_model,
+    profile::{is_openai_vendor_model, ProviderProfile},
     validated::Normalizable,
 };
 
@@ -4964,6 +4964,10 @@ fn validate_responses_cross_parameters(request: &ResponsesRequest) -> Result<(),
     // these shapes to the engine, whose grammar compiler decides.
     if is_openai_vendor_model(&request.model) {
         validate_openai_structured_output_rules(request)?;
+    }
+
+    if let Some(effort) = request.reasoning.as_ref().and_then(|r| r.effort) {
+        ProviderProfile::resolve_responses_effort(&request.model, None, effort)?;
     }
 
     // `background: true` with `store: false` is valid, as in the public API: the response is kept

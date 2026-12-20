@@ -55,6 +55,7 @@ use crate::{
     routers::{
         common::{
             json_response, placement,
+            responses_compat::prepare_responses_effort,
             snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         error,
@@ -374,12 +375,18 @@ impl GrpcRouter {
             );
         };
 
+        let requested_model = model_id;
         let canonical_model_id =
             canonicalize_responses_request(&self.worker_registry, &mut body, model_id);
         let model_id = canonical_model_id.as_ref();
 
         if !self.worker_registry.contains_canonical_model(model_id) {
             return error::model_not_found(model_id);
+        }
+        if let Err(resp) =
+            prepare_responses_effort(&self.worker_registry, requested_model, &mut body, false)
+        {
+            return resp;
         }
         if let Some(error_response) = refuse_tools_without_a_direct_caller(body.tools.as_deref()) {
             return error_response;

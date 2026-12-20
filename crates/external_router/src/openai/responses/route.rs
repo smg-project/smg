@@ -4,6 +4,7 @@ use axum::{http::HeaderMap, response::Response};
 use openai_protocol::{
     common::to_value_exact,
     model_type::Endpoint,
+    profile::ProviderProfile,
     responses::{ResponseInput, ResponseInputOutputItem, ResponsesRequest},
 };
 
@@ -94,6 +95,23 @@ pub(in crate::openai) async fn route_responses(
     let mut request_body = body.clone();
     request_body.model = model_id.to_string();
     request_body.conversation = None;
+    if let Some(effort) = request_body
+        .reasoning
+        .as_mut()
+        .and_then(|r| r.effort.as_mut())
+    {
+        match ProviderProfile::resolve_responses_effort(model, None, *effort) {
+            Ok(resolved) => *effort = resolved,
+            Err(err) => {
+                super::record_error(
+                    model,
+                    metrics_labels::ERROR_VALIDATION,
+                    metrics_labels::REASON_INVALID_REQUEST,
+                );
+                return error::bad_request(err.code, err.message.unwrap_or_default());
+            }
+        }
+    }
 
     // The stored state as the caller's tenant may see it.
     let tenant = storage_tenant(tenant_meta);
