@@ -1,4 +1,5 @@
-//! Ignored test recording the gateway's sticky rank under hash placement; it writes the sheet under
+//! Ignored test recording the gateway's sticky rank under hash placement for Grand Central replay
+//! (`crates/grand_central/tests/classic/sticky_rank.rs`); it writes the sheet under
 //! `CLASSIC_ROWS_OUT`, naming `CLASSIC_ROWS_COMMIT` as the commit. Run: `CLASSIC_ROWS_OUT=<dir>
 //! CLASSIC_ROWS_COMMIT=<commit> cargo test -p smg --lib
 //! routers::grpc::common::stages::request_execution::classic_sticky_rank_rows -- --ignored

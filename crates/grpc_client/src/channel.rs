@@ -78,6 +78,8 @@ pub struct Channel {
     policy: Option<Arc<dyn GrpcSendPolicy>>,
 }
 
+/// The response's body: h2's receive stream as an HTTP body, each data frame's bytes released back
+/// to the stream's window as it is read, the trailers last.
 #[derive(Debug)]
 pub struct RecvBody {
     stream: RecvStream,
@@ -150,6 +152,7 @@ pub async fn connect_channel(
     connect_channel_with_timeout(endpoint, DEFAULT_CONNECT_TIMEOUT).await
 }
 
+/// Same as [`connect_channel`], but with an explicit connect timeout.
 pub async fn connect_channel_with_timeout(
     endpoint: &str,
     connect_timeout: Duration,
@@ -194,11 +197,13 @@ pub fn is_transport_failure(status: &tonic::Status) -> bool {
     sources(status).any(|error| error.is::<h2::Error>())
 }
 
-/// A worker's own `UNAVAILABLE` has no such source, whatever its words.
+/// A worker's own `UNAVAILABLE` never has the `KeepAliveTimeout` source, whatever its words.
 pub fn is_keep_alive_timeout(status: &tonic::Status) -> bool {
     sources(status).any(|error| error.is::<KeepAliveTimeout>())
 }
 
+/// The `UNAVAILABLE` status of a call whose connection this side dropped at the keep-alive timeout,
+/// which [`is_keep_alive_timeout`] recognizes.
 #[must_use]
 pub fn keep_alive_timeout_status() -> tonic::Status {
     let mut status = tonic::Status::unavailable("keep-alive timed out");
@@ -239,6 +244,8 @@ fn redact_grpc_status(fields: &mut HeaderMap) -> bool {
     true
 }
 
+/// The words of a local dial or policy failure behind `status`, without the peer address the logs
+/// keep; `None` when `status` has no such cause.
 pub fn dial_failure_without_peer(status: &tonic::Status) -> Option<&str> {
     sources(status)
         .find_map(DialFailure::of)
@@ -251,6 +258,8 @@ fn sources(status: &tonic::Status) -> impl Iterator<Item = &(dyn std::error::Err
     std::iter::successors(std::error::Error::source(status), |error| error.source())
 }
 
+/// Convert a `grpc://` or `grpcs://` endpoint to a tonic-compatible `http://` or `https://` URI;
+/// any other endpoint comes back unchanged.
 pub fn normalize_grpc_endpoint(endpoint: &str) -> String {
     match endpoint.split_once("://") {
         Some(("grpc", rest)) => format!("http://{rest}"),

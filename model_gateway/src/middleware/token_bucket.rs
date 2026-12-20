@@ -40,7 +40,8 @@ struct Waiter {
 }
 
 /// Call `notify` after unlocking so the last wake neither prolongs the lock hold nor makes the
-/// waiter contend for it; earlier distinct waiters wake under the lock.
+/// waiter contend for it; earlier distinct waiters wake under the lock. `notify_one` stores a
+/// permit, so a wake between a waiter's check and its await is not lost.
 #[derive(Default)]
 struct Wakes(Option<Arc<Notify>>);
 
@@ -118,6 +119,7 @@ impl Drop for FifoWaiterGuard<'_> {
 }
 
 impl TokenBucket {
+    /// A full bucket of `capacity` tokens, refilled at `refill_rate` tokens per second (0: never).
     pub fn new(capacity: usize, refill_rate: usize) -> Self {
         let capacity = capacity as f64;
         let refill_rate = refill_rate as f64;
@@ -171,6 +173,7 @@ impl TokenBucket {
         }
     }
 
+    /// Even without a grant, a freed slot or refund may let the front arm its refill timer.
     fn wake_front_locked(&self, inner: &TokenBucketInner, wakes: &mut Wakes) {
         if self.refill_rate > 0.0 {
             if let Some((_, front)) = inner.waiters.front() {
@@ -179,6 +182,8 @@ impl TokenBucket {
         }
     }
 
+    /// Take `tokens` now, or fail at once if waiters remain ahead, the budget is short or too few
+    /// slots are free.
     #[expect(
         clippy::result_unit_err,
         reason = "Try-acquire pattern: callers only need success/failure, a custom error type adds no information"
@@ -257,6 +262,7 @@ impl TokenBucket {
         }
     }
 
+    /// Wait indefinitely for a FIFO grant.
     pub async fn acquire(&self, tokens: f64) -> Result<(), Elapsed> {
         let (id, notify) = {
             let mut inner = self.inner.lock();

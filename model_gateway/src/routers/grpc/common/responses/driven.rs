@@ -38,7 +38,8 @@ impl ReadingEnd {
 
 pub(crate) type Reading = Pin<Box<dyn Future<Output = ReadingEnd> + Send + 'static>>;
 
-/// Await every send inside the reading, never before the body exists.
+/// Await every send inside the reading, never before the body exists. With one slot, a send parks
+/// until the body took the frame before.
 pub(crate) fn driven_channel() -> (SseSender, SseReceiver) {
     mpsc::channel(1)
 }
@@ -127,6 +128,7 @@ impl Drop for DrivenBody {
         let Some(reading) = self.reading.take() else {
             return;
         };
+        // Spawn rather than drop the reading, so it still settles usage and records metrics.
         self.rx.close();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(reading);

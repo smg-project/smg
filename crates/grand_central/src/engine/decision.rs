@@ -15,10 +15,14 @@ use crate::{
     },
 };
 
+/// Targets a decision carries at most: the pick and its alternates.
 pub const MAX_TARGETS: usize = 4;
 
+/// Most candidates a trace names with their scores.
 pub const TRACE_TOP: usize = 3;
 
+/// A worker a decision picks, the prefill when `pair` is set; outside the crate, build it from
+/// `Target::default()` or [`Target::of`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Target {
@@ -30,6 +34,7 @@ pub struct Target {
     pub pair: Option<Pair>,
 }
 
+/// The decode side of a paired [`Target`], indexed in the host's decode slice.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Pair {
@@ -41,6 +46,7 @@ pub struct Pair {
 }
 
 impl Target {
+    /// Creates an unpaired target.
     #[inline]
     #[must_use]
     pub fn of(record: &Candidate) -> Self {
@@ -52,6 +58,7 @@ impl Target {
         }
     }
 
+    /// Pairs `prefill` with the defaults of [`Pair::of`] for `decode`.
     #[must_use]
     pub fn paired(prefill: &Candidate, decode: &Candidate) -> Self {
         Self {
@@ -62,6 +69,8 @@ impl Target {
 }
 
 impl Pair {
+    /// Builds the decode side from `decode`, with stage placement, no session verdict and a clear
+    /// canary bit.
     #[must_use]
     pub fn of(decode: &Candidate) -> Self {
         Self {
@@ -106,6 +115,7 @@ pub enum PairSide {
 }
 
 impl PairSide {
+    /// The prefill and decode sides, in the order a pair decides them.
     pub const BOTH: [Self; 2] = [Self::Prefill, Self::Decode];
 
     pub(crate) const fn index(self) -> usize {
@@ -124,8 +134,10 @@ impl PairSide {
     }
 }
 
+/// The targets of a decision, best first: the pick, then its alternates.
 #[derive(Clone, Copy, Default)]
 pub struct Targets {
+    /// Entries from `len` on are stale: read and compare only those below it.
     items: [Target; MAX_TARGETS],
     len: u8,
     /// [`Self::lead`] and [`Self::clear`] retain placement. [`Self::pair_under`] transfers it.
@@ -234,6 +246,7 @@ impl Targets {
         }
     }
 
+    /// Append a target; a list already full keeps what it has.
     pub fn push(&mut self, target: Target) {
         if usize::from(self.len) < MAX_TARGETS {
             self.items[usize::from(self.len)] = target;
@@ -272,6 +285,7 @@ impl Targets {
         self.overlap = Overlap::NONE;
     }
 
+    /// Clears targets and overlap but retains placement.
     pub fn clear(&mut self) {
         self.len = 0;
         self.overlap = Overlap::NONE;
@@ -311,6 +325,7 @@ impl Targets {
     }
 }
 
+/// Why a decision sheds a request; the host maps each reason to a status code and `Retry-After`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[expect(clippy::exhaustive_enums, reason = "a caller answers every case")]
 pub enum ShedReason {
@@ -335,6 +350,7 @@ pub enum LimitAmount {
 }
 
 impl LimitAmount {
+    /// Metric and log label, omitting the rate limit's `_per_minute` suffix.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -348,10 +364,12 @@ impl LimitAmount {
     }
 }
 
+/// Candidate count after filtering, or [`Self::NOT_COUNTED`] when no filtering pass ran.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Survivors(u32);
 
 impl Survivors {
+    /// No count: the decision skipped the filtering pass.
     pub const NOT_COUNTED: Self = Self(u32::MAX);
 
     /// Saturate at `u32::MAX - 1` so a real count never reads as missing.
@@ -378,6 +396,7 @@ impl fmt::Debug for Survivors {
     }
 }
 
+/// Which soft veto, if any, a decision lifted because that veto left no candidate eligible.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 #[non_exhaustive]
@@ -399,6 +418,7 @@ impl From<LiftedVeto> for proto::LiftedVeto {
     }
 }
 
+/// The trace header and explain calls report this decision data.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Trace {
@@ -430,6 +450,8 @@ impl Trace {
     /// The profile count cannot exceed this value, so it cannot be a profile position.
     pub const NO_PROFILE: u16 = u16::MAX;
 
+    /// The profile the decision ran under, `None` when no profile resolved; a shed names it even if
+    /// none of its stages ran.
     #[must_use]
     pub const fn made_under(&self) -> Option<u16> {
         if self.profile == Self::NO_PROFILE {
@@ -439,6 +461,7 @@ impl Trace {
         }
     }
 
+    /// Whether the decision skipped the filtering pass, so `survivors` holds no count.
     pub const fn drew_first(&self) -> bool {
         self.survivors.get().is_none()
     }
@@ -469,6 +492,7 @@ impl Trace {
     }
 }
 
+/// What an [`Overlap`] was measured from, which sets the units of its `blocks` and `of`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 #[non_exhaustive]
@@ -513,6 +537,7 @@ impl Share {
 }
 
 impl Overlap {
+    /// No overlap stated: zero of zero, from no source.
     pub const NONE: Self = Self {
         blocks: 0,
         of: 0,
@@ -582,6 +607,7 @@ impl Overlap {
     }
 }
 
+/// Who placed the first target: the profile's stages or the sessions rule alone.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 #[non_exhaustive]
@@ -623,8 +649,11 @@ impl Placing {
 pub struct DecodePlacing(u8);
 
 impl DecodePlacing {
+    /// The profile's stages placed the side ([`PlacedBy::Stages`]).
     pub const STAGES: Self = Self(Placing::Stages as u8);
+    /// The sessions rule alone placed the decode and the profile is told.
     pub const RULE: Self = Self(Placing::Rule as u8);
+    /// The sessions rule alone placed the decode and keeps it from the profile.
     pub const RULE_UNTOLD: Self = Self(Placing::RuleUntold as u8);
     /// No placement value may use this bit.
     const CANARY: u8 = 0x80;
@@ -642,6 +671,7 @@ impl DecodePlacing {
         self.0 & !Self::CANARY == Self::RULE_UNTOLD.0
     }
 
+    /// Whether the pair decided under the binding's canary, asked once by its first decision.
     #[must_use]
     pub const fn under_canary(self) -> bool {
         self.0 & Self::CANARY != 0
@@ -658,6 +688,7 @@ impl DecodePlacing {
     }
 }
 
+/// A decision's targets, trace and session verdict; copy the verdict to the committed lease.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct Pick {
@@ -667,6 +698,7 @@ pub struct Pick {
 }
 
 impl Pick {
+    /// The first target's prompt overlap.
     pub const fn overlap(&self) -> Overlap {
         self.targets.overlap
     }
@@ -711,6 +743,7 @@ impl Pick {
     }
 }
 
+/// A refused request: why, which stage emptied the list, when a retry may help and the trace.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Shed {
@@ -794,6 +827,7 @@ impl Decision {
     }
 }
 
+/// How a shadow's decision stands beside the live one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ShadowKind {
@@ -804,6 +838,7 @@ pub enum ShadowKind {
 }
 
 impl ShadowKind {
+    /// Compares outcomes and, when both picked, first targets.
     pub fn of(live: &Decision, shadow: &Decision) -> Self {
         use Decision::{Pick, Queue, Shed};
 
@@ -861,17 +896,25 @@ pub(crate) const PLACES: &str = "places";
 /// Treat any shed under this name as a decline.
 pub const TARGET_WORKER: &str = "target-worker";
 
+/// The `emptied_by` of a `PolicyDeclined` shed when no plan binds the request kind for this model.
 pub const BINDING: &str = "binding";
 
+/// The `emptied_by` of a `FlowLimit` shed at the admission's ticket cap.
 pub const ADMISSION: &str = "admission";
 
+/// The `emptied_by` of a `PolicyDeclined` shed when a request asks for a ticket after admission
+/// closed for shutdown.
 pub const ADMISSION_CLOSED: &str = "admission-closed";
 
 /// Only the first ask of the initial attempt faces `rate_limits` in `enforce` mode.
 pub const ADMISSION_LIMIT: &str = "admission-limit";
 
+/// The `emptied_by` of a `Saturated` shed when a `can_preempt` arrival evicts a `preemptible`
+/// request without requeue.
 pub const ADMISSION_PREEMPTED: &str = "admission-preempted";
 
+/// The `emptied_by` of a `PolicyDeclined` shed when `override: allowed` but the binding cannot name
+/// the requested profile.
 pub const PROFILE_OVERRIDE: &str = "profile-override";
 
 /// Engine refusal names match exactly, including case; a spec naming one fails with

@@ -35,8 +35,8 @@ impl WholeDecision for WithShadow<'_> {
         facts: &mut RequestFacts<'_>,
         cx: &Constraints<'_>,
     ) -> Decision {
-        // A shadow that reads a lent map's head and is not known held to the live profile's test is
-        // owed rows no caller builds, so it is not run and is counted as skipped.
+        // A shadow that reads or shows a lent map's head and is not known held to the live
+        // profile's test is owed rows no caller builds, so it is not run and is counted as skipped.
         let (at, rows, lends) = self.binding;
         let named = if self.host_named { None } else { facts.named };
         let head = named.and_then(|named| named.tree);
@@ -151,6 +151,7 @@ impl Loaded<'_, '_> {
 }
 
 impl InProcess {
+    /// Answers the number of the document read: a count read under another number starts at zero.
     pub fn shadow_counts(&self, each: impl FnMut(ShadowCount)) -> u64 {
         self.in_force().shadow_counts(each)
     }

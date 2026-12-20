@@ -816,6 +816,7 @@ fn a_send_under_no_lease_counts_whole_in_the_count_beside_one_that_credits() {
     };
     let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
     document.generation = 1;
+    // Cloned before the credit, which only `cache_aware` takes.
     let mut late = document.profiles["cache_aware"].clone();
     late.sent_ttl_ms = Some(60_000);
     document.profiles.insert("late".into(), late);

@@ -142,7 +142,7 @@ fn url(number: usize) -> String {
 }
 
 /// The system clock still runs between steps; no row places a request where a booking's age is
-/// within a second of the window's length.
+/// within a second under the window's length.
 struct Bed {
     policy: BucketPolicy,
     pool: Pool,

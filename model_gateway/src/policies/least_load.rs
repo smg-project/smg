@@ -96,6 +96,7 @@ impl SincePollDispatch {
         }
     }
 
+    /// The tally less the entries at or before `sampled_at`, read without releasing them;
     /// `release` says whether any such entry is held, or a fold to seal, so the decision's write
     /// phase can pop and seal once it holds the guard.
     fn credit_after(&self, sampled_at: Option<Instant>) -> (u64, u64, bool) {

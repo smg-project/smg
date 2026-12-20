@@ -22,6 +22,7 @@ use crate::{
     files, http,
 };
 
+/// Equals `smg_worker::UNKNOWN_MODEL_ID`, the key of the ring the gateway warms over every worker.
 const UNKNOWN_MODEL: &str = "unknown";
 
 /// Environment variables that override `--log-level debug` or inject ANSI
@@ -451,7 +452,8 @@ fn ring_targets(list: &str, urls: &[String]) -> Vec<(String, usize)> {
     counts.into_iter().collect()
 }
 
-/// Trailing space excludes longer worker counts.
+/// The line `KeptRings::warm` logs once it fills a model's hash ring; the trailing space excludes
+/// longer worker counts.
 fn ring_filled_event(model_id: &str, workers: usize) -> String {
     format!("Filled the hash ring model_id={model_id:?} workers={workers} ")
 }

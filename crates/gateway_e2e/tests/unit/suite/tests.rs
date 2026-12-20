@@ -386,8 +386,8 @@ async fn a_run_is_refused_where_a_cells_file_leads_into_the_run_folder() {
     }
 }
 
-/// Each is taken as the harness's own from the shallower down, whatever order the cells come in:
-/// the shallower folder, taken first, is empty yet.
+/// Nested run folders are taken as the harness's own from the shallower down, whatever order the
+/// cells come in: the shallower folder, taken first, is empty yet.
 #[tokio::test]
 async fn a_cells_run_folder_inside_another_cells_is_taken_after_that_one() {
     let root = tempfile::tempdir().unwrap();

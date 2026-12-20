@@ -1,6 +1,6 @@
-//! Mistral before v11: the calls as one JSON list after `[TOOL_CALLS]`, each object maybe followed
-//! by an `id` the model may or may not write. The generation prompt ends at `[/INST]` whatever the
-//! request says.
+//! Mistral before v11: the calls as one JSON list after `[TOOL_CALLS]`, each object holding, after
+//! its `arguments`, an `id` member the model may or may not write. The generation prompt ends at
+//! `[/INST]` whatever the request says.
 
 use crate::format::{CallSyntax, Emits, Format};
 

@@ -15,6 +15,8 @@ use crate::{
     vllm::{finish_reason_str, now_secs, validate_prompt_ids},
 };
 
+/// Translate a vLLM-proto embed request into a pooling `EngineCoreRequest`: `pooling` in place of
+/// sampling params.
 pub fn translate_embed_request(
     req: vllm::EmbedRequest,
     pooling: PoolingParams,
@@ -47,6 +49,7 @@ pub fn translate_embed_request(
 }
 
 impl ZmqEngineClient {
+    /// Submit a vLLM-proto embed request to a vLLM backend and await its pooled vector.
     pub async fn embed(
         &self,
         req: vllm::EmbedRequest,

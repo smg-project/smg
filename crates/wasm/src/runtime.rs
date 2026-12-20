@@ -81,12 +81,16 @@ impl WasmRuntime {
         &self.config
     }
 
+    /// The available CPU count (4 when the system cannot tell) and the recommended maximum, which
+    /// is the same count.
     pub fn get_cpu_info() -> (usize, usize) {
         let cpu_count = available_cpus();
         let max_recommended = cpu_count.max(1);
         (cpu_count, max_recommended)
     }
 
+    /// Runs the component in `wasm_bytes` at `attach_point` on `input` on the runtime's thread pool
+    /// and returns its output.
     pub async fn execute_component_async(
         &self,
         sha256_hash: [u8; 32],

@@ -46,6 +46,8 @@ pub struct PeerSubscription {
     pub receiver: mpsc::Receiver<PeerSubscriptionEvent>,
 }
 
+/// A callback that a `Broadcast` namespace runs each gossip round to hand over its `(key, value)`
+/// entries, through [`MeshKV::collect_round_batch`].
 pub type StreamDrainFn = Box<dyn Fn() -> Vec<(String, Bytes)> + Send + Sync>;
 
 /// Dropping the handle unregisters the drain callback.
@@ -62,6 +64,7 @@ impl Drop for DrainHandle {
 
 type SubscriptionEvent = (String, Option<Vec<Bytes>>);
 
+/// A [`Subscription`] event prefixed with the optional sender name from [`PeerSubscription`].
 pub type PeerSubscriptionEvent = (Option<Arc<str>>, String, Option<Vec<Bytes>>);
 
 enum SubscriberTx {
@@ -215,6 +218,7 @@ fn assert_key_in_prefix(key: &str, prefix: &str) {
     );
 }
 
+/// A namespace whose values persist and merge across nodes by the namespace's merge strategy.
 pub struct CrdtNamespace {
     prefix: String,
     store: Arc<CrdtOrMap>,
@@ -233,17 +237,21 @@ impl CrdtNamespace {
             .notify(key, canonical.map(|v| vec![Bytes::from(v)]));
     }
 
+    /// Get the current value for a key, or `None` if not present or tombstoned.
     pub fn get(&self, key: &str) -> Option<Vec<u8>> {
         assert_key_in_prefix(key, &self.prefix);
         self.store.get(key)
     }
 
+    /// Delete `key` and notify subscribers; gossip propagates the tombstone, which wins over older
+    /// versions.
     pub fn delete(&self, key: &str) {
         assert_key_in_prefix(key, &self.prefix);
         self.store.remove(key);
         self.subscriber_registry.notify(key, None);
     }
 
+    /// List all live keys matching a sub-prefix within this namespace.
     pub fn keys(&self, sub_prefix: &str) -> Vec<String> {
         let full_prefix = format!("{}{}", self.prefix, sub_prefix);
         self.store
@@ -253,6 +261,7 @@ impl CrdtNamespace {
             .collect()
     }
 
+    /// Watch keys under `sub_prefix` relative to the namespace prefix.
     pub fn subscribe(&self, sub_prefix: &str) -> Subscription {
         let full_prefix = format!("{}{}", self.prefix, sub_prefix);
         let capacity = subscriber_capacity_for_prefix(&self.prefix);
@@ -270,6 +279,8 @@ impl CrdtNamespace {
     }
 }
 
+/// Lossy: an entry dropped on overflow or backpressure is not resent, so the application
+/// regenerates it.
 pub struct StreamNamespace {
     prefix: String,
     routing: StreamRouting,
@@ -281,6 +292,8 @@ pub struct StreamNamespace {
 }
 
 impl StreamNamespace {
+    /// Queue `value` for `peer_id` in the next round, evicting the oldest entries past the byte
+    /// budget; panics unless the namespace is `Targeted`.
     pub fn publish_to(&self, peer_id: &str, key: &str, value: Bytes) {
         assert_eq!(
             self.routing,
@@ -304,6 +317,7 @@ impl StreamNamespace {
         }
     }
 
+    /// Subscribe to messages for keys matching a sub-prefix within this namespace.
     pub fn subscribe(&self, sub_prefix: &str) -> Subscription {
         let full_prefix = format!("{}{}", self.prefix, sub_prefix);
         let capacity = subscriber_capacity_for_prefix(&self.prefix);
@@ -312,6 +326,8 @@ impl StreamNamespace {
         Subscription { receiver: rx }
     }
 
+    /// Watch keys under `sub_prefix` relative to the namespace prefix, each event carrying the
+    /// optional sender name.
     pub fn subscribe_with_sender(&self, sub_prefix: &str) -> PeerSubscription {
         let full_prefix = format!("{}{}", self.prefix, sub_prefix);
         let capacity = subscriber_capacity_for_prefix(&self.prefix);
@@ -337,6 +353,7 @@ impl StreamNamespace {
         }
     }
 
+    /// Take all `(peer_id, key, value)` entries and reset the buffer for the next round.
     pub fn drain_targeted_buffer(&self) -> Vec<(String, String, Bytes)> {
         let mut buf = self.targeted_buffer.lock();
         self.targeted_buffer_bytes.store(0, Ordering::Relaxed);
@@ -351,11 +368,13 @@ impl StreamNamespace {
         &self.prefix
     }
 
+    /// Configured byte budget for this namespace's targeted send buffer.
     pub fn max_buffer_bytes(&self) -> usize {
         self.max_buffer_bytes
     }
 }
 
+/// Entries shared by the per-peer senders for one gossip round.
 #[derive(Debug, Default)]
 pub struct RoundBatch {
     pub targeted_entries: Vec<(String, String, Bytes)>,
@@ -385,6 +404,7 @@ pub struct MeshKV {
 }
 
 impl MeshKV {
+    /// Registers `config:` with `LastWriterWins` so [`Self::configs()`] needs no separate setup.
     pub fn new(server_name: String) -> Self {
         let replica_id = Self::derive_replica_id(&server_name);
         let store = Arc::new(CrdtOrMap::new());
@@ -410,6 +430,7 @@ impl MeshKV {
         }
     }
 
+    /// The `config:` namespace, for cluster-wide configuration.
     pub fn configs(&self) -> Arc<CrdtNamespace> {
         self.configs.clone()
     }

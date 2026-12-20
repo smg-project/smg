@@ -264,7 +264,6 @@ impl<'r, 'a> Made<'r, 'a> {
         self.request.admits.is_none() && self.of_call.is_some_and(|call| call.spent.get() == 0)
     }
 
-    /// A `true` is kept with the call ([`Call::alone`]).
     pub(super) fn names_first_target_alone(&self) -> bool {
         match self.of_call {
             Some(call) if self.reads_first_target_alone() => {

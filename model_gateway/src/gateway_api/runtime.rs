@@ -138,6 +138,8 @@ impl Default for GatewayApiRuntimeOptions {
 }
 
 impl GatewayApiRuntimeOptions {
+    /// Builds the options from `router_config`, erroring when it names no target Gateway, and
+    /// reserves the gateway's own ports and `extra_reserved_ports` from Gateway listeners.
     pub fn from_router_config(
         router_config: &RouterConfig,
         bind_ip: IpAddr,
@@ -226,6 +228,7 @@ impl GatewayApiRuntimeOptions {
     }
 }
 
+/// Returns the listener bindings [`plan_listeners`] plans for every Gateway with no port reserved.
 pub fn snapshot_to_listener_bindings(state: &CompiledGatewayState) -> Vec<ListenerBinding> {
     snapshot_to_listener_bindings_filtered(state, None, &BTreeSet::new())
 }
@@ -306,6 +309,8 @@ pub fn plan_listeners(
     (bindings, scoped)
 }
 
+/// Returns default listener settings bound to `bind_ip`, with the bindings of
+/// [`snapshot_to_listener_bindings`].
 pub fn snapshot_to_listener_set(
     state: &CompiledGatewayState,
     bind_ip: IpAddr,
@@ -453,6 +458,8 @@ fn plaintext_pools_from_targets(targets: &[InferencePoolTarget]) -> HashSet<Infe
         .collect()
 }
 
+/// Returns the InferencePool targets for `target_gateway`, with transport resolved by
+/// [`plan_inference_pools`].
 pub fn snapshot_to_inference_pool_targets(
     state: &CompiledGatewayState,
     target_gateway: Option<&ObjectKey>,
@@ -460,6 +467,8 @@ pub fn snapshot_to_inference_pool_targets(
     plan_inference_pools(state, target_gateway).0
 }
 
+/// Returns the snapshot scoped to `target_gateway` that the dispatcher serves, as
+/// [`plan_listeners`] plans it with no port reserved.
 pub fn scope_snapshot_to_gateway(
     state: &CompiledGatewayState,
     target_gateway: Option<&ObjectKey>,
@@ -467,6 +476,8 @@ pub fn scope_snapshot_to_gateway(
     plan_listeners(state, target_gateway, &BTreeSet::new()).1
 }
 
+/// Returns the Service's namespace, name and ports in `1..=65535`, or `None` when it lacks a
+/// namespace or a name.
 pub fn service_ports_of(service: &Service) -> Option<(String, String, Vec<ServicePort>)> {
     let namespace = service.metadata.namespace.clone()?;
     let name = service.metadata.name.clone()?;
@@ -547,6 +558,7 @@ const INFERENCE_POOL_ALLOWED_PATHS: &[&str] = &[
     "/v1/audio/transcriptions",
 ];
 
+/// Wraps `data` so only POST to the exact inference paths reaches it; anything else answers `404`.
 pub fn inference_pool_router(data: Router) -> Router {
     data.layer(from_fn(allow_inference_pool_route))
 }
@@ -721,6 +733,8 @@ impl GatewayApiRuntime {
         Ok((Some(shutdown), Some(runtime)))
     }
 
+    /// Start Kubernetes watches and leader election with [`Self::start_with_snapshot`]'s router
+    /// contract.
     pub async fn start_kubernetes(
         inference_router: Option<Router>,
         discovery_host: Option<Arc<dyn DiscoveryHost>>,
@@ -858,6 +872,7 @@ impl GatewayApiRuntime {
         Ok(runtime)
     }
 
+    /// Returns the actual bound address of the dynamic listener for `port`, if active.
     pub async fn active_addr(&self, port: u16) -> Option<SocketAddr> {
         self.listener_manager.active_addr(port).await
     }
@@ -876,10 +891,13 @@ impl GatewayApiRuntime {
         &self.dispatcher
     }
 
+    /// Returns whether endpoint discovery has completed its initial sync; until then Service
+    /// backends answer `503`.
     pub fn is_ready(&self) -> bool {
         self.dispatcher.is_ready()
     }
 
+    /// Current publication version of the dispatcher's Gateway-scoped snapshot.
     pub fn scoped_snapshot_version(&self) -> u64 {
         self.scoped_snapshot.version()
     }
@@ -913,6 +931,8 @@ impl Drop for GatewayApiRuntime {
     }
 }
 
+/// Starts the runtime with [`GatewayApiRuntime::start_kubernetes`], runs until `shutdown` is
+/// cancelled, then shuts it down gracefully.
 pub async fn run_gateway_api_runtime(
     inference_router: Option<Router>,
     discovery_host: Option<Arc<dyn DiscoveryHost>>,

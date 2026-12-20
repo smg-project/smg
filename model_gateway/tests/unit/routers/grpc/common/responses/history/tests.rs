@@ -738,6 +738,8 @@ async fn a_call_the_conversation_holds_by_reference_pairs_with_its_output() {
         }
         rows.extend([reference("fc_1"), output]);
         if messages > 100 {
+            // First in the 100-item window, before its turn boundary: a reference to nothing
+            // there is dropped, never looked up.
             rows.insert(rows.len() - 99, reference("gone"));
         }
         link_rows(&stores, rows).await;

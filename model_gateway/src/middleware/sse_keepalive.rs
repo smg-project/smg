@@ -32,6 +32,7 @@ const COMMENT: &[u8] = b": ping\n\n";
 const MESSAGES_PING: &[u8] = b"event: ping\ndata: {\"type\":\"ping\"}\n\n";
 const MESSAGES_ROUTE: &str = "/v1/messages";
 
+/// How long an SSE response may stay silent before it gets a keep-alive, or never.
 #[derive(Clone, Copy, Debug)]
 pub struct SseKeepAlive {
     interval: Option<Duration>,
@@ -42,6 +43,7 @@ impl SseKeepAlive {
         Self::every_secs(config.sse_keepalive_secs)
     }
 
+    /// A keep-alive after `secs` of silence; 0 sends none.
     pub fn every_secs(secs: u64) -> Self {
         Self {
             interval: (secs > 0).then(|| Duration::from_secs(secs)),
@@ -85,6 +87,7 @@ pub(crate) fn names_event_stream(content_type: &str) -> bool {
 }
 
 impl SseKeepAlive {
+    /// This keep-alive as a route layer: nothing is cloned or boxed per request.
     pub fn layer(self) -> SseKeepAliveLayer {
         SseKeepAliveLayer { keep_alive: self }
     }
@@ -192,8 +195,9 @@ impl KeepAlive {
         if std::mem::take(&mut self.sent_since) {
             self.last_sent = Instant::now();
         }
-        // A timer takes its waker again at every poll, so it is asked under a waker of its own, and
-        // again only once that waker was woken.
+        // A timer takes its waker again at every poll and a flowing stream is quiet behind every
+        // frame, so the timer is asked under a waker of its own, and again only once that waker
+        // was woken.
         let armed = match &self.armed {
             Some(armed) if armed.task.will_wake(cx.waker()) => armed,
             _ => &*self.armed.insert(Arc::new(TimerWaker {

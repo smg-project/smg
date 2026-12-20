@@ -50,6 +50,7 @@ fn failed_mcp_call(output: &smg_mcp::ToolExecutionOutput) -> ResponseOutputItem 
     }
 }
 
+/// Normalize an MCP response item id source into an external `mcp_call.id`.
 pub fn mcp_response_item_id(source_id: &str) -> String {
     if source_id.starts_with("mcp_") {
         return source_id.to_string();
@@ -65,6 +66,7 @@ pub fn mcp_response_item_id(source_id: &str) -> String {
     format!("mcp_{source_id}")
 }
 
+/// Extract non-null `openai_response` objects from embedded MCP text-block payloads.
 pub fn extract_embedded_openai_responses(result: &serde_json::Value) -> Vec<serde_json::Value> {
     let text_blocks = result
         .as_array()
@@ -101,9 +103,11 @@ struct ImageGenerationFields {
     size: Option<String>,
 }
 
+/// Transforms MCP CallToolResult to OpenAI Responses API output items.
 pub struct ResponseTransformer;
 
 impl ResponseTransformer {
+    /// Transform an MCP result based on the configured response format.
     pub fn transform(
         result: &serde_json::Value,
         format: ResponseFormat,
@@ -549,6 +553,8 @@ impl ResponseTransformer {
     }
 }
 
+/// Strip the base64 `result` from an `ImageGenerationCall` item so stored multi-turn context does
+/// not balloon with image bytes.
 pub fn compact_image_generation_output(item: &mut ResponseOutputItem) {
     if let ResponseOutputItem::ImageGenerationCall { result, .. } = item {
         // Drop the heap buffer; `clear()` would retain (multi-MB) capacity.
@@ -556,6 +562,8 @@ pub fn compact_image_generation_output(item: &mut ResponseOutputItem) {
     }
 }
 
+/// Strip the base64 `result` from every `image_generation_call` item of a JSON output array,
+/// leaving other items untouched.
 pub fn compact_image_generation_outputs_json(outputs: &mut [serde_json::Value]) {
     for item in outputs {
         let Some(obj) = item.as_object_mut() else {

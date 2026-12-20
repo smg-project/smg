@@ -786,6 +786,8 @@ fn resolve_wire_id<'s, 'r>(
     }
 }
 
+/// Base IDs that SMG's gRPC routers turn into `text` by appending pair, sub-request, UUID, encode
+/// or batch suffixes.
 pub(crate) fn derived_bases<'a>(text: &'a str) -> Vec<&'a str> {
     let mut bases = Vec::new();
     let mut push = |candidate: &'a str| {

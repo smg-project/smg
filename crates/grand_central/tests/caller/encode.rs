@@ -160,6 +160,7 @@ fn a_key_keeps_its_pair_with_an_item_and_with_none() {
     assert!(turns.len() > 1, "a request with no key takes its turn");
 }
 
+/// The cap of two is the gateway's `STICKY_INFLIGHT_CAP`.
 #[test]
 fn the_third_request_of_a_key_leaves_its_pinned_prefill_under_a_cap_of_two() {
     const KEY: &str = "session-7";
