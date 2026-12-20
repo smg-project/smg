@@ -50,7 +50,7 @@ mod view_lists;
 pub use self::{
     digest::Digest,
     presets::{MANUAL_SESSION_HEADER, PRESETS},
-    rate_limit::RateLimitBy,
+    rate_limit::{RateLimitBy, TenantRateLimit},
     refusal::RefusalSpec,
     stages::{
         AffinitySource, BestParams, BestWithTemperatureParams, BoundedLoadParams, BucketParams,
@@ -2026,6 +2026,16 @@ pub struct AdmissionRateLimit {
     /// counts alone (default `count-only`).
     #[serde(default, skip_serializing_if = "is_default")]
     pub mode: AdmissionMode,
+    /// Named tenants' own amounts, by tenant id: an entry's amount where it
+    /// states one, and the limit's own where it states none. An entry states
+    /// only amounts that the limit states. Each id is listed under the
+    /// document's `tenants`. None under `shared: true`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(extend(
+        "maxProperties" = MAX_TENANTS,
+        "propertyNames" = { "minLength": 1, "not": { "const": EVERY_OTHER_TENANT } }
+    ))]
+    pub tenants: BTreeMap<String, TenantRateLimit>,
     /// How a request over a budget of the limit is answered: the status,
     /// 429 where none is written, and the headers added to the answer.
     /// The limits in `enforce` of one admission that state one amount
@@ -3241,7 +3251,7 @@ pub enum SpecError {
     HeaderNotAllowed { path: String, name: String },
     #[error("{path}: label {name:?} is not in view.labels")]
     LabelNotListed { path: String, name: String },
-    /// A tenant that a binding's `match` or its canary names, and that the
+    /// A tenant that a binding's `match`, its canary or a rate limit names, and that the
     /// document's `tenants` does not list.
     #[error("{path}: tenant {name:?} is not in tenants")]
     TenantNotListed { path: String, name: String },
