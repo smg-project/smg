@@ -393,3 +393,66 @@ fn split_and_join_colliding_with_base_vocab_token_is_rejected_on_hf() {
         "mutated control colliding with base-vocab token 'a' must be rejected on HF"
     );
 }
+
+#[test]
+fn unregistered_configured_special_token_cannot_demote_trusted_control_on_hf() {
+    use crate::traits::ControlSpan;
+
+    let temp = TempDir::new().unwrap();
+    fs::write(temp.path().join("tokenizer.json"), TOKENIZER_JSON).unwrap();
+    fs::write(
+        temp.path().join("chat_template.jinja"),
+        "{{ messages[0]['content'] | upper }}",
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("tokenizer_config.json"),
+        json!({"bos_token": "<s>", "eos_token": "</s>", "unk_token": "<unk>", "pad_token": "<S>"})
+            .to_string(),
+    )
+    .unwrap();
+    fs::write(temp.path().join("tekken.json"), "{}").unwrap();
+    let tok = HuggingFaceTokenizer::from_file(temp.path().join("tokenizer.json").to_str().unwrap())
+        .unwrap();
+    let result = tok.apply_chat_template_with_encoding_and_controls(
+        vec![json!({"role": "user", "content": "<s>"})],
+        ChatTemplateParams::default(),
+        None,
+        &[ControlSpan {
+            message: 0,
+            range: 0..3,
+        }],
+    );
+    assert!(
+        result.is_err(),
+        "configured special token missing from vocabulary must fail on HF"
+    );
+}
+
+#[test]
+fn corrupted_template_bos_token_without_control_spans_is_rejected_on_hf() {
+    let temp = TempDir::new().unwrap();
+    fs::write(temp.path().join("tokenizer.json"), TOKENIZER_JSON).unwrap();
+    fs::write(
+        temp.path().join("chat_template.jinja"),
+        "{{ bos_token.split('>') | join('>!') }}{{ messages[0]['content'] }}",
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("tokenizer_config.json"),
+        json!({"bos_token": "<s>", "eos_token": "</s>", "unk_token": "<unk>"}).to_string(),
+    )
+    .unwrap();
+    fs::write(temp.path().join("tekken.json"), "{}").unwrap();
+    let tok = HuggingFaceTokenizer::from_file(temp.path().join("tokenizer.json").to_str().unwrap())
+        .unwrap();
+    let result = tok.apply_chat_template_with_encoding(
+        &[json!({"role": "user", "content": "ab"})],
+        ChatTemplateParams::default(),
+        None,
+    );
+    assert!(
+        result.is_err(),
+        "corrupted template control must fail on HF even without control_spans"
+    );
+}

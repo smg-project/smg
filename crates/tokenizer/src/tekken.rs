@@ -1997,6 +1997,8 @@ mod tests {
         for template in [
             "{% set c = messages[0]['content'] %}{{ bos_token }}[INST]{{ c[:1] }}{{ c[1:] | replace('IMG', messages[1]['content']) }}[/INST]",
             "{% set c = messages[0]['content'] %}{{ bos_token }}[INST]{{ c[:5] | replace('IMG', messages[1]['content']) }}{{ c[5:] }}[/INST]",
+            "{% set c = messages[0]['content'] %}{{ bos_token }}[INST]{{ (c[:1] ~ c[:-1]) | replace('IMG', messages[1]['content']) }}{{ c[6:] }}[/INST]",
+            "{% set c = messages[0]['content'] %}{{ bos_token }}[INST]{{ c[:1] }}{{ (c[:-1] ~ c[6:7]) | replace('IMG', messages[1]['content']) }}[/INST]",
         ] {
             let dir = testing::dir_with(&vocabulary);
             std::fs::write(dir.path().join("chat_template.jinja"), template).unwrap();
@@ -2240,6 +2242,37 @@ mod tests {
         assert!(
             result.is_err(),
             "unresolved marked template control must fail even without caller control_spans"
+        );
+    }
+
+    #[test]
+    fn unregistered_configured_special_token_cannot_demote_trusted_control() {
+        use crate::traits::ControlSpan;
+
+        let dir = testing::dir_with(&testing::minimal());
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            json!({"pad_token": "<S>"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("chat_template.jinja"),
+            "{{ messages[0]['content'] | upper }}",
+        )
+        .unwrap();
+        let tokenizer = load(dir.path());
+        let result = tokenizer.apply_chat_template_with_encoding_and_controls(
+            vec![json!({"role": "user", "content": "<s>"})],
+            ChatTemplateParams::default(),
+            None,
+            &[ControlSpan {
+                message: 0,
+                range: 0..3,
+            }],
+        );
+        assert!(
+            result.is_err(),
+            "configured special token missing from vocabulary must fail instead of demoting ID 1"
         );
     }
 }

@@ -1312,8 +1312,8 @@ impl TiktokenTokenizer {
                         .get(&id)
                         .is_some_and(|added| added == &seg.text)
                 });
-                if is_added || specials.contains(&seg.text) {
-                    pieces.push((id, seg.text));
+                if let Some(id) = id.filter(|_| is_added || specials.contains(&seg.text)) {
+                    pieces.push((Some(id), seg.text));
                 } else {
                     return Err(Error::msg(format!(
                         "marked control segment {idx} ({} bytes) does not match a control token",

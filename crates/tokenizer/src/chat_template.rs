@@ -3729,12 +3729,12 @@ fn replace_control_piece(
     rem: &mut Option<usize>,
     started: bool,
     out: &mut String,
-) {
+) -> (bool, bool, bool) {
     if *rem == Some(0) {
         out.push(marks::START);
         out.push_str(piece);
         out.push(marks::END);
-        return;
+        return (true, false, false);
     }
     if old.is_empty() {
         let mut take = || match rem {
@@ -3746,16 +3746,18 @@ fn replace_control_piece(
             }
         };
         if piece.chars().count() == 1 {
-            if !started && take() {
+            let pre = !started && take();
+            if pre {
                 out.push_str(new);
             }
             out.push(marks::START);
             out.push_str(piece);
             out.push(marks::END);
-            if take() {
+            let suf = take();
+            if suf {
                 out.push_str(new);
             }
-            return;
+            return (true, pre && !new.is_empty(), suf && !new.is_empty());
         }
         if *rem == Some(1) && !started {
             *rem = Some(0);
@@ -3763,10 +3765,10 @@ fn replace_control_piece(
             out.push(marks::START);
             out.push_str(piece);
             out.push(marks::END);
-            return;
+            return (true, !new.is_empty(), false);
         }
         out.push_str(&replace_with_limit(piece, old, new, rem, started));
-        return;
+        return (false, false, false);
     }
     let limit = rem.unwrap_or(usize::MAX);
     let mut matches = piece.match_indices(old).take(limit);
@@ -3777,6 +3779,7 @@ fn replace_control_piece(
             out.push(marks::START);
             out.push_str(piece);
             out.push(marks::END);
+            (true, false, false)
         }
         (Some((start, _)), None) => {
             if let Some(r) = rem {
@@ -3801,30 +3804,35 @@ fn replace_control_piece(
                 out.push(marks::START);
                 out.push_str(piece);
                 out.push(marks::END);
+                (true, !prefix.is_empty(), false)
             } else if let Some(suffix) = suffix_insert {
                 out.push(marks::START);
                 out.push_str(piece);
                 out.push(marks::END);
                 out.push_str(suffix);
+                (true, false, !suffix.is_empty())
             } else if let Some((prefix, suffix)) = whole_insert {
                 out.push_str(prefix);
                 out.push(marks::START);
                 out.push_str(piece);
                 out.push(marks::END);
                 out.push_str(suffix);
+                (true, !prefix.is_empty(), !suffix.is_empty())
             } else {
                 out.push_str(&piece[..start]);
                 out.push_str(new);
                 out.push_str(&piece[end..]);
+                (false, false, false)
             }
         }
         (Some(_), Some(_)) => {
             out.push_str(&replace_with_limit(piece, old, new, rem, started));
+            (false, false, false)
         }
     }
 }
 
-/// Preserves control marks only around unchanged original control pieces (rejects edits to unpaired halves).
+/// Preserves marks only on unchanged controls; rejects changed output adjacent to an unpaired mark.
 fn replace_preserving_marks(
     text: &str,
     old: &str,
@@ -3834,6 +3842,8 @@ fn replace_preserving_marks(
     let mut out = String::with_capacity(text.len());
     let mut rem = limit;
     let mut started = false;
+    let mut dirty_since_mark = false;
+    let mut open_unpaired_start = false;
     let mut rest = text;
     let unmatched_edit = || {
         MinijinjaError::new(
@@ -3843,10 +3853,14 @@ fn replace_preserving_marks(
     };
     while let Some(pos) = rest.find([marks::START, marks::END]) {
         let before = &rest[..pos];
-        let mut before_unchanged = true;
         if !before.is_empty() {
             let replaced = replace_with_limit(before, old, new, &mut rem, started);
-            before_unchanged = replaced == before;
+            if replaced != before {
+                if open_unpaired_start {
+                    return Err(unmatched_edit());
+                }
+                dirty_since_mark = true;
+            }
             out.push_str(&replaced);
             started = true;
         }
@@ -3858,7 +3872,7 @@ fn replace_preserving_marks(
             if let Some(next_pos) = after.find([marks::START, marks::END]) {
                 if let Some(next_mark) = after[next_pos..].chars().next() {
                     if next_mark == marks::END && next_pos > 0 {
-                        replace_control_piece(
+                        let (kept_marks, wrote_prefix, wrote_suffix) = replace_control_piece(
                             &after[..next_pos],
                             old,
                             new,
@@ -3866,6 +3880,18 @@ fn replace_preserving_marks(
                             started,
                             &mut out,
                         );
+                        if kept_marks {
+                            if open_unpaired_start && wrote_prefix {
+                                return Err(unmatched_edit());
+                            }
+                            open_unpaired_start = false;
+                            dirty_since_mark = wrote_suffix;
+                        } else {
+                            if open_unpaired_start {
+                                return Err(unmatched_edit());
+                            }
+                            dirty_since_mark = true;
+                        }
                         started = true;
                         rest = &after[next_pos + next_mark.len_utf8()..];
                         continue;
@@ -3882,18 +3908,26 @@ fn replace_preserving_marks(
             }
             out.push(marks::START);
             out.push_str(&replaced);
+            open_unpaired_start = true;
+            dirty_since_mark = false;
             started |= !tail.is_empty();
             rest = &after[tail_end..];
             continue;
         }
-        if !before_unchanged {
+        if dirty_since_mark {
             return Err(unmatched_edit());
         }
         out.push(mark);
+        open_unpaired_start = false;
+        dirty_since_mark = false;
         rest = after;
     }
     if !rest.is_empty() {
-        out.push_str(&replace_with_limit(rest, old, new, &mut rem, started));
+        let replaced = replace_with_limit(rest, old, new, &mut rem, started);
+        if open_unpaired_start && replaced != rest {
+            return Err(unmatched_edit());
+        }
+        out.push_str(&replaced);
     }
     Ok(out)
 }

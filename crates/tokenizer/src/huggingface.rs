@@ -4221,7 +4221,9 @@ impl HuggingFaceTokenizer {
             let mut segments = marks::segments(&marked)?;
             if matches!(self.renderer, Renderer::Jinja) {
                 if let Some((idx, bad)) = segments.iter().enumerate().find(|(_, s)| {
-                    s.allow_special && !self.core.is_added(&s.text) && !specials.contains(&s.text)
+                    s.allow_special
+                        && (self.core.token_to_id(&s.text).is_none()
+                            || (!self.core.is_added(&s.text) && !specials.contains(&s.text)))
                 }) {
                     return Err(Error::msg(format!(
                         "marked control segment {idx} ({} bytes) does not match a control token",
