@@ -136,7 +136,21 @@ result record can be compared with it.
 
 `cargo bench -p kv-index --bench churn -- --help`: workers, chains, cache blocks, decode blocks
 per request, eviction order (tail-first or by hash), restart schedule, request count and sample
-interval. The series it prints per sample: lookup p50/p99, runs walked per lookup, runs and blocks
-live, mean run length, splits by cause, mergeable adjacent pairs, memory, and the exactness
-verdict. `--json <file>` writes the series and the run's figures as JSON; nothing is written
-without it.
+interval (`--sample-every-requests`, at least 1). The series it records per sample: lookup p50/p99,
+runs walked per lookup, runs and blocks live (`runs_allocated`, `runs_free`, `runs_live`), mean run
+length, splits by cause, mergeable adjacent pairs, index memory (`arena_bytes`, `arena_free_bytes`,
+`arena_chunk_bytes`, `header_bytes`, `slab_bytes`), process resident memory from
+`/proc/self/status` (`vm_rss_kib`, `vm_hwm_kib`, `vm_rss_mib`, `vm_hwm_mib`), and the exactness
+verdict. `--json <file>` streams the series and summary figures to disk as JSON without retaining
+rows in memory; nothing is written without it.
+
+`--no-reference` skips allocating and checking `ReferenceIndexer` so `VmRSS` and `VmHWM` reflect
+the index and generator alone, and prints `RESULT metric=vm_hwm_mib value=<...> unit=MiB` when
+`/proc/self/status` is readable. Because `--no-reference` skips `check_exact` (which shares
+`Churn`'s RNG), compare `--no-reference` runs against `--no-reference` baselines rather than
+checked runs. When `/proc/self/status` is unreadable or lacks `VmRSS`/`VmHWM`, the bench prints a
+notice, writes `-` in the table and `null` in JSON, omits `RESULT`, and exits 0 unless exactness
+fails. `vm_rss_slope_kib_per_mreq` is the incremental ordinary least squares slope of `VmRSS` over
+checkpoints in the second half of the run (`null` when fewer than two valid readings fall in the
+second half); treat it as a coarse leak alarm rather than a tight gate because glibc `VmRSS` moves
+in allocator steps.

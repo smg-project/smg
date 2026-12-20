@@ -85,6 +85,8 @@ struct Pending {
     text: String,
     start: usize,
     chars: usize,
+    /// Text fields return to the normal threshold on their first cut or flush.
+    text_threshold: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -174,7 +176,10 @@ impl<O: DeltaObserver> SseRechunker<O> {
                 usage_null: false,
             },
             scratch: Vec::new(),
-            fields: Default::default(),
+            fields: PAYLOAD_FIELDS.map(|_| Pending {
+                text_threshold: policy.emit_threshold,
+                ..Pending::default()
+            }),
             tool_args: BTreeMap::new(),
             last: None,
             waits: 0,
@@ -184,6 +189,17 @@ impl<O: DeltaObserver> SseRechunker<O> {
             observer,
             stopped: None,
             ended: false,
+        }
+    }
+
+    /// Start reasoning immediately but keep an answer of `min_tail_chars` in one event.
+    pub(crate) fn start_text_early(&mut self) {
+        for (field, pending) in PAYLOAD_FIELDS.iter().zip(&mut self.fields) {
+            pending.text_threshold = if *field == "content" {
+                self.policy.min_tail_chars.max(1)
+            } else {
+                1
+            };
         }
     }
 
@@ -595,7 +611,7 @@ impl<O: DeltaObserver> SseRechunker<O> {
     fn emit_ready(&mut self, out: &mut Vec<u8>) -> Result<(), StreamStop> {
         let policy = self.policy;
         for (field, pending) in PAYLOAD_FIELDS.iter().zip(&mut self.fields) {
-            while pending.chars >= policy.emit_threshold {
+            while pending.chars >= pending.text_threshold {
                 emit_text(
                     policy,
                     &self.envelope,
@@ -953,6 +969,7 @@ fn emit_text<O: DeltaObserver>(
     write_json(out, slice);
     out.extend_from_slice(b"},\"finish_reason\":null}]");
     envelope.write_end(out);
+    pending.text_threshold = policy.emit_threshold;
     pending.cut(bytes, chars);
     Ok(())
 }
@@ -1286,9 +1303,8 @@ impl FlushTimer {
 /// Deliver any upstream error after the tail unless the observer stops the stream, in which case
 /// its error frame ends output.
 pub(crate) fn rechunk_stream<S, E, O>(
-    policy: RechunkPolicy,
+    rechunker: SseRechunker<O>,
     inner: S,
-    observer: O,
 ) -> impl Stream<Item = Result<Bytes, E>> + Send
 where
     S: Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
@@ -1312,7 +1328,7 @@ where
 
     let state = State {
         inner,
-        rechunker: SseRechunker::with_observer(policy, observer),
+        rechunker,
         flush: FlushTimer::default(),
         timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
         deferred: None,
