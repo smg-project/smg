@@ -15,20 +15,16 @@ use crate::{
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct McpServerConfigRequest {
-    /// Server name (unique identifier)
     pub name: String,
     pub config: McpServerConfig,
 }
 
 impl McpServerConfigRequest {
-    /// Check if this server is required for router startup
     pub fn is_required(&self) -> bool {
         self.config.required
     }
 }
 
-/// Static registration includes inventory discovery and tool configuration.
-/// See `McpOrchestrator::connect_static_server`.
 pub struct ConnectMcpServerStep;
 
 #[async_trait]
@@ -82,8 +78,6 @@ impl StepExecutor<McpWorkflowData> for ConnectMcpServerStep {
     }
 }
 
-/// On connection failure, servers required for router startup fail the workflow.
-/// For optional servers (the default), validation warns and succeeds in that case.
 pub struct ValidateRegistrationStep;
 
 #[async_trait]

@@ -1,8 +1,3 @@
-//! Shared worker registration steps used by both local and external workflows.
-//!
-//! These steps are designed to work with any worker type and can be composed
-//! into different workflows using the DAG-based workflow engine.
-
 mod activate;
 mod register;
 mod update_policies;

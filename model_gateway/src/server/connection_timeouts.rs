@@ -1,25 +1,5 @@
-//! Bounds on connections that carry no request: the HTTP edge's header-read timeout and idle
-//! keep-alive timeout.
-//!
-//! The server stack bounds request bodies (`--stream-body-stall-timeout-secs`) and whole requests
-//! (`--request-timeout-secs`), but nothing between requests: a connection that never sends a
-//! request head, one that stops in the middle of a head, and a keep-alive connection that goes
-//! quiet after its last response are all held until the client closes them. hyper's own
-//! header-read timer is not wired by the server builder, and would bound the half-open and the
-//! idle case with one value. This module adds the two bounds at the connection level, each with
-//! its own setting and counter ([`ConnectionTimeouts`]). On a keep-alive connection the
-//! header-read bound runs from the first byte of the next head, on HTTP/1 only: an idle HTTP/2
-//! connection exchanges control frames that start no request.
-//!
-//! A connection with a request in flight is never closed here. "In flight" runs from the moment
-//! the request reaches the service until its response body has been written or dropped, so a
-//! streaming response with a silent producer, a slowly uploaded body and a slow reader all
-//! count as active; the request-level timeouts own those. Expiry is signalled to hyper as an end
-//! of stream on the read side: an idle connection ends cleanly, a half-received head ends as an
-//! incomplete message without a response. The graceful drain is untouched: it disables keep-alive
-//! on every connection, which closes idle ones at once and lets in-flight requests finish. A
-//! connection that was upgraded (a WebSocket, after its `101`) is a bidirectional stream from
-//! then on and is exempt from both bounds.
+//! Header-read and idle keep-alive timeouts for connections with no request in flight; expiry is
+//! signalled to hyper as end of stream on the read side.
 
 use std::{
     future::Future,
@@ -46,14 +26,9 @@ use tracing::debug;
 
 use crate::observability::metrics::Metrics;
 
-/// The two connection-level bounds, each `None` when disabled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConnectionTimeouts {
-    /// A connection that has not served a request yet must deliver a complete request head
-    /// within this long of the accept; on a keep-alive connection, of the next head's first byte.
     pub header_read: Option<Duration>,
-    /// A keep-alive connection with no request in flight is closed after this long without a
-    /// new request.
     pub idle: Option<Duration>,
 }
 
@@ -67,7 +42,6 @@ impl ConnectionTimeouts {
         }
     }
 
-    /// No bound at all: connections live until the client closes them.
     pub fn disabled() -> Self {
         Self {
             header_read: None,
@@ -76,7 +50,6 @@ impl ConnectionTimeouts {
     }
 }
 
-/// The bound that closed a connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Timeout {
     HeaderRead,
@@ -93,8 +66,6 @@ impl Timeout {
     }
 }
 
-/// Connections closed by each bound: the same figures as
-/// `smg_http_connection_timeouts_total{timeout}`; the readers are the tests'.
 #[derive(Debug, Default)]
 pub struct ConnectionTimeoutStats {
     header_read: AtomicU64,
@@ -102,13 +73,11 @@ pub struct ConnectionTimeoutStats {
 }
 
 impl ConnectionTimeoutStats {
-    /// Connections closed because no complete request head arrived in time.
     #[cfg(test)]
     pub(crate) fn closed_by_header_read_timeout(&self) -> u64 {
         self.header_read.load(Ordering::Relaxed)
     }
 
-    /// Keep-alive connections closed for carrying no request for too long.
     #[cfg(test)]
     pub(crate) fn closed_by_idle_timeout(&self) -> u64 {
         self.idle.load(Ordering::Relaxed)
@@ -124,32 +93,25 @@ impl ConnectionTimeoutStats {
     }
 }
 
-/// What the service side tells the connection side: requests in flight (from the call until
-/// the response body ends or is dropped), requests started, and whether it was upgraded.
 #[derive(Debug, Default)]
 struct RequestCount {
     in_flight: AtomicUsize,
     started: AtomicU64,
     upgraded: AtomicBool,
-    /// The connection task's waker, registered while the bounds are suspended and woken when the
-    /// last request in flight ends where the connection is not polled afterwards (see
-    /// [`InFlightGuard::end`]): the read side of an idle connection is polled again only when
-    /// bytes arrive, so without that wake the idle bound would never be armed.
+    /// The read side of an idle connection is polled again only when bytes arrive, so without this
+    /// wake the idle bound would never be armed.
     idle_waker: AtomicWaker,
 }
 
 impl RequestCount {
-    /// Whether the bounds are suspended: a request is in flight or the connection was upgraded.
     fn exempt(&self) -> bool {
         self.in_flight.load(Ordering::Acquire) > 0 || self.upgraded.load(Ordering::Acquire)
     }
 }
 
-/// Holds one in-flight request on its connection's count.
 #[derive(Debug)]
 struct InFlightGuard {
     count: Arc<RequestCount>,
-    /// Whether the release wakes the connection task; [`Self::end`] clears it.
     wake: bool,
 }
 
@@ -160,16 +122,12 @@ impl InFlightGuard {
         Self { count, wake: true }
     }
 
-    /// The response switched protocols: the connection is outside both bounds from now on.
     fn mark_upgraded(&self) {
         self.count.upgraded.store(true, Ordering::Release);
     }
 
-    /// The request ended under a poll of its response (its body's last frame, or a body complete
-    /// on arrival): the release does not wake the connection task, because the connection
-    /// flushes that response afterwards and arms the idle bound there with the task's own waker
-    /// ([`TimedConnection::poll_flush`]). On HTTP/1 the connection task itself polls the
-    /// response, and a task woken while polled runs again: a context switch per request.
+    /// The release does not wake the task because the connection flushes the response afterwards
+    /// and arms the idle bound there; on HTTP/1 a wake here costs a context switch per request.
     fn end(mut self) {
         self.wake = false;
     }
@@ -178,17 +136,13 @@ impl InFlightGuard {
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         if self.count.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 && self.wake {
-            // No flush of the connection follows (the response future or body dropped, on
-            // HTTP/2 from the stream's own task): wake the task so its read side arms the idle
-            // bound.
+            // No flush of the connection follows (the response future or body dropped, on HTTP/2
+            // from the stream's own task): wake the task so its read side arms the idle bound.
             self.count.idle_waker.wake();
         }
     }
 }
 
-/// An acceptor that applies [`ConnectionTimeouts`] to every connection the inner acceptor
-/// produces (plain-HTTP and TLS alike): the stream is wrapped in a [`TimedConnection`], the
-/// service in a [`TrackedService`], and the two share the connection's request count.
 #[derive(Clone, Debug)]
 pub struct ConnectionTimeoutAcceptor<A> {
     inner: A,
@@ -240,9 +194,8 @@ where
     }
 }
 
-/// Which protocol the connection speaks, read off its first bytes as hyper's version detection
-/// does. Only HTTP/1 has a request head that can stall half-way; the frames of an idle HTTP/2
-/// connection (pings, window updates, settings) start no request.
+/// Only HTTP/1 has a request head that can stall half-way; an idle HTTP/2 connection's frames start
+/// no request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Protocol {
     Undecided { preface_matched: usize },
@@ -262,22 +215,14 @@ impl Protocol {
 
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
-/// A wait for the next request head.
 #[derive(Clone, Copy, Debug)]
 struct HeadWait {
-    /// When the wait began: the accept for a connection that has not served a request yet, the
-    /// end of the previous response otherwise.
     since: Instant,
-    /// Whether the connection has served a request before (a keep-alive wait).
     keep_alive: bool,
-    /// The connection's request count when the wait began; a request that started since ends
-    /// this wait, whether or not the read side was polled meanwhile.
     started: u64,
-    /// When the first byte of the awaited head arrived, if it has.
     first_byte: Option<Instant>,
 }
 
-/// The connection's stream with the two bounds applied on its read side.
 #[derive(Debug)]
 pub struct TimedConnection<I> {
     inner: I,
@@ -287,7 +232,6 @@ pub struct TimedConnection<I> {
     opened_at: Instant,
     protocol: Protocol,
     wait: Option<HeadWait>,
-    /// The deadline the sleep is armed for.
     armed: Option<Instant>,
     sleep: Option<Pin<Box<Sleep>>>,
     closed_by: Option<Timeout>,
@@ -318,8 +262,6 @@ impl<I> TimedConnection<I> {
         &self.inner
     }
 
-    /// Bytes arrived: settle the protocol while it is undecided and, while no request is in
-    /// flight, mark the start of the next head.
     fn on_bytes(&mut self, bytes: &[u8], now: Instant) {
         if let Protocol::Undecided { preface_matched } = self.protocol {
             let wanted = &H2_PREFACE[preface_matched..];
@@ -356,12 +298,9 @@ impl<I> TimedConnection<I> {
         })
     }
 
-    /// The bound that applies to a wait, and when it expires.
     fn deadline_for(&self, wait: &HeadWait) -> Option<(Instant, Timeout)> {
         let ConnectionTimeouts { header_read, idle } = self.timeouts;
         if !wait.keep_alive {
-            // Nothing served yet: a complete head is due within the header-read bound of the
-            // accept, whatever the protocol.
             return header_read.map(|bound| (wait.since + bound, Timeout::HeaderRead));
         }
         let idle_at = idle.map(|bound| (wait.since + bound, Timeout::Idle));
@@ -380,12 +319,9 @@ impl<I> TimedConnection<I> {
         }
     }
 
-    /// Nothing to read and no request in flight: arm the applicable bound; end of stream once
-    /// it has expired.
     fn poll_head_wait(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        // A request in progress or an upgraded connection: the request-level timeouts own it.
-        // Register for the wake that ends the last request, then look again so a request
-        // ending in between is not missed.
+        // Register for the wake that ends the last request, then look again so a request ending in
+        // between is not missed.
         self.count.idle_waker.register(cx.waker());
         if self.count.exempt() {
             self.wait = None;
@@ -398,8 +334,6 @@ impl<I> TimedConnection<I> {
         }
     }
 
-    /// No request in flight: arm the bound that applies to the current wait and poll it with
-    /// this task's waker; `Ready` once it has expired.
     fn poll_bound(&mut self, cx: &mut Context<'_>) -> Poll<Timeout> {
         // The clock is read when a wait begins (once per idle period, not once per poll): the
         // deadline follows from the wait alone, and a poll while it is armed asks the sleep.
@@ -437,8 +371,6 @@ impl<I> TimedConnection<I> {
             requests = self.count.started.load(Ordering::Acquire),
             "closing a connection with no request in progress"
         );
-        // An end of stream: hyper closes the connection as when the peer goes away between
-        // requests.
         Poll::Ready(Ok(()))
     }
 }
@@ -491,9 +423,8 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for TimedConnection<I> {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let flushed = Pin::new(&mut self.inner).poll_flush(cx);
-        // The response that ended the last request is out: arm the idle bound here, with this
-        // task's waker, so the request's end needed no wake ([`InFlightGuard::end`]). The read
-        // side reports an expiry when the sleep wakes the task.
+        // Arm the idle bound here, with this task's waker, so the request's end needed no wake
+        // ([`InFlightGuard::end`]).
         if flushed.is_ready() && !self.count.exempt() {
             let _ = self.as_mut().get_mut().poll_bound(cx);
         }
@@ -505,8 +436,6 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for TimedConnection<I> {
     }
 }
 
-/// The connection's service, counting each request from its call until its response body ends
-/// or is dropped.
 #[derive(Clone, Debug)]
 pub struct TrackedService<S> {
     inner: S,
@@ -541,7 +470,6 @@ where
     }
 }
 
-/// The service's response future; the request stays in flight across it and its body.
 #[derive(Debug)]
 pub struct TrackedFuture<F> {
     inner: Pin<Box<F>>,
@@ -569,7 +497,6 @@ where
     }
 }
 
-/// A response body that keeps its request in flight until the body ends or is dropped.
 #[derive(Debug)]
 pub struct TrackedBody<B> {
     inner: B,
@@ -586,7 +513,6 @@ impl<B: Body> TrackedBody<B> {
         body
     }
 
-    /// The end of the body is known: the request ends without a wake.
     fn end(&mut self) {
         if let Some(guard) = self.guard.take() {
             guard.end();
@@ -604,8 +530,6 @@ impl<B: Body + Unpin> Body for TrackedBody<B> {
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
         let poll = Pin::new(&mut this.inner).poll_frame(cx);
-        // Release as soon as the end of the stream is knowable; the drop covers a client that
-        // went away.
         match &poll {
             Poll::Ready(None) | Poll::Ready(Some(Err(_))) => this.end(),
             Poll::Ready(Some(Ok(_))) if this.inner.is_end_stream() => this.end(),

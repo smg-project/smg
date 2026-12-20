@@ -1,5 +1,3 @@
-//! The gRPC disaggregation mode (Regular/PD/EPD).
-
 use smg_worker::identity::basic::{ConnectionMode, WorkerType};
 
 use crate::{
@@ -21,10 +19,7 @@ pub(crate) enum Mode {
 }
 
 impl Mode {
-    /// The pools whose workers a request of this mode can be served by, the
-    /// pools its pixels can reach: the regular pool; the prefill and decode
-    /// pools; the encode, prefill and decode pools. The multimodal wire dtype
-    /// is resolved over them before any worker is selected.
+    /// The multimodal wire dtype is resolved over these pools before any worker is selected.
     pub(crate) fn multimodal_wire_pools(self) -> &'static [RoutingPool] {
         match self {
             Mode::Regular => &[RoutingPool::GrpcPipelineRegular],
@@ -37,11 +32,8 @@ impl Mode {
         }
     }
 
-    /// The role whose workers take a request's pixels: the regular workers;
-    /// a pair's prefill workers, whose side takes the request's media
-    /// whole; the encode workers of an encode/prefill/decode fleet. The
-    /// rule that refuses images for a model without a vision encoder judges
-    /// these workers alone.
+    /// The rule that refuses images for a model without a vision encoder judges these workers
+    /// alone.
     pub(crate) fn pixels_go_to(self) -> WorkerType {
         match self {
             Mode::Regular => WorkerType::Regular,
@@ -69,14 +61,12 @@ impl Mode {
     pub(crate) fn inject_pd_metadata(self) -> bool {
         matches!(self, Mode::PrefillDecode)
     }
-    /// Both settings as the one value every request-building stage holds.
     pub(crate) fn plan_settings(self) -> PlanSettings {
         PlanSettings {
             inject_pd_metadata: self.inject_pd_metadata(),
             plan_kind: self.plan_kind(),
         }
     }
-    /// Metrics/introspection label.
     pub(crate) fn router_type(self) -> &'static str {
         match self {
             Mode::Regular => "grpc",
@@ -86,7 +76,6 @@ impl Mode {
     }
 }
 
-/// Derive the gRPC mode from config. `None` for non-gRPC backends.
 pub(crate) fn grpc_mode(cfg: &RouterConfig) -> Option<Mode> {
     // ZMQ reuses the gRPC router pipeline (same ProtoStream/execution stages).
     if !matches!(

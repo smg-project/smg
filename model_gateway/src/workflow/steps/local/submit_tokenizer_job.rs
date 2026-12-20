@@ -14,8 +14,6 @@ use crate::{
     },
 };
 
-/// Use `tokenizer_registration` for validation and caching. `TokenizerRegistry::load` handles
-/// duplicate names by returning `AlreadyExists`.
 pub struct SubmitTokenizerJobStep;
 
 #[async_trait]
@@ -81,7 +79,6 @@ impl StepExecutor<WorkerWorkflowData> for SubmitTokenizerJobStep {
     }
 }
 
-/// Local registration and mesh imports wait only for submission.
 pub(crate) async fn submit_tokenizer_job(
     app_context: &AppContext,
     job_queue: &JobQueue,

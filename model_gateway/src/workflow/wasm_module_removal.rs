@@ -14,12 +14,9 @@ use super::{
 };
 use crate::app_context::AppContext;
 
-/// WASM module removal request
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WasmModuleRemovalRequest {
-    /// Module UUID to remove
     pub module_uuid: Uuid,
-    /// Cached UUID string for worker_url() method
     pub(crate) uuid_string: String,
 }
 
@@ -32,9 +29,6 @@ impl WasmModuleRemovalRequest {
     }
 }
 
-/// Step 1: Find module to remove
-///
-/// Verifies that the module exists before attempting removal.
 pub struct FindModuleToRemoveStep;
 
 #[async_trait]
@@ -50,7 +44,6 @@ impl StepExecutor<WasmRemovalWorkflowData> for FindModuleToRemoveStep {
 
         let wasm_manager = module_manager(app_context, "find_module_to_remove")?;
 
-        // Check if module exists
         let module = wasm_manager
             .get_module(removal_request.module_uuid)
             .map_err(|e| WorkflowError::StepFailed {
@@ -65,10 +58,8 @@ impl StepExecutor<WasmRemovalWorkflowData> for FindModuleToRemoveStep {
             });
         }
 
-        // Clone uuid for logging before mutable borrow
         let module_uuid = removal_request.module_uuid;
 
-        // Store the module ID in typed data
         context.data.module_id = Some(module_uuid.to_string());
 
         info!("Module found for removal: {}", module_uuid);
@@ -80,9 +71,6 @@ impl StepExecutor<WasmRemovalWorkflowData> for FindModuleToRemoveStep {
     }
 }
 
-/// Step 2: Remove module from WasmModuleManager
-///
-/// Removes the module from the manager's module map.
 pub struct RemoveModuleStep;
 
 #[async_trait]
@@ -98,7 +86,6 @@ impl StepExecutor<WasmRemovalWorkflowData> for RemoveModuleStep {
 
         let wasm_manager = module_manager(app_context, "remove_module")?;
 
-        // Remove module from manager
         wasm_manager
             .remove_module_internal(removal_request.module_uuid)
             .map_err(|e| WorkflowError::StepFailed {
@@ -118,15 +105,6 @@ impl StepExecutor<WasmRemovalWorkflowData> for RemoveModuleStep {
     }
 }
 
-/// Create WASM module removal workflow
-///
-/// This workflow handles the process of removing a WASM module:
-/// - Finds the module to remove
-/// - Removes it from the manager
-///
-/// Workflow configuration:
-/// - FindModuleToRemove: No retry, 5s timeout (fast lookup)
-/// - RemoveModule: No retry, 5s timeout (fast removal)
 pub fn create_wasm_module_removal_workflow() -> WorkflowDefinition<WasmRemovalWorkflowData> {
     WorkflowDefinition::new("wasm_module_removal", "WASM Module Removal")
         .add_step(
@@ -146,7 +124,6 @@ pub fn create_wasm_module_removal_workflow() -> WorkflowDefinition<WasmRemovalWo
         )
 }
 
-/// Helper to create initial workflow data for WASM module removal
 pub fn create_wasm_removal_workflow_data(
     config: WasmModuleRemovalRequest,
     app_context: Arc<AppContext>,

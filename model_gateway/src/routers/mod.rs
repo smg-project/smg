@@ -1,5 +1,3 @@
-//! Router implementations
-
 use std::{fmt::Debug, sync::Arc};
 
 use async_trait::async_trait;
@@ -62,8 +60,7 @@ pub(crate) fn prefill_queue_timeout() -> Response {
     ))
 }
 
-/// Match the admission and selection queues' client backoff. Disable gateway retries
-/// because they would wait in the same queue again.
+/// Disable gateway retries because they would wait in the same queue again.
 fn final_queue_refusal(mut response: Response) -> Response {
     response
         .headers_mut()
@@ -72,14 +69,11 @@ fn final_queue_refusal(mut response: Response) -> Response {
     response
 }
 
-/// Routers can drop typed JSON bodies passed by value once the upstream bytes are ready.
-/// Handlers needn't keep a copy for the whole response. Realtime setup methods borrow JSON bodies.
 #[async_trait]
 pub trait RouterTrait: Send + Sync + Debug {
     fn as_any(&self) -> &dyn std::any::Any;
 
-    /// Buffering is always correct and is the default; override only when
-    /// the family forwards bodies verbatim.
+    /// Buffering is always correct; override only when the family forwards bodies verbatim.
     fn request_body_policy(&self) -> BodyPolicy {
         BodyPolicy::MustBuffer(self.router_type())
     }
@@ -115,8 +109,6 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
-    /// Routers that share the request with a pipeline move the handler's `Arc` into it.
-    /// Forwarding routers extract the body once.
     async fn route_chat(
         &self,
         _headers: Option<&HeaderMap>,
@@ -156,8 +148,7 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
-    /// Cancel a background response by id, for the caller `tenant_meta`
-    /// describes (a response of another tenant answers as an unknown id does).
+    /// A response of another tenant answers as an unknown id does.
     async fn cancel_response(
         &self,
         _headers: Option<&HeaderMap>,
@@ -170,7 +161,6 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
-    /// Route embedding requests (OpenAI-compatible /v1/embeddings)
     async fn route_embeddings(
         &self,
         _headers: Option<&HeaderMap>,
@@ -181,7 +171,6 @@ pub trait RouterTrait: Send + Sync + Debug {
         error::not_implemented("embeddings_not_implemented", "Embeddings not implemented")
     }
 
-    /// Route classification requests (OpenAI-compatible /v1/classify)
     async fn route_classify(
         &self,
         _headers: Option<&HeaderMap>,
@@ -218,8 +207,6 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
-    /// For OpenAI-compatible `/v1/audio/transcriptions`, the handler splits `multipart/form-data`
-    /// into text fields (`body`) and the file (`audio`). Forward both to a transcription worker.
     async fn route_audio_transcriptions(
         &self,
         _headers: Option<&HeaderMap>,
@@ -234,7 +221,6 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
-    /// The default refusal names the regular HTTP worker contract for `POST /v1/rerank`.
     async fn route_rerank(
         &self,
         _headers: Option<&HeaderMap>,
@@ -249,7 +235,6 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
-    /// Anthropic `/v1/messages` takes the handler's `Arc` as [`Self::route_chat`] does.
     async fn route_messages(
         &self,
         _headers: Option<&HeaderMap>,
@@ -263,7 +248,6 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
-    /// Route Anthropic Messages token counting (/v1/messages/count_tokens)
     async fn route_messages_count_tokens(
         &self,
         _headers: Option<&HeaderMap>,
@@ -277,7 +261,6 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
-    /// Route Gemini Interactions API requests (/v1/interactions)
     async fn route_interactions(
         &self,
         _headers: Option<&HeaderMap>,
@@ -291,9 +274,8 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
-    /// For `/v1/realtime/sessions`, borrow the setup request's `caller` metadata from the handler.
-    /// Routers can check InferencePool scope even without Grand Central. For Grand Central
-    /// placement, supply `caller` when the spec reads caller data or limits tokens.
+    /// For Grand Central placement, supply `caller` when the spec reads caller data or limits
+    /// tokens.
     async fn route_realtime_session(
         &self,
         _headers: Option<&HeaderMap>,
@@ -306,7 +288,6 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
-    /// Route a realtime client secret create request (/v1/realtime/client_secrets)
     async fn route_realtime_client_secret(
         &self,
         _headers: Option<&HeaderMap>,
@@ -319,7 +300,6 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
-    /// Route a realtime transcription session create request (/v1/realtime/transcription_sessions)
     async fn route_realtime_transcription_session(
         &self,
         _headers: Option<&HeaderMap>,
@@ -332,7 +312,6 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
-    /// Route a realtime WebSocket upgrade request
     async fn route_realtime_ws(&self, _req: Request<Body>, _model_id: &str) -> Response {
         error::not_implemented(
             "realtime_websocket_not_implemented",
@@ -340,7 +319,6 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
-    /// WebRTC clients post an SDP offer to `/v1/realtime/calls`.
     async fn route_realtime_webrtc(&self, _req: Request<Body>, _model_id: &str) -> Response {
         error::not_implemented(
             "realtime_webrtc_not_implemented",

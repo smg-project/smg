@@ -1,19 +1,5 @@
-//! Both Responses streams use the emitter's items and IDs for the terminal event and any record.
-//! Close open items before building the record. A failed generation leaves unfinished items in
-//! progress. Build the record before the terminal event drains the items. Skip it for unstored
-//! foreground streams. Stored foreground streams wait for the write before sending the terminal
-//! event so a failed write can yield `response.failed` instead of promising retrieval or
-//! continuation. A generation error takes precedence over a write error.
-//! If `close_items` fails after the read loop, the non-MCP stream returns before the write.
-//! The MCP loop defers the error so a disconnect cannot prevent the stored foreground write.
-//!
-//! Background clients poll the queued ID. Write after the terminal event so storage failures
-//! cannot fail the stream. Stored background responses can retry the write. A detached relay
-//! keeps the work alive after disconnect. Both tasks share the request by `Arc` and return
-//! transform or loop errors after attempting an SSE error frame so the runner can record them.
-//!
-//! Each chat generation gets its own tenant charge ID. The chat body settles the reservation
-//! with engine counts at stream end. A refused or failed start keeps the debit.
+//! Stored foreground streams wait for the write before the terminal event so a failed write can
+//! yield `response.failed`. Background streams write after the terminal event.
 
 use std::{
     borrow::Cow,
@@ -127,7 +113,6 @@ pub(super) async fn convert_chat_stream_to_responses_stream(
         return chat_response;
     }
 
-    // Keep the placement policy's header before consuming the chat response.
     let issued = chat_response.extensions().get::<IssuedHeader>().cloned();
     let body = chat_response.into_body();
 
@@ -184,8 +169,6 @@ pub(super) async fn convert_chat_stream_to_responses_stream(
     with_issued_session(build_sse_response(rx), issued)
 }
 
-/// Gateway frames normally contain UTF-8. Validate first for the word-at-a-time ASCII fast path
-/// and use lossy replacement only for invalid bytes.
 fn frame_text(chunk: &[u8]) -> Cow<'_, str> {
     match std::str::from_utf8(chunk) {
         Ok(text) => Cow::Borrowed(text),
@@ -193,11 +176,8 @@ fn frame_text(chunk: &[u8]) -> Cow<'_, str> {
     }
 }
 
-/// The chat pipeline writes whole events. A frame can contain all ready chunks or every
-/// slice of one chunk. Parsing it as one event can lose everything after the first.
+/// A frame can contain several events. Parsing it as one event can lose everything after the first.
 fn sse_events(frame: &str) -> impl Iterator<Item = &str> {
-    // Reuse the finder across frames and events. Both ends of the ASCII delimiter are
-    // UTF-8 character boundaries.
     static BLANK_LINE: OnceLock<memmem::Finder<'static>> = OnceLock::new();
     let blank_line = BLANK_LINE.get_or_init(|| memmem::Finder::new(b"\n\n"));
     let mut rest = Some(frame);
@@ -218,8 +198,6 @@ fn sse_events(frame: &str) -> impl Iterator<Item = &str> {
     .filter(|event| !event.is_empty())
 }
 
-/// A chat `data:` event. Use an owned chunk for accumulation and [`ChatChunkView`] for
-/// immediate reads. `UpstreamError` holds the Responses terminal error object.
 enum ChatSseEvent<'a, C> {
     Chunk(C),
     UpstreamError(Value),
@@ -249,7 +227,6 @@ fn chat_sse_events<'a, C: Deserialize<'a>>(
     })
 }
 
-/// Borrow unescaped strings from the event and copy escaped ones.
 #[derive(Deserialize)]
 struct JsonText<'a>(#[serde(borrow)] Cow<'a, str>);
 
@@ -372,8 +349,6 @@ impl ChatChunkParts for ChatChunkView<'_> {
     }
 }
 
-/// For the terminal error, prefer a string `code`, then `type`, then `server_error`.
-/// A missing or non-string message gets the generic wording.
 fn upstream_error_object(error: &Value) -> Value {
     json!({
         "code": error.get("code").and_then(Value::as_str)
@@ -392,10 +367,7 @@ enum BodyRead {
     ClientLeft,
 }
 
-/// Reuse one `ClientGone` per body. [`ClientGone::poll_read`] checks for disconnect first
-/// so even a stalled body can release the engine request. On [`BodyRead::ClientLeft`],
-/// stop reading and drop the body to end generation. For background work the wait tracks
-/// the relay, which closes with the work.
+/// On [`BodyRead::ClientLeft`], stop reading and drop the body to end generation.
 async fn next_frame(stream: &mut BodyDataStream, client_gone: &mut ClientGone) -> BodyRead {
     std::future::poll_fn(|cx| client_gone.poll_read(cx, |cx| stream.poll_next_unpin(cx)))
         .await
@@ -404,10 +376,8 @@ async fn next_frame(stream: &mut BodyDataStream, client_gone: &mut ClientGone) -
         })
 }
 
-/// After dropping the body, try to save a stored foreground stream under its `response.created`
-/// ID for GET and `previous_response_id`. Abandon sends before closing open items in progress.
-/// Keep the finish the caller retained, including `incomplete_details` for `length`. With no
-/// finish, use `cancelled` as for background cancellation. Report disconnect even on write failure.
+/// With no retained finish, use `cancelled` as for background cancellation. Report disconnect even
+/// on write failure.
 #[expect(
     clippy::too_many_arguments,
     reason = "the record takes the storage handles of the transform it ends"
@@ -467,7 +437,6 @@ async fn process_and_transform_sse_stream(
     request_context: Option<StorageRequestContext>,
     tx: SseSender,
 ) -> Result<(), String> {
-    // The usage of the last chunk that carried one, for the final object.
     let mut usage: Option<Usage> = None;
 
     let response_id = response_id.unwrap_or_else(|| format!("resp_{}", Uuid::now_v7()));
@@ -552,7 +521,6 @@ async fn process_and_transform_sse_stream(
     // End generation before recording a disconnect (see `next_frame`).
     drop(stream);
     if client_left {
-        // Box the departure so its state doesn't enlarge every stream task.
         return Box::pin(record_departure(
             event_emitter,
             usage.as_ref().map(ResponseUsage::from),
@@ -673,7 +641,6 @@ pub(super) async fn execute_tool_loop_streaming(
 struct CallSite<'a> {
     session: &'a McpToolSession<'a>,
     format_registry: &'a FormatRegistry,
-    /// The model labels metrics and the tools determine the call's namespace.
     request: &'a ResponsesRequest,
 }
 
@@ -700,7 +667,6 @@ async fn stream_mcp_call(
     let item_type = ResponseStreamEventEmitter::type_str_for_format(Some(&response_format));
     let resolved_label = site.session.resolve_tool_server_label(&tool_call.name);
 
-    // Use the format's ID prefix, such as `ws_` for `web_search_call`.
     let (output_index, item_id) = emitter.allocate_output_index_for_format(Some(response_format));
 
     let mut item = json!({
@@ -723,7 +689,6 @@ async fn stream_mcp_call(
     let event = emitter.emit_tool_call_in_progress(output_index, &item_id, response_format);
     emitter.send_event(&event, tx).await?;
 
-    // Only `mcp_call` streams arguments, all in one delta. Builtins skip these events.
     if openai_bridge::descriptor(response_format).streams_arguments {
         emitter
             .send_arguments_delta(
@@ -740,7 +705,6 @@ async fn stream_mcp_call(
         emitter.send_event(&event, tx).await?;
     }
 
-    // Builtins may emit a search, interpretation or generation event before execution.
     if let Some(event) = emitter.emit_tool_call_searching(output_index, &item_id, response_format) {
         emitter.send_event(&event, tx).await?;
     }
@@ -752,7 +716,6 @@ async fn stream_mcp_call(
     );
     let arguments = dispatch_arguments(response_format, site.request, &tool_call.arguments);
 
-    // Normalized MCP output avoids custom serialization and a second manual transformation.
     let tool_output = site
         .session
         .execute_tool(ToolExecutionInput {
@@ -820,7 +783,6 @@ async fn stream_mcp_call(
     Ok(())
 }
 
-/// On `ClientLeft`, handle departure instead of sending a terminal event.
 enum Turns {
     Done,
     Failed(Value),
@@ -900,7 +862,6 @@ async fn execute_tool_loop_streaming_internal(
     let turns = 'turns: loop {
         trace!("Streaming MCP tool loop iteration {}", state.iteration);
 
-        // List tools once per binding, before other output items.
         if !mcp_list_tools_emitted {
             for binding in session.mcp_servers() {
                 let tools_for_server = session.list_tools_for_binding(binding);
@@ -983,7 +944,6 @@ async fn execute_tool_loop_streaming_internal(
         }
 
         // Until this generation reports a finish, never reuse the previous turn's finish reason.
-        // Stream text as it arrives. Tool turns are expected to have empty content.
         emitter.set_finish_reason(None);
         let mut accumulated_response =
             match convert_and_accumulate_stream(response.into_body(), &mut emitter, &tx, |name| {
@@ -992,8 +952,6 @@ async fn execute_tool_loop_streaming_internal(
             .await
             {
                 Ok(response) => response,
-                // Treat a read or send error on a closed channel as departure. Log the error
-                // even when the record will show cancellation.
                 Err(error) if tx.is_closed() => {
                     debug!(%error, "The chat stream's error met after the client left");
                     break Turns::ClientLeft { between: false };
@@ -1056,7 +1014,6 @@ async fn execute_tool_loop_streaming_internal(
             state.final_turn = tool_call_limit == Some(McpToolCallLimit::User);
 
             // Start timing before building the next request to exclude earlier turns.
-            // Without an entry stamp, no turn records a wait (see `context::dispatch_wait`).
             turn_entered = turn_entered.map(|_| RequestStarted::now());
 
             current_request = build_next_request(&mut state, current_request);
@@ -1164,7 +1121,6 @@ async fn convert_and_accumulate_stream(
                 ChatSseEvent::UpstreamError(error) => return Err(error),
                 ChatSseEvent::Other(_) => continue,
             };
-            // Keep all calls. Only client calls may become `function_call` items or events.
             accumulator.process_chunk(&chat_chunk);
             if let Some(choice) = chat_chunk.choices.first_mut() {
                 if let Some(calls) = choice.delta.tool_calls.take() {
@@ -1206,8 +1162,6 @@ async fn convert_and_accumulate_stream(
     Ok(accumulator.finalize())
 }
 
-/// The loop needs usage, finish reason, reasoning and calls. Only the emitter keeps the
-/// response text for the client and storage.
 struct ChatResponseAccumulator {
     id: String,
     model: String,

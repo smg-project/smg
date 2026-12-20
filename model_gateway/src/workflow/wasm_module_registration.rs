@@ -28,7 +28,6 @@ pub struct WasmModuleConfigRequest {
     pub descriptor: WasmModuleDescriptor,
     /// The submitter assigns this UUID so the response, job key and registered module agree.
     pub module_uuid: Uuid,
-    /// The uuid as the job key (`Job::worker_url` lends it).
     pub(crate) uuid_string: String,
 }
 
@@ -42,7 +41,6 @@ impl WasmModuleConfigRequest {
     }
 }
 
-/// Block sensitive system paths to prevent information disclosure.
 const BLOCKED_PATH_PREFIXES: &[&str] = &[
     "/etc/",
     "/proc/",
@@ -223,7 +221,6 @@ impl StepExecutor<WasmRegistrationWorkflowData> for ValidateDescriptorStep {
     }
 }
 
-/// Hash in chunks for deduplication so memory use stays bounded even for large files.
 pub struct CalculateHashStep;
 
 #[async_trait]
@@ -320,7 +317,6 @@ impl StepExecutor<WasmRegistrationWorkflowData> for CheckDuplicateStep {
     }
 }
 
-/// Keep bytes in memory for faster execution. Cloning the `Arc` avoids copying the module.
 pub struct LoadWasmBytesStep;
 
 #[async_trait]
@@ -354,7 +350,6 @@ impl StepExecutor<WasmRegistrationWorkflowData> for LoadWasmBytesStep {
     }
 }
 
-/// Catch component format errors during registration, before execution.
 pub struct ValidateWasmComponentStep;
 
 #[async_trait]
@@ -404,7 +399,6 @@ impl StepExecutor<WasmRegistrationWorkflowData> for ValidateWasmComponentStep {
     }
 }
 
-/// Registration makes the module available for execution.
 pub struct RegisterModuleStep;
 
 #[async_trait]
@@ -481,8 +475,6 @@ impl StepExecutor<WasmRegistrationWorkflowData> for RegisterModuleStep {
     }
 }
 
-/// Large files may take time to hash and load. Allow retries for transient I/O errors
-/// such as network filesystem failures. Component validation gets extra time for compilation.
 pub fn create_wasm_module_registration_workflow() -> WorkflowDefinition<WasmRegistrationWorkflowData>
 {
     WorkflowDefinition::new("wasm_module_registration", "WASM Module Registration")

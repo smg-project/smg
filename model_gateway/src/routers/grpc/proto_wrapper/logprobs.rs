@@ -1,4 +1,3 @@
-//! Prompt and output logprobs stay in the engine's layout without copying until client conversion.
 //! TRT-LLM uses an empty list for absent logprobs where other wires omit the field.
 
 use std::borrow::Cow;
@@ -32,15 +31,12 @@ impl ProtoStream {
     }
 }
 
-/// [`Self::positions`] visits each scored position of a chunk or completion once, in order,
-/// pairing the sampled token and its logprob with that position's ranked candidates.
 #[derive(Clone, Copy, Debug)]
 pub enum ProtoOutputLogProbs<'a> {
     Sglang(&'a sglang::OutputLogProbs),
     Vllm(&'a vllm::OutputLogProbs),
     Mlx(&'a mlx::OutputLogProbs),
     TokenSpeed(&'a tokenspeed::OutputLogProbs),
-    /// One record per position, its candidates inside it.
     Trtllm(&'a [trtllm::TokenLogprob]),
 }
 
@@ -58,7 +54,6 @@ pub enum TopLogProbsRef<'a> {
         values: &'a [f32],
         token_ids: &'a [u32],
     },
-    /// One record per candidate.
     Records(&'a [trtllm::TopLogprob]),
 }
 
@@ -68,7 +63,6 @@ impl<'a> TopLogProbsRef<'a> {
         token_ids: &[],
     };
 
-    /// The candidates in the engine's order, `(token id, logprob)`.
     pub fn iter(&self) -> TopLogProbsIter<'a> {
         match *self {
             Self::Columns { values, token_ids } => TopLogProbsIter::Columns {
@@ -137,12 +131,10 @@ macro_rules! columns {
 }
 
 impl<'a> ProtoOutputLogProbs<'a> {
-    /// An empty list yields `None` for both stream chunks and complete answers.
     pub fn trtllm(records: &'a [trtllm::TokenLogprob]) -> Option<Self> {
         (!records.is_empty()).then_some(Self::Trtllm(records))
     }
 
-    /// Counts records or stops at the shorter of the sampled ID and logprob columns.
     pub fn len(&self) -> usize {
         match *self {
             Self::Sglang(lp) => lp.token_logprobs.len().min(lp.token_ids.len()),
@@ -178,7 +170,6 @@ impl<'a> ProtoOutputLogProbs<'a> {
     }
 }
 
-/// Borrow prompt logprobs from a complete answer or move them out if they must outlive it.
 #[derive(Clone, Debug)]
 pub enum ProtoInputLogProbs<'a> {
     Sglang(Cow<'a, sglang::InputLogProbs>),
@@ -188,7 +179,6 @@ pub enum ProtoInputLogProbs<'a> {
 }
 
 impl<'a> ProtoInputLogProbs<'a> {
-    /// An empty prompt logprob list yields `None`.
     pub fn trtllm(records: Cow<'a, [trtllm::TokenLogprob]>) -> Option<Self> {
         (!records.is_empty()).then_some(Self::Trtllm(records))
     }

@@ -1,7 +1,3 @@
-//! `--secrets-auto-reload` watches `--client-cert-path`, `--client-key-path` and `--ca-cert-paths`.
-//! After a TLS generation change, live workers refresh shared `reqwest::Client` handles lazily
-//! while old pools drain.
-
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -28,7 +24,6 @@ pub(crate) fn combine_client_identity_pem(mut cert: Vec<u8>, key: &[u8]) -> Vec<
     cert
 }
 
-/// Outbound worker TLS file paths configured at startup.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkerTlsFiles {
     pub client_cert: Option<PathBuf>,
@@ -62,7 +57,6 @@ impl WorkerTlsFiles {
             + self.ca_certs.len()
     }
 
-    /// Setting names for startup logging.
     pub fn names(&self) -> Vec<&'static str> {
         let mut names = Vec::new();
         if self.client_cert.is_some() {
@@ -88,7 +82,6 @@ impl WorkerTlsFiles {
 /// Bound retries when a symlink such as Kubernetes `..data` moves between file reads.
 const MAX_SNAPSHOT_ATTEMPTS: usize = 3;
 
-/// Reloads worker TLS for the primary cache and optionally Grand Central's followed workers.
 pub struct WorkerTlsReloader {
     files: WorkerTlsFiles,
     cache: Arc<WorkerHttpClientCache>,
@@ -100,7 +93,6 @@ pub struct WorkerTlsReloader {
 }
 
 impl WorkerTlsReloader {
-    /// Returns `None` if no worker TLS paths are configured.
     pub fn new(files: WorkerTlsFiles, cache: Arc<WorkerHttpClientCache>) -> Option<Self> {
         if !files.any() {
             return None;
@@ -115,16 +107,12 @@ impl WorkerTlsReloader {
         })
     }
 
-    /// Call before initializing global observability or listeners so startup can be retried.
-    /// Reject any `worker_tls_source_paths` CA whose `loaded_digest` has no remaining match in
-    /// `config.ca_certificates`. Otherwise a file-backed root could become permanently trusted.
+    /// Call before initializing global observability or listeners so startup can be retried;
+    /// rejects a CA whose `loaded_digest` has no match, else a file-backed root stays trusted.
     pub fn validate_router_config(config: &RouterConfig) -> Result<(), String> {
         extract_programmatic_ca_certificates(config).map(|_| ())
     }
 
-    /// Returns `None` without TLS paths. Otherwise fails on a digest mismatch as in
-    /// [`Self::validate_router_config`]. Keeps in-memory TLS per [`Self::with_programmatic_tls`]
-    /// and rotates optional followed roots per [`Self::with_followed_cache`].
     pub fn from_router_config(
         config: &RouterConfig,
         cache: Arc<WorkerHttpClientCache>,
@@ -164,7 +152,6 @@ impl WorkerTlsReloader {
         self
     }
 
-    /// The setting names of the worker TLS files this reloader watches.
     pub fn watched_names(&self) -> Vec<&'static str> {
         self.files.names()
     }
@@ -174,14 +161,8 @@ impl WorkerTlsReloader {
         &self.files
     }
 
-    /// Accept a snapshot only if canonical paths match before and after reading all files.
-    /// If the snapshot fails, keep the previous TLS state. Never log file contents.
-    ///
-    /// [`WorkerHttpClientCache::reload_tls`] validates then swaps atomically per cache, primary
-    /// first. Invalid PEM, empty CA bundles or a cert/key mismatch leave that cache unchanged.
-    /// See [`Self::with_programmatic_tls`] and [`Self::with_followed_cache`] for TLS rules.
-    /// On success, `true` means a cache advanced its TLS generation. `false` means the validated
-    /// material was byte-for-byte unchanged in all configured caches.
+    /// Accept a snapshot only if canonical paths match before and after reading all files; on
+    /// failure keep the previous TLS state and never log file contents.
     pub fn reload(&self) -> Result<bool, String> {
         let _turn = self.turn.lock();
 
@@ -206,7 +187,6 @@ impl WorkerTlsReloader {
         Ok(primary_changed || followed_changed)
     }
 
-    /// Run one worker TLS reload off the async worker threads and log its outcome.
     pub async fn reload_logged(
         self: Arc<Self>,
         trigger: &'static str,
@@ -244,9 +224,6 @@ impl WorkerTlsReloader {
         }
     }
 
-    /// Reload on watched file changes, including staged renames and Kubernetes Secret or ConfigMap
-    /// `..data` swaps. Watch configured and resolved target directories through the same loop as
-    /// [`crate::secrets::SecretReloader::start_watching`].
     pub fn start_watching(self: Arc<Self>) -> notify::Result<task::JoinHandle<()>> {
         let paths: Vec<PathBuf> = self.files.paths().cloned().collect();
         spawn_file_watch_loop(paths, "worker TLS files", move || {
@@ -273,10 +250,8 @@ pub fn start_worker_tls_auto_reload(
     reloader.start_watching()
 }
 
-/// Match each recorded source once by the load-time BLAKE3 digest of its PEM, without rereading.
-/// This tolerates renames, aliases, reordering, files registered after build and startup rotations.
-/// If replacing file-backed bytes after `build()`, keep `loaded_digest` in sync. A missing match
-/// names the source path.
+/// Each source is matched once by the load-time BLAKE3 digest of its PEM; if replacing file-backed
+/// bytes after `build()`, keep `loaded_digest` in sync.
 fn extract_programmatic_ca_certificates(config: &RouterConfig) -> Result<Vec<Vec<u8>>, String> {
     let Some(sources) = config.worker_tls_source_paths.as_deref() else {
         return Ok(config.ca_certificates.clone());
@@ -341,8 +316,6 @@ fn read_consistent_tls_snapshot(files: &WorkerTlsFiles) -> Result<TlsSnapshot, S
     read_tls_snapshot_with(files, |_| {})
 }
 
-/// Require both client paths or neither. Allow up to `MAX_SNAPSHOT_ATTEMPTS` total attempts
-/// for resolution failures or changed canonical paths.
 fn read_tls_snapshot_with(
     files: &WorkerTlsFiles,
     mut after_reads_hook: impl FnMut(usize),
