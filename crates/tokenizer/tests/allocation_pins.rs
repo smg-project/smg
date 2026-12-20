@@ -414,7 +414,7 @@ fn forty_messages() -> Vec<serde_json::Value> {
         .collect()
 }
 
-const PIN_SEGMENTED_ENCODE_CALLS: usize = 829;
+const PIN_SEGMENTED_ENCODE_CALLS: usize = 828;
 
 #[test]
 fn a_segmented_render_of_forty_turns_encodes_its_ids_into_one_buffer() {
