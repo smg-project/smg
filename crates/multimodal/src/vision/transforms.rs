@@ -14199,19 +14199,22 @@ mod tests {
                 "out_len={out_len}: out must stay untouched"
             );
         }
-        // Mixed-size fallback drops unused slots from `next_slot` on; poisoned reused slots match fresh.
+        // Mixed-size fallback drops unused slots from `keep` on and frees `mid`; poisoned reused slots match fresh.
         let fresh_a = kernels.resize(32, 24, &good).expect("fresh a");
         assert!(scratch.resize_slot(&kernels, 32, 24, &good, 0).unwrap());
         assert!(scratch.resize_slot(&kernels, 32, 24, &good, 1).unwrap());
         assert_eq!(scratch.slots.len(), 2);
-        scratch.slots[0].fill(0xA5);
         scratch.slots[1].fill(0xA5);
         scratch.drop_slots_from(1);
         assert_eq!(scratch.slots.len(), 1);
+        assert_eq!(scratch.mid.capacity(), 0);
+        assert_eq!(scratch.slot(0), fresh_a.as_slice());
+        scratch.slots[0].fill(0xA5);
         assert!(scratch.resize_slot(&kernels, 32, 24, &good, 0).unwrap());
         assert_eq!(scratch.slot(0), fresh_a.as_slice());
         scratch.drop_slots_from(0);
         assert!(scratch.slots.is_empty());
+        assert_eq!(scratch.mid.capacity(), 0);
     }
 
     #[test]

@@ -4388,11 +4388,43 @@ fn muse_spark_ragged_video_refuses_without_building_kernels() {
     );
 }
 
+fn trim_pool() -> usize {
+    buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet()
+}
+
 #[test]
 fn clip_resize_scratch_reuses_frame_and_band_buffers_across_video_families() {
     use llm_multimodal::vision::processors::{
         Gemma4Processor, MiniMaxM3VisionProcessor, MuseSparkVisionProcessor, Qwen3VLProcessor,
     };
+
+    const POOL2_CHILD: &str = "SMG_CLIP_SCRATCH_POOL2_CHILD";
+    if std::env::var_os(POOL2_CHILD).is_some() {
+        let qwen =
+            Qwen3VLProcessor::from_config_for(&PreProcessorConfig::default(), Modality::Video);
+        assert_eq!(
+            configure_parallelism(Parallelism::Pool(std::num::NonZeroUsize::new(2).unwrap())),
+            Ok(()),
+        );
+        let _ = trim_pool();
+        let big_raw: Vec<u8> = (0..650_usize * 500 * 3).map(|i| (i % 251) as u8).collect();
+        let big_f = RgbFrameRef {
+            width: 650,
+            height: 500,
+            data: &big_raw,
+        };
+        let out = qwen
+            .preprocess_video_rgb(&[big_f, big_f], &VideoClipOptions::sampled_at(2.0))
+            .expect("pool2");
+        let leaked = trim_pool();
+        assert_eq!(
+            leaked, 0,
+            "split ClipResizeScratch left {leaked} B in buffer_pool"
+        );
+        drop(out);
+        let _ = trim_pool();
+        return;
+    }
 
     let _window = window();
     assert_eq!(
@@ -4400,7 +4432,7 @@ fn clip_resize_scratch_reuses_frame_and_band_buffers_across_video_families() {
         Ok(()),
         "the pins count the calling thread alone: this test must own the process's mode"
     );
-    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let _ = trim_pool();
 
     // (330, 250) resizes both width and height on every video family so BandedPasses::rows runs.
     let (w, h) = (330_u32, 250_u32);
@@ -4426,16 +4458,13 @@ fn clip_resize_scratch_reuses_frame_and_band_buffers_across_video_families() {
     let clip = VideoClipOptions::sampled_at(2.0);
     let two = &frames[..2];
     let eight = &frames[..8];
-    let trim_empty = || {
-        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
-    };
     let warm_pair = |run: &dyn Fn(&[RgbFrameRef<'_>])| {
         run(two);
         run(eight);
         let _ = buffer_pool::trim_if_quiet();
         run(two);
         run(eight);
-        trim_empty();
+        let _ = trim_pool();
     };
 
     let qwen = Qwen3VLProcessor::from_config_for(&PreProcessorConfig::default(), Modality::Video);
@@ -4450,7 +4479,7 @@ fn clip_resize_scratch_reuses_frame_and_band_buffers_across_video_families() {
         let _ = run_qwen(fs);
     });
     let (_, c2) = counted(|| run_qwen(two));
-    trim_empty();
+    let _ = trim_pool();
     let (q8, c8) = counted(|| run_qwen(eight));
     let q8_ref = qwen
         .preprocess_video(&dyn_frames, &clip)
@@ -4516,7 +4545,7 @@ fn clip_resize_scratch_reuses_frame_and_band_buffers_across_video_families() {
         let _ = run_gemma(fs);
     });
     let (_, g2) = counted(|| run_gemma(two));
-    trim_empty();
+    let _ = trim_pool();
     let (gb8, g8) = counted(|| run_gemma(eight));
     let g8_ref = gemma
         .preprocess_video(&dyn_frames, &clip)
@@ -4538,7 +4567,7 @@ fn clip_resize_scratch_reuses_frame_and_band_buffers_across_video_families() {
         let _ = run_muse(fs);
     });
     let (_, m2) = counted(|| run_muse(two));
-    trim_empty();
+    let _ = trim_pool();
     let (mb8, m8) = counted(|| run_muse(eight));
     let m8_ref = muse
         .preprocess_video(&dyn_frames, &clip)
@@ -4556,7 +4585,8 @@ fn clip_resize_scratch_reuses_frame_and_band_buffers_across_video_families() {
         // WidthPass::Portable allocates no per-frame width scratch, so 6 extra frames cost 6 fewer calls.
         let (q_delta, g_delta, m_delta) = match row_path() {
             "avx512" | "avx2" => (15, 12, 15),
-            _ => (9, 6, 9),
+            "portable" => (9, 6, 9),
+            other => panic!("unexpected x86_64 row_path: {other}"),
         };
         assert_eq!(
             c8.large, c2.large,
@@ -4640,15 +4670,20 @@ fn clip_resize_scratch_reuses_frame_and_band_buffers_across_video_families() {
             "muse slot must match resized frame bytes"
         );
         for (name, slot, want_text, res) in [
-            ("qwen", q_slot, "resized video frame", {
-                let _r = common::counting_alloc::refuse(q_slot);
-                qwen.preprocess_video_rgb(&big_two, &clip)
-            }),
-            ("gemma", g_slot, "Gemma 4 resized frame", {
+            (
+                "qwen",
+                q_slot,
+                "cannot reserve qwen3-vl resized video frame (640x512)",
+                {
+                    let _r = common::counting_alloc::refuse(q_slot);
+                    qwen.preprocess_video_rgb(&big_two, &clip)
+                },
+            ),
+            ("gemma", g_slot, "Gemma 4 resized frame (432x336)", {
                 let _r = common::counting_alloc::refuse(g_slot);
                 gemma.preprocess_video_rgb(&big_two, &clip)
             }),
-            ("muse", m_slot, "Muse Spark resized frame", {
+            ("muse", m_slot, "cannot reserve Muse Spark resized frame", {
                 let _r = common::counting_alloc::refuse(m_slot);
                 muse.preprocess_video_rgb(&big_two, &clip)
             }),
@@ -4664,39 +4699,42 @@ fn clip_resize_scratch_reuses_frame_and_band_buffers_across_video_families() {
             }
         }
 
-        // Verify ClipResizeScratch retains 0 B in buffer_pool (while outputs are still live) or on heap.
-        trim_empty();
+        // Verify ClipResizeScratch retains 0 B in buffer_pool (while outputs are live) or on heap.
+        let _ = trim_pool();
         let [held_before, _] = HELD_BYTES.get();
-        let out_q = qwen
-            .preprocess_video_rgb(&big_two, &clip)
-            .expect("qwen ret");
-        let leaked_q = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
-        assert_eq!(leaked_q, 0, "qwen scratch left {leaked_q} B in buffer_pool");
-        drop(out_q);
-        trim_empty();
-        let out_g = gemma
-            .preprocess_video_rgb(&big_two, &clip)
-            .expect("gemma ret");
-        let leaked_g = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
-        assert_eq!(
-            leaked_g, 0,
-            "gemma scratch left {leaked_g} B in buffer_pool"
-        );
-        drop(out_g);
-        trim_empty();
-        let out_m = muse
-            .preprocess_video_rgb(&big_two, &clip)
-            .expect("muse ret");
-        let leaked_m = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
-        assert_eq!(leaked_m, 0, "muse scratch left {leaked_m} B in buffer_pool");
-        drop(out_m);
-        trim_empty();
+        let procs: [(&str, &dyn VisionPreProcessor); 3] =
+            [("qwen", &qwen), ("gemma", &gemma), ("muse", &muse)];
+        for (name, proc) in procs {
+            let out = proc
+                .preprocess_video_rgb(&big_two, &clip)
+                .unwrap_or_else(|e| panic!("{name} retain: {e}"));
+            let leaked = trim_pool();
+            assert_eq!(leaked, 0, "{name} scratch left {leaked} B in buffer_pool");
+            drop(out);
+            let _ = trim_pool();
+        }
         let [held_after, _] = HELD_BYTES.get();
         assert_eq!(
             held_after,
             held_before,
             "clips retained {} B after drop and trim",
             held_after.saturating_sub(held_before)
+        );
+        let output = std::process::Command::new(std::env::current_exe().expect("test exe"))
+            .args([
+                "--exact",
+                "clip_resize_scratch_reuses_frame_and_band_buffers_across_video_families",
+                "--nocapture",
+            ])
+            .env(POOL2_CHILD, "1")
+            .output()
+            .expect("run pool2 retention child");
+        assert!(
+            output.status.success(),
+            "pool2 retention child failed ({}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
         );
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -4714,10 +4752,7 @@ fn qwen_mixed_resolution_video_drops_unused_scratch_slots_before_fallback() {
         Ok(()),
         "the pins count the calling thread alone: this test must own the process's mode"
     );
-    let trim_empty = || {
-        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
-    };
-    trim_empty();
+    let _ = trim_pool();
 
     // Two distinct source sizes (1025x1024 and 1026x1024) that both target 1024x1024 (3 MiB/slot).
     let (wa, wb, h) = (1025_u32, 1026_u32, 1024_u32);
@@ -4753,13 +4788,19 @@ fn qwen_mixed_resolution_video_drops_unused_scratch_slots_before_fallback() {
         (
             "aabb",
             vec![fa, fa, fb, fb],
-            vec![dyn_a.clone(), dyn_a, dyn_b.clone(), dyn_b],
+            vec![dyn_a.clone(), dyn_a.clone(), dyn_b.clone(), dyn_b.clone()],
+            16 * 1024 * 1024,
+        ),
+        (
+            "aaab",
+            vec![fa, fa, fa, fb],
+            vec![dyn_a.clone(), dyn_a.clone(), dyn_a, dyn_b],
             16 * 1024 * 1024,
         ),
     ] {
-        // Warm kernels and pool classes so peak measures only live clip + resized frame storage.
+        // Warm KEPT_KERNELS and drain buffer_pool so peak_delta measures output + resized frame storage.
         drop(qwen.preprocess_video_rgb(&rgb_frames, &clip).expect("warm"));
-        trim_empty();
+        let _ = trim_pool();
         let [base, _] = HELD_BYTES.get();
         HELD_BYTES.set([base, base]);
         let got = qwen.preprocess_video_rgb(&rgb_frames, &clip).expect(name);
@@ -4782,8 +4823,44 @@ fn qwen_mixed_resolution_video_drops_unused_scratch_slots_before_fallback() {
             peak_delta <= cap_bytes,
             "{name} peak_delta={peak_delta} B exceeded 2-slot bound {cap_bytes} B (slot={slot_bytes})"
         );
-        trim_empty();
+        let _ = trim_pool();
     }
+
+    // One-group [A, B] resizing both axes (1025x1025, 1026x1025 -> 1024x1024): dropping `mid`
+    // before fallback keeps peak at main's 1-band level (~15.2 MiB) instead of 2 bands (~16.2 MiB).
+    let h2 = 1025_u32;
+    let raw_a2: Vec<u8> = (0..wa as usize * h2 as usize * 3)
+        .map(|i| ((i * 19 + 5) % 251) as u8)
+        .collect();
+    let raw_b2: Vec<u8> = (0..wb as usize * h2 as usize * 3)
+        .map(|i| ((i * 37 + 13) % 251) as u8)
+        .collect();
+    let ab2 = [
+        RgbFrameRef {
+            width: wa,
+            height: h2,
+            data: &raw_a2,
+        },
+        RgbFrameRef {
+            width: wb,
+            height: h2,
+            data: &raw_b2,
+        },
+    ];
+    drop(qwen.preprocess_video_rgb(&ab2, &clip).expect("warm ab2"));
+    let _ = trim_pool();
+    let [base2, _] = HELD_BYTES.get();
+    HELD_BYTES.set([base2, base2]);
+    let got2 = qwen.preprocess_video_rgb(&ab2, &clip).expect("ab2");
+    let [_, peak2] = HELD_BYTES.get();
+    let peak_ab2 = peak2.saturating_sub(base2);
+    drop(got2);
+    let _ = trim_pool();
+    let cap_ab2 = 8 * 1024 * 1024 + 2 * slot_bytes + 1_600_000;
+    assert!(
+        peak_ab2 <= cap_ab2,
+        "ab_both_axes peak_delta={peak_ab2} B exceeded single-mid bound {cap_ab2} B"
+    );
 }
 
 #[test]
