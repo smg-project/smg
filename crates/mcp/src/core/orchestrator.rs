@@ -56,6 +56,24 @@ const MAX_LISTING_BYTES: usize = {
     DEFAULT_MAX_LINE_LENGTH
 };
 
+fn listing_error_message(error: &ServiceError) -> String {
+    if let ServiceError::TransportSend(transport) = error {
+        if let Some(StreamableHttpError::Client(client_err)) = transport
+            .error
+            .downcast_ref::<StreamableHttpError<reqwest::Error>>()
+        {
+            if let Some(status) = client_err.status() {
+                return format!("Transport send error: HTTP status {status}");
+            }
+            if let Some(source) = std::error::Error::source(client_err) {
+                return format!("Transport send error: {source}");
+            }
+            return "Transport send error: HTTP client error".to_string();
+        }
+    }
+    error.to_string()
+}
+
 /// Fails past [`MAX_LISTING_PAGES`] pages or, once a second page is named, past
 /// [`MAX_LISTING_BYTES`] bytes including the first page; a one-page listing is taken as sent.
 async fn walk_pages<T, P, F>(mut page: P) -> Result<Vec<T>, String>
@@ -69,7 +87,9 @@ where
     let mut cursor = None;
     for _ in 0..MAX_LISTING_PAGES {
         let later_page = cursor.is_some();
-        let (listed, next) = page(cursor).await.map_err(|error| error.to_string())?;
+        let (listed, next) = page(cursor)
+            .await
+            .map_err(|error| listing_error_message(&error))?;
         if later_page || next.is_some() {
             bytes = listed
                 .iter()
@@ -1935,7 +1955,7 @@ impl McpOrchestrator {
             self.reconnect_attempt_bound,
             client.as_ref(),
             &server_key,
-            printable_label(&config.name),
+            &config.name,
             ToolCategory::Dynamic,
         )
         .await
@@ -1969,7 +1989,8 @@ impl McpOrchestrator {
             debug!(
                 "Dynamic server '{}' (tenant: {:?}) left the pool during its listing - its \
                  tools stay out of the inventory",
-                pool_key.url, pool_key.tenant_id
+                printable_label(&config.name),
+                pool_key.tenant_id
             );
         }
 
@@ -2185,7 +2206,7 @@ impl<'a> McpRequestContext<'a> {
             self.orchestrator.reconnect_attempt_bound,
             &client,
             &config.name,
-            printable_label(&config.name),
+            &config.name,
             ToolCategory::Dynamic,
         )
         .await

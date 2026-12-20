@@ -2714,6 +2714,7 @@ enum ListToolsOutcome {
     Error(&'static str),
     Stall,
     StallOnce,
+    DropConnection,
 }
 
 struct DynamicListServer {
@@ -2858,6 +2859,7 @@ impl DynamicListServer {
                         }),
                     )
                 }
+                ListToolsOutcome::DropConnection => return,
             },
             _ => (
                 "",
@@ -3144,46 +3146,146 @@ async fn connect_dynamic_server_times_out_when_tool_listing_stalls() {
     assert_eq!(listed[0].category, ToolCategory::Dynamic);
 }
 
+#[derive(Clone, Default)]
+struct ListingLogs(Arc<parking_lot::Mutex<Vec<(tracing::Level, String)>>>);
+
+impl tracing::Subscriber for ListingLogs {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Message<'a>(&'a mut String);
+
+        impl tracing::field::Visit for Message<'_> {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    *self.0 = format!("{value:?}");
+                }
+            }
+        }
+
+        let level = *event.metadata().level();
+        if matches!(level, tracing::Level::INFO | tracing::Level::WARN)
+            && event.metadata().target().starts_with("smg_mcp")
+        {
+            let mut message = String::new();
+            event.record(&mut Message(&mut message));
+            self.0.lock().push((level, message));
+        }
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
 #[tokio::test]
-async fn connect_dynamic_server_timeout_warning_uses_sanitized_label_not_url() {
-    let server = DynamicListServer::start(ListToolsOutcome::Stall);
-    let mut orchestrator = McpOrchestrator::new_test();
-    orchestrator.reconnect_attempt_bound = Duration::from_millis(100);
-    let secret_url = format!("http://user:s3cr3t@{}/mcp?api_key=tok123", server.addr);
+async fn connect_dynamic_server_listing_logs_use_sanitized_label_across_outcomes() {
+    let logs = ListingLogs::default();
+    let _default = tracing::subscriber::set_default(logs.clone());
 
-    let warnings = Warnings::default();
-    let _default = tracing::subscriber::set_default(warnings.clone());
+    let cases = [
+        (ListToolsOutcome::Stall, tracing::Level::WARN),
+        (ListToolsOutcome::Empty, tracing::Level::INFO),
+        (
+            ListToolsOutcome::Error("catalog unavailable"),
+            tracing::Level::WARN,
+        ),
+        (ListToolsOutcome::DropConnection, tracing::Level::WARN),
+    ];
 
-    for (name, expected_label) in [
-        ("dyn-secret", "dyn-secret"),
-        (secret_url.as_str(), "unnamed"),
-    ] {
-        warnings.0.lock().clear();
-        let connected = timeout(
-            Duration::from_secs(5),
-            orchestrator.connect_dynamic_server(streamable(name, &secret_url)),
-        )
-        .await
-        .expect("stalled tools/list must time out at listing bound")
-        .expect("stalled listing returns ConnectedServer with list_error");
-        assert_eq!(connected.server_key, secret_url);
-        assert_eq!(
-            connected.list_error.as_deref(),
-            Some("the tool listing did not end in time")
-        );
-        let logged = warnings.0.lock().clone();
-        assert_eq!(
-            logged,
-            [format!(
-                "Listing tools from '{expected_label}' did not end in time"
-            )]
-        );
-        assert!(
-            logged
-                .iter()
-                .all(|msg| !msg.contains("s3cr3t") && !msg.contains("tok123")),
-            "warning leaked URL secrets: {logged:?}"
-        );
+    for (outcome, expected_level) in cases {
+        let server = DynamicListServer::start(outcome);
+        let secret_url = format!("http://user:s3cr3t@{}/mcp?api_key=tok123", server.addr);
+
+        for (name, expected_label) in [
+            ("dyn-secret", "dyn-secret"),
+            (secret_url.as_str(), "unnamed"),
+        ] {
+            let mut orchestrator = McpOrchestrator::new_test();
+            orchestrator.reconnect_attempt_bound = match outcome {
+                ListToolsOutcome::Stall => Duration::from_millis(100),
+                _ => Duration::from_secs(5),
+            };
+            logs.0.lock().clear();
+
+            let connected = timeout(
+                Duration::from_secs(5),
+                orchestrator.connect_dynamic_server(streamable(name, &secret_url)),
+            )
+            .await
+            .expect("dynamic tools/list must complete within timeout")
+            .expect("connect_dynamic_server returns ConnectedServer");
+            assert_eq!(connected.server_key, secret_url);
+
+            let logged = logs.0.lock().clone();
+            assert_eq!(logged.len(), 1, "unexpected logs: {logged:?}");
+            assert_eq!(logged[0].0, expected_level);
+            match outcome {
+                ListToolsOutcome::Stall => {
+                    assert_eq!(
+                        connected.list_error.as_deref(),
+                        Some("the tool listing did not end in time")
+                    );
+                    assert_eq!(
+                        logged[0].1,
+                        format!("Listing tools from '{expected_label}' did not end in time")
+                    );
+                }
+                ListToolsOutcome::Empty => {
+                    assert_eq!(connected.list_error, None);
+                    assert_eq!(
+                        logged[0].1,
+                        format!("Discovered 0 tools from '{expected_label}'")
+                    );
+                }
+                ListToolsOutcome::Error(message) => {
+                    let list_err = connected.list_error.as_deref().unwrap_or_default();
+                    assert!(list_err.contains(message), "unexpected error: {list_err}");
+                    assert!(
+                        logged[0].1.starts_with(&format!(
+                            "Failed to list tools from '{expected_label}': "
+                        )),
+                        "unexpected warning: {}",
+                        logged[0].1
+                    );
+                }
+                ListToolsOutcome::DropConnection => {
+                    let list_err = connected.list_error.as_deref().unwrap_or_default();
+                    assert!(!list_err.is_empty(), "dropped connection must fail listing");
+                    assert!(
+                        !list_err.contains("s3cr3t")
+                            && !list_err.contains("tok123")
+                            && !list_err.contains("api_key"),
+                        "list_error leaked URL secrets: {list_err}"
+                    );
+                    assert!(
+                        logged[0].1.starts_with(&format!(
+                            "Failed to list tools from '{expected_label}': "
+                        )),
+                        "unexpected warning: {}",
+                        logged[0].1
+                    );
+                }
+                ListToolsOutcome::StallOnce => panic!("unexpected outcome"),
+            }
+            assert!(
+                !logged[0].1.contains("s3cr3t")
+                    && !logged[0].1.contains("tok123")
+                    && !logged[0].1.contains("api_key"),
+                "log leaked URL secrets: {}",
+                logged[0].1
+            );
+        }
     }
 }
 
