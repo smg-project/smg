@@ -451,6 +451,8 @@ async fn dropped_at_the_next_enroll(
     (calls[dropped - 1].clone(), opens.cloned().collect())
 }
 
+// One thread, and a second listener holding the map at the lock: the flag,
+// not the map's end, must stop the first.
 #[tokio::test]
 async fn dropping_collector_during_a_retrys_enroll_stops_the_task_without_opening() {
     let (host, collector) = one_place_a_model();

@@ -59,8 +59,9 @@ pub trait KvEventHost: Send + Sync + 'static {
 
     /// Opens the worker's place in the sink ahead of its first round and behind
     /// each later [`Self::enroll`] (reopen or retry), unless stopped or dropped.
-    /// Through [`Self::open_stream`], `None` ends the task while the slot stays
-    /// taken until removal or re-registration.
+    /// Through the default [`Self::open_stream`], `None` ends the task: the
+    /// host has said why and counted it, and the slot stays taken until
+    /// removal or re-registration.
     fn open(
         &self,
         ticket: Self::Ticket,
