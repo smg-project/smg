@@ -1572,9 +1572,63 @@ async fn non_held_open_send_correlates_ambiguous_invalid_multimodal_request_with
 
 #[tokio::test]
 async fn non_held_open_send_refuses_empty_body_rid_and_ambiguous_ids_at_runtime() {
-    use crate::bed::tests::{gateway_of, writing};
+    use crate::{
+        bed::tests::{gateway_of, on_port, writing},
+        cell::Worker,
+    };
 
     let client = http::client().unwrap();
+
+    let body_413 = r#"{"error":{"code":"request_body_too_large"}}"#;
+    let reply_413 = format!(
+        "HTTP/1.1 413 Payload Too Large\r\ncontent-type: application/json\r\n\
+         x-smg-error-code: request_body_too_large\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n{body_413}",
+        body_413.len()
+    );
+    let mut http_rid_bed = bed();
+    let http_413 = reply_413.clone();
+    *gateway_of(&mut http_rid_bed) = writing(move |_| http_413.clone());
+    with_admin(
+        &mut http_rid_bed,
+        "idle",
+        &idle_admin("http:7001", 0),
+        "http:7001",
+    );
+    with_admin(
+        &mut http_rid_bed,
+        "busy",
+        &idle_admin("http:7002", 0),
+        "http:7002",
+    );
+    let mut open = JoinSet::new();
+    let open_ended = OpenEnded::default();
+    let mut own = BTreeMap::new();
+    let mut held = None;
+    let mut seen = Seen::default();
+    let http_empty_rid: SendStep = serde_yaml::from_str(
+        "{ as: http_empty_rid, count: 1, open: true, body: { model: mock-model, rid: \"\" }, \
+         ends: [{ status: 413 }] }",
+    )
+    .unwrap();
+    let mut state = State {
+        started: Instant::now(),
+        open: &mut open,
+        open_ended: &open_ended,
+        own: &mut own,
+        held: &mut held,
+        seen: &mut seen,
+        id_headers: &[],
+    };
+    timeout(
+        Duration::from_secs(2),
+        run(&http_empty_rid, &mut http_rid_bed, &client, &mut state),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(seen.open_admitted.get("http_empty_rid"), Some(&0));
+    open.abort_all();
 
     let body_400 = r#"{"error":{"code":"invalid_multimodal_request"}}"#;
     let reply_400 = format!(
@@ -1583,16 +1637,18 @@ async fn non_held_open_send_refuses_empty_body_rid_and_ambiguous_ids_at_runtime(
          connection: close\r\n\r\n{body_400}",
         body_400.len()
     );
-    let mut rid_bed = bed();
-    *gateway_of(&mut rid_bed) = writing(move |_| reply_400.clone());
+    let mut grpc_rid_bed = bed();
+    let grpc_worker: Worker = serde_yaml::from_str("{ name: idle, wire: grpc }").unwrap();
+    on_port(&mut grpc_rid_bed, "idle", 7001, &grpc_worker);
+    *gateway_of(&mut grpc_rid_bed) = writing(move |_| reply_400.clone());
     with_admin(
-        &mut rid_bed,
+        &mut grpc_rid_bed,
         "idle",
         &idle_admin("http:7001", 0),
         "http:7001",
     );
     with_admin(
-        &mut rid_bed,
+        &mut grpc_rid_bed,
         "busy",
         &idle_admin("http:7002", 0),
         "http:7002",
@@ -1618,7 +1674,7 @@ async fn non_held_open_send_refuses_empty_body_rid_and_ambiguous_ids_at_runtime(
     };
     let err = timeout(
         Duration::from_secs(2),
-        run(&empty_rid, &mut rid_bed, &client, &mut state),
+        run(&empty_rid, &mut grpc_rid_bed, &client, &mut state),
     )
     .await
     .unwrap()
@@ -1626,58 +1682,68 @@ async fn non_held_open_send_refuses_empty_body_rid_and_ambiguous_ids_at_runtime(
     assert!(format!("{err:#}").contains("empty `body.rid`"), "{err:#}");
     open.abort_all();
 
-    let body_413 = r#"{"error":{"code":"request_body_too_large"}}"#;
-    let reply_413 = format!(
+    let echoed_413 = format!(
         "HTTP/1.1 413 Payload Too Large\r\ncontent-type: application/json\r\n\
-         x-smg-error-code: request_body_too_large\r\ncontent-length: {}\r\n\
-         connection: close\r\n\r\n{body_413}",
+         x-smg-error-code: request_body_too_large\r\nx-request-id: shared-echo\r\n\
+         content-length: {}\r\nconnection: close\r\n\r\n{body_413}",
         body_413.len()
     );
-    let mut amb_bed = bed();
-    *gateway_of(&mut amb_bed) = writing(move |_| reply_413.clone());
-    with_admin(
-        &mut amb_bed,
-        "idle",
-        &idle_admin("http:7001", 0),
-        "http:7001",
-    );
-    with_admin(
-        &mut amb_bed,
-        "busy",
-        &idle_admin("http:7002", 0),
-        "http:7002",
-    );
-    let mut open = JoinSet::new();
-    let open_ended = OpenEnded::default();
-    let mut own = BTreeMap::new();
-    let mut held = None;
-    let mut seen = Seen::default();
-    let shared_step: SendStep = serde_yaml::from_str(
-        "{ as: shared_413, count: 2, open: true, headers: { x-request-id: same }, \
-         ends: [{ status: 413 }] }",
-    )
-    .unwrap();
-    let mut state = State {
-        started: Instant::now(),
-        open: &mut open,
-        open_ended: &open_ended,
-        own: &mut own,
-        held: &mut held,
-        seen: &mut seen,
-        id_headers: &[],
-    };
-    let err = timeout(
-        Duration::from_secs(2),
-        run(&shared_step, &mut amb_bed, &client, &mut state),
-    )
-    .await
-    .unwrap()
-    .unwrap_err();
-    assert!(
-        format!("{err:#}").contains("cannot match ended open request"),
-        "{err:#}"
-    );
-    open.abort_all();
+    for (send_yaml, reply, want_id) in [
+        (
+            "{ as: shared_413, count: 2, open: true, headers: { x-request-id: same }, \
+             ends: [{ status: 413 }] }",
+            reply_413,
+            "same",
+        ),
+        (
+            "{ as: echoed_413, count: 2, open: true, ends: [{ status: 413 }] }",
+            echoed_413,
+            "shared-echo",
+        ),
+    ] {
+        let mut amb_bed = bed();
+        *gateway_of(&mut amb_bed) = writing(move |_| reply.clone());
+        with_admin(
+            &mut amb_bed,
+            "idle",
+            &idle_admin("http:7001", 0),
+            "http:7001",
+        );
+        with_admin(
+            &mut amb_bed,
+            "busy",
+            &idle_admin("http:7002", 0),
+            "http:7002",
+        );
+        let mut open = JoinSet::new();
+        let open_ended = OpenEnded::default();
+        let mut own = BTreeMap::new();
+        let mut held = None;
+        let mut seen = Seen::default();
+        let step: SendStep = serde_yaml::from_str(send_yaml).unwrap();
+        let mut state = State {
+            started: Instant::now(),
+            open: &mut open,
+            open_ended: &open_ended,
+            own: &mut own,
+            held: &mut held,
+            seen: &mut seen,
+            id_headers: &[],
+        };
+        let err = timeout(
+            Duration::from_secs(2),
+            run(&step, &mut amb_bed, &client, &mut state),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("cannot match ended open request") && msg.contains(want_id),
+            "{send_yaml}: {msg}"
+        );
+        open.abort_all();
+    }
 }
 
 #[test]
@@ -1701,7 +1767,7 @@ fn needed_after_ended_handles_pair_sides_stale_index_and_timeout_targets() {
     let id0 = receipts.issue("pair", 0, None, true, None, None);
     let _id1 = receipts.issue("pair", 1, None, true, None, None);
     assert!(
-        receipts.correlation_of("pair", 0).is_err(),
+        receipts.correlation_of("pair", 0, false).is_err(),
         "stale index before ingest must fail closed"
     );
     receipts.ingest([Receipt {

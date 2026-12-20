@@ -49,6 +49,10 @@ impl Worker {
         self.place.spec.role()
     }
 
+    pub(crate) fn speaks_grpc(&self) -> bool {
+        self.place.spec.speaks_grpc()
+    }
+
     pub(crate) fn prior_before_registration(&self) -> u64 {
         self.prior_received_at_replace
     }

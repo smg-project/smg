@@ -122,11 +122,13 @@ pub(super) async fn run<'a>(
                 until_counted(bed, client, state.open, target, before, sent, &mut corr).await?;
             if to_gateway {
                 let r = &state.seen.receipts;
+                let has_grpc = bed.workers.iter().any(|worker| worker.speaks_grpc());
                 let pre = snap
                     .iter()
                     .filter(|(n, e)| {
                         e.pre_admission
-                            && r.correlation_of(&send.name, *n).is_ok_and(<[_]>::is_empty)
+                            && r.correlation_of(&send.name, *n, has_grpc)
+                                .is_ok_and(<[_]>::is_empty)
                     })
                     .count() as u64;
                 state
@@ -246,13 +248,16 @@ fn needed_after_ended(
     receipts: &Receipts,
 ) -> Result<(u64, u64)> {
     let (mut p_skip, mut s_skip) = (0_u64, 0_u64);
+    let has_grpc = bed.workers.iter().any(|worker| worker.speaks_grpc());
     for (n, _) in ended {
-        let got = receipts.correlation_of(send_name, *n).map_err(|why| {
-            anyhow!(
-                "`{send_name}`: cannot match ended open request {} to worker receipts: {why}",
-                n + 1
-            )
-        })?;
+        let got = receipts
+            .correlation_of(send_name, *n, has_grpc)
+            .map_err(|why| {
+                anyhow!(
+                    "`{send_name}`: cannot match ended open request {} to worker receipts: {why}",
+                    n + 1
+                )
+            })?;
         let on = |role| {
             got.iter().any(|r| {
                 bed.workers
