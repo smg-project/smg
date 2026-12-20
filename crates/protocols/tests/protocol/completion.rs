@@ -1,11 +1,6 @@
-//! The legacy completion types against the public API's shape.
-
 use openai_protocol::completion::{CompletionResponse, CompletionStreamResponse};
 use serde_json::{json, Value};
 
-/// A choice without log probabilities writes `"logprobs": null`, as the
-/// public API sends it and a chat choice writes it, in a body and in a
-/// chunk; a choice with them writes them as before.
 #[test]
 fn a_completion_choice_writes_logprobs_as_null_when_none_were_asked_for() {
     let body: CompletionResponse = serde_json::from_value(json!({

@@ -1,22 +1,15 @@
-//! EPD RDMA pixel transport: the gateway stages each image's serialized pixel
-//! buffer into a pre-registered host-DRAM arena and hands the worker a small wire
-//! descriptor; the worker PULLs the pixels with a one-sided RDMA READ instead of
-//! receiving them inline in the Encode gRPC frame. On the inline path, serializing
-//! the large pixel buffer burns gateway CPU and starves the encode worker's GPU --
-//! the EPD bottleneck this transport removes.
+//! EPD RDMA pixel transport (see the crate docs). On the inline path, serializing the large
+//! pixel buffer burns gateway CPU and starves the encode worker's GPU; this transport removes
+//! that bottleneck.
 //!
-//! One host-DRAM arena is registered with NIXL ONCE at [`RdmaExporter::new`] and
-//! sub-divided into fixed slots. Per image the hot path only LEASES a free slot,
-//! frames the pixels as `[gen u64][pixels][gen u64]`, and ships
-//! `[magic 8B][slot_addr u64 LE][gen u64 LE][slot_key i64 LE][port u16 LE][ip utf8]`
-//! -- NO per-image register_memory and NO growing agent metadata. The worker fetches
-//! the gateway's (fixed) metadata ONCE, then READs slot offsets into its own
-//! pre-registered landing pool. The transfer notif is tagged with the slot key; the
-//! reaper consumes it to return the slot to the free list (a TTL sweep is the
-//! lost-notif net).
+//! One host-DRAM arena is registered with NIXL once at [`RdmaExporter::new`] and divided into
+//! fixed slots. Per image the hot path only leases a free slot, frames the pixels as
+//! `[gen u64][pixels][gen u64]` and ships the descriptor documented on [`RdmaExporter::export`].
+//! There is no per-image register_memory and no growing agent metadata.
 //!
-//! This crate owns only the NIXL mechanics: it reads no environment and no globals.
-//! The gateway builds a [`RdmaConfig`] (all policy) and constructs one exporter.
+//! The worker fetches the gateway's fixed metadata once, then READs slot offsets into its own
+//! pre-registered landing pool. The transfer notif is tagged with the slot key; the reaper
+//! consumes it to free the slot (a TTL sweep is the lost-notif net).
 
 use std::{
     sync::Arc,
@@ -40,9 +33,8 @@ const REAPER_TICK: Duration = Duration::from_millis(20);
 pub enum RdmaError {
     /// NIXL agent init or arena registration failed.
     Nixl(NixlError),
-    /// The background reaper thread could not be spawned. Without it, leased slots
-    /// are never reclaimed, so the pool would exhaust; the gateway must fall back to
-    /// inline rather than run with a dead reaper.
+    /// The reaper thread could not be spawned. Without it leased slots are never reclaimed and
+    /// the pool exhausts, so the gateway must fall back to inline.
     Reaper(std::io::Error),
 }
 
@@ -63,8 +55,8 @@ impl From<NixlError> for RdmaError {
     }
 }
 
-/// NIXL descriptor over the pre-registered arena (host DRAM). Registered once; the
-/// backing allocation is leaked (process-lifetime) so `base` is stable forever.
+/// NIXL descriptor over the pre-registered arena (host DRAM). Registered once; the backing
+/// allocation is leaked for the process lifetime, so `base` is stable.
 #[derive(Debug)]
 struct ArenaRegion {
     base: usize,
@@ -93,44 +85,39 @@ impl NixlDescriptor for ArenaRegion {
     }
 }
 
-/// Pre-registered host-DRAM arena: the pure [`SlotPool`] plus the single persistent
-/// NIXL registration that keeps the backing memory pinned for the worker's READ.
+/// The [`SlotPool`] plus the NIXL registration that keeps its memory pinned for the worker's READ.
 struct SlotArena {
     pool: SlotPool,
-    /// The single persistent registration; kept alive for the arena's life.
+    /// Held so the registration lives as long as the arena.
     _handle: RegistrationHandle,
 }
 
-/// Persistent gateway NIXL agent (one per exporter). The agent is touched only at
-/// init (register the arena) and by the reaper (drain notifs); the hot path is
-/// agent-free, so it stays behind a coarse Mutex without contending the fast path.
+/// Gateway NIXL agent (one per exporter). Only init (register the arena) and the reaper (drain
+/// notifs) touch it; the hot path is agent-free, so a coarse Mutex does not contend with it.
 struct GatewayRdma {
     agent: Agent,
-    // The UCX backend. We must pass it explicitly to register_memory (OptArgs) so the
-    // arena gets a UCX/rc rkey: register_memory(None) leaves the registration not bound
-    // to UCX, which is fine for TCP (copy) but makes a one-sided rc READ hang (no rkey).
+    // Passed explicitly to register_memory (OptArgs) so the arena gets a UCX/rc rkey:
+    // register_memory(None) is fine for TCP (copy) but makes a one-sided rc READ hang.
     backend: Backend,
 }
 
-/// Shared state the hot path and the reaper both touch. Held behind an `Arc` so the
-/// detached reaper keeps it alive for the process (matching the original leaked
-/// static state); the gateway holds the exporter in a process-lifetime singleton.
+/// State shared by the hot path and the detached reaper, which keeps it alive via the `Arc`.
 struct ExporterInner {
     cfg: RdmaConfig,
     agent: Mutex<GatewayRdma>,
     arena: SlotArena,
 }
 
-/// Stages preprocessed pixel buffers into a pre-registered NIXL arena for one-sided
-/// RDMA READ by the worker. Construct once (per process) via [`RdmaExporter::new`].
+/// Stages pixel buffers in a pre-registered NIXL arena for the worker's one-sided RDMA READ.
+/// Construct once per process via [`RdmaExporter::new`].
 pub struct RdmaExporter {
     inner: Arc<ExporterInner>,
 }
 
 impl RdmaExporter {
-    /// Build the persistent NIXL agent (UCX backend), register the slot arena, and
-    /// spawn the reaper. Returns `Err` if NIXL init or the arena registration fails
-    /// (the gateway then leaves callers on the inline path).
+    /// Build the NIXL agent (UCX backend), register the slot arena, and spawn the reaper.
+    /// Returns `Err` if NIXL init, arena registration or the reaper spawn fails (the gateway
+    /// then leaves callers on the inline path).
     pub fn new(cfg: RdmaConfig) -> Result<Self, RdmaError> {
         let gw = init_agent(&cfg)?;
         let agent = Mutex::new(gw);
@@ -146,14 +133,13 @@ impl RdmaExporter {
         Ok(RdmaExporter { inner })
     }
 
-    /// Stage `bytes` (the serialized pixel buffer for one image) into a pre-registered
-    /// arena slot keyed by `slot_key`, and return the wire descriptor for the puller:
+    /// Stage `bytes` (one image's serialized pixel buffer) in an arena slot keyed by `slot_key`
+    /// and return the wire descriptor:
     /// `[magic 8B][slot_addr u64 LE][gen u64 LE][slot_key i64 LE][port u16 LE][ip utf8]`.
-    /// The worker fetches the gateway's (fixed) metadata once, connects to the listener
-    /// (ip:port), then READs `nbytes + FRAME_OVERHEAD` from `slot_addr` and re-checks
-    /// the stamps against `gen`. The slot returns to the free list on the worker's
-    /// free-notif or the TTL. On any failure (no listener IP, oversized image, or no
-    /// free slot) returns `Err(bytes)` so the caller re-attaches them inline.
+    /// The worker connects to the listener (ip:port), READs `nbytes + FRAME_OVERHEAD` from
+    /// `slot_addr` and re-checks the stamps against `gen`. The slot is freed on the worker's
+    /// free-notif or the TTL. On failure (no listener IP, oversized image, or no free slot)
+    /// returns `Err(bytes)` so the caller re-attaches them inline.
     pub fn export(&self, slot_key: i64, bytes: Vec<u8>) -> Result<Vec<u8>, Vec<u8>> {
         self.export_slice(slot_key, &bytes).ok_or(bytes)
     }
@@ -162,7 +148,7 @@ impl RdmaExporter {
     pub fn export_slice(&self, slot_key: i64, bytes: &[u8]) -> Option<Vec<u8>> {
         let inner = &self.inner;
         if inner.cfg.listen_ip.is_empty() {
-            // No listener IP -> cannot do the cross-node metadata exchange.
+            // Without a listener IP the cross-node metadata exchange cannot happen.
             return None;
         }
         // An oversized tensor or an exhausted pool leaves the payload inline.
@@ -191,10 +177,9 @@ impl RdmaExporter {
 }
 
 fn init_agent(cfg: &RdmaConfig) -> Result<GatewayRdma, NixlError> {
-    // enable_listen_thread + a fixed listen_port so the encode worker (initiator)
-    // can do the bidirectional NIXL metadata exchange against this gateway (target).
-    // Without the listener the worker's connect hits the ephemeral worker port ->
-    // "Connection refused" cross-node. enable_prog_thread (default) keeps the UCX
+    // A listen thread on a fixed port lets the encode worker (initiator) do the bidirectional
+    // metadata exchange with this gateway (target); without it the worker's connect hits an
+    // ephemeral port and is refused cross-node. enable_prog_thread (default) keeps the UCX
     // worker progressing so one-sided READs complete without our intervention.
     let agent_cfg = AgentConfig {
         enable_listen_thread: true,
@@ -209,16 +194,15 @@ fn init_agent(cfg: &RdmaConfig) -> Result<GatewayRdma, NixlError> {
 
 fn build_arena(agent: &Mutex<GatewayRdma>, cfg: &RdmaConfig) -> Result<SlotArena, NixlError> {
     let total = cfg.pool_slots.saturating_mul(cfg.slot_bytes);
-    // Leak the arena for the process lifetime: `base` must stay registered + stable,
-    // and the gateway agent never shuts down. Holding it as raw memory (not a typed
-    // Box) is what makes the per-slot memcpy through `base` sound.
+    // Leaked for the process lifetime: `base` must stay registered and stable, and the agent never
+    // shuts down. Holding it as raw memory (not a typed Box) is what makes the per-slot copy
+    // through `base` sound.
     let boxed = vec![0u8; total].into_boxed_slice();
     let base = Box::into_raw(boxed) as *mut u8 as usize;
     let region = ArenaRegion { base, size: total };
     let register = || -> Result<RegistrationHandle, NixlError> {
         let guard = agent.lock();
-        // Bind the registration to the UCX backend so it gets an rc rkey (needed for
-        // the worker's one-sided RDMA READ; without it the READ hangs over rc).
+        // Bind to the UCX backend for an rc rkey; without it the worker's READ hangs over rc.
         let mut opt = OptArgs::new()?;
         opt.add_backend(&guard.backend)?;
         guard.agent.register_memory(&region, Some(&opt))
@@ -229,9 +213,8 @@ fn build_arena(agent: &Mutex<GatewayRdma>, cfg: &RdmaConfig) -> Result<SlotArena
             _handle: handle,
         }),
         Err(e) => {
-            // Registration failed: reclaim the arena we just leaked rather than
-            // burning up to `pool_slots * slot_bytes` (2 GiB by default) for the
-            // process lifetime while the gateway falls back to the inline path.
+            // Reclaim the arena rather than hold up to `pool_slots * slot_bytes` (2 GiB by
+            // default) for the process lifetime while the gateway runs inline.
             // SAFETY: `base`/`total` are exactly the pointer+length produced by the
             // `Box::into_raw` above and nothing else references the buffer yet
             // (registration failed, no slot leased), so reconstructing and dropping
@@ -251,11 +234,9 @@ fn build_arena(agent: &Mutex<GatewayRdma>, cfg: &RdmaConfig) -> Result<SlotArena
     }
 }
 
-/// Background reaper: drain free-notifs (tag = slot key) to return the leased slot to
-/// the free list, plus a TTL sweep so a lost notif can never leak a slot. Holds an
-/// `Arc<ExporterInner>` so it runs for the process lifetime. Returns the spawn error
-/// so [`RdmaExporter::new`] can fail (and the gateway stay inline) rather than run
-/// with a dead reaper that would leak every leased slot until the pool exhausts.
+/// Background reaper: drains free-notifs (tag = slot key) to free the leased slot, plus a TTL
+/// sweep so a lost notif cannot leak a slot. Runs for the process lifetime. Returns the spawn
+/// error so [`RdmaExporter::new`] fails rather than run with a dead reaper.
 fn spawn_reaper(inner: Arc<ExporterInner>) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("epd-rdma-reaper".into())
@@ -276,9 +257,8 @@ fn spawn_reaper(inner: Arc<ExporterInner>) -> std::io::Result<()> {
                     }
                 }
             }
-            // TTL sweep: reclaim slots whose READ-notif never arrived. `slot_ttl` is
-            // derived (by the gateway) to exceed the worker's max hold, so this never
-            // races a live READ.
+            // TTL sweep for slots whose READ-notif never arrived. The gateway derives `slot_ttl`
+            // to exceed the worker's max hold, so this does not race a live READ.
             let _ = inner
                 .arena
                 .pool

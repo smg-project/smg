@@ -1,13 +1,8 @@
-//! The stage registry's cases of a picker added in code: its factory, and
-//! the parameters a document writes under its name.
-
 use super::*;
 
 const NTH_PATH: &str = "profiles.default.pick.nth";
 const NTH_FIELD: &str = "profiles.default.pick.nth.place";
 
-/// Picks the survivor at `place` among those the filters left, in the
-/// list's order.
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Nth {
@@ -93,10 +88,6 @@ fn a_bare_picker_name_builds_from_an_empty_map() {
     }
 }
 
-/// A picker's factory reads its parameters in the one order a filter's
-/// does, whatever order the document wrote their keys in, at every
-/// depth: two files that are one document by their digest hand the
-/// factory the same map, whole.
 #[test]
 fn a_pickers_factory_reads_its_whole_map_in_key_order() {
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -128,8 +119,6 @@ fn a_pickers_factory_reads_its_whole_map_in_key_order() {
 
 #[test]
 fn whatever_stands_under_a_picker_that_takes_no_parameter_is_refused_by_its_name() {
-    // `worst` is registered with no parameter, and the stock's pickers
-    // named here take none.
     let catalog = catalog();
     let refused = |pick: &str| {
         pick_document(pick)
@@ -164,7 +153,6 @@ fn whatever_stands_under_a_picker_that_takes_no_parameter_is_refused_by_its_name
         refused("{ worst: { place: 2 } }").to_string(),
         r#"profiles.default.pick.worst = {"place":2} is not left out: this picker takes no parameter, write its bare name"#
     );
-    // A name no catalog holds is unknown, whatever stands under it.
     assert_eq!(
         refused("{ absent: { place: 2 } }"),
         SpecError::UnknownPicker {
@@ -196,8 +184,6 @@ fn a_pickers_factory_refuses_a_value_at_its_field() {
         format!("{NTH_FIELD} = 9 is not at most 3")
     );
     assert_eq!(error.field_path(), NTH_FIELD);
-    // What the factory's type does not read is refused at the entry in
-    // the type's own words. A bare name supplies an empty map.
     for (pick, message) in [
         ("{ nth: { place: 2, spare: 17 } }", "unknown field `spare`"),
         ("{ nth: { place: 'far' } }", "invalid type"),
@@ -209,7 +195,6 @@ fn a_pickers_factory_refuses_a_value_at_its_field() {
         assert_eq!(path, NTH_PATH);
         assert!(reason.contains(message), "{reason}");
     }
-    // What stands under the name is a map.
     for (pick, value) in [("{ nth: [17] }", "[17]"), ("{ nth: null }", "null")] {
         assert_eq!(
             refused(pick),
@@ -285,7 +270,6 @@ fn an_added_pick_entry_is_written_as_it_was_read() {
         serde_json::from_value::<PolicySpec>(again).expect("parses again"),
         read
     );
-    // The typed built-ins and a bare name beside it, each through YAML.
     for pick in [
         "{ nth: { place: 2 } }",
         "best",
@@ -302,9 +286,6 @@ fn an_added_pick_entry_is_written_as_it_was_read() {
     }
 }
 
-/// Only a document built in code holds a typed built-in's name under an
-/// added entry: the reader reads that key into its parameter struct.
-/// The refusal says what the entry is, as a scorer's does.
 #[test]
 fn a_typed_built_ins_name_under_an_added_entry_is_refused_by_what_it_is() {
     for (name, written) in [

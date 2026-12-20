@@ -1,35 +1,21 @@
-//! The ways a Responses turn of the `gpt_oss` table ends on a call to a server tool in the
-//! plain and streamed forms; the outcomes are alike.
-//! A turn that ended on its call runs it: the loop asks the model again and
-//! answers. A turn the token limit cut inside a call's arguments or inside a
-//! tool's name read no call: nothing runs, and the response keeps the
-//! truncation.
-
 use serde_json::{json, Value};
 
 use super::gpt_oss_loop_harness::{serve, serve_with_input, token_ids, End, Served, Turn, ANSWER};
 
-/// A call to the mock tool server's search tool up to its arguments, the
-/// arguments whole and cut, and the call's closing token.
 const CALL: &str =
     "<|channel|>commentary to=functions.brave_web_search <|constrain|>json<|message|>";
-/// A call to the mock tool server's other search tool, up to its arguments.
 const OTHER_CALL: &str =
     "<|channel|>commentary to=functions.brave_local_search <|constrain|>json<|message|>";
 const WHOLE: &str = r#"{"query": "usage"}"#;
 const CUT: &str = r#"{"query": "usa"#;
 const CLOSE: &str = "<|call|>";
-/// A call the token limit cut inside the tool's name.
 const CUT_NAME: &str = "<|channel|>commentary to=functions.brave_web";
-/// The start of the turn's next message.
 const NEXT: &str = "<|start|>assistant";
 
-/// One way a turn ends, and what the client is due.
 struct Exit {
     name: &'static str,
     turn: String,
     end: End,
-    /// Whether the call runs; the loop then asks the model again and answers.
     runs: bool,
     status: &'static str,
     reason: Option<&'static str>,
@@ -57,8 +43,6 @@ impl Exit {
 
 fn exits() -> Vec<Exit> {
     vec![
-        // The turn ended on the call: it runs, and the loop answers on its
-        // result.
         Exit::new(
             "a stop behind the closed call",
             &[CALL, WHOLE, CLOSE],
@@ -83,8 +67,6 @@ fn exits() -> Vec<Exit> {
             "completed",
             None,
         ),
-        // The token limit cut the first call inside its arguments: a call the
-        // generation did not finish does not run, in either form.
         Exit::new(
             "the token limit inside the first call",
             &[CALL, CUT],
@@ -93,8 +75,6 @@ fn exits() -> Vec<Exit> {
             "incomplete",
             Some("max_output_tokens"),
         ),
-        // The token limit cut the first call right behind its header: a
-        // server tool's call with no argument bytes is not read, nothing runs.
         Exit::new(
             "the token limit behind the first call's header",
             &[CALL],
@@ -103,8 +83,6 @@ fn exits() -> Vec<Exit> {
             "incomplete",
             Some("max_output_tokens"),
         ),
-        // The call closed and the token limit cut a second one: the closed
-        // call runs and the cut one is not read.
         Exit::new(
             "the token limit inside a second call",
             &[CALL, WHOLE, CLOSE, NEXT, OTHER_CALL, CUT],
@@ -129,8 +107,6 @@ fn exits() -> Vec<Exit> {
             "completed",
             None,
         ),
-        // The token limit cut the turn before it named a tool: no call was
-        // read, nothing runs, the response is cut.
         Exit::new(
             "the token limit inside the tool's name",
             &[CUT_NAME],
@@ -142,7 +118,6 @@ fn exits() -> Vec<Exit> {
     ]
 }
 
-/// The status of each call item of an output.
 fn call_statuses(output: &Value) -> Vec<&str> {
     output
         .as_array()
@@ -157,7 +132,6 @@ fn call_statuses(output: &Value) -> Vec<&str> {
         .collect()
 }
 
-/// The lines in which `served` differs from what `exit` is due.
 fn misreads(exit: &Exit, stream: bool, served: &Served) -> Vec<String> {
     let mut wrong = Vec::new();
     let mut due = |what: String, got: Value, want: Value| {
@@ -176,8 +150,6 @@ fn misreads(exit: &Exit, stream: bool, served: &Served) -> Vec<String> {
         json!(served.tool_calls),
         json!(ran),
     );
-    // A call that ran is an item of the response, completed; a turn that
-    // read no call leaves none.
     let calls = vec!["completed"; ran];
     for (name, object) in [
         ("the response", &served.response),
@@ -329,8 +301,6 @@ async fn the_loop_runs_the_server_call_a_turn_ended_on() {
         end: End::Finish("stop"),
     };
 
-    // Every successfully served exit is read before any is judged, so one run
-    // shows all response mismatches.
     let mut misread = Vec::new();
     for (exit, output_ids) in exits.iter().zip(ids) {
         let turns = [
@@ -342,8 +312,6 @@ async fn the_loop_runs_the_server_call_a_turn_ended_on() {
             answer.clone(),
         ];
         for stream in [false, true] {
-            // The plain form reads the terminal frame: an exit without one
-            // is the stream's alone.
             if !stream && matches!(exit.end, End::Eof) {
                 continue;
             }
@@ -361,9 +329,6 @@ async fn the_loop_runs_the_server_call_a_turn_ended_on() {
     );
 }
 
-/// Codex replays a patch result and asks for another edit. The model sees its
-/// function-shaped tool, while the client receives raw patch text and a call id
-/// it can echo on the next turn.
 #[tokio::test]
 async fn gpt_oss_replays_and_emits_codex_custom_patch_calls() {
     let patch = "*** Begin Patch\n*** Add File: hello.txt\n+Hello\n*** End Patch\n";
@@ -422,9 +387,6 @@ async fn gpt_oss_replays_and_emits_codex_custom_patch_calls() {
     }
 }
 
-/// A generation returned an exec command and started a patch before it ended.
-/// The turn's text ends at the stop token of the command's call: the client
-/// receives the command alone, and no patch item is announced in either form.
 #[tokio::test]
 async fn gpt_oss_omits_a_cut_patch_after_a_complete_client_call() {
     let text = concat!(
@@ -471,9 +433,6 @@ async fn gpt_oss_omits_a_cut_patch_after_a_complete_client_call() {
     }
 }
 
-/// A final turn that thinks before it answers tells its thought once, in the
-/// plain and the streamed form alike: no second copy follows the answer. A
-/// final turn with no thought tells none.
 #[tokio::test]
 async fn a_final_turn_tells_its_thought_once() {
     const THOUGHT: &str = "<|channel|>analysis<|message|>The search found it<|end|>";
@@ -493,7 +452,6 @@ async fn a_final_turn_tells_its_thought_once() {
         end: End::Finish("stop"),
     };
 
-    // Every form is read before any is judged, so one run shows all of them.
     let mut misread = Vec::new();
     for (name, turn, thoughts) in [("a thought", thinks, 1), ("no thought", answers, 0)] {
         let turns = [calls.clone(), turn];
@@ -520,7 +478,6 @@ async fn a_final_turn_tells_its_thought_once() {
     assert!(misread.is_empty(), "{}", misread.join("\n"));
 }
 
-/// The type, the status and the text of each thought and message of an output.
 fn thoughts_and_messages(object: &Value) -> Vec<(&str, &str, &str)> {
     object["output"]
         .as_array()
@@ -537,9 +494,6 @@ fn thoughts_and_messages(object: &Value) -> Vec<(&str, &str, &str)> {
         .collect()
 }
 
-/// A streamed final turn is stored as the stream told it, also where its
-/// stream ended or failed before a finish: the thought, or the text behind
-/// it, under the status its closing events carried.
 #[tokio::test]
 async fn a_final_turn_is_stored_as_the_stream_told_it() {
     const THOUGHT: &str = "<|channel|>analysis<|message|>The search found it<|end|>";
@@ -554,7 +508,6 @@ async fn a_final_turn_is_stored_as_the_stream_told_it() {
         prompt_tokens: 7,
         end: End::Finish("stop"),
     };
-    // The final turn, its end, and the item its stream closes last.
     let rows = [
         (
             "a thought, the stream ends",
@@ -582,7 +535,6 @@ async fn a_final_turn_is_stored_as_the_stream_told_it() {
         ),
     ];
 
-    // Every row is read before any is judged, so one run shows all of them.
     let mut misread = Vec::new();
     for (name, output_ids, end, last) in rows {
         let turn = Turn {

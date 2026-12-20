@@ -411,7 +411,7 @@ A controller keeps its own prefix ring, and places on it a frame that does not s
 That ring reads a key in the request's blocks, hashed by the size its model's workers state.
 There a size above the ring's depth leaves no key, and the next stage places it.
 A frame that states those places is placed on the controller's lay of its gateway's ring, which reads no block.
-The settings name the size only where each of those depths holds no more blocks of it than a request carries (`view.max_block_hashes`, 256 at every size).
+The settings name the size only where each of those depths holds no more blocks of it than a request carries (`view.max_block_hashes`, 4,096 at every size).
 Past that they write the document they wrote, and the check refuses it as it did.
 A size a policy names is never turned: beside `cache_aware` a ring under one block stands as it stood, and the size's own flag at the ring's depth (`--block-size 8`) binds both.
 
@@ -719,7 +719,7 @@ It refuses an id in `tenants`, a binding's tenant or a canary's tenant that no r
 A scorer that answers yes places a request by who holds the prompt's beginning, and a gate of its own bounds where it sends the request by the workers' load: `prefix-affinity` moves a request off that worker once it is loaded well past the others.
 Under a binding that steers, one whose `shed_when_all_vetoed` is false, a pair's prefill profile with such a scorer is decided with the overload filter lifted, so a prompt stays on the prefill that holds its beginning while that worker is over its thresholds.
 The lift rests on that answer alone, as classic's rests on its policy's answer of the same name: `LoadBalancingPolicy::balances_load_against_affinity` (`model_gateway/src/policies/mod.rs`), read where `select_pair` places a pair (`model_gateway/src/routers/common/placement.rs`).
-`prefix-affinity` and `warmup-slice` answer yes, by their spill gate.
+`prefix-affinity` answers yes by its spill gate, and `warmup-slice` by its fewest-in-flight gate.
 What a stage reads says nothing of a gate: a stage that reads the cache records and answers no keeps the filter for its profile, a scorer a program adds answers for itself, and a plugin's stage answers no.
 A filter or a picker has no such word: one that reads the cache records keeps the filter for its profile.
 

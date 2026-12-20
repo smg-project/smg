@@ -1,7 +1,3 @@
-//! What a worker's engine reports about itself, read as labels: the metadata
-//! routes of an HTTP worker, by the runtime table's row, and the model and
-//! server info of a gRPC worker.
-
 use std::{collections::HashMap, time::Duration};
 
 use reqwest::Client;
@@ -29,15 +25,8 @@ use crate::{
     worker::EngineDial,
 };
 
-/// Per-request deadline for metadata fetches.
 const METADATA_TIMEOUT: Duration = Duration::from_secs(10);
 
-// ---------------------------------------------------------------------------
-// HTTP response structs (/server_info, /model_info, /version)
-// ---------------------------------------------------------------------------
-
-/// `/server_info` response — curated subset of the full response (~800 fields).
-/// Uses `deny_unknown_fields = false` (the default) so extra fields are silently ignored.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub(super) struct ServerInfo {
     #[serde(alias = "model")]
@@ -50,7 +39,6 @@ pub(super) struct ServerInfo {
     pub pp_size: Option<usize>,
     pub load_balance_method: Option<String>,
     pub disaggregation_mode: Option<String>,
-    /// PD pairing metadata surfaced on `/server_info` (mirrors gRPC `SGLANG_GRPC_KEYS`).
     pub disaggregation_transfer_backend: Option<String>,
     pub disaggregation_bootstrap_port: Option<u16>,
     pub kv_cache_dtype: Option<String>,
@@ -65,20 +53,14 @@ pub(super) struct ServerInfo {
     pub is_embedding: Option<bool>,
     pub context_length: Option<usize>,
     pub max_total_tokens: Option<usize>,
-    /// Per-instance concurrency cap. The gRPC label read carries it too;
-    /// surfacing it here closes the HTTP-only path, so capacity-aware
-    /// consumers see the same label regardless of transport.
+    /// The gRPC label read carries it too, so the label is the same on either transport.
     pub max_running_requests: Option<usize>,
-    /// Whether the engine splits `max_running_requests` across its
-    /// attention-DP workers (`attn_dp_size` above carries that width as its
-    /// newer releases resolve it): a host that registers one worker a rank
-    /// then gives each its share of the window, on this path as on the
-    /// gRPC one.
+    /// A host that registers one worker per attention-DP rank gives each its share of
+    /// `max_running_requests`.
     pub enable_dp_attention: Option<bool>,
     pub weight_version: Option<String>,
 }
 
-/// `/model_info` response.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct ModelInfo {
     pub model_path: Option<String>,
@@ -90,20 +72,12 @@ struct ModelInfo {
     pub architectures: Option<Vec<String>>,
 }
 
-/// `/version` response.
 #[derive(Debug, Deserialize)]
 struct VersionResponse {
     version: String,
 }
 
-// ---------------------------------------------------------------------------
-// HTTP fetchers
-// ---------------------------------------------------------------------------
-
-/// Why a metadata endpoint gave no answer: the engine does not offer it (a
-/// 404 on every spelling), or the read failed (transport, timeout, a non-2xx
-/// other than 404, an unparsable body). Registration tolerates both; a strict
-/// refresh tolerates only the first.
+/// Registration tolerates `NotOffered` and `Failed`; a strict refresh tolerates only `NotOffered`.
 #[derive(Debug)]
 enum MetadataError {
     NotOffered,
@@ -127,7 +101,6 @@ fn check_metadata_policy(policy_guard: Option<&PoolTlsPolicyGuard>) -> Result<()
     Ok(())
 }
 
-/// GET JSON with optional bearer auth, with 404 fallback to `/get_<endpoint>`.
 async fn get_json_with_fallback_classified<T: serde::de::DeserializeOwned>(
     client: &Client,
     base_url: &str,
@@ -144,7 +117,6 @@ async fn get_json_with_fallback_classified<T: serde::de::DeserializeOwned>(
     .await
     {
         Err(MetadataError::NotOffered) => {
-            // Fallback to deprecated /get_<endpoint> prefix
             warn!("'/{endpoint}' returned 404, falling back to deprecated '/get_{endpoint}'");
             http_get_json_classified(
                 client,
@@ -158,8 +130,6 @@ async fn get_json_with_fallback_classified<T: serde::de::DeserializeOwned>(
     }
 }
 
-/// GET JSON with optional bearer auth under the metadata timeout: a 404 is
-/// `NotOffered`, any other failure `Failed`, each text naming the address masked.
 async fn http_get_json_classified<T: serde::de::DeserializeOwned>(
     client: &Client,
     url: &str,
@@ -189,19 +159,8 @@ async fn http_get_json_classified<T: serde::de::DeserializeOwned>(
         .map_err(|e| MetadataError::Failed(format!("Failed to parse {shown}: {}", e.without_url())))
 }
 
-/// The labels an engine reports about itself, read the way registration
-/// reads them: an HTTP engine's metadata endpoints (by runtime), or a gRPC
-/// engine's model and server info through `connector`. Callable again for a
-/// worker that is
-/// already registered, so its labels can follow the engine when it comes
-/// back into service or finishes loading. Returns the labels and, for a gRPC
-/// engine, the runtime the probe confirmed. Registration reads tolerantly
-/// (`strict == false`: a failed endpoint leaves a gap); a refresh reads
-/// strictly, because a gap would read as labels the engine dropped: a read
-/// that fails (transport, timeout, a non-2xx other than 404, an unparsable
-/// body, an unknown gRPC error) is an error, while an endpoint the engine does
-/// not offer (404 on every spelling, gRPC `Unimplemented`) is tolerated in
-/// both modes.
+/// A refresh reads strictly, because a gap would read as labels the engine dropped; an endpoint the
+/// engine does not offer is tolerated in both modes, except a gRPC engine's model info.
 pub async fn discover_engine_labels(
     client: &Client,
     connector: &dyn EngineConnector,
@@ -224,8 +183,8 @@ pub async fn discover_engine_labels(
     .await
 }
 
-/// [`discover_engine_labels`] with an optional live [`PoolTlsPolicyGuard`]
-/// re-checked before every sequential HTTP or gRPC metadata request.
+/// [`discover_engine_labels`] with an optional live [`PoolTlsPolicyGuard`] re-checked before every
+/// sequential HTTP or gRPC metadata request.
 #[expect(
     clippy::too_many_arguments,
     reason = "mirrors discover_engine_labels with an optional live PoolTlsPolicyGuard"
@@ -243,8 +202,6 @@ pub async fn discover_engine_labels_guarded(
     check_worker_key(url, Some(connection_mode), api_key.is_some())?;
     match connection_mode {
         ConnectionMode::Http => {
-            // The row of the runtime says how its metadata is read; a runtime
-            // with no row is read by the info routes.
             let labels = match http_runtime(runtime_type) {
                 Some(row) if row.metadata == MetadataRead::ModelListAndPath => {
                     read_model_list_and_path_guarded(
@@ -273,16 +230,6 @@ pub async fn discover_engine_labels_guarded(
     }
 }
 
-// ---------------------------------------------------------------------------
-// The metadata reads
-// ---------------------------------------------------------------------------
-
-/// The metadata of the info routes: the server's, the model's, then the
-/// model list for what they left open. Registration tolerates an endpoint
-/// that fails
-/// (`strict == false`: the gap is left); a refresh must not mistake a failed
-/// read for an engine that reports less, so with `strict` every endpoint has
-/// to answer or the read is an error.
 #[cfg(test)]
 async fn read_info_routes(
     client: &Client,
@@ -315,10 +262,8 @@ async fn read_info_routes_guarded(
         Ok(info) => labels.extend(flat_labels(&info)),
         Err(MetadataError::PolicySuperseded(e)) => return Err(e),
         Err(MetadataError::Failed(e)) if strict => return Err(format!("server_info: {e}")),
-        // A tolerant read leaves the gap, and the engine's data-parallel
-        // size is in it: a registration that reads no size registers one
-        // worker, however many ranks the engine runs. Logged here, where
-        // the failure is known.
+        // The gap holds the data-parallel size: a registration that reads no size
+        // registers one worker, however many ranks the engine runs.
         Err(MetadataError::Failed(e)) => warn!(
             "server_info: {e}; the labels are read without it, the engine's data-parallel \
              size among what it holds"
@@ -340,8 +285,6 @@ async fn read_info_routes_guarded(
         Err(_) => {}
     }
 
-    // /v1/models gives us model identity and max_model_len when a compatible
-    // local frontend does not expose the info routes.
     match http_get_json_classified::<ModelsResponse>(
         client,
         &http_route_url(&base, "/v1/models"),
@@ -377,8 +320,6 @@ async fn read_info_routes_guarded(
     Ok(labels)
 }
 
-/// The metadata of the model list and of `path`, the row's own path, which
-/// answers a version; `strict` as for the info routes.
 #[cfg(test)]
 async fn read_model_list_and_path(
     client: &Client,
@@ -401,7 +342,6 @@ async fn read_model_list_and_path_guarded(
     let base = http_base_url(url);
     let mut labels = HashMap::new();
 
-    // /v1/models: `root` is the model path, `id` the served model name
     match http_get_json_classified::<ModelsResponse>(
         client,
         &http_route_url(&base, "/v1/models"),
@@ -428,7 +368,6 @@ async fn read_model_list_and_path_guarded(
         Err(_) => {}
     }
 
-    // The row's path
     match http_get_json_classified::<VersionResponse>(
         client,
         &http_route_url(&base, path),
@@ -461,8 +400,8 @@ pub(super) async fn fetch_grpc_metadata(
     fetch_grpc_metadata_guarded(connector, url, runtime_type, strict, &dial).await
 }
 
-/// Registration can keep model labels alone if server info fails. A strict
-/// refresh must distinguish a failed read from labels the engine dropped.
+/// A strict refresh keeps model labels alone only when server info is `Unimplemented`; any other
+/// failure is an error.
 pub(super) async fn fetch_grpc_metadata_guarded(
     connector: &dyn EngineConnector,
     url: &str,
@@ -483,7 +422,6 @@ pub(super) async fn fetch_grpc_metadata_guarded(
     let server = grpc_probe(dial, connection.server_labels()).await?;
     match server {
         Ok(server) => labels.extend(server),
-        // An engine that does not implement the call offers nothing to read.
         Err(e) if strict && e.code() != tonic::Code::Unimplemented => {
             return Err(format!("Failed to fetch gRPC server info: {e}"));
         }
@@ -494,19 +432,15 @@ pub(super) async fn fetch_grpc_metadata_guarded(
     Ok((labels, runtime_type.to_string()))
 }
 
-/// Rename gRPC-specific keys to canonical names and strip transient state.
 fn normalize_grpc_keys(labels: &mut HashMap<String, String>) {
     for &(from, to) in &[
         ("tensor_parallel_size", "tp_size"),
-        // One runtime reports no `tp_size`: `attn_tp_size` is its attention
-        // TP width, the full width for a dense model and narrower than
-        // `world_size` only under attention DP or CP. A `tp_size` the engine
-        // does report wins, as for every canonical label below.
+        // One runtime reports no `tp_size`; `attn_tp_size` is its full TP width for a dense model,
+        // narrower only under attention DP or CP.
         ("attn_tp_size", "tp_size"),
         ("pipeline_parallel_size", "pp_size"),
         ("context_parallel_size", "cp_size"),
         ("data_parallel_size", "dp_size"),
-        // Another name for the KV page granularity, `page_size`.
         ("block_size", "page_size"),
     ] {
         if let Some(val) = labels.remove(from) {

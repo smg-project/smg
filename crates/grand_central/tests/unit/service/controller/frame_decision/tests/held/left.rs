@@ -1,8 +1,3 @@
-//! For `single`, `sent.uncached_tokens` charges the prompt length less the longest prefix
-//! held according to the cache-event index. Filing books that estimate. Dispatch converts
-//! the booking to a send. Dispatch and completion must use the same count from the lease
-//! record. After dispatch, the limit reflects completion on the next sweep.
-
 use smg_worker::kv_events::port::BatchOutcome;
 
 use super::*;
@@ -15,27 +10,20 @@ use crate::{
 
 type Bed = (Arc<MemoryStore>, Arc<Objects<Members>>);
 
-/// The tokens of one block of a case's prompt.
 const BLOCK: u32 = 16;
 
-/// The blocks that the cases' one worker holds, from the root.
 const HEAD: u64 = 256;
 
-/// Prompt length in blocks.
 const PROMPT: u64 = 2 * HEAD;
 
-/// Uncached tokens for a half-cached prompt.
 const LEFT: f64 = 4_096.0;
 
-/// Tokens per prompt.
 const WHOLE: f64 = 8_192.0;
 
-/// `holding_with` queues negative priorities. Here `capacity` is uncached tokens per worker.
 fn sizing(capacity: u32) -> AppliedSpec {
     limited_by("sent.uncached_tokens", false, capacity)
 }
 
-/// With `credit`, the profile counts a send to a holder by the tokens left to prefill.
 fn limited_by(used: &str, credit: bool, capacity: u32) -> AppliedSpec {
     let document = format!(
         r#"{{
@@ -68,7 +56,6 @@ fn holding_a_chain(capacity: u32, chain: &[u64]) -> (Bed, WorkerId) {
     holding_under(sizing(capacity), chain)
 }
 
-/// The store shares the holder's cache indexes. `chain` starts at the root.
 fn holding_under(document: AppliedSpec, chain: &[u64]) -> (Bed, WorkerId) {
     let store = Arc::new(MemoryStore::new());
     let workers = WorkerObjects::new(Arc::clone(&store));
@@ -98,7 +85,6 @@ fn holding_under(document: AppliedSpec, chain: &[u64]) -> (Bed, WorkerId) {
     ((store, objects), worker)
 }
 
-/// Use the gateway's prompt hashing with `size` tokens per block for this model.
 fn cut_at(tokens: &[u32], size: u32) -> Vec<u64> {
     let spec = sizing(1);
     let hashes =
@@ -119,8 +105,6 @@ fn cut_frame(id: u8, tokens: &[u32], size: u32) -> proto::DecideRequest {
     frame
 }
 
-/// Like `cut_frame`, this inherits priority -100 and hold support from `frame_of`.
-/// With `held`, the prompt starts with the stored chain and ends with request-specific hashes.
 fn prompt_of(id: u8, held: bool, ticket: Option<u64>) -> proto::DecideRequest {
     let own = 1_000 * u64::from(id);
     let head = if held { 1..=HEAD } else { own + 1..=own + HEAD };
@@ -132,7 +116,6 @@ fn prompt_of(id: u8, held: bool, ticket: Option<u64>) -> proto::DecideRequest {
     frame
 }
 
-/// Requires a pick that can be filed under term 1.
 fn leased((store, objects): &Bed, frame: proto::DecideRequest) -> Lease {
     let request = Checked::new(frame).expect("a frame the record holds");
     let now = Instant::now();
@@ -142,12 +125,11 @@ fn leased((store, objects): &Bed, frame: proto::DecideRequest) -> Lease {
     let filed = store.deciding(|world| {
         let decided = decide(store, world, objects, &taken, &mut frames, &loads, &own);
         let (decision, booked) = decided.expect("the engine decides");
-        issue(store, world, &taken, 1, &decision, booked)
+        issue(store, world, objects, &taken, 1, &decision, booked)
     });
     filed.expect("the store files the lease").expect("a pick")
 }
 
-/// Dispatch targets the first worker in the pick.
 fn in_flight(bed: &Bed, hand: &Hand, frame: proto::DecideRequest) -> Lease {
     let lease = leased(bed, frame);
     let word = a_dispatched(lease.id.0);
@@ -155,7 +137,6 @@ fn in_flight(bed: &Bed, hand: &Hand, frame: proto::DecideRequest) -> Lease {
     lease
 }
 
-/// The controller's tick refreshes each worker's contribution to the limit.
 fn swept(store: &MemoryStore) -> (Vec<f64>, usize) {
     store.with_snapshot(|world| world.applied().sweep(Instant::now()));
     booked_on(store)
@@ -216,7 +197,6 @@ fn a_singles_send_counts_the_tokens_left_under_any_side_its_frame_names() {
     }
 }
 
-/// Two half-cached prompts fill the limit until the sweep after the first completion.
 #[test]
 fn a_held_request_passes_where_a_part_of_tokens_left_ends() {
     let (bed, _) = holding_a_head(8_192);
@@ -260,7 +240,6 @@ fn a_frame_cut_at_another_block_size_counts_whole() {
     assert_eq!(booked_on(store), (vec![2_048.0], 1), "its half is held");
 }
 
-/// Subtracting the full prompt would also erase the other request's half.
 #[test]
 fn the_end_of_a_send_to_a_holder_gives_back_the_tokens_left() {
     let (bed, _) = holding_a_head(16_384);
@@ -282,8 +261,6 @@ fn the_end_of_a_send_to_a_holder_gives_back_the_tokens_left() {
     assert_eq!(swept(store), (vec![LEFT], 0), "the second's half counts on");
 }
 
-/// No `Completed` follows a gateway's release after dispatch, so `Released` must subtract
-/// the same token count as the send.
 #[test]
 fn a_release_behind_its_dispatch_gives_back_the_tokens_left() {
     let (bed, _) = holding_a_head(16_384);
@@ -300,7 +277,6 @@ fn a_release_behind_its_dispatch_gives_back_the_tokens_left() {
     assert_eq!(swept(store), (vec![LEFT], 0), "the third's half stands");
 }
 
-/// The `sent.tokens` limit counts whole prompts even when the profile credits cached tokens.
 #[test]
 fn a_load_limit_of_whole_sends_reads_whole_under_a_profile_that_credits() {
     let head: Vec<u64> = (1..=HEAD).collect();

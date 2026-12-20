@@ -1,9 +1,5 @@
-//! Persistent string-keyed map with structural sharing.
-//!
-//! Snapshots clone in O(1) by sharing the root `Arc`. A write copies only the
-//! nodes along the changed key's path, leaving unrelated subtrees untouched so
-//! readers holding older snapshots keep their point-in-time view without
-//! copying the fleet. Unshared nodes mutate in place.
+//! Persistent string-keyed map whose snapshots clone in O(1); a write copies only the nodes on the
+//! changed key's path, and unshared nodes mutate in place.
 
 use std::{hash::BuildHasher, sync::Arc};
 
@@ -109,12 +105,19 @@ impl<V> PersistentMap<V> {
 
     #[inline]
     pub(super) fn get(&self, key: &str) -> Option<&V> {
-        get_in(self.root.as_deref()?, hash_key(key), key)
+        Some(get_in(self.root.as_deref()?, hash_key(key), key)?.1)
+    }
+
+    #[inline]
+    pub(super) fn key(&self, key: &str) -> Option<Arc<str>> {
+        Some(Arc::clone(
+            get_in(self.root.as_deref()?, hash_key(key), key)?.0,
+        ))
     }
 
     #[cfg(test)]
     fn get_hashed(&self, hash: u64, key: &str) -> Option<&V> {
-        get_in(self.root.as_deref()?, hash, key)
+        Some(get_in(self.root.as_deref()?, hash, key)?.1)
     }
 }
 
@@ -177,7 +180,7 @@ impl<V: Clone> PersistentMap<V> {
         true
     }
 
-    pub(super) fn retain(&mut self, mut keep: impl FnMut(&str, &mut V) -> bool) {
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&Arc<str>, &mut V) -> bool) {
         let mut removed = 0usize;
         retain_node(&mut self.root, &mut keep, &mut removed);
         self.len -= removed;
@@ -185,7 +188,7 @@ impl<V: Clone> PersistentMap<V> {
 }
 
 #[inline]
-fn get_in<'a, V>(mut node: &'a Node<V>, hash: u64, key: &str) -> Option<&'a V> {
+fn get_in<'a, V>(mut node: &'a Node<V>, hash: u64, key: &str) -> Option<(&'a Arc<str>, &'a V)> {
     let mut remaining = hash;
     loop {
         match node {
@@ -194,7 +197,8 @@ fn get_in<'a, V>(mut node: &'a Node<V>, hash: u64, key: &str) -> Option<&'a V> {
                 remaining >>= BITS;
             }
             Node::Leaf(leaf) => {
-                return (leaf.hash == hash && &*leaf.key == key).then_some(&leaf.value);
+                return (leaf.hash == hash && &*leaf.key == key)
+                    .then_some((&leaf.key, &leaf.value));
             }
             Node::Collision(bucket) => {
                 return (bucket.hash == hash)
@@ -203,7 +207,7 @@ fn get_in<'a, V>(mut node: &'a Node<V>, hash: u64, key: &str) -> Option<&'a V> {
                             .entries
                             .iter()
                             .find(|(k, _)| &**k == key)
-                            .map(|(_, value)| value)
+                            .map(|(k, value)| (k, value))
                     })
                     .flatten();
             }
@@ -355,7 +359,7 @@ fn remove_node<V: Clone>(slot: &mut Option<Arc<Node<V>>>, hash: u64, key: &str, 
 
 fn retain_node<V: Clone>(
     slot: &mut Option<Arc<Node<V>>>,
-    keep: &mut impl FnMut(&str, &mut V) -> bool,
+    keep: &mut impl FnMut(&Arc<str>, &mut V) -> bool,
     removed: &mut usize,
 ) {
     let Some(existing) = slot else {

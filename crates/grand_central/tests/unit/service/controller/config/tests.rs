@@ -23,7 +23,6 @@ fn listener(name: &str, port: u16, scopes: &[Scope]) -> Listener {
     }
 }
 
-/// The binary's default shape on ephemeral ports.
 pub(crate) fn valid() -> Config {
     Config {
         controller_id: "controller-0".to_owned(),
@@ -43,7 +42,6 @@ pub(crate) fn valid() -> Config {
     }
 }
 
-/// A setting names a listener by its name, so no two share one.
 #[test]
 fn two_listeners_of_one_name_are_refused() {
     let mut config = valid();
@@ -56,23 +54,12 @@ fn two_listeners_of_one_name_are_refused() {
     );
 }
 
-/// A default overload threshold is held to its bounds, by name. A
-/// worker at or above a threshold is vetoed: a count of zero would veto
-/// a worker with nothing queued, and so would a count over the most a
-/// load report states, which is read as a negative one. A usage of zero
-/// would veto a worker with nothing in use. A usage is a fraction, at
-/// most one, and one that is no number compares with none.
-/// The ends are taken: a count of 1 and the most a report states, and a
-/// usage of 1 and the least above 0. A signal that states none has no
-/// default and is no refusal, one signal or both.
 #[test]
 fn a_default_overload_threshold_is_one_a_worker_can_stay_under() {
     let stating = |waiting_requests, token_usage| OverloadThresholds {
         waiting_requests,
         token_usage,
     };
-    // The most queued requests a load report states, and the least
-    // usage above zero.
     let most = usize::try_from(i64::MAX).unwrap_or(usize::MAX);
     let least = f64::from_bits(1);
     let mut config = valid();
@@ -413,24 +400,20 @@ fn the_elections_settings_keep_their_order() {
 
 #[test]
 fn a_shared_lease_needs_an_address_a_client_can_dial() {
-    // A lone controller needs none, on any listener.
     let mut config = valid();
     config.listeners[0].addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 30100));
     assert_eq!(config.validate(), Ok(()));
 
-    // A shared lease behind the wildcard address is refused by name.
     config.election.lease = LeasePlace::File(PathBuf::from("/run/smg/lease"));
     assert_eq!(
         config.validate(),
         Err(ConfigError::AdvertiseAddressRequired)
     );
-    // The IPv4 wildcard mapped into IPv6 is a wildcard listener too.
     config.listeners[0].addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED.to_ipv6_mapped(), 30100));
     assert_eq!(
         config.validate(),
         Err(ConfigError::AdvertiseAddressRequired)
     );
-    // ... until an address is advertised, or the listener binds one.
     config.election.advertise = Some("10.0.0.7".to_owned());
     assert_eq!(config.validate(), Ok(()));
     config.election.advertise = None;
@@ -453,8 +436,6 @@ fn a_shared_lease_needs_an_address_a_client_can_dial() {
             "{bad:?}"
         );
     }
-    // The wildcard is a listener's address, never a client's, and a
-    // host that ends in a number is an address to a resolver.
     for wildcard in ["0.0.0.0", "[::]:30100"] {
         config.election.advertise = Some(wildcard.to_owned());
         assert_eq!(
@@ -504,8 +485,7 @@ fn a_lease_object_takes_a_name_and_whole_seconds() {
     config.election.lease = object(Some(""), "smg-policy");
     assert_eq!(config.validate(), Err(ConfigError::EmptyLeaseNamespace));
 
-    // The object stores whole seconds: a fraction is refused here, not
-    // at the first write.
+    // The object stores whole seconds: a fraction is refused here, not at the first write.
     config.election.lease = object(None, "smg-policy");
     config.election.settings = ElectionSettings {
         duration: Duration::from_millis(2500),
@@ -518,7 +498,6 @@ fn a_lease_object_takes_a_name_and_whole_seconds() {
             Duration::from_millis(2500)
         ))
     );
-    // A file takes the same settings.
     config.election.lease = LeasePlace::File(PathBuf::from("/run/smg/lease"));
     assert_eq!(config.validate(), Ok(()));
 }
@@ -564,9 +543,6 @@ fn an_advertised_host_takes_the_listeners_port_and_a_host_with_a_port_keeps_its_
 
 #[test]
 fn the_wildcard_is_refused_in_every_spelling() {
-    // A client that dials the wildcard reaches its own host: alone or
-    // with a port, in either family, bracketed or bare, and as the IPv4
-    // one mapped into IPv6.
     for wildcard in [
         "0.0.0.0",
         "0.0.0.0:31000",
@@ -583,8 +559,6 @@ fn the_wildcard_is_refused_in_every_spelling() {
             "{wildcard}"
         );
     }
-    // Every other address is taken as written: a loopback one, a mapped
-    // one, and a multicast or the broadcast one, the dial's to fail.
     for (advertise, dialed) in [
         ("0.0.0.1", "0.0.0.1:30100"),
         ("127.0.0.1", "127.0.0.1:30100"),
@@ -606,10 +580,8 @@ fn the_wildcard_is_refused_in_every_spelling() {
 
 #[test]
 fn a_host_that_ends_in_a_number_is_refused_alone_and_with_a_port() {
-    // What a resolver reads as an address though the standard parser
-    // does not, and not always the one that was meant: `0` and `0x0`
-    // are the wildcard, `010.0.0.1` is `8.0.0.1`, `8080` is
-    // `0.0.31.144`.
+    // What a resolver reads as an address though the standard parser does not: `0` and `0x0` are
+    // the wildcard, `010.0.0.1` is `8.0.0.1`, `8080` is `0.0.31.144`.
     for numeric in [
         "0",
         "00",
@@ -641,9 +613,6 @@ fn a_host_that_ends_in_a_number_is_refused_alone_and_with_a_port() {
             );
         }
     }
-    // A number inside a name, or a last label that only opens like one,
-    // is a name's and taken as given; two closing dots leave an empty
-    // last label, which is no number.
     for name in [
         "pod-0",
         "a1",
@@ -676,8 +645,6 @@ fn the_address_defaults_to_a_listener_that_binds_one() {
         election.address(bound(Ipv6Addr::LOCALHOST.into())),
         Ok(Some("[::1]:40123".to_owned()))
     );
-    // Behind a wildcard listener no client could be told an address:
-    // either family's, and the IPv4 one mapped into IPv6.
     for wildcard in [
         Ipv4Addr::UNSPECIFIED.into(),
         Ipv6Addr::UNSPECIFIED.into(),
@@ -685,13 +652,11 @@ fn the_address_defaults_to_a_listener_that_binds_one() {
     ] {
         assert_eq!(election.address(bound(wildcard)), Ok(None), "{wildcard}");
     }
-    // A mapped address that is bound is told as the listener reads it.
     assert_eq!(
         election.address(bound(Ipv4Addr::LOCALHOST.to_ipv6_mapped().into())),
         Ok(Some("[::ffff:127.0.0.1]:40123".to_owned()))
     );
 
-    // An advertised host takes the port the listener bound.
     election.advertise = Some("10.0.0.7".to_owned());
     assert_eq!(
         election.address(bound(Ipv4Addr::UNSPECIFIED.into())),

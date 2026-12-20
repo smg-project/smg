@@ -1,6 +1,3 @@
-//! `fewest-sessions` reads each row's own key count, so it permits the picker's draws.
-//! See `draws` for the shared seed and uniformity checks.
-
 use super::*;
 use crate::stages::scorers::FewestSessions;
 
@@ -16,7 +13,6 @@ fn by_sessions(picker: Box<dyn Picker>) -> Profile {
     }
 }
 
-/// `single_binding` matches every model.
 fn engine_of(profile: Profile) -> Engine {
     Engine::new(vec![profile], vec![single_binding()], 1, Needs::default())
 }
@@ -110,7 +106,6 @@ fn behind_refused_rows_a_pick_of_two_over_fewest_sessions_keeps_its_law_and_no_s
     assert!(moved > 0, "no seed named another pair behind refused rows");
 }
 
-/// In `WRITTEN_PAIR_FROM..DRAW_FROM`, a successful on-demand draw reads only two session counts.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_small_pools_pick_of_two_over_fewest_sessions_writes_the_two_rows_it_draws() {
@@ -196,7 +191,6 @@ fn a_picker_that_reads_no_score_draws_beside_fewest_sessions_as_the_pass_picks()
     }
 }
 
-/// No stage reads the affinity column. A host following the cap names no rows and gets a full pass.
 #[test]
 fn a_sampled_best_draws_under_the_fewest_sessions_stage() {
     let engine = engine_of(by_sessions(Box::new(pickers::SampledBest::new(4))));
@@ -223,12 +217,15 @@ fn a_sampled_best_draws_under_the_fewest_sessions_stage() {
         led < 32,
         "the pool's least row led {led} of 64 decisions over a sample of four"
     );
-    let whole = drawn(&engine, &request(1), &pool);
-    assert!(!whole.trace().drew_first(), "no row named: the pool whole");
-    assert_eq!(positions(&whole).first(), Some(&63));
+    let unnamed = drawn(&engine, &request(1), &pool);
+    assert!(
+        unnamed.trace().drew_first(),
+        "no affinity stage: draws without named rows"
+    );
+    let handed = positions(&unnamed);
+    assert_eq!(handed.first(), handed.iter().max());
 }
 
-/// Here `session-affinity` disables sampling and uncaps both the holder and warming lists.
 #[test]
 fn beside_a_prefix_stage_a_sampled_best_draws_under_fewest_sessions() {
     const AFFINITY: &str = r#"{"prefix-affinity":{"weight":4}}"#;

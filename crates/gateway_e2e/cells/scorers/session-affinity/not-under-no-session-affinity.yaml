@@ -1,0 +1,42 @@
+# Drops session-affinity from every scoring profile so least-requests alone decides.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-mode]
+  labels: [max_model_len=65536]
+  routing_key:
+    sources: [{ header: x-session-id }]
+profiles:
+  pin:
+    filter: [healthy]
+    pick: passthrough
+  bare:
+    filter: [healthy]
+    score:
+      - least-requests: { weight: 0.5 }
+    pick: best
+  heavy:
+    filter: [healthy]
+    score:
+      - least-requests: { weight: 1 }
+    pick: best
+  light:
+    filter: [healthy]
+    score:
+      - least-requests: { weight: 1 }
+    pick: best
+sessions:
+  sticky: {}
+bindings:
+  - match: { model: "*", header: { name: x-mode, values: [pin] } }
+    labels: [max_model_len=65536]
+    profile: pin
+    sessions: sticky
+  - match: { model: "*", header: { name: x-mode, values: [hold] } }
+    labels: [max_model_len=65536]
+    profile: pin
+  - match: { model: "*", header: { name: x-mode, values: [bare] } }
+    profile: bare
+  - match: { model: "*", header: { name: x-mode, values: [heavy] } }
+    profile: heavy
+  - match: { model: "*" }
+    profile: light

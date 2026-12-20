@@ -21,7 +21,6 @@ fn create_node_state(name: &str, address: &str, status: NodeStatus) -> NodeState
     }
 }
 
-/// Three alive nodes, `node1` to `node3`, on consecutive local ports.
 fn three_alive_nodes() -> BTreeMap<String, NodeState> {
     let mut cluster_state = BTreeMap::new();
     cluster_state.insert(
@@ -99,7 +98,6 @@ fn test_detect_partition_with_quorum() {
     detector.update_last_seen("node3");
     std::thread::sleep(Duration::from_millis(150));
 
-    // node1 and node2 are refreshed after the sleep.
     detector.update_last_seen("node1");
     detector.update_last_seen("node2");
 
@@ -122,7 +120,6 @@ fn test_detect_partition_without_quorum() {
 
     std::thread::sleep(Duration::from_millis(150));
 
-    // Only node1 is refreshed.
     detector.update_last_seen("node1");
 
     let state = detector.detect_partition(&cluster_state);
@@ -184,7 +181,6 @@ fn test_get_unreachable_nodes_with_recent_updates() {
 
     detector.update_last_seen("node2");
 
-    // node1 times out (seen ~110ms ago, timeout 100ms); node2 does not (~60ms).
     std::thread::sleep(Duration::from_millis(60));
 
     let unreachable = detector.get_unreachable_nodes(&cluster_state);
@@ -214,7 +210,6 @@ fn test_detect_partition_ignores_non_alive_nodes() {
     detector.update_last_seen("node1");
 
     let state = detector.detect_partition(&cluster_state);
-    // Down and Suspected nodes do not count as unreachable.
     assert_eq!(state, PartitionState::Normal);
 }
 

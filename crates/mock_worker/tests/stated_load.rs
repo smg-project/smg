@@ -1,5 +1,3 @@
-//! The loads a test states through the admin API, read on the workers' wires.
-
 use std::{future::Future, sync::Arc, time::Duration};
 
 use anyhow::Context as _;
@@ -23,7 +21,6 @@ use tokio::{sync::RwLock, time::timeout};
 mod common;
 use common::{http_running_settles_to, start_grpc, start_http};
 
-// Only the case that writes to `all` needs the fleet to itself.
 static FLEET: RwLock<()> = RwLock::const_new(());
 
 async fn admin(cfg: Config) -> anyhow::Result<(reqwest::Client, String)> {
@@ -38,8 +35,6 @@ async fn answer(request: reqwest::RequestBuilder) -> anyhow::Result<Value> {
     Ok(request.send().await?.error_for_status()?.json().await?)
 }
 
-/// Submits `request` to a ZMQ rank and reads its answer to the terminal
-/// output.
 async fn to_its_end(client: &EngineCoreClient, request: EngineCoreRequest) -> anyhow::Result<()> {
     let mut stream = client.submit(request).await?;
     timeout(Duration::from_secs(10), async {
@@ -164,7 +159,6 @@ async fn a_realistic_http_workers_stated_load_survives_the_load_hooks() -> anyho
     Ok(())
 }
 
-/// Wait for a batch of the requested kind on the live subscription.
 async fn batch_where(
     stream: &mut tonic::Streaming<KvEventBatch>,
     wanted: impl Fn(&KvEventBatch) -> bool,
@@ -236,7 +230,6 @@ async fn a_canned_grpc_worker_pushes_its_idle_load_then_the_stated_queue() -> an
     assert_eq!(idle.num_resident_tokens, None);
     assert!(idle.values.is_empty());
 
-    // After two idle heartbeats the next is five seconds away, past the update deadline.
     for _ in 0..2 {
         let heartbeat = timeout(Duration::from_secs(3), next_load(&mut records)).await??;
         idle.sample += 1;
@@ -309,7 +302,7 @@ async fn a_canned_grpc_worker_pushes_only_the_kv_fields_its_wire_reports() -> an
         }};
     }
     check_wire!(Vllm, VllmEngineClient, Some(0.1), None);
-    check_wire!(Sglang, SglangSchedulerClient, None, None);
+    check_wire!(Sglang, SglangSchedulerClient, Some(0.1), None);
     check_wire!(Trtllm, TrtllmServiceClient, None, None);
     check_wire!(TokenSpeed, TokenSpeedSchedulerClient, Some(0.1), Some(23));
     Ok(())
@@ -333,7 +326,6 @@ async fn a_canned_grpc_worker_pushes_its_in_flight_count() -> anyhow::Result<()>
     let mut load = next_change(&mut records, idle).await?;
     assert_eq!((load.running_requests, load.waiting_requests), (0, 3));
 
-    // The first chunk opens each response. The second stays pending until we drop it.
     let slow = json!({"output_ids": [1, 2], "chunk_tokens": 1, "delay_ms": 60_000});
     let script = format!("{admin}/script/{worker}");
     answer(http.post(script).json(&[&slow, &slow])).await?;
@@ -461,7 +453,6 @@ async fn each_grpc_rank_states_its_load_on_the_poll_and_the_open_stream() -> any
         assert_eq!(row.token_usage, 0.75);
         assert_eq!(row.active_token_usage, Some(0.25));
     }
-    // Each reset puts an event on the subscription opened before either POST.
     for row in rows {
         let rank = row.dp_rank;
         answer(http.post(format!("{admin}/reset/{worker}:r{rank}"))).await?;
@@ -635,13 +626,6 @@ async fn a_bad_statement_names_the_field_and_keeps_the_previous_load() -> anyhow
     Ok(())
 }
 
-/// A ZMQ rank states its load on its request outputs alone. A canned rank
-/// sends no stats of its own until a test states its load; a realistic rank
-/// sends its engine's, with the stated fields laid over them. Cleared, the
-/// rank goes on reporting, its own counts now: a gateway keeps a rank's last
-/// stats, and the stated ones must not stay. The gateway's client zeroes a
-/// rank's counts once nothing of its own is in flight there, so the counts
-/// are read while one scripted request is still held on the rank.
 #[tokio::test]
 async fn a_zmq_rank_states_its_stats_on_request_outputs() -> anyhow::Result<()> {
     let _fleet = FLEET.read().await;
@@ -672,8 +656,6 @@ async fn a_zmq_rank_states_its_stats_on_request_outputs() -> anyhow::Result<()> 
 
         let stated = json!({"num_running_reqs": 7, "num_waiting_reqs": 19, "token_usage": 0.875});
         answer(http.post(format!("{admin}/load/zmq:{rank}")).json(&stated)).await?;
-        // The first scripted answer holds its request open on the rank, and
-        // the second answers the next request at once.
         let script = json!([{"output_ids": [23], "stall_ms": 60_000}, {"output_ids": [24]}]);
         answer(
             http.post(format!("{admin}/script/zmq:{rank}"))
@@ -709,15 +691,8 @@ async fn a_zmq_rank_states_its_stats_on_request_outputs() -> anyhow::Result<()> 
     Ok(())
 }
 
-/// A rank that sends in steps (`--zmq-step-ms`) states what stands as each
-/// step goes out. An answer's outputs are queued ahead of their steps and
-/// its forwarder ends there, so a canned rank counts the request through
-/// the step with its last output. Each load is stated ahead of a request of
-/// its own and read behind that request's end, so that no timing turns the
-/// case: the rank's unit cases take the steps one by one, with a load
-/// stated between two of them. One scripted request is held open on the
-/// rank, as the gateway's client zeroes a rank's counts once nothing of its
-/// own is in flight there.
+/// The gateway's client zeroes a rank's counts once nothing of its own is in flight, so one
+/// scripted request is held open while the counts are read.
 #[tokio::test]
 async fn a_stepped_zmq_rank_counts_a_request_through_its_last_step() -> anyhow::Result<()> {
     let _fleet = FLEET.read().await;
@@ -742,8 +717,6 @@ async fn a_stepped_zmq_rank_counts_a_request_through_its_last_step() -> anyhow::
         prompt_token_ids: Some(vec![1, 2, 3]),
         ..Default::default()
     };
-    // The first scripted answer holds its request open on the rank. The
-    // other two are three outputs each, all queued ahead of their steps.
     let script = json!([
         {"output_ids": [20], "stall_ms": 60_000},
         {"output_ids": [21, 22, 23]},
