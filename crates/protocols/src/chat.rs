@@ -387,9 +387,10 @@ impl MessageContent {
 
 /// A request to the chat completions route: the conversation so far, the model,
 /// and the sampling, tool, response-format and streaming parameters, validated
-/// together before dispatch. `Deserialize` is hand-written in
-/// `chat_request_optional_fields!` and ignores field `#[serde(...)]` rules.
+/// together before dispatch.
 #[serde_with::skip_serializing_none]
+// `Deserialize` is hand-written in `chat_request_optional_fields!` and ignores
+// field-level `#[serde(...)]` deserialize rules (kept out of `///` for OpenAPI).
 #[derive(Debug, Clone, Serialize, Default, Validate, schemars::JsonSchema)]
 #[validate(schema(function = "validate_chat_cross_parameters"))]
 pub struct ChatCompletionRequest {
@@ -826,8 +827,8 @@ macro_rules! chat_request_optional_fields {
         }
 
         // Compile-time exhaustiveness guard for field additions, renames, or removals.
-        // It does not see field `#[serde(...)]` attributes, and `Deserialize` reads
-        // none: mirror any `default`, `deserialize_with`, `alias`, or `rename` here.
+        // It does not see field `#[serde(...)]` rules, and `Deserialize` reads none:
+        // mirror `deserialize_with`/`alias`/`rename` here, and non-`Default` defaults in `visit_map`.
         #[expect(
             deprecated,
             reason = "exhaustiveness guard covers deprecated wire fields"
