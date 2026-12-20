@@ -5574,6 +5574,8 @@ pub struct Engine {
     #[cfg(feature = "in-process")]
     sent_under: Vec<SentSettings>,
     #[cfg(feature = "in-process")]
+    sent_counts_ended: Vec<bool>,
+    #[cfg(feature = "in-process")]
     heard_since: Vec<(StagePlace, u64)>,
     #[cfg(feature = "in-process")]
     stage_table: Option<u64>,
@@ -7056,6 +7058,8 @@ impl Engine {
             #[cfg(feature = "in-process")]
             sent_under: Vec::new(),
             #[cfg(feature = "in-process")]
+            sent_counts_ended: Vec::new(),
+            #[cfg(feature = "in-process")]
             heard_since: Vec::new(),
             #[cfg(feature = "in-process")]
             stage_table: None,
@@ -7144,6 +7148,14 @@ impl Engine {
         self.sent_credits[at].settings
     }
 
+    #[cfg(feature = "controller")]
+    fn sent_counts_ended_at(&self, at: usize) -> bool {
+        self.sent_counts_ended
+            .get(at)
+            .copied()
+            .unwrap_or_else(|| self.sent_credits[at].counts_ended())
+    }
+
     #[cfg(feature = "in-process")]
     fn ends_behind(&self, standing: &Engine, credit: &DispatchCredit, stood: Option<u64>) {
         if !self.ends_sends() {
@@ -7192,6 +7204,11 @@ impl Engine {
         self.sent_born = vec![self.generation; self.sent_credits.len()];
         let own = self.sent_credits.iter().map(|count| count.settings);
         self.sent_under = own.collect();
+        self.sent_counts_ended = self
+            .sent_credits
+            .iter()
+            .map(|count| count.counts_ended())
+            .collect();
         let mut lone = Vec::new();
         let mut left: Vec<usize> = (0..standing.sent_credits.len()).collect();
         for count in 0..self.sent_credits.len() {
