@@ -1,8 +1,6 @@
 //! A refusal before any profile ran has no shadow and may leave a stale binding in scratch, so
 //! check the trace before reusing the live binding.
 
-#[cfg(doc)]
-use super::decided;
 use super::{first_decode, under_canary, Beside, Held};
 #[cfg(doc)]
 use crate::engine::in_process::pair::decided;
