@@ -1576,22 +1576,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             ),
             "an open send of a `body` to a gateway of gRPC workers",
         ),
-        (
-            worker("role: encode"),
-            "the worker `idle`: `workers[].role` `encode`",
-        ),
-        // The gateway's own words of an encode worker.
-        (
-            edited("args: [--log-level, debug]", "args: [--epd-disaggregation]"),
-            "`gateway.args` `--epd-disaggregation`",
-        ),
-        (
-            edited(
-                "args: [--log-level, debug]",
-                "args: [--encode, \"http://127.0.0.1:9\"]",
-            ),
-            "`gateway.args` `--encode`",
-        ),
         (worker("ranks: 2"), "the worker `idle`: `workers[].ranks`"),
         (
             worker("provider: openai"),
@@ -3172,12 +3156,8 @@ expect:
             "the worker `p1`: `role` is null",
         ),
         (
-            valid.replace("role: prefill", "role: encode"),
-            "`workers[].role` `encode` is not supported yet",
-        ),
-        (
             valid.replace("role: prefill", "role: single"),
-            "mixes `single` with `prefill` or `decode`",
+            "mixes `single` with `prefill`, `decode` or `encode`",
         ),
         (
             valid.replace("role: decode", "role: prefill"),
@@ -3202,6 +3182,110 @@ expect:
         (
             valid.replace("{ as: one }", "{ as: one, to: d1 }"),
             "step 1 of the script: a send `to` a prefill or decode worker is not supported yet",
+        ),
+    ] {
+        let got = refusal(&text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[test]
+fn encode_worker_role_is_accepted_and_validated() {
+    let valid = "
+shows: An EPD cell.
+workers:
+  - name: e1
+    wire: grpc
+    role: encode
+  - name: e2
+    wire: grpc
+    role: encode
+    joins: later
+  - name: p1
+    wire: grpc
+    role: prefill
+  - name: d1
+    wire: grpc
+    role: decode
+script:
+  - join: e2
+  - send: { as: one }
+expect:
+  - answers: { of: one, status: 200 }
+";
+    let cell = parse(valid).unwrap();
+    assert_eq!(cell.workers[0].role, Some(Some(Role::Encode)));
+    assert_eq!(cell.workers[1].role, Some(Some(Role::Encode)));
+    assert_eq!(cell.workers[2].role, Some(Some(Role::Prefill)));
+    assert_eq!(cell.workers[3].role, Some(Some(Role::Decode)));
+
+    let minimal = "
+shows: Minimal EPD cell.
+workers:
+  - name: e1
+    wire: grpc
+    role: encode
+  - name: p1
+    wire: grpc
+    role: prefill
+  - name: d1
+    wire: grpc
+    role: decode
+script:
+  - send: { as: one }
+expect:
+  - answers: { of: one, status: 200 }
+";
+    parse(minimal).unwrap();
+
+    for (text, want) in [
+        (
+            minimal.replace("  - name: e1\n    wire: grpc\n", "  - name: e1\n"),
+            "`encode` workers require `wire: grpc`",
+        ),
+        (
+            minimal.replace("role: prefill", "role: single"),
+            "mixes `single` with `prefill`, `decode` or `encode`",
+        ),
+        (
+            minimal.replace("role: decode", "role: encode"),
+            "at least one `prefill` and at least one `decode`",
+        ),
+        (
+            minimal.replace("role: prefill", "role: encode"),
+            "at least one `prefill` and at least one `decode`",
+        ),
+        (
+            "shows: Encode only.\nworkers:\n  - { name: e1, wire: grpc, role: encode }\n\
+             script: [{ send: { as: one } }]\nexpect: [{ answers: { of: one, status: 200 } }]\n"
+                .to_string(),
+            "at least one `prefill` and at least one `decode`",
+        ),
+        (
+            "shows: Encode joins later only.\nworkers:\n  - { name: e1, wire: grpc, role: encode, joins: later }\n\
+             \x20 - { name: p1, wire: grpc, role: prefill }\n  - { name: d1, wire: grpc, role: decode }\n\
+             script: [{ join: e1 }, { send: { as: one } }]\nexpect: [{ answers: { of: one, status: 200 } }]\n"
+                .to_string(),
+            "must start with at least one `encode` worker",
+        ),
+        (
+            format!("controller: {{ replicas: [lead] }}\n{minimal}"),
+            "worker roles under `controller` is not supported yet",
+        ),
+        (
+            minimal.replace(
+                "    role: encode",
+                "    role: encode\n    args: [--worker-type, encode]",
+            ),
+            "names in its `args` `--worker-type`",
+        ),
+        (
+            format!("gateway: {{ args: [--epd-disaggregation] }}\n{minimal}"),
+            "`gateway.args` names `--epd-disaggregation`: the harness sets it",
+        ),
+        (
+            format!("gateway: {{ args: [--encode, \"grpc://127.0.0.1:9\"] }}\n{minimal}"),
+            "`gateway.args` names `--encode`: the harness sets it",
         ),
     ] {
         let got = refusal(&text);

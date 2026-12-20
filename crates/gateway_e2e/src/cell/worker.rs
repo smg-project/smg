@@ -69,10 +69,6 @@ impl Worker {
             "the worker `{name}`: `role` is null: write `single`, `prefill`, `decode` or `encode`, or leave the key out"
         );
         let unsupported = first_written([
-            (
-                self.role == Some(Some(Role::Encode)),
-                "`workers[].role` `encode`",
-            ),
             (self.ranks.is_some(), "`workers[].ranks`"),
             (self.provider.is_some(), "`workers[].provider`"),
         ]);
@@ -121,28 +117,38 @@ impl Worker {
         self.role.flatten().unwrap_or(Role::Single)
     }
 
-    /// Whether the worker serves one side of a disaggregated pair.
-    pub(crate) fn is_pair_side(&self) -> bool {
-        matches!(self.role(), Role::Prefill | Role::Decode)
+    /// Whether the worker serves a disaggregated role (`prefill`, `decode` or `encode`).
+    pub(crate) fn is_disaggregated(&self) -> bool {
+        self.role() != Role::Single
     }
 
-    /// Whether the worker opens a bootstrap port for KV handoff.
+    /// Whether the worker opens a bootstrap port for KV or embedding handoff.
     pub(crate) fn needs_bootstrap_port(&self) -> bool {
-        self.role() == Role::Prefill
+        matches!(self.role(), Role::Prefill | Role::Encode)
     }
 }
 
-/// Checks worker roles across the cell: no mixing `single` with pair sides,
-/// at least one `prefill` and one `decode` starting with the bed, and no
-/// disaggregated roles under `controller` yet.
+/// Checks worker roles across the cell: no mixing `single` with disaggregated
+/// roles, `wire: grpc` for `encode`, at least one starting worker per required
+/// role, and no disaggregated roles under `controller` yet.
 pub(super) fn check_roles(workers: &[Worker], has_controller: bool) -> Result<()> {
-    if !workers.iter().any(Worker::is_pair_side) {
+    if !workers.iter().any(Worker::is_disaggregated) {
         return Ok(());
     }
     ensure!(
         !workers.iter().any(|worker| worker.role() == Role::Single),
-        "`workers` mixes `single` with `prefill` or `decode` roles"
+        "`workers` mixes `single` with `prefill`, `decode` or `encode` roles"
     );
+    let has_encode = workers.iter().any(|worker| worker.role() == Role::Encode);
+    if has_encode {
+        ensure!(
+            workers
+                .iter()
+                .filter(|worker| worker.role() == Role::Encode)
+                .all(Worker::speaks_grpc),
+            "`encode` workers require `wire: grpc`"
+        );
+    }
     let has_prefill = workers.iter().any(|worker| worker.role() == Role::Prefill);
     let has_decode = workers.iter().any(|worker| worker.role() == Role::Decode);
     ensure!(
@@ -159,6 +165,15 @@ pub(super) fn check_roles(workers: &[Worker], has_controller: bool) -> Result<()
         prefill_at_start && decode_at_start,
         "disaggregated `workers` must start with at least one `prefill` and at least one `decode` worker"
     );
+    if has_encode {
+        let encode_at_start = workers
+            .iter()
+            .any(|worker| worker.role() == Role::Encode && !worker.starts_later());
+        ensure!(
+            encode_at_start,
+            "disaggregated `workers` with `encode` must start with at least one `encode` worker"
+        );
+    }
     if has_controller {
         return Err(not_supported_yet("worker roles under `controller`"));
     }

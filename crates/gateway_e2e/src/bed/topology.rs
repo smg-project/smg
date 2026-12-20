@@ -25,7 +25,7 @@ pub(super) struct GatewayPlace {
     pub(super) ports: (u16, u16),
 }
 
-/// A mock worker, on its own port, its admin API's, and (for prefill) its bootstrap port.
+/// A mock worker, on its own port, its admin API's, and (for prefill or encode) its bootstrap port.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct WorkerPlace {
     pub(super) spec: Worker,

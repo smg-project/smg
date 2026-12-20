@@ -1,0 +1,22 @@
+# A header canary switches the encode profile from least-load to round-robin.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-canary]
+  max_report_age_ms: 30000
+profiles:
+  stable_e:
+    score: [least-load]
+    pick: best
+  canary_e:
+    pick: round-robin
+  pre:
+    pick: round-robin
+  dec:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    plan: epd
+    profile: { encode: stable_e, prefill: pre, decode: dec }
+    canary:
+      profile: { encode: canary_e }
+      header: { name: x-canary, values: [blue] }

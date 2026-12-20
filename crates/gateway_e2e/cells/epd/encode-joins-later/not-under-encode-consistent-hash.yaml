@@ -1,0 +1,14 @@
+# Consistent hashing keeps identical images on one encoder after the second joins.
+apiVersion: smg.policy/v1
+profiles:
+  encode_rr:
+    score: [consistent-hash]
+    pick: best
+  prefill_rr:
+    pick: round-robin
+  decode_rr:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    plan: epd
+    profile: { encode: encode_rr, prefill: prefill_rr, decode: decode_rr }

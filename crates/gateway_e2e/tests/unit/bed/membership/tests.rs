@@ -1162,3 +1162,68 @@ async fn join_worker_posts_role_and_bootstrap_port_for_disaggregated_workers() {
         ]
     );
 }
+
+#[tokio::test]
+async fn join_and_kill_support_encode_workers() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = "grpc:7021";
+    let (admin_addr, _) = mock_server(move |first, _| {
+        if first.starts_with("GET /admin/received/") {
+            return ok(&json!({ "records": [], "next": 0 }).to_string());
+        }
+        ok(
+            &json!({ "workers": [{ "worker": listener, "requests": 0, "encodes": 3 }] })
+                .to_string(),
+        )
+    });
+    let admin_port = port_of(&admin_addr);
+    let url = format!("grpc://{HOST}:7021");
+    let url_copy = url.clone();
+    let posted = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let posted_copy = Arc::clone(&posted);
+    let (gateway_addr, _) = mock_server(move |first, body| {
+        if first.starts_with("POST /workers ") {
+            posted_copy
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(body).unwrap());
+            return ok(&json!({ "status": "accepted" }).to_string());
+        }
+        if first.starts_with("GET /readiness ") {
+            return ok(&json!({ "status": "ready" }).to_string());
+        }
+        ok(
+            &json!({ "workers": [{ "id": "wid-e2", "url": url_copy, "is_healthy": true }] })
+                .to_string(),
+        )
+    });
+
+    let mut bed = bed_of(&[]);
+    *gateway_of(&mut bed) = gateway_addr;
+    bed.dir = root.path().to_path_buf();
+    bed.paths.mock_worker = stand_in(root.path(), "mock", "exec sleep 60");
+    bed.later = vec![WorkerPlace {
+        spec: serde_yaml::from_str("{ name: e2, wire: grpc, role: encode, joins: later }").unwrap(),
+        ports: (7021, admin_port),
+        bootstrap_port: Some(8997),
+    }];
+
+    bed.join_worker("e2").await.unwrap();
+    {
+        let bodies = posted.lock().unwrap();
+        assert_eq!(
+            *bodies,
+            vec![json!({
+                "url": url,
+                "worker_type": "encode",
+                "bootstrap_port": 8997,
+            })]
+        );
+    }
+
+    bed.kill_worker("e2").await.unwrap();
+    let client = http::client().unwrap();
+    assert_eq!(bed.received(&client, &bed.workers[0]).await.unwrap(), 3);
+    assert!(!bed.workers[0].alive);
+    bed.stop().await;
+}

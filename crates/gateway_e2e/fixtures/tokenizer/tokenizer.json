@@ -2,7 +2,17 @@
   "version": "1.0",
   "truncation": null,
   "padding": null,
-  "added_tokens": [],
+  "added_tokens": [
+    {
+      "id": 3,
+      "content": "<|image_pad|>",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    }
+  ],
   "normalizer": null,
   "pre_tokenizer": {
     "type": "Whitespace"
@@ -15,6 +25,7 @@
       "<unk>": 0,
       "hello": 1,
       "tok": 2,
+      "<|image_pad|>": 3,
       "w100": 100,
       "w101": 101,
       "w102": 102,

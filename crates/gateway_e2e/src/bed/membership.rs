@@ -149,7 +149,8 @@ impl Bed {
         let prior_receipts = self.receipts(&client, &worker).await?;
         let total = self.received(&client, &worker).await?;
         ensure!(
-            u64::try_from(prior_receipts.len()).ok() == Some(total),
+            worker.role() == crate::cell::Role::Encode
+                || u64::try_from(prior_receipts.len()).ok() == Some(total),
             "worker `{name}` reported {total} received requests before stopping, \
              but {} receipt(s) were available",
             prior_receipts.len()

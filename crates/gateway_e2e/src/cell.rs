@@ -613,10 +613,6 @@ impl Cell {
                 );
             }
         }
-        // The gateway's own words of an encode worker, a role no cell runs yet.
-        if let Some(word) = first_named(&self.gateway.args, ["--epd-disaggregation", "--encode"]) {
-            return Err(not_supported_yet(&format!("`gateway.args` `{word}`")));
-        }
         ensure!(!self.workers.is_empty(), "`workers` names no worker");
         let mut workers = BTreeSet::new();
         for worker in &self.workers {
@@ -672,7 +668,7 @@ impl Cell {
                     }
                     send.check(&known, &filled).with_context(at)?;
                     // A pair worker asks a rendezvous of every request: the harness writes none.
-                    if send.to.is_some() && self.workers.iter().any(Worker::is_pair_side) {
+                    if send.to.is_some() && self.workers.iter().any(Worker::is_disaggregated) {
                         return Err(not_supported_yet("a send `to` a prefill or decode worker"))
                             .with_context(at);
                     }
@@ -860,7 +856,7 @@ impl Cell {
                          for `in_turn`",
                         at()
                     );
-                    let answer_workers = if self.workers.iter().any(Worker::is_pair_side) {
+                    let answer_workers = if self.workers.iter().any(Worker::is_disaggregated) {
                         self.workers
                             .iter()
                             .filter(|worker| worker.role() == Role::Decode)
@@ -915,7 +911,7 @@ impl Cell {
                     if answers.attempts.is_some() {
                         self.check_receipt_ids(of, "attempts", &at)?;
                     } else if answers.in_turn == Some(Some(true))
-                        && self.workers.iter().any(Worker::is_pair_side)
+                        && self.workers.iter().any(Worker::is_disaggregated)
                     {
                         self.check_receipt_ids(of, "in_turn", &at)?;
                     }

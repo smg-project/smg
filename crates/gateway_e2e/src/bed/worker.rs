@@ -167,17 +167,23 @@ impl Bed {
         post_load(client, &worker.admin, &worker.listener, load).await
     }
 
-    /// How many generation requests a worker says it received, whoever sent
-    /// them, across any restarts or kills in this bed.
+    /// How many generation requests (or encode calls, for an encode worker) a
+    /// worker says it received, whoever sent them, across any restarts or kills
+    /// in this bed.
     pub async fn received(&self, client: &Client, worker: &Worker) -> Result<u64> {
         if !worker.alive {
             return Ok(worker.prior_received);
         }
+        let field = if worker.role() == cell::Role::Encode {
+            "encodes"
+        } else {
+            "requests"
+        };
         let url = format!("{}/admin/ops/all", worker.admin);
         let ops = http::get_json(client, &url).await?;
         let count = rows(&ops)
             .find(|row| row["worker"] == worker.listener.as_str())
-            .and_then(|row| row["requests"].as_u64());
+            .and_then(|row| row[field].as_u64());
         let current =
             count.ok_or_else(|| anyhow!("{url} states no count of {}", worker.listener))?;
         Ok(worker.prior_received + current)
@@ -299,7 +305,7 @@ pub(super) fn mock_worker(
     } else {
         command.args(["--http-base-port", &port, "--http-count", "1"]);
     }
-    if worker.is_pair_side() {
+    if worker.is_disaggregated() {
         command.args(["--worker-type", worker.role().as_str()]);
     }
     if let Some(bootstrap) = bootstrap_port {

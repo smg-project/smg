@@ -1,7 +1,3 @@
-admissions.{}.load_limits.{encode}
-bindings[].canary.profile.{encode}
-bindings[].plan = epd
-bindings[].profile.{encode}
 plans.pd-pair.decode = after-prefill
 plugins
 plugins.{}.failure

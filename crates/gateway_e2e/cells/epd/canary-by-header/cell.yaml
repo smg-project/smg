@@ -1,0 +1,62 @@
+shows: An epd binding's header canary switches the encode profile to round-robin for matching requests while unmatched requests stay on the binding's least-load encode profile.
+
+not_under:
+  - file: not-under-no-encode-canary.yaml
+    why: Without the encode canary, both cohorts stay on least-load and every encode call goes to the idle encoder.
+
+workers:
+  - name: e1
+    wire: grpc
+    role: encode
+    args: [--supports-vision, "true"]
+  - name: e2
+    wire: grpc
+    role: encode
+    args: [--supports-vision, "true"]
+  - name: p1
+    wire: grpc
+    role: prefill
+  - name: d1
+    wire: grpc
+    role: decode
+
+script:
+  # least-load gives a worker with no report its reporting peer's cost, a tie with e2.
+  - until:
+      report_read: { worker: e1, running: 0, waiting: 0 }
+  - state_load: { worker: e2, load: { num_waiting_reqs: 5, num_waiting_uncached_tokens: 80000 } }
+  - until:
+      report_read: { worker: e2, waiting: 5 }
+  - send:
+      as: stable
+      count: 4
+      headers: { x-canary: "off" }
+      body:
+        model: mock-model
+        max_tokens: 4
+        messages:
+          - role: user
+            content:
+              - { type: text, text: hello }
+              - type: image_url
+                image_url:
+                  url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKElEQVR4nO3NsQ0AAAzCMP5/un0CNkuZ41wybXsHAAAAAAAAAAAAxR4yw/wuPL6QkAAAAABJRU5ErkJggg=="
+  - send:
+      as: trial
+      count: 6
+      headers: { x-canary: "blue" }
+      body:
+        model: mock-model
+        max_tokens: 4
+        messages:
+          - role: user
+            content:
+              - { type: text, text: hello }
+              - type: image_url
+                image_url:
+                  url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKElEQVR4nO3NsQ0AAAzCMP5/un0CNkuZ41wybXsHAAAAAAAAAAAAxR4yw/wuPL6QkAAAAABJRU5ErkJggg=="
+
+expect:
+  - answers: { of: stable, status: 200, worker: { d1: 4 }, attempts: 2 }
+  - answers: { of: trial, status: 200, worker: { d1: 6 }, attempts: 2 }
+  - received: { e1: 7, e2: 3, p1: 10, d1: 10 }

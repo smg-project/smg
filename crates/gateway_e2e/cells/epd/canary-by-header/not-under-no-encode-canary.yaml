@@ -1,0 +1,19 @@
+# Without the canary block, every image request stays on stable_e (least-load) and hits e1 alone.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-canary]
+  max_report_age_ms: 30000
+profiles:
+  stable_e:
+    score: [least-load]
+    pick: best
+  canary_e:
+    pick: round-robin
+  pre:
+    pick: round-robin
+  dec:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    plan: epd
+    profile: { encode: stable_e, prefill: pre, decode: dec }

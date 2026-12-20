@@ -237,14 +237,26 @@ impl Bed {
             })
             .collect();
         let spec = dir.join(SPEC_FILE);
-        let disaggregated = self
+        let has_encode = self
             .workers
             .iter()
-            .any(|worker| worker.role() != cell::Role::Single);
+            .any(|worker| worker.role() == cell::Role::Encode);
+        let disaggregated = has_encode
+            || self
+                .workers
+                .iter()
+                .any(|worker| worker.role() != cell::Role::Single);
         let regular: Vec<&str>;
+        let encodes: Vec<(&str, Option<u16>)>;
         let prefills: Vec<(&str, Option<u16>)>;
         let decodes: Vec<&str>;
         let bed_workers = if disaggregated {
+            encodes = self
+                .workers
+                .iter()
+                .filter(|worker| worker.role() == cell::Role::Encode)
+                .map(|worker| (worker.url.as_str(), worker.place.bootstrap_port))
+                .collect();
             prefills = self
                 .workers
                 .iter()
@@ -257,9 +269,17 @@ impl Bed {
                 .filter(|worker| worker.role() == cell::Role::Decode)
                 .map(|worker| worker.url.as_str())
                 .collect();
-            BedWorkers::Pairs {
-                prefills: &prefills,
-                decodes: &decodes,
+            if has_encode {
+                BedWorkers::Epd {
+                    encodes: &encodes,
+                    prefills: &prefills,
+                    decodes: &decodes,
+                }
+            } else {
+                BedWorkers::Pairs {
+                    prefills: &prefills,
+                    decodes: &decodes,
+                }
             }
         } else {
             regular = self
@@ -300,8 +320,8 @@ impl Bed {
     }
 }
 
-/// The worker flags a standalone gateway receives at start: one regular list
-/// or disaggregated prefill and decode lists.
+/// The worker flags a standalone gateway receives at start: one regular list,
+/// disaggregated prefill/decode lists, or encode/prefill/decode lists.
 #[derive(Clone, Copy)]
 enum BedWorkers<'a> {
     Regular(&'a [&'a str]),
@@ -309,6 +329,26 @@ enum BedWorkers<'a> {
         prefills: &'a [(&'a str, Option<u16>)],
         decodes: &'a [&'a str],
     },
+    Epd {
+        encodes: &'a [(&'a str, Option<u16>)],
+        prefills: &'a [(&'a str, Option<u16>)],
+        decodes: &'a [&'a str],
+    },
+}
+
+fn emit_bootstrapped(
+    emit: &mut impl FnMut(&'static str, &'static [&'static str], &[&OsStr]),
+    flag: &'static str,
+    nodes: &[(&str, Option<u16>)],
+) {
+    for &(url, bootstrap_port) in nodes {
+        if let Some(port) = bootstrap_port {
+            let port = port.to_string();
+            emit(flag, &[], &[OsStr::new(url), port.as_ref()]);
+        } else {
+            emit(flag, &[], &[OsStr::new(url)]);
+        }
+    }
 }
 
 /// Emits every gateway flag the bed sets itself, in command order: the flag,
@@ -354,14 +394,19 @@ fn each_bed_flag<'a>(
                 }
                 BedWorkers::Pairs { prefills, decodes } => {
                     emit("--pd-disaggregation", &[], &[]);
-                    for &(url, bootstrap_port) in prefills {
-                        if let Some(port) = bootstrap_port {
-                            let port = port.to_string();
-                            emit("--prefill", &[], &[OsStr::new(url), port.as_ref()]);
-                        } else {
-                            emit("--prefill", &[], &[OsStr::new(url)]);
-                        }
+                    emit_bootstrapped(&mut emit, "--prefill", prefills);
+                    for &url in decodes {
+                        emit("--decode", &[], &[OsStr::new(url)]);
                     }
+                }
+                BedWorkers::Epd {
+                    encodes,
+                    prefills,
+                    decodes,
+                } => {
+                    emit("--epd-disaggregation", &[], &[]);
+                    emit_bootstrapped(&mut emit, "--encode", encodes);
+                    emit_bootstrapped(&mut emit, "--prefill", prefills);
                     for &url in decodes {
                         emit("--decode", &[], &[OsStr::new(url)]);
                     }
@@ -385,9 +430,15 @@ pub(crate) fn owned_flags() -> Vec<(&'static str, &'static [&'static str])> {
         prefills: &[("", Some(1))],
         decodes: &[""],
     };
+    let sample_epd = BedWorkers::Epd {
+        encodes: &[("", Some(1))],
+        prefills: &[("", Some(2))],
+        decodes: &[""],
+    };
     for (controller, workers) in [
         (None, BedWorkers::Regular(&[])),
         (None, sample_pairs),
+        (None, sample_epd),
         (Some(""), BedWorkers::Regular(&[])),
     ] {
         each_bed_flag(
