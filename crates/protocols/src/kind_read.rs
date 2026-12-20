@@ -1049,7 +1049,7 @@ impl<'de> Visitor<'de> for UnitOrEmptyMap {
 }
 
 /// A value that is parsed and dropped.
-struct Checked;
+pub(crate) struct Checked;
 
 impl<'de> DeserializeSeed<'de> for Checked {
     type Value = ();
@@ -1088,6 +1088,30 @@ impl<'de> Visitor<'de> for Checked {
 
     fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
         Ok(())
+    }
+
+    fn visit_bytes<E: de::Error>(self, _: &[u8]) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i128<E: de::Error>(self, _: i128) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u128<E: de::Error>(self, _: u128) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(Checked)
+    }
+
+    fn visit_newtype_struct<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(Checked)
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {

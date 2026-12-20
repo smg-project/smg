@@ -236,11 +236,220 @@ pub trait GenerationRequest: Send + Sync {
 }
 
 /// A type that can be either a single string or an array of strings
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum StringOrArray {
     String(String),
     Array(Vec<String>),
+}
+
+pub(crate) trait FromStringOrArray: Sized {
+    fn from_string(s: String) -> Self;
+    fn from_array(v: Vec<String>) -> Self;
+}
+
+#[inline]
+pub(crate) fn cautious_capacity<T>(size_hint: Option<usize>, extra: usize) -> usize {
+    const MAX_PREALLOC_BYTES: usize = 4096;
+    size_hint.map_or(0, |hint| {
+        hint.saturating_add(extra)
+            .min(MAX_PREALLOC_BYTES / size_of::<T>().max(1))
+    })
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn untagged_enum_err<E: de::Error>(name: &'static str) -> E {
+    E::custom(format_args!(
+        "data did not match any variant of untagged enum {name}"
+    ))
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn drain_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<(), A::Error> {
+    while seq.next_element_seed(crate::kind_read::Checked)?.is_some() {}
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn drain_map<'de, A: de::MapAccess<'de>>(mut map: A) -> Result<(), A::Error> {
+    while map.next_key_seed(crate::kind_read::Checked)?.is_some() {
+        map.next_value_seed(crate::kind_read::Checked)?;
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn drain_seq_and_untagged_err<'de, A: SeqAccess<'de>, T>(
+    seq: A,
+    name: &'static str,
+) -> Result<T, A::Error> {
+    drain_seq(seq)?;
+    Err(untagged_enum_err(name))
+}
+
+macro_rules! untagged_reject_other {
+    ($on_other:expr $(, $($kind:ident),+ )?) => {
+        #[cold]
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { $on_other }
+        #[cold]
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { $on_other }
+        #[cold]
+        fn visit_bytes<E: de::Error>(self, _: &[u8]) -> Result<Self::Value, E> { $on_other }
+        #[cold]
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { $on_other }
+        #[cold]
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { $on_other }
+        #[cold]
+        fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            serde::de::DeserializeSeed::deserialize($crate::kind_read::Checked, d)?;
+            $on_other
+        }
+        #[cold]
+        fn visit_newtype_struct<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            serde::de::DeserializeSeed::deserialize($crate::kind_read::Checked, d)?;
+            $on_other
+        }
+        #[cold]
+        fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            $crate::common::drain_map(map)?;
+            $on_other
+        }
+        $($(untagged_reject_other!(@extra $kind, $on_other);)+)?
+    };
+    (@extra ints, $on_other:expr) => {
+        #[cold]
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { $on_other }
+        #[cold]
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { $on_other }
+        #[cold]
+        fn visit_i128<E: de::Error>(self, _: i128) -> Result<Self::Value, E> { $on_other }
+        #[cold]
+        fn visit_u128<E: de::Error>(self, _: u128) -> Result<Self::Value, E> { $on_other }
+    };
+    (@extra str, $on_other:expr) => {
+        #[cold]
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { $on_other }
+    };
+    (@extra seq, $on_other:expr) => {
+        #[cold]
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+            $crate::common::drain_seq(seq)?;
+            $on_other
+        }
+    };
+}
+pub(crate) use untagged_reject_other;
+
+enum StringOrInvalid {
+    Str(String),
+    Invalid,
+}
+
+impl<'de> Deserialize<'de> for StringOrInvalid {
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct StringOrInvalidVisitor;
+
+        impl<'de> Visitor<'de> for StringOrInvalidVisitor {
+            type Value = StringOrInvalid;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a string")
+            }
+
+            #[inline]
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(StringOrInvalid::Str(v.to_owned()))
+            }
+
+            #[inline]
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(StringOrInvalid::Str(v))
+            }
+
+            #[cold]
+            fn visit_char<E: de::Error>(self, v: char) -> Result<Self::Value, E> {
+                Ok(StringOrInvalid::Str(v.to_string()))
+            }
+
+            untagged_reject_other!(Ok(StringOrInvalid::Invalid), ints, seq);
+        }
+
+        deserializer.deserialize_any(StringOrInvalidVisitor)
+    }
+}
+
+#[inline(never)]
+fn read_string_array<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<Vec<String>, A::Error> {
+    let mut items = Vec::with_capacity(cautious_capacity::<String>(seq.size_hint(), 0));
+    while let Some(elem) = seq.next_element::<StringOrInvalid>()? {
+        match elem {
+            StringOrInvalid::Str(s) => items.push(s),
+            StringOrInvalid::Invalid => return drain_seq_and_untagged_err(seq, "StringOrArray"),
+        }
+    }
+    Ok(items)
+}
+
+#[inline]
+pub(crate) fn deserialize_string_or_array<'de, D: Deserializer<'de>, T: FromStringOrArray>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    struct StringOrArrayVisitor<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: FromStringOrArray> Visitor<'de> for StringOrArrayVisitor<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a string or an array of strings")
+        }
+
+        #[inline]
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(T::from_string(v.to_owned()))
+        }
+
+        #[inline]
+        fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(T::from_string(v))
+        }
+
+        #[cold]
+        fn visit_char<E: de::Error>(self, v: char) -> Result<Self::Value, E> {
+            Ok(T::from_string(v.to_string()))
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+            read_string_array(seq).map(T::from_array)
+        }
+
+        untagged_reject_other!(Err(untagged_enum_err("StringOrArray")), ints);
+    }
+
+    deserializer.deserialize_any(StringOrArrayVisitor(std::marker::PhantomData))
+}
+
+impl FromStringOrArray for StringOrArray {
+    #[inline]
+    fn from_string(s: String) -> Self {
+        Self::String(s)
+    }
+
+    #[inline]
+    fn from_array(v: Vec<String>) -> Self {
+        Self::Array(v)
+    }
+}
+
+impl<'de> Deserialize<'de> for StringOrArray {
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_string_or_array(deserializer)
+    }
 }
 
 impl StringOrArray {
