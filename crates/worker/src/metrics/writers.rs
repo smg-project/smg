@@ -109,11 +109,13 @@ mod handles {
     pub(super) use crate::metrics::handles::force_on_this_thread;
     pub(super) use crate::metrics::handles::{is_sentinel, keep_handles, kept, nested};
 
+    pub(super) const MAX_KEPT_PD_ROLES: usize = 8;
+
     #[derive(Default)]
     pub(super) struct EngineRankHandles {
         pub(super) core: Option<EngineCoreHandles>,
         pub(super) kv_capacity: Option<Gauge>,
-        pd: Option<EnginePdHandles>,
+        pd: Vec<EnginePdHandles>,
     }
 
     #[derive(Default)]
@@ -169,14 +171,16 @@ mod handles {
     }
 
     impl EngineRankHandles {
-        pub(super) fn pd(&mut self, role: &str) -> &mut EnginePdHandles {
-            let kept = self
-                .pd
-                .get_or_insert_with(|| EnginePdHandles::new(intern_string(role)));
-            if kept.role.as_ref() != role {
-                *kept = EnginePdHandles::new(intern_string(role));
+        pub(super) fn pd(&mut self, role: &str) -> Option<&mut EnginePdHandles> {
+            if let Some(index) = self.pd.iter().position(|kept| kept.role.as_ref() == role) {
+                return self.pd.get_mut(index);
             }
-            kept
+            if self.pd.len() >= MAX_KEPT_PD_ROLES {
+                return None;
+            }
+            self.pd.reserve_exact(1);
+            self.pd.push(EnginePdHandles::new(intern_string(role)));
+            self.pd.last_mut()
         }
     }
 
@@ -196,7 +200,7 @@ mod handles {
     }
 
     impl EnginePdHandles {
-        fn new(role: Arc<str>) -> Self {
+        pub(super) fn new(role: Arc<str>) -> Self {
             Self {
                 role,
                 kv_transfer_latency: None,
@@ -394,6 +398,43 @@ mod handles {
             }
             assert!(engine_rank(&mut by_model, "one-more-model", 0).is_none());
             assert_eq!(by_model.len(), MAX_KEPT_PER_MAP);
+        }
+
+        #[test]
+        fn engine_pd_handles_keep_one_slot_per_role_across_alternations() {
+            let mut rank = EngineRankHandles::default();
+            for role in ["prefill", "decode", "encode"] {
+                let slot = rank.pd(role).expect("role within cap");
+                slot.kv_transfer_latency = Some(Gauge::noop());
+            }
+            assert_eq!(rank.pd.len(), 3);
+            for role in ["prefill", "decode", "encode", "prefill", "decode"] {
+                let slot = rank.pd(role).expect("kept role stays cached");
+                assert!(
+                    slot.kv_transfer_latency.is_some(),
+                    "{role} slot was evicted"
+                );
+            }
+            assert_eq!(rank.pd.len(), 3);
+        }
+
+        #[test]
+        fn engine_pd_handles_keep_nothing_past_the_cap() {
+            let mut rank = EngineRankHandles::default();
+            for held in 0..MAX_KEPT_PD_ROLES {
+                let slot = rank
+                    .pd(&format!("pd-cap-held-{held}"))
+                    .expect("role within cap");
+                slot.prefill_queue = Some(Gauge::noop());
+            }
+            assert!(rank.pd("pd-cap-overflow").is_none());
+            assert_eq!(rank.pd.len(), MAX_KEPT_PD_ROLES);
+            for held in 0..MAX_KEPT_PD_ROLES {
+                let slot = rank
+                    .pd(&format!("pd-cap-held-{held}"))
+                    .expect("existing kept role stays cached");
+                assert!(slot.prefill_queue.is_some());
+            }
         }
     }
 }
@@ -1422,45 +1463,39 @@ impl Metrics {
                 Some(ranks) => Some(ranks.entry(dp_rank).or_default()),
                 None => handles::engine_rank(by_model, model_id, dp_rank),
             };
-            let recorded = rank
-                .map(|rank| {
-                    Self::set_engine_rank_gauges(rank, worker_url, model_id, role, dp_rank, view);
-                })
-                .is_some();
-            if recorded {
+            if let Some(rank) = rank {
+                Self::set_engine_rank_gauges(Some(rank), worker_url, model_id, role, dp_rank, view);
                 return;
             }
         }
-        Self::set_engine_rank_gauges(
-            &mut handles::EngineRankHandles::default(),
-            worker_url,
-            model_id,
-            role,
-            dp_rank,
-            view,
-        );
+        Self::set_engine_rank_gauges(None, worker_url, model_id, role, dp_rank, view);
     }
 
     fn set_engine_rank_gauges(
-        rank: &mut handles::EngineRankHandles,
+        mut rank: Option<&mut handles::EngineRankHandles>,
         worker_url: &str,
         model_id: &str,
         role: &'static str,
         dp_rank: i32,
         view: &RankMetricsView<'_>,
     ) {
+        let mut unkept_core = None;
+        let mut unkept_kv_capacity = None;
+        let (core_slot, kv_capacity_slot) = match rank.as_deref_mut() {
+            Some(rank) => (&mut rank.core, &mut rank.kv_capacity),
+            None => (&mut unkept_core, &mut unkept_kv_capacity),
+        };
         // A worker of another role at the URL is another registration, which drops the kept
         // handles: one that still names another role here is not this writer's.
-        if rank
-            .core
+        if core_slot
             .as_ref()
             .is_some_and(|core| !std::ptr::eq(core.registered, role) && core.role.as_ref() != role)
         {
-            rank.core = None;
-            rank.kv_capacity = None;
+            *core_slot = None;
+            *kv_capacity_slot = None;
         }
         let mut labels = None;
-        let core = rank.core.get_or_insert_with(|| {
+        let core = core_slot.get_or_insert_with(|| {
             handles::EngineCoreHandles::new(
                 handles::engine_labels(&mut labels, worker_url, model_id, dp_rank),
                 role,
@@ -1472,7 +1507,7 @@ impl Metrics {
         core.gen_throughput.set(view.gen_throughput);
         core.cache_hit_rate.set(view.cache_hit_rate);
         if let Some(capacity) = view.kv_capacity_tokens {
-            rank.kv_capacity
+            kv_capacity_slot
                 .get_or_insert_with(|| {
                     handles::engine_gauge(
                         "smg_engine_kv_capacity_tokens",
@@ -1487,7 +1522,20 @@ impl Metrics {
             if rank_pd_mask(pd_load) == 0 {
                 continue;
             }
-            let pd = rank.pd(pd_load.role);
+            let mut unkept_pd;
+            let pd = match rank.as_deref_mut() {
+                Some(rank) => match rank.pd(pd_load.role) {
+                    Some(kept) => kept,
+                    None => {
+                        unkept_pd = handles::EnginePdHandles::new(Arc::from(pd_load.role));
+                        &mut unkept_pd
+                    }
+                },
+                None => {
+                    unkept_pd = handles::EnginePdHandles::new(intern_string(pd_load.role));
+                    &mut unkept_pd
+                }
+            };
             for (slot, name, value) in [
                 (
                     &mut pd.kv_transfer_latency,
