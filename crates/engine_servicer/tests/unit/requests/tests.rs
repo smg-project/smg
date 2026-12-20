@@ -5,7 +5,6 @@ use std::{
 
 use super::*;
 
-/// Aborting removes the handle, but only dropping the guard finishes a request.
 #[test]
 fn drain_closes_admission_and_counts_aborted_lifetimes() {
     let registry = Arc::new(RequestRegistry::default());
@@ -28,10 +27,6 @@ fn drain_closes_admission_and_counts_aborted_lifetimes() {
     assert!(registry.register("resumed").is_ok());
 }
 
-/// The servicer's own probe is abortable like any request and touches
-/// the active count neither on registration nor on release: its drop
-/// leaves a client's lifetime counted, and the client's drop empties the
-/// count.
 #[test]
 fn an_uncounted_registration_is_abortable_and_outside_the_active_count() {
     let registry = Arc::new(RequestRegistry::default());
@@ -50,9 +45,6 @@ fn an_uncounted_registration_is_abortable_and_outside_the_active_count() {
     assert_eq!(registry.active(), 0);
 }
 
-/// While readiness is held for the planned warm-up, the warm-up's own
-/// requests are admitted and every other id is refused as not serving;
-/// the drain refuses the warm-up's own as well; the release admits all.
 #[test]
 fn a_readiness_hold_admits_only_the_warm_ups_own_requests() {
     let registry = Arc::new(RequestRegistry::default());
@@ -101,10 +93,6 @@ fn a_readiness_hold_admits_only_the_warm_ups_own_requests() {
     assert_eq!(registry.active(), 0);
 }
 
-/// A registry constructed with the lifecycle owner's nonce admits, while
-/// readiness is held, the ids that carry it and nothing else: the bare
-/// form a client's own `rid` can spell is refused, as are a wrong nonce,
-/// a missing ordinal and a suffix after it; the release admits all.
 #[test]
 fn a_readiness_hold_admits_only_the_ids_that_carry_the_warm_ups_nonce() {
     let registry = Arc::new(RequestRegistry::with_warmup_nonce(Some(
