@@ -5325,8 +5325,8 @@ mod tests {
             "content": "hi[INST:x]there",
         })];
 
-        for tok in [&tok_marked, &tok_plain] {
-            let marked = tok.chat_template.marked();
+        for (tok, marked) in [(&tok_marked, true), (&tok_plain, false)] {
+            assert_eq!(tok.chat_template.marked(), marked);
             let prepared = PreparedTools::new(tools.clone());
             // Warm once so the next `_and_controls` render must record two cache hits.
             let warm_params = ChatTemplateParams {
@@ -5369,11 +5369,15 @@ mod tests {
             );
             assert!(with_gen.generation_prompt, "marked={marked}");
             assert!(
-                with_gen.text.ends_with("[INST:x]assistant:[INST:x]raw"),
-                "marked={marked} tail={}",
-                with_gen.text
+                no_gen.text.ends_with("[/INST:x]"),
+                "marked={marked} no_gen={}",
+                no_gen.text
             );
-            assert_ne!(with_gen.text, no_gen.text, "marked={marked}");
+            assert_eq!(
+                with_gen.text,
+                format!("{}[INST:x]assistant:[INST:x]raw", no_gen.text),
+                "marked={marked}"
+            );
             if marked {
                 let ids = match with_gen.encoding {
                     PromptEncoding::Deferred(job) => job.run().unwrap().token_ids().to_vec(),
