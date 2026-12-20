@@ -1,7 +1,3 @@
-//! After an empty pass, a refused turn skips the pass while the process's published
-//! word is unchanged and the skip count lasts. A state change on another list can
-//! invalidate the cached miss. The whole decision still reads the list once per request.
-
 use smg_worker::{
     health::circuit_breaker::CircuitBreakerConfig,
     identity::{basic::ConnectionMode, builder::BasicWorkerBuilder},
@@ -23,7 +19,6 @@ fn none_ready(size: usize) -> (Arc<[Arc<dyn Worker>]>, PublishedList) {
     (list, members)
 }
 
-/// Requires a list with no sendable worker. Distinguishes an empty pass from no pass.
 fn passed_over(engine: &'static InProcess, members: &PublishedList) -> bool {
     let request = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
     let (passed, placed) = passed_by(|| engine.place(&request));
@@ -44,8 +39,6 @@ fn while_the_word_stands<T>(mut round: impl FnMut() -> T) -> T {
     panic!("the process's word of published states never stood still");
 }
 
-/// Like `while_the_word_stands`, but publish from an unrelated worker before each
-/// round so the test list cannot have cached the new word.
 fn under_a_new_word<T>(mut round: impl FnMut(u64) -> T) -> T {
     let other = pool(1);
     let mut overloaded = false;
@@ -69,8 +62,8 @@ fn a_list_that_kept_nobody_is_passed_over_once_while_its_word_stands() {
         let (_list, members) = none_ready(size);
         let first = passed_over(engine, &members);
         assert!(first, "{name}, {size} workers: the pass");
-        // Prime the cache inside the round in case another test invalidated the first pass.
         let behind = while_the_word_stands(|| {
+            // Prime the cache here: another test may have moved the word since the first pass.
             passed_over(engine, &members);
             [passed_over(engine, &members), passed_over(engine, &members)]
         });
@@ -91,8 +84,6 @@ fn a_published_state_that_moves_ends_what_a_list_kept() {
     }
 }
 
-/// After `LOST_SKIPS` skips on one thread, rescan even workers that publish nothing.
-/// Another empty pass resets the count. Concurrent picks may share a decrement.
 #[test]
 fn a_kept_word_serves_a_count_of_picks_and_then_the_list_is_read_again() {
     let skips = usize::try_from(PoolRecords::LOST_SKIPS).expect("a small count");
@@ -108,8 +99,6 @@ fn a_kept_word_serves_a_count_of_picks_and_then_the_list_is_read_again() {
     assert_eq!(passes, held, "the pass, the count of picks, the pass");
 }
 
-/// Pickers like passthrough that check every worker on a miss need no separate pass.
-/// They neither cache nor reuse an empty pass.
 #[test]
 fn a_rule_that_asks_every_worker_keeps_no_word() {
     let engine = hosted(preset("passthrough"));
@@ -123,8 +112,6 @@ fn a_rule_that_asks_every_worker_keeps_no_word() {
     }
 }
 
-/// A breaker timeout can expire without a publication. The whole decision must read
-/// the skipped worker, let the request through and publish the change.
 #[test]
 fn a_worker_whose_circuits_timeout_ran_out_is_placed_behind_a_pick_that_read_it_not() {
     const TIMEOUT: Duration = Duration::from_millis(40);
@@ -153,7 +140,6 @@ fn a_worker_whose_circuits_timeout_ran_out_is_placed_behind_a_pick_that_read_it_
         let lent = members.lent();
         assert!(passed_over(engine, &members), "attempt {attempt}");
         thread::sleep(TIMEOUT + Duration::from_millis(20));
-        // The next turn lands on the worker that is not ready.
         let of_list = engine.members_of(lent);
         of_list.rotation.0.store(0, atomic::Ordering::Relaxed);
         let records = of_list.records.get();

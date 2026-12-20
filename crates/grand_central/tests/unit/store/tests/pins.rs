@@ -1,16 +1,11 @@
-//! Retained pins follow the same worker to a new ID in place or on return within the absence limit.
-//! A role change means a different worker. Followers apply this rule to writes and snapshots.
-
 use super::*;
 
-/// Simulates a keyed dispatch in the current engine's session table.
 pub(crate) fn pinned(store: &MemoryStore, key: u64, worker: WorkerId) {
     let world = store.snapshot();
     let table = world.spec().engine().sessions();
     table.dispatched(Session::from_raw(key), SessionVerdict::Pinned, worker, 0);
 }
 
-/// The worker `key`'s first pin names in that table.
 pub(crate) fn pin_of(store: &MemoryStore, key: u64) -> Option<WorkerId> {
     let world = store.snapshot();
     let table = world.spec().engine().sessions();
@@ -63,7 +58,6 @@ thread_local! {
     static AT_RELEASE: RefCell<Option<Hook>> = const { RefCell::new(None) };
 }
 
-/// Accepts writes and runs this thread's hook after the store releases the write locks.
 /// Take the hook first so a nested write cannot invoke it again.
 struct AtTheRelease;
 
@@ -109,7 +103,6 @@ impl Journal for AtTheRelease {
     }
 
     fn led(&self) -> Option<u64> {
-        // It keeps no log, so it tracks no take.
         None
     }
 
@@ -125,7 +118,6 @@ impl Journal for AtTheRelease {
     }
 }
 
-/// The journal runs the third registration at the second's lock release.
 #[test]
 fn registrations_of_one_key_rename_its_pins_in_their_order() {
     use std::rc::Rc;
@@ -155,7 +147,6 @@ fn registrations_of_one_key_rename_its_pins_in_their_order() {
     assert_eq!(of(12), third.get());
 }
 
-/// On a role change at return, the old pin must still be visible at unlock and disappear afterward.
 #[test]
 fn a_returned_keys_old_pins_are_forgotten_behind_the_workers_lock() {
     use std::rc::Rc;
@@ -176,7 +167,6 @@ fn a_returned_keys_old_pins_are_forgotten_behind_the_workers_lock() {
     assert_eq!(pin_of(&store, 11), None, "another worker takes no pin");
 }
 
-/// The longest session TTL in the spec bounds the absence.
 #[test]
 fn a_key_registered_again_past_the_absences_time_takes_no_pin() {
     let store = MemoryStore::new();
@@ -192,7 +182,6 @@ fn a_key_registered_again_past_the_absences_time_takes_no_pin() {
     assert_eq!(pin_of(&store, 11), None);
 }
 
-/// Expiry needs no further membership write or decision.
 #[test]
 fn the_tick_ends_the_absence_of_a_key_that_stays_away() {
     let store = MemoryStore::new();
@@ -251,7 +240,6 @@ fn a_followed_key_registered_again_as_the_worker_it_was_takes_its_pins() {
     assert_eq!(pins_held(&follower), 0, "the old worker's pin");
 }
 
-/// A follower times absence locally from the removal it applied, even for a return by snapshot.
 #[test]
 fn a_followed_key_registered_again_past_the_absences_time_takes_no_pin() {
     let leader = MemoryStore::new();
@@ -280,7 +268,6 @@ fn a_followed_key_registered_again_past_the_absences_time_takes_no_pin() {
     }
 }
 
-/// The follower must retain the absence across promotion.
 #[test]
 fn a_key_a_follower_saw_leave_takes_its_pins_at_the_followers_own_write() {
     let (leader, follower) = (MemoryStore::new(), MemoryStore::new());
@@ -294,7 +281,6 @@ fn a_key_a_follower_saw_leave_takes_its_pins_at_the_followers_own_write() {
     assert_eq!(pin_of(&follower, 11), Some(again));
 }
 
-/// Watch and restore must account for keys that left even when the follower missed the writes.
 #[test]
 fn a_snapshot_moves_the_pins_of_the_rows_it_drops() {
     for restore in [false, true] {
@@ -341,7 +327,6 @@ fn a_snapshot_moves_the_pins_of_the_rows_it_drops() {
     }
 }
 
-/// For duplicate IDs, both watch and restore must use the final row for pins and the key index.
 #[test]
 fn a_cut_that_names_an_id_twice_moves_a_keys_pins_by_its_last_row() {
     for restore in [false, true] {
@@ -411,7 +396,6 @@ fn a_cut_that_names_an_id_twice_leaves_its_earlier_key_free() {
     }
 }
 
-/// A bare watch or restore needs the old row to record an absence. `follow_handed` kept none.
 #[test]
 fn a_bare_snapshot_that_drops_a_member_the_handed_entry_wrote_files_nothing() {
     for restore in [false, true] {
@@ -446,7 +430,6 @@ fn a_bare_snapshot_that_drops_a_member_the_handed_entry_wrote_files_nothing() {
     }
 }
 
-/// For a handed member, a bare snapshot lacks the old row needed to match a new ID.
 #[test]
 fn a_bare_snapshot_that_holds_a_handed_members_key_again_ends_its_pins() {
     for restore in [false, true] {
@@ -483,7 +466,6 @@ fn a_bare_snapshot_that_holds_a_handed_members_key_again_ends_its_pins() {
     }
 }
 
-/// Omitting a key again preserves its recorded absence while it remains within the time limit.
 #[test]
 fn a_snapshot_returns_a_key_that_had_left_to_its_pins() {
     let (leader, follower) = (MemoryStore::new(), MemoryStore::new());
@@ -510,7 +492,6 @@ fn a_snapshot_returns_a_key_that_had_left_to_its_pins() {
     assert_eq!(of(12), Some(back.id()), "still on file behind two cuts");
 }
 
-/// With the list full, a snapshot drops pins for keys it would otherwise record as absent.
 #[test]
 fn a_snapshot_files_no_more_keys_than_the_list_holds() {
     use super::super::memory::GONE_KEYS;

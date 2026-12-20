@@ -1,7 +1,3 @@
-//! What a registration expects under its URLs: an add over an absent URL,
-//! a replacement over the row its asker saw, and what refuses each. A
-//! found row's event signal, stated by the door itself.
-
 use super::*;
 
 #[test]
@@ -14,8 +10,6 @@ fn a_found_row_states_its_event_signal() {
     check_event_signal(local_door);
 }
 
-/// A generation whose prefill profile of `pd/*` reads the index, and no
-/// other profile of it.
 fn prefill_reads_the_index() -> AppliedSpec {
     let text = r#"{
           "apiVersion": "smg.policy/v1",
@@ -35,14 +29,8 @@ fn prefill_reads_the_index() -> AppliedSpec {
     AppliedSpec::validate(&spec).expect("the document validates")
 }
 
-/// The door states a found row's event signal itself, whatever the
-/// facts state: what the generation in force reads for the row's first
-/// model in the phase of its role, and only for a gRPC worker. A write
-/// under a later generation states it again.
 pub(crate) fn check_event_signal(open: impl Fn() -> (Arc<MemoryStore>, Box<dyn Rows>)) {
     const PAIRED: &str = "pd/x";
-    // The row's model, role and wire, what its facts state, and what the
-    // door states.
     let rows = [
         (PAIRED, Role::Prefill, WireModes::GRPC, false, true),
         (PAIRED, Role::Decode, WireModes::GRPC, true, false),
@@ -76,7 +64,6 @@ pub(crate) fn check_event_signal(open: impl Fn() -> (Arc<MemoryStore>, Box<dyn R
         );
         assert_eq!(indexed_under(&row).is_some(), asked);
 
-        // Every profile of the cache-aware preset reads the index.
         let mut later = PolicySpec::preset("cache_aware").expect("the preset");
         later.generation = 2;
         store
@@ -93,11 +80,6 @@ pub(crate) fn check_event_signal(open: impl Fn() -> (Arc<MemoryStore>, Box<dyn R
     }
 }
 
-/// An add registers an absent URL. Where every row it states stands it
-/// is refused before a fact is stated, whoever made the rows. A
-/// replacement is laid over the row its asker saw by the rule every
-/// registration takes, and is refused where that row moved or left. An
-/// add of ranks over a standing rank that differs writes no rank.
 pub(crate) fn check_expectations(open: Open) {
     let (store, door) = open();
     let control = Registrant::Control;
@@ -128,7 +110,6 @@ pub(crate) fn check_expectations(open: Open) {
     );
     assert_eq!(store.epoch(), epoch);
 
-    // New labels are laid in place, and the row's revision moves on.
     let relabelled = |_: Option<&WorkerFacts>| WorkerFacts {
         labels: [("tier".to_owned(), "gold".to_owned())].into(),
         ..stated()
@@ -142,7 +123,6 @@ pub(crate) fn check_expectations(open: Open) {
         Err(MembershipWriteRefused::Moved)
     );
 
-    // Other models are the URL's next life, as under an upsert.
     let moved = door.read_under(URL).expect("the relabelled row");
     let other = |_: Option<&WorkerFacts>| WorkerFacts {
         models: vec!["other".to_owned()],
@@ -163,8 +143,6 @@ pub(crate) fn check_expectations(open: Open) {
         })
     );
 
-    // A draining row is leaving: its removal wins over a replacement,
-    // which is told so. Another maker is told the row is not its own.
     let seen = standing(&next);
     assert_eq!(
         door.drained(Remover::Registrant(&control), URL, seen),
@@ -183,7 +161,6 @@ pub(crate) fn check_expectations(open: Open) {
         Some((next.id, WorkerStatus::Draining))
     );
 
-    // The row its asker saw left.
     assert_eq!(
         door.gone(Remover::Registrant(&control), URL, seen),
         Ok(MembershipWriteOutcome::Removed(next.id))
@@ -194,9 +171,6 @@ pub(crate) fn check_expectations(open: Open) {
     );
     assert_eq!(door.read_under(URL), None);
 
-    // The second of two ranks stands with another label: the add
-    // writes neither. Both ranks are registered at the door and the
-    // first is removed there, so the second stands alone.
     let (store, door) = open();
     let two = ranked(2);
     let gold = WorkerFacts {
@@ -214,8 +188,6 @@ pub(crate) fn check_expectations(open: Open) {
     );
     assert_eq!(store.epoch(), epoch);
 
-    // Two ranks are added in one write. The engine's row in its other
-    // form refuses an add, and a replacement states one row.
     let (store, door) = open();
     let add = |facts: &[WorkerFacts]| find_rows_over(&*door, &control, Precondition::Absent, facts);
     let ranks = add(&two).expect("two ranks added");

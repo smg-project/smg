@@ -1,12 +1,3 @@
-//! Check what stages read from the decision's load snapshot. Signal cells use positions
-//! in the full worker list, even after a draw or filter. The caller's cells use its
-//! own positions, so the engine must ignore them even without a snapshot.
-//!
-//! A report listing fewer ranks than it counts gives no signal value. Otherwise a single
-//! row represents the whole worker regardless of width. For multiple rows, the row count
-//! must match the number of ranks the worker represents. A registration for one specific
-//! rank or with no width represents one rank. A zero report count can mean it was omitted.
-
 use std::{
     mem,
     sync::Arc,
@@ -57,10 +48,8 @@ mod pair;
 const MODEL: &str = "model-a";
 const PLAIN_MODEL: &str = "model-b";
 
-/// List position and optional `held` value for each row scored.
 type Read = Arc<Mutex<Vec<(u32, Option<f64>)>>>;
 
-/// Scoring row by row lets a picker that draws first pass only the drawn rows.
 #[derive(Debug)]
 struct ReadsHeld {
     held: SignalColumn,
@@ -163,7 +152,6 @@ fn built_of(document: &PolicySpec) -> Built {
     let (read, seen) = (Read::default(), Arc::new(Mutex::new(Vec::new())));
     let issued = Arc::new(Mutex::new(Vec::new()));
     let (kept, saw, heard) = (Arc::clone(&read), Arc::clone(&seen), Arc::clone(&issued));
-    // The engine over worker lists holds a binding's labels.
     let mut stages = StageRegistry::builtin().holding_labels();
     let added = stages.scorer_with("reads-held", move |build| {
         Ok(Box::new(ReadsHeld {
@@ -195,7 +183,6 @@ fn reads(signal: &str, pick: &str) -> String {
     )
 }
 
-/// A request fits when used tokens plus prompt tokens do not exceed capacity.
 const ROOM: &str = r#"{"has-room":{
     "used":{"signal.kv_tokens_used":1,"request.prompt_tokens":1},
     "capacity_per_worker":"signal.kv_tokens_capacity"}}"#;
@@ -242,7 +229,6 @@ fn report(values: Vec<NamedValue>) -> WorkerLoadResponse {
     ranks(vec![values])
 }
 
-/// The fixed token counts are available by name even with an empty named-value list.
 fn holds(used: i32, capacity: i32) -> WorkerLoadResponse {
     let mut report = report(vec![]);
     for rank in &mut report.loads {
@@ -281,7 +267,6 @@ fn rank_row(rank: usize) -> Arc<dyn Worker> {
     Arc::new(worker)
 }
 
-/// One worker represents all `ranks` without registering a particular rank.
 fn wide_at(url: &str, ranks: usize) -> Arc<dyn Worker> {
     let mut spec = WorkerSpec::new(url);
     spec.dp_size = Some(ranks);
@@ -299,7 +284,6 @@ fn wide(at: usize, ranks: usize) -> Arc<dyn Worker> {
     wide_at(&url(at), ranks)
 }
 
-/// Keep the returned task set alive while polling the load route.
 async fn polled_engine(answer: &'static str) -> (String, JoinSet<std::io::Result<()>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
     let url = format!("http://{}", listener.local_addr().expect("its address"));
@@ -310,7 +294,6 @@ async fn polled_engine(answer: &'static str) -> (String, JoinSet<std::io::Result
     (url, served)
 }
 
-/// These decisions read snapshots without booking through the monitor.
 struct Readers;
 
 impl LoadConsumer for Readers {
@@ -321,7 +304,6 @@ impl LoadConsumer for Readers {
     fn reconcile_in_flight(&self, _: &dyn Worker) {}
 }
 
-/// Use the worker monitor so pushed records go through its own report conversion.
 fn monitor_over(workers: &[Arc<dyn Worker>]) -> (Arc<WorkerMonitor<Members>>, LoadReceiver) {
     let registry = Arc::new(WorkerRegistry::new());
     for worker in workers {
@@ -540,7 +522,6 @@ fn a_value_ends_by_its_signals_maximum_age_from_its_own_sample() {
     }
 }
 
-/// The merged report models a poll with both pushed ranks present but no explicit rank count.
 #[test]
 fn a_whole_report_of_several_ranks_gives_one_value_and_a_short_one_none() {
     let made = [
@@ -586,7 +567,6 @@ fn a_whole_report_of_several_ranks_gives_one_value_and_a_short_one_none() {
     }
 }
 
-/// Counting the listed rows alone cannot detect a missing rank in a multi-row report.
 #[test]
 fn a_report_of_several_ranks_is_read_of_the_object_that_stands_for_as_many() {
     let built = built(&reads(r#","across_ranks":"sum""#, "best"));
@@ -615,7 +595,6 @@ const THREE_RANKS: &str = r#"{"dp_rank_count":3,"loads":[
     {"dp_rank":1,"values":[{"name":"held","unit":"tokens","value":7.0}]},
     {"dp_rank":2,"values":[{"name":"held","unit":"tokens","value":9.0}]}]}"#;
 
-/// Here the monitor keeps the pushed rank count at least three. A full poll adds no pushed rank.
 #[tokio::test]
 async fn a_pushed_report_short_of_its_objects_ranks_gives_no_value_behind_a_whole_poll() {
     const INTERVAL: Duration = Duration::from_secs(10);
@@ -673,7 +652,6 @@ fn a_rule_of_the_two_token_counts_keeps_the_workers_the_request_fits() {
     ));
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
-    // The fourth worker lacks a report, so the filter excludes it when another worker fits.
     for (fits, used) in [(1, [900, 100, 950]), (2, [801, 900, 800])] {
         let reports = used.into_iter().enumerate();
         let loads = snapshot(reports.map(|(at, used)| (at, holds(used, 1_000))));
@@ -689,7 +667,6 @@ fn a_rule_of_the_two_token_counts_keeps_the_workers_the_request_fits() {
     }
 }
 
-/// Within one spec, later decisions reuse the list's conversion for the same snapshot.
 #[test]
 fn a_lists_cells_are_made_once_a_snapshot() {
     let built = built(&reads("", "best"));
@@ -710,7 +687,6 @@ fn a_lists_cells_are_made_once_a_snapshot() {
     }
 }
 
-/// Reading the conversion count must leave an unused list's cell empty.
 #[test]
 fn a_lists_conversions_are_counted_under_the_asking_engines_document() {
     let (older, newer) = (built(&reads("", "best")), built(&reads("", "best")));
@@ -763,7 +739,6 @@ fn a_draw_reads_the_drawn_workers_own_values() {
     );
 }
 
-/// The pin check needs cells up front to follow the pin by its row alone when the request fits.
 #[test]
 fn a_pins_worker_is_asked_its_signal_ahead_of_the_pass_over_the_list() {
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
@@ -783,7 +758,6 @@ fn a_pins_worker_is_asked_its_signal_ahead_of_the_pass_over_the_list() {
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
 
-    // Dispatch pins the key to the only worker with room.
     let mut keyed = asks(51, &members, Some(&room_at(4, 2)));
     keyed.request.facts.session_key = Identity::hashed(51);
     let now = Instant::now();
@@ -808,7 +782,6 @@ fn a_pins_worker_is_asked_its_signal_ahead_of_the_pass_over_the_list() {
     assert_eq!(first_of(&moved), 0);
 }
 
-/// The plain request still converts the list for reuse by the other model but gets no cells here.
 #[test]
 fn a_profile_that_reads_no_signal_is_lent_no_cells() {
     let built = built(&format!(
@@ -841,7 +814,6 @@ fn a_profile_that_reads_no_signal_is_lent_no_cells() {
         "the cells the first decision left"
     );
 
-    // The list caches the first model's needs. The other model consults the spec in either order.
     let members = PublishedList::new(Arc::clone(&list));
     let read = read_at(&built, &asks(7, &members, Some(&loads)), Instant::now());
     assert_eq!(read, stepped_values(10.0));
@@ -876,7 +848,6 @@ fn a_cost_term_of_a_named_signal_names_the_worker_that_states_the_least() {
     }
 }
 
-/// Both entries lend cells when deciding this single request because its profile reads a signal.
 #[test]
 fn the_entry_that_issues_no_lease_is_lent_the_cells_too() {
     let built = built(&reads("", "best"));
@@ -891,7 +862,6 @@ fn the_entry_that_issues_no_lease_is_lent_the_cells_too() {
     assert_eq!(read, stepped_values(10.0));
 }
 
-/// Here the shadow alone needs cells in the shared facts. Count it after issuing the live decision.
 #[test]
 fn a_shadow_profile_reads_the_cells_its_live_decision_was_lent() {
     let document = r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -911,7 +881,6 @@ fn a_shadow_profile_reads_the_cells_its_live_decision_was_lent() {
     assert_eq!(counted.iter().sum::<u64>(), 1, "{counted:?}");
 }
 
-/// The copy carrying cells must return the decision time to the original request for lease issue.
 #[test]
 fn a_lease_is_issued_at_its_decisions_instant_where_cells_were_lent() {
     let built = built(&format!(
@@ -938,7 +907,6 @@ fn a_lease_is_issued_at_its_decisions_instant_where_cells_were_lent() {
     assert_eq!(*built.issued.lock(), plain, "the same instant");
 }
 
-/// With a maximum age and a row per rank, each pushed value expires relative to its own sample.
 #[tokio::test]
 async fn each_rank_that_is_a_row_reads_its_own_pushed_values() {
     let built = built(&reads(r#","max_age_ms":1000"#, "best"));
@@ -962,7 +930,6 @@ async fn each_rank_that_is_a_row_reads_its_own_pushed_values() {
     assert_eq!(read, [(0, Some(6.0)), (1, None)]);
 }
 
-/// Here a push omitting both fixed token counts preserves their last values and sample times.
 #[tokio::test]
 async fn a_pushing_workers_token_counts_are_read_behind_a_record_that_leaves_them_out() {
     let built = built(&format!(
@@ -1087,7 +1054,6 @@ fn a_labelled_bindings_request_reads_its_signal_of_the_workers_that_carry_the_la
     assert_eq!(read, [(1, Some(11.0)), (3, Some(13.0))]);
 }
 
-/// The copy with cells must keep the binding chosen by the label logic for this short prompt.
 #[test]
 fn a_labelled_request_that_reads_a_signal_beside_a_request_field_takes_its_own_binding() {
     let document = r#"{"apiVersion":"smg.policy/v1","generation":1,

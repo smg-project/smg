@@ -1,5 +1,3 @@
-//! Per-thread allocation pins for Nemotron-H Omni video validation and scratch reuse.
-//! Runs in its own test binary so process-wide pools never race with other crate tests.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -64,8 +62,6 @@ fn assert_shape_refusal<T: std::fmt::Debug>(
     );
 }
 
-/// Hostile unbacked sizes, mismatched frame sizes, and short frames are refused
-/// before reserving clip storage or building resize weights.
 #[test]
 fn hostile_and_mismatched_video_clips_refuse_without_buffer_or_weight_allocations() {
     assert_eq!(
@@ -79,9 +75,9 @@ fn hostile_and_mismatched_video_clips_refuse_without_buffer_or_weight_allocation
     let good = pattern_rgb(64, 48, 1);
     let other = pattern_rgb(48, 32, 2);
 
-    // `EmptyBatch` is a unit error variant with no message String, so 0 B is exact
-    // once a first call has warmed the clip byte limit's `OnceLock` (reading a set
-    // `SMG_VIDEO_MAX_DECODED_BYTES` allocates its value String on first use).
+    // `EmptyBatch` is a unit error variant with no message String, so 0 B is exact once a first
+    // call has warmed the clip byte limit's `OnceLock` (reading a set `SMG_VIDEO_MAX_DECODED_BYTES`
+    // allocates its value String on first use).
     drop(proc.preprocess_video_rgb(&[], &clip));
     let (empty_res, empty_bytes, _) = counted(|| proc.preprocess_video_rgb(&[], &clip));
     assert!(
@@ -170,8 +166,6 @@ fn hostile_and_mismatched_video_clips_refuse_without_buffer_or_weight_allocation
         assert_shape_refusal(name, res, bytes);
     }
 
-    // Wrapping declared sizes (`usize` wrap and `u32` wrap) across packed and
-    // reference layouts (Square, Patches keep_aspect=false/true), RGB & sampled.
     let b509 = vec![0u8; 509];
     let b175k = vec![0u8; 175_436];
     let wrap_cases: [(&str, u32, u32, &[u8]); 3] = [
@@ -209,8 +203,6 @@ fn hostile_and_mismatched_video_clips_refuse_without_buffer_or_weight_allocation
         }),
     ];
 
-    // Malformed later frames (frame 0 valid) must also refuse before allocating
-    // clip storage or weights in every reference-layout configuration.
     for (name, frames) in &second_frame_cases {
         for (i, rp) in ref_procs.iter().enumerate() {
             let (res, bytes, _) =
@@ -254,8 +246,6 @@ fn hostile_and_mismatched_video_clips_refuse_without_buffer_or_weight_allocation
     }
 }
 
-/// Multi-frame packed video clips reuse `TorchAaScratch` across frames instead of
-/// allocating fresh window, band, and strip buffers per frame.
 #[test]
 fn multi_frame_packed_video_reuses_resize_scratch_buffers() {
     assert_eq!(
@@ -275,7 +265,6 @@ fn multi_frame_packed_video_reuses_resize_scratch_buffers() {
         })
         .collect();
 
-    // Warm once on this thread and derive the planned output grid from the clip.
     let warm = proc.preprocess_video_rgb(&refs[..1], &clip).unwrap();
     let grid_val = warm.model_specific.get("video_grid_thw");
     assert!(
@@ -289,8 +278,6 @@ fn multi_frame_packed_video_reuses_resize_scratch_buffers() {
     let expected_shape = warm.encoder_input.shape().to_vec();
     drop(warm);
 
-    // Build a kept-grid frame of the same output dimensions (no resize, same metadata
-    // and output tensor) to separate resize allocations from unrelated post-resize work.
     let kept_raw = pattern_rgb(out_w, out_h, 9);
     let kept_ref = [RgbFrameRef {
         width: out_w as u32,
@@ -309,8 +296,6 @@ fn multi_frame_packed_video_reuses_resize_scratch_buffers() {
     let (r4, _, calls_4) = counted(|| proc.preprocess_video_rgb(&refs[..4], &clip).unwrap());
     drop(r4);
 
-    // A resized frame must allocate at least one 16-row f32 strip buffer (plus weights
-    // and workspace) beyond a same-output kept-grid frame on this thread.
     let strip_bytes = 16 * out_w * 3 * size_of::<f32>();
     assert!(
         bytes_1 >= bytes_kept + strip_bytes,

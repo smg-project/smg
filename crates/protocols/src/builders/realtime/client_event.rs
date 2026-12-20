@@ -1,15 +1,3 @@
-//! Constructors for ClientEvent
-//!
-//! Associated functions on `ClientEvent` for constructing client-to-server
-//! events programmatically. Useful when the gateway needs to inject events
-//! (e.g., MCP tool call results) into the upstream connection.
-//!
-//! ```ignore
-//! ClientEvent::session_update(Some("evt_1".into()), config)
-//! ClientEvent::conversation_item_create(Some("evt_2".into()), None, item)
-//! ClientEvent::response_create(Some("evt_3".into()), Some(params))
-//! ```
-
 use crate::{
     realtime_conversation::RealtimeConversationItem,
     realtime_events::{ClientEvent, SessionConfig},
@@ -17,9 +5,6 @@ use crate::{
 };
 
 impl ClientEvent {
-    // ---- Session ----
-
-    /// Build a `session.update` event.
     pub fn session_update(event_id: Option<String>, session: SessionConfig) -> Self {
         Self::SessionUpdate {
             event_id,
@@ -27,9 +12,6 @@ impl ClientEvent {
         }
     }
 
-    // ---- Conversation items ----
-
-    /// Build a `conversation.item.create` event.
     pub fn conversation_item_create(
         event_id: Option<String>,
         previous_item_id: Option<String>,
@@ -42,9 +24,6 @@ impl ClientEvent {
         }
     }
 
-    // ---- Response ----
-
-    /// Build a `response.create` event.
     pub fn response_create(
         event_id: Option<String>,
         response: Option<RealtimeResponseCreateParams>,
@@ -55,10 +34,6 @@ impl ClientEvent {
         }
     }
 }
-
-// ============================================================================
-// Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {
