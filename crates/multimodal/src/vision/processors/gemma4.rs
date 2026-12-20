@@ -392,24 +392,24 @@ impl Layout {
         self.pixels(raw, source_w, source_h, filter)
     }
 
-    #[cfg(test)]
-    fn write_positions(&self, positions: &mut [i64]) {
-        let real = self.num_patches() * 2;
-        for (index, position) in positions[..real]
-            .as_chunks_mut::<2>()
-            .0
-            .iter_mut()
-            .enumerate()
-        {
-            position[0] = (index % self.grid_w) as i64;
-            position[1] = (index / self.grid_w) as i64;
-        }
-        positions[real..].fill(-1);
-    }
-
-    /// Appends `(x, y)` for active patches and `-1` padding for `max_patches`.
+    /// Appends `(x, y)` in reading order (`x` inner, `y` outer) for active patches
+    /// and `-1` padding up to `max_patches`. Kept `#[inline(never)]` so `encode_wire`
+    /// stays small enough for LLVM to inline the `float16` formula; `PAD` chunks keep
+    /// the `-1` fill from lowering to a `0xFF` `memset`.
     #[inline(never)]
-    fn extend_positions(&self, positions: &mut Vec<i64>, max_patches: usize) {
+    fn extend_positions(
+        &self,
+        positions: &mut Vec<i64>,
+        max_patches: usize,
+    ) -> Result<(), TransformError> {
+        let pad_patches = max_patches.checked_sub(self.num_patches()).ok_or_else(|| {
+            shape(format!(
+                "Gemma 4 layout ({}x{} = {} patches) exceeds max_patches {max_patches}",
+                self.grid_w,
+                self.grid_h,
+                self.num_patches()
+            ))
+        })?;
         let mut row = [0_i64; 128];
         for y in 0..self.grid_h {
             let yi = y as i64;
@@ -430,7 +430,7 @@ impl Layout {
             }
         }
         const PAD: [i64; 64] = [-1; 64];
-        let mut rem = (max_patches - self.num_patches()) * 2;
+        let mut rem = pad_patches * 2;
         while rem >= PAD.len() {
             positions.extend_from_slice(&PAD);
             rem -= PAD.len();
@@ -438,10 +438,12 @@ impl Layout {
         if rem > 0 {
             positions.extend_from_slice(&PAD[..rem]);
         }
+        Ok(())
     }
 }
 
 /// Reserves `len` `i64` slots without `alloc_zeroed` so jemalloc reuses dirty pages.
+/// Kept `#[inline(never)]` so `preprocess_into_wire` keeps its `float16` inlining.
 #[inline(never)]
 fn reserve_positions(len: usize) -> Result<Vec<i64>, TransformError> {
     let mut positions = Vec::new();
@@ -673,7 +675,7 @@ fn encode_wire<F: RgbSource, W: StripWriter>(
         }
     }
     band[written..].fill(0);
-    layout.extend_positions(positions, params.max_patches());
+    layout.extend_positions(positions, params.max_patches())?;
     Ok(layout.num_patches() / (params.pool * params.pool))
 }
 
@@ -750,13 +752,27 @@ fn stack<F: RgbSource>(
     // Release resize kernels and writer tables before allocating `positions` to keep peak live
     // bytes below the per-frame resize peak.
     drop(encoder);
-    let mut positions = reserve_positions(pos_len)?;
+    let mut positions = match reserve_positions(pos_len) {
+        Ok(positions) => positions,
+        Err(error) => {
+            scratch::give_f32(values);
+            return Err(error);
+        }
+    };
     let pool_area = params.pool * params.pool;
     let mut tokens = Vec::with_capacity(count);
     for layout in &layouts {
-        layout.extend_positions(&mut positions, max_patches);
+        if let Err(error) = layout.extend_positions(&mut positions, max_patches) {
+            scratch::give_f32(values);
+            return Err(error);
+        }
         tokens.push(layout.num_patches() / pool_area);
     }
+    assert_eq!(
+        positions.len(),
+        pos_len,
+        "Gemma 4 positions length mismatch"
+    );
     let tensor = Array3::from_shape_vec((count, max_patches, patch_pixels), values)
         .map_err(|error| shape(format!("failed to build Gemma 4 patches: {error}")))?;
     let positions = ModelSpecificValue::IntTensor {
@@ -906,15 +922,21 @@ impl Gemma4Processor {
         };
         let mut tokens = Vec::with_capacity(images.len());
         for (image, band) in images.iter().zip(wire.chunks_exact_mut(band_bytes)) {
-            tokens.push(encode_wire(
-                *image,
-                params,
-                &self.pixels,
-                writer,
-                band,
-                &mut positions,
-            )?);
+            let token_count =
+                match encode_wire(*image, params, &self.pixels, writer, band, &mut positions) {
+                    Ok(token_count) => token_count,
+                    Err(error) => {
+                        buffer_pool::recycle(wire);
+                        return Err(error);
+                    }
+                };
+            tokens.push(token_count);
         }
+        assert_eq!(
+            positions.len(),
+            pos_len,
+            "Gemma 4 positions length mismatch"
+        );
         let encoder_input = EncoderInput::wire(
             wire,
             dtype,
@@ -1185,11 +1207,9 @@ mod tests {
             ..Pixels::from_config(&image_config()).unwrap()
         };
         let mut values = vec![f32::NAN; params.max_patches() * params.patch_pixels()];
-        let mut positions = vec![99_i64; params.max_patches() * 2];
         let mut encoder = BatchEncoder::new(params, &pipeline);
         let layout = Layout::new(width, height, params, &pipeline).unwrap();
         encoder.encode(&frame, &layout, false, &mut values).unwrap();
-        layout.write_positions(&mut positions);
         let tokens = layout.num_patches() / (params.pool * params.pool);
         let (patch, patch_pixels) = (params.patch, params.patch_pixels());
         let (grid_w, grid_h) = (width / patch, height / patch);
@@ -1215,20 +1235,21 @@ mod tests {
         assert_eq!(tokens, grid_w * grid_h / (params.pool * params.pool));
     }
 
+    fn reference_positions(grid_w: usize, grid_h: usize, max_patches: usize) -> Vec<i64> {
+        let mut want = vec![0_i64; max_patches * 2];
+        let real = grid_w * grid_h;
+        for i in 0..real {
+            want[2 * i] = (i % grid_w) as i64;
+            want[2 * i + 1] = (i / grid_w) as i64;
+        }
+        for slot in &mut want[real * 2..] {
+            *slot = -1;
+        }
+        want
+    }
+
     #[test]
     fn reserve_and_extend_positions_match_zeroed_reference_across_shapes() {
-        let reference = |grid_w: usize, grid_h: usize, max_patches: usize| -> Vec<i64> {
-            let mut want = vec![0_i64; max_patches * 2];
-            let real = grid_w * grid_h;
-            for i in 0..real {
-                want[2 * i] = (i % grid_w) as i64;
-                want[2 * i + 1] = (i / grid_w) as i64;
-            }
-            for slot in &mut want[real * 2..] {
-                *slot = -1;
-            }
-            want
-        };
         let check = |grid_w: usize, grid_h: usize, max_patches: usize| {
             let layout = Layout {
                 width: grid_w * 16,
@@ -1237,14 +1258,26 @@ mod tests {
                 grid_h,
             };
             let len = max_patches * 2;
-            let want = reference(grid_w, grid_h, max_patches);
-            let mut got = reserve_positions(len).expect("valid position budget");
-            layout.extend_positions(&mut got, max_patches);
-            assert_eq!(got.capacity(), len, "exact reservation for {len}");
-            assert_eq!(got.len(), len);
+            let want = reference_positions(grid_w, grid_h, max_patches);
+            let mut got = reserve_positions(len)
+                .unwrap_or_else(|e| panic!("grid={grid_w}x{grid_h} max={max_patches}: {e:?}"));
+            layout
+                .extend_positions(&mut got, max_patches)
+                .unwrap_or_else(|e| panic!("grid={grid_w}x{grid_h} max={max_patches}: {e:?}"));
+            assert_eq!(
+                got.capacity(),
+                len,
+                "exact reservation grid={grid_w}x{grid_h} max={max_patches}"
+            );
+            assert_eq!(
+                got.len(),
+                len,
+                "len grid={grid_w}x{grid_h} max={max_patches}"
+            );
             assert_eq!(got, want, "grid={grid_w}x{grid_h} max={max_patches}");
         };
-        // Full-budget (0 padding), 1-patch padding, odd/even grids, and default budgets.
+        let mut seen = std::collections::HashSet::new();
+        // Full-budget (0 padding), 64-pair row/pad chunk edges, odd/even grids, and default budgets.
         for (gw, gh, max_p) in [
             (1, 1, 1),
             (1, 1, 2),
@@ -1259,19 +1292,72 @@ mod tests {
             (28, 10, 280),
             (28, 20, 560),
             (35, 32, 1120),
+            (63, 2, 157),
+            (64, 2, 160),
+            (65, 2, 163),
+            (128, 2, 320),
+            (129, 2, 258),
         ] {
+            seen.insert((gw, gh, max_p));
             check(gw, gh, max_p);
         }
+        // Two layouts appended onto one pre-reserved buffer.
+        let (a, b) = (
+            Layout {
+                width: 65 * 16,
+                height: 2 * 16,
+                grid_w: 65,
+                grid_h: 2,
+            },
+            Layout {
+                width: 129 * 16,
+                height: 2 * 16,
+                grid_w: 129,
+                grid_h: 2,
+            },
+        );
+        let max_two = 320;
+        let mut two = reserve_positions(2 * max_two * 2).expect("two-frame reserve");
+        a.extend_positions(&mut two, max_two).expect("frame a");
+        b.extend_positions(&mut two, max_two).expect("frame b");
+        assert_eq!(two.capacity(), 2 * max_two * 2, "two-frame exact cap");
+        let mut want_two = reference_positions(65, 2, max_two);
+        want_two.extend_from_slice(&reference_positions(129, 2, max_two));
+        assert_eq!(two, want_two, "two-frame appended positions");
+        // Layout exceeding max_patches refuses cleanly instead of wrapping in release.
+        for (gw, gh, max_p) in [(16, 16, 255), (65, 2, 129)] {
+            let layout = Layout {
+                width: gw * 16,
+                height: gh * 16,
+                grid_w: gw,
+                grid_h: gh,
+            };
+            let mut buf = reserve_positions(max_p * 2).expect("overflow test reserve");
+            let err = layout
+                .extend_positions(&mut buf, max_p)
+                .expect_err("layout exceeding max_patches must refuse");
+            assert!(
+                matches!(err, TransformError::ShapeError(_)),
+                "grid={gw}x{gh} max={max_p}: {err:?}"
+            );
+        }
         let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-        for _ in 0..100_000 {
+        for _ in 0..2_048 {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
-            let gw = (state as usize % 8) + 1;
-            let gh = ((state >> 8) as usize % 8) + 1;
-            let pad = (state >> 16) as usize % 17;
-            check(gw, gh, gw * gh + pad);
+            let gw = (state as usize % 140) + 1;
+            let gh = ((state >> 10) as usize % 8) + 1;
+            let pad = (state >> 16) as usize % 141;
+            let max_p = gw * gh + pad;
+            seen.insert((gw, gh, max_p));
+            check(gw, gh, max_p);
         }
+        assert!(
+            seen.len() >= 2_000,
+            "expected >= 2,000 distinct shapes, got {}",
+            seen.len()
+        );
     }
 
     #[test]
@@ -1305,6 +1391,7 @@ mod tests {
             panic!("pixel_position_ids_videos must be an int tensor");
         };
         assert_eq!(shape, &[3, 630, 2]);
+        assert_eq!(data.capacity(), data.len(), "video positions exact cap");
         assert_eq!(&data[566 * 2..567 * 2], &[26, 20]);
         assert_eq!(&data[567 * 2..568 * 2], &[-1, -1]);
         assert_eq!(&data[630 * 2..630 * 2 + 2], &[0, 0]);
@@ -1459,22 +1546,43 @@ mod tests {
             gradient(640, 480, 4),
             gradient(1920, 1080, 6),
         ];
-        let cases: Vec<(&Gemma4Processor, Vec<&DynamicImage>, bool)> = vec![
-            (&full_proc, vec![&full_img], false),
-            (&partial_proc, vec![&imgs[0]], true),
-            (&partial_proc, vec![&imgs[0], &imgs[1], &imgs[2]], true),
+        let cases: Vec<(&str, &Gemma4Processor, Vec<&DynamicImage>)> = vec![
+            ("full_160x112", &full_proc, vec![&full_img]),
+            ("single_96x48", &partial_proc, vec![&imgs[0]]),
+            (
+                "batch3_mixed",
+                &partial_proc,
+                vec![&imgs[0], &imgs[1], &imgs[2]],
+            ),
         ];
-        for (proc, refs, has_padding) in cases {
-            let base = proc.preprocess(&refs).expect("two-pass base must succeed");
+        for (label, proc, refs) in cases {
+            let params = proc.params_for(Modality::Image).unwrap();
+            let mut oracle = Vec::with_capacity(refs.len() * params.max_patches() * 2);
+            for img in &refs {
+                let (w, h) = img.dimensions();
+                let layout = Layout::new(w as usize, h as usize, params, &proc.pixels).unwrap();
+                oracle.extend_from_slice(&reference_positions(
+                    layout.grid_w,
+                    layout.grid_h,
+                    params.max_patches(),
+                ));
+            }
+            let base = proc
+                .preprocess(&refs)
+                .unwrap_or_else(|e| panic!("{label}: two-pass base failed: {e:?}"));
             let ModelSpecificValue::IntTensor {
                 data: want_data,
                 shape: want_shape,
             } = &base.model_specific["pixel_position_ids"]
             else {
-                panic!("pixel_position_ids must be IntTensor");
+                panic!("{label}: pixel_position_ids must be IntTensor");
             };
-            assert_eq!(want_data.contains(&-1), has_padding);
-            assert!(want_data.iter().any(|&v| v > 0));
+            assert_eq!(want_data, &oracle, "{label}: two-pass positions vs oracle");
+            assert_eq!(
+                want_data.capacity(),
+                want_data.len(),
+                "{label}: two-pass positions exact cap"
+            );
             for dtype in [
                 EncoderDtype::BFloat16,
                 EncoderDtype::Float16,
@@ -1483,16 +1591,21 @@ mod tests {
                 let wire = proc
                     .preprocess_wire(&refs, dtype)
                     .expect("wire road available")
-                    .expect("wire must succeed");
+                    .unwrap_or_else(|e| panic!("{label} {dtype}: wire failed: {e:?}"));
                 let ModelSpecificValue::IntTensor {
                     data: got_data,
                     shape: got_shape,
                 } = &wire.model_specific["pixel_position_ids"]
                 else {
-                    panic!("wire pixel_position_ids must be IntTensor");
+                    panic!("{label} {dtype}: wire pixel_position_ids must be IntTensor");
                 };
-                assert_eq!(got_shape, want_shape, "{dtype}");
-                assert_eq!(got_data, want_data, "{dtype}");
+                assert_eq!(got_shape, want_shape, "{label} {dtype}");
+                assert_eq!(got_data, &oracle, "{label} {dtype}: wire vs oracle");
+                assert_eq!(
+                    got_data.capacity(),
+                    got_data.len(),
+                    "{label} {dtype}: wire positions exact cap"
+                );
             }
         }
     }
@@ -1584,14 +1697,25 @@ mod tests {
 
     #[test]
     fn reserve_positions_refuses_impossible_reservation() {
-        for bad_len in [usize::MAX / size_of::<i64>() + 1, isize::MAX as usize] {
-            let err = reserve_positions(bad_len).expect_err("impossible reservation must fail");
+        let max_valid = (isize::MAX as usize) / size_of::<i64>();
+        for (label, bad_len) in [
+            ("alloc_error_at_isize_max_elems", max_valid),
+            ("capacity_overflow_one_past_isize_max", max_valid + 1),
+            (
+                "capacity_overflow_usize_mul_wrap",
+                usize::MAX / size_of::<i64>() + 1,
+            ),
+        ] {
+            let err = match reserve_positions(bad_len) {
+                Err(err) => err,
+                Ok(v) => panic!("{label} len={bad_len} succeeded with len {}", v.len()),
+            };
             assert!(
                 matches!(&err, TransformError::ReserveRefused(msg)
                     if msg
                         .strip_prefix("cannot reserve Gemma 4 patch output: ")
                         .is_some_and(|cause| !cause.is_empty())),
-                "len={bad_len}: {err:?}"
+                "{label} len={bad_len}: {err:?}"
             );
         }
     }
