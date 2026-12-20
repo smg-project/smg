@@ -4793,59 +4793,91 @@ fn run_drawn_written<const AGAIN: bool>(
 }
 
 #[cfg(feature = "in-process")]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the draw's inputs and the host's two halves of a row: the fixed rows, the buffer and the write"
-)]
 #[inline(never)]
 fn pick_drawn_written(
     engine: &Engine,
     index: u16,
     facts: &mut RequestFacts<'_>,
-    pool: &PoolFacts<'_>,
     fixed: &[Candidate],
     rows: &mut [Candidate],
-    write: &mut dyn FnMut(&Candidate, &mut Candidate),
+    mut write: impl FnMut(&Candidate, &mut Candidate),
     buf: &mut Buffers,
-    targets: &mut Targets,
 ) -> Option<Target> {
+    use std::cmp::Ordering;
+
+    use crate::{
+        policies::power_of_two::{score_order, SMALL_POOL_BOUND},
+        stages::pickers::draw_kept,
+    };
+
+    const _: () = assert!(SMALL_POOL_BOUND == 1);
+
     let at = usize::from(index);
     let (profile, tests) = (&engine.profiles[at], engine.row_tests[at]);
     debug_assert_eq!(fixed.len(), rows.len(), "one buffer row a fixed row");
+    debug_assert_eq!(
+        profile.picker.name(),
+        "power-of-two",
+        "place_drawn serves power-of-two alone"
+    );
     #[cfg(debug_assertions)]
     for (row, fixed) in rows.iter_mut().zip(fixed) {
         *row = unwritten(fixed);
     }
-    buf.reserve_empty(fixed.len());
     let saved_seed = facts.seed;
-    let mut draw = Draw::new(saved_seed);
-    let cx = &Constraints::default();
-    let drew = {
-        let mut ask = |fixed: &Candidate| {
-            let Some(row) = rows.get_mut(fixed.position as usize) else {
-                return false;
-            };
-            write(fixed, row);
-            let row = &*row;
-            match tests {
-                Some(tests) => tests.keeps(facts, row, cx),
-                None => profile.filters.iter().all(|f| f.keep(facts, row, cx)),
-            }
-        };
-        buf.draw_first(&*profile.picker, facts, pool, fixed, &mut ask, &mut draw)
+    let (mut draw, cx) = (Draw::new(saved_seed), &Constraints::default());
+    let mut ask = |f: &Candidate| {
+        rows.get_mut(f.position as usize).is_some_and(|r| {
+            write(f, r);
+            tests.map_or_else(
+                || profile.filters.iter().all(|s| s.keep(facts, r, cx)),
+                |t| t.keeps(facts, r, cx),
+            )
+        })
     };
-    if !drew {
-        return None;
+    let small = fixed.len() < DRAW_FROM;
+    let mut refused = if small {
+        DRAW_BOUND - SMALL_POOL_BOUND
+    } else {
+        0
+    };
+    let a = draw_kept(&mut draw, fixed, None, &mut ask, &mut refused)?;
+    let b = draw_kept(&mut draw, fixed, Some(a), &mut ask, &mut refused)?;
+    if !small {
+        facts.seed = draw.state();
     }
-    facts.seed = draw.state();
-    let band = buf.combine(engine.planned_at(index), facts, rows);
-    targets.clear();
-    profile
-        .picker
-        .order_drawn(facts, rows, &buf.kept, buf.scores(), band, targets);
-    // Restore the entry seed so a `None` fallback starts from it.
+    let (kept, plan) = ([a as u32, b as u32], engine.planned_at(index));
+    let (scores, band) = match plan.scorers.as_slice() {
+        [only] if plan.sole_unit() => {
+            let mut out = [0.0f32; 2];
+            let sb = only.scorer.score(facts, rows, &kept, &mut out);
+            debug_assert!(bandless(only, sb));
+            let c = |v: f32| 0.0 + v.clamp(0.0, 1.0);
+            ([c(out[0]), c(out[1])], TieBand(c(sb.0)))
+        }
+        _ => {
+            buf.reserve_empty(2);
+            buf.kept.extend(kept);
+            let band = buf.combine(plan, facts, rows);
+            ([buf.scores()[0], buf.scores()[1]], band)
+        }
+    };
+    // Only the scorers read the advanced seed; the caller gets `facts` back unchanged.
     facts.seed = saved_seed;
-    targets.as_slice().first().copied()
+    let picked = match score_order(&scores, band, 0, 1) {
+        Ordering::Less => a,
+        Ordering::Greater => b,
+        Ordering::Equal => {
+            // A one-refusal small draw used two values, matching `Draw::new(saved_seed).skip(2)`.
+            let tie = if small {
+                draw.below(2)
+            } else {
+                draw.skip(2).below(2)
+            };
+            [a.min(b), a.max(b)][tie]
+        }
+    };
+    Some(target_of(&rows[picked]))
 }
 
 #[cfg(feature = "in-process")]
@@ -8866,31 +8898,23 @@ impl Engine {
     }
 
     #[cfg(feature = "in-process")]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one pick's inputs, and the host's two halves of a row: the fixed rows, the buffer and the write"
-    )]
     pub(crate) fn pick_drawn(
         &self,
         profile: AloneProfile,
         facts: &mut RequestFacts<'_>,
-        pool: &PoolFacts<'_>,
         fixed: &[Candidate],
         rows: &mut [Candidate],
-        write: &mut dyn FnMut(&Candidate, &mut Candidate),
+        write: impl FnMut(&Candidate, &mut Candidate),
         scratch: &mut Scratch,
-        targets: &mut Targets,
     ) -> Option<Target> {
         pick_drawn_written(
             self,
             profile.0,
             facts,
-            pool,
             fixed,
             rows,
             write,
             &mut scratch.single,
-            targets,
         )
     }
 
