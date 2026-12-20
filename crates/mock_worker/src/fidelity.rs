@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 
 const U32_COLS: [&str; 3] = ["prompt_tokens", "completion_tokens", "cached_tokens"];
 const F64_COLS: [&str; 3] = ["ttft_ms", "latency_ms", "itl_mean_ms"];
+const GATE_REL_EPS: f64 = 1e-9;
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -11,11 +12,11 @@ enum Kind {
     Mape(usize),
     CachedMae,
     ReuseDiff,
-    Eq(usize),
+    Ne(usize),
     Status,
 }
 
-use Kind::{CachedMae, Eq, Mape, Pct, ReuseDiff, Status};
+use Kind::{CachedMae, Mape, Ne, Pct, ReuseDiff, Status};
 
 // Indices into `F64_COLS` (0=ttft_ms, 1=latency_ms, 2=itl_mean_ms) and `U32_COLS` (0=prompt, 1=completion, 2=cached).
 const SPECS: &[(&str, &str, Kind)] = &[
@@ -33,15 +34,17 @@ const SPECS: &[(&str, &str, Kind)] = &[
     ("latency_mape", "pct", Mape(1)),
     ("cached_tokens_mae_share", "ratio", CachedMae),
     ("prefix_reuse_diff", "ratio", ReuseDiff),
-    ("prompt_tokens_match", "ratio", Eq(0)),
-    ("completion_tokens_match", "ratio", Eq(1)),
-    ("status_match", "ratio", Status),
+    ("prompt_tokens_mismatch", "ratio", Ne(0)),
+    ("completion_tokens_mismatch", "ratio", Ne(1)),
+    ("status_mismatch", "ratio", Status),
 ];
 
 pub type Rows = BTreeMap<usize, RequestRow>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RequestRow {
+    pub trace_ts_ms: Option<u64>,
+    pub trace_input_length: Option<u32>,
     pub ok: Option<bool>,
     pub u32s: [Option<u32>; 3],
     pub f64s: [Option<f64>; 3],
@@ -55,6 +58,7 @@ pub struct RowCounts {
     pub both_ok_rows: usize,
     pub prompt_tokens_mismatch_rows: usize,
     pub missing_cells: Vec<(&'static str, usize)>,
+    pub zero_ref_timing: Vec<(&'static str, usize)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -68,6 +72,7 @@ pub struct Measure {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Report {
     pub counts: RowCounts,
+    pub repeat_counts: Option<RowCounts>,
     pub measures: Vec<Measure>,
 }
 
@@ -89,6 +94,10 @@ pub fn parse_requests_csv(text: &str, label: &str) -> Result<Rows, String> {
             .ok_or_else(|| format!("{label}:1: missing '{n}'"))
     };
     let (row_i, status_i) = (col("row")?, col("status")?);
+    let (ts_i, len_i) = (
+        map.get("trace_ts_ms").copied(),
+        map.get("trace_input_length").copied(),
+    );
     let u_idx = [col(U32_COLS[0])?, col(U32_COLS[1])?, col(U32_COLS[2])?];
     let f_idx = [col(F64_COLS[0])?, col(F64_COLS[1])?, col(F64_COLS[2])?];
 
@@ -107,6 +116,16 @@ pub fn parse_requests_csv(text: &str, label: &str) -> Result<Rows, String> {
         if rows.contains_key(&row) {
             return Err(format!("{label}:{ln}: duplicate row {row}"));
         }
+        let trace_ts_ms = ts_i
+            .map(|ci| c[ci].trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.parse().map_err(|_| bad("trace_ts_ms", s)))
+            .transpose()?;
+        let trace_input_length = len_i
+            .map(|ci| c[ci].trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.parse().map_err(|_| bad("trace_input_length", s)))
+            .transpose()?;
         let (mut u32s, mut f64s) = ([None; 3], [None; 3]);
         for (k, &ci) in u_idx.iter().enumerate() {
             let s = c[ci].trim();
@@ -122,10 +141,17 @@ pub fn parse_requests_csv(text: &str, label: &str) -> Result<Rows, String> {
             }
         }
         let st = c[status_i].trim();
+        let ok = (!st.is_empty()).then(|| st == "ok");
+        // `replay` writes `prompt_tokens=0` when a stream omits `usage`; a served chat always has >=1 prompt token.
+        if ok == Some(true) && u32s[0] == Some(0) {
+            u32s[0] = None;
+        }
         rows.insert(
             row,
             RequestRow {
-                ok: (!st.is_empty()).then(|| st == "ok"),
+                trace_ts_ms,
+                trace_input_length,
+                ok,
                 u32s,
                 f64s,
             },
@@ -145,6 +171,7 @@ pub fn compare(
         for (m, n) in main.measures.iter_mut().zip(&noise.measures) {
             m.noise = n.value.map(f64::abs);
         }
+        main.repeat_counts = Some(noise.counts);
     }
     Ok(main)
 }
@@ -153,27 +180,46 @@ fn compare_pair(reference: &Rows, candidate: &Rows, other: &str) -> Result<Repor
     let (rl, cl) = (reference.len(), candidate.len());
     let joined: Vec<_> = reference
         .iter()
-        .filter_map(|(k, r)| Some((r, candidate.get(k)?)))
+        .filter_map(|(&k, r)| Some((k, r, candidate.get(&k)?)))
         .collect();
     if joined.is_empty() {
-        return Err(format!("no joined rows between reference ({rl}) and {other} ({cl}); check trace and --skip/--limit"));
+        return Err(format!(
+            "no joined rows between reference ({rl}) and {other} ({cl}); check that both folders contain requests.csv rows"
+        ));
     }
-    let (mut st_pairs, mut st_agree, mut st_miss, mut prompt_mismatch) = (0, 0, 0, 0);
-    let (mut u_miss, mut f_miss) = ([0usize; 3], [0usize; 3]);
+    let (mut st_pairs, mut st_diff, mut st_miss, mut prompt_mismatch) = (0, 0, 0, 0);
+    let (mut u_miss, mut f_miss, mut zero_ref) = ([0usize; 3], [0usize; 3], [0usize; 3]);
     let mut both_ok = Vec::new();
-    for &(r, c) in &joined {
+    for &(row, r, c) in &joined {
+        if let (Some(a), Some(b)) = (r.trace_ts_ms, c.trace_ts_ms) {
+            if a != b {
+                return Err(format!(
+                    "row {row}: trace_ts_ms {a} vs {b} (reference vs {other}); inputs replayed different trace rows (same --trace and --skip?)"
+                ));
+            }
+        }
+        if let (Some(a), Some(b)) = (r.trace_input_length, c.trace_input_length) {
+            if a != b {
+                return Err(format!(
+                    "row {row}: trace_input_length {a} vs {b} (reference vs {other}); inputs replayed different trace rows (same --trace and --skip?)"
+                ));
+            }
+        }
         let (Some(rok), Some(cok)) = (r.ok, c.ok) else {
             st_miss += 1;
             continue;
         };
         st_pairs += 1;
-        st_agree += usize::from(rok == cok);
+        st_diff += usize::from(rok != cok);
         if rok && cok {
             prompt_mismatch +=
                 usize::from(matches!((r.u32s[0], c.u32s[0]), (Some(a), Some(b)) if a != b));
             for k in 0..3 {
                 u_miss[k] += usize::from(r.u32s[k].is_none() || c.u32s[k].is_none());
                 f_miss[k] += usize::from(r.f64s[k].is_none() || c.f64s[k].is_none());
+                zero_ref[k] += usize::from(
+                    matches!((r.f64s[k], c.f64s[k]), (Some(a), Some(b)) if a == 0.0 && b != 0.0),
+                );
             }
             both_ok.push((r, c));
         }
@@ -183,7 +229,12 @@ fn compare_pair(reference: &Rows, candidate: &Rows, other: &str) -> Result<Repor
         .chain(F64_COLS.into_iter().zip(f_miss))
         .filter(|&(_, n)| n > 0)
         .collect();
-    let status = (st_pairs > 0).then(|| st_agree as f64 / st_pairs as f64);
+    let zero_ref_timing = F64_COLS
+        .into_iter()
+        .zip(zero_ref)
+        .filter(|&(_, n)| n > 0)
+        .collect();
+    let status = (st_pairs > 0).then(|| st_diff as f64 / st_pairs as f64);
     let measures = SPECS
         .iter()
         .map(|&(metric, unit, kind)| Measure {
@@ -194,14 +245,19 @@ fn compare_pair(reference: &Rows, candidate: &Rows, other: &str) -> Result<Repor
         })
         .collect();
     let counts = RowCounts {
-        reference_rows: reference.len(),
-        candidate_rows: candidate.len(),
+        reference_rows: rl,
+        candidate_rows: cl,
         joined_rows: joined.len(),
         both_ok_rows: both_ok.len(),
         prompt_tokens_mismatch_rows: prompt_mismatch,
         missing_cells,
+        zero_ref_timing,
     };
-    Ok(Report { counts, measures })
+    Ok(Report {
+        counts,
+        repeat_counts: None,
+        measures,
+    })
 }
 
 fn eval(kind: Kind, both_ok: &[(&RequestRow, &RequestRow)], status: Option<f64>) -> Option<f64> {
@@ -215,7 +271,11 @@ fn eval(kind: Kind, both_ok: &[(&RequestRow, &RequestRow)], status: Option<f64>)
             let (mut rv, mut cv): (Vec<_>, Vec<_>) = f64s(k).unzip();
             rel_err_pct(percentile(&mut rv, p)?, percentile(&mut cv, p)?)
         }
-        Mape(k) => mean_of(f64s(k).filter_map(|(a, b)| rel_err_pct(a, b).map(f64::abs))),
+        Mape(k) => f64s(k)
+            .try_fold((0.0, 0usize), |(s, n), (a, b)| {
+                rel_err_pct(a, b).map(|e| (s + e.abs(), n + 1))
+            })
+            .and_then(|(s, n)| (n > 0).then(|| s / n as f64)),
         CachedMae => mean_of(both_ok.iter().filter_map(|&(r, c)| {
             let (rc, cc, rp) = (r.u32s[2]?, c.u32s[2]?, r.u32s[0]?);
             (rp > 0).then(|| (f64::from(cc) - f64::from(rc)).abs() / f64::from(rp))
@@ -234,11 +294,11 @@ fn eval(kind: Kind, both_ok: &[(&RequestRow, &RequestRow)], status: Option<f64>)
             (s[1] > 0 && s[3] > 0)
                 .then(|| (s[2] as f64 / s[3] as f64 - s[0] as f64 / s[1] as f64).abs())
         }
-        Eq(k) => mean_of(
+        Ne(k) => mean_of(
             both_ok
                 .iter()
                 .filter_map(|&(r, c)| r.u32s[k].zip(c.u32s[k]))
-                .map(|(a, b)| f64::from(u8::from(a == b))),
+                .map(|(a, b)| f64::from(u8::from(a != b))),
         ),
         Status => status,
     }
@@ -292,7 +352,7 @@ pub fn evaluate_gate(measures: &[Measure], bounds: &[(&'static str, f64)]) -> (i
             .iter()
             .find(|m| m.metric == metric)
             .and_then(|m| m.value);
-        if !val.is_some_and(|v| v.abs() <= max) {
+        if !val.is_some_and(|v| v.abs() <= max * (1.0 + GATE_REL_EPS)) {
             let got = val.map_or_else(|| "na".to_string(), |v| format!("{v:.4}"));
             failures.push(format!("{metric}={got} exceeds max {max}"));
         }
@@ -337,14 +397,7 @@ mod tests {
         let a = parse("0,ok,100,20,50,10.0,100.0,5.0\n1,ok,200,30,100,20.0,200.0,10.0\n");
         let rep = compare(&a, &a, None).expect("compare");
         for m in &rep.measures {
-            approx(
-                m.value,
-                if m.metric.ends_with("_match") {
-                    1.0
-                } else {
-                    0.0
-                },
-            );
+            approx(m.value, 0.0);
             assert_eq!(m.noise, None);
         }
         assert_eq!(rep.counts.prompt_tokens_mismatch_rows, 0);
@@ -377,7 +430,7 @@ mod tests {
     }
 
     #[test]
-    fn join_by_row_handles_differing_row_sets_and_column_orders() {
+    fn join_by_row_handles_column_orders_and_rejects_misaligned_trace() {
         let r = parse("0,ok,100,10,0,10.0,50.0,2.0\n5,ok,200,20,100,20.0,100.0,4.0\n");
         let c = parse_requests_csv(
             "latency_ms,extra,itl_mean_ms,row,ttft_ms,cached_tokens,completion_tokens,prompt_tokens,status\n\
@@ -395,10 +448,33 @@ mod tests {
             (2, 2, 1)
         );
         approx(val(&rep, "ttft_p50_rel_err"), 0.0);
+
+        let th = format!("trace_ts_ms,trace_input_length,{H}");
+        let w1 = parse_requests_csv(
+            &format!("{th}\n100,512,0,ok,100,10,0,10.0,50.0,2.0\n"),
+            "w1.csv",
+        )
+        .expect("w1");
+        let w2 = parse_requests_csv(
+            &format!("{th}\n900,512,0,ok,100,10,0,10.0,50.0,2.0\n"),
+            "w2.csv",
+        )
+        .expect("w2");
+        let w3 = parse_requests_csv(
+            &format!("{th}\n100,1024,0,ok,100,10,0,10.0,50.0,2.0\n"),
+            "w3.csv",
+        )
+        .expect("w3");
+        assert!(compare(&w1, &w2, None)
+            .expect_err("ts")
+            .contains("trace_ts_ms 100 vs 900"));
+        assert!(compare(&w1, &w3, None)
+            .expect_err("len")
+            .contains("trace_input_length 512 vs 1024"));
     }
 
     #[test]
-    fn failed_rows_and_empty_cells_are_excluded_not_zeroed() {
+    fn failed_rows_empty_cells_zero_prompt_and_zero_ref_mape() {
         let r = parse(
             "0,ok,100,10,50,10.0,100.0,\n1,ok,100,10,50,20.0,200.0,5.0\n\
              2,ok,100,10,50,30.0,300.0,5.0\n3,http-500,0,0,0,,999.0,\n",
@@ -411,15 +487,30 @@ mod tests {
         assert_eq!((rep.counts.joined_rows, rep.counts.both_ok_rows), (4, 2));
         assert!(rep.counts.missing_cells.contains(&("itl_mean_ms", 1)));
         assert_eq!(rep.counts.prompt_tokens_mismatch_rows, 1);
-        approx(val(&rep, "status_match"), 0.75);
-        approx(val(&rep, "prompt_tokens_match"), 0.5);
+        approx(val(&rep, "status_mismatch"), 0.25);
+        approx(val(&rep, "prompt_tokens_mismatch"), 0.5);
         approx(val(&rep, "itl_mean_p50_rel_err"), 0.0);
+
+        // `prompt_tokens=0` on ok rows is missing (e.g. streams without usage), not a match.
+        let z = parse("0,ok,0,10,0,10.0,100.0,5.0\n");
+        let zrep = compare(&z, &z, None).expect("z");
+        assert_eq!(val(&zrep, "prompt_tokens_mismatch"), None);
+        assert!(zrep.counts.missing_cells.contains(&("prompt_tokens", 1)));
+
+        // Zero reference timing paired with non-zero candidate yields `na` MAPE and fails `--max`.
+        let zr = parse("0,ok,100,10,0,10.0,100.0,0.00\n1,ok,100,10,0,10.0,100.0,5.00\n");
+        let zc = parse("0,ok,100,10,0,10.0,100.0,20.00\n1,ok,100,10,0,10.0,100.0,5.00\n");
+        let mrep = compare(&zr, &zc, None).expect("mixed zero");
+        assert_eq!(val(&mrep, "itl_mean_mape"), None);
+        assert!(mrep.counts.zero_ref_timing.contains(&("itl_mean_ms", 1)));
+        let b = parse_bounds(&["itl_mean_mape=0".to_string()]).expect("b");
+        assert_eq!(evaluate_gate(&mrep.measures, &b).0, 1);
     }
 
     #[test]
-    fn reference_repeat_computes_abs_noise_floor() {
+    fn reference_repeat_computes_abs_noise_and_preserves_counts() {
         let r = parse("0,ok,100,10,50,10.0,100.0,5.0\n");
-        let rp = parse("0,ok,100,10,50,9.0,100.0,5.0\n");
+        let rp = parse("0,ok,200,10,50,9.0,100.0,5.0\n");
         let c = parse("0,ok,100,10,50,5.0,100.0,5.0\n");
         let rep = compare(&r, &c, Some(&rp)).expect("compare");
         approx(val(&rep, "ttft_p50_rel_err"), -50.0);
@@ -428,23 +519,35 @@ mod tests {
             format_result_line(&rep.measures[0]),
             "RESULT metric=ttft_p50_rel_err value=-50.00 unit=pct noise=10.00"
         );
+        assert_eq!(rep.counts.prompt_tokens_mismatch_rows, 0);
+        assert_eq!(
+            rep.repeat_counts
+                .expect("repeat")
+                .prompt_tokens_mismatch_rows,
+            1
+        );
     }
 
     #[test]
-    fn gate_bounds_abs_value_and_rejects_unknown_metric() {
-        let r = parse("0,ok,100,10,50,10.0,100.0,5.0\n");
-        let slow = parse("0,ok,100,10,50,20.0,100.0,5.0\n");
-        let fast = parse("0,ok,100,10,50,5.0,100.0,5.0\n");
-        let missing = parse("0,ok,100,10,50,10.0,100.0,\n");
+    fn gate_bounds_abs_value_handles_exact_bound_and_rejects_unknown_metric() {
+        let r = parse("0,ok,100,10,50,2.0,100.0,5.0\n");
+        let exact = parse("0,ok,100,10,50,2.2,100.0,5.0\n");
+        let over = parse("0,ok,100,10,50,2.201,100.0,5.0\n");
+        let fast = parse("0,ok,100,10,50,1.0,100.0,5.0\n");
+        let missing = parse("0,ok,100,10,50,2.0,100.0,\n");
         let bounds = parse_bounds(&["ttft_p50_rel_err=10".to_string()]).expect("bounds");
         assert_eq!(
             evaluate_gate(&compare(&r, &r, None).expect("ok").measures, &bounds).0,
             0
         );
-        let (code, fails) =
-            evaluate_gate(&compare(&r, &slow, None).expect("slow").measures, &bounds);
-        assert_eq!(code, 1);
-        assert!(fails[0].contains("ttft_p50_rel_err"));
+        assert_eq!(
+            evaluate_gate(&compare(&r, &exact, None).expect("exact").measures, &bounds).0,
+            0
+        );
+        assert_eq!(
+            evaluate_gate(&compare(&r, &over, None).expect("over").measures, &bounds).0,
+            1
+        );
         let (code, fails) =
             evaluate_gate(&compare(&r, &fast, None).expect("fast").measures, &bounds);
         assert_eq!(code, 1);
@@ -453,6 +556,11 @@ mod tests {
         assert_eq!(
             evaluate_gate(&compare(&r, &missing, None).expect("na").measures, &itl).0,
             1
+        );
+        let st_b = parse_bounds(&["status_mismatch=0".to_string()]).expect("st");
+        assert_eq!(
+            evaluate_gate(&compare(&r, &r, None).expect("st").measures, &st_b).0,
+            0
         );
         assert!(parse_bounds(&["no_such=5".to_string()])
             .expect_err("unknown")

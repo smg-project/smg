@@ -13,7 +13,7 @@ use std::{
 };
 
 use clap::Parser;
-use mock_worker::fidelity::{self, Rows};
+use mock_worker::fidelity::{self, RowCounts, Rows};
 
 #[derive(Parser, Debug)]
 #[command(about = "Compare two replay output folders and score mock fidelity")]
@@ -36,31 +36,51 @@ fn load(dir: &Path) -> Result<Rows, String> {
     fidelity::parse_requests_csv(&text, &pd.to_string())
 }
 
-fn run(args: &Args) -> Result<ExitCode, String> {
-    let bounds = fidelity::parse_bounds(&args.max_bounds)?;
-    let (r, c) = (load(&args.reference)?, load(&args.candidate)?);
-    let rep = args.reference_repeat.as_deref().map(load).transpose()?;
-    let report = fidelity::compare(&r, &c, rep.as_ref())?;
-    let n = &report.counts;
+fn log_counts(label: &str, n: &RowCounts) {
     eprintln!(
-        "rows: reference={} candidate={} joined={} both_ok={} dropped(ref_only={} cand_only={} failed_either={})",
+        "{label} rows: reference={} {label}={} joined={} both_ok={} dropped(ref_only={} other_only={} failed_either={})",
         n.reference_rows, n.candidate_rows, n.joined_rows, n.both_ok_rows,
         n.reference_rows - n.joined_rows, n.candidate_rows - n.joined_rows, n.joined_rows - n.both_ok_rows
     );
-    let miss = &n.missing_cells;
-    if !miss.is_empty() {
-        let s: Vec<_> = miss.iter().map(|(k, v)| format!("{k}={v}")).collect();
-        eprintln!("missing cells dropped: {}", s.join(" "));
+    let fmt_pairs = |xs: &[(&str, usize)]| {
+        xs.iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    if !n.missing_cells.is_empty() {
+        eprintln!(
+            "{label} missing cells dropped: {}",
+            fmt_pairs(&n.missing_cells)
+        );
     }
-    let pm = miss
+    if !n.zero_ref_timing.is_empty() {
+        eprintln!(
+            "{label} zero-ref timing rows (undefined pct error): {}",
+            fmt_pairs(&n.zero_ref_timing)
+        );
+    }
+    let pm = n
+        .missing_cells
         .iter()
         .find(|x| x.0 == "prompt_tokens")
         .map_or(0, |x| x.1);
     if n.prompt_tokens_mismatch_rows > 0 || pm > 0 {
         eprintln!(
-            "warning: prompt_tokens differed on {} and missed on {pm} of {} ok joined rows; timing comparisons are unsound",
+            "warning ({label}): prompt_tokens differed on {} and missed on {pm} of {} ok joined rows; timing comparisons are unsound",
             n.prompt_tokens_mismatch_rows, n.both_ok_rows
         );
+    }
+}
+
+fn run(args: &Args) -> Result<ExitCode, String> {
+    let bounds = fidelity::parse_bounds(&args.max_bounds)?;
+    let (r, c) = (load(&args.reference)?, load(&args.candidate)?);
+    let rep = args.reference_repeat.as_deref().map(load).transpose()?;
+    let report = fidelity::compare(&r, &c, rep.as_ref())?;
+    log_counts("candidate", &report.counts);
+    if let Some(rc) = &report.repeat_counts {
+        log_counts("reference-repeat", rc);
     }
     for m in &report.measures {
         println!("{}", fidelity::format_result_line(m));

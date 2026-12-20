@@ -1299,24 +1299,27 @@ fidelity --reference ref-out/ --candidate cand-out/ \
   `latency_p90_rel_err`, `latency_p99_rel_err`, `latency_mape`. Percentile
   relative errors keep their sign, `(cand - ref) / ref * 100` (positive:
   candidate is slower than reference; negative: faster); MAPE is the mean of
-  absolute per-row percentage errors.
+  absolute per-row percentage errors (printing `na` if any row pairs a zero
+  reference timing with a non-zero candidate timing).
 - **Cache** (unit `ratio`, over both-ok joined rows): `cached_tokens_mae_share`
   (mean `|cand - ref| / ref_prompt_tokens`) and `prefix_reuse_diff`
   (`|cand_reuse - ref_reuse|` over aggregate `sum(cached) / sum(prompt)`).
-- **Agreement** (unit `ratio`): `prompt_tokens_match` and
-  `completion_tokens_match` (share of both-ok joined rows with equal counts;
-  any prompt-size mismatch warns on stderr because timing comparisons are then
-  unsound), and `status_match` (share of all joined rows agreeing on
-  `status == "ok"` vs failure).
+- **Mismatch** (unit `ratio`, `0` is full agreement): `prompt_tokens_mismatch`
+  and `completion_tokens_mismatch` (share of both-ok joined rows with differing
+  counts; `prompt_tokens=0` on an `ok` row counts as missing, and any prompt
+  mismatch or missing count warns on stderr for both candidate and repeat
+  because timing comparisons are then unsound), and `status_mismatch` (share of
+  all joined rows disagreeing on `status == "ok"` vs failure).
 - **Noise floor**: `--reference-repeat <dir>` runs the same measures between
   the reference and its repeat and prints their absolute values as `noise=`
-  (`noise=na` without it). A candidate with `|value| <= noise` is within
-  run-to-run variance and not a real fidelity gap; investigate measures clearly
-  above `noise`.
+  (`noise=na` without it). Every measure is zero at perfection, so a candidate
+  with `|value| <= noise` is within run-to-run variance and not a real fidelity
+  gap; investigate measures clearly above `noise`.
 - **Exit codes**: `--max <metric>=<value>` (repeatable) bounds `|value|` and
   exits `1` after printing every `RESULT` line if any named measure exceeds its
-  bound or is `na`. An unknown metric name, unreadable/malformed CSV or empty
-  join exits `2`.
+  bound or is `na`. An unknown metric name, unreadable/malformed CSV, empty
+  join, or mismatched `trace_ts_ms`/`trace_input_length` across joined rows
+  exits `2`.
 
 ### Long runs
 
