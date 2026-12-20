@@ -165,7 +165,10 @@ def _validate_rolling_window(
     """Verify each piece matches the rolling-window streaming decode delta
     (``DecodeStream`` and the gateway's ``stepped`` / ``step_decode_lenient_into``)."""
     byte_fallback_ids = byte_fallback[0] if byte_fallback is not None else None
-    has_mixed_byte_decoders = byte_fallback is not None and byte_fallback[1]
+    if byte_fallback is not None and byte_fallback[1]:
+        # The gateway ends this chain's stream through finish_byte_level_chain, which
+        # cuts bytes no decode here sees (a stage after ByteLevel can hide the cut).
+        raise ValueError(f"{text!r}: its decoder mixes ByteFallback and ByteLevel; {advice}")
     window: list[int] = []
     prefix = ""
     prefix_index = 0
@@ -190,8 +193,7 @@ def _validate_rolling_window(
                 f"piece {piece!r}; {advice}"
             )
         if delta:
-            # Mixed ByteFallback + ByteLevel also runs finish_byte_level_chain at stream end.
-            if step < len(ids) or has_mixed_byte_decoders:
+            if step < len(ids):
                 new_prefix_index = len(window) - prefix_index
                 window = window[prefix_index:]
                 prefix = tokenizer.decode(window, skip_special_tokens=False)
@@ -199,8 +201,7 @@ def _validate_rolling_window(
                 if byte_fallback_ids is not None and (
                     prefix.endswith("\ufffd")
                     or (
-                        step < len(ids)
-                        and not prefix
+                        not prefix
                         and any(_is_byte_like(tokenizer, tid, byte_fallback_ids) for tid in window)
                     )
                 ):

@@ -142,6 +142,21 @@ def mixed_fallback_byte_level_model_dir(tmp_path):
 
 
 @pytest.fixture
+def mixed_fallback_byte_level_rewritten_model_dir(tmp_path):
+    """A ByteFallback+ByteLevel directory where a post-ByteLevel ``Replace``
+    rewrites U+FFFD to ``y``, hiding the trailing ``0xC3`` cut from a trailing
+    U+FFFD check while ``finish_byte_level_chain`` still emits an extra ``x``."""
+    return _byte_fallback_model(
+        tmp_path,
+        [
+            {"type": "Replace", "pattern": {"Regex": "^b$"}, "content": "x\u00c3"},
+            _BYTE_LEVEL,
+            {"type": "Replace", "pattern": {"String": "\ufffd"}, "content": "y"},
+        ],
+    )
+
+
+@pytest.fixture
 def empty_prefix_fallback_model_dir(tmp_path):
     """A ByteFallback directory where ``^b`` decodes to ``""`` and ``^c$`` to
     ``X``: the empty retained byte prefix is truncated before id 3, which then
@@ -559,11 +574,16 @@ def test_an_answer_a_later_id_rewrites_the_decode_of_is_refused(
             "abc",
             "streaming window decode at id 2 retains ByteFallback prefix '\ufffd'",
         ),
-        # Mixed ByteFallback + ByteLevel: final retained prefix 'x\ufffd' emits extra 'x' at finish.
+        # Mixed ByteFallback + ByteLevel chains are refused up front (finish_byte_level_chain).
         (
             "mixed_fallback_byte_level_model_dir",
             "ab",
-            "streaming window decode at id 2 retains ByteFallback prefix 'x\ufffd'",
+            "its decoder mixes ByteFallback and ByteLevel",
+        ),
+        (
+            "mixed_fallback_byte_level_rewritten_model_dir",
+            "ab",
+            "its decoder mixes ByteFallback and ByteLevel",
         ),
         # ByteFallback with ^b -> "" and ^c$ -> X: empty retained byte prefix can be truncated.
         (
