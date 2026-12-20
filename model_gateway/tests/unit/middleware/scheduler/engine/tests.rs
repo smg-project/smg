@@ -456,15 +456,17 @@ async fn test_spawn_dispatcher_admits_queued_waiter_on_release() {
 }
 
 #[test]
-fn test_apply_new_capacity_grow_fires_release_notify() {
-    let s = default_settings();
-    let scheduler = PriorityScheduler::new(&s, 256).unwrap();
-    let notified = scheduler.release_notify.notified();
-    scheduler.apply_new_capacity(512);
-    assert_eq!(scheduler.slot_pool.capacity(), 512);
-    tokio::pin!(notified);
-    let polled = futures::FutureExt::now_or_never(notified);
-    assert!(polled.is_some(), "release_notify fires on capacity grow");
+fn test_apply_new_capacity_fires_release_notify_on_every_resize() {
+    // From 178 to 177 the clamped reservations drop from 178 to 175, opening two Bulk slots.
+    for (from, to) in [(256, 512), (178, 177), (256, 80)] {
+        let scheduler = PriorityScheduler::new(&default_settings(), from).unwrap();
+        let notified = scheduler.release_notify.notified();
+        scheduler.apply_new_capacity(to);
+        assert_eq!(scheduler.slot_pool.capacity(), to);
+        tokio::pin!(notified);
+        let polled = futures::FutureExt::now_or_never(notified);
+        assert!(polled.is_some(), "release_notify fires on {from} -> {to}");
+    }
 }
 
 #[test]

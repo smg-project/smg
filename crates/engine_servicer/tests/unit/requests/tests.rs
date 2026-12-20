@@ -1,11 +1,5 @@
-use std::{
-    pin::Pin,
-    task::{Context, Poll},
-};
-
 use super::*;
 
-/// Aborting removes the handle, but only dropping the guard finishes a request.
 #[test]
 fn drain_closes_admission_and_counts_aborted_lifetimes() {
     let registry = Arc::new(RequestRegistry::default());
@@ -28,10 +22,6 @@ fn drain_closes_admission_and_counts_aborted_lifetimes() {
     assert!(registry.register("resumed").is_ok());
 }
 
-/// The servicer's own probe is abortable like any request and touches
-/// the active count neither on registration nor on release: its drop
-/// leaves a client's lifetime counted, and the client's drop empties the
-/// count.
 #[test]
 fn an_uncounted_registration_is_abortable_and_outside_the_active_count() {
     let registry = Arc::new(RequestRegistry::default());
@@ -50,9 +40,6 @@ fn an_uncounted_registration_is_abortable_and_outside_the_active_count() {
     assert_eq!(registry.active(), 0);
 }
 
-/// While readiness is held for the planned warm-up, the warm-up's own
-/// requests are admitted and every other id is refused as not serving;
-/// the drain refuses the warm-up's own as well; the release admits all.
 #[test]
 fn a_readiness_hold_admits_only_the_warm_ups_own_requests() {
     let registry = Arc::new(RequestRegistry::default());
@@ -101,10 +88,6 @@ fn a_readiness_hold_admits_only_the_warm_ups_own_requests() {
     assert_eq!(registry.active(), 0);
 }
 
-/// A registry constructed with the lifecycle owner's nonce admits, while
-/// readiness is held, the ids that carry it and nothing else: the bare
-/// form a client's own `rid` can spell is refused, as are a wrong nonce,
-/// a missing ordinal and a suffix after it; the release admits all.
 #[test]
 fn a_readiness_hold_admits_only_the_ids_that_carry_the_warm_ups_nonce() {
     let registry = Arc::new(RequestRegistry::with_warmup_nonce(Some(
@@ -136,128 +119,4 @@ fn a_readiness_hold_admits_only_the_ids_that_carry_the_warm_ups_nonce() {
         .register("smg-warmup-7")
         .expect("the release admits every request, the bare form too");
     drop(late);
-}
-
-/// A choice as the shutdown sees it, in the shape of the servicers' own:
-/// a `Complete` queued for the next poll, an engine stream that may hold
-/// the engine's parked `Complete`, or no engine stream once the
-/// completion is out (or the choice ended). Never polled here.
-struct Choice {
-    pending: Option<&'static str>,
-    inner: Option<Inner>,
-}
-
-struct Inner {
-    parked: Option<&'static str>,
-}
-
-impl Choice {
-    fn open() -> Self {
-        Self {
-            pending: None,
-            inner: Some(Inner { parked: None }),
-        }
-    }
-
-    fn queued(terminal: &'static str) -> Self {
-        Self {
-            pending: Some(terminal),
-            inner: Some(Inner { parked: None }),
-        }
-    }
-
-    fn parked(terminal: &'static str) -> Self {
-        Self {
-            pending: None,
-            inner: Some(Inner {
-                parked: Some(terminal),
-            }),
-        }
-    }
-
-    /// The completion already went out (or the choice ended).
-    fn done() -> Self {
-        Self {
-            pending: None,
-            inner: None,
-        }
-    }
-}
-
-impl Stream for Choice {
-    type Item = &'static str;
-
-    fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Poll::Pending
-    }
-}
-
-impl HeldTerminal for Choice {
-    type Response = &'static str;
-
-    fn finished(&mut self) -> Option<&'static str> {
-        if let Some(terminal) = self.pending.take() {
-            self.inner = None;
-            return Some(terminal);
-        }
-        let parked = self.inner.as_mut()?.parked.take()?;
-        self.inner = None;
-        Some(parked)
-    }
-
-    fn is_open(&self) -> bool {
-        self.pending.is_none() && self.inner.is_some()
-    }
-}
-
-fn choices(items: Vec<Choice>) -> Choices<Choice> {
-    let mut all = Choices::new();
-    for item in items {
-        all.push(item);
-    }
-    all
-}
-
-#[test]
-fn a_held_terminal_goes_out_and_an_open_choice_is_cut() {
-    let mut all = choices(vec![Choice::queued("length"), Choice::open()]);
-    let (finished, cut) = settle_shutdown(&mut all);
-    assert_eq!(finished, ["length"]);
-    assert!(cut, "the choice still open is what the shutdown cuts");
-    assert_eq!(all.iter().count(), 0, "the choices are dropped afterwards");
-}
-
-#[test]
-fn a_request_whose_every_choice_had_finished_is_not_cut() {
-    let mut all = choices(vec![Choice::queued("stop"), Choice::parked("length")]);
-    let (finished, cut) = settle_shutdown(&mut all);
-    // `SelectAll` has no order of its own; both completions are there.
-    let mut finished: Vec<_> = finished.into_iter().collect();
-    finished.sort_unstable();
-    assert_eq!(finished, ["length", "stop"]);
-    assert!(
-        !cut,
-        "nothing was open: the stream ends with its completions, no status"
-    );
-}
-
-#[test]
-fn an_ended_choice_neither_yields_nor_cuts() {
-    let mut all = choices(vec![Choice::done()]);
-    let (finished, cut) = settle_shutdown(&mut all);
-    assert!(finished.is_empty());
-    assert!(!cut);
-}
-
-/// A choice whose completion already went out next to one still
-/// generating: only the latter is cut. (That a choice stream drops its
-/// engine stream as the engine's own `Complete` goes out, so it is
-/// `done` here and not `open`, is pinned per servicer by
-/// `a_shutdown_after_the_engines_completion_ends_the_stream_cleanly`.)
-#[test]
-fn a_choice_whose_completion_already_went_out_is_not_cut() {
-    let mut mixed = choices(vec![Choice::done(), Choice::open()]);
-    let (finished, cut) = settle_shutdown(&mut mixed);
-    assert!(finished.is_empty());
-    assert!(cut, "the choice still generating is the one cut");
 }

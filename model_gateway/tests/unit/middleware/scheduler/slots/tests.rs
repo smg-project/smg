@@ -96,7 +96,7 @@ fn test_try_acquire_honors_live_capacity_shrink() {
     for _ in 0..50 {
         assert!(pool.try_acquire(Class::Default));
     }
-    pool.set_capacity(40); // used_total (50) > new capacity (40)
+    pool.resize(40, [0, 0, 0, 0]); // used_total (50) > new capacity (40)
     assert!(
         !pool.try_acquire(Class::Default),
         "must refuse against the new (lower) capacity"
@@ -109,11 +109,72 @@ fn test_try_acquire_ignoring_reservations_honors_live_capacity_shrink() {
     for _ in 0..50 {
         assert!(pool.try_acquire_ignoring_reservations(Class::Bulk));
     }
-    pool.set_capacity(40);
+    pool.resize(40, [0, 0, 0, 0]);
     assert!(
         !pool.try_acquire_ignoring_reservations(Class::Bulk),
         "starvation-override acquire must also honor the new capacity"
     );
+}
+
+/// Two Bulk slots held: the limits before and after each resize leave Bulk none.
+#[test]
+fn test_try_acquire_across_a_resize_admits_no_more_than_either_side() {
+    let eight = (8, [0, 0, 3, 3]);
+    let four = (4, [0, 0, 1, 1]);
+    for (name, (capacity, reserved), (new_capacity, new_reserved)) in
+        [("shrink", eight, four), ("grow", four, eight)]
+    {
+        let pool = SlotPool::new(capacity, reserved);
+        assert!(pool.try_acquire(Class::Bulk) && pool.try_acquire(Class::Bulk));
+        between_reads::resize_to(new_capacity, new_reserved);
+        assert!(
+            !pool.try_acquire(Class::Bulk),
+            "{name}: Bulk took a slot that neither limits leave it"
+        );
+        assert_eq!(pool.capacity(), new_capacity, "{name}: the resize landed");
+    }
+}
+
+/// "More" counts, for each class, the free slots that state leaves it in an idle pool.
+#[test]
+fn test_every_state_a_resize_passes_through_admits_no_more_than_either_side() {
+    // The first two are the engine's clamp of a System floor of 10 and Default and Interactive
+    // shares of 0.3 at 21 and 20 slots: System rises as capacity falls.
+    let states: [Limits; 7] = [
+        (21, [0, 6, 6, 8]),
+        (20, [0, 5, 5, 9]),
+        (10, [0, 5, 0, 0]),
+        (11, [0, 0, 0, 10]),
+        (8, [0, 0, 3, 3]),
+        (4, [0, 0, 1, 1]),
+        (5, [3, 0, 2, 0]),
+    ];
+    let free = |(capacity, reserved): Limits| {
+        Class::ALL.map(|class| slots_available_to([0; 4], reserved, capacity, class))
+    };
+    for from in states {
+        for to in states.into_iter().filter(|&to| to != from) {
+            let pool = SlotPool::new(from.0, from.1);
+            resize_states::start();
+            pool.resize(to.0, to.1);
+            let seen = resize_states::finish();
+            assert_eq!(
+                seen.last(),
+                Some(&to),
+                "{from:?} -> {to:?} ends at its target"
+            );
+            for state in seen {
+                for class in Class::ALL {
+                    let i = class as usize;
+                    assert!(
+                        free(state)[i] <= free(from)[i].max(free(to)[i]),
+                        "{from:?} -> {to:?}: {class:?} has {} free slots in {state:?}",
+                        free(state)[i]
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]

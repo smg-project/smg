@@ -4,8 +4,6 @@ const RUN_SEED: u64 = 0x6a3d_1f20_9c4b_e871;
 
 const CASES_PER_PRESET: usize = 1_000;
 
-/// The presets that draw first, `cache_aware` behind the rows a host names;
-/// not `manual`, whose placement is its sticky rule's, which `whole_pass` does not run.
 const DRAWING: [&str; 6] = [
     "passthrough",
     "random",
@@ -37,11 +35,8 @@ fn a_draw_over_generated_pools_hands_out_only_rows_the_whole_pass_keeps() {
     }
 }
 
-/// One case under the preset `name`, every input drawn from `seed`. A
-/// failure names the call that replays it.
 fn generated_case(name: &str, seed: u64) -> Held {
     let mut draw = Draw::new(seed);
-    // As many sizes in each octave from 1 to 511 rows, across the draw's floor.
     let octave = draw.below(9);
     let rows = (1 << octave) + draw.below(1 << octave);
     let refused_of_16 = [0, 1, 4, 8, 15, 16][draw.below(6)];
@@ -86,7 +81,6 @@ fn generated_case(name: &str, seed: u64) -> Held {
         ..naming(draw.next_u64(), &holders)
     };
     let (engine, twin) = (preset(name), preset(name));
-    // A drawn count, under 32, of earlier first attempts starts a rotation at a drawn turn.
     let first = request(seed);
     for _ in 0..draw.below(rows.min(32)) {
         drawn(&engine, &first, &pool);
@@ -95,7 +89,6 @@ fn generated_case(name: &str, seed: u64) -> Held {
     held_against_the_whole_pass(name, &engine, &twin, &facts, &pool, &at)
 }
 
-/// `count` draws of a row under `rows`, ascending, none twice.
 fn distinct_rows(draw: &mut Draw, rows: usize, count: usize) -> Vec<u32> {
     let mut picked: Vec<u32> = (0..count).map(|_| draw.below(rows) as u32).collect();
     picked.sort_unstable();

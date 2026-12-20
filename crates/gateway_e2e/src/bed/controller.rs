@@ -1,6 +1,3 @@
-//! The controller of a bed: its leading replica, which reads the bed's
-//! workers from a manifest file and decides for every gateway under it.
-
 use std::{io, mem, path::Path, time::Instant};
 
 use anyhow::{ensure, Context, Result};
@@ -12,24 +9,16 @@ use super::{
 };
 use crate::{cell::SPEC_FILE, files};
 
-/// The manifest of the bed's workers in the run folder, which the
-/// controller's file discovery reads.
 const WORKERS_FILE: &str = "workers.json";
 
-/// The leading controller replica of a bed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Controller {
     pub(super) name: String,
-    /// The address the gateways dial the controller at.
     pub(super) address: String,
-    /// The address of the controller's metrics page.
     pub(super) metrics: String,
 }
 
 impl Bed {
-    /// Starts the controller replica at `place` with the cell's spec and a
-    /// manifest of the workers that have started, and waits by `deadline`
-    /// until its admin listener answers ready.
     pub(super) async fn start_controller(
         &mut self,
         place: &ControllerPlace,
@@ -45,8 +34,6 @@ impl Bed {
         self.spawn_controller(place, deadline).await
     }
 
-    /// Starts the controller's program at `place` over the manifest that
-    /// stands in the run folder, and waits by `deadline` until it answers ready.
     async fn spawn_controller(&mut self, place: &ControllerPlace, deadline: Instant) -> Result<()> {
         let (dir, client) = (self.dir.clone(), self.client.clone());
         let program =
@@ -62,14 +49,11 @@ impl Bed {
             .await
     }
 
-    /// Ends the controller abruptly: its gateways are left to decide alone.
     pub async fn kill_controller(&mut self) -> Result<()> {
         let place = self.controller_place()?;
         self.stop_program(&place.name).await
     }
 
-    /// Ends the controller where it still runs, frozen or not, and starts a
-    /// new process on its ports, which keeps nothing of the one before.
     pub async fn restart_controller(&mut self) -> Result<()> {
         let place = self.controller_place()?;
         if self
@@ -83,8 +67,6 @@ impl Bed {
         self.spawn_controller(&place, deadline).await
     }
 
-    /// Freezes the controller, and waits until its process stands stopped: one
-    /// that has not yet taken the signal still answers, and a wake discards it.
     pub async fn pause_controller(&mut self) -> Result<()> {
         let pid = self.signal_controller(libc::SIGSTOP)?;
         let end = Instant::now() + START_TIMEOUT;
@@ -99,7 +81,6 @@ impl Bed {
         Ok(())
     }
 
-    /// Wakes the frozen controller, and waits until it answers ready again.
     pub async fn resume_controller(&mut self) -> Result<()> {
         self.signal_controller(libc::SIGCONT)?;
         let (place, client) = (self.controller_place()?, self.client.clone());
@@ -137,7 +118,6 @@ impl Bed {
     }
 }
 
-/// Whether the system states the child `pid` as stopped. It reaps no child.
 #[expect(unsafe_code, reason = "no safe call reads whether a child is stopped")]
 fn stopped(pid: u32) -> Result<bool> {
     // SAFETY: `waitid` writes one `siginfo_t`, of which all zeroes is a value.
@@ -148,18 +128,15 @@ fn stopped(pid: u32) -> Result<bool> {
     };
     match (read, io::Error::last_os_error()) {
         (0, _) => Ok(info.si_code == libc::CLD_STOPPED),
-        // A child that has ended can stop no more: the system then states no such child.
         (_, ended) if ended.raw_os_error() == Some(libc::ECHILD) => Ok(false),
         (_, error) => Err(error).context("reading the controller's state"),
     }
 }
 
-/// The address of the readiness route of the controller at `place`.
 fn readiness(place: &ControllerPlace) -> String {
     format!("http://{HOST}:{}/readiness", place.admin_port)
 }
 
-/// The command of the controller `program` at `place`, its files in `dir`.
 fn controller_command(program: &Path, dir: &Path, place: &ControllerPlace) -> Command {
     let listen = |port: u16| format!("{HOST}:{port}");
     let mut command = Command::new(program);
