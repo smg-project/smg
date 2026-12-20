@@ -256,7 +256,7 @@ fn events_enqueued_while_worker_is_running_are_rescheduled_without_loss() {
 fn idle_lane_steals_from_busy_nonzero_lane_and_preserves_peer_hints() {
     assert_steal_from_serving_lane(2, 1, 0);
 
-    // Start lane 1 first so setting or clearing lane 0's bit cannot erase lane 1's bit.
+    // Start lane 1 first so lane 0 sets and clears its bit while lane 1's bit is already set.
     let pool: LanePool<(), u32> = LanePool::new(LanePoolConfig {
         lanes: 3,
         max_workers: 4,
@@ -448,7 +448,7 @@ fn has_stealable_tracks_live_enqueues_and_partial_steals() {
         max_workers: 2,
         depth_cap: 8,
         batch: 2,
-        steal_after: 0,
+        steal_after: 2,
     });
     assert!(!live.has_stealable());
     live.enqueue(0, 0, 1).unwrap();
@@ -627,6 +627,14 @@ fn max_queued_samples_only_at_256_event_boundaries() {
     assert_eq!(run_batches(&pool, 0, 1).len(), 2);
     assert_eq!(pool.metrics().applied, 256);
     assert_eq!(pool.queued(), 44);
+    assert_eq!(pool.metrics().max_queued, 44);
+
+    for event in 300..520 {
+        pool.enqueue(0, 0, event).unwrap();
+    }
+    assert_eq!(run_batches(&pool, 0, 128).len(), 256);
+    assert_eq!(pool.metrics().applied, 512);
+    assert_eq!(pool.queued(), 8);
     assert_eq!(pool.metrics().max_queued, 44);
 
     // Drain cleanly to 256 so `max_queued` stays 0, then verify non-crossing batches past 256
