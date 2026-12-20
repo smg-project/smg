@@ -1671,20 +1671,17 @@ fn the_stream_timing_set_renders_the_same_through_kept_handles() {
     }
 }
 
-/// A stream, selection, rate-limit or body-path label at a second address gets a kept handle of
-/// its own, and both handles count into the one series. Run it with
-/// `cargo test -p smg --lib a_static_label_at_two_addresses`.
+/// Two addresses keep separate handles for the same series.
 #[test]
 fn a_static_label_at_two_addresses_counts_into_one_series() {
     let copy = |label: &str| -> &'static str { String::from(label).leak() };
+    // An overlong model's handle is not kept, but its labels leave an empty bucket: count
+    // handles, not buckets.
+    let overlong: &str = &"m".repeat(257);
+    let streams = [("chat", "m"), (copy("chat"), "m"), ("generate", overlong)];
     let labels = [
-        ("chat", "round_robin", "allowed", "pure_forward"),
-        (
-            copy("chat"),
-            copy("round_robin"),
-            copy("allowed"),
-            copy("pure_forward"),
-        ),
+        ("round_robin", "allowed", "pure_forward"),
+        (copy("round_robin"), copy("allowed"), copy("pure_forward")),
     ];
     let (mut kept, mut rounds) = ([0; 4], 0);
     let rendered = render_with_recorder(|| {
@@ -1693,11 +1690,11 @@ fn a_static_label_at_two_addresses_counts_into_one_series() {
         loop {
             let specs = handles::SPECS_APPLIED.load(Ordering::Relaxed);
             rounds += 1;
-            for (endpoint, policy, result, reason) in labels {
+            for (endpoint, model_id) in streams {
                 Metrics::record_streaming_metrics(StreamingMetricsParams {
                     router_type: "grpc",
                     backend_type: "regular",
-                    model_id: "m",
+                    model_id,
                     endpoint,
                     ttft: None,
                     dispatch_wait: None,
@@ -1708,12 +1705,14 @@ fn a_static_label_at_two_addresses_counts_into_one_series() {
                     output_tokens: 1,
                     selection: None,
                 });
+            }
+            for (policy, result, reason) in labels {
                 Metrics::record_worker_selection("regular", "http", "m", policy);
                 Metrics::record_http_rate_limit(result);
                 Metrics::record_request_body_path("streamed", reason);
             }
             kept = [
-                handles::STREAMS.with_borrow(HashMap::len),
+                handles::STREAMS.with_borrow(|maps| maps.values().map(HashMap::len).sum()),
                 selection_handles(),
                 handles::HTTP_RATE_LIMITS.with_borrow(HashMap::len),
                 handles::REQUEST_BODY_PATHS.with_borrow(HashMap::len),
