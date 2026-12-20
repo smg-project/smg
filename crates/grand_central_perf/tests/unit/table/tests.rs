@@ -128,6 +128,8 @@ fn the_harness_own_table_names_its_cells_and_what_each_is_read_beside() {
             ("tenants-1", Some("plain")),
             ("tenants-1000", Some("plain")),
             ("tenants-50000", Some("plain")),
+            ("listed-tenants-1024", Some("plain")),
+            ("named-tenants-1024", Some("listed-tenants-1024")),
             ("tenants-new", Some("tenants-1")),
             ("canary-half", Some("decide-at")),
             ("shadow-twin", Some("plain")),
