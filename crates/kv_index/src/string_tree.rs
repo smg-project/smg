@@ -1976,23 +1976,18 @@ impl Tree {
     fn append_subtree(root: &NodeRef, is_last: bool, result: &mut String) {
         use std::fmt::Write as _;
 
-        // Iterative pre-order walk so deep paths stay off the call stack.
         let mut prefix = String::new();
         let mut stack: Vec<(NodeRef, bool, usize)> = vec![(Arc::clone(root), is_last, 0)];
 
         while let Some((node, is_last, prefix_len)) = stack.pop() {
             prefix.truncate(prefix_len);
-
-            // Add prefix and branch character
             result.push_str(&prefix);
             result.push_str(if is_last { "└── " } else { "├── " });
 
-            // Add node text
             let node_text = node.text.read();
             let _ = write!(result, "'{}' [", node_text.as_str());
             drop(node_text);
 
-            // Add tenant information with epoch values
             let mut tenant_info = Vec::new();
             for entry in &node.tenant_last_access_time {
                 let tenant_id = entry.key();
@@ -2003,7 +1998,7 @@ impl Tree {
             result.push_str(&tenant_info.join(", "));
             result.push_str("]\n");
 
-            // Process children (cloned out before descending so no shard guard stays live)
+            // Clone children before descending so no shard guard stays live.
             let children: Vec<NodeRef> = node
                 .children
                 .iter()
@@ -2062,8 +2057,6 @@ impl Tree {
     /// may reflect a mix of pre-split and post-split state.  This is
     /// acceptable for mesh sync (eventual consistency).
     pub fn snapshot(&self) -> TreeSnapshot {
-        // Explicit stack instead of recursion: a path can be tens of thousands
-        // of nodes deep, and a stack frame per node overflows a worker thread.
         let mut nodes = Vec::new();
         let mut stack = vec![Arc::clone(&self.root)];
         let mut children: Vec<(char, NodeRef)> = Vec::new();
@@ -2071,15 +2064,13 @@ impl Tree {
         while let Some(node) = stack.pop() {
             let edge = node.text.read().as_str().to_string();
 
-            // Collect tenants with their epochs
             let tenants: Vec<(String, u64)> = node
                 .tenant_last_access_time
                 .iter()
                 .map(|entry| (entry.key().to_string(), *entry.value()))
                 .collect();
 
-            // Capture children list BEFORE writing child_count to ensure
-            // the count matches the actual children we visit.
+            // Capture children before writing child_count so the count matches visited nodes.
             children.clear();
             children.extend(
                 node.children
@@ -2094,8 +2085,7 @@ impl Tree {
                 child_count: children.len() as u32,
             });
 
-            // Push in reverse char order so pop visits children in ascending
-            // char order (matching pre-order recursion).
+            // Reverse so stack pop visits children in ascending char order.
             for (_, child) in children.drain(..).rev() {
                 stack.push(child);
             }
@@ -2545,6 +2535,13 @@ impl Drop for MergeEpochGuard<'_> {
     }
 }
 
+struct RemoteChild {
+    key: char,
+    node: NodeRef,
+    text: NodeText,
+    tenants: Vec<(TenantId, u64)>,
+}
+
 fn snapshot_tenants(node: &NodeRef) -> Vec<(TenantId, u64)> {
     let mut tenants: Vec<(TenantId, u64)> = node
         .tenant_last_access_time
@@ -2581,8 +2578,6 @@ impl Tree {
         let root_children = tree.populate_restored_node(&tree.root, &nodes[idx]);
         idx += 1;
 
-        // Iterative pre-order reconstruction: each frame tracks the target
-        // node and how many direct children remain to be read from `nodes`.
         let mut stack: Vec<(NodeRef, u32)> = Vec::new();
         if root_children > 0 {
             stack.push((Arc::clone(&tree.root), root_children));
@@ -2597,7 +2592,6 @@ impl Tree {
 
             let child_snap = &nodes[idx];
             let Some(first_char) = child_snap.edge.chars().next() else {
-                // Empty edge for a child node — skip it and all its descendants.
                 Self::skip_snapshot_subtree(nodes, &mut idx);
                 continue;
             };
@@ -2611,9 +2605,7 @@ impl Tree {
                 path_hash: AtomicU64::new(0),
             });
 
-            // A later child under the same first character replaces the
-            // earlier one: the earlier child's subtree is already completely
-            // restored in pre-order, so it gives its credit back here.
+            // Duplicate first char replaces the already-restored earlier subtree; release its counts.
             if let Some(replaced) = target.children.insert(first_char, Arc::clone(&child_node)) {
                 tree.release_tenant_counts(&replaced);
             }
@@ -2693,19 +2685,32 @@ impl Tree {
         self.merge_nodes(&self.root, &remote.root);
     }
 
-    fn collect_remote_children(remote: &NodeRef) -> Vec<(char, NodeRef, NodeText)> {
-        // Capture each child's edge text while `remote.children`'s shard read
-        // guard is held so a concurrent `insert_from` split on `remote` cannot
-        // truncate the edge between lookup and comparison or grafting. Lock
-        // order matches `insert_from`: `parent.children` -> `child.text`.
+    fn collect_tenant_epochs(map: &TenantMap<u64>) -> Vec<(TenantId, u64)> {
+        map.iter()
+            .map(|entry| (Arc::clone(entry.key()), *entry.value()))
+            .collect()
+    }
+
+    fn collect_remote_children(remote: &NodeRef) -> Vec<RemoteChild> {
+        // Snapshot text and tenants under `remote.children`'s shard guard so
+        // concurrent splits cannot truncate the edge mid-read and no remote lock
+        // is held while locking `local`. Lock order: children -> text -> tenants.
         remote
             .children
             .iter()
             .map(|entry| {
                 let key = *entry.key();
-                let child = Arc::clone(entry.value());
-                let text = child.text.read().clone_text();
-                (key, child, text)
+                let node = Arc::clone(entry.value());
+                let text_guard = node.text.read();
+                let text = text_guard.clone_text();
+                let tenants = Self::collect_tenant_epochs(&node.tenant_last_access_time);
+                drop(text_guard);
+                RemoteChild {
+                    key,
+                    node,
+                    text,
+                    tenants,
+                }
             })
             .collect()
     }
@@ -2713,11 +2718,11 @@ impl Tree {
     fn merge_nodes(&self, local_root: &NodeRef, remote_root: &NodeRef) {
         struct MergeFrame {
             local: NodeRef,
-            remote_children: std::vec::IntoIter<(char, NodeRef, NodeText)>,
+            remote_children: std::vec::IntoIter<RemoteChild>,
         }
 
-        // Merge tenants at the root pair once before descending into children.
-        self.merge_remote_tenants(local_root, &remote_root.tenant_last_access_time, || {
+        let root_tenants = Self::collect_tenant_epochs(&remote_root.tenant_last_access_time);
+        self.merge_remote_tenants(local_root, &root_tenants, || {
             local_root.text.read().char_count()
         });
 
@@ -2726,173 +2731,155 @@ impl Tree {
             return;
         }
 
-        // Explicit frame stack preserving pre-order depth-first traversal:
-        // each child descent pushes its frame immediately before advancing to
-        // the next sibling.
         let mut stack = vec![MergeFrame {
             local: Arc::clone(local_root),
             remote_children: root_children.into_iter(),
         }];
 
         while let Some(frame) = stack.last_mut() {
-            let Some((rc, remote_child, remote_text)) = frame.remote_children.next() else {
+            let Some(RemoteChild {
+                key: rc,
+                node: remote_child,
+                text: remote_text,
+                tenants: remote_tenants,
+            }) = frame.remote_children.next()
+            else {
                 stack.pop();
                 continue;
             };
             let local = Arc::clone(&frame.local);
 
-            let Some(local_entry) = local.children.get(&rc) else {
-                // No local child at this char — copy entire remote subtree
-                // with the edge text captured under `remote.children`'s guard.
-                let cloned = Self::clone_subtree_as(&remote_child, remote_text, Some(&local));
-                self.accumulate_tenant_counts(&cloned);
-                local.children.insert(rc, cloned);
-                continue;
-            };
+            let mut cloned_graft: Option<NodeRef> = None;
+            loop {
+                match local.children.entry(rc) {
+                    Entry::Vacant(entry) => {
+                        if let Some(cloned) = cloned_graft.take() {
+                            self.accumulate_tenant_counts(&cloned);
+                            entry.insert(cloned);
+                            break;
+                        }
+                        // Drop `entry` before reading `remote_child` so no local lock spans remote locks.
+                        drop(entry);
+                        cloned_graft = Some(Self::clone_subtree_as(
+                            &remote_child,
+                            remote_text.clone_text(),
+                            &remote_tenants,
+                            Some(&local),
+                        ));
+                    }
+                    Entry::Occupied(mut entry) => {
+                        let local_child = Arc::clone(entry.get());
+                        let local_text = local_child.text.read();
+                        let local_chars = local_text.char_count();
+                        let remote_chars = remote_text.char_count();
+                        let shared = shared_prefix_count(local_text.as_str(), remote_text.as_str());
 
-            let local_child = Arc::clone(local_entry.value());
-            let local_text = local_child.text.read();
-            let local_chars = local_text.char_count();
-            let remote_chars = remote_text.char_count();
-            let shared = shared_prefix_count(local_text.as_str(), remote_text.as_str());
+                        if shared == local_chars && shared == remote_chars {
+                            // Case 1 (exact match): credit under `entry` + `local_text`, then descend.
+                            self.merge_remote_tenants(&local_child, &remote_tenants, || {
+                                local_chars
+                            });
+                            drop(local_text);
+                            drop(entry);
 
-            if shared == local_chars && shared == remote_chars {
-                // Case 1: exact match — merge tenants while `local_entry` and
-                // `local_text` stay held (matching `match_and_insert_dyn`'s
-                // `parent.children` -> `child.text` -> tenant-map lock order)
-                // so a concurrent eviction cannot detach `local_child` before
-                // it is credited, then release both guards and descend.
-                self.merge_remote_tenants(
-                    &local_child,
-                    &remote_child.tenant_last_access_time,
-                    || local_chars,
-                );
-                drop(local_text);
-                drop(local_entry);
+                            let children = Self::collect_remote_children(&remote_child);
+                            if !children.is_empty() {
+                                stack.push(MergeFrame {
+                                    local: local_child,
+                                    remote_children: children.into_iter(),
+                                });
+                            }
+                        } else if shared == local_chars {
+                            // Case 2 (local is prefix of remote): credit prefix, then descend with remainder.
+                            self.merge_remote_tenants(&local_child, &remote_tenants, || {
+                                local_chars
+                            });
+                            drop(local_text);
+                            drop(entry);
 
-                let children = Self::collect_remote_children(&remote_child);
-                if !children.is_empty() {
-                    stack.push(MergeFrame {
-                        local: local_child,
-                        remote_children: children.into_iter(),
-                    });
-                }
-            } else if shared == local_chars {
-                // Case 2: local edge is a prefix of remote edge.
-                // Descend into local child. The remote child's edge
-                // has a remainder that maps to a deeper level.
-                //
-                // First, merge remote tenants into local_child (the prefix node)
-                // while `local_entry` and `local_text` stay held.
-                // The remote tenant owns the full path including this prefix.
-                self.merge_remote_tenants(
-                    &local_child,
-                    &remote_child.tenant_last_access_time,
-                    || local_chars,
-                );
-                drop(local_text);
-                drop(local_entry);
+                            let remote_remainder = advance_by_chars(remote_text.as_str(), shared);
+                            if let Some(rem_first) = remote_remainder.chars().next() {
+                                // Reuse `remote_tenants` so split-edge fragments keep identical ownership.
+                                stack.push(MergeFrame {
+                                    local: local_child,
+                                    remote_children: vec![RemoteChild {
+                                        key: rem_first,
+                                        node: remote_child,
+                                        text: NodeText::new(remote_remainder.to_string()),
+                                        tenants: remote_tenants,
+                                    }]
+                                    .into_iter(),
+                                });
+                            }
+                        } else {
+                            // Case 3 (partial prefix): hold `entry` across the split so concurrent
+                            // readers never observe the truncated suffix under key `rc`.
+                            if shared == 0 {
+                                drop(local_text);
+                                drop(entry);
+                                break;
+                            }
+                            let (split_text, local_remainder_text) =
+                                local_text.split_at_char(shared);
+                            drop(local_text);
 
-                let remote_remainder = advance_by_chars(remote_text.as_str(), shared);
-                let Some(rem_first) = remote_remainder.chars().next() else {
-                    continue;
-                };
+                            let Some(local_remainder_first) = local_remainder_text.first_char()
+                            else {
+                                drop(entry);
+                                break;
+                            };
 
-                // The remote continues below the local child's edge. Push the
-                // trimmed remainder as a single child entry under `local_child`
-                // so the next step compares it against `local_child`'s own child
-                // under `rem_first` (exact, prefix, diverging, or disjoint graft).
-                // The two entries share that first char only, so they are never
-                // merged as one path.
-                let trimmed_text = NodeText::new(remote_remainder.to_string());
-                stack.push(MergeFrame {
-                    local: local_child,
-                    remote_children: vec![(rem_first, remote_child, trimmed_text)].into_iter(),
-                });
-            } else {
-                // Case 3: shared prefix shorter than at least one edge.
-                // Covers both "shorter than both" and "remote is prefix of local".
-                // Split local node at the shared prefix point,
-                // then attach remote remainder as a sibling.
+                            let mut local_child_text_write = local_child.text.write();
+                            let split_node = Arc::new(Node {
+                                children: new_children_map(),
+                                text: RwLock::new(split_text),
+                                tenant_last_access_time: local_child
+                                    .tenant_last_access_time
+                                    .clone(),
+                                parent: RwLock::new(Some(Arc::downgrade(&local))),
+                                last_tenant: RwLock::new(local_child.last_tenant.read().clone()),
+                                path_hash: AtomicU64::new(0),
+                            });
+                            // Each cloned local tenant gains one node's weight; chars are already counted.
+                            for t in &split_node.tenant_last_access_time {
+                                self.add_tenant_chars(t.key(), NODE_WEIGHT);
+                            }
+                            self.merge_remote_tenants(&split_node, &remote_tenants, || shared);
 
-                // Split local edge: "Hello world" at shared=6 →
-                //   split_node edge: "Hello "
-                //   local_child edge becomes: "world"
-                let (split_text, local_remainder_text) = local_text.split_at_char(shared);
-                drop(local_text);
-                drop(local_entry);
+                            // Reparent and truncate under one text write lock before publishing `split_node`.
+                            split_node
+                                .children
+                                .insert(local_remainder_first, Arc::clone(&local_child));
+                            *local_child.parent.write() = Some(Arc::downgrade(&split_node));
+                            *local_child_text_write = local_remainder_text;
+                            drop(local_child_text_write);
 
-                // Case 3 guarantees shared < local_chars, so remainder is non-empty.
-                let Some(local_remainder_first) = local_remainder_text.first_char() else {
-                    continue;
-                };
+                            entry.insert(Arc::clone(&split_node));
+                            drop(entry);
 
-                // Create the split node (intermediate).
-                // Tenants: union of local and remote at the shared prefix.
-                let split_node = Arc::new(Node {
-                    children: new_children_map(),
-                    text: RwLock::new(split_text),
-                    tenant_last_access_time: local_child.tenant_last_access_time.clone(),
-                    parent: RwLock::new(Some(Arc::downgrade(&local))),
-                    last_tenant: RwLock::new(local_child.last_tenant.read().clone()),
-                    path_hash: AtomicU64::new(0),
-                });
-                // One node more for each tenant cloned from the local
-                // child: its characters are counted, its weight is not.
-                for entry in &split_node.tenant_last_access_time {
-                    self.add_tenant_chars(entry.key(), NODE_WEIGHT);
-                }
-                // Union remote tenants into the split node, updating
-                // tenant_char_count for newly added tenants.
-                let split_chars = shared;
-                self.merge_remote_tenants(
-                    &split_node,
-                    &remote_child.tenant_last_access_time,
-                    || split_chars,
-                );
-
-                // Push local child down as child of split node. Re-parent
-                // inside the same `text` write section as the truncation
-                // so walkers validating the parent under a `text` read
-                // guard never see the truncated edge as top-level.
-                let mut local_child_text_write = local_child.text.write();
-                *local_child.parent.write() = Some(Arc::downgrade(&split_node));
-                *local_child_text_write = local_remainder_text;
-                drop(local_child_text_write);
-                split_node
-                    .children
-                    .insert(local_remainder_first, Arc::clone(&local_child));
-
-                // Publish the split entry now: until it replaces the local
-                // child under `local`, a walker through this edge finds the
-                // truncated child re-parented elsewhere and spins on the
-                // stale edge; the remote side below is grafted or merged
-                // into the live split entry after this.
-                local.children.insert(rc, Arc::clone(&split_node));
-
-                // Create remote remainder as another child of split node,
-                // its children cloned under it with their parent pointers
-                // rewritten.
-                let remote_remainder = advance_by_chars(remote_text.as_str(), shared);
-                if let Some(rem_first) = remote_remainder.chars().next() {
-                    let remote_subtree = Self::clone_subtree_as(
-                        &remote_child,
-                        NodeText::new(remote_remainder.to_string()),
-                        Some(&split_node),
-                    );
-                    self.accumulate_tenant_counts(&remote_subtree);
-                    split_node.children.insert(rem_first, remote_subtree);
-                } else {
-                    // The remote edge ended at the split point (it is a
-                    // prefix of the local edge): its children belong under
-                    // the split entry, each compared against the local
-                    // remainder in the children loop.
-                    let children = Self::collect_remote_children(&remote_child);
-                    if !children.is_empty() {
-                        stack.push(MergeFrame {
-                            local: split_node,
-                            remote_children: children.into_iter(),
-                        });
+                            let remote_remainder = advance_by_chars(remote_text.as_str(), shared);
+                            if let Some(rem_first) = remote_remainder.chars().next() {
+                                stack.push(MergeFrame {
+                                    local: split_node,
+                                    remote_children: vec![RemoteChild {
+                                        key: rem_first,
+                                        node: remote_child,
+                                        text: NodeText::new(remote_remainder.to_string()),
+                                        tenants: remote_tenants,
+                                    }]
+                                    .into_iter(),
+                                });
+                            } else {
+                                let children = Self::collect_remote_children(&remote_child);
+                                if !children.is_empty() {
+                                    stack.push(MergeFrame {
+                                        local: split_node,
+                                        remote_children: children.into_iter(),
+                                    });
+                                }
+                            }
+                        }
+                        break;
                     }
                 }
             }
@@ -2906,13 +2893,11 @@ impl Tree {
     fn merge_remote_tenants(
         &self,
         node: &NodeRef,
-        remote_tenants: &TenantMap<u64>,
+        remote_tenants: &[(TenantId, u64)],
         edge_chars: impl Fn() -> usize,
     ) {
-        for entry in remote_tenants {
-            let tenant_id = Arc::clone(entry.key());
-            let remote_epoch = *entry.value();
-
+        for (tenant_id, remote_epoch) in remote_tenants {
+            let remote_epoch = *remote_epoch;
             let is_new = !node
                 .tenant_last_access_time
                 .contains_key(tenant_id.as_ref());
@@ -2925,10 +2910,10 @@ impl Tree {
 
             if should_update {
                 node.tenant_last_access_time
-                    .insert(Arc::clone(&tenant_id), remote_epoch);
+                    .insert(Arc::clone(tenant_id), remote_epoch);
 
                 if is_new {
-                    self.add_tenant_chars(&tenant_id, edge_chars() + self.weight_of(node));
+                    self.add_tenant_chars(tenant_id, edge_chars() + self.weight_of(node));
                 }
             }
         }
@@ -2976,16 +2961,28 @@ impl Tree {
         }
     }
 
-    /// Deep clone a subtree whose root carries `text` (either the edge captured
-    /// under the remote parent's shard guard or a remainder trimmed below a
-    /// local prefix), setting parent pointers correctly.
-    fn clone_subtree_as(node: &NodeRef, text: NodeText, parent: Option<&NodeRef>) -> NodeRef {
+    /// Deep-clone a subtree whose root uses `text` and `root_tenants`.
+    fn clone_subtree_as(
+        node: &NodeRef,
+        text: NodeText,
+        root_tenants: &[(TenantId, u64)],
+        parent: Option<&NodeRef>,
+    ) -> NodeRef {
+        let root_map = new_tenant_map();
+        for (tenant_id, epoch) in root_tenants {
+            root_map.insert(Arc::clone(tenant_id), *epoch);
+        }
+        let root_last_tenant = root_tenants
+            .iter()
+            .max_by_key(|(_, epoch)| *epoch)
+            .map(|(tenant_id, _)| Arc::clone(tenant_id));
+
         let root_clone = Arc::new(Node {
             children: new_children_map(),
             text: RwLock::new(text),
-            tenant_last_access_time: node.tenant_last_access_time.clone(),
+            tenant_last_access_time: root_map,
             parent: RwLock::new(parent.map(Arc::downgrade)),
-            last_tenant: RwLock::new(node.last_tenant.read().clone()),
+            last_tenant: RwLock::new(root_last_tenant),
             path_hash: AtomicU64::new(0),
         });
 
@@ -2994,14 +2991,16 @@ impl Tree {
             for entry in &src.children {
                 let key = *entry.key();
                 let src_child = Arc::clone(entry.value());
+                let text_guard = src_child.text.read();
                 let dst_child = Arc::new(Node {
                     children: new_children_map(),
-                    text: RwLock::new(src_child.text.read().clone_text()),
+                    text: RwLock::new(text_guard.clone_text()),
                     tenant_last_access_time: src_child.tenant_last_access_time.clone(),
                     parent: RwLock::new(Some(Arc::downgrade(&dst))),
                     last_tenant: RwLock::new(src_child.last_tenant.read().clone()),
                     path_hash: AtomicU64::new(0),
                 });
+                drop(text_guard);
                 dst.children.insert(key, Arc::clone(&dst_child));
                 stack.push((src_child, dst_child));
             }
