@@ -987,13 +987,8 @@ async fn execute_tool_loop_streaming_internal(
         }
 
         if !stream_opened {
-            if let Err(message) = emit_stream_preamble(
-                &mut emitter,
-                &session,
-                original_request.background.unwrap_or(false),
-                &tx,
-            )
-            .await
+            if let Err(message) =
+                emit_stream_preamble(&mut emitter, &session, is_background, &tx).await
             {
                 break 'turns Turns::left_or(&tx, message)?;
             }

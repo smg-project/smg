@@ -2856,19 +2856,30 @@ async fn competing_first_turn_background_terminal_writes_commit_once_with_real_e
         tenant_request_meta: tenant,
     };
 
-    let answer = execute_tool_loop_streaming(
-        &ctx,
-        request,
-        &original,
-        params,
-        bindings,
-        Some(BackgroundStream::new(slot)),
+    let answer = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        execute_tool_loop_streaming(
+            &ctx,
+            request,
+            &original,
+            params,
+            bindings,
+            Some(BackgroundStream::new(slot)),
+        ),
     )
-    .await;
+    .await
+    .expect("first-turn startup refusal timed out");
     assert_eq!(answer.status(), http::StatusCode::SERVICE_UNAVAILABLE);
 
-    reached.notified().await;
-    let answer = background::close_before_stream(&storage, None, ID, answer).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), reached.notified())
+        .await
+        .expect("detached runner never reached its terminal write gate");
+    let answer = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        background::close_before_stream(&storage, None, ID, answer),
+    )
+    .await
+    .expect("close_before_stream timed out while runner was gated");
     assert_eq!(answer.status(), http::StatusCode::SERVICE_UNAVAILABLE);
     release.notify_one();
 
@@ -3072,10 +3083,18 @@ async fn dropped_foreground_caller_before_spawn_skips_first_turn_dispatch() {
     assert!(call.as_mut().poll(&mut poll_cx).is_pending());
     drop(call);
 
-    for _ in 0..20 {
-        tokio::task::yield_now().await;
-    }
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        Arc::strong_count(&original),
+        2,
+        "spawned tool_loop task must hold its clone of original until exit"
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while Arc::strong_count(&original) > 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("detached foreground tool_loop task did not exit after caller disconnect");
     server.abort();
     assert_eq!(
         encode_calls.load(Ordering::SeqCst),
