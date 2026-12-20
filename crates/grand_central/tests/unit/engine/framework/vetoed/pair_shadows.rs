@@ -644,6 +644,7 @@ fn a_prefills_shadow_that_panics_in_the_default_leaves_the_scratch_as_it_found_i
 
     let (req, pool, cx) = (facts(1), PoolFacts::default(), Constraints::default());
     let loaded: Vec<Box<dyn Filter>> = vec![Box::new(NotOverloaded)];
+    // `Healthy` stands ahead of `Unwinds`, so the panic comes inside the pair's default.
     let shadow: Vec<Box<dyn Filter>> = vec![Box::new(Healthy), Box::new(Unwinds)];
     let engine = pair_engine_shadowed(false, [loaded, vetoes(), shadow], [None, None]);
     let prefills = [classed(doubted(0, 0), 2), classed(doubted(1, 0), 1)];

@@ -600,6 +600,7 @@ impl<'a> Half<'a> {
         })
     }
 
+    /// Sheds judged so never name `has-capacity`, which a host reads as a wait (`prefills_full`).
     const fn limit_aside(self) -> Self {
         Self {
             limit_aside: true,
@@ -620,6 +621,7 @@ impl<'a> Half<'a> {
         self.limit_aside().stands(row, self.cx)
     }
 
+    /// Mirrors the gateway's `all_overloaded` (`model_gateway/src/routers/common/overload.rs`).
     /// The gateway's pair selection counts a doubted worker as ready, so ready is the health test
     /// of the row with no doubt, a hold of the host staying.
     #[cold]

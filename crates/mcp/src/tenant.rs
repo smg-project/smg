@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+/// Unique identifier for a tenant.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TenantId(Arc<str>);
 
@@ -52,6 +53,7 @@ impl<'de> Deserialize<'de> for TenantId {
     }
 }
 
+/// Unique identifier for a session within a tenant.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SessionId(Arc<str>);
 

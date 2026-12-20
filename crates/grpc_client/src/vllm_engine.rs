@@ -26,9 +26,11 @@ pub mod proto {
     tonic::include_proto!("vllm.grpc.engine");
 }
 
+/// Streaming `generate()` response that auto-aborts on drop.
 pub type AbortOnDropStream =
     crate::AbortOnDropStream<Box<proto::GenerateResponse>, VllmEngineClient>;
 
+/// gRPC client for the vLLM engine.
 #[derive(Clone)]
 pub struct VllmEngineClient {
     client: proto::vllm_engine_client::VllmEngineClient<Channel>,
@@ -81,6 +83,7 @@ impl VllmEngineClient {
     crate::impl_get_tokenizer!();
     crate::impl_subscribe_kv_events!();
 
+    /// Get load metrics from the vLLM engine.
     pub async fn get_loads(
         &self,
         include: Vec<String>,
@@ -97,6 +100,7 @@ impl VllmEngineClient {
         Ok(response.into_inner())
     }
 
+    /// Build a single vLLM GenerateRequest from OpenAI ChatCompletionRequest.
     pub fn build_generate_request_from_chat(
         request_id: String,
         body: &ChatCompletionRequest,
@@ -117,6 +121,7 @@ impl VllmEngineClient {
         ))
     }
 
+    /// Build a basic GenerateRequest from the vLLM spec GenerateRequest.
     pub fn build_plain_generate_request(
         request_id: String,
         body: &GenerateRequest,
@@ -259,6 +264,7 @@ impl VllmEngineClient {
         }
     }
 
+    /// Build a GenerateRequest from CreateMessageRequest (Anthropic Messages API)
     pub fn build_generate_request_from_messages(
         request_id: String,
         body: &CreateMessageRequest,
@@ -327,6 +333,7 @@ impl VllmEngineClient {
         ))
     }
 
+    /// Build an EmbedRequest for embedding/classify endpoints.
     #[expect(
         clippy::unused_self,
         reason = "method receiver kept for consistent public API across gRPC backends"
@@ -659,7 +666,7 @@ mod tests {
         .expect("build sampling params");
         assert_eq!(unset_params.seed, None);
 
-        // A wide seed is folded, not clamped, so distinct wide seeds stay distinct on the wire.
+        // A wide seed is folded, not clamped, so wide seeds do not all land on one value.
         let huge = ChatCompletionRequest {
             seed: Some(i64::MAX),
             ..Default::default()

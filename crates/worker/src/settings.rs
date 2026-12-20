@@ -20,6 +20,7 @@ pub enum UnhealthyRemovalScope {
     AllLocal,
 }
 
+/// How strictly PD placement pairs a prefill with a decode on their KV transfer protocol.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum PdPairingMode {
@@ -32,8 +33,10 @@ pub enum PdPairingMode {
 }
 
 impl PdPairingMode {
+    /// Number of modes, for per-mode caches.
     pub const COUNT: usize = 3;
 
+    /// A dense index for per-mode caches.
     pub const fn index(self) -> usize {
         match self {
             Self::Off => 0,
@@ -42,6 +45,7 @@ impl PdPairingMode {
         }
     }
 
+    /// Parse the CLI spelling (`off` / `lenient` / `strict`).
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "off" => Some(Self::Off),
@@ -51,6 +55,7 @@ impl PdPairingMode {
         }
     }
 
+    /// The CLI spelling.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
@@ -60,13 +65,21 @@ impl PdPairingMode {
     }
 }
 
+/// The default per-stage silence bound of a ZMQ engine's startup handshake: an hour, since it alone
+/// covers the engine's init between HELLO and READY.
 pub const DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS: u64 = 3600;
 
+/// Default consecutive request failures before a worker's circuit breaker opens.
 pub const DEFAULT_CB_FAILURE_THRESHOLD: u32 = 10;
+/// Default consecutive half-open successes needed to close a worker's circuit breaker.
 pub const DEFAULT_CB_SUCCESS_THRESHOLD: u32 = 3;
+/// Default seconds an open circuit breaker waits before attempting half-open.
 pub const DEFAULT_CB_TIMEOUT_DURATION_SECS: u64 = 60;
+/// Default seconds after a closed circuit breaker's last failure past which its next failure starts
+/// a new streak.
 pub const DEFAULT_CB_WINDOW_DURATION_SECS: u64 = 120;
 
+/// Retry configuration for request handling.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RetryConfig {
     pub max_retries: u32,
@@ -94,6 +107,7 @@ fn default_retry_jitter_factor() -> f32 {
     0.2
 }
 
+/// What a host fixes for every worker registration it runs, read once from its own configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RegistrationSettings {
     pub dp_awareness: RoleDpAwareness,
@@ -138,6 +152,8 @@ impl Default for RoleDpAwareness {
 }
 
 impl RegistrationSettings {
+    /// The spec's overload update over the host's default thresholds, or empty ones where the
+    /// host's routing policy judges overload.
     pub fn overload_for(&self, spec: &WorkerSpec) -> (OverloadUpdate, OverloadThresholds) {
         if let Some(defaults) = self.overload_defaults {
             return (spec.overload, defaults);
@@ -152,6 +168,7 @@ impl RegistrationSettings {
         Default::default()
     }
 
+    /// Whether a worker of `role` registers one worker per routable DP rank; always for `Regular`.
     pub fn dp_aware_for(&self, role: WorkerType) -> bool {
         match role {
             WorkerType::Regular => true,

@@ -231,6 +231,8 @@ impl WorkerLoadManager {
         self.select_and_increment_dp_load_within(worker, increment, None)
     }
 
+    /// Like [`Self::select_and_increment_lowest_dp_load`], choosing only among ranks below `width`
+    /// when it is given.
     pub fn select_and_increment_dp_load_within(
         &self,
         worker: &dyn Worker,
@@ -264,6 +266,7 @@ impl WorkerLoadManager {
         }
     }
 
+    /// Drop a single worker's cached DP loads.
     pub fn remove_worker(&self, url: &str) {
         self.dp_cached_loads.write().remove(url);
     }
@@ -277,6 +280,7 @@ impl WorkerLoadManager {
         }
     }
 
+    /// Drop every cached DP load entry.
     pub fn clear(&self) {
         self.dp_cached_loads.write().clear();
     }
@@ -425,6 +429,7 @@ impl NativeLoadsFile {
     }
 }
 
+/// Publishes readings under the term and policy generation at poll start or push receipt.
 pub trait OverloadWriter: Send + Sync {
     /// Terms increase on takeover. Within a term each new policy advances the generation.
     fn version(&self) -> Option<(u64, u64)>;
@@ -432,9 +437,13 @@ pub trait OverloadWriter: Send + Sync {
     fn write(&self, worker: &Arc<dyn Worker>, overloaded: bool, version: (u64, u64)) -> bool;
 }
 
+/// The routing side as the load monitor sees it: whoever reads the loads the monitor publishes and
+/// books requests on workers.
 pub trait LoadConsumer: Send + Sync {
+    /// Whether a reader wants worker loads, so the monitor has to fetch them.
     fn needs_loads(&self) -> bool;
 
+    /// Trim what the readers booked on `worker` to the requests the router still holds there.
     fn reconcile_in_flight(&self, worker: &dyn Worker);
 
     /// A host that owns its verdicts takes each reading, including repeats.
@@ -540,8 +549,8 @@ fn carries_per_rank_telemetry(is_grpc: bool, load: &WorkerLoadResponse) -> bool 
     is_grpc || load.has_absolute_token_data()
 }
 
-/// Requires absolute token capacity so ratio-only `/metrics` scrapes and zero-capacity partial gRPC
-/// replies cannot shrink an established width or retract pushed ranks.
+/// A non-empty answer needs absolute token capacity, so ratio-only `/metrics` scrapes and
+/// zero-capacity partial gRPC replies cannot shrink an established width or retract pushed ranks.
 fn confirms_complete_ranks(load: &WorkerLoadResponse) -> bool {
     if load.loads.is_empty() {
         load.dp_rank_count <= 0
@@ -904,6 +913,7 @@ fn age_at(stated: &mut Option<Instant>, kept: bool, at: Instant) -> Option<u32> 
     Some(u32::try_from(since.as_nanos().div_ceil(1_000_000)).unwrap_or(u32::MAX))
 }
 
+/// Load monitoring service that subscribes to `WorkerRegistry` events.
 pub struct WorkerMonitor<G> {
     worker_registry: Arc<WorkerRegistry<G>>,
     sink: Arc<dyn LoadSink>,
@@ -1011,6 +1021,8 @@ impl<G: Generation> WorkerMonitor<G> {
         monitor
     }
 
+    /// Builds a monitor that hands its facts to `sink` and still keeps the reports, gauges,
+    /// liveness and the published load snapshot itself.
     pub fn with_sink(
         worker_registry: Arc<WorkerRegistry<G>>,
         sink: Arc<dyn LoadSink>,
@@ -1045,16 +1057,22 @@ impl<G: Generation> WorkerMonitor<G> {
         }
     }
 
+    /// Sets the monitor's own interval: what a group polls at where none of its workers states an
+    /// interval for itself.
     #[must_use]
     pub fn with_interval(mut self, interval: Duration) -> Self {
         self.default_interval = interval.max(LEAST_POLL_INTERVAL);
         self
     }
 
+    /// The monitor's own interval: what a group polls at where none of its workers states one for
+    /// itself.
     pub fn interval(&self) -> Duration {
         self.default_interval
     }
 
+    /// What the monitor's polls did since it was built, as plain numbers: for a host that renders
+    /// series of its own and cannot read the process recorder's.
     pub fn poll_totals(&self) -> PollTotals {
         self.poll_counts.totals()
     }
@@ -1203,7 +1221,7 @@ impl<G: Generation> WorkerMonitor<G> {
             record.prefill_pending(),
         );
         // A record feeds the DP-rank token cache nothing: its one reader is the HTTP pair router's
-        // rank pick, and a stream is opened for a gRPC worker alone.
+        // rank pick, and an HTTP worker pushes no records.
         if !file.queued {
             file.queued = true;
             self.pending_pushed
@@ -1215,6 +1233,7 @@ impl<G: Generation> WorkerMonitor<G> {
         self.pushed_notify.notify_one();
     }
 
+    /// Clear prior width attestations on `worker`'s pushed file on stream reconnect.
     pub fn reset_pushed_verification(&self, worker: &Arc<dyn Worker>) {
         let mut reports = self.pushed_reports.lock();
         if let Some(file) = reports
@@ -1228,6 +1247,8 @@ impl<G: Generation> WorkerMonitor<G> {
         }
     }
 
+    /// Whether the group of `workers` needs live load state: never when the host polls none of
+    /// them, and under `--disable-load-monitoring` only when routing, metrics or overload needs it.
     pub fn loads_wanted(&self, workers: &[Arc<dyn Worker>]) -> bool {
         let mut asked = workers
             .iter()
@@ -1909,6 +1930,7 @@ impl<G: Generation> WorkerMonitor<G> {
         }
     }
 
+    /// Publishes the pushed reports at once, without the window's wait, for a host's tests.
     #[cfg(any(test, feature = "test-util"))]
     pub fn flush_pushed_for_test(&self) {
         self.flush_pushed();
@@ -1919,14 +1941,19 @@ impl<G: Generation> WorkerMonitor<G> {
         self.pending_pushed.lock().len()
     }
 
+    /// The current published load snapshot — what routing is acting on, and what `GET /loads`
+    /// serves.
     pub fn load_snapshot(&self) -> Arc<LoadSnapshot> {
         self.load_state.snapshot()
     }
 
+    /// Subscribe to the shared per-worker load snapshots.
     pub fn subscribe(&self) -> LoadReceiver {
         self.load_state.subscribe()
     }
 
+    /// Subscribe to registry events, run a synchronous bootstrap reconcile, and spawn the
+    /// background event task.
     pub fn start_event_loop(self: &Arc<Self>) {
         // Capture the receiver before reconciling so events that fire
         // during reconcile are buffered, not lost.
@@ -1974,7 +2001,8 @@ impl<G: Generation> WorkerMonitor<G> {
     }
 
     /// Called by no task of the monitor: the call waits for each of them. Dropping the host's
-    /// handle need not stop polling: overlapping polls can keep the monitor alive.
+    /// handle need not stop polling: overlapping polls can keep the monitor alive. A host makes its
+    /// stops and starts in turn: a start beside a stop that still waits keeps only its event task.
     pub async fn stop(&self) {
         Awaited::out_of(&self.event_task).ended().await;
         // No group starts behind the event task's end, so the tasks taken
@@ -2435,8 +2463,8 @@ impl<G: Generation> WorkerMonitor<G> {
         }
     }
 
-    /// `None` where the host's connector keeps a load source for the engine: the engine is then
-    /// asked nothing.
+    /// `None` where the host's connector says in time that it keeps a load source for the engine:
+    /// the engine is then asked nothing.
     #[cfg(feature = "workflow")]
     pub(crate) async fn read_engine_loads(
         connector: &dyn EngineConnector,
@@ -3415,6 +3443,7 @@ async fn poll_group<G: Generation>(
     }
 }
 
+/// `poll_group_once` for a host's tests: one tick over engines the host's own connector reaches.
 #[cfg(any(test, feature = "test-util"))]
 pub async fn poll_group_once_for_test<G: Generation>(
     monitor: &Arc<WorkerMonitor<G>>,

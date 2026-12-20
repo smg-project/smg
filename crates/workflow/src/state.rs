@@ -8,26 +8,36 @@ use crate::types::{
     WorkflowState, WorkflowStatus,
 };
 
+/// Where the engine keeps the state of each workflow instance.
 #[async_trait]
 pub trait StateStore<D: WorkflowData>: Send + Sync + Clone {
     async fn save(&self, state: WorkflowState<D>) -> WorkflowResult<()>;
 
+    /// The state of `instance_id`; errors with `NotFound` when the store has none.
     async fn load(&self, instance_id: WorkflowInstanceId) -> WorkflowResult<WorkflowState<D>>;
 
+    /// Applies `f` to the state of `instance_id` in place; errors with `NotFound` when there is
+    /// none.
     async fn update<F>(&self, instance_id: WorkflowInstanceId, f: F) -> WorkflowResult<()>
     where
         F: FnOnce(&mut WorkflowState<D>) + Send;
 
     async fn delete(&self, instance_id: WorkflowInstanceId) -> WorkflowResult<()>;
 
+    /// Running or Pending only: `force_cancel_all` cancels each one it returns.
     async fn list_active(&self) -> WorkflowResult<Vec<WorkflowState<D>>>;
 
     async fn list_all(&self) -> WorkflowResult<Vec<WorkflowState<D>>>;
 
+    /// Whether `instance_id` is cancelled, without copying its state; errors with `NotFound` when
+    /// there is none.
     async fn is_cancelled(&self, instance_id: WorkflowInstanceId) -> WorkflowResult<bool>;
 
+    /// Keeps Running, Pending and Paused workflows; removes the others not updated within `ttl`.
     async fn cleanup_old_workflows(&self, ttl: Duration) -> usize;
 
+    /// A copy of the context of `instance_id` without the rest of its state; errors with `NotFound`
+    /// when there is none.
     async fn get_context(
         &self,
         instance_id: WorkflowInstanceId,
@@ -37,6 +47,7 @@ pub trait StateStore<D: WorkflowData>: Send + Sync + Clone {
     async fn cleanup_if_terminal(&self, instance_id: WorkflowInstanceId) -> bool;
 }
 
+/// A [`StateStore`] that keeps the state of every workflow instance in memory.
 #[derive(Clone)]
 pub struct InMemoryStore<D: WorkflowData> {
     states: Arc<RwLock<HashMap<WorkflowInstanceId, WorkflowState<D>>>>,
@@ -57,6 +68,7 @@ impl<D: WorkflowData> InMemoryStore<D> {
             .count()
     }
 
+    /// The number of workflow instances held, whatever their status.
     pub fn count(&self) -> usize {
         self.states.read().len()
     }

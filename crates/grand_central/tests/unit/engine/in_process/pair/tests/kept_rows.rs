@@ -228,6 +228,7 @@ fn a_hosts_own_stage_that_alone_reads_the_session_counts_is_shown_them_on_both_s
         shown.dedup();
         shown
     };
+    // The list's first ask takes each worker's state, so it comes ahead of the swap.
     shown();
     moved_onto_another_state(&host.prefills[0], 2);
     moved_onto_another_state(&host.decodes[1], 3);

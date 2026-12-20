@@ -14,6 +14,7 @@ use crate::{
     worker::SelectWorkerRequest, ExternalContext, ExternalRouter,
 };
 
+/// Router for Anthropic-specific APIs.
 pub struct AnthropicRouter {
     router_ctx: RouterContext,
 }

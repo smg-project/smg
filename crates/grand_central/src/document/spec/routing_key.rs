@@ -83,6 +83,8 @@ pub struct DerivedKey<'a> {
     pub source: KeySource<'a>,
 }
 
+/// A request's session key, client-header fingerprint and ring position, as
+/// [`KeySources::derive_keys`] returns them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DerivedKeys<'a> {
@@ -255,6 +257,8 @@ impl KeySources {
         })
     }
 
+    /// The header the host sends an issued ID under: the first non-target session header that
+    /// accepts 32 bytes, if any.
     pub fn issues(&self) -> Option<&str> {
         let last = self.sources.last()?;
         let issues = last.header.is_some_and(is_issued);
@@ -315,17 +319,20 @@ impl KeySources {
         }
     }
 
+    /// Key headers to retain in order, excluding the synthetic [`ISSUED_SESSION`] name.
     pub fn headers(&self) -> impl Iterator<Item = &str> {
         let named = self.sources.iter().filter_map(|source| source.header);
         named.filter(|name| !is_issued(name))
     }
 
+    /// If true, the host must keep the body readable for the request ID.
     pub fn reads_rid(&self) -> bool {
         self.sources.iter().any(|source| source.header.is_none())
     }
 
     /// Take the first usable session source; skip absent, empty, non-UTF-8 or oversized values
     /// without error, and try [`ISSUED_SESSION`] only if no earlier source yielded a key.
+    /// `header` is asked by lowercase name, and by the [`ISSUED_SESSION`] lookup for an issued ID.
     pub fn derive<'a>(
         &self,
         header: impl Fn(&str) -> Option<&'a [u8]>,
@@ -388,6 +395,7 @@ impl KeySources {
         }
     }
 
+    /// Fingerprints the first present client header in full, including suffixes; `0` when none is.
     pub fn derive_client<'a>(&self, header: impl Fn(&str) -> Option<&'a [u8]>) -> u64 {
         self.client(&header)
             .map_or(0, |value| fingerprint(value.as_bytes()))
@@ -420,8 +428,8 @@ impl KeySources {
         self.target.as_deref()
     }
 
-    /// `None` if the header is missing or invalid, `Some(Some(n))` for a decimal `u32` with
-    /// optional `+`, `Some(None)` for other text, which names no worker.
+    /// `None` without a target header or with its value missing or invalid, `Some(Some(n))` for a
+    /// decimal `u32` with optional `+`, `Some(None)` for other text, which names no worker.
     pub fn target<'a>(&self, header: impl Fn(&str) -> Option<&'a [u8]>) -> Option<Option<u32>> {
         self.target_by(&header)
     }
@@ -432,6 +440,7 @@ impl KeySources {
         Some(named.parse().ok())
     }
 
+    /// Read sources once for [`Self::derive`], falling back to [`Self::derive_client`] on a miss.
     pub fn derive_keys<'a>(
         &self,
         header: impl Fn(&str) -> Option<&'a [u8]>,

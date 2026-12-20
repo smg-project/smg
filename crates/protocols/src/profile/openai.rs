@@ -45,8 +45,8 @@ fn validate_single_token_limit(
     Ok(())
 }
 
-/// Rejected the way the public API rejects them, naming the message; historical `arguments` are not
-/// inspected (the public API takes any string there).
+/// Unpaired tool messages and tool calls are rejected the way the public API rejects them, naming
+/// the message; historical `arguments` are not inspected (the public API takes any string there).
 pub(super) fn validate_tool_message_pairing(
     messages: &[ChatMessage],
 ) -> Result<(), validator::ValidationError> {

@@ -29,6 +29,8 @@ impl SpecApplies {
     }
 }
 
+/// Why a host's own engine placed a request in its controller's stead: a cause of an ask with no
+/// answer, or an answer given up.
 #[cfg(feature = "follower")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -221,7 +223,8 @@ impl InProcess {
     }
 
     /// Format lock-held reads after releasing the lock so decisions never wait for text; a host
-    /// numbers pushed specs locally, so its generation is not the controller's.
+    /// numbers pushed specs locally, so its generation is not the controller's. See
+    /// `docs/metrics.md`, “Gateway routing metrics”, for families, labels, buckets and counting.
     pub fn render_series(&self, out: &mut String) {
         self.render_admissions(out);
         self.render_hosts(out);

@@ -8,6 +8,7 @@ pub const INFERENCE_API_GROUP: &str = "inference.networking.k8s.io";
 /// The core API group, which the Gateway API spells as the empty string.
 pub const CORE_GROUP: &str = "";
 
+/// The resource a Route attaches to, normally a Gateway.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ParentReference {
@@ -48,6 +49,7 @@ pub struct SecretObjectReference {
     pub namespace: Option<String>,
 }
 
+/// A Kubernetes object, in the referrer's namespace unless `namespace` names another.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ObjectReference {

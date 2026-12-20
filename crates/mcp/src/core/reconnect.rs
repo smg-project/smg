@@ -4,6 +4,7 @@ use tracing::{error, info, warn};
 
 use crate::error::{McpError, McpResult};
 
+/// Manages automatic reconnection to MCP servers with exponential backoff.
 pub struct ReconnectionManager {
     pub max_retries: u32,
     pub base_delay: Duration,
@@ -25,6 +26,8 @@ impl ReconnectionManager {
         Self::default()
     }
 
+    /// Delay before retry `attempt`: `base_delay` doubled per retry after the first, at most
+    /// `max_delay`, and zero for attempt 0.
     pub fn calculate_backoff(&self, attempt: u32) -> Duration {
         if attempt == 0 {
             return Duration::ZERO;

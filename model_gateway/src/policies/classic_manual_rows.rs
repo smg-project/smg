@@ -36,7 +36,7 @@ enum Step {
     Down(usize),
     Up(usize),
     Loads(Vec<u32>),
-    /// A count only grows within a row.
+    /// Routing keys in flight on each worker, from here on; a count only grows within a row.
     Keys(Vec<u32>),
 }
 

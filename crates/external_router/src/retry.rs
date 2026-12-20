@@ -23,6 +23,7 @@ pub fn is_retryable_status(status: StatusCode) -> bool {
 #[derive(Debug, Clone, Copy)]
 pub struct NonRetryable;
 
+/// Marks `response` terminal for [`is_retryable_response`].
 pub fn mark_non_retryable(response: &mut Response) {
     response.extensions_mut().insert(NonRetryable);
 }
@@ -66,6 +67,8 @@ pub fn is_retryable_response(response: &Response) -> bool {
 pub struct BackoffCalculator;
 
 impl BackoffCalculator {
+    /// The backoff after attempt `attempt` (0-based): exponential, capped at `max_backoff_ms`, then
+    /// jittered.
     pub fn calculate_delay(config: &RetryConfig, attempt: u32) -> Duration {
         let pow = config.backoff_multiplier.powi(attempt as i32);
         let delay_ms = ((config.initial_backoff_ms as f32 * pow) as u64).min(config.max_backoff_ms);
@@ -95,6 +98,8 @@ pub enum RetryError {
 pub struct RetryExecutor;
 
 impl RetryExecutor {
+    /// Runs `operation`, given the attempt index, up to `max_retries` times in all (at least once)
+    /// with backoff between tries; `Err` once every try failed.
     pub async fn execute_with_retry<F, Fut, T>(
         config: &RetryConfig,
         mut operation: F,
@@ -119,6 +124,7 @@ impl RetryExecutor {
         }
     }
 
+    /// Executes an operation that returns an HTTP `Response`, with retries and backoff.
     pub async fn execute_response_with_retry<Op, Fut, ShouldRetry, OnBackoff, OnExhausted>(
         config: &RetryConfig,
         mut operation: Op,

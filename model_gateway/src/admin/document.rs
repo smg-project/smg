@@ -9,8 +9,10 @@ use parking_lot::{Mutex, MutexGuard};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+/// The principal recorded on the revision the gateway builds at startup.
 pub const STARTUP_PRINCIPAL: &str = "startup";
 
+/// A revision of a document: the document and the record of its application.
 #[derive(Debug, Clone, Serialize)]
 pub struct Applied<T> {
     pub document: T,
@@ -21,6 +23,7 @@ pub struct Applied<T> {
     pub principal: String,
 }
 
+/// The holder of one document: the revision in force and the writer's turn.
 pub struct AdminDocument<T> {
     live: ArcSwap<Applied<T>>,
     /// One writer at a time: the check of the ETag read, the application to
@@ -29,6 +32,8 @@ pub struct AdminDocument<T> {
 }
 
 impl<T: Serialize> AdminDocument<T> {
+    /// A holder with `document` in force as revision 1 under [`STARTUP_PRINCIPAL`]; an error when
+    /// `document` does not serialize to JSON.
     pub fn from_startup(document: T) -> Result<Self, serde_json::Error> {
         let etag = etag(&document)?;
         Ok(Self {
@@ -43,10 +48,13 @@ impl<T: Serialize> AdminDocument<T> {
         })
     }
 
+    /// The revision in force.
     pub fn load(&self) -> Arc<Applied<T>> {
         self.live.load_full()
     }
 
+    /// The writer's turn, held until the guard drops: no other writer gets between the read of the
+    /// live revision and the swap.
     pub fn write(&self) -> Writer<'_, T> {
         Writer {
             holder: self,
@@ -55,12 +63,14 @@ impl<T: Serialize> AdminDocument<T> {
     }
 }
 
+/// One writer's turn on an [`AdminDocument`].
 pub struct Writer<'a, T> {
     holder: &'a AdminDocument<T>,
     _turn: MutexGuard<'a, ()>,
 }
 
 impl<T: Serialize> Writer<'_, T> {
+    /// The revision in force at this point of the turn.
     pub fn live(&self) -> Arc<Applied<T>> {
         self.holder.load()
     }
@@ -79,6 +89,7 @@ impl<T: Serialize> Writer<'_, T> {
     }
 }
 
+/// The strong ETag of `document`: the SHA-256 of its JSON, quoted.
 pub fn etag<T: Serialize>(document: &T) -> Result<String, serde_json::Error> {
     let digest = Sha256::digest(serde_json::to_vec(document)?);
     let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();

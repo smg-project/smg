@@ -1007,6 +1007,7 @@ fn a_labelled_place_under_a_draw_or_an_order_takes_one_pick_among_its_workers() 
 
         let lists = WorkerLists::Single(members.lent());
         let mut took = BTreeSet::new();
+        // 48 picks reach each of the three, missing one about once in 10^8 runs.
         for turn in 0..48_u8 {
             let (id, shown) = (format!("{pick}-{turn}"), target::Counted::of(&[]));
             let request = PlaceRequest {

@@ -1,15 +1,17 @@
 use std::time::Duration;
 
+/// Configuration for the SMG client.
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
     pub base_url: String,
-    /// Optional API key for authentication. Falls back to `SMG_API_KEY` env var.
     pub api_key: Option<String>,
     pub timeout: Duration,
     pub max_retries: u32,
 }
 
 impl ClientConfig {
+    /// Create a config for `base_url` with the API key from `SMG_API_KEY` when set, a 60-second
+    /// timeout and 2 retries.
     pub fn new(base_url: impl Into<String>) -> Self {
         Self {
             base_url: base_url.into(),
@@ -29,6 +31,7 @@ impl ClientConfig {
         self
     }
 
+    /// Set the maximum number of retries.
     pub fn with_max_retries(mut self, max_retries: u32) -> Self {
         self.max_retries = max_retries;
         self

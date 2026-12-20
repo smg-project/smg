@@ -12,12 +12,15 @@ pub struct SglangCpuMmHasher {
 }
 
 impl SglangCpuMmHasher {
+    /// A hasher that runs at most `concurrency` CPU hashes at once, off the asynchronous runtime.
     pub fn new(concurrency: NonZeroUsize) -> Self {
         Self {
             slots: Arc::new(Semaphore::new(concurrency.get())),
         }
     }
 
+    /// Hash `mm`'s pixel values on the bounded blocking pool into `mm.feature_hash`, unless it is
+    /// already set or there are no pixel values.
     pub async fn precompute_proto(
         &self,
         mm: &mut smg_grpc_client::sglang_proto::MultimodalInputs,
@@ -47,7 +50,7 @@ impl SglangCpuMmHasher {
         Ok(())
     }
 
-    /// The caller must keep this cache local to one request and preserve item order.
+    /// The caller must keep `shared_hashes` local to one request and preserve item order.
     pub(crate) async fn precompute_shared(
         &self,
         mm: &mut SglangWireMmInputs,

@@ -70,6 +70,8 @@ impl fmt::Display for LeasePlace {
     }
 }
 
+/// How a replica elects its leader; the default is a lone replica that elects itself
+/// ([`LeasePlace::Process`]).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct ElectionConfig {
@@ -788,9 +790,10 @@ enum Streak {
     Unsynced,
 }
 
-/// Call [`MemoryStore::lead_taken`] before raising the term, and raise the term before stamping the
-/// fence so the log rejects the old leader's snapshots and events. Returns false if the log already
-/// followed this term or higher.
+/// Call [`MemoryStore::lead_taken`] and let go of the engine's tickets before raising the term, so
+/// no ticket asked under the new term is let go; raise the term before stamping the fence so the
+/// log rejects the old leader's snapshots and events. Returns false if the log already followed
+/// this term or higher.
 pub(crate) fn taken(store: &MemoryStore, term: u64, synced: bool) -> bool {
     store.lead_taken(term, synced);
     store.with_snapshot(|world| world.front().lead_taken(term << LeaseId::MINTED_UNDER));

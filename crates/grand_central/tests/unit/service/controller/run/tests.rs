@@ -1296,6 +1296,7 @@ fn a_command_line_past_the_parser_with_no_spec_source_is_refused() {
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
+    // A second dispatcher keeps callsite interest per thread, whoever reaches the line first.
     let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let code = tracing::subscriber::with_default(subscriber, || {
         super::run_with(cli, StageRegistry::builtin(), None)

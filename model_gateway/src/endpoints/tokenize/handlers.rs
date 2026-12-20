@@ -28,7 +28,6 @@ use crate::{
     workflow::{note_tokenizer_removed, Job, TokenizerConfigRequest},
 };
 
-/// Only an empty model or `UNKNOWN_MODEL_ID` can fall back to the first available tokenizer.
 fn get_tokenizer(
     workers: &WorkerRegistry,
     registry: &TokenizerRegistry,
@@ -73,6 +72,7 @@ fn get_tokenizer(
     }
 }
 
+/// Handle POST /v1/tokenize.
 pub async fn tokenize(context: &Arc<AppContext>, request: TokenizeRequest) -> Response {
     debug!("Tokenize request for model: {}", request.model);
 
@@ -139,6 +139,7 @@ pub async fn tokenize(context: &Arc<AppContext>, request: TokenizeRequest) -> Re
     .into_response()
 }
 
+/// Handle POST /v1/detokenize.
 pub async fn detokenize(context: &Arc<AppContext>, request: DetokenizeRequest) -> Response {
     debug!("Detokenize request for model: {}", request.model);
 
@@ -273,6 +274,7 @@ pub async fn add_tokenizer(context: &Arc<AppContext>, request: AddTokenizerReque
     }
 }
 
+/// Handle GET /v1/tokenizers.
 pub async fn list_tokenizers(registry: &Arc<TokenizerRegistry>) -> Response {
     debug!("List tokenizers request");
 
@@ -290,6 +292,7 @@ pub async fn list_tokenizers(registry: &Arc<TokenizerRegistry>) -> Response {
     Json(ListTokenizersResponse { tokenizers }).into_response()
 }
 
+/// Handle DELETE /v1/tokenizers/{tokenizer_id}.
 pub async fn remove_tokenizer(context: &Arc<AppContext>, tokenizer_id: &str) -> Response {
     let removed = context
         .tokenizer_registry
@@ -330,6 +333,7 @@ fn tokenizer_not_found(tokenizer_id: &str) -> Response {
     )
 }
 
+/// Handle GET /v1/tokenizers/{tokenizer_id}.
 pub async fn get_tokenizer_info(context: &Arc<AppContext>, tokenizer_id: &str) -> Response {
     debug!("Get tokenizer info for '{}'", tokenizer_id);
 
@@ -352,6 +356,7 @@ pub async fn get_tokenizer_info(context: &Arc<AppContext>, tokenizer_id: &str) -
     }
 }
 
+/// Handle GET /v1/tokenizers/{tokenizer_id}/status.
 pub async fn get_tokenizer_status(context: &Arc<AppContext>, tokenizer_id: &str) -> Response {
     debug!("Get tokenizer status for '{}'", tokenizer_id);
 

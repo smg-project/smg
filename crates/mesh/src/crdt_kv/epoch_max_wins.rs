@@ -7,8 +7,10 @@ use serde::{Deserialize, Serialize};
 
 use super::{operation::Operation, replica::ReplicaId};
 
+/// Fixed application payload size: 8-byte epoch + 8-byte count.
 pub const EPOCH_MAX_WINS_ENCODED_LEN: usize = 16;
 
+/// The epoch and count decoded from an epoch-max-wins payload, owned apart from the source bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EpochCount {
     pub epoch: u64,

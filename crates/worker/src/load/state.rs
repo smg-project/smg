@@ -199,6 +199,8 @@ fn next_publication() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// A worker's latest publication: its sample, or the publication number of an empty answer that
+/// withdrew its sample.
 #[derive(Clone, Copy, Debug)]
 pub enum LoadUpdate<'a> {
     Sample(LoadSample<'a>),
@@ -221,6 +223,7 @@ impl<'a> LoadUpdate<'a> {
     }
 }
 
+/// One worker's sample as admission reads it ([`LoadSnapshot::sample_for`]).
 #[derive(Clone, Copy, Debug)]
 pub struct LoadSample<'a> {
     pub load: &'a WorkerLoadResponse,
@@ -283,6 +286,8 @@ fn next_stream_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Position of a [`LoadSnapshot`] in its publisher's stream, passed to
+/// [`LoadSnapshot::changed_since`] to read only the workers that changed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LoadCursor {
     stream: u64,
@@ -360,6 +365,7 @@ impl ChangedBuilder {
     }
 }
 
+/// Iterator over worker URLs that changed between snapshots.
 pub struct ChangedKeysIter<'a> {
     deltas: &'a [ChangedKeys; DELTA_HISTORY],
     next_seq: u64,
@@ -387,6 +393,7 @@ impl<'a> Iterator for ChangedKeysIter<'a> {
     }
 }
 
+/// An immutable point-in-time view of every published worker load.
 #[derive(Clone, Default)]
 pub struct LoadSnapshot {
     entries: PersistentMap<LoadEntry>,
@@ -410,6 +417,7 @@ impl LoadSnapshot {
         Some(self.entries.get(url)?.live()?.load.as_ref())
     }
 
+    /// A worker's report with the instant its sample was taken.
     pub fn report(&self, url: &str) -> Option<(&WorkerLoadResponse, Instant)> {
         let sample = self.entries.get(url)?.live()?;
         Some((sample.load.as_ref(), sample.sampled_at))
@@ -422,6 +430,8 @@ impl LoadSnapshot {
             .map(|sample| (sample.load, sample.sampled_at))
     }
 
+    /// Live report of `worker` with its sample instant and reconciled local in-flight baseline,
+    /// verified against `worker`'s incarnation.
     #[inline]
     pub fn report_for_worker(
         &self,
@@ -459,6 +469,8 @@ impl LoadSnapshot {
         self.counts.unmeasured == 0 && !self.counts.pages.is_empty()
     }
 
+    /// `worker`'s live or retained report for scoring, with its sample instant and its one-based
+    /// position in [`Self::decode_pages`].
     pub fn decode_report(
         &self,
         worker: &dyn Worker,
@@ -477,6 +489,8 @@ impl LoadSnapshot {
         sample.scored().then_some(sample.load.as_ref())
     }
 
+    /// The live or retained report available for scoring with its sample instant, verified against
+    /// `worker`'s incarnation.
     #[inline]
     pub fn report_or_kept_for_worker(
         &self,
@@ -510,6 +524,8 @@ impl LoadSnapshot {
         self.update_for(worker)?.sample()
     }
 
+    /// The latest publication for `worker`'s registration, a withdrawal by an answer that omitted
+    /// its rank included; `None` when the snapshot holds nothing from that registration.
     pub fn update_for(&self, worker: &Arc<dyn Worker>) -> Option<LoadUpdate<'_>> {
         self.entries
             .get(worker.url())
@@ -554,6 +570,8 @@ impl LoadSnapshot {
         }
     }
 
+    /// Position of this snapshot in its publisher's stream, for incremental reads through
+    /// [`Self::changed_since`].
     #[inline]
     pub fn cursor(&self) -> LoadCursor {
         LoadCursor {
@@ -600,11 +618,13 @@ impl LoadSnapshot {
         Weak::<BasicWorker>::new()
     }
 
+    /// A test snapshot of `loads` with no worker behind any report, so `sample_for` matches by URL.
     #[cfg(any(test, feature = "test-util"))]
     pub fn from_loads_for_test(loads: Vec<(String, WorkerLoadResponse)>) -> Arc<Self> {
         Self::from_loads_with_sources_for_test(loads, |_| None)
     }
 
+    /// A test snapshot that records the worker behind each report at publication.
     #[cfg(any(test, feature = "test-util"))]
     pub fn from_loads_with_sources_for_test(
         loads: Vec<(String, WorkerLoadResponse)>,
@@ -644,6 +664,8 @@ impl LoadSnapshot {
     }
 }
 
+/// Publisher standing in for the monitor in tests and benchmarks: hands the feed to a reader
+/// through `attach` and publishes each map of reports as the whole snapshot.
 #[cfg(any(test, feature = "test-util"))]
 pub struct TestFeed(watch::Sender<Arc<LoadSnapshot>>);
 
@@ -655,6 +677,7 @@ impl TestFeed {
         Self(tx)
     }
 
+    /// Publish `loads` as the current snapshot; a report without a sample instant is sampled now.
     pub fn publish(&self, loads: &HashMap<String, WorkerLoadResponse>) {
         let loads = loads
             .iter()
@@ -664,6 +687,8 @@ impl TestFeed {
             .send_replace(LoadSnapshot::from_loads_for_test(loads));
     }
 
+    /// Publish `loads`, and a starting record for each of `joined`: the snapshot of a monitor whose
+    /// workers in `joined` have not reported yet.
     pub fn publish_with_starting(
         &self,
         loads: &HashMap<String, WorkerLoadResponse>,
@@ -711,6 +736,8 @@ impl TestFeed {
         }));
     }
 
+    /// Publish `loads` while reconciling each worker's `local_at_sample` against its load timeline,
+    /// matching `LoadState::publish`.
     pub fn publish_with_workers(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -747,6 +774,8 @@ impl TestFeed {
     }
 }
 
+/// One DP rank with the given queued uncached tokens, KV utilization and live throughput; one
+/// request is running, so a rate gauge counts.
 #[cfg(any(test, feature = "test-util"))]
 pub fn one_rank_load(
     num_waiting_uncached_tokens: i32,
@@ -768,6 +797,8 @@ pub fn one_rank_load(
     }
 }
 
+/// One DP rank reporting a queue depth with no token count for it: the shape of a backend scored
+/// from Prometheus gauges, which have no waiting-token equivalent.
 #[cfg(any(test, feature = "test-util"))]
 pub fn one_rank_load_reqs_only(
     num_waiting_reqs: i32,

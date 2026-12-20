@@ -14,6 +14,7 @@ pub struct CallIds {
 }
 
 impl CallIds {
+    /// Ids counting from a nonce drawn at random, which no other engine shares.
     pub fn fresh() -> Self {
         Self {
             base: rand::random::<u128>() & MASK,
@@ -30,6 +31,7 @@ impl CallIds {
             .map(|base| Self { base })
     }
 
+    /// The id of the output's call `index`.
     pub fn id(&self, index: u32) -> String {
         let number = self.base.wrapping_add(u128::from(index)) & MASK;
         let mut id = String::with_capacity(PREFIX.len() + HEX);

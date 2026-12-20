@@ -350,6 +350,8 @@ async fn bounded_body(
 }
 
 impl JwksProvider {
+    /// Build a provider that fetches keys from `jwks_uri` and caches them for `ttl`; fails when
+    /// [`validate_url`] rejects the URI.
     pub fn new(jwks_uri: impl Into<String>, ttl: Duration) -> Result<Self, JwksError> {
         let jwks_uri = jwks_uri.into();
 
@@ -491,6 +493,8 @@ impl JwksProvider {
             .cloned()
     }
 
+    /// The signing key for `kid`, refetching the key set when it is stale and, at a limited rate,
+    /// when `kid` is not in it.
     pub async fn get_key(&self, kid: &str) -> Result<Arc<SigningKey>, JwksError> {
         self.ensure_fresh().await?;
         if let Some(key) = self.cached_key(kid) {

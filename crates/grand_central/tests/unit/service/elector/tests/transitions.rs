@@ -76,8 +76,8 @@ fn a_candidate_takes_an_absent_lease_at_term_one_and_leads_a_renew_deadline_late
 
 #[test]
 fn a_candidate_takes_an_empty_record_and_leads_a_renew_deadline_later() {
-    // An empty `Lease` manifest reads as released at term zero, since takes start at one and
-    // releases never lower the term.
+    // An empty `Lease` manifest reads as released at term zero, which no holder writes: takes start
+    // at one and releases never lower the term.
     let mut lease = MemoryLease::new();
     let empty = LeaseRecord::default();
     assert_eq!(

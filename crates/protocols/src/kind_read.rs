@@ -297,7 +297,8 @@ impl<'de> Visitor<'de> for Hold {
     }
 }
 
-/// Every other hint and kind is refused, and a refused body is read again by the derived read.
+/// Each hint takes the kinds the JSON parser takes for it; every other hint and kind is refused,
+/// and a refused body is read again by the derived read.
 struct Replayed<'de, E>(Held<'de>, PhantomData<E>);
 
 impl<'de, E: de::Error> IntoDeserializer<'de, E> for Held<'de> {

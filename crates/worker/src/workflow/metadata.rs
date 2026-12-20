@@ -77,7 +77,7 @@ struct VersionResponse {
     version: String,
 }
 
-/// Registration tolerates both; a strict refresh tolerates only `NotOffered`.
+/// Registration tolerates `NotOffered` and `Failed`; a strict refresh tolerates only `NotOffered`.
 #[derive(Debug)]
 enum MetadataError {
     NotOffered,
@@ -160,7 +160,7 @@ async fn http_get_json_classified<T: serde::de::DeserializeOwned>(
 }
 
 /// A refresh reads strictly, because a gap would read as labels the engine dropped; an endpoint the
-/// engine does not offer is tolerated in both modes.
+/// engine does not offer is tolerated in both modes, except a gRPC engine's model info.
 pub async fn discover_engine_labels(
     client: &Client,
     connector: &dyn EngineConnector,
@@ -183,6 +183,8 @@ pub async fn discover_engine_labels(
     .await
 }
 
+/// [`discover_engine_labels`] with an optional live [`PoolTlsPolicyGuard`] re-checked before every
+/// sequential HTTP or gRPC metadata request.
 #[expect(
     clippy::too_many_arguments,
     reason = "mirrors discover_engine_labels with an optional live PoolTlsPolicyGuard"

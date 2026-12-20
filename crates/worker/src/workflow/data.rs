@@ -46,6 +46,7 @@ impl WorkerList {
     }
 }
 
+/// Data for worker removal workflow, over the host `H` that runs it.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(bound = "")]
 pub struct WorkerRemovalWorkflowData<H> {
@@ -84,6 +85,7 @@ impl<H> Clone for WorkerRemovalWorkflowData<H> {
 }
 
 impl<H> WorkerRemovalWorkflowData<H> {
+    /// Narrows the job to the `kept` workers: their URLs, models and lists replace the job's own.
     pub fn keep_only(&mut self, kept: Vec<Arc<dyn Worker>>) {
         self.worker_urls = kept.iter().map(|worker| worker.url().to_string()).collect();
         self.affected_models = kept
@@ -101,18 +103,21 @@ impl<H: Send + Sync + 'static> WorkflowData for WorkerRemovalWorkflowData<H> {
     }
 }
 
+/// What a registration adds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorkerKind {
     Local,
     External,
 }
 
+/// What a worker reports of its data-parallel ranks.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DpInfo {
     pub dp_size: usize,
     pub model_id: String,
 }
 
+/// Data for the worker registration workflow, over the host `H` that runs it.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(bound = "")]
 pub struct WorkerRegistrationWorkflowData<H: WorkflowHost> {
@@ -182,6 +187,8 @@ impl<H: WorkflowHost> Clone for WorkerRegistrationWorkflowData<H> {
 }
 
 impl<H: WorkflowHost> WorkerRegistrationWorkflowData<H> {
+    /// A registration of `config` as it enters the workflow, asked by `asker`: nothing found out
+    /// about the worker yet, the host's notes at their default.
     pub fn new(
         config: WorkerSpec,
         registration_mode: WorkerRegistrationMode,
@@ -238,6 +245,8 @@ impl<H: WorkflowHost> WorkerRegistrationWorkflowData<H> {
         })
     }
 
+    /// The worker's HTTP client, optional SNI-origin base URL and optional `InferencePool` TLS
+    /// guard, resolved again through the host when deserialization dropped the cached handles.
     pub fn http_target_with_guard(
         &self,
         step_id: &str,
@@ -272,6 +281,8 @@ impl<H: WorkflowHost> WorkerRegistrationWorkflowData<H> {
         Ok((target.client, target.request_base_url, target.policy_guard))
     }
 
+    /// [`Self::http_target_with_guard`] without the guard in the result; it still fails closed on a
+    /// stale attached guard.
     pub fn http_target(
         &self,
         step_id: &str,
@@ -284,6 +295,8 @@ impl<H: WorkflowHost> WorkerRegistrationWorkflowData<H> {
         self.http_target(step_id).map(|(client, _)| client)
     }
 
+    /// The worker's reloadable HTTP client slot, optional SNI-origin base URL and optional
+    /// `InferencePool` TLS guard, resolved again through the host when deserialization drops them.
     pub fn http_slot_target_with_guard(
         &self,
         step_id: &str,
@@ -318,6 +331,8 @@ impl<H: WorkflowHost> WorkerRegistrationWorkflowData<H> {
         Ok((target.slot, target.request_base_url, target.policy_guard))
     }
 
+    /// [`Self::http_slot_target_with_guard`] without the guard in the result; it still fails closed
+    /// on a stale attached guard.
     pub fn http_slot_target(
         &self,
         step_id: &str,
@@ -326,6 +341,7 @@ impl<H: WorkflowHost> WorkerRegistrationWorkflowData<H> {
             .map(|(slot, base, _)| (slot, base))
     }
 
+    /// The worker-directed HTTP client slot for the registered worker.
     pub fn http_client_slot(&self, step_id: &str) -> WorkflowResult<Arc<LazyHttpClient>> {
         self.http_slot_target(step_id).map(|(slot, _)| slot)
     }

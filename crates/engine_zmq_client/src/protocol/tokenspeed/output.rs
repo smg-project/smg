@@ -19,14 +19,22 @@ use crate::{
     },
 };
 
+/// The msgspec tag for [`BatchTokenIDOutSlim`] (element 0 on the wire).
 pub const BATCH_TOKEN_ID_OUT_SLIM_TAG: &str = "BatchTokenIDOutSlim";
 
+/// The column an engine may declare and append to its slim batch with each request's HTTP-style
+/// finish status, parallel to `finished_reasons`.
 pub const FINISHED_STATUS_CODES: &str = "finished_status_codes";
+/// The column an engine may declare beside it, with the words of each request's finish reason.
 pub const FINISHED_MESSAGES: &str = "finished_messages";
 
+/// The column a TokenSpeed engine carries each request's full finish reason under: a map with its
+/// `type` and, for an abort, `message` and `status_code` (`None` while the request runs).
 pub const FINISH_REASON_DETAILS: &str = "finish_reason_details";
 
+/// Optional per-rank context-token count, independent of allocator occupancy.
 pub const NUM_RESIDENT_TOKENS: &str = "num_resident_tokens";
+/// Optional per-rank prompt work remaining after prefix matching.
 pub const NUM_WAITING_UNCACHED_TOKENS: &str = "num_waiting_uncached_tokens";
 const ESTIMATED_RUNNING_PREFILL_TOKENS: &str = "estimated_running_prefill_tokens";
 const ESTIMATED_PREFILL_TOKEN_RATE: &str = "estimated_prefill_token_rate";
@@ -34,7 +42,11 @@ const ESTIMATED_PREFILL_TOKEN_RATE: &str = "estimated_prefill_token_rate";
 /// A column holds one entry per request in a frame where some request carries one, and is empty for
 /// the whole frame otherwise.
 pub const INPUT_TOKEN_LOGPROBS_VAL: &str = "input_token_logprobs_val";
+/// The column of each prompt position's token id, beside [`INPUT_TOKEN_LOGPROBS_VAL`]; empty for a
+/// frame where no request carries prompt logprobs.
 pub const INPUT_TOKEN_LOGPROBS_IDX: &str = "input_token_logprobs_idx";
+/// The column of each prompt position's top-k logprobs; empty for a frame where no request
+/// carries them.
 pub const INPUT_TOP_LOGPROBS_VAL: &str = "input_top_logprobs_val";
 /// See [`INPUT_TOKEN_LOGPROBS_VAL`].
 pub const INPUT_TOP_LOGPROBS_IDX: &str = "input_top_logprobs_idx";
@@ -111,10 +123,14 @@ impl SlimOutputLayout {
         }
     }
 
+    /// Whether the engine reports prompt logprobs: it declares both their value and token-id
+    /// columns.
     pub fn carries_prompt_logprobs(&self) -> bool {
         self.input_logprobs_val.is_some() && self.input_logprobs_idx.is_some()
     }
 
+    /// Whether the engine reports each new token's top-k alternatives: it declares both their value
+    /// and token-id columns.
     pub fn carries_top_logprobs(&self) -> bool {
         self.output_top_logprobs_val.is_some() && self.output_top_logprobs_idx.is_some()
     }
@@ -128,10 +144,13 @@ struct FinishDetails {
     status_code: Option<u16>,
 }
 
+/// Decode one slim batch, reading the optional columns where `layout` puts them and skipping every
+/// other appended column.
 pub fn decode_slim_batch(bytes: &[u8], layout: &SlimOutputLayout) -> Result<BatchTokenIDOutSlim> {
     decode_msgpack_seed(bytes, layout)
 }
 
+/// A batch of per-request token outputs from one engine step.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct BatchTokenIDOutSlim {
     pub rids: Vec<FrameStr>,
@@ -168,7 +187,6 @@ pub struct BatchTokenIDOutSlim {
     pub input_logprobs_val: Vec<Vec<Option<f64>>>,
     pub input_logprobs_idx: Vec<Vec<u32>>,
     pub input_top_logprobs_val: Vec<Vec<Option<Vec<f64>>>>,
-    /// See `input_top_logprobs_val`.
     pub input_top_logprobs_idx: Vec<Vec<Option<Vec<u32>>>>,
     /// Each new token's top-k alternatives, when requested.
     pub output_top_logprobs_val: Vec<Vec<Vec<f64>>>,
@@ -366,12 +384,16 @@ fn read_token_batch_after_tag<'de, A: SeqAccess<'de>>(
     Ok(batch)
 }
 
+/// One output message on the wire, told apart by its tag: the token batch (boxed: by far the larger
+/// and the common case), or the control reply of a scheduler of the control-wire revision.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenSpeedWireOutput {
     Tokens(Box<BatchTokenIDOutSlim>),
     ControlReply(ControlReplySlim),
 }
 
+/// The decode seed for one wire output: a token batch reads its optional columns where the
+/// connection's layout puts them.
 pub struct WireOutputSeed<'a>(pub &'a SlimOutputLayout);
 
 impl<'de> DeserializeSeed<'de> for WireOutputSeed<'_> {
@@ -418,10 +440,14 @@ impl<'de> Deserialize<'de> for TokenSpeedWireOutput {
     }
 }
 
+/// Decode one wire output (a token batch or a control reply), reading the batch's optional columns
+/// where `layout` puts them.
 pub fn decode_wire_output(bytes: &[u8], layout: &SlimOutputLayout) -> Result<TokenSpeedWireOutput> {
     decode_msgpack_seed(bytes, WireOutputSeed(layout))
 }
 
+/// One request's slice of a [`BatchTokenIDOutSlim`], in the engine-neutral shape the connector
+/// routes to per-request streams.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TokenSpeedOutput {
     pub request_id: FrameStr,
@@ -437,7 +463,6 @@ pub struct TokenSpeedOutput {
     pub input_logprobs_val: Vec<Option<f64>>,
     pub input_logprobs_idx: Vec<u32>,
     pub input_top_logprobs_val: Vec<Option<Vec<f64>>>,
-    /// See `input_top_logprobs_val`.
     pub input_top_logprobs_idx: Vec<Option<Vec<u32>>>,
     /// Each new token's top-k alternatives, when requested.
     pub output_top_logprobs_val: Vec<Vec<f64>>,
@@ -464,6 +489,7 @@ impl EngineOutput for TokenSpeedOutput {
 }
 
 impl BatchTokenIDOutSlim {
+    /// Split the parallel columns into one [`TokenSpeedOutput`] per request.
     pub fn into_outputs(self) -> Result<Vec<TokenSpeedOutput>> {
         let n = self.rids.len();
         // An optional column is absent (empty) or parallel to the rest.

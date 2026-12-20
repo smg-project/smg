@@ -43,6 +43,7 @@ pub enum ConfigError {
 }
 
 impl ConfigError {
+    /// An invalid value of `field`: the `value` as it reads, and the `reason`.
     pub fn invalid_value(
         field: impl Into<String>,
         value: impl std::fmt::Display,

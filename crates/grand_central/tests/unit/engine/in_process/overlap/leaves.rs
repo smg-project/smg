@@ -2,8 +2,9 @@ use super::*;
 
 #[cfg(debug_assertions)]
 impl Affinity {
-    /// Makes two records with left-out counts `u64::MAX` and 1, so the sweep that removes them adds
-    /// the counts and panics in builds that check overflow.
+    /// Writes left-out counts `u64::MAX` and 1 to two models' records, made here for a table that
+    /// holds neither, so the sweep that removes them adds the counts and panics in builds that
+    /// check overflow.
     pub(in crate::engine::in_process) fn lone_records_past_the_bound(&self) {
         for (model, left_out) in [(MODEL, u64::MAX), ("model-b", 1)] {
             let record = self.record_of(model, 8, 1, false, None);

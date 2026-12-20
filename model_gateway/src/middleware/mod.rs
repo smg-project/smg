@@ -65,4 +65,5 @@ pub(crate) const ADMISSION_QUEUE_FULL_STATUS: StatusCode = StatusCode::TOO_MANY_
 pub(crate) const ADMISSION_QUEUE_TIMEOUT_CODE: &str = "admission_queue_timeout";
 pub(crate) const ADMISSION_QUEUE_TIMEOUT_STATUS: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 
+/// Another name for [`RouteRequestMeta`].
 pub type TenantRequestMeta = RouteRequestMeta;
