@@ -1,7 +1,3 @@
-//! Byte pin for Kimi K3 XTML rendering on a 100 KB turn: unchanged messages
-//! stay on the no-clone road, so rendering allocates at most one segment copy
-//! plus the flattened output string and never clones message payloads.
-
 mod common;
 
 use std::sync::atomic::Ordering;
@@ -16,8 +12,6 @@ use serde_json::json;
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-/// A 100 KB turn allocates at most one segment copy plus the joined output, and
-/// a 100 KB ignored field on the same message adds 0 allocated bytes.
 #[test]
 fn kimi_k3_xtml_100kb_turn_stays_on_no_clone_road() {
     const BODY_LEN: usize = 102_400;

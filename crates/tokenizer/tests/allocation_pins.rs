@@ -1462,8 +1462,6 @@ fn deepseek_v32_continuation_appends_in_place_without_prompt_realloc() {
     }
 }
 
-/// Kimi K3 XTML renders unchanged conversations without cloning messages and
-/// borrows tag attributes across both single 100 KB turns and 20-turn tool runs.
 #[test]
 fn kimi_k3_xtml_no_clone_road_and_borrowed_attrs_pin() {
     use serde_json::{json, Map, Value};
@@ -1500,8 +1498,6 @@ fn kimi_k3_xtml_no_clone_road_and_borrowed_attrs_pin() {
         "100 KB single-turn XTML render made {plain_calls} allocs (main: 87)"
     );
 
-    // 20-turn conversation with in-order `name`-only tool runs stays on
-    // the no-clone road and borrows tag attributes.
     let mut msgs = vec![json!({"role": "system", "content": "sys"})];
     for i in 0..8 {
         msgs.push(json!({"role": "user", "content": format!("u{i}")}));
@@ -1545,8 +1541,6 @@ fn kimi_k3_xtml_no_clone_road_and_borrowed_attrs_pin() {
     );
 }
 
-/// Non-string call IDs (such as a 64 KiB object) convert at most once per turn,
-/// not once per tool result.
 #[test]
 fn kimi_k3_xtml_non_string_call_id_converts_once_pin() {
     use serde_json::json;
