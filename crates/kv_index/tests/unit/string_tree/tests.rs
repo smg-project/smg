@@ -3076,6 +3076,105 @@ fn the_match_counts_the_input_on_every_way_a_walk_stops() {
 }
 
 #[test]
+fn the_fused_walk_counts_whole_nodes_of_wide_characters_in_characters() {
+    // Full-node matches reuse cached `char_count()` instead of rescanning.
+    // Probes cross 2-, 3-, or 4-byte whole nodes before ending, missing a child,
+    // or stopping mid-node; byte counts would overstate both character counts.
+    let tree = Tree::new();
+    let texts = [
+        "héllo wörld",
+        "héllo wörlds",
+        "你好世界呀",
+        "你好世界吗",
+        "😀😀😁 face",
+        "😀😀😂 face",
+    ];
+    for (i, text) in texts.iter().enumerate() {
+        tree.insert_text(text, &format!("tenant-{i}"));
+    }
+    let probes = [
+        "héllo wörld",
+        "héllo wörlds",
+        "héllo wörlds and more",
+        "héllo wörldly",
+        "你好世界",
+        "你好世界呀",
+        "你好世界呀呀",
+        "你好世界们",
+        "😀😀😁 face",
+        "😀😀😁 f",
+        "😀😀😁 fast",
+        "😀😀🙂",
+    ];
+    for probe in probes {
+        let result = tree.match_and_insert_with(probe, |_| None);
+        let longest_common_prefix = texts
+            .iter()
+            .map(|text| {
+                text.chars()
+                    .zip(probe.chars())
+                    .take_while(|(a, b)| a == b)
+                    .count()
+            })
+            .max()
+            .unwrap();
+        assert_eq!(result.input_char_count, probe.chars().count(), "{probe:?}");
+        assert_eq!(
+            result.matched_char_count, longest_common_prefix,
+            "{probe:?}"
+        );
+    }
+}
+
+#[test]
+fn the_fused_walk_counts_a_stop_inside_a_node_in_characters() {
+    // Partial stops count the shared byte prefix in `counted_prefix`; byte
+    // counts overstate `matched_char_count`. Multi-byte `near` differs only in
+    // the last UTF-8 byte (mid-char); `lead` shifts stops across 8-byte edges.
+    for (wide, near) in [('a', 'b'), ('é', 'è'), ('中', '丮'), ('😀', '😁')] {
+        for lead in 0..=8 {
+            let tree = Tree::new();
+            let lead_text = "x".repeat(lead);
+            let stem = format!("{lead_text}{wide}{wide}{wide}");
+            let texts = [
+                format!("{stem}p{wide}{wide}{wide}q"),
+                format!("{stem}r{wide}{wide}{wide}s"),
+            ];
+            tree.insert_text(&texts[0], "t1");
+            tree.insert_text(&texts[1], "t2");
+            let probes = [
+                String::new(),
+                // Inside the first node, `stem`.
+                format!("{lead_text}{wide}{wide}"),
+                format!("{lead_text}{wide}{near}{wide}"),
+                format!("{lead_text}{wide}{wide}z"),
+                // Inside a node under it.
+                format!("{stem}p"),
+                format!("{stem}p{wide}{wide}"),
+                format!("{stem}p{wide}{near}{wide}q"),
+                format!("{stem}p{wide}{wide}{wide}z"),
+            ];
+            for probe in &probes {
+                let case = format!("{wide:?} lead {lead} probe {probe:?}");
+                let result = tree.match_and_insert_with(probe, |_| None);
+                let longest_common_prefix = texts
+                    .iter()
+                    .map(|text| {
+                        text.chars()
+                            .zip(probe.chars())
+                            .take_while(|(a, b)| a == b)
+                            .count()
+                    })
+                    .max()
+                    .unwrap();
+                assert_eq!(result.input_char_count, probe.chars().count(), "{case}");
+                assert_eq!(result.matched_char_count, longest_common_prefix, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
 fn the_walks_advance_to_the_character_boundary_the_scan_found() {
     // Entries that end on two-, three- and four-byte characters after a lead
     // of up to a word of ASCII, so the advance past an entry lands on a

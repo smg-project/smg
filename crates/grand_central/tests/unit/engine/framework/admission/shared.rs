@@ -1,8 +1,3 @@
-//! The cases of a host's share of a load limit: the share stands on each
-//! worker by itself. A load limit keeps the host's own sends in what a
-//! worker holds apart, and they stay on the host's side of the share's rule
-//! across that worker's restate.
-
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -31,8 +26,6 @@ use crate::{
 };
 
 impl Room {
-    /// The end of one send of `tokens` tokens to `worker`, made at `sent`,
-    /// told to `tally` as the engine tells a request's end to a count.
     pub(super) fn end(&self, tally: &DispatchCredit, worker: usize, tokens: u32, sent: Instant) {
         let lease = Lease {
             issued_micros: self.clock.micros(sent),
@@ -42,9 +35,6 @@ impl Room {
         tally.send_ended(0, (self.ids[worker], 0), &lease, Side::Single, 0);
     }
 
-    /// What the room's first load limit held of `worker` at that worker's
-    /// last restate: its load with the host's own sends in it, and what
-    /// the worker can hold.
     fn stated(&self, worker: usize) -> ((f64, f64), f64) {
         let picked = (self.ids[worker], 0);
         let member = self.admitted.member_of(&self.load_limits, 0, picked);
@@ -52,9 +42,6 @@ impl Room {
         member.load.stated[0].read()
     }
 
-    /// One request of `tokens` tokens takes its turn and is sent to
-    /// `worker` at `at`, as a placing call does: whether the turn stood.
-    /// A request that does not pass is sent nowhere.
     pub(super) fn placed(
         &self,
         tally: &DispatchCredit,
@@ -71,10 +58,6 @@ impl Room {
     }
 }
 
-/// A room of two workers, twelve each, under a host that keeps `share`
-/// of a load limit. Its load limit reads the workers' queues and this
-/// host's sends, with the count the load limit reads. Its list was asked
-/// at `start`, under reports that state nothing.
 fn sharing(share: f64, start: Instant) -> (Room, Arc<DispatchCredit>) {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let terms = [(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)];
@@ -111,7 +94,6 @@ fn a_restate_states_the_hosts_own_sends_beside_what_its_workers_hold() {
         [((2.0, 2.0), 12.0), ((1.0, 1.0), 12.0)],
         "each worker holds its own sends, each the host's own"
     );
-    // The first worker's report states its two sends.
     let later = sent + Duration::from_secs(1);
     let loads = room.loads_each(&[(0, 2, later), (1, 0, start)]);
     room.admitted.reported(&loads, &room.clock, later);
@@ -184,7 +166,6 @@ fn a_hosts_sends_stay_on_its_side_of_the_share_across_a_restate() {
         !room.load_limits.candidate(part),
         "and a look says what the turn says"
     );
-    // Two of the first worker's sends end.
     room.end(&tally, 0, 0, sent);
     room.end(&tally, 0, 0, sent);
     assert!(
@@ -194,9 +175,6 @@ fn a_hosts_sends_stay_on_its_side_of_the_share_across_a_restate() {
     room.admitted.swept(&room.clock, sent);
     assert_eq!(room.first(), (4.0, 24.0, 2));
     assert_eq!(room.stated(0), ((1.0, 1.0), 12.0));
-    // A quarter of the first worker's eleven, less three quarters of the
-    // one that is out, is two: the worker takes two more, and no third.
-    // The second worker stands at its share all along.
     for at in 0..2 {
         assert!(
             room.placed(&tally, 0, 0, sent),
@@ -204,7 +182,6 @@ fn a_hosts_sends_stay_on_its_side_of_the_share_across_a_restate() {
         );
     }
     assert!(!room.load_limits.book(part, FIRST), "and no third");
-    // Each worker's report states its sends: three requests wait on each.
     let later = sent + Duration::from_secs(1);
     let loads = room.loads(&[(0, 3), (1, 3)], later);
     room.admitted.reported(&loads, &room.clock, later);
@@ -213,8 +190,7 @@ fn a_hosts_sends_stay_on_its_side_of_the_share_across_a_restate() {
         [((3.0, 0.0), 12.0); 2],
         "the reports hold the six, and none of the host's is out"
     );
-    // A quarter of a worker's nine is 2.25: two requests stand inside it,
-    // and the third reaches it.
+    // A quarter of a worker's nine is 2.25: two requests stand inside it, and the third reaches it.
     for at in 0..6 {
         assert!(
             room.placed(&tally, at % 2, 0, later),
@@ -275,10 +251,6 @@ fn a_worker_that_is_counted_no_more_takes_its_own_sends_with_it() {
     );
 }
 
-/// A room of one worker whose load limit holds 1,000 and reopens at 900,
-/// under a host that keeps `share` of it. The load limit reads the
-/// worker's queue and the tokens of this host's sends. The worker's report
-/// states `reports` at `start`.
 fn of_a_thousand(share: f64, reports: i32, start: Instant) -> (Room, Arc<DispatchCredit>) {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let terms = [(QUEUED, 1.0), (CostTerm::SentTokens, 1.0)];
@@ -296,7 +268,6 @@ fn of_a_thousand(share: f64, reports: i32, start: Instant) -> (Room, Arc<Dispatc
     (room, tally)
 }
 
-/// A part of `tokens` tokens.
 const fn sized(tokens: u32) -> Part {
     Part {
         tokens,
@@ -304,9 +275,6 @@ const fn sized(tokens: u32) -> Part {
     }
 }
 
-/// What the two roads say of a request of the top level now: the turn,
-/// which counts itself and is judged behind its count, and the look, which
-/// writes no count. A turn that stands is given back.
 fn both(load_limits: &LoadLimits) -> [bool; 2] {
     let part = sized(1);
     let looked = load_limits.candidate(part);
@@ -321,8 +289,6 @@ fn both(load_limits: &LoadLimits) -> [bool; 2] {
 fn a_hosts_own_sends_in_what_the_workers_hold_stand_beside_its_other_parts() {
     let start = Instant::now();
     let later = start + Duration::from_secs(1);
-    // What the report states, the host's send that a restate moved into
-    // what its worker holds, its sends since, and whether a request passes.
     let rows = [
         (300, 100, 0, true),
         (300, 100, 74, true),
@@ -348,8 +314,6 @@ fn a_hosts_own_sends_in_what_the_workers_hold_stand_beside_its_other_parts() {
 #[test]
 fn a_part_larger_than_the_share_holds_under_its_bands_own_ceiling() {
     let start = Instant::now();
-    // The tokens of the host's sends, whether a starved ticket asks, and
-    // whether its request passes.
     let rows = [
         (199, false, true),
         (200, false, false),
@@ -401,8 +365,6 @@ fn a_part_larger_than_the_share_holds_under_its_bands_own_ceiling() {
 #[test]
 fn hosts_on_one_report_each_place_their_share_and_one_part_more() {
     let start = Instant::now();
-    // The hosts, the share of each, a request's tokens, how many requests
-    // each host places, and the tokens they place together.
     let rows = [
         (4, 0.25, 100, 3, 1200),
         (2, 0.5, 100, 5, 1000),

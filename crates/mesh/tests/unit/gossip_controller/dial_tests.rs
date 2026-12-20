@@ -16,15 +16,12 @@ use super::{
     NodeStatus, PeerKey, Probe, INIT_PEER_NAME,
 };
 
-/// A watch's ready pod `name` at `address`, written as the rule lets it.
 fn ready_pod(state: &RwLock<BTreeMap<String, NodeState>>, name: &str, address: &str) -> bool {
     let address = address.to_string();
-    let pod = crate::service::Write::Ready { name, address };
-    crate::service::write_member(&mut state.write(), "self", pod).is_some()
+    let pod = crate::membership::Write::Ready { name, address };
+    crate::membership::write_member(&mut state.write(), "self", pod).is_some()
 }
 
-/// This node's own entry without its marks of what it saw of pods, which
-/// outlive any probe: what is left are its reports of probe sockets.
 fn probe_reports(own: &NodeState) -> NodeState {
     let mut own = own.clone();
     own.metadata.retain(|key, _| {
@@ -61,10 +58,6 @@ fn connect(
     }
 }
 
-/// A member answering resets its retry state; a failure records the
-/// attempt and backs off; a dial inside that backoff runs no connect at
-/// all; the backoff over, the next dial runs and its success starts the
-/// peer afresh.
 #[tokio::test]
 async fn a_dial_connects_fails_or_backs_off_and_the_retry_state_follows() {
     let mut retry_managers = HashMap::new();
@@ -137,9 +130,6 @@ async fn a_dial_connects_fails_or_backs_off_and_the_retry_state_follows() {
     assert!(retry_managers[&peer].should_retry());
 }
 
-/// The join peer answering with nobody else in the table counts as an
-/// attempt (the next dial waits out the backoff); answering with a
-/// member in the table is a connection like any other.
 #[tokio::test]
 async fn the_join_peer_answering_alone_records_an_attempt() {
     let mut retry_managers = HashMap::new();
@@ -497,8 +487,6 @@ fn a_node_has_sought_its_peers_once_its_join_peers_are_dialled_or_a_member_is_kn
     assert!(!joining.build().1.peers_sought(), "a join peer not dialled");
 }
 
-/// Two failures in a row double the wait, and each peer keeps its own
-/// retry state.
 #[tokio::test]
 async fn repeated_failures_lengthen_the_wait_per_peer() {
     let mut retry_managers = HashMap::new();
@@ -541,7 +529,6 @@ async fn repeated_failures_lengthen_the_wait_per_peer() {
     assert_eq!(retry_managers[&peer_a].attempt_count(), 2);
 }
 
-/// Even a different status and address in a reply cannot change this node's entry.
 #[tokio::test]
 async fn a_probe_answer_under_the_name_of_this_node_leaves_its_entry_as_it_stands() {
     use super::NodeUpdate;
@@ -584,7 +571,6 @@ async fn a_probe_answer_under_the_name_of_this_node_leaves_its_entry_as_it_stand
     }
 }
 
-/// The answering member takes ownership of the discovery entry.
 #[test]
 fn a_probe_answer_makes_a_discovered_entry_the_members_own() {
     use super::NodeUpdate;
@@ -669,7 +655,6 @@ fn only_a_direct_reply_retires_the_previous_member_at_a_reused_socket() {
     }
 }
 
-/// A member can replace the probed entry at the same version before retirement.
 #[test]
 fn a_retirement_leaves_a_members_word_that_replaced_the_probed_entry() {
     use super::NodeUpdate;
@@ -692,7 +677,6 @@ fn a_retirement_leaves_a_members_word_that_replaced_the_probed_entry() {
     assert_eq!(state.read()["r1"], word);
 }
 
-/// A live member keeps its alias retired until the watch reports a new socket.
 #[test]
 fn a_retired_alias_stays_down_while_its_pod_keeps_its_address() {
     use super::NodeUpdate;
@@ -713,10 +697,6 @@ fn a_retired_alias_stays_down_while_its_pod_keeps_its_address() {
     assert_eq!(state.read()["r1"].status, NodeStatus::Alive as i32);
 }
 
-/// A failed probe writes its verdict only over the entry it read: a leave
-/// the table took while the probe ran stands, and an entry that did not
-/// move turns `Suspected` one version past the one read. The verdict is
-/// written here, not through this node's own server, which is not serving.
 #[tokio::test]
 async fn a_failed_probe_writes_its_verdict_only_over_the_entry_it_read() {
     let addr: SocketAddr = "127.0.0.1:2".parse().expect("this node's address");
@@ -743,8 +723,6 @@ async fn a_failed_probe_writes_its_verdict_only_over_the_entry_it_read() {
         }
     };
 
-    // The round read the member `Alive` at version 1 and its leave came in
-    // while the probe ran; nothing answers at the member's address.
     let read = node("member");
     let left = NodeState {
         status: NodeStatus::Leaving as i32,
@@ -759,7 +737,6 @@ async fn a_failed_probe_writes_its_verdict_only_over_the_entry_it_read() {
         "a leave taken while the probe ran stands"
     );
 
-    // The entry the probe read still stands: the verdict lands on it.
     state.write().insert("member".to_string(), read.clone());
     assert!(probe(read.clone()).await.is_err(), "the probe fails");
     assert_eq!(
@@ -773,9 +750,6 @@ async fn a_failed_probe_writes_its_verdict_only_over_the_entry_it_read() {
     );
 }
 
-/// A matching failed probe advances `Init` and `Alive` to `Suspected` and
-/// `Suspected` to `Down`, each one version up, and emits no verdict when the
-/// entry is already `Down` or `Leaving` or has moved since the probe read it.
 #[test]
 fn probe_verdict_advances_matching_live_or_suspected_and_skips_stale_down_or_leaving() {
     let with_status = |status: NodeStatus, version: u64| NodeState {
@@ -832,10 +806,6 @@ fn probe_verdict_advances_matching_live_or_suspected_and_skips_stale_down_or_lea
     );
 }
 
-/// A failed probe of a peer whose table entry is `Leaving` or `Down` leaves
-/// that entry untouched instead of broadcasting `Suspected` at a higher
-/// version, while a live peer still steps `Alive -> Suspected -> Down` and
-/// stays `Down` on further failed probes.
 #[tokio::test]
 async fn a_failed_probe_leaves_a_leaving_or_down_member_as_it_stands() {
     use tokio::sync::oneshot;
@@ -900,7 +870,6 @@ async fn a_failed_probe_leaves_a_leaving_or_down_member_as_it_stands() {
         Arc::default(),
     );
 
-    // A peer held Leaving stays Leaving whether the probe read Alive or Leaving.
     let peer_leaving = NodeState {
         status: NodeStatus::Leaving as i32,
         version: 2,
@@ -925,7 +894,6 @@ async fn a_failed_probe_leaves_a_leaving_or_down_member_as_it_stands() {
         );
     }
 
-    // An Alive peer steps Alive -> Suspected -> Down and never regresses from Down.
     state
         .write()
         .insert("peer-a".to_string(), peer_alive.clone());
@@ -1557,7 +1525,6 @@ fn a_reply_sent_while_the_pod_terminates_cannot_restore_its_member() {
     };
     write_member(&mut state.write(), "self", Write::Peer(peer));
     members.pod_ready("r1", socket.into());
-    // The update that starts the pod's termination, then its final removal.
     members.pod_deleted("r1");
     let targets = controller.probe_targets();
     let sent = Probe::start(&targets["r1"], &state.read(), "self");

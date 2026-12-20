@@ -1,8 +1,3 @@
-//! The rules the cases share, held by cases of their own: a load the host
-//! ended is made again and one refused for another reason is made once, a
-//! try reads the host's lines since it began, and a try an instance short
-//! is made again at the init frame and before the last.
-
 use std::sync::Arc;
 
 use smg_grand_central::plugins::wasm::LoadError;
@@ -13,7 +8,6 @@ use crate::{
     the_frame_ended_the_rebuild, tried, INIT_FRAME, LOADS,
 };
 
-/// An `init` the host ended at the frame's deadline, as a load says it.
 fn ended_at_the_frame() -> LoadError {
     LoadError::Trap {
         name: "held".to_owned(),
@@ -21,11 +15,6 @@ fn ended_at_the_frame() -> LoadError {
     }
 }
 
-/// A load that must succeed is made again after an `init` the host ended at
-/// the frame, with no witness asked. Here every load but the last one
-/// allowed is handed back as such an end, and the last hands back the
-/// guest's own load. That load is made ahead, by the rule: made here as the
-/// last one allowed, an `init` the host ended would have no load behind it.
 #[test]
 fn a_load_the_host_ended_is_made_again() {
     let runtime = runtime();
@@ -46,8 +35,6 @@ fn a_load_the_host_ended_is_made_again() {
     assert_eq!(plugin.stats().traps, 0);
 }
 
-/// The last load asserts what it says: a host that ends every `init` fails
-/// the case, at the last load allowed.
 #[test]
 fn a_host_that_ends_every_init_fails_the_load() {
     let mut made = 0;
@@ -61,8 +48,6 @@ fn a_host_that_ends_every_init_fails_the_load() {
     assert_eq!(made, LOADS);
 }
 
-/// A load refused for any other reason is the case's failure at once: it is
-/// made one time.
 #[test]
 fn a_load_refused_for_another_reason_is_made_once() {
     let mut made = 0;
@@ -76,9 +61,6 @@ fn a_load_refused_for_another_reason_is_made_once() {
     assert_eq!(made, 1);
 }
 
-/// A try reads the lines the host wrote since it began: an ended rebuild
-/// that an earlier try's line tells of is not this try's, so the second
-/// try here reads none.
 #[test]
 fn a_try_reads_the_hosts_lines_since_it_began() {
     const NAME: &str = "a-name-no-case-loads";
@@ -101,9 +83,6 @@ fn a_try_reads_the_hosts_lines_since_it_began() {
     });
 }
 
-/// A try that is an instance short is made again only where it took the
-/// init frame or more on the wall clock, and never the last: the rule apart
-/// from the host.
 #[test]
 fn a_try_an_instance_short_is_made_again_at_the_frame_and_not_the_last() {
     let again = |counts, took, last| {

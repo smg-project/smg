@@ -1,6 +1,6 @@
 use std::hash::BuildHasher;
 
-use super::{finalize, KeyedHash};
+use super::{finalize, unfinalize, KeyedHash};
 
 /// The inverse of an odd word modulo 2^64, by Newton's iteration.
 pub(crate) fn inverse(odd: u64) -> u64 {
@@ -35,6 +35,14 @@ fn the_mix_is_the_murmur3_finalizer() {
     // ones, whose high half reads every shift.
     assert_eq!(finalize(1), 0xB456_BCFC_34C2_CB2C);
     assert_eq!(finalize(u64::MAX), 0x64B5_720B_4B82_5F21);
+}
+
+#[test]
+fn the_inverse_undoes_the_mix_and_the_mix_the_inverse() {
+    for word in [0, 1, u64::MAX].into_iter().chain(words(1024)) {
+        assert_eq!(unfinalize(finalize(word)), word);
+        assert_eq!(finalize(unfinalize(word)), word);
+    }
 }
 
 #[test]

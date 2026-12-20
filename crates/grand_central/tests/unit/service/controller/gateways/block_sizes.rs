@@ -11,7 +11,6 @@ use crate::{
 };
 
 impl Gateways {
-    /// Reading marks mismatches as reported. Sizes are in tokens per block, spec first.
     fn unlike(&self) -> Vec<(String, u32, u32)> {
         let mut unsaid = self.unlike_block_sizes();
         unsaid.sort();
@@ -105,7 +104,6 @@ fn each_model_of_another_block_size_is_said_by_itself() {
     assert!(gateways.unlike().is_empty(), "each said once");
 }
 
-/// A pass under a spec that reads no blocks forgets which size mismatches it reported.
 #[test]
 fn a_document_that_reads_no_block_says_no_block_size() {
     let (_elector, store, sizes, gateways) = reading(true);

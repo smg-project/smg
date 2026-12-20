@@ -10,8 +10,6 @@ use tower::ServiceExt;
 
 use super::*;
 
-/// Two routes behind the layer alone: one whose handler never answers, one
-/// whose handler answers at its first poll.
 fn routes(tracker: &Arc<InFlightRequestTracker>) -> Router {
     Router::new()
         .route("/never", get(std::future::pending::<StatusCode>))
@@ -30,8 +28,6 @@ async fn answer_of(app: Router, path: &str) -> Response {
         .unwrap()
 }
 
-/// A request that parks after the drain gave up gets no wake: the flag it
-/// reads behind its registration answers it at that poll.
 #[tokio::test(start_paused = true)]
 async fn a_request_that_parks_after_the_giving_up_is_answered_503() {
     let tracker = InFlightRequestTracker::new();
@@ -47,8 +43,6 @@ async fn a_request_that_parks_after_the_giving_up_is_answered_503() {
     assert_eq!(body["error"]["code"], SERVER_SHUTTING_DOWN_CODE, "{body}");
 }
 
-/// The handler is polled first: an answer it has leaves as it is, the drain
-/// given up or not.
 #[tokio::test(start_paused = true)]
 async fn a_handlers_answer_wins_over_the_giving_up() {
     let tracker = InFlightRequestTracker::new();

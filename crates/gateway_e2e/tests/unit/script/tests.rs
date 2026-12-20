@@ -3,7 +3,10 @@ use std::sync::mpsc;
 use serde_json::json;
 
 use super::*;
-use crate::bed::tests::{bed_of, gateway_of, idle_admin, metrics_of, serving, with_admin, writing};
+use crate::bed::tests::{
+    bed_of, gateway_of, idle_admin, metrics_of, serving, with_admin, with_standing_controller,
+    writing,
+};
 
 pub(super) fn bed() -> Bed {
     bed_of(&[
@@ -23,9 +26,7 @@ fn a_placeholder_is_filled_with_a_workers_address_or_a_requests_number() {
             "http://127.0.0.1:7001 and http://127.0.0.1:7002",
         ),
         ("${idle}", None, "http://127.0.0.1:7001"),
-        // A request's number fills a request's own text alone.
         ("key-${n}", None, "key-${n}"),
-        // A name that is no worker's, and a placeholder that never closes, stay as written.
         ("${gone} ${n}", Some(3), "${gone} 3"),
         ("open ${idle", Some(3), "open ${idle"),
         ("no placeholder", Some(3), "no placeholder"),
@@ -59,7 +60,6 @@ fn an_answer_says_its_code_and_itself_in_short() {
 fn the_gateways_share_of_a_workers_count_leaves_out_the_scripts_own_requests() {
     assert_eq!(gateways_share("busy", 26, 6).unwrap(), 20);
     assert_eq!(gateways_share("busy", 6, 6).unwrap(), 0);
-    // A count below the script's own is no share: it would hide requests.
     let fewer = format!("{:#}", gateways_share("busy", 5, 6).unwrap_err());
     assert_eq!(
         fewer,
@@ -67,8 +67,6 @@ fn the_gateways_share_of_a_workers_count_leaves_out_the_scripts_own_requests() {
     );
 }
 
-/// A server that takes one request, hands its head and body to the test,
-/// and answers it with no body.
 fn taking_one() -> (String, mpsc::Receiver<String>) {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -78,7 +76,6 @@ fn taking_one() -> (String, mpsc::Receiver<String>) {
         let (mut stream, _) = listener.accept().unwrap();
         let mut request = Vec::new();
         let mut part = [0_u8; 4096];
-        // The head, then as much body as it states.
         while !whole(&request) {
             let read = stream.read(&mut part).unwrap();
             request.extend_from_slice(&part[..read]);
@@ -90,7 +87,6 @@ fn taking_one() -> (String, mpsc::Receiver<String>) {
     (address, taken)
 }
 
-/// Whether a request's bytes hold its head and the body its head states.
 fn whole(request: &[u8]) -> bool {
     let text = String::from_utf8_lossy(request);
     let Some((head, body)) = text.split_once("\r\n\r\n") else {
@@ -168,8 +164,6 @@ async fn a_held_send_waits_for_the_count_of_requests_ever_held_to_pass_its_own()
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     };
-    // One request is held already and eight were ever held. The held send's
-    // request is counted from the fifth read of the page on, once it has arrived.
     let reads = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&reads);
     let arrived = Arc::new(AtomicBool::new(false));
@@ -204,8 +198,7 @@ expect:
     .unwrap();
     let client = http::client().unwrap();
     run(&cell, &mut bed, &client).await.unwrap();
-    // The baseline, four reads short of the rise, a fresh read for the
-    // gauge, and the script's end.
+    // The baseline, four reads short of the rise, a fresh read for the gauge, and the script's end.
     assert!(
         reads.load(Ordering::SeqCst) >= 7,
         "{} reads",
@@ -376,4 +369,65 @@ fn seen_serializes_marks_and_open_ended_in_milliseconds() {
         serialized["open_ended_ms"],
         json!({ "ahead": [6000, null], "held": [null] })
     );
+}
+
+async fn run_some(cell: &Cell, steps: std::ops::Range<usize>, bed: &mut Bed) -> Result<()> {
+    let cell = Cell {
+        script: cell.script[steps].to_vec(),
+        ..cell.clone()
+    };
+    let client = http::client().unwrap();
+    let (mut open, mut own, mut seen) = (JoinSet::new(), BTreeMap::new(), Seen::default());
+    let open_ended: OpenEnded = Arc::default();
+    let started = Instant::now();
+    run_steps(
+        &cell,
+        bed,
+        &client,
+        started,
+        &mut open,
+        &open_ended,
+        &mut own,
+        &mut seen,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn the_steps_of_the_controllers_name_reach_the_controllers_process() {
+    let root = tempfile::tempdir().unwrap();
+    let ready = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}";
+    let readiness = writing(move |_| ready.to_string());
+    let mut bed = bed();
+    with_standing_controller(&mut bed, root.path(), &readiness).await;
+    let cell = crate::cell::parse(
+        "
+shows: A cell.
+controller: { replicas: [lead] }
+workers: [{ name: idle }, { name: busy }]
+script:
+  - pause: lead
+  - resume: lead
+  - kill: lead
+  - restart: lead
+  - pause: lead
+  - restart: lead
+  - send: { as: one }
+expect: [{ answers: { of: one, status: 200 } }]
+",
+    )
+    .unwrap();
+    let pid_file = root.path().join("lead.pid");
+    let pid = || std::fs::read_to_string(&pid_file).ok();
+    let first = pid().unwrap();
+    run_some(&cell, 0..2, &mut bed).await.unwrap();
+    assert_eq!(pid(), Some(first.clone()));
+    run_some(&cell, 2..3, &mut bed).await.unwrap();
+    assert_eq!(pid(), None);
+    run_some(&cell, 3..4, &mut bed).await.unwrap();
+    let second = pid().unwrap();
+    assert_ne!(second, first);
+    run_some(&cell, 4..6, &mut bed).await.unwrap();
+    assert!(pid().is_some_and(|third| third != second));
+    bed.stop().await;
 }

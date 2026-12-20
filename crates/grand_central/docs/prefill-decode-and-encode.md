@@ -53,6 +53,7 @@ bindings:
 | `has-room` | Decode | Whether the worker can run one more request now, by the window it reports, or already has a place reserved for this request. |
 
 Each of the two filters reads a yes-or-no value that the gateway sets for the worker.
+Beside `--policy-spec` the gateway refuses `--prefill-max-inflight-requests-per-worker`, so that value is yes for every prefill worker there.
 The crate's [pair presets](presets.md) add the two filters the same way, each after `not-overloaded`.
 
 ## How a pair is picked
