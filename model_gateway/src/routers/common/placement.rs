@@ -60,9 +60,9 @@ use crate::{
     policies::{
         as_consistent_hashing,
         hash_ring::{HashRing, Unfilled},
-        policy_filters_unavailable_workers, policy_reads_hash_ring, CacheNamespace,
-        LoadBalancingPolicy, NamedList, PolicyRegistry, SelectWorkerInfo, UnderController,
-        WorkerRole,
+        policy_filters_unavailable_workers, policy_misses_only_on_availability,
+        policy_reads_hash_ring, CacheNamespace, LoadBalancingPolicy, NamedList, PolicyRegistry,
+        SelectWorkerInfo, UnderController, WorkerRole,
     },
     routers::{
         common::{
@@ -1316,7 +1316,7 @@ fn select_pass(
         if target_declined(keeps_target, inputs.headers, available.len()) {
             return Err(Miss::TargetDeclined);
         }
-        let mode = if policy_filters_unavailable_workers(policy.as_ref()) || info.overload_lifted {
+        let mode = if policy_misses_only_on_availability(policy.as_ref()) || info.overload_lifted {
             mode
         } else {
             FallbackMode::Declined

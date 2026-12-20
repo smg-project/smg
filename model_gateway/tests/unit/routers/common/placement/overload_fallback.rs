@@ -680,8 +680,8 @@ fn classic_overload_shed_strict_target_miss_does_not_shed_when_worker_re_overloa
 fn classic_overload_shed_in_range_strict_target_preserves_live_overload_shed() {
     let registry = WorkerRegistry::new();
     registry.set_overload_shed(true);
-    // Simulates BasicWorker::set_overloaded write-before-publish window on target 0:
-    // pre-filter stale false -> target_among live true -> veto stale false -> classify live true.
+    // Pass 1 misses in target_among and retries on veto read 3; pass 2 sees overload on reads 4-5
+    // and sheds via ClassicMiss::AllOverloaded.
     let (worker, reads) =
         ScriptedOverload::with_counter("grpc://target-live:1", MODEL, &[false, true, false, true]);
     registry.register(worker).unwrap();
@@ -713,7 +713,7 @@ fn classic_overload_shed_in_range_strict_target_preserves_live_overload_shed() {
         matches!(failure, PlacementFailure::AllOverloaded(_)),
         "in-range strict target live overload miss must preserve AllOverloaded shed, got {failure:?}"
     );
-    assert_eq!(reads.load(Ordering::Relaxed), 4);
+    assert_eq!(reads.load(Ordering::Relaxed), 5);
 }
 
 #[test]
@@ -751,8 +751,8 @@ fn classic_all_overloaded_miss_becomes_unavailable_without_grand_central_reason_
 fn classic_prefix_hash_eligibility_miss_preserves_shed_verdict() {
     let registry = WorkerRegistry::new();
     registry.set_overload_shed(true);
-    // Reads 1 and 3 see stale published availability (false), reads 2 and 4 the live overload flag
-    // (true), as in `set_overloaded`'s write-before-publish window.
+    // Pass 1 misses in prefix_hash and retries on veto read 3; pass 2 sees overload on reads 4-5
+    // and sheds via ClassicMiss::AllOverloaded.
     let (worker, reads) =
         ScriptedOverload::with_counter("grpc://ph:1", MODEL, &[false, true, false, true]);
     registry.register(worker).unwrap();
@@ -795,7 +795,7 @@ fn classic_prefix_hash_eligibility_miss_preserves_shed_verdict() {
             panic!("prefix_hash live overload miss must preserve AllOverloaded shed, got {other:?}")
         }
     }
-    assert_eq!(reads.load(Ordering::Relaxed), 4);
+    assert_eq!(reads.load(Ordering::Relaxed), 5);
 }
 
 #[test]
@@ -1089,4 +1089,459 @@ fn classic_overload_shed_manual_and_sticky_recovery_pin_session_for_next_turn() 
             "{label}: pass-2 recovery must pin session to A so turn 2 does not move to idle B"
         );
     }
+}
+
+#[test]
+fn classic_prefiltered_hash_transient_overload_retries_instead_of_declining() {
+    let prefix_hash = || PolicyConfig::PrefixHash {
+        prefix_token_count: 256,
+        load_factor: 1.25,
+        balance_abs_threshold: 10,
+        cache_boundaries: Vec::new(),
+    };
+    let bucket = || PolicyConfig::Bucket {
+        balance_abs_threshold: 32,
+        balance_rel_threshold: 1.1,
+        bucket_adjust_interval_secs: 5,
+    };
+
+    for (label, config, text) in [
+        ("consistent_hashing", PolicyConfig::ConsistentHashing, None),
+        ("prefix_hash", prefix_hash(), Some("hello")),
+    ] {
+        let registry = WorkerRegistry::new();
+        let worker = ScriptedOverload::with_sequence("grpc://pass1:1", &[false, true, false]);
+        registry.register(worker).unwrap();
+        let policies = PolicyRegistry::new(config);
+        let pool = candidates(&registry, MODEL, RoutingPool::GrpcPipelineRegular, None);
+        let drawn = pool.as_slice();
+        let whole = pool.shared().map(|list| NamedList {
+            list,
+            positions: None,
+        });
+        let inputs = PlacementInputs {
+            text,
+            ..Default::default()
+        };
+        assert_eq!(
+            select_pass(&registry, &policies, MODEL, drawn, whole, inputs, false).err(),
+            Some(Miss::AvailableNow),
+            "{label}: pass 1 must report Miss::AvailableNow instead of Miss::Declined"
+        );
+    }
+
+    let mut key_headers = HeaderMap::new();
+    key_headers.insert("x-smg-routing-key", "sess-12971".parse().unwrap());
+    let mut implicit_headers = HeaderMap::new();
+    implicit_headers.insert("x-forwarded-for", "10.0.0.1".parse().unwrap());
+    let mut target0_headers = HeaderMap::new();
+    target0_headers.insert("x-smg-target-worker", "0".parse().unwrap());
+
+    struct SingleCase<'a> {
+        label: &'static str,
+        config: PolicyConfig,
+        shedding: bool,
+        headers: Option<&'a HeaderMap>,
+        text: Option<&'static str>,
+        seq: &'static [bool],
+        expected_reads: usize,
+    }
+
+    let single_cases = [
+        SingleCase {
+            label: "ch_no_key_shed_off",
+            config: PolicyConfig::ConsistentHashing,
+            shedding: false,
+            headers: None,
+            text: None,
+            seq: &[false, true, false],
+            expected_reads: 6,
+        },
+        SingleCase {
+            label: "ch_no_key_shed_on",
+            config: PolicyConfig::ConsistentHashing,
+            shedding: true,
+            headers: None,
+            text: None,
+            seq: &[false, true, false],
+            expected_reads: 6,
+        },
+        SingleCase {
+            label: "ch_no_key_mid_draw_flip",
+            config: PolicyConfig::ConsistentHashing,
+            shedding: true,
+            headers: None,
+            text: None,
+            seq: &[false, false, true, false],
+            expected_reads: 7,
+        },
+        SingleCase {
+            label: "ch_no_key_pass2_oscillation",
+            config: PolicyConfig::ConsistentHashing,
+            shedding: true,
+            headers: None,
+            text: None,
+            seq: &[false, true, false, false, true, false],
+            expected_reads: 6,
+        },
+        SingleCase {
+            label: "ch_routing_key_shed_on",
+            config: PolicyConfig::ConsistentHashing,
+            shedding: true,
+            headers: Some(&key_headers),
+            text: None,
+            seq: &[false, true, true, false],
+            expected_reads: 6,
+        },
+        SingleCase {
+            label: "ch_implicit_key_shed_off",
+            config: PolicyConfig::ConsistentHashing,
+            shedding: false,
+            headers: Some(&implicit_headers),
+            text: None,
+            seq: &[false, true, true, false],
+            expected_reads: 6,
+        },
+        SingleCase {
+            label: "ch_in_range_target0",
+            config: PolicyConfig::ConsistentHashing,
+            shedding: true,
+            headers: Some(&target0_headers),
+            text: None,
+            seq: &[false, true, false],
+            expected_reads: 5,
+        },
+        SingleCase {
+            label: "prefix_hash_text",
+            config: prefix_hash(),
+            shedding: true,
+            headers: None,
+            text: Some("hello"),
+            seq: &[false, true, false],
+            expected_reads: 5,
+        },
+        SingleCase {
+            label: "prefix_hash_no_key",
+            config: prefix_hash(),
+            shedding: true,
+            headers: None,
+            text: None,
+            seq: &[false, true, false],
+            expected_reads: 5,
+        },
+        SingleCase {
+            label: "prefix_hash_pass2_oscillation",
+            config: prefix_hash(),
+            shedding: true,
+            headers: None,
+            text: Some("hello"),
+            seq: &[false, true, false, false, true, false],
+            expected_reads: 6,
+        },
+        SingleCase {
+            label: "bucket_pass1_recovery",
+            config: bucket(),
+            shedding: true,
+            headers: None,
+            text: Some("hello"),
+            seq: &[true, false],
+            expected_reads: 3,
+        },
+    ];
+
+    for SingleCase {
+        label,
+        config,
+        shedding,
+        headers,
+        text,
+        seq,
+        expected_reads,
+    } in single_cases
+    {
+        let registry = WorkerRegistry::new();
+        registry.set_overload_shed(shedding);
+        let (worker, reads) = ScriptedOverload::with_counter("grpc://h:1", MODEL, seq);
+        registry.register(worker).unwrap();
+        let policies = PolicyRegistry::new(config);
+        let inputs = PlacementInputs {
+            text,
+            headers,
+            ..Default::default()
+        };
+        let placed = select_single(
+            &registry,
+            &policies,
+            MODEL,
+            RoutingPool::GrpcPipelineRegular,
+            None,
+            inputs,
+            Stated::nothing,
+        )
+        .unwrap_or_else(|miss| panic!("{label}: transient flip must recover, got {miss:?}"));
+        assert_eq!(placed.url(), "grpc://h:1", "{label}");
+        assert_eq!(reads.load(Ordering::Relaxed), expected_reads, "{label}");
+    }
+
+    let registry = WorkerRegistry::new();
+    registry.set_overload_shed(true);
+    registry
+        .register(ScriptedOverload::with_sequence("grpc://b:1", &[false]))
+        .unwrap();
+    registry
+        .register(ScriptedOverload::with_sequence(
+            "grpc://b:2",
+            &[false, true, false],
+        ))
+        .unwrap();
+    let policies = PolicyRegistry::new(bucket());
+    let tried = ["grpc://b:1".to_string()];
+    let placed = select_single(
+        &registry,
+        &policies,
+        MODEL,
+        RoutingPool::GrpcPipelineRegular,
+        None,
+        PlacementInputs {
+            text: Some("hello"),
+            tried: &tried,
+            ..Default::default()
+        },
+        Stated::nothing,
+    )
+    .expect("bucket untried worker recovery must succeed");
+    assert_eq!(placed.url(), "grpc://b:2");
+
+    let registry = WorkerRegistry::new();
+    registry.set_overload_shed(true);
+    registry
+        .register(ScriptedOverload::with_sequence(
+            "grpc://t:0",
+            &[false, true, true],
+        ))
+        .unwrap();
+    registry
+        .register(ScriptedOverload::with_sequence("grpc://t:1", &[false]))
+        .unwrap();
+    let ch = PolicyRegistry::new(PolicyConfig::ConsistentHashing);
+    let placed = select_single(
+        &registry,
+        &ch,
+        MODEL,
+        RoutingPool::GrpcPipelineRegular,
+        None,
+        PlacementInputs {
+            headers: Some(&target0_headers),
+            ..Default::default()
+        },
+        Stated::nothing,
+    )
+    .expect("target 0 must shift to remaining available worker on pass 2");
+    assert_eq!(placed.url(), "grpc://t:1");
+
+    let mut target1_headers = HeaderMap::new();
+    target1_headers.insert("x-smg-target-worker", "1".parse().unwrap());
+    let registry = WorkerRegistry::new();
+    registry.set_overload_shed(true);
+    registry
+        .register(ScriptedOverload::with_sequence("grpc://t:0", &[false]))
+        .unwrap();
+    registry
+        .register(ScriptedOverload::with_sequence(
+            "grpc://t:1",
+            &[false, true, true],
+        ))
+        .unwrap();
+    let miss = select_single(
+        &registry,
+        &ch,
+        MODEL,
+        RoutingPool::GrpcPipelineRegular,
+        None,
+        PlacementInputs {
+            headers: Some(&target1_headers),
+            ..Default::default()
+        },
+        Stated::nothing,
+    )
+    .expect_err("target 1 must decline once only worker 0 stays available");
+    assert!(matches!(
+        single_failure(
+            &registry,
+            MODEL,
+            RoutingPool::GrpcPipelineRegular,
+            None,
+            miss
+        ),
+        PlacementFailure::Unavailable
+    ));
+
+    let registry = WorkerRegistry::new();
+    registry.set_overload_shed(true);
+    registry
+        .register(ScriptedOverload::with_sequence("grpc://t:0", &[false]))
+        .unwrap();
+    registry
+        .register(ScriptedOverload::with_sequence(
+            "grpc://t:1",
+            &[false, true, false],
+        ))
+        .unwrap();
+    let placed = select_single(
+        &registry,
+        &ch,
+        MODEL,
+        RoutingPool::GrpcPipelineRegular,
+        None,
+        PlacementInputs {
+            headers: Some(&target1_headers),
+            ..Default::default()
+        },
+        Stated::nothing,
+    )
+    .expect("target 1 must recover when worker 1 clears on pass 2");
+    assert_eq!(placed.url(), "grpc://t:1");
+
+    let registry = WorkerRegistry::new();
+    registry.set_overload_shed(true);
+    registry
+        .register(ScriptedOverload::with_sequence("grpc://tried:1", &[false]))
+        .unwrap();
+    registry
+        .register(ScriptedOverload::with_sequence(
+            "grpc://untried:2",
+            &[false, false, true, true],
+        ))
+        .unwrap();
+    let tried = ["grpc://tried:1".to_string()];
+    let placed = select_single(
+        &registry,
+        &ch,
+        MODEL,
+        RoutingPool::GrpcPipelineRegular,
+        None,
+        PlacementInputs {
+            tried: &tried,
+            ..Default::default()
+        },
+        Stated::nothing,
+    )
+    .expect("retry must fall back to healthy tried worker when untried flips overloaded");
+    assert_eq!(placed.url(), "grpc://tried:1");
+}
+
+#[test]
+fn classic_genuine_policy_declines_remain_declined_without_retry() {
+    let ch = PolicyRegistry::new(PolicyConfig::ConsistentHashing);
+    for target in ["1", "invalid"] {
+        let registry = WorkerRegistry::new();
+        registry.set_overload_shed(true);
+        let (worker, reads) =
+            ScriptedOverload::with_counter("grpc://decl:1", MODEL, &[false, true, false]);
+        registry.register(worker).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-smg-target-worker", target.parse().unwrap());
+        let inputs = PlacementInputs {
+            headers: Some(&headers),
+            ..Default::default()
+        };
+        let pool = candidates(&registry, MODEL, RoutingPool::GrpcPipelineRegular, None);
+        let drawn = pool.as_slice();
+        let whole = pool.shared().map(|list| NamedList {
+            list,
+            positions: None,
+        });
+        assert_eq!(
+            select_pass(&registry, &ch, MODEL, drawn, whole, inputs, false).err(),
+            Some(Miss::TargetDeclined),
+            "target {target}: must remain Miss::TargetDeclined"
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), 1, "target {target}");
+
+        let registry = WorkerRegistry::new();
+        registry.set_overload_shed(true);
+        let (worker, reads) =
+            ScriptedOverload::with_counter("grpc://decl:2", MODEL, &[false, true, false]);
+        registry.register(worker).unwrap();
+        let miss = select_single(
+            &registry,
+            &ch,
+            MODEL,
+            RoutingPool::GrpcPipelineRegular,
+            None,
+            inputs,
+            Stated::nothing,
+        )
+        .expect_err("invalid or out-of-range target must decline");
+        assert!(matches!(
+            single_failure(
+                &registry,
+                MODEL,
+                RoutingPool::GrpcPipelineRegular,
+                None,
+                miss
+            ),
+            PlacementFailure::Unavailable
+        ));
+        assert_eq!(reads.load(Ordering::Relaxed), 1, "target {target}");
+    }
+
+    let registry = WorkerRegistry::new();
+    registry
+        .register(ScriptedOverload::with_sequence("grpc://decl:3", &[false]))
+        .unwrap();
+    let declining = PolicyRegistry::for_engine(
+        PolicyConfig::ConsistentHashing,
+        RoutingKeyOverrideConfig::default(),
+    );
+    let pool = candidates(&registry, MODEL, RoutingPool::GrpcPipelineRegular, None);
+    let drawn = pool.as_slice();
+    let whole = pool.shared().map(|list| NamedList {
+        list,
+        positions: None,
+    });
+    assert_eq!(
+        select_pass(
+            &registry,
+            &declining,
+            MODEL,
+            drawn,
+            whole,
+            PlacementInputs::default(),
+            false,
+        )
+        .err(),
+        Some(Miss::Declined)
+    );
+    assert_eq!(declining.classic_made_or_asked(), 1);
+
+    let declining = PolicyRegistry::for_engine(
+        PolicyConfig::ConsistentHashing,
+        RoutingKeyOverrideConfig::default(),
+    );
+    let miss = select_single(
+        &registry,
+        &declining,
+        MODEL,
+        RoutingPool::GrpcPipelineRegular,
+        None,
+        PlacementInputs::default(),
+        Stated::nothing,
+    )
+    .expect_err("a genuinely declining policy must not select");
+    assert!(matches!(
+        single_failure(
+            &registry,
+            MODEL,
+            RoutingPool::GrpcPipelineRegular,
+            None,
+            miss
+        ),
+        PlacementFailure::Unavailable
+    ));
+    assert_eq!(
+        declining.classic_made_or_asked(),
+        1,
+        "a genuine policy decline must not retry"
+    );
 }
