@@ -290,7 +290,10 @@ pub(crate) fn ends_with_generation_header(marked: &str) -> bool {
 /// both. The runs are those of `deepseek_common::merge_tool_messages` and the
 /// ranks those of `deepseek_common::sort_tool_results_by_call_order`, ids
 /// compared without marks as the renderers read them: a change to either
-/// changes this.
+/// changes this. V4's move of its system messages to the start leaves the
+/// runs as they are: a conversation where it would join a tool result to the
+/// run before a system message keeps its order
+/// (`deepseek_v4::system_messages_first`).
 pub(crate) fn tool_results_in_call_order(turns: &[ToolTurn<'_>]) -> Option<Vec<usize>> {
     let mut order: Vec<usize> = (0..turns.len()).collect();
     let mut calls: HashMap<Cow<'_, str>, usize> = HashMap::new();

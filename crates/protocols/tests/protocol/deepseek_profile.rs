@@ -771,6 +771,61 @@ fn deepseek_sampling_and_length_fields_leave_the_profile_as_the_client_wrote_the
     }
 }
 
+/// A V4 request keeps the client's order through the profile, in either
+/// thinking mode: its normalization moves no message, and neither does the
+/// rewrite for an upstream, so the body an HTTP router forwards
+/// (`chat_for_upstream`) lists the messages as sent, for a worker that
+/// renders them with the engine's own encoder. The gateway's V4 encoder moves
+/// the system messages first itself, in the prompt it renders, as DeepSeek's
+/// API does. A request that asks to continue its final message and ends with
+/// a system message continues nothing, as sent.
+#[test]
+fn a_v4_request_keeps_the_clients_order_for_an_upstream() {
+    let user = |text: &str| json!({"role": "user", "content": text});
+    let assistant = |text: &str| json!({"role": "assistant", "content": text});
+    let system = |text: &str| json!({"role": "system", "content": text});
+    for sent in [
+        json!([user("Hi"), assistant("Hello"), system("S")]),
+        json!([
+            user("Hi"),
+            assistant("A"),
+            system("S"),
+            assistant("B"),
+            user("Weather?")
+        ]),
+        json!([
+            system("Be brief."),
+            user("Hi"),
+            system("Answer in French."),
+            user("Tomorrow?"),
+            user("In Paris."),
+        ]),
+    ] {
+        for model in [
+            "deepseek-v4-pro",
+            "deepseek-v4-flash",
+            "deepseek-ai/DeepSeek-V4-Pro",
+        ] {
+            for thinking in ["enabled", "disabled"] {
+                let mut req = request(json!({
+                    "model": model,
+                    "messages": sent,
+                    "thinking": {"type": thinking},
+                    "continue_final_message": true,
+                }));
+                assert!(req.validate().is_ok(), "{model}: {sent}");
+                assert!(!req.continues_final_assistant(), "{model}: {sent}");
+                ProviderProfile::for_model(&req.model).normalize_chat_for_upstream(&mut req);
+                assert_eq!(
+                    serde_json::to_value(&req.messages).unwrap(),
+                    sent,
+                    "{model}, thinking {thinking}"
+                );
+            }
+        }
+    }
+}
+
 /// DeepSeek's prompt lists only the tools a `tool_choice` lets the model
 /// call: none under `none`, the named tool alone, an `allowed_tools` subset;
 /// every declared tool under `auto`, `required` and no choice. Other
