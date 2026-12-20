@@ -854,3 +854,190 @@ fn a_decode_decided_again_falls_back_when_the_prefill_position_is_stale() {
         Some((ShedReason::NoEndpoints, "prefill-gone"))
     );
 }
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_pair_decided_beside_a_lent_decode_turn_takes_no_turn_of_its_decodes() {
+    let engine = pair_engine(round_robin_profile());
+    let (prefills, mut decodes) = (classed_rows(&[1]), classed_rows(&[1; 5]));
+    let (facts, pool, cx) = (request(7), PoolFacts::default(), Constraints::default());
+    let (missed, others) = ([WorkerId(77)], [WorkerId(78)]);
+    let leaving = |excluded| Constraints { excluded, ..cx };
+    let mut scratch = Scratch::new();
+    let mut decided = |cx: &Constraints<'_>, decodes: &[Candidate]| {
+        let pools = PairPools::of(&prefills, decodes);
+        let decision = engine.decide_pair(&facts, &pool, pools, cx, cx, &mut scratch);
+        (
+            first_decode(&decision).expect("a pair"),
+            scratch.decode_turn(),
+        )
+    };
+    let (first, origin) = decided(&cx, &decodes);
+    let emitted = origin.expect("normal pick emits decode turn");
+    assert_eq!((emitted.profile, emitted.among_first), (0, false));
+    let turn = |turns: u32| (first + turns) % 5;
+    let kept = DecodeTurn {
+        place: first,
+        profile: emitted.profile,
+        partners_id: 1,
+    };
+    let lent = Lent::of(Some(kept), &missed);
+    assert_eq!(decided(&leaving(&missed), &decodes).0, first, "its call's");
+    assert_eq!(decided(&leaving(&others), &decodes).0, turn(1), "another's");
+    decodes[first as usize].health.healthy = false;
+    assert_ne!(
+        decided(&leaving(&missed), &decodes).0,
+        first,
+        "filter refuses it"
+    );
+    decodes[first as usize].health.healthy = true;
+    let none = Lent::of(None, &missed);
+    assert_eq!(decided(&leaving(&missed), &decodes).0, turn(2), "later ask");
+    drop((none, lent));
+    let wrong_profile = DecodeTurn { profile: 9, ..kept };
+    let wrong_partners = DecodeTurn {
+        partners_id: 2,
+        ..kept
+    };
+    for (bad, turns) in [(wrong_profile, 3), (wrong_partners, 4)] {
+        let _lent = Lent::of(Some(bad), &missed);
+        assert_eq!(decided(&leaving(&missed), &decodes).0, turn(turns));
+    }
+    // Liveness fallback uses Best (no RR turn), so it emits no decode turn.
+    for row in &mut decodes {
+        row.health.stalled = true;
+    }
+    let pools = PairPools::of(&prefills, &decodes);
+    let lifted = engine.decide_pair(&facts, &pool, pools, &cx, &cx, &mut scratch);
+    assert_eq!(
+        lifted.pick().expect("liveness pick").trace.lifted,
+        LiftedVeto::Liveness
+    );
+    assert_eq!(scratch.decode_turn(), None, "liveness emits none");
+    // Turnless decode emits no decode turn.
+    for row in &mut decodes {
+        row.health.stalled = false;
+    }
+    let all_places: Vec<u32> = (0..5).collect();
+    let held = Constraints {
+        places: Some(&all_places),
+        ..cx
+    };
+    scratch.turnless([false, true]);
+    let pools = PairPools::of(&prefills, &decodes);
+    let _ = engine.decide_pair(&facts, &pool, pools, &cx, &held, &mut scratch);
+    assert_eq!(scratch.decode_turn(), None, "turnless emits none");
+    scratch.turnless([false; 2]);
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_retained_decode_runs_configured_scorers_on_both_roads() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct Counted(Arc<AtomicUsize>);
+    impl Lifecycle for Counted {}
+    impl Scorer for Counted {
+        fn name(&self) -> &'static str {
+            "counted"
+        }
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            kept: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            out[..kept.len()].fill(0.5);
+            TieBand::NORMALIZED
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let decode_profile = Profile {
+        filters: vec![Box::new(NotOverloaded)],
+        scorers: vec![WeightedScorer::of(
+            Box::new(Counted(Arc::clone(&calls))),
+            1.0,
+        )],
+        ..round_robin_profile()
+    };
+    let prefill_profile = Profile {
+        filters: vec![Box::new(NotOverloaded)],
+        ..round_robin_profile()
+    };
+    let binding = Binding {
+        decode_profile: Some(1),
+        ..pair_binding()
+    };
+    let engine = Engine::new(
+        vec![prefill_profile, decode_profile],
+        vec![binding],
+        1,
+        Needs::default(),
+    );
+    let (mut prefills, decodes) = (classed_rows(&[1]), classed_rows(&[1; 4]));
+    let (facts, pool, cx) = (request(7), PoolFacts::default(), Constraints::default());
+    let missed = [WorkerId(77)];
+    let again = Constraints {
+        excluded: &missed,
+        ..cx
+    };
+    let mut scratch = Scratch::new();
+    let pools = PairPools::of(&prefills, &decodes);
+    let first = first_decode(&engine.decide_pair(&facts, &pool, pools, &cx, &cx, &mut scratch))
+        .expect("a pair");
+    let origin = scratch.decode_turn().expect("decode turn");
+    let before_normal = calls.load(Ordering::Relaxed);
+    let _lent = Lent::of(
+        Some(DecodeTurn {
+            place: first,
+            profile: origin.profile,
+            partners_id: 1,
+        }),
+        &missed,
+    );
+    let normal =
+        first_decode(&engine.decide_pair(&facts, &pool, pools, &again, &again, &mut scratch))
+            .expect("normal retry");
+    assert_eq!(normal, first);
+    assert_eq!(calls.load(Ordering::Relaxed), before_normal + 1);
+
+    // Pair default road (all prefills overloaded): paired_decode_with also runs the scorer.
+    prefills[0].health.overloaded = true;
+    let pools = PairPools::of(&prefills, &decodes);
+    let before_default = calls.load(Ordering::Relaxed);
+    let defaulted =
+        first_decode(&engine.decide_pair(&facts, &pool, pools, &again, &again, &mut scratch))
+            .expect("default retry");
+    assert_eq!(defaulted, first);
+    assert_eq!(calls.load(Ordering::Relaxed), before_default + 1);
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn partner_classes_assigns_canonical_partner_ids() {
+    use crate::engine::framework::pair_classes::PartnerClasses;
+
+    let classes = PartnerClasses::number_first(
+        3,
+        [
+            (&[0, 1, 2][..], &[][..]),
+            (&[0, 1, 2][..], &[0, 1][..]),
+            (&[0, 1][..], &[][..]),
+        ],
+    );
+    let (c0, c1, c2) = (
+        classes.prefills()[0],
+        classes.prefills()[1],
+        classes.prefills()[2],
+    );
+    assert_ne!(classes.partner_id(c0, false), 0);
+    assert_eq!(classes.partner_id(c0, false), classes.partner_id(c1, false));
+    assert_ne!(classes.partner_id(c1, true), classes.partner_id(c1, false));
+    assert_eq!(classes.partner_id(c1, true), classes.partner_id(c2, false));
+    assert_eq!(classes.partner_id(c0, true), 0);
+    assert_eq!(classes.partner_id(0, false), 0);
+}

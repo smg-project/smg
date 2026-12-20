@@ -97,7 +97,7 @@ use engines::{run_engines, run_owned};
 pub(crate) use issuing::{Apart, Issuing, Stated, Stood};
 pub use keyed::PoolRows;
 #[cfg(feature = "in-process")]
-pub(crate) use pair::{prefill_row, FollowsBy};
+pub(crate) use pair::{prefill_row, DecodeOrigin, DecodeTurn, FollowsBy, Lent};
 pub use pair_pools::{FirstPartners, FirstPartnersError, PairPools, PairTable, PairTableError};
 #[cfg(feature = "in-process")]
 pub(crate) use request_match::TenantBands;
@@ -1079,6 +1079,8 @@ struct Buffers {
     #[cfg(feature = "in-process")]
     fallback_reported: bool,
     exclusions: Exclusions,
+    #[cfg(feature = "in-process")]
+    turned: Option<u16>,
 }
 
 #[cfg(feature = "in-process")]
@@ -1372,6 +1374,28 @@ impl Buffers {
         self.kept.truncate(rows);
     }
 
+    #[cfg(feature = "in-process")]
+    fn keep_place(
+        &mut self,
+        profile: Planned<'_>,
+        facts: &RequestFacts<'_>,
+        rows: &[Candidate],
+        place: u32,
+        lifted: LiftedVeto,
+    ) -> Option<Decision> {
+        let turn = if self.kept.get(place as usize) == Some(&place) {
+            place as usize
+        } else {
+            self.kept.binary_search(&place).ok()?
+        };
+        if !profile.scorers.is_empty() {
+            self.combine(profile, facts, rows);
+        }
+        let mut pick = Pick::default();
+        push_turn(rows, &self.kept, turn, &mut pick.targets);
+        pick.trace.lifted = lifted;
+        Some(Decision::Pick(pick))
+    }
     #[inline(always)]
     fn own_by<S: Scorer + ?Sized>(
         &mut self,
@@ -1884,6 +1908,30 @@ impl Scratch {
     pub(crate) fn turnless(&mut self, sides: [bool; 2]) {
         self.single.turnless = sides[0];
         self.decode.turnless = sides[1];
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) const fn decode_turn(&self) -> Option<DecodeOrigin> {
+        match self.decode.turned {
+            Some(profile) => Some(DecodeOrigin {
+                profile,
+                among_first: self.among_first,
+            }),
+            None => None,
+        }
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn set_decode_turn(&mut self, turn: Option<DecodeOrigin>) {
+        match turn {
+            Some(origin) => {
+                self.decode.turned = Some(origin.profile);
+                self.among_first = origin.among_first;
+            }
+            None => self.decode.turned = None,
+        }
     }
 
     /// Whether the last decision of a pair made with this scratch kept a
@@ -3058,9 +3106,27 @@ fn run_profile_joined(
     cx: &Constraints<'_>,
     buf: &mut Buffers,
     turns: bool,
+    #[cfg(feature = "in-process")] partners: (&PairPools<'_>, u32, bool),
     room: &mut Decision,
 ) {
+    #[cfg(feature = "in-process")]
+    if !cx.excluded.is_empty() {
+        return pair::decode_asked_again(
+            (profile, index),
+            (facts, pool, cx),
+            set,
+            buf,
+            turns,
+            partners,
+            room,
+        );
+    }
     run_side::<true, false>(profile, index, facts, pool, set, cx, buf, None, turns, room);
+    #[cfg(feature = "in-process")]
+    if !buf.turnless && matches!(room, Decision::Pick(p) if p.trace.lifted != LiftedVeto::Liveness)
+    {
+        buf.turned = Some(index);
+    }
 }
 
 #[inline(always)]
@@ -5430,6 +5496,8 @@ pub struct Engine {
     #[cfg(feature = "in-process")]
     turns_a_set: bool,
     #[cfg(feature = "in-process")]
+    keeps_first: Box<[bool]>,
+    #[cfg(feature = "in-process")]
     every_retry_turns: bool,
     #[cfg(feature = "in-process")]
     picks_in_order: Box<[bool]>,
@@ -6555,6 +6623,11 @@ impl Engine {
             .map(|profile| profile.picker.takes_turns())
             .collect();
         #[cfg(feature = "in-process")]
+        let keeps_first: Box<[bool]> = profiles
+            .iter()
+            .map(|p| p.picker.takes_turns() && (p.scorers.is_empty() || p.picker.picks_alone()))
+            .collect();
+        #[cfg(feature = "in-process")]
         let some_take_turns = takes_turns.contains(&true);
         #[cfg(feature = "in-process")]
         let orders_by_rows: Box<[bool]> = profiles
@@ -6892,6 +6965,8 @@ impl Engine {
             picks_in_order,
             #[cfg(feature = "in-process")]
             takes_turns,
+            #[cfg(feature = "in-process")]
+            keeps_first,
             #[cfg(feature = "in-process")]
             some_take_turns,
             #[cfg(feature = "in-process")]
@@ -8338,6 +8413,14 @@ impl Engine {
     #[cfg(any(test, feature = "in-process"))]
     pub(crate) fn names_by_request(&self, model: &str, phase: Phase) -> bool {
         self.resolve(model, phase).is_none() && self.asked_holders(model, phase).is_some()
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn keeps_first(&self, index: u16) -> bool {
+        self.keeps_first
+            .get(usize::from(index))
+            .copied()
+            .unwrap_or(false)
     }
 
     #[cfg(feature = "in-process")]

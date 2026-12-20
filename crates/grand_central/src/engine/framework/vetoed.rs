@@ -973,12 +973,42 @@ pub(super) fn paired_decode(
     buf: &mut Buffers,
     retry: bool,
 ) -> Decision {
+    paired_decode_with(decode, classes, pool, buf, retry, None)
+}
+
+pub(super) fn paired_decode_with(
+    decode: &Half<'_>,
+    classes: &[u32],
+    pool: &PoolFacts<'_>,
+    buf: &mut Buffers,
+    retry: bool,
+    kept: Option<u32>,
+) -> Decision {
     decode.keep_partners(classes, buf, retry);
+    #[cfg(feature = "in-process")]
+    let turned = buf.lifted == LiftedVeto::Overload && !decode.placed && !buf.turnless;
+    #[cfg(feature = "in-process")]
+    if let Some(pick) = kept
+        .filter(|_| buf.lifted == LiftedVeto::Overload && !decode.placed)
+        .and_then(|at| buf.keep_place(decode.profile, decode.facts, decode.rows, at, buf.lifted))
+    {
+        if turned {
+            buf.turned = Some(decode.index);
+        }
+        return pick;
+    }
+    #[cfg(not(feature = "in-process"))]
+    let _ = kept;
     if buf.is_empty() {
         let trace = trace_of(decode.index, decode.facts, pool, decode.rows, &[], &[]);
         return shed(reason_of(PARTNERS), PARTNERS, trace).of_side(PairSide::Decode);
     }
-    decode.steered(pool, buf).of_side(PairSide::Decode)
+    let answer = decode.steered(pool, buf).of_side(PairSide::Decode);
+    #[cfg(feature = "in-process")]
+    if turned && matches!(answer, Decision::Pick(_)) {
+        buf.turned = Some(decode.index);
+    }
+    answer
 }
 
 #[cfg(test)]
