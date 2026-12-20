@@ -34,6 +34,7 @@ impl Default for WasmRuntimeConfig {
 }
 
 impl WasmRuntimeConfig {
+    /// Checks each limit against its allowed range; `Err` says which limit is out of range.
     pub fn validate(&self) -> Result<(), String> {
         if self.max_memory_pages == 0 {
             return Err("max_memory_pages cannot be 0".to_string());

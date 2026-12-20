@@ -1,5 +1,3 @@
-//! Both Gemini streaming steps return 501.
-
 use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},

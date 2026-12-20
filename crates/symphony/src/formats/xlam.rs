@@ -3,6 +3,7 @@
 
 use crate::format::{CallSyntax, Emits, Format};
 
+/// The xLAM table.
 pub fn xlam() -> Format {
     Format::new("xlam")
         .state("calls", Emits::Arguments)

@@ -8,8 +8,8 @@ use crate::{
     json::prefix::Prefix,
 };
 
-/// A fragment within these bytes borrows the delta; one that reaches back into an earlier delta's
-/// bytes, or that a reader holds past the delta, is copied.
+/// The value's bytes that came with the delta being read: a fragment within them borrows the delta;
+/// one that reaches back into an earlier delta's bytes, or that a reader holds past it, is copied.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Arrived<'d> {
     pub(super) at: usize,

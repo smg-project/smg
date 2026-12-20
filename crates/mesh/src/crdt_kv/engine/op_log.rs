@@ -29,8 +29,8 @@ impl OpLogKeeper {
         (tracked_keys * 2).max(64)
     }
 
-    /// Defer the metadata count until the log exceeds the floor because `DashMap::len` scans all
-    /// shards.
+    /// Defer the metadata count until the log exceeds the floor of `compact_trigger` (64) because
+    /// `DashMap::len` scans all shards.
     pub(super) fn append(
         &self,
         op: Operation,

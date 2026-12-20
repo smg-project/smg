@@ -30,6 +30,7 @@ const FREE_KEY: &str = "[a-zA-Z_][a-zA-Z0-9_]*";
 /// spelled in its EBNF escapes, whose character classes take no `\s`.
 const NAME_STOPS: &str = r"\f\n\r\t\v\u0020\u00a0<";
 
+/// The texts of a turn that the table's rows declare.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutputSpelling {
     thought: Option<Thought>,
@@ -62,6 +63,7 @@ struct Answer {
     whitespace: Whitespace,
 }
 
+/// Where the prompt leaves the model's turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputPosition {
     Start,
@@ -72,6 +74,7 @@ pub enum OutputPosition {
     Elsewhere,
 }
 
+/// How the request's tool choice shapes the output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputChoice {
     Auto,
@@ -79,6 +82,7 @@ pub enum OutputChoice {
     One,
 }
 
+/// The request's own constraint on the answer.
 #[derive(Clone, Copy, Debug)]
 pub enum OutputAnswer<'a> {
     Json(&'a Value),
@@ -88,6 +92,7 @@ pub enum OutputAnswer<'a> {
 }
 
 impl OutputAnswer<'_> {
+    /// Whether the output grammar can hold it: not an EBNF grammar in Lark's syntax (`rule:`).
     pub fn composes(&self) -> bool {
         match self {
             Self::Ebnf(grammar) => grammar.contains("::="),
@@ -96,6 +101,7 @@ impl OutputAnswer<'_> {
     }
 }
 
+/// What one request asks of an output grammar.
 #[derive(Clone, Copy, Debug)]
 pub struct Output<'a> {
     pub position: OutputPosition,
@@ -106,6 +112,7 @@ pub struct Output<'a> {
     pub answer: Option<OutputAnswer<'a>>,
 }
 
+/// What one request asks of a whole turn's grammar ([`Format::turn_grammar`]).
 #[derive(Clone, Copy, Debug)]
 pub struct Turn<'a> {
     pub prompt: &'a str,
@@ -118,6 +125,9 @@ pub struct Turn<'a> {
 }
 
 impl Format {
+    /// `Ok(None)` where no grammar starts, or the tools pass the parameter limits or the grammar
+    /// [`OutputSpelling::MAX_TAG_BYTES`], those two before any check; `Err` refuses what no grammar
+    /// holds.
     pub fn turn_grammar(&self, turn: &Turn<'_>) -> Result<Option<Grammar>, String> {
         let Ok(spelling) = self.output_spelling() else {
             return Ok(None);
@@ -273,6 +283,7 @@ fn reads_names(class: &Class) -> bool {
 }
 
 impl Format {
+    /// The texts of this table's turns, or an error naming what its rows miss to give them.
     pub fn output_spelling(&self) -> Result<OutputSpelling, String> {
         let Some(CallSyntax::Shaped(shape)) = self.call_syntax() else {
             return Err("the table's calls are not given as data".to_string());
@@ -423,6 +434,8 @@ impl Format {
         })
     }
 
+    /// Where `prompt`, the rendered prompt, leaves the model's turn, by replaying its markers past
+    /// the turn's opener or last anchor.
     pub fn output_position(&self, prompt: &str, continued: bool) -> OutputPosition {
         let Some((at, tail, from)) = self.turn_start(prompt) else {
             return OutputPosition::Elsewhere;
@@ -476,8 +489,12 @@ impl OutputSpelling {
     /// A tool's body compiles in a time that grows with the square of its parameters.
     pub const MAX_TOOL_PARAMETERS: usize = 1024;
 
+    /// The most parameters the tools of one turn may declare together
+    /// ([`Self::check_parameter_counts`]).
     pub const MAX_TOTAL_PARAMETERS: usize = 4096;
 
+    /// Refuses a tool that declares more than [`Self::MAX_TOOL_PARAMETERS`] parameters, naming it
+    /// and the limit, then tools that declare more than [`Self::MAX_TOTAL_PARAMETERS`] together.
     pub fn check_parameter_counts(tools: &[Tool]) -> Result<(), String> {
         let mut total: usize = 0;
         for tool in tools {
@@ -507,6 +524,8 @@ impl OutputSpelling {
         Ok(())
     }
 
+    /// Refuses tools whose calls the grammar cannot write so that the table reads them back, such
+    /// as a name the call's header cannot read whole or a parameters schema that is not an object.
     pub fn check_tools(&self, tools: &[Tool]) -> Result<(), String> {
         for tool in tools {
             let name = &tool.function.name;
@@ -558,6 +577,8 @@ impl OutputSpelling {
         Ok(())
     }
 
+    /// Refuses a tool whose name the table cannot read back, or a parameter a call cannot name, for
+    /// every tool the request declares.
     pub fn check_names(&self, tools: &[Tool]) -> Result<(), String> {
         for tool in tools {
             let name = &tool.function.name;
@@ -640,10 +661,14 @@ fn class_char(c: char) -> String {
 }
 
 impl OutputSpelling {
+    /// The output grammar `request` asks for, or `None` where none starts, as at
+    /// [`OutputPosition::Elsewhere`] or where a call is asked for and none is callable.
     pub fn grammar(&self, request: &Output<'_>) -> Option<Grammar> {
         self.build(&Tree::default(), request)
     }
 
+    /// The length of the text [`Grammar::payload_text`] writes for [`OutputSpelling::grammar`], or
+    /// `None` where that is `None`, worked out without building the grammar.
     pub fn payload_len(&self, request: &Output<'_>) -> Option<usize> {
         self.measure(&Length::new(), request)
     }
@@ -1103,7 +1128,7 @@ fn last_present<B: Build>(b: &B, parameters: &[&Lenient<B::Node>]) -> B::Node {
     b.or(vec![last_present(b, head), b.sequence(after_head)])
 }
 
-/// The model writes them sorted.
+/// The model writes them in the schema's order or sorted by key.
 fn orders<P>(parameters: &[P], key: impl Fn(&P) -> &str) -> Vec<Vec<&P>> {
     let declared: Vec<&P> = parameters.iter().collect();
     let mut sorted = declared.clone();

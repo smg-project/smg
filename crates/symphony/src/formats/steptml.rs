@@ -1,12 +1,13 @@
 //! Step 3: calls between `<｜tool_calls_begin｜>` and `<｜tool_calls_end｜>` with steptml tags; a
-//! call's opener is read with and without the newline before `function`, as the older `step3`
-//! parsers write it.
+//! call's opener is read with the template's newline before `function` and without it, as the
+//! tests of the older `step3` parsers write it.
 
 use crate::{
     format::{CallSyntax, Emits, Format},
     tagged::attributed,
 };
 
+/// The Step 3 table.
 pub fn steptml() -> Format {
     Format::new("steptml")
         .terminal("think_open", "<think>")

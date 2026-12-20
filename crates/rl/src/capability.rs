@@ -66,6 +66,7 @@ fn bool_label(labels: &HashMap<String, String>, key: &str) -> Option<bool> {
         .map(|v| v.trim().eq_ignore_ascii_case("true"))
 }
 
+/// The built-in RL capabilities of `runtime`, with any `rl.*` label overrides applied.
 pub fn capabilities_for(runtime: RuntimeType, labels: &HashMap<String, String>) -> RlCapabilities {
     let mut caps = static_for(runtime);
     let mut overridden = false;

@@ -5,6 +5,7 @@ use std::sync::{
 
 use dashmap::DashMap;
 
+/// A thread-safe map from string keys to byte values that counts its changes.
 #[derive(Debug, Clone)]
 pub struct KvStore {
     store: Arc<DashMap<String, Vec<u8>>>,
@@ -19,10 +20,12 @@ impl KvStore {
         }
     }
 
+    /// Current generation (mutation counter).
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
 
+    /// Inserts or replaces the value of `key`, returning the old value.
     pub fn insert(&self, key: String, value: Vec<u8>) -> Option<Vec<u8>> {
         self.generation.fetch_add(1, Ordering::Release);
         self.store.insert(key, value)
@@ -45,6 +48,7 @@ impl KvStore {
         self.store.len()
     }
 
+    /// Get all keys without cloning values.
     pub fn keys(&self) -> Vec<String> {
         self.store.iter().map(|entry| entry.key().clone()).collect()
     }

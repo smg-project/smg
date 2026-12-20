@@ -265,7 +265,6 @@ fn map_event_name(event_name: &str) -> &str {
     }
 }
 
-/// Returns false if the client left.
 async fn send_buffered_arguments(
     parsed_data: &mut Value,
     handler: &StreamingToolHandler,
