@@ -1530,7 +1530,32 @@ fn bundle_cache_releases_each_archive_after_its_engines_last_supplier() {
     let (hit, keep_more) = cache.take(&fail_key, true);
     assert!(!keep_more && matches!(hit, Some(None)));
     assert!(cache.entries.is_empty());
-    assert_eq!(cache.engines_tried, 3);
+    assert_eq!(cache.tried_engines.len(), 3);
+
+    for tls_order in [[true, false, true], [true, true, false]] {
+        let ranks: Vec<(Arc<dyn Worker>, bool)> = (0..3)
+            .map(|rank| {
+                let w: Arc<dyn Worker> = Arc::new(
+                    BasicWorkerBuilder::new("grpc://127.0.0.1:31104")
+                        .dp_config(rank, 3)
+                        .connection_mode(ConnectionMode::Grpc)
+                        .model(ModelCard::new("m"))
+                        .build(),
+                );
+                (w, false)
+            })
+            .collect();
+        let mut order_cache = BundleCache::for_workers(&ranks);
+        let key = engine_identity(ranks[0].0.as_ref());
+        for tls in tls_order {
+            let (hit, keep) = order_cache.take(&key, tls);
+            if hit.is_none() {
+                order_cache.record(key.clone(), tls, None, keep);
+            }
+        }
+        assert!(order_cache.entries.is_empty());
+        assert_eq!(order_cache.tried_engines.len(), 1, "order {tls_order:?}");
+    }
 }
 
 #[tokio::test]
@@ -1773,7 +1798,117 @@ async fn a_stale_tls_candidate_does_not_evict_a_cached_engine_bundle() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
-fn tekken_bundle_breaking_jinja_marking() -> Arc<StreamBundle> {
+#[tokio::test]
+async fn a_tls_policy_revocation_during_connect_does_not_suppress_later_suppliers() {
+    use std::collections::HashMap;
+
+    use smg_worker::{
+        connection::{
+            backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+            engine::{EngineConnection, EngineConnector, ZmqLink},
+        },
+        inference_pool::InferencePoolKey,
+    };
+
+    #[derive(Debug)]
+    struct RevokingConnector {
+        tls_registry: Arc<PoolBackendTlsRegistry>,
+        keep_pool: InferencePoolKey,
+    }
+
+    #[async_trait]
+    impl EngineConnector for RevokingConnector {
+        async fn connect_grpc(
+            &self,
+            base_url: &str,
+            runtime: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            let client = BackendConnector::shared()
+                .connect_grpc(base_url, runtime)
+                .await?;
+            self.tls_registry
+                .replace_snapshot(HashMap::new(), HashSet::from([self.keep_pool.clone()]));
+            Ok(client)
+        }
+
+        async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            BackendConnector::shared().connect_zmq(link).await
+        }
+
+        async fn dial_grpc(&self, base_url: &str, timeout: Duration) -> Result<(), String> {
+            BackendConnector::shared()
+                .dial_grpc(base_url, timeout)
+                .await
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let valid = template(&dir, "valid");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (addr, server) =
+        spawn_tokenizer_engine(Arc::clone(&calls), Some(bundle_rendering("built_in")), None).await;
+    let tls_registry = Arc::new(PoolBackendTlsRegistry::new());
+    let pool_revoked = InferencePoolKey::new("ml", "revoked").unwrap();
+    let pool_stale = InferencePoolKey::new("ml", "stale").unwrap();
+    let pool_ok = InferencePoolKey::new("ml", "ok").unwrap();
+    tls_registry.replace_snapshot(
+        HashMap::new(),
+        HashSet::from([pool_revoked.clone(), pool_ok.clone()]),
+    );
+
+    let revoked_mid_connect = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+        .dp_config(0, 3)
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new("m").with_chat_template("/no/such/c1.jinja"))
+        .engine_connector(Arc::new(RevokingConnector {
+            tls_registry: Arc::clone(&tls_registry),
+            keep_pool: pool_ok.clone(),
+        }))
+        .http_client_policy_guard(PoolTlsPolicyGuard::plaintext(
+            Arc::clone(&tls_registry),
+            pool_revoked,
+        ))
+        .health_config(no_health_check())
+        .status(WorkerStatus::Ready)
+        .build();
+    let stale_mid = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+        .dp_config(1, 3)
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new("m").with_chat_template("/no/such/c2.jinja"))
+        .http_client_policy_guard(PoolTlsPolicyGuard::plaintext(
+            Arc::clone(&tls_registry),
+            pool_stale,
+        ))
+        .health_config(no_health_check())
+        .status(WorkerStatus::Ready)
+        .build();
+    let current_last = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new("m").with_chat_template(&valid))
+        .http_client_policy_guard(PoolTlsPolicyGuard::plaintext(tls_registry, pool_ok))
+        .health_config(no_health_check())
+        .status(WorkerStatus::Pending)
+        .build();
+
+    let workers = WorkerRegistry::new();
+    workers.register(Arc::new(revoked_mid_connect)).unwrap();
+    workers.register(Arc::new(stale_mid)).unwrap();
+    workers.register(Arc::new(current_last)).unwrap();
+
+    let entry = registered(&app_context(workers), worker_job(Some(&valid))).await;
+    server.abort();
+
+    assert_eq!(rendered(&entry), "valid");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+fn tekken_json_breaking_jinja_marking() -> String {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
 
     let vocab: Vec<serde_json::Value> = (0u8..=255)
@@ -1798,7 +1933,7 @@ fn tekken_bundle_breaking_jinja_marking() -> Arc<StreamBundle> {
         .iter()
         .map(|(rank, s)| serde_json::json!({"rank": rank, "token_str": s, "is_control": true}))
         .collect();
-    let tekken = serde_json::json!({
+    serde_json::json!({
         "config": {
             "pattern": r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|\p{N}| ?[^\s\p{L}\p{N}]+|\s+",
             "num_vocab_tokens": vocab.len(),
@@ -1809,8 +1944,14 @@ fn tekken_bundle_breaking_jinja_marking() -> Arc<StreamBundle> {
         "vocab": vocab,
         "special_tokens": special_tokens,
     })
-    .to_string();
-    Arc::new(bundle_of([("tekken.json", tekken)]))
+    .to_string()
+}
+
+fn tekken_bundle_breaking_jinja_marking() -> Arc<StreamBundle> {
+    Arc::new(bundle_of([(
+        "tekken.json",
+        tekken_json_breaking_jinja_marking(),
+    )]))
 }
 
 #[tokio::test]
@@ -1834,10 +1975,40 @@ async fn under_remote_code_a_tekken_marking_failure_falls_over_to_a_compatible_s
     assert_eq!(hf_calls.load(Ordering::SeqCst), 1);
 }
 
+#[tokio::test]
+async fn under_remote_code_a_local_tekken_marking_failure_does_not_fall_back_to_workers() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tekken.json"),
+        tekken_json_breaking_jinja_marking(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("chat_template.jinja"),
+        "{% if true %}hello{% endif %}",
+    )
+    .unwrap();
+
+    let (peer, peer_calls) = supplier(Some(encoding_only_bundle()), None).await;
+    let workers = WorkerRegistry::new();
+    workers.register(peer).unwrap();
+    let mut config = RouterConfig::builder()
+        .round_robin_policy()
+        .build_unchecked();
+    config.trust_remote_code = true;
+    let app_context = app_context_for_tests(config, Arc::new(workers));
+
+    let error = failed(&app_context, request("m", dir.path())).await;
+
+    assert!(error.contains("marking control tokens"), "{error}");
+    assert_eq!(peer_calls.load(Ordering::SeqCst), 0);
+    assert!(app_context.tokenizer_registry.get_by_name("m").is_none());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn under_remote_code_a_transient_template_read_error_does_not_fall_over_to_a_peer() {
-    use std::{io::Write, process::Command};
+    use std::{fs::OpenOptions, io::Write, process::Command, sync::mpsc::channel};
 
     let dir = tempfile::tempdir().unwrap();
     let jobs_path = dir.path().join("jobs.jinja");
@@ -1882,18 +2053,23 @@ async fn under_remote_code_a_transient_template_read_error_does_not_fall_over_to
         .status()
         .unwrap()
         .success());
+    let (wrote, written) = channel();
     let writer_jobs = jobs_path.clone();
     let writer = std::thread::spawn(move || {
-        let mut pipe = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&writer_jobs)
-            .unwrap();
+        let mut pipe = OpenOptions::new().write(true).open(&writer_jobs).unwrap();
         pipe.write_all(b"{% broken").unwrap();
         std::fs::rename(&restored_path, &writer_jobs).unwrap();
+        drop(pipe);
+        let _ = wrote.send(());
     });
     release.notify_one();
 
     let error = load.await;
+    if written.recv_timeout(Duration::from_secs(10)).is_err() {
+        let _ = OpenOptions::new().read(true).write(true).open(&jobs_path);
+        let _ = writer.join();
+        panic!("the load never read the swapped template file: {error}");
+    }
     writer.join().unwrap();
     server.abort();
 

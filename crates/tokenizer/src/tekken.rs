@@ -1102,7 +1102,7 @@ mod tests {
 
     #[test]
     fn a_control_marking_compile_failure_is_not_a_chat_template_load_error() {
-        use crate::chat_template::ChatTemplateLoadError;
+        use crate::chat_template::{ChatTemplateLoadError, ChatTemplateMarkingError};
 
         let vocabulary = testing::tekken_json(
             &testing::MERGES,
@@ -1131,6 +1131,10 @@ mod tests {
         assert!(
             !marking_err.is::<ChatTemplateLoadError>(),
             "marking failure should not classify as ChatTemplateLoadError: {marking_err}"
+        );
+        assert!(
+            marking_err.is::<ChatTemplateMarkingError>(),
+            "marking failure must classify as ChatTemplateMarkingError: {marking_err}"
         );
 
         let invalid_tpl = dir.path().join("invalid.jinja");

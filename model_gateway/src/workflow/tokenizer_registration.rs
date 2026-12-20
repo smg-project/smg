@@ -7,7 +7,10 @@ use async_trait::async_trait;
 use dashmap::DashMap;
 use llm_tokenizer::{
     cache::{CacheConfig, CachedTokenizer},
-    chat_template::{load_chat_template_from_file, ChatTemplateLoadError, ChatTemplateProcessor},
+    chat_template::{
+        load_chat_template_from_file, ChatTemplateLoadError, ChatTemplateMarkingError,
+        ChatTemplateProcessor,
+    },
     factory,
     registry::{LoadOutcome, TokenizerRegistry},
     traits::Tokenizer,
@@ -15,6 +18,7 @@ use llm_tokenizer::{
 use serde::{Deserialize, Serialize};
 use smg_grpc_client::{tokenizer_bundle, tokenizer_bundle::StreamBundle};
 use smg_worker::{
+    connection::http_client::STALE_POOL_TLS_POLICY,
     identity::basic::{is_tls_policy_current, ConnectionMode, RuntimeType, Worker},
     worker::{EngineDial, WorkerStatus},
 };
@@ -344,7 +348,11 @@ async fn load_tokenizer(
     });
     let base_tokenizer = match load_from_source(source, chat_template, trust_remote_code).await {
         Ok(tok) => tok,
-        Err(error) if trust_remote_code.is_some() && error.is::<ChatTemplateLoadError>() => {
+        Err(error)
+            if trust_remote_code.is_some()
+                && (error.is::<ChatTemplateLoadError>()
+                    || error.is::<ChatTemplateMarkingError>()) =>
+        {
             return Err(error.to_string())
         }
         Err(local_err) => {
@@ -649,7 +657,7 @@ type FetchedBundle = (
 struct BundleCache {
     remaining: std::collections::HashMap<TokenizerWorkerKey, usize>,
     entries: std::collections::HashMap<TokenizerWorkerKey, Option<Arc<StreamBundle>>>,
-    engines_tried: usize,
+    tried_engines: HashSet<TokenizerWorkerKey>,
 }
 
 impl BundleCache {
@@ -664,7 +672,7 @@ impl BundleCache {
         Self {
             remaining,
             entries: Default::default(),
-            engines_tried: 0,
+            tried_engines: HashSet::new(),
         }
     }
 
@@ -687,14 +695,12 @@ impl BundleCache {
     fn record(
         &mut self,
         key: TokenizerWorkerKey,
-        tls: bool,
+        cacheable: bool,
         bundle: Option<Arc<StreamBundle>>,
         keep: bool,
     ) {
-        if tls || !self.entries.contains_key(&key) {
-            self.engines_tried += 1;
-        }
-        if keep && tls {
+        self.tried_engines.insert(key.clone());
+        if keep && cacheable {
             self.entries.insert(key, bundle);
         }
     }
@@ -719,7 +725,13 @@ impl BundleCache {
                 let fetched = with_deadline(deadline, fetch_bundle(worker))
                     .await?
                     .map(Arc::new);
-                self.record(key.clone(), tls, fetched.as_ref().ok().cloned(), keep);
+                let cacheable = tls
+                    && is_tls_policy_current(worker)
+                    && fetched
+                        .as_ref()
+                        .err()
+                        .is_none_or(|e| !e.contains(STALE_POOL_TLS_POLICY));
+                self.record(key.clone(), cacheable, fetched.as_ref().ok().cloned(), keep);
                 Some((key, fetched.map_err(Some)))
             }
         }
@@ -904,7 +916,7 @@ async fn fetch_tokenizer_from_worker(
         return Ok(tok);
     }
 
-    let worker_count = bundles.engines_tried;
+    let worker_count = bundles.tried_engines.len();
     let first_failure = first_failure.unwrap_or_default();
     Err(format!(
         "Failed to fetch tokenizer for model '{model_id}' from {worker_count} ready or pending gRPC worker(s), first failure: {first_failure}"
