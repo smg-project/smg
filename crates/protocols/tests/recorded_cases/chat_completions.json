@@ -110,6 +110,16 @@
         "request_allowed_tools_invalid_mode_refused",
         "request_allowed_tools_undeclared_tool_refused"
       ]
+    },
+    {
+      "id": "json_schema_name_empty_refused",
+      "field": "response_format.json_schema.name",
+      "today": "validate_json_schema_shape refuses response_format.json_schema.name: \"\" with 400 json_schema_name_empty (error.param: response_format) across all profiles.",
+      "documented": "The Create chat completion page and published OpenAPI schema declare response_format.json_schema.name as a required string with no minLength or pattern, stating it must be a-z, A-Z, 0-9, or contain underscores and dashes, with a maximum length of 64.",
+      "kind": "undecided",
+      "source": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "reason": "Refused today by validate_json_schema_shape without a recorded rationale while the OpenAPI schema sets no minLength on response_format.json_schema.name; kept as-is until whether to keep this refusal is decided.",
+      "case_ids": ["request_cross_field_response_format_empty_schema_name_refused"]
     }
   ],
   "request_cases": [
@@ -474,6 +484,7 @@
       "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
       "read_on": "2026-12-19",
       "field": "response_format",
+      "departure": "json_schema_name_empty_refused",
       "body": {
         "model": "m",
         "messages": [{"role": "user", "content": "hi"}],
