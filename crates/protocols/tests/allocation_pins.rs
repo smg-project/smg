@@ -772,6 +772,22 @@ fn reading_a_128_part_responses_message_preallocates_lazily_without_doubling() {
         refusal_bytes,
         2155,
     );
+
+    let zeros = ",0".repeat(100_000);
+    let first_bad = Bytes::from(format!(
+        r#"{{"model":"m","input":[{{"type":"message","role":"user","content":[0{zeros}]}}]}}"#
+    ));
+    let second_bad = Bytes::from(format!(
+        r#"{{"model":"m","input":[{{"type":"message","role":"user","content":[{{"type":"input_text","text":"ok"}}{zeros}]}}]}}"#
+    ));
+    let (_, first_bad_bytes) = run("responses-parts-first-refusal-100k", first_bad, false);
+    let (_, second_bad_bytes) = run("responses-parts-second-refusal-100k", second_bad, false);
+    let extra = second_bad_bytes.saturating_sub(first_bad_bytes);
+    assert!(
+        extra <= 1024 * 1024 + 4096,
+        "second-element refusal must cap slice preallocation at 1 MiB, added {extra} B \
+         (first={first_bad_bytes} B, second={second_bad_bytes} B)"
+    );
 }
 
 /// The call id of the `index`th call of [`history`].

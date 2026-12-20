@@ -90,7 +90,7 @@ where
     };
     let mut before = Vec::new();
     let first = Item(&mut before, PhantomData).deserialize(first)?;
-    let mut read = Vec::with_capacity(items.len());
+    let mut read = Vec::with_capacity(cautious_capacity::<T>(Some(items.len())));
     read.push(first);
     for item in rest {
         read.push(Item(&mut before, PhantomData).deserialize(item)?);
@@ -669,6 +669,8 @@ impl UnwrapField<Option<crate::common::ChatLogProbs>> for Option<DirectLogProbs>
     }
 }
 
+/// `ChatLogProbs::Detailed`'s fields and serde attributes, read from a held
+/// map; an attribute change on either side must be made on both.
 #[derive(Deserialize)]
 struct DetailedLogProbs {
     #[serde(default)]
@@ -1132,8 +1134,7 @@ impl<'de, T: Deserialize<'de>> Visitor<'de> for Fitted<T> {
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         // A replayed list names its length, the text of a body names none. The
         // hint is a claim of the source: room for a mebibyte of items at most.
-        let bound = 1024 * 1024 / size_of::<T>().max(1);
-        let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(bound));
+        let mut items = Vec::with_capacity(cautious_capacity::<T>(seq.size_hint()));
         while let Some(item) = seq.next_element()? {
             if items.is_empty() {
                 items.reserve_exact(1);
@@ -1558,7 +1559,10 @@ mod tests {
         }
         for item in [
             r#"{"type":"message","role":"user","content":[{"type":0,"text":"ok"}]}"#,
-            r#"{"type":"message","role":"user","content":[[0,"ok"]]}"#,
+            r#"{"type":"message","role":"user","content":[[0,"ok",[],null]]}"#,
+            r#"{"type":"message","role":"user","content":[["input_text"]]}"#,
+            r#"{"type":"reasoning","summary":[["summary_text"]]}"#,
+            r#"{"type":"reasoning","content":[["reasoning_text"]]}"#,
             r#"{"type":"message","role":"user","content":[{"type":"output_text","text":"hi","annotations":[{"type":9,"file_id":"f1","index":0}]}]}"#,
             r#"{"type":"reasoning","summary":[{}]}"#,
             r#"{"type":"reasoning","summary":[{"type":"other","text":"s"}]}"#,
