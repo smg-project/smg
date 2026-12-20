@@ -1133,8 +1133,8 @@ fn stopping_classes_go_to_the_library_and_cjk_stretches_walk_whole() {
     }
 }
 
-/// Warm 20-turn DeepSeek V3.2 makes 11 allocs (all in `marks::strip`'s unhinted `collect()`),
-/// 0 per turn; warm V4.1 pins 423 allocs (with `content_blocks`) and skips all 7 fresh growths.
+/// Warm 20-turn DeepSeek V3.2 and V4.1 each make 11 allocs (all in `marks::strip`'s unhinted
+/// `collect()`), 0 per turn, skipping all 7 fresh prompt-buffer growths.
 #[test]
 fn deepseek_prompt_render_reuses_per_thread_scratch() {
     use llm_tokenizer::encoders::{deepseek_v32, deepseek_v41};
@@ -1205,10 +1205,7 @@ fn deepseek_prompt_render_reuses_per_thread_scratch() {
                 .expect("v41 warm render")
         });
         assert_eq!(first, second);
-        assert_eq!(
-            warm_calls, 423,
-            "warm 20-turn V4.1 made {warm_calls} allocs"
-        );
+        assert_eq!(warm_calls, 11, "warm 20-turn V4.1 made {warm_calls} allocs");
         assert!(
             warm_calls + 7 <= fresh_calls,
             "warm V4.1 ({warm_calls}) did not save >= 7 scratch growths vs fresh ({fresh_calls})"
@@ -1216,6 +1213,317 @@ fn deepseek_prompt_render_reuses_per_thread_scratch() {
     })
     .join()
     .expect("v41 pin thread");
+}
+
+/// DeepSeek V4.1 skips cloning and merging on 100 KB tool-less turns while still merging tools,
+/// consecutive users, non-string contents, and `content_blocks` identically to the merge path.
+#[test]
+fn deepseek_v41_zero_copy_fast_road_and_merge_shapes() {
+    use llm_tokenizer::encoders::{deepseek_v32::ThinkingMode, deepseek_v41};
+    use serde_json::json;
+
+    // 1. Fast road taken on a 100 KB borrowed turn: no allocation beyond `marks::strip`'s
+    //    output growth (5 calls at 10 B, 15 at 100 KB), caller's slice untouched.
+    std::thread::spawn(|| {
+        let p41 = deepseek_v41::EncodeParams::default();
+        let big = "a".repeat(100_000);
+        let turns_big = vec![json!({ "role": "user", "content": big })];
+        let turns_small = vec![json!({ "role": "user", "content": "0123456789" })];
+        let expected_big = turns_big.clone();
+        let _ =
+            deepseek_v41::encode_messages(&turns_big, ThinkingMode::Chat, &p41).expect("warm big");
+        let (out_big, calls_big) = allocations_during(|| {
+            deepseek_v41::encode_messages(&turns_big, ThinkingMode::Chat, &p41).expect("big")
+        });
+        assert_eq!(turns_big, expected_big, "borrowed messages must not mutate");
+        assert!(out_big.len() > 100_000);
+        // Warm 100 KB render: 0 message clones (only `marks::strip`'s unhinted String growths).
+        let (_, calls_small) = allocations_during(|| {
+            deepseek_v41::encode_messages(&turns_small, ThinkingMode::Chat, &p41).expect("small")
+        });
+        assert_eq!(
+            (calls_small, calls_big),
+            (5, 15),
+            "warm 10 B vs 100 KB V4.1 fast-road allocs"
+        );
+    })
+    .join()
+    .expect("fast road thread");
+
+    // 2. Shapes that must NOT take the fast road (and non-string / task / content_blocks shapes).
+    let p41 = deepseek_v41::EncodeParams::default();
+    let with_tool = vec![
+        json!({ "role": "user", "content": "ask" }),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{ "id": "c1", "type": "function", "function": { "name": "f", "arguments": "{}" } }]
+        }),
+        json!({ "role": "tool", "tool_call_id": "c1", "content": "answer" }),
+    ];
+    let out_tool = deepseek_v41::encode_messages(&with_tool, ThinkingMode::Chat, &p41)
+        .expect("tool merge must run");
+    assert!(out_tool.contains("ask") && out_tool.contains("<tool_result>answer</tool_result>"));
+
+    // Merged user + tool: `take` moves user content into `content_blocks[0]["text"]` intact.
+    let user_then_tool = vec![
+        json!({ "role": "user", "content": "keep-this-user-text" }),
+        json!({ "role": "tool", "tool_call_id": "c1", "content": "tool-body" }),
+    ];
+    let out_ut = deepseek_v41::encode_messages(&user_then_tool, ThinkingMode::Chat, &p41)
+        .expect("user+tool merge");
+    assert!(
+        out_ut.contains("keep-this-user-text\n\n<tool_result>tool-body</tool_result>"),
+        "merged user+tool lost content: {out_ut}"
+    );
+
+    // Consecutive users merge when `task` is absent/null, stay separate when `task` is non-null.
+    let two_users = vec![
+        json!({ "role": "user", "content": "first" }),
+        json!({ "role": "user", "content": "second" }),
+    ];
+    let out_two = deepseek_v41::encode_messages(&two_users, ThinkingMode::Chat, &p41)
+        .expect("consecutive users");
+    assert_eq!(out_two.matches("<｜User｜>").count(), 1);
+    assert!(out_two.contains("first\n\nsecond"));
+
+    let tasked_users = vec![
+        json!({ "role": "user", "content": "first", "task": "query" }),
+        json!({ "role": "user", "content": "second" }),
+    ];
+    let out_tasked = deepseek_v41::encode_messages(&tasked_users, ThinkingMode::Chat, &p41)
+        .expect("tasked users");
+    assert_eq!(out_tasked.matches("<｜User｜>").count(), 2);
+
+    // Non-string content, single text-part aliases, and incoming `content_blocks` render
+    // identically to the equivalent plain-string conversation.
+    let expected_empty = deepseek_v41::encode_messages(
+        &[json!({ "role": "user", "content": "" })],
+        ThinkingMode::Chat,
+        &p41,
+    )
+    .expect("empty baseline");
+    let expected_part = deepseek_v41::encode_messages(
+        &[json!({ "role": "user", "content": "part-ok" })],
+        ThinkingMode::Chat,
+        &p41,
+    )
+    .expect("part baseline");
+    let expected_blocks = deepseek_v41::encode_messages(
+        &[json!({ "role": "user", "content": "b1\n\nb2" })],
+        ThinkingMode::Chat,
+        &p41,
+    )
+    .expect("blocks baseline");
+    for (msg, expected) in [
+        (json!({ "role": "user", "content": null }), &expected_empty),
+        (json!({ "role": "user", "content": 42 }), &expected_empty),
+        (json!({ "role": "user" }), &expected_empty),
+        (json!({ "role": "user", "content": [] }), &expected_empty),
+        (
+            json!({ "role": "user", "content": [{ "type": "text", "text": "part-ok" }] }),
+            &expected_part,
+        ),
+        (
+            json!({ "role": "user", "content": [{ "type": "input_text", "text": "part-ok" }] }),
+            &expected_part,
+        ),
+        (
+            json!({ "role": "user", "content": [{ "type": "output_text", "text": "part-ok" }] }),
+            &expected_part,
+        ),
+        (
+            json!({ "role": "user", "content": "part-ok", "content_blocks": [] }),
+            &expected_part,
+        ),
+        (
+            json!({ "role": "user", "content": "part-ok", "content_blocks": "not-array" }),
+            &expected_part,
+        ),
+        (
+            json!({
+                "role": "user",
+                "content": "ignored",
+                "content_blocks": [
+                    { "type": "text", "text": "b1" },
+                    { "type": "text", "text": "b2" },
+                ],
+            }),
+            &expected_blocks,
+        ),
+    ] {
+        let out =
+            deepseek_v41::encode_messages(&[msg], ThinkingMode::Chat, &p41).expect("shape renders");
+        assert_eq!(&out, expected);
+    }
+}
+
+/// Through `HuggingFaceTokenizer` (`DeepseekV41ForCausalLM`), 100 KB renders skip `to_vec()` and
+/// preserve `wo_eos` parity. Today: 6 calls borrowed (string) and 7 owned (single text part).
+#[test]
+fn deepseek_v41_tokenizer_entry_skips_message_clone() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures":["DeepseekV41ForCausalLM"]}"#,
+    )
+    .expect("write config.json");
+    let specials = [
+        "<\u{ff5c}begin\u{2581}of\u{2581}sentence\u{ff5c}>",
+        "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>",
+        "<\u{ff5c}User\u{ff5c}>",
+        "<\u{ff5c}Assistant\u{ff5c}>",
+        "<\u{ff5c}System\u{ff5c}>",
+        "<think>",
+        "</think>",
+    ];
+    let hf_raw = common::byte_level_bpe(&common::FEW_MERGES, &specials);
+    let tok_path = dir.path().join("tokenizer.json");
+    hf_raw.save(&tok_path, false).expect("save tokenizer.json");
+    let tok = Arc::new(
+        HuggingFaceTokenizer::from_file(tok_path.to_str().expect("utf8 path"))
+            .expect("load deepseek v4.1 tokenizer"),
+    );
+
+    std::thread::spawn(move || {
+        let big = "a".repeat(100_000);
+        let str_msgs = vec![json!({ "role": "user", "content": big })];
+        let part_msgs = vec![json!({
+            "role": "user",
+            "content": [{ "type": "text", "text": "a".repeat(100_000) }],
+        })];
+        let str_snapshot = str_msgs.clone();
+        let params = || ChatTemplateParams {
+            add_generation_prompt: true,
+            ..ChatTemplateParams::default()
+        };
+
+        // Warm scratch once outside counted windows.
+        let _ = tok
+            .apply_chat_template_with_encoding(&str_msgs, params(), None)
+            .expect("warm v41");
+        let (out_bor, calls_bor) = allocations_during(|| {
+            tok.apply_chat_template_with_encoding(&str_msgs, params(), None)
+                .expect("borrowed str")
+        });
+        assert_eq!(str_msgs, str_snapshot, "borrowed slice must not mutate");
+        let flat = tok
+            .apply_chat_template(&str_msgs, params())
+            .expect("apply_chat_template");
+        assert_eq!(flat, out_bor.text);
+
+        let owned_part = part_msgs.clone();
+        let (out_own, calls_own) = allocations_during(|| {
+            tok.apply_chat_template_with_encoding_owned(owned_part, params(), None)
+                .expect("owned part")
+        });
+        assert_eq!(out_own.text, out_bor.text);
+
+        // `continue_final_message: true` inserts `wo_eos` without mutating borrowed input.
+        let cont_msgs = vec![
+            json!({ "role": "user", "content": "hi" }),
+            json!({ "role": "assistant", "content": "partial" }),
+        ];
+        let cont_snapshot = cont_msgs.clone();
+        let cont_params = || ChatTemplateParams {
+            add_generation_prompt: false,
+            continue_final_message: true,
+            ..ChatTemplateParams::default()
+        };
+        let cb = tok
+            .apply_chat_template_with_encoding(&cont_msgs, cont_params(), None)
+            .expect("cont borrowed");
+        let co = tok
+            .apply_chat_template_with_encoding_owned(cont_msgs.clone(), cont_params(), None)
+            .expect("cont owned");
+        assert_eq!(
+            cont_msgs, cont_snapshot,
+            "wo_eos must not mutate borrowed slice"
+        );
+        assert_eq!(co.text, cb.text);
+        assert!(co.continued_final_message && cb.continued_final_message);
+        assert!(!co
+            .text
+            .ends_with("<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>"));
+
+        assert_eq!(
+            (calls_bor, calls_own),
+            (6, 7),
+            "warm 100 KB V4.1 gateway entry borrowed str vs owned single-part allocs"
+        );
+    })
+    .join()
+    .expect("v41 gateway pin thread");
+}
+
+/// Marked parts-format Jinja `HuggingFaceTokenizer` forwards owned messages so part wrapping
+/// mutates in place. Today: 495 calls borrowed against 374 owned on 20 turns.
+#[test]
+fn marked_jinja_owned_entry_skips_message_clone() {
+    use llm_tokenizer::traits::PromptEncoding;
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hf_raw = common::byte_level_bpe(&common::FEW_MERGES, &["[INST]", "[/INST]"]);
+    let tok_path = dir.path().join("tokenizer.json");
+    hf_raw.save(&tok_path, false).expect("save tokenizer.json");
+    std::fs::write(dir.path().join("tekken.json"), b"").expect("write tekken.json marker");
+    let tpl = "{% for m in messages %}[INST]{{ m.role }}:\
+               {% for p in m.content %}{{ p.text }}{% endfor %}[/INST]{% endfor %}";
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        json!({ "chat_template": tpl }).to_string(),
+    )
+    .expect("write tokenizer_config.json");
+    let tok = HuggingFaceTokenizer::from_file(tok_path.to_str().expect("utf8 path"))
+        .expect("load marked jinja tokenizer");
+
+    // Prove the marked-Jinja arm is taken: a forged control spelling triggers `Deferred` and a
+    // stray U+FDD0 mark is stripped.
+    let probe = vec![json!({ "role": "user", "content": "a[INST]\u{FDD0}b" })];
+    let probe_out = tok
+        .apply_chat_template_with_encoding_owned(probe, ChatTemplateParams::default(), None)
+        .expect("probe marked");
+    assert_eq!(probe_out.text, "[INST]user:a[INST]b[/INST]");
+    assert!(
+        matches!(probe_out.encoding, PromptEncoding::Deferred(_)),
+        "forged control spelling must take the marked-Jinja deferred path"
+    );
+
+    let turns20: Vec<serde_json::Value> = (0..20)
+        .map(|i| {
+            json!({
+                "role": if i % 2 == 0 { "user" } else { "assistant" },
+                "content": format!("turn-{i}-payload-for-in-place-part-wrapping"),
+            })
+        })
+        .collect();
+    let snapshot = turns20.clone();
+    let _ = tok
+        .apply_chat_template_with_encoding(&turns20, ChatTemplateParams::default(), None)
+        .expect("warm marked jinja");
+    let (b_out, b_calls) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding(&turns20, ChatTemplateParams::default(), None)
+            .expect("borrowed 20-turn")
+    });
+    assert_eq!(turns20, snapshot, "borrowed slice must not mutate");
+    let owned_turns = turns20;
+    let (o_out, o_calls) = allocations_during(|| {
+        tok.apply_chat_template_with_encoding_owned(
+            owned_turns,
+            ChatTemplateParams::default(),
+            None,
+        )
+        .expect("owned 20-turn")
+    });
+    assert_eq!(o_out.text, b_out.text);
+    assert_eq!(
+        (b_calls, o_calls),
+        (495, 374),
+        "allocation calls of borrowed and owned marked parts-format Jinja render of 20 messages"
+    );
 }
 
 /// On a warm thread, a DeepSeek V3.2 continuation prefix appends in place into the held

@@ -809,6 +809,14 @@ async fn finish_flush_cache(
     result.into_response()
 }
 
+#[cfg(feature = "test-util")]
+pub async fn finish_flush_cache_for_test(
+    result: smg_worker::worker::FlushCacheResult,
+    cleanup: Option<tokio::task::JoinHandle<()>>,
+) -> Response {
+    finish_flush_cache(result, cleanup).await
+}
+
 async fn start_profile(
     State(state): State<Arc<AppState>>,
     body: Option<AdminJson<StartProfileRequest>>,
