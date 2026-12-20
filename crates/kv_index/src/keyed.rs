@@ -3,19 +3,27 @@
 
 use std::hash::{BuildHasher, Hasher, RandomState};
 
-/// One word from the standard library's `RandomState`, drawn anew for each call.
 pub(crate) fn drawn_word() -> u64 {
     RandomState::new().hash_one(0u64)
 }
 
-/// The 64-bit finalizer of MurmurHash3: a bijection that spreads every bit of `x` over every
-/// bit of the result.
 #[inline]
 pub(crate) fn finalize(mut x: u64) -> u64 {
     x ^= x >> 33;
     x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
     x ^= x >> 33;
     x = x.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+    x ^ (x >> 33)
+}
+
+/// The inverse of [`finalize`]: its steps in reverse order, each multiplier replaced by its
+/// inverse modulo 2^64. The step `x ^= x >> 33` undoes itself, as 33 is over half the word.
+#[inline]
+pub(crate) fn unfinalize(mut x: u64) -> u64 {
+    x ^= x >> 33;
+    x = x.wrapping_mul(0x9CB4_B2F8_1293_37DB);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0x4F74_430C_22A5_4005);
     x ^ (x >> 33)
 }
 
@@ -65,8 +73,6 @@ impl Hasher for KeyedHasher {
     }
 }
 
-/// What the cases of the keyed maps share: words drawn from a fixed seed, and the inverse that
-/// builds keys of one home under an unkeyed multiplier.
 #[cfg(test)]
 #[path = "../tests/unit/keyed/cases.rs"]
 pub(crate) mod cases;

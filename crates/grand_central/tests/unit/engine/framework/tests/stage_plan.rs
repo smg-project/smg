@@ -1,6 +1,3 @@
-//! Build-time stage plans: zero `Filter::soft()` calls on decisions, stable hard/soft
-//! partitioning across every decision path, and bit-identical scorer weight shares.
-
 use std::sync::{
     atomic::{AtomicUsize, Ordering::Relaxed},
     Arc, Mutex,
@@ -18,7 +15,6 @@ use crate::{
     store::EncodeHandoff,
 };
 
-/// Wraps a filter and counts every call to [`Filter::soft`] plus optional invocation log.
 #[derive(Debug)]
 struct CountedFilter {
     inner: Box<dyn Filter>,
@@ -70,7 +66,6 @@ impl Filter for CountedFilter {
     }
 }
 
-/// Custom row-wise filter with explicit name, softness and position predicate.
 #[derive(Debug)]
 struct CustomFilter {
     name: &'static str,
@@ -126,9 +121,6 @@ fn interleaved_filters(soft_calls: &Arc<AtomicUsize>) -> Vec<Box<dyn Filter>> {
     ]
 }
 
-/// Once `Engine::new` completes, no decision path may call `Filter::soft()`:
-/// single filter/veto, pair open-decode & default & shadow, decode-again, EPD encode
-/// & saturation, and `RowTest::keeps_hard`.
 #[test]
 fn decisions_call_filter_soft_zero_times_after_build() {
     let soft_calls = Arc::new(AtomicUsize::new(0));
@@ -245,14 +237,12 @@ fn decisions_call_filter_soft_zero_times_after_build() {
         1,
         Needs::default(),
     );
-    // Reset counter after build: every decision below must incur 0 `soft()` calls.
     soft_calls.store(0, Relaxed);
 
     let mut scratch = Scratch::new();
     let pool_facts = PoolFacts::default();
     let cx = Constraints::default();
 
-    // 1. Single plan: normal pick, soft fallback, all-vetoed steer, all-vetoed shed.
     let single_facts = RequestFacts {
         model: "s",
         ..RequestFacts::default()
@@ -274,14 +264,12 @@ fn decisions_call_filter_soft_zero_times_after_build() {
         Some((ShedReason::Saturated, "not-overloaded"))
     );
 
-    // 2. RowTest::keeps_hard on an unfolded profile with interleaved hard/soft filters.
     let test = engine
         .row_test_at(0, &single_facts, &cx)
         .expect("unfolded single profile must build RowTest");
     assert!(test.keeps_hard(&normal_pool[0]));
     assert!(!test.keeps_hard(&over_pool[0]));
 
-    // 3. Pair plan: normal pair, overloaded decode lift, pair default, pair shadow, decode-again.
     let pair_facts = RequestFacts {
         model: "p",
         ..RequestFacts::default()
@@ -332,8 +320,6 @@ fn decisions_call_filter_soft_zero_times_after_build() {
         .expect("normal decode shadow must decide");
     assert!(decode_shadow.pick().is_some());
 
-    // Steering pair with overloaded prefills, a subsequent hard drop filter, and free decodes
-    // reaches `Half::waits_among`, `Half::emptied_limit_aside`, and `Half::refused_room`.
     let mut over_prefills_free_decodes = paired(2);
     for row in &mut over_prefills_free_decodes {
         row.has_capacity = true;
@@ -356,7 +342,6 @@ fn decisions_call_filter_soft_zero_times_after_build() {
         Some((ShedReason::NoEndpoints, "prefill-drop"))
     );
 
-    // Force decode overload lift and pair default + shadow_prefill (`reads_rows_alone`).
     for row in &mut prefills {
         row.health.overloaded = true;
     }
@@ -405,7 +390,6 @@ fn decisions_call_filter_soft_zero_times_after_build() {
         .expect("defaulted decode shadow must decide");
     assert!(def_decode_shadow.pick().is_some());
 
-    // Pair shed path (`Count::WhollyOver`).
     engine.shed_when_all_vetoed(1);
     let pair_shed =
         engine.decide_pair(&pair_facts, &pool_facts, over_pools, &cx, &cx, &mut scratch);
@@ -414,7 +398,6 @@ fn decisions_call_filter_soft_zero_times_after_build() {
         Some((ShedReason::Saturated, "not-overloaded"))
     );
 
-    // Decode-again with first partners (`pair/mod.rs` hard-filter open check).
     let (f_ends, f_classes) = table_of(&[&[1]]);
     let first_pools = PairPools {
         prefills: &prefills,
@@ -437,7 +420,6 @@ fn decisions_call_filter_soft_zero_times_after_build() {
         Some((ShedReason::Saturated, "not-overloaded"))
     );
 
-    // 4. EPD encode: open-encoder scan + `encode::saturation` shed path.
     let enc_facts = RequestFacts {
         model: "e",
         media: MediaCounts {
@@ -492,7 +474,6 @@ fn decisions_call_filter_soft_zero_times_after_build() {
         &mut placed,
     );
     assert!(enc_pick.pick().is_some());
-    // Overloaded encoder triggers `encode::saturation`.
     encoders[0].health.overloaded = true;
     engine.shed_when_all_vetoed(2);
     let enc_shed = engine.decide_encode_pair(
@@ -527,7 +508,6 @@ fn decisions_call_filter_soft_zero_times_after_build() {
 type CapturedScores = Arc<Mutex<Option<(Vec<u32>, Vec<u32>, u32)>>>;
 type ScorerCase = (&'static str, Vec<(f32, Vec<Option<f32>>, f32)>);
 
-/// Captures exact `scores` and `band` bits handed to the picker.
 #[derive(Debug)]
 struct CapturePicker(CapturedScores);
 
@@ -560,7 +540,6 @@ impl Picker for CapturePicker {
     }
 }
 
-/// Scorer writing explicit per-position values (optionally skipping rows) and an explicit band.
 #[derive(Debug)]
 struct FixedScorer {
     name: &'static str,
@@ -621,7 +600,6 @@ impl Scorer for FixedScorer {
     }
 }
 
-/// Reference implementation of the exact pre-change `combine` `f32` arithmetic.
 fn reference_combine(stages: &[(f32, &[Option<f32>], f32)], rows: usize) -> (Vec<u32>, u32) {
     let mut scores = vec![0.0f32; rows];
     if stages.is_empty() {
@@ -659,8 +637,6 @@ fn reference_combine(stages: &[(f32, &[Option<f32>], f32)], rows: usize) -> (Vec
     (scores.iter().map(|s| s.to_bits()).collect(), band.to_bits())
 }
 
-/// Precomputed shares produce bit-identical scores and bands across 0, 1 (unit and non-unit),
-/// 2, 4, and 16 scorers, plus `combine_ranked` and `combine_few` paths.
 #[test]
 fn precomputed_shares_are_bit_identical_across_combine_and_ranked_paths() {
     let cases: Vec<ScorerCase> = vec![
@@ -787,8 +763,6 @@ fn precomputed_shares_are_bit_identical_across_combine_and_ranked_paths() {
         assert_eq!(got_band, want_band, "{label}: band differs in bits");
     }
 
-    // Ranked path (`combine_ranked` + `combine_few` front AND whole-pool fallback):
-    // 20 rows (>= DRAW_FROM), 4 rows at ceiling of rank 0 (4 * 2 <= 20), so `combine_few` runs.
     let ranked_pool: Vec<Candidate> = (0..20).map(|p| candidate(p, p)).collect();
     let rank_vals: Vec<Option<f32>> = (0..20)
         .map(|p| Some(if p < 4 { 1.0 } else { 0.0 }))
@@ -798,7 +772,6 @@ fn precomputed_shares_are_bit_identical_across_combine_and_ranked_paths() {
         .collect();
     let alike_vals: Vec<Option<f32>> = vec![Some(1.0); 20];
 
-    // Weight [0.333, 41.0, tail_weight] exercises non-power-of-two shares in `combine_ranked` & `combine_few`.
     let make_ranked_engine = |tail_weight: f32, band: f32, captured: CapturedScores| {
         Engine::new(
             vec![Profile {
@@ -855,7 +828,6 @@ fn precomputed_shares_are_bit_identical_across_combine_and_ranked_paths() {
     ];
     let (want_all_scores, want_band) = reference_combine(&ref_stages, ranked_pool.len());
 
-    // Case A: narrow band -> `combine_few` decides the 4 front rows alone.
     let cap_few = Arc::new(Mutex::new(None));
     let eng_few = make_ranked_engine(7.0, 0.01, Arc::clone(&cap_few));
     assert!(eng_few.orders[0].gains(), "profile must enter ranked path");
@@ -882,7 +854,6 @@ fn precomputed_shares_are_bit_identical_across_combine_and_ranked_paths() {
         "combine_few band must match reference bits"
     );
 
-    // Case B: wide band > rank room -> `combine_few` returns None and `combine_ranked` falls back to whole pool.
     let cap_whole = Arc::new(Mutex::new(None));
     let eng_whole = make_ranked_engine(35.0, 1.0, Arc::clone(&cap_whole));
     assert!(
@@ -914,9 +885,6 @@ fn precomputed_shares_are_bit_identical_across_combine_and_ranked_paths() {
     );
 }
 
-/// Stable hard/soft partition preserves spec order on `Engine::profiles()`, runs a leading hard
-/// prefix followed by soft runs in spec order through the boxed index layout, and names the
-/// rejecting hard filter on a single-plan shed even when soft filters precede it.
 #[test]
 fn interleaved_hard_and_soft_partition_preserves_order_and_sheds() {
     let soft_calls = Arc::new(AtomicUsize::new(0));
@@ -963,7 +931,6 @@ fn interleaved_hard_and_soft_partition_preserves_order_and_sheds() {
     );
     soft_calls.store(0, Relaxed);
 
-    // `Engine::profiles()` stays in exact spec order.
     let actual_spec: Vec<&str> = engine.profiles()[0]
         .filters
         .iter()
@@ -993,7 +960,6 @@ fn interleaved_hard_and_soft_partition_preserves_order_and_sheds() {
         .collect();
     assert_eq!(*seen.lock().expect("log"), expected_run);
 
-    // All-vetoed shed names the exact hard filter even when preceded by soft filters.
     let mut shed_engine = Engine::new(
         vec![Profile {
             name: "shed-interleaved".into(),
@@ -1024,7 +990,6 @@ fn interleaved_hard_and_soft_partition_preserves_order_and_sheds() {
     shed_engine.shed_when_all_vetoed(0);
     let mut over = [candidate(0, 0)];
     over[0].health.overloaded = true;
-    // Lifting overload still leaves `hard-after-overload` refusing everyone, so shed names it.
     let decision = shed_engine.decide(
         &facts,
         &PoolFacts::default(),
@@ -1056,7 +1021,6 @@ fn planned_new_rejects_stale_plan_after_filter_added() {
     let _ = Planned::new(&profile, &plan);
 }
 
-/// `Half::hard` must not scan filter names for `NotOverloaded` on rows rejected before `HasCapacity`.
 #[test]
 fn half_hard_skips_overload_name_scan_when_not_reaching_has_capacity() {
     #[derive(Debug)]

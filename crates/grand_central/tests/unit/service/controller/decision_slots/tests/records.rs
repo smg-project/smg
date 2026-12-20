@@ -1,6 +1,3 @@
-//! The cases of the record a served decision keeps, and of which decisions
-//! keep one.
-
 use super::{super::Shared, *};
 use crate::{
     engine::explain::SampleCount,
@@ -10,13 +7,6 @@ use crate::{
     },
 };
 
-/// A kept record names the binding that its decision's own estimate found.
-/// The document keeps every decision. Its first binding takes a request
-/// that leaves 2,048 tokens or fewer to prefill, and its second every
-/// other one. The controller's index says that its one worker holds the
-/// first half of a prompt of 4,096 tokens: the request is decided by the
-/// first binding, and its record names that one. No frame carries the
-/// estimate, so the frame's own facts would name the second.
 #[test]
 fn a_kept_served_decision_names_the_binding_its_estimate_found() {
     let text = format!(
@@ -77,13 +67,8 @@ async fn an_unsampled_served_decision_lays_out_no_rings() {
     assert_eq!(bed.script.readers.lock().len(), 2);
 }
 
-/// A served decision that is kept is filed under the instant its
-/// decider read its clock at, which is not the instant its frame was
-/// received.
 #[tokio::test]
 async fn a_kept_served_decision_is_filed_under_its_deciders_instant() {
-    // Every read of the case's clock shows the take plus this much.
-    // The frame is received at the take.
     const LATER: Duration = Duration::from_millis(250);
     let mut document = PolicySpec::preset("random").expect("a preset");
     document.generation = 1;

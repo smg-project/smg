@@ -31,14 +31,12 @@ fn refusals(profile: &ProfileSpec) -> impl Iterator<Item = (usize, bool)> + '_ {
         })
 }
 
-/// Whether `binding`'s overload block switches the veto on or sheds.
 fn asks_veto(binding: &BindingSpec) -> bool {
     let asks = |block: &OverloadSpec| block.enabled || block.shed_when_all_vetoed;
     binding.overload.as_ref().is_some_and(asks)
 }
 
-/// Whether the profile `name` lists `not-overloaded`; a name the document
-/// does not list was refused by its own path.
+/// A name the document does not list counts as vetoing: it was refused by its own path.
 fn vetoes(profiles: &BTreeMap<String, ProfileSpec>, name: &str) -> bool {
     profiles.get(name).is_none_or(has_overload_veto)
 }
@@ -258,9 +256,8 @@ impl PolicySpec {
         Ok(())
     }
 
-    /// An ordinary shadow replaces one binding. An audit replaces all its
-    /// bindings together, each side running the definition the audited
-    /// revision gives it, and carries its override-only profiles under `audit/`.
+    /// An ordinary shadow replaces one binding; an audit replaces all its bindings together and
+    /// carries its override-only profiles under `audit/`.
     fn promoted(&self, ordinary: Option<usize>) -> Self {
         let mut promoted = self.clone();
         if let Some(at) = ordinary {
@@ -291,7 +288,6 @@ impl PolicySpec {
             promoted
                 .profiles
                 .retain(|name, _| bound.contains(name.as_str()));
-            // An audit shadows every side it names or defines otherwise; no other reads a copy.
             for (name, profile) in &self.profiles {
                 if let Some(original) = name.strip_prefix(AUDIT_PREFIX) {
                     promoted
@@ -310,10 +306,8 @@ impl PolicySpec {
         promoted
     }
 
-    /// This document with the binding at `at` turned to the profile `name`,
-    /// as a request that names it under `override: allowed` is decided: on
-    /// both sides of a pair, the encode side of `epd` kept, and no canary.
-    /// None where `name` is already the binding's one profile, or a shadow.
+    /// This document as a request naming `name` under `override: allowed` at binding `at` is
+    /// decided; None where `name` is already the binding's one profile, or a shadow.
     fn naming_on(&self, at: usize, name: &str) -> Option<Self> {
         let binding = self.bindings.get(at)?;
         let shadow = self.bindings.iter().any(|binding| shadows(binding, name));
@@ -335,8 +329,7 @@ impl PolicySpec {
         Some(turned)
     }
 
-    /// Whether `name` is the one profile of the binding at `at`: a pair's
-    /// where both its sides hold it.
+    /// A pair's own profile is one both its sides hold.
     pub(in crate::document) fn is_own_profile(&self, at: usize, name: &str) -> bool {
         let Some(binding) = self.bindings.get(at) else {
             return false;
@@ -369,8 +362,7 @@ impl PolicySpec {
         })
     }
 
-    /// A named variant shares the submitted binding's rules. Reuse any
-    /// judgment already made while resolving them.
+    /// Reuses any judgment already made while resolving the submitted binding's rules.
     #[cfg(feature = "in-process")]
     pub(in crate::document) fn named_build(
         &self,
@@ -418,7 +410,6 @@ fn is_audit(shadow: &ShadowSpec) -> bool {
     }
 }
 
-/// Whether `binding` names the profile `name` as its shadow, on any side.
 fn shadows(binding: &BindingSpec, name: &str) -> bool {
     match &binding.shadow {
         Some(ShadowSpec::Profile(shadow)) => shadow == name,

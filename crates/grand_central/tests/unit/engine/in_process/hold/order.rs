@@ -1,18 +1,5 @@
-//! The order inside a queue in a host's own process, from the document to
-//! the turn. A waiting ticket's size is set against one worker's own room.
-//! Under `first-fit`, a request that fits there passes a waiting ticket of
-//! the same queue that does not. Under a queue that says `best-fit`, the
-//! waiting ticket that fills that room goes ahead of the queue's earliest
-//! one. Under one that says `tenant-fair`, the queue's tenants take turns.
-
 use super::*;
 
-/// The engine of a document whose admission holds the band -100 in a
-/// queue of its own, which ages and states `order`, or no order. Its one
-/// load limit reads the tokens sent: a worker holds a hundred, and has room
-/// again under ninety.
-/// Its host states each request's tenant and holds requests: an order by
-/// tenant is taken under a host that states tenants alone.
 fn ordered(order: Option<&str>) -> &'static InProcess {
     let load_limits =
         json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.tokens" }] }] });
@@ -69,7 +56,6 @@ async fn a_request_that_fits_passes_a_waiting_ticket_under_first_fit_alone() {
         let large = waits(place(50, None));
         assert_eq!(held(engine), (vec![100.0], 2));
 
-        // 60 of the worker's 100 stand: 50 more do not fit, and 15 do.
         drop(ends);
         let sized = order == Some("first-fit");
         assert_eq!(turned(large), !sized, "{order:?}: by its size alone");
@@ -111,17 +97,14 @@ async fn the_waiting_ticket_that_fills_the_room_goes_first_under_best_fit() {
             other => panic!("no room for it: {other:?}"),
         };
         let turned = |ticket: Ticket| engine.tickets.turned_for(ticket.id, MODEL, 1);
-        // The worker stands at its 100: neither ticket has room.
         let stays = place(30, None).expect("room");
         let ends = place(70, None).expect("room");
         let small = waits(place(25, None));
         let large = waits(place(50, None));
         assert_eq!(held(engine), (vec![100.0], 2));
 
-        // The larger part is given up: 70 tokens are free on the worker.
         drop(ends);
         let last = waits(place(5, None));
-        // The ticket of 50 leaves 20, and the one of 25 leaves 45.
         let (goes, stands, tokens, used) = if order == "best-fit" {
             (large, small, 50, 85.0)
         } else {
@@ -132,7 +115,6 @@ async fn the_waiting_ticket_that_fills_the_room_goes_first_under_best_fit() {
         assert_eq!(turns, one, "{order}: one turn a worker with room");
         assert_eq!(engine.turn(goes).await, Turn::Now, "{order}");
         let first = place(tokens, Some(goes)).expect("its turn came");
-        // 5 more fit beside it, and the part of the ticket that waited does not.
         let turns = [last, stands].map(turned);
         assert_eq!(turns, [true, false], "{order}: what is left");
         assert_eq!(engine.turn(last).await, Turn::Now, "{order}");
@@ -166,7 +148,6 @@ fn tenants_take_turns_under_tenant_fair_alone() {
             Err(Unplaced::Held(ticket)) => ticket,
             other => panic!("no worker has room for it: {other:?}"),
         };
-        // Each worker takes one request of its whole limit.
         let fitted = [100, 100].map(|tokens| place(tokens, None).expect("room"));
         let first = waits(place(100, Some("a")));
         let second = waits(place(100, Some("a")));
@@ -262,7 +243,6 @@ fn a_first_fit_arrival_puts_nobody_out_whose_end_leaves_no_room_for_its_part() {
             matches!(arrival.map(|_| ()), Err(Unplaced::Held(_))),
             "{tokens}: the worker is at its limit"
         );
-        // Its end brings the worker to its reopen mark of 8 either way.
         let out = put_out::put_out(&wait).is_some();
         assert_eq!(out, goes, "{tokens} tokens beside the 8 that stay");
         drop((stays, listed, wait));
@@ -312,7 +292,6 @@ fn a_first_fit_pair_puts_nobody_out_where_no_decode_takes_its_part_behind_the_en
             matches!(arrival.map(|_| ()), Err(Unplaced::Held(_))),
             "{tokens}: both prefills are at their limit"
         );
-        // The decode has room, and the listed pair's end takes 1 of its 9 tokens off.
         let out = put_out::put_out(&wait).is_some();
         assert_eq!(out, goes, "{tokens} tokens beside the 8 that stay");
         drop((stays, listed, wait));

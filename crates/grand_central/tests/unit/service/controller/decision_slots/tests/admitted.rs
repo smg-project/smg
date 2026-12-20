@@ -1,6 +1,3 @@
-//! For requests at held priorities, the controller checks admission and records
-//! the result at decision time. A pair counts at prefill.
-
 use super::*;
 use crate::{
     engine::{
@@ -10,8 +7,6 @@ use crate::{
     service::controller::Controller,
 };
 
-/// `bindings` names `batch`. Its queue covers priority 0 and below.
-/// In count-only mode a request counted as `would-hold` can still be placed.
 pub(crate) fn admitting(role: &str, load_limit: &str, bindings: &str) -> AppliedSpec {
     let document = format!(
         r#"{{
@@ -65,7 +60,6 @@ fn a_controllers_catalog_refuses_a_written_refusal_block() {
     }
 }
 
-/// Priority 0 counts as `[passed, would_hold]`.
 fn judged(bed: &Bed) -> [u64; 2] {
     let mut judged = [0; 2];
     bed.store.deciding(|world| {
@@ -80,7 +74,6 @@ fn judged(bed: &Bed) -> [u64; 2] {
     judged
 }
 
-/// The single load limit counts no workers until the first request for its list.
 fn counted(bed: &Bed) -> u32 {
     let mut workers = 0;
     bed.store.deciding(|world| {
@@ -91,7 +84,6 @@ fn counted(bed: &Bed) -> u32 {
     workers
 }
 
-/// Later asks do not refresh the limit. Without `tell_engine` both count as `would-hold`.
 #[tokio::test]
 async fn an_admissions_load_limits_read_each_publication_of_the_load_monitor() {
     let load_limit =
@@ -135,7 +127,6 @@ async fn an_admissions_load_limits_read_each_publication_of_the_load_monitor() {
         .expect("it ended by itself");
 }
 
-/// A limit on prefill sends alone counts the prefill worker even without a load report.
 #[tokio::test]
 async fn a_pair_of_a_held_band_is_judged_at_a_controllers_decider() {
     let load_limit = r#"{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }"#;
@@ -175,7 +166,6 @@ fn limiting_pairs() -> AppliedSpec {
         .expect("a controller's catalog takes a rate limit")
 }
 
-/// The release of a withdrawn decode leaves the pair's charge with the chosen side.
 #[tokio::test]
 async fn a_decode_calls_issue_taken_back_leaves_its_pairs_word_chosen_again() {
     let mut bed = bed(Some(limiting_pairs()), true, (1, 8), []);

@@ -7,14 +7,26 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-#[cfg(feature = "in-process")]
-use crate::{document::spec::PRESETS, engine::decision::CONTROLLER};
+/// The names of the presets, each a whole profile.
+pub const PRESETS: [&str; 10] = [
+    "random",
+    "round_robin",
+    "passthrough",
+    "power_of_two",
+    "least_load",
+    "consistent_hashing",
+    "prefix_hash",
+    "manual",
+    "cache_aware",
+    "bucket",
+];
 
-/// `name` as a string that lives as long as the process. A trace, a shed
-/// and a metric's label carry `&'static str` names, and a name read from a
-/// document is not one: it is kept here, one allocation a distinct name
-/// however often it is asked for. A spec that reloads a plugin under the
-/// same name reuses the allocation.
+/// The profile label of a placement the controller decided, and the stage a client reads for
+/// a controller's shed under a stage `service::client::wire::emptied_by` does not keep.
+pub(crate) const CONTROLLER: &str = "controller";
+
+/// A trace, a shed and a metric's label carry `&'static str` names, so a name read from a document
+/// is leaked here once per distinct name.
 pub(crate) fn intern(name: &str) -> &'static str {
     static NAMES: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
     let names = NAMES.get_or_init(|| Mutex::new(HashSet::new()));
@@ -29,15 +41,13 @@ pub(crate) fn intern(name: &str) -> &'static str {
     leaked
 }
 
-/// Maximum distinct custom profile labels retained for the life of the process.
 #[cfg(feature = "in-process")]
 pub(crate) const MAX_INTERNED_PROFILES: usize = 1024;
 
 #[cfg(feature = "in-process")]
 const MAX_PROFILE_LABEL_BYTES: usize = 256;
 
-/// Fallback label when custom profile names exceed [`MAX_INTERNED_PROFILES`] or the
-/// 256-byte limit. Overflow shares this label with any profile literally named `other`.
+/// Overflow shares the fallback label with any profile literally named `other`.
 #[cfg(feature = "in-process")]
 pub(crate) const PROFILE_OTHER: &str = "other";
 
@@ -57,8 +67,6 @@ fn known_profile_label(name: &str) -> Option<&'static str> {
     }
 }
 
-/// Summary of custom profile labels that collapsed to [`PROFILE_OTHER`] during one
-/// top-level spec load, logged once after the load instead of per lookup under lock.
 #[cfg(feature = "in-process")]
 #[derive(Default)]
 pub(crate) struct ProfileCollapses {
@@ -110,10 +118,8 @@ fn lookup_profile(name: &str) -> (&'static str, Option<(usize, usize)>) {
     intern_profile_among(&mut guard, name, MAX_INTERNED_PROFILES)
 }
 
-/// `name` as a `&'static str` profile label: built-in presets and side names return static
-/// literals without taking a slot, custom names up to 256 bytes are interned up to
-/// [`MAX_INTERNED_PROFILES`] per process, and overflow or oversized names collapse to
-/// [`PROFILE_OTHER`] (sharing that label with a profile literally named `other`).
+/// Custom names up to 256 bytes are interned up to [`MAX_INTERNED_PROFILES`]; overflow or oversized
+/// names collapse to [`PROFILE_OTHER`], shared with a profile named `other`.
 #[cfg(feature = "in-process")]
 pub(crate) fn intern_profile(
     name: &str,
@@ -150,13 +156,8 @@ fn intern_profile_among(
     (leaked, None)
 }
 
-/// The number of `name` among the names numbered in this process, from
-/// one: the same number however often the name is asked for, and under
-/// whichever spec. A value that outlives the spec it was made under keeps
-/// a name by it in two bytes, and finds the name again under the spec in
-/// force later, with no lock: a spec holds the numbers of its own names.
-///
-/// `None` past 65,535 distinct names: the name is then kept nowhere.
+/// Numbers start at one and stay the same under any spec; `None` past 65,535 distinct names, and
+/// the name is then kept nowhere.
 #[cfg(feature = "in-process")]
 pub(crate) fn numbered(name: &str) -> Option<NonZeroU16> {
     static NUMBERED: OnceLock<Mutex<Numbered>> = OnceLock::new();
@@ -165,11 +166,9 @@ pub(crate) fn numbered(name: &str) -> Option<NonZeroU16> {
     number_among(&mut numbered, name)
 }
 
-/// The names numbered so far, each with its number.
 #[cfg(feature = "in-process")]
 type Numbered = HashMap<Box<str>, NonZeroU16>;
 
-/// [`numbered`], among the names of `numbered`.
 #[cfg(feature = "in-process")]
 fn number_among(numbered: &mut Numbered, name: &str) -> Option<NonZeroU16> {
     if let Some(known) = numbered.get(name) {

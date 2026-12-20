@@ -1,7 +1,3 @@
-//! Each deciding thread starts with a receiver on the same load monitor channel as
-//! [`tell_engine`]. Read the latest snapshot once per frame without waiting for a poll.
-//! See [`FrameRequest::reading`](super::frame_request::FrameRequest::reading) for when to use it.
-
 use std::{sync::Arc, time::Instant};
 
 use smg_worker::load::state::{LoadReceiver, LoadSnapshot};

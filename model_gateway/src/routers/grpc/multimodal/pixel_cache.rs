@@ -1,6 +1,4 @@
-//! Host-DRAM LRU cache of preprocessed per-image encoder inputs for the gateway
-//! multimodal path. Disabled by default (`--mm-pixel-cache-mb` /
-//! `SMG_MM_PIXEL_CACHE_MB` unset or 0).
+//! Host-DRAM LRU cache of preprocessed per-image encoder inputs, disabled by default.
 
 use std::{
     collections::{hash_map::Entry, HashMap},
@@ -21,13 +19,10 @@ use crate::observability::metrics::Metrics;
 /// enough because the same bytes preprocess differently under another model config.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct PixelCacheKey {
-    /// blake3 hex digest of the raw encoded image bytes (`ImageFrame.hash`).
     pub image_hash: String,
-    /// Stable hash of model identity/config for this deployment.
     pub config_fingerprint: u64,
 }
 
-/// Cached per-image vision processor output before backend-specific serialization.
 #[derive(Debug)]
 pub(crate) struct CachedPreprocessedItem {
     pub preprocessed: PreprocessedEncoderInputs,
@@ -114,7 +109,6 @@ impl PixelCacheInner {
     }
 }
 
-/// Thread-safe, byte-budgeted LRU of per-image vision processor outputs.
 pub(crate) struct PixelCache {
     max_bytes: usize,
     inner: Mutex<PixelCacheInner>,
@@ -122,8 +116,6 @@ pub(crate) struct PixelCache {
 
 impl PixelCache {
     pub(crate) fn new(max_bytes: usize) -> Self {
-        // The cache's occupancy and evictions are on the first scrape, at
-        // zero, rather than appearing with the first image.
         Metrics::init_mm_pixel_cache_series();
         Self {
             max_bytes,
@@ -139,7 +131,6 @@ impl PixelCache {
         }
     }
 
-    /// Upper bound for the total size of resident entries.
     pub(super) fn max_bytes(&self) -> usize {
         self.max_bytes
     }
@@ -149,8 +140,7 @@ impl PixelCache {
         inner.map.get(key).cloned()
     }
 
-    /// Remember large cold fills without pinning their pixels. Admit when at
-    /// least half the images recurred within one cache budget of intervening fills.
+    /// Admit when at least half the images recurred within one cache budget of intervening fills.
     pub(super) fn admit_repeated<'a>(
         &self,
         keys: impl ExactSizeIterator<Item = &'a PixelCacheKey>,
@@ -171,7 +161,6 @@ impl PixelCache {
         self.insert_locked(self.inner.lock(), [(key, value)], true);
     }
 
-    /// Insert the request's misses that are still absent under the cache lock.
     pub(super) fn insert_batch(
         &self,
         entries: impl IntoIterator<Item = (PixelCacheKey, Arc<CachedPreprocessedItem>)>,
@@ -179,7 +168,6 @@ impl PixelCache {
         self.insert_locked(self.inner.lock(), entries, false);
     }
 
-    /// Check capacity plus the separately allocated metadata of every slice.
     pub(super) fn shared_batch_fits<'a>(
         &self,
         capacity: usize,
@@ -229,7 +217,6 @@ impl PixelCache {
         true
     }
 
-    /// Keep replacement checks and insertion within the same cache lock.
     fn insert_locked(
         &self,
         mut inner: MutexGuard<'_, PixelCacheInner>,
@@ -286,8 +273,7 @@ impl PixelCache {
     }
 }
 
-/// The process-wide pixel cache with a budget of `mb` MiB; 0 keeps it off.
-/// Built once: the first budget wins, later routers share it.
+/// Built once: the first budget wins, later routers share it; 0 keeps it off.
 pub(crate) fn pixel_cache_with_budget(mb: usize) -> Option<Arc<PixelCache>> {
     static CACHE: OnceLock<Option<Arc<PixelCache>>> = OnceLock::new();
     CACHE
@@ -306,9 +292,7 @@ pub(crate) fn pixel_cache_with_budget(mb: usize) -> Option<Arc<PixelCache>> {
         .clone()
 }
 
-/// A process-local cache identity without cloning the model or building its JSON string.
 /// Object order is ignored; types, array order and numeric spelling are retained.
-/// The model is borrowed separately from the request's remaining config fields.
 pub(crate) fn config_fingerprint(
     tokenizer_id: &str,
     config: &Value,
@@ -326,14 +310,11 @@ pub(crate) fn config_fingerprint(
     Ok(u64::from_le_bytes(head))
 }
 
-/// Frame arbitrary bytes so embedded separators cannot alias adjacent fields.
 fn write_fingerprint_bytes(writer: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     writer.write_all(&(bytes.len() as u64).to_le_bytes())?;
     writer.write_all(bytes)
 }
 
-/// Encode typed, framed values, sorting borrowed object entries only.
-/// Number spelling keeps integer/float and signed-zero identities distinct.
 fn write_fingerprint_value(writer: &mut impl Write, value: &Value) -> io::Result<()> {
     match value {
         Value::Null => writer.write_all(&[0]),

@@ -1,7 +1,3 @@
-//! For requests subject to tenant limits, `execute_dual_dispatch` follows the regular HTTP rules
-//! in `tenant_rate_limiting_http_test`. Both sides share the reservation across attempts.
-//! The final answer resolves it once. Buffered successes settle readable decode usage.
-
 #![expect(
     clippy::unwrap_used,
     reason = "test helpers - panicking on failure is intentional"
@@ -30,7 +26,6 @@ use super::tenant_rate_limiting_http_test::{
     Endpoint, Limiter, MockWorker, RecordingBackend, ESTIMATED_INPUT_TOKENS, MODEL, PROMPT_TEXT,
 };
 
-/// The endpoints the disaggregated router serves and reserves on.
 const ENDPOINTS: [Endpoint; 5] = [
     Endpoint::Generate,
     Endpoint::Chat,
@@ -39,12 +34,10 @@ const ENDPOINTS: [Endpoint; 5] = [
     Endpoint::Responses,
 ];
 
-/// The port a loopback URL names.
 fn port_of(url: &str) -> u16 {
     url.rsplit(':').next().unwrap().parse().unwrap()
 }
 
-/// Uses random routing on both sides by default.
 async fn pd_router(
     limiter: Limiter,
     prefill: &MockWorker,
@@ -141,7 +134,6 @@ async fn an_impossible_request_is_denied_without_retry_after() {
     }
 }
 
-/// For the same tenant in the same state, status, headers and body bytes must match.
 #[tokio::test]
 async fn the_refusal_is_the_regular_routers_answer() {
     let worker = mock_worker().await;
@@ -227,7 +219,6 @@ async fn a_buffered_success_settles_the_usage_its_body_reports() {
     }
 }
 
-/// The router relays decode SSE unparsed and keeps the estimate when the body drops.
 #[tokio::test]
 async fn a_streamed_answer_resolves_when_its_body_drops() {
     for endpoint in ENDPOINTS {
@@ -331,7 +322,6 @@ async fn without_a_tenant_policy_requests_are_served_as_before() {
     }
 }
 
-/// The rerank route dispatches without reserving, as on the regular router.
 #[tokio::test]
 async fn an_opted_out_endpoint_never_reserves() {
     let (prefill, decode) = (mock_worker().await, mock_worker().await);

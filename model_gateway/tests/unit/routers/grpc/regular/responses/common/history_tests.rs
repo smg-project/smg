@@ -1,6 +1,3 @@
-//! The tool loop is rebuilt on the loaded request: a stored turn's tool
-//! calls and outputs stay in front of the calls this loop executes.
-
 use openai_protocol::{chat::ChatMessage, common::ConversationRef};
 
 use super::{super::conversions, *};
@@ -9,9 +6,6 @@ use crate::routers::grpc::common::responses::{
     load_history,
 };
 
-/// The request the rebuild tests load: one completed user message and
-/// nothing else, so a rebuilt request's items read as that message
-/// followed by the calls recorded since.
 fn one_message_request() -> ResponsesRequest {
     ResponsesRequest {
         input: ResponseInput::Items(vec![ResponseInputOutputItem::Message {
@@ -27,11 +21,6 @@ fn one_message_request() -> ResponsesRequest {
     }
 }
 
-/// Records in the state the executed call `call_<tag>` of the tool
-/// `search`, answered `found`: what the loop records between a response
-/// and the rebuild that follows it. The call id is what `shape` prints,
-/// so the tests assert it (two tags tell a second rebuild's calls
-/// apart); the output item's id `fc_<tag>` is read by none of them.
 fn record_search_call(state: &mut ToolLoopState, request: &ResponsesRequest, tag: &str) {
     state.record_call(
         request.tools.as_deref(),
@@ -50,10 +39,6 @@ fn record_search_call(state: &mut ToolLoopState, request: &ResponsesRequest, tag
     );
 }
 
-/// Turn 2 answers the call a stored turn issued: the engine sees the
-/// question, the call and its answer on the first iteration, and the
-/// request rebuilt after a call this loop executed still carries them,
-/// in front of that call.
 #[tokio::test]
 async fn the_tool_loop_rebuilds_on_the_loaded_history() {
     let stores = Stores::with_conversation().await;
@@ -110,13 +95,6 @@ async fn the_tool_loop_rebuilds_on_the_loaded_history() {
     assert_eq!(next.store, Some(false));
 }
 
-/// The rebuild carries the loaded items themselves: the loaded message's
-/// content buffer sits at the same address in the next request (moved,
-/// not copied), the call this loop executed is moved in behind it, and
-/// the state keeps no copy of the input. Pinned so the next change that
-/// clones the input into the state, or rebuilds the request from that
-/// copy, fails here instead of restoring a per-request copy of a whole
-/// thread that the bed's counts would show only as drift.
 #[test]
 fn the_rebuild_moves_the_loaded_items_instead_of_copying_them() {
     let loaded = one_message_request();
@@ -152,12 +130,6 @@ fn the_rebuild_moves_the_loaded_items_instead_of_copying_them() {
     );
 }
 
-/// An earlier iteration's calls stay in every later request: the second
-/// rebuild takes the first rebuild's output as it is and moves only the
-/// calls recorded since in behind it, so the loaded items are followed by
-/// both calls in order and the state carries nothing over. Pinned so a
-/// rebuild from anything but the previous request (a fresh copy of the
-/// loaded input, say) fails here instead of dropping the earlier calls.
 #[test]
 fn calls_recorded_in_earlier_iterations_stay_in_every_later_request() {
     let loaded = one_message_request();
@@ -185,11 +157,8 @@ fn calls_recorded_in_earlier_iterations_stay_in_every_later_request() {
     );
 }
 
-/// A chain longer than the store keeps reloads as its newest turns, and
-/// the oldest turn kept opens with the result of a call the dropped turn
-/// issued: the loader leaves that result out, so a long tool loop keeps
-/// converting under the contract profiles instead of being refused, from
-/// then on, for a call the client never sent in the request.
+/// A chain longer than the store keeps reloads as its newest turns; the loader leaves out the
+/// result of a call the dropped turn issued.
 #[tokio::test]
 async fn a_chain_cut_at_the_stores_depth_cap_converts_without_the_dropped_calls_result() {
     use openai_protocol::responses::StringOrContentParts;
@@ -255,8 +224,6 @@ async fn a_chain_cut_at_the_stores_depth_cap_converts_without_the_dropped_calls_
         panic!("the loaded input is an item list");
     };
     let shapes = shape(items);
-    // resp_2 to resp_101 were kept; resp_2's input, the result of call_1,
-    // answers a call that is gone and is left out.
     assert_eq!(
         shapes.first().map(String::as_str),
         Some("function_call:call_2")
@@ -275,10 +242,8 @@ async fn a_chain_cut_at_the_stores_depth_cap_converts_without_the_dropped_calls_
     ));
 }
 
-/// A client's own tool result with no call before it, sent with a
-/// `previous_response_id`, is not the loader's to drop: it stays after the
-/// chain's items in the loaded input, and the contract profile refuses it
-/// as the public API does. (The loader judges the chain's items alone.)
+/// A client's own tool result with no call before it is not the loader's to drop; the contract
+/// profile refuses it as the public API does.
 #[tokio::test]
 async fn a_clients_own_result_after_a_chain_keeps_its_refusal() {
     use openai_protocol::responses::StringOrContentParts;
@@ -333,17 +298,12 @@ async fn a_clients_own_result_after_a_chain_keeps_its_refusal() {
     assert!(refused.contains("call_unknown"), "{refused}");
 }
 
-/// A stored turn keeps its `item_reference`s as the client sent them, so
-/// the call a stored result answers may sit behind a reference: the
-/// loader resolves the references first and judges the results after,
-/// and the pair reaches the engine intact.
 #[tokio::test]
 async fn a_stored_result_whose_call_sits_behind_a_reference_keeps_its_call() {
     use openai_protocol::responses::StringOrContentParts;
     use serde_json::json;
 
     let stores = Stores::with_conversation().await;
-    // resp_1: the question, answered by call_1 (item fc_1).
     stores
         .store_turn(
             "resp_1",
@@ -358,8 +318,6 @@ async fn a_stored_result_whose_call_sits_behind_a_reference_keeps_its_call() {
             }]),
         )
         .await;
-    // resp_2, no chain: the client references the call and sends its
-    // result; the turn is stored with the reference unresolved.
     let reference: ResponseInputOutputItem =
         serde_json::from_value(json!({"type": "item_reference", "id": "fc_1"}))
             .expect("an item reference");

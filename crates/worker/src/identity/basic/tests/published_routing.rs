@@ -167,6 +167,29 @@ fn tripping_breaker_while_overloaded_moves_published_word() {
 }
 
 #[test]
+fn circuit_breaker_state_clears_open_bit_when_overloaded_and_updates_summary() {
+    let worker = test_worker("http://worker:8000");
+    let rt = worker.runtime_state().expect("basic worker runtime");
+    worker.set_status(WorkerStatus::Ready);
+    let summary = summary_of(&[Arc::clone(&worker)]);
+    assert!(worker.set_overloaded(true));
+    worker.record_circuit_breaker_outcome(false);
+    assert_eq!(rt.published_routing(), PublishedRouting::Unavailable);
+    assert!(!summary.try_snapshot().expect("quiescent").all_overloaded());
+
+    let before = published_word();
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::HalfOpen);
+    assert_eq!(rt.published_routing(), PublishedRouting::Overloaded);
+    assert!(published_word() > before);
+    assert_matches_scan(&summary, &[Arc::clone(&worker)]);
+    assert!(summary.try_snapshot().expect("quiescent").all_overloaded());
+    assert_eq!(
+        assert_no_publish_on(&worker, |w| w.circuit_breaker_state()),
+        CircuitState::HalfOpen
+    );
+}
+
+#[test]
 fn published_routing_tracks_overload_unavailability_and_breaker_moves() {
     let worker = test_worker("http://worker:8000");
     let rt = worker.runtime_state().expect("basic worker runtime");
@@ -310,7 +333,6 @@ fn pool_routing_summary_matches_full_scan_after_random_publishes_membership_chan
     type TrackedPool = (Vec<Arc<BasicWorker>>, Arc<PoolRoutingSummary>);
     let mut active_pools: Vec<TrackedPool> = Vec::new();
 
-    // Create 8 overlapping pools (> 4 inline slots) including a duplicate-member pool in overflow.
     for pool_idx in 0..8 {
         let mut members: Vec<Arc<BasicWorker>> = fleet
             .iter()
@@ -556,7 +578,6 @@ fn pool_routing_summary_tracks_65536_or_more_members() {
     assert_eq!(b.count(PublishedRouting::Available), 65_536);
     assert_eq!(c.count(PublishedRouting::Available), 65_537);
 
-    // Transition the last two runtimes and verify counts update accurately past u16::MAX.
     runtimes[65_535].swap_published_state(6); // Overloaded
     runtimes[65_536].swap_published_state(2); // Pending (Unavailable)
     assert!(below_boundary.all_available());
@@ -580,7 +601,6 @@ fn pool_routing_summary_tracks_65536_or_more_members() {
 
 #[test]
 fn duplicate_member_pool_never_exposes_torn_counts_during_transition() {
-    // Dedicated [w, w] pool: test deterministic mid-move pause & decrement-before-increment.
     let solo = test_worker("http://dup-solo:8000");
     solo.set_status(WorkerStatus::Ready);
     let solo_rt = solo.runtime_state().expect("basic worker runtime");
@@ -631,7 +651,6 @@ fn duplicate_member_pool_never_exposes_torn_counts_during_transition() {
         }
     }
 
-    // 4 inline summaries + overflow [w, w] + overflow [w; 64] under concurrent stress.
     let worker = test_worker("http://dup-torn:8000");
     worker.set_status(WorkerStatus::Ready);
     let rt = worker.runtime_state().expect("basic worker runtime");
@@ -691,7 +710,6 @@ fn overlapping_pools_never_disagree_in_coherent_pair_and_triple() {
     let pool_b = summary_of(&[Arc::clone(&shared), Arc::clone(&extra_b)]);
     let pool_c = summary_of(&[Arc::clone(&shared), Arc::clone(&extra_c)]);
 
-    // Deterministic pauses across all three passes of notify on overlapping pools.
     for (target_overloaded, pause_point) in [
         (true, HOOK_AFTER_MARK_IN_FLIGHT),
         (false, HOOK_AFTER_COUNT_MOVE),
@@ -740,7 +758,6 @@ fn overlapping_pools_never_disagree_in_coherent_pair_and_triple() {
         assert_eq!(c.all_available(), !target_overloaded);
     }
 
-    // Concurrent stress with 32 filler pools spilling into overflow.
     let rt = shared.runtime_state().expect("shared runtime");
     let _fillers: Vec<Arc<PoolRoutingSummary>> = (0..32)
         .map(|_| PoolRoutingSummary::from_runtimes(&[Arc::clone(&rt)]))
@@ -781,8 +798,6 @@ fn overlapping_pools_never_disagree_in_coherent_pair_and_triple() {
 
 #[test]
 fn coherent_pair_and_triple_reject_writer_paused_interleavings() {
-    // Pair interleaving: reader reads prefill Available, prefill writer pauses mid-notify
-    // (before Pass 3 clears in-flight), decode recovers to Available, reader reads decode.
     for pause_point in [
         HOOK_AFTER_MARK_IN_FLIGHT,
         HOOK_MID_COUNT_MOVE,
@@ -840,7 +855,6 @@ fn coherent_pair_and_triple_reject_writer_paused_interleavings() {
         );
     }
 
-    // Triple interleavings: paused writer in first, second, or third pool.
     for (reader_hook_point, stall_pool_idx) in [
         (HOOK_AFTER_POOL_0, 0usize),
         (HOOK_AFTER_POOL_1, 1usize),
@@ -968,13 +982,11 @@ fn from_workers_builds_summary_for_basic_workers_and_rejects_empty_or_custom() {
     let rt1 = w1.runtime_state().expect("basic worker runtime");
     let rt2 = w2.runtime_state().expect("basic worker runtime");
 
-    // Any custom Worker in the slice returns None without partially attaching to BasicWorkers.
     let wrapped = without_runtime_state(Arc::clone(&w2));
     assert!(PoolRoutingSummary::from_workers(&[Arc::clone(&w1), wrapped]).is_none());
     assert_eq!(rt1.live_routing_summary_count(), 0);
     assert_eq!(rt2.live_routing_summary_count(), 0);
 
-    // Pure BasicWorker slice (including duplicates) attaches once per runtime with coalesced weight.
     let summary =
         PoolRoutingSummary::from_workers(&[Arc::clone(&w1), Arc::clone(&w2), Arc::clone(&w1)])
             .expect("basic workers yield a summary");
@@ -995,6 +1007,61 @@ fn from_workers_builds_summary_for_basic_workers_and_rejects_empty_or_custom() {
     drop(summary);
     assert_eq!(rt1.live_routing_summary_count(), 0);
     assert_eq!(rt2.live_routing_summary_count(), 0);
+}
+
+#[test]
+fn by_worker_type_builds_one_summary_a_part() {
+    use crate::test_support::without_runtime_state;
+
+    let of_type = |url: &str, worker_type| -> Arc<dyn Worker> {
+        let builder = BasicWorkerBuilder::new(url).worker_type(worker_type);
+        let worker = Arc::new(builder.health_config(no_health_check()).build());
+        worker.set_status(WorkerStatus::Ready);
+        worker
+    };
+    let first = of_type("http://bt-regular-1:8000", WorkerType::Regular);
+    let second = of_type("http://bt-regular-2:8000", WorkerType::Regular);
+    let prefill = of_type("http://bt-prefill:8000", WorkerType::Prefill);
+    let decode = of_type("http://bt-decode:8000", WorkerType::Decode);
+    let workers = [
+        Arc::clone(&first),
+        Arc::clone(&prefill),
+        without_runtime_state(Arc::clone(&decode)),
+        Arc::clone(&second),
+    ];
+    let part_of = |worker_type| match worker_type {
+        WorkerType::Regular => 0,
+        WorkerType::Prefill => 1,
+        WorkerType::Decode => 2,
+        WorkerType::Encode => 3,
+    };
+    let attached = |worker: &Arc<dyn Worker>| {
+        let state = worker.runtime_state().expect("basic worker runtime");
+        state.live_routing_summary_count()
+    };
+
+    let [regulars, prefills, decodes, encoders] =
+        PoolRoutingSummary::by_worker_type(&workers, part_of);
+    let regulars = regulars.expect("the regular workers' summary");
+    let prefills = prefills.expect("the prefill's summary");
+    assert_eq!((regulars.len(), prefills.len()), (2, 1));
+    assert!(decodes.is_none(), "a part with a custom worker");
+    assert!(encoders.is_none(), "a part with no worker");
+    let counts = [&first, &second, &prefill, &decode].map(attached);
+    assert_eq!(counts, [1, 1, 1, 0], "one summary a worker of a part");
+
+    // Each summary follows its own part's workers.
+    assert!(regulars.all_available() && prefills.all_available());
+    assert!(second.set_overloaded(true));
+    assert!(!regulars.all_available() && prefills.all_available());
+    assert!(second.set_overloaded(false));
+    drop((regulars, prefills));
+
+    // A type whose part is past the last is in no summary.
+    let [regulars, prefills] = PoolRoutingSummary::by_worker_type(&workers, part_of);
+    let lens = [regulars, prefills].map(|part| part.map(|summary| summary.len()));
+    assert_eq!(lens, [Some(2), Some(1)]);
+    assert_eq!(attached(&decode), 0);
 }
 
 #[test]
@@ -1230,4 +1297,393 @@ fn deferred_attachments_past_in_flight_bit_width_stay_in_flight_until_drained() 
     let snap = summary.try_snapshot().expect("post-transition snapshot");
     assert_eq!(snap.count(PublishedRouting::Available), 0);
     assert_eq!(snap.count(PublishedRouting::Overloaded), count);
+}
+
+#[test]
+fn three_model_worker_compacts_overflow_summary_into_freed_inline_slot_across_fleet_swaps() {
+    use crate::{
+        model_card::ModelCard,
+        registry::{RoutingPool, RoutingSnapshot, WorkerRegistry},
+    };
+
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let three_model: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://three-model:8000")
+            .models(vec![
+                ModelCard::new("m0"),
+                ModelCard::new("m1"),
+                ModelCard::new("m2"),
+            ])
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .health_config(no_health_check())
+            .build(),
+    );
+    three_model.set_status(WorkerStatus::Ready);
+    let rt = three_model.runtime_state().expect("basic worker runtime");
+    registry
+        .register(Arc::clone(&three_model))
+        .expect("register 3-model worker");
+    assert_eq!(rt.live_routing_summary_count(), 4);
+    assert_eq!(rt.routing_summary_overflow_len(), 0);
+
+    for join in 0..=4usize {
+        if join > 0 {
+            let extra: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(format!("grpc://unrelated-{join}:8000"))
+                    .model(ModelCard::new(format!("u{join}")))
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::Sglang)
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            extra.set_status(WorkerStatus::Ready);
+            registry.register(extra).expect("register unrelated worker");
+        }
+
+        assert!(three_model.set_overloaded(true));
+        assert_eq!(rt.live_routing_summary_count(), 4, "join {join}");
+        assert_eq!(
+            rt.routing_summary_overflow_len(),
+            0,
+            "join {join}: fleet summary stayed in overflow after transition"
+        );
+        for model in ["m0", "m1", "m2"] {
+            let gen = registry.generation(model);
+            let snap = gen
+                .pool_summary(RoutingPool::GrpcPipelineRegular)
+                .expect("model summary")
+                .try_snapshot()
+                .expect("quiescent model summary");
+            assert_eq!(
+                snap.count(PublishedRouting::Overloaded),
+                1,
+                "join {join} {model}"
+            );
+        }
+        let global_snap = registry
+            .global_generation()
+            .pool_summary(RoutingPool::GrpcPipelineRegular)
+            .expect("fleet summary")
+            .try_snapshot()
+            .expect("quiescent fleet summary");
+        assert_eq!(
+            global_snap.count(PublishedRouting::Overloaded),
+            1,
+            "join {join}"
+        );
+        assert_eq!(
+            global_snap.count(PublishedRouting::Available),
+            join,
+            "join {join}"
+        );
+
+        assert!(three_model.set_overloaded(false));
+        assert_eq!(rt.routing_summary_overflow_len(), 0, "join {join} recovery");
+        assert!(registry
+            .global_generation()
+            .pool_summary(RoutingPool::GrpcPipelineRegular)
+            .expect("fleet summary")
+            .all_available());
+    }
+}
+
+#[test]
+fn push_compacts_overflow_into_freed_inline_slots_and_preserves_weight() {
+    let w = test_worker("http://compact-push:8000");
+    w.set_status(WorkerStatus::Ready);
+    let rt = w.runtime_state().expect("basic worker runtime");
+
+    let s0 = PoolRoutingSummary::from_runtimes(&[Arc::clone(&rt)]);
+    let s1 = PoolRoutingSummary::from_runtimes(&[Arc::clone(&rt)]);
+    let s2 = PoolRoutingSummary::from_runtimes(&[Arc::clone(&rt)]);
+    let s3 = PoolRoutingSummary::from_runtimes(&[Arc::clone(&rt)]);
+    let dup = PoolRoutingSummary::from_runtimes(&[Arc::clone(&rt), Arc::clone(&rt)]);
+    assert_eq!(rt.live_routing_summary_count(), 5);
+    assert_eq!(rt.routing_summary_overflow_len(), 1);
+
+    drop(s1);
+    drop(s3);
+    let s4 = PoolRoutingSummary::from_runtimes(&[Arc::clone(&rt)]);
+    assert_eq!(rt.live_routing_summary_count(), 4);
+    assert_eq!(
+        rt.routing_summary_overflow_len(),
+        0,
+        "push must promote live overflow entry into remaining freed inline slot"
+    );
+
+    assert!(w.set_overloaded(true));
+    let dup_snap = dup.try_snapshot().expect("quiescent dup summary");
+    assert_eq!(dup_snap.count(PublishedRouting::Overloaded), 2);
+    assert_eq!(dup_snap.count(PublishedRouting::Available), 0);
+    for s in [&s0, &s2, &s4] {
+        let snap = s.try_snapshot().expect("quiescent summary");
+        assert_eq!(snap.count(PublishedRouting::Overloaded), 1);
+    }
+
+    assert!(w.set_overloaded(false));
+    assert!(dup.all_available());
+    assert!(s0.all_available() && s2.all_available() && s4.all_available());
+}
+
+#[test]
+fn concurrent_attach_and_publish_state_never_strands_or_loses_deltas() {
+    let w1: Arc<dyn Worker> = test_worker("http://fastpath-1:8000");
+    let w2: Arc<dyn Worker> = test_worker("http://fastpath-2:8000");
+    w1.set_status(WorkerStatus::Ready);
+    w2.set_status(WorkerStatus::Ready);
+    let pool = [Arc::clone(&w1), Arc::clone(&w2)];
+    let dup_pool = [Arc::clone(&w1), Arc::clone(&w2), Arc::clone(&w1)];
+
+    const ATTACHERS: usize = 4;
+    const ITERS: usize = 1_000;
+    let start = Barrier::new(ATTACHERS + 2);
+    let attachers_left = AtomicUsize::new(ATTACHERS);
+    let kept: Mutex<Vec<(Arc<PoolRoutingSummary>, Arc<PoolRoutingSummary>)>> =
+        Mutex::new(Vec::new());
+
+    struct Finish<'a>(&'a AtomicUsize);
+    impl Drop for Finish<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    thread::scope(|scope| {
+        for worker in [&w1, &w2] {
+            let start_ref = &start;
+            let left_ref = &attachers_left;
+            scope.spawn(move || {
+                start_ref.wait();
+                while left_ref.load(Ordering::Acquire) > 0 {
+                    let _ = worker.set_overloaded(true);
+                    let _ = worker.set_overloaded(false);
+                }
+            });
+        }
+        for _ in 0..ATTACHERS {
+            let start_ref = &start;
+            let left_ref = &attachers_left;
+            let pool_ref = &pool;
+            let dup_ref = &dup_pool;
+            let kept_ref = &kept;
+            scope.spawn(move || {
+                let _finish = Finish(left_ref);
+                start_ref.wait();
+                let mut local = Vec::with_capacity(ITERS);
+                for _ in 0..ITERS {
+                    let s1 = PoolRoutingSummary::from_workers(pool_ref).expect("pool summary");
+                    let s2 = PoolRoutingSummary::from_workers(dup_ref).expect("dup summary");
+                    if let Some(snap) = s1.try_snapshot() {
+                        assert_eq!(
+                            snap.count(PublishedRouting::Available)
+                                + snap.count(PublishedRouting::Overloaded),
+                            2
+                        );
+                    }
+                    if let Some(snap) = s2.try_snapshot() {
+                        assert_eq!(
+                            snap.count(PublishedRouting::Available)
+                                + snap.count(PublishedRouting::Overloaded),
+                            3
+                        );
+                    }
+                    local.push((s1, s2));
+                }
+                kept_ref.lock().expect("kept lock").extend(local);
+            });
+        }
+    });
+
+    let kept = kept.into_inner().expect("kept");
+    assert_eq!(kept.len(), ATTACHERS * ITERS);
+    // Check quiescence BEFORE any further state write can rescue a stranded pending node.
+    let w1_over = usize::from(w1.is_overloaded());
+    let w2_over = usize::from(w2.is_overloaded());
+    let want_s1_over = w1_over + w2_over;
+    let want_s2_over = 2 * w1_over + w2_over;
+    for (idx, (s1, s2)) in kept.iter().enumerate() {
+        let p1 = s1
+            .try_snapshot()
+            .unwrap_or_else(|| panic!("summary s1[{idx}] stranded in-flight"));
+        assert_eq!(
+            p1.count(PublishedRouting::Overloaded),
+            want_s1_over,
+            "s1[{idx}]"
+        );
+        assert_eq!(
+            p1.count(PublishedRouting::Available),
+            2 - want_s1_over,
+            "s1[{idx}]"
+        );
+        let p2 = s2
+            .try_snapshot()
+            .unwrap_or_else(|| panic!("summary s2[{idx}] stranded in-flight"));
+        assert_eq!(
+            p2.count(PublishedRouting::Overloaded),
+            want_s2_over,
+            "s2[{idx}]"
+        );
+        assert_eq!(
+            p2.count(PublishedRouting::Available),
+            3 - want_s2_over,
+            "s2[{idx}]"
+        );
+    }
+
+    let _ = w1.set_overloaded(false);
+    let _ = w2.set_overloaded(false);
+    assert!(w1.set_overloaded(true));
+    for (idx, (s1, s2)) in kept.iter().enumerate() {
+        let p1 = s1.try_snapshot().expect("settled s1 after transition");
+        assert_eq!(p1.count(PublishedRouting::Available), 1, "s1[{idx}]");
+        assert_eq!(p1.count(PublishedRouting::Overloaded), 1, "s1[{idx}]");
+        let p2 = s2.try_snapshot().expect("settled s2 after transition");
+        assert_eq!(p2.count(PublishedRouting::Available), 1, "s2[{idx}]");
+        assert_eq!(p2.count(PublishedRouting::Overloaded), 2, "s2[{idx}]");
+    }
+}
+
+#[test]
+fn deferred_attach_across_unlock_and_drain_race_windows_never_strands() {
+    use std::sync::mpsc;
+
+    const HOOK_BEFORE_UNLOCK: u8 = 13;
+    const HOOK_BEFORE_SET_PENDING_FLAG: u8 = 14;
+    const HOOK_BETWEEN_CLEAR_AND_TAKE: u8 = 15;
+    const HOOK_WAIT: Duration = Duration::from_secs(5);
+
+    // Window 1: producer arrives after drain_pending saw false, before drop(guard).
+    let w = test_worker("http://race-w1:8000");
+    w.set_status(WorkerStatus::Ready);
+    let rt = w.runtime_state().expect("basic worker runtime");
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let release = Arc::new(Signal::default());
+    let summary = thread::scope(|scope| {
+        let _release_drop = FireOnDrop(Arc::clone(&release));
+        let w_ref = &w;
+        let release_w = Arc::clone(&release);
+        let mut fired = false;
+        let writer = scope.spawn(move || {
+            let _hook = set_hook(move |point| {
+                if point == HOOK_BEFORE_UNLOCK && !fired {
+                    fired = true;
+                    let _ = entered_tx.send(());
+                    release_w.wait();
+                }
+            });
+            assert!(w_ref.set_overloaded(true));
+        });
+        entered_rx
+            .recv_timeout(HOOK_WAIT)
+            .expect("window 1 hook 13 must fire");
+        let summary = PoolRoutingSummary::from_runtimes(&[Arc::clone(&rt)]);
+        assert!(
+            summary.try_snapshot().is_none(),
+            "deferred attach must wait for writer post-unlock rescue"
+        );
+        release.fire();
+        writer.join().expect("writer finished");
+        summary
+    });
+    let snap = summary.try_snapshot().expect("window 1 must settle");
+    assert_eq!(snap.count(PublishedRouting::Overloaded), 1);
+
+    // Window 2: producer pauses after rcu push, before setting flag; writer finishes and exits.
+    let w = test_worker("http://race-w2:8000");
+    w.set_status(WorkerStatus::Ready);
+    let rt = w.runtime_state().expect("basic worker runtime");
+    let guard = rt.lock_routing_summaries_for_test();
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let release = Arc::new(Signal::default());
+    let summary = thread::scope(|scope| {
+        let _release_drop = FireOnDrop(Arc::clone(&release));
+        let rt_p = Arc::clone(&rt);
+        let release_p = Arc::clone(&release);
+        let producer = scope.spawn(move || {
+            let _hook = set_hook(move |point| {
+                if point == HOOK_BEFORE_SET_PENDING_FLAG {
+                    let _ = entered_tx.send(());
+                    release_p.wait();
+                }
+            });
+            PoolRoutingSummary::from_runtimes(&[rt_p])
+        });
+        entered_rx
+            .recv_timeout(HOOK_WAIT)
+            .expect("window 2 hook 14 must fire");
+        drop(guard);
+        assert!(w.set_overloaded(true));
+        release.fire();
+        producer.join().expect("producer finished")
+    });
+    let snap = summary.try_snapshot().expect("window 2 must settle");
+    assert_eq!(snap.count(PublishedRouting::Overloaded), 1);
+
+    // Window 3: second producer arrives between clearing flag and taking pending_summaries.
+    let w = test_worker("http://race-w3:8000");
+    w.set_status(WorkerStatus::Ready);
+    let rt = w.runtime_state().expect("basic worker runtime");
+    let locked = Arc::new(Signal::default());
+    let s0_queued = Arc::new(Signal::default());
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let release = Arc::new(Signal::default());
+    let (s0, s1) = thread::scope(|scope| {
+        let _s0_drop = FireOnDrop(Arc::clone(&s0_queued));
+        let _release_drop = FireOnDrop(Arc::clone(&release));
+        let rt_c = Arc::clone(&rt);
+        let locked_c = Arc::clone(&locked);
+        let s0_queued_c = Arc::clone(&s0_queued);
+        let release_c = Arc::clone(&release);
+        let mut fired = false;
+        let drainer = scope.spawn(move || {
+            let _locked_drop = FireOnDrop(Arc::clone(&locked_c));
+            let guard = rt_c.lock_routing_summaries_for_test();
+            locked_c.fire();
+            s0_queued_c.wait();
+            let _hook = set_hook(move |point| {
+                if point == HOOK_BETWEEN_CLEAR_AND_TAKE && !fired {
+                    fired = true;
+                    let _ = entered_tx.send(());
+                    release_c.wait();
+                }
+            });
+            drop(guard);
+        });
+        locked.wait();
+        let s0 = PoolRoutingSummary::from_runtimes(&[Arc::clone(&rt)]);
+        s0_queued.fire();
+        entered_rx
+            .recv_timeout(HOOK_WAIT)
+            .expect("window 3 hook 15 must fire");
+        let s1 = PoolRoutingSummary::from_runtimes(&[Arc::clone(&rt)]);
+        release.fire();
+        drainer.join().expect("drainer finished");
+        (s0, s1)
+    });
+    assert_eq!(
+        s0.try_snapshot()
+            .expect("window 3 s0 settles")
+            .count(PublishedRouting::Available),
+        1
+    );
+    assert_eq!(
+        s1.try_snapshot()
+            .expect("window 3 s1 settles")
+            .count(PublishedRouting::Available),
+        1
+    );
+    assert!(w.set_overloaded(true));
+    assert_eq!(
+        s0.try_snapshot()
+            .expect("s0 post-transition")
+            .count(PublishedRouting::Overloaded),
+        1
+    );
+    assert_eq!(
+        s1.try_snapshot()
+            .expect("s1 post-transition")
+            .count(PublishedRouting::Overloaded),
+        1
+    );
 }

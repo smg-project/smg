@@ -1,19 +1,11 @@
-//! The header of a call written as its tool's name, a marker, then JSON: the bytes before the
-//! marker, held until the marker arrives, and what follows it in the piece that completes it.
-//! The named reader ([`named`](super::named)) reads its header with it; what the framing becomes
-//! and which JSON reader takes the rest is its parameter ([`After`](super::named::After)).
-
 use crate::event::{Event, Events, MalformedReason, Text};
 
-/// The bytes before a call's marker, held until the marker arrives or the region ends.
 #[derive(Clone, Debug)]
 pub(super) struct Header {
     text: String,
     marker: &'static str,
 }
 
-/// A marker found: the header's text through the marker, where the marker starts in it, and the
-/// bytes after it from the piece that completed it.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Found {
     pub(super) framing: String,
@@ -22,7 +14,6 @@ pub(super) struct Found {
 }
 
 impl Header {
-    /// An empty header before `marker`.
     pub(super) fn new(marker: &'static str) -> Self {
         Self {
             text: String::new(),
@@ -30,10 +21,8 @@ impl Header {
         }
     }
 
-    /// Append `bytes`, and find the marker if it ends inside them. The marker can only end inside
-    /// the new bytes, so the search starts `marker.len() - 1` bytes before them (at a character
-    /// boundary): a header that never meets the marker costs each piece its own length, not the
-    /// header's.
+    /// The marker can only end inside the new bytes, so the search starts `marker.len() - 1` bytes
+    /// before them, moved back to a character boundary.
     pub(super) fn push(&mut self, bytes: &str) -> Option<Found> {
         let before = self.text.len();
         self.text.push_str(bytes);
@@ -43,14 +32,11 @@ impl Header {
             .find(|&at| self.text.is_char_boundary(at))
             .unwrap_or(0);
         let at = self.text[from..].find(self.marker).map(|at| from + at)?;
-        // The marker ends inside this piece, so what follows it is this piece's too.
         let after = self.text.split_off(at + self.marker.len());
         let framing = std::mem::take(&mut self.text);
         Some(Found { framing, at, after })
     }
 
-    /// The region ended before the marker came: the held bytes come back as `Malformed` for `why`;
-    /// nothing was held, nothing is pushed.
     pub(super) fn ended(self, why: MalformedReason, out: &mut Events) {
         if !self.text.is_empty() {
             out.push(Event::Malformed {
@@ -98,8 +84,6 @@ mod tests {
 
     #[test]
     fn the_search_starts_on_a_character_boundary_inside_multibyte_text() {
-        // Five bytes before the new piece is inside the second three-byte character: the search
-        // moves back to where that character starts.
         let mut header = Header::new("[ARGS]");
         assert_eq!(header.push("\u{65e5}\u{672c}\u{8a9e}["), None);
         assert_eq!(

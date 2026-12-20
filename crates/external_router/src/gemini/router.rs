@@ -1,5 +1,3 @@
-//! GeminiRouter — entry point for the Gemini Interactions API.
-
 use std::{any::Any, sync::Arc};
 
 use async_trait::async_trait;
@@ -28,7 +26,6 @@ impl std::fmt::Debug for GeminiRouter {
 }
 
 impl GeminiRouter {
-    /// Create a new `GeminiRouter` from the application context.
     pub fn new(ctx: &ExternalContext) -> Self {
         let shared_components = Arc::new(SharedComponents {
             workers: ctx.workers.clone(),
@@ -41,10 +38,6 @@ impl GeminiRouter {
         }
     }
 }
-
-// ============================================================================
-// ExternalRouter implementation
-// ============================================================================
 
 #[async_trait]
 impl ExternalRouter for GeminiRouter {
@@ -68,7 +61,6 @@ impl ExternalRouter for GeminiRouter {
         let model_id_cloned = model_id.map(String::from);
         let components = self.shared_components.clone();
 
-        // Use per-model retry config if set by a worker, otherwise fall back to router default.
         let per_model_retry_config =
             model_id.and_then(|id| self.shared_components.workers.retry_config(id));
         let retry_config = per_model_retry_config

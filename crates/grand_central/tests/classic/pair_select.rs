@@ -1,28 +1,5 @@
-//! The classic rows of a pair's placement: a prefill pool and a decode pool, the policy each side
-//! runs under, whether shedding is on, and a number of requests.
-//!
-//! - A worker has the requests a router holds on it, its state as the all-vetoed rows name it, and
-//!   the transport its registration names. Two workers pair when their transports are equal or one
-//!   of them names none.
-//! - A decode may report a running window with the rooms of it the decode admission has claimed. A
-//!   row may run behind the prefill admission, which lets one prefill hold a bound of requests.
-//! - A worker not on the sheet's one runtime names its own, a second known runtime or none. Two
-//!   workers of two known runtimes never pair, on either wire, because the recorder builds its
-//!   index under the lenient pairing mode, which refuses a known runtime difference. A row placed
-//!   on the wire that carries one runtime's request (`grpc`) pairs a prefill of a known runtime
-//!   first with its partners on that runtime ([`FirstPartners`]).
-//! - A row's requests are placed one after another and none changes what the router holds.
-//! - The replay asks the decision of the engine a document builds: each side under its preset, the
-//!   binding's word for a pool vetoed on every worker, and each worker's bits as a host writes
-//!   them. A host answers two lists of which one is empty over no worker and names the side of the
-//!   list that holds none, the prefills' first; so does the replay.
-//! - Of a refusal the replay holds why and the role: a shed names the stage that left nobody and
-//!   the side it left with nobody ([`Shed::side`](smg_grand_central::engine::Shed::side)), and the
-//!   gateway the pool its search failed on. On the overloaded rows in `overload_pairs` the
-//!   profiles' draws replace the gateway's selection by load.
-//! - Pair classes are numbered by the replay from the row itself ([`pairing`]); a sheet replays a
-//!   second way over the classes a controller derives by the store's pairing rule
-//!   ([`replay_rows_by_rule`]).
+//! Two workers of two different known runtimes never pair, on either wire, because the recorder
+//! builds its index under the lenient pairing mode.
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -39,24 +16,16 @@ use smg_grand_central::{
 
 use crate::{same_shares, shares};
 
-/// What a sheet's head names these rows.
 pub const POLICY: &str = "pair-select";
 
-/// The policy that takes the fewest requests in flight, with no draw and no state, in the
-/// gateway's spelling: a row that must replay pick for pick runs a side under it.
 const FEWEST: &str = "power_of_two:least_requests";
 
-/// What the router holds of a worker besides its requests.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum State {
-    /// Ready and under its overload thresholds.
     Free,
-    /// Ready and over its overload thresholds.
     Over,
-    /// Ready, under its thresholds, doubted by the liveness tracker.
     Stalled,
-    /// Not ready.
     Down,
 }
 
@@ -70,14 +39,12 @@ impl State {
     }
 }
 
-/// A decode's running window and the rooms of it the admission has claimed.
 #[derive(Clone, Copy, Debug, Deserialize)]
 struct Rooms {
     window: u32,
     admitted: u32,
 }
 
-/// One worker of a row.
 #[derive(Clone, Debug, Deserialize)]
 struct Worker {
     in_flight: u32,
@@ -85,13 +52,11 @@ struct Worker {
     transport: Option<String>,
     #[serde(default)]
     rooms: Option<Rooms>,
-    /// `other` or `unknown`, where it is not on the sheet's one runtime.
     #[serde(default)]
     runtime: Option<String>,
 }
 
 impl Worker {
-    /// The runtime the worker is known to be on, none for `unknown`.
     fn runtime(&self) -> Option<&str> {
         match self.runtime.as_deref() {
             None => Some("own"),
@@ -101,9 +66,6 @@ impl Worker {
     }
 }
 
-/// The gateway's answer to one request: the pair, the prefill's place and
-/// then the decode's, or no pair, with the role it refuses for (`prefill`
-/// or `decode`) and why.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Answer {
@@ -111,8 +73,6 @@ pub(super) enum Answer {
     None { role: String, why: String },
 }
 
-/// What a row recorded: each request's answer in order, or how often each
-/// pair took a drawn row's one request.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Outcome {
@@ -128,14 +88,9 @@ struct Row {
     name: String,
     prefill_policy: String,
     decode_policy: String,
-    /// Whether a pool over on every worker is shed: the binding's
-    /// `overload.shed_when_all_vetoed`.
     shed: bool,
-    /// The most requests the prefill admission lets one prefill hold.
     #[serde(default)]
     prefill_bound: Option<u32>,
-    /// `grpc`, where the pair is placed on the wire that carries one
-    /// runtime's request.
     #[serde(default)]
     wire: Option<String>,
     prefills: Vec<Worker>,
@@ -149,8 +104,6 @@ struct Sheet {
     rows: Vec<Row>,
 }
 
-/// The preset of a side's policy, and whether the side runs it in the form
-/// that takes the fewest requests.
 fn preset(policy: &str) -> Result<(&str, bool), String> {
     match policy {
         FEWEST => Ok(("power_of_two", true)),
@@ -159,9 +112,6 @@ fn preset(policy: &str) -> Result<(&str, bool), String> {
     }
 }
 
-/// The engine of a row: its two presets under the pair plan, a side that
-/// takes the fewest requests in its metric's form, and the row's word for a
-/// pool vetoed on every worker.
 fn engine(row: &Row) -> Result<Engine, String> {
     let (prefill, prefill_fewest) = preset(&row.prefill_policy)?;
     let (decode, decode_fewest) = preset(&row.decode_policy)?;
@@ -187,7 +137,6 @@ fn engine(row: &Row) -> Result<Engine, String> {
     spec.validate().map_err(|err| err.to_string())
 }
 
-/// One worker's row in a pool of the replay, every admission bit set.
 fn candidate(at: usize, first: u64, role: Role, worker: &Worker) -> Candidate {
     let id = first + at as u64;
     let mut row = Candidate::default();
@@ -202,8 +151,6 @@ fn candidate(at: usize, first: u64, role: Role, worker: &Worker) -> Candidate {
     row
 }
 
-/// A row's pair classes as its decision reads them: each prefill's class
-/// and each decode's by its place, the table, and the first partners.
 struct Classes<'a> {
     prefills: &'a [u32],
     decodes: &'a [u32],
@@ -211,11 +158,7 @@ struct Classes<'a> {
     first: FirstPartners<'a>,
 }
 
-/// The pair classes of a row: each prefill is a class of its own, each decode a class numbered
-/// as the prefills' lists first name it (`0` for a decode no prefill pairs with), and the table's
-/// two slices. The last two slices are each prefill's first partners, laid out as the table's: its
-/// partners on its own known runtime, on the wire that carries one runtime's request. They are
-/// empty where no prefill has one.
+/// A decode that no prefill pairs with has class 0.
 struct Pairing {
     prefill_classes: Vec<u32>,
     decode_classes: Vec<u32>,
@@ -236,10 +179,6 @@ impl Pairing {
     }
 }
 
-/// The pair classes of a row as a controller derives them: the store's pairing rule
-/// ([`PairClasses::derive`]) over what the row states of each worker, the wire it is placed on, its
-/// runtime and its transport, under the lenient mode the recorder builds its index under. It reads
-/// nothing of the replay's own numbering ([`pairing`]).
 fn derived(row: &Row) -> PartnerClasses {
     fn members<'a>(
         pool: &'a [Worker],
@@ -324,9 +263,6 @@ fn pairing(row: &Row) -> Pairing {
     }
 }
 
-/// Why the gateway answers no pair, read from a shed: an overload shed,
-/// the prefill admission's bound, a role with no worker at all, and
-/// `unavailable` for every other.
 pub(super) fn why(reason: ShedReason, stage: &str) -> &'static str {
     match (reason, stage) {
         (ShedReason::Saturated, _) => "overloaded",
@@ -336,16 +272,12 @@ pub(super) fn why(reason: ShedReason, stage: &str) -> &'static str {
     }
 }
 
-/// What this crate answers one request of a row: the pair, or why none,
-/// the stage its shed names and the side it names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Here {
     Pair([usize; 2]),
     None(&'static str, &'static str, Option<PairSide>),
 }
 
-/// The row's requests decided one after another over `classes`, with
-/// `draw` separating the seeds of a drawn row's runs.
 fn run(row: &Row, engine: &Engine, draw: u64, classes: &Classes<'_>) -> Result<Vec<Here>, String> {
     let prefills: Vec<Candidate> = (row.prefills.iter().enumerate())
         .map(|(at, worker)| {
@@ -411,16 +343,12 @@ fn run(row: &Row, engine: &Engine, draw: u64, classes: &Classes<'_>) -> Result<V
         .collect())
 }
 
-/// What this crate answers a row: each request's answer in order, or how
-/// often each answer was given to a drawn row's one request.
 #[derive(Debug)]
 pub(super) enum Replayed {
     Sequence(Vec<Here>),
     Counts(Vec<(Here, u32)>),
 }
 
-/// The row replayed in the form its outcome was recorded in, or the words this crate refuses
-/// its form in. `by_rule` takes its pair classes from [`derived`] instead of [`pairing`].
 fn replayed(row: &Row, by_rule: bool) -> Result<Replayed, String> {
     let engine = engine(row)?;
     let (own, ruled);
@@ -452,9 +380,6 @@ fn replayed(row: &Row, by_rule: bool) -> Result<Replayed, String> {
     Ok(Replayed::Counts(counts))
 }
 
-/// Whether an answer of this crate is the recorded one: the pair, or no
-/// pair for the recorded reason and for the recorded role, which is the
-/// side the shed names.
 fn same(recorded: &Answer, here: &Here) -> bool {
     match (recorded, here) {
         (Answer::Pair(pair), Here::Pair(ours)) => pair == ours,
@@ -465,10 +390,6 @@ fn same(recorded: &Answer, here: &Here) -> bool {
     }
 }
 
-/// What separates this crate's answers from the recorded ones: a sequence
-/// answer for answer, a drawn row pair for pair and share for share. Each
-/// side's shares are of its own draws: the sheet's `draws` counts the
-/// recording's, and a replay's are the sum of its counts.
 pub(super) fn differences(
     recorded: &Outcome,
     here: &Replayed,
@@ -523,8 +444,6 @@ pub(super) fn differences(
     }
 }
 
-/// What of one row's outcome this crate does not replay: nothing when its
-/// answers are the recorded ones.
 fn replay(row: &Row, by_rule: bool) -> Vec<String> {
     match replayed(row, by_rule) {
         Ok(here) => differences(&row.outcome, &here, crate::overload_pairs(&row.name)),
@@ -532,13 +451,10 @@ fn replay(row: &Row, by_rule: bool) -> Vec<String> {
     }
 }
 
-/// The rows of a sheet replayed: how many, and what did not replay.
 pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
     replay_by(text, source, false)
 }
 
-/// [`replay_rows`] over the pair classes a controller derives ([`derived`]), where that replay
-/// numbers them from the row itself.
 pub fn replay_rows_by_rule(text: &str, source: &str) -> (usize, Vec<String>) {
     replay_by(text, source, true)
 }
@@ -566,17 +482,6 @@ fn replay_by(text: &str, source: &str, by_rule: bool) -> (usize, Vec<String>) {
     (sheet.rows.len(), defects)
 }
 
-/// Two inline rows replay as recorded where the pair's decision once answered apart:
-/// - the only ready prefill's partners are all over beside a free decode of another transport: the
-///   decode pool is not wholly over its thresholds, and the gateway answers unavailable, for the
-///   decode's role;
-/// - every prefill is over its thresholds under a policy that weighs load against cache affinity
-///   itself, and every decode is down: the gateway judges the prefill pool as it stood before its
-///   lift and refuses for the prefill's role (`pair_pass` in
-///   `model_gateway/src/routers/common/placement.rs`, where no prefill is open). The pair's
-///   decision asks that selection's one question behind its prefill side's shed: it sheds as
-///   saturated where the list judged is wholly over its thresholds, under a binding that sheds,
-///   and names that list's side.
 #[test]
 fn the_rows_a_pairs_own_shed_once_parted_replay_as_recorded() {
     let inline: Value = serde_json::from_str(INLINE).expect("the inline rows");
@@ -618,8 +523,6 @@ fn an_overload_replay_checks_both_partners_and_their_shares() {
     }
 }
 
-/// The inline rows replay by themselves, so a run that reads no sheet still replays a row of
-/// each form.
 #[test]
 fn the_inline_rows_replay() {
     let (rows, found) = replay_rows(INLINE, "inline");
@@ -627,7 +530,6 @@ fn the_inline_rows_replay() {
     assert_eq!(found, Vec::<String>::new());
 }
 
-/// A sheet of another shape is one defect and replays no row.
 #[test]
 fn a_text_that_is_no_pair_sheet_is_a_defect() {
     let (rows, found) = replay_rows(r#"{"rows": [{"name": "a"}]}"#, "elsewhere");
@@ -642,7 +544,7 @@ fn a_text_that_is_no_pair_sheet_is_a_defect() {
 /// its thresholds, the four of a prefill policy that weighs load against affinity, and one or more
 /// of each form the replay reads.
 pub const INLINE: &str = r#"{
-  "recorded_from": "4ba2a6431357be5411a2383cdc4916b41471d722",
+  "recorded_from": "beb90858007f246ae9462bd7c41be89f7c678db9",
   "policy": "pair-select",
   "rows": [
     {
@@ -677,7 +579,7 @@ pub const INLINE: &str = r#"{
         {"in_flight": 0, "state": "free", "transport": null}
       ],
       "requests": 1,
-      "outcome": {"counts": {"draws": 6000, "pairs": [[1, 1, 2958], [1, 2, 3042]]}}
+      "outcome": {"counts": {"draws": 6000, "pairs": [[1, 1, 3015], [1, 2, 2985]]}}
     },
     {
       "name": "pair-one-prefill-over-under-a-weighing-policy",
@@ -728,7 +630,7 @@ pub const INLINE: &str = r#"{
         {"in_flight": 5, "state": "free", "transport": null}
       ],
       "requests": 1,
-      "outcome": {"counts": {"draws": 6000, "pairs": [[1, 1, 3003], [1, 2, 2997]]}}
+      "outcome": {"counts": {"draws": 6000, "pairs": [[1, 1, 3019], [1, 2, 2981]]}}
     },
     {
       "name": "pair-every-prefill-over-is-shed-under-shedding",
@@ -796,7 +698,7 @@ pub const INLINE: &str = r#"{
         {"in_flight": 5, "state": "free", "transport": null}
       ],
       "requests": 1,
-      "outcome": {"counts": {"draws": 6000, "pairs": [[0, 0, 2989], [0, 2, 3011]]}}
+      "outcome": {"counts": {"draws": 6000, "pairs": [[0, 0, 2975], [0, 2, 3025]]}}
     },
     {
       "name": "pair-the-default-draws-a-prefill-then-its-tied-partners",
@@ -813,13 +715,14 @@ pub const INLINE: &str = r#"{
         {"in_flight": 0, "state": "free", "transport": null}
       ],
       "requests": 1,
-      "outcome": {"counts": {"draws": 6000, "pairs": [[0, 2, 2981], [1, 1, 1489], [1, 2, 1530]]}}
+      "outcome": {"counts": {"draws": 6000, "pairs": [[0, 2, 3010], [1, 1, 1524], [1, 2, 1466]]}}
     },
     {
       "name": "pair-the-default-reads-no-room",
       "prefill_policy": "power_of_two:least_requests",
       "decode_policy": "random",
       "shed": false,
+      "wire": "grpc",
       "prefills": [
         {"in_flight": 4, "state": "over", "transport": "a"},
         {"in_flight": 2, "state": "over", "transport": "b"}

@@ -1,0 +1,99 @@
+shows: Under a controller a request held past its queue's timeout is refused with 429 policy_hold_timeout and a Retry-After, reaches no worker, and the controller counts its ticket's end as waited.
+
+not_under:
+  - file: not-under-count-only.yaml
+    why: Under count-only no request is held, so `behind` is placed beside `ahead` and no ticket ends.
+
+controller: { replicas: [lead] }
+
+gateway:
+  # The gateway takes the hold on a ticket of its own when the controller's
+  # answer takes longer than this wait (5 ms unwritten): the cell waits the
+  # most the flag allows.
+  args: [--grand-central-answer-wait-ms, "50"]
+
+workers:
+  # One decode pass every 250 ms: a request of N output tokens runs N passes.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Until the controller's load limit counts the worker: see the README
+  # (#11676). It goes in band -100, which no count of the cell reads.
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  # 32 passes of 250 ms: this request fills the load limit for 8 seconds,
+  # far past the timeout of the request behind it.
+  - send:
+      as: ahead
+      open: true
+      body: { model: mock-model, max_tokens: 32, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 1
+  - send:
+      as: behind
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  # The gateway gives the ticket up without waiting for its controller, and the
+  # controller's page is read once: wait until its hold is empty.
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_held
+        labels: { admission: gate }
+        is: 0
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+  # The answer comes no sooner than the 2-second timeout, and while `ahead`
+  # is still running.
+  - answers:
+      of: behind
+      status: 429
+      code: policy_hold_timeout
+      headers:
+        retry-after: { min: 1, max: 5 }
+      took_ms: { min: 2000 }
+      ended_before: ahead
+  - received: { a: 2 }
+  - metric:
+      of: lead
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 1
+  # The wait ran out on the gateway's clock, and the gateway said so: the
+  # controller counts the end as a gateway alone does, and no client left.
+  - metric:
+      of: lead
+      name: smg_policy_admission_tickets_total
+      labels: { admission: gate, band: "0", end: waited }
+      is: 1
+  - metric:
+      of: lead
+      name: smg_policy_admission_tickets_total
+      labels: { admission: gate, band: "0", end: client }
+      is: 0
+  # The ticket was the controller's: the gateway's own page counts no end.
+  - metric:
+      name: smg_policy_admission_tickets_total
+      labels: { admission: gate, band: "0", end: waited }
+      is: 0
