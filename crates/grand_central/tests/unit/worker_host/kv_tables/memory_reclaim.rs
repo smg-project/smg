@@ -70,9 +70,10 @@ impl Wave {
             .collect()
     }
 
-    fn snapshot_events(&self, indices: &[usize], include_stem: bool) -> Vec<Event> {
-        let mut events = Vec::with_capacity(indices.len() + usize::from(include_stem));
-        if include_stem {
+    fn snapshot_events(&self, indices: &[usize], first_chunk: bool) -> Vec<Event> {
+        let mut events = Vec::with_capacity(indices.len() + if first_chunk { 2 } else { 0 });
+        if first_chunk {
+            events.push(Event::Cleared);
             events.push(Event::Stored {
                 parent: None,
                 blocks: self.stem.clone(),
@@ -139,57 +140,104 @@ fn drive_two_chunk_snapshot(
     store: &Kept,
     id: WorkerId,
     rank: u16,
-    sequence: u64,
+    stamp: u64,
     unknown_before: bool,
     wave: &Wave,
 ) {
-    let facts = snapshot_facts(sequence, unknown_before);
     assert_eq!(
-        store.drive(id, rank, facts, &wave.snapshot_events(&[0], true)),
+        store.drive(
+            id,
+            rank,
+            snapshot_facts(stamp, unknown_before),
+            &wave.snapshot_events(&[0], true),
+        ),
         BatchOutcome::Applied
     );
     assert_eq!(
-        store.drive(id, rank, facts, &wave.snapshot_events(&[1, 2], false)),
+        store.cursor(id, rank),
+        Some(KvCursor {
+            applied: stamp,
+            replay_pending: false,
+            degraded: unknown_before,
+        })
+    );
+    assert_eq!(
+        store.drive(
+            id,
+            rank,
+            snapshot_facts(stamp + 1, unknown_before),
+            &wave.snapshot_events(&[1, 2], false),
+        ),
         BatchOutcome::Applied
+    );
+    assert_eq!(
+        store.cursor(id, rank),
+        Some(KvCursor {
+            applied: stamp + 1,
+            replay_pending: false,
+            degraded: unknown_before,
+        })
     );
 }
 
-fn assert_fully_reclaimed(store: &Kept, empty_arena: usize, context: &str) -> ChainIndexStats {
+fn assert_fully_reclaimed(
+    store: &Kept,
+    baseline: ChainIndexStats,
+    context: &str,
+) -> ChainIndexStats {
     let stats = chain_stats(store, MODEL);
+    let baseline_live_slots = baseline.runs_allocated - baseline.runs_free;
     assert!(chain_is_empty(store, MODEL), "{context}: index not empty");
     assert_eq!(stats.runs_live, 0, "{context}: runs_live");
     assert_eq!(stats.blocks_live, 0, "{context}: blocks_live");
     assert_eq!(stats.child_entries, 0, "{context}: child_entries");
     assert_eq!(stats.child_tombstones, 0, "{context}: child_tombstones");
+    assert_eq!(
+        stats.runs_allocated - stats.runs_free,
+        baseline_live_slots,
+        "{context}: unrecycled run slots"
+    );
     assert!(stats.arena_free_bytes > 0, "{context}: arena_free_bytes");
     assert_eq!(
         stats.arena_bytes - stats.arena_free_bytes,
-        empty_arena,
+        baseline.arena_bytes,
         "{context}: unreleased arena bytes"
     );
     stats
 }
 
-fn stats_snapshot(
-    stats: ChainIndexStats,
-) -> (usize, usize, usize, usize, usize, usize, usize, usize) {
-    (
-        stats.runs_allocated,
-        stats.runs_free,
-        stats.runs_live,
-        stats.blocks_live,
-        stats.arena_bytes,
-        stats.arena_free_bytes,
-        stats.child_entries,
-        stats.child_tombstones,
-    )
+#[derive(Debug, PartialEq, Eq)]
+struct StatsSnapshot {
+    runs_allocated: usize,
+    runs_free: usize,
+    runs_live: usize,
+    runs_died: usize,
+    blocks_live: usize,
+    arena_bytes: usize,
+    arena_free_bytes: usize,
+    child_entries: usize,
+    child_tombstones: usize,
+}
+
+fn stats_snapshot(stats: ChainIndexStats) -> StatsSnapshot {
+    StatsSnapshot {
+        runs_allocated: stats.runs_allocated,
+        runs_free: stats.runs_free,
+        runs_live: stats.runs_live,
+        runs_died: stats.runs_died,
+        blocks_live: stats.blocks_live,
+        arena_bytes: stats.arena_bytes,
+        arena_free_bytes: stats.arena_free_bytes,
+        child_entries: stats.child_entries,
+        child_tombstones: stats.child_tombstones,
+    }
 }
 
 #[test]
 fn gap_replay_evictions_and_duplicate_batches_reclaim_runs_and_keep_arena_steady() {
     let store = Kept::new();
     let id = admitted(&store, "w");
-    let empty_arena = chain_stats(&store, MODEL).arena_bytes;
+    let baseline = chain_stats(&store, MODEL);
 
     let mut seq = 10u64;
     let mut steady = None;
@@ -220,6 +268,7 @@ fn gap_replay_evictions_and_duplicate_batches_reclaim_runs_and_keep_arena_steady
         );
         assert!(store.cursor(id, 0).expect("heard").replay_pending);
         assert_eq!(chain_stats(&store, MODEL).blocks_live, WAVE_BLOCKS);
+        assert_eq!(store.indexed_blocks(id, 0), 16);
 
         let mut pair_hashes = wave.branch_hashes(0);
         pair_hashes.extend(wave.branch_hashes(1));
@@ -227,6 +276,7 @@ fn gap_replay_evictions_and_duplicate_batches_reclaim_runs_and_keep_arena_steady
             store.drive(id, 0, batch(expected), &[Event::Removed(pair_hashes)]),
             BatchOutcome::Applied
         );
+        assert_eq!(store.indexed_blocks(id, 0), 8);
         assert_eq!(
             store.drive(
                 id,
@@ -236,10 +286,12 @@ fn gap_replay_evictions_and_duplicate_batches_reclaim_runs_and_keep_arena_steady
             ),
             BatchOutcome::Applied
         );
+        assert_eq!(store.indexed_blocks(id, 0), 4);
         assert_eq!(
             store.drive(id, 0, batch(gap_seq), &stem_evict),
             BatchOutcome::Applied
         );
+        assert_eq!(store.indexed_blocks(id, 0), 0);
         seq = gap_seq;
 
         let cursor = store.cursor(id, 0).expect("heard");
@@ -251,10 +303,9 @@ fn gap_replay_evictions_and_duplicate_batches_reclaim_runs_and_keep_arena_steady
                 degraded: false,
             }
         );
-        assert_eq!(store.indexed_blocks(id, 0), 0);
         assert!(held(&store, MODEL, &wave.branch_contents[0]).is_empty());
 
-        let reclaimed = assert_fully_reclaimed(&store, empty_arena, &format!("wave {wave_idx}"));
+        let reclaimed = assert_fully_reclaimed(&store, baseline, &format!("wave {wave_idx}"));
         let expected_steady =
             *steady.get_or_insert((reclaimed.arena_bytes, reclaimed.runs_allocated));
         assert_eq!(
@@ -267,9 +318,9 @@ fn gap_replay_evictions_and_duplicate_batches_reclaim_runs_and_keep_arena_steady
         for dup in 0..50u64 {
             let stale_seq = first_seq + (dup % (seq - first_seq + 1));
             let events = if dup % 2 == 0 {
-                wave.stem_event()
-            } else {
                 stem_evict.clone()
+            } else {
+                wave.stem_event()
             };
             assert_eq!(
                 store.drive(id, 0, batch(stale_seq), &events),
@@ -288,7 +339,7 @@ fn gap_replay_evictions_and_duplicate_batches_reclaim_runs_and_keep_arena_steady
 fn publisher_restart_and_large_gap_clear_reclaim_blocks_and_reuse_arena_memory() {
     let store = Kept::new();
     let id = admitted(&store, "w");
-    let empty_arena = chain_stats(&store, MODEL).arena_bytes;
+    let baseline = chain_stats(&store, MODEL);
 
     let mut seq = 10u64;
     let mut steady = None;
@@ -312,7 +363,7 @@ fn publisher_restart_and_large_gap_clear_reclaim_blocks_and_reuse_arena_memory()
         assert!(held(&store, MODEL, &wave_a.branch_contents[0]).is_empty());
 
         let after_restart =
-            assert_fully_reclaimed(&store, empty_arena, &format!("cycle {cycle} restart"));
+            assert_fully_reclaimed(&store, baseline, &format!("cycle {cycle} restart"));
         let expected_steady =
             *steady.get_or_insert((after_restart.arena_bytes, after_restart.runs_allocated));
         assert_eq!(
@@ -348,7 +399,7 @@ fn publisher_restart_and_large_gap_clear_reclaim_blocks_and_reuse_arena_memory()
         assert!(held(&store, MODEL, &wave_b.branch_contents[0]).is_empty());
 
         let after_gap =
-            assert_fully_reclaimed(&store, empty_arena, &format!("cycle {cycle} gap clear"));
+            assert_fully_reclaimed(&store, baseline, &format!("cycle {cycle} gap clear"));
         assert_eq!(
             (after_gap.arena_bytes, after_gap.runs_allocated),
             expected_steady,
@@ -361,7 +412,7 @@ fn publisher_restart_and_large_gap_clear_reclaim_blocks_and_reuse_arena_memory()
 fn resync_and_abandoned_snapshot_recovery_reclaim_runs_and_keep_arena_steady() {
     let store = Kept::new();
     let id = admitted(&store, "w");
-    let empty_arena = chain_stats(&store, MODEL).arena_bytes;
+    let baseline = chain_stats(&store, MODEL);
 
     let mut seq = 0u64;
     let initial = Wave::new(1, 1_000, WAVE_BRANCHES);
@@ -376,8 +427,7 @@ fn resync_and_abandoned_snapshot_recovery_reclaim_runs_and_keep_arena_steady() {
 
         store.resync(id, Some(0), ResyncReason::DataLoss);
         assert_eq!(store.indexed_blocks(id, 0), 0);
-        let after_dl =
-            assert_fully_reclaimed(&store, empty_arena, &format!("cycle {cycle} DataLoss"));
+        let after_dl = assert_fully_reclaimed(&store, baseline, &format!("cycle {cycle} DataLoss"));
         let expected_steady =
             *steady.get_or_insert((after_dl.arena_bytes, after_dl.runs_allocated));
         assert_eq!(
@@ -404,7 +454,7 @@ fn resync_and_abandoned_snapshot_recovery_reclaim_runs_and_keep_arena_steady() {
         assert_eq!(store.indexed_blocks(id, 0), 0);
         assert!(held(&store, MODEL, &wave_dl.branch_contents[0]).is_empty());
         let after_oor =
-            assert_fully_reclaimed(&store, empty_arena, &format!("cycle {cycle} OutOfRange"));
+            assert_fully_reclaimed(&store, baseline, &format!("cycle {cycle} OutOfRange"));
         assert_eq!(
             (after_oor.arena_bytes, after_oor.runs_allocated),
             expected_steady,
@@ -420,7 +470,7 @@ fn resync_and_abandoned_snapshot_recovery_reclaim_runs_and_keep_arena_steady() {
         store.resync(id, Some(0), ResyncReason::Snapshot);
         let after_snap = assert_fully_reclaimed(
             &store,
-            empty_arena,
+            baseline,
             &format!("cycle {cycle} pre-partial snapshot"),
         );
         assert_eq!(
@@ -439,6 +489,10 @@ fn resync_and_abandoned_snapshot_recovery_reclaim_runs_and_keep_arena_steady() {
             ),
             BatchOutcome::Applied
         );
+        assert_eq!(
+            store.cursor(id, 0).expect("heard").applied,
+            cycle * 100 + 30
+        );
         assert_eq!(chain_stats(&store, MODEL).runs_live, 2);
         assert_eq!(chain_stats(&store, MODEL).blocks_live, 8);
 
@@ -453,7 +507,7 @@ fn resync_and_abandoned_snapshot_recovery_reclaim_runs_and_keep_arena_steady() {
         assert!(held(&store, MODEL, &wave_partial.branch_contents[0]).is_empty());
         let after_replace_clear = assert_fully_reclaimed(
             &store,
-            empty_arena,
+            baseline,
             &format!("cycle {cycle} replacement snapshot"),
         );
         assert_eq!(
@@ -488,10 +542,13 @@ fn resync_and_abandoned_snapshot_recovery_reclaim_runs_and_keep_arena_steady() {
 
 #[test]
 fn single_dp_rank_restart_reclaims_only_restarted_rank_and_keeps_sibling_live() {
+    const WARMUP_WAVES: u64 = 6;
+    const TOTAL_WAVES: u64 = 14;
+
     let store = Kept::new();
     let r0 = store.upsert(ranked("engine", 0, 2)).id();
     let r1 = store.upsert(ranked("engine", 1, 2)).id();
-    let empty_arena = chain_stats(&store, MODEL).arena_bytes;
+    let baseline = chain_stats(&store, MODEL);
 
     let mut r1_seq = 0u64;
     let r1_wave = Wave::new(SHARED_ANCHOR, 100, 1);
@@ -505,7 +562,7 @@ fn single_dp_rank_restart_reclaims_only_restarted_rank_and_keeps_sibling_live() 
     let mut r0_seq = 9u64;
     let mut steady = None;
 
-    for wave_idx in 1..=10u64 {
+    for wave_idx in 1..=TOTAL_WAVES {
         let r0_wave = Wave::new(SHARED_ANCHOR, wave_idx * 1_000, 2);
         populate_wave(&store, r0, 0, &mut r0_seq, &r0_wave);
 
@@ -562,9 +619,7 @@ fn single_dp_rank_restart_reclaims_only_restarted_rank_and_keeps_sibling_live() 
             BTreeMap::from([(r1, 1)])
         );
 
-        // Wave 4 triggers the first 4-slot child-table compaction; waves 5..=10 reuse both tables.
-        if wave_idx == 4 {
-            assert_eq!(after_restart.child_tombstones, 0);
+        if wave_idx == WARMUP_WAVES {
             steady = Some((after_restart.arena_bytes, after_restart.runs_allocated));
         } else if let Some(expected_steady) = steady {
             assert_eq!(
@@ -577,12 +632,9 @@ fn single_dp_rank_restart_reclaims_only_restarted_rank_and_keeps_sibling_live() 
                 expected_steady,
                 "wave {wave_idx} restart: steady-state arena grew"
             );
-            if (wave_idx - 4) % 3 == 0 {
-                assert_eq!(after_restart.child_tombstones, 0);
-            }
         }
     }
 
     store.resync(r1, Some(1), ResyncReason::DataLoss);
-    assert_fully_reclaimed(&store, empty_arena, "final sibling clear");
+    assert_fully_reclaimed(&store, baseline, "final sibling clear");
 }

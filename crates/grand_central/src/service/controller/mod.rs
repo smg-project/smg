@@ -6,6 +6,7 @@ pub(crate) mod config;
 mod decide;
 mod decision_slots;
 mod floor;
+mod frame_block_sizes;
 mod frame_decision;
 mod frame_loads;
 mod frame_request;
