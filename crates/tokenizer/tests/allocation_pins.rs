@@ -1500,12 +1500,15 @@ fn kimi_k3_xtml_no_clone_road_and_borrowed_attrs_pin() {
     assert_eq!(plain_out, extra_out);
     assert_eq!(
         extra_calls, plain_calls,
-        "40 ignored fields must add 0 allocs on no-clone road ({extra_calls} vs {plain_calls})"
+        "41 extra fields (40 keys + unused_payload) must add 0 allocs ({extra_calls} vs {plain_calls})"
     );
     assert_eq!(
         plain_calls, 51,
         "100 KB single-turn XTML render made {plain_calls} allocs (main: 87)"
     );
+    // Reads 310,620 today (body copy into segment, flattened output growth, tags).
+    // The floor rejects a zero counter; one more full copy of the message adds at
+    // least another `BODY_LEN` and crosses the ceiling.
     assert!(
         (2 * BODY_LEN..340_000).contains(&plain_bytes),
         "100 KB render allocated {plain_bytes} bytes (expected in {}..340000)",
