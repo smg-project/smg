@@ -660,7 +660,8 @@ pub(crate) async fn check_invariants_and_trace(
             .filter_map(|name| seen.page(name).map(|page| (name.as_str(), page)))
             .collect(),
     };
-    let (trace, trace_findings) = trace::check(cell, &seen.receipts, bed, client, &pages).await;
+    let m = &seen.mark_metrics;
+    let (trace, trace_findings) = trace::check(cell, &seen.receipts, bed, client, &pages, m).await;
     findings.extend(trace_findings);
     if trace.is_some() {
         seen.trace = trace;

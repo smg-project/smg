@@ -369,7 +369,7 @@ fn count(ids: &[u32], id: u32) -> usize {
 
 fn segment_ids(tok: &HuggingFaceTokenizer, messages: &[Value]) -> Vec<u32> {
     let marked = tok
-        .render_marked(messages, chat_params())
+        .render_marked(Cow::Borrowed(messages), chat_params())
         .map(|(marked, _)| marked)
         .expect("the marked rendering");
     tok.core
@@ -618,7 +618,7 @@ fn a_control_token_the_vocabulary_lacks_is_text_as_the_flat_encode_made_it() {
     // region between the controls the vocabulary has (the reminder
     // follows the user turn's assistant header and think token).
     let marked = tok
-        .render_marked(&messages, chat_params())
+        .render_marked(Cow::Borrowed(&messages), chat_params())
         .map(|(marked, _)| marked)
         .expect("the marked rendering");
     let segments = marks::segments(&marked).expect("paired marks");
@@ -838,7 +838,8 @@ fn the_recorded_prompts_of_the_real_vocabulary_encode_the_same_by_segments() {
         // fixture test checks the refusal and the case's recorded ids).
         if case.reasoning_effort.as_ref().is_some_and(Value::is_number) {
             assert!(
-                tok.render_marked(&case.messages, params).is_err(),
+                tok.render_marked(Cow::Borrowed(&case.messages), params)
+                    .is_err(),
                 "case {}",
                 case.name
             );
@@ -853,7 +854,7 @@ fn the_recorded_prompts_of_the_real_vocabulary_encode_the_same_by_segments() {
         let messages =
             developer_messages_as_system(&case.messages).unwrap_or_else(|| case.messages.clone());
         let marked = tok
-            .render_marked(&messages, params)
+            .render_marked(Cow::Owned(messages), params)
             .map(|(marked, _)| marked)
             .unwrap_or_else(|e| panic!("case {}: {e}", case.name));
         let segments = marks::segments(&marked).expect("paired marks");

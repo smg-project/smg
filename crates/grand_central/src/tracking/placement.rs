@@ -707,9 +707,9 @@ impl Placement<'_> {
         })
     }
 
-    pub(crate) fn keep_held_blocks(&mut self, blocks: u16) {
+    pub(crate) fn keep_held_tokens(&mut self, tokens: u32) {
         if let Some(held) = self.held.guard_mut() {
-            held.keep_held_blocks(blocks);
+            held.keep_held_tokens(tokens);
         }
     }
 

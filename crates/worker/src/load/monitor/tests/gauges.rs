@@ -874,3 +874,109 @@ async fn annotated_rollup_aggregates_and_diffs_capacity_and_pd_series() {
         );
     }
 }
+
+#[test]
+fn arbitrary_pd_roles_do_not_intern_through_the_load_monitor() {
+    use crate::metrics::{handles, writers::is_interned};
+
+    for keep in [false, true] {
+        let custom_roles: Vec<String> = (0..10)
+            .map(|i| format!("pd-monitor-overflow-{keep}-{i}"))
+            .collect();
+        let mut loads: Vec<SchedulerLoadSnapshot> = custom_roles
+            .iter()
+            .enumerate()
+            .map(|(i, mode)| SchedulerLoadSnapshot {
+                worker: Some(format!("http://sub-{i}:1")),
+                dp_rank: 0,
+                num_running_reqs: 1,
+                disagg_mode: Some(mode.clone()),
+                prefill_queue_reqs: Some((i + 1) as i32),
+                ..Default::default()
+            })
+            .collect();
+        loads.push(SchedulerLoadSnapshot {
+            worker: Some("http://sub-prefill:1".to_string()),
+            dp_rank: 0,
+            num_running_reqs: 1,
+            disagg_mode: Some("prefill".to_string()),
+            prefill_queue_reqs: Some(42),
+            ..Default::default()
+        });
+        let rollup = WorkerLoadResponse {
+            dp_rank_count: loads.len() as i32,
+            loads,
+            ..Default::default()
+        };
+
+        let mut cleared_rendered = String::new();
+        let rendered = render_with_recorder(|| {
+            handles::force_on_this_thread(Some(keep));
+            let (registry, monitor) = build_monitor();
+            let gw = ready_worker("http://w:1", "m");
+            registry.register(Arc::clone(&gw)).unwrap();
+            polled(&monitor, &gw, rollup.clone());
+            polled(&monitor, &gw, rollup);
+            handles::force_on_this_thread(None);
+        });
+        for (i, role) in custom_roles.iter().enumerate() {
+            assert!(
+                !is_interned(role),
+                "keep={keep}: arbitrary PD role {role} leaked into STRING_INTERNER"
+            );
+            assert!(
+                series_with(
+                    &rendered,
+                    "smg_engine_pd_prefill_queue_reqs",
+                    &format!("role=\"{role}\"")
+                )
+                .ends_with(&format!(" {}", i + 1)),
+                "keep={keep} role={role}:\n{rendered}"
+            );
+        }
+        assert!(
+            series_with(
+                &rendered,
+                "smg_engine_pd_prefill_queue_reqs",
+                "role=\"prefill\""
+            )
+            .ends_with(" 42"),
+            "keep={keep}:\n{rendered}"
+        );
+
+        let clear_role = format!("pd-monitor-clear-{keep}");
+        let one = WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 1,
+                disagg_mode: Some(clear_role.clone()),
+                prefill_queue_reqs: Some(7),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        cleared_rendered.push_str(&render_with_recorder(|| {
+            handles::force_on_this_thread(Some(keep));
+            let (registry, monitor) = build_monitor();
+            let gw = ready_worker("http://w:1", "m");
+            registry.register(Arc::clone(&gw)).unwrap();
+            polled(&monitor, &gw, one);
+            polled(&monitor, &gw, WorkerLoadResponse::default());
+            handles::force_on_this_thread(None);
+        }));
+        assert!(
+            !is_interned(&clear_role),
+            "keep={keep}: cleared arbitrary PD role {clear_role} leaked into STRING_INTERNER"
+        );
+        assert!(
+            series_with(
+                &cleared_rendered,
+                "smg_engine_pd_prefill_queue_reqs",
+                &format!("role=\"{clear_role}\"")
+            )
+            .ends_with(" -1"),
+            "keep={keep}:\n{cleared_rendered}"
+        );
+    }
+}
