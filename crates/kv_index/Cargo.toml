@@ -58,5 +58,13 @@ harness = false
 name = "churn"
 harness = false
 
+[[bench]]
+name = "reads"
+harness = false
+
+[[bench]]
+name = "read_tail"
+harness = false
+
 [lints]
 workspace = true
