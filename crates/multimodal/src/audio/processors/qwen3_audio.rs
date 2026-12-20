@@ -1604,7 +1604,6 @@ mod tests {
         }
     }
 
-    /// Pins non-finite refusals across positions and dual-refusal order via `audio::finite`.
     #[test]
     fn refuses_non_finite_samples_across_positions_and_preserves_refusal_order() {
         let processor = Qwen3AudioProcessor::new();
@@ -1642,18 +1641,15 @@ mod tests {
             }
         }
 
-        // Subnormal and negative zero are finite and accepted.
         let finite_edge = make([f32::MIN_POSITIVE * 0.5, -0.0_f32].repeat(128), 16_000);
         assert!(processor.preprocess_decoded_clips(&[&finite_edge]).is_ok());
 
-        // Batch whose second clip has a tail NaN is refused.
         let good = make(vec![0.1_f32; 256], 16_000);
         let mut bad_tail = vec![0.1_f32; 255];
         bad_tail[253] = f32::NAN;
         let bad_clip = make(bad_tail, 16_000);
         expect_non_finite(&[&good, &bad_clip], "second clip tail NaN");
 
-        // Dual-refusal order: rate == 0 and empty run before finiteness; finiteness before feature cap.
         let bad_rate = make(vec![f32::NAN; 160], 0);
         assert_eq!(
             processor
