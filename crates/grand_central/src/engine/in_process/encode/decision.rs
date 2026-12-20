@@ -1,18 +1,11 @@
-//! The steps of an encode request's decision. The types of a decision's
-//! answer stand in [`crate::engine::decision`], and this module holds
-//! none of them: it holds the steps that fill one for an encode request.
+//! The steps of an encode request's decision; the types of its answer stand in
+//! [`crate::engine::decision`].
 //!
-//! [`decide`] is one decision over the three lists, and issues no lease.
-//! [`decided`] is that decision with the lease a pick issues, as the
-//! engine of a gateway's own process takes it. Under a document that
-//! turns an admission on, every entry asks a request its admission ahead
-//! of its decision ([`asked_of_its_admission`]), where a binding of the
-//! request's model names one that is on: its prefills' list says so
-//! ([`asks_its_admission`]). A request of a model whose bindings name
-//! none is asked nothing.
-//!
-//! The lists a host hands for such a request, and the entries that take
-//! these steps, stand in the parent.
+//! [`decide`] is one decision over the three lists and issues no lease; [`decided`] adds the
+//! lease a pick issues, as the engine of a gateway's own process takes it. Under a document that
+//! turns an admission on, every entry asks a request its admission first
+//! ([`asked_of_its_admission`]) where a binding of its model names one that is on
+//! ([`asks_its_admission`]); a request whose model's bindings name none is asked nothing.
 
 use std::{sync::Arc, time::Instant};
 
@@ -41,18 +34,18 @@ use crate::engine::{
     TokenKey,
 };
 
-/// One decision of an encode request over the `lists` its host handed: no lease is issued, no id is
-/// taken and no stage is told. The request is declined, `placed` cleared, under [`WIRES`] where it
+/// One decision of an encode request over the `lists` its host handed: no lease is issued, no id
+/// taken, no stage told. The request is declined, `placed` cleared, under [`WIRES`] where it
 /// states wires and fails [`on_its_wires`], and under [`DECODE_LATER`] where
-/// [`held_from_a_later_decode`] holds. The decision, not its host, narrows encoders: the host lays
-/// its facts by place in the whole lists ([`EncodeLists::facts`],
-/// [`EncodeLists::prefill_classes`]). Under stated wires an item's encoder is one dialed on a
-/// stated wire, and a prefill only other encoders hand to is not its pair's. A request with no item
-/// takes none. `sends_to`
+/// [`held_from_a_later_decode`] holds. The host lays its facts by place in the whole lists
+/// ([`EncodeLists::facts`], [`EncodeLists::prefill_classes`]); the decision narrows encoders:
+/// under stated wires an item's encoder is one dialed on a stated wire, and a prefill only other
+/// encoders hand to is not its pair's. A request with no item takes none. `sends_to`
 /// ([`RequestMaker::sends_to`](crate::engine::decision_engine::RequestMaker::sends_to)) says
 /// whether the caller sends to a target of the pick: each side's record of sent prefixes is written
 /// for the first one, none where `sends_to_encoder` says it skips the placed encoder. `stepped`
 /// steps a request sized by its prefills' column ([`asked_sizing`]); any other hands [`NoStep`].
+/// `passed` is read off `late`.
 #[inline]
 #[expect(
     clippy::too_many_arguments,
@@ -75,9 +68,8 @@ pub(super) fn decide<'p>(
     stepped: impl PairStep,
     into: &mut Decision,
 ) {
-    // The engine's own value of each of the pair's lists, asked of its cell
-    // once. The encoders' is asked where it is read: by the wires' test, or
-    // where their rows are written.
+    // The pair's lists are asked of their cell once. The encoders' is asked where it is read:
+    // by the wires' test, or where their rows are written.
     let sides = lists.asked(own);
     let mut encoders = None;
     if !request.constraints.wire_modes.is_empty() {
@@ -94,8 +86,8 @@ pub(super) fn decide<'p>(
         *into = single::declined(own, request, DECODE_LATER);
         return;
     }
-    // The pair's side that may be decided inside a token tree its host
-    // lends is asked for its tree on a road of its own, as a pair's is.
+    // The pair's side that may be decided inside a token tree its host lends is asked for its
+    // tree on a road of its own, as a pair's is.
     let (prefill, decode) = (sides.0.affinity(), sides.1.affinity());
     let kind = request.facts.hash_kind;
     let passed = late.is_some_and(|made| made.passed());
@@ -140,12 +132,10 @@ pub(super) fn decide<'p>(
     );
 }
 
-/// Whether these lists leave a request of `cx` to its pair: it states a
-/// subset hint, or places or a mask of its own, with no hard demand that
-/// these lists decide beside them. Its pair's own decision answers such a
-/// request ([`PairLists::decide_over`]), and asks its admission too.
-///
-/// In line at its callers: the decision's pass keeps the rows it had.
+/// Whether these lists leave a request of `cx` to its pair: it states a subset hint, or places or
+/// a mask of its own, with no hard demand that these lists decide beside them. Its pair's own
+/// decision answers it ([`PairLists::decide_over`]), and asks its admission too. In line at its
+/// callers: the decision's pass keeps the rows it had.
 ///
 /// [`PairLists::decide_over`]: crate::engine::in_process::pair::PairLists::decide_over
 #[inline(always)]
@@ -163,8 +153,7 @@ pub(super) fn left_to_its_pair(cx: &Constraints<'_>) -> bool {
 /// The wires' test of an encode request whose constraints `cx` state wires: every worker of its
 /// pair's two lists is dialed on one of them and, where it carries an item, its encoders' list
 /// holds no encoder or one dialed on a stated wire. Also answers the encoders' list where the test
-/// asked its cell. A request that [`decide`] declines for failing it is asked nothing of its
-/// admission ([`declined_ahead`]).
+/// asked its cell. In line at both its callers: the decision lends its items to no call.
 #[inline(always)]
 fn on_its_wires<'m>(
     own: Loaded<'_, '_>,
@@ -174,15 +163,12 @@ fn on_its_wires<'m>(
     cx: &Constraints<'_>,
 ) -> (bool, Option<&'m PoolMembers>) {
     let wires = cx.wire_modes;
-    // The pair's two lists are their host's to hand on the request's
-    // wires: every worker of both is dialed on one.
     let on_wires = wires.contains(prefill.wires().union(decode.wires()));
     if !on_wires || items.keys.is_empty() {
         return (on_wires, None);
     }
-    // The encoders are held to less: the decision leaves out each one off
-    // the stated wires, so one on them is enough. A list of no encoder is
-    // the encode side's own gap.
+    // Encoders are held to less: the decision leaves out each one off the stated wires, so one
+    // on them is enough. A list of no encoder is the encode side's own gap.
     let asked = own.members_of(lists.encoders);
     let theirs = asked.wires();
     (theirs.is_empty() || theirs.intersects(wires), Some(asked))
@@ -191,25 +177,23 @@ fn on_its_wires<'m>(
 /// Whether an encode request that states the later decode is declined for it ([`DECODE_LATER`]):
 /// its items hold its decode to the ones that take images, or its hard demand names its media
 /// ([`splits`]). It reads the request's own facts and no list, so it holds also where no decode
-/// takes images. A request it declines is asked nothing of its admission ([`declined_ahead`]).
+/// takes images. In line at both its callers: the decision lends its items to no call.
 #[inline(always)]
 fn held_from_a_later_decode(request: &Request<'_>, items: &EncodeItems<'_>) -> bool {
-    // A decode asked again takes no items: it reads no image fact, and it
-    // holds the decode to the whole demand, the media's part with it.
+    // A decode asked again takes no items: it reads no image fact, and it holds the decode to
+    // the whole demand, the media's part with it.
     let images = items.holds_decode_to_images(request.facts.media.holds_pixels());
     let cx = &request.constraints;
     cx.decode_later && (images || splits(items, cx.demands))
 }
 
-/// The entry of an encode request that asks its admission
-/// ([`asked_of_its_admission`]).
+/// The entry of an encode request that asks its admission ([`asked_of_its_admission`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Entry {
-    /// The lists' own decision ([`EncodeLists::decide`]): it declines no
-    /// request ahead of its pass, and issues no lease.
+    /// The lists' own decision ([`EncodeLists::decide`]): it declines no request ahead of its
+    /// pass, and issues no lease.
     Lists,
-    /// The decision that issues no lease
-    /// ([`Loaded::decide_encode_without_lease`]).
+    /// The decision that issues no lease ([`Loaded::decide_encode_without_lease`]).
     Unleased,
     /// The decision that issues a lease ([`decided`]). Its ask keeps a booking, as
     /// [`Self::Unleased`]'s does where that entry is handed an asker's word.
@@ -241,17 +225,15 @@ fn declined_ahead(
 }
 
 /// The admission ask of an encode request ahead of its decision, at its call's first ask only.
-/// Every entry makes it, here or through [`asked_sizing`], behind [`asks_its_admission`]:
-/// [`decided`], [`Loaded::decide_encode_without_lease`] and [`EncodeLists::decide`]. So a request
-/// is charged and judged once by whichever call decides it, one whose binding is of another plan
-/// included ([`admitted::leased`](super::super::admitted::leased)).
+/// Every entry makes it, here or through [`asked_sizing`], behind [`asks_its_admission`], so a
+/// request is charged and judged once by whichever call decides it, one whose binding is of
+/// another plan included ([`admitted::leased`](super::super::admitted::leased)).
 ///
 /// A request these lists leave to its pair ([`left_to_its_pair`]) is asked by its pair's
-/// decision; here only its encoders' list is asked its word, where its own model's load limits may
+/// decision; here only its encoders' list is asked its word, where its model's load limits may
 /// read that pool. At every entry but [`Entry::Lists`], one its decision declines ahead
-/// ([`declined_ahead`]) is asked nothing. Any other is asked over the lists of its own road
-/// ([`asked_with_encoders`], [`asked_over`]). A limit of tokens charges the size `asker` states,
-/// else the placing call's (`late`).
+/// ([`declined_ahead`]) is asked nothing. Any other is asked over the lists of its own road. A
+/// limit of tokens charges the size `asker` states, else the placing call's (`late`).
 #[cold]
 #[inline(never)]
 #[expect(
@@ -272,11 +254,12 @@ pub(super) fn asked_of_its_admission<'m>(
 }
 
 /// [`asked_of_its_admission`] at an entry whose decision can take the request's admission step
-/// inside it: [`decided`] and the lists' own decision. A request sized by its prefills' column is
+/// inside it ([`decided`], the lists' own decision). A request sized by its prefills' column is
 /// asked nothing here: `sized` is filled with its load limits and road ([`SizedRoad`]), no limit
-/// charged it here, no part of it is booked, and the step answered is of no use. Every other
-/// request is asked as ever, at its whole prompt under such load limits too, and `sized` stands
-/// as it was handed.
+/// charges it here and no part of it is booked, and the step answered is of no use. Every other
+/// request is asked at its whole prompt, under such load limits too, and `sized` stands as
+/// handed. `sized` is an out-parameter, not part of the returned [`Step`]: a value holding both
+/// would be copied whole at each ask.
 ///
 /// A request is sized only under a document whose `epd` bindings name an admission that reads the
 /// tokens left to prefill (`sizes_encode`), and only where its lists found such load limits at
@@ -301,11 +284,9 @@ pub(super) fn asked_sizing<'m>(
     asked_or_sized(own, lists, request, asked, loads, late, None, now, room)
 }
 
-/// The one body of [`asked_of_its_admission`] and of [`asked_sizing`], in
-/// line in each. `sized` is the room that the second hands for the load
-/// limits and the road of a request that takes its step inside its
-/// decision. The first hands no room, and its copy holds no row of that
-/// road.
+/// The one body of [`asked_of_its_admission`] and of [`asked_sizing`], in line in each. `sized`
+/// is the room the second hands for the load limits and road of a request that takes its step
+/// inside its decision. The first hands none, and its copy holds no row of that road.
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
@@ -327,13 +308,11 @@ fn asked_or_sized<'m>(
         return Step::Go;
     }
     let facts = &request.facts;
-    // Whether a load limit of the document reads the encoders' pool. Under a
-    // document with none no list of theirs is asked.
     let load_limited = own.document.load_limits_encoders;
     if left_to_its_pair(cx) {
-        // The pair's own decision asks its two lists alone: the encoders'
-        // list is asked its word here, by the snapshot this request reads,
-        // where the load limits of the request's own model may read their pool.
+        // The pair's own decision asks its two lists alone: the encoders' list is asked its word
+        // here, by the snapshot this request reads, where the request's own model's load limits
+        // may read their pool.
         if load_limited && own.members_of(lists.pair.prefill).may_gate_encoders() {
             let encoders = own.members_of(lists.encoders);
             let place = (facts.model, facts.phase);
@@ -346,9 +325,9 @@ fn asked_or_sized<'m>(
         return Step::Go;
     }
     let (pair, entry) = ([prefill, decode], (late, asker, by));
-    // Under a document whose `epd` bindings name an admission reading tokens
-    // left to prefill, the road's lists say what each kept of its first ask;
-    // where every list was asked and none found such limits, it is asked as ever.
+    // Under a document whose `epd` bindings name an admission reading tokens left to prefill,
+    // the road's lists say what each kept of its first ask; where every list was asked and none
+    // found such limits, it is asked as ever.
     if let Some(found) = sized {
         if own.document.sizes_encode {
             let gated = load_limited && prefill.may_gate_encoders();
@@ -362,8 +341,8 @@ fn asked_or_sized<'m>(
             }
         }
     }
-    // The encoders' list is asked only where the request's own model's load
-    // limits may read their pool, whatever another admission writes.
+    // The encoders' list is asked only where the request's own model's load limits may read
+    // their pool, whatever another admission writes.
     if load_limited && prefill.may_gate_encoders() {
         let item = !items.keys.is_empty();
         return asked_with_encoders(own, lists, facts, (&pair, item), loads, entry, now);
@@ -372,14 +351,12 @@ fn asked_or_sized<'m>(
 }
 
 /// Whether an encode request is asked its admission at its entry ([`asked_of_its_admission`]):
-/// the document turns an admission on, and a binding that the request's model can take names one
-/// that is on, by the word of the request's prefills' list
-/// ([`PoolMembers::admits_ahead`](super::super::PoolMembers::admits_ahead)). The list is asked by
-/// the phase the request's facts state, which is the phase its limits and its judge find its
-/// binding by.
-///
-/// A request of a model whose bindings name no admission is charged nothing and held by nothing,
-/// whatever another model's admission writes.
+/// the document turns an admission on, and a binding its model can take names one that is on, by
+/// the word of its prefills' list
+/// ([`PoolMembers::admits_ahead`](super::super::PoolMembers::admits_ahead)), asked by the phase
+/// its facts state, which its limits and judge find the binding by. A request whose model's
+/// bindings name no admission is charged and held by nothing, whatever another model's admission
+/// writes.
 #[inline]
 pub(super) fn asks_its_admission(
     own: Loaded<'_, '_>,
@@ -393,10 +370,10 @@ pub(super) fn asks_its_admission(
 }
 
 /// The encoders' road of [`asked_of_its_admission`], where the request's own model's load limits
-/// may read the encoders' pool. With an `item` it is asked over its three lists, the encoders'
-/// third; with none it needs no encoder, so their list is asked its word and the request is asked
-/// over its `pair`'s two. Out of line so that a request whose load limits read no encoders' pool
-/// pays only the tests ahead of the call.
+/// may read the encoders' pool. With an `item` it is asked over its three lists; with none it
+/// needs no encoder, so their list is asked its word and the request over its `pair`. Out of
+/// line: in the ask's body behind those two tests, this road cost a request whose load limits
+/// read no encoders' pool 8 instructions (Callgrind).
 #[inline(never)]
 fn asked_with_encoders<'m>(
     own: Loaded<'_, '_>,
@@ -467,7 +444,8 @@ fn asked_over<'m, const N: usize>(
 /// [`asked_over`] at a controller's entry, handed its asker's word: the ask that keeps a booking
 /// ([`admitted::leased`](super::super::admitted::leased)), or for a request the limits `charged`
 /// ahead, [`admitted::leased_charged`](super::super::admitted::leased_charged), which asks no
-/// limit again. Out of line and cold, so the entry that issues a lease reads no asker's word.
+/// limit again. Out of line and cold, so the entry that issues a lease reads no asker's word: in
+/// line, it cost a request under `enforce` at that entry 6 instructions (Callgrind).
 #[cold]
 #[inline(never)]
 fn asked_beside<'m, const N: usize>(
@@ -488,15 +466,15 @@ fn asked_beside<'m, const N: usize>(
     super::super::admitted::leased(own, facts, pools, late, asker, loads, now)
 }
 
-/// What [`asked_sizing`] fills for a sized request: the load limits, and
-/// the pools of the request's own road as the admission's step reads them.
+/// What [`asked_sizing`] fills for a sized request: the load limits, and the pools of its own road
+/// as the admission's step reads them.
 pub(super) type SizedRoad<'m> = (&'m Arc<LoadLimits>, u8);
 
 /// The load limits and road under which an encode request takes its admission step inside its
 /// decision, sized by its prefills' column as a pair is
 /// ([`pair_inside`](super::super::hold::pair_inside)): its estimate on the prefills, its whole
 /// prompt on the decodes, the encoders' pool behind them where `gated` and `item` both hold.
-/// `None` for any other request, such as one of a non-`epd` binding: it is asked as ever.
+/// `None` for any other request, such as one of a non-`epd` binding.
 #[cold]
 #[inline(never)]
 fn sized_over<'m>(
@@ -605,11 +583,10 @@ fn charged_beside(
 /// [`Loaded::decide_encode_without_lease`] for a request whose admission's step booked its part
 /// beside an asker's word ([`asked_of_its_admission`]): the decision, then `booking` is kept under
 /// the request's seed ([`Booking::keep_unfiled`](super::super::hold::Booking::keep_unfiled)). The
-/// controller files the pick's lease and moves the booking under it. A decision that picks no
-/// pair ends the booking here.
-///
-/// Out of line and cold: a request that booked no part runs none of it, and its pass keeps no
-/// place for a booking across its decision. Its closure is its own, as at [`decided_booked`].
+/// controller files the pick's lease and moves the booking under it; a decision that picks no
+/// pair ends the booking here. Out of line and cold: a request that booked no part runs none of
+/// it, and its pass keeps no place for a booking across its decision. Its closure is its own, as
+/// at [`decided_booked`].
 #[cold]
 #[inline(never)]
 pub(super) fn decided_unfiled<'p>(
@@ -664,10 +641,9 @@ pub(super) fn decided_unfiled<'p>(
 /// request's seed, and the charge's word with the calling thread under no seed
 /// ([`Unfiled`](super::super::hold::Unfiled)). The controller's filing of the pick's pair moves
 /// the booking and takes the word under the pair's lease, and the good end of the pair's decode
-/// trues the limits up by it. A decision that picks no pair leaves no word.
-///
-/// A shed, or the step's ticket or refusal, is the answer, with no encoder placed. A request the
-/// step answers was charged, and keeps its charge. Out of line and cold, as [`decided_unfiled`] is.
+/// trues the limits up by it; a decision that picks no pair leaves no word. A shed, or the step's
+/// ticket or refusal, is the answer, with no encoder placed; a request the step answers was
+/// charged, and keeps its charge. Out of line and cold, as [`decided_unfiled`] is.
 #[cold]
 #[inline(never)]
 pub(super) fn decided_keeping<'p>(
@@ -691,11 +667,9 @@ pub(super) fn decided_keeping<'p>(
     ),
     asker: &super::super::hold::Asker,
 ) -> Decision {
-    // The ask reads a copy, as at the entry.
     let copy = items;
     let word = match charged_beside(own, lists, request, &copy, asker, now) {
         Ok(word) => word,
-        // Answered as a pair is: no encoder is placed.
         Err(refused) => {
             placed.clear();
             return refused;
@@ -712,7 +686,6 @@ pub(super) fn decided_keeping<'p>(
         Step::Booked(booked) => Some(booked),
     };
     let own = booking.as_ref().map_or(own, |booking| booking.loaded(own));
-    // The closure is this road's own, as at [`decided_unfiled`].
     let counted = move || counted();
     let mut decision = undecided();
     decide(
@@ -771,8 +744,6 @@ fn decided_booked<'p>(
     let shadowed = own.document.any_shadow;
     let mut said: SidesSaid = [None; 2];
     let room = shadowed.then_some((&mut said, lends));
-    // The closure is this road's own: its type makes the decision behind
-    // it a copy no other encode request runs.
     let counted = move || counted();
     decide(
         own,
@@ -794,7 +765,6 @@ fn decided_booked<'p>(
     if shadowed {
         count_sides(own, &said, false);
     }
-    // An encode request's pair always takes its lease.
     issued(own, request, answer, None, now, true);
     let later = request.constraints.decode_later;
     booking.keep_pair(own, later, answer);
@@ -832,14 +802,12 @@ fn decided_settling<'p>(
         &mut DecideOutcome,
     ),
 ) {
-    // The ask reads a copy, as at [`decided`].
     let copy = items;
     let asked = (&copy, Entry::Settling);
     let mut sized = None;
     let booking = match asked_sizing(own, lists, request, asked, loads, late, now, &mut sized) {
         Step::Go => None,
         Step::Answer(refused) => {
-            // Answered as a pair is: no lease, and no encoder.
             placed.clear();
             answer.decision = refused;
             issued(own, request, answer, None, now, false);
@@ -847,8 +815,7 @@ fn decided_settling<'p>(
         }
         Step::Booked(booked) => Some(booked),
     };
-    // The request takes its step inside its decision, and the word of its
-    // charge is kept with what that step books.
+    // The step is taken inside the decision; the charge's word is kept with what it books.
     if let Some(sized) = sized {
         let (by, of) = ((own, lists, loads, now), (request, items, placed, lends));
         let calls = (token_key, sends_to, sends_to_encoder, counted);
@@ -859,7 +826,6 @@ fn decided_settling<'p>(
     let shadowed = own.document.any_shadow;
     let mut said: SidesSaid = [None; 2];
     let room = shadowed.then_some((&mut said, lends));
-    // The closure is this road's own, as at [`decided_booked`].
     let counted = move || counted();
     decide(
         own,
@@ -881,7 +847,6 @@ fn decided_settling<'p>(
     if shadowed {
         count_sides(own, &said, false);
     }
-    // An encode request's pair always takes its lease.
     issued(own, request, answer, None, now, true);
     let later = request.constraints.decode_later;
     super::super::hold::keep_pair_charged(own, booking, later, answer, word);
@@ -920,16 +885,14 @@ fn decided_sizing<'p>(
         &mut DecideOutcome,
     ),
 ) {
-    // Under a document that states a limit of tokens the entry's own step
-    // charged the request ahead of its ask: a word that names a limit comes
-    // with the road that keeps it, and a word of none charged nothing.
+    // Under a document that states a limit of tokens the entry's step charged the request ahead:
+    // a word that names a limit comes with the road that keeps it; a word of none charged nothing.
     let charged = charged.or_else(|| own.document.settles.then_some(Charged::NONE));
     let word = match charged {
         Some(word) => word,
         None => match super::super::admitted::charged_first(own, &request.facts, late, None, now) {
             None => Charged::NONE,
             Some(refused) => {
-                // Answered as a pair is: no lease, and no encoder.
                 placed.clear();
                 answer.decision = refused;
                 issued(own, request, answer, None, now, false);
@@ -957,7 +920,6 @@ fn decided_sizing<'p>(
     let shadowed = own.document.any_shadow;
     let mut said: SidesSaid = [None; 2];
     let room = shadowed.then_some((&mut said, lends));
-    // The closure is this road's own, as at [`decided_booked`].
     let counted = move || counted();
     let mut taken = None;
     let stepped = StepBy(
@@ -993,7 +955,6 @@ fn decided_sizing<'p>(
     });
     let booking = match step {
         Step::Answer(decision) => {
-            // Answered as a pair is: no lease, and no encoder.
             placed.clear();
             answer.decision = decision;
             issued(own, request, answer, None, now, false);
@@ -1005,7 +966,6 @@ fn decided_sizing<'p>(
     if shadowed {
         count_sides(own, &said, false);
     }
-    // An encode request's pair always takes its lease.
     issued(own, request, answer, None, now, true);
     let later = request.constraints.decode_later;
     if word.any() {
@@ -1017,15 +977,15 @@ fn decided_sizing<'p>(
 
 /// One decision of an encode request by `own`, the engine of a gateway's own process, over the
 /// `lists` its host handed: [`decide`] with the lease a pick issues, its pair's two sides as a
-/// pair's first decision ([`issued`]) and nothing for an encoder. A decision that picks no pair
+/// pair's first decision ([`issued`]) and nothing for an encoder; a decision that picks no pair
 /// issues nothing. Under a document that names a shadow, each side's shadow word is counted ahead
 /// of the issue ([`count_sides`]).
 ///
 /// Where [`asks_its_admission`], the request is asked first ([`asked_of_its_admission`]); one it
-/// refuses is answered ahead of its shadows, none asked or counted. Under a document that states
-/// a limit of tokens the limits are asked ahead of that ([`charged_keeping`]). A request that
-/// booked, was charged by such a limit or is sized is decided out of line ([`decided_booked`],
-/// [`decided_settling`], [`decided_sizing`]). `late` is the request as the engine's call made it.
+/// refuses is answered ahead of its shadows, none asked or counted. Under a limit of tokens the
+/// limits are asked ahead of that ([`charged_keeping`]). A request that booked, was charged by
+/// such a limit or is sized is decided out of line ([`decided_booked`], [`decided_settling`],
+/// [`decided_sizing`]). `late` is the request as the engine's call made it.
 #[expect(
     clippy::too_many_arguments,
     reason = "an encode request's inputs, where its caller sends it, its call's request and its answer's room"
@@ -1046,16 +1006,13 @@ pub(in crate::engine::in_process) fn decided<'p>(
     late: Option<&super::super::made::Made<'_, '_>>,
     answer: &mut DecideOutcome,
 ) {
-    // A request of a model whose bindings name no admission is asked
-    // nothing: one test of the document's word and one of its prefills'
-    // list stand here for it.
+    // A request whose model's bindings name no admission is asked nothing: two tests stand for it.
     if asks_its_admission(own, lists, &request.facts) {
-        // The ask reads a copy: the decision's own items are lent to no
-        // call, and stay where the pass keeps them.
+        // The ask reads a copy: the decision's own items are lent to no call, and stay where the
+        // pass keeps them.
         let copy = items;
-        // Under a document that states a limit of tokens the limits are asked
-        // first. A request such a limit charged is decided out of line; one none
-        // charged goes on, and its ask asks no limit again.
+        // Under a limit of tokens the limits are asked first. A request charged is decided out of
+        // line; one none charged goes on, and its ask asks no limit again.
         let mut sized = None;
         let step = if own.document.settles {
             match charged_keeping(own, lists, request, &copy, late, now) {
@@ -1076,8 +1033,8 @@ pub(in crate::engine::in_process) fn decided<'p>(
             asked_sizing(own, lists, request, asked, loads, late, now, &mut sized)
         };
         match step {
-            // A request sized by its prefills' column takes its step inside
-            // its decision, out of line too; its ask says so in `sized`.
+            // A request sized by its prefills' column takes its step inside its decision, out of
+            // line; its ask says so in `sized`.
             Step::Go => {
                 if let Some(sized) = sized {
                     let calls = (token_key, sends_to, sends_to_encoder, counted);
@@ -1093,9 +1050,8 @@ pub(in crate::engine::in_process) fn decided<'p>(
                 issued(own, request, answer, None, now, false);
                 return;
             }
-            // A part that booked is kept behind the issue, out of line:
-            // this pass keeps no place for it across its decision. The
-            // call hands its words in four values, none one by one.
+            // A part that booked is kept behind the issue, out of line: this pass keeps no place
+            // for it across its decision. The call hands its words in four values.
             Step::Booked(booked) => {
                 let calls = (token_key, sends_to, sends_to_encoder, counted);
                 let (by, of) = ((own, lists, loads, now), (request, items, placed, lends));

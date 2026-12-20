@@ -342,8 +342,8 @@ fn two_processes_over_one_lease_file_hand_over_without_an_overlap() {
     );
 
     // With no record, the holder must wait a renew deadline after the write to lead.
-    // Three periods suffice if it still holds the lease. Later takes lead immediately
-    // because the taker has observed an unchanged record for a full lease duration.
+    // Three periods suffice if it still holds the lease. Later takes, the holder's retake
+    // included, lead at once: the taking process saw the record unchanged for a lease duration.
     assert!(
         holder[0].closes.is_none(),
         "the take of an absent record opens no fence"

@@ -1,11 +1,9 @@
-//! How a pair is picked: the partners the classes name, a prefill's
-//! capacity and a decode's room, the places and the demands each side is
-//! held to, the ring and the reports a side reads, the ranks a retry
-//! leaves, the places the all-vetoed and the lifted rule keep to, and
-//! what a pair that cannot be picked is shed under. Beside a pair's
-//! first decision, cases here read a later call behind it, a filter's
-//! name, the stamp a list's records carry, and how a side is judged by
-//! its part of a demand.
+//! How a pair is picked: the partners the classes name, a prefill's capacity and a decode's
+//! room, the places and demands each side is held to, the ring and the reports a side reads,
+//! the ranks a retry leaves, the places the all-vetoed and the lifted rule keep to, and what a
+//! pair that cannot be picked is shed under. Beside a pair's first decision, cases here read a
+//! later call behind it, a filter's name, the stamp a list's records carry, and how a side is
+//! judged by its part of a demand.
 
 use super::*;
 
@@ -191,8 +189,7 @@ fn one_side_alone_is_no_pair() {
         let (mut prefills, mut decodes) = lists(prefills, decodes);
         stamp(&mut prefills, &mut decodes, &classes, &OPEN);
         let decision = decide_over(&spec, &facts(), &prefills, &decodes, &classes);
-        // A pair's first decision over no candidate is emptied by no
-        // stage.
+        // A pair's first decision over no candidate is emptied by no stage.
         let Decision::Shed(shed) = &decision else {
             panic!("not shed: {decision:?}");
         };
@@ -267,7 +264,8 @@ fn a_pair_held_to_places_is_handed_no_other_place_on_either_side() {
 }
 
 /// A decode among the decode places is handed only with the prefill it partners, also where a place
-/// stands past its list's end. The classic router does the same (`routers/common/placement.rs`).
+/// stands past its list's end. The classic router does the same
+/// (`model_gateway/src/routers/common/placement.rs`).
 #[test]
 fn a_decode_among_the_places_is_handed_only_with_the_prefill_it_partners() {
     let (spec, _) = hearing();
@@ -303,7 +301,8 @@ fn a_decode_among_the_places_is_handed_only_with_the_prefill_it_partners() {
 }
 
 /// A side's places stand beside what the request states and hold the other side to nothing. The
-/// classic router steps aside from the engines a request tried (`routers/common/placement.rs`).
+/// classic router steps aside from the engines a request tried
+/// (`model_gateway/src/routers/common/placement.rs`).
 #[test]
 fn a_sides_places_stand_beside_the_requests_word_and_hold_the_other_side_to_nothing() {
     let host = Host::of(3, 4);
@@ -349,11 +348,11 @@ fn a_sides_places_stand_beside_the_requests_word_and_hold_the_other_side_to_noth
 }
 
 /// A pair that states a hard demand is decided over its two lists, each side held to the workers
-/// that meet it and each taking its turn. The classic router does (`routers/common/placement.rs`).
+/// that meet it and each taking its turn. The classic router decides a pair the same way
+/// (`model_gateway/src/routers/common/placement.rs`).
 #[test]
 fn a_pair_that_states_a_demand_is_decided_among_the_workers_of_each_side_that_meet_it() {
-    // The second prefill takes images, and so do the first and the
-    // third decode.
+    // The second prefill takes images, and so do the first and the third decode.
     let host = stating(2, 3, |side, at| FixedFacts {
         vision: if side == 0 { at == 1 } else { at != 1 },
         ..FixedFacts::default()
@@ -426,8 +425,7 @@ fn a_pairs_number_beside_no_places_is_declined_ahead_of_its_demand() {
         ..Demands::default()
     };
     let declined = ((ShedReason::PolicyDeclined, "target-worker"), None);
-    // No prefill takes images, then every prefill and the second decode
-    // alone, then no worker.
+    // No prefill takes images, then every prefill and the second decode alone, then no worker.
     let fleets: [fn(usize, usize) -> bool; 3] = [
         |side, _| side == 1,
         |side, at| side == 0 || at == 1,
@@ -468,8 +466,7 @@ fn each_side_of_a_pair_places_on_the_ring_its_caller_lends() {
         let address = |at: &str| format!("grpc://{at}:9000");
         InOrder(workers.split(' ').map(address).collect())
     };
-    // The pair a keyed request is placed on where it stands at
-    // `position` of the ring lent.
+    // The pair a keyed request is placed on where it stands at `position` of the ring lent.
     let placed = |ring: &InOrder, position: u64| {
         let [prefill, decode] = &host.lists;
         let classes = every(3, 3);
@@ -499,16 +496,16 @@ fn each_side_of_a_pair_places_on_the_ring_its_caller_lends() {
         let now = Instant::now();
         host.picked(&lists.decide(&host.engine, None, now, &mut request, None))
     };
-    // The model's one ring holds both lists' workers: each side takes
-    // the first worker of its own list that the walk reaches.
+    // The model's one ring holds both lists' workers: each side takes the first worker of its own
+    // list that the walk reaches.
     let model = lent("decode-1 prefill-2 decode-0 prefill-0 prefill-1 decode-2");
     assert_eq!(placed(&model, 0), (2, 1));
     assert_eq!(placed(&model, 3), (0, 2));
     host.prefills[2].set_status(WorkerStatus::NotReady);
     host.decodes[1].set_status(WorkerStatus::NotReady);
     assert_eq!(placed(&model, 0), (0, 0));
-    // A ring that reaches no eligible worker of a side: the value goes
-    // by its position over that side's eligible workers, two here.
+    // A ring with no eligible worker of a side: the value goes by its position over that side's
+    // eligible workers, two here.
     let no_prefill = lent("decode-2 decode-0 prefill-2");
     assert_eq!(placed(&no_prefill, 3), (1, 2));
     let no_decode = lent("prefill-1 decode-1");
@@ -583,7 +580,8 @@ async fn turned(engine: &InProcess) {
 }
 
 /// A pair that scores by load reads its workers' reports in the snapshot its host hands for the
-/// call, as the classic `least_load` does while no decode pool is over its overload thresholds.
+/// call, as the classic `least_load` does while no decode pool is over its overload thresholds
+/// (`model_gateway/src/policies/least_load.rs`, `model_gateway/src/routers/common/placement.rs`).
 #[test]
 fn a_pair_that_scores_by_load_reads_the_reports_its_host_hands() {
     let (host, classes) = of_presets("least_load", "least_load");
@@ -599,9 +597,8 @@ fn a_pair_that_scores_by_load_reads_the_reports_its_host_hands() {
         unread.iter().flatten().all(|&picks| picks > 0),
         "{unread:?}"
     );
-    // The decode decided again: in its call's snapshot another decode
-    // has the empty queue, and another prefill too. The prefill that
-    // was sent stays the pair's.
+    // The decode decided again: in its call's snapshot another decode and another prefill have
+    // the empty queue. The prefill that was sent stays the pair's.
     for seed in 0..16 {
         let now = Instant::now();
         let sent = host.asks_by(&classes, (seed, true), Some(queues(2, 1)));
@@ -616,14 +613,14 @@ fn a_pair_that_scores_by_load_reads_the_reports_its_host_hands() {
 }
 
 /// Two pairs decided with no send between them take two decodes: the second reads the first's
-/// decode a request heavier, as the classic policy credits its winner inside the pick.
+/// decode a request heavier, as the classic policy credits its winner inside the pick
+/// (`model_gateway/src/policies/least_load.rs`).
 #[test]
 fn a_second_pair_decided_ahead_of_the_firsts_decode_send_takes_another_decode() {
     for seed in 0..16 {
         let (host, classes) = of_presets("least_load", "least_load");
         let loads = two_light_decodes();
-        // Both decisions stand behind the snapshot's sample: no report ends
-        // the first one's send.
+        // Both decisions stand behind the snapshot's sample: no report ends the first one's send.
         let now = Instant::now() + Duration::from_millis(10);
         let asks = host.asks_by(&classes, (seed, false), Some(Arc::clone(&loads)));
         let first = DecisionGuard::decide_under(&host.engine, GatewayId::LOCAL, &asks, now)
@@ -658,8 +655,7 @@ fn a_decode_call_ahead_of_the_last_calls_send_takes_another_decode() {
     for seed in 0..16 {
         let (host, classes) = of_presets("least_load", "least_load");
         let loads = two_light_decodes();
-        // Every call stands behind the snapshot's sample: no report ends a
-        // send.
+        // Every call stands behind the snapshot's sample: no report ends a send.
         let now = Instant::now() + Duration::from_millis(10);
         let called = |seed: u64| {
             let asks = host.asks_by(&classes, (seed, true), Some(Arc::clone(&loads)));
@@ -728,8 +724,8 @@ async fn a_pair_whose_request_gives_no_snapshot_reads_the_engines_newest() {
         let given = host.asks_by(&classes, (seed, false), Some(queues(0, 3)));
         assert_eq!(host.first(&given), (0, 3), "seed {seed}");
     }
-    // The decode decided again reads what the monitor published since
-    // the first decision, and keeps the prefill that was sent.
+    // The decode decided again reads what the monitor published since the first decision, and
+    // keeps the sent prefill.
     for seed in 0..16 {
         publish(2, 1);
         turned(&host.engine).await;
@@ -777,7 +773,8 @@ fn a_pair_decided_without_a_lease_reads_the_reports_its_host_hands() {
 }
 
 /// A pair that exists among the places is found: a prefill is a candidate only where one of its
-/// partners is open for the request, as in the classic router (`routers/common/placement.rs`).
+/// partners is open for the request, as in the classic router
+/// (`model_gateway/src/routers/common/placement.rs`).
 #[test]
 fn a_prefill_whose_partners_stand_outside_the_decode_places_is_no_candidate() {
     let (spec, _) = hearing();
@@ -801,7 +798,8 @@ fn a_prefill_whose_partners_stand_outside_the_decode_places_is_no_candidate() {
 }
 
 /// What a pair's shed says is said of the prefills the request may take: it names the prefill
-/// side's stage, not the decodes' veto, as the classic router names the prefill role.
+/// side's stage, not the decodes' veto, as the classic router names the prefill role
+/// (`model_gateway/src/routers/common/placement.rs`).
 #[test]
 fn a_pair_with_no_ready_prefill_among_its_places_is_shed_at_the_prefill_stage() {
     let (spec, _) = hearing();
@@ -849,8 +847,8 @@ fn the_all_vetoed_rule_keeps_to_a_sides_places() {
     let own: Vec<[u32; 1]> = (0..2).map(|at| [at]).collect();
     let classes = PartnerClasses::number(2, own.iter().map(|one| one.as_slice()));
     let free = Constraints::default();
-    // The two lists as `health` leaves the decodes, decided with the
-    // decode list held to its second place.
+    // The two lists as `health` leaves the decodes, decided with the decode list held to its
+    // second place.
     let decide = |spec: &AppliedSpec, health: &dyn Fn(&mut [Candidate])| {
         let (mut prefills, mut decodes) = lists(2, 2);
         stamp(&mut prefills, &mut decodes, &classes, &OPEN);
@@ -902,7 +900,8 @@ fn the_all_vetoed_rule_keeps_to_a_sides_places() {
 }
 
 /// The lifted rule opens no prefill for a decode outside the decode places, as the classic router
-/// lifts a decode pool only over the workers its rule admits (`routers/common/placement.rs`).
+/// lifts a decode pool only over the workers its rule admits
+/// (`model_gateway/src/routers/common/placement.rs`).
 #[test]
 fn the_lifted_rule_opens_no_prefill_for_a_decode_outside_the_decode_places() {
     use crate::{document::spec::OverloadSpec, engine::decision::LiftedVeto};
@@ -1002,7 +1001,8 @@ fn each_gateway_pairs_its_reachable_decodes_by_the_full_lists_table() {
 }
 
 /// A pair's retry takes the other rank of each tried engine out of its side, a side at a time or
-/// both, as the classic router steps each side aside from the tried engines.
+/// both, as the classic router steps each side aside from the tried engines
+/// (`model_gateway/src/routers/common/placement.rs`).
 #[test]
 fn a_pairs_retry_leaves_every_rank_of_the_engines_it_tried() {
     use std::collections::BTreeSet;
@@ -1014,8 +1014,7 @@ fn a_pairs_retry_leaves_every_rank_of_the_engines_it_tried() {
     let tried_prefill = worker_id(prefills[1].as_ref());
     let tried_decode = worker_id(decodes[0].as_ref());
     let host = Host::over(hearing(), prefills, decodes);
-    // The engines a retry's targets stand on, a side each, over the
-    // turns of both lists.
+    // The engines a retry's targets stand on, a side each, over the turns of both lists.
     let landed = |tried: &[WorkerId]| {
         let (mut on_prefills, mut on_decodes) = (BTreeSet::new(), BTreeSet::new());
         for seed in 0..32 {
@@ -1050,9 +1049,8 @@ fn a_pairs_retry_leaves_every_rank_of_the_engines_it_tried() {
         "a tried pair moves on both sides"
     );
 
-    // The list such a retry is decided by, in the order a stage reads it:
-    // the tried workers as the host named them, the prefills' other ranks
-    // behind them, and the decodes' behind those.
+    // The list such a retry is decided by, in the order a stage reads it: the tried workers as
+    // the host named them, the prefills' other ranks behind them, the decodes' behind those.
     let prefill = host.engine.pool_members(&host.prefills);
     let decode = host.engine.pool_members(&host.decodes);
     let tried = [tried_prefill, tried_decode];
@@ -1128,7 +1126,7 @@ const MARK: u32 = u32::MAX;
 fn a_side_held_to_no_part_of_a_demand_is_not_judged() {
     use crate::engine::decision::LiftedVeto;
 
-    // The frame of one decision: what both lists start as, the prefills' places, and those its
+    // The frame of one decision: what both lists start as, the prefills' places, and what its
     // standing vetoes mask and hold.
     type Frame<'a> = (&'a [u32], Option<&'a [u32]>, [&'a [u32]; 2]);
     // A row of the vetoes' table: the prefills' places, those its vetoes mask and hold, the
@@ -1158,8 +1156,7 @@ fn a_side_held_to_no_part_of_a_demand_is_not_judged() {
         });
         (decision, written)
     };
-    // The sides one decision's demand judged, then the places twelve
-    // decisions name on each side.
+    // The sides one decision's demand judged, then the places twelve decisions name on each side.
     let judged = |demands: Demands| {
         let (decision, sides) = decided(demands, 0, (&[MARK], None, [&[], &[]]));
         assert!(decision.pick().is_some(), "a pick: {decision:?}");
@@ -1272,6 +1269,7 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
         // one way, the others another.
         Seeing,
     }
+    // What a side states: its places, its mask and its holds.
     type Stated<'a> = (Option<&'a [u32]>, &'a [u32], &'a [u32]);
     // A frame by hand: a pool, a part, the places a side states, and the
     // places, the unmet demand and the list it comes back with.
@@ -1368,7 +1366,6 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
             }
         }
     };
-    // Four workers, and the pools of the first of them, each of a kind.
     let host = Host::of(4, 1);
     let (spec, _) = hearing();
     let clock = DecisionClock::new();
@@ -1423,8 +1420,6 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
             }
         }
     }
-    // A pool of four, under a side that states four places, masks four
-    // and holds four, and under one that states no place.
     let four: &[u32] = &[0, 1, 2, 3];
     for kind in kinds {
         let records = records_of(4, kind);
@@ -1478,8 +1473,7 @@ fn a_pairs_sides_are_held_to_the_pipeline_a_request_pins_its_references_to() {
 
     let piped = (ShedReason::NoEndpoints, "pipeline");
     let sides = [PairSide::Prefill, PairSide::Decode];
-    // Whether each side's worker has its host's pipeline: the prefill,
-    // then the decode.
+    // Whether each side's worker has its host's pipeline, prefill then decode.
     for hosts in [[false, false], [false, true], [true, false], [true, true]] {
         let host = stating(1, 1, |side, _| FixedFacts {
             demands: DemandFacts {
@@ -1514,8 +1508,7 @@ fn a_pairs_sides_are_held_to_the_pipeline_a_request_pins_its_references_to() {
 /// that took its last worker, naming that side, the prefills' where both are left nobody.
 #[test]
 fn a_side_a_demand_leaves_nobody_sheds_the_pair_under_that_demands_stage() {
-    // No prefill takes images. Every decode does, and each states a
-    // window of 4,096.
+    // No prefill takes images. Every decode does, and each states a window of 4,096.
     let host = stating(2, 2, |side, _| FixedFacts {
         vision: side == 1,
         demands: DemandFacts {

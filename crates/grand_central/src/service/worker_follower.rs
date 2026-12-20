@@ -168,10 +168,6 @@ pub struct WorkerFollowerSettings {
     engine: Option<&'static InProcess>,
 }
 
-/// [`WorkerFollowerSettings`] under its keeper's name. The older name stays
-/// readable for one release.
-pub use self::WorkerFollowerSettings as LinkKeeperSettings;
-
 /// The TLS files of a keeper's dial. Built outside this crate by [`Tls::of`].
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -518,41 +514,6 @@ impl LinkKeeper {
         if let Err(error) = self.task.await {
             warn!(%error, "Link keeper task ended");
         }
-    }
-}
-
-/// A [`LinkKeeper`] under the name a host started before the keeper stood.
-/// It is the same task, and it keeps the link to itself: a host that asks
-/// its controller for decisions starts the keeper and takes its link
-/// ([`LinkKeeper::link`]). A session the host holds beside the follower
-/// under the same name does not last: the controller holds one session
-/// under a name, and the follower dials again where its own ends, so the
-/// two end each other in turn.
-pub struct WorkerFollower(LinkKeeper);
-
-impl WorkerFollower {
-    /// Starts a keeper's task with the same arguments
-    /// ([`LinkKeeper::start`]). It spawns the task, so it is called inside
-    /// a Tokio runtime. Dropping the follower ends the task too, without
-    /// the wait [`Self::stop`] makes.
-    pub fn start<G: Generation>(
-        settings: WorkerFollowerSettings,
-        store: Arc<MemoryStore>,
-        objects: Arc<Objects<G>>,
-        after_event: impl Fn() + Send + Sync + 'static,
-    ) -> Self {
-        Self(LinkKeeper::start(settings, store, objects, after_event))
-    }
-
-    /// Whether a first snapshot was taken
-    /// ([`LinkKeeper::has_first_snapshot`]).
-    pub fn has_first_snapshot(&self) -> bool {
-        self.0.has_first_snapshot()
-    }
-
-    /// Ends the task and waits for it ([`LinkKeeper::stop`]).
-    pub async fn stop(self) {
-        self.0.stop().await;
     }
 }
 

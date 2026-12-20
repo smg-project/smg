@@ -469,7 +469,8 @@ fn a_fuel_fast_spinner_is_sampled_by_its_charge_not_its_clock() {
     }
     the_neighbour_stays("a fuel-fast spinner", quiet, &honest);
     // A decision grants at most one frame's fuel and its close rebuilds one `init` (the load made
-    // one more), whichever bound stopped the spin.
+    // one more), whichever bound stopped the spin. The thread's CPU clock is no witness: a loaded
+    // runner read 1.57 s over 64 decisions with no call late, where a quiet one reads 6 ms.
     let frame_fuel = u64::from(FRAME_MICROS) * SLOW_CALIBRATION;
     assert!(
         s.fuel_used <= decisions * (frame_fuel + init_fuel) + init_fuel,

@@ -193,6 +193,7 @@ fn a_dry_run_reads_on_one_side_of_a_bind() {
         drop(side);
     });
     let dry = answered.recv().expect("an answer").expect("no guard");
+    // Line 5 passes on either side: as a claim before the bind, as the next number after it.
     assert_eq!(dry.would_run.map(|(number, _)| number), Ok(5));
 }
 
@@ -972,7 +973,7 @@ fn a_rollback_to_a_generation_not_on_file_is_not_held() {
     assert_eq!(generations.apply_counts(), applied(last, 0));
 }
 
-/// Rollback ignores the stored generation line. A matching digest skips the write after validation.
+/// Rollback ignores the stored generation line. An invalid stored file is refused and counted.
 #[test]
 fn a_rollback_mints_its_number_and_refuses_a_document_that_does_not_run() {
     let (dir, store, generations) = stored();

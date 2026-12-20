@@ -1,5 +1,5 @@
-//! The session table's bounds as an engine sets them: how long a worker
-//! that left keeps its pins, and the room a forgotten worker gives back.
+//! The session table's bounds: how long a worker that left keeps its pins, as an engine
+//! sets it, and the room a forgotten worker gives back.
 
 use super::*;
 use crate::engine::sticky_sessions::Claim;
