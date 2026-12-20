@@ -558,6 +558,9 @@ impl Config {
         if cfg.zmq_count > 0 && cfg.zmq_handshake.is_none() {
             return Err("--zmq-handshake <ipc://…> is required when --zmq-count > 0".to_string());
         }
+        if cfg.zmq_count > 0 && cfg.context_length == 0 {
+            return Err("--context-length must be at least 1 when --zmq-count > 0".to_string());
+        }
         if cfg.zmq_lockstep && cfg.zmq_count < 2 {
             return Err(
                 "--zmq-lockstep needs --zmq-count of 2 or more: a lockstep group is several ranks"
@@ -2374,5 +2377,23 @@ mod tests {
         ])
         .expect("explicit --block-size overrides zero in calibration");
         assert_eq!(overridden.engine.block_size, 16);
+    }
+
+    #[test]
+    fn zmq_context_length_must_be_at_least_one() {
+        let err = parse(&[
+            "--zmq-handshake",
+            "ipc:///tmp/mock-handshake",
+            "--zmq-count",
+            "1",
+            "--context-length",
+            "0",
+        ])
+        .expect_err("zero --context-length is refused for ZMQ ranks");
+        assert!(err.contains("--context-length"), "{err}");
+
+        let ok = parse(&["--http-count", "1", "--context-length", "0"])
+            .expect("HTTP keeps zero --context-length accepted");
+        assert_eq!(ok.context_length, 0);
     }
 }

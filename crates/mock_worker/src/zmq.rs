@@ -390,14 +390,22 @@ pub async fn serve_until(
     engine_index: u32,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) {
+    if cfg.context_length == 0 {
+        tracing::error!("zmq engine {engine_index}: --context-length must be at least 1");
+        return;
+    }
+    let name = format!("zmq:{engine_index}");
+    let params = cfg.engine_params_for(&name);
+    if params.block_size == 0 {
+        tracing::error!("zmq engine {engine_index}: --block-size must be at least 1");
+        return;
+    }
     if let Err(e) = script::ensure_loaded(&cfg) {
         tracing::error!("zmq engine {engine_index} cannot load script: {e}");
         return;
     }
-    let name = format!("zmq:{engine_index}");
     let _stated = stated_load::register(&name, 1);
     script::register(&name);
-    let params = cfg.engine_params_for(&name);
     let mut ready = default_ready_response();
     ready.data_parallel_rank = engine_index;
     ready.instance_id = format!("mock-zmq-{engine_index}");
@@ -2123,6 +2131,37 @@ mod tests {
             ready_limits(&handshake_ready(sub_block, &[4_227]).await[&4_227]),
             (12, 16, 8192, 1, Some(12))
         );
+    }
+
+    #[tokio::test]
+    async fn serve_until_refuses_zero_context_length_or_block_size_before_handshake() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let unbound = format!("ipc://{}", dir.path().join("unbound.sock").display());
+        let zero_context = Config {
+            context_length: 0,
+            ..test_config()
+        };
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            serve_until(Arc::new(zero_context), unbound.clone(), 4_230, pending()),
+        )
+        .await
+        .expect("zero context_length returns before dialing handshake");
+
+        let zero_block = Config {
+            engine: EngineParams {
+                block_size: 0,
+                kv_capacity_tokens: 65_536,
+                ..EngineParams::default()
+            },
+            ..test_config()
+        };
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            serve_until(Arc::new(zero_block), unbound, 4_231, pending()),
+        )
+        .await
+        .expect("zero block_size returns before dialing handshake");
     }
 
     #[tokio::test]
