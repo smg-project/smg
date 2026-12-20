@@ -1695,6 +1695,8 @@ impl<G: Generation> WorkerRegistry<G> {
                 .entry(*new_worker.worker_type())
                 .or_default()
                 .insert(worker_id.clone());
+        } else if *old_worker.worker_type() == WorkerType::Decode {
+            Metrics::carry_pd_admission_window_published(old_worker.as_ref(), new_worker.as_ref());
         }
 
         if old_worker.connection_mode() != new_worker.connection_mode() {

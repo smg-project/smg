@@ -1720,6 +1720,19 @@ impl Metrics {
         }
     }
 
+    /// Transfers the `smg_pd_admission_window` published flag across a same-URL Decode-to-Decode
+    /// replacement so plain-recorder removal resets the gauge even before republication runs.
+    pub(crate) fn carry_pd_admission_window_published(old: &dyn Worker, new: &dyn Worker) {
+        if old
+            .metric_handles()
+            .is_some_and(WorkerHandles::take_pd_window_published)
+        {
+            if let Some(handles) = new.metric_handles() {
+                handles.mark_pd_window_published();
+            }
+        }
+    }
+
     fn clear_pd_admission_window_with(worker: &dyn Worker, store: Option<&series::WorkerSeries>) {
         let published = worker
             .metric_handles()

@@ -1115,6 +1115,53 @@ fn plain_recorder_cleanup_skips_decoder_that_never_published_a_window() {
 }
 
 #[test]
+fn rebuilt_decode_worker_removed_before_republication_resets_plain_recorder_gauge() {
+    use crate::{
+        identity::{
+            basic::{ConnectionMode, WorkerType},
+            builder::BasicWorkerBuilder,
+        },
+        model_card::ModelCard,
+        registry::WorkerRegistry,
+        test_support::{no_health_check, Members},
+    };
+
+    const URL: &str = "grpc://pd-rebuilt-remove:9004";
+    let first: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new(URL)
+            .model(ModelCard::new("m"))
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
+            .label("max_running_requests", "64")
+            .health_config(no_health_check())
+            .build(),
+    );
+    let rebuilt: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new(URL)
+            .model(ModelCard::new("m"))
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
+            .label("max_running_requests", "64")
+            .health_config(no_health_check())
+            .build(),
+    );
+
+    let plain_recorder = PrometheusBuilder::new().build_recorder();
+    metrics::with_local_recorder(&plain_recorder, || {
+        let registry = WorkerRegistry::<Members>::new();
+        let id = registry.register(Arc::clone(&first)).expect("registers");
+        Metrics::set_pd_admission_window(first.as_ref(), Some(64));
+        assert!(registry.replace(&id, Arc::clone(&rebuilt)));
+        Metrics::clear_pd_admission_window_with(rebuilt.as_ref(), None);
+    });
+    let rendered = plain_recorder.handle().render();
+    assert!(
+        rendered.contains(&format!("smg_pd_admission_window{{worker=\"{URL}\"}} 0")),
+        "removing a rebuilt decoder before republication must reset plain-recorder gauge to 0:\n{rendered}"
+    );
+}
+
+#[test]
 fn kept_kv_event_handles_follow_the_workers_registrations() {
     let workers = Arc::new(WorkerSeries::with_exporter_quantiles());
     let recorder = WorkerSeriesRecorder::new(

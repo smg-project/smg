@@ -2084,13 +2084,6 @@ impl Metrics {
         counter!("smg_pd_admission_sheds_total").increment(1);
     }
 
-    /// The PD gate claims slots against the decode worker's running window. When the engine
-    /// reports none, the gate abstains for that worker and the gauge reads zero.
-    pub fn set_pd_admission_window(worker_url: &str, window: Option<u16>) {
-        let worker = intern_string(worker_url);
-        gauge!(PD_ADMISSION_WINDOW, "worker" => worker).set(window.map_or(0.0, f64::from));
-    }
-
     /// Set the number of requests SMG has admitted to a prefill worker.
     pub fn set_pd_prefill_admission_inflight(worker_url: &str, count: usize) {
         let worker = intern_string(worker_url);
