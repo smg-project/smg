@@ -985,7 +985,10 @@ def test_vllm_flush_cache_skips_kv_check_but_keeps_smoke_for_non_loopback_worker
     with _fake_flush_gateway("grpc://10.0.0.5:30000", on_flush) as gateway:
         case = admin_ops.TestFlushCacheVllm()
         # Inherited smoke test still runs against non-loopback external workers.
-        case.test_flush_cache_full_cycle(("grpc", "fake-model", client, gateway))
+        try:
+            case.test_flush_cache_full_cycle(("grpc", "fake-model", client, gateway))
+        except pytest.skip.Exception as exc:
+            pytest.fail(f"inherited flush smoke test unexpectedly skipped: {exc}")
         assert flushes == 1
         assert len(prompts) == 2
 
@@ -1026,8 +1029,11 @@ def test_mixed_clear_rejected_even_during_open_snapshot() -> None:
             ctrl.push(_snapshot_chunk(common_pb2, seq=12, index=1, count=2, dp_rank=1))
             ctrl.push(_cleared_batch(common_pb2, seq=13))
 
-            with pytest.raises(AssertionError, match="mixed batch"):
+            with pytest.raises(AssertionError) as exc_info:
                 sub.wait_for_all_blocks_cleared(timeout=2.0)
+            msg = str(exc_info.value)
+            assert "mixed batch: seq=11" in msg
+            assert "snapshot=False" in msg
 
 
 def test_wait_for_blocks_stored_validates_snapshot_sequence_and_completion() -> None:
