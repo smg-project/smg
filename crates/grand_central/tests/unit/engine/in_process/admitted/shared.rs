@@ -61,9 +61,7 @@ pub(super) fn staffed(engine: &'static InProcess) -> (Arc<[Arc<dyn Worker>]>, Pu
 }
 
 fn run(share: f64) -> (&'static InProcess, Arc<[Arc<dyn Worker>]>, PublishedList) {
-    let mut document = stock("round_robin");
-    document.view.max_report_age_ms = Some(15_000);
-    let engine = sharing(document, share, queued_and_sent());
+    let engine = sharing(stock("round_robin"), share, queued_and_sent());
     let (list, members) = staffed(engine);
     (engine, list, members)
 }
@@ -194,19 +192,18 @@ fn the_whole_share_passes_the_whole_room_across_the_upkeeps_pass() {
 }
 
 #[test]
-fn an_ended_send_gives_its_share_back_at_the_next_pass() {
+fn an_ended_send_gives_its_share_back_at_once() {
     let (engine, _list, members) = run(0.25);
     let mut flying = passing(engine, &members);
     assert_eq!(flying.len(), 6, "a quarter of each worker's 12");
     flying.truncate(2);
-    let ahead = passing(engine, &members);
-    assert_eq!(ahead.len(), 0, "an end moves no load limit by itself");
-    swept(engine);
-    assert_eq!(load_limits_of(engine), [(2.0, 24.0, 2)], "two are out");
     // A quarter of a worker's 11 left, less three quarters of its one send
-    // that is out, is two requests.
+    // that is out, is two requests: ending four sends frees those slots at once.
     let more = passing(engine, &members);
     assert_eq!(more.len(), 4, "two more on each worker, no fifth");
+    swept(engine);
+    assert_eq!(load_limits_of(engine), [(6.0, 24.0, 2)], "six are out");
+    assert_eq!(passing(engine, &members).len(), 0, "still full after sweep");
     drop((flying, more));
 }
 
@@ -247,9 +244,7 @@ fn a_pair_keeps_to_its_share_of_each_sides_load_limit() {
 
 #[test]
 fn a_count_only_admission_counts_by_the_share_across_the_upkeeps_pass() {
-    let mut document = stock("round_robin");
-    document.view.max_report_age_ms = Some(15_000);
-    let engine = hosted(&at_a_share(document, 0.25, queued_and_sent()));
+    let engine = hosted(&at_a_share(stock("round_robin"), 0.25, queued_and_sent()));
     let (_list, members) = staffed(engine);
     let mut flying: Vec<_> = (0..8).map(|_| sent(engine, &members, -100)).collect();
     assert_eq!(
@@ -366,8 +361,7 @@ fn stating_hosts() -> StageRegistry {
     StageRegistry::builtin().holding_requests().stating_hosts()
 }
 
-fn following(mut document: PolicySpec, number: u64) -> AppliedSpec {
-    document.view.max_report_age_ms = Some(15_000);
+fn following(document: PolicySpec, number: u64) -> AppliedSpec {
     let mut document = admitting(document, number, queued_and_sent());
     for admission in document.admissions.values_mut() {
         assert!(admission.share_is_auto(), "a share left out");
@@ -515,15 +509,10 @@ fn an_engine_awaits_a_count_under_auto_alone() {
     swept(engine);
     assert!(!engine.awaits_hosts());
 
-    let aged = || {
-        let mut document = stock("round_robin");
-        document.view.max_report_age_ms = Some(15_000);
-        document
-    };
-    let mut unnamed = admitting(aged(), 1, queued_and_sent());
+    let mut unnamed = admitting(stock("round_robin"), 1, queued_and_sent());
     unnamed.bindings[0].admission = None;
     let plain = stock("round_robin");
-    let numbered = at_a_share(aged(), 0.5, queued_and_sent());
+    let numbered = at_a_share(stock("round_robin"), 0.5, queued_and_sent());
     for document in [&unnamed, &plain, &numbered] {
         let applied = AppliedSpec::validate_in(document, &stating_hosts(), &[]);
         let engine = InProcess::new(applied.expect("the document validates"));
@@ -550,9 +539,7 @@ fn an_engine_awaits_a_count_under_auto_alone() {
 
 #[test]
 fn a_count_only_hold_under_auto_counts_what_it_would_hold_until_a_count() {
-    let mut document = stock("round_robin");
-    document.view.max_report_age_ms = Some(15_000);
-    let document = admitting(document, 1, queued_and_sent());
+    let document = admitting(stock("round_robin"), 1, queued_and_sent());
     let catalog = StageRegistry::builtin().stating_hosts();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     let applied = applied.expect("the document validates");
@@ -578,11 +565,6 @@ fn a_count_only_hold_under_auto_counts_what_it_would_hold_until_a_count() {
 
 #[test]
 fn a_host_that_states_no_count_is_one_host_alone() {
-    let aged = || {
-        let mut document = stock("round_robin");
-        document.view.max_report_age_ms = Some(15_000);
-        document
-    };
     let enforced = |mut document: PolicySpec| {
         for admission in document.admissions.values_mut() {
             let scheduler = admission.scheduler.as_mut().expect("a scheduler");
@@ -591,7 +573,7 @@ fn a_host_that_states_no_count_is_one_host_alone() {
         document
     };
     let alone = || StageRegistry::builtin().holding_requests();
-    let left_out = enforced(admitting(aged(), 1, queued_and_sent()));
+    let left_out = enforced(admitting(stock("round_robin"), 1, queued_and_sent()));
     let mut written = left_out.clone();
     for admission in written.admissions.values_mut() {
         assert!(admission.share_is_auto(), "a share left out");
@@ -619,7 +601,7 @@ fn a_host_that_states_no_count_is_one_host_alone() {
     drop(flying);
 
     let counted = AppliedSpec::validate_in(&left_out, &stating_hosts(), &[]);
-    let numbered = at_a_share(aged(), 0.5, queued_and_sent());
+    let numbered = at_a_share(stock("round_robin"), 0.5, queued_and_sent());
     let numbered = AppliedSpec::validate_in(&numbered, &alone(), &[]);
     for quiet in [counted, numbered] {
         let quiet = quiet.expect("the document validates");

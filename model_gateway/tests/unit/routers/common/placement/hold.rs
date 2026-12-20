@@ -34,16 +34,13 @@ pub(crate) fn holding_spec_by(by_report: bool, wait_ms: u32, pair: bool) -> Poli
     } else {
         ("single", r#""profile":"p""#)
     };
-    let (view, used) = if by_report {
-        (
-            r#""view":{"max_report_age_ms":15000},"#,
-            r#"{"name":"load.queued"},{"name":"sent.requests"}"#,
-        )
+    let used = if by_report {
+        r#"{"name":"load.queued"},{"name":"sent.requests"}"#
     } else {
-        ("", r#"{"name":"sent.requests"}"#)
+        r#"{"name":"sent.requests"}"#
     };
     let text = format!(
-        r#"{{"apiVersion":"smg.policy/v1","generation":1,{view}
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,
             "tenants":{{"*":{{"max_priority":100}}}},
             "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
             "admissions":{{"batch":{{
@@ -1204,6 +1201,13 @@ async fn a_request_a_sessions_rule_kept_from_the_profile_leaves_its_line_at_its_
     let turned = tokio::time::timeout(Duration::from_secs(5), wait).await;
     let hold = turned.expect("the kept request's end opens room");
     let hold = hold.expect("the turn comes");
+    // The turn came at request end; advance virtual time until upkeep updates the scrape gauge.
+    for _ in 0..20 {
+        if lines() == [(1.0, 2.0)] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     assert_eq!(
         lines(),
         [(1.0, 2.0)],
