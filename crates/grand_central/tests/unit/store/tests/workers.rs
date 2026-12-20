@@ -1,7 +1,3 @@
-//! A worker's ingress: a registration and its replacement, a row's revision,
-//! status, health and maker, a gateway's veto, the snapshot of the rows, and
-//! what the store holds its locks for.
-
 use super::*;
 
 #[test]
@@ -49,8 +45,6 @@ fn a_replacement_carries_a_matching_registrations_status_and_a_changed_one_start
         store.row(same).expect("the row").status,
         WorkerStatus::Ready
     );
-    // What a registration states for a hard demand is none of the three
-    // facts: its next life is handed the status too.
     let mut other_runtime = facts("http://w:8000", 3);
     other_runtime.demand_facts = DemandFacts {
         runtime: 9,
@@ -130,9 +124,6 @@ fn a_snapshot_holds_every_row_at_its_epoch_ordered_by_key() {
     assert_eq!(rows[0].id, a, "the snapshot is ordered by key");
 }
 
-/// A status its holder tells says what happened to it, and the status that
-/// stands where it was judged: it moved, it stood, its writer's last word
-/// said no, the row left the revision it was told under, or no row stands.
 #[cfg(feature = "worker-host")]
 #[test]
 fn a_told_status_says_what_happened_and_the_status_that_stands() {
@@ -144,11 +135,9 @@ fn a_told_status_says_what_happened_and_the_status_that_stands() {
     let store = MemoryStore::new();
     let id = store.upsert(facts("http://w:8000", 1)).id();
     let revision = || store.row(id).expect("the row").revision;
-    // The store has no journal: its holder hands it no models.
     let told = |status, revision, leads: bool| {
         store.status_told(id, status, revision, LeadWord::of(&|| leads), None)
     };
-    // A status the row holds already stands, and nothing is written.
     let epoch = store.epoch();
     assert_eq!(
         told(WorkerStatus::Pending, revision(), true),
@@ -162,10 +151,7 @@ fn a_told_status_says_what_happened_and_the_status_that_stands() {
             to: WorkerStatus::Ready
         }
     );
-    // A writer whose last word says no writes nothing.
     assert_eq!(told(WorkerStatus::NotReady, revision(), false), Stale);
-    // A status told under a revision the row left is stale: it says no
-    // status, and the row stands as it stood.
     let left = revision();
     store
         .patch(id, WorkerPatch::default(), left)
@@ -173,18 +159,11 @@ fn a_told_status_says_what_happened_and_the_status_that_stands() {
     assert_eq!(told(WorkerStatus::NotReady, left, true), Stale);
     let stands = store.row(id).expect("the row").status;
     assert_eq!((stands, store.epoch()), (WorkerStatus::Ready, epoch + 2));
-    // A status told for a worker whose row is gone says no row.
     let last = revision();
     store.remove(id, last).expect("removed");
     assert_eq!(told(WorkerStatus::NotReady, last, true), NoRow);
 }
 
-/// A status told under a term goes to the journal ahead of the table's
-/// move. Under the term the log leads, the event tells the epoch the
-/// table then takes, and the status the row takes. Under a term the
-/// log left, the journal takes no event and nothing moved: the status,
-/// the table's epoch and the log's head stand. A word that names no term
-/// writes there, as before.
 #[cfg(feature = "worker-host")]
 #[test]
 fn a_status_under_a_term_is_journaled_under_it_or_moves_nothing() {
@@ -205,11 +184,9 @@ fn a_status_under_a_term_is_journaled_under_it_or_moves_nothing() {
             leads: &|| true,
             term: Some(term),
         };
-        // This writer hands no models: the event names the table's row's.
         store.status_told(id, status, revision, word, None)
     };
     let stands = || store.row(id).expect("the row").status;
-    // Under the term the log leads.
     let before = log.head();
     let ready = Moved {
         from: WorkerStatus::Pending,
@@ -236,7 +213,6 @@ fn a_status_under_a_term_is_journaled_under_it_or_moves_nothing() {
             WorkerStatus::Ready
         )
     );
-    // The log leaves the term by a later take.
     store.set_term(4);
     let (epoch, head) = (store.epoch(), log.head());
     assert_eq!(under(WorkerStatus::NotReady, 3), Stale);
@@ -244,7 +220,6 @@ fn a_status_under_a_term_is_journaled_under_it_or_moves_nothing() {
         (stands(), store.epoch(), log.head()),
         (WorkerStatus::Ready, epoch, head)
     );
-    // A word that names no term is journaled as the store's own.
     let told = store.status_told(id, WorkerStatus::NotReady, revision, LeadWord::FREE, None);
     assert!(told.moved().is_some());
     assert_eq!(
@@ -316,8 +291,6 @@ fn a_removed_worker_leaves_the_health_tables_and_takes_no_late_write() {
         "a standing veto on a removed worker is gone with it"
     );
     assert_eq!(store.health_entries(), 0);
-    // A gateway's in-flight work on the worker ends after the removal: a
-    // late veto writes nothing under the gone id.
     health.gateway_veto(g2, id, Some(now + Duration::from_secs(90)));
     assert!(
         !health.vetoed(g2, id, now + Duration::from_secs(3)),
@@ -354,8 +327,6 @@ fn a_new_row_takes_its_maker_and_a_standing_row_keeps_it() {
         .upsert_by(facts("http://w:8000", 1), found.clone())
         .id();
     assert_eq!(store.row(id).expect("the row").maker, found);
-    // A refresh and a new incarnation keep the maker, whoever calls: the
-    // store tests no caller.
     let mut relabelled = facts("http://w:8000", 1);
     relabelled.zone = Some("b".to_string());
     assert_eq!(store.upsert(relabelled).id(), id);
@@ -363,7 +334,6 @@ fn a_new_row_takes_its_maker_and_a_standing_row_keeps_it() {
     let next = store.upsert(facts("http://w:8000", 2)).id();
     assert_ne!(next, id);
     assert_eq!(store.row(next).expect("the row").maker, found);
-    // A row the plain write makes is a control call's.
     let by_hand = store.upsert(facts("http://x:8000", 1)).id();
     let held = store.row(by_hand).expect("the row");
     assert_eq!(held.maker, Registrant::Control);
@@ -377,15 +347,11 @@ fn a_providers_maker_is_made_inside_the_rules_of_its_two_parts() {
         panic!("a maker of both parts is made");
     };
     assert_eq!((found.provider(), found.key()), ("cluster", "pods/a"));
-    // Each part at its bound is taken, and the key is its provider's own
-    // text, blanks and all.
     let name = "p".repeat(Registrant::NAME_BYTES);
     let key = "k ".repeat(Registrant::KEY_BYTES / 2);
     assert!(Registrant::provider(name.as_str(), key.as_str()).is_ok());
-    // The part that breaks its rule is named, the name's rules first.
     let unmade =
         |provider: &str, key: &str| Registrant::provider(provider, key).expect_err("no maker");
-    // An empty name is refused in its own words, ahead of the token's.
     assert_eq!(
         unmade("", "pods/a"),
         ProviderKeyError::Provider("a provider's row names its provider")
@@ -395,8 +361,6 @@ fn a_providers_maker_is_made_inside_the_rules_of_its_two_parts() {
         unmade(&format!("{name}p"), "pods/a"),
         ProviderKeyError::Provider(_)
     ));
-    // A name is one token: a blank, a control character, a comma, a letter
-    // outside ASCII and a character of no width each make none.
     for name in ["a b", "a\nb", "a\u{7}b", "a,b", "\u{e9}", "a\u{200b}b"] {
         let refused = unmade(name, "pods/a");
         assert!(matches!(refused, ProviderKeyError::Provider(_)), "{name:?}");
@@ -408,7 +372,6 @@ fn a_providers_maker_is_made_inside_the_rules_of_its_two_parts() {
     ));
 }
 
-/// Formatting the store takes each table's guard once.
 #[test]
 fn the_store_formats_without_holding_a_table_twice() {
     let store = MemoryStore::new();
@@ -426,16 +389,6 @@ fn the_identity_rule_reads_a_key_through_its_fingerprint() {
     assert_ne!(identity_of(0, 0), WorkerId(0), "an id is never 0");
 }
 
-/// What an apply holds the store's two locks for, measured. Three instants
-/// are stamped inside the call. The first is the last word the store asks
-/// under both locks, the `admit` of [`MemoryStore::apply_admitted`]. The
-/// second is the first word a stage built new hears, which the store says
-/// under the workers lock once the load lock is let go: a scorer of the
-/// case's own stamps it. The third is the journal's word of the generation,
-/// the last step under the workers lock. A store of 64 members. Specs of 1,
-/// 8 and 32 profiles, each validated ahead of the timed call: 200
-/// generations that change the text of the stamping profile alone, then 200
-/// that change every profile's.
 #[cfg(all(feature = "controller", feature = "in-process"))]
 #[test]
 #[ignore = "a measurement for the Numbers table, run by name"]
@@ -451,7 +404,6 @@ fn an_applys_time_under_the_stores_locks_measured() {
         stages::{Lifecycle, StageRegistry},
     };
 
-    /// A scorer that stamps the instant it hears the list of members.
     #[derive(Debug)]
     struct Stamps(Arc<Mutex<Option<Instant>>>);
 
@@ -480,7 +432,6 @@ fn an_applys_time_under_the_stores_locks_measured() {
         }
     }
 
-    /// A journal that stamps the instant it is told a generation.
     struct Told(Arc<Mutex<Option<Instant>>>);
 
     impl Journal for Told {
@@ -527,7 +478,6 @@ fn an_applys_time_under_the_stores_locks_measured() {
         }
 
         fn led(&self) -> Option<u64> {
-            // It keeps no log, so it tracks no take.
             None
         }
 
@@ -544,11 +494,6 @@ fn an_applys_time_under_the_stores_locks_measured() {
     catalog
         .scorer("stamps", move || Box::new(Stamps(Arc::clone(&cell))))
         .expect("a free name");
-    // A generation of `profiles` profiles, each bound to a model of its
-    // own and the first to every other model. The first holds the
-    // stamping scorer and a stock one whose weight changes at every
-    // generation, so its stages are built new each time. Each other holds
-    // a stock scorer whose weight is the text that `turn` changes.
     let spec = |generation: u64, profiles: usize, turn: u64| {
         let own = 1 + generation % 2;
         let mut text = format!(
@@ -579,9 +524,6 @@ fn an_applys_time_under_the_stores_locks_measured() {
     let mut generation = 0_u64;
     for profiles in [1_usize, 8, 32] {
         for changed in [false, true] {
-            // Six spans a round, in nanoseconds: to the last word, under
-            // both locks, the telling, the three together (the workers
-            // lock), behind the locks, and the whole call.
             let mut spans: [Vec<u128>; 6] = Default::default();
             // One round more than is kept: the first of a kind follows
             // another kind's last.

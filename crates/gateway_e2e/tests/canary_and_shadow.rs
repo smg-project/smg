@@ -92,7 +92,7 @@ expect:
         r#"jobs{worker="${a}"} - jobs"#,
         r#"jobs{} - jobs{worker="${b}"} - jobs"#,
     ] {
-        let findings = expect::check(&parse(expression)?.expect, &seen, &fill);
+        let findings = expect::check(&parse(expression)?, &seen, &fill);
         assert!(findings.is_empty(), "{expression}: {findings:?}");
     }
     Ok(())
@@ -162,7 +162,7 @@ smg_router_request_body_path_total{{path="buffered"}} 400
             metrics: metrics::parse(&page),
             ..Seen::default()
         };
-        let findings = expect::check(&cell.expect, &seen, &str::to_owned);
+        let findings = expect::check(&cell, &seen, &str::to_owned);
         let matches = match failure {
             Some(rule) => findings.iter().any(|finding| finding.contains(rule)),
             None => findings.is_empty(),

@@ -1,9 +1,3 @@
-//! A served encode request's prefill under the uncached credit. Its pick
-//! states what its prefill holds, as a pair's does, and the count of sends
-//! takes the prefill's dispatch less that share. The pair's case is
-//! `a_served_pairs_prefill_sent_to_a_holder_counts_the_prompt_left_to_prefill`,
-//! one folder up.
-
 use std::{sync::Arc, time::Instant};
 
 use super::{super::sent, encode_frame, holder, member, sessions::leased_encode, GATEWAY};
@@ -20,10 +14,6 @@ use crate::{
     store::MemoryStore,
 };
 
-/// The encode plan of the case: the prefills' `least-load` reads their
-/// count of sends under a mean prefill of 64 tokens, beside a
-/// `prefix-affinity` that writes `spill.uncached_credit`. The decodes and
-/// the encoders are drawn.
 fn crediting_encode_plan() -> AppliedSpec {
     let document = r#"{
           "apiVersion": "smg.policy/v1",
@@ -48,15 +38,6 @@ fn crediting_encode_plan() -> AppliedSpec {
     AppliedSpec::validate(&document).expect("the document validates")
 }
 
-/// A served encode request's prefill sent to a worker that holds the
-/// request's head counts the prompt left to prefill, under a document that
-/// writes the uncached credit: its pick states what its prefill holds, the
-/// prefill side's record keeps the statement, and the prefill's dispatch
-/// is lent it. The first request meets no holder: it states a miss of its
-/// blocks, and its prefill counts whole. The second states the same head
-/// and as much again behind it, and its prefill counts the half left. A
-/// pick states nothing of a decode: each decode's send counts whole. Each
-/// request's item takes the one encoder, whose send no count takes.
 #[test]
 fn a_served_encode_requests_prefill_sent_to_a_holder_counts_the_prompt_left_to_prefill() {
     let store = Arc::new(MemoryStore::new());
@@ -70,10 +51,6 @@ fn a_served_encode_requests_prefill_sent_to_a_holder_counts_the_prompt_left_to_p
     MemoryStore::set_term(&store, 1);
     let now = Instant::now();
     let hand = open(&store, GATEWAY);
-    // The `n`th encode request, with one item, of a prompt of `blocks`
-    // blocks of sixteen tokens whose hashes count up from one: decided,
-    // leased, and each side sent on the pick's first target. The answer is
-    // what the pick states.
     let sent_request = |n: u8, blocks: u64| {
         let mut frame = encode_frame(n, 1);
         let facts = frame.facts.as_mut().expect("the case's frame has facts");

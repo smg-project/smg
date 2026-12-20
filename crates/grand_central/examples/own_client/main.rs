@@ -1,19 +1,6 @@
-//! Use [`Controller::bind_dialing`] to supply a client for workers with a custom protocol.
-//! It replaces the stock gRPC engine clients for health, load, labels and cache events.
-//! The controller otherwise works as usual.
-//!
-//! `client.rs` shows the connector a host supplies. It sends one word over TCP and reads
-//! one line back. The mock in `worker.rs` serves no inference requests.
-//! The example waits for the controller to read the worker's load after a health probe.
-//!
-//! ```text
-//! cargo run -p smg-grand-central --features controller --example own_client
-//! ```
-//!
-//! For the stock command line, pass the same connector to `service::controller::run_dialing`.
-//! Discovery selected by the flags then registers workers through that connector.
-//!
-//! [`Controller::bind_dialing`]: smg_grand_central::service::controller::Controller::bind_dialing
+//! Use `Controller::bind_dialing` to supply a client for workers with a custom protocol; it
+//! replaces the stock gRPC engine clients for health, load, labels and cache events. Run: `cargo
+//! run -p smg-grand-central --features controller --example own_client`.
 
 #![expect(
     clippy::print_stdout,
@@ -43,10 +30,8 @@ use tokio::{
 };
 use worker::Told;
 
-/// How long the run waits for the controller to read the worker's load.
 const PATIENCE: Duration = Duration::from_secs(30);
 
-/// A one-second load poll interval keeps the example short.
 fn config() -> Config {
     let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     let listener = |name: &str, scope| Listener::of(name.to_owned(), loopback, vec![scope], None);
@@ -62,7 +47,6 @@ fn config() -> Config {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    // The worker reports three running requests and five waiting.
     let told = Told::of("made-up-model", 3, 5);
     let (address, _worker) = worker::serve(Arc::clone(&told)).await?;
 

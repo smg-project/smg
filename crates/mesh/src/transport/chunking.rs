@@ -1,6 +1,3 @@
-//! Split stream values and pack batches independently of routing and message envelopes.
-//! `sync_stream` composes these operations for each peer.
-
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     LazyLock,
@@ -20,16 +17,13 @@ static STREAM_GENERATION: LazyLock<AtomicU64> = LazyLock::new(|| {
     AtomicU64::new(seed)
 });
 
-/// Call once per published value and share its monotonic tag across all chunks. Distinct
-/// tags keep concurrent publishes to the same key from mixing fragments.
+/// Call once per published value and share the tag across all its chunks.
 pub fn next_generation() -> u64 {
     STREAM_GENERATION.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Supply a monotonic tag per publish (see [`next_generation`]) and a positive `max_chunk_bytes`.
-/// Values up to that limit, including empty ones, yield one entry. Larger values yield
-/// `ceil(len / max_chunk_bytes)` bounded chunks in zero-based index order.
-/// Tree repair pages must fit both `max_tree_repair_page_bytes` and a single chunk.
+/// Splits `value` into entries of at most `max_chunk_bytes`, all under one `generation`. A tree
+/// repair page must fit a single chunk; its sender caps it (`TREE_REPAIR_PAGE_BYTE_CAP`).
 pub fn chunk_value(
     key: String,
     generation: u64,
@@ -70,9 +64,8 @@ pub fn chunk_value(
     entries
 }
 
-/// Use positive caps on chunk count and total payload bytes per batch. A chunk over the byte
-/// cap goes alone. Dropping it would strand the other chunks because the drained buffer
-/// cannot supply a retry.
+/// A chunk over the byte cap goes alone; dropping it would strand the other chunks since the
+/// drained buffer cannot supply a retry.
 pub fn build_stream_batches(
     entries: Vec<StreamEntry>,
     max_chunks_per_batch: usize,

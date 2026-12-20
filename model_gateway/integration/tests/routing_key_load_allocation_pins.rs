@@ -32,7 +32,6 @@ use smg_worker::{
 };
 
 thread_local! {
-    /// Allocation and reallocation calls this thread made.
     static CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -66,7 +65,6 @@ fn allocations_during<T>(work: impl FnOnce() -> T) -> (T, usize) {
     (out, CALLS.with(Cell::get) - before)
 }
 
-/// Include the gateway's keyed-load gauge costs without starting the metrics HTTP server.
 fn install_recorder() {
     static RECORDER: OnceLock<PrometheusHandle> = OnceLock::new();
     RECORDER.get_or_init(|| start_prometheus(PrometheusConfig::default()));
@@ -87,15 +85,12 @@ fn keyed_request(worker: &Arc<dyn Worker>) {
     drop(WorkerLoadGuard::with_key(Arc::clone(worker), Some(KEY)));
 }
 
-/// With a key already in flight, both map updates reuse its entry. Even counting both gauge
-/// updates, the guard's key copy must be the only allocation.
 #[tokio::test(flavor = "current_thread")]
 async fn a_keyed_request_with_its_key_in_flight_allocates_the_guards_copy_alone() {
     install_recorder();
     let worker = worker();
     // Warm the shard table, intern the gauge label, register the series and cache its handle.
     keyed_request(&worker);
-    // Warm a separate handle to measure a gauge set in isolation.
     let handles = WorkerHandles::new(WORKER_URL);
     Metrics::set_worker_routing_keys_active(&handles, 1);
     let ((), gauge_set) =
@@ -112,7 +107,6 @@ async fn a_keyed_request_with_its_key_in_flight_allocates_the_guards_copy_alone(
         ));
     });
     drop(held);
-    // The key's first request, on a shard whose table has room.
     let ((), first_of_key) = allocations_during(|| keyed_request(&worker));
     let ((), unkeyed) =
         allocations_during(|| drop(WorkerLoadGuard::with_key(Arc::clone(&worker), None)));
@@ -141,7 +135,6 @@ async fn a_keyed_request_with_its_key_in_flight_allocates_the_guards_copy_alone(
     assert_eq!(unkeyed, 0, "an unkeyed request touches no map and no gauge");
 }
 
-/// Run with `--ignored --nocapture` for the Numbers table. `KEYED_REQUESTS` defaults to 200,000.
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "a timing, not a check"]
 async fn cost_per_keyed_request() {

@@ -1,6 +1,3 @@
-//! WASM `OnRequest` and `OnResponse` modules see the changes made by earlier modules
-//! at the same hook.
-
 use std::{sync::Arc, time::Duration};
 
 use axum::{
@@ -62,16 +59,12 @@ pub async fn wasm_middleware(
 
 enum RequestHook {
     Run(Request<Body>),
-    /// If request module lookup fails, forward the untouched request and skip the response hook.
     RunUnhooked(Request<Body>),
     Answer(Response),
 }
 
-/// With request modules attached, preserve extensions and decode only bodies matching
-/// `under_gzip_alone`. Use the JSON extractor's decoder once so modules and the handler
-/// see the same bytes unless a module replaces the body. Leave other codings intact.
-/// The edge counts wire bytes. Before running any module, limit reads to the WASM cap
-/// and decoded reads to the smaller of that cap and `max_payload_size`.
+/// Decode only bodies matching `under_gzip_alone`, with the JSON extractor's decoder, so modules
+/// and the handler see the same bytes unless a module replaces them.
 async fn run_request_hook(
     wasm_manager: &WasmModuleManager,
     request: Request<Body>,
@@ -125,8 +118,6 @@ async fn run_request_hook(
     let mut body_bytes = match axum::body::to_bytes(body, max_body_size).await {
         Ok(bytes) => bytes.to_vec(),
         Err(e) if super::body_timeout::crossed_payload_limit(&e) => {
-            // Either the wire limit or the read cap can trigger this. When the payload
-            // limit bounds the decoded read, match the JSON extractor's 413 without modules.
             warn!("Request body over the limit before WASM processing: {}", e);
             if under_payload_limit {
                 return RequestHook::Answer(super::body_timeout::request_body_too_large_response());
@@ -138,7 +129,6 @@ async fn run_request_hook(
             ));
         }
         Err(e) => {
-            // Match the JSON extractor's 400 for malformed gzip or decoder limit errors.
             if let Some(message) = broken_gzip_message(&e) {
                 return RequestHook::Answer(error::bad_request("json_parse_error", message));
             }
@@ -203,9 +193,8 @@ async fn run_request_hook(
     RequestHook::Run(final_request)
 }
 
-/// Pass responses identified by [`is_streaming`] through untouched. Buffering breaks
-/// SSE and can exhaust memory. Also pass through responses known to exceed the WASM
-/// cap before reading. Once a read crosses the cap, the consumed body cannot be relayed.
+/// Pass streaming responses and ones known to exceed the cap through untouched: buffering breaks
+/// SSE and can exhaust memory, and a body read past the cap cannot be relayed.
 async fn run_response_hook(wasm_manager: &WasmModuleManager, response: Response) -> Response {
     let attach_point = WasmModuleAttachPoint::Middleware(MiddlewareAttachPoint::OnResponse);
     let modules = match wasm_manager.get_modules_by_attach_point(attach_point.clone()) {
@@ -303,8 +292,7 @@ fn known_to_exceed(response: &Response, max_body_size: usize) -> bool {
         || response.body().size_hint().lower() > max_body_size as u64
 }
 
-/// Match event streams case-insensitively like the relay routes. Relayed event
-/// streams carry neither length nor transfer encoding, leaving only the media type.
+/// Relayed event streams carry neither length nor transfer encoding, leaving only the media type.
 fn is_streaming(response: &Response) -> bool {
     response
         .headers()
@@ -337,9 +325,8 @@ fn rebuild_response(
     Response::from_parts(parts, Body::from(body))
 }
 
-/// Returns whether the module replaced the body. On replacement, clear the old
-/// content encoding before header edits so the module can declare its own.
-/// Otherwise only explicit header edits can change the encoding.
+/// Returns whether the module replaced the body; on replacement, clear the old content encoding
+/// before header edits so the module can declare its own.
 fn apply_modify(headers: &mut HeaderMap, body: &mut Vec<u8>, modify: ModifyAction) -> bool {
     if modify.body_replace.is_some() {
         headers.remove(header::CONTENT_ENCODING);
@@ -354,10 +341,7 @@ fn apply_modify(headers: &mut HeaderMap, body: &mut Vec<u8>, modify: ModifyActio
     }
 }
 
-/// A buffered body needs no transfer encoding. Leave content encoding to [`apply_modify`].
-/// Use the actual length for nonempty bodies and all replacements, even empty ones.
-/// Otherwise preserve any declared length (HEAD or 304 may describe the entity)
-/// and leave a bodiless request without a length if it had none.
+/// Preserve any declared length on an empty unreplaced body: HEAD or 304 may describe the entity.
 fn frame_body(headers: &mut HeaderMap, len: usize, body_replaced: bool) {
     if body_replaced || len > 0 {
         headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
@@ -371,7 +355,6 @@ fn frame_decoded(headers: &mut HeaderMap, len: usize) {
     frame_body(headers, len, false);
 }
 
-/// The wall clock in milliseconds since the epoch, as the modules read it.
 fn now_epoch_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

@@ -60,21 +60,13 @@ pub(crate) fn list<'de, T: ByKind + Deserialize<'de>, D: Deserializer<'de>>(
     }
 }
 
-/// A type whose kind is named by one key of its object: the key, the kind as
-/// the derived read words it, and the read of one kind from the other keys.
-/// `by_kind!` writes it from the type's own definition.
 pub(crate) trait ByKind: Sized {
-    /// The key that names the kind.
     const KEY: &'static str;
-    /// What the derived read says it expects.
     const EXPECTING: &'static str;
-    /// The kind, read from the value of the key.
     type Kind: for<'de> Deserialize<'de>;
-    /// The value of that kind from the other keys of the object.
     fn of_kind<'de, D: Deserializer<'de>>(kind: Self::Kind, rest: D) -> Result<Self, D::Error>;
 }
 
-/// What stands before the kind key in an item: each key and its value.
 type Before<'de> = Vec<(Cow<'de, str>, Held<'de>)>;
 
 struct List<T>(PhantomData<T>);
@@ -102,7 +94,6 @@ impl<'de, T: ByKind + Deserialize<'de>> DeserializeSeed<'de> for Item<'_, 'de, T
     type Value = T;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<T, D::Error> {
-        // What the item before this one kept is dropped here.
         self.0.clear();
         deserializer.deserialize_any(self)
     }
@@ -186,8 +177,7 @@ fn hand_key<'de, K: DeserializeSeed<'de>, E: de::Error>(
     }
 }
 
-/// The keys of an item but the one that names its kind: what stood before it,
-/// then what follows. A second such key is refused as the derived read refuses it.
+/// A second kind key is refused as the derived read refuses it.
 struct Rest<'a, 'de, A, T> {
     before: &'a mut [(Cow<'de, str>, Held<'de>)],
     at: usize,
@@ -232,8 +222,6 @@ impl<'de, A: MapAccess<'de>, T: ByKind> MapAccess<'de> for Rest<'_, 'de, A, T> {
     }
 }
 
-/// A value that stood before the kind key, kept as it was parsed until the kind
-/// is known.
 #[derive(Default)]
 enum Held<'de> {
     #[default]
@@ -309,9 +297,8 @@ impl<'de> Visitor<'de> for Hold {
     }
 }
 
-/// A kept value as a source for the hints the fields of an item ask for: each
-/// takes the kinds the JSON parser takes for it. Every other hint and every
-/// other kind is refused, and a refused body is read again by the derived read.
+/// Each hint takes the kinds the JSON parser takes for it; every other hint and kind is refused,
+/// and a refused body is read again by the derived read.
 struct Replayed<'de, E>(Held<'de>, PhantomData<E>);
 
 impl<'de, E: de::Error> IntoDeserializer<'de, E> for Held<'de> {
@@ -367,7 +354,6 @@ impl<'de, E: de::Error> Deserializer<'de> for Replayed<'de, E> {
         deserialize_map: Map;
     }
 
-    // No field of an item asks for these: they are refused, not modelled.
     refused! {
         deserialize_i128 deserialize_u128 deserialize_char deserialize_bytes
         deserialize_byte_buf deserialize_unit
@@ -772,9 +758,7 @@ impl<'de> Visitor<'de> for Checked {
     }
 }
 
-/// A list that may be absent, in the room its items take. Read from the text
-/// a list grows by doubling, where the derived read sizes it from its tree: a
-/// list of one item would hold room for four.
+/// Read from the text a list grows by doubling, where the derived read sizes it from its tree.
 struct Fitted<T>(PhantomData<T>);
 
 pub(crate) fn fitted<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
@@ -818,22 +802,8 @@ impl<'de, T: Deserialize<'de>> Visitor<'de> for Fitted<T> {
     }
 }
 
-/// Wraps the definition of an enum read by a kind key (`#[serde(tag = "...")]`,
-/// every variant with named fields and a comma after its last field), derives
-/// its `Deserialize` (the enum's derive list leaves it out, so no other reader
-/// of the enum can stand beside serde's) and writes its [`ByKind`]: the kinds
-/// as serde's own variant identifier reads them, and for each variant a struct
-/// of its fields with their serde attributes, read by serde's own derive, so
-/// every field rule stays serde's. An attribute of a field that is not serde's
-/// is left out of that struct; a field written `Option<Vec<T>>` with no serde
-/// attribute is read by [`fitted`]. What the kinds and the fields would not
-/// read as the derive of the enum does is refused at compile time: the enum
-/// and its variants may carry the attributes of `@known` alone (on a variant a
-/// doc comment and `#[serde(rename = "...")]`); an attribute of a field may
-/// neither stand behind `cfg_attr` nor come from another macro as a fragment,
-/// since either could hide a serde attribute; and a field may not stand
-/// behind `cfg`, which that struct would leave out. In a field's type the
-/// enum goes by its name: `Self` there would mean that struct.
+/// Field attributes may not stand behind `cfg_attr` or come from another macro as a fragment, since
+/// either could hide a serde attribute; `Self` in a field's type would mean the per-variant struct.
 macro_rules! by_kind {
     (@key #[serde(tag = $key:literal)] $($more:tt)*) => { $key };
     (@key #[$($other:tt)*] $($more:tt)*) => { $crate::kind_read::by_kind!(@key $($more)*) };
@@ -922,9 +892,8 @@ mod tests {
     use super::direct;
     use crate::chat::ChatCompletionRequest;
 
-    /// Every message shape, read by both roads: the same value or a refusal by
-    /// both. The texts of two refusals may differ in place: the parse that
-    /// words a refusal for a client runs the derived road.
+    /// The texts of two refusals may differ in place: the parse that words a refusal for a client
+    /// runs the derived road.
     #[test]
     fn a_message_is_read_as_the_derive_reads_it() {
         let good = [
@@ -1064,9 +1033,6 @@ mod tests {
     }
     }
 
-    /// A type other than a chat message is read by its kind. Small numbers held
-    /// before the kind key reach their field, and a serde attribute reaches the
-    /// struct of the fields whatever its brackets: serde reads braces too.
     #[test]
     fn a_wrapped_type_is_read_by_its_kind() {
         use serde::de::DeserializeSeed;

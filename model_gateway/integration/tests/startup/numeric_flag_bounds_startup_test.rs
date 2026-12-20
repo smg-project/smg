@@ -1,8 +1,3 @@
-//! A numeric flag outside its bound is a configuration error: the gateway
-//! exits non-zero with the field in the error, without a panic, and its port
-//! is never bound; values within their bounds serve. Two representative
-//! flags of the bounds table: a NaN share (which every comparison lets
-//! through) and an infinite multiplier (which a lower bound lets through).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -23,26 +18,17 @@ use std::{
 use crate::gateway_launch::{free_ports, serial};
 
 const IP: Ipv4Addr = Ipv4Addr::LOCALHOST;
-/// How long the gateway gets to refuse or to serve; one that does neither is
-/// killed at this deadline.
 const EXIT_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// What became of a launched gateway.
 struct Launch {
-    /// The exit status; `None` when the gateway had to be killed.
     status: Option<ExitStatus>,
-    /// Whether the gateway answered `GET /health` on its port at any point.
     listened: bool,
-    /// Its stdout and stderr.
     log: String,
 }
 
-/// Runs the gateway with `args` on fresh ports, its output in `log_path`,
-/// until it exits, binds its port or `EXIT_TIMEOUT` passes.
 fn launch(args: &[&str], log_path: &Path) -> Launch {
-    // The binary's launches run one at a time: the ports picked here are
-    // for this gateway to bind, and another test's pick or listener must
-    // not take one meanwhile.
+    // Launches run one at a time so no other test's port pick or listener takes the ports picked
+    // here.
     let _serial = serial();
     let [port, metrics_port] = free_ports();
     let ip = IP.to_string();
@@ -79,10 +65,8 @@ fn launch(args: &[&str], log_path: &Path) -> Launch {
     }
 }
 
-/// Whether the gateway answers `GET /health` with 200 on `address`: the
-/// positive proof that the gateway itself serves there, where a bare connect
-/// would also pass for another process on the port (`free_ports` keeps a
-/// picked port from one on Linux alone).
+/// A bare connect would also pass for another process on the port, so the health answer is the
+/// proof.
 fn answers_health(address: &SocketAddr) -> bool {
     let Ok(mut stream) = TcpStream::connect_timeout(address, Duration::from_millis(200)) else {
         return false;
@@ -99,8 +83,6 @@ fn answers_health(address: &SocketAddr) -> bool {
     head[..read].starts_with(b"HTTP/1.1 200")
 }
 
-/// `args` are refused before anything listens, with `field` in the error
-/// and without a panic.
 fn refuses(args: &[&str], field: &str, log_name: &str) {
     let dir = tempfile::tempdir().expect("a temp dir");
     let launch = launch(args, &dir.path().join(log_name));
@@ -120,7 +102,6 @@ fn refuses(args: &[&str], field: &str, log_name: &str) {
     );
 }
 
-/// A NaN share passes every comparison, so it needs the finiteness check.
 #[test]
 fn a_nan_warm_up_share_refuses_to_start() {
     refuses(
@@ -130,8 +111,6 @@ fn a_nan_warm_up_share_refuses_to_start() {
     );
 }
 
-/// An infinite multiplier passes a lower bound, so it needs the finiteness
-/// check too.
 #[test]
 fn an_infinite_retry_backoff_multiplier_refuses_to_start() {
     refuses(
@@ -141,7 +120,6 @@ fn an_infinite_retry_backoff_multiplier_refuses_to_start() {
     );
 }
 
-/// The same flags within their bounds serve.
 #[test]
 fn values_within_their_bounds_serve() {
     let dir = tempfile::tempdir().expect("a temp dir");
