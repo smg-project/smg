@@ -5519,8 +5519,8 @@ pub fn resize_bicubic_torch_aa_rgb(
 }
 
 /// Clip-local scratch reused across frames of a [`ClipBicubic`] resize (nothing kept after drop).
-/// Reuses `mid` when `par_threads <= 1` (single-task resizes or inside `parallel_scope`); larger
-/// standalone resizes use the pooled per-band path instead.
+/// Reuses `mid` only when `par_threads` gives the resize one task; a resize split across pool
+/// threads takes a fresh band buffer per task.
 #[derive(Default)]
 pub(crate) struct ClipResizeScratch {
     mid: Vec<u8>,
@@ -5591,6 +5591,11 @@ impl ClipResizeScratch {
     /// Borrow a previously filled output slot.
     pub(crate) fn slot(&self, slot_idx: usize) -> &[u8] {
         &self.slots[slot_idx]
+    }
+
+    /// Drops any cached output slots at or past `keep` before allocating an owned fallback.
+    pub(crate) fn drop_slots_from(&mut self, keep: usize) {
+        self.slots.truncate(keep);
     }
 
     /// Resizes `data` into slot `0`, propagating reservation errors to callers.

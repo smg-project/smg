@@ -441,6 +441,7 @@ fn prepare_video_rgb_chunk<'a>(
                     next_slot += 1;
                     ChunkFrame::Slot(slot)
                 } else {
+                    scratch.drop_slots_from(next_slot);
                     ChunkFrame::Bytes(Cow::Owned(resize_rgb_frame_to_raw(
                         frame,
                         plan.target_width,
@@ -2140,7 +2141,12 @@ impl VisionPreProcessor for QwenVLProcessorBase {
                     &plan,
                     shared.as_ref(),
                     &mut scratch,
-                    |error| self.refused(error),
+                    |error| {
+                        TransformError::ReserveRefused(format!(
+                            "cannot reserve {} resized video frame ({}x{}): {error}",
+                            self.config.model_name, plan.target_width, plan.target_height
+                        ))
+                    },
                 )?;
                 let mut output_index = 0;
                 self.patchify_video_rgb_chunk_into(
