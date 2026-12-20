@@ -275,3 +275,84 @@ fn normalized_trusted_control_without_normalizer_forces_deferred_and_emits_id() 
     };
     assert_eq!(job.run().unwrap().into_token_ids(), [1, 3, 18, 4]);
 }
+
+#[test]
+fn base_vocab_special_token_survives_with_trusted_control_spans() {
+    use crate::traits::ControlSpan;
+
+    let temp = TempDir::new().unwrap();
+    fs::write(temp.path().join("tokenizer.json"), TOKENIZER_JSON).unwrap();
+    fs::write(
+        temp.path().join("chat_template.jinja"),
+        "{{ unk_token }}{{ messages[0]['content'] }}",
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("tokenizer_config.json"),
+        json!({"bos_token": "<s>", "eos_token": "</s>", "unk_token": "<unk>"}).to_string(),
+    )
+    .unwrap();
+    fs::write(temp.path().join("tekken.json"), "{}").unwrap();
+    let tok = HuggingFaceTokenizer::from_file(temp.path().join("tokenizer.json").to_str().unwrap())
+        .unwrap();
+    let rendered = tok
+        .apply_chat_template_with_encoding_and_controls(
+            vec![json!({"role": "user", "content": "[INST]"})],
+            ChatTemplateParams::default(),
+            None,
+            &[ControlSpan {
+                message: 0,
+                range: 0..6,
+            }],
+        )
+        .unwrap();
+    let ids = match rendered.encoding {
+        PromptEncoding::FromText => tok.encode(&rendered.text, false).unwrap().into_token_ids(),
+        PromptEncoding::Deferred(job) => job.run().unwrap().into_token_ids(),
+    };
+    assert_eq!(ids, [0, 3]);
+}
+
+#[test]
+fn split_and_join_corrupting_marked_control_is_rejected_on_hf() {
+    use crate::traits::ControlSpan;
+
+    let temp = TempDir::new().unwrap();
+    fs::write(temp.path().join("tokenizer.json"), TOKENIZER_JSON).unwrap();
+    fs::write(
+        temp.path().join("chat_template.jinja"),
+        "{{ bos_token }}{{ messages[0]['content'].split(']') | join(']!' ~ messages[1]['content']) }}",
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("tokenizer_config.json"),
+        json!({"bos_token": "<s>", "eos_token": "</s>", "unk_token": "<unk>"}).to_string(),
+    )
+    .unwrap();
+    fs::write(temp.path().join("tekken.json"), "{}").unwrap();
+    let tok = HuggingFaceTokenizer::from_file(temp.path().join("tokenizer.json").to_str().unwrap())
+        .unwrap();
+    let err = tok
+        .apply_chat_template_with_encoding_and_controls(
+            vec![
+                json!({"role": "user", "content": "[INST]"}),
+                json!({"role": "user", "content": "SECRET_HF_TEXT"}),
+            ],
+            ChatTemplateParams::default(),
+            None,
+            &[ControlSpan {
+                message: 0,
+                range: 0..6,
+            }],
+        )
+        .expect_err("corrupted marked segment must fail on HF")
+        .to_string();
+    assert!(
+        !err.contains("SECRET_HF_TEXT") && !err.contains("[INST]"),
+        "error must not leak segment contents: {err}"
+    );
+    assert!(
+        err.contains("bytes"),
+        "error should report byte length: {err}"
+    );
+}

@@ -4219,13 +4219,14 @@ impl HuggingFaceTokenizer {
         } else {
             let mut segments = marks::segments(&marked)?;
             if matches!(self.renderer, Renderer::Jinja) && !control_spans.is_empty() {
-                if let Some(bad) = segments
+                if let Some((idx, bad)) = segments
                     .iter()
-                    .find(|s| s.allow_special && !self.core.is_added(&s.text))
+                    .enumerate()
+                    .find(|(_, s)| s.allow_special && self.core.token_to_id(&s.text).is_none())
                 {
                     return Err(Error::msg(format!(
-                        "marked control segment {:?} does not match an added token",
-                        bad.text
+                        "marked control segment {idx} ({} bytes) does not match a vocabulary token",
+                        bad.text.len()
                     )));
                 }
             }

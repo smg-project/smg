@@ -1295,16 +1295,25 @@ impl TiktokenTokenizer {
                 segments = marks::with_kept(segments, matcher, kept);
             }
             let mut pieces: Vec<(Option<TokenIdType>, String)> = Vec::with_capacity(segments.len());
-            for seg in segments {
+            for (idx, seg) in segments.into_iter().enumerate() {
                 if !seg.allow_special {
                     pieces.push((None, seg.text));
-                } else if let Some(id) = self.added_token_id(&seg.text) {
+                } else if let Some(id) = self.added_token_id(&seg.text).or_else(|| {
+                    text_id(
+                        &self.vocab,
+                        self.text_index.as_ref(),
+                        self.byte_level.as_deref(),
+                        &seg.text,
+                    )
+                }) {
                     pieces.push((Some(id), seg.text));
-                } else {
+                } else if !control_spans.is_empty() {
                     return Err(Error::msg(format!(
-                        "marked control segment {:?} does not match an added token",
-                        seg.text
+                        "marked control segment {idx} ({} bytes) does not match a vocabulary token",
+                        seg.text.len()
                     )));
+                } else {
+                    pieces.push((None, seg.text));
                 }
             }
             let cut_offsets: Vec<usize> = if self.checkpoint_pieces && may_cut(&text) {

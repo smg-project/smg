@@ -3737,6 +3737,26 @@ fn replace_control_piece(
         return;
     }
     if old.is_empty() {
+        let mut take = || match rem {
+            None => true,
+            Some(0) => false,
+            Some(r) => {
+                *r -= 1;
+                true
+            }
+        };
+        if piece.chars().count() == 1 {
+            if !started && take() {
+                out.push_str(new);
+            }
+            out.push(marks::START);
+            out.push_str(piece);
+            out.push(marks::END);
+            if take() {
+                out.push_str(new);
+            }
+            return;
+        }
         if *rem == Some(1) && !started {
             *rem = Some(0);
             out.push_str(new);
@@ -3804,6 +3824,7 @@ fn replace_control_piece(
     }
 }
 
+/// Preserves control marks only around unchanged original control pieces (including unpaired halves).
 fn replace_preserving_marks(text: &str, old: &str, new: &str, limit: Option<usize>) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rem = limit;
@@ -3811,8 +3832,11 @@ fn replace_preserving_marks(text: &str, old: &str, new: &str, limit: Option<usiz
     let mut rest = text;
     while let Some(pos) = rest.find([marks::START, marks::END]) {
         let before = &rest[..pos];
+        let mut before_unchanged = true;
         if !before.is_empty() {
-            out.push_str(&replace_with_limit(before, old, new, &mut rem, started));
+            let replaced = replace_with_limit(before, old, new, &mut rem, started);
+            before_unchanged = replaced == before;
+            out.push_str(&replaced);
             started = true;
         }
         let Some(mark) = rest[pos..].chars().next() else {
@@ -3837,8 +3861,22 @@ fn replace_preserving_marks(text: &str, old: &str, new: &str, limit: Option<usiz
                     }
                 }
             }
+            let tail_end = after
+                .find([marks::START, marks::END])
+                .unwrap_or(after.len());
+            let tail = &after[..tail_end];
+            let replaced = replace_with_limit(tail, old, new, &mut rem, started);
+            if replaced == tail {
+                out.push(marks::START);
+            }
+            out.push_str(&replaced);
+            started |= !tail.is_empty();
+            rest = &after[tail_end..];
+            continue;
         }
-        out.push(mark);
+        if before_unchanged {
+            out.push(mark);
+        }
         rest = after;
     }
     if !rest.is_empty() {
@@ -3875,6 +3913,9 @@ fn python_replace_filter(
         });
     }
     let text = python_str(&value)?;
+    if limit == Some(0) || old == new || (!old.is_empty() && !text.contains(&*old)) {
+        return Ok(Value::from(text.into_owned()));
+    }
     if PRESERVE_MARKS.with(std::cell::Cell::get)
         && marks::has_marks(&text)
         && !marks::has_marks(&old)
