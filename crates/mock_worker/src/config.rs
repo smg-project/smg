@@ -660,9 +660,11 @@ impl Config {
     pub fn engine_for(&self, worker: &str) -> EngineParams {
         let mut params = self.engine.clone();
         if let Some(&tokens) = self.worker_kv_tokens.get(worker) {
-            params
-                .decode_reference_tokens
-                .get_or_insert(params.kv_capacity_tokens);
+            if params.timing.reads_utilisation() {
+                params
+                    .decode_reference_tokens
+                    .get_or_insert(params.kv_capacity_tokens);
+            }
             params.kv_capacity_tokens = tokens;
         }
         if let Some(&scale) = self.worker_pass_time_scale.get(worker) {
@@ -1595,7 +1597,9 @@ mod tests {
         .expect("decode table reads no utilisation, so larger worker pool is allowed");
         assert!(!cfg.engine.timing.reads_utilisation());
         assert_eq!(cfg.engine.decode_reference_tokens, None);
-        assert_eq!(cfg.engine_for("grpc:19000").kv_capacity_tokens, 400_000);
+        let worker = cfg.engine_for("grpc:19000");
+        assert_eq!(worker.kv_capacity_tokens, 400_000);
+        assert_eq!(worker.decode_reference_tokens, None);
 
         let bad = dir.path().join("fit-bad.json");
         std::fs::write(

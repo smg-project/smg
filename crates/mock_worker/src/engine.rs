@@ -252,7 +252,8 @@ impl Calibration {
             .or_else(|_| poly(decode_keys, ["d", "e", "f"]))
             .or_else(|_| poly(decode_keys, ["a", "b", "c"]))
             .or_else(|e| {
-                if decode_table.is_some() {
+                let absent = decode_keys.iter().all(|k| v.get(*k).is_none());
+                if decode_table.is_some() && absent {
                     Ok([0.0; 3])
                 } else {
                     Err(e)
@@ -4730,6 +4731,15 @@ mod tests {
                 "error should name the key for {raw}: {err}"
             );
         }
+
+        let bad_poly: serde_json::Value = serde_json::from_str(
+            r#"{"prefill_table_ms": [[1, 20], [1024, 70]],
+                "decode_table_vs_batch_ms": [[1, 6], [8, 7]],
+                "decode_ms": [5, 20]}"#,
+        )
+        .unwrap();
+        let err = Calibration::from_value(&bad_poly).expect_err("malformed decode poly fails");
+        assert!(err.contains("decode"), "{err}");
     }
 
     #[test]
@@ -4786,6 +4796,7 @@ mod tests {
     fn scheduler_decode_pass_uses_calibrated_batch_table_and_pass_time_scale() {
         let raw = r#"{
             "prefill_table_ms": [[1, 20], [1024, 70], [4096, 100]],
+            "decode_fit_vs_utilisation_ms": {"d_ms": 5.0, "e_ms_per_u": 50.0, "f_ms_per_u2": -20.0},
             "decode_table_vs_batch_ms": [[1, 6], [8, 7], [32, 10], [128, 14]],
             "kv_capacity_tokens": 65536
         }"#;
