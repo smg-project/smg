@@ -7448,7 +7448,7 @@ mod tests {
                 if hold_decoders && decoders_before.contains(&t.id) {
                     assert_eq!(
                         emitted, 0,
-                        "{ctx}: prefill_first admission pass decoded existing {}",
+                        "{ctx}: prefill_first decoded existing {} in a pass that prefilled",
                         t.id
                     );
                 }
