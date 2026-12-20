@@ -147,10 +147,12 @@ class Workloads(unittest.TestCase):
         self.assertNotIn('"session_affinity_pinned"', main)
         self.assertIn("run.cell.seeds", main)
         seed_fn = source.split("fn seed_pinned_sessions(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("mut host: Host", seed_fn)
         after_apply = seed_fn.split(".apply(", 1)[1]
-        self.assertIn("publish_list()", after_apply)
+        republish = "published_with(workers, host.list.summary().cloned())"
+        self.assertIn(republish, after_apply)
         self.assertIn("SessionExpiry::Never", after_apply)
-        self.assertLess(after_apply.index("publish_list()"), after_apply.index(".place("))
+        self.assertLess(after_apply.index(republish), after_apply.index(".place("))
         seed_spec = source.split("fn session_affinity_seed(", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("ttl_s = u32::MAX", seed_spec)
 

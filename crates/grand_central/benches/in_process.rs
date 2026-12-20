@@ -1719,14 +1719,13 @@ fn session_affinity_seed() -> PolicySpec {
 }
 
 fn seed_pinned_sessions(
-    host: &Host,
+    mut host: Host,
     document: &mut PolicySpec,
     validate: &dyn Fn(&PolicySpec) -> AppliedSpec,
-    publish_list: &dyn Fn() -> Host,
-    workers: usize,
+    workers: &Arc<[Arc<dyn Worker>]>,
 ) -> Host {
     for seed in session_seeds() {
-        assert!(place::keyed(host, session_key(seed)).is_some(), "seed pin");
+        assert!(place::keyed(&host, session_key(seed)).is_some(), "seed pin");
     }
     let count = SESSIONS.get().map_or(0, Vec::len);
     assert_eq!(host.engine.spec().engine().sessions().len(), count);
@@ -1735,10 +1734,10 @@ fn seed_pinned_sessions(
         .apply(validate(document))
         .expect("apply session-affinity spec");
     assert_eq!(host.engine.spec().engine().sessions().len(), count);
-    // Publish again after apply, as the gateway does, so timed turns hit the first slot.
-    let fresh = publish_list();
-    for seed in 0..(workers as u64).min(16) {
-        let (pins, expiry) = fresh
+    // Publish again after apply, reusing the summary so the old list drops.
+    host.list = published_with(workers, host.list.summary().cloned());
+    for seed in 0..(workers.len() as u64).min(16) {
+        let (pins, expiry) = host
             .engine
             .spec()
             .engine()
@@ -1748,14 +1747,14 @@ fn seed_pinned_sessions(
         assert_eq!(expiry, SessionExpiry::Never);
         assert_ne!(pins[0], WorkerId(0));
         let headers = [(MANUAL_SESSION_HEADER, session_key(seed))];
-        let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(fresh.list.lent()));
+        let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(host.list.lent()));
         request.prompt.tokens = Some(&place::PROMPT);
         request.prompt.entry = Some(&place::Whole);
         request.headers = &headers;
-        let placement = fresh.engine.place(&request).expect("scored pin places");
+        let placement = host.engine.place(&request).expect("scored pin places");
         assert_eq!(placement.id(), pins[0]);
     }
-    fresh
+    host
 }
 
 static SESSIONS: OnceLock<Vec<(String, smg_grand_central::engine::PromptHashes)>> = OnceLock::new();
@@ -2743,7 +2742,7 @@ fn main() {
     };
     let host = publish_list();
     let host = if run.cell.seeds.is_some() {
-        seed_pinned_sessions(&host, &mut document, &validate, &publish_list, run.workers)
+        seed_pinned_sessions(host, &mut document, &validate, &workers)
     } else {
         host
     };
