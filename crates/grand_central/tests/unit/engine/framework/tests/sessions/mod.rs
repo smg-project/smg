@@ -1701,6 +1701,7 @@ fn indexed_not_tried_followed_by_has_room_rule_fuses_health_with_exclusion_index
         ..RequestFacts::default()
     };
     let fills_before = id_set_fill_count();
+    let standalone_before = standalone_healthy_retains();
     let decision = engine.decide(
         &facts,
         &PoolFacts::default(),
@@ -1708,9 +1709,15 @@ fn indexed_not_tried_followed_by_has_room_rule_fuses_health_with_exclusion_index
         &Constraints::default(),
         &mut Scratch::new(),
     );
-    assert!(
-        id_set_fill_count() > fills_before,
-        "indexed NotTried must prepare the exclusion set inside fused health pass"
+    assert_eq!(
+        standalone_healthy_retains(),
+        standalone_before,
+        "indexed NotTried must fuse health without invoking standalone health pass"
+    );
+    assert_eq!(
+        id_set_fill_count(),
+        fills_before + 1,
+        "indexed NotTried must prepare the exclusion set exactly once inside fused health pass"
     );
     let pick = decision.pick().expect("healthy untried workers stand");
     assert!(pick.targets.iter().all(|t| t.position >= 6));
@@ -1733,6 +1740,7 @@ fn indexed_not_tried_followed_by_has_room_rule_fuses_health_with_exclusion_index
     for row in &mut pool {
         row.health.healthy = false;
     }
+    let fills_before_dead = id_set_fill_count();
     let shed = engine.decide(
         &facts,
         &PoolFacts::default(),
@@ -1740,10 +1748,67 @@ fn indexed_not_tried_followed_by_has_room_rule_fuses_health_with_exclusion_index
         &Constraints::default(),
         &mut Scratch::new(),
     );
+    assert_eq!(
+        standalone_healthy_retains(),
+        standalone_before,
+        "all-unhealthy indexed NotTried must stay on fused pass"
+    );
+    assert_eq!(
+        id_set_fill_count(),
+        fills_before_dead,
+        "all-unhealthy pool must not fill exclusion index"
+    );
     assert!(matches!(
         shed,
         Decision::Shed(ref s) if s.reason == ShedReason::NoEndpoints && s.emptied_by == "healthy"
     ));
+}
+
+#[test]
+fn empty_not_tried_ahead_of_row_wise_soft_filter_skips_no_op_and_fuses_health_with_next_stage() {
+    use crate::stages::filters::NotTried;
+    #[derive(Debug)]
+    struct Probe(Arc<Mutex<Vec<u32>>>);
+    impl Filter for Probe {
+        fn name(&self) -> &'static str {
+            "probe"
+        }
+        fn row_wise(&self) -> bool {
+            true
+        }
+        fn soft(&self) -> bool {
+            true
+        }
+        fn keep(&self, _: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
+            self.0.lock().unwrap().push(c.position);
+            c.in_flight < 5
+        }
+        fn retain(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &Constraints<'_>,
+            _: &mut Vec<u32>,
+        ) {
+            panic!("empty leading NotTried must skip no-op so health fuses with next soft filter");
+        }
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let profile = Profile {
+        name: "not-tried-probe".into(),
+        filters: vec![Box::new(NotTried), Box::new(Probe(Arc::clone(&seen)))],
+        scorers: Vec::new(),
+        picker: Box::new(RoundRobin::new()),
+    };
+    let engine = session_engine_of(profile, SESSIONS);
+    let mut pool = [candidate(0, 0), candidate(1, 0), candidate(2, 9)];
+    pool[0].health.healthy = false;
+    let standalone_before = standalone_healthy_retains();
+    let decision = decide_keyed(&engine, &pool, 31, 100);
+    assert_eq!(standalone_healthy_retains(), standalone_before);
+    let pick = decision.pick().expect("healthy worker with room stands");
+    assert_eq!(pick.targets.first().map(|t| t.position), Some(1));
+    assert_eq!(*seen.lock().unwrap(), vec![1, 2]);
 }
 
 #[test]
@@ -1806,4 +1871,149 @@ fn has_room_rule_with_sent_credit_and_no_healthy_filter_skips_unhealthy_pins_and
         shed,
         Decision::Shed(ref s) if s.reason == ShedReason::NoEndpoints && s.emptied_by == "healthy"
     ));
+}
+
+#[test]
+fn has_room_forms_without_healthy_match_declared_healthy_filter() {
+    use crate::{
+        document::spec::{PolicySpec, API_VERSION},
+        engine::view::LoadRow,
+        load::{SignalCell, SignalCells},
+    };
+    const NOW: u64 = 10_000_000;
+    let build = |view_extra: &str, top_extra: &str, filters: &str| -> Engine {
+        let yaml = format!(
+            "apiVersion: {API_VERSION}
+view:
+  headers: [x-session-id]
+{view_extra}
+{top_extra}
+profiles:
+  p:
+    filter: [{filters}]
+    score: [least-requests]
+    pick: best
+sessions:
+  sticky:
+    sticky_header: x-session-id
+bindings:
+  - match: {{ model: \"*\" }}
+    profile: p
+    sessions: sticky
+"
+        );
+        let spec: PolicySpec = serde_yaml::from_str(&yaml).expect("valid policy spec");
+        spec.validate().expect("validated engine")
+    };
+    let targets = |engine: &Engine, facts: &RequestFacts<'_>, rows: &[Candidate]| -> Vec<u32> {
+        let pool = PoolFacts {
+            pool_size: rows.len() as u32,
+            ..PoolFacts::default()
+        };
+        match engine.decide(
+            facts,
+            &pool,
+            rows,
+            &Constraints::default(),
+            &mut Scratch::new(),
+        ) {
+            Decision::Pick(pick) => pick.targets.iter().map(|t| t.position).collect(),
+            Decision::Shed(_) | Decision::Queue(_) => Vec::new(),
+        }
+    };
+    let set_report = |row: &mut Candidate, queued: u32, age_ms: u64| {
+        row.load = Some(LoadRow {
+            queued,
+            ..LoadRow::default()
+        });
+        row.load_sampled_at_micros = NOW - age_ms * 1_000;
+    };
+    // 1. Plain HasRoomRule (no max_report_age_ms).
+    let plain_rule = "{has-room: {used: {load.queued: 1}, capacity_per_worker: 5}}";
+    let with_h = build("", "", &format!("healthy, {plain_rule}"));
+    let no_h = build("", "", plain_rule);
+    let mut rows = [candidate(0, 0), candidate(1, 0), candidate(2, 0)];
+    rows[0].health.healthy = false;
+    set_report(&mut rows[0], 0, 0);
+    set_report(&mut rows[1], 8, 0);
+    set_report(&mut rows[2], 1, 0);
+    let facts = RequestFacts {
+        model: "m",
+        session_key: Identity::hashed(51),
+        now_micros: NOW,
+        ..RequestFacts::default()
+    };
+    let standalone_before = standalone_healthy_retains();
+    assert_eq!(targets(&no_h, &facts, &rows), vec![2]);
+    assert_eq!(
+        targets(&no_h, &facts, &rows),
+        targets(&with_h, &facts, &rows)
+    );
+    // 2. HasRoomWithin (view.max_report_age_ms treats stale report on row 1 as missing/no-room).
+    let aged = "  max_report_age_ms: 500";
+    let with_h = build(aged, "", &format!("healthy, {plain_rule}"));
+    let no_h = build(aged, "", plain_rule);
+    set_report(&mut rows[1], 0, 900);
+    assert_eq!(targets(&no_h, &facts, &rows), vec![2]);
+    assert_eq!(
+        targets(&no_h, &facts, &rows),
+        targets(&with_h, &facts, &rows)
+    );
+    // Soft fallback when both healthy rows fail room restores only healthy rows [1, 2], never dead 0.
+    set_report(&mut rows[2], 0, 900);
+    let fallback_facts = RequestFacts {
+        session_key: Identity::hashed(52),
+        ..facts
+    };
+    let got = targets(&no_h, &fallback_facts, &rows);
+    assert_eq!(got, targets(&with_h, &fallback_facts, &rows));
+    assert_eq!(got.len(), 2);
+    assert!(!got.contains(&0));
+    // 3. HasRoomSignals (signal term + signal capacity + max_report_age_ms).
+    let signals = "signals:\n  kv_used: { unit: tokens }\n  kv_cap: { unit: tokens }";
+    let sig_rule =
+        "{has-room: {used: {signal.kv_used: 1, load.queued: 1}, capacity_per_worker: signal.kv_cap, headroom: 0.25}}";
+    let with_h = build(aged, signals, &format!("healthy, {sig_rule}"));
+    let no_h = build(aged, signals, sig_rule);
+    set_report(&mut rows[0], 0, 0);
+    set_report(&mut rows[1], 0, 0);
+    set_report(&mut rows[2], 0, 0);
+    let fresh = |v| SignalCell::of(v, NOW);
+    // Alphabetical signal columns: 0 = kv_cap, 1 = kv_used.
+    // Row 0 dead (plenty of room), row 1 over bound (900 > 750), row 2 within bound (400 <= 750).
+    let cells = SignalCells::new(
+        vec![
+            fresh(1000.0),
+            fresh(100.0),
+            fresh(1000.0),
+            fresh(900.0),
+            fresh(1000.0),
+            fresh(400.0),
+        ],
+        2,
+    );
+    let sig_facts = RequestFacts {
+        signal_cells: Some(&cells),
+        session_key: Identity::hashed(53),
+        ..facts
+    };
+    assert_eq!(targets(&no_h, &sig_facts, &rows), vec![2]);
+    assert_eq!(
+        targets(&no_h, &sig_facts, &rows),
+        targets(&with_h, &sig_facts, &rows)
+    );
+    // All-unhealthy parity on HasRoomSignals.
+    for row in &mut rows {
+        row.health.healthy = false;
+    }
+    assert_eq!(
+        targets(&no_h, &sig_facts, &rows),
+        targets(&with_h, &sig_facts, &rows)
+    );
+    assert!(targets(&no_h, &sig_facts, &rows).is_empty());
+    assert_eq!(
+        standalone_healthy_retains(),
+        standalone_before,
+        "all three has-room forms must fuse health without invoking standalone health pass"
+    );
 }

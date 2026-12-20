@@ -2384,22 +2384,44 @@ fn only(classes: &[u32]) -> Option<u32> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static STANDALONE_HEALTHY_RETAINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn standalone_healthy_retains() -> usize {
+    STANDALONE_HEALTHY_RETAINS.with(std::cell::Cell::get)
+}
+
 #[inline(always)]
-pub(crate) fn retain_healthy_rows(
+pub(crate) fn retain_healthy_rows<P>(
     kept: &mut Vec<u32>,
     mut before_soft: Option<&mut Vec<u32>>,
     candidates: &[Candidate],
     cx: &Constraints<'_>,
-    mut keep: impl FnMut(&Candidate) -> bool,
+    prepare: impl FnOnce() -> P,
+    mut keep: impl FnMut(&mut P, &Candidate) -> bool,
 ) -> bool {
     let (mut any, mut write, mut backed, stalled) = (false, 0usize, false, !cx.stalled.is_empty());
     let mut mask = AscendingMask::new(cx.stalled);
+    let mut state: Option<P> = None;
+    let mut prep = Some(prepare);
     for read in 0..kept.len() {
         let i = kept[read];
         let c = &candidates[i as usize];
         if c.health.routable_ignoring_overload() && !(stalled && mask.contains(i)) {
             any = true;
-            if keep(c) {
+            let state = match &mut state {
+                Some(s) => s,
+                None => {
+                    let Some(f) = prep.take() else {
+                        continue;
+                    };
+                    state.insert(f())
+                }
+            };
+            if keep(state, c) {
                 if backed {
                     if let Some(saved) = before_soft.as_deref_mut() {
                         saved.push(i);
@@ -2453,19 +2475,30 @@ fn filter_with_healthy(
             FilterParts::Reordered(_, s) => &*profile.filters[s[k] as usize],
         }
     };
+    let mut first_soft = 0;
+    if hard_len == 0 && facts.tried.is_empty() && cx.excluded.is_empty() {
+        while first_soft < soft_len && (soft_at(first_soft) as &dyn Any).is::<NotTried>() {
+            first_soft += 1;
+        }
+    }
     let mut intact = false;
     let (hard_start, soft_start) = if hard_len > 0 && hard_at(0).row_wise() {
         let first = hard_at(0);
-        let any = retain_healthy_rows(&mut buf.kept, None, candidates, cx, |c| {
-            first.keep(facts, c, cx)
-        });
+        let any = retain_healthy_rows(
+            &mut buf.kept,
+            None,
+            candidates,
+            cx,
+            || (),
+            |(), c| first.keep(facts, c, cx),
+        );
         if buf.is_empty() {
             let by = if any { first.name() } else { Healthy.name() };
             return Some(vetoed::emptied(by, profile, facts, cx, buf, set));
         }
         (1, 0)
-    } else if hard_len == 0 && soft_len > 0 && soft_at(0).row_wise() {
-        let first = soft_at(0);
+    } else if hard_len == 0 && first_soft < soft_len && soft_at(first_soft).row_wise() {
+        let first = soft_at(first_soft);
         let any = if let Some(any) = retain_has_room_with_healthy(
             first,
             facts,
@@ -2478,13 +2511,13 @@ fn filter_with_healthy(
             && (first as &dyn Any).is::<NotTried>()
             && buf.kept.len() > NOT_TRIED_INDEX_MIN_KEPT
         {
-            let ids = buf.exclusions.prepare(facts.tried, cx.excluded);
             retain_healthy_rows(
                 &mut buf.kept,
                 Some(&mut buf.before_soft),
                 candidates,
                 cx,
-                |c| !ids.contains(c.id),
+                || buf.exclusions.prepare(facts.tried, cx.excluded),
+                |ids, c| !ids.contains(c.id),
             )
         } else {
             retain_healthy_rows(
@@ -2492,21 +2525,24 @@ fn filter_with_healthy(
                 Some(&mut buf.before_soft),
                 candidates,
                 cx,
-                |c| first.keep(facts, c, cx),
+                || (),
+                |(), c| first.keep(facts, c, cx),
             )
         };
         if !any {
             let by = Healthy.name();
             return Some(vetoed::emptied(by, profile, facts, cx, buf, set));
         }
-        (0, 1)
+        (0, first_soft + 1)
     } else {
+        #[cfg(test)]
+        STANDALONE_HEALTHY_RETAINS.with(|n| n.set(n.get() + 1));
         buf.retain_by(&Healthy, facts, candidates, cx);
         if buf.is_empty() {
             let by = Healthy.name();
             return Some(vetoed::emptied(by, profile, facts, cx, buf, set));
         }
-        (0, 0)
+        (0, first_soft)
     };
     for k in hard_start..hard_len {
         let f = hard_at(k);
@@ -9900,19 +9936,30 @@ impl Engine {
         )
     }
 
+    #[inline(always)]
     fn has_healthy(&self, index: u16) -> bool {
-        let at = usize::from(index);
-        self.row_tests[at].map_or_else(
-            || {
-                self.profiles[at]
-                    .filters
-                    .iter()
-                    .any(|f| (f.as_ref() as &dyn Any).is::<Healthy>())
-            },
-            RowTests::has_healthy,
-        )
+        match self.row_tests[usize::from(index)] {
+            Some(tests) => tests.has_healthy(),
+            None => self.unfolded_has_healthy(index),
+        }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn unfolded_has_healthy(&self, index: u16) -> bool {
+        self.profiles[usize::from(index)]
+            .filters
+            .iter()
+            .any(|f| (f.as_ref() as &dyn Any).is::<Healthy>())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lacks_healthy(&self, index: u16) -> bool {
+        !self.has_healthy(index)
+    }
+
+    #[inline(always)]
     pub(super) fn session_needs_healthy(
         &self,
         binding: &Binding,
@@ -9925,7 +9972,7 @@ impl Engine {
                 .sessions
                 .as_ref()
                 .is_some_and(|rule| rule.sides.covers(decode))
-            && !self.has_healthy(index)
+            && self.lacks_healthy(index)
     }
 
     #[expect(

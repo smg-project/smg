@@ -410,27 +410,33 @@ impl HasRoomRule {
         cut: Option<LoadReportCutoff>,
         within: impl Fn(&Candidate, f64) -> bool,
     ) -> bool {
-        let sends = self
-            .sent
-            .as_ref()
-            .map(|sent| sent.pass(facts))
-            .filter(|sends| sends.holds_any());
         let asked = self.asked(facts);
-        let fits = |row: &Candidate| {
-            let load = match cut {
-                Some(c) => c.load(row),
-                None => row.load.as_ref(),
-            };
-            self.fits_with::<RESIDENT, WAITING, KV_OR_RUNNING>(
-                asked,
-                facts,
-                row,
-                load,
-                || sends.as_ref().map(|s| s.counts(row)),
-                |used| within(row, used),
-            )
-        };
-        retain_healthy_rows(bufs.0, Some(bufs.1), candidates, cx, fits)
+        retain_healthy_rows(
+            bufs.0,
+            Some(bufs.1),
+            candidates,
+            cx,
+            || {
+                self.sent
+                    .as_ref()
+                    .map(|sent| sent.pass(facts))
+                    .filter(|sends| sends.holds_any())
+            },
+            |sends, row| {
+                let load = match cut {
+                    Some(c) => c.load(row),
+                    None => row.load.as_ref(),
+                };
+                self.fits_with::<RESIDENT, WAITING, KV_OR_RUNNING>(
+                    asked,
+                    facts,
+                    row,
+                    load,
+                    || sends.as_ref().map(|s| s.counts(row)),
+                    |used| within(row, used),
+                )
+            },
+        )
     }
 }
 

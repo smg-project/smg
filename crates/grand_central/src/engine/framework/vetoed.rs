@@ -588,8 +588,14 @@ impl<'a> Half<'a> {
         Self { healthy, ..self }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn keeps_healthy(&self, row: &Candidate, cx: &Constraints<'_>) -> bool {
+        Healthy.keep(self.facts, row, cx)
+    }
+
     fn stands(&self, row: &Candidate, cx: &Constraints<'_>) -> bool {
-        (!self.healthy || Healthy.keep(self.facts, row, cx))
+        (!self.healthy || self.keeps_healthy(row, cx))
             && self.hard().all(|f| f.keep(self.facts, row, cx))
     }
 
