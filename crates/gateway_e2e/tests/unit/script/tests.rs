@@ -4,8 +4,8 @@ use serde_json::json;
 
 use super::*;
 use crate::bed::tests::{
-    bed_of, gateway_of, idle_admin, metrics_of, serving, with_admin, with_standing_controller,
-    writing,
+    bed_of, gateway_of, idle_admin, metrics_of, on_port, serving, with_admin,
+    with_standing_controller, writing,
 };
 
 pub(super) fn bed() -> Bed {
@@ -142,6 +142,54 @@ async fn a_stated_load_goes_to_the_workers_admin_api_and_a_refusal_fails_it() {
         format!("{refused:#}").contains("/admin/load/http:7002"),
         "{refused:#}"
     );
+}
+
+/// A cell of `idle` and `busy`, each with `words`, whose first step states `serving` of `busy`.
+fn health_cell(words: &str, serving: bool) -> Cell {
+    let text = format!(
+        "shows: A cell.\nworkers: [{{ name: idle{words} }}, {{ name: busy{words} }}]\n\
+         script: [{{ health: {{ worker: busy, serving: {serving} }} }}, {{ send: {{ as: s }} }}]\n\
+         expect: [{{ answers: {{ of: s, status: 200 }} }}]"
+    );
+    crate::cell::parse(&text).unwrap()
+}
+
+#[tokio::test]
+async fn a_health_step_posts_its_word_to_the_admin_route_of_the_workers_port() {
+    for (words, scheme, serving) in [("", "http", false), (", wire: grpc", "grpc", true)] {
+        let cell = health_cell(words, serving);
+        let busy_url = format!("{scheme}://127.0.0.1:7002");
+        let mut bed = bed_of(&[
+            ("idle", &format!("{scheme}://127.0.0.1:7001")),
+            ("busy", &busy_url),
+        ]);
+        let (admin, taken) = taking_one();
+        with_admin(&mut bed, "busy", &admin, &format!("{scheme}:7002"));
+        on_port(&mut bed, "busy", 7002, &cell.workers[1]);
+        assert_eq!(bed.worker("busy").unwrap().url, busy_url);
+        run_some(&cell, 0..1, &mut bed).await.unwrap();
+        let request = taken.recv().unwrap();
+        assert!(
+            request.starts_with("POST /admin/serving/7002 HTTP/1.1\r\n"),
+            "{request}"
+        );
+        let body = format!("\r\n\r\n{{\"serving\":{serving}}}");
+        assert!(request.ends_with(&body), "{request}");
+    }
+}
+
+#[tokio::test]
+async fn a_health_step_fails_where_the_workers_admin_api_refuses_its_word() {
+    let cell = health_cell("", false);
+    let mut bed = bed();
+    let refusing = writing(|_| {
+        "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".into()
+    });
+    with_admin(&mut bed, "busy", &refusing, "http:7002");
+    on_port(&mut bed, "busy", 7002, &cell.workers[1]);
+    let refused = run_some(&cell, 0..1, &mut bed).await.unwrap_err();
+    let named = format!("step 1 of the script: POST {refusing}/admin/serving/7002: HTTP 400");
+    assert!(format!("{refused:#}").starts_with(&named), "{refused:#}");
 }
 
 /// A metrics page of the held gauge and the count of requests ever held:

@@ -20,6 +20,7 @@ use crate::{
     trace::Trace,
 };
 
+mod health;
 mod membership;
 mod open;
 pub(crate) mod send;
@@ -324,6 +325,7 @@ async fn run_steps<'a>(
                 seen.marks.insert(name.clone(), at_mark);
             }
             Step::StateLoad(state) => state_load::run(state, bed, client).await.with_context(at)?,
+            Step::Health(health) => health::run(health, bed, client).await.with_context(at)?,
             Step::Spec(spec) => {
                 if let Some(edit) = spec_change::run(spec, index, started, bed, client, open)
                     .await
