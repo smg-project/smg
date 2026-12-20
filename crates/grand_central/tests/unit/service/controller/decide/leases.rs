@@ -1,11 +1,5 @@
-//! In `two_queued` the first two leases are on file when the answers queue.
-//! The third belongs to a separate job and must survive the stream's drop.
-//! A stopped send or stream drop hands back the affected leases. With one decider,
-//! the decider may apply a release as it finishes work, or the next read may.
-
 use super::*;
 
-/// A gateway can stall past renewal, so the fence must still show the decision's term at send.
 #[tokio::test]
 async fn a_decision_leaves_as_busy_once_the_fence_no_longer_shows_its_term() {
     let (step, at_read, release) = hold();
@@ -32,7 +26,6 @@ async fn a_decision_leaves_as_busy_once_the_fence_no_longer_shows_its_term() {
     assert_eq!(bed.busied(Reason::NotLeader), 2);
 }
 
-/// With the decider idle, a term mismatch releases the lease at send and notifies its engine once.
 #[tokio::test]
 async fn a_decision_stopped_for_the_fence_gives_its_lease_up_at_the_send() {
     let (step, at_read, release) = hold();
@@ -81,7 +74,6 @@ async fn an_answer_queued_before_its_request_is_asked_again_leaves_with_the_ende
     let id = |count: u64| 1 << 32 | count;
     let store: &MemoryStore = bed.store.as_ref();
     assert_eq!(store.live(gateway), 3);
-    // A retry cannot recall a sent answer, but its ended lease cannot authorize dispatch.
     let mut repeat = frame(1, 1);
     repeat.again = true;
     let (sender, mut answers) = mpsc::channel(1);
@@ -110,7 +102,6 @@ async fn an_answer_queued_before_its_request_is_asked_again_leaves_with_the_ende
     assert_eq!(store.live(gateway), 3);
 }
 
-/// On drop the engine must hear of each unread lease's abandonment exactly once.
 #[tokio::test]
 async fn a_stream_that_ends_gives_up_the_leases_of_the_decisions_in_its_queue() {
     let (step, at_read, release) = hold();
@@ -132,7 +123,6 @@ async fn a_stream_that_ends_gives_up_the_leases_of_the_decisions_in_its_queue() 
     assert_eq!(bed.count(DecideCounter::StreamGone), 2);
 }
 
-/// Apply releases from stream drop before looking for the earlier lease on a retry.
 #[tokio::test]
 async fn a_request_asked_again_behind_its_streams_end_finds_no_lease_to_end() {
     let (step, at_read, release) = hold();
@@ -160,14 +150,12 @@ async fn a_request_asked_again_behind_its_streams_end_finds_no_lease_to_end() {
     let abandoned = |count| (id(count), Some(ReleaseReason::Abandoned));
     let told = [abandoned(1), abandoned(2), (id(4), None)];
     assert_eq!(heard.lock()[3..], told);
-    // The repeat found no lease that waits: `none` is counted, not `ended`.
     let again = [0, 1].map(|lease| bed.count(DecideCounter::AskedAgain(lease)));
     assert_eq!(again, [1, 0]);
     let store: &MemoryStore = bed.store.as_ref();
     assert_eq!(store.live(gateway), 2);
 }
 
-/// Drop returns the stream's hand, applying releases even on idle files watched by a decider.
 #[tokio::test]
 async fn a_stream_that_ends_at_a_watched_file_applies_its_releases_as_it_leaves() {
     let (step, at_read, release) = hold();
@@ -177,8 +165,6 @@ async fn a_stream_that_ends_at_a_watched_file_applies_its_releases_as_it_leaves(
     later.expect("a later generation");
     let _seat = bed.welcomed(NAME, 1);
     let (_frames, stream) = two_queued(&bed, at_read, &release).await;
-    // With multiple deciders, live leases keep a file watched and releases normally wait
-    // for its decider. The watch can predate the third job, so wait for that job to finish.
     let store = Arc::clone(&bed.store);
     settled(|| store.watches() == 1 && store.working() == 0).await;
     let issued: Vec<u64> = heard.lock().iter().map(|&(id, _)| id).collect();
@@ -224,7 +210,6 @@ async fn a_decision_sent_past_its_leases_span_leaves_as_busy_and_gives_the_lease
     assert_eq!(bed.count(DecideCounter::BudgetOutlasted), 0);
 }
 
-/// Under a sessions rule, applying the late release removes the new key's claim.
 #[tokio::test]
 async fn a_decision_sent_with_under_a_millisecond_of_its_span_takes_its_keys_claim_back() {
     use crate::engine::sticky_sessions::SessionVerdict;

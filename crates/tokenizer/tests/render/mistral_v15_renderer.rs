@@ -1,15 +1,3 @@
-//! Mistral v15 (`InstructTokenizerV15`) render and token-ID parity tests.
-//!
-//! Every case in `tests/fixtures/mistral_v15/render_fixtures.json` was recorded
-//! by `mistral_common==2.0.0rc1` (`MistralTokenizer.from_file(tekken.json)` +
-//! `encode_chat_completion`) against NemoChonk's v15 `tekken.json`.
-//!
-//! - Text parity, renderer detection, `RendererProfile` answers, control-token
-//!   injection protection, and fast-path selection run unconditionally on a
-//!   synthetic v15 `tekken.json` with no external files.
-//! - Exact token-ID parity against `render_ids_fixtures.json` runs when
-//!   `MISTRAL_V15_TEKKEN_PATH` points to the checkpoint's `tekken.json`.
-
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -77,9 +65,6 @@ struct IdFixtures {
     cases: Vec<IdCase>,
 }
 
-/// Build a self-contained v15 `tekken.json` with all v15 control tokens,
-/// the 256 single bytes, and `model_settings_builder`. No `config.json` and
-/// no Jinja template sit beside it.
 #[expect(clippy::expect_used, reason = "test helper")]
 fn synthetic_v15_dir() -> (TempDir, PathBuf) {
     let dir = TempDir::new().expect("temp dir");
@@ -161,8 +146,6 @@ fn synthetic_v15_dir() -> (TempDir, PathBuf) {
     (dir, path)
 }
 
-/// Build a v13 `tekken.json` beside a minimal Jinja template to prove v13
-/// does not pick the v15 native renderer.
 #[expect(clippy::expect_used, reason = "test helper")]
 fn synthetic_v13_dir() -> (TempDir, PathBuf) {
     let dir = TempDir::new().expect("temp dir");
@@ -250,8 +233,6 @@ fn render_case(tok: &TiktokenTokenizer, case: &RenderCase) -> (String, Vec<u32>,
     (output.text, ids, from_text)
 }
 
-/// Expand each control `[IMG]` anchor token ID with its image's Pixtral grid
-/// token sequence, matching what `Mistral3Spec::prompt_replacements` does.
 #[expect(clippy::panic, reason = "test helper")]
 fn expand_image_placeholders(ids: &[u32], img_token_id: u32, expansions: &[Vec<u32>]) -> Vec<u32> {
     let mut expanded = Vec::with_capacity(ids.len() + 16);
@@ -306,7 +287,6 @@ fn v15_tekken_selects_native_renderer_and_declares_profile() {
     assert_eq!(tok.token_to_id(IMAGE_PLACEHOLDER), Some(10));
     assert_eq!(tok.eos_token_ids(), &[2]);
 
-    // Tool result reordering follows preceding assistant tool_calls IDs.
     let turns = [
         ToolTurn::User,
         ToolTurn::Calls(vec!["a", "b"]),
@@ -318,7 +298,6 @@ fn v15_tekken_selects_native_renderer_and_declares_profile() {
         Some(vec![0, 1, 3, 2])
     );
 
-    // v13 tekken keeps Jinja and does not report the v15 profile.
     let (_v13_dir, v13_path) = synthetic_v13_dir();
     let v13 = TiktokenTokenizer::from_tekken_file(&v13_path).expect("v13 tekken loads");
     assert!(v13.native_reasoning_effort_values().is_empty());
@@ -348,7 +327,6 @@ fn mistral_v15_render_text_matches_reference_fixtures() {
             "case {}: rendered prompt text differs from mistral_common",
             case.name
         );
-        // Flat `apply_chat_template` must strip marks and match byte-for-byte.
         let kwargs = kwargs_for(case);
         let flat = tok
             .apply_chat_template(
@@ -370,8 +348,6 @@ fn mistral_v15_render_text_matches_reference_fixtures() {
                 "case {}: typed control spellings must take deferred segment encoding",
                 case.name
             );
-            // The structural controls are: <s> (1), [MODEL_SETTINGS] (36),
-            // [/MODEL_SETTINGS] (37), [INST] (3), [/INST] (4) — exactly 5 specials.
             let special_ids: Vec<u32> = ids.iter().copied().filter(|&id| id < 40).collect();
             assert_eq!(
                 special_ids,

@@ -16,10 +16,6 @@ use super::{
     validated::Normalizable,
 };
 
-// ============================================================================
-// Classify API
-// ============================================================================
-
 /// Classification request - compatible with the serving engine's /v1/classify API.
 /// Its one rule is the public API's rule on `input` (`validate_input`: its
 /// shapes and the count bound of a batch; the embeddings route's array of
@@ -102,10 +98,6 @@ impl GenerationRequest for ClassifyRequest {
         routing_text_of_input(&self.input)
     }
 }
-
-// ============================================================================
-// Classify Response
-// ============================================================================
 
 /// Single classification result
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]

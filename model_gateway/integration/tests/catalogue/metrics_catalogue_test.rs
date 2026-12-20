@@ -1,18 +1,3 @@
-//! The metric catalogue keeps its promises: every `smg_*` family the gateway
-//! describes (the `# HELP` text a scrape shows) is recorded by some code path,
-//! and every recorder on `Metrics` has a caller. A family described and never
-//! recorded reads as a live signal on `/metrics` and never moves; a recorder
-//! nobody calls is the same promise one layer down.
-//!
-//! Both tests read Rust sources with line comments removed. The first reads
-//! the whole workspace (this crate, the library crates, the clients, the
-//! bindings and the examples), so a family recorded through a wrapper type or
-//! by a library crate counts as recorded, not only one recorded through the
-//! `counter!`, `gauge!` and `histogram!` macros. The second reads only the
-//! code that can reach this crate's `Metrics` (this crate, the bindings and
-//! the examples): the library crates sit below it and have same-named
-//! recorders of their own, which must not count as callers.
-
 #![expect(clippy::expect_used, reason = "test failures should panic")]
 
 use std::{collections::BTreeMap, fs, path::PathBuf};
@@ -22,13 +7,11 @@ use regex::Regex;
 use super::{repo_root, rust_files};
 
 const METRICS_SOURCE: &str = "model_gateway/src/observability/metrics.rs";
-/// Where a described family may be recorded: anywhere in the workspace.
 const SOURCE_ROOTS: &[&str] = &["model_gateway", "crates", "clients", "bindings", "examples"];
 /// Where a caller of this crate's `Metrics` may live: the crates that depend
 /// on it, not the ones it depends on.
 const CALLER_ROOTS: &[&str] = &["model_gateway", "bindings", "examples"];
 
-/// The source text with `//` line comments cut off.
 fn code_only(text: &str) -> String {
     text.lines()
         .map(|line| line.split("//").next().unwrap_or_default())
@@ -39,7 +22,6 @@ fn code_only(text: &str) -> String {
         })
 }
 
-/// Every Rust source under `roots` as (path, comment-free text).
 fn sources_under(roots: &[&str]) -> Vec<(PathBuf, String)> {
     let root = repo_root();
     let mut files = Vec::new();
@@ -70,8 +52,6 @@ fn metrics_source(sources: &[(PathBuf, String)]) -> &str {
         .expect("the metrics module is among the sources")
 }
 
-/// Every described family (`describe_*!("smg_…", …)`) is recorded somewhere:
-/// its name occurs in the sources outside its own description.
 #[test]
 fn every_described_family_is_recorded() {
     let sources = sources_under(SOURCE_ROOTS);
@@ -109,11 +89,6 @@ fn every_described_family_is_recorded() {
     );
 }
 
-/// Every public function of the metrics module (the recorders, the gauges'
-/// setters, the exporter's setup) is referenced by name somewhere outside
-/// its own definition, in code that can reach it. A wrapper that only
-/// forwards to a same-named recorder of another `*Metrics` type does not
-/// count as its own caller.
 #[test]
 fn every_recorder_has_a_caller() {
     let sources = sources_under(CALLER_ROOTS);

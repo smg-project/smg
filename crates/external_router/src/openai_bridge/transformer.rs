@@ -1,5 +1,3 @@
-//! Response transformer for MCP to OpenAI format conversion.
-
 use openai_protocol::responses::{
     CodeInterpreterCallStatus, CodeInterpreterOutput, FileSearchCallStatus, FileSearchResult,
     ImageGenerationCallStatus, McpToolCallError, ResponseOutputItem, WebSearchAction,
@@ -9,17 +7,8 @@ use tracing::warn;
 
 use super::ResponseFormat;
 
-/// Transform a `ToolExecutionOutput` into a `ResponseOutputItem` for `response_format`.
-///
-/// `response_format` must be resolved via the session's exposed-name map (e.g.
-/// [`super::lookup_tool_format`]): `output.tool_name` is the invoked/exposed name after
-/// session-side rewriting, so a registry lookup on `(output.server_key, output.tool_name)` misses
-/// disambiguated names like `mcp_<server>_<tool>`.
-///
-/// On `is_error` only `mcp_call` surfaces the failure (`status: "failed"`, `error: Some(msg)`).
-/// The four hosted-builtin variants always emit `status: "completed"`, as OpenAI's native tools
-/// do for soft failures such as empty results or rate limits, which many MCP servers report as
-/// `isError: true`. The error context stays in the item's content, not in `status`.
+/// `response_format` must be resolved via the session's exposed-name map: `output.tool_name` is the
+/// exposed name, so a registry lookup misses disambiguated names.
 pub fn transform_tool_output(
     output: &smg_mcp::ToolExecutionOutput,
     response_format: ResponseFormat,
@@ -62,9 +51,6 @@ fn failed_mcp_call(output: &smg_mcp::ToolExecutionOutput) -> ResponseOutputItem 
 }
 
 /// Normalize an MCP response item id source into an external `mcp_call.id`.
-///
-/// The input may be an upstream output item id (`fc_*`), an internal call id
-/// (`call_*`), or an already-normalized MCP id (`mcp_*`).
 pub fn mcp_response_item_id(source_id: &str) -> String {
     if source_id.starts_with("mcp_") {
         return source_id.to_string();
@@ -106,10 +92,6 @@ pub fn extract_embedded_openai_responses(result: &serde_json::Value) -> Vec<serd
     openai_responses
 }
 
-/// Fields pulled out of an MCP `image_generation` result for the `image_generation_call` item.
-///
-/// All fields are `Option<String>` so they serialize as absent (not `null`) when the MCP server
-/// did not surface them.
 #[derive(Default)]
 struct ImageGenerationFields {
     image_b64: Option<String>,
@@ -170,7 +152,6 @@ impl ResponseTransformer {
         }
     }
 
-    /// Flatten passthrough MCP results into the plain-string output shape used by OpenAI.
     fn flatten_mcp_output(result: &serde_json::Value) -> String {
         match result {
             serde_json::Value::String(text) => text.clone(),
@@ -246,8 +227,6 @@ impl ResponseTransformer {
                 queries,
                 sources,
             },
-            // Populated only when the caller asks for `web_search_call.results`
-            // via include[]; transformer leaves it unset so default omits the field.
             results: None,
         }
     }
@@ -301,10 +280,6 @@ impl ResponseTransformer {
         }
     }
 
-    /// Extracts the image bytes (`result` / `image_base64` / `b64_json`), `revised_prompt` and the
-    /// metadata fields (`action`, `background`, `output_format`, `quality`, `size`), also from
-    /// embedded `{"openai_response": {...}}` text blocks. Metadata is forwarded verbatim when the
-    /// MCP server surfaces it, so cloud passthrough does not drop it.
     fn to_image_generation_call(
         result: &serde_json::Value,
         tool_call_id: &str,
@@ -318,8 +293,7 @@ impl ResponseTransformer {
             output_format: fields.output_format,
             quality: fields.quality,
             // `result` is non-optional in the spec: an empty string when the MCP server returns no
-            // image data. Router wiring is responsible for surfacing an error status when
-            // `image_b64` is missing.
+            // image data.
             result: fields.image_b64.unwrap_or_default(),
             revised_prompt: fields.revised_prompt,
             size: fields.size,
@@ -330,9 +304,6 @@ impl ResponseTransformer {
     fn extract_image_generation_fields(result: &serde_json::Value) -> ImageGenerationFields {
         let mut fields = ImageGenerationFields::default();
 
-        // Fills each still-unset slot from `obj`. Accumulating (instead of returning on the first
-        // match) keeps fields an MCP server spreads over several text blocks; the first occurrence
-        // wins per slot.
         let mut update_fields = |obj: &serde_json::Map<String, serde_json::Value>| {
             if fields.image_b64.is_none() {
                 fields.image_b64 = obj
@@ -348,8 +319,6 @@ impl ResponseTransformer {
                     .and_then(|v| v.as_str())
                     .map(String::from);
             }
-            // The five OpenAI-documented `image_generation_call` metadata fields; each is optional
-            // and extracted on its own, so a server that surfaces only some (e.g. `size`) is kept.
             if fields.action.is_none() {
                 fields.action = obj.get("action").and_then(|v| v.as_str()).map(String::from);
             }
@@ -376,19 +345,10 @@ impl ResponseTransformer {
             }
         };
 
-        // Direct object fields: { result | image_base64 | b64_json, revised_prompt }
         if let Some(obj) = result.as_object() {
             update_fields(obj);
         }
 
-        // Array of MCP text blocks: `call_result_to_json` serializes a JSON-shaped tool result as
-        // `[{"type":"text","text":"{...}"}, ...]`. Two payload shapes are accepted:
-        // - `{"openai_response": {"result": ..., "revised_prompt": ...}}`, the convention of
-        //   web_search_call and other SMG-authored MCP servers;
-        // - top-level `{"result": ..., "revised_prompt": ...}`, as returned by a plain `dict` tool
-        //   handler (e.g. FastMCP, see `e2e_test/infra/mock_mcp_server.py`) or by any server that
-        //   emits the OpenAI Images API shape.
-        // The first occurrence wins per slot, as in `update_fields`.
         if let Some(text_blocks) = result.as_array() {
             for item in text_blocks {
                 let Some(payload) = parse_text_block_payload(item) else {
@@ -593,12 +553,8 @@ impl ResponseTransformer {
     }
 }
 
-/// Strip the base64 `result` from an `ImageGenerationCall` item so stored multi-turn context
-/// does not balloon with image bytes.
-///
-/// `result` is required on the wire when the item is freshly emitted, but multi-turn replay
-/// references the image by `id` only (`ResponseInputOutputItem::ImageGenerationCall` has
-/// `result: Option<String>`). Keeps `id`, `revised_prompt` and `status`; other items are no-ops.
+/// Strip the base64 `result` from an `ImageGenerationCall` item so stored multi-turn context does
+/// not balloon with image bytes.
 pub fn compact_image_generation_output(item: &mut ResponseOutputItem) {
     if let ResponseOutputItem::ImageGenerationCall { result, .. } = item {
         // Drop the heap buffer; `clear()` would retain (multi-MB) capacity.
@@ -606,9 +562,8 @@ pub fn compact_image_generation_output(item: &mut ResponseOutputItem) {
     }
 }
 
-/// JSON counterpart of [`compact_image_generation_output`] for the storage layer, which holds
-/// `serde_json::Value` arrays: compacts every `image_generation_call` item in place and leaves
-/// other items untouched.
+/// Strip the base64 `result` from every `image_generation_call` item of a JSON output array,
+/// leaving other items untouched.
 pub fn compact_image_generation_outputs_json(outputs: &mut [serde_json::Value]) {
     for item in outputs {
         let Some(obj) = item.as_object_mut() else {
@@ -617,9 +572,8 @@ pub fn compact_image_generation_outputs_json(outputs: &mut [serde_json::Value]) 
         if obj.get("type").and_then(|v| v.as_str()) != Some("image_generation_call") {
             continue;
         }
-        // Remove, not blank: replay models `result` as `Option<String>` with
-        // `skip_serializing_if`, so the id-only reference form needs the field absent; an empty
-        // string would still appear on the wire and diverge from the documented replay payload.
+        // Remove, not blank: replay models `result` as `Option<String>`, so the id-only reference
+        // form needs the field absent.
         obj.remove("result");
     }
 }

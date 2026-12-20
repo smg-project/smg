@@ -1,44 +1,5 @@
-//! MiniMax-M3 vision processor.
-//!
-//! Despite the `image_grid_pinpoints` and `process_image_mode: "dynamic_res"`
-//! keys in its config — which read as LLaVA-NeXT tiling — MiniMax-M3 preprocesses
-//! images the Qwen2-VL way: a Qwen-style `smart_resize` onto a
-//! `patch_size * merge_size` grid, patchified into a flat
-//! `[total_patches, channels * temporal_patch_size * patch_size^2]` tensor
-//! alongside an `image_grid_thw` triple. The engine's M3 vision tower consumes exactly
-//! that layout, so this processor wraps the shared [`QwenVLProcessorBase`] and
-//! supplies M3's own parameters. Images are resized once, where the checkpoint's
-//! image processor plans it: its `smart_resize` from the source size (each side
-//! rounded to the grid and floored at one factor, then the pixel bounds), so a
-//! square up to 70 px lands on a 4x4 grid and a 2000x40 image keeps its rounded
-//! long side (28x1988); nothing raises a short side first.
-//!
-//! Router and Rust-servicer images use `minimax_resize` to choose aligned dimensions
-//! from the source header and resize directly at decode. Their processor carries
-//! `RESIZED_KEY`, skipping the legacy image pixel budget.
-//! SGLang native workers explicitly select day-0 nearest-grid geometry and Pillow
-//! byte resizing. Other processors retain the defaults below.
-//!
-//! # MiniMax-M3 parameters
-//!
-//! - patch_size: 14
-//! - merge_size: 2 (`img_token_compression_config.spatial_merge_size`)
-//! - temporal_patch_size: 2 (`img_token_compression_config.temporal_patch_size`)
-//! - factor: 28 (patch_size * merge_size)
-//! - min_pixels: 3,136 (4 * 28 * 28)
-//! - max_pixels: 451,584 (576 * 28 * 28) — matches `image_seq_length: 576`
-//! - video frames: the model processor's aligned size, by the rule images take
-//!   in `minimax_resize`, from the frame size under the request's
-//!   `max_long_side_pixel` or a long side of 672. Where the config sets
-//!   `max_pixels`, that area bounds each frame instead (not the sampled volume)
-//!   and a request's tier is not read. Where the config sets `min_pixels`,
-//!   turns resizing off, or has a grid (patch_size * merge_size) other than
-//!   28, 602,112 (768 * 28 * 28) bounds each frame, or, under a request's
-//!   tier, the greater of the tier's square and `min_pixels`.
-//! - normalization: CLIP mean/std
-//!
-//! The maximum differs from Qwen2-VL's (451,584 against 1,003,520), so M3
-//! cannot simply reuse the Qwen2-VL processor's defaults.
+//! MiniMax-M3 preprocesses images the Qwen2-VL way despite LLaVA-NeXT-looking config keys, because
+//! the engine's M3 vision tower consumes that patchified layout.
 
 use std::{borrow::Cow, ops::Deref};
 
@@ -62,29 +23,21 @@ use crate::{
 #[path = "minimax_sglang_video.rs"]
 mod sglang_video;
 
-/// Default patch size.
 pub(crate) const DEFAULT_PATCH_SIZE: usize = 14;
 
-/// Default spatial merge size (2x2 patch merge before the projector).
 pub(crate) const DEFAULT_MERGE_SIZE: usize = 2;
 
-/// Default temporal patch size (video frames are padded to a multiple of this).
 pub(crate) const DEFAULT_TEMPORAL_PATCH_SIZE: usize = 2;
 
-/// Default minimum pixels (4 * 28 * 28 = 3,136).
 pub(crate) const DEFAULT_MIN_PIXELS: usize = 4 * 28 * 28;
 
-/// Default maximum pixels for images (576 * 28 * 28 = 451,584).
-///
-/// 576 is the model's `image_seq_length`: at the bound, an image occupies
-/// exactly `image_seq_length` tokens after the 2x2 merge (2,304 patches before
-/// it).
+/// 576 is the model's `image_seq_length`: at the bound an image occupies exactly that many tokens
+/// after the 2x2 merge.
 pub(crate) const DEFAULT_MAX_PIXELS: usize = 576 * 28 * 28;
 
 /// Default maximum pixels per video frame (768 * 28 * 28 = 602,112), not per sampled volume.
 pub(crate) const DEFAULT_VIDEO_MAX_PIXELS: usize = 768 * 28 * 28;
 
-/// The config block holding M3's merge parameters.
 const COMPRESSION_CONFIG_KEY: &str = "img_token_compression_config";
 
 /// MiniMax-M3 image/video processor.
@@ -94,10 +47,7 @@ pub struct MiniMaxM3VisionProcessor {
     /// Whether the config set `max_pixels`, which then bounds video frames
     /// by area in place of their aligned size.
     explicit_max_pixels: bool,
-    /// Whether the config set `min_pixels`, which then raises video frames
-    /// by area in place of their aligned size.
     explicit_min_pixels: bool,
-    /// Opt in to SGLang's day-0 geometry and Pillow byte resize for images and videos.
     sglang_resize: bool,
 }
 
@@ -108,7 +58,6 @@ impl Default for MiniMaxM3VisionProcessor {
 }
 
 impl MiniMaxM3VisionProcessor {
-    /// Create a processor with MiniMax-M3's default parameters.
     pub(crate) fn new() -> Self {
         Self::build(
             DEFAULT_PATCH_SIZE,
@@ -150,16 +99,8 @@ impl MiniMaxM3VisionProcessor {
         }
     }
 
-    /// Read a `usize` out of M3's `img_token_compression_config` block.
-    ///
-    /// M3 nests its merge parameters there rather than exposing the flat
-    /// `merge_size` / `temporal_patch_size` keys Qwen models use, so they land
-    /// in `PreProcessorConfig::extra` instead of the typed fields.
-    ///
-    /// Returns `Ok(None)` only when the key is genuinely absent. A present but
-    /// malformed value (non-integer, or zero) is an error rather than a silent
-    /// fallback: defaulting there would run every request with tensor geometry
-    /// that disagrees with the checkpoint.
+    /// Returns `Ok(None)` only when the key is absent; a present but malformed or zero value is an
+    /// error, since defaulting would mismatch the checkpoint's tensor geometry.
     fn compression_usize(
         config: &PreProcessorConfig,
         key: &str,
@@ -178,7 +119,6 @@ impl MiniMaxM3VisionProcessor {
         }
     }
 
-    /// The `temporal_patch_size` the config declares: a positive flat key, else the compression block.
     fn declared_temporal_patch_size(
         config: &PreProcessorConfig,
     ) -> Result<Option<usize>, TransformError> {
@@ -189,29 +129,20 @@ impl MiniMaxM3VisionProcessor {
             .or(nested))
     }
 
-    /// Frames per temporal patch this processor pairs under `config`: the flat
-    /// key, else the compression block, else the default. A present but
-    /// unusable block value is the configuration error the construction path
-    /// reports, so a prompt's stamps are never paired by a default that the
-    /// preprocessing of the same config refuses.
+    /// A present but unusable block value is an error, so a prompt's stamps are never paired by a
+    /// default the same config's preprocessing refuses.
     pub(crate) fn temporal_patch_size_from(
         config: &PreProcessorConfig,
     ) -> Result<usize, TransformError> {
         Ok(Self::declared_temporal_patch_size(config)?.unwrap_or(DEFAULT_TEMPORAL_PATCH_SIZE))
     }
 
-    /// Build a processor from a preprocessor config, falling back to M3's
-    /// defaults for anything the config does not specify.
-    ///
-    /// A present but malformed `img_token_compression_config` value fails
-    /// here, at construction, rather than silently falling back to the
-    /// defaults and hiding the real cause until the first request.
-    /// Layering over `Self::new()` validates `float16` twice (three times on custom norm).
+    /// Build a processor from a preprocessor config, falling back to MiniMax-M3's defaults for
+    /// anything the config does not specify.
     pub fn from_preprocessor_config(config: &PreProcessorConfig) -> Result<Self, TransformError> {
         Self::new().layered_over(config)
     }
 
-    /// Layer a config over this processor's settings.
     fn layered_over(&self, config: &PreProcessorConfig) -> Result<Self, TransformError> {
         let merge_size = config
             .merge_size
@@ -263,21 +194,13 @@ impl MiniMaxM3VisionProcessor {
         Ok(layered)
     }
 
-    /// This processor for one clip of `frame`-sized (width, height) frames
-    /// (see the module docs). They take the aligned size under the request's
-    /// `max_long_side_pixel` tier or the default long side, unless
-    /// `max_pixels` was set explicitly. Frames that are not resized, those of
-    /// a config that set `min_pixels`, and those of a config whose grid is not
-    /// 28 pixels, keep as their budget the greater of the tier's square and
-    /// `min_pixels`.
     fn for_clip(&self, clip: &VideoClipOptions, frame: Option<(u32, u32)>) -> Cow<'_, Self> {
         if self.explicit_max_pixels {
             return Cow::Borrowed(self);
         }
         let inner = match (frame, clip.max_long_side_pixel) {
-            // A frame with a zero side has no aligned size: the base refuses it.
-            // The aligned size is cut to the 28-pixel grid: a config with
-            // another grid keeps the budget, which rounds to its own.
+            // The aligned size is cut to the 28-pixel grid: a config with another grid keeps the
+            // budget, which rounds to its own.
             (Some((width, height)), tier)
                 if !self.explicit_min_pixels
                     && self.inner.resizes()
@@ -305,9 +228,6 @@ impl MiniMaxM3VisionProcessor {
         })
     }
 
-    /// Enforce MiniMax's temporal-merged video pixel budget
-    /// (`scaled_width * scaled_height * ceil(frame_count / 2) <= 301,056,000`)
-    /// before allocating any resized frames or patch tensors.
     fn check_video_budget(
         &self,
         frame: Option<(u32, u32)>,
@@ -347,7 +267,6 @@ impl Deref for MiniMaxM3VisionProcessor {
 }
 
 impl VisionPreProcessor for MiniMaxM3VisionProcessor {
-    /// Each image contributes independent BF16 patch rows and metadata.
     fn supports_bf16_batch_cache(&self) -> bool {
         true
     }
@@ -384,15 +303,12 @@ impl VisionPreProcessor for MiniMaxM3VisionProcessor {
         self.inner.preprocess_wire(images, dtype)
     }
 
-    /// Preprocess decoded `DynamicImage` video frames, enforcing MiniMax's
-    /// temporal-merged pixel budget (`301,056,000`) before allocating outputs.
     fn preprocess_video(
         &self,
         frames: &[DynamicImage],
         clip: &VideoClipOptions,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         if self.sglang_resize {
-            // An RGB8 frame is read where it stands; any other layout is converted once.
             let pixels: Vec<_> = frames.iter().map(|frame| rgb_bytes(frame).2).collect();
             let borrowed: Vec<_> = frames
                 .iter()
@@ -411,8 +327,6 @@ impl VisionPreProcessor for MiniMaxM3VisionProcessor {
         processor.inner.preprocess_video(frames, clip)
     }
 
-    /// Preprocess borrowed RGB8 video frames, enforcing MiniMax's
-    /// temporal-merged pixel budget (`301,056,000`) before allocating outputs.
     fn preprocess_video_rgb(
         &self,
         frames: &[RgbFrameRef<'_>],
@@ -431,7 +345,6 @@ impl VisionPreProcessor for MiniMaxM3VisionProcessor {
         self.inner.calculate_num_tokens(width, height)
     }
 
-    /// The rows cover each resized RGB image once per temporal copy.
     fn image_input_elements(&self, width: u32, height: u32) -> Option<usize> {
         self.inner.image_input_elements(width, height)
     }
@@ -450,8 +363,6 @@ mod tests {
     use super::*;
     use crate::vision::preprocessor_config::PatchSize;
 
-    /// The `img_token_compression_config` block as it appears in the
-    /// MiniMax-M3 checkpoint's `preprocessor_config.json`.
     fn m3_config() -> PreProcessorConfig {
         serde_json::from_str(
             r#"{
@@ -474,8 +385,6 @@ mod tests {
         .expect("checkpoint preprocessor config parses")
     }
 
-    /// The fused BF16 path preserves pixels, geometry, and metadata under
-    /// checkpoint/default settings and the gateway's decode-time resizing.
     #[test]
     fn bf16_wire_matches_neutral_pixels() {
         let images = [(56, 84), (700, 672), (112, 56)].map(|(w, h)| {
@@ -566,8 +475,6 @@ mod tests {
 
     #[test]
     fn max_pixels_matches_image_seq_length() {
-        // 576 is the model's image_seq_length; at the bound an image is
-        // exactly that many patches before the 2x2 merge.
         let processor = MiniMaxM3VisionProcessor::new();
         let factor = processor.patch_size() * processor.merge_size();
         assert_eq!(processor.max_pixels() / (factor * factor), 576);
@@ -578,8 +485,6 @@ mod tests {
         let processor = MiniMaxM3VisionProcessor::from_preprocessor_config(&m3_config())
             .expect("checkpoint config is valid");
 
-        // Neither key exists at the top level of M3's config; both must be
-        // picked up from img_token_compression_config.
         assert_eq!(processor.merge_size(), 2);
         assert_eq!(processor.temporal_patch_size(), 2);
         assert_eq!(processor.patch_size(), 14);
@@ -587,8 +492,6 @@ mod tests {
 
     #[test]
     fn checkpoint_config_keeps_m3_pixel_bounds() {
-        // M3's config carries no min_pixels/max_pixels, so the M3 defaults must
-        // survive rather than falling back to Qwen2-VL's much larger bounds.
         let processor = MiniMaxM3VisionProcessor::from_preprocessor_config(&m3_config())
             .expect("checkpoint config is valid");
         assert_eq!(processor.min_pixels(), 3136);
@@ -611,18 +514,13 @@ mod tests {
     fn token_count_follows_the_merged_grid() {
         let processor = MiniMaxM3VisionProcessor::from_preprocessor_config(&m3_config()).unwrap();
 
-        // A 448x448 image is 32x32 patches at patch_size 14, which is
-        // 16x16 = 256 tokens after the 2x2 merge.
         assert_eq!(processor.calculate_num_tokens(448, 448).unwrap(), 256);
     }
 
     #[test]
     fn built_settings_survive_request_layering() {
-        // A processor built with explicit settings must keep them when a
-        // request config does not override them.
         let processor = MiniMaxM3VisionProcessor::build(14, 2, 2, 3136, 200_704, 200_704);
         let mut config = m3_config();
-        // The checkpoint block carries merge/temporal but no pixel bounds.
         config.max_pixels = None;
         config.min_pixels = None;
 
@@ -639,13 +537,11 @@ mod tests {
 
         let layered = processor.layered_over(&config).unwrap();
         assert_eq!(layered.max_pixels(), 100_352);
-        // Must track downwards, not stay floored at the video default.
         assert_eq!(layered.video_max_pixels(), 100_352);
     }
 
     #[test]
     fn a_video_tier_sets_the_frame_budget() {
-        // The budget road: frames that are not resized.
         let mut config = m3_config();
         config.do_resize = Some(false);
         let processor = MiniMaxM3VisionProcessor::from_preprocessor_config(&config).unwrap();
@@ -657,10 +553,8 @@ mod tests {
 
         let layered = processor.for_clip(&clip, frame);
         assert_eq!(layered.video_max_pixels(), 2016 * 2016);
-        // The tier speaks for video frames only.
         assert_eq!(layered.max_pixels(), DEFAULT_MAX_PIXELS);
 
-        // An explicit max_pixels still wins over the tier.
         let mut config = m3_config();
         config.max_pixels = Some(100_352);
         let processor = MiniMaxM3VisionProcessor::from_preprocessor_config(&config).unwrap();
@@ -699,7 +593,6 @@ mod tests {
                 .feature_token_counts[0]
         };
 
-        // A 16:9 source, capped upstream to each tier's long side.
         let low = tokens(504, 284, Some(504));
         let mid = tokens(1008, 567, Some(1008));
         let high = tokens(2016, 1134, Some(2016));
@@ -708,8 +601,6 @@ mod tests {
             "tiers must order the token count: {low} < {mid} < {high}"
         );
 
-        // Without a tier the default long side (672) applies, and a 2016-wide
-        // frame is shrunk onto the same grid as a 1008-wide one.
         assert_eq!(tokens(2016, 1134, None), tokens(1008, 567, None));
         assert!(tokens(1008, 567, None) < mid);
     }
@@ -742,7 +633,6 @@ mod tests {
 
     #[test]
     fn temporal_patch_size_from_follows_the_layering_precedence() {
-        // The flat key, then the checkpoint block, then the default.
         let mut config = m3_config();
         assert_eq!(
             MiniMaxM3VisionProcessor::temporal_patch_size_from(&config).unwrap(),
@@ -762,9 +652,6 @@ mod tests {
 
     #[test]
     fn temporal_patch_size_from_rejects_unusable_block_values() {
-        // A zero flat key defers to the block; a zero or malformed block value
-        // is the configuration error the construction path reports, not the
-        // default.
         let mut config = m3_config();
         config.temporal_patch_size = Some(0);
         assert_eq!(
@@ -819,8 +706,6 @@ mod tests {
 
     #[test]
     fn from_preprocessor_config_rejects_a_malformed_compression_block() {
-        // Construction must fail loudly rather than fall back to the defaults
-        // and hide the real cause until the first request.
         let config: PreProcessorConfig = serde_json::from_str(
             r#"{"patch_size": 14,
                  "img_token_compression_config": {"spatial_merge_size": "two"}}"#,
@@ -834,14 +719,11 @@ mod tests {
         use crate::vision::processor::VisionPreProcessor;
 
         let processor = MiniMaxM3VisionProcessor::from_preprocessor_config(&m3_config()).unwrap();
-        // Two frames so the temporal patch pairing has something to pair.
         let frames = vec![
             DynamicImage::new_rgb8(224, 224),
             DynamicImage::new_rgb8(224, 224),
         ];
 
-        // The shared Qwen base implements the video path; M3 must delegate to
-        // it rather than falling through to the "unsupported" default.
         let out = processor
             .preprocess_video(&frames, &VideoClipOptions::sampled_at(2.0))
             .expect("M3 supports video preprocessing");
@@ -852,15 +734,10 @@ mod tests {
     fn narrow_video_matches_minimax_reference() {
         use crate::vision::processor::ModelSpecificValue;
 
-        // Generated by scripts/generate_minimax_narrow_video_golden.py using
-        // the pinned official processor. Check every normalized patch value,
-        // including channel/temporal ordering, as well as the grid and tokens.
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
             "../../../tests/fixtures/golden/minimax_narrow_video.json"
         ))
         .unwrap();
-        // The fixture holds the sizes of the pixel budget, which frames keep
-        // where the config names `max_pixels`.
         let config = PreProcessorConfig {
             max_pixels: Some(DEFAULT_VIDEO_MAX_PIXELS),
             ..Default::default()
@@ -926,7 +803,6 @@ mod tests {
         }
     }
 
-    /// `image_grid_thw` of one preprocessed image.
     fn image_grid_thw(out: &PreprocessedEncoderInputs) -> Vec<i64> {
         let crate::ModelSpecificValue::IntTensor { data, .. } =
             &out.model_specific["image_grid_thw"]
@@ -938,11 +814,6 @@ mod tests {
 
     #[test]
     fn tiny_and_extreme_aspect_images_take_the_checkpoint_processors_grid() {
-        // The grids and token counts of the checkpoint's image processor, whose
-        // `smart_resize` plans one resize from the source size: each side rounded
-        // to the 28 px grid and floored at one factor, then the 3,136 / 451,584
-        // pixel bounds. Nothing raises a short side first, so a square up to 70 px
-        // is a 4x4 grid and a 2000x40 image keeps its rounded long side (28x1988).
         let processor = MiniMaxM3VisionProcessor::from_preprocessor_config(&m3_config()).unwrap();
         for (width, height, grid, tokens) in [
             (1, 1, [1, 4, 4], 4),
@@ -953,7 +824,6 @@ mod tests {
             (128, 96, [1, 6, 10], 15),
             (2000, 40, [1, 2, 142], 71),
             (40, 2000, [1, 142, 2], 71),
-            // Ordinary sizes do not move.
             (1024, 768, [1, 40, 54], 540),
             (1920, 1080, [1, 36, 64], 576),
         ] {
@@ -981,8 +851,6 @@ mod tests {
 
     #[test]
     fn thin_images_within_the_aspect_limit_preprocess_and_count_alike() {
-        // A side that rounds to nothing is floored at one factor while the long
-        // side keeps its rounded length; the count and the tensor agree.
         let processor = MiniMaxM3VisionProcessor::from_preprocessor_config(&m3_config()).unwrap();
         for (width, height, tokens) in [
             (672, 4, 24),
@@ -1005,7 +873,6 @@ mod tests {
 
     #[test]
     fn off_contract_aspect_ratios_are_rejected_with_the_callers_dimensions() {
-        // The base's 200:1 guard reads the source size and names it.
         let processor = MiniMaxM3VisionProcessor::from_preprocessor_config(&m3_config()).unwrap();
         for (width, height) in [(201, 1), (2, 500), (30_000, 100)] {
             let err = processor
@@ -1081,9 +948,6 @@ mod tests {
 
     #[test]
     fn images_and_video_frames_take_the_same_grid_rule() {
-        // One rule for both under a named pixel budget: a 400x40 image and a
-        // clip of 400x40 frames land on the base's 2x28 grid, 14 tokens per
-        // temporal patch.
         let mut config = m3_config();
         config.max_pixels = Some(DEFAULT_MAX_PIXELS);
         let processor = MiniMaxM3VisionProcessor::from_preprocessor_config(&config).unwrap();
@@ -1109,7 +973,6 @@ mod tests {
 
     #[test]
     fn the_video_budget_bounds_each_frame_not_the_sampled_volume() {
-        // 720p lands on 560x1008 (720 tokens per pair) at any frame count; a volume budget gives 392x728 (364) for two frames.
         let processor = MiniMaxM3VisionProcessor::from_preprocessor_config(&m3_config()).unwrap();
         assert_eq!(processor.video_resize_mode(), QwenVideoResizeMode::PerFrame);
         assert_eq!(processor.video_max_pixels(), 602_112);
@@ -1121,7 +984,6 @@ mod tests {
             processor.smart_resize_video(16, 720, 1280).unwrap(),
             (560, 1008)
         );
-        // The budget sizes the frames of a config that names it.
         let mut config = m3_config();
         config.max_pixels = Some(DEFAULT_VIDEO_MAX_PIXELS);
         let processor = MiniMaxM3VisionProcessor::from_preprocessor_config(&config).unwrap();
@@ -1146,9 +1008,6 @@ mod tests {
 
     #[test]
     fn video_frames_take_the_model_processors_aligned_size() {
-        // (frame width, height, tier) and the size the model processor resizes
-        // such a frame to: the short side raised to 168, both sides rounded up
-        // to the grid, the long side held to the tier or to 672.
         let processor = MiniMaxM3VisionProcessor::from_preprocessor_config(&m3_config()).unwrap();
         for ((width, height, tier), (sized_width, sized_height)) in [
             ((504, 504, None), (504, 504)),
@@ -1157,17 +1016,14 @@ mod tests {
             ((816, 1104, None), (504, 672)),
             ((1080, 1486, None), (504, 672)),
             ((1920, 1080, None), (672, 392)),
-            // Narrow and tiny frames are enlarged, not left at a few cells.
             ((100, 20, None), (672, 168)),
             ((20, 100, None), (168, 672)),
             ((1, 1, None), (168, 168)),
             ((28, 28, None), (168, 168)),
             ((100, 100, None), (168, 168)),
-            // A tier holds the long side, and the short side rounds up.
             ((504, 284, Some(504)), (504, 308)),
             ((1008, 567, Some(1008)), (1008, 588)),
             ((2016, 1134, Some(2016)), (2016, 1148)),
-            // Past the tiers a request may name, a size can leave 200:1.
             ((5572, 28, Some(5640)), (5628, 28)),
         ] {
             let clip = VideoClipOptions {
@@ -1190,10 +1046,6 @@ mod tests {
 
     #[test]
     fn an_explicit_minimum_keeps_the_area_budget_of_video_frames() {
-        // A config that sets `min_pixels` alone raises small frames to that
-        // area, with a tier and without one, through both entries: two 28x28
-        // frames under a minimum of 336x336 pixels take that size (144
-        // tokens), not the aligned 168x168 (36).
         let mut config = m3_config();
         config.min_pixels = Some(336 * 336);
         let processor = MiniMaxM3VisionProcessor::from_preprocessor_config(&config).unwrap();
@@ -1221,10 +1073,6 @@ mod tests {
 
     #[test]
     fn a_config_off_the_28_pixel_grid_keeps_the_video_budget() {
-        // The aligned size is cut to 28 pixels. Under a 4x4 merge (a 56-pixel
-        // grid) or patch 16 (32) the frames keep the budget's size, which
-        // rounds to that grid, through both entries: (frame width, height,
-        // tier), grid, tokens.
         let mut merge_four = m3_config();
         merge_four.merge_size = Some(4);
         let mut patch_sixteen = m3_config();
@@ -1268,7 +1116,6 @@ mod tests {
     fn large_images_are_bounded_by_max_pixels() {
         let processor = MiniMaxM3VisionProcessor::from_preprocessor_config(&m3_config()).unwrap();
 
-        // Well past the bound: the count must clamp to image_seq_length.
         let tokens = processor.calculate_num_tokens(4096, 4096).unwrap();
         assert!(
             tokens <= 576,
@@ -1278,17 +1125,11 @@ mod tests {
 
     #[test]
     fn smart_resize_floors_a_side_that_rounds_to_zero_like_the_reference() {
-        // MiniMax-M3's reference takes `max(factor, round(side / factor) * factor)`
-        // before the pixel-budget test, so a 1x100 image keeps its rounded long
-        // side (28x112 = exactly min_pixels, no scale-up); the Qwen rule would
-        // scale it up to 28x560.
         let processor = MiniMaxM3VisionProcessor::new();
         assert_eq!(processor.inner.smart_resize(1, 100).unwrap(), (28, 112));
         assert_eq!(processor.inner.smart_resize(100, 1).unwrap(), (112, 28));
     }
 
-    /// The aligned video processor rejects clips whose temporal-merged pixel
-    /// volume exceeds `301,056,000` before allocating resized frames.
     #[test]
     fn aligned_video_rejects_excess_temporal_pixel_budget() {
         let processor = MiniMaxM3VisionProcessor::from_preprocessor_config(&m3_config()).unwrap();
@@ -1315,8 +1156,6 @@ mod tests {
             "expected video pixel budget refusal, got: {err}"
         );
 
-        // An explicit processor `max_pixels` downscales those same frames to a
-        // size that fits the temporal-merged pixel budget, so admission passes.
         let mut bounded_config = m3_config();
         bounded_config.max_pixels = Some(3_136);
         let bounded = MiniMaxM3VisionProcessor::from_preprocessor_config(&bounded_config).unwrap();
@@ -1329,9 +1168,8 @@ mod tests {
             };
             4
         ];
-        // Direct budget check on 3340 frames of 400x40 under max_pixels=3136:
-        // aligned(400, 40, 1288) = 1288x140 (301,134,400 > 301,056,000), but
-        // explicit max_pixels=3136 shrinks each frame to 168x28 (7,855,680).
+        // aligned(400, 40, 1288) = 1288x140 (301,134,400 > 301,056,000), but explicit
+        // max_pixels=3136 shrinks each frame to 168x28 (7,855,680).
         let for_bounded = bounded.for_clip(&clip, Some((400, 40)));
         assert!(for_bounded
             .check_video_budget(Some((400, 40)), 3340)
@@ -1341,15 +1179,11 @@ mod tests {
 
     #[test]
     fn a_pixel_budget_past_the_image_decoders_allocation_limit_is_refused_on_the_plan() {
-        // A pixel floor this large plans an ordinary image far past the limit
-        // the image decoder admits for one decoded image; the plan alone is
-        // read, no buffer is built.
         let config =
             PreProcessorConfig::from_json(r#"{"min_pixels":268435456,"max_pixels":268435456}"#)
                 .unwrap();
         let processor = MiniMaxM3VisionProcessor::from_preprocessor_config(&config).unwrap();
         assert!(processor.calculate_num_tokens(640, 480).is_err());
-        // A config that plans within the limit reads as before.
         let within =
             MiniMaxM3VisionProcessor::from_preprocessor_config(&PreProcessorConfig::default())
                 .unwrap();
