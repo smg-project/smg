@@ -4318,6 +4318,7 @@ fn ambiguous_grpc_receipt_owned_solely_by_one_stopped_gateway_is_credited() {
 
     let bed = bed_of(&[("a", "grpc://127.0.0.1:7001")]);
     let mut receipts = Receipts::default();
+    receipts.grpc = true;
     receipts.issue("served", 0, None, false, Some("id-1"), Some("-p0"));
     receipts.set_via("served", 0, Some("g1"));
     receipts.issue("rejected", 0, None, false, Some("id-2"), Some(""));
@@ -4354,6 +4355,7 @@ fn ambiguous_grpc_receipt_owned_solely_by_one_stopped_gateway_is_credited() {
 
     // If the overlapping empty-rid send went through surviving g2, do not credit the receipt to stopped g1.
     let mut mixed = Receipts::default();
+    mixed.grpc = true;
     mixed.issue("served", 0, None, false, Some("id-1"), Some("-p0"));
     mixed.set_via("served", 0, Some("g1"));
     mixed.issue("other", 0, None, false, Some("id-2"), Some(""));
@@ -4374,5 +4376,183 @@ fn ambiguous_grpc_receipt_owned_solely_by_one_stopped_gateway_is_credited() {
     assert!(
         placed_since_registration(&seen_mixed, bed.worker("a").unwrap(), 1),
         "ambiguous receipt shared with surviving g2 must not be credited to stopped g1"
+    );
+}
+
+#[test]
+fn http_echoed_id_for_unacceptable_raw_id_blocks_stopped_credit() {
+    use crate::receipts::{Receipt, Receipts};
+
+    let bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    let mut receipts = Receipts::default();
+    receipts.issue("s1", 0, None, false, Some("dup"), None);
+    receipts.set_via("s1", 0, Some("g1"));
+    receipts.issue("s2", 0, None, false, Some(" dup"), None);
+    receipts.set_via("s2", 0, Some("g2"));
+    receipts.rebind("s2", 0, "dup");
+    receipts.ingest([
+        Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 100,
+            request_id: String::new(),
+            x_request_id: Some("dup".to_string()),
+        },
+        Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 2,
+            arrived_unix_ns: 200,
+            request_id: String::new(),
+            x_request_id: Some("dup".to_string()),
+        },
+    ]);
+    assert_eq!(receipts.unmatched.len(), 2);
+    let seen = Seen {
+        receipts,
+        stopped_gateways: vec![script::StoppedGateway {
+            name: "g1".to_string(),
+            step: 1,
+            sent_end: 1,
+            page: vec![sample(BOOKED, &[("worker", "http://127.0.0.1:7001")], 0.0)],
+            ..script::StoppedGateway::default()
+        }],
+        ..Seen::default()
+    };
+    assert!(
+        placed_since_registration(&seen, bed.worker("a").unwrap(), 2),
+        "g2's unacceptable raw ID echoed as `dup` must prevent crediting both receipts to stopped g1"
+    );
+}
+
+#[test]
+fn ambiguous_grpc_receipts_across_distinct_stopped_processes_are_credited() {
+    use crate::receipts::{Receipt, Receipts};
+
+    let bed = bed_of(&[("a", "grpc://127.0.0.1:7001")]);
+    let mut receipts = Receipts::default();
+    receipts.grpc = true;
+    receipts.issue("s1", 0, None, false, Some("id-1"), Some("r"));
+    receipts.set_via("s1", 0, Some("g1"));
+    receipts.issue("s2", 0, None, false, Some("id-2"), Some("r"));
+    receipts.set_via("s2", 0, Some("g1"));
+    receipts.ingest([
+        Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 100,
+            request_id: "r".to_string(),
+            x_request_id: None,
+        },
+        Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 2,
+            arrived_unix_ns: 200,
+            request_id: "r".to_string(),
+            x_request_id: None,
+        },
+    ]);
+    assert_eq!(receipts.unmatched.len(), 2);
+    let page = vec![sample(BOOKED, &[("worker", "grpc://127.0.0.1:7001")], 0.0)];
+    let seen = Seen {
+        receipts,
+        stopped_gateways: vec![
+            script::StoppedGateway {
+                name: "g1".to_string(),
+                step: 1,
+                sent_end: 1,
+                page: page.clone(),
+                ..script::StoppedGateway::default()
+            },
+            script::StoppedGateway {
+                name: "g1".to_string(),
+                step: 3,
+                sent_end: 2,
+                page,
+                ..script::StoppedGateway::default()
+            },
+        ],
+        ..Seen::default()
+    };
+    assert!(
+        !placed_since_registration(&seen, bed.worker("a").unwrap(), 2),
+        "both unmatched receipts across two stopped g1 processes must be credited"
+    );
+    assert!(placed_since_registration(
+        &seen,
+        bed.worker("a").unwrap(),
+        3
+    ));
+}
+
+#[test]
+fn shared_request_id_booking_credit_scales_linearly() {
+    use std::time::Instant;
+
+    use crate::receipts::{Receipt, Receipts};
+
+    let bed = bed_of(&[("a", "grpc://127.0.0.1:7001")]);
+    let n = 4096_u32;
+    let mut receipts = Receipts::default();
+    receipts.grpc = true;
+    let mut recs = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        receipts.issue(
+            "burst",
+            i,
+            None,
+            false,
+            Some("shared-id"),
+            Some("shared-rid"),
+        );
+        receipts.set_via("burst", i, Some("g1"));
+        recs.push(Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: u64::from(i) + 1,
+            arrived_unix_ns: u64::from(i) + 1,
+            request_id: "shared-rid".to_string(),
+            x_request_id: None,
+        });
+    }
+    receipts.ingest(recs);
+    let seen = Seen {
+        receipts,
+        stopped_gateways: vec![script::StoppedGateway {
+            name: "g1".to_string(),
+            step: 1,
+            sent_end: n as usize,
+            page: vec![sample(BOOKED, &[("worker", "grpc://127.0.0.1:7001")], 0.0)],
+            ..script::StoppedGateway::default()
+        }],
+        ..Seen::default()
+    };
+    let start = Instant::now();
+    assert!(!placed_since_registration(
+        &seen,
+        bed.worker("a").unwrap(),
+        u64::from(n)
+    ));
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(200),
+        "shared-key credit took {elapsed:?} for {n} receipts (quadratic scan/allocation)"
+    );
+    let no_stops = Seen {
+        receipts: seen.receipts,
+        ..Seen::default()
+    };
+    let start_empty = Instant::now();
+    assert!(placed_since_registration(
+        &no_stops,
+        bed.worker("a").unwrap(),
+        1
+    ));
+    assert!(
+        start_empty.elapsed() < Duration::from_millis(50),
+        "no-stopped-gateway booking check should short-circuit"
     );
 }

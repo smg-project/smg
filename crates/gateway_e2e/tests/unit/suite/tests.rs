@@ -1852,3 +1852,82 @@ async fn marked_pre_restart_expectation_exempts_only_its_stopped_process() {
         "post-restart fallback must not be exempted by pre-restart `until: before`: {survivor_findings:?}"
     );
 }
+
+#[tokio::test]
+async fn post_restart_until_mark_does_not_exempt_stopped_process() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use crate::{bed::tests::bed_of, metrics::Sample, script::StoppedGateway, trace::Explained};
+
+    let root = tempfile::tempdir().unwrap();
+    let bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    let loaded = Loaded {
+        name: "controller/post-restart-mark-isolation".to_string(),
+        dir: root.path().to_path_buf(),
+        cell: cell::parse(
+            "shows: A post-restart `until` mark must not exempt a stopped process's fallback or explain hit.\n\
+             controller: { replicas: [lead] }\n\
+             workers: [{ name: a }]\n\
+             script:\n\
+               - pause: lead\n\
+               - send: { as: early }\n\
+               - resume: lead\n\
+               - restart: gateway\n\
+               - pause: lead\n\
+               - send: { as: later }\n\
+               - resume: lead\n\
+               - mark: m\n\
+             expect:\n\
+               - answers: { of: early, status: 200 }\n\
+               - answers: { of: later, status: 200 }\n\
+               - metric: { name: smg_policy_placed_without_controller_total, labels: { reason: late }, until: m, is: 1 }\n",
+        )
+        .unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+        specs: Default::default(),
+    };
+    let late = |v: f64| Sample {
+        name: "smg_policy_placed_without_controller_total".to_string(),
+        labels: [("reason".to_string(), "late".to_string())].into(),
+        value: v,
+    };
+    let marks = BTreeMap::from([(
+        "m".to_string(),
+        BTreeMap::from([("gateway".to_string(), vec![late(1.0)])]),
+    )]);
+    let stopped = vec![StoppedGateway {
+        name: "gateway".to_string(),
+        step: 3,
+        page: vec![late(1.0)],
+        explained: Explained {
+            locally: BTreeSet::from(["req-early".to_string()]),
+            ambiguous: BTreeSet::new(),
+        },
+        local_hits: vec![("req-early".to_string(), "early".to_string())],
+        ..StoppedGateway::default()
+    }];
+    let final_page = vec![late(1.0)];
+    let client = http::client().unwrap();
+    let (_, findings) = trace::check_with_stopped(
+        &loaded,
+        &Default::default(),
+        &stopped,
+        &bed,
+        &client,
+        &[("gateway", &final_page)],
+        &marks,
+    )
+    .await;
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.contains("placed 1 request(s) without its controller")),
+        "post-restart `until: m` must not exempt stopped process's late placement: {findings:?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.contains("explain ring holds 1 local decision(s)")),
+        "post-restart `until: m` must not exempt stopped process's explain hit: {findings:?}"
+    );
+}

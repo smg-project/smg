@@ -1274,7 +1274,10 @@ async fn mark_skips_controller_metrics_while_controller_is_paused() {
     with_admin(&mut bed, "a", &idle_admin("http:7001", 0), "http:7001");
     *metrics_of(&mut bed) = format!(
         "{}/metrics",
-        writing(|read| http_page(&format!("smg_gw {}\n", read + 1)))
+        writing(|read| http_page(&format!(
+            "smg_policy_spec_generation 1\nsmg_gw {}\n",
+            read + 1
+        )))
     );
     with_standing_controller(&mut bed, root.path(), &ctl_server).await;
 
@@ -1380,11 +1383,17 @@ async fn marks_map_each_program_page_across_two_gateways_and_controller_kill_res
     with_admin(&mut bed, "a", &idle_admin("http:7001", 0), "http:7001");
     *metrics_of(&mut bed) = format!(
         "{}/metrics",
-        writing(|read| http_page(&format!("smg_gw {}\n", (read + 1) * 10)))
+        writing(|read| http_page(&format!(
+            "smg_policy_spec_generation 1\nsmg_gw {}\n",
+            (read + 1) * 10
+        )))
     );
     let g2_metrics = format!(
         "{}/metrics",
-        writing(|read| http_page(&format!("smg_gw {}\n", (read + 1) * 100)))
+        writing(|read| http_page(&format!(
+            "smg_policy_spec_generation 1\nsmg_gw {}\n",
+            (read + 1) * 100
+        )))
     );
     add_gateway(&mut bed, "g2", "http://127.0.0.1:3", &g2_metrics);
     with_standing_controller(&mut bed, root.path(), &ctl_server).await;
@@ -1433,6 +1442,47 @@ expect:
     assert_eq!(
         crate::expect::check(&cell, &seen, &str::to_string),
         Vec::<String>::new()
+    );
+    bed.stop().await;
+}
+
+#[tokio::test]
+async fn controller_gateway_mark_rejects_empty_metrics_page() {
+    let root = tempfile::tempdir().unwrap();
+    let ctl_server = writing(|_| http_page("smg_ctl 1\n"));
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    with_admin(&mut bed, "a", &idle_admin("http:7001", 0), "http:7001");
+    *metrics_of(&mut bed) = format!(
+        "{}/metrics",
+        writing(|read| {
+            match read {
+            0 => http_page(""),
+            _ => http_page("smg_policy_spec_generation 1\nsmg_policy_placed_without_controller_total{reason=\"late\"} 1\n"),
+        }
+        })
+    );
+    with_standing_controller(&mut bed, root.path(), &ctl_server).await;
+
+    let cell = crate::cell::parse(
+        "
+shows: Empty HTTP 200 at a controller-managed gateway mark is rejected.
+controller: { replicas: [lead] }
+workers: [{ name: a }]
+script:
+  - mark: a
+  - mark: b
+expect:
+  - metric: { name: smg_policy_placed_without_controller_total, labels: { reason: late }, since: a, until: b, rose: 1 }
+",
+    )
+    .unwrap();
+    let client = http::client().unwrap();
+    let err = run(&cell, &mut bed, &client)
+        .await
+        .expect_err("empty 200 at controller-managed gateway mark must fail");
+    assert!(
+        format!("{err:#}").contains("smg_policy_spec_generation"),
+        "{err:#}"
     );
     bed.stop().await;
 }

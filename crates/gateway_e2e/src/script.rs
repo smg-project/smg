@@ -359,8 +359,17 @@ async fn run_steps<'a>(
                 if let Some(targets) = targets_by_mark.get(name.as_str()) {
                     let mut pages = BTreeMap::new();
                     for p in targets {
-                        let res = page_beside(open, client, bed, Some(p)).await;
-                        pages.insert(p.clone(), res.with_context(at)?);
+                        let page = page_beside(open, client, bed, Some(p))
+                            .await
+                            .with_context(at)?;
+                        if cell.states_controller() && bed.gateway_alive(p).is_some() {
+                            ensure!(
+                                page.iter().any(|s| s.name == SPEC_GENERATION),
+                                "{}: the gateway `{p}` metrics page at mark `{name}` lacks `{SPEC_GENERATION}`",
+                                at()
+                            );
+                        }
+                        pages.insert(p.clone(), page);
                     }
                     seen.mark_metrics.insert(name.clone(), pages);
                 }

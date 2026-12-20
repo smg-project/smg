@@ -383,6 +383,9 @@ fn placed_since_registration(seen: &Seen, worker: &Worker, counted: u64) -> bool
         .copied()
         .unwrap_or(0)
         .saturating_sub(own_before);
+    if seen.stopped_gateways.is_empty() {
+        return since > own_since;
+    }
     let after = seen.replaced_at.get(&worker.name).copied().unwrap_or(0);
     let url = worker.url.as_str();
     let default_gw = seen.gateways.first().map_or("gateway", String::as_str);
@@ -394,23 +397,25 @@ fn placed_since_registration(seen: &Seen, worker: &Worker, counted: u64) -> bool
                     .is_some_and(|w| w.trim_end_matches('/') == url)
         })
     };
-    let stopped_owner = |idx: usize| -> Option<usize> {
+    let stopped_owned = |idx: usize| -> bool {
         if idx < after {
-            return None;
+            return false;
         }
-        let sent = seen.receipts.sent.get(idx)?;
+        let Some(sent) = seen.receipts.sent.get(idx) else {
+            return false;
+        };
         if sent.to.is_some() {
-            return None;
+            return false;
         }
         let gw = sent.via.as_deref().unwrap_or(default_gw);
         seen.stopped_gateways
             .iter()
-            .position(|sg| sg.name == gw && idx < sg.sent_end)
-            .filter(|&sg_idx| has_booked(&seen.stopped_gateways[sg_idx].page))
+            .find(|sg| sg.name == gw && idx < sg.sent_end)
+            .is_some_and(|sg| has_booked(&sg.page))
     };
     let mut stopped = 0_u64;
     for idx in after..seen.receipts.sent.len() {
-        if stopped_owner(idx).is_some() {
+        if stopped_owned(idx) {
             let count = seen
                 .receipts
                 .receipts_of_sent(idx)
@@ -420,21 +425,10 @@ fn placed_since_registration(seen: &Seen, worker: &Worker, counted: u64) -> bool
             stopped = stopped.saturating_add(count);
         }
     }
-    let is_grpc = worker.url.starts_with("grpc:");
-    for (receipt, candidates) in seen.receipts.unmatched_candidate_owners(is_grpc) {
-        if receipt.worker != worker.name || candidates.is_empty() {
-            continue;
-        }
-        let Some(first) = stopped_owner(candidates[0]) else {
-            continue;
-        };
-        if candidates[1..]
-            .iter()
-            .all(|&i| stopped_owner(i) == Some(first))
-        {
-            stopped = stopped.saturating_add(1);
-        }
-    }
+    stopped = stopped.saturating_add(
+        seen.receipts
+            .count_unmatched_where(&worker.name, stopped_owned),
+    );
     since > own_since.saturating_add(stopped)
 }
 

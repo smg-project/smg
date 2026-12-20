@@ -343,49 +343,55 @@ impl Receipts {
         }
     }
 
-    /// Candidate `Sent` indices for each receipt in `unmatched` (empty when truly unowned).
-    pub(crate) fn unmatched_candidate_owners(&self, grpc: bool) -> Vec<(&Receipt, Vec<usize>)> {
-        if self.unmatched.is_empty() {
-            return Vec::new();
+    /// Counts unmatched receipts for `worker` whose every candidate send satisfies `pred`.
+    pub(crate) fn count_unmatched_where(&self, worker: &str, pred: impl Fn(usize) -> bool) -> u64 {
+        if !self.unmatched.iter().any(|r| r.worker == worker) {
+            return 0;
         }
         let owners = owner_maps(&self.sent);
-        let match_key = |key: &str, kind: AmbiguousKind| -> Vec<usize> {
-            self.sent
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| match kind {
-                    AmbiguousKind::Http => s.id == key,
-                    AmbiguousKind::Effective => s.effective_id() == key,
-                    AmbiguousKind::Wire => s.wire_key() == Some(key),
-                })
-                .map(|(i, _)| i)
-                .collect()
-        };
-        self.unmatched
-            .iter()
-            .map(|r| {
-                let ids = match resolve(r, &owners.http, &owners.effective, &owners.wire, grpc) {
-                    Resolved::Matched(i) => vec![i],
-                    Resolved::AmbiguousKey(key, _, kind) => match_key(key, kind),
-                    Resolved::AmbiguousOverlap {
-                        mut uniques,
-                        shared,
-                        ..
-                    } => {
-                        for (key, _) in shared {
-                            for i in match_key(key, AmbiguousKind::Wire) {
-                                if !uniques.contains(&i) {
-                                    uniques.push(i);
-                                }
-                            }
-                        }
-                        uniques
-                    }
-                    Resolved::Unmatched => Vec::new(),
-                };
-                (r, ids)
-            })
-            .collect()
+        let mut http_ok: HashMap<&str, bool> = HashMap::new();
+        let mut eff_ok: HashMap<&str, bool> = HashMap::new();
+        let mut wire_ok: HashMap<&str, bool> = HashMap::new();
+        for (idx, entry) in self.sent.iter().enumerate() {
+            let ok = pred(idx);
+            each_http_key(entry, |k| *http_ok.entry(k).or_insert(true) &= ok);
+            *eff_ok.entry(entry.effective_id()).or_insert(true) &= ok;
+            if let Some(wire_key) = entry.wire_key() {
+                *wire_ok.entry(wire_key).or_insert(true) &= ok;
+            }
+        }
+        let mut count = 0_u64;
+        for r in &self.unmatched {
+            if r.worker != worker {
+                continue;
+            }
+            let ok = match resolve(r, &owners.http, &owners.effective, &owners.wire, self.grpc) {
+                Resolved::Matched(i) => pred(i),
+                Resolved::AmbiguousKey(key, _, AmbiguousKind::Http) => {
+                    http_ok.get(key).copied().unwrap_or(false)
+                }
+                Resolved::AmbiguousKey(key, _, AmbiguousKind::Effective) => {
+                    eff_ok.get(key).copied().unwrap_or(false)
+                }
+                Resolved::AmbiguousKey(key, _, AmbiguousKind::Wire) => {
+                    wire_ok.get(key).copied().unwrap_or(false)
+                }
+                Resolved::AmbiguousOverlap {
+                    uniques, shared, ..
+                } => {
+                    (!uniques.is_empty() || !shared.is_empty())
+                        && uniques.iter().all(|&i| pred(i))
+                        && shared
+                            .iter()
+                            .all(|(key, _)| wire_ok.get(key).copied().unwrap_or(false))
+                }
+                Resolved::Unmatched => false,
+            };
+            if ok {
+                count = count.saturating_add(1);
+            }
+        }
+        count
     }
 
     pub fn of_send<'a>(&'a self, send: &'a str) -> impl Iterator<Item = (&'a Sent, &'a [Receipt])> {
@@ -438,6 +444,15 @@ struct OwnerMaps<'a> {
     wire: HashMap<&'a str, Ownership>,
 }
 
+fn each_http_key<'a>(entry: &'a Sent, mut f: impl FnMut(&'a str)) {
+    f(entry.id.as_str());
+    if !is_acceptable_inbound_id(&entry.id) {
+        if let Some(echoed) = entry.echoed_id.as_deref() {
+            f(echoed);
+        }
+    }
+}
+
 fn owner_maps(sent: &[Sent]) -> OwnerMaps<'_> {
     let mut owners = OwnerMaps {
         sent: HashMap::new(),
@@ -448,12 +463,7 @@ fn owner_maps(sent: &[Sent]) -> OwnerMaps<'_> {
     for (idx, entry) in sent.iter().enumerate() {
         record_owner(&mut owners.sent, entry.id.as_str(), idx);
         record_owner(&mut owners.effective, entry.effective_id(), idx);
-        record_owner(&mut owners.http, entry.id.as_str(), idx);
-        if !is_acceptable_inbound_id(&entry.id) {
-            if let Some(echoed) = entry.echoed_id.as_deref() {
-                record_owner(&mut owners.http, echoed, idx);
-            }
-        }
+        each_http_key(entry, |k| record_owner(&mut owners.http, k, idx));
         if let Some(wire_key) = entry.wire_key() {
             record_owner(&mut owners.wire, wire_key, idx);
         }
