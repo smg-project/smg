@@ -1,10 +1,4 @@
 #![allow(clippy::unwrap_used)]
-//! A JSON body under `gzip` is decoded and read; under a `Content-Encoding`
-//! the gateway does not decode it is a 415 in the route's envelope before
-//! the body is parsed: the public one on the data plane, the control
-//! plane's on the management routes. Behind the wasm hook, a request that
-//! names `gzip` and carries no body reads the answer it reads with no module
-//! attached.
 
 use std::sync::Arc;
 
@@ -27,8 +21,6 @@ use crate::common::{
     AppTestContext,
 };
 
-/// The status, the `Accept-Encoding` header and the body of a POST of `body`
-/// to `uri` under the `Content-Encoding` fields `encodings`.
 async fn post(
     app: &axum::Router,
     uri: &str,
@@ -60,10 +52,8 @@ async fn post(
     (status, accept, body)
 }
 
-/// The chat request of these cases.
 const CHAT: &str = r#"{"model":"mock-model","messages":[{"role":"user","content":"hi"}]}"#;
 
-/// [`CHAT`] as a gzip stream (`gzip -9n`).
 const CHAT_GZIP: &[u8] = &[
     0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03, 0xab, 0x56, 0xca, 0xcd, 0x4f, 0x49,
     0xcd, 0x51, 0xb2, 0x52, 0xca, 0xcd, 0x4f, 0xce, 0xd6, 0x85, 0x70, 0x74, 0x94, 0x72, 0x53, 0x8b,
@@ -73,7 +63,6 @@ const CHAT_GZIP: &[u8] = &[
     0x00,
 ];
 
-/// `{"text":"so","reasoning_parser":"steptml"}` as a gzip stream (`gzip -9n`).
 const REASONING_GZIP: &[u8] = &[
     0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03, 0xab, 0x56, 0x2a, 0x49, 0xad, 0x28,
     0x51, 0xb2, 0x52, 0x2a, 0xce, 0x57, 0xd2, 0x51, 0x2a, 0x4a, 0x4d, 0x2c, 0xce, 0xcf, 0xcb, 0xcc,
@@ -81,9 +70,6 @@ const REASONING_GZIP: &[u8] = &[
     0x28, 0xd5, 0x02, 0x00, 0xb6, 0x35, 0x39, 0x61, 0x2a, 0x00, 0x00, 0x00,
 ];
 
-/// A body under `gzip` is decoded and read as the plain body is, on the
-/// chat route and on a management route, and the worker answers it; a body
-/// that is not a gzip stream is a 400 in the route's envelope that says so.
 #[tokio::test]
 async fn a_gzip_body_is_read_on_both_planes_and_a_broken_one_is_a_400() {
     let ctx = AppTestContext::new(vec![MockWorkerConfig {
@@ -130,12 +116,6 @@ async fn a_gzip_body_is_read_on_both_planes_and_a_broken_one_is_a_400() {
     ctx.shutdown().await;
 }
 
-/// A body under a coding the gateway does not decode is a 415 naming the
-/// encoding, with `Accept-Encoding: identity`, in the public envelope on the
-/// chat route (`json_parse_error`) and in the control plane's on the worker
-/// route (`UNSUPPORTED_MEDIA_TYPE`), in whichever field of a repeated header
-/// the encoding stands; `identity` is no encoding and the body is read as
-/// before.
 #[tokio::test]
 async fn a_body_under_a_coding_the_gateway_does_not_decode_is_a_415_on_both_planes() {
     let ctx = AppTestContext::new(vec![MockWorkerConfig {
@@ -186,9 +166,6 @@ async fn a_body_under_a_coding_the_gateway_does_not_decode_is_a_415_on_both_plan
     ctx.shutdown().await;
 }
 
-/// The module of the hook's unit cases: a valid component that exports
-/// nothing, attached at the request hook and at the response hook, so
-/// running it yields no action.
 fn inert_module() -> WasmModule {
     use wasm_encoder::{Component, Module, ModuleSection, TypeSection};
     let mut module = Module::new();
@@ -215,11 +192,6 @@ fn inert_module() -> WasmModule {
     }
 }
 
-/// Behind the wasm hook, a `GET` that names `gzip` and carries no body reads
-/// the same answer with a module attached as without one: a wire of no byte
-/// is a body of no byte, and the route, which reads no body, answers the
-/// conversation it holds. The module runs on it as often as on a plain
-/// `GET`: neither hook passes it by.
 #[tokio::test]
 async fn a_get_that_names_gzip_reads_the_same_answer_with_a_module_attached_as_without() {
     let mut config = RouterConfig::builder()
@@ -236,8 +208,6 @@ async fn a_get_that_names_gzip_reads_the_same_answer_with_a_module_attached_as_w
         .enable_wasm(true)
         .build_unchecked();
     config.health_check.disable_health_check = true;
-    /// A step of the case under a bound: one that never ends is a failure
-    /// that names it.
     async fn within<T>(what: &str, step: impl std::future::Future<Output = T>) -> T {
         tokio::time::timeout(std::time::Duration::from_secs(20), step)
             .await
