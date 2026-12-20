@@ -1,7 +1,3 @@
-//! Shared worker selection for all routers.
-//!
-//! Single public API: [`WorkerSelector::select_worker`].
-
 use std::{
     sync::{Arc, Weak},
     time::Duration,
@@ -31,10 +27,8 @@ use crate::routers::{
     error, provider_support,
 };
 
-/// Holds references to shared infrastructure needed for worker selection.
-///
-/// Created once per router (or per-request where lifetimes differ) and
-/// reused across calls.
+/// Selects a worker for a request from the worker registry, refreshing external model lists on a
+/// miss.
 pub struct WorkerSelector<'a> {
     registry: &'a WorkerRegistry,
 }
@@ -43,8 +37,7 @@ pub use smg_external_router::worker::SelectWorkerRequest;
 
 const MODEL_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Share a prewarm refresh for the same set of worker handles. Callers hold
-/// it for the duration of the refresh, so results do not outlive requests and
+/// Callers hold the shared prewarm refresh for its duration, so results do not outlive requests and
 /// a waiting caller can take over when the initiator disconnects.
 #[derive(Default)]
 pub(crate) struct OpenAiInventoryRefresh(Mutex<Weak<InventoryRead>>);
@@ -176,13 +169,8 @@ impl<'a> WorkerSelector<'a> {
             return Ok(worker);
         }
 
-        // Shed before the refresh, not after. Refresh-on-miss is the expensive
-        // branch — a second registry walk plus a `/v1/models` fan-out under a
-        // 5 s timeout — and a fleet whose every worker is vetoed will not be
-        // un-vetoed by re-reading model lists. Without this, saturation turns
-        // each of these requests into three registry walks and up to 5 s of
-        // network wait to reach a 503 that carries neither the shed error code
-        // nor the shed counter.
+        // Shed before the refresh, not after: an all-vetoed fleet is not un-vetoed by re-reading
+        // model lists, and the refresh costs up to 5 s to reach a 503 without the shed code.
         if let Some(verdict) = self.all_overloaded_verdict(req) {
             return verdict;
         }
@@ -212,9 +200,8 @@ impl<'a> WorkerSelector<'a> {
         })
     }
 
-    /// The pool selection walks. `require_available` adds the `is_available()`
-    /// veto; the shed path takes the same pool without it, so the shed verdict
-    /// always describes exactly what selection saw.
+    /// The shed path takes the same pool without the `is_available()` veto, so the shed verdict
+    /// describes exactly what selection saw.
     fn candidate_pool(
         &self,
         req: &SelectWorkerRequest<'_>,
@@ -245,12 +232,8 @@ impl<'a> WorkerSelector<'a> {
             .min_by_key(|w| w.load())
     }
 
-    /// The verdict on a pool whose every worker is vetoed, judged on the miss
-    /// path only: a shed when the pool is all-overloaded under
-    /// `--worker-overload-shed`, else the least-loaded routable worker (an
-    /// overloaded one never under shedding; a liveness veto steers either
-    /// way). `None` when the pool is not all-vetoed (or nothing in it is
-    /// routable), so the usual miss handling continues.
+    /// `None` when the pool is not all-vetoed or nothing in it is routable, so the usual miss
+    /// handling continues.
     fn all_overloaded_verdict(
         &self,
         req: &SelectWorkerRequest<'_>,
@@ -281,8 +264,7 @@ impl<'a> WorkerSelector<'a> {
             .map(Ok)
     }
 
-    /// Check if any healthy worker supports the model (regardless of circuit breaker).
-    /// Used to distinguish "model not found" from "all workers circuit-broken".
+    /// Ignores the circuit breaker, to tell "model not found" from "all workers circuit-broken".
     fn any_worker_supports_model(&self, req: &SelectWorkerRequest<'_>) -> bool {
         let workers: Vec<_> = self
             .registry
@@ -302,8 +284,8 @@ impl<'a> WorkerSelector<'a> {
         })
     }
 
-    /// Only include workers the router takes, so a caller's key stays
-    /// within its provider.
+    /// `router.takes`, not `filter_by_router`, even in a one-provider fleet: the caller's key
+    /// reaches every worker returned and must not reach another provider.
     fn external_model_workers(&self, router: Option<&ExternalRouterSpec>) -> Vec<Arc<dyn Worker>> {
         self.registry
             .get_routing_workers()
@@ -338,8 +320,6 @@ impl<'a> WorkerSelector<'a> {
             .map(|w| refresh_worker_models(self.registry, w, auth_header))
             .collect();
 
-        // Timeout prevents a slow/unresponsive worker from blocking all
-        // requests that trigger refresh-on-miss.
         tokio::time::timeout(MODEL_REFRESH_TIMEOUT, join_all(futures))
             .await
             .is_ok_and(|results| results.iter().all(Result::is_ok))
@@ -374,11 +354,6 @@ fn filter_by_router(
     }
 }
 
-/// Refresh a single worker's model list by calling its `/v1/models` endpoint.
-///
-/// Auth headers are adapted per-vendor via [`apply_provider_headers`] (e.g.
-/// Anthropic uses `x-api-key`, OpenAI uses `Authorization: Bearer`). The
-/// response is parsed via [`ListModelsResponse::parse_upstream`].
 async fn refresh_worker_models(
     registry: &WorkerRegistry,
     worker: &Arc<dyn Worker>,
@@ -390,8 +365,6 @@ async fn refresh_worker_models(
     let url = worker.endpoint_url("/v1/models");
     let mut backend_req = client.get(&url);
 
-    // Use caller's auth if provided, otherwise fall back to worker's configured API key.
-    // This matches how auth is handled in request routing (e.g. openai/router.rs).
     let worker_auth = auth_header.cloned().or_else(|| {
         worker
             .api_key()
@@ -456,8 +429,6 @@ async fn refresh_worker_models(
     }
 }
 
-/// Resolve providerless refreshed cards: known card, worker/URL, then
-/// external id inference or the uniform spec-card provider.
 fn preserve_card_providers(worker: &dyn Worker, mut cards: Vec<ModelCard>) -> Vec<ModelCard> {
     use crate::workflow::steps::external::infer_provider_from_id;
 
@@ -493,8 +464,7 @@ mod tests {
     use super::*;
     use crate::routers::grpc::backend_client::BasicWorkerBuilder;
 
-    // Wildcard model support (no `.models()`), so `supports_model` is always true;
-    // this isolates the realtime-capability gate.
+    // Wildcard model support (no `.models()`), so `supports_model` is always true.
     fn worker(url: &str, realtime: bool) -> Arc<dyn Worker> {
         let mut b = BasicWorkerBuilder::new(url)
             .worker_type(WorkerType::Regular)
@@ -505,7 +475,6 @@ mod tests {
         Arc::new(b.build())
     }
 
-    /// A worker of `provider` serving exactly `model`, as a spec would declare it.
     fn provider_worker(url: &str, provider: &str, model: &str) -> Arc<dyn Worker> {
         let spec: WorkerSpec = serde_json::from_value(serde_json::json!({
             "url": url,
@@ -523,9 +492,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_router_takes_every_provider_it_serves() {
-        // Mixed providers, so the selector filters by router: the
-        // OpenAI-compatible router must still reach the xAI worker it is
-        // dispatched for, and the Anthropic router must not.
         let registry = WorkerRegistry::new();
         registry.register_or_replace(provider_worker(
             "http://127.0.0.1:18090",
@@ -611,8 +577,6 @@ mod tests {
         assert!(!SelectWorkerRequest::default().require_realtime_capable);
     }
 
-    /// Every candidate over the thresholds: by default the least-loaded one
-    /// serves; under `--worker-overload-shed` the request is refused.
     #[tokio::test]
     async fn all_overloaded_steers_to_the_least_loaded_unless_shedding() {
         let registry = WorkerRegistry::new();
@@ -728,9 +692,6 @@ mod tests {
         });
     }
 
-    /// One of the five production joins, on a worker registered with a
-    /// trailing slash: the model refresh asks the engine for `/v1/models`,
-    /// not `//v1/models`, and the registered form stays the registry's key.
     #[tokio::test]
     async fn the_model_refresh_joins_to_a_slashed_registration_with_one_slash() {
         use std::sync::Mutex;
@@ -773,8 +734,6 @@ mod tests {
                 .is_ok(),
             "the refresh reads the stub's one model"
         );
-        // The cards go through the registry: a snapshot is published for
-        // them, and none when the same cards come again.
         let after = published();
         assert!(!Arc::ptr_eq(&before, &after));
         refresh_worker_models(&registry, &slashed, None)
@@ -869,8 +828,6 @@ mod tests {
             assert!(!known::OPENAI.takes(card.provider.as_ref()));
         }
 
-        // A partial refresh drops the alias from the override, then a full
-        // refresh restores it: the declared spec card still keeps its provider.
         partial.store(true, Ordering::Relaxed);
         refresh_worker_models(&registry, &proxy, None)
             .await
@@ -1373,7 +1330,6 @@ mod tests {
             .register(Arc::clone(&proxy))
             .expect("register proxy");
 
-        // Two refreshes confirm a second refresh preserves the first refresh's providers.
         refresh_worker_models(&registry, &proxy, None)
             .await
             .expect("first refresh succeeds");
@@ -1687,7 +1643,6 @@ mod tests {
                 active.notified().await;
                 register("recent");
                 release.notify_one();
-                // The second snapshot also refreshes the original worker.
                 active.notified().await;
                 release.notify_one();
             },)

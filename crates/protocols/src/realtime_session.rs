@@ -1,5 +1,4 @@
-// OpenAI Realtime Session API types
-// https://platform.openai.com/docs/api-reference/realtime
+// OpenAI Realtime Session API types: https://platform.openai.com/docs/api-reference/realtime
 
 use std::collections::HashMap;
 
@@ -139,9 +138,8 @@ pub struct NoiseReduction {
     pub r#type: NoiseReductionType,
 }
 
-/// How eagerly the model responds, for `semantic_vad` only. `low` waits longer for the user to
-/// continue speaking, `high` responds more quickly. `auto` (the default) equals `medium`.
-/// Max timeouts: `low` 8s, `medium` 4s, `high` 2s.
+/// For `semantic_vad` only; `auto` (the default) equals `medium`. Max timeouts: `low` 8s, `medium`
+/// 4s, `high` 2s.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SemanticVadEagerness {
@@ -173,7 +171,6 @@ pub enum TurnDetection {
     },
 }
 
-/// Turn detection for transcription sessions; `server_vad` is the only supported type.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -186,10 +183,6 @@ pub enum RealtimeTranscriptionSessionTurnDetection {
     },
 }
 
-/// Built-in voice name (e.g. "alloy", "ash") or custom voice reference.
-///
-/// Variant order matters for `#[serde(untagged)]`: a bare JSON string (e.g. `"alloy"`) is
-/// `VoiceIDsShared`; a JSON object `{"id": "..."}` fails it and falls through to `Custom`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Voice {
@@ -226,7 +219,6 @@ pub enum TracingMode {
     Auto,
 }
 
-/// Either the string `"auto"` or a granular tracing configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum RealtimeTracingConfig {
@@ -274,10 +266,6 @@ pub enum RealtimeToolsConfig {
     },
 }
 
-/// List of allowed tool names or a filter object.
-///
-/// Variant order matters for `#[serde(untagged)]`: serde tries `List` first (JSON array); a
-/// JSON object falls through to `Filter`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum McpAllowedTools {
@@ -292,10 +280,6 @@ pub struct McpToolFilter {
     pub tool_names: Option<Vec<String>>,
 }
 
-/// Approval policy for MCP tools: a filter object or `"always"`/`"never"`.
-///
-/// Variant order matters for `#[serde(untagged)]`: serde tries `Setting` first (plain string);
-/// a JSON object falls through to `Filter`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum McpToolApproval {
@@ -303,7 +287,6 @@ pub enum McpToolApproval {
     Filter(McpToolApprovalFilter),
 }
 
-/// Single approval policy for all tools.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum McpToolApprovalSetting {
@@ -311,7 +294,6 @@ pub enum McpToolApprovalSetting {
     Never,
 }
 
-/// Which tools always or never require approval.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpToolApprovalFilter {
@@ -319,10 +301,6 @@ pub struct McpToolApprovalFilter {
     pub never: Option<McpToolFilter>,
 }
 
-/// `"none"`, `"auto"`, `"required"`, or a specific function/MCP tool reference.
-///
-/// Variant order matters for `#[serde(untagged)]`: serde tries `Options` first (plain string);
-/// a JSON object fails it and falls through to `Reference`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum RealtimeToolChoiceConfig {
@@ -338,10 +316,7 @@ pub enum ToolChoiceOptions {
     Required,
 }
 
-/// Integer token limit (1–4096) or `"inf"` for the maximum available tokens. Defaults to `"inf"`.
-///
-/// Variant order matters for `#[serde(untagged)]`: serde tries `Integer` first; the string
-/// `"inf"` fails it and falls through to `Inf`.
+/// Integer token limit (1–4096) or `"inf"` for the maximum available tokens.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum MaxOutputTokens {
@@ -355,7 +330,6 @@ impl Default for MaxOutputTokens {
     }
 }
 
-/// The literal string `"inf"`, the value of [`MaxOutputTokens::Inf`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum InfMarker {
     #[serde(rename = "inf")]
@@ -391,7 +365,6 @@ pub enum TruncationMode {
     Disabled,
 }
 
-/// `"auto"`, `"disabled"`, or a retention ratio configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum RealtimeTruncation {

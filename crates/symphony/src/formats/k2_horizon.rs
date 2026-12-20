@@ -1,22 +1,11 @@
-//! K2-Horizon: reasoning between `<ifm|think>` and `</ifm|think>`, the calls of one turn between
-//! `<ifm|tool_calls>` and `</ifm|tool_calls>`, each call between `<ifm|tool_call>` and
-//! `</ifm|tool_call>` as its name and keyed arguments (`<ifm|arg_key>`, `<ifm|arg_value>`), typed
-//! by the request's tools, with the template's newline after the name, after each `</ifm|arg_key>`
-//! and after each `</ifm|arg_value>`, as GLM 4.5 and 4.6 write theirs, and the block's own before
-//! each call and before its close, which are its wrapping. Everything else is content. The prompt
-//! opens the thought (`<|ifm|im_start|>assistant\n<ifm|think>\n`, whatever the request says: the
-//! template has no thinking switch; it raises on an assistant turn without a thinking field), and
-//! a turn opens with `<|ifm|im_start|>assistant`, so the prompt's replay starts there. Recorded as
-//! `k2-horizon-36b` (IFM/K2-Horizon-36B).
-//!
-//! Notes on this table, and on what it leaves open: `docs/tables.md`.
+//! K2-Horizon: the prompt opens the thought whatever the request says, since the template has no
+//! thinking switch.
 
 use crate::{
     format::{CallSyntax, Emits, Format},
     tagged::keyed,
 };
 
-/// The K2-Horizon table.
 pub fn k2_horizon() -> Format {
     Format::new("k2_horizon")
         .terminal("think_open", "<ifm|think>")
@@ -52,11 +41,8 @@ mod tests {
         testing::{arguments_of, bytes, content, drive, dropped, reasoning, weather_declared},
     };
 
-    /// The generation prompt's tail: the turn opened, and its thought.
     const PROMPT: &str = "<|ifm|im_start|>assistant\n<ifm|think>\n";
 
-    /// An output as the template renders a turn: the thought closed, then one call with a string
-    /// and an integer in a block, each tag on its own line.
     const OUTPUT: &str = concat!(
         "The user asks about Paris.</ifm|think><ifm|tool_calls>\n<ifm|tool_call>get_weather\n",
         "<ifm|arg_key>city</ifm|arg_key>\n<ifm|arg_value>Paris</ifm|arg_value>\n",
@@ -76,7 +62,6 @@ mod tests {
     fn a_rendered_turn_gives_its_thought_and_its_call_typed_by_the_tools_and_every_byte() {
         let events = run(PROMPT, &[OUTPUT]);
         assert_eq!(bytes(&events), OUTPUT);
-        // The prompt opened the thought, so the output starts inside it.
         assert_eq!(
             events[..4],
             [
@@ -87,15 +72,12 @@ mod tests {
             ]
         );
         assert_eq!(reasoning(&events), "The user asks about Paris.");
-        // The block's markers and its newlines are wrapping, then the call's opener.
         assert_eq!(events[4..6], [dropped("<ifm|tool_calls>"), dropped("\n")]);
         assert_eq!(events[6], dropped("<ifm|tool_call>"));
         assert!(matches!(
             &events[7],
             Event::ToolCallStart { index: 0, name, .. } if name == "get_weather"
         ));
-        // The newlines between the tags are the template's, taken as wrappers, not as values; the
-        // integer is typed by the tool.
         assert_eq!(arguments_of(&events, 0), r#"{"city": "Paris", "days": 3}"#);
         assert_eq!(content(&events), "");
         assert!(matches!(
@@ -127,14 +109,12 @@ mod tests {
 
     #[test]
     fn a_call_without_arguments_is_its_name_and_a_newline() {
-        // As the recorded zero-argument calls read: `<ifm|tool_call>NAME\n</ifm|tool_call>`.
         let output = concat!(
             "</ifm|think><ifm|tool_calls>\n<ifm|tool_call>get_weather\n</ifm|tool_call>\n",
             "</ifm|tool_calls>"
         );
         let events = run(PROMPT, &[output]);
         assert_eq!(bytes(&events), output);
-        // An empty thought, the block's opener, its newline, the call's opener, then the call.
         assert_eq!(
             events[..6],
             [

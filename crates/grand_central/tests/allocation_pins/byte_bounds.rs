@@ -9,8 +9,6 @@ use smg_grand_central::{
 
 use super::{bytes_held, engine_of, facts, fleet, pool, store_of};
 
-/// The 2 MiB bound in `docs/guarantees.md` covers a full file's remembered leases, key table
-/// and expiry order. The sweep's net bytes exclude existing lease record storage.
 #[test]
 fn a_file_that_remembers_4096_leases_holds_under_two_mebibytes_for_them() {
     const LEASES: u64 = 4_096;
@@ -50,7 +48,6 @@ fn a_file_that_remembers_4096_leases_holds_under_two_mebibytes_for_them() {
     );
 }
 
-/// Net bytes a store's file holds for 4,096 live leases before expiry.
 #[test]
 #[expect(clippy::print_stdout, reason = "the byte count is the test's report")]
 fn a_file_holding_4096_live_leases_stays_within_its_byte_bound() {
@@ -94,7 +91,6 @@ fn a_file_holding_4096_live_leases_stays_within_its_byte_bound() {
     );
 }
 
-/// Net bytes a session table holds for each pinned key across all shards.
 #[test]
 #[expect(clippy::print_stdout, reason = "the byte count is the test's report")]
 fn a_pinned_session_key_stays_within_its_byte_bound() {
@@ -164,7 +160,6 @@ mod in_process {
         in_process::{ready_list, MODEL},
     };
 
-    /// Net bytes a full tenant rate limit holds per tenant, plain and with a token kind.
     #[test]
     #[expect(clippy::print_stdout, reason = "the byte count is the test's report")]
     fn a_full_tenant_rate_limit_stays_within_its_byte_bound() {

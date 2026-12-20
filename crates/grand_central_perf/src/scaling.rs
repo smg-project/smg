@@ -1,12 +1,3 @@
-//! How a decision's cost grows with its pool: for each cell, the instructions a candidate
-//! costs at 512 workers over the same at 64. A ratio over 1 is work that grows faster
-//! than the pool: a sort, a second pass, a structure that rehashes.
-//!
-//! A repeat gives one ratio, of its two figures, where both are counts above zero. A
-//! cell's ratio is the middle of the head's. Its spread is the largest repeat's ratio
-//! less the smallest: the head's repeats, and the base's too where both sides ran the
-//! same programs, so that it is the method's own noise.
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -21,17 +12,13 @@ use gateway_perf::{
 };
 use serde::Deserialize;
 
-/// The pool sizes compared, the smaller first.
 pub(crate) const SIZES: [u32; 2] = [64, 512];
 
-/// The instruction counts of a cell, the first one a run has: a run counts instructions
-/// by one counter at most.
 const COUNTED: [&str; 2] = [
     "valgrind_instructions_per_decision",
     "user_instructions_per_decision",
 ];
 
-/// The name of a ratio in a result line.
 const NAME: &str = "instructions_a_candidate_512_over_64";
 
 pub const BUILTIN_GROWTH: &str = include_str!("../growth.toml");
@@ -298,7 +285,6 @@ pub fn growth_markdown(rows: &[GrowthRow]) -> String {
     lines.join("\n") + "\n"
 }
 
-/// The largest of `values` less the smallest. Fewer than two values have no spread.
 pub fn width(values: &[f64]) -> Option<f64> {
     if values.len() < 2 {
         return None;
@@ -308,7 +294,6 @@ pub fn width(values: &[f64]) -> Option<f64> {
     Some(largest - smallest)
 }
 
-/// One cell's ratio, and the head's middle instructions a decision at each size.
 struct Ratio {
     cell: String,
     metric: &'static str,
@@ -319,7 +304,6 @@ struct Ratio {
     repeats: Vec<f64>,
 }
 
-/// The ratio of every cell of the head that has one, and why each other cell has none.
 pub struct Scaling {
     ratios: Vec<Ratio>,
     without: Vec<(String, String)>,
@@ -358,7 +342,6 @@ impl Scaling {
             .max_by(|one, other| one.value.total_cmp(&other.value))
     }
 
-    /// `scaling.md`: a row a cell, the largest ratio first.
     pub fn page(&self) -> String {
         let [small, large] = SIZES;
         let mut lines = vec![
@@ -411,7 +394,6 @@ impl Scaling {
         lines.join("\n") + "\n"
     }
 
-    /// The result lines: a cell's ratio each, then the largest, which names its cell.
     pub fn lines(&self) -> Vec<String> {
         let line = |name: String, ratio: &Ratio| {
             let mut line = format!(
@@ -480,8 +462,6 @@ impl Scaling {
     }
 }
 
-/// Each repeat's two figures of `metric`, where the repeat has both and both are counts
-/// above zero: a failed count, of zero or less, would make the ratio infinite or zero.
 fn pairs(side: &SideResults, cell: &str, metric: &str) -> Vec<[f64; 2]> {
     let figure = |run: &BTreeMap<String, f64>, size: u32| {
         run.get(&format!("{cell}/{size}/{metric}")).copied()
@@ -524,8 +504,6 @@ fn ratio(results: &Results, cell: &str, both_sides: bool) -> Option<Ratio> {
     })
 }
 
-/// Why a cell has no ratio: the first size the head did not run it at, else the first
-/// it counted no instructions at.
 fn why_none(head: &SideResults, cell: &str) -> String {
     let ran = |size: u32| {
         let prefix = format!("{cell}/{size}/");

@@ -11,17 +11,14 @@ use crate::{
     test_support::RefusedAddress,
 };
 
-/// A listener that completes the TCP handshake and never answers: the
-/// store that accepts bytes and says nothing.
 fn black_hole() -> (TcpListener, u16) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind a local port");
     let port = listener.local_addr().expect("local address").port();
     (listener, port)
 }
 
-/// The store-call bound of the test configurations, the start-up
-/// contact's bound: short, so the black-hole tests are quick, and under
-/// the client's and pool's backstops (twice it) by construction.
+/// Short so the black-hole tests are quick, and under the client's and pool's backstops, which are
+/// twice it.
 const BOUND_SECS: u64 = 2;
 const BOUND: Duration = Duration::from_secs(BOUND_SECS);
 
@@ -65,8 +62,6 @@ fn redis_config(port: u16) -> RedisConfig {
     }
 }
 
-/// An Oracle configuration with the given call bound; nothing answers at
-/// its address, and no test below reaches the driver.
 fn oracle_config(op_timeout_secs: u64) -> OracleConfig {
     OracleConfig {
         wallet_path: None,
@@ -82,14 +77,8 @@ fn oracle_config(op_timeout_secs: u64) -> OracleConfig {
     }
 }
 
-/// The tests' hang guard: a start-up verdict, the contact's own at
-/// `BOUND` or a backstop's at twice it, must come within it; the guard
-/// only turns a start-up that never answers into a failure. A loaded
-/// runner changes the tests' duration, never their verdict.
 const HANG_GUARD: Duration = Duration::from_secs(30);
 
-/// `create_storage` for one remote backend, given up on at the hang
-/// guard: `None` is a start-up that never gave a verdict.
 async fn start_up(
     postgres: Option<&PostgresConfig>,
     redis: Option<&RedisConfig>,
@@ -146,11 +135,8 @@ async fn a_redis_store_that_accepts_and_never_answers_is_refused_within_the_star
     let err = verdict
         .err()
         .expect("a store that never answers is refused at start-up");
-    // The client's connect and the pool's create are bounded at twice the
-    // store-call bound: the start-up contact's own verdict comes first,
-    // the same as for Postgres. Only that verdict names the bound (a
-    // backstop's reads "is unreachable at start-up: ..."), so the text
-    // tells which came first; no clock on the test's side judges it.
+    // Only the contact's own verdict names the bound; a backstop's reads "is unreachable at
+    // start-up", so the text tells which came first.
     assert!(
         err.contains("Redis history backend")
             && err.contains("did not answer within the start-up bound of 2 s"),
@@ -163,10 +149,6 @@ async fn a_redis_store_that_accepts_and_never_answers_is_refused_within_the_star
     );
 }
 
-/// The Oracle start-up against a store that accepts and never answers
-/// gives a verdict within the pool wait: the bound's own where the driver
-/// connects, a refusal at once where it cannot (its client library absent
-/// on the test host); never a start that does not end.
 #[tokio::test]
 async fn an_oracle_store_that_accepts_and_never_answers_is_refused_within_the_start_up_bound() {
     let (_hole, port) = black_hole();
@@ -244,7 +226,6 @@ async fn an_unreachable_postgres_store_is_refused_at_start_up() {
     assert!(!err.contains("s3cr3t"), "the password is masked: {err}");
 }
 
-/// The three stores of `bundle` take a write each and read it back.
 async fn stores_and_reads_back(bundle: StorageBundle) {
     let (resp, conv, items) = (
         bundle.response_storage,
@@ -311,7 +292,6 @@ async fn test_create_storage_none() {
     let bundle = create_storage(config).await.unwrap();
     let (resp, conv) = (bundle.response_storage, bundle.conversation_storage);
 
-    // NoOp storage should accept writes but return nothing on reads
     let mut response = StoredResponse::new(None);
     response.input = json!("hello");
     let id = resp.store_response(response).await.unwrap();
@@ -339,10 +319,6 @@ async fn test_create_storage_oracle_missing_config() {
     assert!(err.contains("oracle configuration is required"));
 }
 
-/// A store config reaches the factory from every entry path (the CLI, the
-/// Python bindings, a config built by hand); a bound of 0 s is refused by
-/// name here, before any connection, instead of failing every store call
-/// once the gateway is up.
 #[tokio::test]
 async fn a_zero_call_bound_is_refused_by_the_factory_before_any_connection() {
     let postgres_cfg = PostgresConfig {
@@ -384,8 +360,6 @@ async fn a_zero_call_bound_is_refused_by_the_factory_before_any_connection() {
     .expect("a zero bound is refused");
     assert!(err.contains("op_timeout_secs"), "{err}");
 
-    // The Oracle arm checks the bounds before the driver is loaded or a
-    // connection is attempted: the refusal names the key.
     let oracle_cfg = oracle_config(0);
     let err = create_storage(StorageFactoryConfig {
         backend: &HistoryBackend::Oracle,
@@ -401,12 +375,6 @@ async fn a_zero_call_bound_is_refused_by_the_factory_before_any_connection() {
     assert!(err.contains("op_timeout_secs"), "{err}");
 }
 
-/// The wrapper under the bound an Oracle configuration carries, with the
-/// store's label: a call the store never answers fails at the configured
-/// second as a timeout (which the API answers as `503 storage_unavailable`)
-/// with the backend named. Building the Oracle bundle takes a live store,
-/// so the factory's own wrapping of it is read, not run, here; the opt-in
-/// live conformance suite goes through `create_storage`.
 #[tokio::test]
 async fn an_oracle_store_call_that_is_never_answered_ends_at_the_configured_bound() {
     use async_trait::async_trait;

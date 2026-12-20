@@ -1,5 +1,3 @@
-//! Shared mock engine and stream fixtures for end-to-end wire tests.
-
 use std::{path::Path, time::Duration};
 
 use engine_zmq_client::{
@@ -25,21 +23,18 @@ use crate::{
 /// Unsorted keys expose wires that sort schema properties.
 pub(crate) const ANSWER_SCHEMA: &str = r#"{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"integer"}},"required":["zeta","alpha"]}"#;
 
-/// The gateway's tag for [`ANSWER_SCHEMA`] alone with a whitespace bound.
 pub(crate) fn answer_tag() -> String {
     format!(
         r#"{{"format":{{"type":"json_schema","json_schema":{ANSWER_SCHEMA},"max_whitespace_cnt":32}}}}"#
     )
 }
 
-/// A forced call to one tool with parameters between the template tags.
 pub(crate) fn call_tag() -> String {
     format!(
         r#"{{"format":{{"type":"triggered_tags","triggers":["<tool_call>"],"tags":[{{"begin":"<tool_call>","content":{{"type":"json_schema","json_schema":{ANSWER_SCHEMA}}},"end":"</tool_call>"}}],"at_least_one":true}}}}"#
     )
 }
 
-/// Guidance spells a forced call with `structures` and `triggers`, here accepting any JSON object.
 pub(crate) fn structures_call_tag() -> String {
     serde_json::json!({"type": "structural_tag",
         "structures": [{"begin": "<tool_call>", "schema": {"type": "object"},
@@ -48,7 +43,6 @@ pub(crate) fn structures_call_tag() -> String {
     .to_string()
 }
 
-/// Guidance supports all kinds in this fixture but expects a different tag format.
 pub(crate) fn pinned_other_backend() -> StructuredOutputsSupport {
     StructuredOutputsSupport::new(
         StructuredOutputsBackendConfig::Pinned(StructuredOutputBackend::Guidance),
@@ -56,7 +50,6 @@ pub(crate) fn pinned_other_backend() -> StructuredOutputsSupport {
     )
 }
 
-/// [`connected_pair_declaring_in`] with the default mock handshake and no EOS IDs.
 pub(crate) async fn connected_pair_in(
     dir: &Path,
     runtime: RuntimeType,
@@ -70,9 +63,8 @@ pub(crate) async fn connected_pair_in(
     .await
 }
 
-/// One rank for model `m` over three IPC sockets under `dir`, with a ten-second connect timeout.
-/// The client starts with `eos`. For SGLang, if `ready` lacks the `sglang-` version prefix,
-/// supply the plugin version and missing layouts that the default mock omits.
+/// For SGLang, if `ready` lacks the `sglang-` version prefix, the plugin's version and any of its
+/// layouts that `ready` lacks are supplied.
 pub(crate) async fn connected_pair_declaring_in(
     dir: &Path,
     runtime: RuntimeType,
@@ -112,7 +104,6 @@ pub(crate) async fn connected_pair(runtime: RuntimeType) -> (ZmqEngineClient, Mo
     connected_pair_declaring(runtime, default_ready_response()).await
 }
 
-/// Like [`connected_pair`], with the handshake rules of [`connected_pair_declaring_in`].
 pub(crate) async fn connected_pair_declaring(
     runtime: RuntimeType,
     ready: EngineCoreReadyResponse,
@@ -123,9 +114,6 @@ pub(crate) async fn connected_pair_declaring(
     (client, engine, dir)
 }
 
-/// The finish tick adds a token, so its chunk precedes `Complete`. The non-streaming renderer
-/// reads only `Complete` and needs cumulative logprobs aligned with `output_ids`.
-/// Return the first chunk for wire-specific assertions.
 pub(crate) async fn two_logprob_chunks_then_the_complete(
     stream: &mut ZmqGenerateStream,
 ) -> vllm::GenerateStreamChunk {

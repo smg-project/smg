@@ -11,10 +11,7 @@ plugins
 plugins.{}.failure
 plugins.{}.failure = closed
 plugins.{}.failure = open
-profiles.{}.score[] = session-affinity
 profiles.{}.score[].bucket.weight
-profiles.{}.score[].session-affinity
-profiles.{}.score[].session-affinity.weight
 sessions.{}.sides
 sessions.{}.sides[] = decode
 sessions.{}.sides[] = prefill

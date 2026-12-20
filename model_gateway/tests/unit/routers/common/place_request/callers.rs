@@ -1,8 +1,3 @@
-//! The cases of what this gateway states of a request's caller where Grand
-//! Central decides ([`Callers`]), and the engine the routes' cases of a
-//! caller share ([`callers_engine_on`]): its spec gives one tenant a
-//! profile of its own, and the bands over `default` another.
-
 use std::sync::{Mutex, OnceLock};
 
 use axum::http::HeaderValue;
@@ -23,6 +18,7 @@ use crate::{
     app_context::AppContext,
     config::types::{PolicyConfig, RouterConfig, TenantApiKeyEntry},
     middleware::AuthConfig,
+    observability::logging::test_support::traced_lines_assert,
     routers::{
         common::{placement::tests::engine_on, snapshot::WorkerRegistry},
         gateway::Gateway,
@@ -31,14 +27,8 @@ use crate::{
     tenant::{TenantKey, MAX_TENANT_ID_LEN},
 };
 
-/// The profiles that decided a case's requests, by name and in order.
 pub(crate) type Said = Arc<Mutex<Vec<&'static str>>>;
 
-/// A scorer that ranks every worker alike and says its own name for each
-/// request it ranks: the word of the profile whose binding took the
-/// request. Where `leased`, it takes every word of a lease. A spec with
-/// such a stage leases every request, whichever profile decides it: the
-/// engine is then owed each request's events.
 #[derive(Debug)]
 struct Says {
     said: Said,
@@ -68,27 +58,18 @@ impl Scorer for Says {
     }
 }
 
-/// The tenant whose requests [`callers_engine_on`]'s spec binds to the
-/// profile `own`.
 pub(crate) const OWN_TENANT: &str = "auth:acme";
 
-/// A request's headers with `class` as its priority header.
 pub(crate) fn asking(class: &'static str) -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert("x-smg-priority", HeaderValue::from_static(class));
     headers
 }
 
-/// The gateway states a request's tenant to the engine.
 fn catalog() -> StageRegistry {
     StageRegistry::builtin().stating_tenants()
 }
 
-/// The document of `generation` and its checked form. It gives [`OWN_TENANT`]
-/// the profile `own`, any other request above zero `high`, and the rest
-/// `rest`. Each profile says its name into `said` and hears a lease's
-/// words where `leased` ([`Says`]). Where `by_callers` is false the
-/// document keeps only the last binding and reads no caller.
 fn numbered(
     said: &Said,
     leased: bool,
@@ -130,30 +111,18 @@ fn numbered(
     (document, spec.expect("the catalog states a tenant"))
 }
 
-/// Hands `policies` an engine over a spec that gives [`OWN_TENANT`] the
-/// profile `own` and the bands over `default` the profile `high`
-/// ([`numbered`]). The spec caps every tenant at 200.
-/// Its stages hear nothing: the engine is owed no request's events.
-/// Answers what its profiles said.
 pub(crate) fn callers_engine_on(policies: &PolicyRegistry) -> Said {
     callers_engine(policies, false, true)
 }
 
-/// [`callers_engine_on`] over the spec whose stages take a lease's words:
-/// the engine is owed the events of every request it decides.
 pub(crate) fn leasing_callers_engine_on(policies: &PolicyRegistry) -> Said {
     callers_engine(policies, true, true)
 }
 
-/// [`callers_engine_on`] over the spec's last binding alone: a spec that
-/// matches by no caller.
 pub(crate) fn unmatched_engine_on(policies: &PolicyRegistry) -> Said {
     callers_engine(policies, false, false)
 }
 
-/// The whole spec of [`callers_engine_on`] under the next number, with its
-/// document: what a controller pushes behind [`unmatched_engine_on`]'s
-/// spec. Its profiles say into `said`.
 pub(crate) fn callers_spec_behind(said: &Said) -> (PolicySpec, AppliedSpec) {
     numbered(said, false, 2, true)
 }
@@ -164,9 +133,6 @@ fn callers_engine(policies: &PolicyRegistry, leased: bool, by_callers: bool) -> 
     said
 }
 
-/// What [`Callers`] reads off a spec whose first binding matches by
-/// `matcher` beside its model: the fields of a JSON object, each behind a
-/// comma.
 fn reading(matcher: &str) -> Callers {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
@@ -177,16 +143,12 @@ fn reading(matcher: &str) -> Callers {
     read_off(&text)
 }
 
-/// What [`Callers`] reads off the spec that `text` writes, with each
-/// tenant that a binding names listed under `tenants`.
 fn read_off(text: &str) -> Callers {
     let callers = Callers::default();
     callers.read_spec(&applied(text));
     callers
 }
 
-/// The spec that `text` writes, checked over the gateway's catalog, with
-/// each tenant that a binding names listed under `tenants`.
 fn applied(text: &str) -> AppliedSpec {
     let mut document: PolicySpec = serde_json::from_str(text).expect("a policy spec");
     for binding in &document.bindings {
@@ -197,12 +159,9 @@ fn applied(text: &str) -> AppliedSpec {
     AppliedSpec::validate_in(&document, &catalog(), &[]).expect("a valid spec")
 }
 
-/// A pushed spec that caps a named tenant comes in force behind one that
-/// reads no tenant. Its word joins the callers' ahead of the put, so a
-/// request decided between the put and the word's refresh states its
-/// tenant: it never meets the new spec as a request of no tenant, which
-/// would take the cap of `"*"`. Behind the refresh the word is the new
-/// spec's alone, so the old spec's word stands until then the other way.
+/// A pushed spec that caps a named tenant comes in force behind one that reads no tenant. Its word
+/// joins the callers' ahead of the put, so a request decided between the put and the word's refresh
+/// still states its tenant.
 #[test]
 fn a_spec_to_come_joins_the_word_ahead_of_its_put() {
     let spec = |tenants: &str| {
@@ -231,18 +190,13 @@ fn a_spec_to_come_joins_the_word_ahead_of_its_put() {
     assert_eq!(callers.states(stated, Some(&meta)), stated, "the new one");
 }
 
-/// Sets by hand the word [`Callers::read_spec`] stores under a spec whose
-/// admission states a limit of tokens, beside what `callers` read already.
-/// A spec sets it by an admission that is on and states such a limit
-/// ([`AppliedSpec::limits_tokens`]); the cases of what a route states
-/// under one set it here.
+/// Sets by hand the word [`Callers::read_spec`] stores under a spec whose admission states a limit
+/// of tokens.
 fn limiting(callers: &Callers) {
     callers.asked.fetch_or(Callers::SIZES, Ordering::Release);
 }
 
-/// [`limiting`] on the registry's own callers, for a route's case: every
-/// later request of `policies` is decided as under a limit of tokens,
-/// until its spec is read again.
+/// Call after the case's engine is in place: setting an engine or a spec resets the flags.
 pub(crate) fn limiting_tokens_on(policies: &PolicyRegistry) {
     limiting(policies.callers());
 }
@@ -250,9 +204,6 @@ pub(crate) fn limiting_tokens_on(policies: &PolicyRegistry) {
 const BY_TENANT: &str = r#","tenant":"auth:acme""#;
 const BY_BAND: &str = r#","priority":{"min":1}"#;
 
-/// A match by model, prompt size or priority alone leaves the caller's
-/// meta unread. The route keeps its output limit and can send the body
-/// on unread under each of these specs.
 #[test]
 fn a_match_that_needs_no_tenant_leaves_the_callers_meta_unread() {
     let meta = RouteRequestMeta::new(TenantKey::new(OWN_TENANT));
@@ -273,12 +224,6 @@ fn a_match_that_needs_no_tenant_leaves_the_callers_meta_unread() {
     }
 }
 
-/// Under a limit of tokens a route that holds its request's body states
-/// the body's own size, beside the caller's facts the spec matches by, and
-/// a route that would send the body on unread states nothing: its request
-/// is handed back. A route that holds no body states its caller as
-/// before. Under a spec that matches by a caller and limits no tokens, no
-/// body is walked.
 #[test]
 fn under_a_limit_of_tokens_a_route_states_its_bodys_size() {
     let meta = RouteRequestMeta::new(TenantKey::new(OWN_TENANT));
@@ -308,8 +253,6 @@ fn under_a_limit_of_tokens_a_route_states_its_bodys_size() {
     assert_eq!(by_tenant.states_unread(stated, unasked), None);
 }
 
-/// Reading the next spec replaces the tenant and size bits together. A
-/// spec that reads a tenant and limits no tokens clears the size bit.
 #[test]
 fn a_spec_read_again_stores_its_limits_word_with_its_callers() {
     let callers = reading(BY_TENANT);
@@ -325,9 +268,6 @@ fn a_spec_read_again_stores_its_limits_word_with_its_callers() {
     assert_eq!(answer.tenant, fingerprint(OWN_TENANT.as_bytes()));
 }
 
-/// A binding that matches by a tenant gets its key's fingerprint. The
-/// route keeps its output limit and states priority zero. A route with
-/// no meta states no tenant.
 #[test]
 fn a_request_states_its_tenant_to_a_binding_that_reads_it() {
     let meta = RouteRequestMeta::new(TenantKey::new(OWN_TENANT));
@@ -341,8 +281,6 @@ fn a_request_states_its_tenant_to_a_binding_that_reads_it() {
     assert_eq!(callers.states(stated, None), stated);
 }
 
-/// An admission that holds by priority alone leaves the tenant unread.
-/// The engine reads the priority header when it decides the request.
 #[test]
 fn an_admission_that_holds_by_priority_alone_needs_no_caller_meta() {
     let callers = read_off(
@@ -359,10 +297,6 @@ fn an_admission_that_holds_by_priority_alone_needs_no_caller_meta() {
     assert_eq!(answer, stated);
 }
 
-/// A spec that writes a cap under a tenant's id reads its fingerprint
-/// even when the binding matches by model alone. A wildcard cap applies
-/// to every request and needs no tenant lookup, and neither does an
-/// entry that only lists its tenant.
 #[test]
 fn a_request_states_its_tenant_to_a_spec_that_caps_a_named_tenant() {
     let reading = |tenants: &str| {
@@ -385,9 +319,6 @@ fn a_request_states_its_tenant_to_a_spec_that_caps_a_named_tenant() {
     }
 }
 
-/// The call a route hands its placement states the output limit with the
-/// tenant its spec reads. Under a registry whose engine was never set,
-/// as a classic gateway's, the call states the route's limit alone.
 #[test]
 fn a_routes_call_states_its_own_words_with_its_callers() {
     let meta = RouteRequestMeta::new(TenantKey::new(OWN_TENANT));
@@ -433,13 +364,10 @@ fn the_registry_leaves_a_supplied_specs_caps_to_the_engine() {
     assert!(!logs_contain("priority scheduler's settings"));
 }
 
-/// A spec with one admission and binding per name, the last for every model;
-/// each of `queues` is a queue's field prefix, `""` for the top queue.
 fn queued(admissions: &[&str], queues: &[&str], generation: u64) -> (PolicySpec, AppliedSpec) {
     queued_under("", admissions, queues, generation)
 }
 
-/// [`queued`] with `tenants` as the spec's `tenants` section.
 fn queued_under(
     tenants: &str,
     admissions: &[&str],
@@ -484,10 +412,8 @@ fn queued_under(
     (document, spec)
 }
 
-/// Queues of band 0 and over it: the upper one is out of reach under `default`.
 const CUT: [&str; 2] = [r#""priority":0,"#, ""];
 
-/// The lines of `lines` that warn that a queue is out of reach.
 fn out_of_reach<'a>(lines: &'a [&'a str]) -> impl Iterator<Item = &'a &'a str> {
     let said = "each have a priority queue";
     lines.iter().filter(move |line| line.contains(said))
@@ -516,7 +442,6 @@ fn check_warnings<'a>(
     }
 }
 
-/// At the start and behind each push; a spec of one queue is not warned.
 #[test]
 #[traced_test]
 fn a_queue_over_the_default_cap_is_warned_once_for_each_spec_that_has_one() {
@@ -547,7 +472,7 @@ fn a_queue_over_the_default_cap_is_warned_once_for_each_spec_that_has_one() {
         let put = policies.put_pushed(engine, &workers, document, spec);
         assert!(put.is_ok(), "the engine's next number");
     }
-    logs_assert(|lines: &[&str]| match out_of_reach(lines).count() {
+    traced_lines_assert(|lines: &[&str]| match out_of_reach(lines).count() {
         2 => Ok(()),
         said => Err(format!(
             "{said} warnings of three specs, two of them cut off"
@@ -555,7 +480,6 @@ fn a_queue_over_the_default_cap_is_warned_once_for_each_spec_that_has_one() {
     });
 }
 
-/// One warning names every admission with a queue out of reach.
 #[test]
 #[traced_test]
 fn one_warning_names_every_admission_cut_off() {
@@ -564,7 +488,7 @@ fn one_warning_names_every_admission_cut_off() {
         ..RouterConfig::default()
     });
     engine_on(&policies, queued(&["first", "second"], &CUT, 1).1);
-    logs_assert(|lines: &[&str]| {
+    traced_lines_assert(|lines: &[&str]| {
         let said: Vec<_> = out_of_reach(lines).collect();
         match said[..] {
             [line] if line.contains("`first`") && line.contains("`second`") => Ok(()),
@@ -648,7 +572,7 @@ fn only_a_tenant_the_gateway_can_resolve_can_raise_the_band() {
         engine_on(&policies, queued_under(&tenants, &[name], &CUT, 1).1);
         expected.push((name, (!reachable).then_some("above 0")));
     }
-    logs_assert(|lines| check_warnings(lines, expected.iter().copied()));
+    traced_lines_assert(|lines| check_warnings(lines, expected.iter().copied()));
 }
 
 #[test]
@@ -687,7 +611,7 @@ fn a_tenant_added_by_a_key_reload_keeps_its_priority_override() {
     let put = policies.put_pushed(engine, &WorkerRegistry::new(), document, spec);
     assert!(put.is_ok(), "the engine's next number");
     let expected = [("before_reload", Some("above 0")), ("after_reload", None)];
-    logs_assert(|lines| check_warnings(lines, expected));
+    traced_lines_assert(|lines| check_warnings(lines, expected));
 }
 
 #[tokio::test]
@@ -739,10 +663,9 @@ async fn a_pushed_spec_is_checked_against_the_keys_the_routes_serve_with() {
     let put = policies.put_pushed(engine, &WorkerRegistry::new(), document, spec);
     assert!(put.is_ok(), "the engine's next number");
     let expected = [("before", Some("above 0")), ("pushed", None)];
-    logs_assert(|lines| check_warnings(lines, expected));
+    traced_lines_assert(|lines| check_warnings(lines, expected));
 }
 
-/// A push can lower the wildcard cap while both queues keep their priorities.
 #[test]
 #[traced_test]
 fn every_spec_with_a_queue_out_of_reach_is_warned_with_its_reason() {
@@ -771,7 +694,7 @@ fn every_spec_with_a_queue_out_of_reach_is_warned_with_its_reason() {
             rows.push((name, cut, band));
         }
     }
-    logs_assert(|lines: &[&str]| {
+    traced_lines_assert(|lines: &[&str]| {
         for (name, cut, band) in &rows {
             let named = format!("`{name}`");
             let said: Vec<_> = out_of_reach(lines)
@@ -838,5 +761,7 @@ fn a_queue_is_warned_of_only_over_the_highest_band_a_request_reaches() {
         let spec = AppliedSpec::validate_in(&document, &catalog(), &[]).expect("a valid spec");
         policies.callers().read_spec(&spec);
     }
-    logs_assert(|lines| check_warnings(lines, rows.map(|(name, .., reason)| (name, reason))));
+    traced_lines_assert(|lines| {
+        check_warnings(lines, rows.map(|(name, .., reason)| (name, reason)))
+    });
 }

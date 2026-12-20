@@ -1,14 +1,8 @@
-//! The cases of a row's maker: the maker a registration gives its row, what
-//! a caller that did not make a row changes of it, the room a maker takes
-//! in a row, the guarded row a provider takes as its maker, and an add of
-//! one row over a row that stands, refused whoever made it.
-
 use super::*;
 
 #[test]
 fn a_row_keeps_the_maker_its_registration_gave_it() {
     let (_, door) = door();
-    // A control call's row says no maker on the wire.
     let by_hand = row_of(
         &door
             .register(&operator(), under(TERM), &ask(spec(URL), Mode::Add))
@@ -20,8 +14,6 @@ fn a_row_keeps_the_maker_its_registration_gave_it() {
         .read_row(WorkerId(by_hand.id))
         .expect("the row");
     assert_eq!(held.maker, Registrant::Control);
-    // A provider's registration makes the row its own, and the answer
-    // shows whose it is.
     let maker = found("pods/a");
     let other = "grpc://10.0.0.6:8000";
     let made = row_of(
@@ -34,9 +26,6 @@ fn a_row_keeps_the_maker_its_registration_gave_it() {
         key: "pods/a".to_owned(),
     });
     assert_eq!(made.maker, shown);
-    // Its refresh in place and its new incarnation keep the maker. The
-    // refresh comes from a maker made anew: two makers are one where
-    // they agree whole, whichever copy a caller holds.
     let relabelled = proto::WorkerSpec {
         labels: [("tier".to_owned(), "gold".to_owned())].into(),
         ..spec(other)
@@ -75,8 +64,6 @@ fn a_caller_that_did_not_make_a_row_changes_nothing_of_it() {
         assert!(status.message().contains(whose), "{status:?}");
         assert!(!status.message().contains("10.0.0"), "no URL: {status:?}");
     };
-    // A control call on the provider's row: a registration over it, with
-    // other facts and with equal ones, a patch, a drain and a removal.
     let relabelled = proto::WorkerSpec {
         labels: [("tier".to_owned(), "gold".to_owned())].into(),
         ..spec(URL)
@@ -121,21 +108,17 @@ fn a_caller_that_did_not_make_a_row_changes_nothing_of_it() {
         door.patch(&operator(), under(TERM), &stale),
         "provider cluster",
     );
-    // The same provider under another key is another worker's maker.
     let another = found("pods/b");
     refused(
         door.upsert(&operator(), &another, TERM, &ask(spec(URL), Mode::Upsert)),
         "provider cluster",
     );
-    // Nothing was written, and the maker's own call goes through.
     assert_eq!(store.epoch(), epoch);
     let held = door.objects.read_row(WorkerId(made.id)).expect("the row");
     assert_eq!(held.revision, made.revision);
     door.relabel(&operator(), &maker, TERM, &patch)
         .expect("the maker patches its row");
 
-    // The other way round: a provider changes nothing of a control
-    // call's row.
     let other = "grpc://10.0.0.6:8000";
     let by_hand = row_of(
         &door
@@ -165,10 +148,6 @@ fn a_row_holds_its_maker_inside_the_wires_bound() {
 
     let (store, door) = door();
     let maker = found("pods/a");
-    // Three labels at a value's bound and one that fills. The widest
-    // fill a row of this maker has room for is registered; one byte more
-    // is refused by the row's name, and so is a patch of the row at its
-    // brim.
     let stated = |fill: usize| proto::WorkerSpec {
         labels: ["a", "b", "c"]
             .map(|key| (key.to_owned(), "v".repeat(4_096)))
@@ -243,8 +222,6 @@ fn a_provider_acting_as_maker_takes_only_its_own_guarded_row() {
         assert!(!why.contains("10.0.0"), "{why}");
         assert!(!why.contains("pods/"), "{why}");
     };
-    // Another maker's row stays: a control call's, and this provider's
-    // own under another key, which is told so.
     let by = Remover::Registrant(&maker);
     let seen = standing(&made);
     let control = door.objects.read_row_under(other).expect("the control row");
@@ -253,15 +230,11 @@ fn a_provider_acting_as_maker_takes_only_its_own_guarded_row() {
         hosted.gone(Remover::Registrant(&found("pods/b")), URL, seen),
         "provider cluster's under another key",
     );
-    // A caller of another provider is told whose the row is, and
-    // nothing of a key.
     let stranger = Registrant::provider("nodes", "pods/a").expect("a whole maker");
     denied(
         hosted.gone(Remover::Registrant(&stranger), URL, seen),
         "provider cluster's: its worker",
     );
-    // No row under the URL is not found, and a replica that does not
-    // lead refuses by name. None of the five wrote.
     assert_eq!(
         hosted.gone(by, "grpc://10.0.0.9:8000", seen),
         Err(MembershipWriteRefused::Absent)
@@ -277,14 +250,12 @@ fn a_provider_acting_as_maker_takes_only_its_own_guarded_row() {
         ))
     );
     assert_eq!(store.epoch(), epoch);
-    // The maker's own call takes the row away and answers it removed.
     assert_eq!(
         hosted.gone(by, URL, seen),
         Ok(MembershipWriteOutcome::Removed(made.id))
     );
     assert!(door.objects.read_row(made.id).is_none());
     assert_eq!(store.epoch(), epoch + 1);
-    // The old guard still names the previous row at this URL.
     hosted
         .found_one(&found("pods/c"), URL, &|_| found_facts())
         .expect("found again");
@@ -311,8 +282,6 @@ fn an_add_over_a_standing_row_is_already_there_whoever_made_it() {
         let status = answer.expect_err("refused");
         assert_eq!(status.code(), Code::AlreadyExists, "{status:?}");
     };
-    // An add asks no maker: a control call's and a provider's read the
-    // same over a provider's row and over a control call's.
     for url in [URL, other] {
         there(door.register(&operator(), under(TERM), &ask(spec(url), Mode::Add)));
         there(door.upsert(&operator(), &maker, TERM, &ask(spec(url), Mode::Add)));

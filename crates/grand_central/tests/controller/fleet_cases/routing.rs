@@ -1,5 +1,3 @@
-//! Fleet routing through the controller, from registration to engine failures.
-
 use std::{
     collections::{HashMap, HashSet},
     io::Write,
@@ -36,31 +34,21 @@ use crate::{
     SIZED,
 };
 
-/// The controller omits the load snapshot if any stage keeps reports. The resident scorer
-/// gets it here, so the gate on the spare engine check is stale.
 const READS_KEPT_LOADS: bool = false;
 
-/// Reapplying `manual` preserves pins, so this gate is stale. Reusing a seed can repeat
-/// a row without a pin. An independent draw would match one time in six.
 const KEEPS_PINS_ACROSS_AN_APPLY: bool = false;
 
 /// Maximum encoded `DecideRequest` size in bytes.
 const FRAME: usize = 64 * 1024;
 
-/// With six equal ring shares, 256 keys miss a given row less than once in 10^20 runs.
 const KEYS: usize = 256;
 
-/// Default tokens per block when the spec omits the block size.
 const BLOCK: u32 = 16;
 
-/// A routing key wins. Otherwise hash through the last whole block within 256 tokens.
 const HEAD: u32 = 256 / BLOCK;
 
-/// The custom view's 64-token boundary, in blocks.
 const STEM: u32 = 64 / BLOCK;
 
-/// With no other bookings on six rows, the next request brings the mean to 14/6.
-/// The head's 13 leases exceed that mean by more than the absolute margin of ten.
 const LOADED: u64 = 13;
 
 /// Pool rows omit the overload verdict. Infer a veto if the engine misses `rows`
@@ -89,7 +77,6 @@ async fn left_out(
     ))
 }
 
-/// Without a per-request override, a round-robin pick shows the veto has lifted.
 async fn named_again(harness: &mut Harness, run: &str, engine: usize) -> Result<(), String> {
     let bound = POLL_INTERVAL + ROOM;
     let asked = Instant::now();
@@ -106,7 +93,6 @@ async fn named_again(harness: &mut Harness, run: &str, engine: usize) -> Result<
     ))
 }
 
-/// For a keyed request, return the first target's ID and the released lease's session key.
 async fn sessioned(harness: &mut Harness, ask: DecideRequest) -> Result<(u64, u64), String> {
     let before = harness.leases(GATEWAY);
     let answer = harness.client().decide(ask).await;
@@ -131,8 +117,6 @@ async fn sessioned(harness: &mut Harness, ask: DecideRequest) -> Result<(u64, u6
     Ok(read)
 }
 
-/// Each run is (block count, text). Hash through each block so these prompts share
-/// hashes only along their common prefix.
 fn prompted(mut ask: DecideRequest, runs: &[(u32, u64)]) -> DecideRequest {
     if let Some(facts) = &mut ask.facts {
         let mut through = 0u64;
@@ -158,7 +142,6 @@ fn sized(mut ask: DecideRequest, tokens: u32) -> DecideRequest {
     ask
 }
 
-/// Only size decides here. The window outlasts the case and bookings stay below the threshold.
 fn by_size() -> Result<PolicySpec, SpecError> {
     let mut document = PolicySpec::preset("bucket")?;
     for profile in document.profiles.values_mut() {
@@ -170,9 +153,6 @@ fn by_size() -> Result<PolicySpec, SpecError> {
     Ok(document)
 }
 
-/// `preset` with each profile's count of sends holding a send one millisecond. The case gives up
-/// each pick unsent, and a controller counts a single from its issue to its worker's next report,
-/// a second away: under the limit a pick reads fewer such sends than the busy engine holds.
 fn forgetting(preset: &str) -> Result<PolicySpec, SpecError> {
     let mut document = PolicySpec::preset(preset)?;
     for profile in document.profiles.values_mut() {
@@ -181,7 +161,6 @@ fn forgetting(preset: &str) -> Result<PolicySpec, SpecError> {
     Ok(document)
 }
 
-/// Price each request for COUNTED at the held prompt's length in tokens.
 fn by_model() -> Result<PolicySpec, SpecError> {
     let mut document = PolicySpec::preset("round_robin")?;
     let metric = PowerOfTwoMetric::ResidentTokens { request_tokens: 64 };
@@ -197,7 +176,6 @@ fn by_model() -> Result<PolicySpec, SpecError> {
     Ok(document)
 }
 
-/// Supply token boundaries in ascending order.
 fn bounded_at(tokens: &[u32]) -> Result<PolicySpec, SpecError> {
     let mut document = PolicySpec::preset("prefix_hash")?;
     document.view.boundaries = tokens.to_vec();
@@ -235,7 +213,6 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
         let cpu = cpu_seconds();
         let mut harness = Harness::start().await.expect("the harness starts");
 
-        // The client identifies itself on each call by the name it gave at hello.
         let welcome = harness.welcome();
         assert_eq!(welcome.protocol, PROTOCOL_VERSION, "{welcome:?}");
         assert_eq!(welcome.controller_id, "fleet-controller");
@@ -274,7 +251,6 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             "the client's floor is the leader's term"
         );
 
-        // A probe must mark a rank ready before the monitor samples its load here.
         let engines = harness.register(&FLEET).await.expect("the fleet registers");
         let (busy, dead) = (engines[1], engines[4]);
         let (laden, spare) = (engines[5], engines[6]);
@@ -320,7 +296,6 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
         two.sort_unstable();
         assert_eq!(two, [0, 1], "each rank of one engine is a row of its own");
 
-        // The harness applies the spec in process. Decisions go over the gateway's stream.
         harness
             .apply("random")
             .expect("a preset of this build applies");
@@ -331,11 +306,9 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             harness.term_floor() >= leader.term,
             "an answer's term never lowers the floor"
         );
-        // The client enforces the same 256-byte request ID limit as the controller.
         picked(&mut harness, ask(&[7; 256]))
             .await
             .expect("a pick answers an ask over a ready fleet");
-        // For oversized frames the client cuts whole hashes from the tail, eight bytes each.
         let mut long = ask(b"long");
         let facts = long.facts.as_mut().expect("the ask states facts");
         facts.block_hashes = (0u64..).take(8_300).collect();
@@ -348,7 +321,6 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             over.div_ceil(8),
             "{over} bytes over"
         );
-        // An invalid phase ends the decision stream. The next request opens a new one.
         let mut wrong = ask(b"wrong");
         wrong.facts.as_mut().expect("the ask states facts").phase = 99;
         let refused = harness.client().decide(wrong).await;
@@ -392,8 +364,6 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             );
         }
 
-        // Both rows must count resident tokens, even at zero. If only one does, the scorer
-        // uses it to price the other row.
         within(
             "the counted pool's rows read their engines' resident tokens",
             POLL_INTERVAL + POLL_INTERVAL + ROOM,
@@ -413,7 +383,6 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
         .await
         .expect("the resident tokens follow");
 
-        // Pools and decisions read the monitor's snapshots. Engines can report at different times.
         let told = Instant::now();
         monitored(&harness, &engines, told)
             .await
@@ -432,8 +401,6 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             );
         }
 
-        // The picker draws two of five engines. With load ignored, 64 independent uniform
-        // picks would all miss the busy engine with probability (4/5)^64, under one in a million.
         harness
             .apply_document(forgetting("power_of_two").expect("a preset of this build"))
             .expect("the preset applies");
@@ -447,7 +414,6 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             );
         }
 
-        // Passthrough takes the first surviving row in the host's registration order.
         harness
             .apply("passthrough")
             .expect("a preset of this build applies");
@@ -482,8 +448,7 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             "past its tried first row a passthrough pick is the second registered: {next:?}"
         );
 
-        // One permille is the lowest positive KV threshold. A sample that includes the held
-        // prompts triggers the veto. The gateway can lift it for an individual request.
+        // One permille is the lowest positive KV threshold.
         harness
             .apply("round_robin")
             .expect("a preset of this build applies");
@@ -540,7 +505,6 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             .await
             .expect("the patch taken back, the engine is a pick again");
 
-        // Round robin must visit every eligible row before repeating one here.
         harness
             .apply("round_robin")
             .expect("a preset of this build applies");
@@ -556,9 +520,6 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             "two turns of a rotation name each row twice: {turns:?}"
         );
 
-        // An exclusion models a failed connection. The soft `not-tried` filter skips that row
-        // while another survives. A zero subset hint and an HTTP-only request each empty
-        // this gRPC-only pool before any stage runs, so the shed names the constraint.
         let shunned = first;
         let mut others = HashSet::new();
         for n in (0u64..).take(4 * ranks) {
@@ -593,8 +554,6 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             .await
             .expect("a pick answers a gateway that states the rows' wire");
 
-        // LeastRequests counts outstanding leases. That gives the busy engine a turn even
-        // though scoring by expected wait skips it here.
         let fewest = PolicySpec::power_of_two(PowerOfTwoMetric::LeastRequests)
             .expect("a form of this build's preset");
         harness
@@ -620,7 +579,6 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             booked.len(),
             "a kept lease stands on the store's file"
         );
-        // Releasing just the busy engine's leases leaves it at zero and every other row at two.
         let (freed, booked): (Vec<_>, Vec<_>) =
             booked.into_iter().partition(|(row, _)| row.engine == busy);
         let freed: Vec<u64> = freed.into_iter().map(|(_, lease)| lease).collect();
@@ -637,8 +595,6 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             );
         }
 
-        // A tried rank rules out its siblings here. If both unlisted rows survive, the busy
-        // row wins on leases, zero to two. Expected wait only breaks ties.
         let (other, _) = booked.first().copied().expect("a kept lease");
         let mut tried: Vec<u64> = booked
             .iter()
@@ -666,7 +622,6 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             );
         }
 
-        // Without in-flight counts, a keyless prefix pick would hit the busy row one time in six.
         harness
             .apply("prefix_hash")
             .expect("a preset of this build applies");
@@ -684,7 +639,6 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             .await
             .expect("the leases given up leave the file");
 
-        // Manual placement draws a new key's first row at random.
         harness
             .apply("manual")
             .expect("a preset of this build applies");
@@ -713,9 +667,8 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             ASKS - 1
         );
 
-        // The key initially claims the first target. The store notifies the engine of dispatch
-        // and reads the lease under the same lease file lock. Once dispatch is visible, the
-        // next decision must see the key move to the target actually used.
+        // The store notifies the engine of dispatch and reads the lease under the same lease file
+        // lock.
         let sticky = ASKS + 1;
         let (offer, sent_lease) = offered(&mut harness, keyed(nth("sent", 0), sticky))
             .await
@@ -738,7 +691,6 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             );
         }
 
-        // Dispatch to the failover preserves the home row. Excluding it again reuses that failover.
         let away = |run: &str, n: u64| {
             let mut ask = keyed(nth(run, n), sticky);
             ask.constraints = Some({
@@ -806,7 +758,6 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             }
         }
 
-        // Dispatch to a different target moves the lease count off the first target.
         let fewest = PolicySpec::power_of_two(PowerOfTwoMetric::LeastRequests)
             .expect("a form of this build's preset");
         harness
@@ -842,9 +793,7 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             .await
             .expect("the leases given up leave the file");
 
-        // Held requests keep producing KV batches. Keep the row where the listener and store
-        // agree on sequence and block count. A second read may catch the next batch between
-        // the two streams.
+        // A second read may catch the next batch between the two streams.
         let mut at_rest = None;
         let stored = within(
             "the busy engine's blocks reach its row's index",
@@ -880,7 +829,6 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             fed.indexed >= 1 && fed.indexed == fed.held,
             "the index holds each block the engine's events left it holding: {fed:?}"
         );
-        // A request with no blocks must ignore the preceding request's cache holders.
         let head = harness.head(busy);
         assert!(!head.is_empty(), "the busy engine holds a prompt's head");
         harness
@@ -920,8 +868,6 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             "an engine's own stream carries no snapshot chunk"
         );
 
-        // Keyed ring picks keep their worker even under the veto, so they cannot reveal it.
-        // The row's patch spans presets, letting round robin check the veto before and after.
         harness
             .apply("consistent_hashing")
             .expect("a preset of this build applies");
@@ -978,7 +924,6 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             .await
             .expect("the patch taken back, the engine is a pick again");
 
-        // With equal shares on this ring, all 64 keys land on one row less than once in 10^40 runs.
         harness
             .apply("consistent_hashing")
             .expect("a preset of this build applies");
@@ -1011,8 +956,6 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             .expect("a pick answers an ask over a ready fleet");
         assert_ne!(next, owner, "a retry leaves the worker it names as tried");
 
-        // For the two forms to name one session, the numeric key must match the plain key's
-        // session value for this model and phase.
         assert_eq!(
             (
                 print_of("conversation-7"),
@@ -1048,7 +991,6 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             "a key returns to one worker in either form"
         );
 
-        // Each data-parallel rank has its own ring positions based on its registration key.
         let apart: Vec<u64> = engines
             .iter()
             .filter(|engine| **engine != dead)
@@ -1118,7 +1060,6 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
                 .expect("a pick answers an ask over a ready fleet");
             assert_eq!(led, owner, "a routing key leads the prefix");
         }
-        // A retry that marks the head's owner tried walks to the next worker on the ring.
         let mut walked = HashSet::new();
         for n in 0..8 {
             let mut retry = prompted(nth("walk", n), &[(HEAD, 1), (HEAD, ASKS + n)]);
@@ -1136,8 +1077,6 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             1,
             "past the worker it tried a head walks to one worker: {walked:?}"
         );
-        // The ring skips an owner above the larger of the two load bounds. With no shorter
-        // boundary to try here, the worker with the fewest requests in flight wins.
         let mut loaded = Vec::new();
         for n in 0..LOADED {
             let (row, lease) = kept(&mut harness, prompted(nth("load", n), &[(HEAD, 1)]))
@@ -1166,7 +1105,6 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             back, home,
             "its load given up, a head returns to its worker"
         );
-        // Moving the boundary from head to stem gives these distinct prompts a common key.
         let mut apart = HashSet::new();
         for n in 0..ASKS {
             let ask = prompted(nth("stems", n), &[(STEM, 1), (HEAD - STEM, n + 2)]);
@@ -1196,8 +1134,6 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             1,
             "a boundary of the view keys a prompt at its stem: {together:?}"
         );
-        // The ring tries the deepest boundary reached. If the head's owner exceeds the load
-        // bound here, the ring tries the stem.
         let two =
             bounded_at(&[STEM * BLOCK, HEAD * BLOCK]).expect("a document of this build's preset");
         harness
@@ -1270,7 +1206,6 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             "under its own binding a rotation names each row twice: {turns:?}"
         );
 
-        // The first bucket decision splits the size range evenly among the three prefill engines.
         within("the prefill pool's rows read healthy", ROOM, || {
             harness
                 .pool(SIZED, Role::Prefill)
@@ -1303,7 +1238,6 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             "a size from each third of the span has an engine of the pool to itself: {owners:?}"
         );
 
-        // The default balance rule counts tokens booked at issue, even for picks we give up.
         harness
             .apply("bucket")
             .expect("a preset of this build applies");
@@ -1326,8 +1260,6 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             "an engine a decision booked gives way to one that booked nothing: {round:?}"
         );
 
-        // Start with healthy ranks to isolate the kill. Check the order of events and record
-        // elapsed time separately.
         within("the engine to kill reads healthy", ROOM, || {
             harness.pool(MODEL, Role::Single).is_ok_and(|pool| {
                 pool.iter()
@@ -1339,8 +1271,7 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
         .expect("a live engine reads healthy");
         let killed = harness.mark();
         let death = harness.kill(dead).await.expect("the kill");
-        // Expect one verdict per rank since the kill, whoever probes. Exclude Failed because
-        // it follows NotReady only after three more consecutive failures.
+        // Exclude Failed because it follows NotReady only after three more consecutive failures.
         let verdicts = |harness: &Harness| {
             let mut moved = harness.moved(killed).expect("the controller's log");
             moved.retain(|moved| moved.engine == dead && moved.to != WorkerStatus::Failed);
@@ -1380,7 +1311,6 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             ranks,
             "a dead engine's rows stay rows: {pool:?}"
         );
-        // The probe verdict removes the dead ranks from consideration, but they stay in the pool.
         harness
             .apply("random")
             .expect("a preset of this build applies");
@@ -1406,8 +1336,6 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
         .await
         .expect("the subscriber keeps what refuses it");
 
-        // The engine keeps its sockets open. The harness must continue probing other engines
-        // after one dial timeout. A timeout drops the cached client, so the next dial is fresh.
         let hung = engines[2];
         let hanged = harness.mark();
         let hang = Instant::now();
@@ -1489,9 +1417,6 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             "each dial of a hung engine waits out its bound"
         );
 
-        // These gateway decisions have no controller-issued lease to update. Each completion
-        // reports the transport class. Allow for host load on replies and refusals, but give
-        // the hung engine only one dial timeout.
         let live = engines[0];
         let class = harness
             .send(live, ROOM)
@@ -1508,8 +1433,7 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             .expect("a hung engine's send ends at the dial bound")
             .expect("a hung engine is sent");
         assert_eq!(class, Class::Timeout, "a hung engine answers nothing");
-        // The controller accepts this release even though it never issued that ID. Session
-        // frames apply in order, so the next lease's release on this session follows all
+        // Session frames apply in order, so this release of an id never issued follows all
         // preceding reports.
         harness
             .client()
@@ -1524,7 +1448,6 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
         picked(&mut harness, nth("reports", 0))
             .await
             .expect("the session outlives a release of a lease not on file");
-        // A release missing both lease and ticket ends the sender's session.
         let mut other =
             Client::connect(&format!("http://{}", harness.gateway()), "another-gateway")
                 .await
@@ -1542,7 +1465,6 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
             ended.message().contains("Released.what"),
             "the refusal names the field: {ended:?}"
         );
-        // Once read, the terminal status applies to repeat reads and subsequent reports.
         let again = other.session_end().await.expect("the end is told again");
         assert_eq!(
             again.code(),
@@ -1613,7 +1535,6 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
         .expect("the blocking gateway's dispatch is read");
         drop(hold);
 
-        // Process CPU and RSS include the mock engines and feeds, so they bound service usage.
         let wall = started.elapsed();
         let mut out = std::io::stdout();
         let rows: usize = FLEET.iter().map(|shape| usize::from(shape.ranks)).sum();

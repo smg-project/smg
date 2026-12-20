@@ -103,8 +103,6 @@ mod walk;
 use arena::*;
 use slab::*;
 
-/// Virtual root shards: position 0's parents, holding no blocks and never dying. Sixty-four of
-/// them multiply the root fan-out cap by 64 and spread root child-table writes across 64 locks.
 const ROOT_SHARDS: u32 = 64;
 const _: () = assert!(ROOT_SHARDS.is_power_of_two() && ROOT_SHARDS <= u64::BITS);
 const ROOT: u32 = 0;
@@ -119,47 +117,31 @@ const NONE: u32 = 0;
 const GONE: u32 = u32::MAX;
 /// A table slot whose child was unlinked.
 const TOMB: u64 = u64::MAX;
-/// Runs per slab chunk (1024) and chunks in the directory (64 Mi runs in all).
 const RUN_CHUNK_BITS: u32 = 10;
 const RUN_CHUNK: usize = 1 << RUN_CHUNK_BITS;
 const RUN_DIR: usize = 1 << 16;
-/// Words per arena chunk (1 Mi, 8 MiB) and chunks in the directory (4 Gi words in all).
 const WORD_CHUNK_BITS: u32 = 20;
 const WORD_CHUNK: usize = 1 << WORD_CHUNK_BITS;
 const WORD_DIR: usize = 1 << 12;
-/// Hash array classes (`array_class`): 4-word steps to 32 and 8-word steps to 128 keep the
-/// arrays of short chains small, then four classes per octave.
 const FINE_ARRAY_CLASSES: usize = 7;
 const SMALL_ARRAY_CLASSES: usize = FINE_ARRAY_CLASSES + 12;
 const ARRAY_CLASSES: usize = SMALL_ARRAY_CLASSES + 4 * 13;
-/// Classes above the wanted one an allocation may take a freed array from (one octave).
 const ARRAY_FIT_SPAN: usize = 4;
-/// Child table slot counts: powers of two from 2.
 const MIN_TABLE_SLOTS: usize = 2;
 const TABLE_CLASSES: usize = 27;
-/// Coverage words per run at most: 1024 workers.
 const MAX_WORDS: usize = 16;
-/// Partial holders a lookup can buffer per run: every worker at most.
 const MAX_PARTIAL: usize = MAX_WORDS * 64;
-/// Prefix holders a run carries before it is split at their median cutoff (holders at or past
-/// it become whole holders of the prefix): a lookup reads every entry of a run it walks. Such
-/// splits are bounded by holders, not by requests.
 const PARTIAL_CAP: usize = 16;
 
 thread_local! {
-    /// The lookup's buffer for one run's partial-holder entries, per thread: filled and read
-    /// within one walk, never cleared, so a lookup does not zero 8 KB of stack first.
+    /// Never cleared, so a lookup does not zero 8 KB of stack first.
     static PARTIAL_BUFFER: std::cell::RefCell<[u64; MAX_PARTIAL]> =
         const { std::cell::RefCell::new([0; MAX_PARTIAL]) };
 }
 
-/// One step of [`ChainIndex::hop`] along a block's forwarding chain.
 enum Hop {
-    /// The place forwards on: the next place and the generation its run must have.
     Next(BlockRef, u32),
-    /// The place stands; the run's generation.
     Here(u32),
-    /// Nobody holds the block any more.
     Gone,
 }
 
@@ -168,82 +150,44 @@ pub use crate::lane_map::{BlockRef, ChainBlockMap};
 /// Memory and shape counters, as the replay harness reports them and the gateway exports them.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ChainIndexStats {
-    /// Run headers ever created (resident).
     pub runs_allocated: usize,
-    /// Dead headers waiting for reuse.
     pub runs_free: usize,
-    /// Runs linked in the tree.
     pub runs_live: usize,
-    /// Content hashes held by live runs.
     pub blocks_live: usize,
-    /// Bytes of the word arena handed out so far (hash arrays, child tables, free lists
-    /// included).
     pub arena_bytes: usize,
-    /// Bytes of the word arena sitting in free lists.
     pub arena_free_bytes: usize,
-    /// Bytes the word arena holds from the process allocator: whole chunks (8 MiB each), the
-    /// first taken by the first array or table and each kept once taken.
     pub arena_chunk_bytes: usize,
-    /// Bytes of the headers of all allocated runs, the first coverage word of each included.
-    /// The words a chunk made past the first are counted in `slab_bytes`.
     pub header_bytes: usize,
-    /// Bytes the run slab holds from the process allocator: whole chunks of headers and coverage
-    /// words, used or not.
     pub slab_bytes: usize,
-    /// Stored blocks whose engine hash differed from the one the index carries (an engine fleet
-    /// that disagrees on hashes); matched by content, keyed by the worker's own hash in its lane
-    /// map.
     pub engine_conflicts: usize,
-    /// Stores declined because a run's child table or hash array would outgrow a chunk (the caps in
-    /// the module doc), or the arena or the run slab is at its end.
     pub cap_refusals: usize,
-    /// Stores whose blocks carried engine hashes the index holds for other content (what the
-    /// relay's hash check refuses at the engine); placed by content, so the index stays exact.
-    /// Names a broken engine.
     pub landing_mismatches: usize,
-    /// Blocks a store moved to another place for their worker (an engine hash stored again at a
-    /// different position); the old membership is released.
     pub moved_hashes: usize,
-    /// Runs split because a stored chain diverged inside them: always zero, as a divergence hangs a
-    /// child off that offset; the churn gate and the split-counter test pin it.
     pub splits_by_branch: usize,
-    /// Runs split because a removal left a worker holding blocks on both sides of a hole.
     pub splits_by_hole: usize,
-    /// Runs split because a store entered them under a parent the worker did not hold up to
-    /// (a stale parent, or a worker re-entering a chain it had lost the head of).
     pub splits_by_mid_run_store: usize,
-    /// Runs split at the median cutoff of their prefix holders once more than `PARTIAL_CAP`
-    /// held a prefix of them (bounded by holders, never by requests).
     pub splits_by_prefix_holders: usize,
-    /// Runs unlinked from the tree since the index was created (their headers go back to the
-    /// slab's free list).
     pub runs_died: usize,
-    /// Prefix-holder entries over the live runs (a lookup reads a run's entries when a holder it
-    /// follows is not a whole holder of the run), and the most one run carries.
     pub partial_entries: usize,
     pub max_partials: usize,
-    /// Child-table entries over the live runs, live and tombstoned.
     pub child_entries: usize,
     pub child_tombstones: usize,
 }
 
-/// Why a run was split: a hole a worker opens in a run it holds, or the cut at a parent entry
-/// that points past what the worker holds.
 #[derive(Clone, Copy)]
 enum SplitCause {
     Hole,
     MidRunStore,
 }
 
-/// Worker slots: a slot is in use from `intern_worker` until `remove_worker`, after which it is
-/// handed out again (every coverage bit of a removed worker is clear by then).
 #[derive(Default)]
 struct WorkerRegistry {
     names: Vec<Option<Arc<str>>>,
     free: Vec<u32>,
 }
 
-/// The run-compressed index. Worker ids are interned `u32`s.
+/// Index of the KV cache blocks each worker holds, which scores a request by the leading blocks
+/// each worker has.
 pub struct ChainIndex {
     slab: RunSlab,
     arena: WordArena,
@@ -251,34 +195,21 @@ pub struct ChainIndex {
     max_workers: usize,
     worker_to_id: DashMap<Arc<str>, u32, FxBuildHasher>,
     registry: Mutex<WorkerRegistry>,
-    /// Ids handed out a second time ([`Self::ids_reused`]): written where a freed id is
-    /// interned for the next name, under the registry's lock.
     ids_reused: AtomicU64,
-    /// Blocks held per worker, one cache line each: the lanes write these on every event.
     worker_blocks: Box<[CachePadded<AtomicUsize>]>,
-    /// Per-worker signed contributions to the distinct-block count, summed on demand.
     distinct_blocks: Box<[CachePadded<AtomicIsize>]>,
-    /// Stored blocks whose engine hash was not the one the index carries.
     engine_conflicts: AtomicUsize,
-    /// Stores declined at the arena's fan-out or run-length cap.
     cap_refusals: AtomicUsize,
-    /// Stores whose blocks carried the engine hashes the index holds for other content.
     landing_mismatches: AtomicUsize,
-    /// Blocks a store moved to another place for their worker (the old membership released).
     moved_hashes: AtomicUsize,
-    /// Splits by cause and runs unlinked, always counted (one relaxed increment per split or
-    /// death): the fragmentation figures a churn harness and the gateway's gauges read.
     splits_branch: AtomicUsize,
     splits_hole: AtomicUsize,
     splits_mid_run: AtomicUsize,
     splits_prefix_holders: AtomicUsize,
     runs_died: AtomicUsize,
-    /// Drawn once per index and mixed into every child-table key ([`Self::child_key`]), so the
-    /// slot a child homes to does not follow from its content hash alone.
+    /// Drawn per index so that content hashes, which requests control, pick no slot or root shard.
     child_key_xor: u64,
-    /// Bit `i` is set while root shard `i` (`0..ROOT_SHARDS`) holds a live child table.
-    /// Updated only on empty/non-empty transitions under that root's lock, keeping
-    /// [`Self::is_empty`] O(1) with zero steady-state write contention.
+    /// Bit `i` is updated only on root shard `i`'s empty/non-empty transitions, under its lock.
     root_nonempty: AtomicU64,
 }
 
@@ -288,86 +219,53 @@ impl Default for ChainIndex {
     }
 }
 
-/// How a worker holds a run.
 enum Holding {
     Full,
-    /// The first `cutoff` blocks only.
     Partial(usize),
     None,
 }
 
-/// Outcome of one attempt to walk a store into the tree.
 enum Walk {
     Done,
-    /// The walk met a run another lane unlinked meanwhile; start over from the parent block.
     Restart,
-    /// The parent block is not held after all (its run died since the map was written).
     NoParent,
-    /// A run's child table or hash array would outgrow an arena chunk: the store is declined
-    /// from that block on. The count is the leading blocks placed before it, filled in by
-    /// `store_walk` from the placements it writes (the locked walk returns it as 0), and 0 where
-    /// writing them made the index forget the worker.
+    /// The count is the leading blocks placed before the cap (the locked walk returns it as 0), and
+    /// 0 where writing them made the index forget the worker.
     AtCap(usize),
 }
 
-/// A run's child table or hash array would outgrow an arena chunk.
 struct AtCap;
 
-/// What the lock-free look at a run during a store walk decided.
 enum Plan {
-    /// Nothing changes here: `matched` blocks are already held; carry on after them. With them,
-    /// how many of the matched blocks carry an engine hash that is not the one the index holds.
     Skip(usize, usize),
-    /// Continue in the child `(id, generation)` from its first block.
     Descend(u32, u32),
-    /// Open a new child for the blocks in hand at this offset of the run (its end, or a
-    /// divergence inside it), without the run's lock if the table has room.
     InsertAt(usize),
-    /// The run must change: take its lock and re-read it.
     Lock,
 }
 
-/// Outcome of claiming a child-table slot.
 enum Claim {
     Inserted,
-    /// Another writer already linked a child with this head.
     Exists(u32, u32),
-    /// No free slot (or no table): grow under the lock.
     Full,
-    /// The run changed since the plan was made (a split moved its end): plan again.
     Changed,
 }
 
-/// What [`ChainIndex::store_in_run`] found.
 enum InRun<'b> {
-    /// Every block is placed.
     Done,
-    /// The blocks still to place start right after the run's last block.
     Continue(&'b [StoredBlock]),
-    /// The blocks still to place diverge from the run at this offset: they continue it from
-    /// there as a child.
     ContinueAt(&'b [StoredBlock], usize),
-    /// Carry on in this run (id, generation) from its first block.
     MoveTo(u32, u32),
-    /// The run cannot split where the blocks part from it (the arena or the slab is at its
-    /// end): the store is declined from there.
     AtCap,
 }
 
-/// Blocks a store walk placed: `count` blocks from `start` in the event sit in `run` from
-/// `offset`. Recorded under the run lock, written into the lane map after it.
 struct Placed {
     run: u32,
     offset: u32,
     start: usize,
     count: usize,
-    /// Blocks of the range whose engine hash differs from the one the index carries for the
-    /// block (counted in the stats; the worker's own hash keys its lane map either way).
     conflicts: usize,
 }
 
-/// How many of the stored blocks carry an engine hash that is not the one the index holds
-/// (`engines` runs parallel to `stored`); zero in a fleet whose engines agree.
 fn engine_conflicts(stored: &[StoredBlock], engines: &[AtomicU64]) -> usize {
     stored
         .iter()
@@ -376,7 +274,6 @@ fn engine_conflicts(stored: &[StoredBlock], engines: &[AtomicU64]) -> usize {
         .count()
 }
 
-/// A batch of a worker's offsets in one run, with the generation the run must still have.
 struct Removal {
     run: u32,
     generation: Option<u32>,
@@ -389,20 +286,16 @@ impl ChainIndex {
         Self::with_max_workers(256)
     }
 
-    /// Lowers the arena's cap so a test reaches the fan-out and run-length caps in a few stores.
     #[cfg(test)]
     pub(crate) fn lower_arena_cap(&mut self, words: usize) {
         self.arena.cap_words = words;
     }
 
-    /// An index for up to `max_workers` interned workers (at most 1024). How many coverage words a
-    /// chunk of runs lays depends on the workers interned when the chunk is made (see `RunChunk`);
-    /// the bound only rises, so it stays up once the pool has shrunk.
+    /// An index for up to `max_workers` interned workers (at most 1024).
     pub fn with_max_workers(max_workers: usize) -> Self {
         let max_workers = max_workers.clamp(1, MAX_WORDS * 64);
         let words = max_workers.div_ceil(64);
         let slab = RunSlab::new(words);
-        // Runs `0..ROOT_SHARDS` are the virtual roots: position 0's parents, no blocks, no coverage.
         for id in 0..ROOT_SHARDS {
             #[expect(clippy::expect_used, reason = "a fresh slab has room for its roots")]
             let root = slab
@@ -451,14 +344,11 @@ impl ChainIndex {
         }
     }
 
-    /// Lock a run's writer state.
     #[inline]
     fn lock_run(&self, run_id: u32) -> MutexGuard<'_, RunMeta> {
         self.slab.run(run_id).meta.lock()
     }
 
-    /// Count a split by its cause: a hole a removal left (`Own`), or a store under a parent the
-    /// worker did not hold up to (`Shared`).
     #[inline]
     fn count_split(&self, cause: SplitCause) {
         let counter = match cause {
@@ -468,15 +358,8 @@ impl ChainIndex {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Intern a worker name; the same name maps to the same id until the worker is removed.
-    ///
-    /// One writer per id: an id's holdings are the lane map of whoever interned it. A second
-    /// subscription that interns a name before the first has called
-    /// [`remove_worker`](Self::remove_worker) receives the first one's id, and the first one's
-    /// removal then takes the second one's blocks out of the runs they share and frees the slot
-    /// under it, where a third name may be interned. A caller replacing a worker under the same
-    /// name finishes the removal before interning again, or keeps the id and empties it with
-    /// [`apply_cleared`](Self::apply_cleared) instead; the index cannot tell two writers apart.
+    /// A caller replacing a worker under the same name finishes the removal before interning again,
+    /// or keeps the id and empties it with [`apply_cleared`](Self::apply_cleared).
     pub fn intern_worker(&self, worker: &str) -> Result<u32, WorkerIdExhausted> {
         if let Some(entry) = self.worker_to_id.get(worker) {
             return Ok(*entry.value());
@@ -512,7 +395,6 @@ impl ChainIndex {
         }
     }
 
-    /// Hand a removed worker's slot back once nothing refers to it any more.
     fn release_worker(&self, worker: u32) {
         // Lock order is name map shard, then registry (as in `intern_worker`): never hold the
         // registry while touching the name map, or an intern and a release deadlock each other.
@@ -534,24 +416,17 @@ impl ChainIndex {
         self.worker_to_id.get(worker).map(|entry| *entry.value())
     }
 
-    /// How many times an id a removed worker freed was interned for the next name. A removal
-    /// alone does not move it. It does not say which id changed hands: a caller that keeps ids
-    /// across calls reads this before it reads them, and again behind a lookup it maps by
-    /// them, and once it moved any id it kept may name another worker.
+    /// A caller that keeps ids across calls reads this before it reads them and again behind a
+    /// lookup; once it moved, any kept id may name another worker.
     pub fn ids_reused(&self) -> u64 {
         self.ids_reused.load(Ordering::Acquire)
     }
 
     /// Whether no worker holds any block: every root shard has an empty child table.
-    /// O(1), for a caller that asks before every lookup (`current_size` reads a line
-    /// per worker slot).
     pub fn is_empty(&self) -> bool {
         self.root_nonempty.load(Ordering::Acquire) == 0
     }
 
-    /// The root shard (`0..ROOT_SHARDS`) and child-table key for a first-block content hash.
-    /// Uses the top 6 bits of the mixed key so shard selection is independent of the low bits
-    /// used for open-addressing slots and spreads even sequential hashes uniformly.
     #[inline]
     fn root_for_key(&self, first: u64) -> (u32, u64) {
         let key = self.child_key(0, first);
@@ -581,18 +456,14 @@ impl ChainIndex {
         total.max(0) as usize
     }
 
-    /// How many blocks the index holds under `worker`. The load is ordered behind the
-    /// credit it reads, and an id's first credit comes behind the count of ids handed out
-    /// again ([`Self::ids_reused`]): a caller that reads here what an id's next worker
-    /// stored reads that count moved behind it.
+    /// Acquire, paired with `credit`'s release: a reader that sees what an id's next worker stored
+    /// also sees [`Self::ids_reused`] moved.
     pub fn worker_block_count(&self, worker: u32) -> usize {
         self.worker_blocks
             .get(worker as usize)
             .map_or(0, |count| count.load(Ordering::Acquire))
     }
 
-    /// Published to [`Self::worker_block_count`]: a load that reads this add is ordered
-    /// behind it, and so behind the hand-out of `worker`'s id.
     fn credit(&self, worker: u32, blocks: usize) {
         if blocks == 0 {
             return;
@@ -609,21 +480,18 @@ impl ChainIndex {
         self.worker_blocks[worker as usize].fetch_sub(blocks, Ordering::Relaxed);
     }
 
-    /// `worker` became the first holder of `blocks` distinct blocks.
     fn distinct_add(&self, worker: u32, blocks: usize) {
         if blocks != 0 {
             self.distinct_blocks[worker as usize].fetch_add(blocks as isize, Ordering::Relaxed);
         }
     }
 
-    /// `worker` was the last holder of `blocks` distinct blocks.
     fn distinct_sub(&self, worker: u32, blocks: usize) {
         if blocks != 0 {
             self.distinct_blocks[worker as usize].fetch_sub(blocks as isize, Ordering::Relaxed);
         }
     }
 
-    /// The hash at `offset` of a run, from the writer's side (the run is locked).
     #[inline]
     fn hash_at(&self, run: &Run, offset: usize) -> u64 {
         let data = run.block.load(Ordering::Relaxed) + run.base.load(Ordering::Relaxed);
@@ -632,12 +500,7 @@ impl ChainIndex {
             .load(Ordering::Relaxed)
     }
 
-    /// The child-table key of a child continuing a run from `offset` with content hash `head`. The
-    /// offset is in the key because a child may hang off any offset (a divergence inside a run does
-    /// not split it). The index's own word keys the mix, and MurmurHash3's 64-bit finalizer spreads
-    /// every bit over the low bits a table slot takes. Every step is a bijection, so distinct
-    /// unkeyed values get distinct keys, except that the value that mixes to 0 reads as 1: a key is
-    /// never zero, which a slot reads as empty.
+    /// The value that mixes to 0 reads as 1: a key is never zero, which a slot reads as empty.
     #[inline]
     fn child_key(&self, offset: usize, head: u64) -> u64 {
         let unkeyed = head
@@ -657,7 +520,6 @@ impl ChainIndex {
         }
     }
 
-    /// The content hash of a run's first block, read under its version (the run is not locked).
     fn child_head(&self, run_id: u32) -> u64 {
         let run = self.slab.run(run_id);
         loop {
@@ -672,12 +534,8 @@ impl ChainIndex {
         }
     }
 
-    /// One step along a block's forwarding chain, read under the run's version: the next place
-    /// and the generation it must have, the place standing (with the run's generation), or the
-    /// block gone (a dead or reused run, a `GONE` suffix). A split publishes its shorter length
-    /// and its forwarding record under one lock but in two steps, so a reader that meets an
-    /// offset at or past the length without a record waits for the lock once and reads again;
-    /// after that the record is there, or the reference was stale.
+    /// A split publishes its shorter length and its forwarding record in two steps, so a reader at
+    /// or past the length without a record waits for the lock once and reads again.
     fn hop(&self, at: BlockRef, expected: Option<u32>) -> Hop {
         let mut waited = false;
         loop {
@@ -710,8 +568,6 @@ impl ChainIndex {
         }
     }
 
-    /// Where a block recorded at `at` lives now, with the generation of the run: the end of its
-    /// forwarding chain. `None` when nobody holds it any more.
     fn resolve(&self, mut at: BlockRef) -> Option<(BlockRef, u32)> {
         let mut expected: Option<u32> = None;
         loop {
@@ -726,10 +582,6 @@ impl ChainIndex {
         }
     }
 
-    /// Whether `to` is `from` or a place `from` has forwarded to since: the places one block has
-    /// had. Forwarding records only accumulate while their runs live (a prefix outlives its
-    /// suffix, being its parent), so the answer does not depend on when it is read, unlike the
-    /// ends of two chains resolved one after the other.
     fn forwards_to(&self, from: BlockRef, to: BlockRef) -> bool {
         let mut at = from;
         let mut expected: Option<u32> = None;
@@ -747,17 +599,14 @@ impl ChainIndex {
         }
     }
 
-    /// Whether `worker`'s lane map holds the block with engine hash `key`.
+    /// Whether `map` holds the block with engine hash `key`.
     pub fn is_held(&self, map: &ChainBlockMap, key: SequenceHash) -> bool {
         let _ = self;
         map.contains_key(key)
     }
 
-    /// Add `child` to the run's table (the run is locked): claims a slot like a lock-free
-    /// inserter, growing the table under a version step that first drains inserters in flight.
-    /// `Ok(Some)` when another writer linked a child with this head meanwhile: the caller
-    /// descends into that one instead. `Err` when the grown table would not fit a chunk: the
-    /// table stays as it is and the store is declined.
+    /// `Ok(Some)` when another writer linked a child with this head meanwhile: the caller descends
+    /// into that one instead.
     fn link_child(
         &self,
         run_id: u32,
@@ -777,10 +626,6 @@ impl ChainIndex {
                 }
                 Claim::Full | Claim::Changed => {}
             }
-            // A table at the fan-out cap declines without the version step (every reader of
-            // the run, the first probe of every lookup when the run is the root, would retry
-            // on it): only the rebuild that drops an eighth of tombstones takes the lock, and
-            // the locked branch below decides the same way for a claim that raced this read.
             if table != NONE
                 && !self.arena.table_can_grow(table)
                 && self.arena.table_dead(table) * 8 < self.arena.table_slots(table)
@@ -792,8 +637,8 @@ impl ChainIndex {
             let table = run.children.load(Ordering::Relaxed);
             if table == NONE {
                 // Populate the fresh table with its first child before publishing `run.children`
-                // and `root_nonempty`, so `is_empty()` never reports non-empty ahead of the first
-                // child being searchable.
+                // and `root_nonempty`, so `is_empty()` never reports non-empty before the child is
+                // searchable.
                 let Some(fresh) = self.arena.alloc_table(MIN_TABLE_SLOTS) else {
                     run.end_update();
                     return Err(AtCap);
@@ -808,11 +653,6 @@ impl ChainIndex {
                 return Ok(None);
             }
             let Some(grown) = self.arena.table_grown(table) else {
-                // The run is at its fan-out cap, or the arena at its end: the store is declined.
-                // The largest table is rebuilt at its size once an eighth of it is tombstones
-                // (the growth that would have taken them never comes), so a probe for an absent
-                // child keeps ending at an empty slot, at one rebuild per eighth of the table in
-                // stores, not one per store; with no words left for the rebuild it waits.
                 let compacted = (self.arena.table_dead(table) * 8 >= self.arena.table_slots(table))
                     .then(|| self.arena.table_compacted(table))
                     .flatten();
@@ -831,9 +671,6 @@ impl ChainIndex {
         }
     }
 
-    /// Take `child` out of the run's table (both runs are locked, the child's window still
-    /// standing): its slot is probed by the key it was linked under, its offset under the run
-    /// and its first content hash; an emptied table goes away once no insert is in flight on it.
     fn unlink_child(&self, run_id: u32, run: &Run, child: u32) {
         let table = run.children.load(Ordering::Relaxed);
         if table == NONE {
@@ -860,10 +697,6 @@ impl ChainIndex {
                 run.end_update();
             }
         } else if self.arena.table_dead(table) > self.arena.table_slots(table) / 2 {
-            // Children come and go at every offset of a long-lived run (a decode tail per prompt
-            // end): a table more than half tombstones is rebuilt from its live entries, so a
-            // probe never walks the dead keys of a thousand finished requests. With no words
-            // left in the arena the table stands as it is: an unlink is never declined.
             run.begin_update();
             run.wait_inflight();
             if let Some(fresh) = self.arena.table_from(&self.arena.table_entries(table)) {
@@ -876,11 +709,6 @@ impl ChainIndex {
         }
     }
 
-    /// A lock-free attempt to link `child` (prepared, unpublished) under `run` for the blocks
-    /// after its last one, as seen in the snapshot with `planned` version: holds `inflight`
-    /// across the claim so a split or table growth cannot move the table under the insert, and
-    /// gives up with `Claim::Changed` if the run moved on since the plan (its end is elsewhere
-    /// now). `Claim::Full` means the locked path must do it.
     fn insert_child(
         &self,
         run_id: u32,
@@ -912,7 +740,6 @@ impl ChainIndex {
                 run.inflight.fetch_sub(1, Ordering::SeqCst);
                 return Claim::Changed;
             }
-            // The child continues this run from `offset`: its end, or a divergence inside it.
             let new_run = self.slab.run(child);
             new_run
                 .start
@@ -929,7 +756,6 @@ impl ChainIndex {
         }
     }
 
-    /// A run prepared for a store that another lane beat to the slot: back to the slab.
     fn discard_run(&self, run_id: u32, worker: u32, freed: &mut Vec<u32>) {
         let (run, coverage) = self.slab.run_and_coverage(run_id);
         let mut meta = run.meta.lock();
@@ -937,8 +763,6 @@ impl ChainIndex {
         self.kill(run_id, &mut meta, freed);
     }
 
-    /// Retire a run that is unlinked (locked by the caller): its array reference goes, its
-    /// window empties, and its id is queued for reuse once the caller has dropped the lock.
     fn kill(&self, run_id: u32, meta: &mut RunMeta, freed: &mut Vec<u32>) {
         let run = self.slab.run(run_id);
         let block = run.block.load(Ordering::Relaxed);
@@ -963,16 +787,14 @@ impl ChainIndex {
         freed.push(run_id);
     }
 
-    /// Dead ids go back to the slab only after their locks are released, so a thread holding a
-    /// live run's lock and reviving a dead id never waits on a thread that holds the dead id's
-    /// lock and wants the live run.
+    /// Dead ids go back to the slab only after their locks are released, so a thread holding a live
+    /// run's lock and reviving a dead id never waits on the dead id's lock.
     fn recycle(&self, freed: &mut Vec<u32>) {
         for id in freed.drain(..) {
             self.slab.free.push(id);
         }
     }
 
-    /// How `worker` holds a run: all of it, a prefix of it, or nothing.
     fn holding(&self, run_id: u32, worker: u32) -> Holding {
         if has(self.slab.coverage(run_id), worker) {
             return Holding::Full;
@@ -984,7 +806,6 @@ impl ChainIndex {
         }
     }
 
-    /// Blocks of a run that `worker` holds.
     fn held_by(&self, run_id: u32, worker: u32) -> usize {
         match self.holding(run_id, worker) {
             Holding::Full => self.slab.run(run_id).len(),
@@ -993,15 +814,11 @@ impl ChainIndex {
         }
     }
 
-    /// Coverage words that can carry a holder: see the slab's `live_words`. An id is published
-    /// there before its first store, so a walk of a whole coverage reads these and no further.
     #[inline]
     fn coverage_words(&self) -> usize {
         self.slab.live_words.load(Ordering::Acquire).min(self.words)
     }
 
-    /// Blocks of a run held by at least one worker: all of them while anybody holds the whole
-    /// run, otherwise the longest partial prefix.
     fn held_len(&self, run_id: u32) -> usize {
         let (run, coverage) = self.slab.run_and_coverage(run_id);
         if coverage_is_empty(coverage, self.coverage_words()) {
@@ -1019,11 +836,7 @@ impl ChainIndex {
                 > 0
     }
 
-    /// Distinct-block accounting around a change to `run_id` (locked by the caller): the delta
-    /// of blocks held by anybody, attributed to `worker`. A split changes nothing in total (the
-    /// prefix and the suffix hold between them what the run held), so callers take `before`
-    /// after any split; the suffix is published by then and other lanes account for their own
-    /// changes to it.
+    /// Callers take `before` after any split: a split moves blocks without changing what is held.
     fn settle_distinct(&self, worker: u32, before: usize, run_id: u32) {
         let after = self.held_len(run_id);
         if after > before {
@@ -1033,11 +846,9 @@ impl ChainIndex {
         }
     }
 
-    /// Make `worker` hold exactly `[0, cutoff)` of the run (the run is locked): the whole run when
-    /// `cutoff` reaches its length, nothing when 0. Readers treat the coverage bit as the truth
-    /// when both forms are visible, so a worker gains its bit before its partial entry goes and
-    /// gains a partial entry before its bit goes. `false` where a partial entry finds no room in
-    /// the arena: the worker then holds nothing of the run.
+    /// Readers treat the coverage bit as the truth when both forms are visible, so a worker gains
+    /// its bit before its partial entry goes and gains an entry before its bit goes. `false` where
+    /// no partial entry fits: the bit goes anyway, so the worker then holds nothing of the run.
     fn set_holding(&self, run_id: u32, worker: u32, cutoff: usize) -> bool {
         let (run, coverage) = self.slab.run_and_coverage(run_id);
         let len = run.len();
@@ -1075,22 +886,17 @@ impl ChainIndex {
                 None if was_full => {
                     // A reader that saw neither the entry nor the bit would score nothing for a
                     // worker that holds a prefix: keep the two writes inside one version step.
-                    // The bit goes even where no entry can be placed: the index then forgets the
-                    // prefix rather than claim the whole run.
                     run.begin_update();
                     let placed = self.add_partial(run, table, worker, cutoff as u32);
                     clear(coverage, worker);
                     run.end_update();
                     placed
                 }
-                // Where no entry can be placed the worker holds nothing of the run.
                 None => self.add_partial(run, table, worker, cutoff as u32),
             }
         }
     }
 
-    /// Append a partial entry, growing (and republishing) the table when it is full. `false`
-    /// where the arena cannot hold a grown table: nothing is placed and the table stands as it was.
     fn add_partial(&self, run: &Run, table: u32, worker: u32, cutoff: u32) -> bool {
         if self.arena.partial_put(table, worker, cutoff) {
             return true;
@@ -1117,7 +923,6 @@ impl ChainIndex {
         true
     }
 
-    /// Tombstone a partial entry; an emptied table goes away.
     fn drop_partial(&self, run: &Run, table: u32, slot: usize) {
         if self.arena.partial_remove(table, slot) == 0 {
             run.begin_update();
@@ -1127,9 +932,6 @@ impl ChainIndex {
         }
     }
 
-    /// Split the run (locked by the caller) at the median cutoff of its prefix holders when more
-    /// than `PARTIAL_CAP` of them hold a prefix of it: the holders at or past the median become
-    /// whole holders of the prefix, the rest keep their entries on one side or the other.
     fn cap_prefix_holders(&self, run_id: u32, meta: &mut RunMeta) {
         let run = self.slab.run(run_id);
         let table = run.partials.load(Ordering::Relaxed);
@@ -1150,18 +952,11 @@ impl ChainIndex {
         if at == 0 || at >= run.len() {
             return;
         }
-        // At the end of the arena the run keeps its prefix holders until a later call splits it.
         if self.split_locked(run_id, meta, at).is_ok() {
             self.splits_prefix_holders.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    /// Split `run` (locked by the caller, guard `_meta`) at `at`: the run keeps `[0, at)`; a new
-    /// suffix run takes `[at, len)` on the same hash array, with the run's children, its full
-    /// holders and the partial holders reaching past `at`; partial holders reaching `at` become
-    /// full holders of the prefix. A suffix nobody would hold is not created when the run has no
-    /// children: the forwarding record says those blocks are gone. No worker's holdings change in
-    /// total. `Err(AtCap)`, with the run as it was, where the arena or the slab is at its end.
     fn split_locked(&self, run_id: u32, _meta: &mut RunMeta, at: usize) -> Result<u32, AtCap> {
         let (run, coverage) = self.slab.run_and_coverage(run_id);
         let len = run.len();
@@ -1183,9 +978,6 @@ impl ChainIndex {
         // The forwarding record is how a removal past `at` reaches the suffix: its room is taken
         // before anything changes, so a split that could not be recorded is not made.
         let grown_forwards = self.forwards_room(run).ok_or(AtCap)?;
-        // Children hang off any offset of the run: those past `at` move to the suffix, keyed by
-        // their offset within it; the rest stay. Decided under the version step, after
-        // the inserts in flight have landed, so none is missed.
         run.begin_update();
         run.wait_inflight();
         let start = run.start();
@@ -1210,9 +1002,6 @@ impl ChainIndex {
             run.end_update();
             GONE
         } else {
-            // Everything the split takes is taken before anything is published, the prefix's
-            // table empty with room for the suffix entry: where one cannot be had, all taken goes
-            // back and the run stands as it was.
             let suffix_partials = self.arena.partials_from(&beyond);
             let suffix_children = suffix_partials.and_then(|_| self.arena.table_from(&moved));
             let table = suffix_children.and_then(|_| self.arena.table_for(kept.len() + 1));
@@ -1264,8 +1053,7 @@ impl ChainIndex {
             self.arena.free_table(children);
             suffix_id
         };
-        // The prefix is `[0, at)` now: a partial holder that reached it holds all of it. Done
-        // after the truncation so no reader sees a bit for the whole old run.
+        // Done after the truncation so no reader sees a bit for the whole old run.
         for (worker, cutoff) in partials {
             if cutoff as usize >= at {
                 self.set_holding(run_id, worker, at);
@@ -1280,8 +1068,7 @@ impl ChainIndex {
         Ok(suffix_id)
     }
 
-    /// Room for one more forwarding record on the run (locked by the caller): `NONE` where its
-    /// table has a free slot, else a grown copy of it for [`Self::add_forward`] to publish;
+    /// `NONE` where its table has a free slot, else a grown copy for `add_forward` to publish;
     /// `None` where the arena is at its end.
     fn forwards_room(&self, run: &Run) -> Option<u32> {
         let table = run.forwards.load(Ordering::Relaxed);
@@ -1295,9 +1082,6 @@ impl ChainIndex {
         self.arena.forwards_grown(table)
     }
 
-    /// Record a split on the run (locked by the caller), in `grown` from
-    /// [`Self::forwards_room`] where that is a table: it replaces the full one under a version
-    /// step so a lock-free reader never follows a recycled one.
     fn add_forward(&self, run: &Run, grown: u32, at: u32, suffix: u32, generation: u32) {
         let table = run.forwards.load(Ordering::Relaxed);
         if grown == NONE {
@@ -1313,8 +1097,7 @@ impl ChainIndex {
         self.arena.free_table(table);
     }
 
-    /// Unlink `run` (locked by the caller, known to be an uncovered leaf) from its parent and
-    /// retire it, then the parent if that leaves it an uncovered leaf too.
+    /// The caller holds the run's lock, and the run must be an uncovered leaf.
     fn unlink_locked(&self, run_id: u32, meta: &mut RunMeta, freed: &mut Vec<u32>) {
         if is_root(run_id) || meta.dead {
             return;
@@ -1377,9 +1160,6 @@ impl ChainIndex {
         }
     }
 
-    /// One attempt to place a store, from the parent block (or the root) down the tree. Map
-    /// entries for the placed blocks are written after the run locks are released: the lane map
-    /// is private, and a split meanwhile is covered by the forwarding records.
     fn store_walk(
         &self,
         worker: u32,
@@ -1389,15 +1169,11 @@ impl ChainIndex {
     ) -> Walk {
         let mut pending: Vec<Placed> = Vec::new();
         let outcome = self.store_walk_locked(worker, blocks, origin, map, &mut pending);
-        // A store declined at a cap keeps what the walk placed before the block that would
-        // pass it: the leading blocks, in order, so the count is where the last placement ends.
         let placed = pending
             .iter()
             .map(|placed| placed.start + placed.count)
             .max()
             .unwrap_or(0);
-        // Moves that made the index forget the worker took this store's placements too: the
-        // store is declined as at a cap, with nothing placed.
         if self.write_placements(worker, blocks, pending, map) {
             return Walk::AtCap(0);
         }
@@ -1407,18 +1183,8 @@ impl ChainIndex {
         }
     }
 
-    /// The lane map writes of one store, after the run locks are released. A block the engine
-    /// names by a hash this worker already holds elsewhere (a store that moves the hash, as a
-    /// store without its parent followed by the whole chain does) keeps one place per hash: the
-    /// old membership is released. A re-store of the same block at the same place is not a move,
-    /// and "the same place" is read through the forwarding records: the placement was recorded
-    /// under the run's lock, and splits by other lanes land between that and this write, so the
-    /// recorded place and the map's old entry may both be behind the block's current place by any
-    /// number of splits. A block that did not move has its new place on the forwarding chain from
-    /// its old one (`forwards_to`). Comparing the two places resolved to their ends instead races
-    /// with a split between the two reads, takes the block for a moved hash, and releases the
-    /// worker's holding at its real place while the map keeps the entry. `true` where releasing
-    /// the old memberships made the index forget every block of the worker.
+    /// An unmoved block's new place is on the forwarding chain from its old one; comparing the two
+    /// resolved ends races with a split and releases the real holding.
     fn write_placements(
         &self,
         worker: u32,
@@ -1481,13 +1247,8 @@ impl ChainIndex {
             }
         };
         let mut remaining = blocks;
-        // Set when a lock-free insert found the child table full: the next look at the same run
-        // takes its lock, whose path grows the table.
         let mut force_lock = false;
         loop {
-            // Look at the run under its version first: a run this worker already holds up to
-            // the blocks in hand, or a run whose child continues them, is passed without its
-            // lock. Only a run that must change is locked, and re-read under the lock.
             let run = self.slab.run(run_id);
             let (window, version) = run.snapshot();
             if (version >> 32) as u32 != expected || (!is_root(run_id) && window.len == 0) {
@@ -1495,7 +1256,6 @@ impl ChainIndex {
             }
             let len = window.len as usize;
             if offset > len {
-                // A split moved the blocks after the parent into a suffix: resolve again.
                 return Walk::Restart;
             }
             let block_start = blocks.len() - remaining.len();
@@ -1514,13 +1274,8 @@ impl ChainIndex {
                         .words(window.engine + window.base + offset as u32, len - offset);
                     let (matched, conflicts) = self.match_run(hashes, engines, remaining, false);
                     if matched > 0 && offset + matched <= held {
-                        // Blocks already held: step past them. A divergence after them is the
-                        // next round's business, at the offset where it starts.
                         Plan::Skip(matched, conflicts)
                     } else if matched == 0 && offset > 0 {
-                        // The blocks in hand leave the run's content right here: they continue
-                        // it as a child hanging off this offset, found or opened without the
-                        // lock. The run itself does not change.
                         self.plan_child(&window, offset, remaining[0].content_hash.0)
                     } else {
                         Plan::Lock
@@ -1664,8 +1419,6 @@ impl ChainIndex {
                                 blocks.len() - remaining.len(),
                                 pending,
                             );
-                            // The worker may have joined the run's prefix holders. Its child is
-                            // placed by now, so a split at their cap takes it as any other child.
                             self.cap_prefix_holders(run_id, &mut meta);
                             next
                         }
@@ -1687,22 +1440,8 @@ impl ChainIndex {
         }
     }
 
-    /// How far `remaining` continues a run whose hashes from the position in hand are `contents`
-    /// and `engines`: the matched count and how many of the matched blocks carry an engine hash
-    /// that is not the one the index holds.
-    ///
-    /// An engine hash is a chain hash (of the parent's hash and the block's content), so two
-    /// chains that agree at a position agree at every position before it. The match is therefore
-    /// decided by the engine hash at the end of the window, and on a mismatch by bisection to the
-    /// first differing position, not by a content compare per block. Two checks keep it exact for
-    /// a worker whose engine breaks the assumption, both by falling back to the compare per block:
-    /// the content hash at the landing (a block named by the hash the index carries but holding
-    /// other content, which the relay's hash check exists to catch; `landing_mismatches` counts
-    /// it), and the content hash right after the match (an engine that hashes the same content
-    /// differently matches by content where it cannot by engine hash, and is counted).
-    ///
-    /// `count` says whether a landing mismatch is counted: the lock-free look at a run finds it
-    /// first and then takes the lock, where the locked look finds it again.
+    /// An engine hash is a chain hash, so the match is decided by the engine hash at the window's
+    /// end, bisecting on a mismatch; content checks fall back to per-block compare.
     fn match_run(
         &self,
         contents: &[AtomicU64],
@@ -1720,7 +1459,6 @@ impl ChainIndex {
         let matched = if engine_eq(window - 1) {
             window
         } else {
-            // The positions that agree are a prefix: find the first that does not.
             let (mut low, mut high) = (0usize, window - 1);
             while low < high {
                 let mid = low + (high - low) / 2;
@@ -1751,7 +1489,6 @@ impl ChainIndex {
         )
     }
 
-    /// Blocks of a run `worker` holds, read from a snapshot (no lock).
     #[inline]
     fn held_in(&self, run_id: u32, window: &Window, worker: u32) -> usize {
         if has(self.slab.coverage(run_id), worker) {
@@ -1763,18 +1500,12 @@ impl ChainIndex {
         }
     }
 
-    /// The plan where the blocks in hand leave the run's content, at its end or at a divergence
-    /// at `offset`: descend into the child that continues the run there, open one without the
-    /// lock when the run has a table, or lock a leaf (the worker's own to extend, or a shared one
-    /// without a table yet).
     fn plan_child(&self, window: &Window, offset: usize, head: u64) -> Plan {
         match self
             .arena
             .table_find(window.children, self.child_key(offset, head))
         {
             Some((child, generation)) => {
-                // The child's header is the next line the walk reads: ask for it while the
-                // version is confirmed.
                 prefetch_read(std::ptr::from_ref(self.slab.run(child)));
                 Plan::Descend(child, generation)
             }
@@ -1783,9 +1514,6 @@ impl ChainIndex {
         }
     }
 
-    /// Match `remaining` against the run from `offset`: join the run as far as it matches, record
-    /// the matched blocks, and say how to go on (a divergence inside the run continues as a
-    /// child hanging off it; the run is never split for one).
     #[expect(clippy::too_many_arguments)]
     fn store_in_run<'b>(
         &self,
@@ -1804,12 +1532,6 @@ impl ChainIndex {
         }
         let held = self.held_by(run_id, worker);
         if held < offset {
-            // The parent entry pointed past what this worker holds: the engine re-stored under
-            // a stale parent, or named one position by two engine hashes (the same content under
-            // the same parent) and removed the one the index filed the position under. Cut here
-            // and join the suffix; when nobody holds anything past the cut and no child hangs
-            // there, the split leaves nothing to join (`GONE`) and the run simply ends at the
-            // cut: the blocks go after it, like any store past a run's end.
             let Ok(suffix) = self.split_locked(run_id, meta, offset) else {
                 return InRun::AtCap;
             };
@@ -1828,13 +1550,9 @@ impl ChainIndex {
         let (matched, conflicts) = self.match_run(hashes, engines, remaining, true);
         let available = len - offset;
         let reach = offset + matched;
-        // A divergence inside the run leaves the run whole: the blocks from the divergence on
-        // continue it as a child hanging off `reach` (see `store_at`).
         let diverges = matched < available && matched < remaining.len();
         let before = self.held_len(run_id);
         if reach > held {
-            // Only a worker that held nothing of the run can miss here (its partial entry finds
-            // no room): nothing has changed, and the store is declined as at a cap.
             if !self.set_holding(run_id, worker, reach) {
                 return InRun::AtCap;
             }
@@ -1849,8 +1567,6 @@ impl ChainIndex {
             conflicts,
         });
         if matched == remaining.len() {
-            // The store ends in this run: a safe point to cap its prefix holders (a split here
-            // moves nothing this store still has to place).
             self.cap_prefix_holders(run_id, meta);
             return InRun::Done;
         }
@@ -1860,11 +1576,6 @@ impl ChainIndex {
         InRun::Continue(&remaining[matched..])
     }
 
-    /// Place `remaining` after `offset` blocks of the run (locked by the caller): in the child
-    /// that already continues the run there, in place when the run is this worker's own leaf and
-    /// `offset` is its end, or in a new child linked at `offset`. `Ok(Some)` names a child that
-    /// already existed, for the caller to carry on in; `Err` declines a store that would outgrow
-    /// an arena chunk, with nothing changed.
     #[expect(clippy::too_many_arguments)]
     fn store_at(
         &self,
@@ -1963,9 +1674,6 @@ impl ChainIndex {
         Ok(None)
     }
 
-    /// Extend a leaf in place when its window ends the hash array and the array has room;
-    /// otherwise move it to a larger array. `Err` when the larger array would not fit an arena
-    /// chunk: the run is at the length cap and keeps what it has.
     fn append(&self, run: &Run, blocks: &[StoredBlock]) -> Result<(), AtCap> {
         let block = run.block.load(Ordering::Relaxed);
         let engine = run.engine.load(Ordering::Relaxed);
@@ -1985,10 +1693,8 @@ impl ChainIndex {
                 )
                 .is_ok();
         if claimed {
-            // Release stores: this thread did not take the array, and a reader may still hold it
-            // from the life before. One that reads a word stored here and then passes its
-            // acquire fence reads, in its check of its run's version, the step that ended that
-            // life.
+            // Release stores: a reader may still hold this array from its life before, and must
+            // see, in its version check, the step that ended that life.
             let slots = self.arena.words(block + end as u32, blocks.len());
             for (slot, stored) in slots.iter().zip(blocks) {
                 slot.store(stored.content_hash.0, Ordering::Release);
@@ -2004,8 +1710,6 @@ impl ChainIndex {
         if !self.arena.array_fits(capacity_for(len + blocks.len())) {
             return Err(AtCap);
         }
-        // The standing words are read where they lie and the new ones off the stored blocks:
-        // the run moves with no list built on the way.
         let grown = len + blocks.len();
         let standing = self.arena.words(block + base as u32, len);
         let new_block = self
@@ -2052,13 +1756,9 @@ impl ChainIndex {
         }
     }
 
-    /// Drop `worker` from the grouped places, one run at a time, forwarding what a split moved.
-    /// `true` where the index forgot blocks the worker still holds (the arena or the slab is at
-    /// its end): its map then names places the index no longer holds for it, in runs that may be
-    /// freed and handed out again, so the caller forgets every block of the worker.
+    /// `true` where the index forgot blocks the worker still holds; the caller then forgets every
+    /// block of the worker.
     fn apply_removals(&self, worker: u32, mut work: Vec<Removal>) -> bool {
-        // The runs' headers are the lines the locked work reads first: ask for all of them now
-        // so their misses overlap instead of serialising one run after another.
         for removal in &work {
             if removal.run != GONE {
                 prefetch_read(std::ptr::from_ref(self.slab.run(removal.run)));
@@ -2073,8 +1773,6 @@ impl ChainIndex {
         forgot
     }
 
-    /// Drop `worker` from the offsets of one run, forwarding offsets a split moved on; `true`
-    /// where the index forgot blocks the worker still holds.
     fn remove_from_run(
         &self,
         worker: u32,
@@ -2110,9 +1808,6 @@ impl ChainIndex {
         forgot
     }
 
-    /// Drop `worker` from the given offsets of a run it covers, splitting the run so that the
-    /// pieces it still covers keep their offsets; `true` where the index forgot blocks the worker
-    /// still holds.
     fn remove_ranges(
         &self,
         worker: u32,
@@ -2136,11 +1831,6 @@ impl ChainIndex {
         }
         let mut forgot = false;
         for (low, high) in ranges.into_iter().rev() {
-            // Blocks after the range stay held by this worker too: a hole, so the tail becomes
-            // its own run. A range reaching the worker's end only lowers its cutoff. Where the
-            // tail cannot be split off, or the lower cutoff finds no room for its entry (the
-            // arena or the slab is at its end), the index forgets more than the range: it never
-            // claims a block the worker let go.
             let mut end = high + 1;
             if end < held {
                 if self.split_locked(run_id, meta, end).is_ok() {
@@ -2164,7 +1854,6 @@ impl ChainIndex {
                 break;
             }
         }
-        // Every range is applied: cap the run's prefix holders (a tail eviction adds one).
         self.cap_prefix_holders(run_id, meta);
         forgot
     }
@@ -2175,9 +1864,7 @@ impl ChainIndex {
         self.drop_worker(worker, drained);
     }
 
-    /// Forget every block of `worker` (the worker left) and free its slot; the same name interns
-    /// afresh afterwards. Nothing may write under `worker` from here on: the slot goes to the
-    /// next name interned.
+    /// Nothing may write under `worker` from here on: the slot goes to the next name interned.
     pub fn remove_worker(&self, worker: u32, map: ChainBlockMap) {
         self.drop_worker(worker, map);
         self.release_worker(worker);
@@ -2188,11 +1875,12 @@ impl ChainIndex {
         // shadow the live run that reused the id.
         let mut seen: FxHashSet<(u32, Option<u32>)> = FxHashSet::default();
         let mut work: Vec<(u32, Option<u32>)> = Vec::new();
-        for (_, at) in map {
+        for at in map.places() {
             if seen.insert((at.run, None)) {
                 work.push((at.run, None));
             }
         }
+        drop(map);
         let mut freed = Vec::new();
         while let Some((run_id, generation)) = work.pop() {
             if run_id == GONE {
@@ -2203,7 +1891,6 @@ impl ChainIndex {
             if meta.dead || generation.is_some_and(|generation| generation != run.generation()) {
                 continue;
             }
-            // Blocks of this worker may have moved into suffixes since the map was written.
             for (_, suffix, suffix_generation) in self
                 .arena
                 .forward_records(run.forwards.load(Ordering::Relaxed))
@@ -2227,9 +1914,8 @@ impl ChainIndex {
         }
     }
 
-    /// Every block every worker holds, as `(worker, position, content hash, prefix hash)`;
-    /// for tests and for comparing against the reference indexer. Not consistent under
-    /// concurrent writes.
+    /// Every block every worker holds, as `(worker, position, content hash, prefix hash)`; for
+    /// tests and for comparing against the reference indexer.
     #[doc(hidden)]
     pub fn debug_blocks(&self) -> BTreeSet<(u32, usize, ContentHash, SequenceHash)> {
         let mut out = BTreeSet::new();
@@ -2249,8 +1935,6 @@ impl ChainIndex {
             let hashes = self
                 .arena
                 .words(window.block + window.base, window.len as usize);
-            // The prefix hash after each count of the run's blocks: a child hangs off any offset
-            // and continues from the hash at its own.
             let mut prefixes: Vec<Option<SequenceHash>> = Vec::with_capacity(hashes.len() + 1);
             prefixes.push(prefix);
             for (offset, slot) in hashes.iter().enumerate() {
@@ -2278,22 +1962,14 @@ impl ChainIndex {
         out
     }
 
-    /// Adjacent runs a compaction could fold: a run with exactly one child whose coverage equals
-    /// its own and that has no prefix holders of its own (a prefix holder of the child that is
-    /// not a whole holder of the parent holds a suffix, which one run could not express).
-    /// Returns the pairs and the blocks the children hold. A diagnostic walk, not consistent
-    /// under concurrent writes.
+    /// Counts runs whose only child has the same holders and no prefix holders, and the blocks of
+    /// only children whose holders all hold the parent too.
     #[doc(hidden)]
     pub fn debug_mergeable(&self) -> (usize, usize) {
         let (strict, _, blocks) = self.debug_mergeable_by_rule();
         (strict, blocks)
     }
 
-    /// As [`debug_mergeable`](Self::debug_mergeable), but also counting the pairs a generalised
-    /// merge could fold: the child's whole holders a subset of the parent's and every prefix
-    /// holder of the child a whole holder of the parent (the parent's extra holders would become
-    /// prefix holders of the merged run). Returns `(strict pairs, generalised pairs, blocks of the
-    /// generalised pairs' children)`.
     #[doc(hidden)]
     fn debug_mergeable_by_rule(&self) -> (usize, usize, usize) {
         let (mut strict, mut general, mut blocks) = (0usize, 0usize, 0usize);
@@ -2338,7 +2014,6 @@ impl ChainIndex {
         (strict, general, blocks)
     }
 
-    /// Shape and memory counters.
     pub fn stats(&self) -> ChainIndexStats {
         let allocated = self.slab.allocated();
         let mut stats = ChainIndexStats {
@@ -2381,10 +2056,6 @@ impl ChainIndex {
     }
 }
 
-/// Offsets taken from the map may have moved into suffixes since they were written: send those
-/// on, tagged with the generation the suffix had at the split.
-/// The places of one worker's blocks grouped by run (stored coordinates; the per-run work
-/// forwards what a split moved).
 fn group_by_run(mut refs: Vec<BlockRef>) -> Vec<Removal> {
     refs.sort_unstable_by_key(|at| at.run);
     let mut work: Vec<Removal> = Vec::new();

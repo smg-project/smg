@@ -36,7 +36,6 @@ impl Mismatches {
     }
 }
 
-/// The first eight bytes in hex: enough to match the peer's digest across logs.
 fn short(digest: &[u8]) -> String {
     digest
         .iter()
