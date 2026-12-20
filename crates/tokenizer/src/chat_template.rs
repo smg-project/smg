@@ -3179,6 +3179,11 @@ fn build_environment_with_lowered(
     // like ensure_ascii, separators, and sort_keys that HuggingFace templates use
     env.add_filter("tojson", tojson_filter);
     if was_lowered {
+        use minijinja::{AutoEscape, UndefinedBehavior};
+        debug_assert_eq!(env.undefined_behavior(), UndefinedBehavior::Lenient);
+        debug_assert!(env
+            .get_template("chat")
+            .is_ok_and(|t| get_compiled_template(&t).initial_auto_escape == AutoEscape::None));
         emit_split::register_filters(&mut env);
     }
     // Jinja2's `string` and `trim` filters start with `str(value)` too: a
