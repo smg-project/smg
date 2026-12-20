@@ -3,8 +3,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::{Build, BuildFor, NamedBuilds};
-#[cfg(doc)]
-use crate::document::spec::KeySourceSpec;
 #[cfg(feature = "in-process")]
 use crate::document::spec::{
     index_matching, BindingSpec, IndexSpec, NamedPlugin, Override, ProfileNames, ProfileSpec,

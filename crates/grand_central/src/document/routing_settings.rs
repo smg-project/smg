@@ -8,8 +8,7 @@ use self::translation::{
     both_families, override_lands, presets, three_sided, written, written_from, written_with,
     Planned,
 };
-// The metric is named only by a doc link of this module and by its cases.
-#[cfg(any(test, doc))]
+#[cfg(test)]
 use crate::policies::power_of_two::PowerOfTwoMetric;
 use crate::{
     document::spec::{

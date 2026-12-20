@@ -12,11 +12,6 @@ use super::{
     pair_classes::PartnerClasses, run_side_drawn_written, DrawnPair, DrawnSide, Marks, PairDrawn,
     PairFallback, RefusedPlaces, RowTests, WRITTEN_PAIR_FROM,
 };
-// The imports under `cfg(doc)` hold names that only doc links of this module use.
-#[cfg(doc)]
-use super::{PairTable, Picker, Scorer};
-#[cfg(doc)]
-use crate::{document::spec::Needs, engine::decision::Target, tracking::lease::Lease};
 #[cfg(feature = "in-process")]
 use crate::{engine::view::Phase, Draw};
 use crate::{

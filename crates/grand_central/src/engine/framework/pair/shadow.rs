@@ -2,8 +2,6 @@
 
 use std::cell::OnceCell;
 
-#[cfg(doc)]
-use crate::engine::framework::{side_reads_another_column, side_shadows, SideShadow};
 use crate::{
     engine::{
         decision::{Decision, LiftedVeto, PairSide, Pick, ShedReason},
