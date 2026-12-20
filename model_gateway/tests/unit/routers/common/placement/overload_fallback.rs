@@ -61,8 +61,6 @@ fn a_decode_after_prefill_counts_only_the_first_accepted_overload_fallback() {
     }
 }
 
-/// A realtime session's set-up writes no selection row, but its fallback to
-/// an overloaded worker is counted, as classic counts it.
 #[test]
 fn a_realtime_set_up_counts_its_overload_fallback() {
     let (registry, workers) = fleet(1);
@@ -91,8 +89,6 @@ fn a_realtime_set_up_counts_its_overload_fallback() {
     assert_eq!(selections_by_policy(&rendered).get("round_robin"), None);
 }
 
-/// A pair the prefill admission refuses is picked again from the queue: the
-/// fallback is counted once, when the admission takes the prefill.
 #[test]
 fn a_pair_the_prefill_admission_refuses_counts_no_overload_fallback() {
     let registry = pd_registry(&[
@@ -100,7 +96,6 @@ fn a_pair_the_prefill_admission_refuses_counts_no_overload_fallback() {
         ("grpc://d:1", WorkerType::Decode, Some("NixlConnector")),
     ]);
     let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
-    // A profile that does not filter by capacity picks the full prefill.
     let prefill = document
         .profiles
         .get_mut("prefill")
@@ -149,8 +144,6 @@ fn a_pair_the_prefill_admission_refuses_counts_no_overload_fallback() {
     assert_eq!(overload_fallbacks(&recorder.handle().render()), 1);
 }
 
-/// A ready worker whose overload (or stall) veto follows a scripted per-read
-/// sequence, holding its last value once the sequence ends.
 #[derive(Debug)]
 struct ScriptedOverload {
     worker: BasicWorker,
@@ -325,8 +318,6 @@ impl Worker for ScriptedOverload {
     }
 }
 
-/// Classic overload shedding must not leak `no_available_workers` when a worker's
-/// overload latch clears between selection and failure classification.
 #[test]
 fn classic_overload_shed_keeps_shed_verdict_when_veto_clears_before_classification() {
     for config in [
@@ -358,7 +349,6 @@ fn classic_overload_shed_keeps_shed_verdict_when_veto_clears_before_classificati
             Stated::nothing,
         )
         .expect_err("all-overloaded pool must not select under shedding");
-        // A load push clears one worker's overload latch before failure classification.
         registry.set_worker_overloaded(&workers[0], false);
         let failure = single_failure(
             &registry,
@@ -393,18 +383,10 @@ fn classic_overload_shed_keeps_shed_verdict_when_veto_clears_before_classificati
     }
 }
 
-/// Classic overload shedding retries once when pass 1 observes a worker clear
-/// its veto during miss evaluation (without an extra inter-pass scan), and keeps
-/// the shed verdict when pass 2 sees an all-overloaded pool even if the latch
-/// clears before failure classification.
 #[test]
 fn classic_overload_shed_retries_on_pass_1_recovery_and_keeps_pass_2_shed() {
-    // Each policy's eligibility reads per pass on a 1-worker overloaded pool,
-    // followed by reads on a healthy 1-worker pass:
-    // - cache_aware: 1 / 1 (routing_state)
-    // - power_of_two (default Requests): 16 draw_eligible + 1 get_healthy = 17 / 2
-    // - round_robin: 1 named-list fast path + 1 get_healthy = 2 / 1
-    // - consistent_hashing: 1 pre-filter is_available / 1 pre-filter + 2 is_healthy_and_eligible = 3
+    // Reads per pass on an overloaded 1-worker pool / a healthy one: cache_aware 1/1, power_of_two
+    // 17/2, round_robin 2/1, consistent_hashing 1/3.
     for (config, overloaded_reads, healthy_reads) in [
         (cache_aware_policy(), 1usize, 1usize),
         (
@@ -417,9 +399,6 @@ fn classic_overload_shed_retries_on_pass_1_recovery_and_keeps_pass_2_shed() {
         (PolicyConfig::RoundRobin, 2, 1),
         (PolicyConfig::ConsistentHashing, 1, 3),
     ] {
-        // Case 1: overloaded on pass 1 selection, clear on pass 1 veto
-        // evaluation -> pass 2 retries through the policy and selects cleanly
-        // with no extra `came_free` scan between passes.
         let mut recover_seq = Vec::with_capacity(overloaded_reads + 1);
         recover_seq.extend(std::iter::repeat_n(true, overloaded_reads));
         recover_seq.push(false);
@@ -446,9 +425,6 @@ fn classic_overload_shed_retries_on_pass_1_recovery_and_keeps_pass_2_shed() {
             "{policy_name}: must retry directly on AvailableNow with no extra inter-pass scan"
         );
 
-        // Case 2: pass 1 clears on veto evaluation (triggering pass 2), pass 2
-        // stays overloaded on both selection and veto evaluation, then clears
-        // before classification -> must still classify as AllOverloaded.
         let mut shed_seq = Vec::with_capacity(2 * overloaded_reads + 3);
         shed_seq.extend(std::iter::repeat_n(true, overloaded_reads));
         shed_seq.push(false);
@@ -504,7 +480,6 @@ fn classic_overload_shed_retries_on_pass_1_recovery_and_keeps_pass_2_shed() {
 
 #[test]
 fn classic_overload_shed_retry_preserves_strict_target_worker() {
-    // Target 1 does not exist on a 1-worker pool: alternating veto must decline, not pick worker 0.
     let registry = WorkerRegistry::new();
     registry.set_overload_shed(true);
     let worker = ScriptedOverload::with_sequence("grpc://target:1", &[true, false, true, false]);
@@ -538,7 +513,6 @@ fn classic_overload_shed_retry_preserves_strict_target_worker() {
         "strict target miss must classify as Unavailable, got {failure:?}"
     );
 
-    // Target 0 resolves on the second recovery read when worker 0 comes free.
     let registry = WorkerRegistry::new();
     registry.set_overload_shed(true);
     let worker = ScriptedOverload::with_sequence("grpc://target:0", &[true, false, true, false]);
@@ -779,10 +753,8 @@ fn classic_all_overloaded_miss_becomes_unavailable_without_grand_central_reason_
 fn classic_prefix_hash_eligibility_miss_preserves_shed_verdict() {
     let registry = WorkerRegistry::new();
     registry.set_overload_shed(true);
-    // Simulates BasicWorker::set_overloaded's write-before-publish window:
-    // read 1 (prefilter is_available) and read 3 (veto routing_state) observe stale
-    // published availability (false), while read 2 (PrefixHash is_healthy_and_eligible)
-    // and read 4 (classify_miss is_overloaded) observe the live overload flag (true).
+    // Reads 1 and 3 see stale published availability (false), reads 2 and 4 the live overload flag
+    // (true), as in `set_overloaded`'s write-before-publish window.
     let (worker, reads) =
         ScriptedOverload::with_counter("grpc://ph:1", MODEL, &[false, true, false, true]);
     registry.register(worker).unwrap();
@@ -881,8 +853,6 @@ fn classic_overload_shed_cache_aware_recovery_records_dispatch_accounting() {
         "pass-2 cache_aware recovery must increment processed_requests once"
     );
 
-    // Add worker B with 500 queued tokens and 1 in-flight request; once A holds
-    // the 1,024-token dispatch credit from turn 1, a fresh miss must pick B.
     let worker_b = ScriptedOverload::with_sequence("grpc://ca-acct:2", &[false]);
     worker_b.increment_load();
     registry.register(Arc::clone(&worker_b)).unwrap();
@@ -919,8 +889,6 @@ fn classic_keyed_retry_prefers_untried_overloaded_worker_under_overload_lift() {
         ..Default::default()
     };
 
-    // Exact overload sequence: A and B toggle overload while shedding is off and
-    // consistent hashing lifts overload for the session key.
     let registry = WorkerRegistry::new();
     registry
         .register(ScriptedOverload::with_sequence(
@@ -951,8 +919,6 @@ fn classic_keyed_retry_prefers_untried_overloaded_worker_under_overload_lift() {
         "overload-lifted keyed retry must not revisit tried A when untried B is only overloaded"
     );
 
-    // Oscillating liveness stall empties both prefilters while untried B stays
-    // overloaded; pass-2 Resolve recovery must honor overload_lifted and pick B.
     let registry = WorkerRegistry::new();
     let (worker_a, reads_a) =
         ScriptedOverload::with_stall_counter("grpc://tried:1", &[true, false, true, false], false);
@@ -1106,7 +1072,6 @@ fn classic_overload_shed_manual_and_sticky_recovery_pin_session_for_next_turn() 
         assert_eq!(first.url(), "grpc://pin-a:1", "{label}");
         assert_eq!(reads.load(Ordering::Relaxed), 4, "{label}");
 
-        // Make A busy and add idle B; turn 2 must stay pinned to A.
         worker_a.increment_load();
         let worker_b = ScriptedOverload::with_sequence("grpc://pin-b:2", &[false]);
         registry.register(worker_b).unwrap();

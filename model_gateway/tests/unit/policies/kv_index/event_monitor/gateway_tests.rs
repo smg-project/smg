@@ -1,8 +1,3 @@
-//! The gateway's cases over the worker crate's KV event collector: the
-//! monitor's subscriptions through the gateway's own client and the generated
-//! service to the rounds, and from them into the index. They read the
-//! gateway beside the collector, so they stay with the gateway.
-
 use std::{
     net::SocketAddr,
     pin::Pin,
@@ -30,8 +25,6 @@ use tonic::{transport::Server, Request, Response, Status};
 use super::*;
 use crate::routers::grpc::{backend_client::BasicWorkerBuilder, test_engine::serve_on_loopback};
 
-/// The second subscribe call a scheduler noted, by which the first call's
-/// stream was drained to its end.
 async fn second_request(
     seen: &Mutex<Vec<common::SubscribeKvEventsRequest>>,
 ) -> common::SubscribeKvEventsRequest {
@@ -48,7 +41,6 @@ async fn second_request(
     }
 }
 
-/// The index the monitor keeps for `worker`'s model.
 fn index_of(monitor: &KvEventMonitor, worker: &Arc<dyn Worker>) -> Arc<KvIndex> {
     monitor
         .get_indexer(worker.model_id())
@@ -56,7 +48,6 @@ fn index_of(monitor: &KvEventMonitor, worker: &Arc<dyn Worker>) -> Arc<KvIndex> 
         .expect("the worker's model has its index")
 }
 
-/// One batch of stored events, one block per event, `(hash, block_size)` each.
 fn stored_batch(blocks: &[(i64, usize)]) -> KvEventBatch {
     KvEventBatch {
         sequence_number: 1,
@@ -86,13 +77,10 @@ fn learned(sizes: &DashMap<String, KvBlockSize>) -> Option<usize> {
 #[test]
 fn a_partial_entry_never_sets_the_block_size_below_the_full_block() {
     let sizes: DashMap<String, KvBlockSize> = DashMap::new();
-    // The engine's first batch names a partial entry before a full block.
     KvEventMonitor::learn_block_size(&sizes, "m", &stored_batch(&[(1, 64), (2, 128)]));
     assert_eq!(learned(&sizes), Some(128));
-    // A partial entry on its own never lowers the size.
     KvEventMonitor::learn_block_size(&sizes, "m", &stored_batch(&[(3, 64)]));
     assert_eq!(learned(&sizes), Some(128));
-    // A larger block raises it.
     KvEventMonitor::learn_block_size(&sizes, "m", &stored_batch(&[(4, 256)]));
     assert_eq!(learned(&sizes), Some(256));
 }
@@ -115,31 +103,19 @@ fn the_first_stored_block_replaces_a_provisional_seed() {
             from_events: true,
         })
     );
-    // Empty blocks and batches without stores change nothing.
     KvEventMonitor::learn_block_size(&sizes, "m", &stored_batch(&[(2, 0)]));
     KvEventMonitor::learn_block_size(&sizes, "m", &KvEventBatch::default());
     assert_eq!(learned(&sizes), Some(128));
 }
 
-/// What the test scheduler's `SubscribeKvEvents` does.
 enum Subscribe {
-    /// Accepts the call and never answers it, as an engine still
-    /// starting behind an open port does.
     Hang,
-    /// Answers `UNIMPLEMENTED`, as a backend whose KV event publisher is
-    /// off does.
     Unimplemented,
-    /// Notes the request, then never answers it, like `Hang`.
     RecordRequest(Arc<Mutex<Option<common::SubscribeKvEventsRequest>>>),
-    /// Notes each request; answers the first at once with a stream that
-    /// yields the script's items, then ends, and never answers a later one,
-    /// like `Hang`.
     Once(
         Arc<Mutex<Vec<common::SubscribeKvEventsRequest>>>,
         Vec<Result<KvEventBatch, Status>>,
     ),
-    /// Notes each request and answers with a stream that yields the items,
-    /// then stays open.
     StreamOpen(
         Arc<Mutex<Vec<common::SubscribeKvEventsRequest>>>,
         Vec<Result<KvEventBatch, Status>>,
@@ -276,7 +252,6 @@ fn grpc_worker(addr: SocketAddr) -> Arc<dyn Worker> {
     )
 }
 
-/// A rank worker of a data-parallel engine at `addr`: rank `rank` of `size`.
 fn rank_worker(addr: SocketAddr, rank: usize, size: usize) -> Arc<dyn Worker> {
     Arc::new(
         BasicWorkerBuilder::new(format!("grpc://{addr}"))
@@ -292,16 +267,12 @@ fn rank_worker(addr: SocketAddr, rank: usize, size: usize) -> Arc<dyn Worker> {
     )
 }
 
-/// The test scheduler served on a loopback port bound before it is
-/// handed out, as its address and its server task.
 async fn serve(behaviour: Subscribe) -> (SocketAddr, JoinHandle<()>) {
     let router =
         Server::builder().add_service(TokenSpeedSchedulerServer::new(TestScheduler(behaviour)));
     serve_on_loopback(router).await
 }
 
-/// A loads-only subscription asks the servicer for its records alone,
-/// from the subscription on, and creates no index for the model.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_loads_only_subscription_asks_for_records_alone_and_keeps_no_index() {
     let seen = Arc::new(Mutex::new(None));
@@ -339,16 +310,8 @@ async fn a_loads_only_subscription_asks_for_records_alone_and_keeps_no_index() {
     server.abort();
 }
 
-/// A data-parallel engine's stream names every rank's batches; a
-/// rank worker indexes its rank's and the unranked ones, never another
-/// rank's, so its overlap is its own cache, while every rank's batch
-/// moves its cursor, so the resubscribe cursor is the unpinned worker's.
-/// An unexpanded worker indexes them all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rank_worker_indexes_its_ranks_batches_only() {
-    // Three blocks of distinct content (the chain index is keyed by the
-    // tokens, not the engine's hash), numbered per admission cursor: a
-    // batch that names no rank runs on rank 0's cursor.
     let ranked = |hash: i64, first_token: u32, sequence_number: u64, dp_rank: Option<i32>| {
         let mut batch = stored_batch(&[(hash, 16)]);
         if let Some(kv_cache_event::Data::Stored(stored)) = batch.events[0].data.as_mut() {
@@ -376,8 +339,6 @@ async fn a_rank_worker_indexes_its_ranks_batches_only() {
         monitor
             .on_worker_added(&worker, SubscriptionKind::Events)
             .await;
-        // The subscription asks again once it has drained the stream to its
-        // end, from rank 0's cursor.
         let resumed = second_request(&seen).await;
         let indexer = index_of(&monitor, &worker);
         let worker_id = indexer.intern_worker(worker.url()).unwrap();
@@ -395,9 +356,6 @@ async fn a_rank_worker_indexes_its_ranks_batches_only() {
     }
 }
 
-/// A subscribe call that never answers, retried at every contact with
-/// the worker, must still see the worker's removal: with no shutdown arm
-/// on the call the task lived on and `on_worker_removed` never returned.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn removal_ends_a_subscribe_call_that_never_answers() {
     let (addr, server) = serve(Subscribe::Hang).await;
@@ -407,10 +365,7 @@ async fn removal_ends_a_subscribe_call_that_never_answers() {
     monitor
         .on_worker_added(&worker, SubscriptionKind::Events)
         .await;
-    // Let the task connect and park in the subscribe call.
     tokio::time::sleep(Duration::from_millis(500)).await;
-    // The worker keeps being heard from on other paths; every contact
-    // retries the parked call well inside its deadline.
     let pinger = {
         let worker = Arc::clone(&worker);
         #[expect(
@@ -436,10 +391,6 @@ async fn removal_ends_a_subscribe_call_that_never_answers() {
     server.abort();
 }
 
-/// The subscription asks the servicer for load records before the
-/// publisher's first batch: this gateway admits a `load_only` batch to
-/// no cursor, and the silence of an engine frozen on the first request
-/// it ever receives reaches the wedge rule through no other record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_subscription_asks_for_load_records_before_the_first_batch() {
     let seen = Arc::new(Mutex::new(None));
@@ -471,12 +422,6 @@ async fn the_subscription_asks_for_load_records_before_the_first_batch() {
     server.abort();
 }
 
-/// A backend that serves no KV events (an engine whose publisher is off)
-/// leaves one WARN line, which names the model, carries the servicer's
-/// own reason and says that the model reaches the approximate tree only
-/// when no worker of it publishes; the worker carries a gauge from the
-/// answer until it leaves. Its removal finds the task ended and frees the
-/// slot itself, with the index of the model's last events subscription.
 #[test]
 fn a_backend_without_kv_events_is_a_gauge_until_the_worker_leaves() {
     use crate::observability::logging::test_support::every_line;
@@ -532,10 +477,6 @@ fn a_backend_without_kv_events_is_a_gauge_until_the_worker_leaves() {
                 Some(1.0),
                 "the answer raises the gauge"
             );
-            // The WARN line itself names the model, carries the servicer's
-            // reason and says when the model reaches the tree; the
-            // subscription's start line names the model too, so the
-            // checks are scoped to the refusal's line.
             logs.assert(|lines: &[&str]| {
                 let line = lines
                     .iter()
@@ -564,9 +505,6 @@ fn a_backend_without_kv_events_is_a_gauge_until_the_worker_leaves() {
                 Some(0.0),
                 "the worker's removal lowers it"
             );
-            // The task had ended at the engine's answer, before the removal
-            // began: the removal itself frees the slot and drops the index
-            // of the model's last events subscription.
             assert_eq!(
                 monitor.slot_ids(worker.url()).await,
                 (None, None),
@@ -581,9 +519,6 @@ fn a_backend_without_kv_events_is_a_gauge_until_the_worker_leaves() {
     });
 }
 
-/// A worker whose connection is not the gateway's client carries no
-/// event stream: its subscription is refused as unimplemented, the
-/// worker's gauge rises, and no second connect is asked for.
 #[test]
 fn a_connection_that_is_not_the_gateways_client_carries_no_event_stream() {
     use metrics_exporter_prometheus::PrometheusBuilder;
@@ -632,8 +567,6 @@ fn a_connection_that_is_not_the_gateways_client_carries_no_event_stream() {
             }
             assert_eq!(gauge(), Some(1.0), "the refusal raises the gauge");
             assert_eq!(connector.connects(), 1, "no second connect");
-            // The connect count cannot tell a second subscription over the
-            // kept handle from an end: the loop's own task says it ended.
             let mut ended = false;
             for _ in 0..500 {
                 ended = monitor.task_ended(worker.url()).await;
