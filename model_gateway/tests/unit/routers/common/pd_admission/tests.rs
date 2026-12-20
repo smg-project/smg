@@ -38,7 +38,7 @@ async fn admit_alone(
 }
 
 fn decode_worker(url: &str, window: Option<u16>) -> Arc<dyn Worker> {
-    let mut labels = std::collections::HashMap::new();
+    let mut labels = HashMap::new();
     if let Some(window) = window {
         labels.insert("max_running_requests".to_string(), window.to_string());
     }
@@ -1014,4 +1014,143 @@ async fn wait_histogram_and_queued_gauge_track_held_requests() {
 
     drop(admitted_a);
     drop(holder_b);
+}
+
+#[test]
+fn http_decode_worker_reports_admission_off_without_warning() {
+    use crate::observability::{
+        logging::test_support::every_line, metrics::test_support::render_with_recorder,
+    };
+
+    let logs = every_line();
+    let http_decode: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://127.0.0.1:9919")
+            .model(ModelCard::new("m"))
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Http)
+            .label("max_running_requests", "32")
+            .health_config(no_health_check())
+            .build(),
+    );
+    assert_eq!(admission_window(http_decode.as_ref()), None);
+    let rendered = render_with_recorder(|| announce_decode_window(http_decode.as_ref()));
+    assert!(!logs.contain("PD admission is off for this decode worker"));
+    let line = rendered
+        .lines()
+        .find(|line| line.starts_with("smg_pd_admission_window{") && line.contains(":9919\""))
+        .unwrap_or_else(|| panic!("no window gauge:\n{rendered}"));
+    assert!(line.ends_with(" 0"), "{line}");
+}
+
+#[test]
+fn follow_rebuilt_decode_window_clears_gauge_when_rebuilt_as_non_decode() {
+    use smg_worker::metrics::series::{self as worker_series, WorkerSeriesRecorder};
+
+    const URL: &str = "grpc://127.0.0.1:9920";
+    let series = worker_series::installed_or_default();
+    let recorder = WorkerSeriesRecorder::new(
+        PrometheusBuilder::new().build_recorder(),
+        Arc::clone(series),
+    );
+    let decode = decode_worker(URL, Some(16));
+    let prefill: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(URL)
+            .model(ModelCard::new("m"))
+            .worker_type(WorkerType::Prefill)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .build(),
+    );
+    metrics::with_local_recorder(&recorder, || {
+        announce_decode_window(decode.as_ref());
+        let mut rendered = String::new();
+        series.render_into(&mut rendered);
+        assert!(
+            rendered.contains(&format!("smg_pd_admission_window{{worker=\"{URL}\"}} 16")),
+            "{rendered}"
+        );
+        follow_rebuilt_decode_window(prefill.as_ref());
+        rendered.clear();
+        series.render_into(&mut rendered);
+        assert!(
+            !rendered.contains(&format!("smg_pd_admission_window{{worker=\"{URL}\"}}")),
+            "{rendered}"
+        );
+    });
+}
+
+#[test]
+fn followed_decode_windows_sync_tracks_changes_removals_and_role_flips() {
+    use smg_worker::metrics::series::{self as worker_series, WorkerSeriesRecorder};
+
+    use crate::observability::logging::test_support::every_line;
+
+    const URL: &str = "grpc://127.0.0.1:9921";
+    let logs = every_line();
+    let series = worker_series::installed_or_default();
+    let recorder = WorkerSeriesRecorder::new(
+        PrometheusBuilder::new().build_recorder(),
+        Arc::clone(series),
+    );
+    let registry = WorkerRegistry::new();
+    let followed = FollowedDecodeWindows::new(false);
+
+    metrics::with_local_recorder(&recorder, || {
+        let render = || {
+            let mut out = String::new();
+            series.render_into(&mut out);
+            out
+        };
+
+        registry.register(decode_worker(URL, None));
+        followed.sync(&registry);
+        assert!(
+            render().contains(&format!("smg_pd_admission_window{{worker=\"{URL}\"}} 0")),
+            "{}",
+            render()
+        );
+
+        followed.sync(&registry);
+        registry.register_or_replace(decode_worker(URL, Some(24)));
+        followed.sync(&registry);
+        assert!(
+            render().contains(&format!("smg_pd_admission_window{{worker=\"{URL}\"}} 24")),
+            "{}",
+            render()
+        );
+
+        let prefill: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(URL)
+                .model(ModelCard::new("m"))
+                .worker_type(WorkerType::Prefill)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .build(),
+        );
+        registry.register_or_replace(prefill);
+        followed.sync(&registry);
+        assert!(
+            !render().contains(&format!("smg_pd_admission_window{{worker=\"{URL}\"}}")),
+            "{}",
+            render()
+        );
+
+        let id = registry.get_id_by_url(URL).expect("prefill registered");
+        registry.remove(&id);
+        followed.sync(&registry);
+    });
+
+    logs.assert(|lines: &[&str]| {
+        let warns = lines
+            .iter()
+            .filter(|line| {
+                line.contains("PD admission is off for this decode worker") && line.contains(URL)
+            })
+            .count();
+        if warns == 1 {
+            Ok(())
+        } else {
+            Err(format!("expected 1 warning for {URL}, got {warns}"))
+        }
+    });
 }

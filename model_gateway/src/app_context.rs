@@ -1241,7 +1241,12 @@ impl AppContextBuilder {
                 "Grand Central must be started before the reader of its controller's specs",
             )?;
             let peer = WorkerFollowerSettings::of(address.clone(), tls, name).with_engine(engine);
-            let mut keeper = LinkKeeper::start(peer, store, Arc::clone(&objects), || {});
+            let followed_windows =
+                pd_admission::FollowedDecodeWindows::new(config.disable_pd_admission);
+            let followed_registry = Arc::clone(registry);
+            let mut keeper = LinkKeeper::start(peer, store, Arc::clone(&objects), move || {
+                followed_windows.sync(&followed_registry);
+            });
             let stages = stages.unwrap_or_else(|| config.stage_table(None));
             let denied = config.denied_view_headers().map(str::to_owned);
             keeper.link().say_breaker_vetoes();

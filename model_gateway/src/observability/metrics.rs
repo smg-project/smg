@@ -2091,6 +2091,11 @@ impl Metrics {
         gauge!("smg_pd_admission_window", "worker" => worker).set(window.map_or(0.0, f64::from));
     }
 
+    /// Drops `smg_pd_admission_window` for `worker_url` from the per-worker series store.
+    pub fn remove_pd_admission_window(worker_url: &str) {
+        worker_series::remove_gauge("smg_pd_admission_window", worker_url);
+    }
+
     /// Set the number of requests SMG has admitted to a prefill worker.
     pub fn set_pd_prefill_admission_inflight(worker_url: &str, count: usize) {
         let worker = intern_string(worker_url);
