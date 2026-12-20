@@ -341,6 +341,8 @@ struct TransitionTestHooks {
     before_model_deindex: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
     #[cfg(test)]
     after_worker_leave: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
+    #[cfg(test)]
+    before_worker_insert: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
 }
 
 pub(crate) struct ProbeSnapshot {
@@ -2143,6 +2145,9 @@ impl<G: Generation> WorkerRegistry<G> {
     /// Drop the id [`Self::reserve_id_for_url`] reserved for `url` unless a worker registered under
     /// it.
     pub fn release_reservation(&self, url: &str) {
+        // Serialize with registration and removal so `url` cannot be unbound between a `workers`
+        // write and its matching `url_to_id` or metrics update.
+        let _update = self.global_routing_update.lock();
         self.url_to_id
             .remove_if(url, |_, id| !self.workers.contains_key(id));
     }
@@ -2288,7 +2293,7 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 
     /// Only reads `url_to_id`: pre-removing the mapping would let a concurrent `register()` reclaim
-    /// the URL and the teardown then delete the new mapping.
+    /// the URL before teardown retires its metrics.
     pub fn remove_by_url(&self, url: &str) -> Option<Arc<dyn Worker>> {
         let worker_id = self.resolve_url_to_id(url)?;
         self.remove(&worker_id)
@@ -2438,6 +2443,9 @@ impl<G: Generation> WorkerRegistry<G> {
         if self.workers.contains_key(&worker_id) {
             return None;
         }
+
+        #[cfg(test)]
+        self.pause_at_hook(|h| &mut h.before_worker_insert);
 
         // Record origin before the worker becomes visible: a visible worker with no origin would be
         // treated as mesh-imported.
