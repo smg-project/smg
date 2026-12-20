@@ -1,6 +1,3 @@
-//! A worker's running window, the most requests it runs at once, as its
-//! labels name it and as its load records state it.
-
 use std::{
     collections::HashMap,
     num::NonZeroU16,
@@ -11,9 +8,7 @@ use tokio::sync::watch;
 
 use crate::worker::WorkerLoadResponse;
 
-/// The labels that name a worker's running window, the two spellings engines
-/// use for one count, in the order [`running_window`] prefers them: the order
-/// the servicer's load report reads them in, so the label and `GetLoads` agree.
+/// The order matches the servicer's load report, so the label and `GetLoads` agree.
 pub const WINDOW_LABELS: [&str; 2] = ["max_num_seqs", "max_running_requests"];
 
 /// The running window `labels` name: the first label of [`WINDOW_LABELS`]
@@ -104,9 +99,8 @@ impl Clone for ReportedWindow {
     }
 }
 
-/// A window wider than the count (an explicit flag above 65535 on a large
-/// engine) saturates: a window that wide is the widest the gate and the
-/// capacity sum can use, not no window at all.
+/// A window wider than a u16 saturates: it is the widest the gate and the capacity sum can use, not
+/// no window at all.
 fn saturated(window: u64) -> u16 {
     u16::try_from(window).unwrap_or(u16::MAX)
 }

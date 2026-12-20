@@ -5,10 +5,6 @@ use std::sync::{
 
 use super::*;
 
-/// On a runtime of one thread another task runs while a long output decodes:
-/// it has had a turn before every chunk but the first, and none during an
-/// output of one chunk. Decoded in one piece, the output holds the thread to
-/// its end and the other task's turns stay at zero.
 #[tokio::test(flavor = "current_thread")]
 async fn another_task_runs_between_the_chunks_of_a_long_output() {
     let turns = Arc::new(AtomicUsize::new(0));
@@ -43,7 +39,6 @@ async fn another_task_runs_between_the_chunks_of_a_long_output() {
         );
     }
 
-    // An output of one chunk never yields: no turn of the other task in it.
     let before = turns.load(Ordering::Relaxed);
     let stopped = decode_in_chunks(&ids[..DECODE_CHUNK_TOKENS], |_| Ok::<_, ()>(false)).await;
     assert_eq!(
@@ -53,9 +48,6 @@ async fn another_task_runs_between_the_chunks_of_a_long_output() {
     other.abort();
 }
 
-/// A stop ends the read at the chunk the decoder matched it in, and a failure
-/// at the chunk that failed: the chunks after it are not read. No token, no
-/// call.
 #[tokio::test(flavor = "current_thread")]
 async fn a_stop_or_a_failure_ends_the_read_at_its_chunk() {
     let ids = vec![7_u32; 3 * DECODE_CHUNK_TOKENS];

@@ -49,8 +49,6 @@ async fn context_not_available_after_scope_exits() {
     assert!(current_request_context().is_none());
 }
 
-// ── ExtraColumns task-local ──────────────────────────────────────────
-
 #[tokio::test]
 async fn extra_columns_returns_none_outside_scope() {
     assert!(current_extra_columns().is_none());

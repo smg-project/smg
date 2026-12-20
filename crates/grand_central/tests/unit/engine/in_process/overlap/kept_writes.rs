@@ -1,6 +1,3 @@
-//! Only the writing thread sees its pending writes alongside the record. When the record
-//! is free, the new column write here precedes the kept write.
-
 use super::*;
 
 #[test]
@@ -59,7 +56,6 @@ fn a_column_reads_the_write_its_thread_keeps_and_the_next_turn_is_kept() {
     assert_eq!(prefills.affinity.left_out(), 0);
 }
 
-/// A leave invalidates the first write. The shorter prefix uses the new leave count.
 #[test]
 fn a_write_a_leave_made_stale_takes_no_kept_write_with_it() {
     let (affinity, _, _) = hosted(false);
@@ -92,7 +88,6 @@ fn a_write_a_leave_made_stale_takes_no_kept_write_with_it() {
     assert_eq!(bed.affinity.left_out(), 0);
 }
 
-/// At the eight-write limit, keeping a stale write would evict the oldest valid one.
 #[test]
 fn a_stale_write_that_meets_a_held_record_is_not_kept() {
     for leading in [false, true] {
