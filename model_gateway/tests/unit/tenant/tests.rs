@@ -11,32 +11,24 @@ fn canonical_forms_accepted() {
 
 #[test]
 fn non_canonical_forms_rejected() {
-    // Unprefixed (Explicit-only, admin-not-serving-path form).
     assert!(!is_canonical_serving_tenant_key("team-red"));
-    // Empty id after a valid prefix.
     assert!(!is_canonical_serving_tenant_key("auth:"));
     assert!(!is_canonical_serving_tenant_key("header:"));
     assert!(!is_canonical_serving_tenant_key("auth: team-red"));
     assert!(!is_canonical_serving_tenant_key("auth:team-red "));
     assert!(!is_canonical_serving_tenant_key("header: team-red"));
     assert!(!is_canonical_serving_tenant_key("header:team-red "));
-    // Outside to_str()'s alphabet.
     assert!(!is_canonical_serving_tenant_key("header:héllo"));
     assert!(!is_canonical_serving_tenant_key("header:team\u{1}red"));
-    // Not a real IP address.
     assert!(!is_canonical_serving_tenant_key("ip:not-an-ip"));
-    // Parseable but non-canonical: expanded/uppercase IPv6 never
-    // matches the compressed lowercase form `into_key()` produces.
+    // Expanded or uppercase IPv6 never matches the compressed lowercase form `into_key()` produces.
     assert!(!is_canonical_serving_tenant_key(
         "ip:2001:0DB8:0000:0000:0000:0000:0000:0001"
     ));
-    // Unknown prefix.
     assert!(!is_canonical_serving_tenant_key("tenant:team-red"));
     assert!(!is_canonical_serving_tenant_key(""));
 }
 
-/// Stored records are scoped to the identities the gateway vouches for;
-/// an address or an anonymous caller is no tenant.
 #[test]
 fn storage_tenant_is_the_canonical_key_of_a_vouched_identity_only() {
     let tenant_of = |identity: TenantIdentity| {
@@ -57,8 +49,6 @@ fn storage_tenant_is_the_canonical_key_of_a_vouched_identity_only() {
     assert_eq!(tenant_of(TenantIdentity::Anonymous), None);
 }
 
-/// A text past the stack buffer takes the two-step path and reads the
-/// same as the one-allocation path.
 #[test]
 fn a_key_past_the_stack_buffer_keeps_its_form() {
     let long = "x".repeat(300);
@@ -70,8 +60,6 @@ fn a_key_past_the_stack_buffer_keeps_its_form() {
     assert!(is_canonical_serving_tenant_key(short.as_str()));
 }
 
-/// An IPv4 caller's key, laid out by hand, reads as the formatted address:
-/// every first octet, and one, two and three digits in each place.
 #[test]
 fn an_ipv4_callers_key_is_the_formatted_address() {
     let mut addrs: Vec<Ipv4Addr> = ["0.0.0.0", "255.255.255.255", "127.0.0.1", "10.1.20.255"]
@@ -117,9 +105,6 @@ fn matches_what_tenant_identity_actually_produces() {
     ));
 }
 
-/// A `header:` key is the key a tenant header's identity makes, and no
-/// other identity's key is one: the form a request resolves to only while
-/// the tenant header is trusted.
 #[test]
 fn only_a_header_identitys_key_is_a_header_tenant_key() {
     let header = canonical_tenant_key(TenantIdentity::Header(Arc::from("team-red")));

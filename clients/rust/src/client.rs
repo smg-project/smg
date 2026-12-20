@@ -37,7 +37,6 @@ pub struct SmgClient {
 }
 
 impl SmgClient {
-    /// Create a new client with the given configuration.
     pub fn new(config: ClientConfig) -> Result<Self, SmgError> {
         let transport = Transport::new(&config)?;
         Ok(Self { transport })

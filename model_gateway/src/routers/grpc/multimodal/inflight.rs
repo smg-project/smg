@@ -1,6 +1,3 @@
-//! Cap on the preprocessed media bytes the gateway holds in flight for engines,
-//! and the gauge of what it holds, budget or not.
-
 use std::{
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -18,32 +15,25 @@ use crate::{middleware::SHED_RETRY_AFTER_SECS, observability::metrics::Metrics, 
 /// Granularity of the budget, so the permit count stays within the semaphore's range;
 /// a budget below one unit rounds to nothing, which the configuration refuses.
 pub(crate) const UNIT_BYTES: usize = 1024;
-/// How long a request waits for bytes to free up before it is refused.
 const WAIT: Duration = Duration::from_secs(2);
 
-/// Why a reservation was refused.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum InflightRefusal {
-    /// Larger than the whole budget; waiting would never help.
     TooLarge,
-    /// The budget did not free up in time.
     Busy,
 }
 
-/// Bytes of preprocessed media the gateway may hold in flight at once.
 pub(crate) struct MultimodalInflight {
     budget_bytes: usize,
     units: usize,
     semaphore: Arc<Semaphore>,
-    /// What the requests currently queued for room are holding.
     waiting: AtomicUsize,
     wait: Duration,
 }
 
 impl MultimodalInflight {
     pub(crate) fn new(budget_bytes: usize) -> Self {
-        // Rounded down, so a budget that is not a whole number of units is enforced at the
-        // nearest value below it rather than above. A budget under one unit admits nothing.
+        // Rounded down; a budget under one unit admits nothing.
         let units = (budget_bytes / UNIT_BYTES).min(Semaphore::MAX_PERMITS);
         Self {
             budget_bytes: units * UNIT_BYTES,
@@ -64,7 +54,6 @@ impl MultimodalInflight {
         self.budget_bytes
     }
 
-    /// Hold `bytes` of the budget until the returned permit drops.
     pub(crate) async fn reserve(&self, bytes: usize) -> Result<InflightPermit, InflightRefusal> {
         let units = bytes.div_ceil(UNIT_BYTES);
         if units > self.units {
@@ -73,9 +62,8 @@ impl MultimodalInflight {
         let Ok(permit_units) = u32::try_from(units) else {
             return Err(InflightRefusal::TooLarge);
         };
-        // A request keeps its media while it queues, so the queue weighs as much as the budget
-        // does. Turning arrivals away past one budget's worth of queue keeps what the gateway
-        // holds bounded however many callers wait.
+        // A queued request keeps its media, so arrivals past one budget's worth of queue are turned
+        // away to bound what the gateway holds.
         let queued = Waiting::enter(&self.waiting, units);
         if queued.total() > self.units {
             return Err(InflightRefusal::Busy);
@@ -88,7 +76,6 @@ impl MultimodalInflight {
     }
 }
 
-/// One queued request's share of the waiting total, given back on drop.
 struct Waiting<'a> {
     waiting: &'a AtomicUsize,
     units: usize,
@@ -116,8 +103,6 @@ impl Drop for Waiting<'_> {
     }
 }
 
-/// Releases its share of the budget when dropped and takes its bytes off the
-/// in-flight gauge. Without a budget it holds nothing and counts alone.
 #[derive(Debug)]
 pub(crate) struct InflightPermit {
     _permit: Option<OwnedSemaphorePermit>,
@@ -125,7 +110,6 @@ pub(crate) struct InflightPermit {
 }
 
 impl InflightPermit {
-    /// `bytes` on the gauge (`smg_mm_inflight_bytes`) until the drop.
     fn counting(bytes: usize, permit: Option<OwnedSemaphorePermit>) -> Self {
         Metrics::record_mm_inflight_reserved(bytes);
         Self {
@@ -141,9 +125,6 @@ impl Drop for InflightPermit {
     }
 }
 
-/// Reserve room for a request's media bytes, or the response that refuses it.
-/// Without a budget nothing is held: the bytes go on the gauge until the
-/// permit drops, so the gauge reads either way.
 pub(crate) async fn reserve_multimodal_inflight(
     inflight: Option<&MultimodalInflight>,
     bytes: usize,
@@ -170,9 +151,6 @@ pub(crate) async fn reserve_multimodal_inflight(
                 "multimodal_inflight_budget",
                 "the gateway is already holding its budget of preprocessed media in flight; retry shortly",
             );
-            // "Retry shortly" says how short, the way the gateway's other
-            // sheds do, so a client that honours the header paces itself
-            // instead of meeting the same full budget again at once.
             response
                 .headers_mut()
                 .insert(RETRY_AFTER, HeaderValue::from(SHED_RETRY_AFTER_SECS));

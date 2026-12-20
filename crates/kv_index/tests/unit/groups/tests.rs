@@ -1,18 +1,14 @@
 use super::*;
 use crate::reference::request_prefix_hashes;
 
-/// A request of `blocks` blocks: content hash `100 + position`.
 fn contents(blocks: usize) -> Vec<ContentHash> {
     (0..blocks as u64).map(|at| ContentHash(100 + at)).collect()
 }
 
-/// The worker's own hash of the block at `position`.
 fn engine(position: usize) -> SequenceHash {
     SequenceHash(1000 + position as u64)
 }
 
-/// A view whose main group holds the whole request and whose group `index` of `kind`
-/// retains the blocks at `retained`.
 fn view(index: u32, kind: GroupKind, blocks: usize, retained: &[usize]) -> WorkerGroups {
     let view = WorkerGroups::new();
     let main: Vec<(SequenceHash, ContentHash)> = contents(blocks)
@@ -33,9 +29,6 @@ fn prefixes(blocks: usize) -> Vec<SequenceHash> {
 
 const WINDOW: GroupKind = GroupKind::SlidingWindow { window: 64 };
 
-/// A restart of the worker's index keeps the memberships the names had: a retained block
-/// waits under the worker's hash and is placed again by the main store that names it, and
-/// the hit it gave the rule is the same before and after.
 #[test]
 fn a_restart_keeps_the_memberships_for_the_names_to_come() {
     let path = prefixes(4);
@@ -58,8 +51,6 @@ fn a_restart_keeps_the_memberships_for_the_names_to_come() {
     assert_eq!(view.cap(&path, 4, 16).depth, 2);
 }
 
-/// Block 16, window 64: four contiguous retained blocks ending at the hit, else the leading
-/// run. The cells are the engine's sliding-window lookup read right to left.
 #[test]
 fn a_sliding_window_group_needs_its_tail_at_the_hit_or_keeps_the_leading_run() {
     let path = prefixes(10);
@@ -93,7 +84,6 @@ fn a_sliding_window_group_needs_its_tail_at_the_hit_or_keeps_the_leading_run() {
         assert_eq!(cap.depth, want, "{note}: retained {retained:?}");
         assert_eq!(cap.by, (want < 10).then_some(1), "{note}");
     }
-    // A shorter full-attention depth: the tail is looked for below it.
     assert_eq!(
         view(1, WINDOW, 10, &[4, 5, 6, 7]).cap(&path, 7, 16),
         Cap {
@@ -107,15 +97,11 @@ fn a_sliding_window_group_needs_its_tail_at_the_hit_or_keeps_the_leading_run() {
     );
 }
 
-/// The window's block count is the engine's own: `cdiv(window - 1, block)`, the blocks
-/// holding the tokens the window reads before the next one. A window one token past a
-/// block multiple needs one block, not two: with block 16, one retained block ending at the
-/// hit serves a 17-token window whole, and a window of 18 tokens needs two. The expected
-/// values are the engine's lookup rule read at that boundary, not this code's.
+/// The window's block count is the engine's own: `cdiv(window - 1, block)`. The expected values are
+/// the engine's lookup rule read at that boundary, not this code's.
 #[test]
 fn a_window_one_token_past_a_block_multiple_needs_one_block() {
     let path = prefixes(4);
-    // (window tokens, blocks the rule needs) -> the hit with one retained block at the end
     let cells = [(16, 1, 4), (17, 1, 4), (18, 2, 0), (32, 2, 0), (33, 2, 0)];
     for (window, need, want) in cells {
         let view = view(1, GroupKind::SlidingWindow { window }, 4, &[3]);
@@ -125,8 +111,6 @@ fn a_window_one_token_past_a_block_multiple_needs_one_block() {
             "window {window}: {need} block(s), one retained at the hit"
         );
     }
-    // Two retained blocks ending at the hit serve the windows of up to 33 tokens (two
-    // blocks), not 34 (three).
     for (window, want) in [(17, 4), (18, 4), (32, 4), (33, 4), (34, 0)] {
         let view = view(1, GroupKind::SlidingWindow { window }, 4, &[2, 3]);
         assert_eq!(
@@ -158,9 +142,6 @@ fn a_state_group_ends_the_hit_at_its_rightmost_retained_block() {
     );
 }
 
-/// Two groups: each shrinks the candidate in turn until nothing moves. A state block at 5
-/// takes the window's tail at 6..9 out of reach, and the window group then finds no tail
-/// at or below 6 and no leading run: the engine recomputes the whole prompt.
 #[test]
 fn the_rule_is_the_fixed_point_over_the_groups() {
     let path = prefixes(10);
@@ -174,7 +155,6 @@ fn the_rule_is_the_fixed_point_over_the_groups() {
             by: Some(1)
         }
     );
-    // With the window's tail also at 2..5 the fixed point is 6.
     view.group_stored(1, &[engine(2), engine(3), engine(4), engine(5)]);
     assert_eq!(
         view.cap(&path, 10, 16),
@@ -185,8 +165,6 @@ fn the_rule_is_the_fixed_point_over_the_groups() {
     );
 }
 
-/// A group whose blocks span several main blocks (a state checkpoint every four): the
-/// block ends on the main block that names it, and a hit ends there.
 #[test]
 fn a_wider_group_block_is_read_at_the_main_block_it_ends_on() {
     let path = prefixes(12);
@@ -201,7 +179,6 @@ fn a_wider_group_block_is_read_at_the_main_block_it_ends_on() {
     );
     view.group_stored(2, &[engine(11)]);
     assert_eq!(view.cap(&path, 12, 16).depth, 12);
-    // Window 128 over 64-token group blocks: two group blocks make the tail.
     let wide = self::view(1, GroupKind::SlidingWindow { window: 128 }, 12, &[]);
     wide.learn(1, None, 64);
     wide.group_stored(1, &[engine(7), engine(11)]);
@@ -257,8 +234,6 @@ fn a_group_the_rule_cannot_read_leaves_the_overlap_standing() {
     );
     assert_eq!(far.retained_blocks(), 0);
 
-    // One store naming the groups that keep a boundary's hashes: a mask (a window of
-    // one block, so the one block serves it).
     let masked = view(1, GroupKind::SlidingWindow { window: 16 }, 10, &[]);
     masked.learn(2, Some(GroupKind::State), 0);
     assert_eq!(masked.stored(0b110, &[engine(9)]), (1, 0));
@@ -372,9 +347,6 @@ fn a_later_kind_replaces_an_unknown_one_and_the_mask_is_per_group() {
     assert_eq!(view.retained_blocks(), 0);
 }
 
-/// The main copy leaves while the window still holds the block, then comes back: the
-/// block keeps its membership throughout, and a removal from the group after the main
-/// copy left still finds it.
 #[test]
 fn a_block_a_group_retains_outlives_its_main_copy() {
     let path = prefixes(4);
@@ -386,9 +358,6 @@ fn a_block_a_group_retains_outlives_its_main_copy() {
     view.main_removed(&[engine(3), engine(2)]);
     view.group_removed(1, &[engine(3), engine(2)]);
     assert_eq!((view.retained_blocks(), view.named_blocks()), (2, 2));
-    // A re-store of the first block from the root keeps its name (the first position is
-    // its content hash). A store that names a held block from the root moves it there, as
-    // the index keeps one place per hash: the membership follows the new name.
     view.main_removed(&[engine(0)]);
     view.main_stored(None, &[(engine(0), ContentHash(100))]);
     assert_eq!(view.cap(&path, 2, 16).depth, 2);
@@ -401,10 +370,6 @@ fn a_block_a_group_retains_outlives_its_main_copy() {
     assert_eq!(view.retained_blocks(), 2, "the membership moved, not lost");
 }
 
-/// The window group's store comes ahead of the main group's (the engines publish it first,
-/// a relay snapshot replays the group lanes first): its blocks wait by the worker's hash
-/// and are placed when the main store names them, in that batch or a later one; a removal
-/// while waiting takes them out, a clear forgets them, and the wait is bounded.
 #[test]
 fn a_group_store_ahead_of_its_main_store_is_placed_when_the_main_store_comes() {
     let path = prefixes(4);
@@ -448,9 +413,6 @@ fn a_group_store_ahead_of_its_main_store_is_placed_when_the_main_store_comes() {
     assert_eq!(view.dropped_blocks(), 8, "the refused blocks are counted");
 }
 
-/// The restart seeds the signal's blocks as waiting under the signal group's bit, and that
-/// wait is bounded as the store path's is: beyond the cap the rest are counted dropped, so
-/// an engine's resend of a long signal era cannot grow the view without bound.
 #[test]
 fn the_restarts_wait_is_bounded() {
     let view = WorkerGroups::new();
@@ -471,9 +433,6 @@ fn the_restarts_wait_is_bounded() {
     assert_eq!(view.dropped_blocks(), 2);
 }
 
-/// A main store under a parent the index knew and the view does not (the view came after
-/// the parent was indexed) names nothing: a child chained from the first position would
-/// carry a name no request computes, so it is counted instead.
 #[test]
 fn a_block_under_a_parent_the_view_does_not_know_is_not_named() {
     let view = WorkerGroups::new();
@@ -490,8 +449,6 @@ fn a_block_under_a_parent_the_view_does_not_know_is_not_named() {
     assert_eq!(view.cap(&prefixes(2), 2, 16).depth, 2);
 }
 
-/// A view created after the worker's first main stores were indexed, or one that could not
-/// name a block, reads nothing: the rule leaves the overlap standing until a clear.
 #[test]
 fn an_incomplete_view_leaves_the_overlap_standing_until_a_clear() {
     let path = prefixes(4);
@@ -556,10 +513,6 @@ fn the_registry_is_a_table_by_worker_id() {
     assert!(views.read().view(300).is_some(), "the far view stays");
 }
 
-/// Keys whose product with the multiplier of the unkeyed hash is small share every bit of the
-/// hash a bucket takes, so they would share one bucket of a map of any size. Under each of a
-/// fixed set of map words the keyed hash of the group view's maps spreads them over the
-/// buckets, and a map keyed so holds and finds every one.
 #[test]
 fn a_bucket_of_the_group_maps_does_not_follow_from_the_key_alone() {
     use std::hash::BuildHasher;

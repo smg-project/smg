@@ -1,11 +1,5 @@
-//! A write whose outcome its writer cannot know. Every case here runs
-//! over a store whose write stalls, loses a race, fails, lands with its
-//! answer lost, or lands late.
-
 use super::*;
 
-/// A backend whose first write runs what happens between this
-/// candidate's read and its write.
 struct Stalled {
     lease: MemoryLease,
     between: Option<Box<dyn FnOnce() + Send>>,
@@ -34,12 +28,6 @@ impl LeaseBackend for Stalled {
 
 #[test]
 fn a_take_that_lands_after_a_later_holders_record_went_opens_after_that_holders_fence() {
-    // b reads an absent lease and stalls before its write. c takes the
-    // lease meanwhile and leads, and its record is removed: b's write
-    // lands over an absent record again. c leads to one renew deadline
-    // past its last renewal, which b never saw, so b's lead opens one
-    // renew deadline after its own write returned, by the clock: no
-    // instant has both fences open.
     let settings = ElectionSettings {
         duration: Duration::from_millis(60),
         renew_period: Duration::from_millis(10),
@@ -79,8 +67,6 @@ fn a_take_that_lands_after_a_later_holders_record_went_opens_after_that_holders_
     let returned = Instant::now();
     assert_eq!(take, TickOutcome::Acquired { term: 1 });
     let renewed = renewed.recv().expect("the other holder's last renewal");
-    // b renews while c may still lead, and reads closed to the end of
-    // c's fence.
     let within = renewed + settings.renew_deadline / 2;
     assert_eq!(
         b.tick(within).expect("renew"),
@@ -91,8 +77,6 @@ fn a_take_that_lands_after_a_later_holders_record_went_opens_after_that_holders_
     let closes = renewed + settings.renew_deadline;
     assert_eq!(c_fence.leader_term(closes), Some(1));
     assert_eq!(b.fence().leader_term(closes), None);
-    // b's lead opens past it, one renew deadline after its write
-    // returned: the step that returned is no earlier than that write.
     let opens = returned + settings.renew_deadline;
     assert!(opens > closes);
     assert_eq!(
@@ -103,9 +87,6 @@ fn a_take_that_lands_after_a_later_holders_record_went_opens_after_that_holders_
     assert_eq!(c_fence.leader_term(opens), None);
 }
 
-/// A backend that lets another candidate write between this candidate's
-/// read and its write: the race a compare-and-swap exists for. A case
-/// may set the rival after the candidate's take.
 pub(super) struct Interposed {
     pub(super) lease: MemoryLease,
     pub(super) rival: Arc<Mutex<Option<LeaseRecord>>>,
@@ -168,9 +149,6 @@ fn a_take_the_rival_won_is_a_race_and_the_next_tick_follows() {
     assert_eq!(lease.clone().read().expect("read"), Some(rival));
 }
 
-/// A holder over a store where another replica's write lands between
-/// its next read and its next write: `theirs` makes that record from
-/// the holder's own, and it is stored one wall instant after it.
 fn led_before_a_rivals_write(
     t0: Instant,
     theirs: impl FnOnce(LeaseRecord) -> LeaseRecord,
@@ -191,8 +169,6 @@ fn led_before_a_rivals_write(
     a
 }
 
-/// A holder over a store where another replica's release under term
-/// nine lands between its next read and its next write.
 fn led_before_a_rivals_release(t0: Instant) -> Elector {
     led_before_a_rivals_write(t0, |mine| LeaseRecord {
         holder: String::new(),
@@ -204,9 +180,6 @@ fn led_before_a_rivals_release(t0: Instant) -> Elector {
 
 #[test]
 fn a_release_that_lands_under_a_renewals_write_is_observed_at_the_read_after_it() {
-    // The renewal's write comes back moved and the lease is read again.
-    // That record is a sight as any other: the run counts its term, so
-    // the standing reads it and the next take is above it.
     let t0 = Instant::now() + AHEAD;
     let mut a = led_before_a_rivals_release(t0);
     assert_eq!(
@@ -226,9 +199,6 @@ fn a_release_that_lands_under_a_renewals_write_is_observed_at_the_read_after_it(
 
 #[test]
 fn a_release_that_lands_under_a_stops_write_is_observed_at_the_read_after_it() {
-    // The same race at a stop: the release's write comes back moved, the
-    // lease read again is released under a term above this run's, and
-    // the run counts that term.
     let t0 = Instant::now() + AHEAD;
     let mut a = led_before_a_rivals_release(t0);
     assert!(a.release().expect("the release"));
@@ -239,10 +209,6 @@ fn a_release_that_lands_under_a_stops_write_is_observed_at_the_read_after_it() {
 
 #[test]
 fn a_take_that_lands_under_a_renewals_write_is_observed_at_the_read_after_it() {
-    // The rival's write is a take, a held record under the next term.
-    // The look that loses the lease names its holder; the run counts
-    // its term and keeps the record, and its wait for that record
-    // counts from the read that found it.
     let t0 = Instant::now() + AHEAD;
     let mut a = led_before_a_rivals_write(t0, |mine| LeaseRecord {
         holder: "b@host:2".to_owned(),
@@ -262,9 +228,6 @@ fn a_take_that_lands_under_a_renewals_write_is_observed_at_the_read_after_it() {
         Some(("b@host:2", 2))
     );
     assert_eq!(a.highest_term(), 2);
-    // The rival's record stood still for its duration since that read:
-    // a look a microsecond under the wait's end still follows it, and
-    // the take at its end is above the term counted.
     assert_eq!(
         a.tick(t0 + 4 * S - Duration::from_micros(1))
             .expect("a look inside the wait"),
@@ -279,8 +242,6 @@ fn a_take_that_lands_under_a_renewals_write_is_observed_at_the_read_after_it() {
     );
 }
 
-/// A backend whose writes fail while `fails` is above zero, as a stalled
-/// file system or an API server away would.
 pub(super) struct Failing {
     pub(super) lease: MemoryLease,
     pub(super) fails: Arc<AtomicU32>,
@@ -360,10 +321,6 @@ fn a_failed_renewal_leaves_the_holder_its_record_and_the_fence_to_its_deadline()
 
 #[test]
 fn a_take_whose_renewals_do_not_land_never_leads() {
-    // The lead of a take with no holder to wait for opens one renew
-    // deadline after the take, and a fence runs one renew deadline past
-    // its last renewal: with no renewal landed the two meet, and no
-    // instant reads this term as the leader's.
     let lease = MemoryLease::new();
     let fails = Arc::new(AtomicU32::new(0));
     let backend = Failing {
@@ -382,8 +339,6 @@ fn a_take_whose_renewals_do_not_land_never_leads() {
         assert_eq!(fence.leader_term(at), None, "{after} us after the take");
     }
     assert!(!a.waits_to_lead(), "the wait ended at its instant");
-    // A renewal that lands after all leads from its own instant, as a
-    // renewal past a fence that closed by itself does.
     let late = t0 + 2 * S + Duration::from_millis(500);
     assert_eq!(
         a.tick(late).expect("renew"),
@@ -396,9 +351,6 @@ fn a_take_whose_renewals_do_not_land_never_leads() {
 
 #[test]
 fn a_take_whose_write_failed_waits_for_nothing_while_it_follows_a_rival() {
-    // The wait belongs to a take that landed with its answer. An attempt
-    // in doubt is no take: the reader says no from the failed write on,
-    // and through the steps that follow the rival that took the lease.
     let lease = MemoryLease::new();
     let backend = Failing {
         lease: lease.clone(),
@@ -446,10 +398,6 @@ fn a_failed_release_keeps_the_record_for_a_retry_and_the_fence_closed() {
 
 #[test]
 fn a_term_whose_write_failed_goes_into_the_release_at_the_next_word() {
-    // The write of nine over the release fails: the term is counted and
-    // the record stays under five. A lower word, seven, then writes the
-    // highest term this run saw and not its own: the candidate that
-    // takes next takes above nine.
     let lease = MemoryLease::new();
     let fails = Arc::new(AtomicU32::new(0));
     let backend = Failing {
@@ -484,13 +432,8 @@ fn a_term_whose_write_failed_goes_into_the_release_at_the_next_word() {
 
 #[test]
 fn a_term_said_over_an_empty_record_writes_nothing() {
-    // An empty record, released under term zero, is no holder's
-    // release: a manifest put under a live holder reads so, and the
-    // take over it opens its fence a renew deadline late for a holder
-    // the taker never saw. A candidate whose take over it failed is
-    // told a term: the term is counted and the record stays empty.
-    // Written under the term it would read as a release, and the next
-    // take would lead at once.
+    // An empty record, released under term zero, is no holder's release; written under the told
+    // term it would read as a release and the next take would lead at once.
     let mut lease = MemoryLease::new();
     let empty = LeaseRecord::default();
     assert_eq!(
@@ -508,8 +451,6 @@ fn a_term_said_over_an_empty_record_writes_nothing() {
     assert!(!c.step_down(Some(5), t0).expect("the word"));
     assert_eq!(lease.clone().read().expect("read"), Some(empty));
     assert_eq!(c.highest_term(), 5);
-    // The next take is still a take over an empty record: at once, and
-    // its fence a renew deadline late.
     let mut d = candidate(&lease, "d@host:4");
     assert_eq!(d.tick(t0).expect("take"), TickOutcome::Acquired { term: 1 });
     let fence = d.fence();
@@ -528,11 +469,6 @@ fn a_term_said_over_an_empty_record_writes_nothing() {
 
 #[test]
 fn a_term_told_while_a_take_is_in_doubt_stands_over_the_take_that_landed() {
-    // The take lands and its answer is lost: the run holds nothing it
-    // knows of when a term of seven is said, and the term is counted.
-    // The step that finds the take landed under term one leaves the
-    // lease as the word would have: no step leads under a term below
-    // the highest its run saw.
     let lease = MemoryLease::new();
     let fails = Arc::new(AtomicU32::new(1));
     let backend = LandsThenErrors {
@@ -551,13 +487,9 @@ fn a_term_told_while_a_take_is_in_doubt_stands_over_the_take_that_landed() {
     assert!(!a.is_holder());
     assert!(!a.took_unsynced(), "the take left is no take out of sync");
     assert_eq!(a.fence().leader_term(t0 + S), None);
-    // The take had no holder to wait for and never led: its release
-    // says the term told and hands the take's wait on.
     let left = lease.clone().read().expect("read").expect("the record");
     assert!(left.is_released());
     assert_eq!((left.term, left.duration_ms), (7, 2_000));
-    // The run takes nothing inside its hold, one lease duration from the
-    // step that left, and leads above the term said after it.
     assert_eq!(
         a.tick(t0 + 4 * S - Duration::from_micros(1))
             .expect("inside the hold"),
@@ -586,8 +518,6 @@ fn a_release_that_fails_at_the_word_is_tried_again_at_every_step_and_never_renew
     a.step_down(Some(7), word).expect_err("the backend is away");
     assert!(a.is_holder(), "kept for the retry");
     assert_eq!(a.fence().leader_term(word), None, "closed at the word");
-    // The next step is the release again, not a renewal: the fence stays
-    // closed and the record is not renewed under the term it left.
     a.tick(t0 + S).expect_err("the backend is still away");
     assert_eq!(a.fence().leader_term(t0 + S), None);
     let stored = lease.clone().read().expect("read").expect("the record");
@@ -634,8 +564,6 @@ fn a_release_under_a_told_term_that_landed_but_errored_reads_as_released_at_the_
         ("", 7),
         "the release landed"
     );
-    // The next step finds its own release under the term it was told:
-    // the lease is given up, and it waits its turn.
     assert_eq!(
         a.tick(t0 + S).expect("look"),
         TickOutcome::Waiting { term: 7 }
@@ -666,8 +594,6 @@ fn a_leaving_holder_whose_lease_was_taken_before_its_release_landed_has_lost_it(
     fails.store(1, Ordering::Relaxed);
     let word = t0 + S / 2;
     a.step_down(None, word).expect_err("the backend is away");
-    // The record stands unrenewed for its duration and the standby
-    // takes it; the leaving holder reads that as its loss.
     assert_eq!(
         b.tick(t0 + 3 * S).expect("take"),
         TickOutcome::Acquired { term: 2 }
@@ -680,8 +606,6 @@ fn a_leaving_holder_whose_lease_was_taken_before_its_release_landed_has_lost_it(
         }
     );
     assert!(!a.is_holder());
-    // Its hold stands: when the taker stops inside it, the replica that
-    // left waits its turn.
     assert!(b.release().expect("the taker's stop"));
     assert_eq!(
         a.tick(word + 3 * S - Duration::from_micros(1))
@@ -694,9 +618,6 @@ fn a_leaving_holder_whose_lease_was_taken_before_its_release_landed_has_lost_it(
     );
 }
 
-/// A backend whose write lands and then reports an error while `fails`
-/// is above zero: a sync that failed after the rename, an update the
-/// server applied before the call timed out.
 struct LandsThenErrors {
     lease: MemoryLease,
     fails: Arc<AtomicU32>,
@@ -738,7 +659,6 @@ fn a_write_that_landed_but_reported_an_error_is_this_runs_own() {
     };
     let mut a = Elector::new(Box::new(backend), "a@host:1", settings()).expect("settings");
     let t0 = Instant::now() + AHEAD;
-    // The take lands and the answer is lost.
     a.tick(t0).expect_err("the answer was lost");
     assert!(!a.is_holder());
     assert_eq!(
@@ -755,16 +675,11 @@ fn a_write_that_landed_but_reported_an_error_is_this_runs_own() {
             .holder,
         "a@host:1"
     );
-    // The next look finds this run's own write and takes it at once. No
-    // record stood at the attempt, so the fence opens one renew deadline
-    // after that attempt: the renewal below, not this look.
     assert_eq!(
         a.tick(t0 + S).expect("own"),
         TickOutcome::Acquired { term: 1 }
     );
     assert_eq!(a.fence().leader_term(t0 + S), None);
-    // A renewal lands and the answer is lost: the record is still this
-    // run's own, renewed from there, never a loss.
     fails.store(1, Ordering::Relaxed);
     a.tick(t0 + 2 * S).expect_err("the answer was lost");
     assert!(a.is_holder());
@@ -773,7 +688,6 @@ fn a_write_that_landed_but_reported_an_error_is_this_runs_own() {
         TickOutcome::Renewed { term: 1 }
     );
     assert_eq!(a.fence().leader_term(t0 + 3 * S), Some(1));
-    // A standby under another name saw a live record throughout.
     let mut b = candidate(&lease, "b@host:2");
     assert!(matches!(
         b.tick(t0 + 3 * S).expect("follow"),
@@ -822,9 +736,6 @@ fn a_release_that_landed_but_errored_is_not_renewed_by_the_next_tick() {
     a.lead_at(t0);
     fails.store(1, Ordering::Relaxed);
     a.release().expect_err("the answer was lost");
-    // The caller ticks instead of retrying: the released record is this
-    // run's own release, not a lease to renew. The fence stays closed
-    // under the old term while the candidates take the free lease.
     assert_eq!(
         a.tick(t0 + S).expect("look"),
         TickOutcome::Lost {
@@ -867,8 +778,6 @@ fn a_release_after_a_renewal_that_landed_but_errored_gives_up_the_landed_record(
     a.lead_at(t0);
     fails.store(1, Ordering::Relaxed);
     a.tick(t0 + S).expect_err("the answer was lost");
-    // A planned stop: the release goes over the renewal that landed, not
-    // over the record before it, and the lease is free at once.
     assert!(a.release().expect("release"), "released");
     assert!(!a.is_holder());
     assert_eq!(a.fence().leader_term(t0 + S), None);
@@ -884,9 +793,6 @@ fn a_release_after_a_renewal_that_landed_but_errored_gives_up_the_landed_record(
 
 #[test]
 fn a_release_inside_the_wait_over_a_renewal_that_landed_hands_the_wait_on() {
-    // This run's renewal landed with its answer lost, inside the take's
-    // wait. The release finds that renewal, releases over it, and still
-    // says what the take's wait owed as the record's duration.
     let lease = MemoryLease::new();
     let fails = Arc::new(AtomicU32::new(0));
     let backend = LandsThenErrors {
@@ -906,10 +812,6 @@ fn a_release_inside_the_wait_over_a_renewal_that_landed_hands_the_wait_on() {
     assert_eq!(stored.duration_ms, 1_000);
 }
 
-/// A backend whose reads fail while `read_fails` is above zero, whose
-/// writes land and then report an error while `lost_answers` is above
-/// zero, and whose writes fail before landing while `write_fails` is
-/// above zero: one API server through its blips.
 struct Blips {
     lease: MemoryLease,
     read_fails: Arc<AtomicU32>,
@@ -971,13 +873,8 @@ fn a_release_whose_re_read_failed_keeps_the_record_for_the_retry() {
     let mut a = Elector::new(Box::new(backend), "a@host:1", settings()).expect("settings");
     let t0 = Instant::now() + AHEAD;
     a.tick(t0).expect("acquire");
-    // A renewal lands and its answer is lost.
     lost_answers.store(1, Ordering::Relaxed);
     a.tick(t0 + S).expect_err("the answer was lost");
-    // A planned stop: the release's write is refused over the record
-    // before that renewal, and the re-read that settles what moved fails
-    // too. The record is kept, so a second call retries, finds its own
-    // landed renewal and releases it.
     read_fails.store(1, Ordering::Relaxed);
     a.release().expect_err("the read was lost");
     assert!(a.is_holder(), "kept for the retry");
@@ -1003,9 +900,6 @@ fn a_release_write_that_fails_after_a_landed_renewal_keeps_that_renewal_for_the_
     let mut a = Elector::new(Box::new(backend), "a@host:1", settings()).expect("settings");
     let t0 = Instant::now() + AHEAD;
     a.lead_at(t0);
-    // A renewal lands and its answer is lost; then the release's own
-    // write fails before it lands. The landed renewal stays the record
-    // the retry adopts: the lease is free at once, not at its expiry.
     lost_answers.store(1, Ordering::Relaxed);
     a.tick(t0 + S).expect_err("the answer was lost");
     write_fails.store(1, Ordering::Relaxed);
@@ -1023,9 +917,6 @@ fn a_release_write_that_fails_after_a_landed_renewal_keeps_that_renewal_for_the_
     );
 }
 
-/// A backend whose write does not land while `delay` is set: it reports
-/// an error and lands at the backend's next write, before that write is
-/// judged, as a server applies a timed-out update late.
 struct LandsLate {
     lease: MemoryLease,
     delay: Arc<AtomicBool>,
@@ -1071,9 +962,6 @@ fn an_initial_take_that_landed_late_is_this_runs_own_on_the_next_tick() {
     };
     let mut a = Elector::new(Box::new(backend), "a@host:1", settings()).expect("settings");
     let t0 = Instant::now() + AHEAD;
-    // The first take reports an error and lands after the next read:
-    // that read finds nothing, the retry's write is refused as moved,
-    // and the tick after reads this run's own record and takes it.
     a.tick(t0).expect_err("the answer was lost");
     assert_eq!(a.tick(t0 + S).expect("retry"), TickOutcome::Raced);
     assert_eq!(
@@ -1081,9 +969,6 @@ fn an_initial_take_that_landed_late_is_this_runs_own_on_the_next_tick() {
         TickOutcome::Acquired { term: 1 }
     );
     assert!(a.is_holder());
-    // No record stood at either attempt, and the record may have landed
-    // at any time before this look: the fence opens one renew deadline
-    // after the write that took it here, never after an attempt.
     assert_eq!(a.fence().leader_term(t0 + 2 * S), None);
     assert_eq!(
         a.tick(t0 + 3 * S).expect("renew"),
@@ -1120,9 +1005,6 @@ fn a_renewal_that_landed_late_is_renewed_over_not_lost() {
     delay.store(true, Ordering::Relaxed);
     a.tick(t0 + S).expect_err("the answer was lost");
     assert!(a.is_holder());
-    // The next tick reads the record before the lost renewal lands and
-    // writes after it did: the record under its write is this run's
-    // own, and the renewal goes over it within the tick.
     assert_eq!(
         a.tick(t0 + 2 * S).expect("renew"),
         TickOutcome::Renewed { term: 1 }
@@ -1149,8 +1031,6 @@ fn a_renewal_that_landed_late_is_renewed_over_not_lost() {
     ));
 }
 
-/// A holder whose renewal reported an error and lands at the store's
-/// next write, before that write is judged; the lease comes with it.
 fn led_with_a_late_renewal(t0: Instant) -> (Elector, MemoryLease) {
     let lease = MemoryLease::new();
     let delay = Arc::new(AtomicBool::new(false));
@@ -1171,18 +1051,12 @@ fn led_with_a_late_renewal(t0: Instant) -> (Elector, MemoryLease) {
 
 #[test]
 fn a_renewal_adopted_at_the_read_after_a_moved_write_is_no_stranger() {
-    // The late renewal lands under the next renewal's write, which
-    // comes back moved. The read after it observes that record with
-    // the attempt still kept: the record is this run's own.
     let t0 = Instant::now() + AHEAD;
     let (mut a, lease) = led_with_a_late_renewal(t0);
     assert_eq!(
         a.tick(t0 + 2 * S).expect("renew"),
         TickOutcome::Renewed { term: 1 }
     );
-    // Another run under this name writes the record once: the first
-    // stranger, followed for the record's duration. A second would be
-    // refused.
     let mine = lease.clone().read().expect("read").expect("the record");
     let theirs = LeaseRecord {
         renewed_at_micros: mine.renewed_at_micros + 1,
@@ -1210,16 +1084,11 @@ fn a_renewal_adopted_at_the_read_after_a_moved_write_is_no_stranger() {
 
 #[test]
 fn a_renewal_adopted_at_a_releases_read_after_a_moved_write_is_no_stranger() {
-    // The same adoption at a word to leave: the release's write comes
-    // back moved over the late renewal, the read after it observes
-    // that record with the attempt still kept, and the release goes
-    // over it.
     let t0 = Instant::now() + AHEAD;
     let (mut a, lease) = led_with_a_late_renewal(t0);
     assert!(a.step_down(None, t0 + S).expect("the release"));
     let released = lease.clone().read().expect("read").expect("the record");
     assert!(released.is_released());
-    // Another run under this name takes the lease: the first stranger.
     let theirs = LeaseRecord {
         holder: "a@host:1".to_owned(),
         term: 2,
@@ -1260,8 +1129,6 @@ fn a_take_out_of_sync_that_landed_in_doubt_still_says_it_waited() {
         b.tick(saw).expect("a look"),
         TickOutcome::Following { .. }
     ));
-    // The leader is silent: the take comes at the duration and two renew
-    // periods, lands, and its answer is lost.
     fails.store(1, Ordering::Relaxed);
     b.tick(saw + 5 * S).expect_err("the answer was lost");
     assert_eq!(
@@ -1291,8 +1158,6 @@ fn a_take_that_landed_late_keeps_its_own_sync_and_not_the_refused_retrys() {
         b.tick(saw).expect("a look"),
         TickOutcome::Following { .. }
     ));
-    // The leader is silent. A synced take lands late, at the next write;
-    // the retry, out of sync by then, is refused as moved.
     delay.store(true, Ordering::Relaxed);
     b.tick(saw + 4 * S).expect_err("the answer was lost");
     unsynced.store(true, Ordering::Relaxed);
@@ -1304,7 +1169,6 @@ fn a_take_that_landed_late_keeps_its_own_sync_and_not_the_refused_retrys() {
     assert_eq!((b.took_unsynced(), b.took_over()), (false, Some(true)));
 }
 
-/// A take whose answer and record were both lost, unread, still stands under the next take's stamp.
 #[test]
 fn a_take_past_a_lost_take_in_doubt_stamps_above_it() {
     let mut lease = MemoryLease::new();
@@ -1345,4 +1209,252 @@ fn a_take_past_a_lost_take_in_doubt_stamps_above_it() {
     assert!(matches!(next, TickOutcome::Acquired { .. }), "{next:?}");
     let took = b.observed().expect("the next take").acquired_at_micros;
     assert!(took > in_doubt, "{took} not above {in_doubt}");
+}
+
+struct DelayedRetry {
+    lease: MemoryLease,
+    step: u32,
+    pending: Option<(Option<LeaseRecord>, LeaseRecord)>,
+}
+
+impl LeaseBackend for DelayedRetry {
+    fn read(&mut self) -> Result<Option<LeaseRecord>, ElectError> {
+        self.lease.read()
+    }
+
+    fn write(
+        &mut self,
+        expected: Option<&LeaseRecord>,
+        record: &LeaseRecord,
+    ) -> Result<ConditionalWriteOutcome, ElectError> {
+        use std::io;
+
+        if let Some((expected, record)) = self.pending.take() {
+            assert_eq!(
+                self.lease.write(expected.as_ref(), &record)?,
+                ConditionalWriteOutcome::Done
+            );
+        }
+        self.step += 1;
+        match self.step {
+            1 => {
+                self.lease.write(expected, record)?;
+                Err(ElectError::Io {
+                    place: self.place(),
+                    source: io::Error::other("first take reply lost"),
+                })
+            }
+            2 => {
+                self.pending = Some((expected.cloned(), record.clone()));
+                Err(ElectError::Io {
+                    place: self.place(),
+                    source: io::Error::other("retry timed out before landing"),
+                })
+            }
+            _ => self.lease.write(expected, record),
+        }
+    }
+
+    fn place(&self) -> String {
+        "delayed-retry".to_owned()
+    }
+}
+
+#[test]
+fn a_release_of_a_pending_take_releases_a_retry_that_lands_during_release() {
+    let lease = MemoryLease::new();
+    let backend = DelayedRetry {
+        lease: lease.clone(),
+        step: 0,
+        pending: None,
+    };
+    let mut a = Elector::new(Box::new(backend), "a@host:1", settings()).expect("settings");
+    let t0 = Instant::now() + AHEAD;
+    a.tick(t0).expect_err("first take reply lost");
+    a.tick(t0 + S).expect_err("retry timed out before landing");
+    assert!(!a.is_holder());
+    assert!(a.release().expect("release"));
+    assert_eq!(a.fence().leader_term(t0 + S), None);
+    let stored = lease.clone().read().expect("read").expect("record");
+    assert!(stored.is_released(), "{stored:?}");
+    assert_eq!(stored.term, 1);
+    assert_eq!(stored.released_by, Some(("a@host:1".to_owned(), 1)));
+    assert_eq!(stored.duration_ms, 2_000);
+}
+
+#[test]
+fn a_failed_release_of_a_pending_take_leaves_on_the_next_tick_instead_of_renewing_unled() {
+    let lease = MemoryLease::new();
+    let lost_answers = Arc::new(AtomicU32::new(1));
+    let write_fails = Arc::new(AtomicU32::new(0));
+    let backend = Blips {
+        lease: lease.clone(),
+        read_fails: Arc::new(AtomicU32::new(0)),
+        lost_answers: Arc::clone(&lost_answers),
+        write_fails: Arc::clone(&write_fails),
+    };
+    let mut a = Elector::new(Box::new(backend), "a@host:1", settings()).expect("settings");
+    let t0 = Instant::now() + AHEAD;
+    a.tick(t0).expect_err("take reply lost");
+    write_fails.store(1, Ordering::Relaxed);
+    a.release().expect_err("release write refused");
+    assert_eq!(
+        a.tick(t0 + S).expect("tick retries leave"),
+        TickOutcome::Waiting { term: 1 }
+    );
+    assert_eq!(a.fence().leader_term(t0 + S), None);
+    let stored = lease.clone().read().expect("read").expect("record");
+    assert!(stored.is_released(), "{stored:?}");
+    assert_eq!(stored.term, 1);
+    assert_eq!(stored.duration_ms, 1_000);
+    let before = t0 + 2 * S - Duration::from_millis(1);
+    assert_eq!(
+        a.tick(before).expect("wait holds before boundary"),
+        TickOutcome::Gone { term: 1 }
+    );
+    assert_eq!(a.fence().leader_term(before), None);
+    assert_eq!(
+        a.tick(t0 + 2 * S).expect("fresh take after remaining wait"),
+        TickOutcome::Acquired { term: 2 }
+    );
+    assert_eq!(a.fence().leader_term(t0 + 2 * S), Some(2));
+}
+
+#[test]
+fn a_leaving_tick_loses_to_a_rival_even_when_writes_fail() {
+    let lease = MemoryLease::new();
+    let lost_answers = Arc::new(AtomicU32::new(1));
+    let write_fails = Arc::new(AtomicU32::new(0));
+    let backend = Blips {
+        lease: lease.clone(),
+        read_fails: Arc::new(AtomicU32::new(0)),
+        lost_answers: Arc::clone(&lost_answers),
+        write_fails: Arc::clone(&write_fails),
+    };
+    let mut a = Elector::new(Box::new(backend), "a@host:1", settings()).expect("settings");
+    let t0 = Instant::now() + AHEAD;
+    a.tick(t0).expect_err("take reply lost");
+    write_fails.store(1, Ordering::Relaxed);
+    a.release().expect_err("release write refused");
+    assert!(a.is_holder());
+    let mut b = candidate(&lease, "b@host:2");
+    assert!(matches!(
+        b.tick(t0).expect("follow"),
+        TickOutcome::Following { term: 1, .. }
+    ));
+    assert_eq!(
+        b.tick(t0 + 3 * S).expect("rival takes"),
+        TickOutcome::Acquired { term: 2 }
+    );
+    write_fails.store(5, Ordering::Relaxed);
+    assert_eq!(
+        a.tick(t0 + 3 * S)
+            .expect("reconciles rival without writing"),
+        TickOutcome::Lost {
+            term: 1,
+            holder: "b@host:2".to_owned(),
+        }
+    );
+    assert!(!a.is_holder());
+    assert_eq!(a.fence().leader_term(t0 + 3 * S), None);
+}
+
+struct FailsThenInterposes {
+    lease: MemoryLease,
+    fail_write: Arc<AtomicBool>,
+    rival: Arc<Mutex<Option<LeaseRecord>>>,
+}
+
+impl LeaseBackend for FailsThenInterposes {
+    fn read(&mut self) -> Result<Option<LeaseRecord>, ElectError> {
+        self.lease.read()
+    }
+
+    fn write(
+        &mut self,
+        expected: Option<&LeaseRecord>,
+        record: &LeaseRecord,
+    ) -> Result<ConditionalWriteOutcome, ElectError> {
+        use std::io;
+
+        if self.fail_write.swap(false, Ordering::Relaxed) {
+            return Err(ElectError::Io {
+                place: self.place(),
+                source: io::Error::other("release write refused"),
+            });
+        }
+        if let Some(rival) = self.rival.lock().take() {
+            assert_eq!(
+                self.lease.write(expected, &rival)?,
+                ConditionalWriteOutcome::Done
+            );
+        }
+        self.lease.write(expected, record)
+    }
+
+    fn place(&self) -> String {
+        "fails-then-interposes".to_owned()
+    }
+}
+
+#[test]
+fn a_leaving_tick_reports_a_rival_that_wins_before_the_release_write() {
+    let lease = MemoryLease::new();
+    let fail_write = Arc::new(AtomicBool::new(false));
+    let rival = Arc::new(Mutex::new(None));
+    let backend = FailsThenInterposes {
+        lease: lease.clone(),
+        fail_write: Arc::clone(&fail_write),
+        rival: Arc::clone(&rival),
+    };
+    let mut a = Elector::new(Box::new(backend), "a@host:1", settings()).expect("settings");
+    let t0 = Instant::now() + AHEAD;
+    a.lead_at(t0);
+    fail_write.store(true, Ordering::Relaxed);
+    a.step_down(None, t0 + S)
+        .expect_err("initial release write refused");
+    *rival.lock() = Some(held_by("b@host:2", 2, 3_000));
+    assert_eq!(
+        a.tick(t0 + 2 * S).expect("rival takeover reported"),
+        TickOutcome::Lost {
+            term: 1,
+            holder: "b@host:2".to_owned(),
+        }
+    );
+    assert!(!a.is_holder());
+}
+
+#[test]
+fn a_leaving_tick_releases_a_renewal_that_landed_with_its_answer_lost() {
+    let lease = MemoryLease::new();
+    let lost_answers = Arc::new(AtomicU32::new(0));
+    let write_fails = Arc::new(AtomicU32::new(0));
+    let backend = Blips {
+        lease: lease.clone(),
+        read_fails: Arc::new(AtomicU32::new(0)),
+        lost_answers: Arc::clone(&lost_answers),
+        write_fails: Arc::clone(&write_fails),
+    };
+    let mut a = Elector::new(Box::new(backend), "a@host:1", settings()).expect("settings");
+    let t0 = Instant::now() + AHEAD;
+    a.lead_at(t0);
+    let before = lease.clone().read().expect("read").expect("initial record");
+    lost_answers.store(1, Ordering::Relaxed);
+    a.tick(t0 + S).expect_err("the answer was lost");
+    let renewed = lease.clone().read().expect("read").expect("renewed record");
+    assert!(
+        renewed.renewed_at_micros > before.renewed_at_micros,
+        "renewal did not land: before={before:?} renewed={renewed:?}"
+    );
+    write_fails.store(1, Ordering::Relaxed);
+    a.step_down(None, t0 + S)
+        .expect_err("the write was refused");
+    assert_eq!(
+        a.tick(t0 + 2 * S).expect("the landed renewal is released"),
+        TickOutcome::Waiting { term: 1 }
+    );
+    assert!(!a.is_holder());
+    let stored = lease.clone().read().expect("read").expect("the record");
+    assert!(stored.is_released(), "{stored:?}");
+    assert_eq!(stored.released_by, Some(("a@host:1".to_owned(), 1)));
 }

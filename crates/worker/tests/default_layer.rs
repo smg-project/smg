@@ -1,15 +1,3 @@
-//! The default layer of this crate stays below the protocol crate.
-//!
-//! `openai-protocol` re-exports this crate's modules at the paths they had
-//! there, so it depends on this crate, and cargo refuses a dependency cycle
-//! even when an optional dependency closes it. A consumer that needs the
-//! worker's types alone must also not be handed the protocol crate through
-//! them. So nothing this crate links by default may link `openai-protocol`,
-//! and nothing a feature of it links may either. The default layer itself is
-//! held too: no feature on, and the six crates the types need.
-//! The case reads the workspace's manifests through `cargo metadata` and
-//! walks what the default features link.
-
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,18 +8,11 @@ use serde_json::{json, Value};
 const THIS_CRATE: &str = "smg-worker";
 const PROTOCOL_CRATE: &str = "openai-protocol";
 
-/// What the walk needs of one workspace member.
 struct Member {
-    /// Every dependency a build of it can link: normal and build edges,
-    /// optional or not.
     linked: Vec<String>,
-    /// The dependencies its default features link: the ones that are not
-    /// optional, and the optional ones `default` switches on.
     default_layer: Vec<String>,
 }
 
-/// The optional dependencies the `default` feature switches on, directly or
-/// through the features it names.
 fn default_optionals(features: &Value) -> BTreeSet<String> {
     let mut optionals = BTreeSet::new();
     let mut seen = BTreeSet::new();
@@ -52,7 +33,6 @@ fn default_optionals(features: &Value) -> BTreeSet<String> {
                     optionals.insert(dependency.to_owned());
                 }
             } else {
-                // Another feature of the crate, or the implicit feature of an optional dependency.
                 optionals.insert(entry.to_owned());
                 queue.push(entry.to_owned());
             }
@@ -61,7 +41,6 @@ fn default_optionals(features: &Value) -> BTreeSet<String> {
     optionals
 }
 
-/// The workspace's members by name, from `cargo metadata --no-deps`.
 fn members(metadata: &Value) -> Outcome<BTreeMap<String, Member>> {
     let packages = metadata["packages"]
         .as_array()
@@ -97,23 +76,16 @@ fn members(metadata: &Value) -> Outcome<BTreeMap<String, Member>> {
     Ok(out)
 }
 
-/// The chain of crates from this crate's default layer to the protocol
-/// crate, when one exists. The walk stops at a crate from the registry: its
-/// manifest is not among the workspace's, and it cannot name a workspace
-/// crate by path.
 fn chain_to_protocol(members: &BTreeMap<String, Member>) -> Outcome<Option<Vec<String>>> {
     chain_from(members, |this| &this.default_layer)
 }
 
-/// [`chain_to_protocol`] from everything a build of this crate can link,
-/// whatever features it switches on: the edges of `runtime` too.
 fn chain_to_protocol_under_any_feature(
     members: &BTreeMap<String, Member>,
 ) -> Outcome<Option<Vec<String>>> {
     chain_from(members, |this| &this.linked)
 }
 
-/// The walk from the first hops of this crate that `first_hops` picks.
 fn chain_from(
     members: &BTreeMap<String, Member>,
     first_hops: fn(&Member) -> &Vec<String>,
@@ -157,8 +129,6 @@ fn the_default_layer_links_nothing_that_links_the_protocol_crate() -> Outcome<()
     Ok(())
 }
 
-/// The runtime lives in this crate behind `runtime`: what a feature links may
-/// not link the protocol crate either, or the two crates close a cycle.
 #[test]
 fn no_feature_links_anything_that_links_the_protocol_crate() -> Outcome<()> {
     assert_eq!(
@@ -168,9 +138,6 @@ fn no_feature_links_anything_that_links_the_protocol_crate() -> Outcome<()> {
     Ok(())
 }
 
-/// The types alone: the default feature set switches nothing on, and the
-/// default layer links six crates and no other. A consumer of the types gains
-/// a package only when this case changes.
 #[test]
 fn the_default_feature_set_is_empty_and_its_layer_is_six_crates() -> Outcome<()> {
     let metadata = cargo_metadata()?;
@@ -194,10 +161,6 @@ fn the_default_feature_set_is_empty_and_its_layer_is_six_crates() -> Outcome<()>
     Ok(())
 }
 
-/// The walk on a workspace made in code: it names the chain when an edge
-/// reaches the protocol crate, it reads an optional edge of this crate as the
-/// default layer's only when `default` switches it on, and past the first hop
-/// it follows every edge, optional or not.
 #[test]
 fn the_walk_names_the_chain_that_reaches_the_protocol_crate() -> Outcome<()> {
     let edge = |name: &str, optional: bool| json!({ "name": name, "kind": null, "optional": optional, "rename": null });

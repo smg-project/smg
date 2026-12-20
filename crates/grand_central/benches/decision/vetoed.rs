@@ -1,17 +1,3 @@
-//! The cost of one decision for a request that carries a session key under
-//! the `consistent_hashing` preset, at 8, 64 and 512 candidates. The ring
-//! places the key, and the key keeps its worker over the overload veto: the
-//! all-vetoed rule's home decides such a request with the veto lifted. Two
-//! paths. `kept_key` is the fleet the `decision` bench decides over.
-//! `kept_key_over` is that fleet with every row over its thresholds: the
-//! veto as it stands keeps nobody there, and the kept pick says the lifted
-//! veto. Ids: `engine/vetoed/<path>/<n>`. The request is one of 64
-//! session keys in turn, and the decision runs with a fresh seed per
-//! iteration. The `decision` bench times the preset for a request with no
-//! key (`engine/decide/consistent_hashing/<n>`) and the rule's steer
-//! (`engine/decide/all_vetoed/<n>`). A bench target of its own: the
-//! `decision` binary takes no new id. A build that sheds a keyed request
-//! over such a pool lists no `kept_key_over` id.
 #![expect(
     clippy::expect_used,
     reason = "a bench's setup has no caller to answer; a preset that fails to validate is a bug the unit tests catch"
@@ -33,7 +19,6 @@ use smg_grand_central::engine::{
 
 const SIZES: [usize; 3] = [8, 64, 512];
 
-/// The session keys a cell asks with, in turn.
 const KEYS: u64 = 64;
 
 fn facts(seed: u64) -> RequestFacts<'static> {
@@ -50,7 +35,6 @@ fn pool_of(view: &[Candidate]) -> PoolFacts<'static> {
     let mut pool = PoolFacts::default();
     pool.pool_size = view.len() as u32;
     pool.generation = 1;
-    // Every row of the bench's fleet reports a rate.
     pool.reported = true;
     pool
 }

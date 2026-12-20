@@ -1,7 +1,3 @@
-//! Shared `sync_stream` sender and receiver for the dialer and acceptor. Each end owns
-//! its loop, sequence numbers and connection accounting. The dialer knows the peer up front.
-//! The acceptor binds to the first nonempty inbound `peer_id`.
-
 use std::sync::Arc;
 
 use parking_lot::RwLock;
@@ -30,13 +26,10 @@ use crate::{
 pub(crate) enum SinkError {
     /// Drop the frame without ending the stream.
     Full,
-    /// The other side of the channel is gone: the stream is over.
     Closed,
 }
 
-/// The dialer queues messages directly. Tonic requires `Result` on the acceptor's response stream.
 pub(crate) trait StreamSink: Send + Sync + 'static {
-    /// Queue `msg` without waiting.
     fn try_send(&self, msg: StreamMessage) -> Result<(), SinkError>;
 }
 
@@ -71,10 +64,7 @@ pub(crate) enum RoundOutcome {
     Closed,
 }
 
-/// Try stream batches first for a known peer and a fresh `Arc` (see `plan_sender_tick`).
-/// Unless the channel closed during that send, filter CRDT ops against `acked` even when
-/// stream batches were skipped. Only `CrdtAck` advances the watermark, so unacked ops
-/// remain eligible next round. Each end supplies `next_sequence` for its outgoing frames.
+/// Only `CrdtAck` advances the watermark, so unacked ops remain eligible next round.
 pub(crate) fn send_round<S: StreamSink>(
     state: &mut SenderState,
     stream_batch: &Arc<RoundBatch>,
@@ -129,8 +119,6 @@ pub(crate) fn send_round<S: StreamSink>(
     RoundOutcome::Sent
 }
 
-/// Return `None` on end, error or `STREAM_IDLE_TIMEOUT` so an idle peer cannot hold the task
-/// and channel indefinitely.
 pub(crate) async fn next_frame(
     incoming: &mut tonic::Streaming<StreamMessage>,
     peer: &str,
@@ -152,7 +140,6 @@ pub(crate) async fn next_frame(
     }
 }
 
-/// The dialer logs the sequence of each ack and nack returned by [`handle_frame`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Frame {
     /// Handled here; read the next one.
@@ -166,14 +153,10 @@ pub(crate) enum Frame {
     },
     /// The acceptor records a nack even without a payload.
     Nack { sequence: u64 },
-    /// A nonempty frame `peer_id` conflicts with the bound or dialed peer's nonempty name.
     /// Close the stream without dispatching the payload.
     PeerMismatch,
 }
 
-/// Batches require a matching payload and `mesh_kv`.
-/// A full channel may drop a CRDT ack. The peer can resend unacked keys next round.
-/// Ignore retired v1 updates and snapshot messages.
 pub(crate) async fn handle_frame<S: StreamSink>(
     msg: StreamMessage,
     peer: &Arc<str>,
@@ -247,19 +230,15 @@ pub(crate) async fn handle_frame<S: StreamSink>(
     }
 }
 
-/// Only `Emit` advances `last_stream_batch`, before queueing. A skip leaves the same `Arc`
-/// for the next tick to reevaluate if still current. Consuming it before learning the peer
-/// would lose targeted entries.
+/// Only `Emit` advances `last_stream_batch`; consuming the batch before learning the peer would
+/// lose targeted entries.
 #[derive(Debug)]
 enum SenderTick {
-    /// The acceptor has no peer ID yet, or the dialer has an empty name.
     SkipPeerUnknown,
-    /// The same `Arc` as the last `Emit`.
     SkipBatchUnchanged,
     Emit(Vec<StreamBatch>),
 }
 
-/// Keep the decision independent of timers and channel I/O so tests need no runtime.
 fn plan_sender_tick(
     last_stream_batch: Option<&Arc<RoundBatch>>,
     current_stream_batch: &Arc<RoundBatch>,
