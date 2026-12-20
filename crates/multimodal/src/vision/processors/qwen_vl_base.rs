@@ -3082,7 +3082,8 @@ mod wire_tests {
                     });
                     assert!(
                         f16_formula_probe::count() > f16_before,
-                        "Float16 one-pass wire must run F16Formula"
+                        "Float16 one-pass wire must run F16Formula for a batch of {}",
+                        images.len()
                     );
                 }
                 assert!(processor
@@ -3560,7 +3561,7 @@ mod layout_tests {
                     let oracle = f16_oracle(&expected_floats.encoder_input);
                     assert!(
                         expected_floats.encoder_input.write_as(dtype) == oracle,
-                        "{dtype} two-pass write_as differs"
+                        "patch={patch} temporal={temporal}: {dtype} two-pass write_as differs"
                     );
                     oracle
                 } else {
