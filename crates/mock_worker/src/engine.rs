@@ -7405,8 +7405,20 @@ mod tests {
             let decoders_before: BTreeSet<String> = st
                 .running
                 .iter()
-                .filter(|r| !r.prefilling())
+                .filter(|r| !r.events.is_closed() && !r.prefilling())
                 .map(|r| r.request_id.clone())
+                .collect();
+            let prefilling_before: Vec<(String, u32)> = st
+                .running
+                .iter()
+                .filter(|r| !r.events.is_closed() && r.prefilling())
+                .map(|r| (r.request_id.clone(), r.computed))
+                .collect();
+            let waiting_before: Vec<String> = st
+                .waiting
+                .iter()
+                .filter(|w| !w.req.events.is_closed())
+                .map(|w| w.req.request_id.clone())
                 .collect();
             let preempts_before = st.preemptions;
             let step = st.step(p);
@@ -7414,7 +7426,19 @@ mod tests {
             if pressure_preempted {
                 cov |= COV_PREEMPT;
             }
-            let hold_decoders = p.prefill_first && !step.cleared && !step.admitted.is_empty();
+            let admitted_any = waiting_before
+                .iter()
+                .any(|id| !st.waiting.iter().any(|w| &w.req.request_id == id));
+            let continued_prefill = prefilling_before.iter().any(|(id, comp)| {
+                !st.waiting.iter().any(|w| &w.req.request_id == id)
+                    && st
+                        .running
+                        .iter()
+                        .find(|r| &r.request_id == id)
+                        .is_none_or(|r| r.computed > *comp)
+            });
+            let hold_decoders =
+                p.prefill_first && !step.cleared && (admitted_any || continued_prefill);
             for (tx, ev) in step.sends {
                 tx.send(ev)
                     .unwrap_or_else(|_| panic!("{ctx}: step sent to closed receiver"));
