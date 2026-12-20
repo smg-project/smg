@@ -3,8 +3,7 @@
 //! The `warmup-slice` stage of the `cache_aware` policy applies it to a decision's rows; a host
 //! that names a pool's warming rows asks the same ruling ([`WarmUpRule::list_warming_rows`]).
 //! They differ over one list alone, one none of whose workers the index holds a block for: the
-//! stage's pass over a column rules nobody there, and a host that asks is named the list's
-//! young rows.
+//! stage rules nobody there, and a host that asks is named the list's young rows.
 //!
 //! The in-process engine does not ask it for a single request:
 //! - while the model's index of cache events holds no block: it names no warming row there;
@@ -12,8 +11,7 @@
 //!   alone: a scorer of it reads sent prefixes, and no stage of it reads a request's holders
 //!   from the cache events.
 
-/// How a host reads the rows a ruling named ([`WarmUpRule::list_warming_rows`]) at an instant
-/// of the ruling's clock.
+/// How a host reads the rows [`WarmUpRule::list_warming_rows`] named, at an instant of its clock.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct WarmUpState {
@@ -24,9 +22,8 @@ pub struct WarmUpState {
     pub from: u64,
 }
 
-/// The warm-up stage's ruling of who warms, as three numbers. It has this one home: a host
-/// hands it the pool's sizes and admissions ([`WarmUpRule::list_warming_rows`]) and never
-/// restates it.
+/// The warm-up stage's ruling of who warms, as three numbers. A host hands it the pool's sizes
+/// and admissions ([`WarmUpRule::list_warming_rows`]) and never restates it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WarmUpRule {
     /// How long after its admission a worker is young, in microseconds; `0` keeps nobody young.

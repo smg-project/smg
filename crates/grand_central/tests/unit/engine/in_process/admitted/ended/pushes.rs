@@ -402,8 +402,8 @@ fn held_at(spec: &AppliedSpec, at: usize) -> u32 {
     count.read(&RequestFacts::default(), &row).requests
 }
 
-/// Lifting the time limit here copies each row twice. Stages see all sends in the final
-/// copy. Load limits exclude them, and the copy misses ends sent to the old engine afterward.
+/// Lifting the time limit here copies each row twice. Stages see all sends in the final copy.
+/// Load limits read none of them, and the copy reads no end told to the old engine afterward.
 #[test]
 fn a_copy_reads_no_word_told_around_a_pushs_last_step() {
     let engine = hosted(&counting(1, Some(60_000), None));

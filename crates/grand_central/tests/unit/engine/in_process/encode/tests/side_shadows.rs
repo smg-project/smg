@@ -410,8 +410,9 @@ fn a_sides_shadow_that_shows_its_rows_is_asked_at_an_encode_requests_first_decis
     }
 }
 
-/// Standing vetoes live outside the rows. A veto prevents a shadow that shows rows from opening
-/// a scope on that side. Shadows that expose no rows can still run.
+/// A known limit, pinned so lifting it flips this case. Standing vetoes live outside the rows. A
+/// veto keeps a row-showing shadow on that side from opening a scope; shadows that show no rows
+/// still run.
 #[test]
 fn beside_a_veto_a_sides_shadow_that_shows_its_rows_is_skipped() {
     let (catalog, opened) = showing();
@@ -467,8 +468,9 @@ fn paired(host: &Host, asks: &impl LendsLists) -> DecideOutcome {
     decided.expect("a whole decision").0
 }
 
-/// With an empty pair list, a subset hint or a hard demand that empties a side causes a shed
-/// before the encode pass. The pair entry counts skips for the same sheds.
+/// A known limit, pinned so lifting it flips this case. Over an empty pair list, a subset hint or
+/// a hard demand emptying a side sheds before the encode pass, counting no side; the pair entry
+/// counts skips for the same sheds.
 #[test]
 fn over_a_list_with_no_worker_a_demanding_or_hinted_encode_request_counts_no_side() {
     let next = [Some(Rule::Place(0)); 2];

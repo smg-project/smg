@@ -71,7 +71,7 @@ fn moving_a_retained_block_to_a_new_prefix_transfers_its_group_credit() {
     assert_eq!(view.group_stored(1, &[e1]), (1, 0));
 
     let old_path = prefixes(2);
-    let moved_path = [SequenceHash(c1.0)];
+    let moved_path = request_prefix_hashes(&[c1]);
     assert_eq!(view.cap(&old_path, 2, 16), Cap { depth: 2, by: None });
     assert_eq!(
         view.cap(&moved_path, 1, 16),
@@ -90,6 +90,16 @@ fn moving_a_retained_block_to_a_new_prefix_transfers_its_group_credit() {
         }
     );
     assert_eq!(view.cap(&moved_path, 1, 16), Cap { depth: 1, by: None });
+
+    view.group_removed(1, &[e1]);
+    assert_eq!(view.retained_blocks(), 0);
+    assert_eq!(
+        view.cap(&moved_path, 1, 16),
+        Cap {
+            depth: 0,
+            by: Some(1),
+        }
+    );
 }
 
 #[test]
@@ -181,15 +191,16 @@ fn unnamed_blocks_counts_zero_initially_and_every_block_of_an_orphaned_store() {
 #[test]
 fn three_group_fixed_point_attributes_cap_to_the_group_that_zeroes_depth() {
     let view = WorkerGroups::new();
-    view.main_stored(None, &main_blocks(10));
-    for (group, retained) in [(1, 7), (2, 5), (3, 9)] {
+    view.main_stored(None, &main_blocks(5));
+    for (group, retained) in [(1, [1, 3, 4]), (2, [0, 2, 4]), (3, [1, 2, 3])] {
         view.learn(group, Some(GroupKind::State), 0);
-        assert_eq!(view.group_stored(group, &[engine(retained)]), (1, 0));
+        let hashes = retained.map(engine);
+        assert_eq!(view.group_stored(group, &hashes), (hashes.len(), 0));
     }
-    // Pass 1 walks groups in learned order: group 1 cuts 10 -> 8, group 2 cuts 8 -> 6,
-    // and group 3 has no block below 6 so it drops the depth to 0.
+    // Pass 1 cuts 5 -> 4 via group 3, pass 2 cuts 4 -> 3 via group 2, and pass 3
+    // cuts 3 -> 2 (group 1), 2 -> 1 (group 2), then 1 -> 0 via group 3.
     assert_eq!(
-        view.cap(&prefixes(10), 10, 16),
+        view.cap(&prefixes(5), 5, 16),
         Cap {
             depth: 0,
             by: Some(3),

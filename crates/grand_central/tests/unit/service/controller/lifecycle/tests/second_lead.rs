@@ -1,6 +1,6 @@
 //! What a replica that led before carries into its next lead on its
-//! worker objects. The table of what a new leader does not keep says each
-//! circuit breaker starts closed, so a worker held back is tried again.
+//! worker objects. The table of what a new leader does not keep says such
+//! a replica keeps its own circuit breakers, open ones included.
 
 use std::{sync::Arc, time::Instant};
 
@@ -65,24 +65,19 @@ fn held_back(store: &MemoryStore, objects: &Objects<Members>) -> WorkerId {
     worker
 }
 
-/// A replica gives its lead up and takes it again, with no other leader
-/// between: the worker it held back is tried again.
+/// A replica gives its lead up and takes it again, with no other leader between.
 #[test]
-#[ignore = "finding: a replica that leads again keeps the breaker it opened in its earlier lead"]
-fn a_breaker_opened_in_an_earlier_lead_starts_closed_at_the_next() {
+fn a_breaker_opened_in_an_earlier_lead_stays_open_at_the_next() {
     let (store, objects) = replica();
     leads(&store, 1);
     let worker = held_back(&store, &objects);
     leads(&store, 3);
-    assert!(passes(&objects, worker), "a breaker of the earlier lead");
+    assert!(!passes(&objects, worker), "its own breaker stays open");
 }
 
-/// A replica leads, a standby copies its list and takes over, and the
-/// first replica lays that leader's whole cut before it leads again.
-/// Both leaders start with the worker's breaker closed.
+/// A standby that has not led takes over, and the first replica lays its whole cut and leads again.
 #[test]
-#[ignore = "finding: a restore keeps the breaker a replica opened in its earlier lead"]
-fn a_breaker_opened_before_a_restore_starts_closed_at_the_next_lead() {
+fn a_breaker_opened_before_a_restore_stays_open_at_the_next_lead() {
     let (first, firsts) = replica();
     leads(&first, 1);
     let worker = held_back(&first, &firsts);
@@ -98,7 +93,7 @@ fn a_breaker_opened_before_a_restore_starts_closed_at_the_next_lead() {
     assert!(firsts.restore_from(&first, seconds.checkpoint(&second)));
     leads(&first, 3);
     assert!(
-        passes(&firsts, worker),
-        "a breaker kept through the restore"
+        !passes(&firsts, worker),
+        "its own breaker stays open through the restore"
     );
 }

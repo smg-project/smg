@@ -1,6 +1,7 @@
 //! When only the canary reads affinity rows, its profile governs the shared holder table.
 //! Only its own sends enter the sent-prefix record here. It learns about other prompts
-//! solely from worker cache events. The classic router has just one policy per model.
+//! solely from worker cache events. The classic router has just one policy per model, so
+//! every answer here is the engine's own.
 
 use super::*;
 use crate::{

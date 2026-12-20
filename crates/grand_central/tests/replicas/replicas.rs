@@ -578,8 +578,8 @@ fn median_and_worst(name: &str, samples: &mut [u128]) -> (u128, u128) {
     )
 }
 
-/// Use 0.618 of a period, about the golden ratio's fractional part, to spread
-/// kills, stops and starts across the renewal cycle.
+/// Step 0.618 of a period per round, modulo the period (about the golden ratio's fractional
+/// part), so kills, stops and starts spread evenly across the renewal cycle.
 fn spread(round: u64, offset: u64, period: Duration) -> Duration {
     let thousandths = (round * 618 + offset) % 1000;
     period * u32::try_from(thousandths).unwrap_or_default() / 1000

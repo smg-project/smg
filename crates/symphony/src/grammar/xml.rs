@@ -167,6 +167,14 @@ impl Budget {
     fn take_an_element(&mut self) {
         self.nodes = self.nodes.saturating_sub(1);
     }
+
+    /// `write` run with `later` more elements held, for the properties after the one it writes.
+    fn reserving<T>(&mut self, later: usize, write: impl FnOnce(&mut Self) -> T) -> T {
+        self.reserved += later;
+        let written = write(self);
+        self.reserved -= later;
+        written
+    }
 }
 
 /// How a value's schema is written: as any text, at the depth cap or where the schema pins no type
@@ -304,9 +312,9 @@ impl Writer<'_> {
             }
             budget.take_an_element();
             later = later.saturating_sub(1);
-            budget.reserved += later;
-            let value = self.value(schema, definitions, &own, writes, budget);
-            budget.reserved -= later;
+            let value = budget.reserving(later, |budget| {
+                self.value(schema, definitions, &own, writes, budget)
+            });
             let element = Grammar::Sequence(vec![
                 Grammar::ConstString(format!("{}<{key}>", self.separator)),
                 value,

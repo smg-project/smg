@@ -373,8 +373,8 @@ fn a_room_that_is_owed_is_taken_once_and_forgiven_whole() {
     assert!(!list.take_owed(), "no ticket waits: nothing is owed more");
 }
 
-/// A lease that one arrival named is put out by no other: the second arrival to choose the entry
-/// gives up, and the first arrival's swap of the mark ends the request under its band.
+/// A lease that one arrival named is put out by no other: an arrival whose band the entry did not
+/// take gives up, and the naming arrival's swap of the mark ends the request under its band.
 #[cfg(feature = "controller")]
 #[test]
 fn a_lease_that_one_arrival_named_is_put_out_by_no_other() {
