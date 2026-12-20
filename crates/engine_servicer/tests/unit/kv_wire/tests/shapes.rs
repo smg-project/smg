@@ -1200,3 +1200,170 @@ fn the_normalized_streams_round_trip_into_the_reference_index() {
         }
     }
 }
+
+#[test]
+fn wide_token_truncated_continuations_require_a_live_parent_in_index() {
+    let pad: u64 = 750_437_259_385_834_976;
+    let wide_ints =
+        |tokens: &[u64]| Value::Array(tokens.iter().copied().map(Value::from).collect());
+    for layout in [Layout::Map, Layout::Array] {
+        let h = Hash::Signed;
+        let chained = [
+            batch(
+                1_700_000_000.0,
+                0,
+                vec![
+                    SglangStored {
+                        tokens: wide_ints(&[1, 2, 3, 4, pad, 6, 7, 8]),
+                        ..SglangStored::gpu(vec![h(10), h(11)], None, &[])
+                    }
+                    .wire(layout),
+                    SglangStored {
+                        tokens: wide_ints(&[9, 10, 11, 12, pad, 14, 15, 16]),
+                        ..SglangStored::gpu(vec![h(12), h(13)], Some(h(11)), &[])
+                    }
+                    .wire(layout),
+                    SglangStored::gpu(vec![h(20)], None, &[21, 22, 23, 24]).wire(layout),
+                    SglangStored {
+                        tokens: wide_ints(&[25, 26, 27, 28, pad, 30, 31, 32]),
+                        ..SglangStored::gpu(vec![h(21), h(22)], Some(h(20)), &[])
+                    }
+                    .wire(layout),
+                    SglangStored {
+                        medium: Some("CPU_PINNED"),
+                        ..SglangStored::gpu(vec![h(30)], None, &[41, 42, 43, 44])
+                    }
+                    .wire(layout),
+                    SglangStored {
+                        tokens: wide_ints(&[45, 46, 47, 48, pad, 50, 51, 52]),
+                        ..SglangStored::gpu(vec![h(31), h(32)], Some(h(30)), &[])
+                    }
+                    .wire(layout),
+                ],
+            ),
+            batch(
+                1_700_000_001.0,
+                1,
+                vec![SglangStored {
+                    tokens: wide_ints(&[55, 56, 57, 58, pad, 60, 61, 62]),
+                    ..SglangStored::gpu(vec![h(41), h(42)], Some(h(20)), &[])
+                }
+                .wire(layout)],
+            ),
+        ];
+        let mut normalizer = Normalizer::new();
+        let mut event_id = 0;
+        let first_batches: Vec<KvEventBatch> = chained
+            .iter()
+            .enumerate()
+            .map(|(seq, bytes)| {
+                let decoded = rmp_serde::from_slice::<TrailingTolerant<WireBatch>>(bytes)
+                    .expect("decodes")
+                    .0;
+                normalizer.normalize_batch(decoded, seq as u64, &mut event_id)
+            })
+            .collect();
+        let indexer = index(&first_batches);
+        assert_eq!(
+            depth(
+                &indexer,
+                0,
+                &compute_request_content_hashes(&[1, 2, 3, 4], 4)
+            ),
+            1,
+            "{}: leading prefix block 10 stays indexed",
+            layout.name()
+        );
+        assert_eq!(
+            depth(
+                &indexer,
+                0,
+                &compute_request_content_hashes(&[9, 10, 11, 12], 4)
+            ),
+            0,
+            "{}: continuation after omitted parent 11 must not re-root",
+            layout.name()
+        );
+        assert_eq!(
+            depth(
+                &indexer,
+                0,
+                &compute_request_content_hashes(&[21, 22, 23, 24, 25, 26, 27, 28], 4)
+            ),
+            2,
+            "{}: continuation after live parent 20 chains to depth 2",
+            layout.name()
+        );
+        assert_eq!(
+            depth(
+                &indexer,
+                0,
+                &compute_request_content_hashes(&[25, 26, 27, 28], 4)
+            ),
+            0,
+            "{}: block 21 is parented to 20, not a root",
+            layout.name()
+        );
+        assert_eq!(
+            depth(
+                &indexer,
+                0,
+                &compute_request_content_hashes(&[45, 46, 47, 48], 4)
+            ),
+            0,
+            "{}: host-tier parent 30 does not authorize a device-tier continuation",
+            layout.name()
+        );
+        assert_eq!(
+            depth(
+                &indexer,
+                1,
+                &compute_request_content_hashes(&[55, 56, 57, 58], 4)
+            ),
+            0,
+            "{}: rank-0 parent 20 does not authorize a rank-1 continuation",
+            layout.name()
+        );
+
+        let after_evict_bytes = batch(
+            1_700_000_002.0,
+            0,
+            vec![
+                sglang_removed(layout, &[h(20)], "GPU"),
+                SglangStored {
+                    tokens: wide_ints(&[33, 34, 35, 36, pad, 38, 39, 40]),
+                    ..SglangStored::gpu(vec![h(23), h(24)], Some(h(20)), &[])
+                }
+                .wire(layout),
+            ],
+        );
+        let after_evict = normalizer.normalize_batch(
+            rmp_serde::from_slice::<TrailingTolerant<WireBatch>>(&after_evict_bytes)
+                .expect("decodes")
+                .0,
+            2,
+            &mut event_id,
+        );
+        let mut all_batches = first_batches;
+        all_batches.push(after_evict);
+        let indexer_after = index(&all_batches);
+        assert_eq!(
+            depth(
+                &indexer_after,
+                0,
+                &compute_request_content_hashes(&[33, 34, 35, 36], 4)
+            ),
+            0,
+            "{}: continuation after removed parent 20 must not re-root",
+            layout.name()
+        );
+        assert_eq!(
+            normalizer
+                .counts()
+                .dropped(super::super::DropReason::WideToken),
+            6,
+            "{}: all six wide stores counted under wide_token",
+            layout.name()
+        );
+    }
+}

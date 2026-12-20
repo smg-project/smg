@@ -224,8 +224,8 @@ impl<'de> Deserialize<'de> for Loose {
                 Loose::deserialize(deserializer)
             }
 
-            fn visit_bool<E: de::Error>(self, value: bool) -> Result<Loose, E> {
-                Ok(Loose::Unsigned(u64::from(value)))
+            fn visit_bool<E: de::Error>(self, _value: bool) -> Result<Loose, E> {
+                Ok(Loose::Other)
             }
 
             fn visit_u64<E: de::Error>(self, value: u64) -> Result<Loose, E> {
@@ -687,7 +687,13 @@ impl DropReason {
     }
 }
 
-const _: () = assert!(DropReason::WideToken as usize + 1 == DropReason::ALL.len());
+const _: () = {
+    let mut i = 0;
+    while i < DropReason::ALL.len() {
+        assert!(DropReason::ALL[i] as usize == i);
+        i += 1;
+    }
+};
 
 /// What one stream has forwarded and dropped, by reason.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -924,13 +930,25 @@ impl Normalizer {
     }
 
     fn drop(&mut self, reason: DropReason, event_id: u64) -> DropReason {
+        self.record_drop(reason, event_id, false)
+    }
+
+    fn record_drop(&mut self, reason: DropReason, event_id: u64, truncated: bool) -> DropReason {
         let count = self.counts.dropped.entry(reason).or_insert(0);
         *count += 1;
         if let Some(metrics) = self.metrics.as_ref().and_then(|cell| cell.get()) {
             metrics.kv_events_dropped(reason, 1);
         }
         if *count <= 3 {
-            debug!(event_id, reason = reason.as_str(), "KV event not forwarded");
+            if truncated {
+                debug!(
+                    event_id,
+                    reason = reason.as_str(),
+                    "KV event prefix-truncated"
+                );
+            } else {
+                debug!(event_id, reason = reason.as_str(), "KV event not forwarded");
+            }
         }
         reason
     }
@@ -1173,7 +1191,9 @@ impl Normalizer {
         };
         let (start, tail_aligned) = match stored.block_hashes.len().checked_mul(width) {
             Some(need) if need == span => (0, false),
-            Some(need) if need < span && span.is_multiple_of(width) => (span - need, true),
+            Some(need) if window_only && need < span && span.is_multiple_of(width) => {
+                (span - need, true)
+            }
             _ => return Err(self.drop(DropReason::UnalignedBlocks, event_id)),
         };
         {
@@ -1187,10 +1207,16 @@ impl Normalizer {
         }
         let (token_ids, bigram_words, wide_dropped) = stored.token_ids.take_tokens(start, width);
         if wide_dropped {
-            if token_ids.is_empty() {
+            let parent_live = stored.parent_block_hash.is_none_or(|parent| {
+                self.ranks
+                    .get(&rank)
+                    .and_then(|state| state.tiers.get(&(tier as i32)))
+                    .is_some_and(|blocks| blocks.copies.contains_key(&parent.0))
+            });
+            if token_ids.is_empty() || !parent_live {
                 return Err(self.drop(DropReason::WideToken, event_id));
             }
-            self.drop(DropReason::WideToken, event_id);
+            self.record_drop(DropReason::WideToken, event_id, true);
             stored.block_hashes.truncate(token_ids.len() / width);
         }
         let bigrams = bigram_words.is_some();

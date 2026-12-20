@@ -500,11 +500,12 @@ class Normalizer:
         self._event_id = 0
         self.hash_check = _hash_check_name(hash_check)
 
-    def _drop(self, reason: str, event_id: int) -> None:
+    def _drop(self, reason: str, event_id: int, *, truncated: bool = False) -> None:
         count = self.counts.dropped.get(reason, 0) + 1
         self.counts.dropped[reason] = count
         if count <= 3:
-            logger.debug("KV event %d not forwarded: %s", event_id, reason)
+            action = "prefix-truncated" if truncated else "not forwarded"
+            logger.debug("KV event %d %s: %s", event_id, action, reason)
 
     def normalize_batch(
         self, batch: WireBatch, sequence_number: int, dp_rank: int | None = None
@@ -605,12 +606,22 @@ class Normalizer:
 
         words = event.bigram_words if event.bigram_words is not None else event.token_ids
         step = 2 if event.bigram_words is not None else 1
-        wide = next((i // step for i, w in enumerate(words) if w >= 2**32), None)
+        wide = (
+            next(i // step for i, w in enumerate(words) if w >= 2**32)
+            if max(words) >= 2**32
+            else None
+        )
         if wide is not None:
             keep = wide // width
-            self._drop("wide_token", event_id)
-            if keep == 0:
+            parent = event.parent_block_hash
+            rank_state = self.ranks.get(rank)
+            parent_live = parent is None or (
+                rank_state is not None and parent in rank_state.tiers.get(tier, ())
+            )
+            if keep == 0 or not parent_live:
+                self._drop("wide_token", event_id)
                 return None
+            self._drop("wide_token", event_id, truncated=True)
             event = replace(
                 event,
                 block_hashes=event.block_hashes[:keep],

@@ -593,7 +593,9 @@ impl ServicerMetrics {
 
     pub(crate) fn kv_events_dropped(&self, reason: DropReason, count: u64) {
         if let Some(recorded) = &self.recorded {
-            recorded.kv_events_dropped[reason as usize].increment(count);
+            if let Some(counter) = recorded.kv_events_dropped.get(reason as usize) {
+                counter.increment(count);
+            }
         }
     }
 
