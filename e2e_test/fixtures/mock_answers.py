@@ -60,23 +60,23 @@ def clear_class_workers() -> None:
 
 
 # The tokenizers that encoded an answer, by model directory, each ready to
-# encode and decode (``_tokenizer``), and the raw ``<0xHH>`` byte token ids
+# encode and decode (``_tokenizer``), and ``(raw_byte_ids, has_byte_level)``
 # for directories whose decoder uses ByteFallback (``None`` otherwise).
 _TOKENIZERS: dict[str, Any] = {}
-_BYTE_FALLBACK_IDS: dict[str, frozenset[int] | None] = {}
+_BYTE_FALLBACK: dict[str, tuple[frozenset[int], bool] | None] = {}
 
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 # Mirrors LOST_RUN_BYTES in crates/tokenizer/src/huggingface.rs.
 _LOST_RUN_BYTES = 4
 
 
-def _decoder_has_byte_fallback(decoder: Any) -> bool:
+def _decoder_has_type(decoder: Any, kind: str) -> bool:
     if not isinstance(decoder, dict):
         return False
-    if decoder.get("type") == "ByteFallback":
+    if decoder.get("type") == kind:
         return True
     if decoder.get("type") == "Sequence":
-        return any(_decoder_has_byte_fallback(child) for child in decoder.get("decoders") or ())
+        return any(_decoder_has_type(child, kind) for child in decoder.get("decoders") or ())
     return False
 
 
@@ -142,13 +142,14 @@ def _tokenizer(model_dir: str) -> Any:
             tokenizer = compile_tokenizer()
         with open(path, encoding="utf-8") as handle:
             config = json.load(handle)
-        byte_ids = (
-            _raw_byte_token_ids(config)
-            if _decoder_has_byte_fallback(config.get("decoder"))
+        decoder = config.get("decoder")
+        byte_fallback = (
+            (_raw_byte_token_ids(config), _decoder_has_type(decoder, "ByteLevel"))
+            if _decoder_has_type(decoder, "ByteFallback")
             else None
         )
         _TOKENIZERS[model_dir] = tokenizer
-        _BYTE_FALLBACK_IDS[model_dir] = byte_ids
+        _BYTE_FALLBACK[model_dir] = byte_fallback
     return tokenizer
 
 
@@ -159,10 +160,12 @@ def _validate_rolling_window(
     text: str,
     advice: str,
     *,
-    byte_fallback_ids: frozenset[int] | None = None,
+    byte_fallback: tuple[frozenset[int], bool] | None = None,
 ) -> None:
     """Verify each piece matches the rolling-window streaming decode delta
     (``DecodeStream`` and the gateway's ``stepped`` / ``step_decode_lenient_into``)."""
+    byte_fallback_ids = byte_fallback[0] if byte_fallback is not None else None
+    has_mixed_byte_decoders = byte_fallback is not None and byte_fallback[1]
     window: list[int] = []
     prefix = ""
     prefix_index = 0
@@ -187,7 +190,8 @@ def _validate_rolling_window(
                 f"piece {piece!r}; {advice}"
             )
         if delta:
-            if step < len(ids):
+            # Mixed ByteFallback + ByteLevel also runs finish_byte_level_chain at stream end.
+            if step < len(ids) or has_mixed_byte_decoders:
                 new_prefix_index = len(window) - prefix_index
                 window = window[prefix_index:]
                 prefix = tokenizer.decode(window, skip_special_tokens=False)
@@ -195,7 +199,8 @@ def _validate_rolling_window(
                 if byte_fallback_ids is not None and (
                     prefix.endswith("\ufffd")
                     or (
-                        not prefix
+                        step < len(ids)
+                        and not prefix
                         and any(_is_byte_like(tokenizer, tid, byte_fallback_ids) for tid in window)
                     )
                 ):
@@ -283,7 +288,7 @@ def _pieces(model_dir: str, text: str) -> tuple[list[int], list[str]]:
         pieces,
         text,
         advice,
-        byte_fallback_ids=_BYTE_FALLBACK_IDS.get(model_dir),
+        byte_fallback=_BYTE_FALLBACK.get(model_dir),
     )
     return ids, pieces
 

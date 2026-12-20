@@ -131,6 +131,17 @@ def tainted_fallback_model_dir(tmp_path):
 
 
 @pytest.fixture
+def mixed_fallback_byte_level_model_dir(tmp_path):
+    """A ByteFallback+ByteLevel directory whose decoder rewrites ``^b$`` to
+    ``x\u00c3`` before ByteLevel: ``ab`` retains ``x\ufffd`` at stream end,
+    where ``finish_byte_level_chain`` cuts ``0xC3`` and emits an extra ``x``."""
+    return _byte_fallback_model(
+        tmp_path,
+        [{"type": "Replace", "pattern": {"Regex": "^b$"}, "content": "x\u00c3"}, _BYTE_LEVEL],
+    )
+
+
+@pytest.fixture
 def empty_prefix_fallback_model_dir(tmp_path):
     """A ByteFallback directory where ``^b`` decodes to ``""`` and ``^c$`` to
     ``X``: the empty retained byte prefix is truncated before id 3, which then
@@ -547,6 +558,12 @@ def test_an_answer_a_later_id_rewrites_the_decode_of_is_refused(
             "tainted_fallback_model_dir",
             "abc",
             "streaming window decode at id 2 retains ByteFallback prefix '\ufffd'",
+        ),
+        # Mixed ByteFallback + ByteLevel: final retained prefix 'x\ufffd' emits extra 'x' at finish.
+        (
+            "mixed_fallback_byte_level_model_dir",
+            "ab",
+            "streaming window decode at id 2 retains ByteFallback prefix 'x\ufffd'",
         ),
         # ByteFallback with ^b -> "" and ^c$ -> X: empty retained byte prefix can be truncated.
         (
