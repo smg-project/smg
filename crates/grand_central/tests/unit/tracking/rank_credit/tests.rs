@@ -7,6 +7,21 @@ mod ended;
 #[cfg(feature = "controller")]
 mod ended_requests;
 
+thread_local! {
+    static BETWEEN_OLDEST: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+}
+
+pub(super) fn pause_between_oldest_updates() {
+    if let Some(hook) = BETWEEN_OLDEST.with(Cell::take) {
+        hook();
+    }
+}
+
+#[cfg(feature = "controller")]
+pub(super) fn on_next_oldest_pause(hook: impl FnOnce() + 'static) {
+    BETWEEN_OLDEST.with(|slot| slot.set(Some(Box::new(hook))));
+}
+
 /// Pins this thread's lane, so a test owns one lane per thread. A lane
 /// that a row does not have is refused here, not at the next dispatch.
 pub(crate) fn take_lane(lane: usize) {

@@ -1,8 +1,5 @@
 use std::{
-    sync::{
-        atomic::{AtomicBool, AtomicU64},
-        mpsc, Arc,
-    },
+    sync::{atomic::AtomicU64, mpsc, Arc},
     thread,
     time::Duration,
 };
@@ -221,19 +218,30 @@ fn a_release_that_lets_a_send_go_keeps_a_counting_row_read() {
 #[test]
 fn lower_oldest_publishes_oldest_micros_before_release_from() {
     let row = Arc::new(RankCredit::default());
-    let done = Arc::new(AtomicBool::new(false));
-    let reader_row = Arc::clone(&row);
-    let reader_done = Arc::clone(&done);
-    let observer = thread::spawn(move || {
-        while !reader_done.load(Ordering::Relaxed) {
-            let rf = reader_row.release_from.load(Ordering::Acquire);
-            let om = reader_row.oldest_micros.load(Ordering::Acquire);
-            assert!(om <= rf, "oldest_micros ({om}) > release_from ({rf})");
-        }
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let first_row = Arc::clone(&row);
+    let first = thread::spawn(move || {
+        take_lane(0);
+        on_next_oldest_pause(move || {
+            entered_tx.send(()).expect("main waiting");
+            let _ = resume_rx.recv();
+        });
+        first_row.record(100, SendSize::stated(10));
     });
-    for t in (1..=500_000u64).rev() {
-        row.lower_oldest(t);
-    }
-    done.store(true, Ordering::Relaxed);
-    observer.join().expect("observer passed");
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("first lane paused between oldest_micros and release_from");
+    take_lane(1);
+    row.record(200, SendSize::stated(10));
+    assert!(
+        row.reaches(200),
+        "second lane's dispatch must not escape release"
+    );
+    assert!(row.release_from.load(Ordering::Acquire) <= 200);
+
+    resume_tx.send(()).expect("resume first lane");
+    first.join().expect("first lane finished");
+    assert_eq!(row.sent_through(200).requests, 0);
 }

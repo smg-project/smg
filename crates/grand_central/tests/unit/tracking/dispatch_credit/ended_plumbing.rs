@@ -283,3 +283,32 @@ fn reload_from_least_load_to_least_cost_stops_counting_ended() {
     assert!(Arc::ptr_eq(&back.engine().sent_credits[0], &leader));
     assert_eq!(back.engine().counting_ended().count(), 1);
 }
+
+#[test]
+fn reported_rejects_insertion_when_membership_forgets_during_present_check() {
+    let rank = (WorkerId(33), 0);
+    let sent = DispatchCredit::new(SentSettings::default());
+    sent.reported(
+        rank,
+        7,
+        || 10_000,
+        0,
+        10_100,
+        || {
+            sent.membership(&Membership::Removed(rank.0));
+            true
+        },
+    );
+    assert!(
+        sent.credits().tally.load().get(&rank).is_none(),
+        "intervening forget must prevent zombie row insertion"
+    );
+    sent.dispatched(
+        &lease_at(8_000),
+        &target_of(rank.0, rank.1),
+        Side::Single,
+        0,
+        || false,
+    );
+    assert!(sent.credits().tally.load().get(&rank).is_none());
+}

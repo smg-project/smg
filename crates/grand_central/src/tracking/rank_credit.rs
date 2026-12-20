@@ -984,6 +984,8 @@ impl RankCredit {
         // Lower `oldest_micros` first so a writer skipping after reading `release_from` knows
         // readers' `reaches` checks already see `<= to_micros`.
         self.oldest_micros.fetch_min(to_micros, Ordering::AcqRel);
+        #[cfg(test)]
+        tests::pause_between_oldest_updates();
         self.release_from.fetch_min(to_micros, Ordering::AcqRel);
     }
 

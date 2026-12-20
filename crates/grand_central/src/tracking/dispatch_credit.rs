@@ -163,10 +163,10 @@ impl DispatchCredit {
             row.count_behind(publication, sampled, delay_micros, told_micros);
             return;
         }
-        if publication == 0 || !present() {
+        if publication == 0 {
             return;
         }
-        if let Some(row) = self.credits().entry(rank) {
+        if let Some(row) = self.credits().entry_if(rank, present) {
             row.count_behind(publication, sampled, delay_micros, told_micros);
         }
     }

@@ -1,6 +1,10 @@
-#[cfg(feature = "in-process")]
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::{collections::VecDeque, sync::Arc};
+use std::{
+    collections::VecDeque,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
 
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
@@ -54,6 +58,9 @@ impl RankSend {
 pub(crate) struct Credits {
     pub(crate) tally: ArcSwap<RankTable>,
     pub(super) dropped: Mutex<Dropped>,
+    /// Incremented under `dropped` on every `forget` so a report checking membership outside the
+    /// lock cannot re-insert a rank removed before insertion.
+    forget_rev: AtomicU64,
     /// Zero where no engine's copy gets this tally's later words.
     #[cfg(feature = "in-process")]
     pub(super) copied: AtomicU64,
@@ -64,6 +71,7 @@ impl Default for Credits {
         Self {
             tally: ArcSwap::from_pointee(RankTable::default()),
             dropped: Mutex::default(),
+            forget_rev: AtomicU64::new(0),
             #[cfg(feature = "in-process")]
             copied: AtomicU64::new(0),
         }
@@ -88,13 +96,36 @@ impl Credits {
     }
 
     /// `None` where a membership change took the rank away meanwhile.
-    pub(crate) fn entry(&self, rank: RankKey) -> Option<Arc<RankCredit>> {
+    pub(super) fn entry(&self, rank: RankKey) -> Option<Arc<RankCredit>> {
+        self.insert_entry(rank, None)
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn entry_if(
+        &self,
+        rank: RankKey,
+        present: impl FnOnce() -> bool,
+    ) -> Option<Arc<RankCredit>> {
+        if let Some(since) = self.tally.load().get(&rank) {
+            return Some(Arc::clone(since));
+        }
+        let before = self.forget_rev.load(Ordering::Acquire);
+        if !present() {
+            return None;
+        }
+        self.insert_entry(rank, Some(before))
+    }
+
+    fn insert_entry(&self, rank: RankKey, expected_rev: Option<u64>) -> Option<Arc<RankCredit>> {
         if let Some(since) = self.tally.load().get(&rank) {
             return Some(Arc::clone(since));
         }
         // The note is read and the row laid under the notes' lock, which `forget` holds from a
         // row's removal to its note; a row laid between would stand behind the old note.
         let dropped = self.dropped.lock();
+        if expected_rev.is_some_and(|before| self.forget_rev.load(Ordering::Relaxed) != before) {
+            return None;
+        }
         let since = dropped.behind(rank.0);
         self.tally.rcu(|tally| {
             if tally.contains_key(&rank) {
@@ -134,6 +165,7 @@ impl Credits {
         if let Some(worker) = named.filter(|_| at_micros != 0) {
             Self::note(&mut dropped, worker, at_micros);
         }
+        self.forget_rev.fetch_add(1, Ordering::Release);
     }
 
     fn note(dropped: &mut Dropped, worker: WorkerId, since: u64) {
