@@ -379,7 +379,7 @@ What that leaves of a binding's block:
 
 *The fact:* the kept engine compiles only under the feature `in-process`.
 The feature `controller` takes it.
-The first of CI's four test lines of the crate in `scripts/ci_rust_tests.sh` enables `client`, which takes `controller`, so that line runs the cases behind `in-process` and the test target `caller`.
+The first of CI's four test lines of the crate in `scripts/ci_rust_tests.sh` enables `follower` and `controller`, so that line runs the cases behind `in-process` and the test target `caller`.
 
 | Option | Cost |
 |---|---|
@@ -389,7 +389,7 @@ The first of CI's four test lines of the crate in `scripts/ci_rust_tests.sh` ena
 
 **As taken.**
 Closed a fourth way, inside the crate: `controller` takes `in-process` and `worker-host`, the two features the controller's switch (section 10.2) builds on.
-A build with `controller` or `client` then compiles the kept engine and the worker objects, and a controller built with `controller` alone keeps worker objects as the stock binary does.
+A build with `controller` or `follower` then compiles the kept engine and the worker objects, and a controller built with `controller` alone keeps worker objects as the stock binary does.
 No line outside the crate changed.
 
 **Is the crate published before it is ready?**
