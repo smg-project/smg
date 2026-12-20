@@ -766,6 +766,45 @@
         ]
       },
       "note": "CountMessageTokensRequest defines no max_tokens field and collects unknown keys in its flattened other map; its schema validator refuses only thread."
+    },
+    {
+      "id": "count_tokens_missing_model_refused",
+      "page": "https://docs.anthropic.com/en/api/messages-count-tokens",
+      "read_on": "2026-12-20",
+      "field": "model",
+      "endpoint": "count_tokens",
+      "body": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ]
+      },
+      "expect": {
+        "outcome": "refuse",
+        "status": 400,
+        "error_type": "invalid_request_error",
+        "code": "missing_required_parameter",
+        "param": "model"
+      }
+    },
+    {
+      "id": "count_tokens_missing_messages_refused",
+      "page": "https://docs.anthropic.com/en/api/messages-count-tokens",
+      "read_on": "2026-12-20",
+      "field": "messages",
+      "endpoint": "count_tokens",
+      "body": {
+        "model": "m"
+      },
+      "expect": {
+        "outcome": "refuse",
+        "status": 400,
+        "error_type": "invalid_request_error",
+        "code": "missing_required_parameter",
+        "param": "messages"
+      }
     }
   ],
   "response_cases": [

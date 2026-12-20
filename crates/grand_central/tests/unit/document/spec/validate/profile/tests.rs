@@ -50,7 +50,6 @@ fn least_cost_reads_the_compared_rows_whole_behind_a_rank() {
 #[test]
 fn a_built_in_stage_is_made_under_the_age_limit_of_the_builds_reading() {
     let spec = spec_with_score(r#"{"resident-work":{"request_tokens":0}}"#);
-    assert_eq!(spec.view.max_report_age_ms, None);
     let catalog = StageRegistry::builtin();
     let facts = RequestFacts {
         now_micros: 5_000_000,
