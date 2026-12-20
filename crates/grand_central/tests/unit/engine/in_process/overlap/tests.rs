@@ -37,6 +37,7 @@ mod places;
 mod record;
 mod request_match;
 mod second_read;
+mod selection;
 mod standing;
 mod stated;
 #[path = "lent/string_tree.rs"]
@@ -1291,4 +1292,141 @@ fn named(hashes: &[u64]) -> Vec<(SequenceHash, ContentHash)> {
 fn numbers(index: &ChainIndex, count: usize) -> Vec<u32> {
     let number = |at| index.worker_id(&address(at)).expect("a number");
     (0..count).map(number).collect()
+}
+
+/// Single cache-aware decisions state their tree/predictor and event branches
+/// and prefix outcomes in their picks, while a pick of a non-affinity profile
+/// states no overlap and no class.
+#[test]
+fn selection_class_records_tree_and_event_branches_and_outcomes() {
+    use selection::class_of;
+
+    use crate::engine::{CacheAwareBranch as B, SelectionClass, SelectionOutcome as O};
+
+    let (affinity, _index, _tree) = lending_whenever();
+    let bed = Bed::new(affinity, preset("cache_aware"), 3);
+    let rows = records(&bed.ids);
+    let pool = PoolFacts {
+        pool_size: 3,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+    let prompt_tokens = tokens(1_000, 4);
+    let prompt = hashed(&prompt_tokens);
+    let other_tokens = tokens(9_000, 4);
+    let other = hashed(&other_tokens);
+    let ask = |toks: &[u32], p: &PromptHashes, seed: u64, excluded: &[WorkerId]| {
+        let mut scratch = Scratch::new();
+        let cx = Constraints {
+            excluded,
+            ..Constraints::default()
+        };
+        decide(
+            &bed.affinity,
+            &bed.pool,
+            &bed.spec,
+            &bed.workers,
+            &bed.ids,
+            &mut request(p, seed, NOW),
+            None,
+            |_| Some(TokenKey::of(Cow::Borrowed(toks), 0)),
+            || None,
+            |_| true,
+            |req| {
+                bed.spec
+                    .engine()
+                    .decide(req, &pool, &rows, &cx, &mut scratch)
+            },
+        )
+    };
+
+    // Before KV events: tree mode miss -> hit -> spill.
+    let missed = ask(&prompt_tokens, &prompt, 1, &[]);
+    let first = missed.pick().unwrap().targets.first().unwrap().id;
+    assert_eq!(
+        class_of(&missed),
+        Some(SelectionClass::new(B::ExpectedWaitFallback, O::Miss))
+    );
+    assert_eq!(
+        class_of(&ask(&prompt_tokens, &prompt, 2, &[])),
+        Some(SelectionClass::new(B::TreeMatch, O::DeepestHolder))
+    );
+    assert_eq!(
+        class_of(&ask(&prompt_tokens, &prompt, 3, &[first])),
+        Some(SelectionClass::new(B::Spill, O::NotDeepest))
+    );
+
+    // Event mode: worker 0 holds 4 blocks, worker 1 holds 2 blocks, worker 2 holds 0.
+    let (ev_affinity, ev_index, _ev_tree) = lending_whenever();
+    let all = hashes_of(&prompt);
+    store(&ev_index, 0, &all);
+    store(&ev_index, 1, &all[..2]);
+    let ev_bed = Bed::new(ev_affinity, preset("cache_aware"), 3);
+    let ev_rows = records(&ev_bed.ids);
+    let ask_ev = |p: &PromptHashes, seed: u64, excluded: &[WorkerId]| {
+        let mut scratch = Scratch::new();
+        let cx = Constraints {
+            excluded,
+            ..Constraints::default()
+        };
+        decide(
+            &ev_bed.affinity,
+            &ev_bed.pool,
+            &ev_bed.spec,
+            &ev_bed.workers,
+            &ev_bed.ids,
+            &mut request(p, seed, NOW),
+            None,
+            |_| None,
+            || None,
+            |_| true,
+            |req| {
+                ev_bed
+                    .spec
+                    .engine()
+                    .decide(req, &pool, &ev_rows, &cx, &mut scratch)
+            },
+        )
+    };
+    assert_eq!(
+        class_of(&ask_ev(&other, 4, &[])),
+        Some(SelectionClass::new(B::EventMiss, O::Miss))
+    );
+    assert_eq!(
+        class_of(&ask_ev(&prompt, 5, &[])),
+        Some(SelectionClass::new(B::EventHit, O::DeepestHolder))
+    );
+    assert_eq!(
+        class_of(&ask_ev(&prompt, 6, &[ev_bed.ids[0]])),
+        Some(SelectionClass::new(B::EventHit, O::ShallowerHolder))
+    );
+    assert_eq!(
+        class_of(&ask_ev(&prompt, 7, &[ev_bed.ids[0], ev_bed.ids[1]])),
+        Some(SelectionClass::new(B::EventSpill, O::NonHolder))
+    );
+
+    // A pick of a non-affinity profile states no class.
+    let (rr_affinity, _rr_index, _rr_tree) = lending_whenever();
+    let rr_bed = Bed::new(rr_affinity, preset("round_robin"), 3);
+    let rr_rows = records(&rr_bed.ids);
+    let mut scratch = Scratch::new();
+    let rr = decide(
+        &rr_bed.affinity,
+        &rr_bed.pool,
+        &rr_bed.spec,
+        &rr_bed.workers,
+        &rr_bed.ids,
+        &mut request(&prompt, 9, NOW),
+        None,
+        |_| None,
+        || None,
+        |_| true,
+        |req| {
+            rr_bed
+                .spec
+                .engine()
+                .decide(req, &pool, &rr_rows, &Constraints::default(), &mut scratch)
+        },
+    );
+    assert_eq!(class_of(&rr), None);
 }

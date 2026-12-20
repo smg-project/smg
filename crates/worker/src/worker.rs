@@ -2152,6 +2152,13 @@ pub trait LoadRecord {
     fn dp_rank_count(&self) -> Option<u32> {
         None
     }
+
+    /// Bitmask of managed global DP ranks (`0 <= r < 64`) of the sender when
+    /// the record states it (`dp_rank_mask`), or `None` when the sender predates
+    /// the field or manages any rank past 63.
+    fn managed_rank_mask(&self) -> Option<u64> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]

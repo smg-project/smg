@@ -540,6 +540,45 @@ fn cache_aware_decision_metrics_render_counter_and_bucketed_histogram() {
     );
 }
 
+/// A selection label at a second address keeps a kept handle of its own in each
+/// address-keyed map, and both handles count into the one series. Run it with
+/// `cargo test -p smg --lib a_selection_label_at_two_addresses`.
+#[test]
+fn a_selection_label_at_two_addresses_counts_into_one_series() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let copy: &'static str = String::from("cache_aware").leak();
+    let kept = metrics::with_local_recorder(&recorder, || {
+        handles::force_on_this_thread(Some(true));
+        for selection in ["cache_aware", copy] {
+            Metrics::record_worker_cache_aware_policy_branch(selection, "spill");
+            Metrics::record_cache_aware_match_ratio(selection, 0.5);
+            Metrics::record_selection_decision(PickClass {
+                selection,
+                outcome: "miss",
+            });
+        }
+        [
+            handles::CACHE_AWARE_BRANCHES.with_borrow(HashMap::len),
+            handles::CACHE_AWARE_MATCH_RATIO.with_borrow(HashMap::len),
+            handles::SELECTION_DECISIONS.with_borrow(HashMap::len),
+        ]
+    });
+    handles::reset();
+    assert_eq!(kept, [2, 2, 2], "a kept handle for each address");
+    let rendered = handle.render();
+    for series in [
+        "smg_cache_aware_policy_branch_total{selection=\"cache_aware\",branch=\"spill\"} 2",
+        "smg_cache_aware_match_ratio_count{selection=\"cache_aware\"} 2",
+        "smg_selection_decisions_total{selection=\"cache_aware\",outcome=\"miss\"} 2",
+    ] {
+        assert!(
+            rendered.lines().any(|l| l == series),
+            "{series} missing; rendered:\n{rendered}"
+        );
+    }
+}
+
 #[test]
 fn first_token_and_per_output_token_families_render_on_their_own_edges() {
     let mut builder = PrometheusBuilder::new();
