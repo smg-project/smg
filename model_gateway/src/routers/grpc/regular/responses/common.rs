@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use axum::http;
 use openai_protocol::{
     chat::{ChatCompletionRequest, ChatCompletionResponse},
@@ -39,7 +41,8 @@ pub(super) struct ToolLoopState {
     pub total_calls: usize,
     pub usage: Option<ResponseUsage>,
     pub calls_to_carry: Vec<ResponseInputOutputItem>,
-    pub mcp_call_items: Vec<ResponseOutputItem>,
+    prior_turn_items: Vec<ResponseOutputItem>,
+    current_turn_mcp_items: Vec<ResponseOutputItem>,
     /// If a batch exceeds the remaining `max_tool_calls` budget and the loop continues,
     /// the next answer ends it. Hide any server calls on that turn and never run them.
     pub final_turn: bool,
@@ -110,7 +113,31 @@ impl ToolLoopState {
                 status: Some("completed".to_string()),
             });
 
-        self.mcp_call_items.push(output_item);
+        self.current_turn_mcp_items.push(output_item);
+    }
+
+    /// Commits an intermediate generation's non-tool items ahead of the MCP items executed for it.
+    pub fn finish_turn(&mut self, prefix_items: Vec<ResponseOutputItem>) {
+        self.turn_thought = None;
+        self.prior_turn_items.extend(prefix_items);
+        self.prior_turn_items
+            .append(&mut self.current_turn_mcp_items);
+    }
+
+    /// Places prior generations before `final_output` and this generation's MCP items after it.
+    pub fn finalize_output(
+        &mut self,
+        session: &McpToolSession<'_>,
+        final_output: &mut Vec<ResponseOutputItem>,
+        user_function_names: &HashSet<String>,
+    ) {
+        final_output.append(&mut self.current_turn_mcp_items);
+        openai_bridge::inject_client_visible_mcp_output_items(
+            session,
+            final_output,
+            std::mem::take(&mut self.prior_turn_items),
+            user_function_names,
+        );
     }
 }
 
@@ -336,6 +363,7 @@ pub(super) fn build_next_request(
     state: &mut ToolLoopState,
     current_request: ResponsesRequest,
 ) -> ResponsesRequest {
+    state.finish_turn(Vec::new());
     let mut input_items = current_input_items(current_request.input);
     input_items.append(&mut state.calls_to_carry);
 

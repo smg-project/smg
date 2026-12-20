@@ -5572,18 +5572,11 @@ pub fn without_calls_answered_by(
         .collect()
 }
 
-/// `items` from their first turn boundary on: the first message the client
-/// sent (a user, developer or system message), or, when no client message is
-/// among them (one long turn of the model's calls), the first tool call with
-/// its output (one an output among them answers, one that carries its
-/// output, a hosted call with its output or its failure), with the reasoning
-/// right before that call. The newest items of a long conversation can begin
-/// inside a turn, with the tail of a turn whose request is not among them:
-/// the answer to a question the model does not see, the output of a call it
-/// did not make. What is before the first boundary is left out, a call with
-/// its output before the client's first message included (it is the tail of
-/// the turn the cut split, and a strict chat template reads a conversation
-/// that opens with the client); items with no boundary come back as they are.
+/// `items` from their first turn boundary: the first client message, or the
+/// first answered tool call with leading reasoning. For an MCP call, pending
+/// client calls before it (with intervening assistant or replay-transparent
+/// hosted items) stay with the same mixed turn. Preceding items are dropped
+/// (except `additional_tools`); windows without a boundary stay unchanged.
 pub fn from_turn_boundary(items: Vec<ResponseInputOutputItem>) -> Vec<ResponseInputOutputItem> {
     let boundary = items.iter().position(is_client_message).or_else(|| {
         let answered: HashSet<&str> = items.iter().filter_map(tool_output_call_id).collect();
@@ -5596,6 +5589,30 @@ pub fn from_turn_boundary(items: Vec<ResponseInputOutputItem>) -> Vec<ResponseIn
     };
     let mut start = boundary;
     if !is_client_message(&items[boundary]) {
+        if matches!(items[boundary], ResponseInputOutputItem::McpCall { .. }) {
+            use ResponseInputOutputItem as Item;
+            let mut scan = start;
+            while scan > 0 {
+                match &items[scan - 1] {
+                    Item::FunctionToolCall { output: None, .. } | Item::CustomToolCall { .. } => {
+                        scan -= 1;
+                        start = scan;
+                    }
+                    Item::Reasoning { .. }
+                    | Item::WebSearchCall { .. }
+                    | Item::ToolSearchCall { .. }
+                    | Item::ToolSearchOutput { .. }
+                    | Item::McpApprovalRequest { .. }
+                    | Item::ImageGenerationCall { .. } => scan -= 1,
+                    Item::Message { role, .. } | Item::SimpleInputMessage { role, .. }
+                        if role == "assistant" =>
+                    {
+                        scan -= 1;
+                    }
+                    _ => break,
+                }
+            }
+        }
         // the reasoning that led to the call is the call's
         while start > 0 && matches!(items[start - 1], ResponseInputOutputItem::Reasoning { .. }) {
             start -= 1;
@@ -7434,5 +7451,105 @@ mod tests {
                 "a list of {length} with two names nothing declares"
             );
         }
+    }
+
+    #[test]
+    fn from_turn_boundary_keeps_pending_calls_from_the_same_mixed_generation() {
+        let mut window = vec![serde_json::json!({
+            "type": "mcp_list_tools", "id": "mcpl_1", "server_label": "test", "tools": []
+        })];
+        for i in 0..98 {
+            window.push(serde_json::json!({
+                "type": "function_call", "id": format!("fc_{i}"), "call_id": format!("call_{i}"),
+                "name": "user_tool", "arguments": "{}", "status": "completed"
+            }));
+        }
+        window.push(serde_json::json!({
+            "type": "mcp_call", "id": "mcp_1", "name": "echo", "server_label": "test",
+            "arguments": "{}", "output": "ok", "status": "completed"
+        }));
+
+        let kept = from_turn_boundary(items(Value::Array(window)));
+        assert_eq!(kept.len(), 99);
+        assert_eq!(
+            kept.iter()
+                .filter(|item| matches!(item, ResponseInputOutputItem::FunctionToolCall { .. }))
+                .count(),
+            98
+        );
+        assert!(matches!(
+            kept.last(),
+            Some(ResponseInputOutputItem::McpCall { .. })
+        ));
+
+        let with_prose = items(serde_json::json!([
+            {"type": "message", "id": "msg_tail", "role": "assistant",
+             "content": [{"type": "output_text", "text": "old tail", "annotations": []}]},
+            {"type": "reasoning", "id": "rs_1", "summary": [],
+             "content": [{"type": "reasoning_text", "text": "plan"}]},
+            {"type": "function_call", "id": "fc_c", "call_id": "call_c",
+             "name": "user_tool", "arguments": "{}", "status": "completed"},
+            {"type": "message", "id": "msg_mid", "role": "assistant",
+             "content": [{"type": "output_text", "text": "Checking.", "annotations": []}]},
+            {"type": "mcp_call", "id": "mcp_1", "name": "echo", "server_label": "test",
+             "arguments": "{}", "output": "ok", "status": "completed"}
+        ]));
+        assert_eq!(
+            kinds(&from_turn_boundary(with_prose)),
+            [
+                "reasoning",
+                "function_call",
+                "message:assistant",
+                "mcp_call"
+            ]
+        );
+    }
+
+    #[test]
+    fn from_turn_boundary_scans_past_hosted_web_search_call_in_mixed_generation() {
+        let mut window = vec![serde_json::json!({
+            "type": "mcp_list_tools", "id": "mcpl_1", "server_label": "test", "tools": []
+        })];
+        for i in 0..97 {
+            window.push(serde_json::json!({
+                "type": "function_call", "id": format!("fc_{i}"), "call_id": format!("call_{i}"),
+                "name": "user_tool", "arguments": "{}", "status": "completed"
+            }));
+        }
+        window.push(serde_json::json!({
+            "type": "web_search_call", "id": "ws_1", "status": "completed",
+            "action": {"type": "search", "query": "rust"}
+        }));
+        window.push(serde_json::json!({
+            "type": "mcp_call", "id": "mcp_1", "name": "echo", "server_label": "test",
+            "arguments": "{}", "output": "ok", "status": "completed"
+        }));
+
+        let kept = from_turn_boundary(items(Value::Array(window)));
+        assert_eq!(kept.len(), 99);
+        assert_eq!(
+            kept.iter()
+                .filter(|item| matches!(item, ResponseInputOutputItem::FunctionToolCall { .. }))
+                .count(),
+            97
+        );
+        assert!(matches!(
+            kept[97],
+            ResponseInputOutputItem::WebSearchCall { .. }
+        ));
+        assert!(matches!(kept[98], ResponseInputOutputItem::McpCall { .. }));
+
+        let without_client_calls = items(serde_json::json!([
+            {"type": "message", "id": "msg_tail", "role": "assistant",
+             "content": [{"type": "output_text", "text": "old tail", "annotations": []}]},
+            {"type": "web_search_call", "id": "ws_1", "status": "completed",
+             "action": {"type": "search", "query": "rust"}},
+            {"type": "mcp_call", "id": "mcp_1", "name": "echo", "server_label": "test",
+             "arguments": "{}", "output": "ok", "status": "completed"}
+        ]));
+        assert_eq!(
+            kinds(&from_turn_boundary(without_client_calls)),
+            ["mcp_call"]
+        );
     }
 }

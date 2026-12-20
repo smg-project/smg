@@ -19,8 +19,8 @@ pub use response_format::ResponseFormat;
 pub use tool_descriptors::{
     build_mcp_tool_infos, builtin_type_for_response_tool, chat_function_tools,
     configure_response_tools_approval, function_tools_json, inject_client_visible_mcp_output_items,
-    mcp_list_tools_item, mcp_list_tools_json, response_tools, should_hide_output_item_json,
-    should_hide_tool_json,
+    is_client_visible_output_item, mcp_list_tools_item, mcp_list_tools_json, response_tools,
+    should_hide_output_item_json, should_hide_tool_json,
 };
 pub use transformer::{
     compact_image_generation_output, compact_image_generation_outputs_json,

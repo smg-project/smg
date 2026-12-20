@@ -376,3 +376,91 @@ async fn a_stored_result_whose_call_sits_behind_a_reference_keeps_its_call() {
         ChatMessage::Tool { tool_call_id, .. } if tool_call_id == "call_1"
     )));
 }
+
+#[tokio::test]
+async fn build_next_request_closes_the_current_generation_before_later_calls() {
+    use std::collections::HashSet;
+
+    use openai_protocol::responses::ResponseOutputItem;
+    use smg_mcp::{McpConfig, McpOrchestrator, McpServerBinding, McpToolSession};
+
+    let loaded = one_message_request();
+    let mut state = ToolLoopState::default();
+    state.keep_turn_thought(Some("stale"), || Some("reasoning_content"));
+    state.finish_turn(Vec::new());
+    state.record_call(
+        loaded.tools.as_deref(),
+        "call_1".to_string(),
+        "search".to_string(),
+        "{}".to_string(),
+        "r1".to_string(),
+        ResponseOutputItem::McpCall {
+            id: "mcp_1".to_string(),
+            status: "completed".to_string(),
+            approval_request_id: None,
+            arguments: "{}".to_string(),
+            error: None,
+            name: "search".to_string(),
+            output: "r1".to_string(),
+            server_label: "wiki".to_string(),
+        },
+    );
+    assert_eq!(
+        shape(&state.calls_to_carry),
+        ["function_call:call_1+output"]
+    );
+
+    let next = build_next_request(&mut state, loaded);
+    state.record_call(
+        next.tools.as_deref(),
+        "call_2".to_string(),
+        "search".to_string(),
+        "{}".to_string(),
+        "r2".to_string(),
+        ResponseOutputItem::McpCall {
+            id: "mcp_2".to_string(),
+            status: "completed".to_string(),
+            approval_request_id: None,
+            arguments: "{}".to_string(),
+            error: None,
+            name: "search".to_string(),
+            output: "r2".to_string(),
+            server_label: "wiki".to_string(),
+        },
+    );
+
+    let orchestrator = McpOrchestrator::new(McpConfig::default())
+        .await
+        .expect("mcp orchestrator");
+    let session = McpToolSession::new(
+        &orchestrator,
+        vec![McpServerBinding {
+            label: "wiki".to_string(),
+            server_key: "wiki".to_string(),
+            allowed_tools: None,
+            list_error: None,
+            pool_key: None,
+        }],
+        "req_1",
+    );
+    let mut final_output = vec![ResponseOutputItem::new_function_tool_call(
+        "fc_c".to_string(),
+        "call_c".to_string(),
+        "user_tool".to_string(),
+        "{}".to_string(),
+        None,
+        "completed".to_string(),
+    )];
+    state.finalize_output(&session, &mut final_output, &HashSet::new());
+
+    let ids: Vec<&str> = final_output
+        .iter()
+        .map(|item| match item {
+            ResponseOutputItem::McpListTools { .. } => "list",
+            ResponseOutputItem::McpCall { id, .. } => id.as_str(),
+            ResponseOutputItem::FunctionToolCall { call_id, .. } => call_id.as_str(),
+            other => panic!("unexpected output item: {other:?}"),
+        })
+        .collect();
+    assert_eq!(ids, ["list", "mcp_1", "call_c", "mcp_2"]);
+}

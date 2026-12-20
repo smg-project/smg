@@ -315,7 +315,8 @@ fn function_tool_name_json(tool: &Value) -> Option<&str> {
     })
 }
 
-fn is_client_visible_output_item(
+/// True when a typed output item should stay visible in client-facing responses.
+pub fn is_client_visible_output_item(
     session: &McpToolSession<'_>,
     item: &ResponseOutputItem,
     user_function_names: &std::collections::HashSet<String>,

@@ -257,10 +257,9 @@ pub(super) async fn execute_tool_loop(
                         if mcp_call_ids.contains(call_id)
                 )
             });
-            openai_bridge::inject_client_visible_mcp_output_items(
+            state.finalize_output(
                 &session,
                 &mut responses_response.output,
-                state.mcp_call_items,
                 &user_function_names,
             );
 
@@ -276,6 +275,11 @@ pub(super) async fn execute_tool_loop(
             state.iteration += 1;
 
             Metrics::record_mcp_tool_iteration(&current_request.model);
+
+            let has_visible_requested_mcp_call = tool_calls.iter().any(|tc| {
+                session.has_exposed_tool(&tc.name)
+                    && !session.is_internal_non_builtin_tool(&tc.name)
+            });
 
             let (mcp_tool_calls, function_tool_calls, tool_call_limit) =
                 partition_tool_calls(tool_calls, &session, &state, max_tool_calls, false);
@@ -316,6 +320,8 @@ pub(super) async fn execute_tool_loop(
                 formats.len(),
             );
 
+            let executed = results.len();
+            let mut has_visible_mcp_call = false;
             for (result, response_format) in results.into_iter().zip(formats) {
                 trace!(
                     "Tool '{}' (call_id: {}) completed in {:?}, success={}",
@@ -326,6 +332,11 @@ pub(super) async fn execute_tool_loop(
                 );
 
                 let output_item = openai_bridge::transform_tool_output(&result, response_format);
+                has_visible_mcp_call |= openai_bridge::is_client_visible_output_item(
+                    &session,
+                    &output_item,
+                    &user_function_names,
+                );
                 let output_str = result.output.to_string();
                 record_mcp_call(
                     &mut state,
@@ -364,10 +375,9 @@ pub(super) async fn execute_tool_loop(
                             if mcp_call_ids.contains(call_id)
                     )
                 });
-                openai_bridge::inject_client_visible_mcp_output_items(
+                state.finalize_output(
                     &session,
                     &mut responses_response.output,
-                    state.mcp_call_items,
                     &user_function_names,
                 );
 
@@ -383,6 +393,29 @@ pub(super) async fn execute_tool_loop(
                 return Ok((responses_response, issued));
             }
 
+            let keep_prefix =
+                has_visible_mcp_call || (executed == 0 && has_visible_requested_mcp_call);
+            let prefix_items = if keep_prefix {
+                conversions::assistant_output_items(&chat_response, original_request).map_err(
+                    |e| {
+                        error!(
+                            function = "tool_loop",
+                            iteration = state.iteration,
+                            error = %e,
+                            context = "intermediate_turn",
+                            "Failed to convert ChatCompletionResponse to ResponsesResponse"
+                        );
+                        error::internal_error(
+                            "convert_to_responses_format_failed",
+                            format!("Failed to convert to responses format: {e}"),
+                        )
+                    },
+                )?
+            } else {
+                Vec::new()
+            };
+            state.finish_turn(prefix_items);
+
             state.final_turn = tool_call_limit == Some(McpToolCallLimit::User);
 
             // Start timing before building the next request to exclude earlier generations and tool
@@ -393,3 +426,7 @@ pub(super) async fn execute_tool_loop(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/regular/responses/non_streaming/tests.rs"]
+mod tests;
