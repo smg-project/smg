@@ -1638,31 +1638,40 @@ fn classic_in_range_strict_target_recovers_same_worker_and_never_shifts() {
 
     let registry = WorkerRegistry::new();
     registry.set_overload_shed(false);
-    registry
-        .register(ScriptedOverload::with_sequence(
-            "grpc://t:0",
-            &[false, true, true, false],
-        ))
-        .unwrap();
-    let placed = select_single(
-        &registry,
-        &ch,
-        MODEL,
-        RoutingPool::GrpcPipelineRegular,
-        None,
-        PlacementInputs {
-            headers: Some(&target0),
-            ..Default::default()
-        },
-        Stated::nothing,
-    )
-    .expect(
-        "target0_shed_off_veto_read_recovery: must not return 503 on [false, true, true, false]",
-    );
+    let (worker, reads) =
+        ScriptedOverload::with_counter("grpc://t:0", MODEL, &[false, true, true, false]);
+    registry.register(worker).unwrap();
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let placed = metrics::with_local_recorder(&recorder, || {
+        select_single(
+            &registry,
+            &ch,
+            MODEL,
+            RoutingPool::GrpcPipelineRegular,
+            None,
+            PlacementInputs {
+                headers: Some(&target0),
+                ..Default::default()
+            },
+            Stated::nothing,
+        )
+    })
+    .expect("target0_shed_off_veto_read_steer: must steer on [false, true, true, false]");
     assert_eq!(
         placed.url(),
         "grpc://t:0",
-        "target0_shed_off_veto_read_recovery"
+        "target0_shed_off_veto_read_steer"
+    );
+    assert_eq!(
+        reads.load(Ordering::Relaxed),
+        3,
+        "target0_shed_off_veto_read_steer"
+    );
+    assert_eq!(
+        overload_fallbacks(&handle.render()),
+        1,
+        "target0_shed_off_veto_read_steer: sustained veto with shedding off must steer via overload fallback"
     );
 
     let registry = WorkerRegistry::new();
