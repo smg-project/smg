@@ -1274,8 +1274,6 @@ fn a_store_under_a_twin_whose_first_name_was_removed_does_not_panic() {
     assert_eq!(index.debug_blocks().len(), 5);
 }
 
-/// The content of `blocks` under other engine hashes: their twins, where a store puts them
-/// under the same parent.
 fn twins_of(blocks: &[StoredBlock]) -> Vec<StoredBlock> {
     blocks
         .iter()
@@ -1286,7 +1284,6 @@ fn twins_of(blocks: &[StoredBlock]) -> Vec<StoredBlock> {
         .collect()
 }
 
-/// The positions of the blocks `worker` holds, ascending.
 fn positions_held(index: &ChainIndex, worker: u32) -> Vec<usize> {
     index
         .debug_blocks()
@@ -1296,9 +1293,6 @@ fn positions_held(index: &ChainIndex, worker: u32) -> Vec<usize> {
         .collect()
 }
 
-/// A removal that names one held position by both of its engine hashes, the block's and its
-/// twin's, releases the position once: the worker's block count falls by one and the run
-/// splits once, behind the hole.
 #[test]
 fn a_position_named_by_both_its_engine_hashes_is_released_once() {
     let index = ChainIndex::with_max_workers(8);
@@ -1324,9 +1318,7 @@ fn a_position_named_by_both_its_engine_hashes_is_released_once() {
     assert_eq!(scores(&index, &chain), vec![(v, 8), (w, 5)]);
 }
 
-/// Positions released by the blocks' own engine hashes keep their twins' names in the lane map.
-/// A removal by such a name alone releases nothing; beside the name of a block the worker
-/// holds, it releases only that block.
+/// Stale twin names past `held` release nothing, alone or beside a held block.
 #[test]
 fn a_twins_name_for_a_released_position_releases_nothing_more() {
     let index = ChainIndex::with_max_workers(8);
@@ -1341,7 +1333,6 @@ fn a_twins_name_for_a_released_position_releases_nothing_more() {
     index
         .apply_stored(w, &twins, Some(blocks[3].seq_hash), &mut mw)
         .expect("twins");
-    // Positions 4 and 5 go by the blocks' own hashes: a hole, and the run splits behind it.
     index.apply_removed(w, &[blocks[4].seq_hash, blocks[5].seq_hash], &mut mw);
     assert_eq!(index.worker_block_count(w), 6);
     assert_eq!(positions_held(&index, w), [0, 1, 2, 3, 6, 7]);
@@ -1362,8 +1353,7 @@ fn a_twins_name_for_a_released_position_releases_nothing_more() {
     assert_eq!(scores(&index, &chain), vec![(v, 8), (w, 1)]);
 }
 
-/// Removing every block of a shared run in one call coalesces the contiguous offsets into one
-/// range and clears the worker's coverage bit without allocating a partial-holder table.
+/// Coalescing all offsets clears the coverage bit instead of allocating a partial-holder table.
 #[test]
 fn removing_every_block_of_a_shared_run_allocates_no_partial_table() {
     let index = ChainIndex::with_max_workers(8);

@@ -2190,11 +2190,12 @@ impl ChainIndex {
         // shadow the live run that reused the id.
         let mut seen: FxHashSet<(u32, Option<u32>)> = FxHashSet::default();
         let mut work: Vec<(u32, Option<u32>)> = Vec::new();
-        for (_, at) in map {
+        for at in map.places() {
             if seen.insert((at.run, None)) {
                 work.push((at.run, None));
             }
         }
+        drop(map);
         let mut freed = Vec::new();
         while let Some((run_id, generation)) = work.pop() {
             if run_id == GONE {
