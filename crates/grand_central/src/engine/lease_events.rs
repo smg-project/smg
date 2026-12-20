@@ -7,7 +7,7 @@ use super::{
     decision::{Decision, Target},
     decision_engine::HeldDecision,
     framework::{
-        admission::{booked::Key, Admitted},
+        admission::booked::{Bookings, Key},
         Engine, Issuing, Stated,
     },
     view::{tokens_or_text, Session, WorkerId},
@@ -525,18 +525,18 @@ pub(crate) fn ends_behind(held: &HeldDecision<'_>, said: Said) -> Option<(Key, u
 #[cold]
 #[inline(never)]
 pub(crate) fn unbooked_behind(
-    admitted: &Admitted,
+    bookings: &Bookings,
     held: &HeldDecision<'_>,
     said: Said,
     (key, pools, leaves): (Key, u8, bool),
 ) {
     match said {
-        Said::Dispatched(..) => admitted.unbook(key, pools),
+        Said::Dispatched(..) => bookings.unbook(key, pools),
         Said::Completed(_) => {}
-        Said::Released(..) => admitted.ended(held, pools),
+        Said::Released(..) => bookings.ended(held, pools),
     }
     if leaves {
-        admitted.left(held);
+        bookings.left(held);
     }
 }
 
