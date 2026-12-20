@@ -636,6 +636,9 @@ impl GossipController {
                 self.record_answer(&probe, node_update).await;
             }
             Err(e) => {
+                if matches!(target.key, PeerKey::Join(_)) {
+                    return Err(e.into());
+                }
                 log::warn!(
                     "Failed to connect to peer {} at {}: {}, now try ping-req",
                     peer_name,
