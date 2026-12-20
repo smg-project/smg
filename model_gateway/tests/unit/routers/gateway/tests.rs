@@ -1989,3 +1989,146 @@ async fn the_info_routes_skip_regular_http_when_only_external_workers_are_health
         );
     }
 }
+
+#[tokio::test]
+async fn the_info_routes_skip_provider_marked_prefill_workers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::{http::header::AUTHORIZATION, routing::get, Router as AxumRouter};
+    use openai_protocol::worker::WorkerSpec;
+    use tokio::net::TcpListener;
+
+    use crate::{config::RouterConfig, routers::http::pd_router::PDRouter};
+
+    let make_prefill = |url: &str, provider: Option<ProviderType>| {
+        let mut spec = WorkerSpec::new(url);
+        spec.connection_mode = ConnectionMode::Http;
+        spec.worker_type = WorkerType::Prefill;
+        spec.runtime_type = RuntimeType::Sglang;
+        spec.provider = provider;
+        Arc::new(
+            BasicWorkerBuilder::from_spec(spec)
+                .model(ModelCard::new("m"))
+                .status(WorkerStatus::Ready)
+                .build(),
+        )
+    };
+
+    let gateway = info_gateway();
+    gateway.register_router(router_ids::HTTP_PD, Arc::new(PdInfoRouter));
+    gateway
+        .worker_registry
+        .register(make_prefill(
+            "http://provider-prefill:8000",
+            Some(ProviderType::OpenAI),
+        ))
+        .expect("register provider-marked prefill");
+    register_worker_in(
+        &gateway,
+        "http://local-regular:8000",
+        ConnectionMode::Http,
+        WorkerType::Regular,
+        WorkerStatus::Ready,
+    );
+
+    let empty = || Request::new(Body::empty());
+    for call in 0..20 {
+        assert_eq!(
+            answered_by(gateway.get_server_info(empty()).await).await,
+            http_answer(),
+            "server info must ignore provider-marked prefill, call {call}"
+        );
+        assert_eq!(
+            answered_by(gateway.get_model_info(empty()).await).await,
+            http_answer(),
+            "model info must ignore provider-marked prefill, call {call}"
+        );
+    }
+
+    let provider_hits = Arc::new(AtomicUsize::new(0));
+    let count_provider = |hits: Arc<AtomicUsize>| {
+        get(move || {
+            let hits = Arc::clone(&hits);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (StatusCode::OK, "provider")
+            }
+        })
+    };
+    let app = AxumRouter::new()
+        .route(
+            "/provider/get_server_info",
+            count_provider(Arc::clone(&provider_hits)),
+        )
+        .route(
+            "/provider/get_model_info",
+            count_provider(Arc::clone(&provider_hits)),
+        )
+        .route(
+            "/local/get_server_info",
+            get(|| async { (StatusCode::OK, "local-prefill") }),
+        )
+        .route(
+            "/local/get_model_info",
+            get(|| async { (StatusCode::OK, "local-prefill") }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "owned loopback stub aborted at test end"
+    )]
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    let ctx = Arc::new(
+        AppContext::from_config(RouterConfig::default(), 60, None, None)
+            .await
+            .expect("app context"),
+    );
+    let pd = PDRouter::new(&ctx).await.expect("pd router");
+    ctx.worker_registry
+        .register(make_prefill(
+            &format!("http://{addr}/provider"),
+            Some(ProviderType::OpenAI),
+        ))
+        .expect("register provider prefill");
+
+    let req_with_auth = |path: &str| {
+        Request::builder()
+            .uri(path)
+            .header(AUTHORIZATION, "Bearer caller-secret")
+            .body(Body::empty())
+            .expect("request")
+    };
+    assert_eq!(
+        pd.get_server_info(req_with_auth("/get_server_info"))
+            .await
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        pd.get_model_info(req_with_auth("/get_model_info"))
+            .await
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(provider_hits.load(Ordering::SeqCst), 0);
+
+    ctx.worker_registry
+        .register(make_prefill(&format!("http://{addr}/local"), None))
+        .expect("register local prefill");
+    assert_eq!(
+        answered_by(pd.get_server_info(req_with_auth("/get_server_info")).await).await,
+        (StatusCode::OK, "local-prefill".to_string())
+    );
+    assert_eq!(
+        answered_by(pd.get_model_info(req_with_auth("/get_model_info")).await).await,
+        (StatusCode::OK, "local-prefill".to_string())
+    );
+    assert_eq!(provider_hits.load(Ordering::SeqCst), 0);
+    server.abort();
+}

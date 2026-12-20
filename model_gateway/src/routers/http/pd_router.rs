@@ -454,7 +454,9 @@ impl PDRouter {
     ) -> Response {
         let first_worker = self
             .worker_registry
-            .get_routing_pool(UNKNOWN_MODEL_ID, RoutingPool::HttpPrefill)
+            .global_generation()
+            .routing()
+            .self_hosted_http_prefill()
             .iter()
             .find(|w| w.is_healthy())
             .cloned();

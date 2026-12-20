@@ -249,6 +249,8 @@ const EPOCH_STEP: u64 = 1u64 << IN_FLIGHT_BITS;
 pub struct PoolRoutingSummary {
     len: usize,
     counts: [AtomicUsize; 4],
+    /// Members whose status is `Ready`. Exact only while every status store goes through
+    /// `WorkerRuntime::set_status`, which moves it under the summaries lock in the `seq` passes.
     healthy: AtomicUsize,
     seq: AtomicU64,
     pending_init: AtomicUsize,
@@ -271,15 +273,12 @@ impl PoolRoutingSummary {
         }
     }
 
-    fn finish_initial(&self, initial: [usize; 4], initial_healthy: usize) {
+    fn finish_initial(&self, initial: [usize; 4]) {
         if self.len == 0 {
             return;
         }
         for (bucket, count) in initial.into_iter().enumerate().filter(|&(_, c)| c != 0) {
             self.counts[bucket].fetch_add(count, Ordering::AcqRel);
-        }
-        if initial_healthy != 0 {
-            self.healthy.fetch_add(initial_healthy, Ordering::AcqRel);
         }
         self.complete_init_step();
     }
@@ -289,14 +288,12 @@ impl PoolRoutingSummary {
     pub fn from_runtimes(runtimes: &[Arc<WorkerRuntime>]) -> Arc<Self> {
         let summary = Self::new_empty(runtimes.len());
         let mut initial = [0usize; 4];
-        let mut initial_healthy = 0usize;
         for rt in runtimes {
-            if let Some((state, is_healthy)) = rt.attach_routing_summary(&summary) {
+            if let Some(state) = rt.attach_routing_summary(&summary) {
                 initial[state as usize] += 1;
-                initial_healthy += usize::from(is_healthy);
             }
         }
-        summary.finish_initial(initial, initial_healthy);
+        summary.finish_initial(initial);
         summary
     }
 
@@ -312,15 +309,13 @@ impl PoolRoutingSummary {
         }
         let summary = Self::new_empty(workers.len());
         let mut initial = [0usize; 4];
-        let mut initial_healthy = 0usize;
         for worker in workers {
             let runtime = basic_of(worker)?.runtime.load();
-            if let Some((state, is_healthy)) = runtime.attach_routing_summary(&summary) {
+            if let Some(state) = runtime.attach_routing_summary(&summary) {
                 initial[state as usize] += 1;
-                initial_healthy += usize::from(is_healthy);
             }
         }
-        summary.finish_initial(initial, initial_healthy);
+        summary.finish_initial(initial);
         Some(summary)
     }
 
@@ -349,6 +344,13 @@ impl PoolRoutingSummary {
     #[inline]
     pub const fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// Pool members with status `Ready`, readable in O(1) even while updates or deferred attaches
+    /// are in flight.
+    #[inline]
+    pub fn healthy_count(&self) -> usize {
+        self.healthy.load(Ordering::Acquire)
     }
 
     /// Returns `false` if initialization or a writer is in flight or raced.
@@ -576,6 +578,7 @@ impl RoutingSummaries {
 #[derive(Debug)]
 struct PendingSummary {
     observer: Weak<PoolRoutingSummary>,
+    observed_healthy: bool,
     next: Option<Arc<PendingSummary>>,
 }
 
@@ -1229,8 +1232,14 @@ impl WorkerRuntime {
             if let Some(summary) = node.observer.upgrade() {
                 let _ = summaries.push(&summary);
                 summary.counts[state as usize].fetch_add(1, Ordering::AcqRel);
-                if is_healthy {
-                    summary.healthy.fetch_add(1, Ordering::AcqRel);
+                match (node.observed_healthy, is_healthy) {
+                    (false, true) => {
+                        summary.healthy.fetch_add(1, Ordering::AcqRel);
+                    }
+                    (true, false) => {
+                        summary.healthy.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    _ => {}
                 }
                 summary.complete_init_step();
             }
@@ -1261,14 +1270,16 @@ impl WorkerRuntime {
     fn attach_routing_summary(
         &self,
         summary: &Arc<PoolRoutingSummary>,
-    ) -> Option<(PublishedRouting, bool)> {
+    ) -> Option<PublishedRouting> {
         if let Some(mut guard) = self.routing_summaries.try_lock() {
+            if self.status() == WorkerStatus::Ready {
+                summary.healthy.fetch_add(1, Ordering::AcqRel);
+            }
             let replaced = guard.push(summary);
             let code = self.published_state.load(Ordering::Relaxed);
-            let is_healthy = self.status() == WorkerStatus::Ready;
             self.unlock_and_drain(guard);
             drop(replaced);
-            return Some((classify_published_state(code), is_healthy));
+            return Some(classify_published_state(code));
         }
         self.attach_routing_summary_deferred(summary);
         None
@@ -1278,10 +1289,15 @@ impl WorkerRuntime {
     #[inline(never)]
     fn attach_routing_summary_deferred(&self, summary: &Arc<PoolRoutingSummary>) {
         summary.pending_init.fetch_add(1, Ordering::Relaxed);
+        let observed_healthy = self.status() == WorkerStatus::Ready;
+        if observed_healthy {
+            summary.healthy.fetch_add(1, Ordering::AcqRel);
+        }
         let observer = Arc::downgrade(summary);
         self.pending_summaries.rcu(|head| {
             Some(Arc::new(PendingSummary {
                 observer: observer.clone(),
+                observed_healthy,
                 next: head.as_ref().cloned(),
             }))
         });

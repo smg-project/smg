@@ -534,7 +534,7 @@ impl Gateway {
         self.pick_router_by_weights(&[
             0,
             0,
-            routing.healthy_count(RoutingPool::HttpPrefill),
+            routing.healthy_self_hosted_http_prefill(),
             0,
             routing.healthy_self_hosted_http_regular(),
         ])
