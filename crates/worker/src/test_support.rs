@@ -1,8 +1,10 @@
 use std::{
     any::Any,
     collections::HashMap,
+    fmt,
     io::ErrorKind,
     net::{Ipv4Addr, SocketAddr},
+    panic::panic_any,
     sync::{
         atomic::{AtomicU8, AtomicUsize, Ordering},
         Arc, Weak,
@@ -673,6 +675,22 @@ pub const PANIC_ROUTING_STATE: u8 = 1 << 1;
 pub const PANIC_STATUS: u8 = 1 << 2;
 pub const PANIC_METADATA: u8 = 1 << 3;
 
+struct PanicDropHook(Arc<dyn Fn() + Send + Sync>);
+
+impl fmt::Debug for PanicDropHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PanicDropHook")
+    }
+}
+
+struct DropPayload(Arc<dyn Fn() + Send + Sync>);
+
+impl Drop for DropPayload {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
 #[derive(Debug)]
 struct UnobservableWorker {
     inner: Arc<dyn Worker>,
@@ -680,6 +698,7 @@ struct UnobservableWorker {
     hide_runtime: bool,
     reads: Option<Arc<AtomicUsize>>,
     panic_on: Option<Arc<AtomicU8>>,
+    on_panic_drop: Option<PanicDropHook>,
 }
 
 impl UnobservableWorker {
@@ -687,6 +706,16 @@ impl UnobservableWorker {
         self.panic_on
             .as_ref()
             .is_some_and(|mask| mask.load(Ordering::SeqCst) & bit != 0)
+    }
+
+    #[expect(clippy::panic, reason = "test helper injects custom worker panics")]
+    fn check_panic(&self, bit: u8, msg: &'static str) {
+        if self.panics(bit) {
+            if let Some(hook) = &self.on_panic_drop {
+                panic_any(DropPayload(Arc::clone(&hook.0)));
+            }
+            panic_any(msg);
+        }
     }
 }
 
@@ -697,6 +726,7 @@ pub fn without_runtime_state(worker: Arc<dyn Worker>) -> Arc<dyn Worker> {
         hide_runtime: true,
         reads: None,
         panic_on: None,
+        on_panic_drop: None,
     })
 }
 
@@ -707,6 +737,7 @@ pub fn counting_url_reads(worker: Arc<dyn Worker>, reads: Arc<AtomicUsize>) -> A
         hide_runtime: false,
         reads: None,
         panic_on: None,
+        on_panic_drop: None,
     })
 }
 
@@ -717,6 +748,7 @@ pub fn count_worker_reads(worker: Arc<dyn Worker>, reads: Arc<AtomicUsize>) -> A
         hide_runtime: false,
         reads: Some(reads),
         panic_on: None,
+        on_panic_drop: None,
     })
 }
 
@@ -727,6 +759,22 @@ pub fn panicking_reads(worker: Arc<dyn Worker>, mask: Arc<AtomicU8>) -> Arc<dyn 
         hide_runtime: false,
         reads: None,
         panic_on: Some(mask),
+        on_panic_drop: None,
+    })
+}
+
+pub fn panicking_reads_with(
+    worker: Arc<dyn Worker>,
+    mask: Arc<AtomicU8>,
+    on_drop: Arc<dyn Fn() + Send + Sync>,
+) -> Arc<dyn Worker> {
+    Arc::new(UnobservableWorker {
+        inner: worker,
+        url_reads: None,
+        hide_runtime: false,
+        reads: None,
+        panic_on: Some(mask),
+        on_panic_drop: Some(PanicDropHook(on_drop)),
     })
 }
 
@@ -737,7 +785,7 @@ impl Worker for UnobservableWorker {
     }
 
     fn url(&self) -> &str {
-        assert!(!self.panics(PANIC_URL), "custom worker url() panicked");
+        self.check_panic(PANIC_URL, "custom worker url() panicked");
         if let Some(reads) = &self.url_reads {
             reads.fetch_add(1, Ordering::Relaxed);
         }
@@ -757,10 +805,7 @@ impl Worker for UnobservableWorker {
     }
 
     fn status(&self) -> WorkerStatus {
-        assert!(
-            !self.panics(PANIC_STATUS),
-            "custom worker status() panicked"
-        );
+        self.check_panic(PANIC_STATUS, "custom worker status() panicked");
         self.inner.status()
     }
 
@@ -769,14 +814,18 @@ impl Worker for UnobservableWorker {
     }
 
     fn routing_state(&self) -> RoutingState {
-        assert!(
-            !self.panics(PANIC_ROUTING_STATE),
-            "custom worker routing_state() panicked"
+        self.check_panic(
+            PANIC_ROUTING_STATE,
+            "custom worker routing_state() panicked",
         );
         if let Some(reads) = &self.reads {
             reads.fetch_add(1, Ordering::Relaxed);
         }
-        self.inner.routing_state()
+        RoutingState {
+            overloaded: self.is_overloaded(),
+            stalled: self.stall_reason().is_some(),
+            ..self.inner.routing_state()
+        }
     }
 
     fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
@@ -834,10 +883,7 @@ impl Worker for UnobservableWorker {
     }
 
     fn metadata(&self) -> &WorkerMetadata {
-        assert!(
-            !self.panics(PANIC_METADATA),
-            "custom worker metadata() panicked"
-        );
+        self.check_panic(PANIC_METADATA, "custom worker metadata() panicked");
         self.inner.metadata()
     }
 

@@ -181,9 +181,7 @@ impl PoolMembers {
         let list = (&self.workers, records.ids(), (labels != 0).then_some(cut));
         let (woke, faults) =
             admitted.staffed_into(&load_limits, pool, list, loads, (&own.clock, now), drops);
-        if faults != 0 {
-            own.held.upkeep.fetch_add(faults, Relaxed);
-        }
+        own.note_upkeep(faults);
         (Some((load_limits, every)), woke)
     }
 
@@ -319,9 +317,7 @@ impl<'d> Loaded<'_, 'd> {
             admitted.of_binding(at)?;
         }
         let (reopened, faults) = admitted.refresh(&self.clock, now);
-        if faults != 0 {
-            self.held.upkeep.fetch_add(faults, Relaxed);
-        }
+        self.note_upkeep(faults);
         if reopened {
             self.object.tickets.reported(self.document, now);
         }
@@ -939,10 +935,7 @@ impl InProcess {
     pub(crate) fn admitted_loads(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
         let document = self.in_force();
         if let Some(admitted) = document.spec.engine().admitted() {
-            let faults = admitted.reported(loads, &self.clock, now);
-            if faults != 0 {
-                self.held.upkeep.fetch_add(faults, Relaxed);
-            }
+            self.note_upkeep(admitted.reported(loads, &self.clock, now));
             self.tickets.reported(&*document, now);
         }
     }
@@ -952,9 +945,7 @@ impl InProcess {
         self.follow_hosts(&document, now);
         if let Some(admitted) = document.spec.engine().admitted() {
             let (deferred, faults) = admitted.swept(&self.clock, now);
-            if faults != 0 {
-                self.held.upkeep.fetch_add(faults, Relaxed);
-            }
+            self.note_upkeep(faults);
             return deferred;
         }
         admission::DeferredDrops::default()

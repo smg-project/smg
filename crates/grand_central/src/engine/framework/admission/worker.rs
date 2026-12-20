@@ -70,12 +70,15 @@ impl Admitted {
     #[cold]
     #[inline(never)]
     fn refresh_due(&self, clock: &DecisionClock, now: Instant, at: u64) -> (bool, u64) {
+        let mut payloads = super::DeferredPayloads::default();
         let mut kept = self.kept.lock();
         let through = self.valid_through.load(Relaxed);
-        if through == 0 || at > through {
-            return self.restated(&mut kept, Update::Refresh, None, clock, now);
-        }
-        (false, 0)
+        let reopened = (through == 0 || at > through)
+            && self.restated(&mut kept, Update::Refresh, None, &mut payloads, clock, now);
+        drop(kept);
+        let faults = payloads.0.len() as u64;
+        drop(payloads);
+        (reopened, faults)
     }
 }
 
@@ -87,16 +90,12 @@ impl Held {
         age: u64,
         columns: &[SignalColumn],
         changed: bool,
-        faults: &mut u64,
+        payloads: &mut super::DeferredPayloads,
     ) -> Option<(u64, bool)> {
         if !changed && self.valid_through != 0 && now <= self.valid_through {
             return Some((self.valid_through, false));
         }
-        let Some((reopened, warn_faults)) = self.restate(key, now, age, true) else {
-            *faults += 1;
-            return None;
-        };
-        *faults += warn_faults;
+        let reopened = self.restate(key, now, age, true, payloads)?;
         let report = self.report.map(|(_, sampled)| sampled.saturating_add(age));
         let signals = ReportSignals::new(self.cells.row(0).unwrap_or_default());
         let ends = columns.iter().filter_map(|column| {

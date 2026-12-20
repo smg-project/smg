@@ -1961,9 +1961,10 @@ async fn a_worker_read_panic_in_restate_counts_upkeep_fault_publishes_latch_and_
             let before_pub = engine.upkeep_faults();
             masks[panicker].store(panic_bit, SeqCst);
             engine.reported(&open_other, t1);
-            assert!(
-                engine.upkeep_faults() > before_pub,
-                "bit={panic_bit} panicker={panicker}: publication panic must count an upkeep fault"
+            assert_eq!(
+                engine.upkeep_faults(),
+                before_pub + 1,
+                "bit={panic_bit} panicker={panicker}: publication panic must count one upkeep fault"
             );
             assert_eq!(engine.faults(), 0, "no decision fault");
             let wait1 = pin!(engine.turn(ticket1));
@@ -1991,9 +1992,10 @@ async fn a_worker_read_panic_in_restate_counts_upkeep_fault_publishes_latch_and_
             let before_sweep = engine.upkeep_faults();
             masks[panicker].store(panic_bit, SeqCst);
             engine.upkeep(t2 + Duration::from_secs(1));
-            assert!(
-                engine.upkeep_faults() > before_sweep,
-                "bit={panic_bit} panicker={panicker}: sweep panic must count an upkeep fault"
+            assert_eq!(
+                engine.upkeep_faults(),
+                before_sweep + 1,
+                "bit={panic_bit} panicker={panicker}: sweep panic must count one upkeep fault"
             );
             assert_eq!(engine.faults(), 0, "no decision fault on sweep");
             let wait2 = pin!(engine.turn(ticket2));
@@ -2050,9 +2052,10 @@ async fn a_worker_read_panic_in_restate_counts_upkeep_fault_publishes_latch_and_
         let before = engine.upkeep_faults();
         masks[panicker].store(PANIC_URL, SeqCst);
         engine.upkeep(Instant::now() + Duration::from_secs(1));
-        assert!(
-            engine.upkeep_faults() > before,
-            "panicker={panicker}: warn_of_no_window url() panic must count an upkeep fault"
+        assert_eq!(
+            engine.upkeep_faults(),
+            before + 1,
+            "panicker={panicker}: warn_of_no_window url() panic must count one upkeep fault"
         );
         assert_eq!(engine.faults(), 0, "no decision fault");
         let wait = pin!(engine.turn(ticket));

@@ -389,9 +389,7 @@ impl Loaded<'_, '_> {
                 // ended sends no more.
                 let now = Instant::now();
                 let (reopened, faults) = admitted.restated_of(&went(), &self.object.clock, now);
-                if faults != 0 {
-                    self.object.held.upkeep.fetch_add(faults, Ordering::Relaxed);
-                }
+                self.object.note_upkeep(faults);
                 let order = (list.model(), listed.pools());
                 let (taken, deferred) = tickets.handed(&room, order, self.document, now);
                 if !taken {
@@ -720,9 +718,7 @@ impl InProcess {
             (Some(went), Some(admitted)) => admitted.restated_of(went, &self.clock, now),
             _ => (false, 0),
         };
-        if faults != 0 {
-            self.held.upkeep.fetch_add(faults, Ordering::Relaxed);
-        }
+        self.note_upkeep(faults);
         let (owes, deferred) = {
             let mut state = listed.lock_handoff();
             'hand: {
@@ -790,9 +786,7 @@ impl LoadReleased for InProcess {
         let (rooms, now) = (self.in_force(), Instant::now());
         if let Some(admitted) = rooms.spec.engine().admitted() {
             let (reopened, faults) = admitted.restated_of(went, &self.clock, now);
-            if faults != 0 {
-                self.held.upkeep.fetch_add(faults, Ordering::Relaxed);
-            }
+            self.note_upkeep(faults);
             if reopened {
                 self.tickets.reported(&*rooms, now);
             }
