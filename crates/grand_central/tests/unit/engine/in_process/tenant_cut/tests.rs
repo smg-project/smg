@@ -1,6 +1,6 @@
 //! Tenant caps can only lower priority. Binding and admission use the resulting band.
-//! Count a reduction on the first decision, even if held. Retries and requests returning a
-//! local ticket still take the cap without another count.
+//! Count a reduction on the first decision, even if held. Retries and requests that hand back
+//! a ticket still take the cap without another count.
 
 use std::{sync::Arc, time::Instant};
 
@@ -175,6 +175,7 @@ fn a_placed_requests_header_is_read_through_the_table_and_cut() {
     }
 }
 
+/// The made band lasts one call, so placing the same first-attempt request again counts again.
 /// Priority values ignore ASCII case and trim ASCII whitespace, including vertical tabs.
 #[test]
 fn a_call_takes_the_made_band_back_out_of_its_request() {

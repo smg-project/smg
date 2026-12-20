@@ -442,14 +442,24 @@ async fn reconnecting_after_transport_drop_replays_evictions_and_stores_without_
         series_value(&handle, "smg_kv_event_degraded_ranks", &[&worker_label]),
         Some(0.0)
     );
+    assert_eq!(
+        series_value(
+            &handle,
+            "smg_kv_event_stream_errors_total",
+            &[&worker_label, "error=\"unavailable\""],
+        ),
+        Some(1.0)
+    );
 
     collector.on_worker_removed(worker_url).await;
     assert_eq!(host.index.current_size(), 0);
 }
 
 /// When the engine rejects the post-reset cursor as out of range, pre-drop blocks are
-/// cleared immediately, a partial snapshot (`unknown_before > 0`) marks the rank
-/// degraded in state and metrics, and a subsequent complete snapshot clears degraded.
+/// cleared immediately and a partial snapshot (`unknown_before > 0`) marks the rank
+/// degraded in state and metrics. A second `OutOfRange` resync clears `degraded`
+/// alongside the blocks, and the subsequent complete snapshot (`unknown_before == 0`)
+/// replaces the partial snapshot's blocks while keeping the rank undegraded.
 #[tokio::test(start_paused = true)]
 async fn expired_cursor_after_transport_drop_clears_blocks_and_marks_partial_snapshot_degraded() {
     let recorder = PrometheusBuilder::new().build_recorder();
@@ -579,6 +589,13 @@ async fn expired_cursor_after_transport_drop_clears_blocks_and_marks_partial_sna
         .map(|(request, _)| request.start_sequence_number)
         .collect();
     assert_eq!(cursors_phase2, [0, 3, 0, 11, 0]);
+    assert_eq!(
+        host.resyncs()
+            .iter()
+            .filter(|r| **r == (ResyncReason::OutOfRange, 0))
+            .count(),
+        2
+    );
 
     for batch in [&complete_snapshot[0], &complete_snapshot[1], &b15] {
         apply_to_reference(&mut reference, worker_id, batch);
@@ -621,6 +638,14 @@ async fn expired_cursor_after_transport_drop_clears_blocks_and_marks_partial_sna
     assert_eq!(
         series_value(&handle, "smg_kv_event_degraded_ranks", &[&worker_label]),
         Some(0.0)
+    );
+    assert_eq!(
+        series_value(
+            &handle,
+            "smg_kv_event_stream_errors_total",
+            &[&worker_label, "error=\"unavailable\""],
+        ),
+        Some(2.0)
     );
 
     collector.on_worker_removed(worker_url).await;

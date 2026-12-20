@@ -110,8 +110,9 @@ struct Asked {
     among: AtomicUsize,
 }
 
-/// A host picker can share the rotation's name and `pick` while `pick_among` returns the
-/// trait default of the first row. `words` controls both `picks_alone` and `takes_turns`.
+/// A host picker can share the rotation's name and `pick`. Its `pick_among` returns the trait
+/// default's first row unless `among` forwards it to the rotation. `words` controls both
+/// `picks_alone` and `takes_turns`.
 #[derive(Debug)]
 struct Wrapped {
     rotation: RoundRobin,
