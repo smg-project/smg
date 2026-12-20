@@ -394,9 +394,10 @@ impl Loaded<'_, '_> {
                 if !taken {
                     list.owe();
                 }
-                tickets.seek_deferred(deferred, now);
                 if reopened {
                     tickets.reported(self.document, now);
+                } else {
+                    tickets.seek_deferred(deferred, now);
                 }
             }
         }
@@ -755,9 +756,10 @@ impl InProcess {
         };
         // Run deferred eviction only after releasing `listed.lock_handoff()` so a victim's
         // synchronous waker dropping another guard cannot deadlock on it.
-        self.tickets.seek_deferred(deferred, now);
         if reopened {
             self.tickets.reported(&*rooms, now);
+        } else {
+            self.tickets.seek_deferred(deferred, now);
         }
         owes
     }

@@ -1072,7 +1072,7 @@ impl File {
             let ticket = self.tickets.get(&id)?;
             if ticket.stands != Stands::Waiting
                 || ticket.under != self.under
-                || ticket.seek != Seek::Idle
+                || ticket.seek == Seek::Claimed
             {
                 return None;
             }
@@ -1090,6 +1090,11 @@ impl File {
         if order.first() != Some(&(Reverse(band), id))
             || Self::order_has_starved(&self.tickets, order, entries, now)
         {
+            if !entries.puts_out() || entries.right_of(stated).is_some() {
+                if let Some(ticket) = self.tickets.get_mut(&id) {
+                    ticket.seek = Seek::Deferred;
+                }
+            }
             return None;
         }
         if let Some(ticket) = self.tickets.get_mut(&id) {
@@ -1912,6 +1917,7 @@ impl Tickets {
         let returned = paid.as_ref().is_some_and(Paid::owed);
         let listable = asked.ticket.is_none() || paid.as_ref().is_some_and(|paid| !paid.starved());
         let mut deferred_left = None;
+        let mut woke_starved = false;
         match stated {
             Some((id, true, true, deadline, Stands::Waiting)) => {
                 let left = deadline.saturating_duration_since(now);
@@ -2001,6 +2007,7 @@ impl Tickets {
                     let lent = (rooms.number(), terms.queue_size);
                     let (of_entry, filled, heads) = file.starved_ahead(asked, room, lent, now, own);
                     (full, first) = (filled, heads);
+                    woke_starved = entries.puts_out();
                     of_entry
                 } else {
                     Held::of_entry(on_file.map(|(_, held)| held), own)
@@ -2122,7 +2129,7 @@ impl Tickets {
             );
             if entries.files_apart() && !back {
                 if entries.puts_out() {
-                    let filed = (id, band, wait, !returned);
+                    let filed = (id, band, wait, !returned, woke_starved);
                     let res = self.sought_behind(
                         locked,
                         asked,
@@ -2160,8 +2167,17 @@ impl Tickets {
         }
         let deferred_left =
             deferred_left.filter(|DeferredSeek(id, _, _)| locked.still_waiting(*id));
+        let deferred_head = woke_starved
+            .then(|| locked.deferred_for(asked.admission, asked.model, room, rooms.number(), now))
+            .flatten()
+            .filter(|head| {
+                deferred_left
+                    .as_ref()
+                    .is_none_or(|DeferredSeek(id, _, _)| id != head)
+            });
         drop(locked);
         self.seek_deferred(deferred_left, now);
+        self.seek_deferred_on(deferred_head, rooms.number(), room, now);
         (answer, None)
     }
 
@@ -2187,17 +2203,36 @@ impl Tickets {
         room: &dyn Room,
         lent: u64,
         now: Instant,
-        (id, band, wait, filed): (u64, i32, Duration, bool),
+        (id, band, wait, filed, woke_starved): (u64, i32, Duration, bool, bool),
         deferred_left: Option<DeferredSeek<R>>,
     ) -> Admitted {
-        if room.entries().chooses() {
+        let chooses = room.entries().chooses();
+        if chooses {
             locked.lines_up((id, band), asked, room, lent, now);
+        }
+        let can_seek = asked.ticket.is_none() && room.entries().right_of(asked.band).is_some();
+        if can_seek {
+            if let Some(ticket) = locked.tickets.get_mut(&id) {
+                if ticket.stands == Stands::Waiting {
+                    ticket.seek = Seek::Deferred;
+                }
+            }
         }
         let deferred_left =
             deferred_left.filter(|DeferredSeek(id, _, _)| locked.still_waiting(*id));
+        let deferred_head = (woke_starved || chooses)
+            .then(|| locked.deferred_for(asked.admission, asked.model, room, lent, now))
+            .flatten()
+            .filter(|&head| {
+                head != id
+                    && deferred_left
+                        .as_ref()
+                        .is_none_or(|DeferredSeek(left, _, _)| *left != head)
+            });
         drop(locked);
         self.seek_deferred(deferred_left, now);
-        if asked.ticket.is_none() {
+        self.seek_deferred_on(deferred_head, lent, room, now);
+        if can_seek {
             self.sought(id, room, band, now);
         } else {
             self.listed(id, room, band, now);
@@ -2282,9 +2317,15 @@ impl Tickets {
 
     pub(super) fn seek_deferred<R: Room>(&self, deferred: Option<DeferredSeek<R>>, now: Instant) {
         if let Some(DeferredSeek(id, lent, room)) = deferred {
-            let seeker = self.file.lock().claim_deferred_seek(id, lent, &room, now);
+            self.seek_deferred_on(Some(id), lent, &room, now);
+        }
+    }
+
+    fn seek_deferred_on(&self, deferred: Option<u64>, lent: u64, room: &dyn Room, now: Instant) {
+        if let Some(id) = deferred {
+            let seeker = self.file.lock().claim_deferred_seek(id, lent, room, now);
             if let Some(seeker) = seeker {
-                self.seek_with(id, lent, &room, seeker, now);
+                self.seek_with(id, lent, room, seeker, now);
             }
         }
     }

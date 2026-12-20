@@ -2794,3 +2794,95 @@ async fn a_request_put_out_whose_worker_left_the_sums_hands_on_no_room_the_load_
     );
     drop((stays, placed));
 }
+
+#[tokio::test]
+async fn multiple_high_priority_arrivals_preempt_each_victim_as_promoted_to_head() {
+    let document = holding(stock("round_robin"), 1, one_per_worker(), 8);
+    let engine = hosted(&putting_out(document));
+    let members = PublishedList::new(pool(4));
+    let place = |priority: i32, ticket: Option<Ticket>| {
+        let request = request(priority, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.preemptible(|| engine.place(&request))
+    };
+
+    let mut victims: Vec<_> = (0..4)
+        .map(|at| {
+            let (placed, wait) = engine.preemptible(|| single_on(engine, &members, at, -100, None));
+            (at, placed.expect("room"), wait.expect("listed"))
+        })
+        .collect();
+
+    let mut tickets = Vec::new();
+    for _ in 0..4 {
+        let (arrival, _) = place(-5, None);
+        let Err(Unplaced::Held(ticket)) = arrival.map(|_| ()) else {
+            panic!("the load limit is full: each burst arrival takes a ticket");
+        };
+        tickets.push(ticket);
+    }
+    assert_eq!(
+        counted_out(engine),
+        Some(1),
+        "only the initial head preempts while all arrivals wait behind it"
+    );
+
+    let mut granted = Vec::new();
+    for (step, ticket) in tickets.into_iter().enumerate() {
+        let pos = victims
+            .iter()
+            .position(|(_, _, wait)| put_out(wait).is_some())
+            .unwrap_or_else(|| {
+                panic!("step {step}: promoted head must preempt a remaining victim")
+            });
+        let (at, victim_placed, victim_wait) = victims.remove(pos);
+        drop(victim_placed);
+        drop(victim_wait);
+
+        let expected = u64::try_from((step + 2).min(4)).unwrap();
+        assert_eq!(
+            counted_out(engine),
+            Some(expected),
+            "step {step}: next promoted head preempts another victim"
+        );
+        assert_eq!(engine.turn(ticket).await, Turn::Now);
+        let placed = single_on(engine, &members, at, -5, Some(ticket))
+            .expect("promoted ticket takes the freed worker");
+        granted.push(placed);
+    }
+
+    assert!(victims.is_empty());
+    drop(granted);
+}
+
+#[tokio::test]
+async fn canceling_head_ticket_promotes_next_arrival_to_preempt_a_remaining_victim() {
+    let engine = engine_of_two(4);
+    let members = PublishedList::new(pool(2));
+    let place = |priority: i32, ticket: Option<Ticket>| {
+        let request = request(priority, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.preemptible(|| engine.place(&request))
+    };
+    let [(v0, w0), (v1, w1)] = two_listed(engine, &members);
+
+    let (first, _) = place(-5, None);
+    let Err(Unplaced::Held(t1)) = first.map(|_| ()) else {
+        panic!("full: first arrival takes a ticket");
+    };
+    let (second, _) = place(-5, None);
+    let Err(Unplaced::Held(t2)) = second.map(|_| ()) else {
+        panic!("full: second arrival takes a ticket");
+    };
+    assert_eq!(counted_out(engine), Some(1));
+
+    drop(engine.turn(t1));
+    assert_eq!(
+        counted_out(engine),
+        Some(2),
+        "canceling head promotes waiting ticket to preempt the remaining victim"
+    );
+    assert!(put_out(&w0).is_some() && put_out(&w1).is_some());
+
+    drop((v0, w0));
+    assert_eq!(engine.turn(t2).await, Turn::Now);
+    drop((v1, w1));
+}

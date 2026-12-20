@@ -790,3 +790,152 @@ fn a_deferred_seek_displaced_by_a_higher_band_ticket_stays_deferred_until_head_a
         "canceling the higher-priority newcomer must restore the displaced head's deferred eviction"
     );
 }
+
+#[test]
+fn waiting_tickets_promoted_to_head_seek_once_across_turn_cancel_timeout_and_starved_exit() {
+    let entries = BandEntries::of([
+        BandTerms {
+            bands: (-10, -1),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 0,
+            queue_size: 8,
+            queue_order: QueueOrder::Fifo,
+            reserved_share: 0.0,
+        },
+        BandTerms {
+            bands: (-100, -11),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 500,
+            queue_size: 8,
+            queue_order: QueueOrder::Fifo,
+            reserved_share: 0.0,
+        },
+    ])
+    .putting_out([
+        (true, QueuePreemptible::Never),
+        (false, QueuePreemptible::BeforeFirstByte),
+    ]);
+
+    let spec = full(entries);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let t1 = held(tickets.admit(&asked(-5, 1), spec.pool(), &spec, now));
+    let t2 = held(tickets.admit(&asked(-5, 2), spec.pool(), &spec, now));
+    let t3 = held(tickets.admit(&asked(-5, 3), spec.pool(), &spec, now));
+    let t4 = held(tickets.admit(&asked(-5, 4), spec.pool(), &spec, now));
+    let low = held(tickets.admit(&asked(-50, 5), spec.pool(), &spec, now));
+    assert_eq!(seekers(&spec), [-5], "only the initial head sought");
+
+    spec.pool().free.set(1);
+    tickets.reported(&spec, now);
+    assert_eq!(stands(&tickets, t1), Some(Wait::Now), "head took its turn");
+    assert_eq!(
+        seekers(&spec),
+        [-5, -5],
+        "promoted second ticket sought after first took its turn"
+    );
+
+    tickets.reported(&spec, now);
+    assert_eq!(
+        seekers(&spec),
+        [-5, -5],
+        "promoted head must not seek more than once"
+    );
+
+    assert!(tickets.give_up(t2, &spec, now));
+    assert_eq!(
+        seekers(&spec),
+        [-5, -5, -5],
+        "promoted third ticket sought after head canceled"
+    );
+
+    assert!(tickets.waited(t3, &spec, now).is_some());
+    assert_eq!(
+        seekers(&spec),
+        [-5, -5, -5, -5],
+        "promoted fourth ticket sought after head timed out"
+    );
+
+    assert!(tickets.give_up(t4, &spec, now));
+    assert_eq!(
+        seekers(&spec),
+        [-5, -5, -5, -5],
+        "lower non-preempting ticket must not seek when promoted to head"
+    );
+    assert!(tickets.give_up(low, &spec, now));
+
+    let spec = full(entries);
+    let tickets = Tickets::default();
+    let _starved = held(tickets.admit(&asked(-50, 10), spec.pool(), &spec, now));
+    let later = now + Duration::from_millis(500);
+    let high = held(tickets.admit(&asked(-5, 11), spec.pool(), &spec, later));
+    assert!(
+        seekers(&spec).is_empty(),
+        "blocked while low ticket is starved"
+    );
+
+    spec.pool().free.set(1);
+    tickets.reported(&spec, later);
+    assert_eq!(
+        seekers(&spec),
+        [-5],
+        "high ticket sought once starved lower ticket took its turn"
+    );
+    assert!(tickets.give_up(high, &spec, later));
+
+    let spec = full(entries);
+    let tickets = Tickets::default();
+    let _starved = held(tickets.admit(&asked(-50, 12), spec.pool(), &spec, now));
+    let high = held(tickets.admit(&asked(-5, 13), spec.pool(), &spec, later));
+    assert!(
+        seekers(&spec).is_empty(),
+        "blocked while low ticket is starved"
+    );
+    spec.pool().free.set(1);
+    let _behind = held(tickets.admit(&asked(-5, 14), spec.pool(), &spec, later));
+    assert_eq!(
+        seekers(&spec),
+        [-5],
+        "starved_ahead during admit unblocks deferred head once starved ticket leaves"
+    );
+    assert!(tickets.give_up(high, &spec, later));
+
+    let spec = full(entries);
+    let tickets = Tickets::default();
+    let term = |term: u64| term << LeaseId::MINTED_UNDER;
+    let first = Asked {
+        minted_under: term(1),
+        ..asked(-5, 20)
+    };
+    let carried = held(tickets.admit(&first, spec.pool(), &spec, now));
+    assert_eq!(seekers(&spec), [-5]);
+    assert!(tickets.lead_taken(&spec, term(3), now));
+    let restated = Asked {
+        ticket: Some(carried),
+        minted_under: term(3),
+        ..asked(-5, 20)
+    };
+    assert_eq!(
+        held(tickets.admit(&restated, spec.pool(), &spec, now)),
+        carried
+    );
+    tickets.reported(&spec, now);
+    assert_eq!(
+        seekers(&spec),
+        [-5],
+        "ticket re-asked with stated id must not seek on subsequent wakes"
+    );
+
+    let spec = full(entries);
+    let tickets = Tickets::default();
+    let put_back_asked = Asked {
+        minted_under: PUT_BACK,
+        wait_left: Some(Duration::from_secs(5)),
+        ..asked(-5, 30)
+    };
+    let _pb = held(tickets.admit(&put_back_asked, spec.pool(), &spec, now));
+    tickets.reported(&spec, now);
+    assert!(
+        seekers(&spec).is_empty(),
+        "put-back ticket in a can_preempt queue must never seek"
+    );
+}
