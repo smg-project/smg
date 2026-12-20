@@ -4669,17 +4669,22 @@ mod tests {
                 "4096",
             ),
             (
+                r#"{"prefill_table_ms": [[4096, 100], [1, 20], [4096, 104]], "decode_ms": [5, 20, -4]}"#,
+                "prefill_table_ms",
+                "4096",
+            ),
+            (
                 r#"{"prefill_table_ms": [[16, 10], [16, 11]], "decode_ms": [5, 20, -4]}"#,
                 "prefill_table_ms",
                 "16",
             ),
             (
-                r#"{"prefill_points": [{"tokens": 1, "ms": 20}, {"tokens": 512, "ms": 50}, {"tokens": 512, "median_ms": 55}], "decode_ms": [5, 20, -4]}"#,
+                r#"{"prefill_points": [{"tokens": 512, "ms": 50}, {"tokens": 1, "ms": 20}, {"tokens": 512, "median_ms": 55}], "decode_ms": [5, 20, -4]}"#,
                 "prefill_points",
                 "512",
             ),
             (
-                r#"{"prefill_points_ms": {"1": 20, "1024": {"median_ms": 70}, "1024.0": {"median_ms": 75}}, "decode_ms": [5, 20, -4]}"#,
+                r#"{"prefill_points_ms": {"1024": {"median_ms": 70}, "1": 20, "1024.0": {"median_ms": 75}}, "decode_ms": [5, 20, -4]}"#,
                 "prefill_points_ms",
                 "1024",
             ),
@@ -4687,28 +4692,54 @@ mod tests {
         for (raw, key, count) in repeated {
             let v: serde_json::Value = serde_json::from_str(raw).unwrap();
             let err = Calibration::from_value(&v).expect_err(raw);
-            assert!(
-                err.contains(key) && err.contains(count),
-                "expected key {key} and count {count} in error for {raw}: {err}"
+            assert_eq!(
+                err,
+                format!("{key} has repeated token count {count}"),
+                "{raw}"
             );
         }
 
         let valid = [
-            r#"{"prefill_table_ms": [[4096, 100], [1, 20]], "decode_ms": [5, 20, -4]}"#,
-            r#"{"prefill_points": [{"tokens": 512, "ms": 50}, {"tokens": 1, "ms": 20}], "decode_ms": [5, 20, -4]}"#,
-            r#"{"prefill_points_ms": {"1024": {"median_ms": 70}, "1": 20}, "decode_ms": [5, 20, -4]}"#,
+            (
+                r#"{"prefill_table_ms": [[4096, 100], [1, 20]], "decode_ms": [5, 20, -4]}"#,
+                80.0 / 4095.0,
+            ),
+            (
+                r#"{"prefill_points": [{"tokens": 512, "ms": 50}, {"tokens": 1, "ms": 20}], "decode_ms": [5, 20, -4]}"#,
+                30.0 / 511.0,
+            ),
+            (
+                r#"{"prefill_points_ms": {"1024": {"median_ms": 70}, "1": 20}, "decode_ms": [5, 20, -4]}"#,
+                50.0 / 1023.0,
+            ),
         ];
-        for raw in valid {
+        for (raw, want_slope) in valid {
             let v: serde_json::Value = serde_json::from_str(raw).unwrap();
             let c = Calibration::from_value(&v).expect(raw);
-            assert!(matches!(
-                TimingModel::fitted(&c),
-                TimingModel::Calibrated {
-                    pass_ms_per_token,
-                    ..
-                } if pass_ms_per_token.is_finite()
-            ));
+            let TimingModel::Calibrated {
+                pass_intercept_ms,
+                pass_ms_per_token,
+                ..
+            } = TimingModel::fitted(&c)
+            else {
+                panic!("expected Calibrated for {raw}");
+            };
+            assert!(
+                (pass_intercept_ms - 20.0).abs() < 1e-9
+                    && (pass_ms_per_token - want_slope).abs() < 1e-9,
+                "got ({pass_intercept_ms}, {pass_ms_per_token}), want (20.0, {want_slope})"
+            );
         }
+
+        let non_finite: serde_json::Value = serde_json::from_str(
+            r#"{"prefill_points_ms": {"1": 20, "NaN": 30, "inf": 35, "1024": 70}, "decode_ms": [5, 20, -4]}"#,
+        )
+        .unwrap();
+        let filtered = Calibration::from_value(&non_finite).unwrap();
+        assert_eq!(
+            filtered.prefill_table.as_deref(),
+            Some(&[(1.0, 20.0), (1024.0, 70.0)][..])
+        );
 
         let skipped: serde_json::Value = serde_json::from_str(
             r#"{"prefill_table_ms": [[1, 20], ["bad", 30]], "prefill_ms": [20, 0.01, 0], "decode_ms": [5, 20, -4]}"#,
