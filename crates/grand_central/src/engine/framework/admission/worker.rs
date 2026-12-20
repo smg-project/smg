@@ -5,7 +5,7 @@ use std::{
     sync::{
         atomic::{
             fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8,
-            Ordering::{Acquire, Relaxed, SeqCst},
+            Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
         Arc,
     },
@@ -13,7 +13,7 @@ use std::{
 };
 
 use arc_swap::Guard;
-use smg_worker::identity::basic::Worker;
+use smg_worker::{identity::basic::Worker, runtime::published_word};
 use tracing::warn;
 
 use super::{
@@ -25,7 +25,7 @@ use super::{
 use crate::{
     engine::{
         framework::{contained, release},
-        records::{DecisionClock, WorkerVerdict},
+        records::{object_stated, DecisionClock, WorkerVerdict},
         view::{Role, WorkerId},
     },
     load::{ReportSignals, SignalColumn},
@@ -458,6 +458,7 @@ impl Drop for PendingFree<'_> {
 struct RecheckStep {
     cleared: u64,
     added: u64,
+    not_ready: bool,
     deferred: bool,
 }
 
@@ -694,7 +695,11 @@ impl Since {
             if step.deferred {
                 break;
             }
-            net_cleared = (net_cleared | step.cleared) & !step.added;
+            net_cleared = if step.not_ready {
+                0
+            } else {
+                (net_cleared | step.cleared) & !step.added
+            };
             let mut recrossed = 0u64;
             if step.cleared != 0
                 && (self.load.on.past(&self.load.near) || self.load.in_flight_past_near())
@@ -715,6 +720,30 @@ impl Since {
         false
     }
 
+    #[inline(always)]
+    fn routable(&self) -> bool {
+        let word = self.ready_word.load(Acquire);
+        if word != 0 && word == published_word() {
+            return true;
+        }
+        self.routable_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn routable_slow(&self) -> bool {
+        let Some(worker) = self.object.upgrade() else {
+            return false;
+        };
+        let word = published_word();
+        if worker.published_available() && published_word() == word {
+            self.ready_word.store(word, Release);
+            return true;
+        }
+        self.ready_word.store(0, Release);
+        object_stated(&*worker).0.routable_ignoring_overload()
+    }
+
     fn rejudged_step(&self, notify_resized: bool, pending: &mut PendingFree<'_>) -> RecheckStep {
         let load_limits = &*self.load_limits;
         let entries = &load_limits.hold.entries;
@@ -727,6 +756,7 @@ impl Since {
                     return RecheckStep {
                         cleared: 0,
                         added: 0,
+                        not_ready: false,
                         deferred: true,
                     };
                 }
@@ -734,6 +764,9 @@ impl Since {
                 continue;
             }
             let mut next = was;
+            if was & (NOT_READY | RETIRED) == 0 && !self.routable() {
+                next |= NOT_READY;
+            }
             let rules = load_limits.readings(&self.load);
             for (at, (rule, stated)) in rules.enumerate() {
                 let counts = was & uncounted_bit(at) == 0;
@@ -771,12 +804,13 @@ impl Since {
                     }
                 }
                 // A smaller part can let a ticket fit without clearing a mark.
-                if notify_resized {
+                if notify_resized && was & (NOT_READY | RETIRED) == 0 {
                     let _ = load_limits.resized(self.pool);
                 }
                 return RecheckStep {
                     cleared: 0,
                     added: 0,
+                    not_ready: was & NOT_READY != 0,
                     deferred: false,
                 };
             }
@@ -796,9 +830,11 @@ impl Since {
                     // the follow-up `worker.load()` (`Acquire`) read is totally
                     // ordered against racing `SeqCst` increments and decrements.
                     fence(SeqCst);
+                    let not_ready = next & NOT_READY != 0;
                     return RecheckStep {
-                        cleared,
-                        added,
+                        cleared: if not_ready { 0 } else { cleared },
+                        added: added & OVER_MASK,
+                        not_ready,
                         deferred: false,
                     };
                 }
@@ -826,10 +862,11 @@ impl Since {
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
                     self.load_limits.moved_over(was, next);
-                    let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
+                    let over_cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
+                    let mut cleared = over_cleared || (was & !next & NOT_READY != 0);
                     if was != next {
                         self.load_limits.moved(self.pool, was, next);
-                        if cleared {
+                        if over_cleared {
                             // A send may have seen a mark that the restate just cleared.
                             self.judged();
                         }

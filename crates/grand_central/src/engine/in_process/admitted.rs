@@ -936,6 +936,15 @@ impl InProcess {
         }
     }
 
+    pub(super) fn admitted_status_changed(&self, url: &str, now: Instant) {
+        let document = self.document.load();
+        if let Some(admitted) = document.spec.engine().admitted() {
+            if admitted.restated_url(url, &self.clock, now) {
+                self.tickets.woken(&**document, now);
+            }
+        }
+    }
+
     pub(super) fn admitted_swept(&self, now: Instant) -> admission::DeferredDrops {
         let document = self.in_force();
         self.follow_hosts(&document, now);

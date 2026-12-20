@@ -7,6 +7,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, OnceLock, Weak,
     },
+    time::Instant,
 };
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -553,7 +554,9 @@ impl InProcess {
                 self.gone(follow, &worker_id, Some(&worker));
                 self.owes(follow, &worker);
             }
-            Ok(WorkerEvent::StatusChanged { .. }) => {}
+            Ok(WorkerEvent::StatusChanged { worker, .. }) => {
+                self.status_changed(worker.url(), Instant::now());
+            }
             Err(RecvError::Lagged(_)) => {
                 self.read_whole(follow);
                 follow.unread = false;

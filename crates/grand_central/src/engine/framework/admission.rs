@@ -1005,6 +1005,9 @@ pub(super) struct Since {
     /// Last unobservable count under `Admitted::kept`. Sized rechecks can skip a wake
     /// pass if load did not fall.
     last_unobservable_in_flight: AtomicI64,
+    object: Weak<dyn Worker>,
+    /// Last `smg_worker::runtime::published_word` at which `object.published_available()` held.
+    ready_word: AtomicU64,
 }
 
 /// One membership's counters. A waiting ticket and a listing may observe
@@ -1888,6 +1891,8 @@ impl Held {
                 load,
                 unobservable,
                 last_unobservable_in_flight: AtomicI64::new(0),
+                object: Arc::downgrade(&self.worker),
+                ready_word: AtomicU64::new(0),
             });
             let observer = runtime.map(|runtime| {
                 let obs: Arc<dyn WorkerLoadObserver> = Arc::new(InFlightMemberObserver {
@@ -3053,6 +3058,37 @@ impl Admitted {
                     reopened_for_waiters |=
                         held.restate(key, now_micros, self.max_age_micros, wake_sized);
                 }
+            }
+        }
+        self.latched(known);
+        drop(kept);
+        reopened_for_waiters | self.takes_owed()
+    }
+
+    /// Restates every member bound to `url` after an in-place status change; releases `kept`
+    /// before callers take the tickets lock.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub(crate) fn restated_url(&self, url: &str, clock: &DecisionClock, now: Instant) -> bool {
+        if !self.has_load_limits() {
+            return false;
+        }
+        let now_micros = clock.micros(now);
+        let mut kept = self.kept.lock();
+        let Kept {
+            known,
+            workers,
+            by_url,
+            ..
+        } = &mut *kept;
+        let Some(keys) = by_url.get(url) else {
+            return false;
+        };
+        let mut reopened_for_waiters = false;
+        for &key in keys {
+            if let Some(held) = workers.get_mut(&key) {
+                reopened_for_waiters |= held.restate(key, now_micros, self.max_age_micros, true);
             }
         }
         self.latched(known);
