@@ -1,6 +1,7 @@
 //! A fault case owns its controllers, gateways and HTTP workers until it drops them.
 
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
     ffi::OsStr,
     fs::File,
@@ -457,6 +458,25 @@ impl Fleet {
         (receipt.worker, receipt.entered)
     }
 
+    pub async fn busy_within(&self, age: Duration) {
+        loop {
+            let mut arrived = pin!(self.requests.arrived.notified());
+            arrived.as_mut().enable();
+            let fresh = {
+                let rows = self.requests.rows.lock();
+                let now = time::Instant::now().into_std();
+                rows.iter()
+                    .rev()
+                    .take_while(|row| now.saturating_duration_since(row.entered) < age)
+                    .any(|row| row.left.is_none())
+            };
+            if fresh {
+                return;
+            }
+            arrived.await;
+        }
+    }
+
     /// Capture picks through drain before the shared decision history evicts them.
     pub async fn observe<T>(
         &self,
@@ -643,10 +663,27 @@ pub struct Usage {
 }
 
 impl Usage {
-    pub fn busy_through(&self, signal: RangeInclusive<Instant>) -> bool {
-        self.intervals
+    pub fn busy_through(&self, signal: RangeInclusive<Instant>) -> Result<(), String> {
+        let (sent, returned) = signal.into_inner();
+        let before = self
+            .intervals
             .iter()
-            .any(|request| request.entered < *signal.start() && *signal.end() < request.left)
+            .filter(|request| request.entered < sent);
+        match before.map(|request| request.left).max() {
+            Some(left) if returned < left => Ok(()),
+            Some(left) => {
+                let (sign, offset) = if left < sent {
+                    ("-", sent - left)
+                } else {
+                    ("+", left - sent)
+                };
+                Err(format!(
+                    "no worker request spanned SIGKILL, which took {:?}: the last one in before it left at SIGKILL{sign}{offset:?}",
+                    returned - sent
+                ))
+            }
+            None => Err("no worker request entered before SIGKILL".to_owned()),
+        }
     }
 
     /// Count each guard from entry until release. Only a local send still active
@@ -940,9 +977,14 @@ impl KillAt {
     }
 }
 
-const AHEAD_OF_RENEWAL: Duration = Duration::from_millis(50);
+/// Ends 50 ms before the next renewal (`KILL_TOLERANCE + IN_FLIGHT_WAIT`).
+const AHEAD_OF_RENEWAL: Duration = Duration::from_millis(240);
 const LEASE_LOOK: Duration = Duration::from_millis(1);
-const KILL_TOLERANCE: Duration = Duration::from_millis(20);
+pub const OUTLASTS_SIGNAL: Duration = Duration::from_millis(50);
+/// Covers a phase-locked fleet's empty gap (`OUTLASTS_SIGNAL` + one 100 ms load poll).
+const IN_FLIGHT_WAIT: Duration = Duration::from_millis(50 + 100);
+/// Bounds lease read and metrics scrape so a stall retries on the next renewal.
+const KILL_TOLERANCE: Duration = Duration::from_millis(40);
 /// Terms count whole seconds from 2026-01-01T00:00:00Z.
 const TERMS_FROM: Duration = Duration::from_secs(1_767_225_600);
 
@@ -1035,12 +1077,16 @@ impl LeaseRead {
     }
 
     /// A renewal can land as the previous read starts, so the kill budget starts there.
+    /// Ends at `kill`: dying leader threads can delay its return past the budget.
     async fn try_kill(
         &mut self,
         delay: Duration,
         deadline: time::Instant,
         mut read: impl FnMut() -> Result<Self, String>,
-        overload: impl Future<Output = Result<(), String>>,
+        (overload, in_flight): (
+            impl Future<Output = Result<(), String>>,
+            impl Future<Output = ()>,
+        ),
         wall: impl Future<Output = SystemTime>,
         kill: impl Future<Output = Result<(), String>>,
     ) -> Result<Option<(RangeInclusive<Instant>, SystemTime, Duration)>, String> {
@@ -1059,6 +1105,11 @@ impl LeaseRead {
             return Ok(None);
         };
         checked?;
+        let latest_flight = deadline.min(latest + IN_FLIGHT_WAIT);
+        if by_deadline(latest_flight, in_flight).await.is_none() {
+            return Ok(None);
+        }
+        let latest_signal = latest_flight.min(time::Instant::now() + KILL_TOLERANCE);
         // The next tick dates from the start of the last tick. A slow
         // write can leave less than a period between visible renewals.
         if self.advance(read()?)? {
@@ -1068,17 +1119,11 @@ impl LeaseRead {
         let before = time::Instant::now();
         let wall = wall.await;
         let killed = time::Instant::now();
-        if killed > latest || killed - before > DECISION_PRECISION {
+        if killed > latest_signal || killed - before > DECISION_PRECISION {
             return Ok(None);
         }
         kill.await?;
         let sent = time::Instant::now();
-        if sent > latest {
-            return Err(format!(
-                "SIGKILL returned {:?} past the deadline",
-                sent - latest
-            ));
-        }
         Ok(Some((
             killed.into_std()..=sent.into_std(),
             wall,
@@ -1125,6 +1170,10 @@ fn start_leader<T>(
 
 /// The controllers' load polls: a load limit reads each worker's report.
 const LOAD_POLL_MS: &str = "100";
+
+pub fn load_poll() -> Duration {
+    Duration::from_millis(LOAD_POLL_MS.parse().expect("a count of milliseconds"))
+}
 
 impl Controllers {
     /// Plaintext replication needs both replicas to accept stated identities.
@@ -1294,33 +1343,54 @@ impl Controllers {
     }
 
     /// Bracket the signal and date the oldest the last renewal could be then.
-    /// A missed window can be retried only before sending SIGKILL.
+    /// A missed window can be retried only before sending SIGKILL; also counts skipped renewals by step.
     pub async fn kill_leader(
         &mut self,
         at: KillAt,
         mut overload: impl AsyncFnMut(SocketAddr) -> Result<(), String>,
-    ) -> Result<(RangeInclusive<Instant>, SystemTime, Duration), String> {
+        mut in_flight: impl AsyncFnMut(),
+    ) -> Result<((RangeInclusive<Instant>, SystemTime, Duration), [u32; 4]), String> {
         let delay = at.delay(self.election);
         let mut read = || LeaseRead::read(&mut self.lease_file);
         let last = &mut self.latest;
         last.advance(read()?)?;
         let deadline = last.started + ROOM;
         let leader = &mut self.processes.replicas[0];
+        let admin = leader.admin;
+        let mut unused = [0_u32; 4];
         while time::Instant::now() < deadline {
             time::sleep(LEASE_LOOK).await;
-            let busy = overload(leader.admin);
+            let renewed = last.record.renewed_at_micros;
+            let step = Cell::new(0);
+            let check = async {
+                step.set(1);
+                overload(admin).await?;
+                step.set(2);
+                Ok::<(), String>(())
+            };
+            let wait = async {
+                in_flight().await;
+                step.set(3);
+            };
             let wall = async { SystemTime::now() };
             let kill = async { leader.kill() };
             if let Some(sample) = last
-                .try_kill(delay, deadline, &mut read, busy, wall, kill)
+                .try_kill(delay, deadline, &mut read, (check, wait), wall, kill)
                 .await?
             {
                 check_exit(leader.exited()?, &last.record, &read()?.record)?;
-                return Ok(sample);
+                return Ok((sample, unused));
+            }
+            if last.record.renewed_at_micros != renewed {
+                unused[step.get()] += 1;
             }
         }
+        let [read_late, overload_unread, idle, sampled_late] = unused;
         Err(format!(
-            "no renewal in {ROOM:?} allowed a kill within {KILL_TOLERANCE:?} of {at:?}"
+            "no renewal in {ROOM:?} allowed a kill within {:?} of {at:?}: {read_late} were read late, \
+             {overload_unread} passed with the leader's overload unread, {idle} with no worker request in flight \
+             and {sampled_late} at the clock sample or a new renewal",
+            KILL_TOLERANCE + IN_FLIGHT_WAIT
         ))
     }
 
@@ -1360,6 +1430,12 @@ impl Controllers {
             .ok_or_else(|| format!("invalid promotion time or took_unsynced for term {term}"))
     }
 
+    pub fn proven_after(&self, killed: SystemTime) -> Option<Duration> {
+        let log = self.processes.replicas[self.leads].log();
+        let (proven, _) = logged_after(&log, killed, |fields| fields["message"] == PROVEN)?;
+        Some(proven)
+    }
+
     /// A crashed controller leaves its lease in place, so ask again after drain.
     pub async fn check(&mut self) -> Result<(), String> {
         let answers = self
@@ -1374,15 +1450,26 @@ impl Controllers {
     }
 }
 
-fn promotion_after(log: &str, term: u64, killed: SystemTime) -> Option<(Duration, bool)> {
-    let entry = log
+const PROVEN: &str = "the list of workers is proven: a held watch is told to start again";
+
+fn logged_after(
+    log: &str,
+    killed: SystemTime,
+    said: impl Fn(&Value) -> bool,
+) -> Option<(Duration, Value)> {
+    let mut entry = log
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find(|entry| entry["fields"]["message"] == "leading" && entry["fields"]["term"] == term)?;
+        .find(|entry| said(&entry["fields"]))?;
     let stamp = entry["timestamp"].as_str()?.parse::<Timestamp>().ok()?;
-    let led = SystemTime::try_from(stamp).ok()?;
-    let unsynced = entry["fields"]["took_unsynced"].as_bool()?;
-    Some((led.duration_since(killed).ok()?, unsynced))
+    let written = SystemTime::try_from(stamp).ok()?;
+    Some((written.duration_since(killed).ok()?, entry["fields"].take()))
+}
+
+fn promotion_after(log: &str, term: u64, killed: SystemTime) -> Option<(Duration, bool)> {
+    let leading = |fields: &Value| fields["message"] == "leading" && fields["term"] == term;
+    let (led, fields) = logged_after(log, killed, leading)?;
+    Some((led, fields["took_unsynced"].as_bool()?))
 }
 
 fn flags<'a>(spec: &'a Path, told: &'a str, extra: &[&'a OsStr]) -> Vec<&'a OsStr> {

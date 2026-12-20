@@ -202,6 +202,50 @@ pub(super) fn received(url: &str, arrivals: impl IntoIterator<Item = (usize, Ins
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_kill_waits_for_a_request_that_a_worker_took_in_less_than_the_given_age() {
+    use std::task::{Context, Waker};
+
+    fn is_over(wait: std::pin::Pin<&mut impl Future<Output = ()>>) -> bool {
+        wait.poll(&mut Context::from_waker(Waker::noop()))
+            .is_ready()
+    }
+
+    let url = "http://worker";
+    let fresh = Duration::from_millis(200);
+    for (age, held, goes) in [
+        (0, true, true),
+        (199, true, true),
+        (200, true, false),
+        (0, false, false),
+    ] {
+        let fleet = received(url, [(0, time::Instant::now().into_std())]);
+        if held {
+            fleet.requests.rows.lock()[0].left = None;
+        }
+        time::advance(Duration::from_millis(age)).await;
+        let mut wait = pin!(fleet.busy_within(fresh));
+        assert_eq!(is_over(wait.as_mut()), goes, "{age} ms old, held {held}");
+        if !goes {
+            let mut arrival = receipt((1, time::Instant::now().into_std()));
+            arrival.left = None;
+            fleet.requests.rows.lock().push(arrival);
+            fleet.requests.arrived.notify_one();
+            assert!(is_over(wait.as_mut()), "an arrival ends the wait");
+        }
+    }
+    let start = time::Instant::now().into_std();
+    let behind_done = received(url, [(0, start), (1, start + Duration::from_millis(10))]);
+    behind_done.requests.rows.lock()[0].left = None;
+    time::advance(Duration::from_millis(100)).await;
+    assert!(
+        is_over(pin!(behind_done.busy_within(fresh))),
+        "an earlier in-flight request still counts"
+    );
+    let idle = received(url, []);
+    assert!(!is_over(pin!(idle.busy_within(fresh))), "no request yet");
+}
+
+#[tokio::test(start_paused = true)]
 async fn receipts_keep_their_explanations_through_history_rollover_and_drain() {
     use std::cell::Cell;
 
@@ -562,7 +606,14 @@ async fn the_kill_requires_both_overload_and_a_renewal_of_the_agreed_lease() {
             Ok(())
         };
         let result = last
-            .try_kill(Duration::ZERO, deadline, read, overload, wall, kill)
+            .try_kill(
+                Duration::ZERO,
+                deadline,
+                read,
+                (overload, ready(())),
+                wall,
+                kill,
+            )
             .await;
         assert_eq!(
             result.map(|kill| kill.is_some()).map_err(|_| ()),
@@ -585,7 +636,7 @@ async fn a_late_or_superseded_read_requires_a_new_renewal_before_either_kill() {
             (1, 0, 1, 1, false),
             (3_500, 0, 2, 2, false),
             (1, 0, 2, 2, false),
-            (1, 20, 3, 3, false),
+            (1, 40, 3, 3, false),
             (1, 0, 4, 4, false),
             (1, 0, 5, 6, false),
             (1, 0, 6, 6, false),
@@ -602,7 +653,14 @@ async fn a_late_or_superseded_read_requires_a_new_renewal_before_either_kill() {
                 Ok(())
             };
             let sample = last
-                .try_kill(delay, deadline, read, ready(Ok(())), wall, kill)
+                .try_kill(
+                    delay,
+                    deadline,
+                    read,
+                    (ready(Ok(())), ready(())),
+                    wall,
+                    kill,
+                )
                 .await
                 .expect("the signal fits");
             assert_eq!(sent, allowed, "{at:?}, lease {value}, gap {gap} ms");
@@ -615,22 +673,24 @@ async fn a_late_or_superseded_read_requires_a_new_renewal_before_either_kill() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_lease_reads_wakeup_and_signal_share_one_timing_budget() {
+async fn the_lease_reads_and_wakeup_share_one_timing_budget_up_to_the_signal() {
     let ms = Duration::from_millis;
-    for (at, target) in [(KillAt::AfterRenewal, 0), (KillAt::BeforeRenewal, 950)] {
+    for (at, target) in [(KillAt::AfterRenewal, 0), (KillAt::BeforeRenewal, 760)] {
         let delay = at.delay(ElectionSettings::default());
         assert_eq!(delay, ms(target));
-        for (gap, late, scrape, signal, remaining, expected) in [
-            (20, 0, 0, 0, 1_000, Ok(Some(20))),
-            (21, 0, 0, 0, 1_000, Ok(None)),
-            (5, 15, 0, 0, 1_000, Ok(Some(20))),
-            (5, 16, 0, 0, 1_000, Ok(None)),
-            (1, 3_500, 0, 0, 5_000, Ok(None)),
-            (5, 0, 14, 0, 1_000, Ok(Some(19))),
-            (5, 0, 16, 0, 1_000, Ok(None)),
-            (1, 0, 0, 19, 1_000, Ok(Some(1))),
-            (1, 0, 0, 20, 1_000, Err(())),
-            (2, 0, 0, 0, 1, Ok(None)),
+        for (gap, late, scrape, wait, signal, remaining, expected) in [
+            (40, 0, 0, 0, 0, 1_000, Some(40)),
+            (41, 0, 0, 0, 0, 1_000, None),
+            (5, 35, 0, 0, 0, 1_000, Some(40)),
+            (5, 36, 0, 0, 0, 1_000, None),
+            (1, 3_500, 0, 0, 0, 5_000, None),
+            (5, 0, 34, 0, 0, 1_000, Some(39)),
+            (5, 0, 36, 0, 0, 1_000, None),
+            (5, 0, 34, 151, 0, 1_000, Some(190)),
+            (5, 0, 34, 152, 0, 1_000, None),
+            (1, 0, 0, 0, 19, 1_000, Some(1)),
+            (1, 0, 0, 0, 400, 1_000, Some(1)),
+            (2, 0, 0, 0, 0, 1, None),
         ] {
             if delay.is_zero() && late != 0 {
                 continue;
@@ -644,6 +704,11 @@ async fn the_lease_reads_wakeup_and_signal_share_one_timing_budget() {
                 }
                 Ok(())
             };
+            let in_flight = async {
+                if wait > 0 {
+                    time::advance(ms(wait)).await;
+                }
+            };
             let mut sent = false;
             let wall = ready(UNIX_EPOCH);
             let kill = async {
@@ -652,19 +717,18 @@ async fn the_lease_reads_wakeup_and_signal_share_one_timing_budget() {
                 Ok(())
             };
             let (result, ()) = tokio::join!(biased;
-                last.try_kill(delay, deadline, || Ok(lease_read(1)), overload, wall, kill),
+                last.try_kill(delay, deadline, || Ok(lease_read(1)), (overload, in_flight), wall, kill),
                 time::advance(delay + ms(late))
             );
-            assert_eq!(sent, expected != Ok(None));
-            if let Ok(Some((call, _, _))) = &result {
+            let sample = result.expect("a kill, or a wait for another renewal");
+            assert_eq!(sent, expected.is_some());
+            if let Some((call, _, _)) = &sample {
                 assert_eq!(*call.end() - *call.start(), ms(signal));
             }
             assert_eq!(
-                result
-                    .map_err(|_| ())
-                    .map(|kill| kill.map(|(_, _, age)| age)),
-                expected.map(|age| age.map(|age| ms(age) + delay)),
-                "{at:?}, gap {gap}, late {late}, signal {signal}"
+                sample.map(|(_, _, age)| age),
+                expected.map(|age| ms(age) + delay),
+                "{at:?}, gap {gap}, late {late}, scrape {scrape}, wait {wait}, signal {signal}"
             );
         }
     }

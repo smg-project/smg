@@ -18,7 +18,8 @@ use tokio::time;
 
 use crate::{
     bed::{
-        local_pick, Controllers, Decisions, Fleet, Gateway, KillAt, Recovery, Replication, PACE,
+        load_poll, local_pick, Controllers, Decisions, Fleet, Gateway, KillAt, Recovery,
+        Replication, OUTLASTS_SIGNAL, PACE,
     },
     load::{held_over_room, Load, WriteTimes, REQUEST_WAIT},
     net::http_get,
@@ -94,11 +95,11 @@ fn check_takeover(
 /// A link's redial: a wait cut to 1 s, plus up to 1 s (`LinkKeeper::start`).
 const REDIALS_WITHIN: Duration = Duration::from_secs(2);
 
-/// A new leader with no copied list answers `Busy` until its rows stood
-/// still 5 s, at a look once a second (`SETTLE` and `LOOK`,
-/// `watch_workers.rs`); a gateway's watch then reads the list within a
-/// redial.
-const PROVEN_WITHIN: Duration = Duration::from_secs(5 + 1);
+/// First look 1 s after registration, 5 s unchanged, plus 1 s if the fifth look lands early (`SETTLE`, `LOOK`).
+const PROVEN_WITHIN: Duration = Duration::from_secs(1 + 5 + 1);
+
+/// Held requests answered `Busy` retry after 1 s (`ASK_PAUSE`, `place/asked.rs`).
+const ASKS_AGAIN_WITHIN: Duration = Duration::from_secs(1);
 
 const FAILED_ALLOWED: usize = 0;
 
@@ -379,16 +380,18 @@ async fn killed_under_load(replication: Replication, at: KillAt) {
         load.until_answered(ANSWERS_PER_BATCH)
             .await
             .expect("the next batch under overload");
+        // Selections only rise, so the gateways' are read here, ahead of the kill's window.
+        let served = decisions(&gateways).await;
         let overload = async |admin| {
-            let (now, response) = tokio::join!(decisions(&gateways), http_get(admin, "/metrics"));
-            let (status, page) = response?;
+            let (status, page) = http_get(admin, "/metrics").await?;
             if status != 200 {
                 return Err(format!("the leader's metrics page answered {status}"));
             }
-            check_overload(under_load, now, &page)
+            check_overload(under_load, served, &page)
         };
-        let (signal, killed_wall, renewal_age) = controllers
-            .kill_leader(at, overload)
+        let in_flight = async || workers.busy_within(HOLD - OUTLASTS_SIGNAL).await;
+        let ((signal, killed_wall, renewal_age), unused) = controllers
+            .kill_leader(at, overload, in_flight)
             .await
             .expect("the kill under overload");
         let exited = Instant::now();
@@ -435,6 +438,7 @@ async fn killed_under_load(replication: Replication, at: KillAt) {
             .promotion_after(killed_wall)
             .await
             .expect("the promotion log");
+        let proven_after = controllers.proven_after(killed_wall);
         let mut recovery = [0, 1].map(|n| Recovery::new(first[n], before[n], totals[n]));
         let failed = outcomes.failed();
         let usage = if failed.len() == FAILED_ALLOWED {
@@ -465,10 +469,15 @@ async fn killed_under_load(replication: Replication, at: KillAt) {
         writeln!(
             std::io::stdout().lock(),
             "LEADER_KILLED replication={replication:?} took_unsynced={took_unsynced} at={at:?} attempt={attempt} \
-             killed={killed:?} acquired_ms={} led_ms={} answered_ms={:?} requests={} \
+             killed={killed:?} unused_renewals={unused:?} signal_us={} renewal_age_ms={} acquired_ms={} \
+             led_ms={} registered_ms={:?} proven_ms={:?} answered_ms={:?} requests={} \
              failed={} matched={} held={held:?} alone_during={alone_during:?} alone_after={alone_after:?} totals={totals:?}",
+            (*signal.end() - killed).as_micros(),
+            renewal_age.as_millis(),
             acquired_after.as_millis(),
             led_after.as_millis(),
+            registered_after.map(|at| at.as_millis()),
+            proven_after.map(|at| at.as_millis()),
             first.map(|at| (at - killed).as_millis()),
             outcomes.len(),
             failed.len(),
@@ -476,10 +485,9 @@ async fn killed_under_load(replication: Replication, at: KillAt) {
         )
         .expect("stdout");
         let usage = usage.expect("overload traffic and worker receipts");
-        assert!(
-            usage.busy_through(signal),
-            "no worker request spanned SIGKILL"
-        );
+        usage
+            .busy_through(signal)
+            .expect("a worker request in flight across SIGKILL");
         let (peak_before, fleet_before) = usage
             .peaks(over_from..killed, LIMIT)
             .expect("worker limits before the kill");
@@ -506,13 +514,18 @@ async fn killed_under_load(replication: Replication, at: KillAt) {
             attempt,
         )
         .expect("the takeover time and sync state");
-        let answered_within =
-            registered_after.map_or(deadline, |when| when + PROVEN_WITHIN) + REDIALS_WITHIN;
+        let periods = registered_after.map_or(deadline + REDIALS_WITHIN, |when| {
+            when + PROVEN_WITHIN + ASKS_AGAIN_WITHIN
+        });
+        // One worker stay plus load poll if the other gateway fills all slots; renew_deadline for host load.
+        let place = HOLD + load_poll();
+        let answered_within = periods + place + controllers.election().renew_deadline;
         for entry in first {
             let answered = entry - killed;
             assert!(
                 (acquired_after..=answered_within).contains(&answered),
-                "first controller placement at {answered:?}, expected {acquired_after:?}..={answered_within:?}"
+                "first controller placement at {answered:?}, expected {acquired_after:?}..={answered_within:?} \
+                 (workers registered at {registered_after:?}, list proven at {proven_after:?})"
             );
         }
         assert!(
