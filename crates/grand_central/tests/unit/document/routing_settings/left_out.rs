@@ -139,8 +139,8 @@ fn many_routers_say_once_the_refusal_two_plans_share() {
     let unchecked = many_routers(round_robin_pairs_under(uncarried()));
     assert_eq!(read_all(&unchecked), [record(&[PlanName::Epd], RING)]);
 
-    // The check names the first profile it refuses, and such a pair runs the main ring on both
-    // sides.
+    // The check names the first profile it refuses, and the pair of a regular configuration runs
+    // the main ring on both sides.
     let mut regular = many_routers(config(uncarried()));
     regular.routing_key_override.enabled = true;
     let own = regular.policy_document().expect("the regular document");

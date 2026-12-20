@@ -216,8 +216,8 @@ fn a_tool_result_under_an_unknown_call_id_does_not_convert_under_the_deepseek_co
     .is_ok());
 }
 
-/// A function output is refused after its call only; the stored turns a request continues arrive
-/// with their calls, so an orphan result is the client's, not a lost reload.
+/// DeepSeek refuses a function output without a pending call; the loader drops a stored result
+/// whose call the reload lost, so an orphan result here is the client's.
 #[test]
 fn an_orphan_tool_result_does_not_convert_under_the_deepseek_contract() {
     let after_user = serde_json::json!([

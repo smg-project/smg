@@ -105,6 +105,7 @@ async fn a_dropped_stream_is_released_by_the_backends_own_end_not_a_reset() {
     drop(stream);
     assert_eq!(wait_for_abort(&state).await, ["rel-1"]);
 
+    // Time for a reset, had one been sent, to reach the backend.
     tokio::time::sleep(Duration::from_millis(200)).await;
     let tx = state.lock_tx().clone().unwrap();
     tx.send(Ok(chunk()))

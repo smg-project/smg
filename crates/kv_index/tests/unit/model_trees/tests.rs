@@ -19,7 +19,6 @@ fn a_models_tree_is_made_once_and_a_lookup_makes_none() {
     assert!(Arc::ptr_eq(&string, &trees.string_tree_or_new("a")));
     assert!(Arc::ptr_eq(&string, &trees.string_tree("a").unwrap()));
     assert!(!Arc::ptr_eq(&string, &trees.string_tree_or_new("b")));
-    // A model's string tree brings no token tree with it.
     assert_eq!(
         (trees.string_tree_count(), trees.token_tree_count()),
         (2, 0)
@@ -29,7 +28,6 @@ fn a_models_tree_is_made_once_and_a_lookup_makes_none() {
     assert!(Arc::ptr_eq(&token, &trees.token_tree_or_new("a")));
     assert!(Arc::ptr_eq(&token, &trees.token_tree("a").unwrap()));
     assert_eq!(token.page_size(), 4);
-    // A page of no tokens is a page of one.
     assert_eq!(ModelTrees::new(0).token_tree_or_new("a").page_size(), 1);
 }
 
@@ -69,7 +67,6 @@ fn a_new_tenant_stands_at_the_root_of_its_models_string_tree() {
     let string = trees.string_tree("a").unwrap();
     assert_eq!(string.match_prefix_with_counts("any").tenant.as_ref(), "w1");
     assert_eq!(string.get_tenant_char_count().get("w1"), Some(&0));
-    // The token tree is made, and the empty prompt is no page of it.
     let token = trees.token_tree("a").unwrap();
     assert!(token.get_tenant_token_counts().is_empty());
     assert!(trees.string_tree("b").is_none());
@@ -91,7 +88,6 @@ fn a_removal_takes_the_named_tenants_from_the_named_models_alone() {
 
     trees.remove_tenants_from_model("a", &[tenant("w1"), tenant("w2")]);
     trees.remove_tenant(&tenant("w3"));
-    // A model with no tree is left without one.
     trees.remove_tenants_from_model("c", &[tenant("w4")]);
     assert!(trees.string_tree("c").is_none() && trees.token_tree("c").is_none());
 
@@ -138,8 +134,6 @@ fn an_eviction_bounds_every_tree_and_hands_each_over_once_bounded() {
         strings.push((model.to_string(), tree.total_char_size()));
     });
     strings.sort();
-    // Two prompts of 25 characters a model before, one node each: the
-    // older prompt leaves, and a tree under the bound keeps what it holds.
     let named = |sizes: [(&str, usize); 3]| {
         sizes.map(|(model, chars)| (model.to_string(), chars + NODE_WEIGHT))
     };
@@ -151,7 +145,6 @@ fn an_eviction_bounds_every_tree_and_hands_each_over_once_bounded() {
     });
     tokens.sort();
     assert_eq!(tokens, [("a".to_string(), 4), ("b".to_string(), 4)]);
-    // The token trees' pass left the string trees alone.
     assert_eq!(
         trees.string_tree("a").unwrap().total_char_size(),
         13 + NODE_WEIGHT

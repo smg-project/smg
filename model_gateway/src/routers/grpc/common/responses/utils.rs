@@ -62,8 +62,7 @@ pub(crate) fn cut_call<'a>(
         .any(|arguments| function_call_status(finish_reason, arguments) == "incomplete")
 }
 
-/// `cancelled` is the gateway's own finish for a stream stopped before its end; a cut call under
-/// any other finish leaves the response incomplete with no stated reason.
+/// `cancelled` is the gateway's own finish for a stream stopped before its end.
 pub(crate) fn response_status(
     finish_reason: Option<&str>,
     cut_call: bool,
@@ -644,7 +643,7 @@ fn not_stored(error: &PersistError) -> NotStored {
     NotStored::new(error.retryable, error)
 }
 
-/// Prints the `f32` as it prints (`0.7`), not widened to 64 bits (`0.699999988079071`).
+/// The `f32` as it prints (`0.7`), not widened to 64 bits (`0.699999988079071`).
 pub(crate) fn exact_f32(value: f32) -> Value {
     let mut text = [0u8; 32];
     let mut rest = &mut text[..];

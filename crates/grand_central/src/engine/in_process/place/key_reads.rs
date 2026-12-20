@@ -56,8 +56,9 @@ fn key_read_into(
     held.set_key_read(KeyReads::of([first, KeyRead::NONE]));
 }
 
-/// If the lookup finds no profile, leave decode unset; the request-based lookup after the walk can
-/// record the source when it labels the side.
+/// Looks the profile up as `pair::decode_label_under` does, canary included. Where it finds none,
+/// decode stays unset: the request-based lookup after the walk can record the source when it
+/// labels the side.
 #[inline(never)]
 pub(super) fn decode_key_read_into(
     engine: Loaded<'_, '_>,

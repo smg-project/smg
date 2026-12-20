@@ -21,6 +21,7 @@ use crate::{
     store::{Journal, MembershipChange, Position, WorkerRow, WorkerStatus},
 };
 
+/// One replicated write, as the store told it.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Event {
@@ -50,6 +51,7 @@ pub enum Event {
     },
 }
 
+/// An event at its place in the history.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Entry {
@@ -57,10 +59,12 @@ pub struct Entry {
     pub event: Event,
 }
 
+/// A reader's place is not one the log holds: the reader starts again from a snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
 pub struct LogPositionLost;
 
+/// Why a store does not lead a term its replica took ([`Log::leads`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum NotLeading {
@@ -69,6 +73,8 @@ pub enum NotLeading {
     Past(u64),
 }
 
+/// What one reader of the watched kinds keeps between its reads ([`Log::read_if_moved`]): the state
+/// its last read reached the end of, or none.
 #[derive(Debug, Default)]
 pub struct ReadStamp(Option<u64>);
 
@@ -241,6 +247,7 @@ impl Ring {
 #[cfg(feature = "controller")]
 type LimitReader = Box<dyn Fn(u64) -> bool + Send + Sync>;
 
+/// The last replicated writes of one store ([`Event`]s), each at its position and under its term.
 #[repr(C)]
 pub struct Log {
     ring: Mutex<Ring>,
@@ -281,8 +288,11 @@ impl fmt::Debug for Log {
 }
 
 impl Log {
+    /// The most entries one read copies out, whatever its reader asks: the longest a reader holds
+    /// the log's lock.
     pub const BATCH: usize = 256;
 
+    /// A log that retains the last `watched` writes (at least one).
     pub fn new(watched: usize) -> Self {
         let watched = watched.max(1);
         Self {
@@ -311,28 +321,34 @@ impl Log {
         }
     }
 
+    /// Writes that landed together may be told once: `told`'s reader reads the head, not a count.
     #[must_use]
     pub fn on_watched(mut self, told: impl Fn() + Send + Sync + 'static) -> Self {
         self.told = Some(Box::new(told));
         self
     }
 
+    /// The log whose first write comes after place `first`, a number drawn per run, so a place of
+    /// another run names no write of this one.
     #[must_use]
     pub fn starting_after(mut self, first: u64) -> Self {
         self.ring.get_mut().start_after(first);
         self
     }
 
+    /// The log of a replica whose lease lives in its own process.
     #[must_use]
     pub fn kept_alone(mut self) -> Self {
         self.ring.get_mut().alone = true;
         self
     }
 
+    /// Whether no standby can follow the log ([`Log::kept_alone`]).
     pub fn alone(&self) -> bool {
         self.ring.lock().alone
     }
 
+    /// The last write, with its term; the default before any.
     pub fn head(&self) -> Position {
         self.ring.lock().head
     }
@@ -353,22 +369,27 @@ impl Log {
         self.ring.lock().watched.limited
     }
 
+    /// The earliest place a reader continues from: every event after it is retained.
     pub fn floor(&self) -> Position {
         self.ring.lock().watched.floor
     }
 
-    /// `None` once the ring let its first write go, and after a restart at another place: that
-    /// reader starts from a snapshot.
+    /// The place before the store's first write; `None` once the ring let that write go, or after
+    /// a restart at another place: a reader that holds nothing then starts from a snapshot.
     pub fn first(&self) -> Option<Position> {
         let ring = self.ring.lock();
         let first = ring.first;
         (ring.watched.floor == first).then_some(first)
     }
 
+    /// The highest term the log has seen: the store's last take, or a later term it applied an
+    /// event of or restarted at.
     pub fn term(&self) -> u64 {
         self.term.load(Ordering::Relaxed)
     }
 
+    /// The term the store followed, `None` while the store leads the log's term and its own writes
+    /// stand under it.
     pub fn followed(&self) -> Option<u64> {
         let ring = self.ring.lock();
         (!ring.leads).then(|| self.term.load(Ordering::Relaxed))
@@ -394,6 +415,8 @@ impl Log {
         }
     }
 
+    /// Whether a reader that another store's history left at `at` can continue here: the log holds
+    /// that position under that term and retains every event after it.
     pub fn holds(&self, at: Position) -> bool {
         (at.term != 0 || at.seq == 0) && self.ring.lock().continues(at)
     }
@@ -416,6 +439,9 @@ impl Log {
         at.term != 0 && (ring.watched.since..ring.watched.floor.seq).contains(&at.seq)
     }
 
+    /// The writes after `after`, oldest first, into `out` (cleared first): at most `at_most` and
+    /// never more than [`Log::BATCH`], all under one term, so a batch splits where the term
+    /// changed.
     pub fn read(
         &self,
         after: Position,
@@ -426,6 +452,7 @@ impl Log {
         Ok(())
     }
 
+    /// [`Log::read`] for a reader that comes back whether or not the log moved (a watch's stream).
     pub fn read_if_moved(
         &self,
         stamp: &mut ReadStamp,
@@ -620,6 +647,8 @@ impl Log {
         !ring.leads && ring.head == at && install()
     }
 
+    /// Starts a standby's application of the leader's event at `at`: while the returned guard
+    /// stands, the applier's write is journaled at `at` under the leader's term.
     pub fn adopt(&self, at: Position) -> Result<AdoptionGuard<'_>, LogPositionLost> {
         let mut ring = self.ring.lock();
         let unled = ring.head.term == 0 && ring.head.seq != 0;
@@ -637,6 +666,8 @@ impl Log {
         })
     }
 
+    /// Joins the history of the leader this store follows from its start: `at` is that history's
+    /// first position, the start of the leader's first term.
     pub fn join(&self, at: Position) -> Result<(), LogPositionLost> {
         let mut ring = self.ring.lock();
         let Some(first) = at.seq.checked_sub(1) else {
@@ -654,6 +685,8 @@ impl Log {
         Ok(())
     }
 
+    /// Starts again at `at`, the position of a snapshot this store was restored from: nothing is
+    /// retained, the head is `at`, and the listener is told.
     pub fn restart(&self, at: Position) -> Result<(), LogPositionLost> {
         self.restart_untold(at)?;
         self.tell();
@@ -686,10 +719,13 @@ pub struct AdoptionGuard<'a> {
 }
 
 impl AdoptionGuard<'_> {
+    /// Whether the applier's write landed: the head is the adopted position.
     pub fn landed(&self) -> bool {
         self.log.head() == self.at
     }
 
+    /// Applies a leader's event that writes nothing to this store, the first position of a term:
+    /// the place alone is journaled.
     pub fn mark(&self) {
         self.record(Event::Term, || true);
     }

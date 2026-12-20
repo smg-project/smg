@@ -93,6 +93,7 @@ async fn generate_e2e_translates_and_streams_vllm_proto() {
             ))
             .await
             .unwrap();
+        // Keep the peer alive until the frontend has consumed the replies.
         (input, output)
     });
 
@@ -207,6 +208,7 @@ async fn generate_keeps_all_requested_logprobs_beside_an_outside_sample() {
         };
         assert_eq!(request.sampling_params.as_ref().unwrap().logprobs, Some(2));
         output.send_outputs(&outputs).await.unwrap();
+        // Keep the peer alive until the frontend has consumed the replies.
         (input, output)
     });
 
@@ -322,6 +324,7 @@ async fn generate_streams_prompt_logprobs() {
         );
         output.send_outputs(&prefill).await.unwrap();
         output.send_outputs(&decode).await.unwrap();
+        // Keep the peer alive until the frontend has consumed the replies.
         (input, output)
     });
 
@@ -1627,6 +1630,7 @@ async fn generate_e2e_fans_out_n2_vllm() {
             .send_outputs(&batch("r1-1", 11, None, Some(EngineCoreFinishReason::Stop)))
             .await
             .unwrap();
+        // Keep the peer alive until the frontend has consumed the replies.
         (input, output)
     });
 
@@ -1870,6 +1874,7 @@ async fn an_error_or_abort_finish_of_a_constrained_request_keeps_the_engines_own
                 .await
                 .unwrap();
         }
+        // Keep the peer alive until the frontend has consumed the replies.
         (input, output)
     });
 
@@ -1971,6 +1976,7 @@ async fn the_engines_validation_error_fails_the_request_as_the_callers_error() {
             ));
             output.send_outputs(&reply).await.unwrap();
         }
+        // Keep the peer alive until the frontend has consumed the replies.
         (input, output)
     });
 
@@ -2337,6 +2343,7 @@ async fn an_answer_tag_reaches_a_pinned_other_backend_as_its_schema() {
             .constraint;
         match (constraint, schema) {
             (StructuredOutputConstraint::Json(sent), Some(schema)) => {
+                // The text, not the value: JSON values compare equal whatever their key order.
                 assert_eq!(sent.to_string(), schema, "{id}");
             }
             (StructuredOutputConstraint::StructuralTag(sent), None) => assert_eq!(sent, tag),

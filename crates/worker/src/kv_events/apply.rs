@@ -18,9 +18,12 @@ use crate::{
     metrics::writers::Metrics,
 };
 
+/// One model's index, as the cache events write it.
 pub trait BlockIndex {
+    /// The reverse map a writer keeps for each worker.
     type Held: HeldBlocks;
 
+    /// Store blocks after `parent`, or from the root when it is absent.
     fn apply_stored(
         &self,
         worker: u32,
@@ -33,9 +36,11 @@ pub trait BlockIndex {
 
     fn apply_cleared(&self, worker: u32, held: &mut Self::Held);
 
+    /// The worker's cache group view, created on the first call.
     fn groups(&self, worker: u32) -> Arc<WorkerGroups>;
 }
 
+/// The blocks the index holds for one worker, by sequence hash.
 #[expect(
     clippy::len_without_is_empty,
     reason = "The apply rules need the number of held blocks"
@@ -45,9 +50,11 @@ pub trait HeldBlocks: Default {
 
     fn len(&self) -> usize;
 
+    /// The sequence hashes the worker holds, in any order.
     fn hashes(&self) -> Vec<SequenceHash>;
 }
 
+/// Apply a single KV cache event to the indexer.
 pub fn apply_event<I: BlockIndex>(
     event: &KvCacheEvent,
     worker_id: u32,
@@ -154,6 +161,7 @@ pub fn apply_events<I: BlockIndex>(
         apply_event(event, worker_id, indexer, worker_blocks);
     }
 }
+/// The time, stored and removed block counts, and age of one batch from [`apply_batch_measured`].
 #[derive(Debug, Clone, Copy)]
 pub struct AppliedBatchStats {
     pub took: Duration,
@@ -162,6 +170,8 @@ pub struct AppliedBatchStats {
     pub lag: Option<f64>,
 }
 
+/// Applies a batch's events, records metrics for the stores the index did not take, and returns
+/// the batch's time, block counts and age.
 pub fn apply_batch_measured<I: BlockIndex>(
     batch: &KvEventBatch,
     worker_url: &str,
@@ -197,6 +207,8 @@ pub fn apply_batch_measured<I: BlockIndex>(
     }
 }
 
+/// Applies a batch to a worker's index, records its metrics under `stored_op` and `disposition`,
+/// and returns the time it took.
 pub fn apply_counted<I: BlockIndex>(
     batch: &KvEventBatch,
     worker_url: &str,
@@ -475,6 +487,7 @@ fn main_group_shown<I: BlockIndex>(
     }
 }
 
+/// Drops every block of a worker from the index and forgets its copies and its block of record.
 pub fn apply_cleared<I: BlockIndex>(
     worker_id: u32,
     indexer: &I,
@@ -484,6 +497,7 @@ pub fn apply_cleared<I: BlockIndex>(
     worker_blocks.index_emptied();
 }
 
+/// Turns a wire block into a stored block, hashing its tokens under `seed`.
 #[inline]
 pub fn convert_kv_block(block: &KvBlock, seed: u64) -> StoredBlock {
     StoredBlock {
@@ -519,6 +533,8 @@ pub fn indexed_tier(tier: Option<i32>, cache_level: Option<i32>) -> Option<Index
     }
 }
 
+/// The tier a store's blocks are on, when the index tracks it: the store's `tier`, else its first
+/// block's `cache_level`.
 #[inline]
 pub fn stored_tier(stored: &KvBlocksStored) -> Option<IndexedTier> {
     let first_level = stored.blocks.first().and_then(|block| block.cache_level);
@@ -548,13 +564,15 @@ fn remote(locality: Option<i32>) -> bool {
     locality.is_some_and(|locality| locality == KvCacheLocality::Remote as i32)
 }
 
-/// The batch pre-scans skip it too, so a foreign store shows neither a main group nor a window
-/// group.
+/// [`GroupsShown::admit`] and the batch pre-scans skip it, so a foreign store shows neither a main
+/// group nor a window group.
 #[inline]
 fn foreign(stored: &KvBlocksStored) -> bool {
     foreign_owner(stored.ownership.as_deref()) || remote(stored.locality)
 }
 
+/// Whether every block of a store carries its tokens: a main-lane store does, a group lane's store
+/// (hashes only) does not.
 #[inline]
 pub fn tokenful(stored: &KvBlocksStored) -> bool {
     !stored.blocks.is_empty()
@@ -583,6 +601,7 @@ fn group_kind(kind: Option<&str>, window: Option<u32>) -> Option<GroupKind> {
     })
 }
 
+/// Where a cache event goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Admission {
     Main,
@@ -610,6 +629,8 @@ fn group_mask(group: u32) -> u16 {
 /// the extra removals needed before the block leaves the index.
 const COPIES_CAP: u8 = 8;
 
+/// What the index did not take at face value, by reason; logged when the worker's subscription
+/// ends.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkerIndexCounters {
     untracked_tier: u64,
@@ -682,6 +703,7 @@ impl Copies {
     }
 }
 
+/// What a worker's stream has shown about its cache groups.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GroupsShown {
     /// A removal never names its kind, so a kind-less event of a group here is the group's, never
@@ -860,6 +882,8 @@ pub struct WorkerIndexState<H: HeldBlocks> {
 const SCRATCH_CAP: usize = 1024;
 
 impl<H: HeldBlocks> WorkerIndexState<H> {
+    /// Resets the worker's copies, group view and block of record after the index dropped all its
+    /// blocks, at a clear of its stream or on its own.
     pub fn index_emptied(&mut self) {
         if let Some(view) = &self.groups {
             view.clear();
@@ -869,6 +893,8 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
         self.block_of_record = 0;
     }
 
+    /// Runs [`Self::index_emptied`] and takes the worker's group view anew from `indexer`, which
+    /// may hold a new one since it emptied the worker's blocks.
     pub fn index_emptied_in<I: BlockIndex<Held = H>>(&mut self, indexer: &I, worker_id: u32) {
         self.index_emptied();
         if self.groups.is_some() {
@@ -897,6 +923,8 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
         (answer, blocks)
     }
 
+    /// The worker's block of record: tokens per block of the widest block its stores carried since
+    /// its last clear, and none until a store names a width.
     pub fn block_of_record(&self) -> Option<u32> {
         u32::try_from(self.block_of_record)
             .ok()

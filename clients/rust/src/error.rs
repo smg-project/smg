@@ -1,5 +1,6 @@
 use openai_protocol::common::ErrorResponse;
 
+/// All errors that can occur when using the SMG client.
 #[derive(Debug, thiserror::Error)]
 pub enum SmgError {
     #[error("connection error: {0}")]
@@ -55,6 +56,7 @@ pub enum SmgError {
 }
 
 impl SmgError {
+    /// Build the appropriate error variant from an HTTP status code and body.
     pub fn from_status(status: u16, body: &str) -> Self {
         let parsed: Option<ErrorResponse> = serde_json::from_str(body).ok();
         let message = parsed

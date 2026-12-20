@@ -1,5 +1,6 @@
-//! A JSON list of calls with no markers around it: the whole output is either `[{"name": …,
-//! "arguments": {…}}, …]` or content (xLAM; any template that puts the calls alone).
+//! JSON calls, `[{"name": …, "arguments": {…}}, …]` or, by the [`Framing`], a lone object or
+//! objects joined by `;` or whitespace; alone in the output, where other text is content, or
+//! between markers, where it is malformed.
 
 use crate::{
     event::{release_between, Event, Events, MalformedReason, Text},
@@ -7,6 +8,8 @@ use crate::{
     json,
 };
 
+/// The events of a JSON list of calls, each call with its own index from `first` and its id from
+/// the engine's [`CallIds`].
 #[derive(Debug)]
 pub struct Assembler {
     next_index: u32,
@@ -31,6 +34,8 @@ pub struct Assembler {
     at_name: bool,
 }
 
+/// What frames the calls: how the first byte that is not whitespace reads, and what text in place
+/// of a list is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Framing {
     Bare,
@@ -68,6 +73,8 @@ enum Stage {
 }
 
 impl Assembler {
+    /// An assembler at the output's start or after the list's opening marker; the first call takes
+    /// index `first`, the ids count from `ids`, and `framing` says what frames the calls.
     pub fn new(first: u32, ids: CallIds, framing: Framing) -> Self {
         Self {
             next_index: first,
@@ -89,6 +96,7 @@ impl Assembler {
         }
     }
 
+    /// Append the next bytes and push the events they complete; every byte is taken.
     pub fn feed<'d>(&mut self, bytes: &'d str, out: &mut Events<'d>) {
         let mut rest = bytes;
         if !self.tracked {
@@ -119,6 +127,7 @@ impl Assembler {
         }
     }
 
+    /// The region closed by a marker, for a table that puts the list between markers.
     pub fn close(mut self, out: &mut Events) {
         if !self.framed && matches!(self.stage, Stage::Deciding) {
             self.drop_carried(out);
@@ -126,8 +135,8 @@ impl Assembler {
         self.finish(out);
     }
 
-    /// Under a schema ([`Framing::Forced`]) what an open list holds at the end of the stream is
-    /// refused ([`crate::tagged::refuse`]), not returned as prose.
+    /// The stream ended: an open object is finished as its JSON assembler finishes one, and what
+    /// the list held comes back as content or as a `Malformed` event.
     pub fn finish(mut self, out: &mut Events) {
         match std::mem::replace(&mut self.stage, Stage::After) {
             Stage::Object(object) => {
@@ -296,8 +305,8 @@ impl Assembler {
                 &text[taken..]
             }
             Stage::After => {
-                // Whitespace after the object or list is held: wrapping if nothing follows, the
-                // model's prose if text does; once text follows, every byte is malformed prose.
+                // Held whitespace is wrapping if nothing follows; after a lone object, it and one
+                // `;` are wrapping before another object. Once text follows, every byte is prose.
                 if !self.prose_after {
                     let Some((at, first)) = text.char_indices().find(|(_, c)| !c.is_whitespace())
                     else {

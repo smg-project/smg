@@ -15,8 +15,6 @@ use super::{
 };
 use crate::{token_tree::PAGE_SIZE, TokenTree, Tree};
 
-/// Every intern of a name hands back the pool's one key, and the handle the
-/// key gives a caller is one allocation too.
 #[test]
 fn the_pool_holds_one_key_a_name() {
     let first = intern_tenant("http://one-key-a-name:8000");
@@ -30,17 +28,12 @@ fn the_pool_holds_one_key_a_name() {
     assert_eq!(handle.as_ref(), "http://one-key-a-name:8000");
 }
 
-/// The pool's entry of a name is aligned to 64 bytes and fills them, so no
-/// other heap block lies in the bytes a lookup by key reads.
 #[test]
 fn the_pools_entry_fills_its_64_bytes() {
     assert_eq!(align_of::<InternedTenant>(), 64);
     assert_eq!(size_of::<InternedTenant>(), 64);
 }
 
-/// A key hashes to the word its name hashes to under `TenantHashBuilder` and
-/// `FxBuildHasher`, so a map keeps the name's bucket order and a lookup by
-/// name lands where the key stands.
 #[test]
 fn a_key_hashes_as_its_name() {
     let maps = TenantHashBuilder::default();
@@ -63,8 +56,6 @@ fn a_key_hashes_as_its_name() {
     }
 }
 
-/// A tenant map answers alike for the pool's key, for the name and for a
-/// caller's own handle of the name, which is not the pool's allocation.
 #[test]
 fn a_tenant_map_finds_a_key_by_handle_and_by_name() {
     let name = "http://by-handle-and-by-name:8000";
@@ -87,8 +78,6 @@ fn a_tenant_map_finds_a_key_by_handle_and_by_name() {
     assert!(map.is_empty());
 }
 
-/// The trees' public calls take a caller's own handle of a tenant's name as
-/// they take the pool's: size, eviction and removal read the same rows.
 #[test]
 fn the_trees_take_a_callers_own_handle() {
     let name = "http://callers-own-handle:8000";
@@ -117,10 +106,6 @@ fn the_trees_take_a_callers_own_handle() {
     assert!(string_tree.get_tenant_char_count().is_empty());
 }
 
-/// A tree's size row answers alike for the pool's key, for the name and for
-/// a caller's own handle of the name. Its key holds the pool's handle beside
-/// the pool's key, three words, so a lookup by handle compares the name
-/// with no step through the key.
 #[test]
 fn a_size_row_is_found_by_key_by_handle_and_by_name() {
     let name = "http://size-row-by-handle:8000";
@@ -149,8 +134,6 @@ fn a_size_row_is_found_by_key_by_handle_and_by_name() {
     assert!(rows.is_empty());
 }
 
-/// A size row's key hashes to the word its name hashes to, as a node map's
-/// key does, so lookups by key and by name land in the same bucket.
 #[test]
 fn a_size_rows_key_hashes_as_its_name() {
     let maps = TenantHashBuilder::default();

@@ -3,9 +3,16 @@ use crate::{
     tracking::lease::{EventSet, Lease, Membership, Outcome, ReleaseReason, Side, Signal},
 };
 
+/// A lease's dispatch or end may come with no issue ahead of it: match it by [`Lease::id`] and move
+/// no count by an end that matches nothing. Behind a controller the lease hooks run under the turn
+/// of the lease's file, and call no door of the leases' store.
 pub trait Lifecycle: Send + Sync {
+    /// The engine issued `decision` under `lease`, which the host filed at its issue; called in
+    /// process and behind a controller alike.
     fn on_decision_issued(&self, _lease: &Lease, _decision: &Decision) {}
 
+    /// The host dispatched to `target` (one of the decision's targets) on `side`,
+    /// `since_decision_micros` after the decision by the host's clock.
     fn on_dispatched(
         &self,
         _lease: &Lease,
@@ -15,6 +22,7 @@ pub trait Lifecycle: Send + Sync {
     ) {
     }
 
+    /// A dispatched side finished, whatever the status.
     fn on_completed(&self, _lease: &Lease, _outcome: &Outcome) {}
 
     /// On release a stage undoes what it holds by [`Lease::booked`] and reads no index, as a
@@ -25,12 +33,17 @@ pub trait Lifecycle: Send + Sync {
     /// taking that lock waits on itself.
     fn on_membership(&self, _change: &Membership<'_>) {}
 
+    /// A signal about one worker: a load row, a health change or a gateway's veto.
     fn on_signal(&self, _signal: &Signal<'_>) {}
 
+    /// Read once at the engine's build; a host tells no load report to an engine none of whose
+    /// stages answers true.
     fn keeps_loads(&self) -> bool {
         false
     }
 
+    /// Whether the stage decides wrong under a host that makes no lifecycle calls: `true` for one
+    /// whose state those calls keep, such as the workers it lists or the bookings it learns.
     fn needs_lifecycle(&self) -> bool {
         false
     }
@@ -45,6 +58,8 @@ pub trait Lifecycle: Send + Sync {
         }
     }
 
+    /// A part later builds share, as a plugin's stage shares its plugin: it hears the rest of a
+    /// lease issued under an earlier build, of which a stage built anew hears nothing.
     fn lasting_part(&self) -> Option<&dyn Lifecycle> {
         None
     }

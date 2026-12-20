@@ -1,5 +1,6 @@
 //! Run with `--test-threads=1`: Postgres does not serialize concurrent first-time DDL on the same
-//! table name, so parallel tests race on a fresh database. Run:
+//! table name, so parallel tests race on a fresh database. CI sets the URL in
+//! `scripts/ci_agentic_svc_deps.sh`; without it every test returns early and passes. Run:
 //! `DATA_CONNECTOR_TEST_POSTGRES_URL=postgres://postgres:test@localhost:5432/smg_test cargo test -p
 //! data-connector --test postgres_integration -- --ignored --test-threads=1`.
 

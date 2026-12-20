@@ -1,5 +1,5 @@
 //! Writes the registry's checkpoint groups as Rust from `src/formats/groups.json`, the one place a
-//! group is spelled.
+//! group is spelled, one group per line in bellwether's slug order.
 
 use std::{env, error::Error, fmt::Write as _, fs, path::Path};
 

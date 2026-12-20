@@ -1,5 +1,6 @@
 //! dots3: reasoning in `<think>`, each call in its own `<dots_function_call>` block of MiniMax M2's
-//! attributed syntax; the template writes `</think>\n\n`, which a forced call begins with.
+//! attributed syntax; the template writes `</think>\n\n`, which a forced call started after the
+//! close begins with.
 use crate::{
     format::{CallSyntax, Emits, Format},
     tagged::attributed,

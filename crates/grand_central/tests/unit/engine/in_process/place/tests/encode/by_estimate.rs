@@ -89,6 +89,7 @@ fn an_encode_request_is_placed_by_the_binding_its_estimate_names() {
         three.workers[list][place].increment_load();
     }
     let holder = three.workers[0][0].as_ref();
+    // An unrelated cached prompt gives the list a table from the first lookup.
     let other: Vec<u32> = (50_000..50_160).collect();
     prompt_entry::stores(engine, &index, holder, &other);
     let by = |(prefill, decode): (usize, usize), encoder: usize, label: &'static str| {
@@ -270,6 +271,7 @@ fn a_named_encode_request_goes_by_one_estimate() {
             ..EncodeItems::default()
         };
         let holder = three.workers[0][1].as_ref();
+        // An unrelated cached prompt gives the list a table from the first lookup.
         let other: Vec<u32> = (50_000..50_160).collect();
         prompt_entry::stores(engine, &index, holder, &other);
         let prompts: [Vec<u32>; 2] = [(0..1_600).collect(), (20_000..21_600).collect()];
@@ -305,6 +307,7 @@ fn three_lists_with_no_item_are_estimated_over_their_prefill_list_under_a_pair_b
     let three = Three::of([2, 2, 1], |_, _| false);
     let said: Said<'_> = (&[PLAIN], &[1; 2]);
     let holder = three.workers[0][1].as_ref();
+    // An unrelated cached prompt gives the list a table from the first lookup.
     let other: Vec<u32> = (50_000..50_160).collect();
     prompt_entry::stores(engine, &index, holder, &other);
     let placed_by = |tokens: &[u32]| {

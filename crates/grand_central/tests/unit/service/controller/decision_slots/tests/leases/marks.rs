@@ -4,11 +4,12 @@ use super::*;
 async fn the_id_at_a_terms_mark_says_the_word_once_its_answer_is_handed_over() {
     let mut bed = leading([]);
     let (words, go) = heard(&bed);
-    // The mark is three quarters of a term's ids.
     assert_eq!(u64::from(TERM_MARK) * 4, 3 << 32);
     bed.store.spend_ids(u32::MAX - TERM_MARK + 2);
     let under = bed.ask(frame(1, 1)).await;
     assert_eq!(lease_of(&under).id, 1 << 32 | u64::from(TERM_MARK - 1));
+    // The decider stays inside the word until `go`, so an answer that reaches the case here was
+    // handed over before the word was said.
     let at = bed.ask(frame(2, 1)).await;
     assert_eq!(lease_of(&at).id, 1 << 32 | u64::from(TERM_MARK));
     words

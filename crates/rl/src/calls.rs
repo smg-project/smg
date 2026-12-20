@@ -3,12 +3,14 @@ use std::{fmt, time::Duration};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
+/// One rank's answer to a control call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RankReply {
     pub success: bool,
     pub message: String,
 }
 
+/// Why a control call did not complete.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallFailure {
     Timeout,
@@ -18,8 +20,12 @@ pub enum CallFailure {
     Unsupported(String),
 }
 
+/// A worker whose engine connection carries the RL routes as control calls.
 #[async_trait]
 pub trait RlControlCalls: Send + Sync + fmt::Debug {
+    /// Run the route `method` (`pause_generation`, ...) with its JSON `body` (`None` when the
+    /// request carried none) on every rank the worker drives, each within `timeout`, and return
+    /// each rank's reply.
     async fn call(
         &self,
         method: &str,

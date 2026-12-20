@@ -11,8 +11,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::Class;
 
-/// Only the transition from zero (pending) can succeed; `u64::MAX` means preempted, other nonzero
-/// values are TTFT in ms since admission.
+/// In `first_byte_at` only the transition from zero (pending) can succeed; `u64::MAX` means
+/// preempted, other nonzero values are TTFT in ms since admission.
 #[derive(Debug)]
 pub struct InflightHandle {
     class: Class,
@@ -60,6 +60,8 @@ impl InflightHandle {
         self.cancel.cancel();
     }
 
+    /// Returns whether the request can still be preempted: neither its first byte nor a
+    /// preemption has been marked.
     pub fn is_preemptible(&self) -> bool {
         self.first_byte_at.load(Ordering::Acquire) == 0
     }

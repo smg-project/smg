@@ -32,6 +32,8 @@ pub(crate) fn tls_server_name(host: &str) -> &str {
         .unwrap_or(host)
 }
 
+/// Builds the TLS settings of the mesh listener and of outgoing connections from the node's
+/// certificate, private key and CA, read from disk on first use.
 #[derive(Debug)]
 pub struct MTLSManager {
     config: MTLSConfig,
@@ -67,6 +69,8 @@ impl MTLSManager {
             .await
     }
 
+    /// TLS settings for the mesh listener; when the config requires client certificates, they must
+    /// chain to the configured CA.
     pub async fn server_tls_config(&self) -> Result<ServerTlsConfig> {
         let material = self.material().await?;
         let mut tls = ServerTlsConfig::new()
@@ -78,6 +82,7 @@ impl MTLSManager {
         Ok(tls)
     }
 
+    /// Trust the configured CA for `server_name` and present this node's certificate.
     pub async fn client_tls_config(&self, server_name: &str) -> Result<ClientTlsConfig> {
         let material = self.material().await?;
         Ok(ClientTlsConfig::new()

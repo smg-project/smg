@@ -19,11 +19,16 @@ use crate::{
     },
 };
 
+/// The msgspec tag for [`TokenizedGenerateReqInput`] (element 0 on the wire).
 pub const TOKENIZED_GENERATE_REQ_INPUT_TAG: &str = "TokenizedGenerateReqInput";
+/// The msgspec tag for [`TokenizedEmbeddingReqInput`] (element 0 on the wire).
 pub const TOKENIZED_EMBEDDING_REQ_INPUT_TAG: &str = "TokenizedEmbeddingReqInput";
 
+/// The msgspec tag for [`EncoderDispatchErrorReq`] (element 0 on the wire).
 pub const ENCODER_DISPATCH_ERROR_REQ_TAG: &str = "EncoderDispatchErrorReq";
 
+/// The scheduler's field order of [`TokenizedGenerateReqInput`] through `cache_salt` (the tag not
+/// counted), which the handshake check compares with the order the engine declares.
 pub const GENERATE_WIRE_FIELDS: [&str; 45] = [
     "rid",
     "http_worker_ipc",
@@ -72,6 +77,8 @@ pub const GENERATE_WIRE_FIELDS: [&str; 45] = [
     "cache_salt",
 ];
 
+/// [`GENERATE_WIRE_FIELDS`] as SGLang 0.5.19 and 0.5.20 declare them: no `token_indices_to_pool`,
+/// so `cache_salt` is field 43.
 pub const GENERATE_WIRE_FIELDS_BEFORE_0_5_21: [&str; 44] = [
     "rid",
     "http_worker_ipc",
@@ -119,6 +126,8 @@ pub const GENERATE_WIRE_FIELDS_BEFORE_0_5_21: [&str; 44] = [
     "cache_salt",
 ];
 
+/// The field order of [`TokenizedGenerateReqInput`] in the SGLang release a scheduler runs: the one
+/// its plugin's declared order opens with, else the one its reported version has.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum GenerateLayout {
     Before0_5_21,
@@ -127,6 +136,8 @@ pub enum GenerateLayout {
 }
 
 impl GenerateLayout {
+    /// The layout of the release the plugin reports as `sglang-<version>` (a suffix after the patch
+    /// number is ignored); an error for a release before 0.5.19 or a version it cannot read.
     pub fn for_release(reported: &str) -> crate::error::Result<Self> {
         match release_number(reported) {
             Some(release) if release >= (0, 5, 21) => Ok(Self::From0_5_21),
@@ -170,6 +181,7 @@ impl GenerateLayout {
             })
     }
 
+    /// The slots this side fills, through `cache_salt`.
     pub fn fields(self) -> &'static [&'static str] {
         match self {
             Self::Before0_5_21 => &GENERATE_WIRE_FIELDS_BEFORE_0_5_21,
@@ -189,9 +201,13 @@ fn release_number(reported: &str) -> Option<(u32, u32, u32)> {
     Some((major, minor, patch[..digits].parse().ok()?))
 }
 
+/// The scheduler's field order of [`EncoderDispatchErrorReq`] (the tag not counted): its base `rid`
+/// / `http_worker_ipc`, then the error.
 pub const ENCODER_DISPATCH_ERROR_WIRE_FIELDS: [&str; 4] =
     ["rid", "http_worker_ipc", "error_msg", "error_code"];
 
+/// The scheduler's field order of [`TokenizedEmbeddingReqInput`] through `dimensions` (the tag not
+/// counted).
 pub const EMBEDDING_WIRE_FIELDS: [&str; 12] = [
     "rid",
     "http_worker_ipc",
@@ -218,6 +234,7 @@ pub enum SglangRequestType {
 }
 
 impl SglangRequestType {
+    /// Decode the single-byte request-type frame.
     pub fn from_frame(frame: &[u8]) -> Option<Self> {
         match frame {
             [0] => Some(Self::Add),
@@ -227,6 +244,7 @@ impl SglangRequestType {
         }
     }
 
+    /// Encode as the single-byte frame used on the engine input socket.
     pub fn to_frame(self) -> Bytes {
         Bytes::from_static(match self {
             Self::Add => b"\x00",
@@ -273,8 +291,8 @@ pub struct TokenizedGenerateReqInput {
     pub trace_headers: Option<BTreeMap<String, String>>,
 }
 
-/// The plugin reads this frame at the END of the message, so it is last: written empty behind
-/// tensor frames, absent only when the payload is alone.
+/// The plugin reads this frame at the END of the message, so it is last, written even with
+/// nothing to carry behind tensor frames; absent only when the payload is alone.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RequestMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -282,6 +300,7 @@ pub struct RequestMeta {
 }
 
 impl RequestMeta {
+    /// The metadata frame carrying `request`'s trace headers; `None` when it has none.
     pub fn for_request(request: &TokenizedGenerateReqInput) -> Option<Self> {
         request.trace_headers.as_ref().map(|headers| Self {
             trace_headers: Some(headers.clone()),
@@ -399,9 +418,9 @@ impl TokenizedGenerateReqInput {
         tuple.serialize_element(&self.token_ids_logprob)?;
         tuple.serialize_element(&self.stream)?;
         if self.needs_extended_form() {
-            // The fields between `stream` and `require_reasoning`: return_sampling_mask,
-            // return_flat_raw_top_logprobs, return_hidden_states, return_routed_experts,
-            // routed_experts_start_len, return_indexer_topk, session_id, session_params, lora_id…
+            // The fields between `stream` and `require_reasoning`; the four unnamed slots after
+            // `return_routed_experts` are routed_experts_start_len, return_indexer_topk,
+            // session_id and session_params.
             tuple.serialize_element(&false)?; // return_sampling_mask
             tuple.serialize_element(&false)?; // return_flat_raw_top_logprobs
             tuple.serialize_element(&self.return_hidden_states)?;
@@ -593,6 +612,8 @@ fn skip_slots<'de, A: SeqAccess<'de>>(seq: &mut A, count: usize) -> Result<usize
     Ok(skipped)
 }
 
+/// The scheduler's `TokenizedEmbeddingReqInput`, sent on the `ADD` frame as a generate request is
+/// and told apart from one by its tag.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TokenizedEmbeddingReqInput {
     pub rid: String,
@@ -746,6 +767,8 @@ impl<'de> Deserialize<'de> for EncoderDispatchErrorReq {
     }
 }
 
+/// What rides the `ADD` frame: a generation or an embedding request, each keyed by `rid` and told
+/// apart by its tag.
 #[derive(Debug, Clone, PartialEq)]
 #[expect(
     clippy::large_enum_variant,
@@ -765,6 +788,7 @@ impl SglangRequest {
         }
     }
 
+    /// The prompt's token ids.
     pub fn input_ids(&self) -> &[u32] {
         match self {
             Self::Generate(request) => &request.input_ids,

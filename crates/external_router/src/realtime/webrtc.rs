@@ -87,12 +87,15 @@ async fn resolve_stun_server(server: Option<&str>, bind_addr: IpAddr) -> Option<
     }
 }
 
+/// A signaling request parsed by [`parse_webrtc_request`], so the router can read the model to
+/// select a worker before bridge setup.
 pub struct WebRtcParsedRequest {
     pub model: String,
     pub sdp: String,
     pub session_config: Option<serde_json::Value>,
 }
 
+/// Parse a WebRTC signaling request; an `Err` holds the error response to send the client.
 pub async fn parse_webrtc_request(
     parts: &Parts,
     body: &Bytes,
@@ -264,6 +267,7 @@ fn validate_sdp(bytes: &[u8]) -> Result<String, Response> {
         .ok_or_else(|| error::bad_request("invalid_sdp", "SDP offer names no sha-256 fingerprint"))
 }
 
+/// Handles a pre-parsed realtime WebRTC signaling request.
 #[expect(
     clippy::too_many_arguments,
     reason = "bridge setup requires all params"

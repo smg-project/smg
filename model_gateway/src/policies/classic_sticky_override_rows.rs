@@ -1,5 +1,5 @@
 //! Records the classic routing-key override's outcomes for Grand Central replay
-//! (`crates/grand_central/tests/classic/sticky_override.rs`). Run: `CLASSIC_ROWS_OUT=<dir>
+//! (`crates/grand_central/tests/classic/sticky_override/mod.rs`). Run: `CLASSIC_ROWS_OUT=<dir>
 //! CLASSIC_ROWS_COMMIT=<commit> cargo test -p smg --lib policies::classic_sticky_override_rows --
 //! --ignored --nocapture`.
 
@@ -34,7 +34,7 @@ enum Step {
     Up(usize),
     /// The requests the router holds on each worker, from here on.
     Loads(Vec<u32>),
-    /// The count the override's cap reads.
+    /// Requests of `key` in flight on each worker: the count the override's cap reads.
     Held { key: &'static str, on: Vec<u32> },
 }
 

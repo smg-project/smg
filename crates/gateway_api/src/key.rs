@@ -1,5 +1,7 @@
 use std::fmt;
 
+/// The namespace and name of a namespaced object, ordered by namespace then name, written
+/// `namespace/name`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ObjectKey {
     pub namespace: String,

@@ -27,20 +27,32 @@ use crate::{
 /// A pass runs on its store's timer thread and the key is asked under the owner's lock of its
 /// stores, so the host calls nothing of the owner from an answer.
 pub trait TreeHost: Send + Sync + 'static {
+    /// One pass over `trees`: each token tree held to `max_size` tokens and each string tree to
+    /// that size in its own unit, as the classic policy's own pass.
     fn hold_to_size(&self, trees: &ModelTrees, max_size: usize);
 
+    /// One sweep over every placement map of `maps`, one store's: a holder touched more than `ttl`
+    /// before `now` is dropped, and a key left with none goes with it.
     fn sweep(&self, maps: &ModelPlacements, ttl: Duration, now: Instant);
 
+    /// Told when a retirement lets go of the store that kept `model`'s tree of kind `tree`
+    /// ([`LentTrees::retire`]): the host sets what it keeps of that tree's size to nothing.
     fn tree_let_go(&self, model: &str, tree: LentTree);
 
+    /// Told when a retirement lets go of the store that kept `model`'s placement map: the host
+    /// sets what it keeps of that map's size to nothing.
     fn map_let_go(&self, model: &str);
 
-    /// The owner takes one answer for its life: a key answered two ways stands in two trees.
+    /// Asked again at each ask for the empty id, so answer one key for the owner's life: a key
+    /// answered two ways stands in two trees.
     fn unnamed_key(&self) -> &str;
 
+    /// What the owner of the lent trees did or could not do: the host says `word` in its own
+    /// words, at the level it chooses.
     fn says(&self, word: TreeWord<'_>);
 }
 
+/// Which of a model's two lent trees a call of the host speaks of ([`TreeHost::tree_let_go`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LentTree {
@@ -48,6 +60,7 @@ pub enum LentTree {
     String,
 }
 
+/// What the owner of the lent trees says to its host ([`TreeHost::says`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TreeWord<'a> {
@@ -71,6 +84,8 @@ pub enum TreeWord<'a> {
     },
 }
 
+/// The owner of the trees the engine is lent: for each model a token tree, a string tree, a token
+/// tree for each side of its pair, and its placement map under a hash index.
 #[derive(Debug)]
 pub struct LentTrees<H> {
     in_force: Mutex<InForce>,
@@ -265,6 +280,8 @@ impl<H: TreeHost> LentTrees<H> {
         Arc::clone(cell.get_or_init(made))
     }
 
+    /// Puts the trees of `cell` under `document`, a spec about to be put in force: `None` where no
+    /// owner stood yet, else the spec the trees followed before.
     pub fn under<G: Generation>(
         cell: &OnceLock<Arc<Self>>,
         document: PolicySpec,
@@ -293,6 +310,8 @@ impl<H: TreeHost> LentTrees<H> {
         std::mem::replace(&mut *self.in_force.lock(), InForce { document, page }).document
     }
 
+    /// Lets go of every store of trees or maps whose page, size, lifetime or cadence the spec in
+    /// force states no more.
     pub fn retire(&self) {
         let (page, (sized, timed)): (usize, (Vec<_>, Vec<_>)) = {
             let in_force = self.in_force.lock();
@@ -405,36 +424,43 @@ impl<H: TreeHost> LentTrees<H> {
         }
     }
 
+    /// Whether the token tree page of the spec the trees follow is `block_size` tokens.
     pub fn pages_by(&self, block_size: u32) -> bool {
         usize::try_from(block_size).is_ok_and(|size| size == self.in_force.lock().page)
     }
 
+    /// The number of the spec the trees are sized by.
     #[cfg(any(test, feature = "test-util"))]
     pub fn follows(&self) -> u64 {
         self.in_force.lock().document.generation
     }
 
+    /// Holds the lock of the stores of trees until dropped; a retirement waits on it.
     #[cfg(any(test, feature = "test-util"))]
     pub fn hold_stores(&self) -> impl Drop + '_ {
         self.stores.lock()
     }
 
+    /// How many maps of trees the stores made for a pair's sides.
     #[cfg(any(test, feature = "test-util"))]
     pub fn side_maps(&self) -> usize {
         let stores = self.stores.lock();
         stores.iter().map(|store| store.sides.made().count()).sum()
     }
 
+    /// The token tree of `model`, as the engine is lent it.
     #[cfg(any(test, feature = "test-util"))]
     pub fn token_tree(&self, model: &str) -> Arc<TokenTree> {
         self.token_tree_of(model, Kept::Own)
     }
 
+    /// The string tree of `model`, as the engine is lent it.
     #[cfg(any(test, feature = "test-util"))]
     pub fn string_tree(&self, model: &str) -> Arc<StringTree> {
         self.string_tree_of(model)
     }
 
+    /// The placement map of `model`, as the engine is lent it.
     #[cfg(any(test, feature = "test-util"))]
     pub fn placement_map(&self, model: &str) -> Arc<PlacementMap> {
         self.placement_map_of(model)
@@ -495,8 +521,8 @@ impl<H: TreeHost> LentTrees<H> {
         let (page, max_size, sweep_s) = (store.page, store.max_size, store.sweep_s);
         let unheld = std::mem::take(&mut store.unsaid);
         let (trees, sides) = store.maps();
-        // The lock is let go before the lookup: a decision that builds a model's table asks for its
-        // tree under it.
+        // The lock is let go before the lookup and the host's word: a decision that builds a
+        // model's table waits on it for its tree.
         drop(store);
         let side = match kept {
             Kept::Own => None,
@@ -673,12 +699,16 @@ impl Left {
     }
 }
 
+/// One object answering the engine about its workers' caches: the host's cache-event indexes and
+/// the trees it lends.
 pub struct EngineCaches<E, H> {
     events: Option<Arc<E>>,
     trees: Arc<OnceLock<Arc<LentTrees<H>>>>,
 }
 
 impl<E, H> EngineCaches<E, H> {
+    /// The one object over `events` and the cell `trees`, or `None` where there are no indexes, no
+    /// trees and no `later` spec that can fill the cell.
     pub fn of(
         events: Option<Arc<E>>,
         trees: Arc<OnceLock<Arc<LentTrees<H>>>>,

@@ -21,8 +21,8 @@ use crate::{
     },
 };
 
-/// A wait is an `f32`, so past about 16 s it holds no microsecond of its own: waits that round
-/// together tie whatever the band.
+/// Waits within this many seconds of the least tie. A wait is an `f32`, so past about 16 s it holds
+/// no microsecond of its own: waits that round together tie whatever the band.
 pub(crate) const TIE_EPSILON_SECS: f32 = 1e-6;
 
 pub(crate) trait ReadsLoad: Scorer {
@@ -265,6 +265,7 @@ pub(crate) fn band_of(span: f32) -> TieBand {
     }
 }
 
+/// Fewest requests in flight on the host.
 #[derive(Debug, Default)]
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
 pub struct LeastRequests;
@@ -346,6 +347,8 @@ fn score_session_affinity(
     TieBand::NORMALIZED
 }
 
+/// Scores the session table's preferred pin `1.0`, or the failover pin `1.0` when the preferred one
+/// is not among the rows, and every other worker `0.0`.
 #[derive(Debug)]
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
 pub struct SessionAffinity;
@@ -389,6 +392,8 @@ impl Scorer for SessionAffinity {
     }
 }
 
+/// Fewest session keys with a request in flight on the worker (the host's count): the `min_group`
+/// assignment of a sticky session.
 #[derive(Debug, Default)]
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
 pub struct FewestSessions;
@@ -430,10 +435,15 @@ impl Scorer for FewestSessions {
     }
 }
 
+/// The mean prefill a load scorer prices a request of unknown size at when its profile names none.
 pub const DEFAULT_MEAN_PREFILL_TOKENS: u32 = 1024;
 
+/// The weight of the KV-pressure barrier in a load scorer's expected wait when its profile names
+/// none.
 pub const DEFAULT_KV_PRESSURE_WEIGHT: f32 = 0.15;
 
+/// The drain rate, in tokens per second, a load scorer assumes when no candidate reports a live one
+/// and its profile names none.
 pub const DEFAULT_THROUGHPUT: f32 = 2000.0;
 
 /// A cost slot not written yet; costs are never negative.
@@ -456,6 +466,7 @@ impl ResidentWork {
         }
     }
 
+    /// The count of dispatches to one rank of `worker` that no report reflects yet.
     pub fn held_at(&self, worker: WorkerId, dp_rank: u16) -> usize {
         self.credits.held_at(worker, dp_rank)
     }
@@ -663,6 +674,8 @@ impl ReadsLoad for ResidentWork {
     }
 }
 
+/// Scores rows by cost, the sum of a row's named fields times their coefficients: lower cost
+/// scores higher.
 #[derive(Debug)]
 pub struct LeastCost {
     terms: Coefficients,
@@ -1108,8 +1121,8 @@ fn with_costs(work: impl FnOnce(&mut Vec<RowCost>) -> TieBand) -> TieBand {
     band
 }
 
-/// Costs must be finite (a debug assertion checks), and those within `margin` of the least score
-/// `1.0`. Calls `cost` once for each position of `out`, in order.
+/// Lower cost scores higher. Costs must be finite (a debug assertion checks), and those within
+/// `margin` of the least score `1.0`. Calls `cost` once for each position of `out`, in order.
 pub fn score_costs(
     out: &mut [f32],
     margin: CostMargin,

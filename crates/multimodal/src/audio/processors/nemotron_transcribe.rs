@@ -8,7 +8,10 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::{
-    audio::{reserve_refused, transforms::bandlimited_resample, AudioPreProcessor, DecodedAudio},
+    audio::{
+        finite::all_finite_f32, reserve_refused, transforms::bandlimited_resample,
+        AudioPreProcessor, DecodedAudio,
+    },
     encoder_inputs::{ModelSpecificValue, PreprocessedEncoderInputs},
     error::TransformError,
     types::AudioClip,
@@ -215,10 +218,7 @@ impl NemotronTranscribeAudioProcessor {
         // a short clip beside a long one still consumes a full padded row.
         let mut width = 0;
         for (index, clip) in clips.clone().enumerate() {
-            if clip.sample_rate == 0
-                || clip.samples.is_empty()
-                || clip.samples.iter().any(|s| !s.is_finite())
-            {
+            if clip.sample_rate == 0 || clip.samples.is_empty() || !all_finite_f32(&clip.samples) {
                 return Err(TransformError::ShapeError(format!("invalid audio clip at batch index {index}: expected finite samples and a positive sample rate")));
             }
             let length = resampled_length(
@@ -553,6 +553,56 @@ mod tests {
         ] {
             assert!(processor.preprocess_decoded(&[bad]).is_err());
         }
+    }
+
+    /// Pins per-clip refusal order and batch index text across `[valid, NaN]`,
+    /// `[NaN, over-cap]`, and `[empty, NaN]` batches.
+    #[test]
+    fn batch_refusal_order_names_the_first_invalid_clip() {
+        let processor = NemotronTranscribeAudioProcessor::from_config(&config()).unwrap();
+        let valid = clip(100, 16_000);
+        let mut nan_clip = clip(100, 16_000);
+        nan_clip.samples[73] = f32::NAN;
+        let mut tail_inf = clip(37, 16_000);
+        tail_inf.samples[36] = f32::NEG_INFINITY;
+        let over_cap = clip(512, 16_000);
+        let empty = clip(0, 16_000);
+
+        let check_err = |err: TransformError, expected: &str| {
+            assert!(
+                matches!(&err, TransformError::ShapeError(msg) if msg == expected),
+                "expected ShapeError({expected:?}), got {err:?}"
+            );
+        };
+        let msg = |idx: usize| {
+            format!(
+                "invalid audio clip at batch index {idx}: expected finite samples and a positive sample rate"
+            )
+        };
+        check_err(
+            processor
+                .preprocess_decoded(&[valid.clone(), nan_clip.clone()])
+                .unwrap_err(),
+            &msg(1),
+        );
+        check_err(
+            processor
+                .preprocess_decoded(&[valid, tail_inf])
+                .unwrap_err(),
+            &msg(1),
+        );
+        check_err(
+            processor
+                .preprocess_refs_with_budget([&nan_clip, &over_cap].into_iter(), 64)
+                .unwrap_err(),
+            &msg(0),
+        );
+        check_err(
+            processor
+                .preprocess_decoded(&[empty, nan_clip])
+                .unwrap_err(),
+            &msg(0),
+        );
     }
 
     #[test]

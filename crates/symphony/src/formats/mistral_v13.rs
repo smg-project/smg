@@ -3,6 +3,7 @@
 
 use crate::format::{CallSyntax, Emits, Format};
 
+/// The marker between a call's name and its arguments.
 pub const ARGS: &str = "[ARGS]";
 
 /// What stands between two calls: nothing. The syntax and the layout both say it, and the tag of

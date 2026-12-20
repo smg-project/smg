@@ -120,7 +120,6 @@ impl Hasher for TenantHasher {
 
 pub(super) type TenantHashBuilder = BuildHasherDefault<TenantHasher>;
 
-/// Per-tenant map keyed by [`TenantKey`].
 pub(super) type TenantMap<V> = DashMap<TenantKey, V, TenantHashBuilder>;
 
 /// Size-map key storing [`TenantId`] beside [`TenantKey`] so borrowed lookups compare directly.
@@ -188,14 +187,11 @@ impl fmt::Display for SizeKey {
     }
 }
 
-/// Per-tenant size rows keyed by [`SizeKey`].
 pub(super) type SizeMap = DashMap<SizeKey, usize, TenantHashBuilder>;
 
-/// Shared intern pool mapping tenant names to their one [`TenantKey`].
 static TENANT_INTERN_POOL: Lazy<DashMap<Arc<str>, TenantKey, FxBuildHasher>> =
     Lazy::new(|| DashMap::with_hasher(FxBuildHasher));
 
-/// Return the pooled [`TenantKey`] for `tenant`, inserting one on first sight.
 #[inline]
 pub(super) fn intern_tenant(tenant: &str) -> TenantKey {
     if let Some(entry) = TENANT_INTERN_POOL.get(tenant) {
@@ -214,13 +210,10 @@ pub(super) fn intern_tenant(tenant: &str) -> TenantKey {
 
 #[cfg(test)]
 thread_local! {
-    /// Tenant rows the trees wrote on this thread: the count the read-first
-    /// cases of both trees read.
     pub(super) static TENANT_ROW_WRITES: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
 }
 
-/// Ensure `tenant` has a row in `rows`, reading first to avoid write locks on hits.
 #[inline]
 pub(super) fn ensure_tenant_row<K, V>(rows: &DashMap<K, V, TenantHashBuilder>, tenant: &TenantKey)
 where

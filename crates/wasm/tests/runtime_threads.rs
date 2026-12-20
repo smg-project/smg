@@ -1,3 +1,5 @@
+//! The target holds this test alone, so no other test starts or ends a thread beside its count.
+
 #![cfg(target_os = "linux")]
 
 use std::{fs, sync::Arc};

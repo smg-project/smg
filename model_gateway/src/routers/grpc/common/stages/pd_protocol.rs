@@ -2,8 +2,8 @@
 
 use smg_worker::{identity::basic::RuntimeType, pd::encode::encode_handoff};
 
-/// Decode's first output may precede prefill's response by an engine step, so the prefill silence
-/// check treats it as evidence of prefill progress.
+/// Under `Parallel`, decode's first output may precede prefill's response by an engine step, so
+/// the prefill silence check treats it as evidence of prefill progress.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PdDispatch {
     Sequential,
@@ -35,8 +35,8 @@ pub(crate) struct PdProtocol {
 }
 
 impl PdProtocol {
-    /// With `Push`, the handoff binds to the reserved replica, so never retry an encoded attempt on
-    /// another pair.
+    /// With `EncodeHandoff::Push`, the handoff binds to the reserved replica, so never retry an
+    /// encoded attempt on another pair.
     pub(crate) fn for_runtime(runtime: RuntimeType) -> Option<Self> {
         match runtime {
             RuntimeType::Sglang => Some(Self {

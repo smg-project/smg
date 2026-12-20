@@ -1,29 +1,18 @@
-//! The thread's table of the pieces of 16 to 32 bytes whose ids fit an
-//! entry: one cache line per piece (the piece as its first and its last
-//! sixteen bytes, its length and up to seven ids, all inline) behind one
-//! tag byte per slot, probed linearly from the slot the key hashes to. A
-//! hit reads a tag and one line, both at addresses the hash gives; a first
-//! sight writes them, and nothing is allocated per entry. A longer piece,
-//! and a piece of more ids, is the map's (`PieceCache::short`).
+//! The thread's cache-line-per-entry table of 16 to 32 byte pieces of up to seven ids, probed
+//! linearly; longer pieces or more ids are the map's (`PieceCache::short`).
 
 use super::run_fits;
 
-/// The longest piece the table keys: two sixteen-byte words cover it.
 const WIDE_PIECE_MAX_BYTES: usize = 32;
-/// The ids an entry holds: what a line has left beside the key.
 const WIDE_IDS: usize = 7;
-/// The slots of a table's first allocation, 4 KiB of entries.
 const MIN_SLOTS: usize = 64;
-/// The slot count up to which the table grows by four; by two above.
 const GROW_BY_FOUR_UP_TO: usize = 4_096;
 const EMPTY_TAG: u8 = 0;
 const LOW_SALT: u64 = 0x2545_F491_4F6C_DD1D;
 const HIGH_SALT: u64 = 0x9E37_79B9_7F4A_7C15;
 
-/// A piece of 16 to 32 bytes: its first sixteen bytes, its last sixteen
-/// (the two overlap under 32 bytes) and its length. Every byte of the piece
-/// lies in one of the two words, so two keys are equal exactly when the
-/// pieces are.
+/// The two words overlap under 32 bytes; every byte lies in one of them, so two keys are equal
+/// exactly when the pieces are.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct WideKey {
     first: u128,
@@ -47,9 +36,6 @@ impl WideKey {
         })
     }
 
-    /// The key's hash: its four words folded two by two by multiplication,
-    /// the length with the last. The low bits pick the slot, the high bits
-    /// make the tag.
     fn hash(self) -> u64 {
         let fold = |a: u64, b: u64| {
             let product = u128::from(a) * u128::from(b);
@@ -67,7 +53,6 @@ impl WideKey {
     }
 }
 
-/// One slot's piece and ids: 64 bytes, a cache line.
 #[derive(Clone, Copy)]
 #[repr(C, align(64))]
 struct Entry {
@@ -98,16 +83,11 @@ impl Entry {
     }
 }
 
-/// The table. It has no slots until its first piece, so a thread that
-/// meets no such piece holds nothing for it.
 pub(super) struct WidePieceTable {
-    /// One byte per slot: empty, or seven bits of the key's hash under a
-    /// set top bit.
+    /// Empty, or seven bits of the key's hash under a set top bit.
     tags: Vec<u8>,
     entries: Vec<Entry>,
-    /// Entries stored.
     len: usize,
-    /// One less than the slot count, a power of two; zero without slots.
     mask: usize,
 }
 
@@ -129,20 +109,16 @@ impl WidePieceTable {
         self.tags.len()
     }
 
-    /// The slots a table of `entries` pieces grows to at the most: a power
-    /// of two that holds them under the fill bound, as the packed table's.
     pub(super) fn slots_for(entries: usize) -> usize {
         (entries * 4 / 3 + 1).next_power_of_two().max(MIN_SLOTS)
     }
 
-    /// The slot `hash` probes first and its tag.
     fn first_slot(&self, hash: u64) -> (usize, u8) {
         (hash as usize & self.mask, (hash >> 57) as u8 | 0x80)
     }
 
-    /// Appends the ids of `key` to `out` and answers whether the table had
-    /// the piece. All seven ids of the entry are copied and the length is
-    /// set back to the count: a copy of a fixed size, not of the count.
+    /// Answers whether the table had the piece; all seven ids are copied and the length set back to
+    /// the count, a fixed-size copy.
     pub(super) fn ids_into(&self, key: WideKey, out: &mut Vec<u32>) -> bool {
         if self.len == 0 {
             return false;
@@ -164,14 +140,8 @@ impl WidePieceTable {
         }
     }
 
-    /// Stores `ids` for `key` and answers whether the table holds the piece now. A piece
-    /// already stored keeps its ids. At its fill bound (three quarters of its slots) the table
-    /// first grows, up to the slots `bound` entries take ([`Self::slots_for`]), so a probe
-    /// always ends on an empty slot and the table never has more slots than its thread's
-    /// share allows. Refuses (the piece is the map's then):
-    /// - no ids, or more ids than an entry holds;
-    /// - a piece that would make a run of [`PROBE_SLOTS`](super::PROBE_SLOTS) taken slots;
-    /// - a piece, at the fill bound with those slots already.
+    /// Answers whether the table holds the piece now; refuses past the fill bound at `bound`'s
+    /// slots or when it would make a run of [`PROBE_SLOTS`](super::PROBE_SLOTS) taken slots.
     pub(super) fn insert(&mut self, key: WideKey, ids: &[u32], bound: usize) -> bool {
         if ids.is_empty() || ids.len() > WIDE_IDS {
             return false;
@@ -207,10 +177,6 @@ impl WidePieceTable {
         true
     }
 
-    /// Grows the slots (the first ones, then by four up to
-    /// `GROW_BY_FOUR_UP_TO`, by two above, to `most` at the most) into new
-    /// arrays, every entry placed again by its key. A tag does not depend
-    /// on the slot count.
     fn grow(&mut self, most: usize) {
         let slots = match self.slots() {
             0 => MIN_SLOTS,
@@ -234,10 +200,8 @@ impl WidePieceTable {
         }
     }
 
-    /// Forgets every piece. The slots stay (only the tags are cleared),
-    /// unless the table has more of them than `bound` entries take, a bound
-    /// that fell since it grew: then they are given back and the table
-    /// grows again from none.
+    /// Only the tags are cleared, unless the table has more slots than `bound` entries take: then
+    /// they are given back.
     pub(super) fn clear(&mut self, bound: usize) {
         if self.slots() > Self::slots_for(bound) {
             *self = Self::new();
@@ -252,10 +216,8 @@ impl WidePieceTable {
 mod tests {
     use super::*;
 
-    /// A bound no table of these tests reaches.
     const ROOMY: usize = 1 << 20;
 
-    /// A piece of `len` bytes, distinct for distinct `i`.
     fn piece(len: usize, i: usize) -> Vec<u8> {
         let mut piece = format!("{i:08}").into_bytes();
         piece.resize(len, b'x');
@@ -271,8 +233,6 @@ mod tests {
         table.ids_into(key(piece), &mut ids).then_some(ids)
     }
 
-    /// For each `(home, count)`, `count` pieces of twenty bytes whose first
-    /// slot in a table of `slots` slots (a power of two) is `home`.
     fn homed(slots: usize, wanted: &[(usize, usize)]) -> Vec<Vec<[u8; 20]>> {
         let mut group = vec![usize::MAX; slots];
         for (i, &(home, _)) in wanted.iter().enumerate() {
@@ -366,8 +326,6 @@ mod tests {
     #[test]
     fn a_probe_reads_no_more_slots_than_its_count() {
         use super::super::PROBE_SLOTS;
-        // Pieces with one first slot in 4,096 slots and in every smaller table:
-        // one run of taken slots that ends a slot short of the count.
         let sharing = homed(4_096, &[(0, PROBE_SLOTS)]).remove(0);
         let (stored, past) = sharing.split_at(PROBE_SLOTS - 1);
         let mut table = WidePieceTable::new();
@@ -385,9 +343,6 @@ mod tests {
     #[test]
     fn a_store_between_two_runs_counts_the_run_it_would_join() {
         use super::super::PROBE_SLOTS;
-        // In 4,096 slots, two pairs of runs of taken slots with one empty slot between
-        // the runs of a pair, every run well short of the count: a store between the first
-        // pair would join a run of the count, between the second a run a slot short of it.
         let half = PROBE_SLOTS / 2;
         let found = homed(
             4_096,
@@ -416,10 +371,6 @@ mod tests {
     #[test]
     fn a_run_across_the_end_of_the_table_counts_its_slots_on_both_sides() {
         use super::super::PROBE_SLOTS;
-        // A run a slot short of the count from `half` slots before the end of 4,096
-        // slots, and a piece more of its first slot, whose probe runs past the end; then
-        // an empty last slot between a run up to it and a run from the first slot, which
-        // make the count with it.
         let half = PROBE_SLOTS / 2;
         let found = homed(
             4_096,
@@ -451,10 +402,6 @@ mod tests {
     #[test]
     fn an_insert_that_grows_the_table_first_refuses_a_piece_past_the_count() {
         use super::super::PROBE_SLOTS;
-        // At the fill bound of 4,096 slots: a run a slot short of the count from the
-        // first slot, of pieces that share it in 8,192 slots too, and past it runs of two
-        // with an empty slot between them (one run of five). A piece more of that slot grows the
-        // table.
         let sharing = homed(8_192, &[(0, PROBE_SLOTS)]).remove(0);
         let (run, past) = sharing.split_at(PROBE_SLOTS - 1);
         let mut homes: Vec<(usize, usize)> = (0..1_024)
@@ -512,11 +459,8 @@ mod tests {
                 steps.push(table.slots());
             }
         }
-        // By four while small, then to the bound's slots and no further:
-        // the step by four from 1,024 slots would pass them.
         assert_eq!(steps, [64, 256, 1_024, most]);
         assert_eq!((kept, table.len()), (most / 4 * 3, most / 4 * 3));
-        // The bound's own clear finds nothing to give back.
         table.clear(bound);
         assert_eq!((table.len(), table.slots()), (0, most));
     }
@@ -529,13 +473,11 @@ mod tests {
         }
         let slots = table.slots();
         assert_eq!(slots, 4_096);
-        // A bound the slots serve: they stay, empty.
         table.clear(3_000);
         assert_eq!((table.len(), table.slots()), (0, slots));
         assert_eq!(ids_of(&table, &piece(20, 1)), None);
         assert!(table.insert(key(&piece(20, 1)), &[5], ROOMY));
         assert_eq!(ids_of(&table, &piece(20, 1)), Some(vec![5]));
-        // A bound that takes fewer slots: they are given back.
         table.clear(1_000);
         assert_eq!((table.len(), table.slots()), (0, 0));
         assert_eq!(ids_of(&table, &piece(20, 1)), None);

@@ -20,13 +20,15 @@ use super::{
 };
 use crate::service::elector::ElectError;
 
+/// Worker discovery's settings in a build without the `discovery` feature: a type with no value,
+/// since such a build runs no provider.
 #[cfg(not(feature = "discovery"))]
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[expect(clippy::exhaustive_enums, reason = "no case: discovery is not built")]
 pub enum DiscoverySettings {}
 
-/// Each scope is mounted on exactly one listener, so scopes with different credential rules go on
-/// different listeners.
+/// A listener's credential rule is its scopes' rule, so scopes with different rules go on different
+/// listeners.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[non_exhaustive]
 pub enum Scope {
@@ -38,6 +40,7 @@ pub enum Scope {
 impl Scope {
     pub const ALL: [Scope; 3] = [Scope::Gateway, Scope::Control, Scope::Replication];
 
+    /// The scope's name on the command line, in log lines and in refusals.
     pub const fn as_str(self) -> &'static str {
         match self {
             Scope::Gateway => "gateway",
@@ -53,6 +56,7 @@ impl fmt::Display for Scope {
     }
 }
 
+/// The TLS material of a listener, as paths read once at bind.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct Tls {
@@ -64,6 +68,8 @@ pub struct Tls {
 }
 
 impl Tls {
+    /// A listener's TLS under the server's `cert` and `key`, with the clients' authority
+    /// `client_ca` where the listener is mutual TLS.
     #[must_use]
     pub fn of(cert: PathBuf, key: PathBuf, client_ca: Option<PathBuf>) -> Self {
         Self {
@@ -74,6 +80,7 @@ impl Tls {
     }
 }
 
+/// One gRPC listener: an address, the scopes mounted on it and its TLS.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct Listener {
@@ -86,6 +93,7 @@ pub struct Listener {
 }
 
 impl Listener {
+    /// A listener of `name` on `addr` that serves `scopes` under `tls`.
     #[must_use]
     pub fn of(name: String, addr: SocketAddr, scopes: Vec<Scope>, tls: Option<Tls>) -> Self {
         Self {
@@ -97,18 +105,17 @@ impl Listener {
     }
 }
 
-/// It is compared by `PartialEq` alone: its overload usage is a ratio.
+/// The controller's start-up configuration.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Config {
     pub controller_id: String,
     pub listeners: Vec<Listener>,
     pub admin: SocketAddr,
-    /// At most half the grace.
     pub shutdown_settle: Duration,
     /// No bound if the clock cannot add it to now.
     pub shutdown_grace: Duration,
-    /// At least 100 ms. A `WatchRegime` stream is told no faster than once a second.
+    /// A `WatchRegime` stream is told no faster than this, nor than once a second.
     pub load_poll_interval: Duration,
     /// A `None` here is no default: a worker naming none for that signal is not judged by it.
     pub worker_overload: OverloadThresholds,
@@ -132,8 +139,11 @@ fn addresses_overlap(first: SocketAddr, second: SocketAddr) -> bool {
 const DECIDE_SHARDS_CEILING: usize = 256;
 
 impl Config {
+    /// The default settle window, the gateway's.
     pub const DEFAULT_SHUTDOWN_SETTLE: Duration = Duration::from_secs(5);
+    /// The default bound on a shutdown, settle included, after which the listeners close.
     pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+    /// The default load poll interval, the gateway's.
     pub const DEFAULT_LOAD_POLL_INTERVAL: Duration = Duration::from_secs(10);
     /// The count is also the store's under an enabled overload block
     /// ([`OVERLOAD_WAITING_REQUESTS`](crate::document::spec::OVERLOAD_WAITING_REQUESTS)).
@@ -141,12 +151,17 @@ impl Config {
         waiting_requests: Some(DEFAULT_WAITING_REQUESTS),
         token_usage: Some(DEFAULT_TOKEN_USAGE_CEILING),
     };
+    /// The most deciding threads a controller starts: 256.
     pub const MAX_DECIDE_SHARDS: usize = DECIDE_SHARDS_CEILING;
 
+    /// The deciding threads a controller starts when its operator names no count: one per CPU
+    /// available to the process, eight at most.
     pub fn default_decide_shards() -> usize {
         thread::available_parallelism().map_or(1, |cpus| cpus.get().min(8))
     }
 
+    /// A configuration of `controller_id`, `listeners` and `admin`, the three fields a host must
+    /// state.
     #[must_use]
     pub fn of(controller_id: String, listeners: Vec<Listener>, admin: SocketAddr) -> Self {
         Self {
@@ -208,6 +223,7 @@ impl Config {
         Ok(())
     }
 
+    /// Refuses the configuration by the first field that is wrong.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.controller_id.is_empty() {
             return Err(ConfigError::EmptyControllerId);
@@ -411,6 +427,7 @@ fn ends_in_a_number(host: &str) -> bool {
     hexadecimal || (!last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// A controller setting refused by name.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ConfigError {

@@ -21,10 +21,14 @@ pub trait PolicyLabelHost {
         added: Option<(&str, &str)>,
     ) -> Option<(PolicySpec, AppliedSpec)>;
 
+    /// Put the data lent to the engine under `document` before applying its checked `spec`, and
+    /// return the previous document, if any, for [`Self::stale`].
     fn before_apply(&self, document: PolicySpec, spec: &AppliedSpec) -> Option<PolicySpec>;
 
+    /// The engine accepted `generation` with `labels` model labels.
     fn applied(&self, generation: u64, labels: usize);
 
+    /// On refusal, restore what the host lends the engine to its previous state.
     fn stale(&self, followed: Option<PolicySpec>, refusal: &dyn fmt::Display);
 }
 
@@ -83,6 +87,7 @@ impl<H: PolicyLabelHost> PolicyLabels<H> {
         }
     }
 
+    /// Does `hint` name the policy placing `model`'s single requests?
     pub fn places(
         &self,
         engine: &InProcess,
@@ -153,6 +158,7 @@ impl<H: PolicyLabelHost> PolicyLabels<H> {
 }
 
 impl InProcess {
+    /// Name of the active profile for `model`'s single requests, or `None` if none are bound.
     pub fn placing_profile(&self, model: &str) -> Option<String> {
         let spec = self.spec();
         let (_, profile) = spec.engine().profile_for(model, Phase::Single)?;

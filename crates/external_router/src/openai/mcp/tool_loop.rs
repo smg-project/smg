@@ -67,6 +67,8 @@ impl ToolLoopState {
         self.total_calls.saturating_sub(limit)
     }
 
+    /// The `mcp_list_tools` items this loop announces, built once: one per session server that has
+    /// none in the history the request continues, internal servers left out.
     pub fn mcp_list_tools_items(&mut self, session: &McpToolSession<'_>) -> &[Value] {
         self.mcp_list_tools_items.get_or_insert_with(|| {
             mcp_list_tools_bindings_to_emit(
@@ -82,6 +84,8 @@ impl ToolLoopState {
         })
     }
 
+    /// Move out the `mcp_list_tools` items of [`Self::mcp_list_tools_items`] for the response's
+    /// final render, building them first when they are not built yet.
     pub fn take_mcp_list_tools_items(&mut self, session: &McpToolSession<'_>) -> Vec<Value> {
         self.mcp_list_tools_items(session);
         self.mcp_list_tools_items.take().unwrap_or_default()
@@ -101,6 +105,8 @@ impl ToolLoopState {
         prefix
     }
 
+    /// The calls recorded since the loop's payload last took them, each with its output: the next
+    /// resume payload appends them.
     pub fn history_to_append(&mut self) -> &[Value] {
         let from = self.history_in_payload.min(self.conversation_history.len());
         self.history_in_payload = self.conversation_history.len();
@@ -117,6 +123,8 @@ impl ToolLoopState {
             .collect()
     }
 
+    /// Records a call: its entries for resume payloads and its transformed output item, so it is
+    /// not transformed again.
     pub fn record_call(
         &mut self,
         is_builtin_tool: bool,
@@ -176,6 +184,8 @@ impl ToolLoopState {
         }
     }
 
+    /// Keeps a streamed item that the last turn's output lacks for the final response, placed by
+    /// `output_index`, the index the client saw for it.
     pub fn retain_streamed_item(&mut self, output_index: usize, item: Value) {
         let at = self
             .streamed_item_indices

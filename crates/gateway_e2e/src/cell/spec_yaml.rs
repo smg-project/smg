@@ -6,6 +6,7 @@ use serde_json::{Map, Number, Value};
 
 use crate::files::DOCUMENT_BYTES;
 
+/// The gateway's figure: `BUILT_A_BYTE` (80) of `read_yaml` in Grand Central's operator reader.
 const SPEC_BUILT_BYTES: usize = 80 * DOCUMENT_BYTES;
 
 /// Must never accept a file that the gateway's YAML reader refuses and produce a value equal to a

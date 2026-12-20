@@ -319,8 +319,8 @@ async fn session(
     mut inbound: Streaming<proto::GatewayFrame>,
     answers: &mut Answers,
 ) -> Option<Status> {
-    // Every mark is made before the session's read of the fence, so no step after that read is
-    // missed.
+    // Steps are marked seen here, before the session's read of the fence, so no step after that
+    // read is missed.
     let mut steps = shared.steps();
     steps.mark_unchanged();
     let mut election = true;
@@ -676,7 +676,7 @@ async fn tell_named(shared: &Shared, turns: Option<&Turned>, term: u64, answers:
     shared.named_sent(sent);
 }
 
-/// `None` while the fence shows that term.
+/// `None` while the fence shows `term`.
 async fn fenced(shared: &Shared, term: u64, now: Instant, answers: &mut Answers) -> Option<Status> {
     match shared.leading(now) {
         Some(shown) if shown == term => None,

@@ -114,7 +114,8 @@ pub(crate) struct Generations {
     file_sourced: AtomicBool,
     fence: Option<Arc<Fence>>,
     takes: watch::Sender<u64>,
-    /// A replica that follows writes it under the lock of `held`, which entries also take.
+    /// A replica that follows writes it under the lock of the door's `held`, which entries also
+    /// take.
     handed: Mutex<Handed>,
     unfollowed: Mutex<Option<Unfollowable>>,
     file: Mutex<Option<(Digest, u64)>>,

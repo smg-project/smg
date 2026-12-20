@@ -10,6 +10,7 @@ use super::super::{
     view::{RequestFacts, WorkerId},
 };
 
+/// Binding rows of shadow counts per generation; the last row holds every binding from there on.
 pub const SHADOW_ROWS: usize = 16;
 
 #[derive(Debug, Default)]
@@ -59,6 +60,7 @@ impl ShadowsRead {
     }
 }
 
+/// The side of the live decision a shadow decides, which picks its count table and metric label.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ShadowSide {
@@ -101,17 +103,19 @@ impl ShadowSide {
     }
 }
 
+/// One shadow count as reported by `InProcess::shadow_counts`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ShadowCount {
-    /// The last row combines all bindings from that position onward.
+    /// Capped at [`SHADOW_ROWS`] minus one: the last row combines all bindings from there.
     pub binding: u32,
     pub side: ShadowSide,
     pub kind: ShadowKind,
     pub count: u64,
 }
 
-/// With less, a shadow could make the controller refuse a late answer at its final check.
+/// With less budget left, a shadow could make the controller refuse a late answer at its final
+/// check.
 pub(crate) const SHADOW_FLOOR: Duration = Duration::from_millis(1);
 
 pub(crate) fn budget_left(facts: &RequestFacts<'_>) -> Duration {

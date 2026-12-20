@@ -6,6 +6,7 @@ use crate::{
     SmgError,
 };
 
+/// Anthropic Messages API (`/v1/messages`).
 pub struct Messages {
     transport: Transport,
 }
@@ -15,6 +16,8 @@ impl Messages {
         Self { transport }
     }
 
+    /// Create a non-streaming message; fails with `SmgError::Stream` when
+    /// `request.stream` is `Some(true)`.
     pub async fn create(&self, request: &CreateMessageRequest) -> Result<Message, SmgError> {
         if request.stream == Some(true) {
             return Err(SmgError::Stream(

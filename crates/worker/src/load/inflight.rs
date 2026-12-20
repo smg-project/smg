@@ -40,6 +40,7 @@ impl WorkerRoutingKeyLoad {
         self.active_keys.load(Ordering::Relaxed)
     }
 
+    /// In-flight requests for one routing key.
     pub fn key_inflight(&self, routing_key: &str) -> usize {
         self.active_routing_keys
             .get()
@@ -116,13 +117,18 @@ impl fmt::Debug for WorkerRoutingKeyLoad {
 /// [`Self::before_release`] runs immediately before the guard decrements the worker's in-flight
 /// load, while `Drop` runs after the decrement.
 pub trait GuardKept: Any + Send + Sync {
+    /// Exposes the kept value for downcasting via [`WorkerLoadGuard::kept`].
     fn as_any(&self) -> &(dyn Any + Send + Sync);
 
+    /// Looks up a payload of concrete type `type_id` across this value or any chained payloads
+    /// ([`WorkerLoadGuard::kept_ref`]).
     fn find_any(&self, type_id: TypeId) -> Option<&(dyn Any + Send + Sync)> {
         let any = self.as_any();
         (any.type_id() == type_id).then_some(any)
     }
 
+    /// Visits every payload of concrete type `type_id` across this value and any chained payloads
+    /// from newest to oldest, stopping and returning `true` on the first match accepted by `visit`.
     #[doc(hidden)]
     fn visit_any(
         &self,
@@ -143,16 +149,21 @@ pub trait GuardKept: Any + Send + Sync {
         decrement();
     }
 
+    /// Whether this leaf is a [`PlainKept`] wrapper from [`WorkerLoadGuard::keeping`].
     #[doc(hidden)]
     fn is_plain(&self) -> bool {
         false
     }
 
+    /// Returns the plain payload attached via [`WorkerLoadGuard::keeping`] if present in this value
+    /// or chain.
     #[doc(hidden)]
     fn plain_any(&self) -> Option<&(dyn Any + Send + Sync)> {
         None
     }
 
+    /// Puts `next` in place of this node, or of a chain's head, when that is a [`PlainKept`];
+    /// allocates nothing and returns whether it did.
     #[doc(hidden)]
     fn replace_head_plain(&mut self, _next: &mut Option<Box<dyn Any + Send + Sync>>) -> bool {
         false
@@ -305,6 +316,8 @@ impl WorkerLoadGuard {
         }
     }
 
+    /// A load guard on `worker` under this guard's routing key: for a request that moves to another
+    /// worker behind its guard.
     pub fn onto(&self, worker: Arc<dyn Worker>) -> Self {
         Self::with_owned_key(worker, self.routing_key.clone())
     }
@@ -356,6 +369,8 @@ impl WorkerLoadGuard {
         self
     }
 
+    /// Like [`Self::keeping`], and calls `kept`'s [`GuardKept::before_release`] just before the
+    /// guard lowers the worker's in-flight load.
     #[must_use]
     pub fn keeping_with_release(mut self, kept: Box<dyn GuardKept>) -> Self {
         self.kept = Some(match self.kept.take() {
@@ -374,6 +389,8 @@ impl WorkerLoadGuard {
         Some(kept.plain_any().unwrap_or_else(|| kept.as_any()))
     }
 
+    /// Finds the most recently attached kept payload of type `T` across any chained payloads on
+    /// this guard.
     #[inline]
     #[must_use]
     pub fn kept_ref<T: Any + Send + Sync>(&self) -> Option<&T> {
@@ -383,6 +400,8 @@ impl WorkerLoadGuard {
             .downcast_ref::<T>()
     }
 
+    /// Returns whether any kept payload of type `T` across the chain on this guard satisfies
+    /// `pred`.
     #[inline]
     #[must_use]
     pub fn has_kept<T: Any + Send + Sync>(&self, mut pred: impl FnMut(&T) -> bool) -> bool {
@@ -394,11 +413,15 @@ impl WorkerLoadGuard {
         })
     }
 
+    /// Whether this guard counts the load of `worker`: this very worker object, not another at
+    /// its URL.
     #[must_use]
     pub fn counts(&self, worker: &Arc<dyn Worker>) -> bool {
         Arc::ptr_eq(&self.worker, worker)
     }
 
+    /// The routing key this guard's count stands under on its worker, as the guard holds it now
+    /// ([`Self::under_key`] moves it).
     #[must_use]
     pub fn routing_key(&self) -> Option<&str> {
         self.routing_key.as_deref()

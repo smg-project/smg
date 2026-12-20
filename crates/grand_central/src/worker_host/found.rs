@@ -116,6 +116,8 @@ pub(crate) fn unstated_end(
     }
 }
 
+/// The worker's current models and facts, read over `standing` or, where it is `None`, over the
+/// store's defaults.
 pub fn facts(worker: &dyn Worker, standing: Option<&WorkerFacts>) -> WorkerFacts {
     reading(worker, standing).0
 }

@@ -30,6 +30,7 @@ use crate::{
     },
 };
 
+/// Twice the stock 16, so a prompt hashed by the spec's size fails the block count.
 const INDEX_BLOCK: u32 = 32;
 
 fn list(registry: &Registry) -> Arc<[Arc<dyn Worker>]> {

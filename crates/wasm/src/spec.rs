@@ -7,6 +7,7 @@ wasmtime::component::bindgen!({
     exports: { default: async },
 });
 
+/// The entries of `headers` as WASM headers, leaving out any whose value is not visible ASCII.
 pub fn build_wasm_headers_from_axum_headers(
     headers: &HeaderMap,
 ) -> Vec<smg::gateway::middleware_types::Header> {
@@ -22,6 +23,8 @@ pub fn build_wasm_headers_from_axum_headers(
     wasm_headers
 }
 
+/// Applies `modify` to `headers`: sets, then appends, then removes the headers it names, skipping
+/// any name or value that does not parse.
 pub fn apply_modify_action_to_headers(
     headers: &mut HeaderMap,
     modify: &smg::gateway::middleware_types::ModifyAction,

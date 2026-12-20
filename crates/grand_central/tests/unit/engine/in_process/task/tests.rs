@@ -84,6 +84,7 @@ pub(in crate::engine::in_process) fn monitor(
     let feed = TestFeed::attached_to(|loads| channel = loads);
     feed.publish(reports);
     let mut channel = channel.expect("the feed's channel");
+    // As if subscribed after the publication: the task must read it when it takes the channel.
     channel.mark_unchanged();
     (feed, channel)
 }
