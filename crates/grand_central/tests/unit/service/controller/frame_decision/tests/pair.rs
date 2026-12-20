@@ -1,6 +1,3 @@
-//! Controller tests for `decide_pair` and `issue_pair`. On a pick at prefill, the controller
-//! files a deferred decode as chosen without booking its worker.
-
 use super::{
     super::{generation_of, row_moved, row_word, ROW_MOVED},
     *,
@@ -15,7 +12,6 @@ use crate::{
     worker_host::tests::PREPARED,
 };
 
-/// Different positions on each side expose a veto or reachability check using the wrong list.
 #[test]
 fn a_pair_at_its_prefill_takes_each_side_by_that_sides_own_places_and_vetoes() {
     let store = Arc::new(MemoryStore::new());
@@ -61,7 +57,6 @@ fn a_pair_at_its_prefill_takes_each_side_by_that_sides_own_places_and_vetoes() {
     assert_eq!(named(OTHER), every);
 }
 
-/// Both least-load scorers read the same snapshot. With no reports here, no pair stands out.
 #[test]
 fn a_pairs_sides_read_the_reports_of_the_snapshot_their_request_is_given() {
     let document = r#"{
@@ -107,8 +102,6 @@ fn a_pairs_sides_read_the_reports_of_the_snapshot_their_request_is_given() {
     assert!(firsts(&unread).len() > 1, "no report, and one pair alone");
 }
 
-/// The gateway waits for prefill to reply. Issuing the decode under the store's turn adds one
-/// request before dispatch, as the classic least-load policy credits its winner at pick time.
 #[test]
 fn a_second_pairs_frame_ahead_of_the_firsts_decode_dispatch_takes_another_decode() {
     let store = Arc::new(MemoryStore::new());
@@ -126,7 +119,6 @@ fn a_second_pairs_frame_ahead_of_the_firsts_decode_dispatch_takes_another_decode
         )
     });
     let loads = LoadSnapshot::from_loads_for_test(reports.into_iter().collect());
-    // Both frames follow the sample, so the first credit still competes with one queued token.
     let now = Instant::now() + Duration::from_millis(10);
     let leased = |n: u8| -> (WorkerId, WorkerId) {
         let frame = at_prefill(n, WireModes::NONE, None);
@@ -137,7 +129,6 @@ fn a_second_pairs_frame_ahead_of_the_firsts_decode_dispatch_takes_another_decode
     assert_eq!(leased(8), (prefill, decodes[1]));
 }
 
-/// Last resort lifts doubts covering a whole side. It never lifts a gateway's hold.
 #[test]
 fn a_hold_on_the_only_worker_of_either_side_sheds_a_pairs_frame_under_the_health_filter() {
     for held in [Role::Prefill, Role::Decode] {
@@ -162,12 +153,9 @@ fn a_hold_on_the_only_worker_of_either_side_sheds_a_pairs_frame_under_the_health
     }
 }
 
-/// An unserved model or missing side gives the empty fleet result. Otherwise, a stage that
-/// empties a dialed side causes a shed even if the gateway dials no worker on the other side.
 #[test]
 fn a_pairs_frame_answers_a_side_with_no_worker_then_one_emptied_then_one_not_dialed() {
     let now = Instant::now();
-    // Use the engine's empty fleet answer as the baseline for absent or unreachable workers.
     let answered = |prefill: bool, decodes: &[Option<GatewayId>], wires, hint: Option<u32>| {
         let store = Arc::new(MemoryStore::new());
         let objects = holder(&store);
@@ -194,7 +182,6 @@ fn a_pairs_frame_answers_a_side_with_no_worker_then_one_emptied_then_one_not_dia
         (answer, over_none)
     };
     let (http, grpc) = (WireModes::HTTP, WireModes::GRPC);
-    // Neither incompatible wires nor a zero hint on the remaining side changes this result.
     let lone: [(bool, &[Option<GatewayId>]); 2] = [(true, &[]), (false, &[None])];
     for (prefill, decodes) in lone {
         for (wires, hint) in [(WireModes::NONE, None), (grpc, None), (http, Some(0))] {
@@ -202,7 +189,6 @@ fn a_pairs_frame_answers_a_side_with_no_worker_then_one_emptied_then_one_not_dia
             assert_eq!(shed_of(&answer), over_none, "{wires:?}, a hint of {hint:?}");
         }
     }
-    // Here the undialed decode gives the empty fleet result only if the prefill passes filtering.
     let theirs = [Some(OTHER)];
     let wires = Some((ShedReason::NoEndpoints, WIRES));
     assert_eq!(shed_of(&answered(true, &theirs, grpc, None).0), wires);
@@ -216,8 +202,6 @@ fn a_pairs_frame_answers_a_side_with_no_worker_then_one_emptied_then_one_not_dia
     assert_eq!(shed_of(&answer), over_none);
 }
 
-/// Issued sides share a lease ID and prompt count. With a plain key, each session must match
-/// what the frame reader derives for that phase of the same conversation.
 #[test]
 fn a_pairs_pick_is_filed_a_lease_a_side_and_a_later_decode_stands_chosen() {
     let store = Arc::new(MemoryStore::new());
@@ -304,7 +288,6 @@ fn a_pairs_pick_is_filed_a_lease_a_side_and_a_later_decode_stands_chosen() {
     assert_eq!(counts(), by_id(&[p, d], &[2, 1]));
 }
 
-/// At the store's term, a deferred decode need not be listed. The prefill still must be.
 #[test]
 fn a_pairs_side_on_no_member_meets_the_stores_word_on_its_term_first() {
     use crate::store::LeaseRefused;
@@ -352,8 +335,6 @@ fn a_pairs_side_on_no_member_meets_the_stores_word_on_its_term_first() {
     }
 }
 
-/// When the decision's snapshot lists both workers, issuing both sides skips the store lookup
-/// that would miss a worker removed after the read.
 #[test]
 fn a_pair_under_a_world_that_lists_its_sides_is_filed_behind_a_rows_leave() {
     for prefill_gone in [true, false] {
@@ -420,8 +401,6 @@ fn a_pairs_lease_keeps_each_targets_prefill_and_decode_for_a_dispatch_by_index()
     assert_eq!(on_file.target_of(Side::Decode, past), None);
 }
 
-/// With a decision slot lent, apply pending lease reports across files first if either side
-/// may refuse on them. Otherwise the other file handles its own pending frame.
 #[test]
 fn a_pair_either_of_whose_sides_may_refuse_by_reports_applies_what_waits_at_the_other_files() {
     let mut catalog = StageRegistry::builtin();
@@ -471,7 +450,6 @@ fn transport_member(
     paired_member(store, objects, name, role, transport, stated)
 }
 
-/// The worker offers `transport` for KV transfer and supplies `stated` for hard demands.
 pub(super) fn paired_member(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -501,7 +479,6 @@ pub(super) fn paired_member(
     written_ready(store, objects, facts)
 }
 
-/// Controller registrations can state a prepared-input contract by label without a descriptor.
 fn contract_member(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -525,8 +502,6 @@ fn contract_member(
     written_ready(store, objects, facts)
 }
 
-/// Stock pairing requires matching KV transports here. Turning it off allows either transport
-/// when no prepared-input contract is stated. Contract mismatches still exclude partners.
 #[test]
 fn a_pair_and_its_decode_call_pair_by_the_classes_of_the_documents_pairing() {
     type Stating = fn(&MemoryStore, &Objects<Members>, &str, Role, &str) -> WorkerId;
@@ -585,7 +560,6 @@ fn a_pair_and_its_decode_call_pair_by_the_classes_of_the_documents_pairing() {
         let (sides, same, _) = named(pairing, contract_member);
         let one = [BTreeSet::from([same]), BTreeSet::from([same])];
         assert_eq!(sides, one, "{pairing:?}");
-        // With no matching contract, the shed names the stage and omits the contract.
         let store = Arc::new(MemoryStore::new());
         let objects = holder(&store);
         store.apply(plan(pairing)).expect("above the unbound start");
@@ -632,7 +606,6 @@ fn a_pair_and_its_decode_call_pair_by_the_classes_of_the_documents_pairing() {
     }
 }
 
-/// Returns the prefill and chosen decode IDs with the lease ID after prefill dispatch.
 fn sent_pair(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -658,8 +631,6 @@ fn sent_pair(
     ([p, first], prefill.id)
 }
 
-/// The lease pins the entire prefill row revision. A priority patch changes it even though
-/// pairing facts stay the same. Status changes leave the revision intact.
 #[test]
 fn a_decode_call_is_held_to_the_row_its_pairs_first_decision_read_of_the_prefill() {
     let now = Instant::now();
@@ -703,7 +674,6 @@ fn a_decode_call_is_held_to_the_row_its_pairs_first_decision_read_of_the_prefill
     stand(&objects, &store, p, WorkerStatus::Ready);
     assert_eq!(call(&store, &objects, lease), (vec![first], None, true));
 
-    // Patching decode labels leaves the prefill revision intact. The call uses current partners.
     let (store, objects, [_, first], lease) = bed();
     patched(&store, &objects, first, stating("b"));
     let joined = contract_member(&store, &objects, "d1", Role::Decode, "a");
@@ -738,8 +708,6 @@ fn a_decode_call_is_held_to_the_row_its_pairs_first_decision_read_of_the_prefill
     contract_member(&store, &objects, "d1", Role::Decode, "b");
     assert_eq!(call(&store, &objects, lease), (vec![], gone, false));
 
-    // For a listed prefill, `row_moved` rejects a missing or mismatched word even if the place
-    // hint is absent or invalid. The engine handles a prefill missing from the list.
     let (store, objects, [p, first], _) = bed();
     let generation = generation_of(&objects, PAIRED).expect("the model's workers");
     let word_at = |id, place| row_word(&objects, &generation, id, |_| place);
@@ -763,7 +731,6 @@ fn a_decode_call_is_held_to_the_row_its_pairs_first_decision_read_of_the_prefill
     assert_eq!(word_at(p, Some(0)), Some(ROW_MOVED));
 }
 
-/// An empty `kind` leaves the registered gRPC runtime unknown.
 pub(super) fn kind_member(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -787,8 +754,6 @@ pub(super) fn kind_member(
     written_ready(store, objects, facts)
 }
 
-/// Both wires share a table per model. Each follows gateway order, with known runtimes first
-/// on gRPC and no runtime preference on HTTP. Gateway placement uses a single wire.
 #[test]
 fn a_served_pair_with_a_worker_of_unknown_runtime_goes_behind_every_other_pair() {
     let store = Arc::new(MemoryStore::new());
@@ -804,7 +769,6 @@ fn a_served_pair_with_a_worker_of_unknown_runtime_goes_behind_every_other_pair()
         side_member(&store, &objects, "d2", Role::Decode, None),
     );
     let now = Instant::now();
-    // With both wires or none specified, any open HTTP pair here also outranks unknown gRPC.
     let until = Some(now + Duration::from_secs(60));
     let (one_held, both_held) = (OTHER, GatewayId(13));
     store.gateway_veto(one_held, same, until);
@@ -870,8 +834,6 @@ fn crediting_pair_plan() -> AppliedSpec {
     AppliedSpec::validate(&document).expect("the document validates")
 }
 
-/// With `uncached_credit`, the prefill record passes the pick's overlap to dispatch.
-/// The pick gives no such credit to the decode, which counts the full prompt.
 #[test]
 fn a_served_pairs_prefill_sent_to_a_holder_counts_the_prompt_left_to_prefill() {
     let store = Arc::new(MemoryStore::new());
@@ -917,7 +879,6 @@ fn a_served_pairs_prefill_sent_to_a_holder_counts_the_prompt_left_to_prefill() {
     assert_eq!(tokens(decode), 4_096 + 8_192, "a decode counts whole");
 }
 
-/// Generation 1 uses `live` in prefill, decode order and a copy of `random` for both shadows.
 pub(super) fn shadowed_pair(live: [&str; 2]) -> AppliedSpec {
     staged(&shadowed_document(live), &StageRegistry::builtin())
 }
@@ -935,8 +896,6 @@ fn shadowed_document(live: [&str; 2]) -> PolicySpec {
     document
 }
 
-/// `named` enables shadows in binding order. The first takes prompts of at least `long` tokens.
-/// The second takes the remainder within `rest`, all remaining prompts if unbounded.
 pub(super) fn shadowed_by_size(
     named: [bool; 2],
     long: u32,
@@ -958,14 +917,10 @@ pub(super) fn shadowed_by_size(
     staged(&document, &StageRegistry::builtin())
 }
 
-/// `shadow_kinds_of` for the first binding.
 pub(super) fn shadow_kinds(store: &MemoryStore) -> [[u64; 4]; 3] {
     shadow_kinds_of(store, 0)
 }
 
-/// `binding` must be the sole binding with shadows. Singles count zero. Rows cover prefill,
-/// decode and decode again. Columns count agreement, different first target, other outcome
-/// and skipped decisions.
 pub(super) fn shadow_kinds_of(store: &MemoryStore, binding: u32) -> [[u64; 4]; 3] {
     let mut kinds = [[0; 4]; 3];
     store.shadow_growth(&mut ShadowsRead::default(), |count, _| {
@@ -987,10 +942,8 @@ fn side_kinds(store: &MemoryStore) -> [[u64; 4]; 2] {
     [prefill, decode]
 }
 
-/// A shed has no lease. A filed pick gives the prefill lease first, then any issued decode.
 type Filed = Result<Option<(Lease, Option<Lease>)>, LeaseRefused>;
 
-/// Decide and file under one snapshot with no published load reports.
 fn filed_pair(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -1010,8 +963,6 @@ fn filed_pair(
     })
 }
 
-/// For a live pick, each named shadow runs afterward and counts only if filing succeeds.
-/// A profile shed counts both named sides as skipped without running their shadows.
 #[test]
 fn a_served_pairs_side_shadows_are_counted_behind_its_filing_and_a_shed() {
     let store = Arc::new(MemoryStore::new());
@@ -1041,8 +992,6 @@ fn a_served_pairs_side_shadows_are_counted_behind_its_filing_and_a_shed() {
     assert_eq!(side_kinds(&store), [[1, 0, 0, 1]; 2]);
 }
 
-/// Here random ignores the worker number. Two hash rings use it for the pair, and a ring
-/// on the decode side alone uses it for that side. All three paths collect side shadows.
 #[test]
 fn a_served_pair_that_names_its_worker_has_its_side_shadows_counted_too() {
     let ring = "consistent_hashing";
@@ -1083,8 +1032,6 @@ fn a_served_pair_under_a_document_that_names_no_shadow_counts_none() {
     assert_eq!(told, 0, "no binding names a shadow");
 }
 
-/// An empty list bypasses the controller's pair decision. An in-process host lets the profiles
-/// shed instead and counts each named shadow as skipped.
 #[test]
 fn a_served_pair_with_a_list_that_holds_no_worker_counts_no_side() {
     let store = Arc::new(MemoryStore::new());

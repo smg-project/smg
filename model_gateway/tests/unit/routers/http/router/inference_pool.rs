@@ -210,7 +210,6 @@ async fn two_pools_same_model_strict_isolation_across_typed_streamed_multipart_s
     let meta_q = meta_with_scope(Arc::clone(&scope_q));
     let meta_empty = meta_with_scope(Arc::clone(&scope_empty));
 
-    // 1. Typed chat: 50 requests to pool-p hit ONLY A & B, never C or D.
     for _ in 0..50 {
         let resp = router
             .route_chat(None, &meta_p, chat_request(), MODEL)
@@ -226,7 +225,6 @@ async fn two_pools_same_model_strict_isolation_across_typed_streamed_multipart_s
     assert_eq!(hits_c.load(Ordering::SeqCst), 0);
     assert_eq!(hits_d.load(Ordering::SeqCst), 0);
 
-    // 2. Typed chat to pool-q hits ONLY C.
     for _ in 0..10 {
         let resp = router
             .route_chat(None, &meta_q, chat_request(), MODEL)
@@ -246,7 +244,6 @@ async fn two_pools_same_model_strict_isolation_across_typed_streamed_multipart_s
         "inference_pool_unavailable"
     );
 
-    // 4. Streamed pass-through stays strictly inside pool-p.
     let before_p = hits_a.load(Ordering::SeqCst) + hits_b.load(Ordering::SeqCst);
     for _ in 0..6 {
         let mut req = streamed_request(&[br#"{"model":"llama-3","text":"hi"}"#]);
@@ -281,7 +278,6 @@ async fn two_pools_same_model_strict_isolation_across_typed_streamed_multipart_s
     assert_eq!(hits_c.load(Ordering::SeqCst), 10);
     assert_eq!(hits_d.load(Ordering::SeqCst), 0);
 
-    // 5. Multipart transcription stays strictly inside pool-p.
     let before_p = hits_a.load(Ordering::SeqCst) + hits_b.load(Ordering::SeqCst);
     let tx_req = TranscriptionRequest {
         model: MODEL.to_owned(),
@@ -305,7 +301,6 @@ async fn two_pools_same_model_strict_isolation_across_typed_streamed_multipart_s
     assert_eq!(hits_c.load(Ordering::SeqCst), 10);
     assert_eq!(hits_d.load(Ordering::SeqCst), 0);
 
-    // Transcription empty pool -> 503 inference_pool_unavailable.
     let audio = AudioFile {
         bytes: Bytes::from_static(b"RIFF-clip"),
         file_name: "clip.wav".to_owned(),
@@ -320,9 +315,8 @@ async fn two_pools_same_model_strict_isolation_across_typed_streamed_multipart_s
         "inference_pool_unavailable"
     );
 
-    // 6. Simple POST (cancel_response) fans out strictly to pool-p (returning on first 2xx so
-    // 1..=2 pool-p workers observe it) and GET (get_server_info) hits one worker in pool-p (+1),
-    // never touching C or D.
+    // Simple POST fans out to pool-p, returning on first 2xx so 1..=2 pool-p workers observe it;
+    // GET hits one pool-p worker (+1).
     let before_p = hits_a.load(Ordering::SeqCst) + hits_b.load(Ordering::SeqCst);
     let resp = router.cancel_response(None, &meta_p, "resp-123").await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -350,7 +344,6 @@ async fn two_pools_same_model_strict_isolation_across_typed_streamed_multipart_s
         "inference_pool_unavailable"
     );
 
-    // 7. Realtime routes fail closed with 501 inference_pool_route_unsupported.
     let rt_req: RealtimeSessionCreateRequest =
         serde_json::from_value(json!({ "type": "realtime", "model": MODEL })).unwrap();
     let resp = router
@@ -391,8 +384,6 @@ async fn two_pools_same_model_strict_isolation_across_typed_streamed_multipart_s
 
 #[tokio::test]
 async fn a_cancel_asks_each_http_regular_and_decode_worker_and_no_other() {
-    // Each worker answers 404 over HTTP, so the fan-out asks every worker it
-    // reads, a gRPC or ZMQ one included.
     let cancel = ["/v1/responses/{id}/cancel"];
     let (url_a, hits_a) = fixed_status_upstream(&cancel, StatusCode::NOT_FOUND).await;
     let (url_b, hits_b) = fixed_status_upstream(&cancel, StatusCode::NOT_FOUND).await;
@@ -451,7 +442,6 @@ async fn retry_stays_inside_pool_and_ledger_does_not_retry_sole_pool_worker() {
     let (url_b, hits_b) = tagged_upstream("b").await;
     let (url_c, hits_c) = tagged_upstream("c").await;
 
-    // Pool-p has A (500) + B (200); Pool-q has C (200).
     let mut router = streaming_router(
         PolicyConfig::RoundRobin,
         1024 * 1024,
@@ -469,7 +459,6 @@ async fn retry_stays_inside_pool_and_ledger_does_not_retry_sole_pool_worker() {
     ));
     let meta_p = meta_with_scope(scope_p);
 
-    // Two requests so round-robin starts on both A and B; retries from A must land on B, never C.
     for _ in 0..4 {
         let resp = router
             .route_chat(None, &meta_p, chat_request(), MODEL)
@@ -481,8 +470,7 @@ async fn retry_stays_inside_pool_and_ledger_does_not_retry_sole_pool_worker() {
     assert_eq!(hits_b.load(Ordering::SeqCst), 4);
     assert_eq!(hits_c.load(Ordering::SeqCst), 0);
 
-    // Single-worker pool: A (500) is the ONLY worker in ml/pool-sole, while C (200) is healthy in
-    // another pool. AttemptLedger::settle must see 0 other workers in pool-sole and NOT retry A.
+    // AttemptLedger::settle must see no other worker in pool-sole and not retry its 500 worker.
     let (url_sole, hits_sole) =
         fixed_status_upstream(&paths, StatusCode::INTERNAL_SERVER_ERROR).await;
     let mut sole_router = streaming_router(
@@ -634,7 +622,6 @@ async fn backend_tls_enforces_sni_and_ca_on_ip_worker_and_fails_closed_on_untrus
         observed_sni,
         hits,
     } = spawn_tls_upstream("backend.internal", "tls-worker");
-    // Discovered Pod workers carry plaintext `http://<pod-ip>:<port>` URLs.
     let worker_url = format!("http://{addr}");
 
     let mut router = streaming_router(
@@ -644,7 +631,6 @@ async fn backend_tls_enforces_sni_and_ca_on_ip_worker_and_fails_closed_on_untrus
     );
     router.retry_config = fast_retry_config(1);
 
-    // Matching CA + SNI -> 200 OK over HTTPS with wire SNI == "backend.internal".
     let good_policy = BackendTlsPolicyConfig {
         ca_certificates: vec![ca_pem],
         use_well_known_roots: false,
@@ -666,7 +652,6 @@ async fn backend_tls_enforces_sni_and_ca_on_ip_worker_and_fails_closed_on_untrus
     assert_eq!(observed_sni.lock().as_deref(), Some("backend.internal"));
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-    // Wrong CA -> fail closed with 502 BAD_GATEWAY, never downgrading to plaintext.
     let (other_ca_pem, _, _) = generate_self_signed_backend_cert("backend.internal");
     let bad_policy = BackendTlsPolicyConfig {
         ca_certificates: vec![other_ca_pem],
@@ -742,8 +727,6 @@ async fn end_to_end_dispatcher_to_http_router_isolates_two_pools_and_enforces_ba
     http_router.retry_config = fast_retry_config(1);
     let http_router = Arc::new(http_router);
 
-    // Wire an Axum data router through TenantResolutionState middleware -> HttpRouter::route_chat,
-    // wrapped in `inference_pool_router(...)`, matching server.rs + runtime.rs.
     let tenant_state = TenantResolutionState::new(&RouterConfig::default()).unwrap();
     let router_for_handler = Arc::clone(&http_router);
     let raw_data = AxumRouter::new()
@@ -767,7 +750,6 @@ async fn end_to_end_dispatcher_to_http_router_isolates_two_pools_and_enforces_ba
         .layer(tenant_state.layer());
     let data_router = inference_pool_router(raw_data);
 
-    // Build GatewayApiDispatcher with three InferencePool routes + BackendTLSPolicy on pool-beta.
     let gw_key = ObjectKey::new("ml", "gw");
     let listener = CompiledListener::new(
         gw_key.clone(),
@@ -834,7 +816,6 @@ async fn end_to_end_dispatcher_to_http_router_isolates_two_pools_and_enforces_ba
         }
     };
 
-    // Alpha hits only alpha plaintext worker.
     let resp_alpha = send_chat("alpha").await;
     assert_eq!(resp_alpha.status(), StatusCode::OK);
     assert!(body_text(resp_alpha)
@@ -843,7 +824,6 @@ async fn end_to_end_dispatcher_to_http_router_isolates_two_pools_and_enforces_ba
     assert_eq!(hits_alpha.load(Ordering::SeqCst), 1);
     assert_eq!(hits_beta.load(Ordering::SeqCst), 0);
 
-    // Beta hits only beta HTTPS worker with verified CA & SNI == "beta.internal".
     let resp_beta = send_chat("beta").await;
     assert_eq!(resp_beta.status(), StatusCode::OK);
     assert!(body_text(resp_beta)
@@ -853,7 +833,6 @@ async fn end_to_end_dispatcher_to_http_router_isolates_two_pools_and_enforces_ba
     assert_eq!(hits_beta.load(Ordering::SeqCst), 1);
     assert_eq!(hits_alpha.load(Ordering::SeqCst), 1);
 
-    // Empty pool fails closed with 503 inference_pool_unavailable.
     let resp_empty = send_chat("empty").await;
     assert_eq!(resp_empty.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
@@ -861,7 +840,6 @@ async fn end_to_end_dispatcher_to_http_router_isolates_two_pools_and_enforces_ba
         "inference_pool_unavailable"
     );
 
-    // Non-allowlisted path directly on inference_pool_router returns 404.
     let probe = AxumRouter::new().route(
         "/get_server_info",
         get(|| async { StatusCode::OK.into_response() }),
@@ -916,8 +894,6 @@ async fn scoped_overload_shed_fires_for_typed_and_transcription_despite_free_wor
     ));
     let meta_p = meta_with_scope(scope_p);
 
-    // Typed chat completions scoped to overloaded pool-p must shed with
-    // worker_overload_protection_shed (not plain no_available_workers).
     let chat_resp = router
         .route_chat(None, &meta_p, chat_request(), MODEL)
         .await;
@@ -927,7 +903,6 @@ async fn scoped_overload_shed_fires_for_typed_and_transcription_despite_free_wor
         WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE
     );
 
-    // Multipart transcription scoped to overloaded pool-p must also shed.
     let tx_req = TranscriptionRequest {
         model: MODEL.to_owned(),
         ..Default::default()

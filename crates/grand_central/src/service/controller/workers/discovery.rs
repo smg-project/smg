@@ -1,9 +1,3 @@
-//! The election wakes discovery. The fence determines the leader's term and expires
-//! an unrenewed lead even without a notification.
-//!
-//! While leading, the replica queues registrations and removals through [`jobs`] as
-//! workers appear in or disappear from the source. See [`event_signal`] for spec changes.
-
 mod event_signal;
 mod flags;
 mod host;
@@ -63,7 +57,6 @@ impl DiscoverySettings {
         roles: Option<Roles>,
         credential: Option<Credential>,
     ) -> Result<Self, ConfigError> {
-        // Providers that need roles take regular workers by default.
         let roles = roles.unwrap_or(Roles::Regular);
         let runtime = RuntimeDiscoveryConfig::from_config(&config, Some(roles))
             .map_err(|error| refuse_settings(&config, roles, error))?;
@@ -77,14 +70,11 @@ impl DiscoverySettings {
         })))
     }
 
-    /// Client identity and private CAs for connections to discovered workers.
     pub(super) fn dialing_with(mut self, dial: ClientTls) -> Self {
         self.0.dial = dial;
         self
     }
 
-    /// Registration waits for starting workers according to the three startup flags.
-    /// Omitted values use the gateway's defaults.
     pub(super) fn starting_by(mut self, timing: StartTiming) -> Self {
         self.0.timing = timing;
         self
@@ -112,7 +102,6 @@ impl DiscoverySettings {
             }
             (DiscoveryConfig::Kubernetes(pods), _) => {
                 let mut pods = pods.clone();
-                // `namespace` and `NAMESPACE` name one source.
                 pods.model_id_source = pods
                     .model_id_source
                     .as_deref()
@@ -148,9 +137,8 @@ impl DiscoverySettings {
         self.0.credential.as_ref()
     }
 
-    /// Discovery rows never store the worker key. Even for rows registered elsewhere,
-    /// each replica supplies worker objects with its own key and HTTP clients if configured.
-    /// The clients present any configured identity and trust any supplied private CAs.
+    /// Discovery rows never store the worker key; each replica supplies worker objects with its own
+    /// key and HTTP clients if configured.
     pub(in crate::service::controller) fn found_dial(&self) -> FoundDial {
         let dial = &self.0.dial;
         FoundDial {
@@ -196,13 +184,6 @@ pub(crate) struct Discovery {
 }
 
 impl Discovery {
-    /// The host reads the registry and its rows in `objects`. At each write `door` checks which
-    /// term this replica leads. Registration objects use its default `overload` thresholds.
-    /// Each registration uses the worker key, client identity and private CAs supplied
-    /// at startup, if any (see [`DiscoverySettings::found_dial`] for worker objects).
-    ///
-    /// `store` supplies the active generation. The document door signals each new
-    /// generation through `entered` for [`EventSignals::run`].
     pub(crate) fn registering(
         settings: &DiscoverySettings,
         objects: &Arc<Objects<Members>>,
@@ -215,8 +196,6 @@ impl Discovery {
             Arc::clone(objects),
             settings.credential().cloned(),
         ));
-        // Reject an invalid identity under the certificate flag before the first pass.
-        // CA files were checked when read.
         let dial = &settings.0.dial;
         if !dial.is_empty() {
             jobs::clients(dial)
@@ -232,7 +211,6 @@ impl Discovery {
                     format!("the jobs of a pass do not run: {error}"),
                 )
             })?;
-        // A host made here has no queue yet: it takes this one.
         let _first = host.set_jobs(jobs.queue());
         Ok(Self {
             settings: settings.runtime().clone(),
@@ -243,12 +221,10 @@ impl Discovery {
         })
     }
 
-    /// The probe loop requests label refreshes here when workers return to service.
     pub(crate) fn queue(&self) -> Option<Arc<dyn WorkerJobs>> {
         self.host.queue()
     }
 
-    /// Discovery without registration skips the passes described in [`EventSignals::run`].
     async fn restating(&self) -> Infallible {
         match &self.signals {
             Some((signals, entered)) => {
@@ -259,8 +235,6 @@ impl Discovery {
         }
     }
 
-    /// Run the provider only while leading. Closing the election watch stops the
-    /// provider, but the discovery task waits for shutdown.
     pub(crate) async fn run(
         &self,
         standing: watch::Receiver<ElectionObservation>,
@@ -283,7 +257,6 @@ impl Discovery {
             let _ = stop.wait_for(|stop| *stop).await;
         };
         tokio::pin!(stopped);
-        // After a spontaneous exit, delay the next start by one check interval in the same term.
         let mut ended = None;
         loop {
             let (leads, turn) = self.fence.term_and_turn(Instant::now());
@@ -329,7 +302,6 @@ impl Discovery {
                 open = &mut left => Some(open),
                 never = &mut restating => match never {},
                 end = &mut task.0 => {
-                    // Without a restart, the worker list could go stale.
                     match end {
                         Ok(()) => error!(
                             provider,
@@ -388,7 +360,6 @@ impl Discovery {
         }
     }
 
-    /// Waits for a different term, returning whether the watch is still open.
     async fn left(&self, term: u64, standing: &mut watch::Receiver<ElectionObservation>) -> bool {
         loop {
             // Read the term and its deadline together. A release or window expiry
@@ -403,8 +374,6 @@ impl Discovery {
         }
     }
 
-    /// Retry failed starts at the check interval while leading under `term`.
-    /// `paused` delays the first attempt by one interval too.
     async fn start<F>(
         &self,
         term: u64,

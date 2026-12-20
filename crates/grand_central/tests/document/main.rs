@@ -1,10 +1,4 @@
-//! What a policy document says, through the parser, the validator and a
-//! decision. One program: each module is a file of this folder and holds
-//! the cases of its own subject.
-//!
-//! A file stands here where its cases need no build feature and no process
-//! of their own. A case that needs a process, a feature or a program's
-//! name of its own stands outside this program.
+//! What a policy document says, through the parser, the validator and a decision.
 
 mod corpus;
 mod filter_params;

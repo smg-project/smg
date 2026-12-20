@@ -1,7 +1,3 @@
-//! For these presets no stage reads counts. While every worker on all three lists publishes
-//! available, resting rows can be written without reading worker objects. Picks must agree
-//! with decisions that read the workers.
-
 use std::cell::RefCell;
 
 use super::*;
@@ -9,11 +5,9 @@ use super::*;
 const PRESETS: [&str; 3] = ["round_robin", "random", "passthrough"];
 
 thread_local! {
-    /// The workers a case's admission turns not ready while it answers.
     static TURNED: RefCell<Vec<Arc<dyn Worker>>> = const { RefCell::new(Vec::new()) };
 }
 
-/// All workers start ready and all gates open.
 fn rested(preset: &str, [prefills, decodes, encoders]: [usize; 3]) -> Host {
     let spec = PolicySpec::epd_presets(preset, preset, preset).expect("the presets");
     let spec = AppliedSpec::validate(&spec).expect("a valid document");
@@ -28,8 +22,6 @@ fn rests(spec: &AppliedSpec) -> bool {
     spec.engine().rows_stand_under(&request, || true)
 }
 
-/// Admission runs after the availability check, with pair rows ready, but before encoder rows.
-/// As in the gateway and off the resting path, an encoder that loses readiness here is excluded.
 #[test]
 fn an_encoder_that_turns_not_ready_inside_the_admission_takes_no_item() {
     let placed_on = PRESETS.map(|preset| {
@@ -61,8 +53,6 @@ fn an_encoder_that_turns_not_ready_inside_the_admission_takes_no_item() {
     assert_eq!(placed_on, [[2], [2], [2]]);
 }
 
-/// Exclude a worker from the first decision after it loses readiness until it is ready again.
-/// A host mask can still exclude a ready worker.
 #[test]
 fn an_encode_request_at_rest_leaves_a_worker_that_is_not_ready_on_each_list() {
     for preset in PRESETS {
@@ -102,7 +92,6 @@ fn an_encode_request_at_rest_leaves_a_worker_that_is_not_ready_on_each_list() {
     }
 }
 
-/// Reusing pair rows on one thread must give the same picks as a fresh thread.
 #[test]
 fn an_encode_request_and_a_pair_at_rest_keep_one_copy_of_the_pairs_rows() {
     use std::{cell::Cell, thread};
@@ -138,7 +127,6 @@ fn an_encode_request_and_a_pair_at_rest_keep_one_copy_of_the_pairs_rows() {
     }
 }
 
-/// A multi-item decision at rest reads `prepared_input` rather than scanning `facts`.
 #[test]
 fn a_multi_item_encode_decision_at_rest_reads_the_prepared_bit_not_facts() {
     use std::cell::Cell;

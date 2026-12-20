@@ -1,0 +1,17 @@
+# As spec.yaml, but the binding's override is locked: its own profile
+# decides every request, whatever profile the request names.
+apiVersion: smg.policy/v1
+view:
+  routing_key:
+    sources: [{ header: x-conv }]
+profiles:
+  own:
+    pick: round-robin
+  ring:
+    filter: [healthy]
+    score: [consistent-hash]
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: own
+    override: locked

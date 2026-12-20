@@ -2,10 +2,6 @@ use serde_json::json;
 
 use super::*;
 
-// ========================================================================
-// NoOpConversationStorage Tests
-// ========================================================================
-
 #[tokio::test]
 async fn test_create_conversation_generates_id() {
     let store = NoOpConversationStorage::new();
@@ -72,10 +68,6 @@ async fn test_delete_conversation_always_returns_false() {
         "NoOp delete_conversation should always return false"
     );
 }
-
-// ========================================================================
-// NoOpConversationItemStorage Tests
-// ========================================================================
 
 fn make_test_item(item_type: &str, role: Option<&str>) -> NewConversationItem {
     NewConversationItem {
@@ -190,10 +182,6 @@ async fn test_delete_item_succeeds() {
         .await
         .expect("delete_item should succeed");
 }
-
-// ========================================================================
-// NoOpResponseStorage Tests
-// ========================================================================
 
 #[tokio::test]
 async fn test_store_response_returns_id() {

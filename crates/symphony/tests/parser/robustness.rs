@@ -1,30 +1,3 @@
-//! Every table under its own markers, scrambled. Each table of the registry, its variants without
-//! calls and without the thought (the ones the gateway makes of it), with tools declared and
-//! without, reads seeded outputs built from its own terminals and tags, whole and cut short, tool
-//! names, argument fragments in every call syntax, whole surrogate escapes, text in several
-//! scripts and stray delimiters,
-//! with seeded corruptions on top (a span deleted or doubled, a piece inserted, the tail cut, a
-//! character swapped), after an empty prompt or one made of the table's own markers, ended by
-//! every engine finish. Nothing a model could write may panic the parser or the adapters, and
-//! every output keeps the contract whatever it says: every byte in exactly one event with `Finish`
-//! last, a well-formed stream, the same content, reasoning, calls and finish however the output
-//! is cut into deltas, with or without token spans, and with spans every token counted once, in
-//! the event that carries its first byte.
-//!
-//! No piece holds a surrogate escape broken inside a top-level string, but a concatenation (a
-//! lone `\` before an escape) or a corruption (a cut inside an escape) builds one in a few per
-//! cent of the outputs. Those are checked like every other: a string-valued arguments streams as
-//! written and the JSON prefix judge refuses such a string whole, so the pieces have sent the
-//! string's bytes before the break where the whole sends none, but both say the break once and
-//! both carry every byte of the value as the call's own, so what the call says is the same. A
-//! panic, a contract breach and any difference between whole and pieces fail the case.
-//!
-//! `SYMPHONY_SCRAMBLE_CASES=n` sets the outputs per table, variant and declaration (one hundred
-//! by default; a longer run for an audit), `SYMPHONY_SCRAMBLE_SEED=n` the first seed, so a run can
-//! be repeated or continued, and `SYMPHONY_SCRAMBLE_REPORT=file` writes every failure to a file
-//! where the message shows the first twenty. A failure names the table, the variant, the seed and
-//! the output, so that it replays.
-
 use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     sync::atomic::{AtomicUsize, Ordering},
@@ -41,15 +14,10 @@ use crate::{common, common::bytes_of};
 
 const CASES_ENV: &str = "SYMPHONY_SCRAMBLE_CASES";
 const SEED_ENV: &str = "SYMPHONY_SCRAMBLE_SEED";
-/// A file every failure is written to, for an audit that wants more than the first [`SHOWN`].
 const REPORT_ENV: &str = "SYMPHONY_SCRAMBLE_REPORT";
 const DEFAULT_CASES: u64 = 100;
-/// How many failures the message lists.
 const SHOWN: usize = 20;
 
-/// The fragments every syntax has a use for: tool names, the arguments in each spelling, the
-/// pieces of a value, the delimiters of every markup, whitespace, text in several scripts, and
-/// the markers of other families, which a table must read as text.
 const COMMON: &[&str] = &[
     "get_weather",
     "play",
@@ -121,10 +89,8 @@ const COMMON: &[&str] = &[
     "<|eot_id|>",
 ];
 
-/// The characters a corruption swaps in.
 const SWAPPED_IN: &[char] = &['<', '>', '"', '\n', ' ', 'x', '}', ']', 'é', '🌧'];
 
-/// The tools the outputs name, with every kind of parameter the syntaxes type by.
 fn tools() -> Vec<Tool> {
     let tool = |name: &str, parameters: serde_json::Value| Tool {
         tool_type: "function".to_string(),
@@ -175,7 +141,6 @@ fn tools() -> Vec<Tool> {
     ]
 }
 
-/// A seeded generator, the same sequence for a seed every time.
 struct Random(u64);
 
 impl Random {
@@ -191,7 +156,6 @@ impl Random {
         self.0 >> 33
     }
 
-    /// A number below `n`; zero when `n` is.
     fn below(&mut self, n: usize) -> usize {
         if n == 0 {
             0
@@ -205,8 +169,6 @@ impl Random {
     }
 }
 
-/// The variants of a table the gateway reads with: the table, and the table as a request without
-/// tools or without separate reasoning asks for it.
 #[derive(Clone, Copy, Debug)]
 enum Variant {
     Whole,
@@ -227,15 +189,10 @@ impl Variant {
     }
 }
 
-/// The pieces a table's outputs are built from: its own terminals and tags, each also cut short
-/// at both ends and in the middle, so that half a marker and a marker missing its first
-/// character are as common as a whole one, and the fragments every syntax has a use for.
 fn vocabulary(format: &Format) -> Vec<String> {
     let mut markers: Vec<String> = format.terminal_texts().map(str::to_string).collect();
     if let Some(syntax) = format.call_syntax() {
         markers.extend(syntax.tag_texts().into_iter().map(str::to_string));
-        // The call marker a family may open its output with (Llama 3.1's) is the `json`
-        // table's own too.
         if let CallSyntax::JsonAlone(Some(opener)) = syntax {
             markers.push((*opener).to_string());
         }
@@ -253,7 +210,6 @@ fn vocabulary(format: &Format) -> Vec<String> {
     pieces
 }
 
-/// A seeded output of `vocabulary`: one to twenty-four pieces, then up to three corruptions.
 fn output(random: &mut Random, vocabulary: &[String]) -> String {
     let pieces = 1 + random.below(24);
     let mut text = String::new();
@@ -266,8 +222,6 @@ fn output(random: &mut Random, vocabulary: &[String]) -> String {
     text
 }
 
-/// `text` with one seeded corruption, on character boundaries: a span deleted, a span doubled,
-/// a piece inserted, the tail cut, or a span swapped for one character.
 fn corrupted(random: &mut Random, text: &str, vocabulary: &[String]) -> String {
     let bounds: Vec<usize> = text
         .char_indices()
@@ -298,8 +252,6 @@ fn corrupted(random: &mut Random, text: &str, vocabulary: &[String]) -> String {
     }
 }
 
-/// A seeded prompt: nothing, most of the time, else one or two of the table's own markers, so
-/// that the replay of the prompt starts the table in each of its states.
 fn prompt(random: &mut Random, format: &Format) -> String {
     let markers: Vec<&str> = format.terminal_texts().collect();
     if markers.is_empty() || random.below(2) == 0 {
@@ -321,7 +273,6 @@ fn finish(random: &mut Random) -> EngineFinish {
     }
 }
 
-/// A seeded plan of cuts into `text`, each piece one to eight characters.
 fn plan(random: &mut Random, text: &str) -> Vec<usize> {
     let starts: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
     let mut cuts = Vec::new();
@@ -335,8 +286,6 @@ fn plan(random: &mut Random, text: &str) -> Vec<usize> {
     cuts
 }
 
-/// The spans of a delta's `text` as a decoder would release it: a token per one to three
-/// characters, ids counting on from `next_id`.
 fn spans(text: &str, next_id: &mut u32) -> Vec<TokenSpan> {
     let mut spans = Vec::new();
     let mut start = 0;
@@ -361,9 +310,6 @@ fn spans(text: &str, next_id: &mut u32) -> Vec<TokenSpan> {
     spans
 }
 
-/// Feed `prompt_text`, then `text` cut at `cuts`, then the end, and return the events with the
-/// number of token spans sent. With `with_spans` every delta carries synthetic token spans; with
-/// `empty_between` an empty delta comes before every piece and after the last.
 fn replay(
     parser: &mut dyn Parser,
     prompt_text: &str,
@@ -440,9 +386,6 @@ fn replay(
     Ok((out.into_owned().drain(), sent))
 }
 
-/// Token identity on a replay with spans: every token counted once, in the event that carries
-/// its first byte, so the counts over all events add up to the tokens sent and no event that
-/// carries text is uncounted; the first breach, if any.
 fn check_tokens(events: &[Event], sent: u32) -> Result<(), String> {
     let mut counted = 0;
     for event in events {
@@ -466,8 +409,6 @@ fn check_tokens(events: &[Event], sent: u32) -> Result<(), String> {
     Ok(())
 }
 
-/// What the parser has said, as the streams a client would assemble: the token counts aside,
-/// which the spans decide and the contract suite checks.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Said {
     content: String,
@@ -532,8 +473,6 @@ fn joined_by<R: Clone + PartialEq>(list: &mut Vec<(R, String)>, why: &R, text: &
     }
 }
 
-/// Whether `text` is a prefix of JSON a strict reader accepts: whole, or cut where the reader asks
-/// for more bytes rather than refusing one it saw (the contract test's oracle too).
 fn strict_json_prefix(text: &str) -> bool {
     match serde_json::from_str::<serde_json::Value>(text) {
         Ok(_) => true,
@@ -541,8 +480,6 @@ fn strict_json_prefix(text: &str) -> bool {
     }
 }
 
-/// The contract one replay keeps: conservation, `Finish` last and alone, and a well-formed
-/// stream; the first breach, if any.
 fn check_contract(text: &str, events: &[Event]) -> Result<(), String> {
     let conserved: String = events.iter().map(bytes_of).collect();
     if conserved != text {
@@ -651,8 +588,6 @@ fn check_contract(text: &str, events: &[Event]) -> Result<(), String> {
     Ok(())
 }
 
-/// The adapters over the events, whole and streamed, each of which the gateway runs on every
-/// response: they must not panic, whatever the events say.
 fn adapt_all(events: &[Event]) {
     let _ = adapt::chat::message(0, events);
     for event in events {
@@ -674,8 +609,6 @@ fn adapt_all(events: &[Event]) {
     let _ = stream.close(&mut out);
 }
 
-/// One case: the table's `format` with `declared`, the output after the prompt, ended by
-/// `finish`, replayed whole and on every plan; the first breach, if any.
 fn check(
     format: &Format,
     declared: &Declared,
@@ -747,7 +680,6 @@ fn first_seed() -> u64 {
         .unwrap_or(0)
 }
 
-/// The message of a panic, as `panic!` formatted it.
 fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
     payload
         .downcast_ref::<String>()
@@ -756,7 +688,6 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
         .unwrap_or_else(|| "a panic without a message".to_string())
 }
 
-/// Every table, variant and declaration: one unit of work for a thread.
 fn subjects() -> Vec<(Table, Variant, bool)> {
     let mut subjects = Vec::new();
     for table in Table::ALL {
@@ -769,7 +700,6 @@ fn subjects() -> Vec<(Table, Variant, bool)> {
     subjects
 }
 
-/// The scrambles of one subject, each in its own seed: the failures, each naming what replays it.
 fn scramble(
     table: Table,
     variant: Variant,
@@ -902,9 +832,6 @@ fn a_corruption_keeps_the_text_on_character_boundaries_and_a_plan_cuts_there() {
     }
 }
 
-/// What may follow a CDATA section's closer before the closing tag, which the template never
-/// writes: nothing, whitespace, a word, words, a bracket run, the closer again, a tag cut short,
-/// another section, a parameter tag, text in other scripts.
 const AFTER_THE_CLOSER: &[&str] = &[
     "",
     "",
@@ -926,13 +853,6 @@ const AFTER_THE_CLOSER: &[&str] = &[
     "🌧",
 ];
 
-/// A seeded output of the attributed syntax around CDATA sections, in MiniCPM5's spelling: one
-/// to three invokes, each of one to three parameters of every kind the syntax types (a string
-/// that streams; an integer, a boolean, an object, an array written whole; a string that may be
-/// null; a key no tool declares), each value plain, in a section, or in a section never closed,
-/// with [`AFTER_THE_CLOSER`] after it, the closing tags present or missing, text between the
-/// invokes, and once in four the output cut short. The scramble's vocabulary holds the section's
-/// delimiters as pieces; this corpus puts a section where the syntax reads one.
 fn cdata_output(random: &mut Random) -> String {
     const NAMES: &[&str] = &["get_weather", "f", "nosuch"];
     const KEYS: &[&str] = &[
@@ -994,11 +914,6 @@ fn cdata_output(random: &mut Random) -> String {
     text
 }
 
-/// The attributed syntax around CDATA sections, with the tools declared and without: twenty
-/// outputs of [`cdata_output`] per scramble case (two thousand by default; `SYMPHONY_SCRAMBLE_CASES`,
-/// `SYMPHONY_SCRAMBLE_SEED` and `SYMPHONY_SCRAMBLE_REPORT` as for the scramble), each through the
-/// scramble's check: no panic, the contract kept, the same said whole, character by character and
-/// on seeded plans.
 #[test]
 fn the_attributed_syntax_reads_every_cdata_section_and_what_follows_it_however_it_is_cut() {
     let format = Table::MiniCpm5.format();

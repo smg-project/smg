@@ -1,11 +1,5 @@
-//! The `Embed` RPC over the EngineCore wire: a pooling request in place of a
-//! sampling one, answered by the engine's single finished output.
-//!
-//! vLLM's frontend (`AsyncLLM.encode` through `InputProcessor`) is bypassed
-//! here, so what it would do to `PoolingParams(task="embed")` before the
-//! engine sees it is what [`PoolingParams::embed`] encodes; the prompt-length
-//! check it performs is repeated in [`translate_embed_request`], and its
-//! prompt-id bound in [`ZmqEngineClient::embed`].
+//! vLLM's frontend is bypassed here: its handling of `PoolingParams(task="embed")` is encoded in
+//! [`PoolingParams::embed`], and its prompt checks are repeated here.
 
 use engine_zmq_client::protocol::vllm::{
     output::EngineCoreFinishReason,
@@ -21,10 +15,8 @@ use crate::{
     vllm::{finish_reason_str, now_secs, validate_prompt_ids},
 };
 
-/// Translate a vLLM-proto embed request into a pooling `EngineCoreRequest`:
-/// `pooling` in place of sampling params. ZMQ mode requires pre-tokenized
-/// input (the Router tokenizes upstream); `max_model_len` bounds the prompt as
-/// vLLM's own input processor does.
+/// Translate a vLLM-proto embed request into a pooling `EngineCoreRequest`: `pooling` in place of
+/// sampling params.
 pub fn translate_embed_request(
     req: vllm::EmbedRequest,
     pooling: PoolingParams,
@@ -57,12 +49,7 @@ pub fn translate_embed_request(
 }
 
 impl ZmqEngineClient {
-    /// Submit a vLLM-proto embed request to a vLLM backend and await its
-    /// pooled vector. A pooling request has no sampling duties for the
-    /// frontend; the engine answers it with exactly one finished output,
-    /// which becomes the `EmbedResponse` (`prompt_tokens` is the prompt's
-    /// length, as the Python servicer reports it). `pooler` is the model's
-    /// pooler config, merged into the params as vLLM's frontend merges it.
+    /// Submit a vLLM-proto embed request to a vLLM backend and await its pooled vector.
     pub async fn embed(
         &self,
         req: vllm::EmbedRequest,
@@ -76,15 +63,13 @@ impl ZmqEngineClient {
             .ok_or_else(no_engine)?;
         let request = translate_embed_request(req, PoolingParams::embed_for(pooler), max_model_len)
             .map_err(Status::invalid_argument)?;
-        // A pooling prompt indexes the same embedding table as a generate one
-        // (text only: no position takes a multimodal embedding).
+        // A pooling prompt indexes the same embedding table as a generate one.
         if let (Some(bounds), Some(ids)) = (self.vocab_bounds(), &request.prompt_token_ids) {
             validate_prompt_ids(ids, &[], bounds.model, bounds.model)
                 .map_err(Status::invalid_argument)?;
         }
-        // vLLM's frontend refuses a task the model runner does not serve
-        // (`InputProcessor._validate_params`, in its words); the engine's own
-        // check raises on its busy loop and takes EngineCore down with it.
+        // vLLM's frontend refuses a task the model runner does not serve; the engine's own check
+        // raises on its busy loop and takes EngineCore down with it.
         let tasks = self.supported_tasks().await?;
         let pooling_tasks: Vec<&str> = tasks
             .iter()
@@ -106,8 +91,7 @@ impl ZmqEngineClient {
             .prompt_token_ids
             .as_ref()
             .map_or(0, |ids| u32::try_from(ids.len()).unwrap_or(u32::MAX));
-        // Dropped before the finishing output (an error below, or the caller
-        // giving up), the stream aborts the engine-side request.
+        // Dropped before the finishing output, the stream aborts the engine-side request.
         let mut stream = client.submit(request).await.map_err(zmq_status)?;
         while let Some(output) = stream.next().await {
             let output = output.map_err(zmq_status)?;
@@ -199,8 +183,6 @@ mod tests {
         assert_eq!(request.pooling_params, Some(PoolingParams::embed()));
     }
 
-    /// One finished engine output for `request_id`, with or without a
-    /// pooled vector.
     fn pooled(
         request_id: &str,
         finish: EngineCoreFinishReason,
@@ -223,7 +205,6 @@ mod tests {
         })
     }
 
-    /// Answer the engine's one-time `get_supported_tasks` utility call.
     async fn answer_supported_tasks(
         engine_in: &mut MockEngineInput,
         engine_out: &mut MockEngineOutput,
@@ -249,8 +230,6 @@ mod tests {
         (client, engine_in, engine_out)
     }
 
-    /// An out-of-vocab prompt id is refused before anything reaches the
-    /// engine, as for a generate request: it indexes the embedding table.
     #[tokio::test]
     async fn embed_refuses_an_out_of_vocab_prompt_id() {
         let dir = tempfile::tempdir().unwrap();
@@ -273,9 +252,6 @@ mod tests {
         );
     }
 
-    /// The engine's task list gates the request before anything reaches the
-    /// scheduler: a generation runner has no pooling task, a classifier has
-    /// pooling tasks but not `embed`. Fetched once per connection.
     #[tokio::test]
     async fn embed_is_refused_when_the_engine_lacks_the_task() {
         let dir = tempfile::tempdir().unwrap();
@@ -287,7 +263,6 @@ mod tests {
         let status = status.expect_err("refused");
         assert_eq!(status.code(), Code::InvalidArgument);
         assert_eq!(status.message(), "This model does not support pooling");
-        // Cached: no second utility call, the refusal is immediate.
         let status = client
             .embed(embed_request("e2", vec![1]), PoolerDefaults::default())
             .await
@@ -314,9 +289,6 @@ mod tests {
         );
     }
 
-    /// End-to-end over ipc://: the embed request reaches the engine as a
-    /// pooling request, and the engine's finished output comes back as the
-    /// vector; an engine-side abort and a finish without output are errors.
     #[tokio::test]
     async fn embed_e2e_submits_pooling_params_and_maps_the_vector() {
         let dir = tempfile::tempdir().unwrap();
@@ -347,7 +319,6 @@ mod tests {
         );
         assert_eq!(request.prompt_token_ids, Some(vec![101, 7592, 102]));
         assert!(request.sampling_params.is_none());
-        // The pooler config rode into the params.
         assert_eq!(
             request.pooling_params,
             Some(PoolingParams::embed_for(pooler))

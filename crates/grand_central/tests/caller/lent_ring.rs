@@ -1,11 +1,3 @@
-//! The program lends the model generation's ring with each request. Under `consistent_hashing`,
-//! the walk starts at the first entry at or past the key's position, wrapping if needed.
-//! Join order must not matter. A pair takes the first worker of each role on the same walk.
-//! A second decode ask must also borrow the ring.
-//!
-//! The gateway lends its classic `HashRing` for phases placed by ring. Until the generation's
-//! ring is filled, `ModelRing::of` uses the registry's retained ring or, if none, an empty one.
-
 use std::{
     collections::BTreeSet,
     sync::{Arc, Mutex},
@@ -25,7 +17,6 @@ use crate::{
     served, under, under_encode, under_pairs, workers, MODEL,
 };
 
-/// The header a gateway's settings read a routing key from.
 const KEY_HEADER: &str = "x-smg-routing-key";
 
 fn keys() -> Vec<String> {
@@ -48,7 +39,6 @@ fn served_under(program: &Program, key: &str) -> Answer {
     program.serve(&asked)
 }
 
-/// Even keys differing only in their suffix should spread across this ring.
 #[test]
 fn a_routing_key_goes_to_the_worker_the_programs_ring_puts_it_on() {
     let fleet = workers(4);
@@ -81,7 +71,6 @@ fn a_ring_is_in_the_order_of_its_workers_places() {
     }
 }
 
-/// Only the departing worker's keys should move, each to its successor.
 #[test]
 fn a_worker_that_leaves_hands_its_keys_to_the_next_on_the_ring() {
     let fleet = workers(4);
@@ -136,8 +125,6 @@ fn a_retry_walks_on_from_the_worker_it_tried() {
     }
 }
 
-/// The engine uses the ID walk alone. For a full walk, `LentRing::walk_ids` must visit
-/// each worker once in the same order as the address walk.
 #[test]
 fn the_rings_two_walks_name_the_same_workers() {
     let fleet = workers(4);
@@ -195,7 +182,6 @@ fn a_decode_asked_again_is_walked_on_the_ring_its_second_ask_lends() {
     assert!(decodes.len() > 1, "the keys spread over the decodes");
 }
 
-/// Items use the content hash as the ring key even when neither side of the pair reads a ring.
 #[test]
 fn an_item_goes_to_the_encoder_the_ring_reaches_from_its_text() {
     let encoders = (0..3).map(|at| {

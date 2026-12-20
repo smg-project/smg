@@ -1,0 +1,95 @@
+shows: Under a controller a request of a queue that may put others out waits behind a placed request of a queue written never, and both end by their turn.
+
+not_under:
+  - file: not-under-count-only.yaml
+    why: Under count-only nobody waits, so `high` is placed beside `ahead` and ends before it.
+
+controller: { replicas: [lead] }
+
+gateway:
+  # The gateway takes the hold on a ticket of its own when the controller's
+  # answer takes longer than this wait (5 ms unwritten): the cell waits the
+  # most the flag allows.
+  args: [--grand-central-answer-wait-ms, "50"]
+
+workers:
+  # The prefill gives the first output token; each later one takes a 250 ms decode pass.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Until the controller's load limit counts the worker: see the README (#11676).
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  # The default band: 15 decode passes (~3.75 s) fill the load limit, with no
+  # byte sent before its end. Put out, it would end with a 503, and an open
+  # request that ends so fails the cell: it does under `before_first_byte`
+  # in the place of `never`.
+  - send:
+      as: ahead
+      open: true
+      body: { model: mock-model, max_tokens: 16, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 1
+  # The interactive class is band 100, in the top queue: it waits for `ahead`.
+  - send:
+      as: high
+      headers: { x-smg-priority: interactive }
+      body: { model: mock-model, max_tokens: 2, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+  # Held until `ahead` frees the worker, so it ends after `ahead`.
+  - answers:
+      of: high
+      status: 200
+      worker: { a: 1 }
+      ended_after: ahead
+  - received: { a: 3 }
+  - metric:
+      of: lead
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "100", result: held }
+      is: 1
+  - metric:
+      of: lead
+      name: smg_policy_admission_tickets_total
+      labels: { admission: gate, band: "100", end: turn }
+      is: 1
+  # Nobody was put out.
+  - metric:
+      of: lead
+      name: smg_policy_admission_preempted_total
+      labels: { admission: gate }
+      is: 0
+  # The gateway sends each body on unread, and such a request too may be put
+  # out ahead of its first byte: `never` is what keeps `ahead`.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: streamed, reason: pure_forward }
+      is: 3
+  # Every placement is the controller's answer.
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: controller }
+      is: 3

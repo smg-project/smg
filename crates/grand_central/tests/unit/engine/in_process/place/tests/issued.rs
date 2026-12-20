@@ -1,5 +1,3 @@
-//! The cases of a session id a host issues ([`IssuedSession`]).
-
 use super::*;
 use crate::{
     document::{spec::Bounds, ISSUED_SESSION},
@@ -38,7 +36,6 @@ fn spec(rule: &str) -> PolicySpec {
     serde_json::from_str(&text).expect("the spec parses")
 }
 
-/// The stock registry rejects `issue_session_id` unless the host declares support.
 fn issuing(document: &PolicySpec) -> &'static InProcess {
     let catalog = StageRegistry::builtin().issuing_session_ids();
     let spec = AppliedSpec::validate_in(document, &catalog, &[]);
@@ -58,7 +55,6 @@ struct Stated<'a> {
     request_id: Option<&'a str>,
 }
 
-/// Returns the worker index and the placement's routing key.
 fn placed_of(
     stated: &Stated<'_>,
     headers: &dyn HeaderRead,
@@ -134,7 +130,6 @@ fn rotates(places: &[usize], workers: usize) -> bool {
         .all(|turn| turn[1] == (turn[0] + 1) % workers)
 }
 
-/// Returning the id under the rule's header follows the pin regardless of turn or request id.
 #[test]
 fn a_request_that_brings_no_key_is_issued_one_and_the_id_follows_its_pin() {
     let list = pool(8);
@@ -174,7 +169,6 @@ fn a_request_that_brings_no_key_is_issued_one_and_the_id_follows_its_pin() {
     assert_eq!(pins(stated.engine), sessions.len(), "a pin an id");
 }
 
-/// Issuance needs an issuing rule, a host-supplied `IssuedSession` and a nonempty request id.
 #[test]
 fn no_id_is_issued_where_the_rule_the_host_or_the_request_hands_none() {
     let own = [(OWN, "request-1")];
@@ -212,7 +206,6 @@ fn no_id_is_issued_where_the_rule_the_host_or_the_request_hands_none() {
     }
 }
 
-/// For the same host request id, fresh `IssuedSession` values must agree across retries and builds.
 #[test]
 fn one_own_id_is_one_session_id_at_every_call() {
     let list = pool(8);
@@ -257,7 +250,6 @@ fn one_own_id_is_one_session_id_at_every_call() {
     assert_eq!(pins(stated.engine), 2, "a pin an own id");
 }
 
-/// The host's id header is used for issuance only if all key sources, including `request_id`, miss.
 #[test]
 fn an_id_is_issued_behind_every_source_of_the_key() {
     let list = pool(8);
@@ -291,7 +283,6 @@ fn an_id_is_issued_behind_every_source_of_the_key() {
     }
 }
 
-/// Skip even a dual-purpose target header on return. The plain ring expects a worker number there.
 #[test]
 fn an_issued_id_comes_back_under_no_header_that_names_a_worker() {
     let list = pool(8);
@@ -328,7 +319,6 @@ fn an_issued_id_comes_back_under_no_header_that_names_a_worker() {
     assert!(stated.engine.place(&request).is_err(), "no number");
 }
 
-/// The named profile places the request, but the binding's rule owns the pin.
 #[test]
 fn a_request_that_names_its_profile_is_issued_an_id_too() {
     let text = format!(
@@ -382,7 +372,6 @@ fn a_request_that_names_its_profile_is_issued_an_id_too() {
     }
 }
 
-/// `manual`'s one-pick shortcut for `random` requires no key. The maker counts issued IDs as keys.
 fn manual_issuing() -> &'static InProcess {
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
     document.generation = 1;
@@ -391,7 +380,6 @@ fn manual_issuing() -> &'static InProcess {
     issuing(&document)
 }
 
-/// Request construction reuses the id derived by `states_session_key`.
 #[test]
 fn an_id_is_asked_at_the_makers_word_under_a_rule_of_assignment_random() {
     let engine = manual_issuing();
@@ -438,7 +426,6 @@ fn an_id_is_asked_at_the_makers_word_under_a_rule_of_assignment_random() {
     }
 }
 
-/// Without a lent value, the reserved source still bypasses the request's headers.
 #[test]
 fn a_request_lent_no_value_keeps_its_one_pick_under_a_rule_that_issues() {
     let engine = manual_issuing();
@@ -468,7 +455,6 @@ fn a_request_lent_no_value_keeps_its_one_pick_under_a_rule_that_issues() {
     assert_eq!(own.asks_of(OWN), 0, "and the own id is read for no id");
 }
 
-/// The host checks `issues_session_ids` per request because applying a spec can change the answer.
 #[test]
 fn the_engine_says_whether_its_document_issues_ids() {
     let catalog = StageRegistry::builtin().issuing_session_ids();
@@ -506,7 +492,6 @@ fn two_headers() -> PolicySpec {
     document
 }
 
-/// The owned answer keeps the id and return header from placement even after a spec change.
 #[test]
 fn an_answer_says_the_id_its_request_was_issued_under_the_taking_bindings_header() {
     let catalog = StageRegistry::builtin()
@@ -550,7 +535,6 @@ fn an_answer_says_the_id_its_request_was_issued_under_the_taking_bindings_header
     }
 }
 
-/// With no id requested, a host pick still owes the engine no end notification.
 #[test]
 fn an_answer_whose_request_was_issued_no_id_stands_as_it_was() {
     let engine = issuing(&spec(ISSUES));
@@ -577,7 +561,6 @@ fn an_answer_whose_request_was_issued_no_id_stands_as_it_was() {
     assert_eq!(picked.issued_session(), None);
 }
 
-/// Returns the worker index, routing key and return header for an issued id.
 fn went_by_size(
     stated: &Stated<'_>,
     tokens: &'static [u32],
@@ -603,7 +586,6 @@ fn went_by_size(
     (at.expect("a worker of the list"), key, header)
 }
 
-/// An id under the other binding's header supplies no key, so this binding can issue its own.
 #[test]
 fn an_id_is_issued_under_the_rule_of_the_binding_that_takes_the_request() {
     let catalog = StageRegistry::builtin()
