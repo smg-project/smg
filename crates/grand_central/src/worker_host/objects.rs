@@ -274,6 +274,8 @@ pub struct Objects<G> {
     leaving: AtomicU32,
     #[cfg(feature = "in-process")]
     unstated: AtomicU64,
+    /// Held across the registry's write (`StagedGuard`): take it with no `held` guard, never in a
+    /// registry closure, and never again on a thread whose guard is alive.
     #[cfg(feature = "in-process")]
     staged: Mutex<Staged>,
     /// Behind a lock that is a leaf of the holder's order: held for a read or a write of this list
@@ -829,7 +831,7 @@ impl<G: Generation> Objects<G> {
         }
         drop(held);
         #[cfg(feature = "in-process")]
-        if TypeId::of::<G>() == TypeId::of::<Members>() {
+        if dialed && TypeId::of::<G>() == TypeId::of::<Members>() {
             let key = place_of(&object);
             self.staged
                 .lock()
@@ -1413,6 +1415,10 @@ pub(super) fn take_fixed_facts_calls() -> usize {
 impl<G> Objects<G> {
     pub(super) fn lock_held_for_test(&self) -> impl Drop + '_ {
         self.held.write()
+    }
+
+    pub(super) fn staged_len(&self) -> usize {
+        self.staged.lock().by_object.len()
     }
 }
 

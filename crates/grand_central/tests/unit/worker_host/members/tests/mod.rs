@@ -846,22 +846,41 @@ fn the_first_lend_after_a_membership_write_uses_the_precomputed_cut() {
     assert!(Arc::ptr_eq(b_lent.workers, a_lent.workers), "cut shared");
     assert!(!ptr::eq(b_lent.cell, a_lent.cell), "fresh cell");
 
-    // 6. Generation::of takes neither held lock nor runtime summary lock.
+    // 6. Generation::of takes neither held nor runtime lock (both unstaged and staged paths).
     let held = replica.objects.lock_held_for_test();
     let state = again.members()[0].runtime_state().expect("runtime state");
     let rt = state.lock_routing_summaries_for_test();
     let (tell, told) = mpsc::channel();
-    let uninit = thread::scope(|scope| {
+    let (unstaged_cut, staged_cut) = thread::scope(|scope| {
         scope.spawn(|| {
-            let built = Members::of(Arc::clone(again.members()));
-            tell.send(!built.is_cut()).expect("the case waits");
+            let unstaged = Members::of(Arc::clone(again.members()));
+            let local_staged = parking_lot::Mutex::new(Staged::default());
+            let local_unstated = AtomicU64::new(0);
+            let stated = Stated {
+                facts: FixedFacts::default(),
+                reach: Reach {
+                    wires: Default::default(),
+                    from: Reachability::Any,
+                },
+            };
+            let _guard = enter_staged(
+                &local_staged,
+                &local_unstated,
+                None,
+                Some((&again.members()[0], stated)),
+            );
+            let staged = Members::of(Arc::clone(again.members()));
+            drop(_guard);
+            tell.send((unstaged.is_cut(), staged.is_cut()))
+                .expect("the case waits");
         });
         let result = told.recv_timeout(Duration::from_secs(5));
         drop((rt, held));
         result
     })
     .expect("Generation::of takes no held or runtime lock");
-    assert!(uninit, "Generation::of leaves by_role uninitialized");
+    assert!(!unstaged_cut, "unstaged Generation::of stays lazy");
+    assert!(staged_cut, "staged Generation::of populates by_role");
 
     // 7. Stray registry write outside Objects falls back lazily and omits the stray.
     replica.register_stray();
@@ -964,6 +983,47 @@ fn refreshed_worker_removed_or_replaced_precomputes_previously_indexed_models() 
     assert_eq!(take_fixed_facts_calls(), 0);
     assert!(Arc::ptr_eq(f1.workers, f2.workers), "fleet cut shared");
     assert!(!ptr::eq(f1.cell, f2.cell), "fleet cell rotated");
+}
+
+#[test]
+fn restating_an_undialed_row_leaves_no_entry_in_staged() {
+    use crate::store::{GatewayId, WorkerStatus};
+
+    let replica = Replica::new();
+    replica.objects.follow_as(GatewayId(1));
+    let facts = WorkerFacts {
+        key: SINGLE_0.to_string(),
+        engine: SINGLE_0.to_string(),
+        incarnation: 1,
+        role: Role::Single,
+        models: vec![MODEL.into()],
+        dp_size: 1,
+        reachable_from: Reachability::Gateway(GatewayId(2)),
+        ..WorkerFacts::default()
+    };
+    replica
+        .objects
+        .upsert(&replica.store, facts, Registrant::Control)
+        .expect("store takes undialed row");
+    assert_eq!(replica.objects.staged_len(), 0, "put_alone stages nothing");
+
+    for turn in 0..3 {
+        let mut cut = replica.objects.checkpoint(&replica.store);
+        cut.rows[0].maker = Registrant::provider("static", format!("k{turn}")).expect("provider");
+        cut.rows[0].status = if turn % 2 == 0 {
+            WorkerStatus::Ready
+        } else {
+            WorkerStatus::Pending
+        };
+        assert!(replica.objects.restore_from(&replica.store, cut));
+        assert_eq!(
+            replica.objects.staged_len(),
+            0,
+            "turn {turn}: undialed restate/status change must not stage"
+        );
+    }
+    replica.remove(SINGLE_0);
+    assert_eq!(replica.objects.staged_len(), 0, "no orphaned staged entry");
 }
 
 mod encode;
