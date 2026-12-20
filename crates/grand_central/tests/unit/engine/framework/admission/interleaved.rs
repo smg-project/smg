@@ -76,7 +76,6 @@ fn a_restate_inside_a_sends_judgment_is_no_second_count_of_the_send() {
         ..load_limit(&[(CostTerm::SentTokens, 1.0)], 10.0, Some(&tally))
     };
     let (room, start) = leaked(vec![requests, tokens]);
-    // Behind the report's sample: the restate keeps the sends.
     let sent = start + Duration::from_secs(1);
     let ran = Rc::new(Cell::new(false));
     let restated = Rc::clone(&ran);
@@ -217,7 +216,6 @@ fn a_release_inside_a_restate_leaves_the_worker_to_the_restates_judgment() {
         let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
         let rule = load_limit(&[(CostTerm::SentTokens, 1.0)], 10.0, Some(&tally));
         let (room, start) = leaked(vec![rule]);
-        // Behind the report's sample: the restate keeps the sends.
         let at = start + Duration::from_secs(1);
         room.send(&tally, 0, sent, at);
         let part = Part {

@@ -17,22 +17,15 @@ use tokio::{
 use super::*;
 use crate::server::{bind_http_server, http_client_builder};
 
-/// The bound under test, in seconds; the other one sits out of reach.
 const SHORT: u64 = 1;
 const LONG: u64 = 30;
-/// How long the streaming route's producer stays silent: longer than
-/// `SHORT`, so a silent stream crosses the bound.
 const PRODUCER_SILENCE: Duration = Duration::from_secs(3);
-/// The silence of the stream a test resets: out of reach, like `LONG`, so
-/// a close that a loaded run delays by seconds still comes before the
+/// Out of reach, like `LONG`, so a close that a loaded run delays by seconds still comes before the
 /// stream's own end.
 const LONG_SILENCE: Duration = Duration::from_secs(LONG);
-/// How long a test waits for a close before calling the connection open.
 const WINDOW: Duration = Duration::from_secs(5);
-/// A close must not come measurably before the bound.
 const NOT_BEFORE: Duration = Duration::from_millis(900);
 
-/// A first event at once and a second one after `silence`.
 fn events(silence: Duration) -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
     let first =
         futures::stream::once(async { Ok::<_, Infallible>(Event::default().data("first")) });
@@ -62,10 +55,6 @@ fn test_app() -> Router {
         )
 }
 
-/// Serves the test app through the production acceptor on a loopback
-/// port, runs `check` against it (with the acceptor's counters, for a
-/// check that watches a close it cannot see from its end) and returns
-/// the counters.
 async fn with_server<F, Fut>(timeouts: ConnectionTimeouts, check: F) -> Arc<ConnectionTimeoutStats>
 where
     F: FnOnce(SocketAddr, Handle<SocketAddr>, Arc<ConnectionTimeoutStats>) -> Fut,
@@ -92,9 +81,6 @@ async fn connect(addr: SocketAddr) -> TcpStream {
     TcpStream::connect(addr).await.expect("connect")
 }
 
-/// Waits up to `within` for the server to close the connection: the time
-/// it took, or `None` while the connection is still open at the end of
-/// the window. Bytes still arriving are read and discarded.
 async fn closed_within(stream: &mut TcpStream, within: Duration) -> Option<Duration> {
     let started = Instant::now();
     let mut buf = [0u8; 4096];
@@ -114,7 +100,6 @@ fn closed(at: Option<Duration>) -> Duration {
     at
 }
 
-/// Sends a keep-alive GET and reads the whole response.
 async fn get_ok(stream: &mut TcpStream) {
     stream
         .write_all(b"GET /ok HTTP/1.1\r\nHost: test\r\n\r\n")
@@ -124,7 +109,6 @@ async fn get_ok(stream: &mut TcpStream) {
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
 }
 
-/// Reads a response head and its `Content-Length` body.
 async fn read_response(stream: &mut TcpStream) -> String {
     let mut bytes = Vec::new();
     let mut buf = [0u8; 4096];
@@ -155,7 +139,6 @@ async fn read_response(stream: &mut TcpStream) -> String {
     }
 }
 
-/// Reads until `marker` has arrived: the time it took.
 async fn read_until(stream: &mut TcpStream, marker: &str) -> Duration {
     let started = Instant::now();
     let mut bytes = Vec::new();
@@ -208,10 +191,8 @@ async fn a_connection_that_stops_inside_its_request_head_is_closed_at_the_header
     assert_eq!(counts(&stats), (1, 0));
 }
 
-/// The request ends under the connection task's own poll (HTTP/1 polls
-/// the response there) and its end wakes nobody: the bound is armed by
-/// the read hyper makes once the response is flushed, and this fails if
-/// that read stops coming.
+/// The request ends under the connection task's own poll and its end wakes nobody: the bound is
+/// armed by the read hyper makes once the response is flushed.
 #[tokio::test]
 async fn an_idle_keep_alive_connection_is_closed_at_the_idle_timeout() {
     let stats = with_server(
@@ -226,8 +207,6 @@ async fn an_idle_keep_alive_connection_is_closed_at_the_idle_timeout() {
     assert_eq!(counts(&stats), (0, 1));
 }
 
-/// An HTTP/2 client over the plain port, with prior knowledge; one
-/// connection, kept alive between requests.
 fn http2_client() -> reqwest::Client {
     http_client_builder()
         .http2_prior_knowledge()
@@ -235,9 +214,6 @@ fn http2_client() -> reqwest::Client {
         .expect("the HTTP/2 client")
 }
 
-/// Waits up to `within` for the acceptor's idle counter to reach `n`:
-/// the time it took, or `None` while it has not at the end of the
-/// window.
 async fn idle_closes_within(
     stats: &ConnectionTimeoutStats,
     n: u64,
@@ -253,9 +229,8 @@ async fn idle_closes_within(
     Some(started.elapsed())
 }
 
-/// On HTTP/2 the request ends on its stream's task, which hands the
-/// stream's last frame to the connection after that; the connection's
-/// read after writing it arms the bound, with no wake.
+/// On HTTP/2 the request ends on its stream's task, which hands the last frame to the connection;
+/// the connection's read after writing it arms the bound, with no wake.
 #[tokio::test]
 async fn an_idle_keep_alive_http2_connection_is_closed_at_the_idle_timeout() {
     let stats = with_server(
@@ -276,13 +251,6 @@ async fn an_idle_keep_alive_http2_connection_is_closed_at_the_idle_timeout() {
     assert_eq!(counts(&stats), (0, 1));
 }
 
-/// A response body dropped before its end (the client reset the stream)
-/// ends the request where no read of the connection follows: that end
-/// wakes the connection task, which arms the bound, so the close comes
-/// at the bound and not at the stream's own end. The test pins that
-/// outcome (h2 wakes the task for the reset as well); the guard's own
-/// wake on a drop is pinned on its waker by
-/// `a_request_that_ends_under_a_poll_does_not_wake_the_connection_a_dropped_one_does`.
 #[tokio::test]
 async fn a_stream_reset_by_the_client_still_leaves_the_http2_connection_to_the_idle_timeout() {
     let stats = with_server(
@@ -297,8 +265,6 @@ async fn a_stream_reset_by_the_client_still_leaves_the_http2_connection_to_the_i
             assert_eq!(response.version(), http::Version::HTTP_2);
             let first = response.chunk().await.expect("the first event");
             assert!(first.is_some(), "the stream ended before its first event");
-            // The producer is silent for longer than the bound from here;
-            // dropping the response resets the stream.
             drop(response);
             let at = closed(idle_closes_within(&stats, 1, LONG_SILENCE + WINDOW).await);
             assert!(
@@ -319,8 +285,6 @@ async fn a_keep_alive_connection_that_stops_inside_its_next_head_is_closed_at_th
         |addr, _, _| async move {
             let mut keep_alive = connect(addr).await;
             get_ok(&mut keep_alive).await;
-            // The idle bound is out of reach; the partial head arms the
-            // header-read bound from its first byte.
             keep_alive
                 .write_all(b"GET /ok HTTP/1.1\r\nHost: te")
                 .await
@@ -343,12 +307,8 @@ async fn a_streaming_response_with_a_silent_producer_outlives_both_timeouts() {
                 .await
                 .unwrap();
             read_until(&mut streaming, "data: first").await;
-            // The producer is silent for longer than either bound: the
-            // stream is in flight, never idle, and its next event arrives.
             let silence = read_until(&mut streaming, "data: second").await;
             assert!(silence + NOT_BEFORE >= PRODUCER_SILENCE, "{silence:?}");
-            // Once the stream has ended the connection is a keep-alive one
-            // between requests again, and the idle bound closes it.
             closed(closed_within(&mut streaming, WINDOW).await);
         },
     )
@@ -372,8 +332,6 @@ async fn an_upgraded_connection_is_exempt_from_both_timeouts() {
                 .unwrap();
             let response = read_response(&mut websocket).await;
             assert!(response.starts_with("HTTP/1.1 101"), "{response}");
-            // Silent for longer than both bounds, then a frame: the
-            // connection is still there and still echoes.
             let still_open = closed_within(&mut websocket, Duration::from_millis(2500)).await;
             assert_eq!(still_open, None, "the upgraded connection was closed");
             let mask = [1u8, 2, 3, 4];
@@ -426,8 +384,6 @@ async fn the_drain_still_closes_idle_connections_and_lets_streams_finish() {
                 .unwrap();
             read_until(&mut streaming, "data: first").await;
             handle.graceful_shutdown(Some(Duration::from_secs(10)));
-            // The idle connection goes at once; the stream delivers its
-            // last event first and is closed at its end.
             assert!(
                 closed_within(&mut keep_alive, WINDOW).await.is_some(),
                 "the idle connection survived the drain"
@@ -443,7 +399,6 @@ async fn the_drain_still_closes_idle_connections_and_lets_streams_finish() {
     assert_eq!(counts(&stats), (0, 0));
 }
 
-/// A waker that counts its wakes.
 struct CountingWaker(AtomicUsize);
 
 impl std::task::Wake for CountingWaker {

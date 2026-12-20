@@ -1,6 +1,4 @@
 //! Across N independent SMG instances a tenant can use roughly N times its configured limit.
-//! With IP-based tenant keys, each new client IP can add a bucket on its first request.
-//! Without `sweep_idle_buckets`, these buckets can accumulate for the life of the process.
 
 use std::{
     sync::Arc,
@@ -20,8 +18,6 @@ use super::{
 };
 use crate::tenant::TenantKey;
 
-/// Allow at least one refill window (60 s). The longer TTL lets tenants returning
-/// every few minutes reuse their buckets.
 const IDLE_BUCKET_TTL: Duration = Duration::from_secs(5 * 60);
 
 const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
@@ -29,11 +25,9 @@ const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
 enum ScopeKey {
     TenantGlobal(TenantKey),
-    /// Share the compiled rule ID to avoid copying it per reservation.
     ModelRule(TenantKey, Arc<str>),
 }
 
-/// Holding the debited buckets prevents idle eviction until settlement, close or abandon.
 struct ActiveReservation {
     global: Arc<ScopeBucket>,
     rule: Option<Arc<ScopeBucket>>,
@@ -49,11 +43,8 @@ impl ActiveReservation {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct PolicyReplacement {
-    /// Buckets whose scope kept its limits, kept with their fill.
     pub kept: usize,
-    /// Buckets replaced at new limits, their spending carried.
     pub replaced: usize,
-    /// Buckets of a scope the policy no longer names, dropped.
     pub dropped: usize,
 }
 
@@ -76,7 +67,8 @@ impl LocalRateLimitBackend {
         }
     }
 
-    /// Sweep every `IDLE_SWEEP_INTERVAL` on the current Tokio runtime. Return `Err` outside one.
+    /// Fails outside a Tokio runtime; otherwise starts the backend with an idle-bucket sweep every
+    /// `IDLE_SWEEP_INTERVAL`.
     pub fn start(policy: CompiledPolicySet) -> Result<Arc<Self>, String> {
         Self::start_with_sweep(policy, IDLE_SWEEP_INTERVAL, IDLE_BUCKET_TTL)
     }
@@ -91,9 +83,6 @@ impl LocalRateLimitBackend {
         })?;
         let backend = Arc::new(Self::new(policy));
         let weak = Arc::downgrade(&backend);
-        // Between sweeps the task holds only a weak reference, so it exits on the next tick
-        // after backend drop. Shutdown skips joining it, but a sweep on the blocking pool
-        // can delay runtime drop until that sweep finishes.
         runtime.spawn(async move {
             let mut tick = tokio::time::interval(interval);
             tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -124,15 +113,12 @@ impl LocalRateLimitBackend {
         Ok(backend)
     }
 
-    /// Subsequent reservations use `policy`. Removed tenants fall back to the default policy.
-    /// Drop rule buckets whose IDs are absent from the effective policy. See [`PolicyReplacement`]
-    /// for limit changes. In-flight settlements follow replacements via `ScopeBucket::settle_live`.
     /// A reserve that already cloned the old bucket may debit it after `ScopeBucket::with_limits`
-    /// copies its spending. The replacement misses that debit. We accept this race to keep
-    /// reserves off the replacement lock. `bucket_for` prevents stale insertions.
+    /// copies its spending; this race is accepted to keep reserves off the replacement lock.
     pub fn replace_policy(&self, policy: CompiledPolicySet) -> PolicyReplacement {
         let _turn = self.replacement.lock();
         let policy = Arc::new(policy);
+        // Publish before collecting keys: a bucket inserted later must pass `bucket_for`'s check.
         self.policy.store(Arc::clone(&policy));
         let mut report = PolicyReplacement::default();
         let keys: Vec<ScopeKey> = self
@@ -154,7 +140,6 @@ impl LocalRateLimitBackend {
                 }
                 continue;
             };
-            // As with eviction, the shard write lock excludes lookups in this shard.
             if let Entry::Occupied(mut entry) = self.buckets.entry(key) {
                 if entry.get().limits() == limits {
                     report.kept += 1;
@@ -168,17 +153,14 @@ impl LocalRateLimitBackend {
         report
     }
 
-    /// Pass `limits` from `read`. On a vacant entry, a policy mismatch under the shard write
-    /// lock returns `None` without inserting. Reread the policy and retry in that case.
-    /// Replacement publishes the policy before taking the shard read lock to collect keys.
-    /// It visits keys present then, and later insertions must pass the new policy check.
+    /// On a vacant entry, a policy mismatch under the shard write lock returns `None` without
+    /// inserting; reread the policy and retry.
     fn bucket_for(
         &self,
         key: ScopeKey,
         read: &Arc<CompiledPolicySet>,
         limits: ScopeLimits,
     ) -> Option<Arc<ScopeBucket>> {
-        // Try a read lock first so hits can run alongside the sweep's scan.
         if let Some(bucket) = self.buckets.get(&key) {
             return Some(Arc::clone(&bucket));
         }
@@ -196,11 +178,6 @@ impl LocalRateLimitBackend {
         }
     }
 
-    /// Evict and count full buckets held only by the map and untouched for at least `idle_ttl`.
-    /// Recreating them full on the next request then forgives no usage.
-    /// Scan under shard read locks with at most two atomic reads per bucket. Lookups can proceed
-    /// and inserts wait for at most their own shard's scan. Take the shard write lock separately
-    /// for each candidate to recheck ownership and idle time and test fullness.
     fn sweep_idle_buckets(&self, idle_ttl: Duration) -> usize {
         let candidates = self.idle_bucket_candidates(idle_ttl);
         self.evict_idle_candidates(&candidates, idle_ttl)
@@ -244,8 +221,6 @@ impl LocalRateLimitBackend {
             Entry::Vacant(entry) => entry,
         };
 
-        // Both scopes share one policy snapshot. Call `matching_rule` at most once per attempt.
-        // Retry only if `bucket_for` detects a replacement during creation.
         let (global, rule) = loop {
             let policy = self.policy.load();
             let tenant_policy = policy.policy_for(&request.tenant_key);

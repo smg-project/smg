@@ -1,26 +1,12 @@
-//! The names the Responses and Realtime streams give their events and items, one enum per family.
-//!
-//! Each family ([`ResponseEvent`], [`OutputItemEvent`], [`FunctionCallEvent`],
-//! [`ContentPartEvent`], [`OutputTextEvent`], [`McpEvent`], [`WebSearchCallEvent`],
-//! [`CodeInterpreterCallEvent`], [`FileSearchCallEvent`], [`ImageGenerationCallEvent`],
-//! [`RealtimeClientEvent`], [`RealtimeServerEvent`]) lists its events as variants and spells each
-//! one's wire name once, as an associated `const` ([`ResponseEvent::CREATED`] is
-//! `"response.created"`); `as_str` maps a variant to its name and `Display` prints it. [`ItemType`]
-//! holds the `type` discriminators of output items the same way.
-//! Writers of a Responses stream put these constants in an event's `type` field; readers match an
-//! incoming `type` against them. They are the shared spelling of a name, not its only one: a
-//! serde-tagged enum repeats its names in `#[serde(rename)]`, which cannot take a `const`
-//! ([`crate::realtime_events`] does so for the Realtime events), and some Realtime relays match
-//! raw literals.
+//! Wire names of Responses and Realtime stream events, one enum per family; `#[serde(rename)]` in
+//! [`crate::realtime_events`] and some Realtime relays repeat them as literals.
 
 use std::fmt;
 
-/// Response lifecycle events
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ResponseEvent {
     Created,
-    /// A background response is accepted and waits for its turn. Emitted right after
-    /// `response.created` on a stream created with `background: true`.
+    /// Emitted right after `response.created` on a stream created with `background: true`.
     Queued,
     InProgress,
     Completed,
@@ -54,7 +40,6 @@ impl fmt::Display for ResponseEvent {
     }
 }
 
-/// Output item events for streaming
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OutputItemEvent {
     Added,
@@ -82,7 +67,6 @@ impl fmt::Display for OutputItemEvent {
     }
 }
 
-/// Function call argument streaming events
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FunctionCallEvent {
     ArgumentsDelta,
@@ -107,7 +91,6 @@ impl fmt::Display for FunctionCallEvent {
     }
 }
 
-/// Content part streaming events
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ContentPartEvent {
     Added,
@@ -132,7 +115,6 @@ impl fmt::Display for ContentPartEvent {
     }
 }
 
-/// Output text streaming events
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OutputTextEvent {
     Delta,
@@ -157,7 +139,6 @@ impl fmt::Display for OutputTextEvent {
     }
 }
 
-/// MCP (Model Context Protocol) call events
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum McpEvent {
     CallArgumentsDelta,
@@ -200,7 +181,6 @@ impl fmt::Display for McpEvent {
     }
 }
 
-/// Web search call events for streaming
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WebSearchCallEvent {
     InProgress,
@@ -228,7 +208,6 @@ impl fmt::Display for WebSearchCallEvent {
     }
 }
 
-/// Code interpreter call events for streaming
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CodeInterpreterCallEvent {
     InProgress,
@@ -256,7 +235,6 @@ impl fmt::Display for CodeInterpreterCallEvent {
     }
 }
 
-/// File search call events for streaming
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FileSearchCallEvent {
     InProgress,
@@ -284,9 +262,6 @@ impl fmt::Display for FileSearchCallEvent {
     }
 }
 
-/// Image generation call events for streaming.
-///
-/// Mirrors OpenAI Python SDK 2.8.1 `response_image_gen_call_*_event.py`.
 /// `PartialImage` is emitted 0-3 times per call, when the tool sets `partial_images`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ImageGenerationCallEvent {
@@ -318,7 +293,6 @@ impl fmt::Display for ImageGenerationCallEvent {
     }
 }
 
-/// Item type discriminators used in output items
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ItemType {
     FunctionCall,
@@ -379,7 +353,6 @@ impl fmt::Display for ItemType {
     }
 }
 
-/// Realtime API client events sent over WebSocket/WebRTC/SIP connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RealtimeClientEvent {
     ConversationItemCreate,
@@ -431,13 +404,10 @@ impl fmt::Display for RealtimeClientEvent {
     }
 }
 
-/// Realtime API server events received over WebSocket/WebRTC/SIP connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RealtimeServerEvent {
-    // Session events
     SessionCreated,
     SessionUpdated,
-    // Conversation events
     ConversationCreated,
     ConversationItemCreated,
     ConversationItemAdded,
@@ -445,12 +415,10 @@ pub enum RealtimeServerEvent {
     ConversationItemDeleted,
     ConversationItemRetrieved,
     ConversationItemTruncated,
-    // Input audio transcription events
     ConversationItemInputAudioTranscriptionCompleted,
     ConversationItemInputAudioTranscriptionDelta,
     ConversationItemInputAudioTranscriptionFailed,
     ConversationItemInputAudioTranscriptionSegment,
-    // Input audio buffer events
     InputAudioBufferCleared,
     InputAudioBufferCommitted,
     InputAudioBufferSpeechStarted,
@@ -461,40 +429,29 @@ pub enum RealtimeServerEvent {
     OutputAudioBufferStarted,
     OutputAudioBufferStopped,
     OutputAudioBufferCleared,
-    // Response lifecycle events
     ResponseCreated,
     ResponseDone,
-    // Response output item events
     ResponseOutputItemAdded,
     ResponseOutputItemDone,
-    // Response content part events
     ResponseContentPartAdded,
     ResponseContentPartDone,
-    // Response text events
     ResponseOutputTextDelta,
     ResponseOutputTextDone,
-    // Response audio events
     ResponseOutputAudioDelta,
     ResponseOutputAudioDone,
-    // Response audio transcript events
     ResponseOutputAudioTranscriptDelta,
     ResponseOutputAudioTranscriptDone,
-    // Response function call events
     ResponseFunctionCallArgumentsDelta,
     ResponseFunctionCallArgumentsDone,
-    // Response MCP call events
     ResponseMcpCallArgumentsDelta,
     ResponseMcpCallArgumentsDone,
     ResponseMcpCallInProgress,
     ResponseMcpCallCompleted,
     ResponseMcpCallFailed,
-    // MCP list tools events
     McpListToolsInProgress,
     McpListToolsCompleted,
     McpListToolsFailed,
-    // Rate limits
     RateLimitsUpdated,
-    // Error
     Error,
 }
 
@@ -626,7 +583,6 @@ impl fmt::Display for RealtimeServerEvent {
     }
 }
 
-/// Whether `event_type` is the wire name of a `ResponseEvent`.
 pub fn is_response_event(event_type: &str) -> bool {
     matches!(
         event_type,

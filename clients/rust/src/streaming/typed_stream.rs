@@ -10,9 +10,6 @@ use serde::de::DeserializeOwned;
 use crate::{streaming::SseEvent, SmgError};
 
 /// A typed stream that deserializes SSE events into a concrete type `T`.
-///
-/// Implements `Stream<Item = Result<T, SmgError>>` so you can use it with
-/// `StreamExt::next()` or `while let Some(chunk) = stream.next().await`.
 pub struct TypedStream<T> {
     inner: Pin<Box<dyn Stream<Item = Result<SseEvent, SmgError>> + Send>>,
     _phantom: PhantomData<T>,

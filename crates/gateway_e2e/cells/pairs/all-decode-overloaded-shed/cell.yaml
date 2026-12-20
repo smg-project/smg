@@ -1,0 +1,52 @@
+shows: A pair is shed with the overload refusal while every decode worker is over its load limit, and pairs are served again once one decode worker states room.
+
+not_under:
+  - file: not-under-no-overload-block.yaml
+    why: Without the `overload` block the veto falls back to every decode worker, so `over` is served by an overloaded one.
+
+workers:
+  - name: p1
+    role: prefill
+  - name: d1
+    role: decode
+  - name: d2
+    role: decode
+
+script:
+  # Until the load limit counts both decode workers: see the README (#11676).
+  - send: { as: prime, count: 2 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: worker_load, role: decode }, is: 2 }
+  - state_load: { worker: d1, load: { num_waiting_reqs: 8 } }
+  - state_load: { worker: d2, load: { num_waiting_reqs: 8 } }
+  # The engine reads both reports: each decode worker is at its limit.
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: worker_load, role: decode }, is: 1 }
+  - send: { as: over }
+  - state_load: { worker: d1, load: { num_waiting_reqs: 0 } }
+  # d1 has room again and d2 has none: 8 of the 16 the two may carry.
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: worker_load, role: decode }, is: 0.5 }
+  - send: { as: reopened, count: 2 }
+
+expect:
+  - answers: { of: prime, status: 200, worker: { d1: 1, d2: 1 }, attempts: 2 }
+  # No worker of either side was sent the pair.
+  - answers:
+      of: over
+      status: 503
+      code: worker_overload_protection_shed
+      attempts: 0
+      headers:
+        # The load-poll interval, 100 ms under the harness, in whole seconds.
+        retry-after: "1"
+  - answers: { of: reopened, status: 200, worker: { d1: 2 }, attempts: 2 }
+  - received: { p1: 4, d1: 3, d2: 1 }
+  - metric:
+      name: smg_worker_overload_shed_total
+      labels: { stage: selection }
+      is: 1
+  - metric:
+      name: smg_policy_sheds_total
+      labels: { reason: saturated, name: not-overloaded }
+      is: 1

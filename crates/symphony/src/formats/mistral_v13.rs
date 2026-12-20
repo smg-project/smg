@@ -1,20 +1,5 @@
-//! Mistral v13: the thought between `[THINK]` and `[/THINK]`, which the model writes itself (the
-//! generation prompt ends at `[/INST]` whatever the request says), and each call as `[TOOL_CALLS]`,
-//! the tool's name, `[ARGS]` and the arguments object alone, one call after another with nothing
-//! between or after them: `[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}`. Content comes before
-//! the calls. The templates of Devstral 2, Ministral 3, Mistral Medium 3.5 and Mistral Small 4
-//! write this (the v13 tokenizer's spelling). Recorded as
-//! `ministral-3-14b-reasoning-2512`, `mistral-medium-3.5-128b`, `mistral-small-4-119b-2603` and
-//! the instruct groups `devstral-2-123b-instruct-2512`, `ministral-3-3b-instruct-2512`,
-//! `ministral-3-3b-instruct-2512-bf16`, `ministral-3-8b-instruct-2512-bf16` and
-//! `ministral-3-14b-instruct-2512-bf16`, whose templates have no thought.
-//!
-//! The table is named after the tokenizer version that brought `[ARGS]`, and apart from the
-//! [`mistral`](super::mistral()) table, which reads the older `[TOOL_CALLS][{…}]` list of Mistral
-//! 7B v0.3, the gateway's older `mistral` parser's format: an operator naming `mistral` selects
-//! that table, and the registry picks this one for the groups above.
-//!
-//! Notes on this table, and on what it leaves open: `docs/tables.md`.
+//! Mistral v13: the thought between `[THINK]` and `[/THINK]`, and each call as `[TOOL_CALLS]`, the
+//! name, `[ARGS]` and the arguments object, with nothing between calls.
 
 use crate::format::{CallSyntax, Emits, Format};
 
@@ -55,7 +40,6 @@ mod tests {
         Declared,
     };
 
-    /// The generation prompt's tail: the user turn's close, and nothing more.
     const PROMPT: &str = "[/INST]";
 
     fn run(prompt: &str, output: &str) -> Vec<Event<'static>> {
@@ -66,8 +50,6 @@ mod tests {
         )
     }
 
-    /// Arguments that are not JSON stay the call's own, as written, with one empty malformed event;
-    /// nothing leaks into content, whole or in pieces.
     #[test]
     fn arguments_that_are_not_json_stay_the_calls_own_and_are_said_to_be_no_json() {
         let output = "[TOOL_CALLS]plot_sine_wave[ARGS]{\"start_range\": 0, \"end_range\": 2.0 * Math.PI, \"frequency\": 5}";
@@ -109,7 +91,6 @@ mod tests {
 
     #[test]
     fn the_thought_then_a_call_as_the_reasoning_template_writes_them() {
-        // ministral-3-14b-reasoning-2512/parse/call-single-thinking-on
         let events = run(
             PROMPT,
             "[THINK]The user asks about Paris.[/THINK][TOOL_CALLS]get_weather[ARGS]\
@@ -133,7 +114,6 @@ mod tests {
 
     #[test]
     fn calls_follow_one_another_from_their_own_openers_with_content_before_them() {
-        // ministral-3-14b-reasoning-2512/parse/calls-parallel-three, call-with-content
         let events = run(
             PROMPT,
             "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}[TOOL_CALLS]get_weather[ARGS]\
@@ -173,7 +153,6 @@ mod tests {
 
     #[test]
     fn empty_arguments_and_nested_ones_arrive_as_the_model_wrote_them() {
-        // call-empty-arguments, call-nested-arguments
         let events = run(PROMPT, "[TOOL_CALLS]get_stock_price[ARGS]{}");
         assert_eq!(
             calls(&events),
@@ -191,8 +170,6 @@ mod tests {
 
     #[test]
     fn content_and_a_thought_without_calls_keep_the_other_families_markers_as_text() {
-        // content-thinking-on, reasoning-then-content, and the two probes: neither `<tool_call>`
-        // nor `</think>` is this table's, so the fence stays content and the marker reasoning text.
         let events = run(PROMPT, "Hello!");
         assert_eq!(content(&events), "Hello!");
         assert_eq!(finish(&events), (FinishReason::Stop, 0));
@@ -222,9 +199,6 @@ mod tests {
 
     #[test]
     fn the_prompt_after_a_tool_result_leaves_the_output_in_content() {
-        // After a tool result the prompt ends in `[/TOOL_RESULTS]`, and its last `[/INST]` stands
-        // before the previous turn's calls: the replay walks into the call state, which the prompt
-        // never enters, so the output starts in content.
         let prompt = "[INST]Weather in Paris?[/INST][TOOL_CALLS]get_weather[ARGS]{\"city\": \
                       \"Paris\"}</s>[TOOL_RESULTS]{\"temperature\": 18}[/TOOL_RESULTS]";
         assert_eq!(
@@ -244,8 +218,6 @@ mod tests {
         assert_eq!(format.turn_opener(), Some("[/INST]"));
     }
 
-    /// The calls marker inside an argument string is that string's text, whole or cut across two
-    /// pieces; the next call starts at the marker behind the object's close.
     #[test]
     fn the_calls_marker_inside_an_argument_string_is_that_strings_text() {
         let first = "{\"note\": \"write [TOOL_CALLS] here\"}";
@@ -276,7 +248,6 @@ mod tests {
         }
     }
 
-    /// A key of the arguments object may spell the calls marker too: it is the key's text.
     #[test]
     fn the_calls_marker_inside_an_argument_key_is_that_keys_text() {
         let first = "{\"[TOOL_CALLS]\": \"here\"}";
@@ -301,8 +272,6 @@ mod tests {
         );
     }
 
-    /// A string nested in an array or an object of the arguments holds the calls marker as its
-    /// text as well.
     #[test]
     fn the_calls_marker_inside_a_nested_argument_string_is_that_strings_text() {
         let first = "{\"notes\": [\"write [TOOL_CALLS] here\", {\"next\": \"[TOOL_CALLS]\"}]}";

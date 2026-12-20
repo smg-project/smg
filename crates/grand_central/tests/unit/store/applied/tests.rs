@@ -103,7 +103,6 @@ fn decision(front: Loaded<'_, '_>) {
     assert_eq!(refused.err(), Some(DecisionRefused::Faulted));
 }
 
-/// The engine uses the same panic handler here and during controller upkeep in `Applied::sweep`.
 async fn step(engine: &InProcess) {
     engine.set_registry(Arc::new(Unread));
     let mut task = pin!(engine.run());
@@ -111,7 +110,6 @@ async fn step(engine: &InProcess) {
     assert!(goes_on.await, "the task waits for its next tick");
 }
 
-/// One engine counts faults from the unbound start, even under specs retained by readers.
 #[tokio::test(start_paused = true)]
 async fn the_panics_a_stores_engine_held_are_counted_past_their_documents() {
     let store = MemoryStore::new();
@@ -150,7 +148,6 @@ async fn the_panics_a_stores_engine_held_are_counted_past_their_documents() {
     store.upsert(member("http://worker-b:8000"));
     assert_eq!(held(), [3, 2, 1]);
 
-    // The third apply hands back the first spec while the reader still holds its snapshot.
     apply(3);
     assert_eq!(held(), [3, 2, 1], "behind the hand-back");
     decision(first.front());

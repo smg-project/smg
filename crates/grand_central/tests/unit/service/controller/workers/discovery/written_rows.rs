@@ -2,8 +2,6 @@ use smg_service_discovery::DISCOVERY_PROVIDER_LABEL;
 
 use super::*;
 
-/// A `RegisterWorker` call's row is not the provider's, whatever labels the
-/// call gave it, so a pass whose source lists it no more asks no removal.
 #[tokio::test]
 async fn a_pass_asks_no_removal_of_a_register_calls_row_that_bears_the_providers_label(
 ) -> Result<(), Box<dyn Error>> {

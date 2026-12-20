@@ -1,7 +1,3 @@
-//! The cases of the kept rings: what the ring of a generation holds, who
-//! fills it, what a request reads while it is filled, and what the warm
-//! task keeps and drops.
-
 use std::{sync::Barrier, time::Duration};
 
 use openai_protocol::{model_card::ModelCard, worker::WorkerType};
@@ -35,7 +31,6 @@ fn url(n: usize) -> String {
     format!("http://w{n}:8080")
 }
 
-/// A registry whose `model` is served by `members` workers.
 fn registry_of(members: usize) -> WorkerRegistry {
     let registry = WorkerRegistry::new();
     for n in 0..members {
@@ -46,7 +41,6 @@ fn registry_of(members: usize) -> WorkerRegistry {
     registry
 }
 
-/// The ring a request reads for `model_id` holds `urls` and no other.
 fn assert_ring_urls(rings: &KeptRings, registry: &WorkerRegistry, model_id: &str, urls: &[&str]) {
     let ring = rings.of(model_id, &registry.get_routing_snapshot(model_id));
     if urls.is_empty() {
@@ -64,8 +58,6 @@ fn assert_ring_urls(rings: &KeptRings, registry: &WorkerRegistry, model_id: &str
     }
 }
 
-/// Two rings place alike: as many workers and positions, and one worker for
-/// each of a spread of keys.
 fn assert_same_placements(left: &HashRing, right: &HashRing) {
     assert_eq!(left.worker_count(), right.worker_count());
     assert_eq!(left.len(), right.len());
@@ -79,7 +71,6 @@ fn assert_same_placements(left: &HashRing, right: &HashRing) {
     }
 }
 
-/// Runs two writers of `registry` at once.
 fn written_at_once(
     registry: &WorkerRegistry,
     first: impl FnOnce(&WorkerRegistry) + Send,
@@ -98,7 +89,6 @@ fn written_at_once(
     });
 }
 
-/// Waits until `holds`, the warm task and its fills running meanwhile.
 async fn until(what: &str, mut holds: impl FnMut() -> bool) {
     let bound = Instant::now() + Duration::from_secs(60);
     while !holds() {
@@ -125,7 +115,6 @@ fn a_models_ring_holds_its_workers_and_the_model_less_ring_every_worker_once() {
         "model-b",
         &["http://w1:8080", "http://w2:8080"],
     );
-    // A worker of two models takes one share of the model-less ring.
     assert_ring_urls(
         &rings,
         &registry,
@@ -167,7 +156,6 @@ fn a_ring_follows_removals_and_a_model_nobody_serves_has_none() {
 
     registry.remove_by_url("http://w1:8080");
     assert_ring_urls(&rings, &registry, "model-a", &[]);
-    // An empty registry has no ring to place on.
     assert_ring_urls(&rings, &registry, UNKNOWN_MODEL_ID, &[]);
 }
 
@@ -203,13 +191,10 @@ fn a_replacement_moves_a_worker_between_the_rings_of_its_models() {
     );
 }
 
-/// A ring is read off the generation, so two writers at once leave the rings
-/// of the membership they leave, in whatever order they published.
 #[test]
 fn writers_at_once_leave_the_rings_of_the_membership_they_leave() {
     let rings = KeptRings::default();
 
-    // Two registrations.
     let registry = WorkerRegistry::new();
     written_at_once(
         &registry,
@@ -229,7 +214,6 @@ fn writers_at_once_leave_the_rings_of_the_membership_they_leave() {
     assert_ring_urls(&rings, &registry, "model-b", &both);
     assert_ring_urls(&rings, &registry, UNKNOWN_MODEL_ID, &both);
 
-    // The removals of a model's two workers: the last one is not restored.
     let registry = WorkerRegistry::new();
     let ids = both.map(|url| registry.register(worker_serving(url, &["model"])));
     let [first, second] = ids.map(|id| id.expect("a worker"));
@@ -245,7 +229,6 @@ fn writers_at_once_leave_the_rings_of_the_membership_they_leave() {
     assert_ring_urls(&rings, &registry, "model", &[]);
     assert_ring_urls(&rings, &registry, UNKNOWN_MODEL_ID, &[]);
 
-    // A removal and a registration: the new worker is not erased.
     let registry = WorkerRegistry::new();
     let old = registry
         .register(worker_serving("http://old:8080", &["model"]))
@@ -264,8 +247,6 @@ fn writers_at_once_leave_the_rings_of_the_membership_they_leave() {
     assert_ring_urls(&rings, &registry, "model", &["http://new:8080"]);
     assert_ring_urls(&rings, &registry, UNKNOWN_MODEL_ID, &["http://new:8080"]);
 
-    // A replacement that changes a worker's models and the removal of the
-    // last other worker of one of them.
     let registry = WorkerRegistry::new();
     let first = registry
         .register(worker_serving("http://first:8080", &["old", "kept"]))
@@ -334,9 +315,6 @@ fn an_encode_worker_registered_beside_a_prefill_one_stays_selectable() {
     assert_eq!(info.hash_ring.expect("the model's ring").worker_count(), 2);
 }
 
-/// A kept ring is the fill's starting point alone: whichever ring a
-/// generation's cell is filled from, it holds the ring a whole build makes
-/// of the generation's members.
 #[test]
 fn a_ring_filled_from_any_kept_ring_is_the_ring_of_its_generation() {
     let whole = HashRing::new((0..8).map(url));
@@ -366,15 +344,9 @@ fn a_request_fills_the_ring_of_a_generation_once_and_keeps_none() {
         .of("model", &registry.get_routing_snapshot("model"))
         .expect("the model's ring");
     assert!(Arc::ptr_eq(&first, &again), "one ring a generation");
-    // With no warm task every generation's first reader builds its ring
-    // whole: nothing was kept to reconcile from.
     assert!(rings.kept.is_empty(), "only the warm task keeps a ring");
 }
 
-/// A refresh of model cards publishes the generation again over the same
-/// members and sends no event, so no task wakes for it: the next request
-/// takes the ring the task kept, with nothing hashed and no ring built, and
-/// leaves it in the generation's cell.
 #[test]
 fn a_generation_published_again_over_its_members_reads_the_kept_ring() {
     let registry = registry_of(4);
@@ -408,10 +380,6 @@ fn a_generation_published_again_over_its_members_reads_the_kept_ring() {
     );
 }
 
-/// A replacement puts its worker last in the model's list and leaves it
-/// where it stood in the ring, and the model-less list is in no order of
-/// the ring's. A generation published again still takes the kept ring: the
-/// ring is known by the list it was filled over, not by its own order.
 #[test]
 fn a_generation_published_again_takes_the_kept_ring_whatever_order_the_ring_keeps() {
     let registry = WorkerRegistry::new();
@@ -466,9 +434,6 @@ fn a_generation_published_again_takes_the_kept_ring_whatever_order_the_ring_keep
     }
 }
 
-/// A generation over other members at equal count reads the kept ring and
-/// leaves its cell empty: the kept ring is not its ring. The task's fill
-/// then puts in the ring of its own members.
 #[test]
 fn a_generation_over_other_members_at_equal_count_takes_no_kept_ring() {
     let registry = registry_of(2);
@@ -501,8 +466,6 @@ fn a_generation_over_other_members_at_equal_count_takes_no_kept_ring() {
     );
 }
 
-/// The task's step and the requests of a fresh generation race for its
-/// cell: one of them fills it, and all read that one ring.
 #[test]
 fn readers_that_race_the_task_for_a_generation_read_the_one_ring_it_holds() {
     const READERS: usize = 7;
@@ -545,7 +508,6 @@ fn readers_that_race_the_task_for_a_generation_read_the_one_ring_it_holds() {
     }
 }
 
-/// The ring the task keeps for `model_id`.
 fn kept(rings: &KeptRings, model_id: &str) -> Option<Arc<HashRing>> {
     rings.kept.get(model_id).map(|kept| Arc::clone(&kept.ring))
 }
@@ -577,8 +539,6 @@ async fn the_task_fills_the_ring_of_a_generation_before_a_request_reads_it() {
     );
 }
 
-/// Registrations that wait together are one fill, of the generation that
-/// stands: the generations between them are never read, and build no ring.
 #[tokio::test]
 async fn the_task_fills_a_wave_once_from_the_ring_it_kept() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -630,9 +590,6 @@ async fn the_task_drops_the_ring_of_a_model_whose_last_worker_leaves() {
     until("no ring kept", || rings.kept.is_empty()).await;
 }
 
-/// A lag loses events: the task then fills every model the registry holds
-/// and drops the kept ring of a model that left, whose removal it never
-/// heard.
 #[tokio::test]
 async fn after_a_lag_the_task_fills_what_stands_and_drops_what_left() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -649,9 +606,6 @@ async fn after_a_lag_the_task_fills_what_stands_and_drops_what_left() {
     })
     .await;
 
-    // More events than the registry's channel holds, the task never run
-    // between them: the oldest, the removal of the model's last worker, is
-    // lost to every listener.
     let mut witness = registry.subscribe_events();
     registry.remove(&leaves).expect("the removal");
     for _ in 0..2048 {
@@ -677,8 +631,6 @@ async fn after_a_lag_the_task_fills_what_stands_and_drops_what_left() {
     assert_eq!(kept(&rings, "stays").expect("kept").worker_count(), 1);
 }
 
-/// The task holds neither the registry nor the rings: it ends with the
-/// registry, and at the first event after the rings are gone.
 #[tokio::test]
 async fn the_task_ends_with_the_registry_or_the_rings() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -707,9 +659,6 @@ async fn the_task_ends_with_the_registry_or_the_rings() {
     .await;
 }
 
-/// While the task lives a request fills no ring: ahead of the task it reads
-/// the ring kept before the membership change, and leaves the generation's
-/// cell to the task.
 #[tokio::test]
 async fn a_request_ahead_of_the_task_reads_the_kept_ring_and_fills_none() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -739,8 +688,6 @@ async fn a_request_ahead_of_the_task_reads_the_kept_ring_and_fills_none() {
     assert_same_placements(&read, &HashRing::new((0..2).map(url)));
 }
 
-/// A model's first requests, before the task has kept a ring for it, read
-/// no ring and are placed with none: no request builds a first ring.
 #[tokio::test]
 async fn a_models_first_requests_read_no_ring_until_the_task_keeps_one() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -762,9 +709,6 @@ async fn a_models_first_requests_read_no_ring_until_the_task_keeps_one() {
     assert_ring_urls(&rings, &registry, "model", &[url(0).as_str()]);
 }
 
-/// A task counts as living from its start to its end, and a runtime that
-/// ends drops it: the requests then fill the rings of their generations
-/// again, where they would read a ring nobody renews.
 #[test]
 fn a_task_that_ended_with_its_runtime_leaves_the_fills_to_the_requests() {
     let registry = Arc::new(registry_of(1));
@@ -779,15 +723,11 @@ fn a_task_that_ended_with_its_runtime_leaves_the_fills_to_the_requests() {
         "a task lives: the fill is its own"
     );
 
-    // The task never ran, and ends here with its runtime.
     drop(runtime);
     assert_ring_urls(&rings, &registry, "model", &[url(0).as_str()]);
     assert!(generation.hash_ring_is_filled(), "the request filled it");
 }
 
-/// A replacement names the models of the worker it replaced too: the task
-/// drops the kept ring of a model the replacement emptied, and fills the
-/// ring of the model the worker serves now.
 #[tokio::test]
 async fn the_task_follows_a_replacement_that_moves_a_worker_to_another_model() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -809,8 +749,6 @@ async fn the_task_follows_a_replacement_that_moves_a_worker_to_another_model() {
     .await;
 }
 
-/// What the registry held before the task listened sent it no event: its
-/// first pass fills the ring of every model the registry holds.
 #[tokio::test]
 async fn the_tasks_first_pass_fills_what_the_registry_held_before_it() {
     let registry = Arc::new(registry_of(3));
@@ -827,9 +765,6 @@ async fn the_tasks_first_pass_fills_what_the_registry_held_before_it() {
     assert_eq!(kept(&rings, "model").expect("kept").worker_count(), 3);
 }
 
-/// Beside the task's step the requests of a fresh generation read the ring
-/// kept before it or the generation's own, and build none: only a ring of
-/// the task is ever read.
 #[test]
 fn requests_beside_the_tasks_step_read_the_kept_ring_or_the_generations_own() {
     const READERS: usize = 7;
@@ -876,8 +811,6 @@ fn requests_beside_the_tasks_step_read_the_kept_ring_or_the_generations_own() {
     }
 }
 
-/// A lag can be met while the waiting events are drained, with no wait
-/// before it: every model is then filled, as after a lag met in the wait.
 #[test]
 fn a_lag_met_in_the_drain_names_every_model() {
     let registry = registry_of(1);
@@ -894,9 +827,6 @@ fn a_lag_met_in_the_drain_names_every_model() {
     assert!(changed.everything, "the burst overflows the channel");
 }
 
-/// Where one model holds every worker the model-less ring is over that
-/// model's members: its fill starts from the model's ring and hashes
-/// nothing again.
 #[test]
 fn the_model_less_fill_starts_from_the_ring_of_the_only_model() {
     let everything = || Changed {
@@ -910,7 +840,6 @@ fn the_model_less_fill_starts_from_the_ring_of_the_only_model() {
     let model_less = kept(&rings, UNKNOWN_MODEL_ID).expect("the model-less ring");
     assert!(model_less.shares_positions_with(&of_the_model));
 
-    // With a second model the model-less ring is over more than either's.
     registry
         .register(worker_serving("http://other:8080", &["other"]))
         .expect("a worker of another model");
@@ -921,9 +850,6 @@ fn the_model_less_fill_starts_from_the_ring_of_the_only_model() {
     assert!(!model_less.shares_positions_with(&of_the_model));
 }
 
-/// The rings are current where a request placed now walks the ring of its
-/// own membership: always with no task, since the request fills that ring,
-/// and with a task once its fill has followed the membership change.
 #[tokio::test]
 async fn the_rings_are_current_once_the_task_has_followed_a_change() {
     let registry = Arc::new(registry_of(1));
@@ -949,9 +875,6 @@ async fn the_rings_are_current_once_the_task_has_followed_a_change() {
     );
 }
 
-/// A refresh of model cards publishes the generations again and sends no
-/// event, so the task does not come. The rings still read current with no
-/// request in between: the reader takes the kept rings as a request would.
 #[test]
 fn the_rings_read_current_after_a_card_refresh_with_no_request() {
     let registry = registry_of(4);
@@ -993,9 +916,6 @@ fn the_rings_read_current_after_a_card_refresh_with_no_request() {
     }
 }
 
-/// The task alone writes a kept ring, from the generation that stands when
-/// it fills, so a kept ring never steps back to an earlier membership. A
-/// request can hold an earlier generation, and writes no kept ring.
 #[test]
 fn a_kept_ring_never_steps_back_and_a_request_writes_none() {
     let registry = registry_of(2);
@@ -1008,9 +928,8 @@ fn a_kept_ring_never_steps_back_and_a_request_writes_none() {
     let standing = kept(&rings, "model").expect("the ring of the generation that stands");
     assert_eq!(standing.worker_count(), 3);
 
-    // A request that still holds the earlier generation reads the kept
-    // ring while a task lives, and fills its own generation's ring with
-    // none: either way the kept ring stays the one that stands.
+    // A request holding the earlier generation reads the kept ring while a task lives, and fills
+    // its own generation's ring with none; either way the kept ring stays the one that stands.
     for (task_lives, on_ring) in [(true, 3), (false, 2)] {
         let _task = task_lives.then(|| Warming::start(&rings.warming));
         let read = rings.of("model", &earlier).expect("a ring");

@@ -1,5 +1,3 @@
-//! A host keeps a held request between placement attempts on an admission ticket.
-
 use std::{
     fmt,
     future::Future,
@@ -15,29 +13,19 @@ use super::{
 };
 use crate::tracking::lease::ReleaseReason;
 
-/// A host using `StageRegistry::holding_requests` starts each request that may wait
-/// with an empty hold. Pass [`Self::stated`] to each placement and give any unplaced
-/// answer to [`Self::keep`]. Check [`Self::waits`] before interpreting that answer.
-///
-/// Dropping the hold gives up both the current ticket and any turned ticket
-/// that the next attempt hasn't handed back.
+/// A host using `StageRegistry::holding_requests` starts each request that may wait with an empty
+/// hold.
 #[derive(Default)]
 pub struct RequestHold {
-    /// Box both parts on the first write. The hold drops them itself.
     parts: ManuallyDrop<OnceLock<Box<Parts>>>,
 }
 
 #[derive(Default)]
 struct Parts {
-    /// The next attempt's ticket and deadline on this host's clock.
     turned: Option<(Kept, Instant)>,
-    /// At most one held answer per attempt, with its issuing engine.
     answer: OnceLock<Kept>,
 }
 
-/// On unwind or disconnect, give up the ticket so it cannot block its band
-/// or reserve room until upkeep. A ticket already handed back is off file.
-/// See [`RequestHold::turn`] for the case where the same number returns.
 struct Kept(&'static InProcess, Ticket);
 
 impl Drop for Kept {
@@ -62,9 +50,8 @@ fn let_go(parts: &mut ManuallyDrop<OnceLock<Box<Parts>>>) {
 }
 
 impl RequestHold {
-    /// Until the turn arrives, pass no ticket. Then pass the same number with only
-    /// the remaining wait in microseconds. The engine limits a new ticket to that
-    /// remainder, so another hold cannot restart the first ticket's wait.
+    /// Until the turn arrives, pass no ticket; then pass the same number with only the remaining
+    /// wait in microseconds.
     #[inline]
     #[must_use]
     pub fn stated(&self) -> Option<Ticket> {
@@ -75,9 +62,8 @@ impl RequestHold {
         Some(ticket)
     }
 
-    /// Pass the hold lent to this attempt and the engine that returned `unplaced`.
-    /// Only [`Unplaced::Held`] supplies a ticket. This call immediately gives it up
-    /// if there is no hold or the hold already has an answer.
+    /// Keeps the ticket of a held `unplaced` from `engine` in the hold `lent` to this attempt, or
+    /// gives it up where there is no hold or the hold already has an answer.
     #[cold]
     pub fn keep(lent: Option<&Self>, engine: &'static InProcess, unplaced: &Unplaced) {
         let Unplaced::Held(ticket) = *unplaced else {
@@ -100,14 +86,8 @@ impl RequestHold {
         parts.is_some_and(|parts| parts.answer.get().is_some())
     }
 
-    /// Returns `None` without a held answer. Use the attempt's own result then.
-    /// Otherwise await the turn on a runtime with a timer and retry with the returned
-    /// hold. On timeout ([`Turn::Waited`]) or shutdown ([`Turn::Closed`]), refuse the
-    /// request with the supplied retry hint.
-    ///
-    /// Dropping an unfinished wait gives up the ticket even before the first poll.
-    /// A controller retry may return the turned ticket's number when the controller
-    /// gave no answer or queued the request again. Keep that ticket for the new wait.
+    /// Returns `None` without a held answer. Dropping an unfinished wait gives up the ticket even
+    /// before the first poll.
     #[inline]
     #[must_use]
     pub fn turn(self) -> Option<impl Future<Output = Result<Self, Turn>> + Send> {

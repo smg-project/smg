@@ -1,13 +1,3 @@
-//! A response the client expects stored (`store` unset or true, not
-//! `background`) is answered as stored or not at all. With the history store
-//! down, a buffered request answers 503 `storage_unavailable` instead of a
-//! completed response whose id is unknown afterwards, and a stream ends with
-//! `response.failed` carrying the same code after its deltas; a `store: false`
-//! request stores nothing and is unaffected. Through the real app over an
-//! in-process scripted engine, with a history backend whose server went away
-//! after start-up (a stand-in Redis answers the start-up contact and is then
-//! dropped; the client connects per call, and nothing listens any more).
-
 use std::sync::Arc;
 
 use axum::{
@@ -33,10 +23,6 @@ use crate::{common, scripted_worker};
 
 const MODEL: &str = "stored-response-model";
 
-/// A stand-in Redis for the start-up contact: one connection at a time, every
-/// command answered `+PONG` (the contact is one `PING`), until the task is
-/// aborted; the port then refuses every connection, the store that went away
-/// after start-up.
 #[expect(
     clippy::unwrap_used,
     clippy::disallowed_methods,
@@ -52,8 +38,7 @@ fn redis_stand_in(listener: TcpListener) -> tokio::task::JoinHandle<()> {
                 if n == 0 {
                     break;
                 }
-                // One answer per command: a command is a RESP array, `*<n>`
-                // at the start of a line.
+                // One answer per command: a command is a RESP array, `*<n>` at the start of a line.
                 let commands = buf[..n]
                     .iter()
                     .enumerate()
@@ -69,8 +54,6 @@ fn redis_stand_in(listener: TcpListener) -> tokio::task::JoinHandle<()> {
     })
 }
 
-/// The app over one scripted engine, its history on a store whose server went
-/// away after start-up. The engine's task is aborted when the handle drops.
 #[expect(
     clippy::unwrap_used,
     clippy::disallowed_methods,
@@ -112,8 +95,6 @@ async fn app() -> (Router, tokio::task::AbortHandle) {
         .build_unchecked();
     config.health_check.disable_health_check = true;
     let tokenizers = common::mock_tokenizer_registry(MODEL).await;
-    // The store answers the start-up contact and is then gone: nothing
-    // listens on its port, every call is refused.
     let store = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let store_port = store.local_addr().unwrap().port();
     let stand_in = redis_stand_in(store);
@@ -130,8 +111,7 @@ async fn app() -> (Router, tokio::task::AbortHandle) {
     .await
     .unwrap();
     stand_in.abort();
-    // Awaited so the listener and its connection are closed before the first
-    // request.
+    // Awaited so the listener and its connection are closed before the first request.
     let _ = stand_in.await;
     let context = common::create_test_context_with_storages(config, tokenizers, storages).await;
     context.worker_registry.register(worker).unwrap();
@@ -140,8 +120,6 @@ async fn app() -> (Router, tokio::task::AbortHandle) {
     (app, engine.abort_handle())
 }
 
-/// One `POST /v1/responses`: the status, the whole body and the body's JSON
-/// (`Null` for a stream).
 #[expect(clippy::unwrap_used, reason = "test helper: failures should panic")]
 async fn post(app: &Router, body: Value) -> (StatusCode, String, Value) {
     let request = Request::builder()
@@ -160,7 +138,6 @@ async fn post(app: &Router, body: Value) -> (StatusCode, String, Value) {
     (status, text, json)
 }
 
-/// The `data:` payloads of an SSE body, in order.
 fn events(body: &str) -> Vec<Value> {
     body.lines()
         .filter_map(|line| line.strip_prefix("data: "))
@@ -177,7 +154,6 @@ async fn a_buffered_response_whose_record_could_not_be_written_is_not_answered_a
     assert_eq!(body["error"]["code"], "storage_unavailable", "{body}");
     assert_eq!(body["error"]["type"], "server_error", "{body}");
 
-    // Nothing of an unstored request touches the store.
     let (status, _, body) = post(
         &app,
         json!({"model": MODEL, "input": "Hello", "store": false}),

@@ -1,16 +1,9 @@
-//! `--rdma-listen-ip` takes an IP address: a value that is not one is a
-//! configuration error (the gateway exits non-zero with the field in the
-//! error, and its port is never bound) where it used to start and fail only
-//! when the RDMA lane came up; an address serves. The lane's switch is on in
-//! both cases, as in a deployment that sets the flag.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::allow_attributes)]
 
 use gateway_launch::{launch, Until, EXIT_TIMEOUT};
 
 use crate::gateway_launch;
 
-/// A listener address that is not an IP address is refused before anything
-/// listens, with the field and the value in the error and without a panic.
 #[test]
 fn a_listen_ip_that_is_not_an_address_refuses_to_start() {
     let dir = tempfile::tempdir().expect("a temp dir");

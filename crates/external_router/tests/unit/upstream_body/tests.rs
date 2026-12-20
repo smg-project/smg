@@ -3,8 +3,6 @@ use crate::test_support::{text_of, upstream};
 
 const UPSTREAM_REFUSAL: &str = r#"{"error":{"message":"Rate limit reached for model in organization org-abc123 project proj_xyz789","type":"rate_limit","code":"rate_limit_exceeded"}}"#;
 
-/// A provider's refusal reaches the caller under its status and content
-/// type with the operator's organization and project gone.
 #[tokio::test]
 async fn an_upstream_errors_body_loses_the_operators_identifiers() {
     let response = answer_error(
@@ -21,8 +19,6 @@ async fn an_upstream_errors_body_loses_the_operators_identifiers() {
     assert!(text.contains(r#""code":"rate_limit_exceeded""#), "{text}");
 }
 
-/// An error body past the bound is not buffered or relayed: the caller
-/// gets the upstream's status with the gateway's envelope and none of it.
 #[tokio::test]
 async fn an_upstream_error_body_past_the_bound_is_answered_without_it() {
     let body = format!(
@@ -36,9 +32,6 @@ async fn an_upstream_error_body_past_the_bound_is_answered_without_it() {
     assert!(text.contains("too large"), "{text}");
 }
 
-/// A refusal whose body cannot be read keeps the upstream's status: the
-/// caller gets it with the gateway's envelope and without the transport
-/// error's text, not a 500 the retry layer would act on.
 #[tokio::test]
 async fn an_upstream_error_body_that_cannot_be_read_keeps_the_upstreams_status() {
     let chunks = vec![
