@@ -185,7 +185,7 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<ts::GetLoadsR
     let max_running_requests = state
         .shared
         .running_window(state.model.max_running_requests);
-    let ranks = state.shared.rank_count(state.model.data_parallel_size);
+    let ranks = crate::kv_events::RankLoads::managed_ranks(state);
     let mut snapshot = client.get_loads_by_rank();
     let now = std::time::Instant::now();
     for load in &mut snapshot.loads {
@@ -196,7 +196,7 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<ts::GetLoadsR
     let (loads, aggregate, dp_rank_count_verified) = rank_entries_verified(
         snapshot,
         |rank| state.shared.kv_capacity_tokens_for_rank(rank),
-        ranks,
+        &ranks,
         dp_rank,
         |load, figures| reported_entry(state, load, figures, max_running_requests, client),
         |dp_rank, max_total_num_tokens| {
@@ -221,8 +221,8 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<ts::GetLoadsR
     })
 }
 
-/// `None` names rank 0; a rank past the connected ones has no entry, and an encode worker has none
-/// at all.
+/// `None` names the lowest managed rank; an unmanaged rank has no entry, and an encode worker has
+/// none at all.
 pub(super) fn rank_load_with_status(
     state: &State,
     dp_rank: Option<i32>,
@@ -234,10 +234,11 @@ pub(super) fn rank_load_with_status(
     let max_running_requests = state
         .shared
         .running_window(state.model.max_running_requests);
+    let ranks = crate::kv_events::RankLoads::managed_ranks(state);
     rank_entry_with_status(
         |rank| client.rank_load_by_rank(rank),
         |rank| state.shared.kv_capacity_tokens_for_rank(rank),
-        state.shared.rank_count(state.model.data_parallel_size),
+        &ranks,
         dp_rank,
         |load, figures| reported_entry(state, load, figures, max_running_requests, client),
         |rank, max_total_num_tokens| {

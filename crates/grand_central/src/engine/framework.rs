@@ -19,6 +19,8 @@ use super::{
     records::{PoolRecords, RowWords},
     RefusedPlaces,
 };
+#[cfg(feature = "in-process")]
+use crate::policies::cache_aware::DEFAULT_THRESHOLD;
 use crate::{
     document::spec::{Assignment, Needs},
     engine::{
@@ -32,8 +34,8 @@ use crate::{
         masks::AscendingMask,
         sticky_sessions::{self, Claim, SessionPins, SessionRule, SessionTable, SessionVerdict},
         view::{
-            mean_in_flight, AffinityRows, Candidate, Constraints, LoadReportCutoff, Phase,
-            PoolFacts, RequestFacts, Session, WorkerId,
+            mean_in_flight, AffinityRows, Candidate, Constraints, Phase, PoolFacts, RequestFacts,
+            Session, WorkerId,
         },
         warm_up::WarmUpRule,
     },
@@ -391,6 +393,10 @@ pub trait Scorer: Lifecycle + Debug {
     /// The warm-up ruling this stage applies, where it applies one: what a host that names a pool's
     /// warming rows enters ([`WarmUpRule::list_warming_rows`]).
     fn warm_up_rule(&self) -> Option<WarmUpRule> {
+        None
+    }
+
+    fn match_threshold(&self) -> Option<f32> {
         None
     }
 
@@ -1609,9 +1615,8 @@ impl Buffers {
         named: &AffinityRows<'_>,
         candidates: &[Candidate],
         keep: &mut dyn FnMut(&Candidate) -> bool,
-        cutoff: LoadReportCutoff,
     ) -> (f32, bool) {
-        join_named(facts, named, candidates, keep, &mut self.kept, cutoff)
+        join_named(facts, named, candidates, keep, &mut self.kept)
     }
 
     #[inline(always)]
@@ -1621,9 +1626,8 @@ impl Buffers {
         named: &AffinityRows<'_>,
         candidates: &[Candidate],
         keep: &mut dyn FnMut(&Candidate) -> bool,
-        cutoff: LoadReportCutoff,
     ) -> Option<(f32, bool)> {
-        join_or_none(facts, named, candidates, keep, &mut self.kept, cutoff)
+        join_or_none(facts, named, candidates, keep, &mut self.kept)
     }
 
     #[inline(always)]
@@ -3653,9 +3657,7 @@ fn run_whole_first(
     buf: &mut Buffers,
 ) -> Decision {
     let at = usize::from(index);
-    let by_rank = engine.marks[at].ranked()
-        && engine.orders[at].fronts != 0
-        && reports_stand(engine, facts, pool, set.candidates, cx);
+    let by_rank = engine.marks[at].ranked() && engine.orders[at].fronts != 0 && pool.reported;
     whole_pass(engine, index, facts, pool, set, cx, buf, by_rank)
 }
 
@@ -3876,7 +3878,6 @@ fn drawn_spill_load(
     facts: &RequestFacts<'_>,
     candidates: &[Candidate],
     kept: &[u32],
-    cutoff: LoadReportCutoff,
     has_holders: bool,
 ) -> (f32, bool) {
     if !has_holders {
@@ -3888,7 +3889,7 @@ fn drawn_spill_load(
         let row = &candidates[i as usize];
         let local = facts.in_flight(row);
         sum += u64::from(local);
-        idle |= !idle && local == 0 && cutoff.load(row).is_some_and(|load| load.queue_idle());
+        idle |= !idle && local == 0 && row.load.as_ref().is_some_and(|load| load.queue_idle());
     }
     (sum as f32 / kept.len().max(1) as f32, idle)
 }
@@ -3899,9 +3900,8 @@ fn join_named(
     candidates: &[Candidate],
     keep: &mut dyn FnMut(&Candidate) -> bool,
     kept: &mut Vec<u32>,
-    cutoff: LoadReportCutoff,
 ) -> (f32, bool) {
-    let loads = drawn_spill_load(facts, candidates, kept, cutoff, !named.holders.is_empty());
+    let loads = drawn_spill_load(facts, candidates, kept, !named.holders.is_empty());
     let holders = named.holders.iter().map(|holder| holder.row);
     for row in holders.chain(named.warming.iter().copied()) {
         if !kept.contains(&row) && candidates.get(row as usize).is_some_and(&mut *keep) {
@@ -3917,9 +3917,8 @@ fn join_or_none(
     candidates: &[Candidate],
     keep: &mut dyn FnMut(&Candidate) -> bool,
     kept: &mut Vec<u32>,
-    cutoff: LoadReportCutoff,
 ) -> Option<(f32, bool)> {
-    let loads = drawn_spill_load(facts, candidates, kept, cutoff, !named.holders.is_empty());
+    let loads = drawn_spill_load(facts, candidates, kept, !named.holders.is_empty());
     let drawn = kept.len();
     for holder in named.holders {
         let row = holder.row;
@@ -3983,10 +3982,6 @@ fn taken_up(
     (again && left.of == DrawOf::of(profile, facts, fixed)).then_some(left)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the draw's inputs and buffers plus the cutoff shared with the scorers"
-)]
 #[inline(never)]
 fn order_joined<const AGAIN: bool>(
     profile: Planned<'_>,
@@ -3996,15 +3991,14 @@ fn order_joined<const AGAIN: bool>(
     keep: &mut dyn FnMut(&Candidate) -> bool,
     buf: &mut Buffers,
     out: &mut Targets,
-    cutoff: LoadReportCutoff,
 ) {
     let (mean, drawn_idle_peer) = if AGAIN {
-        let Some(loads) = buf.join_or_none(after, &named, candidates, keep, cutoff) else {
+        let Some(loads) = buf.join_or_none(after, &named, candidates, keep) else {
             return;
         };
         loads
     } else {
-        buf.join_named(after, &named, candidates, keep, cutoff)
+        buf.join_named(after, &named, candidates, keep)
     };
     let joined = RequestFacts {
         named: Some(AffinityRows {
@@ -4174,11 +4168,6 @@ fn run_drawn(
                     &mut keep,
                     buf,
                     &mut targets,
-                    engine
-                        .max_report_age_ms
-                        .map_or(LoadReportCutoff::ANY_AGE, |ms| {
-                            LoadReportCutoff::new(after.now_micros, ms)
-                        }),
                 );
             }
             _ => {
@@ -4704,11 +4693,6 @@ fn run_drawn_written<const AGAIN: bool>(
                     &mut keep,
                     buf,
                     &mut targets,
-                    engine
-                        .max_report_age_ms
-                        .map_or(LoadReportCutoff::ANY_AGE, |ms| {
-                            LoadReportCutoff::new(after.now_micros, ms)
-                        }),
                 );
             }
             Some(named) if AGAIN && named.asks_again() => {
@@ -5519,6 +5503,9 @@ pub struct Engine {
     shadow_rings: bool,
     profile_needs: Vec<Needs>,
     named_by: Vec<NamedBy>,
+    /// Per profile, its match threshold if it reads affinity, else `-1.0`. Empty if none reads it.
+    #[cfg(feature = "in-process")]
+    selection_thresholds: Arc<[f32]>,
     rows_word: Vec<u16>,
     most_rows: u16,
     row_tests: Vec<Option<RowTests>>,
@@ -5571,7 +5558,6 @@ pub struct Engine {
     host_holds: bool,
     #[cfg(feature = "in-process")]
     asks_ring_by_request: bool,
-    max_report_age_ms: Option<u64>,
     keepers: Vec<StagePlace>,
     takers: Takers,
     pub(crate) sent_credits: Vec<Arc<DispatchCredit>>,
@@ -5587,6 +5573,8 @@ pub struct Engine {
     sent_born: Vec<u64>,
     #[cfg(feature = "in-process")]
     sent_under: Vec<SentSettings>,
+    #[cfg(feature = "in-process")]
+    sent_counts_ended: Vec<bool>,
     #[cfg(feature = "in-process")]
     heard_since: Vec<(StagePlace, u64)>,
     #[cfg(feature = "in-process")]
@@ -6740,6 +6728,26 @@ impl Engine {
             .zip(&row_tests)
             .map(|(profile, &folded)| profile.named_by(folded))
             .collect();
+        #[cfg(feature = "in-process")]
+        let selection_thresholds: Arc<[f32]> = if profile_needs.iter().any(|own| own.affinity) {
+            profiles
+                .iter()
+                .zip(&profile_needs)
+                .map(|(profile, needs)| {
+                    if needs.affinity {
+                        profile
+                            .scorers
+                            .iter()
+                            .find_map(|stage| stage.scorer.match_threshold())
+                            .unwrap_or(DEFAULT_THRESHOLD)
+                    } else {
+                        -1.0
+                    }
+                })
+                .collect()
+        } else {
+            Arc::default()
+        };
         let keepers = StagePlace::keepers(&profiles);
         let own = if bindings.iter().any(|binding| binding.sessions.is_some()) {
             EventSet::NONE
@@ -6978,6 +6986,8 @@ impl Engine {
             most_rows: u16::from(profile_needs.iter().any(|own| own.affinity)),
             profile_needs,
             named_by,
+            #[cfg(feature = "in-process")]
+            selection_thresholds,
             row_tests,
             own_pickers,
             unasked,
@@ -7032,7 +7042,6 @@ impl Engine {
             host_holds: false,
             #[cfg(feature = "in-process")]
             asks_ring_by_request: false,
-            max_report_age_ms: None,
             keepers,
             takers,
             sent_credits: Vec::new(),
@@ -7048,6 +7057,8 @@ impl Engine {
             sent_born: Vec::new(),
             #[cfg(feature = "in-process")]
             sent_under: Vec::new(),
+            #[cfg(feature = "in-process")]
+            sent_counts_ended: Vec::new(),
             #[cfg(feature = "in-process")]
             heard_since: Vec::new(),
             #[cfg(feature = "in-process")]
@@ -7137,6 +7148,14 @@ impl Engine {
         self.sent_credits[at].settings
     }
 
+    #[cfg(feature = "controller")]
+    fn sent_counts_ended_at(&self, at: usize) -> bool {
+        self.sent_counts_ended
+            .get(at)
+            .copied()
+            .unwrap_or_else(|| self.sent_credits[at].counts_ended())
+    }
+
     #[cfg(feature = "in-process")]
     fn ends_behind(&self, standing: &Engine, credit: &DispatchCredit, stood: Option<u64>) {
         if !self.ends_sends() {
@@ -7185,6 +7204,11 @@ impl Engine {
         self.sent_born = vec![self.generation; self.sent_credits.len()];
         let own = self.sent_credits.iter().map(|count| count.settings);
         self.sent_under = own.collect();
+        self.sent_counts_ended = self
+            .sent_credits
+            .iter()
+            .map(|count| count.counts_ended())
+            .collect();
         let mut lone = Vec::new();
         let mut left: Vec<usize> = (0..standing.sent_credits.len()).collect();
         for count in 0..self.sent_credits.len() {
@@ -7328,6 +7352,8 @@ impl Engine {
     #[cfg(feature = "in-process")]
     fn read_as(&self, at: usize, standing: &Self, stood: usize) -> bool {
         let asked = |of: &Self, at: usize| of.sent_of.get(at).is_some_and(Option::is_some);
+        let threshold =
+            |of: &Self, at: usize| of.selection_thresholds.get(at).copied().unwrap_or(-1.0);
         let listed = || {
             let mut lists = self.listed(at).zip(standing.listed(stood));
             lists.all(|(here, there)| here.eq(there))
@@ -7339,6 +7365,7 @@ impl Engine {
             && self.reads_no_request[at] == standing.reads_no_request[stood]
             && self.orders[at] == standing.orders[stood]
             && self.named_by[at] == standing.named_by[stood]
+            && threshold(self, at).to_bits() == threshold(standing, stood).to_bits()
             && self.row_tests[at] == standing.row_tests[stood]
             && self.plans[at].same_as(&standing.plans[stood])
             && self.head_places[at] == standing.head_places[stood]
@@ -8387,6 +8414,23 @@ impl Engine {
     }
 
     #[cfg(feature = "in-process")]
+    pub(crate) fn profile_affinity_mask(&self) -> (u64, bool) {
+        let all = self.profile_needs.iter().all(|n| n.affinity);
+        let mask = self
+            .profile_needs
+            .iter()
+            .enumerate()
+            .take(64)
+            .fold(0u64, |m, (i, n)| m | (u64::from(n.affinity) << i));
+        (mask, all)
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn selection_thresholds(&self) -> Arc<[f32]> {
+        Arc::clone(&self.selection_thresholds)
+    }
+
+    #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn prefill_holders(&self, facts: &RequestFacts<'_>) -> PrefillHolders {
         if !self.needs_for_phase(Phase::Prefill).affinity {
@@ -9375,7 +9419,7 @@ impl Engine {
                 {
                     return run_drawn(self, index, facts, pool, set, cx, buf);
                 }
-                if marks.ranked() && reports_stand(self, facts, pool, candidates, cx) {
+                if marks.ranked() && pool.reported {
                     return run_ranked(self, index, facts, pool, set, cx, buf);
                 }
             }
@@ -9542,7 +9586,7 @@ impl Engine {
             {
                 return Some(run_drawn(self, index, facts, pool, set, cx, buf));
             }
-            if marks.ranked() && reports_stand(self, facts, pool, candidates, cx) {
+            if marks.ranked() && pool.reported {
                 return Some(run_ranked(self, index, facts, pool, set, cx, buf));
             }
         }
@@ -9775,7 +9819,7 @@ impl Engine {
     ) -> Decision {
         if self.marks[usize::from(index)].ranked()
             && set.candidates.len() >= DRAW_FROM
-            && reports_stand(self, facts, pool, set.candidates, cx)
+            && pool.reported
         {
             return run_ranked(self, index, facts, pool, set, cx, buf);
         }
@@ -10503,31 +10547,6 @@ impl Engine {
         }
         decision
     }
-}
-
-#[inline(always)]
-fn reports_stand(
-    engine: &Engine,
-    facts: &RequestFacts<'_>,
-    pool: &PoolFacts<'_>,
-    candidates: &[Candidate],
-    cx: &Constraints<'_>,
-) -> bool {
-    pool.reported
-        && engine
-            .max_report_age_ms
-            .is_none_or(|max_age| all_reports_current(candidates, cx, facts.now_micros, max_age))
-}
-
-#[inline(never)]
-fn all_reports_current(
-    candidates: &[Candidate],
-    cx: &Constraints<'_>,
-    now_micros: u64,
-    max_age_ms: u64,
-) -> bool {
-    let cutoff = LoadReportCutoff::new(now_micros, max_age_ms);
-    places::rows(candidates, cx).all(|row| cutoff.load(row).is_some())
 }
 
 #[cfg(test)]
