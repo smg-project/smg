@@ -787,7 +787,22 @@ fn a_missing_directory_is_an_io_error_naming_the_path() {
     assert!(!a.is_holder());
 }
 
-#[cfg(feature = "controller")]
+fn file_elector(path: &Path, identity: &str) -> Elector {
+    #[cfg(feature = "controller")]
+    {
+        Elector::on_file(
+            FileLease::new(path),
+            identity.to_owned(),
+            ElectionSettings::default(),
+        )
+        .expect("valid settings")
+    }
+    #[cfg(not(feature = "controller"))]
+    {
+        candidate(path, identity)
+    }
+}
+
 #[test]
 fn a_temporarily_missing_directory_keeps_a_failed_step_down_until_restored(
 ) -> Result<(), ElectError> {
@@ -797,11 +812,7 @@ fn a_temporarily_missing_directory_keeps_a_failed_step_down_until_restored(
     fs::create_dir(&sub).expect("create lease dir");
     let path = sub.join("lease");
     assert_eq!(FileLease::new(&path).read()?, None);
-    let mut a = Elector::on_file(
-        FileLease::new(&path),
-        "a@host:1".to_owned(),
-        ElectionSettings::default(),
-    )?;
+    let mut a = file_elector(&path, "a@host:1");
     let t0 = Instant::now() + AHEAD;
     assert_eq!(a.tick(t0)?, TickOutcome::Acquired { term: 1 });
     fs::rename(&sub, &moved).expect("hide lease dir");
@@ -825,7 +836,6 @@ fn a_temporarily_missing_directory_keeps_a_failed_step_down_until_restored(
     Ok(())
 }
 
-#[cfg(feature = "controller")]
 #[test]
 fn a_directory_restored_during_a_not_found_read_returns_its_lease_record() -> Result<(), ElectError>
 {
@@ -834,11 +844,7 @@ fn a_directory_restored_during_a_not_found_read_returns_its_lease_record() -> Re
     let moved = root.path().join("lease_dir.away");
     fs::create_dir(&sub).expect("create lease dir");
     let path = sub.join("lease");
-    let mut a = Elector::on_file(
-        FileLease::new(&path),
-        "a@host:1".to_owned(),
-        ElectionSettings::default(),
-    )?;
+    let mut a = file_elector(&path, "a@host:1");
     let t0 = Instant::now() + AHEAD;
     assert_eq!(a.tick(t0)?, TickOutcome::Acquired { term: 1 });
     fs::rename(&sub, &moved).expect("hide lease dir");
@@ -858,6 +864,28 @@ fn a_directory_restored_during_a_not_found_read_returns_its_lease_record() -> Re
     let stored = FileLease::new(&path).read()?.expect("released");
     assert!(stored.is_released(), "{stored:?}");
     assert_eq!(stored.released_by, Some(("a@host:1".to_owned(), 1)));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_search_only_directory_still_reads_an_absent_lease_as_none() -> Result<(), ElectError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestoreMode(PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let root = tempfile::tempdir().expect("a temp dir");
+    let sub = root.path().join("search_only");
+    fs::create_dir(&sub).expect("create dir");
+    let _restore = RestoreMode(sub.clone());
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o111)).expect("chmod 0111");
+    let path = sub.join("lease");
+    assert_eq!(FileLease::new(&path).read()?, None);
     Ok(())
 }
 

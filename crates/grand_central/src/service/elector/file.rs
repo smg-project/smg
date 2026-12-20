@@ -79,12 +79,12 @@ impl FileLease {
         let Some(name) = self.path.file_name() else {
             return Err(self.io(original));
         };
+        #[cfg(target_os = "linux")]
+        let dir_flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        #[cfg(target_os = "macos")]
+        let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
         let dir = rustix::io::retry_on_intr(|| {
-            rustix::fs::open(
-                directory_of(&self.path),
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
+            rustix::fs::open(directory_of(&self.path), dir_flags, Mode::empty())
         })
         .map_err(|err| self.io(err.into()))?;
         let opened = match rustix::io::retry_on_intr(|| {
