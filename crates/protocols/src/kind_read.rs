@@ -1,13 +1,13 @@
 //! The read of a list whose items are objects of several kinds, the kind named
 //! by one key: today the `messages` of a chat request, by `role`. While a
-//! [`DirectGuard`] from [`enter_direct`] is live, an item is read straight into
-//! the variant its kind names; a value that stands before that key is kept as
-//! it was parsed until the kind is known. An item that is no object and every
-//! read outside that guard take the derived read of the type, which first copies
-//! the whole item into a generic tree. Both read a body into the same value and
-//! refuse the same bodies: a value the variant ignores is parsed before it is
-//! dropped, as the derived read parses it. Every refusal is worded by the
-//! derived read.
+//! [`DirectGuard`] from [`enter_direct`] for `ChatCompletionRequest` is live,
+//! an item is read straight into the variant its kind names; a value that
+//! stands before that key is kept as it was parsed until the kind is known. An
+//! item that is no object and every read outside such a guard take the derived
+//! read of the type, which first copies the whole item into a generic tree.
+//! Both read a body into the same value and refuse the same bodies: a value the
+//! variant ignores is parsed before it is dropped, as the derived read parses
+//! it. Every refusal is worded by the derived read.
 
 use std::{borrow::Cow, cell::Cell, fmt, marker::PhantomData};
 
@@ -28,9 +28,11 @@ thread_local! {
     static DIRECT: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Restores the direct-read switch on drop, including on unwind.
+/// Restores the direct-read switch on drop, including on unwind. Not `Send`:
+/// the switch is per thread, so the guard drops on the thread that set it.
 #[cfg(feature = "axum")]
-pub(crate) struct DirectGuard(bool);
+#[must_use = "the direct read is switched back as soon as the guard drops"]
+pub(crate) struct DirectGuard(bool, PhantomData<*const ()>);
 
 #[cfg(feature = "axum")]
 impl Drop for DirectGuard {
@@ -40,27 +42,22 @@ impl Drop for DirectGuard {
     }
 }
 
-/// Switches the direct read of a message on for `ChatCompletionRequest` and off
-/// for every other type, returning a guard that restores the prior setting on
-/// drop. Returning a guard rather than wrapping a closure lets callers keep
-/// large deserialized values in place without moving them across a closure
-/// boundary.
+/// Switches direct message reading on for `ChatCompletionRequest` and off for
+/// every other type, returning a guard that restores the prior setting on drop.
+/// On refusal, the caller parses again outside the guard so errors carry full
+/// paths; other types switch it off because nested chat requests may not retry.
+/// Returning a guard avoids moving large deserialized values across a closure.
 #[cfg(feature = "axum")]
 #[inline]
 pub(crate) fn enter_direct<T: 'static>() -> DirectGuard {
     let on =
         std::any::TypeId::of::<T>() == std::any::TypeId::of::<crate::chat::ChatCompletionRequest>();
-    DirectGuard(DIRECT.replace(on))
+    DirectGuard(DIRECT.replace(on), PhantomData)
 }
 
-/// Runs `f`, the parse of a body of type `T`, with the direct read of a
-/// message on when `T` is the chat request itself. The caller parses again
-/// outside when `f` refuses a body, so that the refusal names the path and the
-/// place of the error as the derived read does. A chat request nested in
-/// another body type may be parsed where a refusal is not retried, so it keeps
-/// the derived read: every other type turns the switch off.
+/// The closure form of [`enter_direct`], for the tests that compare the two reads.
 #[cfg(all(feature = "axum", test))]
-pub(crate) fn direct<T: 'static, R>(f: impl FnOnce() -> R) -> R {
+fn direct<T: 'static, R>(f: impl FnOnce() -> R) -> R {
     let _restore = enter_direct::<T>();
     f()
 }
@@ -1066,5 +1063,38 @@ mod tests {
         let read: Result<Wrapped, _> = super::Item(&mut Vec::new(), std::marker::PhantomData)
             .deserialize(&mut serde_json::Deserializer::from_str(body));
         assert_eq!(read.ok(), Some(Wrapped::Numbers { list: vec![1, 2] }));
+    }
+
+    #[cfg(feature = "axum")]
+    #[test]
+    fn direct_guard_restores_switch_on_drop_nesting_and_unwind() {
+        assert!(!super::DIRECT.get());
+        {
+            let outer = super::enter_direct::<ChatCompletionRequest>();
+            assert!(super::DIRECT.get());
+            {
+                let inner = super::enter_direct::<String>();
+                assert!(!super::DIRECT.get());
+                drop(inner);
+            }
+            assert!(super::DIRECT.get());
+            let nested_unwind = std::panic::catch_unwind(|| {
+                let _inner = super::enter_direct::<String>();
+                assert!(!super::DIRECT.get());
+                panic!("unwind inside nested guard");
+            });
+            assert!(nested_unwind.is_err());
+            assert!(super::DIRECT.get());
+            drop(outer);
+        }
+        assert!(!super::DIRECT.get());
+
+        let unwind = std::panic::catch_unwind(|| {
+            let _guard = super::enter_direct::<ChatCompletionRequest>();
+            assert!(super::DIRECT.get());
+            panic!("unwind inside chat guard");
+        });
+        assert!(unwind.is_err());
+        assert!(!super::DIRECT.get());
     }
 }

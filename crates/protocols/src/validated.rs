@@ -1245,6 +1245,10 @@ fn parse_permits() -> &'static tokio::sync::Semaphore {
 }
 
 /// A body under the plain JSON content type, parsed, normalized, and validated as `T`.
+///
+/// Keeps `T` in one stack slot: `#[inline(always)]`, in-place `check(&mut T)`,
+/// and moving out of `parsed` (always `Ok` after `check`) avoid copying large
+/// request structs across helper boundaries (`read/chat`: 8 -> 5 `memcpy` calls).
 #[cfg(feature = "axum")]
 #[inline(always)]
 fn typed<T: DeserializeOwned + Validate + Normalizable + 'static>(
@@ -1259,6 +1263,8 @@ fn typed<T: DeserializeOwned + Validate + Normalizable + 'static>(
         drop(guard);
         if let Ok(data) = &mut parsed {
             if de.end().is_ok() {
+                // Release the deserializer's unescape scratch buffer before validation.
+                drop(de);
                 check(data)?;
                 if let Ok(data) = parsed {
                     return Ok(ValidatedJson(data));
@@ -1285,8 +1291,8 @@ async fn json_type_taken(content_type: Option<HeaderValue>) -> Result<(), JsonRe
     }
 }
 
-/// A body under another content type axum's extractor takes, parsed as
-/// that extractor parses it, then normalized and validated.
+/// A body parsed as axum's extractor parses it (non-plain JSON content types
+/// and plain-JSON fallback), then normalized and validated.
 #[cfg(feature = "axum")]
 fn stock<T: DeserializeOwned + Validate + Normalizable>(
     bytes: &[u8],
@@ -1339,7 +1345,7 @@ async fn read_on_pool<T>(
     read: fn(&[u8]) -> Result<ValidatedJson<T>, Response>,
 ) -> Result<ValidatedJson<T>, Response>
 where
-    T: Validate + Normalizable + Send + 'static,
+    T: Send + 'static,
 {
     // The semaphore is never closed, so a permit is always handed.
     let permit = parse_permits().acquire().await.ok();
@@ -1708,6 +1714,67 @@ mod tests {
             assert!(
                 extract(content_type, skipped).await.is_ok(),
                 "a byte that is not UTF-8 inside a string the type skips does not refuse the body: {content_type}"
+            );
+        }
+    }
+
+    /// Trailing non-whitespace bytes after a valid JSON value are refused with
+    /// 400 `invalid_json` (`param: null`) on both generic and direct-read types,
+    /// trailing whitespace succeeds, and non-UTF-8 fallback bodies still run
+    /// validation.
+    #[tokio::test]
+    async fn typed_refuses_trailing_bytes_and_validates_utf8_fallback() {
+        for trailing in [
+            r#"{"value":0.5,"name":"x"} {}"#,
+            r#"{"value":0.5,"name":"x"} x"#,
+        ] {
+            let (status, body) = extract("application/json", trailing)
+                .await
+                .err()
+                .unwrap_or_default();
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{trailing}: {body}");
+            assert_eq!(body["error"]["code"], "invalid_json", "{trailing}: {body}");
+            assert!(body["error"]["param"].is_null(), "{trailing}: {body}");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .is_some_and(|msg| msg.contains("trailing characters")),
+                "{trailing}: {body}"
+            );
+        }
+        assert!(
+            extract("application/json", "{\"value\":0.5,\"name\":\"x\"} \n\t")
+                .await
+                .is_ok()
+        );
+
+        let chat_trailing = r#"{"model":"m","messages":[{"role":"user","content":"hi"}]} {}"#;
+        let (status, body) = rejected::<ChatCompletionRequest>(chat_trailing).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "invalid_json", "{body}");
+        assert!(body["error"]["param"].is_null(), "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("trailing characters")),
+            "{body}"
+        );
+
+        let chat_whitespace =
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]} \n\t";
+        let (status, body) = rejected::<ChatCompletionRequest>(chat_whitespace).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let utf8_invalid = b"{\"value\":1.5,\"name\":\"x\",\"extra\":\"\xff\"}";
+        for content_type in ["application/json", "application/vnd.api+json"] {
+            let (status, body) = extract(content_type, utf8_invalid)
+                .await
+                .err()
+                .unwrap_or_default();
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{content_type}: {body}");
+            assert_eq!(
+                body["error"]["code"], "decimal_above_max_value",
+                "{content_type}: {body}"
             );
         }
     }
