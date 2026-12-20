@@ -90,7 +90,11 @@ fn a_dispatch_behind_a_reload_ends_a_singles_booking_in_its_own_document() {
     drop(place().expect("generation 2 staffs its pool"));
 
     first.sent(Side::Single);
-    assert_eq!(own(&earlier), (vec![0.0], 0), "the part ended with no send");
+    assert_eq!(
+        own(&earlier),
+        (vec![1.0], 0),
+        "converted in place on the shared slot, with no booking left"
+    );
     assert_eq!(held(engine), (vec![1.0], 0), "generation 2 counts the send");
     drop(first);
 }
@@ -165,17 +169,20 @@ fn a_decode_call_behind_a_reload_moves_its_pairs_part_in_its_own_document() {
     refuses.set(true);
     assert_eq!(pair.decode_again(&request), Err(Unplaced::NoWorkers));
     refuses.set(false);
+    engine.sweep(Instant::now());
     assert_eq!(
         own(&earlier),
-        (vec![1.0, 1.0], 1),
+        (vec![0.0, 1.0], 1),
         "a call that took no decode left the part booked again"
     );
     assert_eq!(pair.decode_again(&request), Ok(()));
     assert_eq!(
         own(&earlier),
-        (vec![1.0, 0.0], 0),
-        "the call's issue ended the decodes' part"
+        (vec![0.0, 1.0], 0),
+        "the call's issue ended the booking as gen 2 counted the send"
     );
+    engine.sweep(Instant::now());
+    assert_eq!(own(&earlier), (vec![0.0, 0.0], 0));
     drop(pair);
     let admitted = earlier.engine().admitted().expect("an admission is on");
     assert_eq!(records(admitted), 0, "no record outlives its pair");
@@ -204,16 +211,22 @@ fn a_kept_decode_called_behind_a_reload_books_on_to_its_send_in_its_own_document
     kept.ended(Side::Prefill, ended(Side::Prefill, kept.id()));
     assert_eq!(
         own(&earlier),
-        (vec![2.0, 2.0], 1),
+        (vec![0.0, 1.0], 1),
         "the part stands past its call and its prefill's end"
     );
     kept.sent(Side::Decode);
-    assert_eq!(own(&earlier), (vec![2.0, 1.0], 0), "its send ended it");
+    assert_eq!(own(&earlier), (vec![0.0, 1.0], 0), "its send converted it");
+    engine.sweep(Instant::now());
+    assert_eq!(own(&earlier), (vec![0.0, 0.0], 0));
     drop((first, kept));
 }
 
 fn kept_documents(engine: &InProcess) -> usize {
-    engine.bookings_under.load().as_deref().map_or(0, Vec::len)
+    engine
+        .bookings
+        .get()
+        .and_then(|active| active.documents.load().as_deref().map(Vec::len))
+        .unwrap_or(0)
 }
 
 #[test]
@@ -253,7 +266,10 @@ fn the_engine_keeps_the_admissions_of_no_document_that_is_gone() {
         "no document that lives keeps a booking"
     );
     assert!(
-        engine.bookings_under.load().is_none(),
+        engine
+            .bookings
+            .get()
+            .is_none_or(|active| active.documents.load().is_none()),
         "unset once no living document keeps a booking"
     );
 }
@@ -310,9 +326,9 @@ fn a_word_behind_a_reload_looks_its_document_up_only_to_end_a_part() {
 
     let engine = hosted(&pairs(1));
     let sides = Sides::two();
-    let mut pair = engine.place(&sides.request(false)).expect("room");
+    let mut pair = engine.place(&sides.request(true)).expect("room");
     engine.apply(validated(&pairs(2))).expect("applies");
-    drop(engine.place(&sides.request(false)).expect("room"));
+    drop(engine.place(&sides.request(true)).expect("room"));
     let (prefill, decode) = (pair.id(), pair.decode_id().expect("a pair"));
     let pair_looked = [
         lookups_during(|| pair.sent(Side::Prefill)),
@@ -420,8 +436,8 @@ fn a_decode_call_behind_a_reload_finishes_while_an_apply_updates_the_index() {
     );
     assert_eq!(
         own(&earlier),
-        (vec![1.0, 0.0], 0),
-        "and its issue ended the decodes' part in generation 1"
+        (vec![0.0, 1.0], 0),
+        "and its issue ended the booking while gen 2 counted the send on the shared slot"
     );
     drop(says);
     calling.join().expect("the pair's thread");
@@ -445,8 +461,12 @@ fn a_booking_table_outlives_its_dropped_document_and_settles_every_word() {
         assert_eq!(gone.strong_count(), 0, "gen 1 Admitted was dropped");
         if dispatch {
             first.sent(Side::Single);
+            assert_eq!(on(), 1, "dispatch converts in place on shared slot");
+            drop(first);
+            engine.sweep(Instant::now());
+        } else {
+            drop(first);
         }
-        drop(first);
         on()
     };
 
@@ -474,8 +494,10 @@ fn a_booking_table_outlives_its_dropped_document_and_settles_every_word() {
             refuses.set(true);
             assert_eq!(pair.decode_again(&req), Err(Unplaced::NoWorkers));
             refuses.set(false);
+            engine.sweep(Instant::now());
             assert_eq!(decode_on(), 1, "failed call restores booking");
             assert_eq!(pair.decode_again(&req), Ok(()));
+            engine.sweep(Instant::now());
         } else {
             pair.ended(Side::Prefill, ended(Side::Prefill, pair.id()));
         }
@@ -548,7 +570,12 @@ fn a_load_panic_during_release_still_removes_the_record_and_prunes_the_table() {
         (Arc::downgrade(admitted), worker_on_reader(admitted, 0))
     };
     assert_eq!(on(), 1);
-    engine.apply(validated(&singles(2))).expect("applies");
+    let plain_spec = |generation: u64| {
+        let mut doc = stock("round_robin");
+        doc.generation = generation;
+        validated(&doc)
+    };
+    engine.apply(plain_spec(2)).expect("applies");
     drop(place().expect("gen 2 drops gen 1"));
     assert_eq!(gone.strong_count(), 0, "gen 1 Admitted was dropped");
 
@@ -561,10 +588,10 @@ fn a_load_panic_during_release_still_removes_the_record_and_prunes_the_table() {
     );
     assert_eq!(on(), 0, "booking tally cleared before rejudge panicked");
 
-    engine.apply(validated(&singles(3))).expect("applies");
+    engine.apply(plain_spec(3)).expect("applies");
     assert_eq!(
         kept_documents(engine),
-        2,
+        0,
         "gen 1 table pruned despite panic during release"
     );
 }
@@ -638,6 +665,7 @@ fn a_pending_decode_retry_record_keeps_its_dropped_documents_table_alive() {
     drop(engine.place(&req).expect("gen 2 drops gen 1"));
     assert_eq!(gone.strong_count(), 0, "gen 1 Admitted was dropped");
     assert_eq!(pair.decode_again(&req), Ok(()));
+    engine.sweep(Instant::now());
     assert_eq!(decode_on(), 0, "asked_by_call cleared decode pool");
 
     engine.apply(validated(&pairs(3))).expect("gen 3 applies");
@@ -686,7 +714,12 @@ fn a_release_whose_load_read_drops_the_last_spec_handle_does_not_deadlock() {
         (Arc::downgrade(admitted), worker_on_reader(admitted, 0))
     };
     assert_eq!(on(), 1);
-    engine.apply(validated(&singles(2))).expect("applies");
+    let plain_spec = |generation: u64| {
+        let mut doc = stock("round_robin");
+        doc.generation = generation;
+        validated(&doc)
+    };
+    engine.apply(plain_spec(2)).expect("applies");
     drop(place().expect("gen 2 drops thread-local ref to gen 1"));
     assert_eq!(
         gone.strong_count(),
@@ -714,6 +747,6 @@ fn a_release_whose_load_read_drops_the_last_spec_handle_does_not_deadlock() {
     );
     releasing.join().expect("release thread");
     assert_eq!(on(), 0);
-    engine.apply(validated(&singles(3))).expect("applies");
-    assert_eq!(kept_documents(engine), 2);
+    engine.apply(plain_spec(3)).expect("applies");
+    assert_eq!(kept_documents(engine), 0);
 }

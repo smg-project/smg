@@ -1,0 +1,496 @@
+//! Shared booking slots, single-owner take-over, in-place dispatch conversion, and wakes across
+//! spec reloads.
+
+use std::{
+    cell::Cell,
+    future::Future,
+    panic::{catch_unwind, AssertUnwindSafe},
+    pin::pin,
+    task::{Context, Poll, Waker},
+};
+
+use super::*;
+use crate::{
+    engine::{
+        decision::Target,
+        framework::admission::{
+            at_the_in_flight_read,
+            booked::{tests::records, Key, FIRST},
+            Part,
+        },
+        records::{worker_id, DecisionClock},
+    },
+    tracking::Placement,
+};
+
+fn single_requests(limit: u32) -> Value {
+    json!({ "single": [{ "limit": limit, "metrics": [{ "name": "sent.requests" }] }] })
+}
+
+fn single_spec(generation: u64, limit: u32) -> PolicySpec {
+    holding(stock("round_robin"), generation, single_requests(limit), 8)
+}
+
+fn plain_spec(generation: u64) -> PolicySpec {
+    let mut doc = stock("round_robin");
+    doc.generation = generation;
+    doc
+}
+
+fn pair_spec(generation: u64, prefill: u32, decode: u32) -> PolicySpec {
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let mut doc = holding(
+        presets,
+        generation,
+        json!({
+            "prefill": [{ "limit": prefill, "metrics": [{ "name": "sent.requests" }] }],
+            "decode": [{ "limit": decode, "metrics": [{ "name": "sent.requests" }] }],
+        }),
+        8,
+    );
+    doc.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    doc
+}
+
+fn token_spec(generation: u64, metric: &str, limit: u32) -> PolicySpec {
+    let ll = json!({ "single": [{ "limit": limit, "metrics": [{ "name": metric }] }] });
+    holding(stock("round_robin"), generation, ll, 8)
+}
+
+fn single_pair_sides() -> Sides {
+    let prefills = side("prefill", WorkerType::Prefill, 1);
+    let decodes = side("decode", WorkerType::Decode, 1);
+    Sides {
+        published: [prefills, decodes].map(PublishedList::new),
+        classes: PartnerClasses::number(1, [&[0_u32][..]]),
+    }
+}
+
+fn record_count(engine: &InProcess) -> usize {
+    let document = engine.in_force();
+    let admitted = document.spec.engine().admitted().expect("an admission");
+    records(admitted)
+}
+
+fn place_now<'a>(
+    engine: &'static InProcess,
+    members: &'a PublishedList,
+) -> Result<Placement<'a>, Unplaced> {
+    engine.place(&request(-100, 0, None, WorkerLists::Single(members.lent())))
+}
+
+#[test]
+fn a_reload_counts_an_earlier_singles_unsent_booking_and_releases_or_dispatches_it() {
+    let engine = hosted(&single_spec(1, 1));
+    let members = PublishedList::new(pool(1));
+    let first = place_now(engine, &members).expect("room under gen 1");
+    engine
+        .apply(validated(&single_spec(2, 1)))
+        .expect("applies");
+    let Err(Unplaced::Held(ticket)) = place_now(engine, &members).map(|_| ()) else {
+        panic!("gen 2 sees gen 1's unsent booking on the shared slot");
+    };
+    assert_eq!(held(engine), (vec![1.0], 1));
+    drop(first);
+    assert_eq!(held(engine), (vec![0.0], 0));
+    let mut second = engine
+        .place(&request(
+            -100,
+            0,
+            Some(ticket),
+            WorkerLists::Single(members.lent()),
+        ))
+        .expect("room reopened after gen 1 released");
+    engine
+        .apply(validated(&single_spec(3, 1)))
+        .expect("applies");
+    assert!(
+        matches!(
+            place_now(engine, &members).map(|_| ()),
+            Err(Unplaced::Held(_))
+        ),
+        "gen 3 sees gen 2's booking"
+    );
+    second.sent(Side::Single);
+    assert_eq!(
+        held(engine),
+        (vec![1.0], 0),
+        "dispatch converted without double-counting"
+    );
+    drop(second);
+    engine.sweep(Instant::now());
+    assert_eq!(held(engine), (vec![0.0], 0));
+    assert_eq!(record_count(engine), 0);
+}
+
+#[tokio::test]
+async fn a_reload_wakes_a_ticket_held_under_the_new_document_when_an_earlier_lease_releases() {
+    let engine = hosted(&single_spec(1, 1));
+    let members = PublishedList::new(pool(1));
+    let first = place_now(engine, &members).expect("room under gen 1");
+    engine
+        .apply(validated(&single_spec(2, 1)))
+        .expect("applies");
+    let Err(Unplaced::Held(ticket)) = place_now(engine, &members).map(|_| ()) else {
+        panic!("gen 2 must hold while gen 1's booking stands");
+    };
+    let mut turn = pin!(engine.turn(ticket));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(turn.as_mut().poll(&mut cx).is_pending());
+    drop(first);
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+    let placed = engine
+        .place(&PlaceRequest {
+            ticket: Some(ticket),
+            ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+        })
+        .expect("woken ticket places");
+    drop(placed);
+}
+
+#[tokio::test]
+async fn a_release_told_under_a_replaced_document_wakes_the_ticket_of_the_one_in_force() {
+    let engine = hosted(&single_spec(1, 1));
+    let members = PublishedList::new(pool(1));
+    let mut asks = Asks::of(stated(), Some(&members));
+    asks.request.facts.priority = -100;
+    let outcome = decided(engine, &asks);
+    let lease = outcome.lease.expect("a lease").lease;
+    let target = *outcome
+        .decision
+        .pick()
+        .and_then(|pick| pick.targets.first())
+        .expect("a target");
+    let replaced = engine.in_force();
+    engine
+        .apply(validated(&single_spec(2, 1)))
+        .expect("applies");
+
+    let Err(Unplaced::Held(ticket)) = place_now(engine, &members).map(|_| ()) else {
+        panic!("gen 2 holds while gen 1's booking stands");
+    };
+    let mut turn = pin!(engine.turn(ticket));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(turn.as_mut().poll(&mut cx).is_pending());
+
+    let lent = HeldDecision {
+        decision: &outcome.decision,
+        lease: &lease,
+        index: 0,
+        target: &target,
+        decode: HeldDecode {
+            session: lease.session,
+            tokens: lease.tokens,
+            chars: lease.chars,
+            bytes: lease.bytes,
+            chosen: false,
+        },
+    };
+    engine.told_in_line(
+        &replaced,
+        &lent,
+        Said::Released(None, ReleaseReason::Abandoned),
+    );
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+    assert_eq!(held(engine), (vec![0.0], 0));
+}
+
+#[tokio::test]
+async fn a_reload_counts_an_earlier_pairs_bookings_and_settles_prefill_decode_and_decode_again() {
+    let engine = hosted(&pair_spec(1, 4, 1));
+    let sides = single_pair_sides();
+    let refuses = Cell::new(false);
+    let admits = |_: &dyn Worker| !refuses.get();
+    let req = |ticket: Option<Ticket>| PlaceRequest {
+        admits: Some(&admits),
+        ticket,
+        ..sides.request(true)
+    };
+    let mut pair = engine.place(&req(None)).expect("room under gen 1");
+    pair.sent(Side::Prefill);
+    assert_eq!(held(engine), (vec![1.0, 1.0], 1));
+
+    engine
+        .apply(validated(&pair_spec(2, 4, 1)))
+        .expect("gen 2 applies");
+    let Err(Unplaced::Held(ticket)) = engine.place(&req(None)).map(|_| ()) else {
+        panic!("gen 2 must hold while gen 1's decode booking stands");
+    };
+    let mut turn = pin!(engine.turn(ticket));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(turn.as_mut().poll(&mut cx).is_pending());
+
+    refuses.set(true);
+    assert_eq!(pair.decode_again(&req(None)), Err(Unplaced::NoWorkers));
+    refuses.set(false);
+    engine.sweep(Instant::now());
+    assert_eq!(
+        held(engine).0[1],
+        1.0,
+        "failed decode_again restored booking"
+    );
+    assert_eq!(held(engine).1, 1);
+
+    assert_eq!(pair.decode_again(&req(None)), Ok(()));
+    assert_eq!(
+        held(engine).0[1],
+        1.0,
+        "decode call ended booking and gen 2 counted send"
+    );
+    drop(pair);
+    engine.sweep(Instant::now());
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+    let second = engine.place(&req(Some(ticket))).expect("woken pair places");
+    drop(second);
+    assert_eq!(held(engine), (vec![0.0, 0.0], 0));
+    assert_eq!(record_count(engine), 0);
+}
+
+#[test]
+fn same_seed_across_generations_does_not_collide_and_plain_reload_clears_bookings() {
+    let engine = hosted(&single_spec(1, 1));
+    let members = PublishedList::new(pool(1));
+    let mut sent = place_now(engine, &members).expect("gen 1");
+    engine
+        .apply(validated(&plain_spec(2)))
+        .expect("plain gen 2");
+    sent.sent(Side::Single);
+    drop(sent);
+    engine.apply(validated(&single_spec(3, 1))).expect("gen 3");
+    let fresh = place_now(engine, &members).expect("no zombie booking leaked through plain gen 2");
+    assert_eq!(held(engine), (vec![1.0], 1));
+    drop(fresh);
+    assert_eq!(record_count(engine), 0);
+}
+
+#[test]
+fn a_reload_to_a_sized_limit_counts_an_earlier_unsized_booking_and_converts_it() {
+    let engine = hosted(&token_spec(1, "sent.tokens", 200));
+    let members = PublishedList::new(pool(1));
+    let tokens = vec![1_u32; 200];
+    let place_200 = || {
+        engine.place(&PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&tokens),
+                ..Prompt::NONE
+            },
+            ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+        })
+    };
+    let mut first = place_200().expect("gen 1 unsized books 200 tokens");
+    engine
+        .apply(validated(&token_spec(2, "sent.uncached_tokens", 200)))
+        .expect("applies sized gen 2");
+    assert!(
+        matches!(place_200().map(|_| ()), Err(Unplaced::Held(_))),
+        "gen 2 sized limit reads gen 1's 200 prompt tokens"
+    );
+    assert_eq!(held(engine), (vec![200.0], 1));
+    first.sent(Side::Single);
+    assert_eq!(
+        held(engine),
+        (vec![200.0], 0),
+        "dispatch converted 200 tokens in place"
+    );
+    engine.sweep(Instant::now());
+    assert_eq!(held(engine), (vec![0.0], 0));
+    drop(first);
+    assert_eq!(record_count(engine), 0);
+}
+
+#[test]
+fn a_reload_that_renames_an_admission_ends_the_old_booking_and_counts_the_send_on_the_new() {
+    let engine = hosted(&single_spec(1, 2));
+    let members = PublishedList::new(pool(1));
+    let mut first = place_now(engine, &members).expect("gen 1 under batch");
+    let mut gen2 = single_spec(2, 2);
+    let batch = gen2.admissions.remove("batch").expect("batch");
+    gen2.admissions.insert("other".to_owned(), batch);
+    gen2.bindings[0].admission = Some("other".to_owned());
+    engine
+        .apply(validated(&gen2))
+        .expect("applies renamed gen 2");
+    drop(place_now(engine, &members).expect("gen 2 staffs other"));
+    assert_eq!(
+        held(engine),
+        (vec![0.0], 1),
+        "other has 0 load; gen 1 still holds 1 booking"
+    );
+    first.sent(Side::Single);
+    assert_eq!(
+        held(engine),
+        (vec![1.0], 0),
+        "gen 1 booking ended and gen 2 other counted the send"
+    );
+    drop(first);
+    assert_eq!(record_count(engine), 0);
+}
+
+#[test]
+fn a_part_booked_late_under_an_earlier_document_counts_under_the_one_in_force() {
+    let engine = hosted(&single_spec(1, 1));
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    drop(place_now(engine, &members).expect("gen 1 staffs its pool"));
+    let gen1 = engine.spec();
+    engine
+        .apply(validated(&single_spec(2, 1)))
+        .expect("gen 2 applies");
+    drop(place_now(engine, &members).expect("gen 2 staffs its pool"));
+    assert_eq!(held(engine), (vec![0.0], 0));
+
+    let admitted = gen1.engine().admitted().expect("gen 1 admission");
+    let limits = admitted.load_limits(0, MODEL).expect("gen 1 limits");
+    let picked = Target {
+        id: worker_id(&*list[0]),
+        ..Target::default()
+    };
+    assert!(admitted.record(Key::Seed(7), &limits, Part::default(), FIRST, &picked));
+    assert_eq!(
+        held(engine),
+        (vec![1.0], 1),
+        "gen 2 counts the late booking"
+    );
+    assert!(matches!(
+        place_now(engine, &members).map(|_| ()),
+        Err(Unplaced::Held(_))
+    ));
+    admitted.unbook(Key::Seed(7), FIRST);
+    assert_eq!(held(engine), (vec![0.0], 0));
+    assert_eq!(record_count(engine), 0);
+}
+
+#[test]
+fn a_dispatch_across_a_reload_closes_no_worker_under_its_limit() {
+    let spec = |generation: u64| {
+        let limit = json!({
+            "limit": 3,
+            "reopen_at_percent": 50,
+            "metrics": [{ "name": "sent.requests" }]
+        });
+        holding(
+            stock("round_robin"),
+            generation,
+            json!({ "single": [limit] }),
+            8,
+        )
+    };
+    let engine = hosted(&spec(1));
+    let members = PublishedList::new(pool(1));
+    let mut first = place_now(engine, &members).expect("1/3 under gen 1");
+    engine.apply(validated(&spec(2))).expect("applies gen 2");
+    let second = place_now(engine, &members).expect("2/3 under gen 2");
+    assert_eq!(held(engine), (vec![2.0], 2));
+
+    first.sent(Side::Single);
+    assert_eq!(
+        held(engine),
+        (vec![2.0], 1),
+        "converted in place without peaking to 3.0"
+    );
+    let third = place_now(engine, &members).expect("worker stayed open below limit 3");
+    assert_eq!(held(engine), (vec![3.0], 2));
+    drop((first, second, third));
+}
+
+#[test]
+fn an_earlier_documents_late_restate_takes_no_send_from_the_document_in_force() {
+    let engine = hosted(&single_spec(1, 2));
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let gen1 = engine.spec();
+    let mut first = place_now(engine, &members).expect("gen 1 has room");
+    engine
+        .apply(validated(&single_spec(2, 2)))
+        .expect("gen 2 applies");
+    let second = place_now(engine, &members).expect("gen 2 has room for one more");
+    first.sent(Side::Single);
+
+    let earlier = gen1.engine().admitted().expect("gen 1 admission");
+    let limits = earlier.load_limits(0, MODEL).expect("gen 1 limits");
+    let (ids, clock) = ([worker_id(&*list[0])], DecisionClock::new());
+    let _ = earlier.staffed(
+        &limits,
+        0,
+        (&list, &ids, None),
+        None,
+        &clock,
+        Instant::now(),
+    );
+
+    assert_eq!(
+        held(engine),
+        (vec![2.0], 1),
+        "the send still counts under the document in force"
+    );
+    assert!(matches!(
+        place_now(engine, &members).map(|_| ()),
+        Err(Unplaced::Held(_))
+    ));
+    drop((first, second));
+    engine.sweep(Instant::now());
+    assert_eq!(held(engine), (vec![0.0], 0));
+    assert_eq!(record_count(engine), 0);
+}
+
+#[test]
+fn a_worker_registered_again_behind_a_reload_takes_no_booking_of_the_one_that_retired() {
+    let engine = hosted(&single_spec(1, 1));
+    let retired = PublishedList::new(pool(1));
+    let first = place_now(engine, &retired)
+        .map(Placement::kept)
+        .expect("booked on retired worker");
+    drop(retired);
+    engine.sweep(Instant::now());
+    assert_eq!(held(engine), (vec![0.0], 1));
+
+    engine
+        .apply(validated(&single_spec(2, 1)))
+        .expect("applies");
+    let again = PublishedList::new(pool(1));
+    let second = place_now(engine, &again).expect("new worker starts with a fresh slot");
+    assert_eq!(held(engine).0, vec![1.0]);
+    drop(first);
+    assert_eq!(held(engine), (vec![1.0], 1));
+    drop(second);
+    assert_eq!(held(engine), (vec![0.0], 0));
+}
+
+#[test]
+fn a_late_pick_that_unwinds_in_the_next_documents_load_read_leaves_nothing_booked() {
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let spec = |generation: u64, metrics: Value| {
+        let limits = json!({ "single": [{ "limit": 4, "metrics": metrics }] });
+        let document = holding(stock("round_robin"), generation, limits, 8);
+        AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates")
+    };
+    let requests = json!([{ "name": "sent.requests" }]);
+    let both = json!([{ "name": "sent.requests" }, { "name": "sent.in_flight" }]);
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec(1, requests))));
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    drop(place_now(engine, &members).expect("gen 1 staffs its pool"));
+    let gen1 = engine.spec();
+    engine.apply(spec(2, both)).expect("gen 2 applies");
+    drop(place_now(engine, &members).expect("gen 2 staffs its pool"));
+    assert_eq!(held(engine), (vec![0.0], 0));
+
+    let admitted = gen1.engine().admitted().expect("gen 1 admission");
+    let limits = admitted.load_limits(0, MODEL).expect("gen 1 limits");
+    let picked = Target {
+        id: worker_id(&*list[0]),
+        ..Target::default()
+    };
+    at_the_in_flight_read(|| panic!("the worker's load read panics"));
+    let booked = catch_unwind(AssertUnwindSafe(|| {
+        admitted.record(Key::Seed(7), &limits, Part::default(), FIRST, &picked)
+    }));
+    assert!(booked.is_err(), "the pick unwound in the load read");
+    assert_eq!(
+        held(engine),
+        (vec![0.0], 0),
+        "a pick that unwound left nothing on its worker"
+    );
+}

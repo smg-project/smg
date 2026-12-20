@@ -1,21 +1,52 @@
 //! Booking and token charge counts for the hold and rate limit tests.
 
-use std::sync::{atomic::Ordering::SeqCst, Arc};
+use std::{
+    cell::Cell,
+    sync::{atomic::Ordering::SeqCst, Arc},
+};
 
 use rustc_hash::FxHashMap;
 
 use super::{Admitted, Bookings, Standing, SHARDS};
 
+thread_local! {
+    static LOOKUPS: Cell<u32> = const { Cell::new(0) };
+}
+
+pub(super) fn looked_up() {
+    LOOKUPS.with(|count| count.set(count.get() + 1));
+}
+
+pub(crate) fn lookups() -> u32 {
+    LOOKUPS.with(Cell::get)
+}
+
+fn tables_of(admitted: &Admitted) -> Vec<Arc<Bookings>> {
+    if let Some(active) = admitted.active.get() {
+        if let Some(kept) = active.documents.load().as_deref() {
+            return kept.iter().map(|(_, table)| Arc::clone(table)).collect();
+        }
+    }
+    admitted
+        .bookings
+        .get()
+        .map(Arc::clone)
+        .into_iter()
+        .collect()
+}
+
 /// Bookings that still hold a pool must end by the request's last word.
 pub(crate) fn booked(admitted: &Admitted) -> usize {
-    let Some(bookings) = admitted.bookings.get() else {
-        return 0;
-    };
     let mut parts = 0;
-    for kept in &bookings.0 {
-        let kept = kept.lock();
-        let booked = kept.booked.values();
-        parts += booked.filter(|booking| booking.pools != 0).count();
+    for bookings in tables_of(admitted) {
+        for kept in &bookings.0 {
+            let kept = kept.lock();
+            parts += kept
+                .booked
+                .values()
+                .filter(|booking| booking.pools != 0)
+                .count();
+        }
     }
     parts
 }
@@ -65,9 +96,16 @@ pub(crate) fn on_workers(admitted: &Admitted) -> (Vec<Vec<f64>>, u32) {
 /// A decode call may leave a pair's record with no pool booked until its next event.
 /// No booking record may outlive its pair.
 pub(crate) fn records(admitted: &Admitted) -> usize {
-    admitted.bookings.get().map_or(0, |bookings| {
-        bookings.0.iter().map(|kept| kept.lock().booked.len()).sum()
-    })
+    tables_of(admitted)
+        .into_iter()
+        .flat_map(|bookings| {
+            bookings
+                .0
+                .iter()
+                .map(|kept| kept.lock().booked.len())
+                .collect::<Vec<_>>()
+        })
+        .sum()
 }
 
 /// Capacity in entries must stay zero until the first booking, even on a missed lookup.
@@ -148,4 +186,75 @@ fn a_validated_spec_leaves_its_booking_table_unallocated() {
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates");
     let admitted = spec.engine().admitted().expect("an admission");
     assert!(admitted.bookings.get().is_none());
+}
+
+#[test]
+fn a_slot_claimed_by_generation_one_is_shared_with_generation_zero() {
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize};
+
+    use serde_json::json;
+
+    use super::{
+        super::{Since, Tally, WorkerLoad},
+        ActiveBookings, Slots,
+    };
+    use crate::{
+        document::spec::{Admission, AppliedSpec, PolicySpec},
+        engine::view::WorkerId,
+        stages::registry::StageRegistry,
+    };
+
+    let make = |generation: u64, active: &Arc<ActiveBookings>| {
+        let mut doc = PolicySpec::preset("round_robin").expect("preset");
+        doc.generation = generation;
+        let adm: Admission = serde_json::from_value(json!({
+            "load_limits": { "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] },
+            "scheduler": {
+                "mode": "enforce",
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+            },
+        }))
+        .expect("admission");
+        doc.admissions.insert("batch".to_owned(), adm);
+        doc.bindings[0].admission = Some("batch".to_owned());
+        let catalog = StageRegistry::builtin().holding_requests();
+        let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("validates");
+        let admitted = spec.engine().admitted().expect("admitted");
+        admitted.share_active(Arc::clone(active));
+        admitted.load_limits(0, "model-a").expect("limits")
+    };
+    let active = Arc::new(ActiveBookings::default());
+    let (g1, g0) = (make(1, &active), make(0, &active));
+    let worker = (WorkerId(1), 0);
+    let claim1 = active.slots.claim(&g1, 0, worker);
+    let slot1 = Arc::clone(&claim1.1);
+    let since1 = Arc::new(Since {
+        load_limits: Arc::clone(&g1),
+        pool: 0,
+        worker: (worker.0, worker.1, 1),
+        memberships: AtomicUsize::new(1),
+        load: Arc::new(WorkerLoad {
+            slot: Arc::clone(&slot1),
+            over: AtomicU64::new(0),
+            stated: g1.unstated(),
+            near: Tally::default(),
+            restating: AtomicU32::new(0),
+            live_worker: None,
+            unsent_in_flight: AtomicI64::new(0),
+            tx_active: AtomicU32::new(0),
+            tx_epoch: AtomicU64::new(0),
+            rejudge: AtomicBool::new(false),
+            load_panicked: AtomicBool::new(false),
+        }),
+        unobservable: false,
+        last_unobservable_in_flight: AtomicI64::new(0),
+    });
+    Slots::install(claim1, 1, &since1);
+
+    let claim0 = active.slots.claim(&g0, 0, worker);
+    let slot0 = Arc::clone(&claim0.1);
+    assert!(Arc::ptr_eq(&slot1, &slot0), "gen 0 reuses gen 1's slot");
+    assert_eq!(slot0.generation.load(SeqCst), 1, "gen 1 remains owner");
+    drop(claim0);
 }

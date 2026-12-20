@@ -1481,6 +1481,7 @@ pub(super) fn decode_taken(own: Loaded<'_, '_>, first: &Decision, lease: &Lease)
         return;
     };
     own.booked_under(lease.generation, |on| on.asked_by_call(key, false));
+    own.object.wake_owed(own.document);
 }
 
 pub(super) fn decode_kept(own: Loaded<'_, '_>, first: &Decision, lease: &Lease) {

@@ -422,7 +422,11 @@ fn a_booked_lease_of_an_earlier_document_moves_no_booking_of_the_next() {
         .expect("above the first document");
     let next = filed(&bed, 2, 1).expect("the store files the lease");
     let next = next.expect("a pick");
-    assert_eq!(booked_on(store), (vec![1.0], 1), "the next document's own");
+    assert_eq!(
+        booked_on(store),
+        (vec![2.0], 2),
+        "the earlier booking survives beside the next document's own"
+    );
 
     let now = Instant::now();
     lifecycle::dispatched(store, &hand, &a_dispatched(earlier.id.0), now).expect("the frame reads");

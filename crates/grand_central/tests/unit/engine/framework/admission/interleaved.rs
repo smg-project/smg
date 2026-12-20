@@ -58,12 +58,12 @@ fn a_send_of_another_size_than_its_pick_moves_the_tally_by_the_difference() {
     });
     let moved = room
         .admitted
-        .sent_booked(Key::Seed(1), FIRST, named, (of(61), None));
+        .sent_booked((0, Key::Seed(1)), FIRST, named, (of(61), None));
     drop(BETWEEN.with(RefCell::take));
     assert!(moved, "the part stood on the worker it went to");
     let most = seen.borrow().iter().copied().max();
     assert!(most.is_some_and(|most| most <= 61), "read inside: {seen:?}");
-    assert_eq!(member.load.on.read(), (1, 61, 0));
+    assert_eq!(member.load.on.read(), (1, 61, 61));
     assert!(room.load_limits.open(), "61 of 100");
 }
 

@@ -12,7 +12,8 @@ use std::{
     },
 };
 
-use parking_lot::Mutex;
+use arc_swap::ArcSwapOption;
+use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::FxHashMap;
 
 pub(crate) use self::{DECODE_POOL as DECODES, FIRST_POOL as FIRST};
@@ -23,8 +24,8 @@ use super::{
     limits::{self, Charged},
     member_among, reaches,
     worker::one,
-    Admitted, Engine, Hold, LoadLimitRule, LoadLimits, Part, Senders, Since, WorkerLoad,
-    BEFORE_COUNT, REVISION, UNLISTED, WAITS,
+    Admitted, BookedSlot, Engine, Hold, LoadLimitRule, LoadLimits, Part, Senders, Since,
+    WorkerLoad, BEFORE_COUNT, REVISION, UNLISTED, WAITS,
 };
 use crate::{
     engine::{
@@ -512,9 +513,25 @@ impl Booking {
         let Some(member) = member_among(senders, load_limits, pool, named) else {
             return;
         };
-        member.picked(self.part, self.left_in(pool));
+        if member.owns_slot() {
+            member.picked_as_owner(self.part, self.left_in(pool));
+            if let Some(on) = self.on.get_mut(pool) {
+                *on = Some(Arc::clone(member));
+            }
+        } else {
+            self.put_taken_over(member, pool);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn put_taken_over(&mut self, member: &Since, pool: usize) {
+        let Some(owner) = member.owner_slow() else {
+            return;
+        };
+        owner.picked_as_owner(self.part, self.left_in(pool));
         if let Some(on) = self.on.get_mut(pool) {
-            *on = Some(Arc::clone(member));
+            *on = Some(owner);
         }
     }
 
@@ -578,14 +595,36 @@ impl Booking {
         }
     }
 
-    /// Only the original member can convert a booking. On a miss the caller counts
-    /// the send on every current member, including a worker that rejoined.
+    #[cold]
+    #[inline(never)]
+    fn split_pool(&mut self, pool: u8) -> Self {
+        let (mut on, at) = ([None, None], usize::from(pool == DECODES));
+        let pools = self.pools & pool;
+        self.pools &= !pool;
+        on[at].clone_from(&self.on[at]);
+        let in_flight = (pool == FIRST_POOL)
+            .then(|| self.in_flight.take())
+            .flatten();
+        Self {
+            on,
+            pools,
+            part: self.part,
+            left: self.left,
+            asked: false,
+            to_send: false,
+            in_flight,
+        }
+    }
+
+    /// Converts on the slot's owner if it belongs to `generation` and matches `went`.
+    #[inline(always)]
     fn sent(
         &mut self,
+        generation: u64,
         pool: u8,
         went: (WorkerId, u16),
         (part, held): (Part, Option<u32>),
-        beside: impl FnOnce(&Arc<Since>),
+        beside: impl FnOnce(&Since),
     ) -> bool {
         if self.pools & pool == 0 {
             return false;
@@ -605,18 +644,48 @@ impl Booking {
             return false;
         };
         let left = self.left_in(at);
-        let memberships = member.memberships(went);
-        if memberships == 0 {
-            member.unpicked(self.part, left, release_in_flight);
-            return false;
-        }
         if release_in_flight && member.load.live_worker.is_some() {
             member.load.add_unsent(-1);
             member.rejudged();
         }
+        if !member.owns_slot() {
+            return self.sent_taken_over(member, left, generation, went, (part, held), beside);
+        }
+        let memberships = member.memberships(went);
+        if member.load_limits.generation != generation || memberships == 0 {
+            member.unpicked(self.part, left, false);
+            return false;
+        }
         member.went((self.part, left), (part, member.left_of(part, held)));
         if memberships > 1 {
             beside(member);
+        }
+        true
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sent_taken_over(
+        &self,
+        member: &Since,
+        left: i64,
+        generation: u64,
+        went: (WorkerId, u16),
+        (part, held): (Part, Option<u32>),
+        beside: impl FnOnce(&Since),
+    ) -> bool {
+        let Some(owner) = member.owner_slow() else {
+            member.load.on.less(one(self.part, left));
+            return false;
+        };
+        let memberships = owner.memberships(went);
+        if owner.load_limits.generation != generation || memberships == 0 {
+            owner.unpicked(self.part, left, false);
+            return false;
+        }
+        owner.went((self.part, left), (part, owner.left_of(part, held)));
+        if memberships > 1 {
+            beside(&owner);
         }
         true
     }
@@ -733,6 +802,87 @@ impl Standing {
             Entry::Occupied(record) => Some(record),
             Entry::Vacant(_) => None,
         }
+    }
+}
+
+pub(super) type SlotKey = (Arc<(Box<str>, Box<str>)>, usize, super::Key);
+type SlotMap = (FxHashMap<SlotKey, Weak<BookedSlot>>, usize);
+
+/// Lock order: `Slots.0` -> `BookedSlot.owner`.
+#[derive(Debug, Default)]
+pub(super) struct Slots(Mutex<SlotMap>);
+
+pub(super) type SlotClaim<'a> = (MutexGuard<'a, SlotMap>, Arc<BookedSlot>, Option<SlotKey>);
+
+impl Slots {
+    pub(super) fn claim<'a>(
+        self: &'a Arc<Self>,
+        limits: &LoadLimits,
+        pool: usize,
+        worker: super::Key,
+    ) -> SlotClaim<'a> {
+        let mut guard = self.0.lock();
+        let key = (Arc::clone(&limits.family), pool, worker);
+        if let Some(slot) = guard.0.get(&key).and_then(Weak::upgrade) {
+            if slot.generation.load(SeqCst) != limits.generation {
+                return (guard, slot, None);
+            }
+        }
+        if guard.0.len() >= guard.1 {
+            guard.0.retain(|_, slot| slot.strong_count() != 0);
+            guard.1 = 2 * guard.0.len() + 16;
+        }
+        let slot = Arc::new(BookedSlot {
+            on: super::Tally::default(),
+            sent: super::Tally::default(),
+            generation: AtomicU64::new(limits.generation),
+            owner: Mutex::new(None),
+            slots: Arc::downgrade(self),
+            key: key.clone(),
+        });
+        (guard, slot, Some(key))
+    }
+    pub(super) fn install((mut guard, slot, key): SlotClaim<'_>, of: u64, since: &Arc<Since>) {
+        let mut owner = slot.owner.lock();
+        if let Some(key) = key {
+            *owner = Some(Arc::downgrade(since));
+            guard.0.insert(key, Arc::downgrade(&slot));
+        } else if of > slot.generation.load(SeqCst) {
+            *owner = Some(Arc::downgrade(since));
+            slot.generation.store(of, SeqCst);
+        }
+    }
+    pub(super) fn retire(&self, slot: &BookedSlot, generation: u64) {
+        let (map, _) = &mut *self.0.lock();
+        let mut owner = slot.owner.lock();
+        if slot.generation.load(SeqCst) == generation {
+            *owner = None;
+            if map
+                .get(&slot.key)
+                .is_some_and(|e| e.as_ptr() == std::ptr::from_ref(slot))
+            {
+                map.remove(&slot.key);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ActiveBookings {
+    pub(in crate::engine) documents: ArcSwapOption<Vec<(u64, Arc<Bookings>)>>,
+    pub(super) slots: Arc<Slots>,
+}
+
+impl ActiveBookings {
+    pub(in crate::engine) fn of(&self, generation: u64) -> Option<Arc<Bookings>> {
+        #[cfg(test)]
+        tests::looked_up();
+        let kept = self.documents.load();
+        let entries = kept.as_deref()?;
+        entries
+            .iter()
+            .rev()
+            .find_map(|(g, t)| (*g == generation).then(|| Arc::clone(t)))
     }
 }
 
@@ -868,7 +1018,7 @@ impl Admitted {
         let left = if load_limits.sized() {
             i64::from(Left(part).whole().uncached)
         } else {
-            0
+            i64::from(part.tokens)
         };
         let mut booking = Booking {
             on: [None, None],
@@ -915,25 +1065,56 @@ impl Admitted {
     /// its worker.
     pub(crate) fn sent_booked(
         &self,
+        (generation, key): BookingKey,
+        pool: u8,
+        went: (WorkerId, u16),
+        sent: (Part, Option<u32>),
+    ) -> bool {
+        if generation != self.generation {
+            return self.sent_booked_other(generation, key, pool, went, sent);
+        }
+        self.sent_booked_in(self.bookings(), key, pool, went, sent)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sent_booked_other(
+        &self,
+        generation: u64,
         key: Key,
         pool: u8,
         went: (WorkerId, u16),
         sent: (Part, Option<u32>),
     ) -> bool {
-        let mut kept = self.bookings.of(key).lock();
+        let Some(other) = self.active.get().and_then(|active| active.of(generation)) else {
+            return false;
+        };
+        self.sent_booked_in(&other, key, pool, went, sent)
+    }
+
+    #[inline(always)]
+    fn sent_booked_in(
+        &self,
+        table: &Bookings,
+        key: Key,
+        pool: u8,
+        went: (WorkerId, u16),
+        sent: (Part, Option<u32>),
+    ) -> bool {
+        let mut kept = table.of(key).lock();
         let Some(mut record) = kept.record_of(key) else {
             return false;
         };
         let booking = record.get_mut();
         booking.asked = false;
-        let beside = |member: &Arc<Since>| self.sent_beside(went, sent.0, sent.1, member);
-        if booking.pools & !pool == 0 {
-            let mut booking = record.remove();
-            drop(kept);
-            booking.sent(pool, went, sent, beside)
+        let beside = |member: &Since| self.sent_beside(went, sent.0, sent.1, member);
+        let mut booking = if booking.pools & !pool == 0 {
+            record.remove()
         } else {
-            booking.sent(pool, went, sent, beside)
-        }
+            booking.split_pool(pool)
+        };
+        drop(kept);
+        booking.sent(self.generation, pool, went, sent, beside)
     }
 
     /// The decodes' part of the booking under `key` books on to its

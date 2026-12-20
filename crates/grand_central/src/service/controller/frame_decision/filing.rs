@@ -469,6 +469,7 @@ fn decode_taken(front: Loaded<'_, '_>, lease: &Lease) {
     front.booked_under(lease.generation, |on| {
         on.unbook(Key::Lease(lease.id.0), lease_events::DECODE_POOL);
     });
+    front.wake_owed_orders();
 }
 
 #[cold]
