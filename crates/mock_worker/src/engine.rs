@@ -7120,9 +7120,12 @@ mod tests {
             cov: &mut u16,
             deliveries: &mut Vec<(usize, String, Delivered)>,
             ctx: &str,
-        ) {
+        ) -> u32 {
             let bs = p.block_size.max(1);
-            let Some(rx) = self.rx.as_mut() else { return };
+            let mut step_toks = 0u32;
+            let Some(rx) = self.rx.as_mut() else {
+                return 0;
+            };
             while let Ok(ev) = rx.try_recv() {
                 assert!(
                     self.done.is_none(),
@@ -7135,6 +7138,7 @@ mod tests {
                         prompt_tokens,
                         cached_tokens,
                     } => {
+                        step_toks += 1;
                         self.tokens.push(token_id);
                         deliveries.push((pass, self.id.clone(), Delivered::Token(token_id)));
                         assert!(
@@ -7200,6 +7204,12 @@ mod tests {
                 );
                 *cov |= u16::from(ct > 0) * COV_CACHED;
             }
+            assert!(
+                step_toks <= 1,
+                "{ctx}: {} emitted {step_toks} tokens in one pass",
+                self.id
+            );
+            step_toks
         }
     }
 
@@ -7392,18 +7402,32 @@ mod tests {
             }
             let running_before: Vec<String> =
                 st.running.iter().map(|r| r.request_id.clone()).collect();
+            let decoders_before: BTreeSet<String> = st
+                .running
+                .iter()
+                .filter(|r| !r.prefilling())
+                .map(|r| r.request_id.clone())
+                .collect();
             let preempts_before = st.preemptions;
             let step = st.step(p);
             let pressure_preempted = !step.cleared && st.preemptions > preempts_before;
             if pressure_preempted {
                 cov |= COV_PREEMPT;
             }
+            let hold_decoders = p.prefill_first && !step.cleared && !step.admitted.is_empty();
             for (tx, ev) in step.sends {
                 tx.send(ev)
                     .unwrap_or_else(|_| panic!("{ctx}: step sent to closed receiver"));
             }
             for t in &mut reqs {
-                t.drain(pass, p, &mut cov, &mut deliveries, &ctx);
+                let emitted = t.drain(pass, p, &mut cov, &mut deliveries, &ctx);
+                if hold_decoders && decoders_before.contains(&t.id) {
+                    assert_eq!(
+                        emitted, 0,
+                        "{ctx}: prefill_first admission pass decoded existing {}",
+                        t.id
+                    );
+                }
                 if t.dropped {
                     assert!(
                         !st.running.iter().any(|r| r.request_id == t.id),
@@ -7467,6 +7491,12 @@ mod tests {
                     }
                 }
                 batches.push((pass, b.sequence_number, b.events.clone()));
+            }
+            for &(k, _) in &step.inserted {
+                assert!(
+                    !step.evicted.contains(&k),
+                    "{ctx}: key {k:#x} reported in both inserted and evicted"
+                );
             }
             apply_mirror(&mut mirror, step.cleared, &step.evicted, &step.inserted);
             if p.prefix_cache {
@@ -7640,12 +7670,18 @@ mod tests {
             ("tiny_bs16", base_params(16, 64, 20, 4), (36, 12, 600)),
         ];
         let mut all = 0u16;
-        let per_cfg = COV_CACHED | COV_EMPTY_PROMPT;
         for (name, p, shape) in &configs {
             let mut cov = 0u16;
             for seed in 0..300u64 {
                 cov |= run_prop(name, seed, p, *shape).1;
             }
+            let per_cfg = COV_CACHED
+                | COV_EMPTY_PROMPT
+                | if *name == "roomy" {
+                    0
+                } else {
+                    COV_PREEMPT | COV_REMOVED
+                };
             assert_eq!(
                 cov & per_cfg,
                 per_cfg,
