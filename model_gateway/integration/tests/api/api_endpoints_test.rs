@@ -2792,18 +2792,9 @@ mod openapi_admin_schema_tests {
         "title",
     ];
 
-    enum ValidationError {
-        Schema(String),
-        Mismatch(String),
-    }
-
-    impl ValidationError {
-        fn into_message(self) -> String {
-            match self {
-                Self::Schema(msg) | Self::Mismatch(msg) => msg,
-            }
-        }
-    }
+    const SUPPORTED_SCHEMA_TYPES: &[&str] = &[
+        "object", "array", "string", "integer", "number", "boolean", "null",
+    ];
 
     fn check_schema_supported(
         doc: &Value,
@@ -2838,6 +2829,22 @@ mod openapi_admin_schema_tests {
                 check_schema_supported(doc, target, at, seen_refs)?;
             }
             return Ok(());
+        }
+        if let Some(expected_type) = schema_obj.get("type") {
+            let valid = match expected_type {
+                Value::String(kind) => SUPPORTED_SCHEMA_TYPES.contains(&kind.as_str()),
+                Value::Array(kinds) => {
+                    !kinds.is_empty()
+                        && kinds.iter().all(|kind| {
+                            kind.as_str()
+                                .is_some_and(|name| SUPPORTED_SCHEMA_TYPES.contains(&name))
+                        })
+                }
+                _ => false,
+            };
+            if !valid {
+                return Err(format!("{at}: unsupported schema type {expected_type}"));
+            }
         }
         if let Some(additional) = schema_obj.get("additionalProperties") {
             if !additional.is_boolean() {
@@ -2885,7 +2892,6 @@ mod openapi_admin_schema_tests {
         let mut seen_refs = BTreeSet::new();
         check_schema_supported(doc, schema, at, &mut seen_refs)?;
         validate_against_schema_inner(doc, schema, instance, at)
-            .map_err(ValidationError::into_message)
     }
 
     fn validate_against_schema_inner(
@@ -2893,52 +2899,18 @@ mod openapi_admin_schema_tests {
         schema: &Value,
         instance: &Value,
         at: &str,
-    ) -> Result<(), ValidationError> {
-        let schema_obj = schema.as_object().ok_or_else(|| {
-            ValidationError::Schema(format!("{at}: expected schema object, got {schema}"))
-        })?;
-        for key in schema_obj.keys() {
-            if !SUPPORTED_SCHEMA_KEYS.contains(&key.as_str()) {
-                return Err(ValidationError::Schema(format!(
-                    "{at}: unsupported schema keyword `{key}`"
-                )));
+    ) -> Result<(), String> {
+        if let Some(name) = schema
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(|reference| reference.strip_prefix("#/components/schemas/"))
+        {
+            if let Some(target) = doc["components"]["schemas"].get(name) {
+                return validate_against_schema_inner(doc, target, instance, at);
             }
         }
 
-        if let Some(reference) = schema_obj.get("$ref") {
-            for key in schema_obj.keys() {
-                if !matches!(key.as_str(), "$ref" | "description" | "title") {
-                    return Err(ValidationError::Schema(format!(
-                        "{at}: unsupported $ref sibling keyword `{key}`"
-                    )));
-                }
-            }
-            let reference = reference.as_str().ok_or_else(|| {
-                ValidationError::Schema(format!("{at}: non-string $ref {reference}"))
-            })?;
-            let name = reference
-                .strip_prefix("#/components/schemas/")
-                .ok_or_else(|| {
-                    ValidationError::Schema(format!("{at}: unsupported $ref {reference}"))
-                })?;
-            let target = doc["components"]["schemas"].get(name).ok_or_else(|| {
-                ValidationError::Schema(format!("{at}: unresolved $ref {reference}"))
-            })?;
-            return validate_against_schema_inner(doc, target, instance, at);
-        }
-
-        if let Some(additional) = schema_obj.get("additionalProperties") {
-            if !additional.is_boolean() {
-                return Err(ValidationError::Schema(format!(
-                    "{at}: unsupported non-boolean additionalProperties {additional}"
-                )));
-            }
-        }
-
-        if let Some(branches) = schema_obj.get("oneOf") {
-            let branches = branches.as_array().ok_or_else(|| {
-                ValidationError::Schema(format!("{at}: non-array oneOf {branches}"))
-            })?;
+        if let Some(branches) = schema.get("oneOf").and_then(Value::as_array) {
             let mut matches = 0usize;
             let mut errors = Vec::new();
             for (idx, branch) in branches.iter().enumerate() {
@@ -2949,27 +2921,22 @@ mod openapi_admin_schema_tests {
                     &format!("{at}.oneOf[{idx}]"),
                 ) {
                     Ok(()) => matches += 1,
-                    Err(ValidationError::Mismatch(err)) => errors.push(err),
-                    Err(err @ ValidationError::Schema(_)) => return Err(err),
+                    Err(err) => errors.push(err),
                 }
             }
             if matches != 1 {
-                return Err(ValidationError::Mismatch(format!(
+                return Err(format!(
                     "{at}: expected exactly 1 oneOf branch to match, got {matches} ({})",
                     errors.join("; ")
-                )));
+                ));
             }
         }
 
-        if let Some(expected_type) = schema_obj.get("type") {
+        if let Some(expected_type) = schema.get("type") {
             let allowed: Vec<&str> = match expected_type {
                 Value::String(kind) => vec![kind.as_str()],
                 Value::Array(kinds) => kinds.iter().filter_map(Value::as_str).collect(),
-                other => {
-                    return Err(ValidationError::Schema(format!(
-                        "{at}: unexpected schema type {other}"
-                    )));
-                }
+                _ => Vec::new(),
             };
             let matched = allowed.iter().any(|kind| match *kind {
                 "object" => instance.is_object(),
@@ -2982,27 +2949,25 @@ mod openapi_admin_schema_tests {
                 _ => false,
             });
             if !matched {
-                return Err(ValidationError::Mismatch(format!(
+                return Err(format!(
                     "{at}: expected type {expected_type}, got {instance}"
-                )));
+                ));
             }
         }
 
         if let Some(allowed) = schema.get("enum").and_then(Value::as_array) {
             if !allowed.contains(instance) {
-                return Err(ValidationError::Mismatch(format!(
+                return Err(format!(
                     "{at}: value {instance} not in enum {}",
                     Value::Array(allowed.clone())
-                )));
+                ));
             }
         }
 
         if let Some(minimum) = schema.get("minimum").and_then(Value::as_f64) {
             if let Some(actual) = instance.as_f64() {
                 if actual < minimum {
-                    return Err(ValidationError::Mismatch(format!(
-                        "{at}: value {actual} is below minimum {minimum}"
-                    )));
+                    return Err(format!("{at}: value {actual} is below minimum {minimum}"));
                 }
             }
         }
@@ -3011,9 +2976,7 @@ mod openapi_admin_schema_tests {
             if let Some(required) = schema.get("required").and_then(Value::as_array) {
                 for field in required.iter().filter_map(Value::as_str) {
                     if !obj.contains_key(field) {
-                        return Err(ValidationError::Mismatch(format!(
-                            "{at}: missing required property `{field}`"
-                        )));
+                        return Err(format!("{at}: missing required property `{field}`"));
                     }
                 }
             }
@@ -3021,9 +2984,7 @@ mod openapi_admin_schema_tests {
             if schema.get("additionalProperties") == Some(&Value::Bool(false)) {
                 for key in obj.keys() {
                     if !properties.is_some_and(|props| props.contains_key(key)) {
-                        return Err(ValidationError::Mismatch(format!(
-                            "{at}: unexpected property `{key}`"
-                        )));
+                        return Err(format!("{at}: unexpected property `{key}`"));
                     }
                 }
             }
@@ -3044,18 +3005,18 @@ mod openapi_admin_schema_tests {
         if let Some(arr) = instance.as_array() {
             if let Some(min_items) = schema.get("minItems").and_then(Value::as_u64) {
                 if (arr.len() as u64) < min_items {
-                    return Err(ValidationError::Mismatch(format!(
+                    return Err(format!(
                         "{at}: array length {} is below minItems {min_items}",
                         arr.len()
-                    )));
+                    ));
                 }
             }
             if let Some(max_items) = schema.get("maxItems").and_then(Value::as_u64) {
                 if (arr.len() as u64) > max_items {
-                    return Err(ValidationError::Mismatch(format!(
+                    return Err(format!(
                         "{at}: array length {} exceeds maxItems {max_items}",
                         arr.len()
-                    )));
+                    ));
                 }
             }
             if let Some(prefix) = schema.get("prefixItems").and_then(Value::as_array) {
