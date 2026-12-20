@@ -828,6 +828,7 @@ fn prepared_tools_and_wide_owned_messages_match_across_thresholds() {
                 )
                 .unwrap()
                 .0;
+            let bor_hits_before = TOJSON_HIT_CALLS.with(std::cell::Cell::get);
             let bor_reused = state
                 .apply_messages(
                     Cow::Borrowed(&messages),
@@ -836,6 +837,13 @@ fn prepared_tools_and_wide_owned_messages_match_across_thresholds() {
                 )
                 .unwrap()
                 .0;
+            if !over_cap && width > 2 {
+                assert_eq!(
+                    TOJSON_HIT_CALLS.with(std::cell::Cell::get) - bor_hits_before,
+                    2,
+                    "over={over_cap} width={width} bor_reused must hit list and tool caches"
+                );
+            }
             assert_eq!(
                 reused.kept_tojson_texts(),
                 expected_kept,
@@ -869,6 +877,7 @@ fn prepared_tools_and_wide_owned_messages_match_across_thresholds() {
                     .unwrap()
                     .0;
                 let stores_before = TOJSON_STORE_CALLS.with(std::cell::Cell::get);
+                let hits_before = TOJSON_HIT_CALLS.with(std::cell::Cell::get);
                 let own_reused = state
                     .apply_messages(
                         Cow::Owned(messages.clone()),
@@ -881,7 +890,12 @@ fn prepared_tools_and_wide_owned_messages_match_across_thresholds() {
                     assert_eq!(
                         TOJSON_STORE_CALLS.with(std::cell::Cell::get),
                         stores_before,
-                        "over={over_cap} width={width} wide={wide:?} own_reused must hit cache"
+                        "over={over_cap} width={width} wide={wide:?} own_reused must not store"
+                    );
+                    assert_eq!(
+                        TOJSON_HIT_CALLS.with(std::cell::Cell::get) - hits_before,
+                        2,
+                        "over={over_cap} width={width} wide={wide:?} own_reused must hit list and tool caches"
                     );
                 }
                 let fresh_own = PreparedTools::new(raw_tools.clone());

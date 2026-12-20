@@ -1421,8 +1421,14 @@ fn compact_json_len(tools: &[JsonValue]) -> usize {
 #[cfg(test)]
 thread_local! {
     static TOJSON_STORE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TOJSON_HIT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static BUDGET_SIZE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MIN_SIZE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn tojson_hit_calls() -> usize {
+    TOJSON_HIT_CALLS.with(std::cell::Cell::get)
 }
 
 /// Whole prepared tool sequence, caching `tojson` texts for `tools | tojson`.
@@ -1607,6 +1613,8 @@ impl TojsonCache {
             .iter()
             .find(|(args, _)| args.matches(indent, &separators, ensure_ascii, preserve_marks))
         {
+            #[cfg(test)]
+            TOJSON_HIT_CALLS.with(|c| c.set(c.get() + 1));
             return Ok(text.clone());
         }
         drop(texts);
