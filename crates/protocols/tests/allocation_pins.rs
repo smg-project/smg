@@ -146,7 +146,7 @@ fn reading_a_rerank_answer_copies_no_key() {
     eprintln!("allocation calls per rerank answer of two documents: {calls}");
     assert_eq!(response.results.len(), 2);
     assert_eq!(response.results[1].document.as_deref(), Some("beta"));
-    assert_eq!(calls, 9, "no allocation for a key: 14 with owned keys");
+    assert_eq!(calls, 8, "no allocation for a key or untagged id copy");
 }
 
 /// A key the visitors ignore costs no allocation either, on answers that
