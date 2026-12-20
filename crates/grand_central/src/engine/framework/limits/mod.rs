@@ -946,9 +946,11 @@ impl Limit {
         self
     }
 
-    /// Gives each tenant of `named` (by fingerprint, six amounts in [`AMOUNTS`] order) its own
-    /// budget; call behind [`Self::bursting`] and [`Self::following`]. Each tenant may state only
-    /// amounts that the limit states, since counter width and token settlement follow the limit.
+    /// The limit with a budget of its own for each tenant of `named`, by fingerprint: the six
+    /// amounts that judge it (the entry's where it states one, the limit's where it states none),
+    /// in the order of [`AMOUNTS`]. Called behind [`Self::bursting`] and [`Self::following`],
+    /// whose burst and count of hosts each budget takes. An entry states only amounts that the
+    /// limit states, since counter width and token settlement follow the limit.
     #[must_use]
     pub(crate) fn naming(
         mut self,
@@ -962,8 +964,8 @@ impl Limit {
                 amounts
                     .iter()
                     .zip(self.budget.states())
-                    .all(|(amount, states)| amount.is_none() || states),
-                "a named tenant states only amounts its limit states: `check_named` refuses the rest",
+                    .all(|(amount, states)| amount.is_some() == states),
+                "a named tenant's budget states each amount its limit states, and no other",
             );
             let place = *stated.entry(amounts).or_insert_with(|| {
                 let budget = Budget::of(amounts, share).bursting(self.burst_s);
