@@ -1283,3 +1283,527 @@ fn a_panic_during_delegated_decode_placement_restores_scratch_and_clears_partner
         "{picked_prefills:?}"
     );
 }
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_normal_decode_shadow_stays_in_step_on_retry_and_runs_its_scorers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct Counted(Arc<AtomicUsize>);
+    impl Lifecycle for Counted {}
+    impl Scorer for Counted {
+        fn name(&self) -> &'static str {
+            "counted-shadow"
+        }
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            kept: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            out[..kept.len()].fill(0.5);
+            TieBand::NORMALIZED
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let shadow_decode = Profile {
+        scorers: vec![WeightedScorer::of(
+            Box::new(Counted(Arc::clone(&calls))),
+            1.0,
+        )],
+        ..round_robin_profile()
+    };
+    let binding = Binding {
+        decode_profile: Some(1),
+        decode_shadow: Some(2),
+        ..pair_binding()
+    };
+    let engine = Engine::new(
+        vec![round_robin_profile(), round_robin_profile(), shadow_decode],
+        vec![binding],
+        1,
+        Needs::default(),
+    );
+    let (prefills, decodes) = (classed_rows(&[1; 2]), classed_rows(&[1; 3]));
+    let pools = PairPools::of(&prefills, &decodes);
+    let (facts, pool, cx) = (request(7), PoolFacts::default(), Constraints::default());
+    let missed = [prefills[0].id];
+    let again = Constraints {
+        excluded: &missed,
+        ..cx
+    };
+    let mut scratch = Scratch::new();
+    let no_ring = |_| None;
+
+    for _ in 0..6 {
+        let first = engine.decide_pair(&facts, &pool, pools, &cx, &cx, &mut scratch);
+        let first_pick = first.pick().expect("first live pick");
+        let live_first = first_decode(&first).expect("first live decode");
+        let origin = scratch.decode_turn().expect("first decode origin");
+        let shadow_first = engine
+            .shadow_side(
+                0,
+                PairSide::Decode,
+                &facts,
+                &pool,
+                pools,
+                &cx,
+                &cx,
+                first_pick,
+                &mut scratch,
+                &no_ring,
+            )
+            .expect("first shadow decision");
+        let shadow_first_pos = shadow_first
+            .pick()
+            .expect("shadow pick")
+            .targets
+            .first()
+            .expect("target")
+            .position;
+        assert_eq!(shadow_first_pos, live_first);
+
+        let before = calls.load(Ordering::Relaxed);
+        let _lent = Lent::of(
+            Some(DecodeTurn {
+                place: live_first,
+                profile: origin.profile,
+                partners_id: 1,
+            }),
+            &missed,
+        );
+        let retry = engine.decide_pair(&facts, &pool, pools, &again, &again, &mut scratch);
+        let retry_pick = retry.pick().expect("retry live pick");
+        assert_eq!(first_decode(&retry), Some(live_first));
+        let shadow_retry = engine
+            .shadow_side(
+                0,
+                PairSide::Decode,
+                &facts,
+                &pool,
+                pools,
+                &again,
+                &again,
+                retry_pick,
+                &mut scratch,
+                &no_ring,
+            )
+            .expect("retry shadow decision");
+        let shadow_retry_pick = shadow_retry.pick().expect("retry shadow pick");
+        assert_eq!(
+            shadow_retry_pick.targets.first().expect("target").position,
+            live_first
+        );
+        assert_eq!(shadow_retry_pick.trace.profile, 2);
+        assert_eq!(shadow_retry_pick.trace.survivors, Survivors::counted(3));
+        assert_eq!(calls.load(Ordering::Relaxed), before + 1);
+        assert_eq!(scratch.decode_turn(), Some(origin));
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_decode_shadow_takes_a_fresh_turn_when_its_filter_drops_the_kept_decode() {
+    let live_decode = Profile {
+        filters: Vec::new(),
+        ..round_robin_profile()
+    };
+    let shadow_decode = Profile {
+        filters: vec![Box::new(NotOverloaded)],
+        ..round_robin_profile()
+    };
+    let binding = Binding {
+        decode_profile: Some(1),
+        decode_shadow: Some(2),
+        ..pair_binding()
+    };
+    let engine = Engine::new(
+        vec![round_robin_profile(), live_decode, shadow_decode],
+        vec![binding],
+        1,
+        Needs::default(),
+    );
+    let (prefills, mut decodes) = (classed_rows(&[1; 2]), classed_rows(&[1; 3]));
+    decodes[0].health.overloaded = true;
+    let pools = PairPools::of(&prefills, &decodes);
+    let (facts, pool, cx) = (request(7), PoolFacts::default(), Constraints::default());
+    let missed = [prefills[0].id];
+    let again = Constraints {
+        excluded: &missed,
+        ..cx
+    };
+    let mut scratch = Scratch::new();
+    let no_ring = |_| None;
+
+    let _lent = Lent::of(
+        Some(DecodeTurn {
+            place: 0,
+            profile: 1,
+            partners_id: 1,
+        }),
+        &missed,
+    );
+    let mut shadow_picks = Vec::new();
+    for _ in 0..4 {
+        let retry = engine.decide_pair(&facts, &pool, pools, &again, &again, &mut scratch);
+        let retry_pick = retry.pick().expect("retry live pick");
+        assert_eq!(first_decode(&retry), Some(0));
+        let shadow = engine
+            .shadow_side(
+                0,
+                PairSide::Decode,
+                &facts,
+                &pool,
+                pools,
+                &again,
+                &again,
+                retry_pick,
+                &mut scratch,
+                &no_ring,
+            )
+            .expect("shadow decision");
+        shadow_picks.push(
+            shadow
+                .pick()
+                .expect("shadow pick")
+                .targets
+                .first()
+                .expect("target")
+                .position,
+        );
+    }
+    assert!(shadow_picks.iter().all(|&p| p != 0), "{shadow_picks:?}");
+    assert_ne!(shadow_picks[0], shadow_picks[1], "{shadow_picks:?}");
+    assert_eq!(shadow_picks[0], shadow_picks[2], "{shadow_picks:?}");
+    assert_eq!(shadow_picks[1], shadow_picks[3], "{shadow_picks:?}");
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_decode_shadow_whose_picker_does_not_keep_its_first_skips_the_lent_turn() {
+    let binding = Binding {
+        decode_profile: Some(1),
+        decode_shadow: Some(2),
+        ..pair_binding()
+    };
+    let engine = Engine::new(
+        vec![
+            round_robin_profile(),
+            round_robin_profile(),
+            least_requests_profile(),
+        ],
+        vec![binding],
+        1,
+        Needs::default(),
+    );
+    let (prefills, mut decodes) = (classed_rows(&[1; 2]), classed_rows(&[1; 3]));
+    decodes[0].in_flight = 10;
+    decodes[1].in_flight = 10;
+    decodes[2].in_flight = 0;
+    let pools = PairPools::of(&prefills, &decodes);
+    let (facts, pool, cx) = (request(7), PoolFacts::default(), Constraints::default());
+    let missed = [prefills[0].id];
+    let again = Constraints {
+        excluded: &missed,
+        ..cx
+    };
+    let mut scratch = Scratch::new();
+    let no_ring = |_| None;
+
+    let _lent = Lent::of(
+        Some(DecodeTurn {
+            place: 0,
+            profile: 1,
+            partners_id: 1,
+        }),
+        &missed,
+    );
+    let retry = engine.decide_pair(&facts, &pool, pools, &again, &again, &mut scratch);
+    let retry_pick = retry.pick().expect("retry live pick");
+    assert_eq!(first_decode(&retry), Some(0));
+    let shadow = engine
+        .shadow_side(
+            0,
+            PairSide::Decode,
+            &facts,
+            &pool,
+            pools,
+            &again,
+            &again,
+            retry_pick,
+            &mut scratch,
+            &no_ring,
+        )
+        .expect("shadow decision");
+    assert_eq!(
+        shadow
+            .pick()
+            .expect("shadow pick")
+            .targets
+            .first()
+            .expect("target")
+            .position,
+        2
+    );
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_pair_default_decode_shadow_stays_in_step_under_overload_and_respects_its_filter() {
+    let prefill = Profile {
+        filters: vec![Box::new(NotOverloaded)],
+        ..round_robin_profile()
+    };
+    let live_decode = Profile {
+        filters: vec![Box::new(NotOverloaded)],
+        ..round_robin_profile()
+    };
+    let shadow_decode = Profile {
+        filters: vec![Box::new(Healthy), Box::new(NotOverloaded)],
+        ..round_robin_profile()
+    };
+    let binding = Binding {
+        decode_profile: Some(1),
+        decode_shadow: Some(2),
+        ..pair_binding()
+    };
+    let engine = Engine::new(
+        vec![prefill, live_decode, shadow_decode],
+        vec![binding],
+        1,
+        Needs::default(),
+    );
+    let (mut prefills, mut decodes) = (classed_rows(&[1; 2]), classed_rows(&[1; 3]));
+    for row in prefills.iter_mut().chain(decodes.iter_mut()) {
+        row.health.overloaded = true;
+    }
+    let pools = PairPools::of(&prefills, &decodes);
+    let (facts, pool, cx) = (request(7), PoolFacts::default(), Constraints::default());
+    let missed = [prefills[0].id];
+    let again = Constraints {
+        excluded: &missed,
+        ..cx
+    };
+    let mut scratch = Scratch::new();
+    let no_ring = |_| None;
+
+    for _ in 0..6 {
+        let first = engine.decide_pair(&facts, &pool, pools, &cx, &cx, &mut scratch);
+        let first_pick = first.pick().expect("first live pick");
+        let live_first = first_decode(&first).expect("first live decode");
+        let origin = scratch.decode_turn().expect("overload decode origin");
+        let shadow_first = engine
+            .shadow_side(
+                0,
+                PairSide::Decode,
+                &facts,
+                &pool,
+                pools,
+                &cx,
+                &cx,
+                first_pick,
+                &mut scratch,
+                &no_ring,
+            )
+            .expect("first shadow decision");
+        assert_eq!(
+            shadow_first
+                .pick()
+                .expect("first shadow pick")
+                .targets
+                .first()
+                .expect("target")
+                .position,
+            live_first
+        );
+
+        let _lent = Lent::of(
+            Some(DecodeTurn {
+                place: live_first,
+                profile: origin.profile,
+                partners_id: 1,
+            }),
+            &missed,
+        );
+        let retry = engine.decide_pair(&facts, &pool, pools, &again, &again, &mut scratch);
+        let retry_pick = retry.pick().expect("retry live pick");
+        assert_eq!(first_decode(&retry), Some(live_first));
+        let shadow_retry = engine
+            .shadow_side(
+                0,
+                PairSide::Decode,
+                &facts,
+                &pool,
+                pools,
+                &again,
+                &again,
+                retry_pick,
+                &mut scratch,
+                &no_ring,
+            )
+            .expect("retry shadow decision");
+        let shadow_retry_pick = shadow_retry.pick().expect("retry shadow pick");
+        assert_eq!(
+            shadow_retry_pick.targets.first().expect("target").position,
+            live_first
+        );
+        assert_eq!(shadow_retry_pick.trace.lifted, LiftedVeto::Overload);
+        assert_eq!(shadow_retry_pick.trace.profile, 2);
+        assert_eq!(scratch.decode_turn(), Some(origin));
+    }
+
+    decodes[0].health.healthy = false;
+    let pools = PairPools::of(&prefills, &decodes);
+    let _lent = Lent::of(
+        Some(DecodeTurn {
+            place: 0,
+            profile: 1,
+            partners_id: 1,
+        }),
+        &missed,
+    );
+    let retry = engine.decide_pair(&facts, &pool, pools, &again, &again, &mut scratch);
+    let retry_pick = retry.pick().expect("live retry with unhealthy 0");
+    assert_eq!(first_decode(&retry), Some(0));
+    let shadow_drop = engine
+        .shadow_side(
+            0,
+            PairSide::Decode,
+            &facts,
+            &pool,
+            pools,
+            &again,
+            &again,
+            retry_pick,
+            &mut scratch,
+            &no_ring,
+        )
+        .expect("shadow decision when hard filter drops 0");
+    assert_ne!(
+        shadow_drop
+            .pick()
+            .expect("shadow pick")
+            .targets
+            .first()
+            .expect("target")
+            .position,
+        0
+    );
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_delegated_session_decode_shadow_stays_in_step_on_retry_without_overwriting_live_turn() {
+    let binding = Binding {
+        decode_profile: Some(1),
+        decode_shadow: Some(2),
+        sessions: Some(SessionRule {
+            sides: SessionSides::Decode,
+            ..SESSIONS
+        }),
+        ..pair_binding()
+    };
+    let engine = Engine::new(
+        vec![
+            round_robin_profile(),
+            round_robin_profile(),
+            round_robin_profile(),
+        ],
+        vec![binding],
+        1,
+        Needs::default(),
+    );
+    let (prefills, decodes) = (classed_rows(&[1; 2]), classed_rows(&[1; 3]));
+    let pools = PairPools::of(&prefills, &decodes);
+    let (pool, cx) = (PoolFacts::default(), Constraints::default());
+    let missed = [prefills[0].id];
+    let again = Constraints {
+        excluded: &missed,
+        ..cx
+    };
+    let mut scratch = Scratch::new();
+    let no_ring = |_| None;
+
+    for i in 0..6 {
+        let key_first = format!("first-{i}");
+        let facts_first = RequestFacts {
+            session_key: Identity::plain(&key_first),
+            ..request(7)
+        };
+        let first = engine.decide_pair(&facts_first, &pool, pools, &cx, &cx, &mut scratch);
+        let first_pick = first.pick().expect("first live pick");
+        let live_first = first_decode(&first).expect("first live decode");
+        let origin = scratch.decode_turn().expect("first decode origin");
+        let shadow_first = engine
+            .shadow_side(
+                0,
+                PairSide::Decode,
+                &facts_first,
+                &pool,
+                pools,
+                &cx,
+                &cx,
+                first_pick,
+                &mut scratch,
+                &no_ring,
+            )
+            .expect("first shadow decision");
+        assert_eq!(
+            shadow_first
+                .pick()
+                .expect("first shadow pick")
+                .targets
+                .first()
+                .expect("target")
+                .position,
+            live_first
+        );
+
+        let key_retry = format!("retry-{i}");
+        let facts_retry = RequestFacts {
+            session_key: Identity::plain(&key_retry),
+            ..request(7)
+        };
+        let _lent = Lent::of(
+            Some(DecodeTurn {
+                place: live_first,
+                profile: origin.profile,
+                partners_id: 1,
+            }),
+            &missed,
+        );
+        let retry = engine.decide_pair(&facts_retry, &pool, pools, &again, &again, &mut scratch);
+        let retry_pick = retry.pick().expect("retry live pick");
+        assert_eq!(first_decode(&retry), Some(live_first));
+        let shadow_retry = engine
+            .shadow_side(
+                0,
+                PairSide::Decode,
+                &facts_retry,
+                &pool,
+                pools,
+                &again,
+                &again,
+                retry_pick,
+                &mut scratch,
+                &no_ring,
+            )
+            .expect("retry shadow decision");
+        assert_eq!(
+            shadow_retry
+                .pick()
+                .expect("retry shadow pick")
+                .targets
+                .first()
+                .expect("target")
+                .position,
+            live_first
+        );
+        assert_eq!(scratch.decode_turn(), Some(origin));
+        assert_eq!((scratch.single.partners, scratch.decode.partners), (0, 0));
+    }
+}

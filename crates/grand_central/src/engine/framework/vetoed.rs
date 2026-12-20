@@ -966,6 +966,7 @@ pub(super) fn shadow_prefill(
     paired::<true>(sides, table, words.0, pool, &mut *back.scratch)
 }
 
+#[cfg(test)]
 pub(super) fn paired_decode(
     decode: &Half<'_>,
     classes: &[u32],
@@ -988,7 +989,17 @@ pub(super) fn paired_decode_with(
     #[cfg(feature = "in-process")]
     if let Some(pick) = kept
         .filter(|_| buf.lifted == LiftedVeto::Overload && !decode.placed)
-        .and_then(|at| buf.keep_place(decode.profile, decode.facts, decode.rows, at, buf.lifted))
+        .and_then(|at| {
+            buf.keep_place(
+                decode.profile,
+                decode.index,
+                decode.facts,
+                pool,
+                decode.rows,
+                at,
+                buf.lifted,
+            )
+        })
     {
         return pick;
     }

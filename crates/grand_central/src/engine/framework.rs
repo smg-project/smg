@@ -1377,10 +1377,16 @@ impl Buffers {
     }
 
     #[cfg(feature = "in-process")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the profile, index, request/pool facts, rows, kept position, and lifted veto"
+    )]
     fn keep_place(
         &mut self,
         profile: Planned<'_>,
+        index: u16,
         facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
         rows: &[Candidate],
         place: u32,
         lifted: LiftedVeto,
@@ -1390,13 +1396,20 @@ impl Buffers {
         } else {
             self.kept.binary_search(&place).ok()?
         };
-        if !profile.scorers.is_empty() {
+        if profile.scorers.is_empty() {
+            self.score_alike();
+        } else {
             self.combine(profile, facts, rows);
         }
-        let mut pick = Pick::default();
-        push_turn(rows, &self.kept, turn, &mut pick.targets);
-        pick.trace.lifted = lifted;
-        Some(Decision::Pick(pick))
+        let mut targets = Targets::new();
+        push_turn(rows, &self.kept, turn, &mut targets);
+        let mut trace = trace_of(index, facts, pool, rows, &self.kept, self.traced());
+        trace.lifted = lifted;
+        Some(Decision::Pick(Pick {
+            targets,
+            trace,
+            session_verdict: SessionVerdict::None,
+        }))
     }
     #[inline(always)]
     fn own_by<S: Scorer + ?Sized>(
@@ -3523,7 +3536,7 @@ fn with_lent<'f>(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "a side's run, beside what its shadow is lent"
+    reason = "a side's inputs, its optional kept decode, and its shadow ring lender"
 )]
 fn run_side_lent<'l>(
     profile: Planned<'_>,
@@ -3534,6 +3547,7 @@ fn run_side_lent<'l>(
     cx: &Constraints<'_>,
     buf: &mut Buffers,
     first: Option<(WorkerId, u16)>,
+    kept: Option<u32>,
     ahead: bool,
     lent: &dyn Fn() -> Option<(&'l dyn LentRing, &'l [u64])>,
 ) -> Decision {
@@ -3549,6 +3563,18 @@ fn run_side_lent<'l>(
     }
     let stated = if ahead { stated } else { state() };
     let facts = stated.as_ref().unwrap_or(facts);
+    #[cfg(feature = "in-process")]
+    if let Some(at) = kept {
+        let lifted = emptied.map_or(LiftedVeto::None, |_| buf.lifted);
+        if lifted != LiftedVeto::Liveness {
+            if let Some(pick) = buf.keep_place(profile, index, facts, pool, candidates, at, lifted)
+            {
+                return pick;
+            }
+        }
+    }
+    #[cfg(not(feature = "in-process"))]
+    let _ = kept;
     if let Some(emptied_by) = emptied {
         return single_emptied(
             profile, index, facts, pool, candidates, emptied_by, buf, first,
@@ -9273,13 +9299,13 @@ impl Engine {
             let opened = profile.open(facts, candidates, pool);
             if placed() {
                 return self
-                    .assign::<true>(profile, index, *placing, facts, pool, set, cx, scratch);
+                    .assign::<true, true>(profile, index, *placing, facts, pool, set, cx, scratch);
             }
             Some(opened)
         } else if marks.by_assignment() {
             if placed() {
                 return self
-                    .assign::<true>(profile, index, *placing, facts, pool, set, cx, scratch);
+                    .assign::<true, true>(profile, index, *placing, facts, pool, set, cx, scratch);
             }
             None
         } else if marks.session_affinity() {
@@ -9453,9 +9479,9 @@ impl Engine {
                 return self.shadow_shown::<FOUND>(index, facts, pool, candidates, cx, scratch);
             }
             if (!OPEN || marks.by_assignment()) && rule.is_none() {
-                return Some(
-                    self.assign::<true>(profile, index, placing, facts, pool, set, cx, scratch),
-                );
+                return Some(self.assign::<true, false>(
+                    profile, index, placing, facts, pool, set, cx, scratch,
+                ));
             }
         }
         if marks.keyed()
@@ -9860,7 +9886,7 @@ impl Engine {
                 let _pins = self.marks[usize::from(index)]
                     .session_affinity()
                     .then(|| SessionPinsGuard::enter(facts, pins));
-                if let Some(respilled) = self.respill(
+                if let Some(respilled) = self.respill::<WRITE_SESSIONS>(
                     profile, index, rule, placing, facts, pool, set, cx, buf, c.id,
                 ) {
                     return self.moved::<WRITE_SESSIONS, MOVES>(key, facts, respilled);
@@ -9899,7 +9925,8 @@ impl Engine {
         }
         let session_affinity = self.marks[usize::from(index)].session_affinity();
         let _pins = session_affinity.then(|| SessionPinsGuard::enter(facts, pins));
-        let mut decision = self.place(profile, index, placing, facts, pool, set, cx, buf);
+        let mut decision =
+            self.place::<WRITE_SESSIONS, true>(profile, index, placing, facts, pool, set, cx, buf);
         if let Decision::Pick(pick) = &mut decision {
             if placing != Assignment::Delegate {
                 pick.targets.by_rule(rule.rule_placed);
@@ -9922,7 +9949,7 @@ impl Engine {
                             .get(first_target.position as usize)
                             .is_some_and(|c| c.id == first && Self::at_cap(rule, c));
                     if capped {
-                        if let Some(handed) = self.hand_on::<KEPT>(
+                        if let Some(handed) = self.hand_on::<KEPT, WRITE_SESSIONS>(
                             profile, index, rule, placing, facts, pool, set, cx, buf, all_vetoed,
                             first,
                         ) {
@@ -9970,7 +9997,7 @@ impl Engine {
                             if Self::at_cap(rule, c) {
                                 let _standing_pins =
                                     session_affinity.then(|| SessionPinsGuard::enter(facts, held));
-                                if let Some(handed) = self.hand_on::<KEPT>(
+                                if let Some(handed) = self.hand_on::<KEPT, WRITE_SESSIONS>(
                                     profile, index, rule, placing, facts, pool, set, cx, buf,
                                     all_vetoed, owner,
                                 ) {
@@ -10013,7 +10040,7 @@ impl Engine {
         clippy::too_many_arguments,
         reason = "the profile run's inputs, as run_profile takes them"
     )]
-    fn assign<const WHOLE: bool>(
+    fn assign<const WHOLE: bool, const WRITE_SESSIONS: bool>(
         &self,
         profile: &Profile,
         index: u16,
@@ -10043,7 +10070,7 @@ impl Engine {
                 return answer;
             }
         }
-        self.place(profile, index, assignment, facts, pool, set, cx, buf)
+        self.place::<WRITE_SESSIONS, true>(profile, index, assignment, facts, pool, set, cx, buf)
     }
 
     /// A cap of zero is none.
@@ -10072,7 +10099,7 @@ impl Engine {
         clippy::too_many_arguments,
         reason = "the placement's inputs, as place takes them"
     )]
-    fn respill(
+    fn respill<const WRITE_SESSIONS: bool>(
         &self,
         profile: &Profile,
         index: u16,
@@ -10089,7 +10116,8 @@ impl Engine {
             return None;
         }
         let candidates = set.candidates;
-        let mut decision = self.place(profile, index, placing, facts, pool, set, cx, buf);
+        let mut decision =
+            self.place::<WRITE_SESSIONS, false>(profile, index, placing, facts, pool, set, cx, buf);
         if let Decision::Pick(pick) = &mut decision {
             if placing != Assignment::Delegate {
                 pick.targets.by_rule(rule.rule_placed);
@@ -10127,7 +10155,7 @@ impl Engine {
         clippy::too_many_arguments,
         reason = "the profile run's inputs, as run_profile takes them"
     )]
-    fn hand_on<const KEPT: bool>(
+    fn hand_on<const KEPT: bool, const WRITE_SESSIONS: bool>(
         &self,
         profile: &Profile,
         index: u16,
@@ -10142,7 +10170,7 @@ impl Engine {
         pin: WorkerId,
     ) -> Option<Decision> {
         if !KEPT {
-            return self.respill(
+            return self.respill::<WRITE_SESSIONS>(
                 profile, index, rule, placing, facts, pool, set, cx, buf, pin,
             );
         }
@@ -10152,14 +10180,14 @@ impl Engine {
             && (fold_survivors(facts, shedding, cx, buf)
                 || filter(planned, facts, cx, buf, shedding).is_none())
         {
-            if let Some(respilled) = self.respill(
+            if let Some(respilled) = self.respill::<WRITE_SESSIONS>(
                 profile, index, rule, placing, facts, pool, set, cx, buf, pin,
             ) {
                 return Some(respilled);
             }
         }
         if vetoed::lifted(planned, index, facts, pool, set, cx, buf).is_none() {
-            if let Some(mut respilled) = self.respill(
+            if let Some(mut respilled) = self.respill::<WRITE_SESSIONS>(
                 profile, index, rule, placing, facts, pool, set, cx, buf, pin,
             ) {
                 if let Decision::Pick(pick) = &mut respilled {
@@ -10228,7 +10256,7 @@ impl Engine {
         clippy::too_many_arguments,
         reason = "the profile run's inputs, as run_profile takes them"
     )]
-    fn place(
+    fn place<const WRITE_SESSIONS: bool, const KEEP: bool>(
         &self,
         profile: &Profile,
         index: u16,
@@ -10246,18 +10274,25 @@ impl Engine {
                 #[cfg(feature = "in-process")]
                 let turnless = buf.turnless && self.set_turns[usize::from(index)];
                 #[cfg(feature = "in-process")]
-                if !turnless && buf.partners != 0 && !cx.excluded.is_empty() {
+                if KEEP && !turnless && buf.partners != 0 && !cx.excluded.is_empty() {
                     let p = self.planned_at(index);
-                    if let Some(pick) = pair::kept_decode(index, p, cx, buf.partners)
-                        .and_then(|at| buf.keep_place(p, facts, candidates, at, LiftedVeto::None))
-                    {
-                        buf.turned = Some(index);
+                    let kept = if WRITE_SESSIONS {
+                        pair::kept_decode(index, p, cx, buf.partners)
+                    } else {
+                        buf.partners.checked_sub(1)
+                    };
+                    if let Some(pick) = kept.and_then(|at| {
+                        buf.keep_place(p, index, facts, pool, candidates, at, LiftedVeto::None)
+                    }) {
+                        if WRITE_SESSIONS {
+                            buf.turned = Some(index);
+                        }
                         return pick;
                     }
                 }
                 if let Some(turned) = self.pool_turn(index, facts, pool, set, cx, buf) {
                     #[cfg(feature = "in-process")]
-                    if buf.partners != 0 {
+                    if WRITE_SESSIONS && buf.partners != 0 {
                         buf.turned = Some(index);
                     }
                     return turned;
@@ -10268,7 +10303,7 @@ impl Engine {
                     score_and_pick::<true>(p, facts, candidates, buf, &mut targets);
                 } else {
                     score_and_pick::<false>(p, facts, candidates, buf, &mut targets);
-                    if buf.partners != 0 && !targets.is_empty() {
+                    if WRITE_SESSIONS && buf.partners != 0 && !targets.is_empty() {
                         buf.turned = Some(index);
                     }
                 }
@@ -10431,7 +10466,10 @@ impl Engine {
                     )
                 }
             }
-            _ => self.assign::<false>(profile, index, placing, facts, pool, set, cx, scratch),
+            _ if SHADOW => {
+                self.assign::<false, false>(profile, index, placing, facts, pool, set, cx, scratch)
+            }
+            _ => self.assign::<false, true>(profile, index, placing, facts, pool, set, cx, scratch),
         }
     }
 

@@ -140,7 +140,7 @@ mod kept {
             .flatten();
         let lifted = emptied.map_or(LiftedVeto::None, |_| buf.lifted);
         let pick = (lifted != LiftedVeto::Liveness)
-            .then(|| buf.keep_place(profile, facts, rows, kept, lifted))
+            .then(|| buf.keep_place(profile, index, facts, pool, rows, kept, lifted))
             .flatten();
         *room = match (pick, emptied) {
             (Some(pick), _) => pick,
