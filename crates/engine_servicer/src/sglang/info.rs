@@ -1,8 +1,3 @@
-//! The informational RPCs: `HealthCheck` (the Python servicer's one-token
-//! probe of the scheduler), `GetModelInfo`, `GetServerInfo`, `GetLoads`.
-//! Metadata comes from the launcher's config (what the Python servicer reads
-//! off SGLang's `ModelConfig` and `ServerArgs`) and from the handshake.
-
 use std::{sync::Arc, time::Duration};
 
 use futures::StreamExt;
@@ -19,23 +14,14 @@ use crate::{
     servicer::{proto_token_ids, RequestOrigin},
 };
 
-/// What `HealthCheck` says of a scheduler that answered the probe, or
-/// pushed anything while it was out (the Python servicer's words).
 const PASSED: &str = "Health check passed";
 
-/// `HealthCheck`: unhealthy with the engine link down or the drain
-/// announced, as every wire; else the Python servicer's deep probe, a
-/// one-token request through [`generate::generate`] (an embedding request
-/// on a model without generation), healthy once the scheduler pushed
-/// anything since the probe started or answered it, unhealthy the moment the
-/// probe fails, unhealthy at the servicer's bound with neither
-/// ([`health_probe::run`]). A disaggregated role answers shallow: its
-/// requests pair with a peer, so a lone probe would not reach the scheduler.
+/// A disaggregated role answers shallow: its requests pair with a peer, so a lone probe would not
+/// reach the scheduler.
 pub(super) async fn health_check(state: &Arc<State>) -> sg::HealthCheckResponse {
     health_check_with(state, state.health_probe_timeout).await
 }
 
-/// [`health_check`] with the probe's bound given.
 pub(super) async fn health_check_with(
     state: &Arc<State>,
     timeout: Duration,
@@ -67,8 +53,7 @@ pub(super) async fn health_check_with(
             }
         }
     };
-    // The probe is a whole generate request: boxed, it leaves the future of
-    // the health check small.
+    // Boxed, the whole-generate probe leaves the health check's future small.
     let probe = Box::pin(probe(state));
     let verdict = health_probe::run(timeout, || client.last_output_at(), probe).await;
     sg::HealthCheckResponse {
@@ -81,13 +66,8 @@ pub(super) async fn health_check_with(
     }
 }
 
-/// The probe, as the Python servicer sends it: one token from the prompt
-/// `[0]` at temperature zero under a `HEALTH_CHECK_` id, resolved at its
-/// first output; on a model without generation, the same prompt as an
-/// embedding request. It is the servicer's own, counted neither as a
-/// client's request nor as load ([`RequestOrigin::HealthProbe`]). Dropping
-/// it before the output aborts the request on the scheduler, as a client's
-/// stream does.
+/// Dropping the probe before its output aborts the request on the scheduler; it counts neither as a
+/// client's request nor as load.
 async fn probe(state: &Arc<State>) -> Result<(), Status> {
     let request_id = health_probe::probe_request_id();
     let tokenized = Some(sg::TokenizedInput {
@@ -124,8 +104,6 @@ async fn probe(state: &Arc<State>) -> Result<(), Status> {
     }
 }
 
-/// `GetModelInfo`: the launcher's config, with the handshake's context length
-/// as the fallback for a launcher that reported none.
 pub(super) fn model_info(state: &State) -> sg::GetModelInfoResponse {
     let model = &state.model;
     let max_context_length = state.shared.context_window(model.max_context_length);
@@ -156,9 +134,6 @@ pub(super) fn model_info(state: &State) -> sg::GetModelInfoResponse {
     }
 }
 
-/// `GetServerInfo`: the launcher's `server_args` (the Router's label source)
-/// and a `scheduler_info` of the handshake's capacity figures over the
-/// launcher's entries, as the Python servicer reports them.
 pub(super) fn server_info(state: &State) -> sg::GetServerInfoResponse {
     let model = &state.model;
     let ready = state.shared.ready();
@@ -185,8 +160,7 @@ pub(super) fn server_info(state: &State) -> sg::GetServerInfoResponse {
             );
         }
     }
-    // The servicer writes the key itself because the launcher's package has
-    // its own version.
+    // The servicer writes the key itself because the launcher's package has its own version.
     server_args
         .fields
         .extend([engine_zmq_adapter::cache_partition_fields_arg()]);
@@ -230,20 +204,13 @@ pub(super) fn server_info(state: &State) -> sg::GetServerInfoResponse {
         sglang_version: state
             .shared
             .engine_version(&model.sglang_version, "sglang-"),
-        // The Router strips this label; the two implementations serve the
-        // same contract and are not told apart by it.
+        // The Router strips this label; the two implementations are not told apart by it.
         server_type: "grpc".to_string(),
         start_time: Some(Timestamp::from(state.shared.started_at)),
         max_total_num_tokens,
     }
 }
 
-/// `GetLoads`: the per-rank load piggybacked on engine output, in the gRPC
-/// response shape the Python servicer derives from the scheduler's load
-/// snapshots, with the servicer's own bookkeeping ([`crate::load_tracker`])
-/// for the queued token-work, the prefill and generation throughput and the
-/// hit rate this wire's load tail does not carry, each rank's own. The
-/// `include` sections have no source on this wire.
 pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<sg::GetLoadsResponse, Status> {
     let client = state.shared.loads_engine()?;
     let kv_capacity = state.shared.kv_capacity_tokens();
@@ -276,11 +243,7 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<sg::GetLoadsR
     })
 }
 
-/// One rank's entry of [`loads`], built as that answer builds it and read
-/// alone: no timestamp, no version, no vector of the other ranks and this
-/// rank's estimate only, for the record the relay attaches to every batch
-/// and tick. `None` names the answer's first entry, rank 0 (a connected
-/// engine makes it a rank); a rank past the connected ones has no entry.
+/// `None` names the answer's first entry, rank 0; a rank past the connected ones has no entry.
 pub(super) fn rank_load_with_status(
     state: &State,
     dp_rank: Option<i32>,
@@ -297,10 +260,6 @@ pub(super) fn rank_load_with_status(
     )
 }
 
-/// A reported rank's entry: the snapshot's figures with, from this
-/// servicer's own bookkeeping ([`crate::load_tracker`]), the queued
-/// token-work, prefill/generation throughput and hit rate this wire's load
-/// tail does not carry, the rank's own.
 fn reported_entry(
     state: &State,
     load: &SchedulerLoadSnapshot,
@@ -331,8 +290,6 @@ fn reported_entry(
     }
 }
 
-/// A connected rank no load tail has reported yet: a zero-filled entry with
-/// the servicer's own figures for the rank (see [`rank_entries`]).
 fn unreported_entry(state: &State, dp_rank: i32, max_total_num_tokens: i32) -> sg::SchedulerLoad {
     let estimate = state.shared.loads.estimate(dp_rank, i32::MAX);
     sg::SchedulerLoad {

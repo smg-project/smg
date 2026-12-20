@@ -1,17 +1,6 @@
-//! The cases of a ticket whose answer does not leave. The answer that
-//! minted it tells its gateway no number, so its decider gives the ticket
-//! up. A ticket the frame stated itself stands: its gateway holds it from
-//! an earlier answer.
-
 use super::*;
 use crate::service::controller::frame_decision::{self, FrameBuffers};
 
-/// A leading bed whose document holds every band under zero, with every
-/// worker over its one load limit: a single request fills that limit on
-/// its worker. The bed asks one request for each of its three workers at
-/// the engine, where no lease is filed and each pick's part stands on its
-/// worker: round robin gives each a worker of its own. Each request of
-/// such a band behind them takes a ticket.
 fn holds(steps: impl IntoIterator<Item = Step>) -> Bed {
     let mut document = PolicySpec::preset("round_robin").expect("a preset of this build");
     document.generation = 1;
@@ -28,8 +17,6 @@ fn holds(steps: impl IntoIterator<Item = Step>) -> Bed {
     bed
 }
 
-/// The frame of request `id` in a held band, which states `ticket`. Its
-/// host holds requests.
 fn held_frame(id: u8, ticket: Option<u64>) -> proto::DecideRequest {
     let mut frame = frame(id, u64::from(id));
     frame.facts.as_mut().expect("the frame's facts").priority = -100;
@@ -38,7 +25,6 @@ fn held_frame(id: u8, ticket: Option<u64>) -> proto::DecideRequest {
     frame
 }
 
-/// The ticket a queue answer names.
 fn ticket_of(decision: &Decision) -> u64 {
     match decision {
         Decision::Queue(queue) => queue.ticket,
@@ -46,10 +32,6 @@ fn ticket_of(decision: &Decision) -> u64 {
     }
 }
 
-/// What `frame` is answered at the engine itself, past the decider's
-/// fence and clock: a case reads the file of tickets by it. A request
-/// that states a ticket on file is answered that ticket again, and any
-/// other takes the file's next number.
 fn at_the_engine(bed: &Bed, frame: proto::DecideRequest) -> Decision {
     let request = checked(frame);
     let now = Instant::now();
@@ -63,18 +45,12 @@ fn at_the_engine(bed: &Bed, frame: proto::DecideRequest) -> Decision {
     decided.expect("the engine decides").0
 }
 
-/// A decider of the case's own, at work at its file on the case's thread.
 fn at_work(bed: &Bed) -> Deciding {
     let mut decider = deciding(bed);
     decider.working = Some(bed.store.at_work());
     decider
 }
 
-/// The fence closes between a held frame's decision and its hand-over:
-/// `Busy` leaves in the answer's place, and names no number. The ticket
-/// the decision minted is given up there. Its number is the one ahead of
-/// the next ticket's. Asked again with that number, the request is a new
-/// arrival.
 #[test]
 fn a_ticket_whose_answer_leaves_as_busy_is_given_up() {
     let bed = holds([Duration::ZERO, FENCED].map(Step::At));
@@ -86,15 +62,10 @@ fn a_ticket_whose_answer_leaves_as_busy_is_given_up() {
     assert_eq!(ticket_of(&again), next + 1, "the first was given up");
 }
 
-/// An answer its stream does not take gives up the ticket it minted, as
-/// it gives up a lease: no gateway heard the number. A frame that states
-/// its ticket is answered that ticket again, and that answer minted none:
-/// refused by its stream, it leaves the ticket where its gateway holds it.
 #[test]
 fn a_ticket_whose_answer_no_stream_took_is_given_up_and_a_stated_one_stands() {
     let bed = holds([]);
     let mut decider = at_work(&bed);
-    // The first answer leaves, and its gateway holds the ticket.
     let first = ticket_of(&at_the_engine(&bed, held_frame(1, None)));
     assert_eq!(first >> LeaseId::MINTED_UNDER, 1, "under the bed's term");
     let again = decider.answer(

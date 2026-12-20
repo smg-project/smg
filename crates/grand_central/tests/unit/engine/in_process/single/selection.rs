@@ -1,6 +1,3 @@
-//! A plain pick can avoid building the request even when lease events require a whole decision.
-//! For first attempts over the full list, round robin shares one counter between both paths.
-
 use super::*;
 
 fn unfiltered(name: &str) -> InProcess {
@@ -12,7 +9,6 @@ fn unfiltered(name: &str) -> InProcess {
     InProcess::new(AppliedSpec::validate(&document).expect("the document validates"))
 }
 
-/// The round-robin preset has no lease listeners, so a plain pick needs no lease ID.
 #[test]
 fn round_robin_is_one_turn_of_the_list_answered_as_a_place() {
     let engine = preset("round_robin");
@@ -48,8 +44,6 @@ fn round_robin_is_one_turn_of_the_list_answered_as_a_place() {
     );
 }
 
-/// On a nonempty list, even a miss costs one turn, as in classic round robin. If nobody passes,
-/// the shortcut returns its turn before the full pass draws one.
 #[test]
 fn a_request_no_worker_can_take_takes_one_turn_of_its_list() {
     let kinds = [false, true]
@@ -106,7 +100,6 @@ fn a_request_no_worker_can_take_takes_one_turn_of_its_list() {
     }
 }
 
-/// If the first worker fails but the pick's pass finds another, the request keeps its turn.
 #[test]
 fn a_turn_the_pass_answers_is_not_handed_back() {
     let engine = preset("round_robin");
@@ -122,7 +115,6 @@ fn a_turn_the_pass_answers_is_not_handed_back() {
     assert_eq!(turns, 6, "a turn a request: {places:?}");
 }
 
-/// Random and passthrough take no turns. Neither does round robin on an empty list.
 #[test]
 fn no_turn_is_handed_back_where_none_was_taken() {
     for name in ["random", "passthrough"] {
@@ -149,7 +141,6 @@ fn no_turn_is_handed_back_where_none_was_taken() {
     assert_eq!(word.load(Ordering::Relaxed), before, "a list of no worker");
 }
 
-/// The full pass takes no turn for this picker, so even a failed direct pick keeps its turn.
 #[derive(Debug)]
 struct TurnsAlone;
 
@@ -160,7 +151,6 @@ impl Picker for TurnsAlone {
         "turns-alone"
     }
 
-    // A picker that places by itself refuses by no report.
     fn refuses_by_reports(&self) -> bool {
         false
     }
@@ -212,7 +202,6 @@ fn a_picker_that_draws_no_turn_keeps_the_turn_of_its_pick() {
     assert_eq!(turns, 1, "the pick's own turn");
 }
 
-/// Classic passthrough chooses the first worker whose routing state is eligible.
 #[test]
 fn passthrough_is_the_first_admitted_worker_answered_as_a_place() {
     let engine = preset("passthrough");
@@ -225,13 +214,11 @@ fn passthrough_is_the_first_admitted_worker_answered_as_a_place() {
             assert_eq!(classic, Some(refused));
             let place = placed(&engine, &asks).place;
             assert_eq!(place as usize, refused, "{workers} workers");
-            // The first is refused by its status alone, the others by overload.
             list[refused].set_overloaded(refused > 0);
             list[0].set_status(WorkerStatus::NotReady);
         }
         assert_eq!(asks.made.get(), 0, "the pick read no fact of a request");
         if workers <= 12 {
-            // Here fallback lifts overload for otherwise eligible workers. Worker zero stays out.
             match decided(&engine, &asks).decision {
                 Decision::Shed(shed) => assert_eq!((workers, shed.emptied_by), (1, "healthy")),
                 Decision::Pick(pick) => {
@@ -298,7 +285,6 @@ fn a_place_picked_under_a_document_that_takes_a_word_is_noted() {
     assert_eq!(asks.made.get(), 0, "the pick read no fact of a request");
 }
 
-/// The session table is the only listener and this binding has no rule, even for a keyed request.
 #[test]
 fn a_place_picked_under_a_table_that_alone_takes_a_word_is_the_whole_answer() {
     let document = PolicySpec::preset("round_robin").expect("a built-in preset");
@@ -321,7 +307,6 @@ fn a_place_picked_under_a_table_that_alone_takes_a_word_is_the_whole_answer() {
     );
 }
 
-/// A signal subscription alone requires no lease events, even for a pinned verdict here.
 #[test]
 fn a_place_picked_under_a_document_that_names_a_signal_alone_is_the_whole_answer() {
     let (engine, heard) = hearing_as(false, true, EventSet::NONE.with(EventKind::Signal));
@@ -372,7 +357,6 @@ fn a_request_the_one_pick_does_not_decide_is_made_once() {
     assert_eq!(asks.made.get(), 1);
 }
 
-/// Targets and retries use full nonzero host IDs. Record keys use the address hash's low 32 bits.
 #[test]
 fn a_list_names_each_worker_by_the_id_its_host_states() {
     use crate::engine::view::FixedFacts;
@@ -421,7 +405,6 @@ fn a_list_names_each_worker_by_the_id_its_host_states() {
     assert_eq!(records.ids(), prints);
 }
 
-/// Zero means absent and cannot hold a pin. Missing IDs default to the address fingerprint.
 #[test]
 fn a_list_names_a_worker_by_its_address_where_its_host_states_zero() {
     use crate::engine::view::FixedFacts;
@@ -441,7 +424,6 @@ fn a_list_names_a_worker_by_its_address_where_its_host_states_zero() {
         .records(engine.standing_spec(), &engine.clock);
     assert_eq!(records.ids(), prints);
 
-    // Dispatch establishes the pin.
     let mut keyed = request();
     keyed.facts.session_key = Identity::hashed(41);
     let asks = Asks::of(keyed, Some(&members));
@@ -484,8 +466,6 @@ fn a_plain_request_and_a_new_session_share_one_rotation_under_delegate() {
     }
 }
 
-/// As in classic round robin, two full lists rotate independently even at equal size for one model.
-/// The unruled binding exercises a direct pick on the same list as a new session's full pass.
 #[test]
 fn each_list_turns_its_own_rotation_for_every_request() {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
@@ -551,7 +531,6 @@ fn each_list_turns_its_own_rotation_for_every_request() {
     }
 }
 
-/// Exclude one position of each parity per caller so strict alternation cannot hide a restriction.
 #[test]
 fn two_callers_in_strict_turn_leave_each_others_held_records_their_share() {
     let away: [[u32; 2]; 2] = [[0, 1], [2, 3]];
@@ -600,7 +579,6 @@ fn what_no_stage_runs_is_answered_by_name() {
         shed(hinted, Some(&members)),
         (ShedReason::PolicyDeclined, SUBSET_HINT)
     );
-    // The list's workers are dialed over HTTP.
     let mut dialed = request();
     dialed.constraints.wire_modes = WireModes::GRPC;
     assert_eq!(
@@ -612,8 +590,6 @@ fn what_no_stage_runs_is_answered_by_name() {
     assert!(matches!(answered(&engine, &asks), Decided::Alone(_)));
 }
 
-/// Refusing a pair's lone decode needs no list cell. If a plain pick fails, use the list lent
-/// after `make`, even if the pick filled another list's cell.
 #[test]
 fn a_cell_is_asked_where_its_list_is_decided_over() {
     struct Late<'a>(Request<'a>, &'a PublishedList, Cell<bool>);
@@ -705,7 +681,6 @@ fn a_cell_is_asked_where_its_list_is_decided_over() {
     assert!(moved.2.get() && ahead.filled(), "the pick asked the first");
 }
 
-/// Place restrictions apply to alternates too, even without profile filters.
 #[test]
 fn a_request_held_to_places_is_handed_no_other_place_under_any_document() {
     for name in ["round_robin", "random", "power_of_two", "least_load"] {
@@ -734,7 +709,6 @@ fn a_request_held_to_places_is_handed_no_other_place_under_any_document() {
     }
 }
 
-/// With only the owner excluded here, the ring must preserve successor order and refill the pick.
 #[test]
 fn a_keyed_request_held_to_places_takes_the_rings_next_members() {
     for engine in [
@@ -764,7 +738,6 @@ fn a_keyed_request_held_to_places_takes_the_rings_next_members() {
     }
 }
 
-/// These pickers ignore scores. `least-cost` only scores, so plain picks can skip it.
 fn costed(name: &str) -> InProcess {
     let mut document = PolicySpec::preset(name).expect("a built-in preset");
     document.generation = 1;
@@ -776,7 +749,6 @@ fn costed(name: &str) -> InProcess {
     InProcess::new(AppliedSpec::validate(&document).expect("the document validates"))
 }
 
-/// On plain picks, `random` draws from the thread's stream, so one seed can reach every worker.
 #[test]
 fn a_scorer_its_picker_does_not_read_is_left_unasked_for_a_plain_request() {
     let list = pool(4);
@@ -834,7 +806,6 @@ fn a_turn_nobody_takes_is_spent_once_under_a_scorer_left_unasked() {
     }
 }
 
-/// Lifting overload makes the request non-plain, so the full pass consults the scorer.
 #[test]
 fn a_place_and_a_whole_decision_share_one_rotation_under_a_scorer_left_unasked() {
     for workers in [3, DRAW_FROM - 1, DRAW_FROM, 64] {

@@ -1,7 +1,3 @@
-//! The gateway process's counters, read from outside it: CPU time and memory from
-//! `/proc`, the allocator gauges from `/metrics`, hardware counters from `perf stat`,
-//! and jemalloc's exit statistics from the gateway's log.
-
 use std::{
     collections::BTreeMap,
     fs,
@@ -18,8 +14,6 @@ use serde_json::{json, Value};
 
 use crate::{bed::Bed, http, loadavg, now_seconds};
 
-/// Clock ticks per second of the `/proc` times (USER_HZ): `getconf CLK_TCK` once, 100
-/// (the value of every Linux port) when it cannot be asked.
 fn clk_tck() -> f64 {
     static TCK: OnceLock<f64> = OnceLock::new();
     *TCK.get_or_init(|| {
@@ -34,11 +28,8 @@ fn clk_tck() -> f64 {
     })
 }
 
-/// Where the kernel publishes a process's times and memory; a test reads a directory of
-/// its own in its place.
 const PROC: &str = "/proc";
 
-/// utime + stime of the whole process (every thread), in seconds, from `<proc>/<pid>/stat`.
 fn proc_cpu_seconds(proc: &Path, pid: u32) -> Result<f64> {
     let text = fs::read_to_string(proc.join(pid.to_string()).join("stat"))?;
     cpu_seconds_of_stat(&text, clk_tck())
@@ -63,7 +54,6 @@ fn cpu_seconds_of_stat(text: &str, tck: f64) -> Result<f64> {
     Ok((utime + stime) / tck)
 }
 
-/// VmRSS, VmHWM, RssAnon, RssFile and Threads of `<proc>/<pid>/status` (kB, a count).
 fn proc_status(proc: &Path, pid: u32) -> Result<BTreeMap<String, u64>> {
     let text = fs::read_to_string(proc.join(pid.to_string()).join("status"))?;
     Ok(status_fields(&text))
@@ -90,7 +80,6 @@ pub const GAUGES: [&str; 3] = [
     "smg_allocator_active_bytes",
 ];
 
-/// The allocator gauges of a Prometheus text exposition.
 pub fn metrics_gauges(text: &str) -> BTreeMap<String, f64> {
     let mut out = BTreeMap::new();
     for line in text.lines() {
@@ -105,8 +94,6 @@ pub fn metrics_gauges(text: &str) -> BTreeMap<String, f64> {
     out
 }
 
-/// The gateway's state at one instant: the clock, its CPU time, its memory, the
-/// allocator gauges and the machine's load.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Snapshot {
     pub t: f64,
@@ -116,19 +103,14 @@ pub struct Snapshot {
     pub loadavg: f64,
 }
 
-/// Wait between a settled snapshot's scrape and its memory read: the scrape, the first
-/// allocating work after an idle second, starts the allocator's purge, which steps the
-/// anonymous set down for up to half a second.
+/// The scrape, the first allocating work after an idle second, starts the allocator's purge, which
+/// steps the anonymous set down for up to half a second.
 pub const STATUS_SETTLE: Duration = Duration::from_secs(1);
 
-/// The gateway's state now: the scrape, then the clock, the CPU time and the memory.
 pub fn snapshot(bed: &Bed) -> Result<Snapshot> {
     snapshot_with(Path::new(PROC), bed, || ())
 }
 
-/// A [`snapshot`] for the read after a window: the memory is read [`STATUS_SETTLE`] after
-/// the scrape, once the purge it started has ended. The clock and the CPU time are taken
-/// before the wait, so the wait is in neither.
 pub fn settled_snapshot(bed: &Bed) -> Result<Snapshot> {
     snapshot_with(Path::new(PROC), bed, || thread::sleep(STATUS_SETTLE))
 }
@@ -154,9 +136,6 @@ fn snapshot_with(proc: &Path, bed: &Bed, settle: impl FnOnce()) -> Result<Snapsh
 pub const PERF_EVENTS: &str =
     "instructions,instructions:u,cycles,cycles:u,task-clock,context-switches";
 
-/// Whether `perf stat` can count instructions here: the tool installed, the kernel's
-/// perf_event_paranoid allowing it, the hardware exposing a PMU (a hosted CI runner's
-/// virtual machine usually does not).
 pub fn perf_available() -> (bool, String) {
     let output = match Command::new("perf")
         .args(["stat", "-x,", "-e", "instructions:u", "--", "true"])
@@ -196,7 +175,6 @@ pub fn perf_available() -> (bool, String) {
     (false, "perf stat printed no instructions line".to_string())
 }
 
-/// `perf stat` on one pid, without a workload: it counts until SIGINT, then prints.
 pub struct PerfStat {
     child: Child,
     out: PathBuf,
@@ -227,7 +205,6 @@ impl PerfStat {
         })
     }
 
-    /// SIGINT to perf, its exit awaited (a minute at most), its csv parsed.
     pub fn stop(mut self) -> BTreeMap<String, f64> {
         let _ = Command::new("kill")
             .args(["-INT", &self.child.id().to_string()])
@@ -248,8 +225,6 @@ impl PerfStat {
     }
 }
 
-/// The counters of a `perf stat -x,` csv: value by event, the unsupported ones and the
-/// comments skipped.
 pub fn parse_perf_csv(text: &str) -> BTreeMap<String, f64> {
     let mut out = BTreeMap::new();
     for line in text.lines() {
@@ -266,27 +241,19 @@ pub fn parse_perf_csv(text: &str) -> BTreeMap<String, f64> {
     out
 }
 
-/// The line jemalloc's text statistics begin with.
 const JEMALLOC_BEGIN: &str = "___ Begin jemalloc statistics ___";
 
-/// The line they end with: a print without it was cut short.
 const JEMALLOC_END: &str = "--- End jemalloc statistics ---";
 
-/// One printed row of a size-class table of jemalloc's text statistics.
 struct ClassRow {
     size: u64,
     nmalloc: u64,
     nrequests: u64,
 }
 
-/// jemalloc's exit statistics (printed at a clean shutdown with
-/// `stats_print:true,stats_print_opts:axe`): allocation requests over the process's life
-/// (tcache hits included) and the bytes requested, summed as size class x requests over the
-/// merged arena's `bins:` and `large:` tables. The text form, because the JSON form carries
-/// no request count for a large size class. An object with `error` when the log holds no
-/// statistics, a print without its end line (a gateway killed while it printed) or a table
-/// whose rows do not sum to its summary row (it ended at a line this reader cannot parse):
-/// each would read low.
+/// The text form is used because the JSON form carries no request count for a large size class; a
+/// print without its end line or with rows not summing to the summary row reads low, so it is an
+/// error.
 pub fn parse_jemalloc(log: &str) -> Value {
     let Some((_, stats)) = log.rsplit_once(JEMALLOC_BEGIN) else {
         return json!({"error": "no jemalloc statistics in the gateway log"});
@@ -320,11 +287,6 @@ pub fn parse_jemalloc(log: &str) -> Value {
     })
 }
 
-/// The rows of the table whose header row begins with `name` (`bins:` or `large:`): size
-/// class, allocations and requests of each printed class, columns found by the header's
-/// names. `---` stands for a run of classes nothing was asked of; the table ends at the
-/// first other line. The first such table is the merged arena's (the per-arena ones are not
-/// asked for). None without the table.
 fn class_rows(stats: &str, name: &str) -> Option<Vec<ClassRow>> {
     let mut lines = stats.lines();
     let header: Vec<&str> = lines
@@ -354,10 +316,6 @@ fn class_rows(stats: &str, name: &str) -> Option<Vec<ClassRow>> {
     Some(rows)
 }
 
-/// The allocations and requests of the merged arena's summary row `name` (`small:` or
-/// `large:`, under the header row `allocated nmalloc (#/sec) ndalloc (#/sec) nrequests ..`
-/// above the tables), columns found by the header's names. jemalloc sums both over the
-/// size classes of the row's table, so a table read whole sums to them. None without the row.
 fn class_totals(stats: &str, name: &str) -> Option<(u64, u64)> {
     let mut lines = stats
         .lines()
@@ -366,7 +324,6 @@ fn class_totals(stats: &str, name: &str) -> Option<(u64, u64)> {
         .by_ref()
         .find(|cells| cells.first() == Some(&"allocated"))?;
     let row = lines.find(|cells| cells.first() == Some(&name))?;
-    // the row's first cell is its name: a column stands one cell behind its header cell
     let number = |key: &str| {
         let column = header.iter().position(|cell| *cell == key)?;
         row.get(column + 1)?.parse::<u64>().ok()
@@ -374,8 +331,6 @@ fn class_totals(stats: &str, name: &str) -> Option<(u64, u64)> {
     Some((number("nmalloc")?, number("nrequests")?))
 }
 
-/// The byte count behind `key` on the summary line of the text statistics
-/// (`Allocated: .., active: .., metadata: .., resident: .., ..`); null when absent.
 fn summary(stats: &str, key: &str) -> Value {
     stats
         .lines()

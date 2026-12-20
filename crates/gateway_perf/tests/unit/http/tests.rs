@@ -7,8 +7,6 @@ use std::{
 
 use super::*;
 
-/// A one-thread HTTP server for the tests: a map of `METHOD /path` to a raw answer
-/// (the status and body; the headers are the server's), serving until dropped.
 pub(crate) struct FakeServer {
     pub url: String,
     pub seen: Arc<Mutex<Vec<String>>>,
@@ -24,7 +22,6 @@ pub(crate) fn serve(answers: BTreeMap<String, (u16, String)>, chunked: bool) -> 
             let Ok(mut stream) = stream else { break };
             let mut raw = Vec::new();
             let mut buf = [0u8; 4096];
-            // Read until the head and the declared body are in.
             while let Ok(n) = stream.read(&mut buf) {
                 if n == 0 {
                     break;

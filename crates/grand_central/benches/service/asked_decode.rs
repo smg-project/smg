@@ -46,7 +46,6 @@ use smg_grand_central::{
 use smg_worker::identity::basic::Worker;
 use tokio::runtime::Runtime;
 
-/// Allow ample time for loopback even under Callgrind.
 const WAIT: Duration = Duration::from_secs(60);
 
 fn later() -> AppliedSpec {
@@ -70,7 +69,6 @@ impl PairAdmission for Open {
     }
 }
 
-/// The first answer must name only the prefill. Local placement would measure a different path.
 fn chosen<'a>(host: &Host, dials: &Runtime, request: &PlaceRequest<'a>) -> Placement<'a> {
     let asked = host
         .engine
@@ -82,10 +80,8 @@ fn chosen<'a>(host: &Host, dials: &Runtime, request: &PlaceRequest<'a>) -> Place
     placement
 }
 
-/// Call after dispatching the measured prefill. A decode call on the decide stream can
-/// overtake dispatch on the session stream and be refused, leaving the decode chosen.
-/// In place of the gateway's prefill work, retry on a second pair. Once its decode is
-/// accepted, session ordering guarantees the controller has read both dispatches.
+/// A decode call on the decide stream can overtake dispatch on the session stream and be refused,
+/// so retry on a second pair. Once its decode is accepted, the controller has read both dispatches.
 fn ordered(host: &Host, dials: &Runtime, request: &PlaceRequest<'_>) {
     let mut pair = chosen(host, dials, request);
     pair.sent(Side::Prefill);
@@ -127,7 +123,6 @@ fn main() {
         match arg.as_str() {
             "--requests" => requests = number().expect("a count of pairs"),
             "--workers" => workers = number().expect("a count of workers a side"),
-            // What `cargo bench` hands every target.
             _ => {}
         }
     }

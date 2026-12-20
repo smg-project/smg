@@ -1,9 +1,3 @@
-//! The `Generate` RPC: the one request path. Validates, registers the request
-//! (so `Abort` can end it), submits the per-choice engine streams and merges
-//! them into one response stream. The engine keeps its tokenizer on this
-//! wire, so string stops ride the request and the engine matches them
-//! itself; the servicer has no stop matcher of its own.
-
 use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
 use engine_zmq_adapter::{to_trtllm_response, TrtllmGenerateStream};
@@ -18,16 +12,11 @@ use crate::{
     BoxStream,
 };
 
-/// Handle one `Generate` request against the connected engine.
-/// `trace_headers` is the caller's W3C trace context (see
-/// [`crate::trace_context::trace_headers`]), carried to the engine beside
-/// each choice's request so the engine's spans join the Router's trace.
 pub(super) async fn generate(
     state: &Arc<State>,
     req: trt::GenerateRequest,
     trace_headers: Option<BTreeMap<String, String>>,
 ) -> Result<BoxStream<trt::GenerateResponse>, Status> {
-    // The request's arrival, the instant its latencies are measured from.
     let arrival = Instant::now();
     let client = state.shared.engine()?;
     if req.request_id.is_empty() {
@@ -47,11 +36,6 @@ pub(super) async fn generate(
         .as_ref()
         .map_or(1, |config| config.num_return_sequences.max(1));
     let subs = client.generate_trtllm_streams(req, trace_headers).await?;
-    // The load tracker's view of the request: in flight on the rank its
-    // first choice went to (the choice that reports the prompt) from here
-    // until the shim's first output (or the stream's end), each choice's
-    // prefill sampled on the servicer's clock from here to its first output
-    // (this wire carries no engine timing).
     let at = Instant::now();
     let rank = rank_of(
         subs.iter()
@@ -92,8 +76,6 @@ pub(super) async fn generate(
     Ok(Box::pin(stream))
 }
 
-/// What this wire makes of a choice's items: the TensorRT-LLM-proto response
-/// under the request's id.
 struct TrtllmShape;
 
 impl Shape for TrtllmShape {

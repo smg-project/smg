@@ -380,6 +380,20 @@ fn token_tree_three_leaf_partial_eviction_evicts_untouched_leaves_in_lru_order()
     let kept = tree.match_prefix_with_counts(&leaf_a);
     assert_eq!(kept.matched_token_count, page);
     assert_eq!(kept.tenant.as_ref(), "tenant1");
+
+    // Reinserting `leaf_b` gives an unread leaf a newer stamp than read `leaf_a`,
+    // distinguishing LRU recency from LFU or sticky read preference.
+    tree.insert_tokens(&leaf_b, "tenant1");
+    tree.evict_tenant_by_size(page);
+    assert_eq!(tree.total_token_size(), page);
+    assert_eq!(tree.tenant_token_size(&tenant), page);
+    assert_eq!(
+        tree.match_prefix_with_counts(&leaf_a).matched_token_count,
+        0
+    );
+    let kept = tree.match_prefix_with_counts(&leaf_b);
+    assert_eq!(kept.matched_token_count, page);
+    assert_eq!(kept.tenant.as_ref(), "tenant1");
 }
 
 #[test]
@@ -661,5 +675,21 @@ fn string_tree_three_leaf_partial_eviction_evicts_untouched_leaves_in_lru_order(
     );
     let kept = tree.match_prefix_with_counts("alpha_leaf");
     assert_eq!(kept.matched_char_count, "alpha_leaf".chars().count());
+    assert_eq!(kept.tenant.as_ref(), "tenant1");
+
+    // Reinserting `bravo_leaf` gives an unread leaf a newer epoch than read
+    // `alpha_leaf`, distinguishing LRU recency from sticky read preference.
+    tree.insert_text("bravo_leaf", "tenant1");
+    tree.evict_tenant_by_size(one_leaf);
+    assert_eq!(tree.total_char_size(), one_leaf);
+    assert_eq!(tree.tenant_char_size(&tenant), one_leaf);
+    assert_eq!(
+        tree.match_prefix_with_counts("alpha_leaf")
+            .matched_char_count,
+        0
+    );
+    assert_eq!(tree.prefix_match_tenant("alpha_leaf", "tenant1"), "");
+    let kept = tree.match_prefix_with_counts("bravo_leaf");
+    assert_eq!(kept.matched_char_count, "bravo_leaf".chars().count());
     assert_eq!(kept.tenant.as_ref(), "tenant1");
 }
