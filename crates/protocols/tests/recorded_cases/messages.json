@@ -11,11 +11,11 @@
     {
       "id": "sampling_params_accepted",
       "field": "temperature, top_p, top_k",
-      "today": "The entry check accepts in-range temperature (0.0..=1.0), top_p ((0, 1] with f32 lower bound and f64 upper bound), and top_k (1..=i32::MAX); MessagesHeaders::check_version validates only the anthropic-version date shape and selects no version.",
+      "today": "The entry check accepts in-range temperature (0.0..=1.0), top_p ((0, 1] with f32 lower bound and f64 upper bound), and top_k (1..=i32::MAX); MessagesHeaders::check_version checks that any supplied anthropic-version is a valid YYYY-MM-DD calendar date in 2023 or later and selects no version.",
       "documented": "API version 2026-10-21 removes temperature, top_p, and top_k and returns 400 on every model (see https://platform.claude.com/docs/en/api/versioning and https://platform.claude.com/docs/en/api/migration-2026-10-21). API version 2023-06-01 accepted them on models supporting them, but the live Messages page no longer lists these parameters.",
       "kind": "undecided",
       "source": "https://docs.anthropic.com/en/api/messages",
-      "reason": "Accepted by the entry check in crates/protocols/src/messages_validation.rs while MessagesHeaders::check_version in model_gateway/src/endpoints/messages.rs validates only the header date shape and selects no version. Kept until whether the gateway should refuse sampling parameters under API version 2026-10-21 is decided.",
+      "reason": "Accepted by the entry check in crates/protocols/src/messages_validation.rs while MessagesHeaders::check_version in model_gateway/src/endpoints/messages.rs selects no version. Kept until whether the gateway should refuse sampling parameters under API version 2026-10-21 is decided.",
       "case_ids": [
         "request_temperature_in_range_accepted",
         "request_top_p_in_range_accepted",
@@ -653,6 +653,32 @@
         "re_serialized": {
           "/metadata/user_id": "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu"
         }
+      }
+    },
+    {
+      "id": "request_metadata_user_id_not_string_refused",
+      "page": "https://docs.anthropic.com/en/api/messages",
+      "read_on": "2026-12-19",
+      "field": "metadata.user_id",
+      "body": {
+        "model": "m",
+        "max_tokens": 16,
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ],
+        "metadata": {
+          "user_id": 123
+        }
+      },
+      "expect": {
+        "outcome": "refuse",
+        "status": 400,
+        "error_type": "invalid_request_error",
+        "code": "invalid_type",
+        "param": "metadata.user_id"
       }
     },
     {
