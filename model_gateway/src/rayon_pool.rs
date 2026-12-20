@@ -11,8 +11,9 @@ static SETTLED: Mutex<bool> = Mutex::new(false);
 
 type Wait = Box<dyn FnOnce() + Send>;
 
-/// Adopts a host-initialized global pool without starting waiters. Call from outside rayon once
-/// that pool stands; if none exists, the probe becomes rayon's first use.
+/// For a host that built rayon's global pool itself: the gateway keeps that pool and starts no
+/// thread for it. Call it from outside rayon, once that pool stands and before the gateway's
+/// first context; where rayon holds no pool yet, the job this runs is rayon's first use.
 pub fn adopt() -> Result<(), String> {
     if *SETTLED.lock() {
         return Ok(());

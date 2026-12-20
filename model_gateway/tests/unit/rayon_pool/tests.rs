@@ -285,6 +285,43 @@ fn a_pool_rayon_held_before_the_start_stays_with_a_warning() {
     assert_eq!(second, Ok(false));
 }
 
+fn wait_until_parked(thread_name: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::{fs, time::Instant};
+
+        let deadline = Instant::now() + WAIT;
+        while Instant::now() < deadline {
+            if let Ok(tasks) = fs::read_dir("/proc/self/task") {
+                for entry in tasks.flatten() {
+                    let path = entry.path();
+                    let Ok(comm) = fs::read_to_string(path.join("comm")) else {
+                        continue;
+                    };
+                    if comm.trim() != thread_name {
+                        continue;
+                    }
+                    if let Ok(stat) = fs::read_to_string(path.join("stat")) {
+                        let state = stat
+                            .rsplit_once(')')
+                            .and_then(|(_, rest)| rest.split_whitespace().next());
+                        if state == Some("S") {
+                            return;
+                        }
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        panic!("{thread_name} did not park in rayon::scope within {WAIT:?}");
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = thread_name;
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
 #[test]
 fn adopt_does_not_deadlock_when_the_sole_global_worker_calls_it() {
     let case = "adopt_does_not_deadlock_when_the_sole_global_worker_calls_it";
@@ -307,12 +344,15 @@ fn adopt_does_not_deadlock_when_the_sole_global_worker_calls_it() {
 
     let (entering, entered) = mpsc::channel();
     let (done, result) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = entering.send(());
-        let _ = done.send(adopt());
-    });
+    thread::Builder::new()
+        .name("adopt-probe".to_owned())
+        .spawn(move || {
+            let _ = entering.send(());
+            let _ = done.send(adopt());
+        })
+        .expect("spawn adopt caller");
     entered.recv_timeout(WAIT).expect("caller entered");
-    thread::sleep(Duration::from_millis(100));
+    wait_until_parked("adopt-probe");
     let _ = go.send(());
 
     let outside = result
@@ -350,20 +390,23 @@ fn build_on_does_not_deadlock_when_the_sole_global_worker_calls_it() {
 
     let (started, is_started) = mpsc::channel();
     let (done, result) = mpsc::channel();
-    thread::spawn(move || {
-        let (start, end) = real_threads();
-        let taken = build_on(threads(1), |index, wait| {
-            let spawned = start(index, wait);
-            let _ = started.send(());
-            spawned
-        });
-        end(1);
-        let _ = done.send(taken);
-    });
+    thread::Builder::new()
+        .name("build-probe".to_owned())
+        .spawn(move || {
+            let (start, end) = real_threads();
+            let taken = build_on(threads(1), |index, wait| {
+                let spawned = start(index, wait);
+                let _ = started.send(());
+                spawned
+            });
+            end(1);
+            let _ = done.send(taken);
+        })
+        .expect("spawn build_on caller");
     is_started
         .recv_timeout(WAIT)
         .expect("caller spawned waiter");
-    thread::sleep(Duration::from_millis(100));
+    wait_until_parked("build-probe");
     let _ = go.send(());
 
     let outside = result
