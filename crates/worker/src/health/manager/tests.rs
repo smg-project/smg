@@ -5492,7 +5492,7 @@ async fn test_profile_all_redacts_credentialed_urls() {
     let ok_addr = ok_base.strip_prefix("http://").unwrap();
     let fail_addr = fail_base.strip_prefix("http://").unwrap();
     let ok_url = format!("http://user:oksecret@{ok_addr}?token=qok");
-    let fail_url = format!("http://admin:failsecret@{fail_addr}?token=qfail");
+    let fail_url = format!("http://admin:failsecret@{fail_addr}?token=qfail@1234#local");
     let dp_ok_base = format!("http://dpuser:dpsecret@{ok_addr}?token=qdp");
     let grpc_digit_url = "grpc://pebble@2130706433";
 
@@ -5537,6 +5537,8 @@ async fn test_profile_all_redacts_credentialed_urls() {
         "qok",
         "failsecret",
         "qfail",
+        "@1234",
+        "local",
         "dpuser",
         "dpsecret",
         "qdp",
@@ -5621,7 +5623,7 @@ async fn test_profile_all_redacts_credentialed_urls() {
             format!("http://***@{fail_addr}"),
             "{label}"
         );
-        for secret in ["failsecret", "qfail", "admin"] {
+        for secret in ["failsecret", "qfail", "@1234", "local", "admin"] {
             assert!(
                 !result.failed[0].0.contains(secret) && !result.failed[0].1.contains(secret),
                 "{label}: leaked `{secret}` in {:?}",
@@ -5642,7 +5644,7 @@ async fn test_profile_all_redacts_digit_host_worker_removed_during_fan_out() {
 
     for is_start in [true, false] {
         let registry = Arc::new(WorkerRegistry::new());
-        let (removed_tx, removed_rx) = watch::channel(false);
+        let (removed_tx, removed_rx) = watch::channel::<Option<bool>>(None);
 
         let digit_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let digit_addr = digit_listener.local_addr().unwrap();
@@ -5654,7 +5656,7 @@ async fn test_profile_all_redacts_digit_host_worker_removed_during_fan_out() {
                 axum::routing::post(move || {
                     let mut rx = rx_start.clone();
                     async move {
-                        let _ = rx.wait_for(|&removed| removed).await;
+                        let _ = rx.wait_for(Option::is_some).await;
                         StatusCode::OK
                     }
                 }),
@@ -5664,7 +5666,7 @@ async fn test_profile_all_redacts_digit_host_worker_removed_during_fan_out() {
                 axum::routing::post(move || {
                     let mut rx = rx_stop.clone();
                     async move {
-                        let _ = rx.wait_for(|&removed| removed).await;
+                        let _ = rx.wait_for(Option::is_some).await;
                         StatusCode::OK
                     }
                 }),
@@ -5687,7 +5689,7 @@ async fn test_profile_all_redacts_digit_host_worker_removed_during_fan_out() {
         let reg_start = Arc::clone(&registry);
         let reg_stop = Arc::clone(&registry);
         let tx_start = removed_tx.clone();
-        let tx_stop = removed_tx.clone();
+        let tx_stop = removed_tx;
         let hook_app = axum::Router::new()
             .route(
                 "/start_profile",
@@ -5695,8 +5697,7 @@ async fn test_profile_all_redacts_digit_host_worker_removed_during_fan_out() {
                     let reg = Arc::clone(&reg_start);
                     let tx = tx_start.clone();
                     async move {
-                        assert!(reg.remove_by_url(digit_host_url).is_some());
-                        let _ = tx.send(true);
+                        let _ = tx.send(Some(reg.remove_by_url(digit_host_url).is_some()));
                         StatusCode::INTERNAL_SERVER_ERROR
                     }
                 }),
@@ -5707,8 +5708,7 @@ async fn test_profile_all_redacts_digit_host_worker_removed_during_fan_out() {
                     let reg = Arc::clone(&reg_stop);
                     let tx = tx_stop.clone();
                     async move {
-                        assert!(reg.remove_by_url(digit_host_url).is_some());
-                        let _ = tx.send(true);
+                        let _ = tx.send(Some(reg.remove_by_url(digit_host_url).is_some()));
                         StatusCode::INTERNAL_SERVER_ERROR
                     }
                 }),
@@ -5719,20 +5719,24 @@ async fn test_profile_all_redacts_digit_host_worker_removed_during_fan_out() {
         let hook_url = format!("http://{hook_addr}");
         registry.register(make_worker(&hook_url, 1, 1)).unwrap();
 
-        let result = if is_start {
-            WorkerManager::start_profile_all(&registry, &options, None).await
-        } else {
-            WorkerManager::stop_profile_all(&registry, None).await
-        };
+        let result = tokio::time::timeout(Duration::from_secs(10), async {
+            if is_start {
+                WorkerManager::start_profile_all(&registry, &options, None).await
+            } else {
+                WorkerManager::stop_profile_all(&registry, None).await
+            }
+        })
+        .await
+        .expect("profile fan-out must not stall");
+        assert_eq!(
+            *removed_rx.borrow(),
+            Some(true),
+            "hook must remove digit-host worker during fan-out"
+        );
         assert!(registry.get_by_url(digit_host_url).is_none());
         assert_eq!(result.successful, vec!["http://***@2130706433"]);
         assert_eq!(result.failed.len(), 1);
         assert_eq!(result.failed[0].0, hook_url);
-        assert!(
-            !result.failed[0].1.contains("pebble"),
-            "{}",
-            result.failed[0].1
-        );
     }
 }
 

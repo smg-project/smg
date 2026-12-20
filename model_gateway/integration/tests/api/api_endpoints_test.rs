@@ -3336,7 +3336,7 @@ mod openapi_admin_schema_tests {
         reason = "test stub servers live for the duration of the test process"
     )]
     async fn profile_routes_redact_worker_urls_in_206_responses_and_match_openapi_schemas() {
-        use std::sync::Arc;
+        use std::{sync::Arc, time::Duration};
 
         use axum::{routing::post, Router};
         use openai_protocol::{
@@ -3504,16 +3504,17 @@ mod openapi_admin_schema_tests {
                 .build_unchecked();
             cfg.health_check.disable_health_check = true;
             let removal_ctx = AppTestContext::new_with_config(cfg, vec![]).await;
-            let (removed_tx, removed_rx) = watch::channel(false);
+            let (removed_tx, removed_rx) = watch::channel::<Option<bool>>(None);
 
             let digit_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let digit_addr = digit_listener.local_addr().unwrap();
+            let digit_rx = removed_rx.clone();
             let digit_app = Router::new().route(
                 path,
                 post(move || {
-                    let mut rx = removed_rx.clone();
+                    let mut rx = digit_rx.clone();
                     async move {
-                        let _ = rx.wait_for(|&removed| removed).await;
+                        let _ = rx.wait_for(Option::is_some).await;
                         StatusCode::OK
                     }
                 }),
@@ -3548,8 +3549,7 @@ mod openapi_admin_schema_tests {
                     let reg = Arc::clone(&reg_for_hook);
                     let tx = removed_tx.clone();
                     async move {
-                        assert!(reg.remove_by_url(digit_host_url).is_some());
-                        let _ = tx.send(true);
+                        let _ = tx.send(Some(reg.remove_by_url(digit_host_url).is_some()));
                         StatusCode::INTERNAL_SERVER_ERROR
                     }
                 }),
@@ -3574,17 +3574,24 @@ mod openapi_admin_schema_tests {
                 ))
                 .unwrap();
 
-            let resp = removal_ctx
-                .create_app()
-                .oneshot(
+            let resp = tokio::time::timeout(
+                Duration::from_secs(10),
+                removal_ctx.create_app().oneshot(
                     Request::builder()
                         .method("POST")
                         .uri(path)
                         .body(Body::empty())
                         .expect("removal profile request"),
-                )
-                .await
-                .expect("removal 206");
+                ),
+            )
+            .await
+            .expect("profile removal request must not stall")
+            .expect("removal 206");
+            assert_eq!(
+                *removed_rx.borrow(),
+                Some(true),
+                "{path}: hook must remove digit-host worker during fan-out"
+            );
             assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT, "{path} removal");
             assert!(removal_ctx
                 .app_context
