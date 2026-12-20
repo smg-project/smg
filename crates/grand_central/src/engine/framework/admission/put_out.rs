@@ -998,8 +998,7 @@ impl LoadLimits {
     ) -> bool {
         let word = load.over.load(SeqCst) & self.queue_rules;
         let turn = load.restating.load(SeqCst);
-        let counted = word & (super::UNCOUNTED | super::UNREAD) == 0;
-        if !counted || lacks && has_room(word, level) || turn & 1 != 0 {
+        if word & super::UNCOUNTED != 0 || lacks && has_room(word, level) || turn & 1 != 0 {
             return false;
         }
         // Read `sent_on` and `live_guards` after `turn` so a guard release that
@@ -1026,7 +1025,11 @@ impl LoadLimits {
         let stays = (on.0 - taken.0, on.1 - taken.1, on.2 - taken.2);
         let rest = (off.0 - taken.0, off.1 - taken.1, off.2 - taken.2);
         let on_if = if pool == 0 && load.live_worker.is_some() {
-            load.in_flight()
+            let live = load.in_flight();
+            if live == i64::MAX {
+                return false;
+            }
+            live
         } else {
             0
         };

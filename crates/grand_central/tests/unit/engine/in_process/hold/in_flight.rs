@@ -6,6 +6,7 @@ use std::{
     cell::RefCell,
     future::Future,
     num::NonZeroU32,
+    panic::panic_any,
     pin::pin,
     rc::Rc,
     sync::{
@@ -33,13 +34,11 @@ use crate::{
         framework::admission::{
             at_the_ahead_join, at_the_ahead_release, at_the_in_flight_read, at_the_put_out_look,
             at_the_unobservable_recheck, booked::tests::charged as kept_charged_words,
+            on_worker_load,
         },
         in_process::{
             single::tests::lending,
-            tickets::{
-                tests::{at_the_left_cleanup_unbook, at_the_seek_deferred},
-                Rooms,
-            },
+            tickets::{tests::at_the_seek_deferred, Rooms},
         },
         records::worker_id,
         PromptEntry, TokenKey, WorkerId,
@@ -5710,12 +5709,23 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             drop(place(Some(t_second)).expect("t_second places once g_mid drops"));
         }
 
-        // Case 6c-iv: a panic in either `File::left` refresh (pre- or post-unbook, e.g. from a
-        // custom `Worker::load()`) must still release the ticket's booked turn AND keep admission
-        // fail-closed (capacity marked stale) until a later successful recheck, so a live or late
-        // classic guard is never bypassed with stale counts.
+        // Case 6c-iv: a `Worker::load()` panic during `File::left` refresh (pre- or post-unbook)
+        // is contained at the read: no unwind escapes, the worker reads as full, the booked turn
+        // is released, and no fault is counted.
         {
-            // 1) Pre-unbook refresh panic while a classic guard holds 1/1.
+            let load_panic: Arc<parking_lot::Mutex<Option<&'static str>>> =
+                Arc::new(parking_lot::Mutex::new(None));
+            let load_panicked = Arc::new(AtomicBool::new(false));
+            let load_panic_cb = Arc::clone(&load_panic);
+            let load_panicked_cb = Arc::clone(&load_panicked);
+            let _load_hook = on_worker_load(move |_| {
+                if let Some(tag) = *load_panic_cb.lock() {
+                    load_panicked_cb.store(true, Ordering::SeqCst);
+                    panic_any(tag);
+                }
+            });
+
+            // 1) Pre-unbook refresh load panic while a classic guard holds 1/1.
             let g_hold = Placed::from(Arc::clone(&custom)).guard(None);
             let Err(Unplaced::Held(t_panic)) = place(None) else {
                 panic!("t_panic must queue at 1/1");
@@ -5731,25 +5741,23 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             let g_pre = Placed::from(Arc::clone(&custom)).guard(None);
             assert_eq!(custom.load(), 1);
 
+            let lp1 = Arc::clone(&load_panic);
             at_the_unobservable_recheck(move |_| {
-                panic!("simulated custom Worker::load panic during pre-unbook refresh");
+                *lp1.lock() = Some("6c-iv-1");
             });
-            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                drop(turn_panic);
-            }));
-            assert!(
-                unwound.is_err(),
-                "test hook must trigger an unwind inside File::left pre-unbook refresh"
-            );
+            drop(turn_panic);
+            assert!(load_panicked.swap(false, Ordering::SeqCst));
+            assert_eq!(engine.faults(), 0, "contained load panic counts no fault");
             assert_eq!(
                 stood(engine).1,
                 0,
-                "panic during pre-unbook refresh must release the booked turn instead of leaking it"
+                "contained pre-unbook load panic must release the booked turn"
             );
             assert!(
                 !room_p1.open(),
-                "panic during pre-unbook refresh must keep latch closed instead of reopening with stale capacity"
+                "contained pre-unbook load panic must keep latch closed"
             );
+            *load_panic.lock() = None;
             let Err(Unplaced::Held(t_after_p1)) = place(None) else {
                 panic!("arrival after pre-unbook panic must still enforce limit 1 behind g_pre");
             };
@@ -5761,10 +5769,8 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             );
             drop(place(Some(t_after_p1)).expect("t_after_p1 places once g_pre drops"));
 
-            // 2) Post-unbook refresh panic with a late classic guard acquired after the pre-unbook
-            // sample (6c-iv + 6c-v): cleanup must mark capacity stale before releasing
-            // `unbooking`, so the latch stays closed at 1/1 instead of reopening with stale
-            // free=1.
+            // 2) Post-unbook refresh load panic with a late classic guard acquired after the
+            // pre-unbook sample keeps the latch closed at 1/1 without unwinding.
             let g_hold2 = Placed::from(Arc::clone(&custom)).guard(None);
             let Err(Unplaced::Held(t_panic2)) = place(None) else {
                 panic!("t_panic2 must queue at 1/1");
@@ -5780,27 +5786,25 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 Arc::new(parking_lot::Mutex::new(None));
             let g_late_p2_hook = Arc::clone(&g_late_p2);
             let custom_p2 = Arc::clone(&custom);
+            let lp2 = Arc::clone(&load_panic);
             at_the_in_flight_read(move || {
                 at_the_in_flight_read(move || {
                     let g = Placed::from(Arc::clone(&custom_p2)).guard(None);
                     *g_late_p2_hook.lock() = Some(g);
                     at_the_unobservable_recheck(move |_| {
-                        panic!("simulated custom Worker::load panic during post-unbook refresh");
+                        *lp2.lock() = Some("6c-iv-2");
                     });
                 });
             });
-            let unwound2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                drop(turn_panic2);
-            }));
-            assert!(
-                unwound2.is_err(),
-                "test hook must trigger an unwind inside File::left post-unbook refresh"
-            );
+            drop(turn_panic2);
+            assert!(load_panicked.swap(false, Ordering::SeqCst));
+            assert_eq!(engine.faults(), 0);
             assert_eq!(stood(engine).1, 0);
             assert!(
                 !room_p2.open(),
-                "panic during post-unbook refresh must keep latch closed with stale capacity while g_late holds 1/1"
+                "contained post-unbook load panic must keep latch closed while g_late holds 1/1"
             );
+            *load_panic.lock() = None;
             let Err(Unplaced::Held(t_after_p2)) = place(None) else {
                 panic!("arrival after post-unbook panic must observe g_late and be held at 1/1");
             };
@@ -5812,8 +5816,8 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             );
             drop(place(Some(t_after_p2)).expect("t_after_p2 places once g_late drops"));
 
-            // 3) Post-unbook refresh panic on an idle worker stays fail-closed
-            //    immediately after unwind and recovers on the next successful recheck.
+            // 3) Post-unbook refresh load panic on an idle worker stays closed immediately after
+            // `drop` (reads as full) and recovers on the next healthy recheck.
             let g_hold3 = Placed::from(Arc::clone(&custom)).guard(None);
             let Err(Unplaced::Held(t_panic3)) = place(None) else {
                 panic!("t_panic3 must queue at 1/1");
@@ -5825,33 +5829,29 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             assert_eq!(stood(engine).1, 1);
             let doc_p3 = engine.in_force();
             let room_p3 = Rooms::room(&*doc_p3, "batch", MODEL, FIRST).expect("room_p3 exists");
+            let lp3 = Arc::clone(&load_panic);
             at_the_unobservable_recheck(move |_| {
                 at_the_unobservable_recheck(move |_| {
-                    panic!("simulated post-unbook refresh panic on idle worker");
+                    *lp3.lock() = Some("6c-iv-3");
                 });
             });
-            let unwound3 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                drop(turn_panic3);
-            }));
-            assert!(unwound3.is_err());
+            drop(turn_panic3);
+            assert!(load_panicked.swap(false, Ordering::SeqCst));
+            assert_eq!(engine.faults(), 0);
             assert_eq!(stood(engine).1, 0);
             assert!(
                 !room_p3.open(),
-                "post-unbook panic must remain fail-closed until a fresh recheck succeeds"
+                "contained post-unbook load panic must leave room closed until a healthy recheck"
             );
-            drop(
-                place(None)
-                    .expect("next successful arrival recheck must clear stale flag and place"),
-            );
+            *load_panic.lock() = None;
+            drop(place(None).expect("next healthy arrival recheck must reopen and place"));
             assert!(
                 room_p3.open(),
                 "successful recheck on idle worker must reopen the latch"
             );
 
-            // 4) Pre-unbook refresh panic must keep the latch held across `room.unbook` and mark
-            // unobservable capacity stale AFTER decrementing `turns_out` and BEFORE releasing the
-            // unbook hold, so a concurrent recheck that sampled 0 while `turns_out == 1` cannot
-            // clear the stale flag and let a later classic guard reopen admission at 1/1.
+            // 4) Pre-unbook refresh load panic with a late classic guard acquired after `unbook`
+            // keeps the latch held through post-unbook refresh so no arrival bypasses limit 1.
             let g_hold4 = Placed::from(Arc::clone(&custom)).guard(None);
             let Err(Unplaced::Held(t_panic4)) = place(None) else {
                 panic!("t_panic4 must queue at 1/1");
@@ -5868,54 +5868,39 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             let g_late_p4_hook = Arc::clone(&g_late_p4);
             let custom_p4 = Arc::clone(&custom);
             let room_p4_hook = Arc::clone(&room_p4);
-            let cleanup_hook_ran = Arc::new(AtomicBool::new(false));
-            let cleanup_hook_ran_cb = Arc::clone(&cleanup_hook_ran);
-            let closed_before_recheck = Arc::new(AtomicBool::new(false));
-            let closed_before_recheck_cb = Arc::clone(&closed_before_recheck);
-            let closed_after_recheck = Arc::new(AtomicBool::new(false));
-            let closed_after_recheck_cb = Arc::clone(&closed_after_recheck);
+            let post_hook_ran = Arc::new(AtomicBool::new(false));
+            let post_hook_ran_cb = Arc::clone(&post_hook_ran);
+            let closed_at_post = Arc::new(AtomicBool::new(false));
+            let closed_at_post_cb = Arc::clone(&closed_at_post);
+            let lp4 = Arc::clone(&load_panic);
+            let lp4_post = Arc::clone(&load_panic);
             at_the_unobservable_recheck(move |_| {
-                panic!("simulated pre-unbook refresh panic with late classic guard");
+                *lp4.lock() = Some("6c-iv-4");
+                at_the_unobservable_recheck(move |_| {
+                    post_hook_ran_cb.store(true, Ordering::SeqCst);
+                    closed_at_post_cb.store(
+                        !room_p4_hook.open()
+                            && room_p4_hook.unbooking_closed()
+                            && stood(engine).1 == 0,
+                        Ordering::SeqCst,
+                    );
+                    let g = Placed::from(Arc::clone(&custom_p4)).guard(None);
+                    *g_late_p4_hook.lock() = Some(g);
+                    *lp4_post.lock() = None;
+                });
             });
-            at_the_left_cleanup_unbook(move || {
-                // Runs at entry to `LeftCleanup::drop`'s `room.unbook` while `turns_out == 1` and
-                // load is still 0: this concurrent recheck must not clear the stale flag
-                // (`unbooking` is held), or `room.unbook` would reopen admission at 1/1.
-                cleanup_hook_ran_cb.store(true, Ordering::SeqCst);
-                closed_before_recheck_cb.store(
-                    !room_p4_hook.open() && room_p4_hook.unbooking_closed(),
-                    Ordering::SeqCst,
-                );
-                let doc = engine.in_force();
-                let admitted_p4 = doc.spec.engine().admitted().expect("admitted_p4 exists");
-                let _ = admitted_p4.recheck_unobservable_in_flight(&room_p4_hook);
-                closed_after_recheck_cb.store(
-                    !room_p4_hook.open() && room_p4_hook.unbooking_closed(),
-                    Ordering::SeqCst,
-                );
-                let g = Placed::from(Arc::clone(&custom_p4)).guard(None);
-                *g_late_p4_hook.lock() = Some(g);
-            });
-            let unwound4 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                drop(turn_panic4);
-            }));
+            drop(turn_panic4);
+            assert!(load_panicked.swap(false, Ordering::SeqCst));
+            assert_eq!(engine.faults(), 0);
+            assert!(post_hook_ran.load(Ordering::SeqCst));
             assert!(
-                unwound4.is_err(),
-                "test hook must trigger an unwind inside File::left pre-unbook refresh"
+                closed_at_post.load(Ordering::SeqCst),
+                "unbook hold must keep latch closed between unbook and post-unbook refresh"
             );
+            assert_eq!(stood(engine).1, 0, "turn must be released");
             assert!(
-                cleanup_hook_ran.load(Ordering::SeqCst),
-                "at_the_left_cleanup_unbook hook must have run at entry to LeftCleanup::drop's room.unbook"
-            );
-            assert!(
-                closed_before_recheck.load(Ordering::SeqCst)
-                    && closed_after_recheck.load(Ordering::SeqCst),
-                "unbook hold must keep admission closed at entry to room.unbook even across a concurrent recheck"
-            );
-            assert_eq!(stood(engine).1, 0, "turn must be released on unwind");
-            assert!(
-                !room_p4.open() && room_p4.unbooking_closed(),
-                "LeftCleanup must mark capacity stale after room.unbook so latch stays closed at 1/1"
+                !room_p4.open(),
+                "latch must stay closed behind g_late_p4 at 1/1"
             );
             let Err(Unplaced::Held(t_after_p4)) = place(None) else {
                 panic!("arrival after pre-unbook panic must observe g_late_p4 and be held at 1/1");
@@ -6108,9 +6093,20 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             drop(p_turn);
             drop(g_late_end.lock().take());
 
-            // 2) Panic in `Booking::end`'s post-unbook refresh must roll back the unsent booking
-            // recorded by `Booking::keep`, so the slot is not leaked once `InProcess::caught`
-            // catches it.
+            // 2) Contained `Worker::load()` panic in `Booking::end`'s post-unbook refresh does
+            // not fail the placement or count a fault; the worker reads as full until healthy.
+            let load_panic: Arc<parking_lot::Mutex<Option<&'static str>>> =
+                Arc::new(parking_lot::Mutex::new(None));
+            let load_panicked = Arc::new(AtomicBool::new(false));
+            let load_panic_cb = Arc::clone(&load_panic);
+            let load_panicked_cb = Arc::clone(&load_panicked);
+            let _load_hook = on_worker_load(move |_| {
+                if let Some(tag) = *load_panic_cb.lock() {
+                    load_panicked_cb.store(true, Ordering::SeqCst);
+                    panic_any(tag);
+                }
+            });
+
             let g_hold_keep = Placed::from(Arc::clone(&custom)).guard(None);
             let Err(Unplaced::Held(t_keep_panic)) = place(None) else {
                 panic!("t_keep_panic must queue at 1/1");
@@ -6124,37 +6120,35 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             let doc_kp = engine.in_force();
             let room_kp = Rooms::room(&*doc_kp, "batch", MODEL, FIRST).expect("room_kp exists");
 
+            let lp_keep = Arc::clone(&load_panic);
             at_the_unobservable_recheck(move |_| {
                 // 1: holding_limits -> 2: worker_verdicts -> 3: Booking::end pre-unbook
-                // -> 4: Booking::end post-unbook panic (after Booking::keep & drop(self))
+                // -> 4: Booking::end post-unbook load panic
                 at_the_unobservable_recheck(move |_| {
                     at_the_unobservable_recheck(move |_| {
                         at_the_unobservable_recheck(move |_| {
-                            panic!(
-                                "simulated Worker::load panic in Booking::end after Booking::keep"
-                            );
+                            *lp_keep.lock() = Some("case-2");
                         });
                     });
                 });
             });
-            assert!(
-                place(Some(t_keep_panic)).is_err(),
-                "InProcess::caught must catch panic in Booking::end and fail the placement"
-            );
-            assert_eq!(stood(engine).1, 0, "turn must be released on unwind");
+            let p_kp = place(Some(t_keep_panic))
+                .expect("contained load panic in Booking::end must not fail placement");
+            assert!(load_panicked.swap(false, Ordering::SeqCst));
+            assert_eq!(engine.faults(), 0, "contained load panic counts no fault");
+            assert_eq!(stood(engine).1, 0, "turn must be released");
             assert!(
                 !room_kp.open(),
-                "unwound Booking::end must leave room fail-closed until next recheck"
+                "worker reading as full must keep room closed"
             );
-            drop(place(None).expect(
-                "rolled-back Booking::keep booking must not leak the 1/1 slot on the next arrival",
-            ));
+            *load_panic.lock() = None;
+            drop(p_kp);
             assert!(room_kp.open());
+            drop(place(None).expect("next arrival places cleanly once p_kp drops"));
 
-            // 2b) Pre-unbook refresh panic in `Booking::end` (after `Booking::keep` recorded a
-            // booking, before `Booking::release_turn`) must also roll back the booking, hold
-            // `unbooking` across `unbook`, mark stale after `turns_out` decrements, and stay
-            // closed behind a late classic guard.
+            // 2b) Pre-unbook refresh load panic in `Booking::end` with a late classic guard is
+            // contained: placement succeeds with no fault, and dropping it leaves g_late_pre
+            // holding 1/1 so the next arrival queues.
             let g_hold_pre = Placed::from(Arc::clone(&custom)).guard(None);
             let Err(Unplaced::Held(t_pre_panic)) = place(None) else {
                 panic!("t_pre_panic must queue at 1/1");
@@ -6171,19 +6165,25 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 Arc::new(parking_lot::Mutex::new(None));
             let g_late_pre_hook = Arc::clone(&g_late_pre);
             let custom_pre = Arc::clone(&custom);
+            let lp_pre = Arc::clone(&load_panic);
             at_the_unobservable_recheck(move |_| {
-                // 1: holding_limits -> 2: worker_verdicts -> 3: Booking::end pre-unbook panic
+                // 1: holding_limits -> 2: worker_verdicts -> 3: Booking::end pre-unbook load panic
                 at_the_unobservable_recheck(move |_| {
                     at_the_unobservable_recheck(move |_| {
                         let g = Placed::from(Arc::clone(&custom_pre)).guard(None);
                         *g_late_pre_hook.lock() = Some(g);
-                        panic!("simulated Worker::load panic in Booking::end pre-unbook refresh");
+                        *lp_pre.lock() = Some("case-2b");
                     });
                 });
             });
-            assert!(place(Some(t_pre_panic)).is_err());
+            let p_pre = place(Some(t_pre_panic))
+                .expect("contained pre-unbook load panic must not fail placement");
+            assert!(load_panicked.swap(false, Ordering::SeqCst));
+            assert_eq!(engine.faults(), 0);
             assert_eq!(stood(engine).1, 0);
-            assert!(!room_pre.open() && room_pre.unbooking_closed());
+            assert!(!room_pre.open());
+            *load_panic.lock() = None;
+            drop(p_pre);
             let Err(Unplaced::Held(t_after_pre)) = place(None) else {
                 panic!("arrival must be held at 1/1 behind g_late_pre");
             };
@@ -6195,47 +6195,50 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             );
             drop(place(Some(t_after_pre)).expect("t_after_pre places once g_late_pre drops"));
 
-            // 2c) Panic inside `Admitted::record -> Since::picked -> judged()` reading custom
-            // `Worker::load()` (before `Booking::keep` arms `RollbackBooking` or inserts into
-            // `kept.booked`) must undo `on` and `unsent_in_flight`, so the 1/1 slot does not leak.
+            // 2c) Contained `Worker::load()` panic inside `Admitted::record -> Since::picked ->
+            // judged()` marks the worker full without failing the placement or counting a fault.
             let doc_rec = engine.in_force();
             let room_rec = Rooms::room(&*doc_rec, "batch", MODEL, FIRST).expect("room_rec exists");
             assert!(room_rec.open());
+            let lp_rec = Arc::clone(&load_panic);
             at_the_unobservable_recheck(move |_| {
-                // 1: holding_limits -> 2: worker_verdicts (runs 2 `in_flight` reads
-                //    in `recheck_unobservable`), then 3rd `in_flight` read is inside
-                //    `Admitted::record -> Since::picked -> judged()`.
+                // 1: holding_limits -> 2: worker_verdicts (2 `in_flight` reads), then arm before
+                // the 3rd read inside `Admitted::record -> Since::picked -> judged()`.
                 at_the_unobservable_recheck(move |_| {
                     at_the_in_flight_read(move || {
                         at_the_in_flight_read(move || {
-                            at_the_in_flight_read(move || {
-                                panic!(
-                                    "simulated Worker::load panic inside Admitted::record -> Since::picked"
-                                );
-                            });
+                            *lp_rec.lock() = Some("case-2c");
                         });
                     });
                 });
             });
+            let p_rec = place(None)
+                .expect("contained load panic inside Since::picked must not fail placement");
+            assert!(load_panicked.swap(false, Ordering::SeqCst));
+            assert_eq!(engine.faults(), 0);
             assert!(
-                place(None).is_err(),
-                "InProcess::caught must catch panic inside Admitted::record -> Since::picked"
+                !room_rec.open(),
+                "contained load panic in Since::picked must close the room"
             );
-            assert!(
-                !room_rec.open() && room_rec.unbooking_closed(),
-                "the rollback of `picked` must mark capacity stale on unwind"
+            let Err(Unplaced::Held(t_rec_held)) = place(None) else {
+                panic!("arrival while p_rec and load panic hold room closed must queue");
+            };
+            assert_eq!(engine.faults(), 0);
+            *load_panic.lock() = None;
+            drop(p_rec);
+            assert_eq!(
+                pin!(engine.turn(t_rec_held)).poll(&mut noop_cx),
+                Poll::Ready(Turn::Now)
             );
-            drop(place(None).expect(
-                "rolled-back Since::picked must not leak the 1/1 slot on the next arrival",
-            ));
+            drop(place(Some(t_rec_held)).expect("queued arrival places once p_rec drops"));
             assert!(room_rec.open());
 
-            // 3) `Booking::keep_charged` rollback on a warm `cache_aware` ticket with uncached and
-            // cached token budgets and nonzero `body_tokens`: a panic in `Booking::end` (after
-            // storing the charge) or in `Admitted::record_charged -> Since::picked` (before
-            // storing it) must apply `untrued`, restoring the cached budget and charging the
-            // estimated tokens to the uncached one, leaking neither the charge entry nor the 1/1
-            // `sent.in_flight` slot.
+            drop(_load_hook);
+
+            // 3) Warm `cache_aware` ticket with uncached and cached token budgets: contained
+            // `Worker::load()` panics in `Booking::end` or `record_charged -> Since::picked` do
+            // not fail the placement, count no fault, keep the stored charge with the placement,
+            // and settle budgets accurately on drop or completion.
             {
                 const BODY_TOKENS: u32 = 4_096;
                 const BUDGET_SLACK: f64 = 1_000.0;
@@ -6322,7 +6325,20 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 let whole = f64::from(BODY_TOKENS);
                 assert_budgets(whole, 0.0, "after warm");
 
-                // (a) Panic in `Booking::end` post-unbook refresh after `Booking::keep_charged`.
+                let load_panic: Arc<parking_lot::Mutex<Option<&'static str>>> =
+                    Arc::new(parking_lot::Mutex::new(None));
+                let load_panicked = Arc::new(AtomicBool::new(false));
+                let load_panic_cb = Arc::clone(&load_panic);
+                let load_panicked_cb = Arc::clone(&load_panicked);
+                let _load_hook = on_worker_load(move |_| {
+                    if let Some(tag) = *load_panic_cb.lock() {
+                        load_panicked_cb.store(true, Ordering::SeqCst);
+                        panic_any(tag);
+                    }
+                });
+
+                // (a) Contained load panic in `Booking::end` post-unbook refresh after
+                // `Booking::keep_charged`.
                 let g_hold_w1 = Placed::from(Arc::clone(&custom_warm)).guard(None);
                 let Err(Unplaced::Held(t_w1)) = place_warm(-100, None) else {
                     panic!("warm ticket t_w1 must queue at 1/1");
@@ -6338,35 +6354,40 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 let doc_w = engine_warm.in_force();
                 let room_w = Rooms::room(&*doc_w, "batch", MODEL, FIRST).expect("room_w exists");
 
+                let lp_w1 = Arc::clone(&load_panic);
                 at_the_unobservable_recheck(move |_| {
                     // 1: holding_limits -> 2: worker_verdicts -> 3: Booking::end pre-unbook
-                    // -> 4: Booking::end post-unbook panic
+                    // -> 4: Booking::end post-unbook load panic
                     at_the_unobservable_recheck(move |_| {
                         at_the_unobservable_recheck(move |_| {
                             at_the_unobservable_recheck(move |_| {
-                                panic!(
-                                    "simulated Worker::load panic in Booking::end after warm keep_charged"
-                                );
+                                *lp_w1.lock() = Some("case-3a");
                             });
                         });
                     });
                 });
-                assert!(place_warm(-100, Some(t_w1)).is_err());
+                let p_w1 = place_warm(-100, Some(t_w1))
+                    .expect("contained load panic in Booking::end must not fail warm placement");
+                assert!(load_panicked.swap(false, Ordering::SeqCst));
+                assert_eq!(engine_warm.faults(), 0);
                 assert_eq!(stood(engine_warm).1, 0);
                 assert!(!room_w.open());
                 assert_eq!(
                     kept_words(),
-                    0,
-                    "rolled-back warm keep_charged must remove its stored charge entry"
+                    1,
+                    "live warm placement retains its stored charge entry"
                 );
+                assert_budgets(whole, whole, "warm placement keeps cached estimate");
+                *load_panic.lock() = None;
+                drop(p_w1);
+                assert_eq!(kept_words(), 0);
                 assert_budgets(
                     2.0 * whole,
                     0.0,
-                    "after Booking::end rollback (untrued moves cached estimate to uncached)",
+                    "dropping unsent warm placement untrues cached estimate to uncached",
                 );
 
-                // (b) Panic in `Admitted::record_charged -> Since::picked` before `kept.charged`
-                // is inserted must also apply `untrued` and release the 1/1 slot.
+                // (b) Contained load panic in `Admitted::record_charged -> Since::picked`.
                 let g_hold_w2 = Placed::from(Arc::clone(&custom_warm)).guard(None);
                 let Err(Unplaced::Held(t_w2)) = place_warm(-100, None) else {
                     panic!("warm ticket t_w2 must queue at 1/1");
@@ -6378,29 +6399,32 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 engine_warm.sweep(Instant::now());
                 assert_eq!(stood(engine_warm).1, 1);
                 assert_eq!(turn_w2.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+                let lp_w2 = Arc::clone(&load_panic);
                 at_the_unobservable_recheck(move |_| {
-                    // 1: holding_limits -> 2: worker_verdicts (2 in_flight reads),
-                    // then 3rd read is inside `record_charged -> Since::picked`.
+                    // 1: holding_limits -> 2: worker_verdicts (2 in_flight reads), then arm before
+                    // the 3rd read inside `record_charged -> Since::picked`.
                     at_the_unobservable_recheck(move |_| {
                         at_the_in_flight_read(move || {
                             at_the_in_flight_read(move || {
-                                at_the_in_flight_read(move || {
-                                    panic!(
-                                        "simulated Worker::load panic in record_charged -> Since::picked"
-                                    );
-                                });
+                                *lp_w2.lock() = Some("case-3b");
                             });
                         });
                     });
                 });
-                assert!(place_warm(-100, Some(t_w2)).is_err());
+                let p_w2 = place_warm(-100, Some(t_w2))
+                    .expect("contained load panic in record_charged must not fail warm placement");
+                assert!(load_panicked.swap(false, Ordering::SeqCst));
+                assert_eq!(engine_warm.faults(), 0);
                 assert_eq!(stood(engine_warm).1, 0);
                 assert!(!room_w.open());
+                assert_eq!(kept_words(), 1);
+                *load_panic.lock() = None;
+                drop(p_w2);
                 assert_eq!(kept_words(), 0);
                 assert_budgets(
                     3.0 * whole,
                     0.0,
-                    "after record_charged -> Since::picked rollback (untrued moves cached estimate to uncached)",
+                    "dropping unsent warm placement untrues cached estimate to uncached",
                 );
                 let p_after_warm = engine_warm
                     .place(&request(
@@ -6410,16 +6434,15 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                         WorkerLists::Single(members_warm.lent()),
                     ))
                     .map(Placement::kept)
-                    .expect("next arrival places cleanly after warm keep_charged rollbacks");
+                    .expect("next arrival places cleanly after warm placements drop");
                 drop(p_after_warm);
                 assert!(room_w.open());
             }
 
             // 3c) `single_sized` (`sent.uncached_tokens` + `sent.in_flight` on a dual-budget token
-            // rate limit): a custom worker panic in `worker_verdicts` before `admit` consumes the
-            // granted ticket must clear `ticket.charged_cached` on file before running `untrued`,
-            // so resubmitting the same granted ticket (panicking again or succeeding) never moves
-            // the same cached estimate into the uncached budget twice.
+            // rate limit): a contained `Worker::load()` panic in `worker_verdicts` marks the
+            // worker full without failing the granted turn or counting a fault, and holds new
+            // arrivals while the load read continues to panic.
             {
                 const BODY_TOKENS: u32 = 4_096;
                 const BUDGET_SLACK: f64 = 1_000.0;
@@ -6521,55 +6544,30 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 assert_eq!(stood(engine_sized).1, 1);
                 assert_eq!(turn_s.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
 
-                // 1st attempt: panic inside `single_sized -> worker_verdicts`
-                // BEFORE `admit` consumes `t_sized`.
-                let panicked_s1 = Arc::new(AtomicBool::new(false));
-                let panicked_s1_cb = Arc::clone(&panicked_s1);
+                let load_panic: Arc<parking_lot::Mutex<Option<&'static str>>> =
+                    Arc::new(parking_lot::Mutex::new(None));
+                let load_panicked = Arc::new(AtomicBool::new(false));
+                let load_panic_cb = Arc::clone(&load_panic);
+                let load_panicked_cb = Arc::clone(&load_panicked);
+                let _load_hook = on_worker_load(move |_| {
+                    if let Some(tag) = *load_panic_cb.lock() {
+                        load_panicked_cb.store(true, Ordering::SeqCst);
+                        panic_any(tag);
+                    }
+                });
+
+                let lp_s = Arc::clone(&load_panic);
                 at_the_unobservable_recheck(move |_| {
-                    // 1: holding_limits -> 2: worker_verdicts panic
+                    // 1: holding_limits -> 2: worker_verdicts load panic
                     at_the_unobservable_recheck(move |_| {
-                        panicked_s1_cb.store(true, Ordering::SeqCst);
-                        panic!("simulated Worker::load panic in single_sized -> worker_verdicts");
+                        *lp_s.lock() = Some("case-3c");
                     });
                 });
-                assert!(place_sized(-100, Some(t_sized)).is_err());
-                assert!(panicked_s1.load(Ordering::SeqCst));
-                assert_eq!(
-                    stood(engine_sized).1,
-                    1,
-                    "t_sized remains granted on file because worker_verdicts panicked before admit"
-                );
-                assert_budgets(
-                    2.0 * whole,
-                    0.0,
-                    "after 1st worker_verdicts unwind (untrued moves estimate once)",
-                );
-
-                // 2nd attempt: resubmit the SAME granted ticket and panic in
-                // `worker_verdicts` again — budgets must NOT move a second time.
-                let panicked_s2 = Arc::new(AtomicBool::new(false));
-                let panicked_s2_cb = Arc::clone(&panicked_s2);
-                at_the_unobservable_recheck(move |_| {
-                    at_the_unobservable_recheck(move |_| {
-                        panicked_s2_cb.store(true, Ordering::SeqCst);
-                        panic!(
-                            "simulated 2nd Worker::load panic in single_sized -> worker_verdicts"
-                        );
-                    });
-                });
-                assert!(place_sized(-100, Some(t_sized)).is_err());
-                assert!(panicked_s2.load(Ordering::SeqCst));
-                assert_eq!(stood(engine_sized).1, 1);
-                assert_budgets(
-                    2.0 * whole,
-                    0.0,
-                    "after 2nd worker_verdicts unwind (cleared estimate must not be untrued twice)",
-                );
-
-                // 3rd attempt: resubmit `t_sized` cleanly and complete as fully
-                // uncached — budgets remain exact at 2 * whole uncached, 0 cached.
                 let mut placed_s = place_sized(-100, Some(t_sized))
-                    .expect("resubmitted granted t_sized places cleanly");
+                    .expect("contained load panic in worker_verdicts must not fail granted turn");
+                assert!(load_panicked.swap(false, Ordering::SeqCst));
+                assert_eq!(engine_sized.faults(), 0);
+                assert_eq!(stood(engine_sized).1, 0);
                 placed_s.sent(Side::Single);
                 let mut ok_s = Outcome::reported(200, TransportClass::Ok);
                 ok_s.tokens_in = BODY_TOKENS;
@@ -6577,12 +6575,24 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 ok_s.tokens_cached = 0;
                 placed_s.ended(Side::Single, ok_s);
                 drop(placed_s);
-                assert_eq!(stood(engine_sized).1, 0);
                 assert_budgets(
                     2.0 * whole,
                     0.0,
-                    "after clean resubmission completion of t_sized",
+                    "after completion of t_sized with contained load panic",
                 );
+                // While load reads still panic, a fresh arrival is held by the worker reading as
+                // full, with no decision fault.
+                let Err(Unplaced::Held(t_held_s)) = place_sized(-100, None) else {
+                    panic!("fresh arrival while load panics must be held as full");
+                };
+                assert_eq!(engine_sized.faults(), 0);
+                *load_panic.lock() = None;
+                engine_sized.sweep(Instant::now());
+                assert_eq!(
+                    pin!(engine_sized.turn(t_held_s)).poll(&mut noop_cx),
+                    Poll::Ready(Turn::Now)
+                );
+                drop(place_sized(-100, Some(t_held_s)).expect("held arrival places once healed"));
             }
 
             // 4) Mixed pool (observable A + unobservable B at limit 1): when A is filled and B's

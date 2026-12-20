@@ -93,8 +93,6 @@ fn wake(tickets: &Tickets, admission: &str, model: &str, room: &dyn Room, now: I
 thread_local! {
     /// A case's step, run once where this thread's request reaches the file's lock.
     static AT_THE_FILE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
-    /// A case's step, run once at entry to `LeftCleanup::drop`'s `room.unbook`.
-    static AT_THE_LEFT_CLEANUP_UNBOOK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     /// A case's step, run once when `Tickets::seek_with` enters `PutOut::Deferred`
     /// before acquiring `self.file`.
     static AT_THE_SEEK_DEFERRED: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
@@ -111,18 +109,6 @@ pub(super) fn run_at_the_file() {
 /// Runs `step` once, where this thread's next request reaches the file's lock.
 pub(in crate::engine::in_process) fn at_the_file(step: impl FnOnce() + 'static) {
     AT_THE_FILE.with(|at| *at.borrow_mut() = Some(Box::new(step)));
-}
-
-/// Runs and takes away the case's step at entry to `LeftCleanup::drop`'s `room.unbook`.
-pub(super) fn run_at_the_left_cleanup_unbook() {
-    if let Some(step) = AT_THE_LEFT_CLEANUP_UNBOOK.with(RefCell::take) {
-        step();
-    }
-}
-
-/// Runs `step` once at entry to `LeftCleanup::drop`'s `room.unbook`.
-pub(in crate::engine::in_process) fn at_the_left_cleanup_unbook(step: impl FnOnce() + 'static) {
-    AT_THE_LEFT_CLEANUP_UNBOOK.with(|at| *at.borrow_mut() = Some(Box::new(step)));
 }
 
 /// Runs and takes away the case's step on entering `PutOut::Deferred` before `self.file`.

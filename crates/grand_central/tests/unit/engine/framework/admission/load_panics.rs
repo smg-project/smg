@@ -1,56 +1,67 @@
-//! A worker's load read that panics inside a restate or a recheck: what the marks, the free
-//! counts and the restate's turn hold once the unwind has passed.
+//! Contained `Worker::load` panics inside admission: marks, free counts, turns, warnings and
+//! recovery once the worker answers again.
 
 use std::{
-    cell::Cell,
+    cell::RefCell,
     panic::{catch_unwind, panic_any, AssertUnwindSafe},
     rc::Rc,
-    sync::{atomic::Ordering::SeqCst, Arc},
+    sync::{
+        atomic::{AtomicBool, Ordering::SeqCst},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
+use smg_worker::{identity::basic::Worker, test_support::ready_worker};
+
 use super::{
-    load_limit, look, measure, queued_and_sent, room_holding, DispatchCredit, Hold, Key,
-    LoadLimitRule, Part, Room, SentSettings, COUNT_ONLY, FIRST,
+    load_limit, look, measure, queued_and_sent, room_holding, worker_id, Admitted, BandEntries,
+    DecisionClock, DispatchCredit, Hold, Key, Lease, LoadLimitRule, Part, Room, SentSettings, Side,
+    Target, COUNT_ONLY, FIRST, MAX_AGE, MODEL,
 };
 use crate::{
-    engine::framework::admission::{
-        at_the_in_flight_read, over_bit, BandEntries, BandTerms, Since,
-    },
+    engine::framework::admission::{edges::tests::logged, over_bit, BandTerms, Since},
     stages::cost_terms::CostTerm,
 };
 
-const LOAD_PANIC: &str = "the worker's load read panics";
+type WorkerLoadStep = Rc<dyn Fn(&dyn Worker)>;
 
-/// From the next one on, every read of a worker's live count on this thread panics, until
-/// `healed` is set.
-fn load_reads_panic(healed: &Rc<Cell<bool>>) {
-    let healed = Rc::clone(healed);
-    at_the_in_flight_read(move || {
-        if !healed.get() {
-            load_reads_panic(&healed);
-            panic_any(LOAD_PANIC);
+thread_local! {
+    static WORKER_LOAD_STEP: RefCell<Option<WorkerLoadStep>> = const { RefCell::new(None) };
+}
+
+pub(crate) struct WorkerLoadHookGuard;
+
+impl Drop for WorkerLoadHookGuard {
+    fn drop(&mut self) {
+        WORKER_LOAD_STEP.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+/// Runs `step` before each [`Worker::load`] inside `WorkerLoad::in_flight` on this thread until
+/// the returned guard drops.
+pub(crate) fn on_worker_load(step: impl Fn(&dyn Worker) + 'static) -> WorkerLoadHookGuard {
+    WORKER_LOAD_STEP.with(|slot| *slot.borrow_mut() = Some(Rc::new(step)));
+    WorkerLoadHookGuard
+}
+
+pub(in crate::engine::framework::admission) fn run_the_worker_load_step(worker: &dyn Worker) {
+    let step = WORKER_LOAD_STEP.with(|slot| slot.borrow().clone());
+    if let Some(step) = step {
+        step(worker);
+    }
+}
+
+/// Panics every `Worker::load` read on this thread while `armed` is true.
+fn panic_load_while(armed: &Arc<AtomicBool>) -> WorkerLoadHookGuard {
+    let armed = Arc::clone(armed);
+    on_worker_load(move |_| {
+        if armed.load(SeqCst) {
+            panic_any("the worker's load read panics");
         }
-    });
+    })
 }
 
-/// Counts into `reads` every read of a worker's live count on this thread.
-fn count_load_reads(reads: &Rc<Cell<u32>>) {
-    let reads = Rc::clone(reads);
-    at_the_in_flight_read(move || {
-        reads.set(reads.get() + 1);
-        count_load_reads(&reads);
-    });
-}
-
-/// Runs `call`, which the load read's panic must unwind: a failed assertion inside it is no
-/// such unwind.
-fn unwound_by_the_load_read(call: impl FnOnce()) {
-    let payload = catch_unwind(AssertUnwindSafe(call)).expect_err("the load read panicked");
-    assert_eq!(payload.downcast_ref::<&str>(), Some(&LOAD_PANIC));
-}
-
-/// The load limit at `index` of its list that reads the live count alone.
 fn live(index: usize, capacity: f64) -> LoadLimitRule {
     LoadLimitRule {
         index,
@@ -58,37 +69,53 @@ fn live(index: usize, capacity: f64) -> LoadLimitRule {
     }
 }
 
-/// One worker under `rules` and `hold`, its list asked under a report of `queued`: the room,
-/// leaked for a step that reads it, the worker's member and the report's instant.
-fn leaked(
+fn room_with(
     hold: Hold,
     rules: Vec<LoadLimitRule>,
-    queued: i32,
-) -> (&'static Room, Arc<Since>, Instant) {
-    let room: &'static Room = Box::leak(Box::new(room_holding(hold, |_| rules, 1)));
+    workers: Arc<[Arc<dyn Worker>]>,
+    queued: &[(usize, i32)],
+) -> (Room, Instant) {
+    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
+    let mut admitted = Admitted::new(1, max_age);
+    admitted.admit("batch", (i32::MIN, -1), rules, hold, [0]);
+    let load_limits = admitted.load_limits(0, MODEL).expect("the admission is on");
+    let ids = workers.iter().map(|worker| worker_id(&**worker)).collect();
+    let room = Room {
+        admitted,
+        load_limits,
+        clock: DecisionClock::new(),
+        workers,
+        ids,
+    };
+    let start = Instant::now();
+    room.staffed(&room.loads(queued, start), start);
+    (room, start)
+}
+
+fn single(hold: Hold, rules: Vec<LoadLimitRule>, queued: i32) -> (Room, Arc<Since>, Instant) {
+    let room = room_holding(hold, |_| rules, 1);
     let start = Instant::now();
     room.staffed(&room.loads(&[(0, queued)], start), start);
     let member = room
         .admitted
-        .member_of(&room.load_limits, 0, (room.ids[0], 0));
-    (room, member.expect("a load limit counts the worker"), start)
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("a load limit counts the worker");
+    (room, member, start)
 }
 
-/// #13125. A sized pool reads the live count once more, ahead of the restate's judgment.
+/// #13125. Contained load panics leave the turn ended and judge releases at once.
 #[test]
 fn a_restate_whose_load_read_panics_ends_its_turn_and_a_release_is_judged_at_once() {
     for hold in [COUNT_ONLY, measure::sizing(COUNT_ONLY)] {
         let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
         let requests = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
-        let (room, member, start) = leaked(hold, vec![requests, live(1, 10.0)], 0);
+        let (room, member, start) = single(hold, vec![requests, live(1, 10.0)], 0);
         assert!(room.pick(1, 0, Part::default()));
         assert!(room.overloaded(0), "one request of one");
-        let healed = Rc::new(Cell::new(false));
-        load_reads_panic(&healed);
-        unwound_by_the_load_read(|| {
-            room.admitted
-                .swept(&room.clock, start + Duration::from_secs(1));
-        });
+        let armed = Arc::new(AtomicBool::new(true));
+        let _hook = panic_load_while(&armed);
+        room.admitted
+            .swept(&room.clock, start + Duration::from_secs(1));
         assert_eq!(
             member.load.restating.load(SeqCst) & 1,
             0,
@@ -96,16 +123,13 @@ fn a_restate_whose_load_read_panics_ends_its_turn_and_a_release_is_judged_at_onc
         );
         let word = member.load.over.load(SeqCst);
         assert_ne!(word & over_bit(0, 0), 0, "one request of one still");
-        // The release is judged at once, by the rule that needs no live count: the load read
-        // unwinds it behind that judgment.
-        unwound_by_the_load_read(|| room.admitted.unbook(Key::Seed(1), FIRST));
-        assert_eq!(
-            member.load.over.load(SeqCst) & over_bit(0, 0),
-            0,
-            "no request of one"
-        );
-        assert!(room.overloaded(0), "the live count is unread");
-        healed.set(true);
+        assert_ne!(word & over_bit(1, 0), 0, "unread live limit reads as full");
+        room.admitted.unbook(Key::Seed(1), FIRST);
+        let word = member.load.over.load(SeqCst);
+        assert_eq!(word & over_bit(0, 0), 0, "release clears sent.requests");
+        assert_ne!(word & over_bit(1, 0), 0, "live limit stays closed");
+        assert!(room.overloaded(0));
+        armed.store(false, SeqCst);
         room.admitted
             .swept(&room.clock, start + Duration::from_secs(2));
         assert_eq!(member.load.over.load(SeqCst), 0);
@@ -113,12 +137,12 @@ fn a_restate_whose_load_read_panics_ends_its_turn_and_a_release_is_judged_at_onc
     }
 }
 
-/// #13125. A fault of the restate's own, behind its take of the sends.
+/// #13125. Even a non-load unwind inside the turn leaves `restating` even.
 #[test]
 fn a_restate_that_unwinds_ends_its_turn() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let requests = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
-    let (room, member, start) = leaked(COUNT_ONLY, vec![requests], 0);
+    let (room, member, start) = single(COUNT_ONLY, vec![requests], 0);
     assert!(room.pick(1, 0, Part::default()));
     look::on_the_look_step(|| panic_any("a fault inside the turn"));
     let swept = catch_unwind(AssertUnwindSafe(|| {
@@ -135,91 +159,90 @@ fn a_restate_that_unwinds_ends_its_turn() {
     assert!(!room.overloaded(0), "the release is judged at once");
 }
 
-/// A dispatch at another size than its pick is judged by a recheck alone: a crossing that the
-/// recheck lost stood nowhere.
+/// #13289. A panicking dispatch recheck finishes `load.sent.add`, keeps the crossing, caps usage
+/// at ceiling while panicking, and returns usage to zero once a covering report arrives.
 #[test]
-fn a_recheck_whose_load_read_panics_keeps_the_crossing_of_a_rule_that_reads_no_live_count() {
-    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+fn a_panicking_dispatch_completes_its_transfer_and_keeps_the_crossing() {
+    let settings = SentSettings {
+        report_delay_ms: Some(0),
+        ..SentSettings::default()
+    };
+    let tally = Arc::new(DispatchCredit::new(settings));
     let tokens = load_limit(&[(CostTerm::SentTokens, 1.0)], 10.0, Some(&tally));
-    let (room, member, start) = leaked(COUNT_ONLY, vec![tokens, live(1, 10.0)], 0);
+    let (room, member, start) = single(COUNT_ONLY, vec![tokens, live(1, 10.0)], 0);
     let of = |tokens| Part {
         tokens,
         uncached: 0,
     };
     assert!(room.pick(1, 0, of(4)));
     assert!(!room.overloaded(0), "four tokens of ten");
-    // The dispatch's first recheck, behind its unsent unit, reads the live count. The second,
-    // behind the move of the tally to the sent size, reads it no more.
-    let healed = Rc::new(Cell::new(false));
-    let from_the_second = Rc::clone(&healed);
-    at_the_in_flight_read(move || load_reads_panic(&from_the_second));
-    let named = (room.ids[0], 0);
-    unwound_by_the_load_read(|| {
-        room.admitted
-            .sent_booked(Key::Seed(1), FIRST, named, (of(10), None));
-    });
-    assert_ne!(
-        member.load.over.load(SeqCst) & over_bit(0, 0),
-        0,
-        "ten tokens of ten: the crossing stands"
-    );
+    let dispatch_at = start + Duration::from_secs(1);
+    let armed = Arc::new(AtomicBool::new(true));
+    let _hook = panic_load_while(&armed);
+    let lease = Lease {
+        issued_micros: room.clock.micros(dispatch_at),
+        tokens: 10,
+        ..Lease::default()
+    };
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    tally.dispatched(&lease, &target, Side::Single, 0, || true);
+    room.admitted
+        .sent_booked(Key::Seed(1), FIRST, (room.ids[0], 0), (of(10), None));
+    let word = member.load.over.load(SeqCst);
+    assert_ne!(word & over_bit(0, 0), 0, "ten tokens of ten stands");
+    assert_ne!(word & over_bit(1, 0), 0, "live limit reads as full");
     assert!(!room.load_limits.open());
     let told = || {
-        let mut told = Vec::new();
+        let mut out = Vec::new();
         room.admitted
-            .uses(|limit| told.push((limit.used, limit.ceiling, limit.workers)));
-        told
+            .uses(|limit| out.push((limit.used, limit.ceiling, limit.workers)));
+        out
     };
-    // A scrape reads no live count of a worker whose count is unread, and counts it nowhere.
-    assert_eq!(told(), [(0.0, 0.0, 0), (0.0, 0.0, 0)]);
-    healed.set(true);
-    room.admitted
-        .swept(&room.clock, start + Duration::from_secs(1));
-    assert_eq!(told(), [(10.0, 10.0, 1), (0.0, 10.0, 1)]);
-    assert_ne!(
-        member.load.over.load(SeqCst) & over_bit(0, 0),
-        0,
-        "ten tokens of ten still"
-    );
-}
-
-/// Two rules weigh the live count. The read that judges the first is the last that answers.
-#[test]
-fn a_crossing_judged_by_one_live_count_stands_when_the_next_load_read_panics() {
-    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    let terms = [(CostTerm::SentTokens, 1.0), (CostTerm::InFlight, 1.0)];
-    let mixed = load_limit(&terms, 10.0, Some(&tally));
-    let (room, member, start) = leaked(COUNT_ONLY, vec![mixed, live(1, 10.0)], 0);
-    let at = start + Duration::from_secs(1);
-    let booked = Part {
-        tokens: 3,
-        uncached: 0,
-    };
-    assert!(room.pick(1, 0, booked));
-    let healed = Rc::new(Cell::new(false));
-    let from_the_second = Rc::clone(&healed);
-    at_the_in_flight_read(move || load_reads_panic(&from_the_second));
-    // Nine tokens and one request in flight reach the mixed rule's ten.
-    unwound_by_the_load_read(|| room.send(&tally, 0, 6, at));
-    assert_ne!(
-        member.load.over.load(SeqCst) & over_bit(0, 0),
-        0,
-        "ten of ten: the crossing stands"
-    );
-    healed.set(true);
-    room.admitted.unbook(Key::Seed(1), FIRST);
-    room.admitted.swept(&room.clock, at);
     assert_eq!(
-        member.load.over.load(SeqCst),
-        over_bit(0, 0),
-        "six of ten, over the reopen mark of five: the crossing stands, and it alone"
+        told(),
+        [(10.0, 10.0, 1), (10.0, 10.0, 1)],
+        "unread live limit reports use capped at ceiling"
     );
+    armed.store(false, SeqCst);
+    let covered_at = dispatch_at + Duration::from_secs(1);
+    let loads = room.loads(&[(0, 0)], covered_at);
+    room.admitted.reported(&loads, &room.clock, covered_at);
+    assert_eq!(
+        told(),
+        [(0.0, 10.0, 1), (0.0, 10.0, 1)],
+        "covering report clears transferred tokens without leak"
+    );
+    assert_eq!(member.load.over.load(SeqCst), 0);
+    assert!(room.load_limits.open());
 }
 
-/// Ceilings of ten and of eight, reopen marks of five and of four. A report clears the upper
-/// mark alone, and the request is cancelled inside the load read behind that clear.
+/// #13289. When `on.past(near)` is false, `Since::judged`'s first live read is caught and sets
+/// the overload mark.
 #[test]
-fn a_load_read_that_panics_behind_a_restates_clear_restores_no_mark() {
+fn a_first_live_read_panic_in_judged_marks_the_worker_full() {
+    let (room, member, _) = single(COUNT_ONLY, vec![live(0, 10.0)], 0);
+    let armed = Arc::new(AtomicBool::new(true));
+    let _hook = panic_load_while(&armed);
+    assert!(room.pick(1, 0, Part::default()));
+    assert_ne!(
+        member.load.over.load(SeqCst) & over_bit(0, 0),
+        0,
+        "first live read panic closes the worker"
+    );
+    assert!(room.overloaded(0));
+    assert!(!room.load_limits.open());
+    armed.store(false, SeqCst);
+    room.admitted.unbook(Key::Seed(1), FIRST);
+    assert_eq!(member.load.over.load(SeqCst), 0);
+    assert!(room.load_limits.open());
+}
+
+/// A load panic during a restate still lets the other rules clear and publishes report expiry.
+#[test]
+fn a_load_read_that_panics_during_a_restate_publishes_clear_and_report_expiry() {
     let entry = BandTerms {
         bands: (-10, -1),
         reserved_share: 0.2,
@@ -230,77 +253,123 @@ fn a_load_read_that_panics_behind_a_restates_clear_restores_no_mark() {
         ..COUNT_ONLY
     };
     let rules = vec![queued_and_sent(10.0), live(1, 100.0)];
-    let (room, member, start) = leaked(hold, rules, 9);
+    let (room, member, start) = single(hold, rules, 9);
     assert!(room.pick(1, 0, Part::default()));
     let both = over_bit(0, 0) | over_bit(0, 1);
+    assert_eq!(member.load.over.load(SeqCst) & both, both);
+    let armed = Arc::new(AtomicBool::new(true));
+    let _hook = panic_load_while(&armed);
+    let report_at = start + Duration::from_secs(1);
+    let loads = room.loads(&[(0, 4)], report_at);
+    room.admitted.reported(&loads, &room.clock, report_at);
+    room.admitted.unbook(Key::Seed(1), FIRST);
     assert_eq!(
         member.load.over.load(SeqCst) & both,
-        both,
-        "nine queued and one sent, of ten and of eight"
-    );
-    let report = |queued, second| {
-        let at = start + Duration::from_secs(second);
-        let loads = room.loads(&[(0, queued)], at);
-        room.admitted.reported(&loads, &room.clock, at);
-    };
-    // The restate's judgment reads the live count first; the recheck behind its clear is next.
-    let healed = Rc::new(Cell::new(false));
-    let inside = Rc::clone(&healed);
-    at_the_in_flight_read(move || {
-        at_the_in_flight_read(move || {
-            room.admitted.unbook(Key::Seed(1), FIRST);
-            load_reads_panic(&inside);
-            panic_any(LOAD_PANIC);
-        });
-    });
-    unwound_by_the_load_read(|| report(4, 1));
-    let word = member.load.over.load(SeqCst);
-    assert_eq!(
-        word & both,
         0,
-        "four of ten and of eight, at the lower reopen mark: the cancel is judged"
+        "rule 0 cleared both bands on report + cancel"
     );
+    assert_ne!(member.load.over.load(SeqCst) & over_bit(1, 0), 0);
     assert_eq!(member.load.restating.load(SeqCst) & 1, 0);
-    assert!(
-        !member.load.rejudge.load(SeqCst),
-        "the recheck left to the restate ran"
-    );
     assert!(!room.load_limits.open_at(0) && !room.load_limits.open_at(1));
-    healed.set(true);
-    report(6, 2);
+    // Report expiry was published despite the load panic: after MAX_AGE, refresh expires it.
+    let expired_at = report_at + MAX_AGE + Duration::from_secs(1);
+    let _ = room.admitted.refresh(&room.clock, expired_at);
+    let mut told = Vec::new();
+    room.admitted
+        .uses(|limit| told.push((limit.used, limit.ceiling, limit.workers)));
     assert_eq!(
-        member.load.over.load(SeqCst),
-        0,
-        "six of ten and of eight crosses neither"
+        told[0],
+        (0.0, 0.0, 0),
+        "expired report uncounts rule 0 on refresh"
     );
+    armed.store(false, SeqCst);
+    let heal_at = expired_at + Duration::from_secs(1);
+    let loads = room.loads(&[(0, 6)], heal_at);
+    room.admitted.reported(&loads, &room.clock, heal_at);
+    assert_eq!(member.load.over.load(SeqCst), 0);
     assert!(room.load_limits.open_at(0) && room.load_limits.open_at(1));
 }
 
+/// A worker whose load panics stays closed until a later read succeeds at or under its reopen mark.
 #[test]
-fn a_worker_whose_live_count_is_unread_has_no_room_until_a_recheck_reads_it() {
-    let (room, member, _) = leaked(COUNT_ONLY, vec![live(0, 10.0)], 0);
-    assert!(room.pick(1, 0, Part::default()));
-    assert!(room.pick(2, 0, Part::default()));
-    let healed = Rc::new(Cell::new(false));
-    load_reads_panic(&healed);
-    unwound_by_the_load_read(|| room.admitted.unbook(Key::Seed(1), FIRST));
-    assert!(room.overloaded(0), "one in flight of ten, and unread");
-    assert!(!room.load_limits.open());
-    healed.set(true);
-    room.admitted.unbook(Key::Seed(2), FIRST);
-    assert_eq!(member.load.over.load(SeqCst), 0);
-    assert!(room.load_limits.open(), "none in flight of ten, and read");
-}
-
-#[test]
-fn a_pass_reads_the_live_count_once_for_every_rule_that_weighs_it() {
-    let (room, _, start) = leaked(COUNT_ONLY, vec![live(0, 10.0), live(1, 20.0)], 0);
-    assert!(room.pick(1, 0, Part::default()));
-    let reads = Rc::new(Cell::new(0));
-    count_load_reads(&reads);
+fn a_worker_whose_load_panics_reopens_under_its_reopen_mark() {
+    let (room, member, start) = single(COUNT_ONLY, vec![live(0, 10.0)], 0);
+    for seed in 1..=6 {
+        assert!(room.pick(seed, 0, Part::default()));
+    }
+    assert!(!room.overloaded(0), "six of ten stays open");
+    let armed = Arc::new(AtomicBool::new(true));
+    let _hook = panic_load_while(&armed);
     room.admitted
         .swept(&room.clock, start + Duration::from_secs(1));
-    assert_eq!(reads.take(), 1, "a restate's judgment of both rules");
-    room.admitted.unbook(Key::Seed(1), FIRST);
-    assert_eq!(reads.take(), 1, "a recheck of both rules");
+    assert!(room.overloaded(0), "panicking read marks worker full");
+    assert!(!room.load_limits.open());
+    armed.store(false, SeqCst);
+    room.admitted
+        .swept(&room.clock, start + Duration::from_secs(2));
+    assert!(
+        room.overloaded(0),
+        "six of ten stays closed above reopen mark of five"
+    );
+    room.admitted.unbook(Key::Seed(6), FIRST);
+    assert_eq!(
+        member.load.over.load(SeqCst),
+        0,
+        "five of ten reaches reopen mark"
+    );
+    assert!(room.load_limits.open());
+}
+
+/// The warning uses the masked address, logs once per membership across repeated panics, and
+/// workers behind the panicking one are still restated in the same pass.
+#[test]
+fn a_panicking_load_warns_once_with_redacted_url_and_restates_other_workers() {
+    let raw_url = "http://user:secret@10.0.0.1:8000/v1?token=topsecret";
+    let w0 = ready_worker(raw_url, MODEL);
+    let w1 = ready_worker("http://worker-1:8000", MODEL);
+    let redacted = w0.redacted_url().to_owned();
+    assert!(!redacted.contains("secret") && !redacted.contains("topsecret"));
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0), Arc::clone(&w1)]);
+    let rules = vec![queued_and_sent(10.0), live(1, 10.0)];
+    let (room, start) = room_with(COUNT_ONLY, rules, workers, &[(0, 0), (1, 0)]);
+    let target_url = w0.url().to_owned();
+    let _hook = on_worker_load(move |worker| {
+        if worker.url() == target_url {
+            panic_any("persistent worker load panic");
+        }
+    });
+    let output = logged(|| {
+        let at = start + Duration::from_secs(1);
+        let loads = room.loads(&[(0, 0), (1, 10)], at);
+        room.admitted.reported(&loads, &room.clock, at);
+        room.admitted
+            .swept(&room.clock, start + Duration::from_secs(2));
+        room.admitted
+            .swept(&room.clock, start + Duration::from_secs(3));
+        assert!(room.pick(1, 0, Part::default()));
+        room.admitted.unbook(Key::Seed(1), FIRST);
+    });
+    let warns: Vec<_> = output
+        .lines()
+        .filter(|line| line.contains("a worker's load read panicked"))
+        .collect();
+    assert_eq!(
+        warns.len(),
+        1,
+        "repeated panics on one membership log once: {output}"
+    );
+    assert!(
+        warns[0].contains(&redacted),
+        "warning must name redacted address {redacted}: {}",
+        warns[0]
+    );
+    assert!(
+        !output.contains("secret") && !output.contains("topsecret"),
+        "warning must not leak raw URL credentials or query: {output}"
+    );
+    assert!(room.overloaded(0), "panicking worker reads as full");
+    assert!(
+        room.overloaded(1),
+        "other worker in the same pass still follows its report of ten"
+    );
 }

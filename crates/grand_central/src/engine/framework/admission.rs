@@ -27,6 +27,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{hash_map::Entry, BTreeSet},
     fmt, hint,
+    panic::{catch_unwind, AssertUnwindSafe},
     sync::{
         atomic::{
             fence, AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize,
@@ -131,14 +132,11 @@ const UNCOUNTED: u64 =
 /// The engine holds no load record of the worker: the overload veto leaves
 /// out the load limits that read one ([`LoadLimits::report_rules`]).
 const UNREPORTED: u64 = uncounted_bit(put_out::RULES + 1);
-/// A read of the worker's live in-flight count panicked: the worker has no room until a
-/// restate or a recheck reads the count ([`worker::Sampled`]).
-const UNREAD: u64 = uncounted_bit(put_out::RULES + 2);
 
-const _: () = assert!(put_out::RULES * (BandEntries::LEVELS + 1) + 2 < 64);
+const _: () = assert!(put_out::RULES * (BandEntries::LEVELS + 1) + 1 < 64);
 
 const fn has_room(word: u64, level: usize) -> bool {
-    word & (UNCOUNTED | UNREAD | OVER << level) == 0
+    word & (UNCOUNTED | OVER << level) == 0
 }
 
 static MADE: AtomicU64 = AtomicU64::new(0);
@@ -226,18 +224,11 @@ pub(crate) enum OwnLimit {
 /// A fresh nonzero `load.max_running` takes precedence over ageless registration labels.
 /// `Worker::max_running_requests` can retain a window from a stale report.
 #[inline(never)]
-fn running_window(
-    worker: &dyn Worker,
-    report: Option<&(LoadRow, u64)>,
-    now_micros: u64,
-    max_age_micros: u64,
-) -> Option<u32> {
-    let fresh = report.filter(|(_, sampled_at_micros)| {
-        now_micros.saturating_sub(*sampled_at_micros) <= max_age_micros
-    });
-    let reported = fresh.map(|(row, _)| row.max_running);
-    let reported = reported.filter(|&window| window != 0);
-    reported.or_else(|| worker.metadata().running_window.map(u32::from))
+fn running_window(worker: &dyn Worker, fresh: Option<&(LoadRow, u64)>) -> Option<u32> {
+    fresh
+        .map(|(row, _)| row.max_running)
+        .filter(|&window| window != 0)
+        .or_else(|| worker.metadata().running_window.map(u32::from))
 }
 
 /// Whole sends and remaining tokens use separate counts. For text the latter uses bytes
@@ -445,15 +436,9 @@ impl LoadLimitRule {
         let in_flight = if self.terms.in_flight == 0.0 {
             0.0
         } else {
-            load.in_flight() as f64
+            live_count(load.in_flight())
         };
         self.weighed_units([requests as f64, tokens as f64, left as f64, in_flight])
-    }
-
-    /// [`Self::added_on`] by the caller's own readings of the tally and of the live count.
-    #[inline(always)]
-    fn added_with(&self, on: (i64, i64, i64), in_flight: i64) -> f64 {
-        self.weighed_units([on.0 as f64, on.1 as f64, on.2 as f64, in_flight as f64])
     }
 
     /// Eviction lookahead weighs in-flight requests separately from sent requests.
@@ -707,7 +692,7 @@ impl LoadLimits {
                 local_pools |= pool;
             }
             queue_pools |= pool;
-            queue_rules |= NOT_READY | UNREAD | uncounted_bit(at) | (every * over_bit(at, 0));
+            queue_rules |= NOT_READY | uncounted_bit(at) | (every * over_bit(at, 0));
             if hold.entries.sizes_tickets() {
                 pools[rule.pool].sizing.get_or_insert_with(Box::default);
             }
@@ -1113,6 +1098,8 @@ struct WorkerLoad {
     /// Set by a recheck that met a restate under way and left the worker
     /// to it ([`Since::rejudged`]): the restate rechecks it at its end.
     rejudge: AtomicBool,
+    /// Bounds the load-panic warning to once per membership.
+    load_panic_warned: AtomicBool,
 }
 
 type DeferredObserverEvent = (Weak<Since>, Option<InFlightWake>, bool);
@@ -1243,6 +1230,32 @@ impl Drop for InFlightTx<'_> {
     }
 }
 
+/// Maps [`WorkerLoad::in_flight`]'s unread sentinel to infinity so any positive weight reaches
+/// every finite ceiling and usage reporting can cap it at the ceiling.
+#[inline(always)]
+fn live_count(count: i64) -> f64 {
+    if count == i64::MAX {
+        f64::INFINITY
+    } else {
+        count as f64
+    }
+}
+
+#[inline(never)]
+fn read_live_load(worker: &dyn Worker, warned: &AtomicBool) -> Option<i64> {
+    match catch_unwind(AssertUnwindSafe(|| {
+        #[cfg(test)]
+        tests::load_panics::run_the_worker_load_step(worker);
+        worker.load()
+    })) {
+        Ok(guards) => Some(i64::try_from(guards).unwrap_or(i64::MAX)),
+        Err(panic) => {
+            worker::unread(worker, warned, panic);
+            None
+        }
+    }
+}
+
 impl WorkerLoad {
     /// Wrap each unsent change, alone or with one move of `worker.load()`. When moving live
     /// load, surround the transfer with [`defer_in_flight_observers`].
@@ -1271,7 +1284,9 @@ impl WorkerLoad {
         loop {
             let epoch = self.tx_epoch.load(SeqCst);
             if self.tx_active.load(SeqCst) == 0 {
-                let guards = i64::try_from(worker.load()).unwrap_or(i64::MAX);
+                let Some(guards) = read_live_load(&*worker, &self.load_panic_warned) else {
+                    return i64::MAX;
+                };
                 #[cfg(test)]
                 run_the_in_flight_step();
                 let unsent = self.unsent_in_flight.load(SeqCst);
@@ -1279,7 +1294,7 @@ impl WorkerLoad {
                 // transfer that finished between checks.
                 fence(Acquire);
                 if self.tx_active.load(SeqCst) == 0 && self.tx_epoch.load(SeqCst) == epoch {
-                    return guards + unsent;
+                    return guards.saturating_add(unsent);
                 }
             }
             // Yield periodically in case the writer was descheduled.
@@ -1650,8 +1665,6 @@ impl Held {
     /// and the part read can count twice until the next restate, but cannot slip between them.
     /// Workers unroutable before the overload veto have no room. For missing inputs see
     /// [`LoadLimitRule::part`] and the controller exception in [`LoadLimits::counts_nothing`].
-    /// A member's turn calls the worker for its live count alone, by [`worker::Sampled`]: a
-    /// panic there still ends the turn with its marks and free counts whole.
     fn restate(
         &mut self,
         (id, first): Key,
@@ -1662,8 +1675,9 @@ impl Held {
         let worker = &self.worker;
         let ready = object_stated(&**worker).0.routable_ignoring_overload();
         let (ranks, report) = ((first, self.ranks), self.report);
+        let fresh_report =
+            report.filter(|(_, at)| now_micros.saturating_sub(*at) <= max_age_micros);
         let cells = self.cells.row(0).unwrap_or_default();
-        let window = running_window(&**worker, report.as_ref(), now_micros, max_age_micros);
         let mut reopened_for_waiters = false;
         for member in &mut self.of {
             let (since, pool) = (&*member.since, member.pool);
@@ -1671,18 +1685,25 @@ impl Held {
             let entries = &load_limits.hold.entries;
             let load = &since.load;
             let sized_pool = load_limits.sized_pool(pool);
-            let mut sampled = worker::Sampled::of(load);
+            let needs_window = load_limits.limits().any(|(rule, _)| {
+                rule.pool == pool
+                    && matches!(rule.capacity, Some(OwnLimit::RunningWindow))
+                    && (!rule.loads || fresh_report.is_some())
+            });
+            let window = needs_window
+                .then(|| running_window(&**worker, fresh_report.as_ref()))
+                .flatten();
+            let was = load.over.load(SeqCst);
+            let turn = worker::Turn::begin(&load.restating);
             let prev_on = load.on.read();
             let prev_in_flight = if sized_pool && load.live_worker.is_some() {
                 member
                     .last_in_flight
                     .max(since.last_unobservable_in_flight.load(SeqCst))
-                    .max(sampled.get().unwrap_or(0))
+                    .max(load.in_flight())
             } else {
                 0
             };
-            let was = load.over.load(SeqCst);
-            let turn = worker::Turn::begin(&load.restating);
             load.on.less(load.sent.take());
             #[cfg(test)]
             tests::look::run_the_look_step();
@@ -1731,7 +1752,6 @@ impl Held {
             // Publish only the minimum over all rules, before rechecking the tally.
             load.near.state(near);
             let mut freed_sized_room = false;
-            sampled.begin();
             for (at, ((rule, _), part)) in load_limits.readings(load).zip(&member.parts).enumerate()
             {
                 let Some((used, cap, sends)) = *part else {
@@ -1743,29 +1763,36 @@ impl Held {
                 let on = load.on.read();
                 let in_flight = if rule.terms.in_flight == 0.0 {
                     0
-                } else if let Some(live) = sampled.get() {
+                } else {
+                    let live = load.in_flight();
                     member.last_in_flight = live;
                     if since.unobservable {
                         since.last_unobservable_in_flight.store(live, SeqCst);
                     }
                     live
-                } else {
-                    // The rule keeps its marks.
-                    is |= UNREAD | (was & (entries.every_level() * over_bit(at, 0)));
-                    continue;
                 };
-                let added = rule.added_with(on, in_flight);
+                let added = rule.weighed_units([
+                    on.0 as f64,
+                    on.1 as f64,
+                    on.2 as f64,
+                    live_count(in_flight),
+                ]);
                 if ready && sized_pool && rule.reads_sends() && at < prev_parts.len() {
                     let new_total = used + added;
                     let more_room = match prev_parts[at] {
-                        None => true,
+                        None => new_total.is_finite(),
                         Some((prev_used, prev_cap)) => {
+                            let prev_live = if rule.terms.in_flight == 0.0 {
+                                0.0
+                            } else {
+                                live_count(prev_in_flight)
+                            };
                             let prev_total = prev_used
                                 + rule.weighed_units([
                                     prev_on.0 as f64,
                                     prev_on.1 as f64,
                                     prev_on.2 as f64,
-                                    prev_in_flight as f64,
+                                    prev_live,
                                 ]);
                             cap - new_total > prev_cap - prev_total || new_total < prev_total
                         }
@@ -1791,22 +1818,22 @@ impl Held {
             if !ready {
                 member.parts.fill(None);
             }
-            let mut cleared = since.restated(was, is, &mut sampled);
+            let mut cleared = since.restated(was, is);
             drop(turn);
-            let rejudge = load.rejudge.swap(false, SeqCst);
-            if rejudge || sampled.panicked() {
-                cleared |= since.stabilized(rejudge, sampled);
+            if load.rejudge.swap(false, SeqCst) {
+                cleared |= since.rejudged();
             }
             if (cleared || (sized_pool && (wake_sized || freed_sized_room)))
                 && load_limits.latch.load(SeqCst) & WAITS != 0
             {
                 reopened_for_waiters = true;
             }
-            // The warning reads the worker's URL, so it waits for the end of the turn.
-            for (at, (rule, _)) in load_limits.limits().enumerate() {
-                if to_warn & (1 << at) != 0 {
-                    member.warned |= 1 << at;
-                    worker::warn_of_no_window(load_limits.name(), rule, worker.url());
+            if to_warn != 0 {
+                for (at, (rule, _)) in load_limits.limits().enumerate() {
+                    if to_warn & (1 << at) != 0 {
+                        member.warned |= 1 << at;
+                        worker::warn_of_no_window(load_limits.name(), rule, worker.url());
+                    }
                 }
             }
         }
@@ -1860,6 +1887,7 @@ impl Held {
                 tx_active: AtomicU32::new(0),
                 tx_epoch: AtomicU64::new(0),
                 rejudge: AtomicBool::new(false),
+                load_panic_warned: AtomicBool::new(false),
             });
             load.near.state((i64::MAX, i64::MAX, i64::MAX));
             load_limits.size_on(pool, (id, first), Some(&load));
@@ -1925,12 +1953,12 @@ impl Held {
             .iter()
             .filter(|member| member.since.stands_in(limits, rule.pool))
         {
-            let read = member.since.load.over.load(Relaxed) & UNREAD == 0;
-            if let Some(Some((used, cap, _))) = member.parts.get(at).filter(|_| read) {
+            if let Some(Some((used, cap, _))) = member.parts.get(at) {
                 if rule.unbound(*cap) {
                     held.2 += 1;
                 } else {
-                    held.0 += used + rule.added_on(&member.since.load);
+                    let total = used + rule.added_on(&member.since.load);
+                    held.0 += if total.is_finite() { total } else { *cap };
                     held.1 += cap;
                 }
             }
@@ -3698,6 +3726,9 @@ pub struct AdmissionLoadLimitUse<'a> {
     /// always has capacity, and is in neither `used` nor `ceiling`.
     pub without_window: u32,
 }
+
+#[cfg(test)]
+pub(crate) use tests::load_panics::on_worker_load;
 
 #[cfg(test)]
 #[path = "../../../tests/unit/engine/framework/admission/tests.rs"]

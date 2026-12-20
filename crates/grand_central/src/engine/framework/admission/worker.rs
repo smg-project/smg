@@ -2,28 +2,28 @@
 
 use std::{
     any::Any,
-    panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     sync::{
         atomic::{
-            fence, AtomicI64, AtomicU32, AtomicU64,
+            fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64,
             Ordering::{Acquire, Relaxed, SeqCst},
         },
         Arc,
     },
-    thread,
     time::Instant,
 };
 
 use arc_swap::Guard;
+use smg_worker::identity::basic::Worker;
 use tracing::warn;
 
 use super::{
     fits, has_room, member_among, over_bit, reaches, uncounted_bit, under, Admitted, BandEntries,
     Held, Key, LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, Since, Stated, Tally, Update,
-    WorkerLoad, NOT_READY, SLACK, UNCOUNTED, UNDER_SLACK, UNREAD, UNREPORTED,
+    NOT_READY, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED,
 };
 use crate::{
     engine::{
+        framework::{contained, release},
         records::{DecisionClock, WorkerVerdict},
         view::{Role, WorkerId},
     },
@@ -322,7 +322,7 @@ impl LoadLimits {
         };
         for (at, (rule, counted)) in self.limits().enumerate() {
             if rule.pool == pool {
-                let bit = NOT_READY | UNREAD | uncounted_bit(at);
+                let bit = NOT_READY | uncounted_bit(at);
                 turned(was & bit == 0, is & bit == 0, counted);
             }
         }
@@ -441,79 +441,6 @@ impl Drop for PendingFree<'_> {
     }
 }
 
-impl WorkerLoad {
-    /// [`Self::in_flight`], with a panic of the worker's load read caught and returned.
-    pub(super) fn try_in_flight(&self) -> thread::Result<i64> {
-        catch_unwind(AssertUnwindSafe(|| self.in_flight()))
-    }
-}
-
-/// A member's live in-flight count for the passes of one restate or recheck. A pass reads it
-/// once, so it judges every rule that weighs it by one count. Once a read panics, no pass
-/// reads again: each marks the worker [`UNREAD`] and leaves those rules' marks as they are.
-pub(super) struct Sampled<'a> {
-    load: &'a WorkerLoad,
-    count: Option<i64>,
-    caught: Option<Box<dyn Any + Send>>,
-}
-
-impl<'a> Sampled<'a> {
-    pub(super) fn of(load: &'a WorkerLoad) -> Self {
-        Self {
-            load,
-            count: None,
-            caught: None,
-        }
-    }
-
-    /// Begins a pass: its first use reads the count again.
-    pub(super) fn begin(&mut self) -> &mut Self {
-        self.count = None;
-        self
-    }
-
-    /// The pass's count, or `None` once a read panicked.
-    pub(super) fn get(&mut self) -> Option<i64> {
-        if self.count.is_none() && self.caught.is_none() {
-            match self.load.try_in_flight() {
-                Ok(count) => self.count = Some(count),
-                Err(payload) => self.caught = Some(payload),
-            }
-        }
-        self.count
-    }
-
-    /// [`Self::get`] as `rule` weighs it: zero under a rule that reads no live count.
-    fn weighed_by(&mut self, rule: &LoadLimitRule) -> Option<i64> {
-        if rule.terms.in_flight == 0.0 {
-            Some(0)
-        } else {
-            self.get()
-        }
-    }
-
-    pub(super) fn panicked(&self) -> bool {
-        self.caught.is_some()
-    }
-}
-
-/// A restate's turn on [`WorkerLoad::restating`]: odd from [`Self::begin`] to the drop, which
-/// a restate that unwinds reaches too.
-pub(super) struct Turn<'a>(&'a AtomicU32);
-
-impl<'a> Turn<'a> {
-    pub(super) fn begin(restating: &'a AtomicU32) -> Self {
-        restating.fetch_add(1, SeqCst);
-        Self(restating)
-    }
-}
-
-impl Drop for Turn<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_add(1, SeqCst);
-    }
-}
-
 /// Result of one lock-free CAS step in [`Since::rejudged_step`].
 #[derive(Clone, Copy, Debug)]
 struct RecheckStep {
@@ -547,27 +474,7 @@ impl Since {
         if self.load.live_worker.is_some() {
             self.load.add_unsent(1);
         }
-        if self.unobservable {
-            struct UndoOnUnwind<F: FnMut()> {
-                undo: F,
-                armed: bool,
-            }
-            impl<F: FnMut()> Drop for UndoOnUnwind<F> {
-                fn drop(&mut self) {
-                    if self.armed {
-                        (self.undo)();
-                    }
-                }
-            }
-            let mut rollback = UndoOnUnwind {
-                undo: || self.unpicked_without_rejudge(part, left, true),
-                armed: true,
-            };
-            self.judged();
-            rollback.armed = false;
-        } else {
-            self.judged();
-        }
+        self.judged();
     }
 
     #[inline(always)]
@@ -647,26 +554,15 @@ impl Since {
     #[cold]
     #[inline(never)]
     pub(super) fn crossed(&self) -> u64 {
-        let mut sampled = Sampled::of(&self.load);
-        let newly_set = self.crossed_with_pending(None, &mut sampled);
-        if sampled.panicked() {
-            // The marks stand: judge again without the live count, then resume the unwind.
-            self.stabilized(false, sampled);
-        }
-        newly_set
+        self.crossed_with_pending(None)
     }
 
     #[cold]
     #[inline(never)]
-    fn crossed_with_pending(
-        &self,
-        pending: Option<&mut PendingFree<'_>>,
-        sampled: &mut Sampled<'_>,
-    ) -> u64 {
+    fn crossed_with_pending(&self, pending: Option<&mut PendingFree<'_>>) -> u64 {
         let load_limits = &*self.load_limits;
         let entries = &load_limits.hold.entries;
         let mut marks = 0;
-        sampled.begin();
         let rules = load_limits.readings(&self.load);
         for (at, (rule, stated)) in rules.enumerate() {
             if rule.pool != self.pool || !rule.reads_sends() {
@@ -676,12 +572,7 @@ impl Since {
             let (held, cap) = stated.read();
             #[cfg(test)]
             super::tests::run_the_crossing_step();
-            let on = self.load.on.read();
-            let Some(in_flight) = sampled.weighed_by(rule) else {
-                marks |= UNREAD;
-                continue;
-            };
-            let added = rule.added_with(on, in_flight);
+            let added = rule.added_on(&self.load);
             for level in 0..entries.levels() {
                 if load_limits.reaches(rule.marks(entries, level, cap).0, held, added) {
                     marks |= over_bit(at, level);
@@ -724,7 +615,7 @@ impl Since {
     #[cold]
     #[inline(never)]
     pub(super) fn rejudged(&self) -> bool {
-        self.stabilized(true, Sampled::of(&self.load))
+        self.stabilize(true)
     }
 
     /// Rechecks an unobservable `sent.in_flight` member (no `WorkerRuntime`
@@ -753,28 +644,22 @@ impl Since {
     #[cold]
     #[inline(never)]
     fn stabilize(&self, notify_resized: bool) -> bool {
-        self.stabilized(notify_resized, Sampled::of(&self.load))
-    }
-
-    /// [`Self::stabilize`] by `sampled`, which the caller's passes may have read. Once a read
-    /// panicked, it finishes without the live count and resumes the unwind behind the latch.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn stabilized(&self, notify_resized: bool, mut sampled: Sampled<'_>) -> bool {
         let mut pending = PendingFree::new(&self.load_limits, self.pool);
         let mut net_cleared = 0u64;
         let mut notify = notify_resized;
         let live = self.load.live_worker.is_some();
         loop {
-            let step = self.rejudged_step(notify, &mut pending, &mut sampled);
+            let step = self.rejudged_step(notify, &mut pending);
             notify = false;
             if step.deferred {
                 break;
             }
             net_cleared = (net_cleared | step.cleared) & !step.added;
             let mut recrossed = 0u64;
-            if step.cleared != 0 && self.past_near(&mut sampled) {
-                recrossed = self.crossed_with_pending(Some(&mut pending), &mut sampled);
+            if step.cleared != 0
+                && (self.load.on.past(&self.load.near) || self.load.in_flight_past_near())
+            {
+                recrossed = self.crossed_with_pending(Some(&mut pending));
                 net_cleared &= !recrossed;
             }
             if !live || (recrossed == 0 && step.added == 0) {
@@ -782,32 +667,15 @@ impl Since {
             }
         }
         let flushed = pending.flush();
-        let reopened = flushed || net_cleared != 0;
-        if reopened || sampled.panicked() {
+        if flushed || net_cleared != 0 {
             self.load_limits.latched();
             self.load_limits.owe();
+            return true;
         }
-        if let Some(payload) = sampled.caught {
-            resume_unwind(payload);
-        }
-        reopened
+        false
     }
 
-    /// Whether the tally or a new reading of the live count is past the thresholds: a read
-    /// that panicked is.
-    fn past_near(&self, sampled: &mut Sampled<'_>) -> bool {
-        let near = &self.load.near;
-        let live_past = |live| live >= near.requests.load(SeqCst);
-        self.load.on.past(near)
-            || (self.load.live_worker.is_some() && sampled.begin().get().is_none_or(live_past))
-    }
-
-    fn rejudged_step(
-        &self,
-        notify_resized: bool,
-        pending: &mut PendingFree<'_>,
-        sampled: &mut Sampled<'_>,
-    ) -> RecheckStep {
+    fn rejudged_step(&self, notify_resized: bool, pending: &mut PendingFree<'_>) -> RecheckStep {
         let load_limits = &*self.load_limits;
         let entries = &load_limits.hold.entries;
         let mut was = self.load.over.load(SeqCst);
@@ -825,7 +693,6 @@ impl Since {
                 continue;
             }
             let mut next = was;
-            sampled.begin();
             let rules = load_limits.readings(&self.load);
             for (at, (rule, stated)) in rules.enumerate() {
                 let counts = was & uncounted_bit(at) == 0;
@@ -833,12 +700,7 @@ impl Since {
                     continue;
                 }
                 let (held, cap) = stated.read();
-                let on = self.load.on.read();
-                let Some(in_flight) = sampled.weighed_by(rule) else {
-                    next |= UNREAD;
-                    continue;
-                };
-                let added = rule.added_with(on, in_flight);
+                let added = rule.added_on(&self.load);
                 for level in 0..entries.levels() {
                     let (over, back) = rule.marks(entries, level, cap);
                     let bit = over_bit(at, level);
@@ -853,9 +715,6 @@ impl Since {
                         next &= !bit;
                     }
                 }
-            }
-            if sampled.count.is_some() {
-                next &= !UNREAD;
             }
             if self.load.restating.load(SeqCst) != turn {
                 // A restate began inside the reads: judge again.
@@ -883,9 +742,6 @@ impl Since {
                     }
                     if cleared != 0 {
                         pending.defer(mid, next);
-                        if cleared & UNREAD != 0 {
-                            load_limits.moved_counted(self.pool, mid, next);
-                        }
                     }
                     // Full Dekker fence behind both set and clear CAS transitions so
                     // the follow-up `worker.load()` (`Acquire`) read is totally
@@ -912,9 +768,9 @@ impl Since {
     }
 
     /// Keep marks set or cleared since this restate began, then check any mark
-    /// we cleared, by `sampled`. Answers whether this restate cleared an overload or
+    /// we cleared. Answers whether this restate cleared an overload or
     /// not-ready mark.
-    pub(super) fn restated(&self, read: u64, is: u64, sampled: &mut Sampled<'_>) -> bool {
+    pub(super) fn restated(&self, read: u64, is: u64) -> bool {
         let mut was = read;
         loop {
             let moved = was ^ read;
@@ -924,13 +780,9 @@ impl Since {
                     let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
                     if was != next {
                         self.load_limits.moved(self.pool, was, next);
-                        // A send may have seen a mark that the restate just cleared.
-                        if cleared
-                            && self.past_near(sampled)
-                            && self.crossed_with_pending(None, sampled) != 0
-                            && self.load.live_worker.is_some()
-                        {
-                            self.stabilize(false);
+                        if cleared {
+                            // A send may have seen a mark that the restate just cleared.
+                            self.judged();
                         }
                     }
                     if was != read {
@@ -957,6 +809,38 @@ impl Since {
 impl LoadLimitRule {
     pub(super) fn unbound(&self, cap: f64) -> bool {
         cap.is_infinite() && matches!(self.capacity, Some(OwnLimit::RunningWindow))
+    }
+}
+
+/// Ends a restate's turn on [`super::WorkerLoad::restating`] even if the turn unwinds.
+pub(super) struct Turn<'a>(&'a AtomicU32);
+
+impl<'a> Turn<'a> {
+    pub(super) fn begin(restating: &'a AtomicU32) -> Self {
+        restating.fetch_add(1, SeqCst);
+        Self(restating)
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, SeqCst);
+    }
+}
+
+/// Contains a panic from [`Worker::load`]: releases its payload and warns once per membership
+/// with the worker's masked address.
+#[cold]
+#[inline(never)]
+pub(super) fn unread(worker: &dyn Worker, warned: &AtomicBool, panic: Box<dyn Any + Send>) {
+    release(panic);
+    if !warned.swap(true, Relaxed) {
+        contained(|| {
+            warn!(
+                worker = %worker.redacted_url(),
+                "a worker's load read panicked: it reads as full"
+            );
+        });
     }
 }
 

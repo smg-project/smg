@@ -48,7 +48,7 @@ mod follows;
 mod interleaved;
 mod limited;
 mod load_gates;
-mod load_panics;
+pub(super) mod load_panics;
 pub(super) mod look;
 mod measure;
 mod ranks;

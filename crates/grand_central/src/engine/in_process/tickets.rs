@@ -3803,8 +3803,6 @@ impl<R: Room> Drop for LeftCleanup<'_, R> {
             if !held {
                 held = self.room.begin_unbook_hold();
             }
-            #[cfg(test)]
-            tests::run_at_the_left_cleanup_unbook();
             self.room.unbook(self.part, self.pools);
             if held {
                 self.room.mark_unobservable_stale();
