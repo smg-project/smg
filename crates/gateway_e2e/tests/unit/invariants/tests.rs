@@ -4083,3 +4083,64 @@ fn implicit_host_tenant_splits_across_replace_and_keeps_same_across_restart() {
         "same-port restart must keep default-host:g1 merged: {restart_findings:?}"
     );
 }
+
+#[test]
+fn restarted_controller_tenant_count_excludes_pre_restart_host_generations() {
+    let spec = json!({
+        "profiles": { "default": { "pick": "round-robin" } },
+        "admissions": {
+            "ten": {
+                "share": 1,
+                "rate_limits": [{
+                    "by": "tenant",
+                    "requests_per_minute": 1,
+                    "mode": "enforce"
+                }]
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "ten" }]
+    });
+    let cell = cell::parse(
+        "shows: Restarted controller ignores pre-restart Host tenant generations.\n\
+         controller: { replicas: [lead] }\n\
+         gateways: [g1]\n\
+         gateway: { args: [--trust-tenant-header, --tenant-header-name, host] }\n\
+         workers: [{ name: a }]\n\
+         script:\n\
+           - send: { as: early, via: g1 }\n\
+           - replace: g1\n\
+           - restart: lead\n\
+           - send: { as: open-burst, via: g1, count: 2, open: true }\n\
+         expect:\n\
+           - answers: { of: early, status: 200 }\n",
+    )
+    .unwrap();
+    let mut seen = Seen::default();
+    seen.stopped_gateways.push(script::StoppedGateway {
+        name: "g1".to_string(),
+        step: 1,
+        stopped_at: Duration::from_millis(100),
+        page: rl_rows("ten", "0", 0.0).to_vec(),
+        ..script::StoppedGateway::default()
+    });
+    seen.gateway_started_at
+        .insert("g1".to_string(), vec![(1, Duration::from_millis(200))]);
+    let fill = |text: &str, _: u32| text.to_string();
+    let g1_zero = rl_rows("ten", "0", 0.0);
+    let ctl_two = rl_rows("ten", "0", 2.0);
+    let findings = rate_limit::check(
+        &cell,
+        &spec,
+        &seen,
+        &[("g1", &g1_zero)],
+        Duration::from_secs(1),
+        Some(("lead", &ctl_two)),
+        &fill,
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.contains("passed 2") && f.contains("at most 1 tenant(s)")),
+        "expected restarted controller to bound passed=2 to 1 post-restart tenant, got: {findings:?}"
+    );
+}

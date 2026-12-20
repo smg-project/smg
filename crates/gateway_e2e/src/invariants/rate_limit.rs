@@ -1008,13 +1008,22 @@ fn check_policy_limit(
     match controller {
         Some((ctl_name, ctl_page)) => {
             let ctl_prefix = format!("`{ctl_name}`: ");
+            let ctl_tenants = cell
+                .script
+                .iter()
+                .rposition(|s| matches!(s, Step::Restart(n) if n == ctl_name))
+                .map_or(traffic.combined_tenants.len(), |i| {
+                    script_traffic(cell, (i + 1)..cell.script.len(), tenant_cfg, fill)
+                        .combined_tenants
+                        .len()
+                }) as u64;
             check_policy_metric(
                 limit,
                 None,
                 ctl_page,
                 Some(1.0),
                 window,
-                traffic.combined_tenants.len() as u64,
+                ctl_tenants,
                 &ctl_prefix,
                 findings,
             );

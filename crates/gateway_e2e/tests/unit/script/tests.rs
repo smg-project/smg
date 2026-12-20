@@ -1051,6 +1051,8 @@ async fn delayed_open_success_does_not_overwrite_earlier_kill_timestamp() {
         thread,
     };
 
+    use tokio::time::timeout;
+
     let (finish_tx, finish_rx) = mpsc::channel::<()>();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let gw_addr = format!("http://{}", listener.local_addr().unwrap());
@@ -1101,7 +1103,13 @@ async fn delayed_open_success_does_not_overwrite_earlier_kill_timestamp() {
     open_ended.lock().unwrap().get_mut("gone").unwrap()[0] = Some(kill_at);
     sleep(Duration::from_millis(30)).await;
     let _ = finish_tx.send(());
-    open::end_open(&mut open).await.unwrap();
+    let done = timeout(Duration::from_secs(2), open.join_next())
+        .await
+        .expect("open request task did not finish within 2 s");
+    assert!(
+        matches!(done, Some(Ok(Ok(())))),
+        "expected Some(Ok(Ok(()))), got {done:?}"
+    );
     drop(reaped_tx);
 
     assert_eq!(
