@@ -1584,11 +1584,9 @@ fn two_turns_asked_at_once_take_the_one_worker_with_room_once() {
     assert!(room.load_limits.open(), "the turn ended");
 }
 
-/// A pool between two lists of its host is no pool with no worker. The
-/// list that was asked falls, the pass finds no list of the pool, and the
-/// load limits count nobody. The pool keeps the count its last list left, and
-/// says once a pass that no list stands. A list that stands empty is the
-/// pool with no worker.
+/// A pool between two lists of its host keeps counting its staying workers,
+/// keeps the count its last list left, and says once a pass that no list
+/// stands. A list that stands empty is the pool with no worker.
 #[test]
 fn a_pool_between_two_lists_keeps_its_count_and_says_so_once_a_pass() {
     let mut room = room(vec![queued_and_sent(4.0)], 2);
@@ -1605,7 +1603,11 @@ fn a_pool_between_two_lists_keeps_its_count_and_says_so_once_a_pass() {
     let next = list(2, 2);
     drop(std::mem::replace(&mut room.workers, Arc::clone(&next)));
     room.admitted.swept(&room.clock, start);
-    assert_eq!(room.first(), (0.0, 0.0, 0), "the load limits count nobody");
+    assert_eq!(
+        room.first(),
+        (2.0, 8.0, 2),
+        "the load limits keep the workers they counted"
+    );
     assert!(!room.load_limits.unstaffed(), "no pool with no worker");
     assert!(room.load_limits.unlisted(), "no list stands");
     assert!(!room.load_limits.unlisted(), "said once");
@@ -2008,7 +2010,7 @@ fn a_change_that_takes_no_listed_worker_asks_no_lock() {
         Membership::Added(stranger),
         Membership::Relabelled(ids[0]),
         Membership::Resized(ids[0]),
-        Membership::left(ids[0], &models),
+        Membership::left(stranger, &models),
         Membership::Removed(stranger),
         Membership::replaced(stranger, WorkerId(9_002)),
     ];
@@ -2016,7 +2018,15 @@ fn a_change_that_takes_no_listed_worker_asks_no_lock() {
         heard_under_the_lock(admitted, &nobody_leaves, LONG),
         "no listed worker leaves"
     );
-    assert!(admitted.lists_one(&ids[..1]), "the first worker stands");
+    let left_model = [Membership::left(ids[0], &models)];
+    assert!(
+        !heard_under_the_lock(admitted, &left_model, SHORT),
+        "a listed worker leaving a model waits for the lock"
+    );
+    assert!(
+        admitted.lists_one(&ids[..1]),
+        "the first worker stays listed for other models"
+    );
     let leaves = [Membership::Removed(ids[0])];
     assert!(
         !heard_under_the_lock(admitted, &leaves, SHORT),
@@ -2644,7 +2654,6 @@ async fn dropping_a_pool_before_a_join_defers_index_pruning_to_sweep() {
         [1],
     );
     let lim_a = admitted.load_limits(0, MODEL).expect("admission a");
-    let lim_b = admitted.load_limits(1, "model-b").expect("admission b");
     let list_a: Arc<[Arc<dyn Worker>]> = workers.clone().into();
     let ids_a: Vec<_> = list_a.iter().map(|w| worker_id(&**w)).collect();
     admitted.staffed(&lim_a, 0, (&list_a, &*ids_a, None), Some(&s0), &clock, t0);
@@ -2655,7 +2664,7 @@ async fn dropping_a_pool_before_a_join_defers_index_pruning_to_sweep() {
     }
     drop(list_a);
     let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
-    admitted.staffed(&lim_b, 0, (&empty, &[], None), None, &clock, t0);
+    admitted.staffed(&lim_a, 0, (&empty, &[], None), None, &clock, t0);
     let empty_reads: usize = reads.iter().map(|c| c.load(Relaxed)).sum();
     assert_eq!(
         empty_reads, 0,
@@ -2758,7 +2767,7 @@ async fn dropping_a_pool_before_a_join_defers_index_pruning_to_sweep() {
     monitor.flush_pushed_for_test();
     admitted.reported(&monitor.load_snapshot(), &clock, t5);
     drop(list_rejoin);
-    admitted.staffed(&lim_b, 0, (&empty, &[], None), None, &clock, t5);
+    admitted.staffed(&lim_a, 0, (&empty, &[], None), None, &clock, t5);
 
     let t6 = t5 + Duration::from_secs(1);
     monitor.apply_pushed_load(&workers[0], 0, &QueuedSample(1), t6);
@@ -2848,7 +2857,6 @@ async fn retired_pool_deadlines_do_not_trigger_refresh_before_sweep() {
         [1],
     );
     let lim_a = admitted.load_limits(0, MODEL).expect("admission a");
-    let lim_b = admitted.load_limits(1, "model-b").expect("admission b");
     let list_a: Arc<[Arc<dyn Worker>]> = workers.clone().into();
     let ids_a: Vec<_> = list_a.iter().map(|w| worker_id(&**w)).collect();
     admitted.staffed(&lim_a, 0, (&list_a, &*ids_a, None), Some(&s0), &clock, t0);
@@ -2857,7 +2865,7 @@ async fn retired_pool_deadlines_do_not_trigger_refresh_before_sweep() {
     // Retire the pool via an empty join without sweeping.
     drop(list_a);
     let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
-    admitted.staffed(&lim_b, 0, (&empty, &[], None), None, &clock, t0);
+    admitted.staffed(&lim_a, 0, (&empty, &[], None), None, &clock, t0);
     assert_eq!(
         admitted.valid_through.load(Relaxed),
         u64::MAX,
@@ -2906,7 +2914,7 @@ async fn retired_pool_deadlines_do_not_trigger_refresh_before_sweep() {
     admitted.swept(&clock, t2);
 
     drop(list_rejoin);
-    admitted.staffed(&lim_b, 0, (&empty, &[], None), None, &clock, t2);
+    admitted.staffed(&lim_a, 0, (&empty, &[], None), None, &clock, t2);
     let t3 = t2 + Duration::from_secs(1);
     for worker in &workers {
         monitor.apply_pushed_load(worker, 0, &QueuedSample(1), t3);
@@ -3008,7 +3016,6 @@ async fn a_live_expiry_before_a_retired_batch_does_not_drain_retired_expiries() 
     }
     let lim_a = admitted.load_limits(0, MODEL).expect("admission a");
     let lim_b = admitted.load_limits(1, "model-b").expect("admission b");
-    let lim_c = admitted.load_limits(2, "model-c").expect("admission c");
     let list_a: Arc<[Arc<dyn Worker>]> = retired.clone().into();
     let ids_a: Vec<_> = list_a.iter().map(|w| worker_id(&**w)).collect();
     let list_b: Arc<[Arc<dyn Worker>]> = Arc::from(live.clone());
@@ -3033,7 +3040,7 @@ async fn a_live_expiry_before_a_retired_batch_does_not_drain_retired_expiries() 
 
     drop(list_a);
     let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
-    admitted.staffed(&lim_c, 0, (&empty, &[], None), None, &clock, t2);
+    admitted.staffed(&lim_a, 0, (&empty, &[], None), None, &clock, t2);
     assert_eq!(admitted.kept.lock().expiries.len(), RETIRED + 2);
     assert!(admitted.valid_through.load(Relaxed) < clock.micros(t1 + MAX_AGE));
 

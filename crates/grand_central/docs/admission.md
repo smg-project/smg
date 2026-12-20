@@ -788,8 +788,8 @@ This section is a host's own process.
 
 - **Between two worker lists.**
   A host may drop a pool's list before a request asks the next.
-  The pool then counts no worker.
-  One ticket's turn comes with no worker counted, each time the engine finds no list there.
+  The pool keeps counting the workers that stayed, dropping any whose membership ended.
+  One ticket's turn still comes each time the engine finds no list there.
   Its request has the next list asked, and the others wait.
 
 - **The encoders' pool is the exception**, where a load limit reads it.
