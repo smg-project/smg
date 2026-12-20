@@ -194,7 +194,7 @@ fn the_whole_share_passes_the_whole_room_across_the_upkeeps_pass() {
 }
 
 #[test]
-fn an_ended_send_gives_its_share_back_at_the_next_pass() {
+fn an_ended_send_gives_its_share_back_at_once() {
     let (engine, _list, members) = run(0.25);
     let mut flying = passing(engine, &members);
     assert_eq!(flying.len(), 6, "a quarter of each worker's 12");

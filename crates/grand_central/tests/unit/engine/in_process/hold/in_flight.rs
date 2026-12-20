@@ -6752,3 +6752,65 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
         }
     }
 }
+
+#[tokio::test]
+async fn completion_wake_does_not_scan_unrelated_unobservable_workers() {
+    use std::sync::atomic::AtomicUsize;
+
+    let raw = pool(2);
+    let w0 = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[0]));
+    let w1 = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[1]));
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0), Arc::clone(&w1)]);
+    let members = PublishedList::new(Arc::clone(&list));
+    let spec = random_spec(
+        1,
+        json!({
+            "single": [{
+                "limit": 1,
+                "metrics": [
+                    { "name": "sent.requests" },
+                    { "name": "sent.in_flight", "multiplier": 0.5 }
+                ]
+            }]
+        }),
+        4,
+    );
+    let engine = counting_hosted(&spec);
+    let place_on = |worker: &Arc<dyn Worker>, ticket: Option<Ticket>| {
+        let admits = |candidate: &dyn Worker| candidate.url() == worker.url();
+        engine
+            .place(&PlaceRequest {
+                admits: Some(&admits),
+                ..request(-100, 0, ticket, WorkerLists::Single(members.lent()))
+            })
+            .map(Placement::kept)
+    };
+    let mut p0 = place_on(&w0, None).expect("w0 fits");
+    p0.sent(Side::Single);
+    let mut p1 = place_on(&w1, None).expect("w1 fits");
+    p1.sent(Side::Single);
+    let Err(Unplaced::Held(ticket)) =
+        engine.place(&request(-100, 0, None, WorkerLists::Single(members.lent())))
+    else {
+        panic!("third request must wait while both workers are at 1/1");
+    };
+    let mut turn = pin!(engine.turn(ticket));
+    let (woke, waker) = recording_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(turn.as_mut().poll(&mut cx).is_pending());
+
+    let scans = Arc::new(AtomicUsize::new(0));
+    let scans_hook = Arc::clone(&scans);
+    at_the_unobservable_recheck(move |_| {
+        scans_hook.fetch_add(1, Ordering::SeqCst);
+    });
+    p0.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    assert!(woke.0.load(Ordering::SeqCst), "completion must wake ticket");
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+    assert_eq!(
+        scans.load(Ordering::SeqCst),
+        0,
+        "completion wake must not invoke a fleet-wide unobservable worker scan"
+    );
+    drop((p0, p1, place_on(&w0, Some(ticket)).expect("turn places")));
+}

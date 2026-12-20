@@ -981,7 +981,7 @@ impl InProcess {
     #[inline(never)]
     fn woken(&self, document: &InForce) {
         let now = tokio::time::Instant::now().into_std();
-        self.tickets.reported(document, now);
+        self.tickets.woken(document, now);
     }
 }
 

@@ -190,6 +190,11 @@ impl Stated {
         let word = |bits: &AtomicU64| f64::from_bits(bits.load(SeqCst));
         ((word(&self.load), word(&self.sends)), word(&self.cap))
     }
+
+    #[inline(always)]
+    pub(super) fn reported(&self) -> f64 {
+        f64::from_bits(self.reported.load(SeqCst))
+    }
 }
 
 impl LoadLimits {
@@ -298,9 +303,12 @@ impl LoadLimits {
     }
 
     pub(super) fn moved_over(&self, was: u64, is: u64) {
+        if !self.takes_ends {
+            return;
+        }
         let on = |w: u64| i32::from(w & RETIRED == 0 && w & OVER_MASK != 0);
         if on(is) != on(was) {
-            self.overloaded.fetch_add(on(is) - on(was), SeqCst);
+            self.owes.1.fetch_add(on(is) - on(was), SeqCst);
         }
     }
 
@@ -499,8 +507,9 @@ impl Since {
     pub(super) fn went(&self, booked: (Part, i64), sent: (Part, i64)) {
         if booked.0.tokens != sent.0.tokens || booked.1 != sent.1 {
             self.moved_by(booked, sent);
+        } else {
+            self.load.sent.add(sent.0, sent.1);
         }
-        self.load.sent.add(sent.0, sent.1);
     }
 
     #[cold]
@@ -508,6 +517,7 @@ impl Since {
     pub(super) fn moved_by(&self, booked: (Part, i64), sent: (Part, i64)) {
         let tokens = i64::from(sent.0.tokens) - i64::from(booked.0.tokens);
         self.load.on.shift(tokens, sent.1 - booked.1);
+        self.load.sent.add(sent.0, sent.1);
         self.rejudged();
     }
 
@@ -558,7 +568,7 @@ impl Since {
         false
     }
 
-    fn has_sends(&self) -> bool {
+    pub(super) fn has_sends(&self) -> bool {
         self.load.sent.read() != (0, 0, 0)
             || self.load.stated.iter().any(|s| s.sends.load(SeqCst) != 0)
     }
@@ -585,7 +595,7 @@ impl Since {
             let (held, cap) = stated.read();
             #[cfg(test)]
             super::tests::run_the_crossing_step();
-            let (held, added) = rule.live(&self.load, turn, held);
+            let (held, added) = rule.live(&self.load, turn, held, stated);
             for level in 0..entries.levels() {
                 if load_limits.reaches(rule.marks(entries, level, cap).0, held, added) {
                     marks |= over_bit(at, level);
@@ -709,7 +719,7 @@ impl Since {
                     continue;
                 }
                 let (held, cap) = stated.read();
-                let (held, added) = rule.live(&self.load, turn, held);
+                let (held, added) = rule.live(&self.load, turn, held, stated);
                 for level in 0..entries.levels() {
                     let (over, back) = rule.marks(entries, level, cap);
                     let bit = over_bit(at, level);

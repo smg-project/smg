@@ -245,7 +245,7 @@ impl LoadLimitRule {
         (worker, report): (&Arc<dyn Worker>, Option<&(LoadRow, u64)>),
         cells: &[SignalCell],
         (now_micros, max_age_micros): (u64, u64),
-        before_end: Option<&put_out::Restated>,
+        stated_out: &Stated,
     ) -> Option<(f64, f64, f64)> {
         let mut used = 0.0;
         if self.loads {
@@ -309,7 +309,8 @@ impl LoadLimitRule {
         } else {
             (used, self.bound, reported)
         };
-        if let Some(before_end) = before_end {
+        stated_out.reported.store(reported.to_bits(), SeqCst);
+        if let Some(before_end) = stated_out.before_end.as_deref() {
             before_end.state(reported, units);
         }
         Some((used, bound, sends))
@@ -406,7 +407,13 @@ impl LoadLimitRule {
         ])
     }
 
-    fn live(&self, load: &WorkerLoad, turn: u32, held: (f64, f64)) -> ((f64, f64), f64) {
+    fn live(
+        &self,
+        load: &WorkerLoad,
+        turn: u32,
+        held: (f64, f64),
+        stated: &Stated,
+    ) -> ((f64, f64), f64) {
         let Some([r, t, l]) = self.live_units(load, turn, held.1) else {
             return (held, self.added_on(load));
         };
@@ -416,7 +423,7 @@ impl LoadLimitRule {
             load.in_flight() as f64
         };
         let added = self.weighed_units([r, t, l, in_f]);
-        (((held.0 - held.1).max(0.0), 0.0), added)
+        ((stated.reported(), 0.0), added)
     }
 
     /// Eviction lookahead weighs in-flight requests separately from sent requests.
@@ -464,6 +471,7 @@ struct PoolRoom {
 struct Stated {
     load: AtomicU64,
     sends: AtomicU64,
+    reported: AtomicU64,
     /// Highest mark. Infinity prevents sends crossing a mark while the worker is uncounted.
     cap: AtomicU64,
     before_end: Option<Box<put_out::Restated>>,
@@ -577,8 +585,8 @@ pub(crate) struct LoadLimits {
     queue_rules: u64,
     report_rules: u64,
     counted: Box<[AtomicU32]>,
-    owes: Arc<AtomicBool>,
-    overloaded: Arc<AtomicI32>,
+    owes: Arc<(AtomicBool, AtomicI32)>,
+    takes_ends: bool,
     /// One plus all listed workers per pool, including uncounted ones. Zero before first use.
     members: [AtomicU32; POOLS],
     floor: u32,
@@ -607,8 +615,7 @@ impl LoadLimits {
         bands: (i32, i32),
         rules: &Arc<[LoadLimitRule]>,
         hold: Hold,
-        (counts, owes, first): (&Arc<Counts>, &Arc<AtomicBool>, &FirstPass),
-        overloaded: &Arc<AtomicI32>,
+        (counts, owes, first): (&Arc<Counts>, &Arc<(AtomicBool, AtomicI32)>, &FirstPass),
         of: (&str, &Weak<Self>),
     ) -> Self {
         let every = hold.entries.every_level();
@@ -650,7 +657,9 @@ impl LoadLimits {
             report_rules,
             counted: rules.iter().map(|_| AtomicU32::new(0)).collect(),
             owes: Arc::clone(owes),
-            overloaded: Arc::clone(overloaded),
+            takes_ends: rules
+                .iter()
+                .any(|r| r.reads_dispatch_credits() && r.counts_take_ends()),
             members: Default::default(),
             floor,
             hold,
@@ -889,7 +898,7 @@ impl LoadLimits {
 
     fn owe(&self) {
         if self.latch.load(SeqCst) & WAITS != 0 {
-            self.owes.store(true, SeqCst);
+            self.owes.0.store(true, SeqCst);
         }
     }
 
@@ -927,7 +936,7 @@ impl LoadLimits {
 
     fn resized(&self, pool: usize) -> bool {
         if self.sized_pool(pool) && self.latch.load(SeqCst) & WAITS != 0 {
-            self.owes.store(true, SeqCst);
+            self.owes.0.store(true, SeqCst);
             return true;
         }
         false
@@ -937,6 +946,7 @@ impl LoadLimits {
         let unstated = |rule: &LoadLimitRule| Stated {
             load: AtomicU64::new(0.0_f64.to_bits()),
             sends: AtomicU64::new(0.0_f64.to_bits()),
+            reported: AtomicU64::new(0.0_f64.to_bits()),
             cap: AtomicU64::new(f64::INFINITY.to_bits()),
             before_end: (self.outs.is_some() && rule.reads_sends()).then(Box::default),
         };
@@ -1570,7 +1580,7 @@ impl Held {
                     (worker, report.as_ref()),
                     cells,
                     (now_micros, max_age_micros),
-                    stated.before_end.as_deref(),
+                    stated,
                 );
                 let Some((used, cap, sends)) = *part else {
                     stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
@@ -1656,10 +1666,14 @@ impl Held {
             }
             let mut cleared = since.restated(was, is);
             load.restating.fetch_add(1, SeqCst);
-            if load.rejudge.swap(false, SeqCst) {
+            let recheck = load.rejudge.swap(false, SeqCst);
+            let wake_recheck = recheck && sized_pool;
+            if recheck
+                || (is & !was & OVER_MASK != 0 && load_limits.takes_ends && since.has_sends())
+            {
                 cleared |= since.rejudged();
             }
-            if (cleared || (sized_pool && (wake_sized || freed_sized_room)))
+            if (cleared || (sized_pool && (wake_sized || wake_recheck || freed_sized_room)))
                 && load_limits.latch.load(SeqCst) & WAITS != 0
             {
                 reopened_for_waiters = true;
@@ -1947,6 +1961,7 @@ pub(crate) struct Admitted {
     untold: Vec<(usize, Arc<DispatchCredit>)>,
     sized: bool,
     reads_sends: bool,
+    takes_ends: bool,
     reads_in_flight: bool,
     reads_window: bool,
     listed: ArcSwap<FxHashSet<WorkerId>>,
@@ -1963,8 +1978,7 @@ pub(crate) struct Admitted {
     first: OnceLock<FirstPass>,
     waits: (AtomicU64, AtomicU64),
     turning: Mutex<()>,
-    owes: Arc<AtomicBool>,
-    overloaded: Arc<AtomicI32>,
+    owes: Arc<(AtomicBool, AtomicI32)>,
     in_flight_wake: OnceLock<InFlightWake>,
 }
 
@@ -1985,6 +1999,7 @@ impl Admitted {
             untold: Vec::new(),
             sized: false,
             reads_sends: false,
+            takes_ends: false,
             reads_in_flight: false,
             reads_window: false,
             listed: ArcSwap::default(),
@@ -1998,7 +2013,6 @@ impl Admitted {
             waits: (AtomicU64::new(u64::MAX), AtomicU64::new(0)),
             turning: Mutex::default(),
             owes: Arc::default(),
-            overloaded: Arc::default(),
             in_flight_wake: OnceLock::new(),
         }
     }
@@ -2205,6 +2219,9 @@ impl Admitted {
         }
         self.sized |= rules.iter().any(|rule| rule.left.is_some());
         self.reads_sends |= rules.iter().any(LoadLimitRule::reads_sends);
+        self.takes_ends |= rules
+            .iter()
+            .any(|r| r.reads_dispatch_credits() && r.counts_take_ends());
         self.reads_in_flight |= rules.iter().any(|rule| rule.terms.in_flight != 0.0);
         self.reads_window |= rules
             .iter()
@@ -2313,7 +2330,6 @@ impl Admitted {
                     &self.owes,
                     self.first.get_or_init(FirstPass::default),
                 ),
-                &self.overloaded,
                 (model, own),
             )
         };
@@ -2920,7 +2936,7 @@ impl Admitted {
 
     #[inline(always)]
     pub(crate) fn ended_on(&self, rank: (WorkerId, u16)) {
-        if self.overloaded.load(SeqCst) != 0 {
+        if self.takes_ends && self.owes.1.load(SeqCst) != 0 {
             self.rejudge_ended(rank);
         }
     }
@@ -2930,10 +2946,13 @@ impl Admitted {
     fn rejudge_ended(&self, rank: (WorkerId, u16)) {
         if let Some(members) = self.senders.load().get(&rank) {
             for since in &**members {
+                if !since.load_limits.takes_ends {
+                    continue;
+                }
                 let over = since.load.over.load(SeqCst);
-                if over & OVER_MASK != 0 {
+                if over & OVER_MASK != 0 || since.load.restating.load(SeqCst) & 1 != 0 {
                     since.rejudged();
-                } else if over & (UNCOUNTED | RETIRED) == 0 {
+                } else if over & ((UNCOUNTED & since.load_limits.queue_rules) | RETIRED) == 0 {
                     since.load_limits.resized(since.pool);
                 }
             }
@@ -3182,7 +3201,7 @@ impl Admitted {
     /// wake its ticket orders.
     #[inline(always)]
     pub(crate) fn takes_owed(&self) -> bool {
-        self.owes.load(Relaxed) && self.owes.swap(false, SeqCst)
+        self.owes.0.load(Relaxed) && self.owes.0.swap(false, SeqCst)
     }
 
     #[cfg(test)]

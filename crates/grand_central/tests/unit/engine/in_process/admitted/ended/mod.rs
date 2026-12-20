@@ -928,7 +928,7 @@ async fn a_waiting_ticket_gets_its_turn_at_request_end_without_a_sweep() {
 #[test]
 fn concurrent_sends_and_ends_never_drop_count_below_in_flight() {
     use std::sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
         Barrier,
     };
 
@@ -941,9 +941,7 @@ fn concurrent_sends_and_ends_never_drop_count_below_in_flight() {
     anchor.sent(Side::Single);
     let ok = Outcome::reported(200, TransportClass::Ok);
     let start = Barrier::new(4);
-    let active = AtomicUsize::new(1);
     let placed_count = AtomicUsize::new(0);
-    let overflowed = AtomicBool::new(false);
     thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(|| {
@@ -953,12 +951,7 @@ fn concurrent_sends_and_ends_never_drop_count_below_in_flight() {
                     match engine.place(&req) {
                         Ok(mut placed) => {
                             placed_count.fetch_add(1, Ordering::Relaxed);
-                            let in_flight = active.fetch_add(1, Ordering::SeqCst) + 1;
-                            if in_flight > 6 {
-                                overflowed.store(true, Ordering::Relaxed);
-                            }
                             placed.sent(Side::Single);
-                            active.fetch_sub(1, Ordering::SeqCst);
                             placed.ended(Side::Single, ok);
                         }
                         Err(Unplaced::Held(ticket)) => {
@@ -971,33 +964,265 @@ fn concurrent_sends_and_ends_never_drop_count_below_in_flight() {
         }
     });
     assert!(
-        !overflowed.load(Ordering::Relaxed),
-        "unexpected unbounded concurrency"
-    );
-    assert!(
         placed_count.load(Ordering::Relaxed) >= 4,
         "ended sends must reopen capacity under limit 2 without a sweep"
     );
-    let mut second = engine
-        .place(&request(-100, 0, WorkerLists::Single(members.lent())))
-        .expect("one slot remains beside the anchor");
-    second.sent(Side::Single);
-    assert!(
-        matches!(
-            engine.place(&request(-100, 0, WorkerLists::Single(members.lent()))),
-            Err(Unplaced::Held(_))
-        ),
-        "a third request must be held while the anchor and second remain in flight"
-    );
-    swept(engine);
-    assert_eq!(
-        load_limits_of(engine),
-        [(2.0, 2.0, 1)],
-        "anchor and second both stay counted"
-    );
-    second.ended(Side::Single, ok);
+    let hold_two = Barrier::new(2);
+    let release_two = Barrier::new(2);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut second = engine
+                .place(&request(-100, 0, WorkerLists::Single(members.lent())))
+                .expect("second known send fits beside the anchor");
+            second.sent(Side::Single);
+            hold_two.wait();
+            release_two.wait();
+            second.ended(Side::Single, ok);
+        });
+        hold_two.wait();
+        assert!(
+            matches!(
+                engine.place(&request(-100, 0, WorkerLists::Single(members.lent()))),
+                Err(Unplaced::Held(_))
+            ),
+            "a fresh request must be held while both known sends stay in flight without a sweep"
+        );
+        swept(engine);
+        assert_eq!(
+            load_limits_of(engine),
+            [(2.0, 2.0, 1)],
+            "both known sends stay counted"
+        );
+        release_two.wait();
+    });
     anchor.ended(Side::Single, ok);
-    drop((second, anchor));
+    drop(anchor);
     swept(engine);
     assert_eq!(load_limits_of(engine), [(0.0, 2.0, 1)]);
+}
+
+#[test]
+fn ended_send_after_worker_join_reopens_under_zero_report_at() {
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": { "max_report_age_ms": 15000 },
+        "profiles": {
+            "p": {
+                "filter": ["healthy"],
+                "score": ["least-load"],
+                "pick": "best",
+                "sent_report_delay_ms": 10000
+            }
+        },
+        "admissions": {
+            "batch": {
+                "load_limits": {
+                    "single": [{
+                        "limit": 1,
+                        "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }]
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
+                }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]
+    }))
+    .expect("valid spec");
+    let catalog = StageRegistry::builtin().holding_requests();
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(
+        AppliedSpec::validate_in(&spec, &catalog, &[]).expect("valid spec"),
+    )));
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    thread::sleep(Duration::from_millis(2));
+    engine.joined(list[0].url());
+    asked(engine, &members);
+    let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
+    report.loads[0].num_running_reqs = 0;
+    report.sampled_at = None;
+    let loads = LoadSnapshot::from_loads_for_test([(list[0].url().to_owned(), report)].into());
+    engine.admitted_loads(&loads, Instant::now());
+
+    let ok = Outcome::reported(200, TransportClass::Ok);
+    let mut first = engine
+        .place(&request(-100, 0, WorkerLists::Single(members.lent())))
+        .expect("first request passes on idle worker");
+    first.sent(Side::Single);
+    first.ended(Side::Single, ok);
+    drop(first);
+
+    let mut second = engine
+        .place(&request(-100, 0, WorkerLists::Single(members.lent())))
+        .expect("ending send after worker join must reopen under report_at = 0");
+    second.sent(Side::Single);
+    second.ended(Side::Single, ok);
+}
+
+#[tokio::test]
+async fn unreported_report_rule_does_not_suppress_first_fit_end_wake() {
+    use std::{
+        future::Future,
+        pin::pin,
+        sync::atomic::{AtomicBool, Ordering},
+        task::{Context, Poll, Wake, Waker},
+    };
+
+    struct Flag(AtomicBool);
+    impl Wake for Flag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    use crate::engine::Prompt;
+
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": {
+            "batch": {
+                "load_limits": {
+                    "single": [
+                        { "limit": 10, "metrics": [{ "name": "load.queued" }] },
+                        { "limit": 100, "metrics": [{ "name": "sent.tokens" }] }
+                    ]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{
+                        "priority": -1,
+                        "size": 4,
+                        "timeout_ms": 1000,
+                        "starvation_threshold_ms": 500,
+                        "order": "first-fit"
+                    }]
+                }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]
+    }))
+    .expect("valid spec");
+    let catalog = StageRegistry::builtin().holding_requests();
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(
+        AppliedSpec::validate_in(&spec, &catalog, &[]).expect("valid spec"),
+    )));
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens50: Vec<u32> = (0..50).collect();
+    let tokens70: Vec<u32> = (0..70).collect();
+    let place = |tokens: &[u32], ticket: Option<Ticket>| {
+        engine
+            .place(&PlaceRequest {
+                priority: -100,
+                ticket,
+                prompt: Prompt {
+                    tokens: Some(tokens),
+                    ..Prompt::NONE
+                },
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+            })
+            .map(Placement::kept)
+    };
+    let ok = Outcome::reported(200, TransportClass::Ok);
+    let mut a = place(&tokens50, None).expect("first 50 tokens fit");
+    a.sent(Side::Single);
+    let mut b = place(&tokens50, None).expect("second 50 tokens cross 100/100");
+    b.sent(Side::Single);
+    let Err(Unplaced::Held(ticket)) = place(&tokens70, None) else {
+        panic!("70-token request must wait at 100/100");
+    };
+    let flag = Arc::new(Flag(AtomicBool::new(false)));
+    let waker = Waker::from(Arc::clone(&flag));
+    let mut cx = Context::from_waker(&waker);
+    let mut wait = pin!(engine.turn(ticket));
+    assert!(wait.as_mut().poll(&mut cx).is_pending());
+
+    a.ended(Side::Single, ok);
+    assert!(wait.as_mut().poll(&mut cx).is_pending());
+    flag.0.store(false, Ordering::SeqCst);
+
+    b.ended(Side::Single, ok);
+    assert!(
+        flag.0.load(Ordering::SeqCst),
+        "second 50-token end must wake 70-token first-fit ticket despite unreported load.queued rule"
+    );
+    assert_eq!(wait.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+    drop((a, b, place(&tokens70, Some(ticket)).expect("turn places")));
+}
+
+#[test]
+fn ended_send_under_sent_ttl_ms_does_not_owe_a_first_fit_wake() {
+    use crate::engine::Prompt;
+
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "p": { "filter": ["healthy"], "pick": "round-robin", "sent_ttl_ms": 60000 }
+        },
+        "admissions": {
+            "batch": {
+                "load_limits": {
+                    "single": [{ "limit": 100, "metrics": [{ "name": "sent.tokens" }] }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{
+                        "priority": -1,
+                        "size": 4,
+                        "timeout_ms": 1000,
+                        "starvation_threshold_ms": 500,
+                        "order": "first-fit"
+                    }]
+                }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]
+    }))
+    .expect("valid spec");
+    let catalog = StageRegistry::builtin().holding_requests();
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(
+        AppliedSpec::validate_in(&spec, &catalog, &[]).expect("valid spec"),
+    )));
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens50: Vec<u32> = (0..50).collect();
+    let tokens70: Vec<u32> = (0..70).collect();
+    let place = |tokens: &[u32]| {
+        engine
+            .place(&PlaceRequest {
+                priority: -100,
+                prompt: Prompt {
+                    tokens: Some(tokens),
+                    ..Prompt::NONE
+                },
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+            })
+            .map(Placement::kept)
+    };
+    let mut first = place(&tokens50).expect("50 tokens fit");
+    first.sent(Side::Single);
+    let transient = place(&tokens50).expect("crosses 100/100");
+    let Err(Unplaced::Held(_ticket)) = place(&tokens70) else {
+        panic!("70-token request must wait");
+    };
+    drop(transient);
+    let doc = engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("admitted exists");
+    let _ = admitted.takes_owed();
+
+    admitted.ended_on((first.id(), 0));
+    assert!(
+        !admitted.takes_owed(),
+        "sent_ttl_ms end frees nothing and must not owe a wake pass"
+    );
+    first.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
 }

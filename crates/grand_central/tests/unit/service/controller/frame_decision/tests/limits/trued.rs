@@ -699,8 +699,14 @@ fn a_controllers_completed_send_wakes_a_waiting_ticket_without_a_sweep() {
     let Decision::Queue(queue) = waits else {
         panic!("third request must be held while both workers are full: {waits:?}");
     };
+    let turns = store.with_snapshot(|world| world.front().turned_of(GATEWAY));
     // Completing the unbooked send must wake the waiting ticket without a sweep.
     say_ended(store, &hand, &good(&unbooked, 0, 0));
+    assert_eq!(
+        turns.take(),
+        [queue.ticket],
+        "completing the unbooked send must turn the waiting ticket"
+    );
     let turn = leased_under(&bed, held_frame(3, 0, Some(queue.ticket)), GATEWAY, 1);
     say_sent(store, &hand, &turn);
     say_ended(store, &hand, &good(&turn, 0, 0));

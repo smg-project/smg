@@ -171,7 +171,7 @@ fn a_pair_whose_decode_stands_chosen_ends_at_its_prefills_word() {
 }
 
 #[test]
-fn a_pair_given_up_a_side_at_a_time_hands_its_room_on_at_its_last_word() {
+fn a_pair_given_up_a_side_at_a_time_frees_its_prefill_first_and_counts_at_its_last_word() {
     let bed = full_at_two_pairs();
     let store = &bed.0;
     let hand = open(store, GATEWAY);

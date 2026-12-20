@@ -105,8 +105,11 @@ impl LoadLimits {
         } else {
             self.latch.fetch_and(!WAITS, SeqCst)
         };
-        if ((was & WAITS != 0) != any) && self.pools.iter().any(|p| p.sizing.is_some()) {
-            self.overloaded.fetch_add(if any { 1 } else { -1 }, SeqCst);
+        if self.takes_ends
+            && ((was & WAITS != 0) != any)
+            && self.pools.iter().any(|p| p.sizing.is_some())
+        {
+            self.owes.1.fetch_add(if any { 1 } else { -1 }, SeqCst);
         }
     }
 
@@ -325,7 +328,7 @@ impl LoadLimits {
                 return true;
             }
             let (held, cap) = stated.read();
-            let (held, added) = rule.live(load, turn, held);
+            let (held, added) = rule.live(load, turn, held, stated);
             let marks = rule.marks(&self.hold.entries, level, cap);
             let asked = rule.added(counted);
             if fits(asked, cap, 0.0) {
@@ -355,12 +358,13 @@ impl LoadLimits {
                 continue;
             }
             let turn = member.restating.load(SeqCst);
-            let (held, cap) = member.stated.get(at)?.read();
+            let stated = member.stated.get(at)?;
+            let (held, cap) = stated.read();
             if cap.is_infinite() {
                 return None;
             }
             let mark = self.hold.entries.ceiling_of(level, cap);
-            let ((used, _), added) = rule.live(&member, turn, held);
+            let ((used, _), added) = rule.live(&member, turn, held, stated);
             let load = used + added;
             let room = if reaches(load, mark, 0.0) {
                 (mark - load).min(0.0)
@@ -604,11 +608,11 @@ impl Booking {
             member.unpicked(self.part, left, release_in_flight);
             return false;
         }
+        member.went((self.part, left), (part, member.left_of(part, held)));
         if release_in_flight && member.load.live_worker.is_some() {
             member.load.add_unsent(-1);
             member.rejudged();
         }
-        member.went((self.part, left), (part, member.left_of(part, held)));
         if memberships > 1 {
             beside(member);
         }

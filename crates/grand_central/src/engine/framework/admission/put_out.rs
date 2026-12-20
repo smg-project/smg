@@ -796,10 +796,7 @@ impl LoadLimits {
                 .then(|| rule.live_units(load, turn, whole.1))
                 .flatten()
             {
-                let rep = stated
-                    .before_end
-                    .as_deref()
-                    .map_or_else(|| (whole.0 - whole.1).max(0.0), |b| b.0.lock().0);
+                let rep = stated.reported();
                 let l = [
                     live[0] - off.0 as f64,
                     live[1] - off.1 as f64,
@@ -1023,11 +1020,11 @@ impl Admitted {
 }
 
 impl LoadLimitRule {
-    fn reads_dispatch_credits(&self) -> bool {
+    pub(super) fn reads_dispatch_credits(&self) -> bool {
         self.terms.sent_requests != 0.0 || self.terms.sent_tokens != 0.0 || self.uncached != 0.0
     }
 
-    fn counts_take_ends(&self) -> bool {
+    pub(super) fn counts_take_ends(&self) -> bool {
         let counts = [&self.sent, &self.untold, &self.left];
         counts.into_iter().flatten().all(|count| count.takes_ends())
     }

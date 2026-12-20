@@ -1627,6 +1627,7 @@ impl File {
         &mut self,
         rooms: &'a R,
         now: Instant,
+        refresh: bool,
     ) -> Vec<DeferredSeek<R::Room<'a>>> {
         let mut deferred = Vec::new();
         if rooms.number() != self.under {
@@ -1635,7 +1636,12 @@ impl File {
         let under = self.under;
         self.each_order(rooms, |tickets, told, (order, waiting), room| {
             if let Some(room) = room {
-                rooms.refresh_unobservable(&room);
+                if refresh {
+                    rooms.refresh_unobservable(&room);
+                }
+                Self::hand_owed_of(&room, |handed, ages| {
+                    Self::wake_order(tickets, told, (order, waiting), handed, ages, now);
+                });
                 let ages = room.entries().ages();
                 Self::wake_order(tickets, told, (order, waiting), &room, ages, now);
                 if let Some(id) = Self::deferred_from_order(tickets, order, &room, under, now) {
@@ -1644,22 +1650,6 @@ impl File {
             }
         });
         deferred
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn hand_owed(&mut self, rooms: &impl Rooms, now: Instant) {
-        if rooms.number() != self.under {
-            return;
-        }
-        self.each_order(rooms, |tickets, told, (order, waiting), room| {
-            if let Some(room) = room {
-                rooms.refresh_unobservable(&room);
-                Self::hand_owed_of(&room, |handed, ages| {
-                    Self::wake_order(tickets, told, (order, waiting), handed, ages, now);
-                });
-            }
-        });
     }
 
     fn hand_owed_of(room: &impl Room, mut wake: impl FnMut(&Handed<'_>, bool)) {
@@ -2859,10 +2849,18 @@ impl Tickets {
         }
         file.charged_here.applied(rooms, now);
         file.sized_again(rooms);
-        let _ = file.wake_all(rooms, now);
+        let _ = file.wake_all(rooms, now, true);
     }
 
     pub(crate) fn reported(&self, rooms: &impl Rooms, now: Instant) {
+        self.wake_orders(rooms, now, true);
+    }
+
+    pub(crate) fn woken(&self, rooms: &impl Rooms, now: Instant) {
+        self.wake_orders(rooms, now, false);
+    }
+
+    fn wake_orders(&self, rooms: &impl Rooms, now: Instant, refresh: bool) {
         #[cfg(test)]
         tests::run_at_the_file();
         let deferred = {
@@ -2870,8 +2868,7 @@ impl Tickets {
             if file.tickets.is_empty() {
                 return;
             }
-            file.hand_owed(rooms, now);
-            file.wake_all(rooms, now)
+            file.wake_all(rooms, now, refresh)
         };
         self.seek_all(deferred, now);
     }
@@ -2913,8 +2910,7 @@ impl Tickets {
                     file.spare_waiters.keep(ticket.waiter);
                 }
             }
-            file.hand_owed(rooms, now);
-            for seek in file.wake_all(rooms, now) {
+            for seek in file.wake_all(rooms, now, true) {
                 if !deferred
                     .iter()
                     .any(|DeferredSeek(d_id, _, _)| *d_id == seek.0)
