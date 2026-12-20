@@ -224,7 +224,7 @@
         "code": "value_out_of_range",
         "param": null
       },
-      "note": "The entry check refuses top_p at 0 by design (crates/protocols/src/messages_validation.rs): engines reject 0.0 and wire protocols cannot distinguish 0.0 from an omitted field. Like Chat and Responses, the lower bound uses f32 wire precision, while the upper bound v <= 1.0 is judged in f64. API version 2026-10-21 also returns 400 for any top_p (see https://platform.claude.com/docs/en/api/versioning)."
+      "note": "The entry check refuses top_p at 0 by design (validate_sampling in crates/protocols/src/messages_validation.rs): like Chat and Responses, the lower bound uses f32 precision, while the upper bound v <= 1.0 is judged in f64. API version 2026-10-21 also returns 400 for any top_p (see https://platform.claude.com/docs/en/api/versioning)."
     },
     {
       "id": "request_top_k_zero_refused",
@@ -249,7 +249,7 @@
         "code": "value_out_of_range",
         "param": null
       },
-      "note": "The entry check enforces 1..=i32::MAX by design (crates/protocols/src/messages_validation.rs): engines interpret 0 inconsistently and wire protocols cannot distinguish 0 from an omitted field. Chat and Responses share this positive bound and accept signed -1 as disabled. Messages top_k is unsigned u32, so -1 fails deserialization with integer_below_min_value. API version 2026-10-21 also returns 400 for any top_k (see https://platform.claude.com/docs/en/api/versioning)."
+      "note": "The entry check enforces 1..=i32::MAX by design (validate_sampling in crates/protocols/src/messages_validation.rs). Chat and Responses share this positive bound and accept signed -1 as disabled. Messages top_k is unsigned u32, so -1 fails deserialization with integer_below_min_value. API version 2026-10-21 also returns 400 for any top_k (see https://platform.claude.com/docs/en/api/versioning)."
     },
     {
       "id": "request_temperature_in_range_accepted",
@@ -457,7 +457,7 @@
       "id": "request_tool_custom_typed_accepted",
       "page": "https://docs.anthropic.com/en/api/messages",
       "read_on": "2026-12-19",
-      "field": "tools[].type, tools[].name",
+      "field": "tools[].type, tools[].name, tools[].input_schema",
       "body": {
         "model": "m",
         "max_tokens": 16,
@@ -481,7 +481,8 @@
         "outcome": "accept",
         "re_serialized": {
           "/tools/0/type": "custom",
-          "/tools/0/name": "get_weather"
+          "/tools/0/name": "get_weather",
+          "/tools/0/input_schema/type": "object"
         }
       }
     },
