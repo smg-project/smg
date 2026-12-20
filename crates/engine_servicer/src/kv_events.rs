@@ -63,9 +63,9 @@
 //!   that come while a snapshot is built or served share it, and get each
 //!   rank's window since its cut after its chunks, so the same holds for
 //!   them; a restart since the cut, a window that no longer reaches back
-//!   to it, an unrecovered gap since it, a rank whose unknown count changed
-//!   since it (the chunks' `unknown_before` would be stale) or a failed
-//!   build starts a snapshot of their own. A stale cursor below the window stays `OUT_OF_RANGE`:
+//!   to it, a rank whose unknown count changed since it (the chunks'
+//!   `unknown_before` would be stale), a gap since it, or a failed build starts a snapshot
+//!   of their own. A stale cursor below the window stays `OUT_OF_RANGE`:
 //!   the gateway clears, resubscribes from zero and receives the snapshot.
 //!   Before anything was relayed, zero is live only.
 //!
@@ -86,17 +86,10 @@
 //! since: without it the relay would never hear of them; and because those
 //! batches may follow the first (empty) answer, a subscription from zero
 //! that finds the relay still holding nothing asks the replay once more.
-//! What the replay no longer reaches back to at the start is counted in
-//! `unknown_before_start`, and every sequence the replay cannot recover
-//! (before the record's start or in a mid-stream gap) adds to the rank's
-//! `unknown_before`: the window is then not complete from the publisher's
-//! first batch, a subscriber from zero gets a snapshot, and that rank's
-//! snapshot chunks carry `unknown_before` so the gateway marks the rank
-//! degraded instead of trusting a silently partial state. A later
-//! `AllBlocksCleared` among the batches the relay records, live or from the
-//! replay (or a publisher restart), resets `unknown_before` to zero: nothing
-//! from before it is live, so the snapshots that follow are whole and say so
-//! until another unrecovered loss occurs.
+//! What the replay no longer reaches back to is counted as unknown before
+//! the record's start (`unknown_before_start`), and every unrecovered loss
+//! adds to `unknown_before` (clearing pre-gap live state past `GAP_CLEAR_THRESHOLD`)
+//! until a later `AllBlocksCleared` or restart resets it to zero.
 //!
 //! A publisher restart is read the same way on every wire, from three signs
 //! (vLLM and SGLang count from 0 per process; SGLang's first batch after a
@@ -217,6 +210,8 @@ pub(crate) const HISTORY_BATCHES_ENV: &str = "SMG_KV_EVENT_HISTORY_BATCHES";
 pub(crate) const HISTORY_BYTES_ENV: &str = "SMG_KV_EVENT_HISTORY_BYTES";
 pub const DEFAULT_HISTORY_BATCHES: usize = 10_000;
 pub const DEFAULT_HISTORY_BYTES: usize = 256 << 20;
+/// Unrecovered losses above this clear pre-gap live state, matching the gateway's cursor.
+const GAP_CLEAR_THRESHOLD: u64 = 1_024;
 const DEFAULT_REPLAY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Silence after a replay page's first batch that ends the page: the engine
 /// sends its buffer in one burst, so a pause this long means the rest was
@@ -1082,11 +1077,7 @@ struct RankRecord {
     /// nothing from before it, which is how a relay that started (or
     /// restarted) after the publisher tells a resume from before its time.
     started_at: Option<u64>,
-    /// Sequences of this incarnation lost since its start or the last
-    /// `AllBlocksCleared` (from a late join or an unrecovered mid-stream
-    /// gap): what a snapshot cannot cover, reported as `unknown_before` on
-    /// each snapshot chunk. Reset to 0 by an `AllBlocksCleared` or a
-    /// publisher restart.
+    /// Unrecovered sequences since incarnation start or last clear.
     unknown_before: u64,
     /// What a replay relayed past the last live batch: the publisher's live
     /// copies of those sequences may still be queued on the socket (the
@@ -1228,8 +1219,6 @@ impl RankRecord {
         }
     }
 
-    /// Publisher sequences lost since this incarnation started or last cleared
-    /// its cache: what a snapshot cannot cover.
     fn unknown_before(&self) -> u64 {
         self.unknown_before
     }
@@ -1316,12 +1305,7 @@ impl Shared {
         self.generation
     }
 
-    /// Record that `from..=to` on rank `index` passed without batches: holes
-    /// in the rank's window, counted against the rank's live state until a
-    /// later `AllBlocksCleared` or publisher restart. Invalidates any active
-    /// snapshot cut so later subscribers cut past the gap instead of replaying
-    /// across it.
-    fn lose_range(&mut self, index: usize, from: u64, to: u64) {
+    fn lose_range(&mut self, index: usize, dp_rank: Option<i32>, from: u64, to: u64) {
         if to < from {
             return;
         }
@@ -1331,6 +1315,9 @@ impl Shared {
         record.cursor = Some(to);
         record.unknown_before = record.unknown_before.saturating_add(lost);
         self.counts.gap_batches_lost += lost;
+        if lost > GAP_CLEAR_THRESHOLD {
+            self.state.clear_rank(dp_rank);
+        }
         self.snapshot_build = Weak::new();
     }
 
@@ -1921,9 +1908,9 @@ impl KvEventRelay {
 
     /// The build in flight or served, and what each rank relayed since its
     /// cut; `None` when it cannot be joined: none, failed, cut before a
-    /// restart, a window that no longer reaches back to its cut or has a
-    /// lost hole after it, or a rank whose unknown count settled otherwise
-    /// since (a start replay that was still relaying at the cut).
+    /// restart, a window that no longer reaches back to its cut (or has a hole), or a rank
+    /// whose unknown count settled otherwise since (a start replay that was
+    /// still relaying at the cut).
     /// A build it refuses goes to `rejected`, to be dropped after the lock:
     /// it may be the last reference to a whole snapshot.
     fn join_snapshot(
@@ -2799,9 +2786,6 @@ impl Relaying<'_> {
                     .push((sequence, digest)),
             }
             if clears_rank(&batch) {
-                // The engine's cache is empty: nothing lost before this batch
-                // can remain live, so snapshots cover the rank whole again
-                // until another unrecovered gap occurs.
                 record.unknown_before = 0;
             }
             shared.state.apply(&batch);
@@ -3003,9 +2987,7 @@ impl Relaying<'_> {
                         return true;
                     }
                     if unknown_before > 0 {
-                        // Before the first batch is visible: a snapshot taken
-                        // between pages must not read the history as whole.
-                        shared.lose_range(self.index, 0, head - 1);
+                        shared.lose_range(self.index, Some(self.source.rank), 0, head - 1);
                     }
                 }
                 first = Some(head);
@@ -3095,9 +3077,7 @@ impl Relaying<'_> {
 
     /// Fill `gap` from the engine's replay socket: what it gives back up to
     /// the gap's end is relayed under its sequence (what lies past it is the
-    /// live socket's), what it does not becomes holes via [`Self::lose`]
-    /// before any later batch is visible, so a snapshot taken between pages
-    /// already sees the lost sequences in `unknown_before`.
+    /// live socket's), what it does not becomes holes.
     async fn fill(&mut self, gap: RangeInclusive<u64>) -> Filled {
         let (from, to) = (*gap.start(), *gap.end());
         let mut expected = from;
@@ -3159,7 +3139,7 @@ impl Relaying<'_> {
 
     /// `from..=to` passed without batches: holes in the rank's window.
     fn lose(&mut self, from: u64, to: u64) {
-        lock(self.shared).lose_range(self.index, from, to);
+        lock(self.shared).lose_range(self.index, Some(self.source.rank), from, to);
     }
 }
 

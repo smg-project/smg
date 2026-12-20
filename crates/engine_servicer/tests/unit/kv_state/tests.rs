@@ -959,3 +959,79 @@ fn two_stepped_snapshots_in_flight_are_each_the_state_at_their_own_cut() {
     assert_eq!(state.copies_in_flight(), 0);
     assert!(state.detached.is_empty());
 }
+
+#[test]
+fn a_populated_snapshot_still_emits_a_chunk_for_an_empty_degraded_rank() {
+    let mut state = LiveState::new();
+    state.apply(&batch(
+        11,
+        Some(0),
+        vec![stored(None, &[100], KvCacheTier::Device)],
+    ));
+    let cuts = BTreeMap::from([
+        (
+            Some(0),
+            RankCut {
+                through: 11,
+                unknown_before: 0,
+            },
+        ),
+        (
+            Some(1),
+            RankCut {
+                through: 1_036,
+                unknown_before: 1_025,
+            },
+        ),
+        (
+            Some(2),
+            RankCut {
+                through: 5,
+                unknown_before: 0,
+            },
+        ),
+    ]);
+    let chunks: Vec<common::KvEventBatch> =
+        SnapshotChunks::new(state.snapshot(), &cuts, 2.0).collect();
+    assert_eq!(chunks.len(), 2);
+    assert_eq!(
+        (
+            chunks[0].dp_rank,
+            chunks[0].sequence_number,
+            chunks[0].snapshot
+        ),
+        (
+            Some(0),
+            11,
+            Some(common::KvSnapshotChunk {
+                index: 0,
+                count: 2,
+                blocks: 1,
+                unknown_before: 0,
+            }),
+        )
+    );
+    assert_eq!(
+        (
+            chunks[1].dp_rank,
+            chunks[1].sequence_number,
+            chunks[1].events.len(),
+            chunks[1].snapshot
+        ),
+        (
+            Some(1),
+            1_036,
+            0,
+            Some(common::KvSnapshotChunk {
+                index: 1,
+                count: 2,
+                blocks: 1,
+                unknown_before: 1_025,
+            }),
+        )
+    );
+    let at_chunks: Vec<common::KvEventBatch> =
+        SnapshotChunks::at(state.snapshot(), 11, 2.0, 5).collect();
+    assert_eq!(at_chunks.len(), 1);
+    assert_eq!(at_chunks[0].dp_rank, Some(0));
+}

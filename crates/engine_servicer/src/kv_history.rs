@@ -211,9 +211,7 @@ impl History {
         Ok(self.batches(skip))
     }
 
-    /// The batches after `cursor`, in order, when every sequence after `cursor`
-    /// is still in the window with no lost holes; `None` otherwise. A cursor
-    /// equal to the newest sequence yields nothing and is fine.
+    /// Batches after `cursor` when the suffix is in-window with no `Entry::Lost` holes.
     pub(crate) fn unbroken_after(&self, cursor: u64) -> Option<Vec<EncodedBatch>> {
         let (oldest, newest) = (self.oldest()?, self.newest()?);
         if cursor > newest {

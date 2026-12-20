@@ -867,6 +867,11 @@ impl SnapshotChunks {
                 (rank, stamp, cut.unknown_before)
             })
             .collect();
+        for (&rank, &cut) in cuts {
+            if cut.unknown_before > 0 && !ranks.iter().any(|(present, _)| *present == rank) {
+                stamps.push((rank, cut.through, cut.unknown_before));
+            }
+        }
         if stamps.is_empty() {
             let (rank, first) = match cuts.iter().next() {
                 Some((rank, cut)) => (*rank, *cut),
@@ -898,7 +903,9 @@ impl SnapshotChunks {
             .iter()
             .map(|(rank, _)| (*rank, cut))
             .collect();
-        cuts.entry(None).or_insert(cut);
+        if cuts.is_empty() {
+            cuts.insert(None, cut);
+        }
         Self::new(snapshot, &cuts, timestamp)
     }
 
