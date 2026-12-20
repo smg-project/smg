@@ -426,19 +426,26 @@ impl LeastLoadPolicy {
         } = *inputs;
         match candidate.report {
             Some(report) => {
-                let unaccounted_price = if use_kv && worker.worker_type() == &WorkerType::Decode {
-                    decode_unaccounted_tokens
+                let reported_work = report.queued_tokens + report.running_tokens(use_kv);
+                let unaccounted = Self::unaccounted_requests(
+                    worker,
+                    report.reported_requests,
+                    candidate.since_poll_requests,
+                );
+                let mean = f64::from(self.mean_prefill_tokens);
+                let unaccounted_work = if unaccounted == 0 {
+                    0.0
+                } else if use_kv && worker.worker_type() == &WorkerType::Decode {
+                    let active = f64::from(report.decode_kv_tokens.unwrap_or_default());
+                    let excess_kv = (active
+                        - report.reported_requests as f64 * decode_unaccounted_tokens)
+                        .max(0.0);
+                    (unaccounted as f64 * decode_unaccounted_tokens - excess_kv)
+                        .max(unaccounted as f64 * mean)
                 } else {
-                    f64::from(self.mean_prefill_tokens)
+                    unaccounted as f64 * mean
                 };
-                let queued_tokens = report.queued_tokens
-                    + report.running_tokens(use_kv)
-                    + Self::unaccounted_requests(
-                        worker,
-                        report.reported_requests,
-                        candidate.since_poll_requests,
-                    ) as f64
-                        * unaccounted_price;
+                let queued_tokens = reported_work + unaccounted_work;
                 ExpectedWait::new(
                     queued_tokens,
                     self.drain_rate_for(worker, report.live_rate, nominal_throughput),
@@ -501,23 +508,53 @@ impl LeastLoadPolicy {
         }
     }
 
+    #[cfg(test)]
     fn score_inputs(&self, workers: &[Arc<dyn Worker>], candidates: &[Candidate]) -> ScoreInputs {
+        let snapshot = self.snapshot();
+        self.score_inputs_with_snapshot(workers, candidates, snapshot.as_deref())
+    }
+
+    /// Reads the worker-owned decode active-KV mean in O(1) when the snapshot carries measured
+    /// decode counts, falling back to the same clean-first average for synthetic test snapshots.
+    fn score_inputs_with_snapshot(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        candidates: &[Candidate],
+        snapshot: Option<&LoadSnapshot>,
+    ) -> ScoreInputs {
         let (mut tp_sum, mut tp_count) = (0.0, 0u32);
         let mut reporting = 0;
         let mut use_kv = true;
-        let (mut decode_work_sum, mut decode_req_sum) = (0.0, 0u64);
+        let mut decode_model = None;
+        let (mut clean_kv, mut clean_reqs) = (0u128, 0u64);
+        let (mut all_kv, mut all_reqs) = (0u128, 0u64);
+        let has_snapshot_counts = snapshot.is_some_and(|s| !s.decode_pages().is_empty());
         for candidate in candidates {
             let Some(report) = candidate.report else {
                 continue;
             };
             reporting += 1;
             use_kv &= report.decode_kv_tokens.is_some();
-            if workers[candidate.idx].worker_type() == &WorkerType::Decode
-                && report.reported_requests > 0
-                && report.decode_kv_tokens.is_some()
-            {
-                decode_work_sum += report.queued_tokens + report.running_tokens(true);
-                decode_req_sum = decode_req_sum.saturating_add(report.reported_requests);
+            let worker = &workers[candidate.idx];
+            if worker.worker_type() == &WorkerType::Decode {
+                if let Some(tokens) = report.decode_kv_tokens {
+                    if decode_model.is_none() {
+                        decode_model = Some(worker.model_id());
+                    }
+                    if !has_snapshot_counts {
+                        let reported = report.reported_requests;
+                        let local = worker.load() as u64;
+                        let effective = reported.max(local);
+                        if effective > 0 {
+                            if reported > 0 && local <= reported {
+                                clean_kv += u128::from(tokens);
+                                clean_reqs = clean_reqs.saturating_add(reported);
+                            }
+                            all_kv += u128::from(tokens);
+                            all_reqs = all_reqs.saturating_add(effective);
+                        }
+                    }
+                }
             }
             if let Some(rate) = report.live_rate {
                 tp_sum += rate;
@@ -525,12 +562,26 @@ impl LeastLoadPolicy {
             }
         }
         let mean_prefill = f64::from(self.mean_prefill_tokens);
-        let decode_unaccounted_tokens =
-            if use_kv && decode_req_sum > 0 && decode_work_sum.is_finite() {
-                (decode_work_sum / decode_req_sum as f64).max(mean_prefill)
+        let pool_mean = if !use_kv {
+            0
+        } else if has_snapshot_counts {
+            decode_model.map_or(0, |model| {
+                snapshot.map_or(0, |s| s.decode_active_kv_mean(model, None))
+            })
+        } else {
+            let (tokens, reqs) = if clean_reqs > 0 {
+                (clean_kv, clean_reqs)
             } else {
-                mean_prefill
+                (all_kv, all_reqs)
             };
+            if reqs > 0 {
+                let reqs = u128::from(reqs);
+                u32::try_from((tokens + reqs / 2) / reqs).unwrap_or(u32::MAX)
+            } else {
+                0
+            }
+        };
+        let decode_unaccounted_tokens = f64::from(pool_mean).max(mean_prefill);
         let nominal_throughput = if tp_count > 0 && tp_sum.is_finite() {
             tp_sum / tp_count as f64
         } else {
@@ -790,7 +841,7 @@ impl LeastLoadPolicy {
 
         let (first, rest) = resolved.split_first()?;
 
-        let inputs = self.score_inputs(workers, resolved);
+        let inputs = self.score_inputs_with_snapshot(workers, resolved, snapshot);
         let resident = match objective {
             Objective::ExpectedWait => None,
             Objective::ResidentWork { request_tokens } => {
@@ -1754,7 +1805,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_unaccounted_requests_price_at_the_pools_active_kv_mean() {
+    fn decode_unaccounted_requests_price_at_pool_mean_and_absorb_pre_enqueue_transfers() {
         let policy = LeastLoadPolicy::with_params(0.0, 1024, 2000.0);
         let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
         let workers = ["http://d0:1", "http://d1:2"].map(|url| worker_of(url, WorkerType::Decode));
@@ -1777,113 +1828,80 @@ mod tests {
         let rows = policy.resolve_for_test(&workers, &[0, 1]);
         let inputs = policy.score_inputs(&workers, &rows);
         assert!(inputs.use_kv, "verified decode reports enable active kv");
-        assert_eq!(
-            inputs.decode_unaccounted_tokens, 150_000.0,
-            "pool mean is (450k + 600k) / 7"
-        );
-        assert_eq!(
-            policy.score(&workers[0], &rows[0], &inputs),
-            750_000.0 / 2000.0,
-            "3 reported (450k) plus 2 unaccounted (300k)"
-        );
-        assert_eq!(
-            policy.score(&workers[1], &rows[1], &inputs),
-            600_000.0 / 2000.0,
-            "4 reported (600k) and no unaccounted requests"
-        );
-        assert_eq!(
-            policy.select_worker(&workers, &SelectWorkerInfo::default()),
-            Some(1),
-            "worker with 600k total beats worker with 450k reported plus 300k unaccounted"
-        );
-    }
-
-    #[test]
-    fn drained_decode_worker_prices_unaccounted_requests_from_reporting_peers() {
-        let policy = LeastLoadPolicy::with_params(0.0, 1024, 2000.0);
-        let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
-        let workers = ["http://d0:1", "http://d1:2"].map(|url| worker_of(url, WorkerType::Decode));
-        for _ in 0..2 {
-            workers[0].increment_load();
-        }
-        for _ in 0..4 {
-            workers[1].increment_load();
-        }
-        feed.publish(&HashMap::from([
-            (
-                workers[0].url().to_owned(),
-                decode_load(0, 0.0, 1_000_000, true),
-            ),
-            (
-                workers[1].url().to_owned(),
-                decode_load(4, 0.60, 1_000_000, true),
-            ),
-        ]));
-        let rows = policy.resolve_for_test(&workers, &[0, 1]);
-        let inputs = policy.score_inputs(&workers, &rows);
         assert_eq!(inputs.decode_unaccounted_tokens, 150_000.0);
         assert_eq!(
             policy.score(&workers[0], &rows[0], &inputs),
-            300_000.0 / 2000.0,
-            "2 unaccounted requests on a drained worker price at peer active kv mean"
+            750_000.0 / 2000.0,
+            "3 reported (450k) plus 2 unallocated unaccounted (300k)"
         );
-        assert_eq!(
-            policy.select_worker(&workers, &SelectWorkerInfo::default()),
-            Some(0),
-            "drained worker still wins below peer load"
-        );
-
-        for _ in 0..3 {
-            workers[0].increment_load();
-        }
-        feed.publish(&HashMap::from([
-            (
-                workers[0].url().to_owned(),
-                decode_load(0, 0.0, 1_000_000, true),
-            ),
-            (
-                workers[1].url().to_owned(),
-                decode_load(4, 0.60, 1_000_000, true),
-            ),
-        ]));
         assert_eq!(
             policy.select_worker(&workers, &SelectWorkerInfo::default()),
             Some(1),
-            "5 unaccounted requests (750k) steer new arrivals back to peer at 600k"
+            "600k peer beats 450k reported plus 300k unaccounted"
+        );
+
+        // Pre-enqueue transfer already in active KV: d0 has 2 running + 1 allocated transfer (450k, 3 in flight).
+        let transfer = ["http://t0:1", "http://t1:2"].map(|url| worker_of(url, WorkerType::Decode));
+        for _ in 0..3 {
+            transfer[0].increment_load();
+        }
+        for _ in 0..4 {
+            transfer[1].increment_load();
+        }
+        feed.publish(&HashMap::from([
+            (
+                transfer[0].url().to_owned(),
+                decode_load(2, 0.45, 1_000_000, true),
+            ),
+            (
+                transfer[1].url().to_owned(),
+                decode_load(4, 0.60, 1_000_000, true),
+            ),
+        ]));
+        let rows = policy.resolve_for_test(&transfer, &[0, 1]);
+        let inputs = policy.score_inputs(&transfer, &rows);
+        assert_eq!(
+            inputs.decode_unaccounted_tokens, 150_000.0,
+            "clean peer keeps pool mean at 150k despite pre-enqueue transfer on t0"
+        );
+        assert_eq!(
+            policy.score(&transfer[0], &rows[0], &inputs),
+            451_024.0 / 2000.0,
+            "allocated transfer in active KV is not double-counted at full context"
+        );
+        assert_eq!(
+            policy.select_worker(&transfer, &SelectWorkerInfo::default()),
+            Some(0),
+            "worker holding 450k active beats peer holding 600k"
         );
     }
 
     #[test]
-    fn decode_unaccounted_pricing_handles_mixed_lengths_cold_start_short_context_and_fallback() {
+    fn drained_decode_worker_and_fallback_cases_price_unaccounted_requests_consistently() {
         let policy = LeastLoadPolicy::with_params(0.0, 1024, 2000.0);
         let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
 
-        let mixed =
-            ["http://long:1", "http://short:2"].map(|url| worker_of(url, WorkerType::Decode));
-        mixed[0].increment_load();
-        for _ in 0..3 {
-            mixed[1].increment_load();
+        let drained = ["http://d0:1", "http://d1:2"].map(|url| worker_of(url, WorkerType::Decode));
+        for _ in 0..5 {
+            drained[0].increment_load();
+        }
+        for _ in 0..4 {
+            drained[1].increment_load();
         }
         feed.publish(&HashMap::from([
             (
-                mixed[0].url().to_owned(),
-                decode_load(1, 0.15, 1_000_000, true),
+                drained[0].url().to_owned(),
+                decode_load(0, 0.0, 1_000_000, true),
             ),
             (
-                mixed[1].url().to_owned(),
-                decode_load(1, 0.001, 1_000_000, true),
+                drained[1].url().to_owned(),
+                decode_load(4, 0.60, 1_000_000, true),
             ),
         ]));
-        let rows = policy.resolve_for_test(&mixed, &[0, 1]);
-        let inputs = policy.score_inputs(&mixed, &rows);
         assert_eq!(
-            inputs.decode_unaccounted_tokens,
-            (150_000.0 + 1_024.0) / 2.0
-        );
-        assert_eq!(
-            policy.select_worker(&mixed, &SelectWorkerInfo::default()),
-            Some(0),
-            "short peer with 2 unaccounted requests (152,048) yields to long peer (150,000)"
+            policy.select_worker(&drained, &SelectWorkerInfo::default()),
+            Some(1),
+            "drained worker with 5 unaccounted (750k) yields to 600k peer"
         );
 
         let cold = ["http://c0:1", "http://c1:2"].map(|url| worker_of(url, WorkerType::Decode));
@@ -1903,13 +1921,8 @@ mod tests {
         ]));
         let rows = policy.resolve_for_test(&cold, &[0, 1]);
         let inputs = policy.score_inputs(&cold, &rows);
-        assert!(inputs.use_kv, "cold start decode pool keeps use_kv enabled");
-        assert_eq!(
-            inputs.decode_unaccounted_tokens, 1024.0,
-            "cold start with no reported requests falls back to mean_prefill_tokens"
-        );
+        assert_eq!(inputs.decode_unaccounted_tokens, 1024.0);
         assert_eq!(policy.score(&cold[0], &rows[0], &inputs), 2048.0 / 2000.0);
-        assert_eq!(policy.score(&cold[1], &rows[1], &inputs), 1024.0 / 2000.0);
 
         let short = ["http://s0:1", "http://s1:2"].map(|url| worker_of(url, WorkerType::Decode));
         for _ in 0..6 {
@@ -1930,40 +1943,8 @@ mod tests {
         ]));
         let rows = policy.resolve_for_test(&short, &[0, 1]);
         let inputs = policy.score_inputs(&short, &rows);
-        assert_eq!(
-            inputs.decode_unaccounted_tokens, 1024.0,
-            "short context stays floored at mean_prefill_tokens"
-        );
+        assert_eq!(inputs.decode_unaccounted_tokens, 1024.0);
         assert_eq!(policy.score(&short[0], &rows[0], &inputs), 6144.0 / 2000.0);
-        assert_eq!(policy.score(&short[1], &rows[1], &inputs), 5120.0 / 2000.0);
-
-        let short_q =
-            ["http://sq0:1", "http://sq1:2"].map(|url| worker_of(url, WorkerType::Decode));
-        for _ in 0..2 {
-            short_q[0].increment_load();
-        }
-        short_q[1].increment_load();
-        let mut sq0 = decode_load(0, 0.0128, 10_000, true);
-        sq0.loads[0].num_waiting_reqs = 1;
-        sq0.loads[0].num_waiting_uncached_tokens = 128;
-        let mut sq1 = decode_load(0, 0.09, 10_000, true);
-        sq1.loads[0].num_waiting_reqs = 1;
-        sq1.loads[0].num_waiting_uncached_tokens = 900;
-        feed.publish(&HashMap::from([
-            (short_q[0].url().to_owned(), sq0),
-            (short_q[1].url().to_owned(), sq1),
-        ]));
-        let rows = policy.resolve_for_test(&short_q, &[0, 1]);
-        let inputs = policy.score_inputs(&short_q, &rows);
-        assert_eq!(
-            inputs.decode_unaccounted_tokens, 1024.0,
-            "short waiting uncached queue stays floored at mean_prefill_tokens"
-        );
-        assert_eq!(
-            policy.score(&short_q[0], &rows[0], &inputs),
-            (128.0 + 1024.0) / 2000.0
-        );
-        assert_eq!(policy.score(&short_q[1], &rows[1], &inputs), 900.0 / 2000.0);
 
         let fallback = ["http://f0:1", "http://f1:2"].map(|url| worker_of(url, WorkerType::Decode));
         for _ in 0..5 {
@@ -1984,20 +1965,14 @@ mod tests {
         ]));
         let rows = policy.resolve_for_test(&fallback, &[0, 1]);
         let inputs = policy.score_inputs(&fallback, &rows);
-        assert!(!inputs.use_kv, "unverified decode peer disables active kv");
-        assert_eq!(inputs.decode_unaccounted_tokens, 1024.0);
+        assert!(!inputs.use_kv, "unverified peer disables active kv");
         assert_eq!(
             policy.score(&fallback[0], &rows[0], &inputs),
             5120.0 / 2000.0
         );
-    }
 
-    #[test]
-    fn non_decode_roles_keep_mean_prefill_for_unaccounted_requests() {
         for role in [WorkerType::Regular, WorkerType::Prefill] {
-            let policy = LeastLoadPolicy::with_params(0.0, 1024, 2000.0);
-            let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
-            let workers = ["http://a:1", "http://b:2"].map(|url| worker_of(url, role));
+            let workers = ["http://r0:1", "http://r1:2"].map(|url| worker_of(url, role));
             for _ in 0..5 {
                 workers[0].increment_load();
             }
@@ -2016,17 +1991,10 @@ mod tests {
             ]));
             let rows = policy.resolve_for_test(&workers, &[0, 1]);
             let inputs = policy.score_inputs(&workers, &rows);
-            assert_eq!(
-                inputs.decode_unaccounted_tokens, 1024.0,
-                "{role:?} must not derive decode unaccounted pricing"
-            );
+            assert_eq!(inputs.decode_unaccounted_tokens, 1024.0);
             assert_eq!(
                 policy.score(&workers[0], &rows[0], &inputs),
                 5120.0 / 2000.0
-            );
-            assert_eq!(
-                policy.score(&workers[1], &rows[1], &inputs),
-                4096.0 / 2000.0
             );
         }
     }

@@ -1260,6 +1260,7 @@ pub(crate) const DECODE_PAGE: usize = 256;
 pub(crate) struct DecodeKv<'a> {
     pub pages: &'a [std::sync::Arc<[u32; DECODE_PAGE]>],
     pub covered: bool,
+    pub mean_active_tokens: u32,
 }
 
 /// One request as a decision sees it. Borrowed from the host for the

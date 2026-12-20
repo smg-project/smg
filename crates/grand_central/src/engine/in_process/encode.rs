@@ -411,7 +411,12 @@ impl EncodeLists<'_> {
                     [&live; 2]
                 };
             let (decodes, _) = decode_records.write_kept(decode_workers, decode_live, decodes);
-            let view = decode_live.decode_kv(spec.engine(), decode_workers.len());
+            let view = decode_live.decode_kv(
+                spec.engine(),
+                decode_workers.len(),
+                facts.model,
+                decode_workers.first().map(|w| w.model_id()),
+            );
             let measured = view.as_ref().map(|kv| RequestFacts {
                 decode_kv: Some(kv),
                 ..*facts

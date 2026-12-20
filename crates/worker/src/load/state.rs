@@ -4,6 +4,7 @@
 #[cfg(any(test, feature = "test-util"))]
 use std::collections::HashMap;
 use std::{
+    collections::BTreeMap,
     num::NonZeroU32,
     ptr,
     sync::{
@@ -77,6 +78,16 @@ enum SampleState {
 
 #[cfg_attr(test, derive(Debug))]
 #[derive(Clone)]
+struct DecodeMeanSample {
+    model: Arc<str>,
+    active_tokens: u32,
+    reported_requests: u64,
+    effective_requests: u64,
+    clean: bool,
+}
+
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone)]
 pub(super) struct Reading {
     load: Arc<WorkerLoadResponse>,
     sampled_at: Instant,
@@ -86,6 +97,7 @@ pub(super) struct Reading {
     busy: bool,
     replayed: bool,
     decode_slot: Option<NonZeroU32>,
+    decode_mean: Option<DecodeMeanSample>,
     unmeasured_decode: bool,
 }
 
@@ -104,16 +116,36 @@ impl Reading {
             busy,
             replayed: false,
             decode_slot: None,
+            decode_mean: None,
             unmeasured_decode: false,
         }
     }
 
     fn measure_decode(&mut self, worker: &dyn Worker, counts: &mut DecodeCounts) {
         if worker.worker_type() == &WorkerType::Decode {
-            self.decode_slot = self
-                .load
-                .decode_active_kv_tokens(&worker.metadata().spec)
-                .and_then(|tokens| counts.insert(tokens));
+            if let Some(tokens) = self.load.decode_active_kv_tokens(&worker.metadata().spec) {
+                self.decode_slot = counts.insert(tokens);
+                if self.decode_slot.is_some() {
+                    let reported = u64::try_from(
+                        self.load.total_running_reqs() + self.load.total_waiting_reqs(),
+                    )
+                    .unwrap_or(0);
+                    let local = self.local_at_sample.unwrap_or_else(|| worker.load()) as u64;
+                    let effective = reported.max(local);
+                    if effective > 0 {
+                        let clean = reported > 0 && local <= reported;
+                        self.decode_mean = Some(counts.add_mean(
+                            worker.model_id(),
+                            tokens,
+                            reported,
+                            effective,
+                            clean,
+                        ));
+                    }
+                }
+            } else {
+                self.decode_slot = None;
+            }
             self.unmeasured_decode = self.decode_slot.is_none();
             counts.unmeasured += usize::from(self.unmeasured_decode);
         }
@@ -234,6 +266,32 @@ pub struct LoadSample<'a> {
     pub starting: bool,
 }
 
+/// Exact per-model active-KV totals maintained O(1) as decode reports publish or retire.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DecodeModelTotals {
+    clean_active_tokens: u128,
+    clean_requests: u64,
+    all_active_tokens: u128,
+    all_requests: u64,
+    workers: u32,
+}
+
+impl DecodeModelTotals {
+    /// Prefers clean workers (`local_at_sample <= reported`) so pre-enqueue transfers cannot skew
+    /// the mean; falls back to `reported.max(local_at_sample)` across all reporting decode workers.
+    fn mean_active_tokens(&self) -> u32 {
+        let (tokens, reqs) = if self.clean_requests > 0 {
+            (self.clean_active_tokens, self.clean_requests)
+        } else if self.all_requests > 0 {
+            (self.all_active_tokens, self.all_requests)
+        } else {
+            return 0;
+        };
+        let reqs = u128::from(reqs);
+        u32::try_from((tokens + reqs / 2) / reqs).unwrap_or(u32::MAX)
+    }
+}
+
 /// Vacant positions link to the next vacant position (zero ends the list).
 #[derive(Clone, Default)]
 struct DecodeCounts {
@@ -241,6 +299,7 @@ struct DecodeCounts {
     used: u32,
     free: Option<NonZeroU32>,
     unmeasured: usize,
+    by_model: Arc<BTreeMap<Arc<str>, DecodeModelTotals>>,
 }
 
 impl DecodeCounts {
@@ -265,10 +324,80 @@ impl DecodeCounts {
         Some(slot)
     }
 
+    /// Records one measured decode worker's active-KV contribution in its model bucket.
+    fn add_mean(
+        &mut self,
+        model: &str,
+        active_tokens: u32,
+        reported_requests: u64,
+        effective_requests: u64,
+        clean: bool,
+    ) -> DecodeMeanSample {
+        let by_model = Arc::make_mut(&mut self.by_model);
+        let key = if let Some((existing, _)) = by_model.get_key_value(model) {
+            Arc::clone(existing)
+        } else {
+            Arc::from(model)
+        };
+        let totals = by_model.entry(Arc::clone(&key)).or_default();
+        if clean {
+            totals.clean_active_tokens += u128::from(active_tokens);
+            totals.clean_requests += reported_requests;
+        }
+        totals.all_active_tokens += u128::from(active_tokens);
+        totals.all_requests += effective_requests;
+        totals.workers += 1;
+        DecodeMeanSample {
+            model: key,
+            active_tokens,
+            reported_requests,
+            effective_requests,
+            clean,
+        }
+    }
+
+    /// Removes one contribution from its model bucket and prunes empty buckets.
+    fn subtract_mean(&mut self, sample: &DecodeMeanSample) {
+        let by_model = Arc::make_mut(&mut self.by_model);
+        let prune = if let Some(totals) = by_model.get_mut(&sample.model) {
+            if sample.clean {
+                totals.clean_active_tokens = totals
+                    .clean_active_tokens
+                    .saturating_sub(u128::from(sample.active_tokens));
+                totals.clean_requests = totals
+                    .clean_requests
+                    .saturating_sub(sample.reported_requests);
+            }
+            totals.all_active_tokens = totals
+                .all_active_tokens
+                .saturating_sub(u128::from(sample.active_tokens));
+            totals.all_requests = totals
+                .all_requests
+                .saturating_sub(sample.effective_requests);
+            totals.workers = totals.workers.saturating_sub(1);
+            totals.workers == 0
+        } else {
+            false
+        };
+        if prune {
+            by_model.remove(&sample.model);
+        }
+    }
+
+    /// Retires a sample's mean contribution when it leaves scored state before eviction.
+    fn retire_mean(&mut self, sample: &mut Reading) {
+        if let Some(mean) = sample.decode_mean.take() {
+            self.subtract_mean(&mean);
+        }
+    }
+
     /// Every replacement and eviction retires the old sample's position.
     fn remove(&mut self, entry: &LoadEntry) {
         let Some(sample) = &entry.sample else { return };
         self.unmeasured -= usize::from(sample.unmeasured_decode);
+        if let Some(mean) = &sample.decode_mean {
+            self.subtract_mean(mean);
+        }
         if let Some(slot) = sample.decode_slot {
             *self.cell(slot) = self.free.map_or(0, NonZeroU32::get);
             self.free = Some(slot);
@@ -467,6 +596,16 @@ impl LoadSnapshot {
     /// reports. Retired reports awaiting eviction can only make this conservative.
     pub fn all_decodes_measured(&self) -> bool {
         self.counts.unmeasured == 0 && !self.counts.pages.is_empty()
+    }
+
+    /// Pool-wide mean active KV tokens per decode request for `model` (falling back to
+    /// `fallback_model` when `model` is an alias or wildcard), or `0` when none is active.
+    pub fn decode_active_kv_mean(&self, model: &str, fallback_model: Option<&str>) -> u32 {
+        self.counts
+            .by_model
+            .get(model)
+            .or_else(|| fallback_model.and_then(|m| self.counts.by_model.get(m)))
+            .map_or(0, DecodeModelTotals::mean_active_tokens)
     }
 
     /// `worker`'s live or retained report for scoring, with its sample instant and its one-based
@@ -928,12 +1067,12 @@ impl<G: Generation> LoadState<G> {
                         skipped += report.load.loads.len();
                         continue;
                     }
-                    report.measure_decode(worker.as_ref(), &mut snapshot.counts);
                     worker.record_running_window(&report.load);
                     if let Some(earlier) = earlier {
                         report.local_at_sample =
                             resolve_local_at_sample(earlier, &report.load, report.local_at_sample);
                     }
+                    report.measure_decode(worker.as_ref(), &mut snapshot.counts);
                     Some(report)
                 }
                 LoadOutcome::Empty => {
@@ -956,10 +1095,15 @@ impl<G: Generation> LoadState<G> {
                             let key = snapshot.entries.key(url);
                             if let Some(slot) = snapshot.entries.get_mut(url) {
                                 if slot.sample.as_mut().is_some_and(|s| s.retain(Some(now))) {
-                                    if let Some(key) = key {
-                                        if was_scored && !slot.is_scored() {
-                                            touched.push(Arc::clone(&key));
+                                    if was_scored && !slot.is_scored() {
+                                        if let Some(sample) = slot.sample.as_mut() {
+                                            snapshot.counts.retire_mean(sample);
                                         }
+                                        if let Some(key) = &key {
+                                            touched.push(Arc::clone(key));
+                                        }
+                                    }
+                                    if let Some(key) = key {
                                         changed.record(key);
                                     }
                                 }
@@ -1870,6 +2014,85 @@ mod tests {
         assert!(!mixed.all_decodes_measured());
         let (_, _, slot) = mixed.decode_report(grouped.as_ref()).unwrap();
         assert!(slot.is_none());
+    }
+
+    #[test]
+    fn decode_active_kv_mean_prefers_clean_workers_isolates_models_and_prunes_on_eviction() {
+        let (registry, state) = setup();
+        let make_decode = |url: &str, model: &str| -> Arc<dyn Worker> {
+            let w =
+                crate::test_support::worker_with_model_aliases(url, model, &[], WorkerType::Decode);
+            w.set_status(WorkerStatus::Ready);
+            registry.register(Arc::clone(&w)).expect("registered");
+            w
+        };
+        let report = |running: i32, active: f64| {
+            Arc::new(WorkerLoadResponse {
+                dp_rank_count: 1,
+                dp_rank_count_unverified: false,
+                loads: vec![SchedulerLoadSnapshot {
+                    num_running_reqs: running,
+                    max_total_num_tokens: 1_000_000,
+                    token_usage: 0.9,
+                    active_token_usage: Some(active),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        };
+
+        let d0 = make_decode("grpc://d0:50051", "long-model");
+        let d1 = make_decode("grpc://d1:50051", "long-model");
+        let short_w = make_decode("grpc://s0:50051", "short-model");
+        // d0 holds 1 running + 3 allocated transfers (4 in flight, 600k active); d1 is clean.
+        for _ in 0..4 {
+            d0.increment_load();
+            d1.increment_load();
+        }
+        short_w.increment_load();
+        state.publish(vec![
+            (Arc::clone(&d0), LoadOutcome::report(report(1, 0.60))),
+            (Arc::clone(&d1), LoadOutcome::report(report(4, 0.60))),
+            (Arc::clone(&short_w), LoadOutcome::report(report(1, 0.002))),
+        ]);
+        let snap = state.snapshot();
+        assert_eq!(
+            snap.decode_active_kv_mean("long-model", None),
+            150_000,
+            "clean peer d1 keeps model mean at 150k without distortion from d0's 3 transfers"
+        );
+        assert_eq!(
+            snap.decode_active_kv_mean("short-model", None),
+            2_000,
+            "other model pool stays isolated from long-model"
+        );
+        assert_eq!(
+            snap.decode_active_kv_mean("alias", Some("long-model")),
+            150_000,
+            "fallback_model resolves alias requests to the pool's primary model"
+        );
+
+        // When no worker is clean, fallback divides by reported.max(local_at_sample) = 4 + 3 = 7.
+        d1.decrement_load();
+        state.publish(vec![(
+            Arc::clone(&d1),
+            LoadOutcome::report(report(2, 0.45)),
+        )]);
+        assert_eq!(
+            state.snapshot().decode_active_kv_mean("long-model", None),
+            150_000,
+            "all-unclean fallback uses effective requests (4 + 3) so transfers do not inflate mean"
+        );
+
+        // Withdrawing every worker for a model prunes its bucket back to 0.
+        state.publish(vec![(Arc::clone(&d0), Empty), (Arc::clone(&d1), Empty)]);
+        let after_evict = state.snapshot();
+        assert_eq!(after_evict.decode_active_kv_mean("long-model", None), 0);
+        assert!(!after_evict.counts.by_model.contains_key("long-model"));
+        assert_eq!(
+            after_evict.decode_active_kv_mean("short-model", None),
+            2_000
+        );
     }
 
     #[test]

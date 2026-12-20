@@ -178,7 +178,13 @@ thread_local! {
 }
 
 impl<'a> Live<'a> {
-    pub(crate) fn decode_kv(&self, engine: &Engine, rows: usize) -> Option<DecodeKv<'a>> {
+    pub(crate) fn decode_kv(
+        &self,
+        engine: &Engine,
+        rows: usize,
+        model: &str,
+        fallback_model: Option<&str>,
+    ) -> Option<DecodeKv<'a>> {
         if !engine.needs_for_phase(Phase::Decode).loads {
             return None;
         }
@@ -188,6 +194,7 @@ impl<'a> Live<'a> {
         (!pages.is_empty()).then(|| DecodeKv {
             pages,
             covered: loads.all_decodes_measured(),
+            mean_active_tokens: loads.decode_active_kv_mean(model, fallback_model),
         })
     }
 
