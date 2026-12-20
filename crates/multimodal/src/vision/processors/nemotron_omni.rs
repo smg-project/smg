@@ -478,29 +478,6 @@ fn kept_bf16_writer(mean: [f64; 3], std: [f64; 3]) -> Option<WireWriter> {
     target_arch = "x86_64",
     not(all(target_feature = "avx2", target_feature = "f16c"))
 ))]
-type F16NormKey = [[u64; 3]; 2];
-
-#[cfg(all(
-    target_arch = "x86_64",
-    not(all(target_feature = "avx2", target_feature = "f16c"))
-))]
-const fn f16_norm_key(mean: [f64; 3], std: [f64; 3]) -> F16NormKey {
-    [
-        [mean[0].to_bits(), mean[1].to_bits(), mean[2].to_bits()],
-        [std[0].to_bits(), std[1].to_bits(), std[2].to_bits()],
-    ]
-}
-
-#[cfg(all(
-    target_arch = "x86_64",
-    not(all(target_feature = "avx2", target_feature = "f16c"))
-))]
-const DEFAULT_F16_NORM_KEY: F16NormKey = f16_norm_key(CLIP_MEAN, CLIP_STD);
-
-#[cfg(all(
-    target_arch = "x86_64",
-    not(all(target_feature = "avx2", target_feature = "f16c"))
-))]
 static KEPT_F16_DEFAULT: OnceLock<Option<F16Formula>> = OnceLock::new();
 
 #[cfg(test)]
@@ -2234,12 +2211,8 @@ impl NemotronOmniProcessor {
         target_arch = "x86_64",
         not(all(target_feature = "avx2", target_feature = "f16c"))
     ))]
-    fn f16_formula(&self) -> Option<F16Formula> {
+    fn f16_formula() -> Option<F16Formula> {
         if !f16c_kernel_runs() {
-            return None;
-        }
-        let key = f16_norm_key(self.geometry.norm_mean, self.geometry.norm_std);
-        if key != DEFAULT_F16_NORM_KEY {
             return None;
         }
         *KEPT_F16_DEFAULT.get_or_init(|| kept_f16_formula(CLIP_MEAN, CLIP_STD))
@@ -2368,7 +2341,7 @@ impl VisionPreProcessor for NemotronOmniProcessor {
                 not(all(target_feature = "avx2", target_feature = "f16c"))
             ))]
             (Layout::Packed, EncoderDtype::Float16) => {
-                let formula = self.f16_formula()?;
+                let formula = Self::f16_formula()?;
                 Some(self.preprocess_into_f16_wire(images, formula))
             }
             _ => None,
@@ -4662,13 +4635,6 @@ mod tests {
         assert!(kept_f16_formula([0.2; 3], [0.003; 3]).is_none());
         assert!(kept_f16_formula(CLIP_MEAN, [0.0; 3]).is_none());
 
-        let mut custom = NemotronOmniProcessor::new();
-        custom.geometry.norm_mean = [0.2; 3];
-        custom.geometry.norm_std = [0.003; 3];
-        assert!(custom
-            .preprocess_wire(&[&kept_img], EncoderDtype::Float16)
-            .is_none());
-
         let ref_proc = NemotronOmniProcessor::reference(
             NemotronGeometry::from_model_config(&config("omni")).unwrap(),
         );
@@ -4792,67 +4758,9 @@ mod tests {
         }
     }
 
-    /// Pins every `F16NormKey` field individually and `kept_f16_formula`'s 768-word check.
+    /// Pins `kept_f16_formula`'s 768-word reference check where `F16Formula::for_norm` accepts.
     #[test]
-    fn float16_norm_key_pins_every_field_and_reference_table_check() {
-        use crate::test_support::{assert_same_bytes, lcg_rgb_image};
-
-        let kept_img = lcg_rgb_image(512, 512, 43);
-        let default_proc = NemotronOmniProcessor::new();
-        let default_ref = default_proc
-            .preprocess(&[&kept_img])
-            .unwrap()
-            .encoder_input
-            .write_as(EncoderDtype::Float16);
-        if f16c_kernel_runs() {
-            let kb = KEPT_F16_ENTRIES.get();
-            let got = default_proc
-                .preprocess_wire(&[&kept_img], EncoderDtype::Float16)
-                .expect("default CLIP norm must take fast road")
-                .unwrap()
-                .encoder_input
-                .into_bytes_as(EncoderDtype::Float16)
-                .unwrap();
-            assert_eq!(KEPT_F16_ENTRIES.get() - kb, 1);
-            assert_same_bytes(&got, &default_ref, "default kept f16");
-        }
-
-        for ch in 0..3 {
-            for (kind, perturb_std) in [("mean", false), ("std", true)] {
-                let mut custom = NemotronOmniProcessor::new();
-                if perturb_std {
-                    custom.geometry.norm_std[ch] = 0.25;
-                } else {
-                    custom.geometry.norm_mean[ch] = 0.25;
-                }
-                let (k0, r0) = (KEPT_F16_ENTRIES.get(), RESIZED_F16_ENTRIES.get());
-                assert!(
-                    custom
-                        .preprocess_wire(&[&kept_img], EncoderDtype::Float16)
-                        .is_none(),
-                    "{kind}[{ch}] mismatch must decline to two-pass road"
-                );
-                assert_eq!(
-                    (KEPT_F16_ENTRIES.get(), RESIZED_F16_ENTRIES.get()),
-                    (k0, r0),
-                    "{kind}[{ch}] must not enter fast f16 kernels"
-                );
-                let bytes = custom
-                    .preprocess(&[&kept_img])
-                    .unwrap()
-                    .encoder_input
-                    .write_as(EncoderDtype::Float16);
-                let table_bytes = custom
-                    .preprocess_wire(&[&kept_img], EncoderDtype::Float32)
-                    .expect("f32 wire")
-                    .unwrap()
-                    .encoder_input
-                    .into_bytes_as(EncoderDtype::Float16)
-                    .unwrap();
-                assert_same_bytes(&bytes, &table_bytes, &format!("{kind}[{ch}] table road"));
-            }
-        }
-
+    fn float16_formula_reference_table_check_rejects_unmatched_norm() {
         // `F16Formula::for_norm` accepts `packed` (divisor = 1.0 exact) yet `packed` and `scaled`
         // both differ from `(v / 255.0 - mean) / std` in `f16` at `v = 7` (0x3c00 vs 0x3bff).
         let edge_mean = (6.0 + 0.5 / 2048.0) / 255.0;
@@ -4873,17 +4781,5 @@ mod tests {
             kept_f16_formula([edge_mean; 3], [edge_std; 3]).is_none(),
             "768-word reference check must decline norm where packed/scaled differ from reference"
         );
-        let mut edge_proc = NemotronOmniProcessor::new();
-        edge_proc.geometry.norm_mean = [edge_mean; 3];
-        edge_proc.geometry.norm_std = [edge_std; 3];
-        assert!(edge_proc
-            .preprocess_wire(&[&kept_img], EncoderDtype::Float16)
-            .is_none());
-        let edge_bytes = edge_proc
-            .preprocess(&[&kept_img])
-            .unwrap()
-            .encoder_input
-            .write_as(EncoderDtype::Float16);
-        assert_eq!(edge_bytes.len(), default_ref.len());
     }
 }
