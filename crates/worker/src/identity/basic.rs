@@ -67,6 +67,8 @@ pub use crate::{
     worker::{ProfileOptions, RuntimeType, WorkerType},
 };
 
+pub(crate) const GRPC_CONNECT_FAILED: &str = "Failed to connect to gRPC server: ";
+
 async fn connect_zmq_backend(
     connector: Arc<dyn EngineConnector>,
     link: ZmqLink,
@@ -1999,7 +2001,7 @@ impl Worker for BasicWorker {
                             }
                             let failure = |e: &str| WorkerError::ConnectionFailed {
                                 url: self.metadata.spec.url.clone(),
-                                reason: format!("Failed to connect to gRPC server: {e}"),
+                                reason: format!("{GRPC_CONNECT_FAILED}{e}"),
                             };
                             if let Some(e) = self.engine_connection.failed.since(failed_before) {
                                 return Err(failure(&e));
