@@ -83,7 +83,7 @@ fn reported_and_completed_respect_delay_and_entry_exposes_row_cutoff() {
         || true,
     );
 
-    sent.reported(rank, 1, || 10_000, 5_000, 10_100);
+    sent.reported(rank, 1, || 10_000, 5_000, 10_100, || true);
     sent.completed(rank, 8_000, 10_500);
     let pass = sent.pass(&facts_at(10_600));
     let rows = pass.rows();
@@ -92,7 +92,7 @@ fn reported_and_completed_respect_delay_and_entry_exposes_row_cutoff() {
     assert_eq!(through, 5_000);
     assert_eq!(entry.release_counting(through, 1), 0);
 
-    sent.reported(rank, 2, || 10_000, 0, 10_200);
+    sent.reported(rank, 2, || 10_000, 0, 10_200, || true);
     sent.completed(rank, 8_000, 10_500);
     assert_eq!(entry.release_counting(10_000, 2), 1);
 
@@ -124,8 +124,6 @@ fn counting_ended_uses_active_generation_delay_across_reload() {
         || true,
     );
 
-    // Lowering delay from 5 ms to 0 ms keeps the standing tally via go_on; counting_ended must
-    // yield the active generation's 0 us delay so a send at 8_000 under sample 10_000 counts.
     let mut lowered = doc_with_delay(2, None, json!("least-load"));
     lowered.engine().sent_credits[0].count_ended();
     lowered.keep_from(&standing);
@@ -135,7 +133,7 @@ fn counting_ended_uses_active_generation_delay_across_reload() {
     assert_eq!(kept[0].1, 0);
 
     let (count, delay) = kept[0];
-    count.reported(rank, 7, || 10_000, delay, 10_100);
+    count.reported(rank, 7, || 10_000, delay, 10_100, || true);
     count.completed(rank, 8_000, 10_500);
     let row = candidate_of(rank.0, rank.1, 10_000, 7);
     let pass = lowered.engine().sent_credits[0].pass(&facts_at(10_600));
@@ -143,8 +141,6 @@ fn counting_ended_uses_active_generation_delay_across_reload() {
     let (entry, _) = rows.entry(&row).expect("rank present");
     assert_eq!(entry.release_counting(10_000, 7), 1);
 
-    // Raising delay from 0 ms to 5 ms on a standing count that did not count before propagates
-    // counts_ended through follow() and yields the new 5_000 us delay.
     let base = doc_with_delay(
         1,
         None,
@@ -167,10 +163,123 @@ fn counting_ended_uses_active_generation_delay_across_reload() {
     assert_eq!(kept.len(), 1);
     assert!(std::ptr::eq(kept[0].0, &*base_count));
     assert_eq!(kept[0].1, 5_000);
-    kept[0].0.reported(rank, 9, || 10_000, kept[0].1, 10_100);
+    kept[0]
+        .0
+        .reported(rank, 9, || 10_000, kept[0].1, 10_100, || true);
     kept[0].0.completed(rank, 8_000, 10_500);
     let pass = base_count.pass(&facts_at(10_600));
     let rows = pass.rows();
     let (entry, _) = rows.entry(&row).expect("rank present");
     assert_eq!(entry.release_counting(5_000, 9), 0);
+}
+
+#[test]
+fn reported_before_first_dispatch_preserves_publication_for_verified_member() {
+    let rank = (WorkerId(21), 0);
+    let unlisted = (WorkerId(29), 0);
+    let sent = DispatchCredit::new(SentSettings::default());
+    sent.reported(unlisted, 7, || 10_000, 0, 10_100, || false);
+    assert!(sent.credits().tally.load().get(&unlisted).is_none());
+    sent.reported(rank, 0, || 10_000, 0, 10_100, || true);
+    assert!(sent.credits().tally.load().get(&rank).is_none());
+
+    sent.reported(rank, 7, || 10_000, 0, 10_100, || true);
+    sent.dispatched(
+        &lease_at(8_000),
+        &target_of(rank.0, rank.1),
+        Side::Single,
+        0,
+        || true,
+    );
+    sent.completed(rank, 8_000, 10_500);
+    let row = candidate_of(rank.0, rank.1, 10_000, 7);
+    let pass = sent.reads_unlimited();
+    let rows = pass.rows();
+    let (entry, _) = rows.entry(&row).expect("rank present");
+    assert_eq!(entry.release_counting(10_000, 7), 1);
+}
+
+#[test]
+fn counting_ended_refreshes_already_told_publication_when_reload_changes_delay() {
+    let rank = (WorkerId(22), 0);
+    let standing = doc_with_delay(1, Some(5), json!("least-load"));
+    let stood_count = Arc::clone(&standing.engine().sent_credits[0]);
+    stood_count.count_ended();
+    stood_count.dispatched(
+        &lease_at(8_000),
+        &target_of(rank.0, rank.1),
+        Side::Single,
+        0,
+        || true,
+    );
+    let (count1, delay1) = standing.engine().counting_ended().next().expect("gen 1");
+    assert_eq!(delay1, 5_000);
+    count1.reported(rank, 7, || 10_000, delay1, 10_100, || true);
+    count1.completed(rank, 4_000, 10_300);
+
+    let mut lowered = doc_with_delay(2, None, json!("least-load"));
+    lowered.engine().sent_credits[0].count_ended();
+    lowered.keep_from(&standing);
+    let (count2, delay2) = lowered.engine().counting_ended().next().expect("gen 2");
+    assert_eq!(delay2, 0);
+    count2.reported(rank, 7, || 10_000, delay2, 10_200, || true);
+    let mut duplicate_called = false;
+    count2.reported(
+        rank,
+        7,
+        || {
+            duplicate_called = true;
+            10_000
+        },
+        delay2,
+        10_250,
+        || true,
+    );
+    assert!(
+        !duplicate_called,
+        "same publication and delay is idempotent"
+    );
+    count2.completed(rank, 8_000, 10_500);
+
+    let row = candidate_of(rank.0, rank.1, 10_000, 7);
+    let pass = lowered.engine().sent_credits[0].pass(&facts_at(10_600));
+    let rows = pass.rows();
+    let (entry, _) = rows.entry(&row).expect("rank present");
+    assert_eq!(entry.release_counting(10_000, 7), 2);
+
+    // Raising delay back on the same publication shrinks the cutoff and clears the count.
+    let mut raised = doc_with_delay(3, Some(5), json!("least-load"));
+    raised.engine().sent_credits[0].count_ended();
+    raised.keep_from(&lowered);
+    let (count3, delay3) = raised.engine().counting_ended().next().expect("gen 3");
+    assert_eq!(delay3, 5_000);
+    count3.reported(rank, 7, || 10_000, delay3, 10_600, || true);
+    assert_eq!(entry.release_counting(5_000, 7), 0);
+    count3.completed(rank, 8_000, 10_700);
+    assert_eq!(entry.release_counting(5_000, 7), 0);
+    count3.completed(rank, 4_000, 10_700);
+    assert_eq!(entry.release_counting(5_000, 7), 1);
+}
+
+#[test]
+fn reload_from_least_load_to_least_cost_stops_counting_ended() {
+    let standing = doc_with_delay(1, None, json!("least-load"));
+    let leader = Arc::clone(&standing.engine().sent_credits[0]);
+    leader.count_ended();
+    assert_eq!(standing.engine().counting_ended().count(), 1);
+
+    let mut cost = doc_with_delay(
+        2,
+        None,
+        json!({ "least-cost": { "terms": { "sent.requests": 1 } } }),
+    );
+    cost.keep_from(&standing);
+    assert!(Arc::ptr_eq(&cost.engine().sent_credits[0], &leader));
+    assert_eq!(cost.engine().counting_ended().count(), 0);
+
+    let mut back = doc_with_delay(3, None, json!("least-load"));
+    back.engine().sent_credits[0].count_ended();
+    back.keep_from(&cost);
+    assert!(Arc::ptr_eq(&back.engine().sent_credits[0], &leader));
+    assert_eq!(back.engine().counting_ended().count(), 1);
 }

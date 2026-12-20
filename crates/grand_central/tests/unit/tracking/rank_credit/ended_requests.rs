@@ -1,5 +1,8 @@
 use std::{
-    sync::{atomic::AtomicU64, mpsc, Arc},
+    sync::{
+        atomic::{AtomicBool, AtomicU64},
+        mpsc, Arc,
+    },
     thread,
     time::Duration,
 };
@@ -17,7 +20,7 @@ fn an_end_counts_where_the_report_reflects_its_send_and_was_told_ahead_of_it() {
     row.completed(500, 1_500);
     assert!(!row.reaches(10_000));
 
-    row.count_behind(7, || 1_000, 1_100);
+    row.count_behind(7, || 1_000, 0, 1_100);
     row.completed(1_001, 1_500);
     row.completed(1_000, 1_100);
     row.completed(500, 500);
@@ -45,6 +48,7 @@ fn count_behind_evaluates_through_before_locking_lanes() {
             );
             1_000
         },
+        0,
         1_100,
     );
     assert_eq!(called, 1);
@@ -55,6 +59,7 @@ fn count_behind_evaluates_through_before_locking_lanes() {
             called += 1;
             2_000
         },
+        0,
         2_100,
     );
     assert_eq!(called, 1);
@@ -63,15 +68,15 @@ fn count_behind_evaluates_through_before_locking_lanes() {
 #[test]
 fn a_report_told_again_keeps_the_count_and_a_later_one_starts_it_anew() {
     let row = RankCredit::default();
-    row.count_behind(7, || 1_000, 1_100);
+    row.count_behind(7, || 1_000, 0, 1_100);
     row.completed(500, 1_200);
-    row.count_behind(7, || 9_000, 9_100);
-    row.count_behind(6, || 9_000, 9_100);
+    row.count_behind(7, || 9_000, 0, 9_100);
+    row.count_behind(6, || 9_000, 0, 9_100);
     assert_eq!(read(&row, 1_000, 7), (1, 0));
     row.completed(500, 1_200);
     assert_eq!(read(&row, 1_000, 7), (2, 0));
 
-    row.count_behind(8, || 2_000, 2_100);
+    row.count_behind(8, || 2_000, 0, 2_100);
     assert!(!row.reaches(10_000));
     assert_eq!(read(&row, 2_000, 7), (0, 0));
     assert_eq!(read(&row, 2_000, 8), (0, 0));
@@ -82,7 +87,7 @@ fn each_through_does_not_reset_ended_sends_when_no_dispatch_is_due() {
     static UNMARKED: AtomicU64 = AtomicU64::new(0);
     let row = RankCredit::default();
     row.record(1_500, SendSize::stated(10));
-    row.count_behind(7, || 1_000, 1_100);
+    row.count_behind(7, || 1_000, 0, 1_100);
     row.completed(900, 1_200);
     assert!(row.reaches(1_000));
 
@@ -107,7 +112,7 @@ fn each_through_does_not_reset_ended_sends_when_no_dispatch_is_due() {
 #[test]
 fn a_read_takes_the_count_by_its_reports_number_whatever_it_releases_through() {
     let row = RankCredit::default();
-    row.count_behind(7, || 1_000, 1_100);
+    row.count_behind(7, || 1_000, 0, 1_100);
     row.completed(800, 1_200);
     for through in [1, 400, 1_000, 2_000] {
         assert_eq!(read(&row, through, 7).0, 1, "through {through}");
@@ -121,7 +126,7 @@ fn a_read_takes_the_count_by_its_reports_number_whatever_it_releases_through() {
 fn a_send_at_the_reports_own_instant_goes_at_the_read_that_takes_its_end() {
     let row = RankCredit::default();
     row.record(1_000, SendSize::stated(10));
-    row.count_behind(7, || 1_000, 1_000);
+    row.count_behind(7, || 1_000, 0, 1_000);
     row.completed(1_000, 1_001);
     assert_eq!(read(&row, 1_000, 7), (1, 0));
 
@@ -136,7 +141,7 @@ fn a_send_at_the_reports_own_instant_goes_at_the_read_that_takes_its_end() {
 fn a_read_of_a_row_that_counts_takes_no_lock_where_no_send_is_to_let_go() {
     let row = Arc::new(RankCredit::default());
     row.record(1_500, SendSize::stated(10));
-    row.count_behind(7, || 1_000, 1_100);
+    row.count_behind(7, || 1_000, 0, 1_100);
     row.completed(500, 1_200);
     let _held = row.lanes[5].dispatches.lock();
     let (tx, rx) = mpsc::channel();
@@ -156,7 +161,7 @@ fn a_read_of_a_row_that_counts_takes_no_lock_where_no_send_is_to_let_go() {
 #[test]
 fn a_request_sent_ahead_of_its_rows_note_counts_nothing() {
     let row = RankCredit::behind(500);
-    row.count_behind(7, || 1_000, 1_100);
+    row.count_behind(7, || 1_000, 0, 1_100);
     row.completed(500, 1_200);
     assert_eq!(read(&row, 1_000, 7).0, 0);
     row.completed(501, 1_200);
@@ -167,14 +172,14 @@ fn a_request_sent_ahead_of_its_rows_note_counts_nothing() {
 fn a_copy_of_a_row_takes_no_count_and_a_note_no_earlier_than_the_rows() {
     let row = RankCredit::behind(500);
     row.record(600, SendSize::stated(7));
-    row.count_behind(7, || 700, 800);
+    row.count_behind(7, || 700, 0, 800);
     row.completed(600, 900);
     assert_eq!(read(&row, 700, 7), (1, 0));
 
     let copy = RankCredit::default();
     copy.hold(&row.held_sends());
     assert_eq!(read(&copy, 700, 7).0, 0);
-    copy.count_behind(8, || 1_000, 1_100);
+    copy.count_behind(8, || 1_000, 0, 1_100);
     copy.completed(700, 1_200);
     assert_eq!(read(&copy, 1_000, 8).0, 0);
     copy.completed(701, 1_200);
@@ -184,7 +189,7 @@ fn a_copy_of_a_row_takes_no_count_and_a_note_no_earlier_than_the_rows() {
 #[test]
 fn the_count_stays_at_its_most() {
     let row = RankCredit::default();
-    row.count_behind(7, || 1_000, 1_100);
+    row.count_behind(7, || 1_000, 0, 1_100);
     for _ in 0..=DONE_MASK + 2 {
         row.completed(500, 1_200);
     }
@@ -199,4 +204,36 @@ fn the_counts_words_stand_on_the_reads_line() {
     let oldest = line(std::mem::offset_of!(RankCredit, oldest_micros));
     assert_eq!(line(std::mem::offset_of!(RankCredit, release_from)), oldest);
     assert_eq!(line(std::mem::offset_of!(RankCredit, done)), oldest);
+}
+
+#[test]
+fn a_release_that_lets_a_send_go_keeps_a_counting_row_read() {
+    let row = RankCredit::default();
+    row.record(900, SendSize::stated(10));
+    row.count_behind(7, || 1_000, 0, 1_100);
+    row.completed(900, 1_200);
+    assert_eq!(read(&row, 1_000, 7), (1, 0));
+    assert!(row.reaches(1), "the count still calls for a read");
+    row.count_behind(8, || 2_000, 0, 2_100);
+    assert!(!row.reaches(10_000));
+}
+
+#[test]
+fn lower_oldest_publishes_oldest_micros_before_release_from() {
+    let row = Arc::new(RankCredit::default());
+    let done = Arc::new(AtomicBool::new(false));
+    let reader_row = Arc::clone(&row);
+    let reader_done = Arc::clone(&done);
+    let observer = thread::spawn(move || {
+        while !reader_done.load(Ordering::Relaxed) {
+            let rf = reader_row.release_from.load(Ordering::Acquire);
+            let om = reader_row.oldest_micros.load(Ordering::Acquire);
+            assert!(om <= rf, "oldest_micros ({om}) > release_from ({rf})");
+        }
+    });
+    for t in (1..=500_000u64).rev() {
+        row.lower_oldest(t);
+    }
+    done.store(true, Ordering::Relaxed);
+    observer.join().expect("observer passed");
 }

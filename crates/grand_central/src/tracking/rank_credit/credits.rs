@@ -88,7 +88,7 @@ impl Credits {
     }
 
     /// `None` where a membership change took the rank away meanwhile.
-    pub(super) fn entry(&self, rank: RankKey) -> Option<Arc<RankCredit>> {
+    pub(crate) fn entry(&self, rank: RankKey) -> Option<Arc<RankCredit>> {
         if let Some(since) = self.tally.load().get(&rank) {
             return Some(Arc::clone(since));
         }

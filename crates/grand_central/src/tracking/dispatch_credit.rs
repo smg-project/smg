@@ -60,6 +60,7 @@ pub struct DispatchCredit {
     /// The settings as the document writes them: a later profile of the document under equal ones
     /// reads this count, and a later document's count under them takes its entries over.
     pub(crate) settings: SentSettings,
+    /// Set once at profile build before `keep_from`; read per generation by `Engine`.
     #[cfg(feature = "in-process")]
     counts_ended: OnceLock<()>,
     /// The first generation whose leases' ends the count takes ([`Self::send_ended`]): zero for a
@@ -122,13 +123,18 @@ impl DispatchCredit {
         debug_assert!(self.credits.tally.load().is_empty(), "no word yet");
         let set = self.follows.set(Arc::clone(leader));
         debug_assert!(set.is_ok(), "a count follows one count");
-        if self.counts_ended() {
-            leader.count_ended();
-        }
     }
 
     #[cfg(feature = "in-process")]
+    #[cfg_attr(
+        not(all(test, feature = "controller")),
+        expect(dead_code, reason = "wired by least-load profile")
+    )]
     pub(crate) fn count_ended(&self) {
+        debug_assert!(
+            self.follows.get().is_none(),
+            "marked before the count follows"
+        );
         self.counts_ended.get_or_init(|| ());
     }
 
@@ -137,7 +143,8 @@ impl DispatchCredit {
         self.counts_ended.get().is_some()
     }
 
-    /// Records `rank`'s newest report under the active generation's `delay_micros`.
+    /// Records `rank`'s newest report under the active generation's `delay_micros`, creating a
+    /// row when `present()` confirms membership so a report ahead of the first dispatch is kept.
     #[cfg(feature = "controller")]
     #[cfg_attr(
         not(test),
@@ -150,10 +157,17 @@ impl DispatchCredit {
         sampled: impl FnOnce() -> u64,
         delay_micros: u64,
         told_micros: u64,
+        present: impl FnOnce() -> bool,
     ) {
         if let Some(row) = self.credits().tally.load().get(&rank) {
-            let through = || released_through(sampled(), delay_micros, 0);
-            row.count_behind(publication, through, told_micros);
+            row.count_behind(publication, sampled, delay_micros, told_micros);
+            return;
+        }
+        if publication == 0 || !present() {
+            return;
+        }
+        if let Some(row) = self.credits().entry(rank) {
+            row.count_behind(publication, sampled, delay_micros, told_micros);
         }
     }
 

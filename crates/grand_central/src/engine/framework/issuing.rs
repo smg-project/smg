@@ -405,7 +405,7 @@ impl Engine {
                     .sent_settings(at)
                     .report_delay_ms
                     .map_or(0, |ms| u64::from(ms) * 1_000);
-                count.counts_ended().then_some((&**count, delay))
+                self.sent_counts_ended_at(at).then_some((&**count, delay))
             })
     }
 

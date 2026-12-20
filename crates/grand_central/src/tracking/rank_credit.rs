@@ -151,10 +151,10 @@ impl Dispatches {
 }
 
 /// One lane of a row's dispatches, on a cache line of its own, so its traffic never invalidates
-/// another lane. The lane's spare 24 bytes (`ended`) hold, in the first four lanes only: ended
-/// sends ([`Ended`]), what its far bound let go ([`RankCredit::gone`]), its copy mark
-/// (`RankCredit::copied`), and what an ended request is tested by (`RankCredit::told`). A send
-/// and an end read the mark only where a copy took the row's tally (`Credits::copy_told`).
+/// another lane. Spare 24 bytes (`ended`) hold, in lanes 0..5: ended sends ([`Ended`]), what its
+/// far bound let go ([`RankCredit::gone`]), copy mark (`RankCredit::copied`), ended-request test
+/// words (`RankCredit::told`), and the told report's delay (`RankCredit::told_delay`). A send and
+/// an end read the mark only where a copy took the row's tally (`Credits::copy_told`).
 #[derive(Debug, Default)]
 #[repr(align(64))]
 struct DispatchLane {
@@ -702,39 +702,63 @@ impl RankCredit {
     }
 
     /// Fourth lane's spare room: `since` is the newest report's release cutoff, `sends[0]` is
-    /// when it was told, and `sends[1]` is the row's membership note. A copy carries no count.
+    /// when it was told, and `sends[1]` is the instant the row stands behind (its membership
+    /// note, or for a copy the source's `ended().since`). A copy carries no count.
     #[inline(always)]
     fn told(&self) -> &Ended {
         &self.lanes[3].ended
     }
 
-    /// Starts the ended-request count anew behind `publication`, evaluating `through` before
-    /// acquiring any lane lock and re-checking `publication` under all lane locks.
+    #[cfg(feature = "controller")]
+    #[inline(always)]
+    fn told_delay(&self) -> &AtomicU64 {
+        &self.lanes[4].ended.since
+    }
+
+    /// Starts or refreshes the ended-request count behind `publication`, evaluating `sampled`
+    /// before taking any lane lock and re-checking under all lane locks. A reload changing
+    /// `delay_micros` refreshes the cutoff for the same publication (shrinking it resets count).
     #[cfg(feature = "controller")]
     pub(crate) fn count_behind(
         &self,
         publication: u64,
-        through: impl FnOnce() -> u64,
+        sampled: impl FnOnce() -> u64,
+        delay_micros: u64,
         told_micros: u64,
     ) {
-        if self.done.load(Ordering::Relaxed) >> DONE_BITS >= publication {
+        let unchanged = || {
+            let current = self.done.load(Ordering::Acquire) >> DONE_BITS;
+            publication == 0
+                || current > publication
+                || (current == publication
+                    && self.told_delay().load(Ordering::Acquire) == delay_micros)
+        };
+        if unchanged() {
             return;
         }
-        let through = through();
+        let through = sampled().saturating_sub(delay_micros);
         let _held_lanes = self.lock_lanes();
-        if self.done.load(Ordering::Relaxed) >> DONE_BITS >= publication {
+        if unchanged() {
             return;
         }
+        let current = self.done.load(Ordering::Relaxed) >> DONE_BITS;
         let told = self.told();
-        told.since.store(through, Ordering::Relaxed);
-        told.sends[0].store(told_micros as i64, Ordering::Relaxed);
-        self.done.store(publication << DONE_BITS, Ordering::Release);
-        let oldest = self.release_from.load(Ordering::Relaxed);
-        self.oldest_micros.store(oldest, Ordering::Release);
+        let prev_through = told.since.swap(through, Ordering::Relaxed);
+        self.told_delay().store(delay_micros, Ordering::Release);
+        if current < publication {
+            told.sends[0].store(told_micros as i64, Ordering::Relaxed);
+            self.done.store(publication << DONE_BITS, Ordering::Release);
+            let oldest = self.release_from.load(Ordering::Relaxed);
+            self.oldest_micros.store(oldest, Ordering::Release);
+        } else if through < prev_through {
+            self.done.store(publication << DONE_BITS, Ordering::Release);
+            let oldest = self.release_from.load(Ordering::Relaxed);
+            self.oldest_micros.store(oldest, Ordering::Release);
+        }
     }
 
     /// Counts a completed request when the newest report reflects its send and was told ahead of
-    /// its end, behind the row's membership note.
+    /// its end, after the instant the row stands behind (`told().sends[1]`).
     #[cfg(feature = "controller")]
     pub(crate) fn completed(&self, sent_micros: u64, ended_micros: u64) {
         let _first = self.lanes[0].dispatches.lock();
@@ -957,8 +981,10 @@ impl RankCredit {
 
     #[inline(always)]
     fn lower_oldest(&self, to_micros: u64) {
-        self.release_from.fetch_min(to_micros, Ordering::AcqRel);
+        // Lower `oldest_micros` first so a writer skipping after reading `release_from` knows
+        // readers' `reaches` checks already see `<= to_micros`.
         self.oldest_micros.fetch_min(to_micros, Ordering::AcqRel);
+        self.release_from.fetch_min(to_micros, Ordering::AcqRel);
     }
 
     /// The held token-work and requests, as the word stands.
