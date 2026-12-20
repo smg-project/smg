@@ -296,7 +296,8 @@ fn rows_kept_for_a_pair_read_as_a_fresh_write_at_rest_and_read_whole() {
             ..Live::at(spec.engine(), &clock, at, reported.then_some(&loads), None)
         };
         RECORDS_WRITTEN.with(|written| written.set(0));
-        let (written, _) = pool.write_kept(&workers, &live, &mut kept);
+        let (rows, state) = kept.split_mut();
+        let (written, _) = pool.write_kept(&workers, &live, rows, state);
         let read = RECORDS_WRITTEN.with(Cell::get);
         let stood = mem::replace(&mut written[0].zone, 0) == 9;
         assert_eq!(stood, stands, "turn {turn}");
@@ -330,7 +331,8 @@ fn a_kept_buffer_another_writer_took_holds_no_standing_rows() {
         ..Live::at(spec.engine(), &clock, Instant::now(), None, None)
     };
     let stood = |list: usize, kept: &mut KeptRows| {
-        let (written, _) = pools[list].write_kept(&lists[list], &live, kept);
+        let (rows, state) = kept.split_mut();
+        let (written, _) = pools[list].write_kept(&lists[list], &live, rows, state);
         let stood = mem::replace(&mut written[0].zone, 0) == 9;
         let texts: Vec<_> = written.iter().map(text).collect();
         assert_eq!(texts, fresh(&pools[list], &lists[list], &live));

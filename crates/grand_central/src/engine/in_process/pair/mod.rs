@@ -37,7 +37,7 @@ use crate::{
         in_process::lists::LentList,
         lease_events,
         prompt_hashes::PromptHashes,
-        records::{vetoes, with_shadow::Lends, HeldCells, KeptRows, Live, PoolRecords},
+        records::{vetoes, with_shadow::Lends, HeldCells, KeptRows, KeptState, Live, PoolRecords},
         sticky_sessions::{DecodeVerdict, SessionVerdict},
         view::{
             AffinityFacts, Candidate, Constraints, Identity, Phase, PoolFacts, RequestFacts, Role,
@@ -636,10 +636,14 @@ impl<'a> PairLists<'a> {
             // Scratch retains the last decision's flag. Set it even when false.
             buffers.scratch.unread(live.is_unread());
             let [prefills, decodes] = &mut buffers.rows;
+            let (prefill_rows, prefill_state) = prefills.split_mut();
+            let (decode_rows, decode_state) = decodes.split_mut();
             let (workers, prefill_records) = (prefill.workers(), prefill.records(spec, clock));
             let (decode_workers, decode_records) = (decode.workers(), decode.records(spec, clock));
             let stands = spec.engine().pair_rows_stand(facts);
+            let mut asked_under = 0;
             let mut live = live.rested_where(stands, |word| {
+                asked_under = word;
                 self.prefill_stalled.is_empty()
                     && self.decode_stalled.is_empty()
                     && match held {
@@ -705,6 +709,8 @@ impl<'a> PairLists<'a> {
                     let asks = || admission.has_room(at);
                     row.has_room = GatesRead::once(asked_decodes, row.position, asks);
                 };
+                prefill_state.clear();
+                decode_state.clear();
                 let Err(fallback) = PoolRecords::decide_pair_drawn(
                     spec.engine(),
                     facts,
@@ -717,7 +723,7 @@ impl<'a> PairLists<'a> {
                         ),
                     ],
                     || admission.refused_places(),
-                    [prefills.taken(), decodes.taken()],
+                    [prefill_rows, decode_rows],
                     (&mut buffers.scratch, room),
                 ) else {
                     buffers.columns.iter_mut().for_each(overlap::Column::rest);
@@ -727,6 +733,7 @@ impl<'a> PairLists<'a> {
                     read = Some(&buffers.gates);
                     // Gate calls can change availability on either list.
                     live = live.rested_where(live.rests(), |word| {
+                        asked_under = word;
                         prefill_records.stands(workers, word)
                             && decode_records.stands(decode_workers, word)
                     });
@@ -743,12 +750,21 @@ impl<'a> PairLists<'a> {
                     facts = &apart;
                 }
             }
+            let before = if live.rests() {
+                asked_under
+            } else {
+                smg_worker::runtime::published_word()
+            };
             // Never reuse a single held row or the adjusted decode rows below for another decision.
             let turns = spec.engine().turns_a_set();
             let (prefills, prefill_facts) = match held {
-                Some(held) => held_prefill(prefill_records, workers, &live, held, prefills.taken()),
+                Some(held) => {
+                    prefill_state.clear();
+                    held_prefill(prefill_records, workers, &live, held, prefill_rows)
+                }
                 None => {
-                    let written = prefill_records.write_kept(workers, &live, prefills);
+                    let written =
+                        prefill_records.write_kept(workers, &live, prefill_rows, prefill_state);
                     if turns {
                         let scratch = &mut buffers.scratch;
                         prefill_records.say_whole_side(PairSide::Prefill, written.0, scratch);
@@ -760,9 +776,17 @@ impl<'a> PairLists<'a> {
                 .filter(|_| cx.counted_on_decode)
                 .and_then(|held| held.pair);
             let (decodes, decode_facts) = match counted {
-                Some(_) => decode_records.write(decode_workers, &decode_live, decodes.taken()),
+                Some(_) => {
+                    decode_state.clear();
+                    decode_records.write(decode_workers, &decode_live, decode_rows)
+                }
                 None => {
-                    let written = decode_records.write_kept(decode_workers, &decode_live, decodes);
+                    let written = decode_records.write_kept(
+                        decode_workers,
+                        &decode_live,
+                        decode_rows,
+                        decode_state,
+                    );
                     if turns {
                         let scratch = &mut buffers.scratch;
                         decode_records.say_whole_side(PairSide::Decode, written.0, scratch);
@@ -789,6 +813,22 @@ impl<'a> PairLists<'a> {
             match read {
                 Some(read) => read.stamp(prefills, decodes, self.classes, self.admission),
                 None => stamp(prefills, decodes, self.classes, self.admission),
+            }
+            let after = smg_worker::runtime::published_word();
+            if after != before {
+                std::hint::cold_path();
+                revalidate_pair_health(
+                    (&live, prefill_records, workers, prefills, prefill_state),
+                    (
+                        &decode_live,
+                        decode_records,
+                        decode_workers,
+                        decodes,
+                        decode_state,
+                    ),
+                    after,
+                    held.is_some(),
+                );
             }
             let (engine, scratch) = (spec.engine(), &mut buffers.scratch);
             let cut;
@@ -1197,6 +1237,35 @@ fn restore_decode_turn(turn: Option<DecodeOrigin>) {
         Ok(mut buffers) => buffers.scratch.set_decode_turn(turn),
         Err(_) => SAID_APART_TURN.set(turn),
     });
+}
+
+pub(super) type SideHealth<'a> = (
+    &'a Live<'a>,
+    &'a PoolRecords,
+    &'a [Arc<dyn Worker>],
+    &'a mut [Candidate],
+    &'a mut KeptState,
+);
+
+#[cold]
+#[inline(never)]
+pub(super) fn revalidate_pair_health(
+    prefill: SideHealth<'_>,
+    decode: SideHealth<'_>,
+    word: u64,
+    single_prefill: bool,
+) {
+    prefill.1.recheck_health(
+        prefill.2,
+        prefill.0,
+        prefill.3,
+        prefill.4,
+        word,
+        single_prefill,
+    );
+    decode
+        .1
+        .recheck_health(decode.2, decode.0, decode.3, decode.4, word, false);
 }
 
 /// Missing classes default to zero, which pairs with nobody.

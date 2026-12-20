@@ -277,11 +277,6 @@ impl<'a> Live<'a> {
     }
 
     #[must_use]
-    pub(crate) fn stands_still(&self, word: u64) -> bool {
-        !self.rest || published_word() == word
-    }
-
-    #[must_use]
     pub(crate) fn read_whole(self) -> Self {
         Self {
             rest: false,
@@ -1169,21 +1164,57 @@ impl PoolRecords {
         &'f self,
         workers: &[Arc<dyn Worker>],
         live: &Live<'f>,
-        kept: &'a mut KeptRows,
+        rows: &'a mut Vec<Candidate>,
+        state: &mut KeptState,
     ) -> (&'a mut [Candidate], PoolFacts<'f>) {
-        let KeptRows {
-            rows,
-            stands,
-            rested,
-        } = kept;
-        if *rested != live.rest {
-            *stands = Standing::default();
-            *rested = live.rest;
+        if state.rested != live.rest {
+            state.stands = Standing::default();
+            state.rested = live.rest;
         }
         if live.rest {
-            self.write_over::<true, true>(workers, live, rows, stands)
+            self.write_over::<true, true>(workers, live, rows, &mut state.stands)
         } else {
-            self.write_over::<true, false>(workers, live, rows, stands)
+            self.write_over::<true, false>(workers, live, rows, &mut state.stands)
+        }
+    }
+
+    /// Refreshes written rows' health in place without altering classes, admission bits, or counts.
+    #[cfg(feature = "in-process")]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn recheck_health(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        live: &Live<'_>,
+        rows: &mut [Candidate],
+        state: &mut KeptState,
+        word: u64,
+        single_row: bool,
+    ) {
+        if live.rest
+            && if single_row {
+                self.stood(word)
+            } else {
+                self.stands(workers, word)
+            }
+        {
+            return;
+        }
+        if live.rest {
+            state.clear();
+        }
+        for row in rows {
+            let Some(worker) = workers.get(row.position as usize) else {
+                continue;
+            };
+            let (mut health, _) = object_stated(worker.as_ref());
+            if let Some(overloaded) = live
+                .verdicts
+                .and_then(|v| v.overloaded(live.role, (row.id, row.dp_rank)))
+            {
+                health.overloaded = overloaded;
+            }
+            row.health = health;
         }
     }
 
@@ -1801,17 +1832,37 @@ struct Standing {
 
 #[cfg(feature = "in-process")]
 #[derive(Debug, Default)]
-pub(crate) struct KeptRows {
-    rows: Vec<Candidate>,
+pub(crate) struct KeptState {
     stands: Standing,
     rested: bool,
 }
 
 #[cfg(feature = "in-process")]
+impl KeptState {
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.stands = Standing::default();
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[derive(Debug, Default)]
+pub(crate) struct KeptRows {
+    rows: Vec<Candidate>,
+    state: KeptState,
+}
+
+#[cfg(feature = "in-process")]
 impl KeptRows {
     #[inline]
+    pub(crate) fn split_mut(&mut self) -> (&mut Vec<Candidate>, &mut KeptState) {
+        (&mut self.rows, &mut self.state)
+    }
+
+    #[cfg(test)]
+    #[inline]
     pub(crate) fn taken(&mut self) -> &mut Vec<Candidate> {
-        self.stands = Standing::default();
+        self.state.clear();
         &mut self.rows
     }
 }
