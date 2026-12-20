@@ -410,8 +410,6 @@ fn a_holder_reads_a_rows_reach_by_its_record_and_by_its_object() {
     assert_eq!(replica.objects.reach_standing(&object), None);
 }
 
-/// A cut laid whole leaves a row's object when its address goes to no row, and a row whose address
-/// a cut row takes leaves right ahead of that row's registration.
 #[test]
 fn a_cut_laid_whole_drops_the_rows_that_went_and_lays_the_moved_rows_again() {
     let mut replica = Replica::new();

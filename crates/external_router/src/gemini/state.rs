@@ -14,6 +14,7 @@ pub(crate) enum RequestState {
 }
 
 pub(crate) enum StepResult {
+    /// The driver next runs the step for `ctx.state`; leaving it unchanged repeats this step.
     Continue,
     Response(Response),
 }

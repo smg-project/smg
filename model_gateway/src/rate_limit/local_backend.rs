@@ -67,6 +67,8 @@ impl LocalRateLimitBackend {
         }
     }
 
+    /// Fails outside a Tokio runtime; otherwise starts the backend with an idle-bucket sweep every
+    /// `IDLE_SWEEP_INTERVAL`.
     pub fn start(policy: CompiledPolicySet) -> Result<Arc<Self>, String> {
         Self::start_with_sweep(policy, IDLE_SWEEP_INTERVAL, IDLE_BUCKET_TTL)
     }
@@ -116,6 +118,7 @@ impl LocalRateLimitBackend {
     pub fn replace_policy(&self, policy: CompiledPolicySet) -> PolicyReplacement {
         let _turn = self.replacement.lock();
         let policy = Arc::new(policy);
+        // Publish before collecting keys: a bucket inserted later must pass `bucket_for`'s check.
         self.policy.store(Arc::clone(&policy));
         let mut report = PolicyReplacement::default();
         let keys: Vec<ScopeKey> = self
@@ -150,8 +153,8 @@ impl LocalRateLimitBackend {
         report
     }
 
-    /// A policy mismatch under the shard write lock returns `None` without inserting; reread the
-    /// policy and retry.
+    /// On a vacant entry, a policy mismatch under the shard write lock returns `None` without
+    /// inserting; reread the policy and retry.
     fn bucket_for(
         &self,
         key: ScopeKey,

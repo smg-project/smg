@@ -25,11 +25,14 @@ impl<G: Generation> LoadConsumer for SnapshotReaders<G> {
         self.write.as_deref()
     }
 
+    /// Fixed for an object's life (a new reach lays a new object), so exclusion strands no report
+    /// or verdict.
     fn polls(&self, worker: &dyn Worker) -> bool {
         self.objects.dials(worker)
     }
 }
 
+/// A load monitor over the worker objects `objects` that polls every `every`, made stopped.
 pub fn load_monitor<G: Generation>(
     objects: &Arc<Objects<G>>,
     every: Duration,

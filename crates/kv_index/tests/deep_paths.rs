@@ -12,9 +12,7 @@ use kv_index::{TenantId, TokenTree, Tree};
 
 /// The variable that tells a child which case to run.
 const CHILD: &str = "KV_INDEX_DEEP_PATHS_CHILD";
-/// Nodes on the one path of each tree.
 const DEPTH: usize = 3_000;
-/// The stack of the thread that purges or drops.
 const STACK: usize = 256 * 1024;
 
 fn text_path() -> Tree {
@@ -45,7 +43,6 @@ fn on_small_stack(work: impl FnOnce() + Send + 'static) {
         .expect("the work returns");
 }
 
-/// Runs `case` in a child process of this binary and holds that it passed.
 fn in_child(case: &str, work: impl FnOnce()) {
     if std::env::var_os(CHILD).is_some() {
         work();

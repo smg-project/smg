@@ -114,10 +114,12 @@ use vetoed::{AllVetoed, Count, Half};
 
 /// Drops candidates before scoring; a `soft` filter steps aside when it would leave nothing.
 pub trait Filter: Any + Send + Sync + Debug {
+    /// The filter's one name for its whole life.
     fn name(&self) -> &'static str;
 
     fn keep(&self, facts: &RequestFacts<'_>, candidate: &Candidate, cx: &Constraints<'_>) -> bool;
 
+    /// Whether the filter steps aside where it would leave nothing.
     fn soft(&self) -> bool {
         false
     }
@@ -128,10 +130,12 @@ pub trait Filter: Any + Send + Sync + Debug {
         false
     }
 
+    /// What the host must feed for this filter to mean anything.
     fn needs(&self) -> Needs {
         Needs::default()
     }
 
+    /// The per-decision scope this stage reads, if it holds one.
     fn scope(&self) -> Option<&dyn DecisionScope> {
         None
     }
@@ -166,9 +170,12 @@ pub trait Filter: Any + Send + Sync + Debug {
 pub struct TieBand(pub f32);
 
 impl TieBand {
+    /// The band of a scorer whose written values are exact in their own right: equal is a tie, a
+    /// rounding difference is not.
     pub const NORMALIZED: Self = Self(1e-6);
 }
 
+/// How the values a scorer writes for the rows of one decision lie ([`Scorer::spread`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum ScoreSpread {
@@ -179,6 +186,7 @@ pub enum ScoreSpread {
     Alike,
 }
 
+/// What a rank's answer left in front, said beside its scores ([`Scorer::score_front`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ScoreFront {
@@ -189,6 +197,7 @@ pub enum ScoreFront {
 }
 
 impl ScoreFront {
+    /// What a stage's scores say of the rows in front under `spread`, read in one pass at the most.
     #[must_use]
     pub fn of(spread: ScoreSpread, stage: &[f32]) -> Self {
         let step = match spread {
@@ -216,6 +225,7 @@ impl ScoreFront {
 /// `out[i]` is the score of `kept[i]`, normalized to `0.0..=1.0` with higher better; a scorer
 /// writes in place and allocates nothing.
 pub trait Scorer: Lifecycle + Debug {
+    /// The scorer's one name for its whole life.
     fn name(&self) -> &'static str;
 
     fn score(
@@ -233,10 +243,14 @@ pub trait Scorer: Lifecycle + Debug {
         true
     }
 
+    /// Whether the scorer may be handed the rows a picker drew first ([`Picker::draw_first`]),
+    /// where no pass over the pool ran before it.
     fn row_wise(&self) -> bool {
         false
     }
 
+    /// Whether the scorer weighs every holder of a request: every row that holds a leading part of
+    /// it, as a host names them in the affinity column's place ([`AffinityRows::holders`]).
     fn weighs_every_holder(&self) -> bool {
         false
     }
@@ -252,10 +266,14 @@ pub trait Scorer: Lifecycle + Debug {
         false
     }
 
+    /// Whether this scorer orders `phase`'s rows by a figure over them: the word the build reads,
+    /// once, for each phase it may hold.
     fn orders_by_its_rows_at(&self, phase: Phase) -> bool {
         self.orders_by_its_rows() && self.orders_at(phase)
     }
 
+    /// Whether this scorer places a keyed request by itself ([`Self::own`]), read once at build;
+    /// the engine asks `own` first where this is the profile's one weighted scorer.
     fn owns(&self) -> bool {
         false
     }
@@ -285,8 +303,8 @@ pub trait Scorer: Lifecycle + Debug {
         0
     }
 
-    /// `most` is one or more and [`MAX_TARGETS`] at the most; it asks about no place behind the one
-    /// that makes them `most`.
+    /// `most` is one or more and [`MAX_TARGETS`] at the most. An override may ask about no place
+    /// behind the one that makes them `most`; the provided one asks about every place.
     fn own_by_place_most(
         &self,
         facts: &RequestFacts<'_>,
@@ -299,6 +317,7 @@ pub trait Scorer: Lifecycle + Debug {
         self.own_by_place(facts, rows, place_of, keep)
     }
 
+    /// How this scorer's values lie ([`ScoreSpread`]), asked once when the engine is built.
     fn spread(&self) -> ScoreSpread {
         ScoreSpread::Any
     }
@@ -319,6 +338,8 @@ pub trait Scorer: Lifecycle + Debug {
         )
     }
 
+    /// Whether this scorer says what a pick's first target holds of its request ([`Self::said`]);
+    /// no entry of the engine reads it.
     fn states_overlap(&self) -> bool {
         false
     }
@@ -329,6 +350,7 @@ pub trait Scorer: Lifecycle + Debug {
         Overlap::default()
     }
 
+    /// What the host must feed for this scorer to mean anything.
     fn needs(&self) -> Needs {
         Needs::default()
     }
@@ -338,26 +360,36 @@ pub trait Scorer: Lifecycle + Debug {
         true
     }
 
+    /// Whether the scorer weighs load against affinity by a gate of its own: it places a request by
+    /// who holds its prefix, and its gate bounds where it sends the request by the workers' load.
     fn balances_load_against_affinity(&self) -> bool {
         false
     }
 
+    /// The per-decision scope this stage reads, if it holds one.
     fn scope(&self) -> Option<&dyn DecisionScope> {
         None
     }
 
+    /// As [`Filter::refuses_by_reports`], for a scorer.
     fn refuses_by_reports(&self) -> bool {
         true
     }
 
+    /// Whether the stage places a request where the ring its caller lends ([`RequestFacts::ring`])
+    /// puts the routing value's own text, as the hash ring keyed by no prefix does.
     fn places_by_key_text(&self) -> bool {
         false
     }
 
+    /// How the stage cuts a request into the heads it places it by on a ring its caller lends
+    /// ([`RequestFacts::ring`]), as the prefix form of the hash ring does; else `None`.
     fn places_by_heads(&self) -> Option<HeadRule<'_>> {
         None
     }
 
+    /// The warm-up ruling this stage applies, where it applies one: what a host that names a pool's
+    /// warming rows enters ([`WarmUpRule::list_warming_rows`]).
     fn warm_up_rule(&self) -> Option<WarmUpRule> {
         None
     }
@@ -397,6 +429,7 @@ pub struct Shortlist {
 }
 
 impl Shortlist {
+    /// Every survivor is compared.
     pub const fn all(survivors: usize) -> Self {
         Self {
             compared: survivors,
@@ -404,6 +437,8 @@ impl Shortlist {
         }
     }
 
+    /// The first `compared` survivors are compared, and the next `alternates` follow the pick as
+    /// alternates.
     #[must_use]
     pub const fn new(compared: usize, alternates: usize) -> Self {
         Self {
@@ -416,6 +451,7 @@ impl Shortlist {
 /// The most refused rows a draw of one or two picks may see before it stops drawing.
 pub const DRAW_BOUND: u32 = 8;
 
+/// The smallest pool at which a picker that draws first is asked to draw rather than run the pass.
 pub const DRAW_FROM: usize = 16;
 
 pub(crate) const RANK_FROM: usize = DRAW_FROM;
@@ -423,6 +459,7 @@ pub(crate) const RANK_FROM: usize = DRAW_FROM;
 // A decision compares the pool's size with one floor for the draw and the ranks.
 const _: () = assert!(RANK_FROM == DRAW_FROM);
 
+/// What a picker draws ([`Picker::unit`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DrawUnit {
@@ -434,8 +471,11 @@ pub enum DrawUnit {
 /// `scores[i]` belongs to `kept[i]`; the picker pushes its pick first and its alternates after it,
 /// and allocates nothing.
 pub trait Picker: Lifecycle + Debug {
+    /// The picker's one name for its whole life.
     fn name(&self) -> &'static str;
 
+    /// Names the set the picker compares, before the scorers run: it moves that set to the front of
+    /// `kept` and says how many survivors behind it follow the pick as alternates.
     fn narrow(
         &self,
         _facts: &RequestFacts<'_>,
@@ -445,6 +485,8 @@ pub trait Picker: Lifecycle + Debug {
         Shortlist::all(kept.len())
     }
 
+    /// Handed what `narrow` left, or every survivor as a plugin hands its fallback: a picker that
+    /// narrows then takes its part here, by the draws its narrowing would have made.
     fn pick(
         &self,
         facts: &RequestFacts<'_>,
@@ -455,10 +497,13 @@ pub trait Picker: Lifecycle + Debug {
         out: &mut Targets,
     );
 
+    /// Whether the picker draws first ([`Picker::draw_first`]), read once per profile at the build;
+    /// the engine asks it to draw over a pool of [`DRAW_FROM`] rows or more.
     fn draws_first(&self) -> bool {
         false
     }
 
+    /// The unit the picker draws ([`DrawUnit`]); a row by default.
     fn unit(&self) -> DrawUnit {
         DrawUnit::Row
     }
@@ -477,6 +522,8 @@ pub trait Picker: Lifecycle + Debug {
         false
     }
 
+    /// [`Picker::draw_first`] over the `open` places by rank, or by position where the view cannot
+    /// narrow them: the retries it took, lost ranks included, or `None` to run the whole pass.
     #[cfg(feature = "in-process")]
     fn draw_first_open(
         &self,
@@ -490,6 +537,7 @@ pub trait Picker: Lifecycle + Debug {
         None
     }
 
+    /// Orders the rows [`Picker::draw_first`] left in `kept`; `scores[i]` belongs to `kept[i]`.
     fn order_drawn(
         &self,
         facts: &RequestFacts<'_>,
@@ -502,48 +550,65 @@ pub trait Picker: Lifecycle + Debug {
         self.pick(facts, candidates, kept, scores, band, out);
     }
 
+    /// Whether the rows a host named in the affinity column's place ([`AffinityRows`]) that every
+    /// filter keeps join, behind them, the rows this picker draws first.
     fn joined_by_named(&self) -> bool {
         false
     }
 
+    /// Whether a picker the rows named join ([`Picker::joined_by_named`]) draws for every request
+    /// when no stage of its profile declares [`Needs::affinity`].
     fn draws_without_named(&self) -> bool {
         false
     }
 
+    /// Whether the picker takes its targets from the best of the rows it is handed and reads no row
+    /// behind them.
     fn front_wise(&self) -> bool {
         false
     }
 
+    /// Whether the picker compares every row it is handed and takes its targets from the best
+    /// scores in their order, drawing only between equal scores.
     fn takes_best(&self) -> bool {
         false
     }
 
+    /// What the host must feed for this picker to mean anything.
     fn needs(&self) -> Needs {
         Needs::default()
     }
 
+    /// As [`Scorer::reads_request`], for a picker: whether it reads a fact of the request it picks
+    /// for beside the request's seed and the decision's instant.
     fn reads_request(&self) -> bool {
         true
     }
 
+    /// The per-decision scope this stage reads, if it holds one.
     fn scope(&self) -> Option<&dyn DecisionScope> {
         None
     }
 
+    /// As [`Filter::refuses_by_reports`], for a picker.
     fn refuses_by_reports(&self) -> bool {
         true
     }
 
+    /// Whether the picker leaves the placement to its binding's sessions assignment (the `manual`
+    /// picker), so the engine places the profile's requests without asking it.
     fn by_assignment(&self) -> bool {
         false
     }
 
+    /// Whether the picker places a request over a pool's workers by itself
+    /// ([`Picker::pick_alone`]), reading no row, no score and no count.
     fn picks_alone(&self) -> bool {
         false
     }
 
-    /// Such a picker's draw must read no value of the seed's stream (debug-asserted), and it must
-    /// answer the same for its life: the build reads it once.
+    /// A picker that takes turns reads no value of the seed's stream in its draw (debug-asserted),
+    /// and must answer the same for its life: the build reads it once.
     fn takes_turns(&self) -> bool {
         false
     }
@@ -573,6 +638,8 @@ pub trait Picker: Lifecycle + Debug {
     }
 }
 
+/// What a picker that places over a pool's workers by itself is handed ([`Picker::pick_alone`]):
+/// the pool's size and its own word.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct PoolWord<'a> {
@@ -594,11 +661,14 @@ pub trait DecisionScope: Send + Sync + Debug {
 
     fn close(&self);
 
+    /// The longest a decision waits for one answer behind this scope, in microseconds: a plugin's
+    /// own frame.
     fn frame_micros(&self) -> u32 {
         0
     }
 }
 
+/// A scorer with its weight in the profile's combination.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct WeightedScorer {
@@ -620,6 +690,7 @@ impl WeightedScorer {
     }
 }
 
+/// One profile: an ordered set of filters, scorers and exactly one picker.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct Profile {
@@ -630,6 +701,8 @@ pub struct Profile {
 }
 
 impl Profile {
+    /// A profile of one picker, with no filter and no scorer: a caller assigns the two lists over
+    /// it.
     #[must_use]
     pub fn of(name: String, picker: Box<dyn Picker>) -> Self {
         Self {
@@ -640,6 +713,8 @@ impl Profile {
         }
     }
 
+    /// What this profile's filters, scorers and picker read from the host beyond the facts every
+    /// view carries; the sample counts only where the profile draws first.
     pub fn needs(&self) -> Needs {
         let filters = self.filters.iter().map(|f| f.needs());
         let scorers = self.scorers.iter().map(|w| w.scorer.needs());
@@ -718,6 +793,7 @@ impl Profile {
         }
     }
 
+    /// Whether any stage holds a [`DecisionScope`].
     pub fn scoped(&self) -> bool {
         self.scopes().next().is_some()
     }
@@ -900,6 +976,8 @@ pub(crate) fn release(payload: Box<dyn Any + Send>) {
     std::mem::forget(next);
 }
 
+/// Per-decision scratch the framework owns; kept by the host per thread so a decision allocates
+/// nothing after the first.
 #[derive(Debug, Default)]
 pub struct Scratch {
     single: Buffers,
@@ -948,6 +1026,8 @@ pub(crate) enum ShedOver {
     Decodes,
 }
 
+/// The table as a keeping decision read it: its commit then moves the pins, so that request's
+/// shadow takes these and not the table.
 #[derive(Clone, Copy, Debug, Default)]
 struct SessionsFound {
     /// A key of `0` is no reading: a present key is never `0`.
@@ -4905,6 +4985,8 @@ fn run_encode(
     run_single(profile, index, facts, pool, set, cx, buf)
 }
 
+/// How a binding places a request: by one profile, as a prefill and decode pair, or as encode,
+/// prefill and decode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Plan {
@@ -4976,6 +5058,7 @@ fn shadow_index(binding: &Binding, phase: Phase) -> Option<u16> {
     }
 }
 
+/// A binding: which profile (or plan of profiles) a request resolves to.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Binding {
@@ -4989,6 +5072,8 @@ pub struct Binding {
 }
 
 impl Binding {
+    /// The binding of the models `model` names to the profile at `profile`, as a document's binding
+    /// that states those two and nothing else: the `single` plan, no shadow and no session rule.
     #[must_use]
     pub fn of(model: String, profile: u16) -> Self {
         Self {
@@ -5119,6 +5204,8 @@ enum Held {
 }
 
 impl Held {
+    /// Not `==` (what `Engine::read_as` asks): two `Called` are never one test, as per-call filters
+    /// are not known to refuse the same rows.
     fn same_test(self, other: Self) -> bool {
         match (self, other) {
             (Self::Unasked, Self::Unasked) => true,
@@ -5300,6 +5387,8 @@ fn live_reader_beside(bindings: &[Binding], at: usize, named_by: &[NamedBy]) -> 
     })
 }
 
+/// The engine: validated profiles and the ordered bindings over them, and the session table the
+/// bindings' sessions rules read.
 #[derive(Debug)]
 pub struct Engine {
     profiles: Vec<Arc<Profile>>,
@@ -5717,6 +5806,8 @@ impl Marks {
             0
         };
         let draws_always = draws_first != 0 && joined == 0;
+        // A profile that draws for every request holds no rank mark: decisions find its draw by
+        // `ahead() == DRAWS_FIRST`.
         let front = profile.picker.front_wise() && !draws_always;
         let ranked = if (scoped | by_assignment) == 0 && order.gains() && front {
             Self::RANKED
@@ -6319,7 +6410,9 @@ impl RowTest<'_> {
 
 impl Engine {
     /// An engine holds at most 65,535 profiles: the position past them marks no profile; stage
-    /// names are not checked here.
+    /// names are not checked here. `needs` carries what no stage declares (a sessions rule's key
+    /// counts, the view's headers); a stage built in code keeps off the stock stages' names, which
+    /// the engine reads as its own.
     pub fn new(
         profiles: Vec<Profile>,
         bindings: Vec<Binding>,
@@ -7201,6 +7294,7 @@ impl Engine {
         }
     }
 
+    /// The session table: the pins of the keys it holds, each placed by a sessions rule.
     pub fn sessions(&self) -> &SessionTable {
         &self.sessions
     }
@@ -7223,15 +7317,20 @@ impl Engine {
         self.sessions.rename_worker(old, new);
     }
 
+    /// Drops the session pins on `workers`, which left membership and do not return as themselves,
+    /// ahead of the absence's time and in one walk of the table.
     pub fn pins_forget(&self, workers: &[WorkerId]) {
         self.sessions.forget_workers(workers);
     }
 
-    /// In microseconds of the decision clock; four hours where a rule has none.
+    /// The longest sessions-rule TTL in microseconds of the decision clock; a rule with none, or no
+    /// rule, counts four hours.
     pub fn pins_absence_micros(&self) -> u64 {
         self.sessions.absence_micros()
     }
 
+    /// What the host must feed before any request exists: every profile's needs and those the build
+    /// was handed, such as a sessions rule's key counts and the view's headers.
     pub fn needs(&self) -> Needs {
         self.needs
     }
@@ -7299,10 +7398,14 @@ impl Engine {
         self.some_stand[at] && entry().is_some_and(|entry| entry.stands[at])
     }
 
+    /// What a decision of `phase` for `model` may read: the needs of each profile and sessions rule
+    /// that may decide it, shadow and canary included, and nothing where no binding matches.
     pub fn needs_for(&self, model: &str, phase: Phase) -> Needs {
         self.reads_as::<false>(model, phase).0
     }
 
+    /// By one lookup, [`Self::needs_for`], whether a profile that may decide it holds a scope
+    /// ([`Profile::scoped`]), shadow included, and whether one refuses by reports.
     pub fn reads_for(&self, model: &str, phase: Phase) -> (Needs, bool, bool) {
         self.reads_as::<true>(model, phase)
     }
@@ -7438,6 +7541,8 @@ impl Engine {
         self.admitted.as_ref().is_some_and(|on| on.trues_up())
     }
 
+    /// False where admission reads in-flight counts: a sibling admission may join the worker before
+    /// the placement takes its `WorkerLoadGuard`, whose take and drop must still reach its latch.
     #[cfg(feature = "in-process")]
     pub(crate) fn sends_serve_load_limits(&self) -> bool {
         self.owes_sends_unadmitted()
@@ -7521,16 +7626,22 @@ impl Engine {
             (self.seat_flags & !SAMPLES_DECISIONS) | (u8::from(sample != 0) * SAMPLES_DECISIONS);
     }
 
+    /// The document's `explain.sample`, zero where it states none: under zero no decision is kept
+    /// to be read later.
     pub fn explain_sample(&self) -> u32 {
         self.explain_sample
     }
 
+    /// The sample of the profile that decides a request of `phase` for `model` ([`Needs::sample`]);
+    /// `0` where it never draws, no binding matches or the first asks a fact of the request.
     pub fn sample_for(&self, model: &str, phase: Phase) -> u32 {
         self.resolve(model, phase).map_or(0, |(_, index, _)| {
             self.profile_needs[usize::from(index)].sample
         })
     }
 
+    /// Whether a scorer of the profile that decides `phase` for `model`, or at a pair's prefill of
+    /// its decode profile, places by the routing value's own text ([`Scorer::places_by_key_text`]).
     #[must_use]
     pub fn states_key_place(&self, model: &str, phase: Phase) -> bool {
         self.key_place_of(self.ring_profiles(model, phase))
@@ -7720,6 +7831,8 @@ impl Engine {
         by_one_rule && !self.bindings.iter().any(shadowed)
     }
 
+    /// The head rule ([`Scorer::places_by_heads`]) of a scorer of the profile that decides `phase`
+    /// for `model`, or at a pair's prefill of its decode profile; `None` where none states one.
     #[must_use]
     pub fn states_head_places(&self, model: &str, phase: Phase) -> Option<HeadRule<'_>> {
         self.head_rule_of(self.ring_profiles(model, phase))
@@ -7799,10 +7912,13 @@ impl Engine {
         Some(binding.decode_profile.unwrap_or(binding.profile))
     }
 
+    /// What any decision of `phase` may read, over every binding that covers the phase.
     pub fn needs_for_phase(&self, phase: Phase) -> Needs {
         self.phase_needs[slot(phase)]
     }
 
+    /// What a host must feed, as rows: one for each model glob the bindings write and each phase
+    /// with something to feed, in the bindings' order.
     pub fn needs_rows(&self) -> Vec<(&str, Phase, Needs)> {
         let (every, _) = self.every_profile();
         let mut rows: Vec<(&str, Phase, Needs)> = Vec::new();
@@ -7862,6 +7978,8 @@ impl Engine {
         shadow.map_or(marks, |own| marks.with_scope_of(*own))
     }
 
+    /// `None` also where the model's first binding asks a fact of the request: its requests find
+    /// their bindings one by one.
     pub fn binding(&self, model: &str, phase: Phase) -> Option<&Binding> {
         self.entry(model, phase).map(|entry| &entry.binding)
     }
@@ -7998,16 +8116,21 @@ impl Engine {
         own.same_test(others) && keyed(live) == keyed(shadow)
     }
 
+    /// `None` also where the model's first binding asks a fact of the request ([`Self::binding`]).
     pub fn profile_for(&self, model: &str, phase: Phase) -> Option<(u16, &Profile)> {
         self.resolve(model, phase)
             .map(|(_, index, profile)| (index, profile))
     }
 
+    /// The warm-up ruling of the profile deciding `phase` for `model`; `None` where it holds no
+    /// warm-up stage, two of them rule by different numbers, or no binding matches.
     pub fn warm_up_rule_for(&self, model: &str, phase: Phase) -> Option<WarmUpRule> {
         let (_, index, _) = self.holders(model, phase)?;
         self.named_by[usize::from(index)].rule
     }
 
+    /// The ruling a host reads a pool's warming rows by for `phase` and `model`:
+    /// [`Self::warm_up_rule_for`], else that of a shadow profile with named rows of its own.
     pub fn pool_rule_for(&self, model: &str, phase: Phase) -> Option<WarmUpRule> {
         self.warm_up_rule_for(model, phase).or_else(|| {
             let (at, rows) = self.shadow_for(model, phase)?;
@@ -8141,6 +8264,8 @@ impl Engine {
         })
     }
 
+    /// The profile's sample; `u32::MAX` names every holder and `0` names no row, the decision then
+    /// handed the column where its needs declare it.
     pub fn affinity_rows_cap(&self, model: &str, phase: Phase) -> u32 {
         self.holders(model, phase)
             .map_or(0, |(_, index, _)| self.named_by[usize::from(index)].cap)
@@ -8437,6 +8562,8 @@ impl Engine {
         of_its_binding().or_else(|| self.asked_holders(model, phase))
     }
 
+    /// Decides a request by one profile over `candidates`, under the `single` plan or for an encode
+    /// item of the `epd` plan; a `single` binding's sessions rule places a keyed request first.
     pub fn decide(
         &self,
         facts: &RequestFacts<'_>,
@@ -8555,6 +8682,7 @@ impl Engine {
         RetryDraw::Draws(sized.then_some(drawn))
     }
 
+    /// Call only over a list that rests: it reads no worker state, veto, exclusion or places.
     #[cfg(feature = "in-process")]
     pub(crate) fn decide_turned(
         &self,
@@ -8833,6 +8961,8 @@ impl Engine {
         Some(decision)
     }
 
+    /// Mirrors `drawn_as` and the draw arms of `decide_as` and `shadow_as`: they change together. A
+    /// rotation profile declines a retry, which keeps the whole-write path.
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(super) fn profile_draws(
@@ -9165,7 +9295,8 @@ impl Engine {
     }
 
     /// Make the live decision through [`Self::decide_keeping`] and hand this call its scratch
-    /// before the scratch decides again; a debug build stops on a plain decision's scratch.
+    /// before the scratch decides again; a debug build stops where the scratch holds this request's
+    /// reading behind a plain decision.
     pub fn shadow(
         &self,
         facts: &RequestFacts<'_>,
@@ -9711,7 +9842,8 @@ impl Engine {
             if all_vetoed {
                 pick.trace.lifted = LiftedVeto::Overload;
             }
-            // The key is claimed at the decision, so concurrent requests agree on the first claim.
+            // The key is claimed at the decision, so concurrent requests agree on the first claim
+            // where its worker survives this decision.
             if let Some(&first_target) = pick.targets.first() {
                 let first = first_target.id;
                 if KEPT && pins.contains(&first) {

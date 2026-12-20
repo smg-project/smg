@@ -151,8 +151,6 @@ impl Engine {
             prefill_shown.then(|| prefill_profile.open(&prefill_facts, prefills, pool));
         let _decode_opened =
             decode_shown.then(|| decode_profile.open(&decode_facts, decodes, pool));
-        // The prefill pool narrows to prefills with a partner the decode hard filters keep, before
-        // the prefill picker truncates to its targets, so a pair that exists is found.
         debug_assert!(
             pools.table.validate().is_ok(),
             "the pair table is not valid: {}",
@@ -161,6 +159,8 @@ impl Engine {
                 .validate()
                 .map_or_else(|clause| clause.to_string(), |()| String::new())
         );
+        // The prefill pool narrows to prefills with a partner the decode hard filters keep, before
+        // the prefill picker truncates to its targets, so a pair that exists is found.
         let mut open = places::rows(decodes, decode_cx)
             .filter(|d| {
                 d.pair_class != 0
@@ -346,14 +346,14 @@ impl Engine {
                     prefill = step;
                 } else {
                     let says = vetoed == AllVetoed::Shed;
-                    // Their classes are written over the classes with an open partner, which
-                    // nothing below reads.
                     let all = &scratch.firsts;
                     let pairs = |c: &Candidate| classed(all, c.pair_class);
                     let any_pairs = prefills.iter().any(pairs);
                     let unlifted =
                         |c: &Candidate| lifted_run.is_none() || sides[0].but_for_the_limit(c);
                     let (mut routable, mut pair_stands) = (0usize, false);
+                    // Routable prefills' classes overwrite the classes with an open partner, which
+                    // nothing below reads.
                     scratch.classes.clear();
                     for c in takes.places().filter(|c| takes.but_for_the_limit(c)) {
                         routable += 1;
@@ -581,7 +581,7 @@ impl Engine {
             && classes.one_pair_over(rows[0], rows[1])
     }
 
-    /// Asked before a record is written; answers the two profiles, for that kind alone.
+    /// Asked before a record is written; answers the two profiles for the `PASS` kind alone.
     #[cfg(feature = "in-process")]
     pub(crate) fn pair_drawn_for<const PASS: bool>(
         &self,
@@ -789,6 +789,8 @@ impl Engine {
         self.decode_again(facts, pool, pools, held, decode_cx, scratch)
     }
 
+    /// [`Self::decide_decode`] for a caller that holds the seed of its pair's first decision
+    /// ([`Trace::seed`]): `first_seed`.
     #[expect(
         clippy::too_many_arguments,
         reason = "the decode entry's inputs, beside the first decision's seed"

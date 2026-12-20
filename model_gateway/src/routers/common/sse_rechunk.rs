@@ -34,8 +34,9 @@ pub struct RechunkPolicy {
     pub flush: FlushTiming,
 }
 
-/// Arrivals and cuts do not reset an ongoing wait; once a cut or flush ends it, newly eligible text
-/// starts a new wait, even within the same chunk.
+/// `Idle` counts silence from the last chunk. Under `Deadline`, arrivals and cuts do not reset an
+/// ongoing wait; once a cut or flush ends it, newly eligible text starts a new wait, even within
+/// the same chunk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlushTiming {
     Idle(Duration),
@@ -56,6 +57,8 @@ const PAYLOAD_FIELDS: [&str; 3] = ["reasoning_content", "reasoning", "content"];
 /// half. Repeating it on synthesized slices would duplicate the payload.
 const PROMPT_TEXT: &str = "prompt_text";
 
+/// Re-chunks one SSE stream's text deltas: the caller feeds it the body chunks in order and
+/// forwards the bytes it returns.
 pub struct SseRechunker<O = NoopObserver> {
     policy: RechunkPolicy,
     partial: Vec<u8>,
@@ -94,8 +97,10 @@ enum Slot {
 /// One observer per stream, called in client order on the relay task. A slow observer
 /// holds up the slice and the bounded channel behind it without losing the slice.
 pub trait DeltaObserver {
+    /// Called once when the stream opens, before any slice.
     fn open(&mut self) {}
 
+    /// Decides whether this slice is emitted; called before any of its bytes are written.
     fn on_slice(&mut self, slice: DeltaSlice<'_>) -> Verdict;
 
     /// Relays skip this if the observer stops the stream or the client leaves first; use `Drop` for
@@ -103,6 +108,7 @@ pub trait DeltaObserver {
     fn end(&mut self) {}
 }
 
+/// The observer of a stream nobody watches: its calls compile away.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoopObserver;
 
@@ -132,6 +138,7 @@ pub enum Verdict {
     Terminate(StreamStop),
 }
 
+/// Supplies the `message` and `type` of the gateway's final error event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StreamStop {
     pub message: String,
@@ -222,6 +229,7 @@ impl<O: DeltaObserver> SseRechunker<O> {
         Bytes::from(out)
     }
 
+    /// Whether [`Self::flush_pending`] has enough to emit.
     pub fn has_pending(&self) -> bool {
         let tail = self.policy.min_tail_chars;
         self.fields.iter().any(|pending| pending.chars >= tail)
@@ -268,6 +276,8 @@ impl<O: DeltaObserver> SseRechunker<O> {
         Bytes::from(out)
     }
 
+    /// Flushes buffered text and, unless the observer stopped the stream, adds any unfinished
+    /// frame.
     pub fn finish(&mut self) -> Bytes {
         let mut out = Vec::new();
         self.flush(&mut out);

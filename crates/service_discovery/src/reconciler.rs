@@ -18,9 +18,12 @@ use super::{
     series,
 };
 
+/// Reserved for discovery provenance: only this module writes labels under it.
 pub const DISCOVERY_LABEL_PREFIX: &str = "smg.ai/discovery-";
 pub use smg_worker::labels::DISCOVERY_PROVIDER_LABEL;
+/// The label that holds the provider's stable identity for the worker instance.
 pub const DISCOVERY_ID_LABEL: &str = "smg.ai/discovery-id";
+/// The label that holds a BLAKE3 fingerprint of the `DiscoveredWorker` a worker came from.
 pub const DISCOVERY_SPEC_HASH_LABEL: &str = "smg.ai/discovery-spec-hash";
 
 #[derive(Debug, Default, PartialEq)]
@@ -128,8 +131,9 @@ pub(super) struct ReconcileActions {
     pub(super) remove: Vec<RemovalTarget>,
 }
 
-/// A same-instance worker with stale configuration is not removed: the Upsert replaces it in place,
-/// whereas a removal would later delete the updated worker at that URL.
+/// A same-instance worker with stale configuration is removed only as a leftover beside a
+/// registration with the published configuration; else the Upsert replaces it in place, as a
+/// removal would later delete the updated worker at that URL.
 pub(super) fn compute_actions(
     desired: &DesiredState,
     registered: &[OwnedWorker],

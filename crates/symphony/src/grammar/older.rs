@@ -4,6 +4,8 @@
 use super::{Bound, Grammar, Tag};
 
 impl Grammar {
+    /// The same language as a grammar without `optional`, `plus` and `star`, which an older grammar
+    /// compiler refuses.
     #[must_use]
     pub fn in_older_vocabulary(self) -> Grammar {
         older(self, &[], true)
@@ -12,6 +14,8 @@ impl Grammar {
 
 fn older(grammar: Grammar, ends: &[String], tail: bool) -> Grammar {
     match grammar {
+        // The older matcher cannot build a text whose excludes start with its tag's end; last
+        // before that end, they are redundant.
         Grammar::AnyText { excludes } if tail && !ends.is_empty() => Grammar::AnyText {
             excludes: excludes
                 .into_iter()
@@ -92,8 +96,9 @@ fn optional(content: Grammar) -> Grammar {
     }
 }
 
-/// The tag around the item becomes the nearest tag of the item's texts, whose stop strings the
-/// engines read from it, so the enclosing `ends` go into those texts' excludes.
+/// An item that is not a tag goes under an empty tag, which becomes the nearest tag of the item's
+/// texts, whose stop strings the engines read from it, so the enclosing `ends` go into those
+/// texts' excludes.
 fn list(item: Grammar, separator: String, at_least_one: bool, ends: &[String]) -> Grammar {
     let tags = tags_of(&item).unwrap_or_else(|| {
         vec![Tag::bounded(
@@ -150,8 +155,8 @@ fn tags_of(grammar: &Grammar) -> Option<Vec<Tag>> {
     }
 }
 
-/// An unlimited element that does not end the sequence goes under a tag whose end is the constant
-/// text after it.
+/// An unlimited element that does not end the sequence, which the older analyzer refuses, goes
+/// under a tag whose end is the text after it, where that text is all constant.
 fn sequence(elements: Vec<Grammar>, ends: &[String], tail: bool) -> Grammar {
     let last = elements.len().saturating_sub(1);
     let mut out: Vec<Grammar> = Vec::with_capacity(elements.len());

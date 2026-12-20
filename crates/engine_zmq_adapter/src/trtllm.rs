@@ -20,6 +20,8 @@ use crate::{
     structured_outputs::{ConstraintRef, StructuredOutputsSupport},
 };
 
+/// Streaming generate output for one TensorRT-LLM sub-request: each slim record becomes a
+/// vLLM-proto `GenerateResponse` tagged with this sub's choice `index`.
 pub struct TrtllmGenerateStream {
     inner: TrtllmStream,
     state: StreamState,
@@ -41,14 +43,18 @@ impl TrtllmGenerateStream {
         }
     }
 
+    /// The choice index this stream stamps on its responses.
     pub fn index(&self) -> u32 {
         self.index
     }
 
+    /// The id the caller submitted this choice's request under.
     pub fn request_id(&self) -> &str {
         self.inner.request_id()
     }
 
+    /// The engine index this choice's request went to; `None` for an engine whose identity names no
+    /// index.
     pub fn engine_index(&self) -> Option<u32> {
         self.inner.engine_index()
     }
@@ -125,6 +131,8 @@ impl Stream for TrtllmGenerateStream {
     }
 }
 
+/// A vLLM-proto response as the proto the `TrtllmService` answers with, under `request_id` (the
+/// vLLM proto carries none).
 pub fn to_trtllm_response(
     request_id: &str,
     response: vllm::GenerateResponse,

@@ -8,14 +8,22 @@ use serde::Deserialize;
 #[cfg(feature = "runtime")]
 use crate::{identity::basic::Worker, settings::PdPairingMode, worker::WorkerType};
 
+/// The label a worker's prepared-input capability arrives in, as one JSON object.
 pub const CAPABILITY_LABEL: &str = "sglang_prepared";
 
+/// The label of the prepared-input key a prefill and a decode must share; the pairing descriptor
+/// reads it.
 pub const PAIRING_KEY_LABEL: &str = "sglang_prepared_key";
 
+/// The version of the prepared-input contract the pair rule takes.
 pub const VERSION: u32 = 1;
 
+/// The layout contract the pair rule takes: the form in which a prefill hands the prepared layout
+/// on.
 pub const LAYOUT: &str = "sglang_native_manifest_v1";
 
+/// Whether `topology_contract` names the single-host topology of `tp_size` ranks: one, two, four or
+/// eight.
 pub fn is_valid_topology(tp_size: u32, topology_contract: &str) -> bool {
     matches!(
         (tp_size, topology_contract),
@@ -55,6 +63,7 @@ impl PreparedInputCapability {
         serde_json::from_str(label).ok()
     }
 
+    /// The capability among a worker's labels, where they carry one that parses.
     pub fn of(labels: &HashMap<String, String>) -> Option<Self> {
         Self::parse(labels.get(CAPABILITY_LABEL)?)
     }
@@ -71,6 +80,8 @@ impl PreparedInputCapability {
             && self.embedding_dtype == other.embedding_dtype
     }
 
+    /// Whether this encoder capability serves `worker`'s on the side `expected_worker_role`: the
+    /// contracts this crate pairs agree, and the embedding backend unless the worker is a decode.
     pub fn serves(&self, worker: &Self, expected_worker_role: &str) -> bool {
         self.role == "encoder"
             && worker.role == expected_worker_role
@@ -87,6 +98,8 @@ impl PreparedInputCapability {
     }
 }
 
+/// Whether `encoder` prepares input that a prefill or decode `worker` takes: each carries a
+/// capability, the two run one runtime, and the capabilities agree for the worker's side.
 #[cfg(feature = "runtime")]
 pub fn compatible(encoder: &dyn Worker, worker: &dyn Worker) -> bool {
     let (Some(e), Some(w)) = (encoder.prepared_input(), worker.prepared_input()) else {
@@ -111,12 +124,16 @@ fn serves(
         && e.serves(w, expected_role)
 }
 
+/// Whether an encoder, a prefill and a decode form one prepared-input pipeline: the encoder serves
+/// the prefill, and the prefill and decode pass [`pd_pair_fits`].
 #[cfg(feature = "runtime")]
 pub fn pipeline_fits(encoder: &dyn Worker, prefill: &dyn Worker, decode: &dyn Worker) -> bool {
     // Only the prefill receives embeddings, so only its embedding backend must match the encoder's.
     compatible(encoder, prefill) && pd_pair_fits(prefill, decode)
 }
 
+/// Whether `prefill` and `decode` hold those roles, carry capabilities, run one runtime, and share
+/// a prepared-input contract and KV backend.
 #[cfg(feature = "runtime")]
 pub fn pd_pair_fits(prefill: &dyn Worker, decode: &dyn Worker) -> bool {
     let (Some(p), Some(d)) = (prefill.prepared_input(), decode.prepared_input()) else {

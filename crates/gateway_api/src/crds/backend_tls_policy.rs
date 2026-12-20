@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use super::common::ParentReference;
 
+/// TLS server verification for backend Services and InferencePools.
 #[derive(CustomResource, Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[kube(
     group = "gateway.networking.k8s.io",
@@ -27,6 +28,7 @@ pub struct BackendTLSPolicySpec {
     pub options: Option<BTreeMap<String, String>>,
 }
 
+/// A Service or InferencePool in the policy's namespace, optionally scoped to a named port.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalPolicyTargetReferenceWithSectionName {
@@ -38,6 +40,7 @@ pub struct LocalPolicyTargetReferenceWithSectionName {
     pub section_name: Option<String>,
 }
 
+/// An object in the referrer's namespace, such as a ConfigMap or Secret.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalObjectReference {
@@ -63,6 +66,7 @@ pub enum SubjectAltNameType {
     Unknown,
 }
 
+/// One Subject Alternative Name entry accepted on the backend's certificate.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SubjectAltName {

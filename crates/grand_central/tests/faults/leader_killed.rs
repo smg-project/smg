@@ -89,7 +89,8 @@ fn check_takeover(
 const REDIALS_WITHIN: Duration = Duration::from_secs(2);
 
 /// A new leader with no copied list answers `Busy` until its rows stood still 5 s, at a look once a
-/// second; a gateway's watch then reads the list within a redial.
+/// second (`SETTLE` and `LOOK`, `watch_workers.rs`); a gateway's watch then reads the list within a
+/// redial.
 const PROVEN_WITHIN: Duration = Duration::from_secs(5 + 1);
 
 const FAILED_ALLOWED: usize = 0;

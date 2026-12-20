@@ -44,6 +44,8 @@ impl SecretFile {
             .map_err(|e| self.bad_file(path, &format!("the file cannot be read: {e}")))
     }
 
+    /// The file's value with surrounding whitespace trimmed; an error when it is empty or holds
+    /// more than one line.
     pub fn value(&self, path: &Path) -> ConfigResult<String> {
         let content = self.read(path)?;
         let value = content.trim();
@@ -76,6 +78,7 @@ impl SecretFile {
     }
 }
 
+/// Split on the given separators, trim entries and skip empty entries and those starting with `#`.
 pub fn entries_of(text: &str, separators: &[char]) -> Vec<String> {
     text.split(separators)
         .map(str::trim)
@@ -84,6 +87,8 @@ pub fn entries_of(text: &str, separators: &[char]) -> Vec<String> {
         .collect()
 }
 
+/// The fields of an `id:name:role:key` control-plane key entry, for a language binding that builds
+/// its own entry.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ControlPlaneApiKeyParts<'a> {
     pub id: &'a str,
@@ -133,6 +138,7 @@ pub fn control_plane_api_key_parts(key_str: &str) -> ConfigResult<ControlPlaneAp
     })
 }
 
+/// Parses an `id:name:role:key` entry into an [`ApiKeyEntry`], which keeps only the key's hash.
 pub fn parse_control_plane_api_key(key_str: &str) -> ConfigResult<ApiKeyEntry> {
     let parts = control_plane_api_key_parts(key_str)?;
     Ok(ApiKeyEntry::new(

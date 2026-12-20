@@ -35,7 +35,7 @@ pub(crate) enum StreamAction {
     Forward,
     /// Accumulate the event for tool execution, do not send downstream.
     Buffer,
-    /// Drop the event, no tool run
+    /// Drop the event; no tool runs.
     Drop,
     /// Run the MCP tool. A triggering `function_call_arguments.done` is forwarded (as
     /// `mcp_call_arguments.done`) if the flag is set; a triggering `output_item.done` is not.
@@ -109,6 +109,7 @@ impl FunctionCallInProgress {
         !self.name.is_empty()
     }
 
+    /// Whether the call has its name and its arguments have ended, so it can be dispatched.
     pub fn is_closed(&self) -> bool {
         self.is_complete() && self.arguments_ended
     }
@@ -283,6 +284,7 @@ impl StreamingToolHandler {
         !self.client_call_indices.is_empty()
     }
 
+    /// Whether one of the turn's closed items is a call the client must answer.
     pub fn holds_closed_client_call(&self) -> bool {
         self.closed_items
             .iter()
@@ -321,6 +323,7 @@ impl StreamingToolHandler {
         self.accumulator.keep_unfinished_outcome(event);
     }
 
+    /// Whether the upstream's `response.completed` arrived.
     pub fn turn_completed(&self) -> bool {
         self.accumulator.is_completed()
     }
@@ -334,6 +337,8 @@ impl StreamingToolHandler {
         accumulator.into_final_response()
     }
 
+    /// Parse the event's data and decide its action as [`Self::process_parsed`] does; data that is
+    /// not JSON is forwarded.
     pub fn process_event(&mut self, event_name: Option<&str>, data: &str) -> StreamAction {
         match serde_json::from_str::<Value>(data) {
             Ok(parsed) => self.process_parsed(event_name, &parsed),
@@ -344,6 +349,7 @@ impl StreamingToolHandler {
         }
     }
 
+    /// Ingest an event whose data is already parsed and decide what to do with it.
     pub fn process_parsed(&mut self, event_name: Option<&str>, parsed: &Value) -> StreamAction {
         self.accumulator.ingest_parsed(event_name, parsed);
 
@@ -499,6 +505,8 @@ impl StreamingToolHandler {
             .collect()
     }
 
+    /// Take the items still open, each closed (the upstream's final copy, else marked `incomplete`
+    /// or `failed`), with its client output index.
     pub fn take_open_items(&mut self) -> Vec<(usize, Value)> {
         let open_items = std::mem::take(&mut self.open_items);
         open_items
@@ -783,7 +791,7 @@ impl StreamingToolHandler {
     }
 
     /// Call where a turn ends (end of stream, a terminal other than `response.completed`, a stream
-    /// error); returns whether a pending call can now go to the tool loop.
+    /// error); returns whether there were waiting calls and a pending call can now be dispatched.
     pub fn end_waiting_calls(&mut self) -> bool {
         if self.waiting_call_indices.is_empty() {
             return false;
@@ -802,6 +810,7 @@ impl StreamingToolHandler {
             .any(FunctionCallInProgress::is_closed)
     }
 
+    /// Take calls ready for dispatch (see [`FunctionCallInProgress::is_closed`]).
     pub fn take_pending_calls(&mut self) -> Vec<FunctionCallInProgress> {
         let closed: Vec<_> = if self
             .pending_calls
@@ -823,6 +832,7 @@ impl StreamingToolHandler {
         closed
     }
 
+    /// Take all pending calls, even those still streaming arguments.
     pub fn take_half_open_calls(&mut self) -> Vec<FunctionCallInProgress> {
         self.dispatched_tool_call_indices
             .extend(self.pending_calls.iter().map(|call| call.output_index));

@@ -87,10 +87,12 @@ pub struct AppliedSpec {
 }
 
 impl AppliedSpec {
+    /// The generation `document` validates into ([`PolicySpec::validate`]).
     pub fn validate(document: &PolicySpec) -> Result<Self, SpecError> {
         Self::validate_with(document, &[])
     }
 
+    /// [`Self::validate`] with the host's additional denied headers.
     pub fn validate_with(
         document: &PolicySpec,
         denied_headers: &[&str],
@@ -246,6 +248,8 @@ impl AppliedSpec {
         self
     }
 
+    /// Generation zero, which a store holds before any spec is applied and which declines every
+    /// decision.
     #[must_use]
     pub fn unbound() -> Self {
         Self {
@@ -293,6 +297,8 @@ impl AppliedSpec {
         &self.refusals
     }
 
+    /// The resolved signals, for building cells in the order expected by
+    /// [`StageBuild::signal_column`](crate::stages::StageBuild::signal_column).
     pub fn signal_columns(&self) -> &[SignalColumn] {
         &self.signal_columns
     }
@@ -307,6 +313,7 @@ impl AppliedSpec {
         self.engine.generation()
     }
 
+    /// [`PolicySpec::digest`] of the validated spec, or `None` if unbound.
     #[must_use]
     pub fn digest(&self) -> Option<Digest> {
         self.digest
@@ -317,6 +324,8 @@ impl AppliedSpec {
         &self.engine
     }
 
+    /// Binding or profile paths and roles that ask for overload handling without a load limit in
+    /// the document this generation was built from.
     #[cfg(feature = "in-process")]
     #[must_use]
     pub fn overload_without_load_limits(
@@ -403,6 +412,7 @@ impl AppliedSpec {
         &self.built_from.view.boundaries
     }
 
+    /// The view's per-request cap on prefix hashes (see [`Self::block_hashes_read`]).
     #[must_use]
     pub fn max_block_hashes(&self) -> usize {
         usize::try_from(self.max_block_hashes).unwrap_or(usize::MAX)
@@ -473,6 +483,7 @@ impl AppliedSpec {
         self.no_block
     }
 
+    /// Inputs the host must supply (see [`Engine::needs`]).
     #[must_use]
     pub fn needs(&self) -> Needs {
         self.engine.needs()
@@ -507,7 +518,8 @@ impl AppliedSpec {
     }
 
     /// Hosts deriving keys this way must set [`StageRegistry::keying_by_binding`] and set model,
-    /// phase, prompt sizes, tenant, priority and visible headers first.
+    /// phase, prompt sizes, tenant, priority, visible headers and any uncached token estimate
+    /// inputs a binding matches on first.
     #[must_use]
     pub fn key_sources_of(&self, facts: &RequestFacts<'_>) -> Option<&KeySources> {
         let at = self.engine.binding_position_of(facts, facts.phase)?;
@@ -523,7 +535,8 @@ impl AppliedSpec {
         self.names_key_source
     }
 
-    /// Without a key that ring scores every worker zero and places nothing for the binding.
+    /// Without a key, a `consistent-hash` ring with no `prefix_tokens` scores every worker zero
+    /// and places nothing for the binding.
     #[cfg(feature = "in-process")]
     pub(crate) fn keyless_rings(&self) -> &[u32] {
         &self.keyless_rings
@@ -558,21 +571,23 @@ impl AppliedSpec {
         sources.any(|sources| sources.issues().is_some())
     }
 
-    /// A host that needs the body to identify the binding by model must keep every request body
-    /// readable while this generation is in force.
+    /// Where true, a host that needs the body to identify the binding by model must keep every
+    /// request body readable while this generation is in force.
     #[must_use]
     pub fn reads_request_id(&self) -> bool {
         let mut sources = self.key_sources.iter().flatten();
         sources.any(KeySources::reads_rid)
     }
 
+    /// Whether any key source sets [`KeySourceSpec::target`]; when false, a host need not read
+    /// headers for a target.
     #[must_use]
     pub fn names_target(&self) -> bool {
         self.names_target
     }
 
-    /// A host passing less than the body as the prompt must supply the size separately
-    /// (`Stated::sized`) for every request in that generation.
+    /// Where true, a host passing less than the body as the prompt must supply the size
+    /// separately (`Stated::sized`) for every request in this generation.
     #[must_use]
     pub const fn limits_tokens(&self) -> bool {
         self.limits_tokens
@@ -584,12 +599,13 @@ impl AppliedSpec {
         self.overload_switch
     }
 
+    /// The spec's `plans.pd-pair.pairing` mode for deriving a model's pair classes.
     #[must_use]
     pub fn pairing(&self) -> Pairing {
         self.pairing
     }
 
-    /// A host that sends decode after prefill sets
+    /// Under [`DecodePick::AfterPrefill`], a host that sends decode after prefill sets
     /// [`Constraints::decode_later`](crate::engine::view::Constraints::decode_later) and asks for
     /// decode again once prefill answers.
     #[must_use]
@@ -597,11 +613,13 @@ impl AppliedSpec {
         self.decode_pick
     }
 
+    /// Lists used to build worker candidate rows.
     #[must_use]
     pub fn lists(&self) -> &ViewLists {
         &self.lists
     }
 
+    /// Headers stages may read, in `view.headers` order.
     pub fn view_headers(&self) -> impl Iterator<Item = &str> {
         self.view_headers.iter().map(|(name, _)| &**name)
     }

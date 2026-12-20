@@ -1473,6 +1473,7 @@ const KIMI_K3_OUTPUTS: &[&str] = &[
     "<|open|>think<|sep|>Only a thought.",
     "Plain prose with no marker at all.",
     "",
+    // Nested one container past `PartialJson::DEFAULT_MAX_DEPTH`, the arguments object counted.
     "<|open|>think<|sep|><|close|>think<|sep|>\
      <|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|>\
      <|open|>call tool=\"f\" index=\"1\"<|sep|>\
@@ -1541,6 +1542,7 @@ const OLMO3_OUTPUTS: &[&str] = &[
 const LFM_OUTPUTS: &[&str] = &[
     "<|tool_call_start|>[get_weather(city='Paris', note='it\\'s fine'), get_stock_price()]\
      <|tool_call_end|>",
+    // Nested one container past `PartialJson::DEFAULT_MAX_DEPTH`, the arguments object counted.
     "<|tool_call_start|>[get_weather(days=[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]])]<|tool_call_end|>",
     "<|tool_call_start|>[get_weather(days=[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[",
     "<|tool_call_start|>[get_weather(days=[\"\\u1\"]",
@@ -1796,6 +1798,7 @@ const GLM_OUTPUTS: &[&str] = &[
      </tool_call>",
     "<think></think><tool_call>get_weather<arg_key>city</arg_key><arg_value>Par",
     "<think></think><tool_call>get_weather<arg_key>city</arg_key><arg_value>Par</tool_call>",
+    // Nested one container past `PartialJson::DEFAULT_MAX_DEPTH`, the arguments object counted.
     "<think></think><tool_call>get_weather<arg_key>days</arg_key><arg_value>[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]</arg_value>\
      </tool_call>",
     "<think></think><tool_call>get_weather<arg_key>days</arg_key><arg_value>[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[",

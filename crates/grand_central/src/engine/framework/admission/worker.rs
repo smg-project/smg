@@ -675,6 +675,7 @@ impl Since {
         let mut was = self.load.over.load(SeqCst);
         loop {
             let turn = self.load.restating.load(SeqCst);
+            // A restate under way holds its sends in neither the tally nor what it states.
             if turn & 1 != 0 {
                 if self.leave_to_restate(turn) {
                     return RecheckStep {
@@ -753,7 +754,8 @@ impl Since {
     }
 
     /// Returns true when the restate of `turn` is still under way and will recheck the worker at
-    /// its end; the ask is stored before the second read.
+    /// its end; the ask is stored before rereading `restating`, which the restate bumps before
+    /// taking the ask.
     fn leave_to_restate(&self, turn: u32) -> bool {
         self.load.rejudge.store(true, SeqCst);
         self.load.restating.load(SeqCst) == turn

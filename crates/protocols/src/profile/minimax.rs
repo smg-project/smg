@@ -5,12 +5,9 @@ use crate::{
     common::{invalid, ContentPart},
 };
 
-/// `minimal` is rendered as the lowest, `none` switches thinking off instead, any other value is
-/// the default depth.
 pub(super) const EFFORT_LEVELS: [&str; 5] = [EFFORT_LOW, "medium", "high", "xhigh", "max"];
 pub(super) const EFFORT_LOW: &str = "low";
 pub(super) const EFFORT_MINIMAL: &str = "minimal";
-/// `adaptive`, or any other value, leaves the template's default.
 pub(super) const THINKING_MODE_KEY: &str = "thinking_mode";
 pub(super) const THINKING_MODE_ENABLED: &str = "enabled";
 pub(super) const THINKING_MODE_DISABLED: &str = "disabled";

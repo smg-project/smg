@@ -1393,6 +1393,7 @@ fn pin_grouped_dp_prefill_room(
     if prefill.dp_rank().is_some() {
         return None;
     }
+    // The engine places by the room's residue modulo the engines its connection connected.
     let ranks = prefill_engines()
         .or_else(|| prefill.dp_size())
         .filter(|&ranks| ranks > 1)?;
@@ -1671,6 +1672,8 @@ pub(crate) struct PdSides<'a> {
     pub(crate) decode_label: &'static str,
     pub(crate) request_id: String,
     pub(crate) prompt_tokens: u64,
+    /// The client's flag, not the prefill request's: the sequential shape sends its prefill
+    /// unstreamed.
     pub(crate) streaming: bool,
     pub(crate) awaits_encode: bool,
 }
@@ -2832,6 +2835,7 @@ pub(crate) async fn dispatch_prefill_within(
         };
         let Some(timed) = timed else {
             // A silence verdict here would charge the worker with the embedding that is not coming.
+            // The watch goes first: a retired call holding it keeps the other encode sends alive.
             drop(encode);
             return dispatch.await;
         };

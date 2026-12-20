@@ -51,10 +51,12 @@ pub(crate) struct Template {
     unsupported: Option<LoadError>,
 }
 
+/// A loaded response template, like transformers' `ResponseTemplate`.
 #[derive(Debug, Clone)]
 pub struct ResponseTemplate(pub(crate) Arc<Template>);
 
 impl ResponseTemplate {
+    /// Suffix after the last start anchor, or all `text` if [`Self::last_anchor_end`] is `None`.
     pub fn truncate_past_last_anchor<'a>(&self, text: &'a str) -> &'a str {
         &text[self.last_anchor_end(text).unwrap_or(0)..]
     }
@@ -392,6 +394,8 @@ fn field_transform(
     Ok((transform, transform_each))
 }
 
+/// Like [`read_response_template`], but also rejects templates the parser cannot reproduce exactly,
+/// returning [`ResponseTemplate::unsupported`]'s error.
 pub fn load_response_template(spec: &Value) -> Result<ResponseTemplate, LoadError> {
     let template = read_response_template(spec)?;
     match template.unsupported() {

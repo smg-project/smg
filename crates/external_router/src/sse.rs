@@ -50,6 +50,7 @@ impl SseEncoder {
         }
     }
 
+    /// Encode `data: {json}\n\n`.
     pub fn encode_data<T: Serialize>(&mut self, value: &T) -> Result<Bytes, SseEncodeError> {
         self.begin();
         self.buf.extend_from_slice(b"data: ");
@@ -58,6 +59,7 @@ impl SseEncoder {
         Ok(self.frame())
     }
 
+    /// Encode `event: {type}\ndata: {json}\n\n` (Anthropic/Responses format).
     pub fn encode_event<T: Serialize>(
         &mut self,
         event_type: &str,
@@ -76,7 +78,7 @@ impl SseEncoder {
     }
 
     /// Clears what a failed serialization left, since a split runs only on success; after a frame
-    /// larger than a block, reserves the last frame's size plus one block.
+    /// larger than a block, takes back a free block of its size or reserves its size plus a block.
     fn begin(&mut self) {
         self.buf.clear();
         if self.last_len <= FRAME_BLOCK {
@@ -96,6 +98,7 @@ impl SseEncoder {
         frame
     }
 
+    /// `data: [DONE]\n\n` — static bytes, zero allocation.
     pub fn done() -> Bytes {
         Bytes::from_static(b"data: [DONE]\n\n")
     }
@@ -148,6 +151,7 @@ pub enum SseEncodeError {
 
 const DEFAULT_MAX_BUFFER_SIZE: usize = 1024 * 1024; // 1 MB
 
+/// Buffers incoming bytes and yields complete SSE frames.
 pub struct SseDecoder {
     buf: Vec<u8>,
     consumed: usize,
@@ -162,6 +166,7 @@ pub struct SseFrame<'a> {
 }
 
 impl<'a> SseFrame<'a> {
+    /// Deserialize the data as JSON, on demand.
     pub fn decode_data<T: serde::de::DeserializeOwned>(&self) -> Result<T, serde_json::Error> {
         serde_json::from_str(&self.data)
     }
@@ -202,6 +207,7 @@ impl SseDecoder {
         }
     }
 
+    /// Append bytes; `Err(BufferOverflow)` when the unconsumed bytes would pass the size limit.
     pub fn push(&mut self, chunk: &[u8]) -> Result<(), SseDecodeError> {
         if self.buf.len() + chunk.len() > self.max_size {
             self.compact();
@@ -243,6 +249,7 @@ impl SseDecoder {
         }
     }
 
+    /// Drop the consumed bytes from the buffer; call it once after `next_frame` returns `None`.
     pub fn compact(&mut self) {
         if self.consumed > 0 {
             self.buf.drain(..self.consumed);
@@ -278,6 +285,7 @@ impl SseDecoder {
         owned.map(Ok)
     }
 
+    /// The number of bytes received and not yet consumed.
     pub fn buffered_len(&self) -> usize {
         self.buf.len() - self.consumed
     }
@@ -289,6 +297,8 @@ impl Default for SseDecoder {
     }
 }
 
+/// Parse one SSE block already extracted from the stream into an [`SseFrame`], without the
+/// [`SseDecoder`] machinery.
 pub fn parse_block(block: &str) -> Option<SseFrame<'_>> {
     parse_frame(block.trim_end_matches(['\r', '\n']))
 }
@@ -423,16 +433,21 @@ fn parse_frame(frame: &str) -> Option<SseFrame<'_>> {
     })
 }
 
+/// Capacity of SSE and streaming HTTP body channels; bounded so a slow client makes `send` await
+/// rather than the gateway buffer it.
 pub const SSE_CHANNEL_BUFFER: usize = 32;
 
+/// Sender half of the bounded SSE body channel (see [`SSE_CHANNEL_BUFFER`]).
 pub type SseSender = mpsc::Sender<Result<Bytes, io::Error>>;
 
+/// Receiver half of a bounded SSE body channel, consumed by [`build_sse_response`].
 pub type SseReceiver = mpsc::Receiver<Result<Bytes, io::Error>>;
 
 pub fn sse_channel() -> (SseSender, SseReceiver) {
     mpsc::channel(SSE_CHANNEL_BUFFER)
 }
 
+/// Build an HTTP response with SSE headers and streaming body from a bounded receiver.
 #[expect(
     clippy::expect_used,
     reason = "Response::builder with static headers and valid status code is infallible"

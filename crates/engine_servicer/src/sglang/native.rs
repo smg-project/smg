@@ -31,6 +31,8 @@ use crate::{
 
 const DEFAULT_ABORT_GRACE: Duration = Duration::from_secs(30);
 
+/// The settings of a managed-mode servicer: the capabilities it advertises, its metadata endpoint
+/// and its registry's bounds.
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct ManagedConfig {
     #[serde(flatten)]
@@ -43,6 +45,8 @@ pub struct ManagedConfig {
 }
 
 impl ManagedConfig {
+    /// Checks the bounds, capabilities and role (prefill with an `ipc://` metadata endpoint, decode
+    /// with none); call it before binding any listener or launching a scheduler.
     pub fn validate(&self) -> Result<(), Status> {
         if self.max_duration_ms == 0 || self.max_records == 0 {
             return Err(Status::invalid_argument(
@@ -66,6 +70,7 @@ impl ManagedConfig {
         Ok(())
     }
 
+    /// The configured capabilities to advertise, normalized and marked with `ready`.
     pub fn capabilities(&self, ready: bool) -> proto::Capabilities {
         normalized_capabilities(self.capabilities.clone(), ready)
     }
@@ -243,6 +248,7 @@ impl ManagedNativeRuntime {
         result
     }
 
+    /// Construct a bounded managed runtime backed by the given ZMQ client supplier.
     pub fn new(
         client: Arc<dyn Fn() -> Option<ZmqEngineClient> + Send + Sync>,
         config: &ManagedConfig,
@@ -419,6 +425,8 @@ impl ManagedNativeRuntime {
         }))
     }
 
+    /// Whether the runtime can serve: its engine client connected and alive, no metadata failure
+    /// and nothing quarantined.
     pub fn ready(&self) -> bool {
         !self.metadata_failed.load(Ordering::Acquire)
             && self.quarantined.load(Ordering::Acquire) == 0

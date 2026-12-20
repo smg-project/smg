@@ -78,9 +78,9 @@ fn a_retry_takes_only_workers_that_decide_the_constraint_alike() {
         &[older],
         &[always, older],
     ];
-    // The workers alike, by index: `requested` ones whatever their vocabulary; whole-turn current
-    // vocabulary; `always` ones starting the grammar later or unsaid; whole-turn older vocabulary
-    // alone.
+    // Each worker's group of alike ones: 0 `requested`, any vocabulary; 1 whole turn, current
+    // vocabulary; 2 `always` starting the grammar later or unsaid, any vocabulary; 3 whole turn,
+    // older vocabulary.
     let alike = [0, 0, 1, 2, 2, 3, 0, 2];
     let engine = |labels: &[(&str, &str)]| match worker(labels) {
         WorkerSelection::Single { worker } => worker,

@@ -49,8 +49,9 @@ mod decision;
 #[path = "../../../tests/unit/engine/in_process/encode/tests/mod.rs"]
 mod tests;
 
-/// A decode asked again takes no items, so it would hold the decode to the whole demand: the decode
-/// of such a request is not asked again.
+/// Whether the items' encoders meet a part of the hard demand in the pair's stead. A decode asked
+/// again takes no items and would be held to the whole demand, so such a request's decode is not
+/// asked again.
 pub(super) fn splits(items: &EncodeItems<'_>, demands: Demands) -> bool {
     !items.keys.is_empty() && demands != demands.beside_encoders()
 }
@@ -82,6 +83,8 @@ pub struct EncodeLists<'a> {
 }
 
 impl<'a> EncodeLists<'a> {
+    /// An encode request's pair, its encoders, what the encode side reads of each encoder and the
+    /// class each prefill names, with every place of the encoder list open and none masked.
     #[inline]
     #[must_use]
     pub const fn of(
@@ -112,6 +115,8 @@ impl<'a> EncodeLists<'a> {
 }
 
 impl EncodeLists<'_> {
+    /// One decision for an encode request at `now`: its pair, and the encoder of each key of
+    /// `items`, which `placed` takes.
     pub fn decide(
         &self,
         engine: &InProcess,
@@ -667,6 +672,9 @@ impl EncodeLists<'_> {
 }
 
 impl InProcess {
+    /// One encode request's decision over its host's three lists ([`WorkerLists::Encode`]): the
+    /// pair, the encoders of `items` into `placed`, and whether the request stated its later
+    /// decode.
     pub fn decide_encode_at(
         &self,
         #[cfg(not(test))] maker: &impl LendsLists,
@@ -693,7 +701,7 @@ impl InProcess {
         decided?;
         let (answer, later) = whole.ok_or(DecisionRefused::Faulted)?;
         // Rebuilt from the room's parts, so the decision is copied out of the room once: handed
-        // on whole, the room was copied at each move its host made (four moves: 61 instructions).
+        // on whole, the room was copied at each move its host made.
         let DecideOutcome {
             decision,
             lease,

@@ -1,6 +1,8 @@
 use kube::CustomResource;
 use serde::{Deserialize, Serialize};
 
+/// The spec of a `ReferenceGrant`: which cross-namespace references to objects in this grant's
+/// namespace are permitted.
 #[derive(CustomResource, Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[kube(
     group = "gateway.networking.k8s.io",
@@ -20,6 +22,7 @@ pub struct ReferenceGrantSpec {
     pub to: Vec<ReferenceGrantTo>,
 }
 
+/// A referrer permitted by a `ReferenceGrant`.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ReferenceGrantFrom {
@@ -28,6 +31,7 @@ pub struct ReferenceGrantFrom {
     pub namespace: String,
 }
 
+/// A target resource type (and optional specific name) permitted by a `ReferenceGrant`.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ReferenceGrantTo {

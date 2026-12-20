@@ -24,9 +24,12 @@ pub(crate) use params::STEPS;
 pub(crate) use read::Values;
 pub use read::{Duplicates, Inferred, Schema, ValueParser, ValueRead};
 
+/// A linear pattern: its atoms, matched one after another from the start of the text it is run
+/// over.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Pattern(pub Box<[Atom]>);
 
+/// One step of a [`Pattern`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Atom {
     Lit(Box<str>),
@@ -43,6 +46,7 @@ pub enum Atom {
     Maybe(Box<str>),
 }
 
+/// What a captured run is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Slot {
     Name,
@@ -57,6 +61,7 @@ pub struct End {
     pub ahead: Pattern,
 }
 
+/// Why a stream cannot run a pattern.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PatternError {
     #[error("atom {atom}: a literal with no characters")]
@@ -74,6 +79,8 @@ pub enum PatternError {
 }
 
 impl Pattern {
+    /// Whether a stream can run the pattern: every literal has characters, every run's bounds are
+    /// in order, no slot is captured twice, and every run decides before the output ends.
     pub fn check(&self) -> Result<(), PatternError> {
         let mut captured: Vec<Slot> = Vec::new();
         for (atom, step) in self.0.iter().enumerate() {
@@ -116,6 +123,8 @@ impl Pattern {
 }
 
 impl End {
+    /// Whether a stream can run this end: one of its parts holds something, and each part passes
+    /// [`Pattern::check`].
     pub fn check(&self) -> Result<(), PatternError> {
         if self.consume.0.is_empty() && self.ahead.0.is_empty() {
             return Err(PatternError::EmptyEnd);
@@ -142,6 +151,7 @@ pub struct CallShape {
     pub hold_cap: u32,
 }
 
+/// Where a shaped call's name comes from.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum NameSource {
     Header,
@@ -149,6 +159,7 @@ pub enum NameSource {
     Literal(Box<str>),
 }
 
+/// How a shaped call's arguments are written.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Arguments {
     Json(Dialect),
@@ -180,10 +191,13 @@ impl Dialect {
     }
 }
 
+/// Where a member stands in a JSON object, key by key from the top: `["name"]`, or `["call",
+/// "args"]` for a dotted `{content.call.args}`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Path(pub Box<[Box<str>]>);
 
 impl Path {
+    /// The path through `keys`, from the top.
     pub fn new<'k>(keys: impl IntoIterator<Item = &'k str>) -> Self {
         Self(keys.into_iter().map(Box::from).collect())
     }
@@ -192,6 +206,7 @@ impl Path {
 const NAME_KEYS: [&str; 2] = ["name", "tool_name"];
 const ARGUMENTS_KEYS: [&str; 3] = ["arguments", "parameters", "args"];
 
+/// The part of a call shape a pattern stands in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
     Header,
@@ -211,6 +226,7 @@ impl fmt::Display for Part {
     }
 }
 
+/// Why a stream cannot run a call shape.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ShapeError {
     #[error("the {part}: {error}")]
@@ -240,6 +256,8 @@ pub enum ShapeError {
 }
 
 impl CallShape {
+    /// Whether a stream can run the shape; the error names the rule of its header, trailer, name
+    /// source or parameter tags that it breaks.
     pub fn check(&self) -> Result<(), ShapeError> {
         for (part, pattern) in [(Part::Header, &self.header), (Part::Trailer, &self.trailer)] {
             pattern
@@ -345,6 +363,8 @@ impl CallShape {
         Ok(())
     }
 
+    /// Free text may not write these, so a header's and a trailer's literals (`name="`, `}`), too
+    /// common in free text, are left out.
     pub fn tag_texts<'s>(&'s self) -> Vec<&'s str> {
         let Arguments::Params { tag, ends, .. } = &self.arguments else {
             return Vec::new();

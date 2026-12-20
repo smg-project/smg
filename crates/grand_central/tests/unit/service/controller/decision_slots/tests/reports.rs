@@ -88,6 +88,7 @@ async fn a_document_with_a_stage_that_keeps_reports_is_given_no_snapshot() {
         .expect("the catalog holds the stage");
     let mut bed = bed(Some(spec), true, (2, 8), []);
     bed.loads.send_replace(reports(0));
+    // At the weight of 8, a snapshot would send all three requests to the empty queue.
     let mut named = Vec::new();
     for id in 1..=3u8 {
         let answer = bed.ask(frame(id, 100 + u64::from(id))).await;

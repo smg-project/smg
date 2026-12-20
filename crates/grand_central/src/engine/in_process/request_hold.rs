@@ -13,6 +13,8 @@ use super::{
 };
 use crate::tracking::lease::ReleaseReason;
 
+/// A host using `StageRegistry::holding_requests` starts each request that may wait with an empty
+/// hold.
 #[derive(Default)]
 pub struct RequestHold {
     parts: ManuallyDrop<OnceLock<Box<Parts>>>,
@@ -60,6 +62,8 @@ impl RequestHold {
         Some(ticket)
     }
 
+    /// Keeps the ticket of a held `unplaced` from `engine` in the hold `lent` to this attempt, or
+    /// gives it up where there is no hold or the hold already has an answer.
     #[cold]
     pub fn keep(lent: Option<&Self>, engine: &'static InProcess, unplaced: &Unplaced) {
         let Unplaced::Held(ticket) = *unplaced else {

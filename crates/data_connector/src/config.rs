@@ -19,6 +19,8 @@ pub enum HistoryBackend {
     Redis,
 }
 
+/// Limits of the in-memory history stores; a store checks them on insertion and evicts the oldest
+/// records first.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct MemoryConfig {
@@ -50,6 +52,7 @@ impl MemoryConfig {
         Ok(())
     }
 
+    /// The retention as a duration; `None` when `retention_secs` is unset or 0, so nothing expires.
     pub fn retention(&self) -> Option<Duration> {
         self.retention_secs
             .filter(|secs| *secs > 0)
@@ -168,6 +171,8 @@ impl PostgresConfig {
         Duration::from_secs(self.op_timeout_secs)
     }
 
+    /// Check that `pool_max` and `op_timeout_secs` are above 0; the connection string is left to
+    /// the driver.
     pub fn validate_bounds(&self) -> Result<(), String> {
         if self.pool_max == 0 {
             return Err("pool_max must be greater than 0".to_string());
@@ -247,6 +252,8 @@ impl RedisConfig {
         Duration::from_secs(self.op_timeout_secs)
     }
 
+    /// Check that `pool_max` and `op_timeout_secs` are above 0 and `retention_days` is not 0; the
+    /// connection string is left to the driver.
     pub fn validate_bounds(&self) -> Result<(), String> {
         if self.pool_max == 0 {
             return Err("pool_max must be greater than 0".to_string());

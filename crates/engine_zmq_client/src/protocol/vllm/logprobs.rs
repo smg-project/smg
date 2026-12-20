@@ -26,6 +26,7 @@ pub struct TokenLogprob {
     pub rank: u32,
 }
 
+/// Logprob payload for one sequence position (semantic, post-decode form).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PositionLogprobs {
     pub entries: Vec<TokenLogprob>,
@@ -65,6 +66,8 @@ impl PositionLogprobs {
     }
 }
 
+/// Decoded per-request logprobs payload for one engine-core output: one [`PositionLogprobs`] per
+/// scored position.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Logprobs {
     pub positions: Vec<PositionLogprobs>,

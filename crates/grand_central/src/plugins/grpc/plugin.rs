@@ -44,6 +44,7 @@ use crate::{
 /// Past this an event is dropped and counted, never a wait on the thread that raised it.
 const OBSERVE_QUEUE: usize = 1_024;
 
+/// Why a plugin did not load.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum LoadError {
@@ -64,6 +65,7 @@ impl fmt::Display for LoadError {
 
 impl std::error::Error for LoadError {}
 
+/// The counters of one plugin, read through [`Plugin::stats`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Stats {
@@ -203,6 +205,7 @@ impl LaneEvents for Inner {
     }
 }
 
+/// A connected plugin, shared by every profile that binds it and every thread that decides.
 pub struct Plugin {
     inner: Arc<Inner>,
     /// A thread that exited leaves its lane to the next thread with its id.
@@ -324,6 +327,7 @@ impl Plugin {
         }
     }
 
+    /// Whether this thread's stream is open.
     pub fn is_warm(&self) -> bool {
         self.lanes.get().is_some_and(|lane| lane.stages().is_some())
     }
@@ -340,10 +344,12 @@ impl Plugin {
         self.inner.needs
     }
 
+    /// The kinds of lifecycle event the plugin hears, as its row lists them.
     pub fn observes(&self) -> EventSet {
         self.inner.observes
     }
 
+    /// The counters the plugin adds to.
     pub fn counters(&self) -> &Counters {
         &self.inner.counters
     }
@@ -375,6 +381,8 @@ impl Plugin {
         }
     }
 
+    /// A new hold on the plugin for one engine build: every profile of the build that binds the
+    /// plugin takes its bound set from this one binder.
     pub fn binder(self: &Arc<Self>) -> Binder {
         Binder {
             plugin: Arc::clone(self),
@@ -489,6 +497,7 @@ impl Open {
 #[derive(Default)]
 struct Opens([Open; 4]);
 
+/// One engine build's hold on a plugin.
 #[derive(Debug)]
 pub struct Binder {
     plugin: Arc<Plugin>,
@@ -496,6 +505,8 @@ pub struct Binder {
 }
 
 impl Binder {
+    /// The bound set of one profile of this build: the three adapters of the profile share it, and
+    /// the engine opens it once per decision.
     pub fn bind(&self) -> Arc<PluginBinding> {
         Arc::new(PluginBinding {
             plugin: Arc::clone(&self.plugin),
@@ -507,6 +518,8 @@ impl Binder {
     }
 }
 
+/// A plugin bound to one profile: its open decisions per thread and the stages the profile asks of
+/// it.
 pub struct PluginBinding {
     plugin: Arc<Plugin>,
     opens: ThreadLocal<RefCell<Opens>>,

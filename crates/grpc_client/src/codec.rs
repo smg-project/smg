@@ -18,6 +18,7 @@ use crate::{mlx_proto, sglang_proto, tokenspeed_proto, trtllm_proto, vllm_proto}
 /// Match the private eager capacity of tonic's default `BufferSettings`.
 pub(crate) const EAGER_BUFFER_BYTES: usize = 8 * 1024;
 
+/// Engine codec with [`SizedProstEncoder`] for requests and [`FrameDecoder`] for responses.
 #[derive(Debug, Clone)]
 pub struct SizedProstCodec<T, U> {
     _pd: PhantomData<(T, U)>,
@@ -81,6 +82,8 @@ impl<U: Message + Default> Decoder for FrameDecoder<U> {
     }
 }
 
+/// The request encoder of [`SizedProstCodec`]: it reserves the whole frame for a generate request
+/// with media and packs the ids of a text-only request's tokenized prompt itself.
 #[derive(Debug, Clone)]
 pub struct SizedProstEncoder<T> {
     _pd: PhantomData<T>,
@@ -253,7 +256,9 @@ fn put_ids(tag: u32, packed: &[u8], buf: &mut impl BufMut) {
 }
 
 /// Every supported wire must use `REQUEST_ID_TAG` then `PROMPT_TAG` before higher tags; text and
-/// ids have the two lowest prompt tags, in an order that varies by engine.
+/// ids have the two lowest prompt tags, in an order that varies by engine. The caller must take the
+/// request id, the prompt and the prompt's text and ids out of their messages, or prost writes
+/// them a second time.
 fn encode_prompt_request<R: Message, P: Message, B: ReserveBuf>(
     request: &R,
     prompt: Prompt<'_, P>,

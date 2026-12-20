@@ -43,6 +43,7 @@ fn window_floor_of(workers: &[Arc<dyn Worker>], model_id: &str) -> WindowFloor {
     floor
 }
 
+/// OpenAI's code for an oversized input; clients match on it.
 pub(crate) const CONTEXT_LENGTH_EXCEEDED: &str = "context_length_exceeded";
 
 /// Retries retain separate input and output bounds. Leave their sum to the engine.

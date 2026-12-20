@@ -16,7 +16,7 @@ use crate::engine::{
 /// Prefill then decode. `None` means no shadow was due or its run panicked.
 pub(in crate::engine::in_process) type SidesSaid = [Option<Shadowed>; 2];
 
-/// The ask is inside the catch, so a lender panic counts as a shadow fault.
+/// A shadow's ask for its own ring is inside the catch, so a lender panic counts as a shadow fault.
 pub(in crate::engine::in_process) type Room<'s, 'l> = (&'s mut SidesSaid, Lends<'l>);
 
 #[inline(never)]

@@ -91,12 +91,14 @@ impl WasmModuleManager {
         Self::new(WasmRuntimeConfig::default())
     }
 
+    /// Adds `module`, replacing any module with the same UUID.
     pub fn register_module_internal(&self, module: WasmModule) -> Result<()> {
         let mut modules = self.modules.write().map_err(lock_failed)?;
         modules.insert(module.module_uuid, ModuleEntry::new(module));
         Ok(())
     }
 
+    /// Removes the module with `module_uuid`; errors with `ModuleNotFound` when there is none.
     pub fn remove_module_internal(&self, module_uuid: Uuid) -> Result<()> {
         let mut modules = self.modules.write().map_err(lock_failed)?;
         if !modules.contains_key(&module_uuid) {
@@ -145,10 +147,13 @@ impl WasmModuleManager {
             .collect())
     }
 
+    /// Get the configured maximum body size for HTTP request/response processing.
     pub fn get_max_body_size(&self) -> usize {
         self.runtime.get_config().max_body_size
     }
 
+    /// Runs the module with `module_uuid` at `attach_point` on `input` and counts the run in the
+    /// manager's metrics; errors with `ModuleNotFound` when there is no such module.
     pub async fn execute_module_interface(
         &self,
         module_uuid: Uuid,

@@ -28,6 +28,8 @@ fn far_future() -> Instant {
     Instant::now() + Duration::from_secs(30 * 365 * 24 * 60 * 60)
 }
 
+/// When an engine was last seen alive outside the ZMQ wire, which restarts a startup handshake's
+/// silence bound; clones share one record.
 #[derive(Clone, Debug)]
 pub struct EngineLiveness {
     base: Instant,
@@ -63,6 +65,7 @@ impl EngineLiveness {
     }
 }
 
+/// How long a startup handshake may take.
 #[derive(Clone, Debug)]
 pub struct StartupBudget {
     pub silence: Duration,

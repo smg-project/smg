@@ -1,5 +1,5 @@
-//! A load a test states through the admin API replaces the worker's own counts in every load
-//! report, on every road.
+//! The fields of a load a test states through the admin API replace the worker's own counts in
+//! every load report, on every road; a field it does not name keeps the worker's own.
 
 use std::{
     collections::HashMap,
