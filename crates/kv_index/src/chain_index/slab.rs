@@ -105,53 +105,47 @@ impl Run {
         (self.version.load(Ordering::Relaxed) >> 32) as u32
     }
 
-    /// An in-place append only grows `len`, published by release after its hashes, and needs no
-    /// version; every other window change goes through `begin_update`.
-    #[inline]
-    pub(super) fn snapshot(&self) -> (ReadWindow, u64) {
+    #[inline(always)]
+    fn read_stable<T>(&self, read: impl Fn() -> T) -> (T, u64) {
         loop {
             let before = self.version.load(Ordering::Acquire);
             if before & 1 == 1 {
                 std::hint::spin_loop();
                 continue;
             }
-            let window = ReadWindow {
-                block: self.block.load(Ordering::Relaxed),
-                base: self.base.load(Ordering::Relaxed),
-                len: self.len.load(Ordering::Acquire),
-                children: self.children.load(Ordering::Relaxed),
-                partials: self.partials.load(Ordering::Relaxed),
-            };
+            let value = read();
             fence(Ordering::Acquire);
             if self.version.load(Ordering::Relaxed) == before {
-                return (window, before);
+                return (value, before);
             }
         }
+    }
+
+    /// An in-place append only grows `len`, published by release after its hashes, and needs no
+    /// version; every other window change goes through `begin_update`.
+    #[inline]
+    pub(super) fn snapshot(&self) -> (ReadWindow, u64) {
+        self.read_stable(|| ReadWindow {
+            block: self.block.load(Ordering::Relaxed),
+            base: self.base.load(Ordering::Relaxed),
+            len: self.len.load(Ordering::Acquire),
+            children: self.children.load(Ordering::Relaxed),
+            partials: self.partials.load(Ordering::Relaxed),
+        })
     }
 
     /// Full window including writer-side `engine` and `forwards`, under this run's seqlock.
     #[inline]
     pub(super) fn snapshot_full(&self, writer: &RunWriter) -> (Window, u64) {
-        loop {
-            let before = self.version.load(Ordering::Acquire);
-            if before & 1 == 1 {
-                std::hint::spin_loop();
-                continue;
-            }
-            let window = Window {
-                block: self.block.load(Ordering::Relaxed),
-                base: self.base.load(Ordering::Relaxed),
-                engine: writer.engine.load(Ordering::Relaxed),
-                len: self.len.load(Ordering::Acquire),
-                children: self.children.load(Ordering::Relaxed),
-                partials: self.partials.load(Ordering::Relaxed),
-                forwards: writer.forwards.load(Ordering::Relaxed),
-            };
-            fence(Ordering::Acquire);
-            if self.version.load(Ordering::Relaxed) == before {
-                return (window, before);
-            }
-        }
+        self.read_stable(|| Window {
+            block: self.block.load(Ordering::Relaxed),
+            base: self.base.load(Ordering::Relaxed),
+            engine: writer.engine.load(Ordering::Relaxed),
+            len: self.len.load(Ordering::Acquire),
+            children: self.children.load(Ordering::Relaxed),
+            partials: self.partials.load(Ordering::Relaxed),
+            forwards: writer.forwards.load(Ordering::Relaxed),
+        })
     }
 
     #[inline]
@@ -195,11 +189,15 @@ impl Run {
     }
 }
 
-/// Co-allocated reader and writer arrays behind one pointer in [`RunChunk`].
+/// Co-allocated reader and writer arrays behind one 64-byte-aligned allocation in [`RunChunk`].
+#[repr(C, align(64))]
 pub(super) struct RunArrays {
     pub(super) runs: [Run; RUN_CHUNK],
-    pub(super) writer: [RunWriter; RUN_CHUNK],
+    pub(super) writers: [RunWriter; RUN_CHUNK],
 }
+
+const _: () = assert!(align_of::<RunArrays>() >= 64);
+const _: () = assert!(size_of::<RunArrays>() == RUN_CHUNK * 48);
 
 pub(super) struct RunChunk {
     pub(super) arrays: Box<RunArrays>,
@@ -330,7 +328,7 @@ impl RunSlab {
             RunChunk {
                 arrays: Box::new(RunArrays {
                     runs: std::array::from_fn(|_| Run::blank()),
-                    writer: std::array::from_fn(|_| RunWriter::blank()),
+                    writers: std::array::from_fn(|_| RunWriter::blank()),
                 }),
                 base: zeroed_words(RUN_CHUNK * base),
                 side: Box::new(OnceLock::new()),
@@ -347,7 +345,7 @@ impl RunSlab {
     #[inline]
     pub(super) fn writer(&self, id: u32) -> &RunWriter {
         let id = id as usize;
-        &self.chunk(id >> RUN_CHUNK_BITS).arrays.writer[id & (RUN_CHUNK - 1)]
+        &self.chunk(id >> RUN_CHUNK_BITS).arrays.writers[id & (RUN_CHUNK - 1)]
     }
 
     #[inline]
@@ -355,7 +353,7 @@ impl RunSlab {
         let id = id as usize;
         let arrays = &*self.chunk(id >> RUN_CHUNK_BITS).arrays;
         let slot = id & (RUN_CHUNK - 1);
-        (&arrays.runs[slot], &arrays.writer[slot])
+        (&arrays.runs[slot], &arrays.writers[slot])
     }
 
     #[inline]
@@ -392,7 +390,7 @@ impl RunSlab {
             slot,
             words: self.words,
         };
-        (&arrays.runs[slot], &arrays.writer[slot], coverage)
+        (&arrays.runs[slot], &arrays.writers[slot], coverage)
     }
 
     pub(super) fn alloc(&self, start: usize, parent: u32, window: Window) -> Option<u32> {
