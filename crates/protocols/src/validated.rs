@@ -1274,6 +1274,8 @@ fn typed<T: DeserializeOwned + Validate + Normalizable + 'static>(
     stock(bytes)
 }
 
+/// Serves only the `Err` arm in `typed`, which never runs: `check` only
+/// borrows the payload. Worded as `json_rejection` words a syntax error.
 #[cfg(feature = "axum")]
 #[cold]
 fn json_parse_rejection(err: &serde_json::Error) -> Response {
@@ -1281,7 +1283,7 @@ fn json_parse_rejection(err: &serde_json::Error) -> Response {
         StatusCode::BAD_REQUEST,
         "invalid_json",
         None,
-        err.to_string(),
+        format!("JSON syntax error: {err}"),
     )
 }
 
@@ -1745,9 +1747,9 @@ mod tests {
             assert_eq!(body["error"]["code"], "invalid_json", "{trailing}: {body}");
             assert!(body["error"]["param"].is_null(), "{trailing}: {body}");
             assert!(
-                body["error"]["message"]
-                    .as_str()
-                    .is_some_and(|msg| msg.contains("trailing characters")),
+                body["error"]["message"].as_str().is_some_and(|msg| {
+                    msg.starts_with("JSON syntax error: ") && msg.contains("trailing characters")
+                }),
                 "{trailing}: {body}"
             );
         }
@@ -1763,9 +1765,9 @@ mod tests {
         assert_eq!(body["error"]["code"], "invalid_json", "{body}");
         assert!(body["error"]["param"].is_null(), "{body}");
         assert!(
-            body["error"]["message"]
-                .as_str()
-                .is_some_and(|msg| msg.contains("trailing characters")),
+            body["error"]["message"].as_str().is_some_and(|msg| {
+                msg.starts_with("JSON syntax error: ") && msg.contains("trailing characters")
+            }),
             "{body}"
         );
 
