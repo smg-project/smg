@@ -1293,6 +1293,8 @@ mod formula {
     }
 
     impl F32Formula {
+        /// Verifies all 768 table words after finite and non-zero-divisor checks;
+        /// deliberately x86-64-only (not measured on NEON).
         pub(crate) fn for_table(norm: &PixelNorm, table: &[[f32; 256]; 3]) -> Option<Self> {
             #[cfg(not(target_arch = "x86_64"))]
             let _ = (norm, table);
