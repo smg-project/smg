@@ -10,7 +10,6 @@ apiVersion: smg.policy/v1
 view:
   boundaries: [16]
   headers: [x-setup]
-  max_report_age_ms: 5000
 index:
   mock-model: { kind: hash }
 profiles:
