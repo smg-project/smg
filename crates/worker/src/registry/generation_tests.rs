@@ -1936,7 +1936,9 @@ fn cross_runtime_replacement_promoting_local_worker_keeps_external_token() {
     );
     let id = registry.register(old).expect("register old");
     registry.transition_status(&id, WorkerStatus::Failed);
-    let g_before = registry.external_readiness_generation(ext_scope);
+    let g_before = registry
+        .external_readiness_generation(ext_scope)
+        .expect("settled readiness token");
 
     let local: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("https://api.example.com")
@@ -1953,7 +1955,10 @@ fn cross_runtime_replacement_promoting_local_worker_keeps_external_token() {
     let current = registry.get(&id).expect("replaced worker");
     assert_eq!(current.metadata().spec.runtime_type, RuntimeType::Sglang);
     assert!(current.is_healthy());
-    assert_eq!(registry.external_readiness_generation(ext_scope), g_before);
+    assert_eq!(
+        registry.external_readiness_generation(ext_scope),
+        Some(g_before)
+    );
 }
 
 #[test]
