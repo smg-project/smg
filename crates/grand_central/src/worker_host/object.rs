@@ -19,6 +19,8 @@ pub(super) const KV_CONNECTOR_LABEL: &str = "kv_connector";
 
 pub(super) const KV_ENGINE_ID_LABEL: &str = "kv_engine_id";
 
+pub(super) const CARD_CONTEXT_LENGTHS_LABEL: &str = "smg.ai/gc-card-context-lengths";
+
 /// Start at the row's status without host aliases, credentials or an engine connector.
 pub fn object(row: &WorkerRow) -> Arc<dyn Worker> {
     Arc::new(builder(row, &HashMap::new()).build())
@@ -78,13 +80,24 @@ pub(super) fn builder(row: &WorkerRow, aliases: &HashMap<String, String>) -> Bas
     if ranked {
         spec.dp_base_url = Some(address.to_owned());
     }
+    let card_windows = spec
+        .labels
+        .remove(CARD_CONTEXT_LENGTHS_LABEL)
+        .and_then(|raw| parse_card_windows(&raw, models.len()));
     // Rows hold no operator cards or aliases. Host aliases map to model ids. No ids means
     // a wildcard. Labels can supply card windows independently of the row's demand window.
     let cards = {
         let labels = card_labels(&spec.labels, models.len());
         models
             .iter()
-            .map(|model| build_model_card(model, &spec, &labels, aliases))
+            .enumerate()
+            .map(|(i, model)| {
+                let mut card = build_model_card(model, &spec, &labels, aliases);
+                if let Some(windows) = card_windows.as_deref() {
+                    card.context_length = windows[i];
+                }
+                card
+            })
             .collect::<Vec<_>>()
     };
     spec.models = cards.into();
@@ -107,6 +120,23 @@ pub(super) fn builder(row: &WorkerRow, aliases: &HashMap<String, String>) -> Bas
     <BasicWorkerBuilder>::from_spec(spec)
         .health_config(checks(health, *drain_settle_secs))
         .status(status(row.status))
+}
+
+fn parse_card_windows(raw: &str, count: usize) -> Option<Vec<Option<u32>>> {
+    let parts: Vec<&str> = raw.split(',').collect();
+    if parts.len() != count {
+        return None;
+    }
+    parts
+        .into_iter()
+        .map(|part| {
+            if part.is_empty() {
+                Some(None)
+            } else {
+                part.parse::<u32>().ok().filter(|&n| n > 0).map(Some)
+            }
+        })
+        .collect()
 }
 
 const CLASS_LABELS_A_ROW: u64 = 4_096;

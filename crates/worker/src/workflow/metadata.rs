@@ -393,15 +393,21 @@ async fn read_model_list_and_path_guarded(
 
 fn record_model_max_lens(labels: &mut HashMap<String, String>, models: &ModelsResponse) {
     let mut per_model = std::collections::BTreeMap::new();
+    let mut incomplete = false;
     for entry in &models.data {
-        if let (Some(id), Some(len)) = (
-            entry.id.as_deref().filter(|id| !id.is_empty()),
-            entry.max_model_len.filter(|&n| n > 0),
-        ) {
-            per_model.entry(id).or_insert(len);
+        if let Some(id) = entry.id.as_deref().filter(|id| !id.is_empty()) {
+            match entry.max_model_len.filter(|&n| n > 0) {
+                Some(len) => {
+                    per_model.entry(id).or_insert(len);
+                }
+                None => incomplete = true,
+            }
         }
     }
     if !per_model.is_empty() {
+        if incomplete {
+            per_model.insert("", 0);
+        }
         if let Ok(json) = serde_json::to_string(&per_model) {
             labels.insert(MODEL_MAX_MODEL_LENS_LABEL.to_string(), json);
         }

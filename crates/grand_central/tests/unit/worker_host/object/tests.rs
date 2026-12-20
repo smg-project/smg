@@ -539,3 +539,49 @@ fn a_rows_wire_number_is_one_for_one_runtime_over_one_transport() {
         ]
     );
 }
+
+#[test]
+fn http_card_context_lengths_round_trip_through_facts_and_object() {
+    use smg_worker::model_card::ModelCard;
+
+    use crate::worker_host::found::facts;
+
+    let selected = <BasicWorkerBuilder>::new(URL)
+        .connection_mode(ConnectionMode::Http)
+        .model(ModelCard::new("b").with_context_length(4_096))
+        .label("served_model_name", "b")
+        .label("max_model_len", "8192")
+        .build();
+    let built_facts = facts(&selected, None);
+    built_facts
+        .bounded(&Registrant::Control)
+        .expect("bounded membership representation");
+    let rebuilt = object(&row(built_facts.clone()));
+    assert_eq!(rebuilt.context_length("b"), Some(4_096));
+    assert_eq!(
+        rebuilt.metadata().spec.labels,
+        selected.metadata().spec.labels
+    );
+    assert_eq!(facts(rebuilt.as_ref(), None), built_facts);
+
+    let multi = <BasicWorkerBuilder>::new(URL)
+        .connection_mode(ConnectionMode::Http)
+        .models(vec![
+            ModelCard::new("m1").with_context_length(8_192),
+            ModelCard::new("m2").with_context_length(4_096),
+            ModelCard::new("m3"),
+        ])
+        .label("max_model_len", "8192")
+        .build();
+    let multi_facts = facts(&multi, None);
+    multi_facts
+        .bounded(&Registrant::Control)
+        .expect("bounded multi-card representation");
+    let rebuilt_multi = object(&row(multi_facts.clone()));
+    let cards = rebuilt_multi.models();
+    assert_eq!(cards.len(), 3);
+    assert_eq!(cards[0].context_length, Some(8_192));
+    assert_eq!(cards[1].context_length, Some(4_096));
+    assert_eq!(cards[2].context_length, None);
+    assert_eq!(facts(rebuilt_multi.as_ref(), None), multi_facts);
+}

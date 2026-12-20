@@ -528,7 +528,7 @@ pub fn filter_model_limits_label(raw: &str, installed: &[ModelCard]) -> Option<S
     let parsed: HashMap<String, u64> = serde_json::from_str(raw).ok()?;
     let mut all_vals = parsed.values().copied().filter(|&n| n > 0);
     let first = all_vals.next()?;
-    let all_equal = all_vals.all(|n| n == first);
+    let all_equal = !parsed.contains_key("") && all_vals.all(|n| n == first);
     let mut kept = std::collections::BTreeMap::new();
     for card in installed {
         if let Some(&len) = parsed.get(&card.id).filter(|&&n| n > 0) {
@@ -760,10 +760,15 @@ fn card_from_labels(
     } else if let Some(n) = labels
         .get("num_labels")
         .and_then(|s| s.parse::<u32>().ok())
-        .filter(|&n| n > 0 && card.id2label.is_empty())
+        .filter(|&n| n > 0)
     {
-        let id2label: HashMap<u32, String> = (0..n).map(|i| (i, format!("LABEL_{i}"))).collect();
-        card = card.with_id2label(id2label);
+        if card.id2label.is_empty() {
+            let id2label: HashMap<u32, String> =
+                (0..n).map(|i| (i, format!("LABEL_{i}"))).collect();
+            card = card.with_id2label(id2label);
+        } else if card.num_labels == 0 {
+            card.num_labels = n;
+        }
     }
 
     if card.context_length.is_none() {

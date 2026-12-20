@@ -2168,7 +2168,7 @@ async fn create_local_worker_deduplicated_single_card_agrees_with_refresh_fallba
     spec.models = WorkerModels::Multi(vec![ModelCard::new("a"), ModelCard::new("a")]);
     let initial = labels_of(&[
         ("max_model_len", "4096"),
-        (MODEL_MAX_MODEL_LENS_LABEL, r#"{"b":4096}"#),
+        (MODEL_MAX_MODEL_LENS_LABEL, r#"{"b":4096,"c":2048}"#),
     ]);
     let mut data = local_data(spec, ConnectionMode::Http, ordinary_host());
     data.discovered_labels = initial.clone();
@@ -2186,7 +2186,10 @@ async fn create_local_worker_deduplicated_single_card_agrees_with_refresh_fallba
 
     let fresh = labels_of(&[
         ("max_model_len", "4096"),
-        (MODEL_MAX_MODEL_LENS_LABEL, r#"{"a":8192,"b":4096}"#),
+        (
+            MODEL_MAX_MODEL_LENS_LABEL,
+            r#"{"a":8192,"b":4096,"c":2048}"#,
+        ),
     ]);
     let card = worker.models().remove(0);
     let (next, changed) = card_for_worker_labels(worker.as_ref(), &card, &initial, &fresh);
@@ -2217,7 +2220,75 @@ async fn create_local_worker_refresh_preserves_operator_id2label_on_num_labels_u
     let now = labels_of(&[("num_labels", "2")]);
     let (next, changed) = card_for_worker_labels(worker.as_ref(), &cls, &HashMap::new(), &now);
     assert_eq!(next.id2label, id2label);
+    assert_eq!(next.num_labels, 2);
     assert!(changed.is_empty());
+
+    let deser: ModelCard =
+        serde_json::from_str(r#"{"id":"cls","id2label":{"0":"negative","1":"positive"}}"#).unwrap();
+    assert_eq!(deser.num_labels, 0);
+    assert!(!deser.is_classifier());
+    let mut spec_deser = WorkerSpec::new("http://worker-cls-deser:8000");
+    spec_deser.models = WorkerModels::Multi(vec![ModelCard::new("primary"), deser]);
+    let mut ctx_deser = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        local_data(spec_deser, ConnectionMode::Http, ordinary_host()),
+    );
+    assert_eq!(
+        CreateLocalWorkerStep.execute(&mut ctx_deser).await.unwrap(),
+        StepResult::Success
+    );
+    let worker_deser = ctx_deser.data.actual_workers.unwrap().remove(0);
+    let cls_deser = worker_deser.models().remove(1);
+    let (next_deser, changed_deser) =
+        card_for_worker_labels(worker_deser.as_ref(), &cls_deser, &HashMap::new(), &now);
+    assert_eq!(next_deser.id2label, id2label);
+    assert_eq!(next_deser.num_labels, 2);
+    assert!(next_deser.is_classifier());
+    assert_eq!(changed_deser, ["num_labels"]);
+}
+
+#[tokio::test]
+async fn create_local_worker_incomplete_catalog_is_order_independent_and_keeps_sentinel() {
+    for (name, discovered) in [
+        (
+            "a_first",
+            labels_of(&[
+                ("max_model_len", "8192"),
+                (MODEL_MAX_MODEL_LENS_LABEL, r#"{"":0,"a":8192}"#),
+            ]),
+        ),
+        (
+            "b_first",
+            labels_of(&[(MODEL_MAX_MODEL_LENS_LABEL, r#"{"":0,"a":8192}"#)]),
+        ),
+    ] {
+        let mut spec = WorkerSpec::new(format!("http://worker-incomplete-{name}:8000"));
+        spec.models = WorkerModels::Multi(vec![ModelCard::new("a"), ModelCard::new("b")]);
+        let mut data = local_data(spec, ConnectionMode::Http, ordinary_host());
+        data.discovered_labels = discovered.clone();
+        let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        assert_eq!(
+            CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+            StepResult::Success
+        );
+        let worker = ctx.data.actual_workers.unwrap().remove(0);
+        let models = worker.models();
+        assert_eq!(models[0].context_length, Some(8192), "{name}");
+        assert_eq!(models[1].context_length, None, "{name}");
+
+        let kept = worker
+            .metadata()
+            .discovered_labels
+            .get(MODEL_MAX_MODEL_LENS_LABEL)
+            .expect("sentinel preserved");
+        assert!(kept.contains(r#""":0"#), "{name}: {kept}");
+        let mut before = worker.metadata().spec.labels.clone();
+        before.insert(MODEL_MAX_MODEL_LENS_LABEL.to_string(), kept.clone());
+        let (b_after, b_changed) =
+            card_for_worker_labels(worker.as_ref(), &models[1], &before, &before);
+        assert_eq!(b_after.context_length, None, "{name}");
+        assert!(b_changed.is_empty(), "{name}");
+    }
 }
 
 #[tokio::test]

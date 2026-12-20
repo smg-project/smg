@@ -744,13 +744,40 @@ async fn http_discovery_records_per_model_max_model_len_by_canonical_id() {
     assert_eq!(label(&via_list, "max_model_len"), Some("8192"));
     assert_eq!(
         label(&via_list, MODEL_MAX_MODEL_LENS_LABEL),
-        Some(r#"{"m1":8192,"m2":4096}"#)
+        Some(r#"{"":0,"m1":8192,"m2":4096}"#)
     );
 
     let via_info = read_info_routes(&client, &base, None, false).await.unwrap();
     assert_eq!(label(&via_info, "max_model_len"), Some("8192"));
     assert_eq!(
         label(&via_info, MODEL_MAX_MODEL_LENS_LABEL),
-        Some(r#"{"m1":8192,"m2":4096}"#)
+        Some(r#"{"":0,"m1":8192,"m2":4096}"#)
+    );
+
+    let forward = serve_json_routes(vec![(
+        "/v1/models",
+        StatusCode::OK,
+        serde_json::json!({"data": [{"id": "a", "max_model_len": 8192}, {"id": "b"}]}),
+    )])
+    .await;
+    let reversed = serve_json_routes(vec![(
+        "/v1/models",
+        StatusCode::OK,
+        serde_json::json!({"data": [{"id": "b"}, {"id": "a", "max_model_len": 8192}]}),
+    )])
+    .await;
+    assert_eq!(
+        label(
+            &model_list_labels(&client, &forward, None).await,
+            MODEL_MAX_MODEL_LENS_LABEL
+        ),
+        Some(r#"{"":0,"a":8192}"#)
+    );
+    assert_eq!(
+        label(
+            &model_list_labels(&client, &reversed, None).await,
+            MODEL_MAX_MODEL_LENS_LABEL
+        ),
+        Some(r#"{"":0,"a":8192}"#)
     );
 }

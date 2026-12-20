@@ -134,7 +134,6 @@ pub fn merge_labels(
     if CONTEXT_WINDOW_LABELS
         .iter()
         .any(|key| by_hand.contains_key(*key))
-        && !by_hand.contains_key(MODEL_MAX_MODEL_LENS_LABEL)
     {
         labels.remove(MODEL_MAX_MODEL_LENS_LABEL);
     }
