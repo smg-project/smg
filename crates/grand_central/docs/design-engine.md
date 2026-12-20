@@ -68,6 +68,7 @@ Profiles whose stages read a count under the same `sent_ttl_ms` and `sent_report
 A document that states neither, as the one built from the routing settings does, puts them all under one.
 
 A word of a lease issued under an earlier document is told by one rule, in a gateway's own process and on a controller: the stages kept since the lease's document hear it where they name it (`Lifecycle::hears`), every count of sends in force takes a dispatch, the session table hears it, and a stage built since hears nothing.
+A part its request booked on an admission's load limits ends in the lease's own document, which the engine reaches by the lease's generation while that document lives or still holds a booking: a dispatch ends it there with no send, and the document in force counts no booking of an earlier one.
 A pair's decode was counted where its side was issued, by the counts then in force, and its dispatch enters none (section 6).
 Either host keeps one session table for its engine's life, so a lease's word reaches the table its claim was made in.
 On a controller the document in force at a word is the one its store's standing world holds, and a lease of a generation above it tells no stage (section 10.2).
@@ -273,6 +274,8 @@ A `bucket` profile on an encode side is held to a read with it.
 A scorer on a side the decision does not run, or under another binding, costs it no read.
 A stage that reads a count of a session's requests holds every binding of its document.
 The first decision behind a change of any published state asks each worker of its lists once, and a host's admission reads its workers as it did.
+A list its host published with its routing summary (`PublishedList::with_summary` or `PublishedList::stating_with_summary`) asks no worker: that decision reads the summary once.
+The summary must be the one built over that list's workers: a build with debug assertions checks its length, and no build checks more.
 
 An encode request that states several items is read from the worker objects all the same where an encoder of its list hands a prepared input on.
 The spread takes the encoders by their count of requests under every profile, and a record written ready states no count.
@@ -655,6 +658,7 @@ Only a session key can use `session_key_keeps_overloaded_owner`.
    A list with a worker that publishes a veto or no state keeps the read of each.
 
    A rule of that share asks the list whether it rests: one load where no published state moved, and one question of every worker behind a state that did.
+   Behind a state that moved, a list published with its routing summary reads the summary once and asks no worker.
    From that share on the question costs a request less than the reads it saves.
    A rule that takes fewer asks the list nothing and reads its own workers, as before.
    It takes no answer another decision left either: the look costs every such request, and it pays only where an answer stands.
@@ -684,7 +688,7 @@ Only a session key can use `session_key_keeps_overloaded_owner`.
    So the figure counts no worker the request cannot be sent to, as under classic, which narrows its candidates by the rule ahead of its policy.
    Such a request takes the full path.
 
-   The built-in `prefix-affinity`, `warmup-slice`, `least-load` and `resident-work` say so.
+   The built-in `prefix-affinity`, `warmup-slice`, `least-load`, `resident-work` and `session-affinity` say so.
    So does `least-cost` where it prices a worker with no report over the least cost, or ties the workers within a margin of it.
    So does `consistent-hash` under a bounded-load rule, which holds a key's owner against the mean of the requests in flight.
    So the `cache_aware`, `least_load`, `power_of_two` and `prefix_hash` presets hold such a request.

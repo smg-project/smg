@@ -18,7 +18,8 @@ impl Completions {
         Self { transport }
     }
 
-    /// Create a non-streaming completion.
+    /// Create a non-streaming completion; fails with `SmgError::Stream` when
+    /// `request.stream` is set.
     pub async fn create(
         &self,
         request: &CompletionRequest,
@@ -34,7 +35,6 @@ impl Completions {
         serde_json::from_str(&body).map_err(SmgError::from)
     }
 
-    /// Create a streaming completion.
     pub async fn create_stream(
         &self,
         request: &CompletionRequest,

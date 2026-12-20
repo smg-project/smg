@@ -1,6 +1,3 @@
-//! A pool of the module runtime with no worker left answers a call with an error. A worker
-//! that cannot build its engine leaves at its start, and a call must not wait for it.
-
 use std::{sync::Arc, time::Duration};
 
 use smg_wasm::{
@@ -24,10 +21,7 @@ fn a_call_is_answered_with_an_error_where_no_worker_is_left() {
         .build()
         .unwrap();
 
-    // The first call may be queued before the worker leaves or sent behind it; the second is
-    // always sent behind it.
     for call in ["first", "second"] {
-        // The bound is for a pool that never answers: it fails this case instead of hanging it.
         let answer = driver.block_on(async {
             tokio::time::timeout(
                 Duration::from_secs(30),

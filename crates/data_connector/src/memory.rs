@@ -1,5 +1,3 @@
-//! Nonpersistent stores for development and tests. See [`MemoryConfig`] for eviction limits.
-
 use std::{
     collections::{hash_map::Entry, BTreeMap, HashMap, HashSet, VecDeque},
     hash::Hash,
@@ -37,14 +35,12 @@ impl Bounds {
     }
 }
 
-/// Why an entry at the front of the order is up for eviction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Why {
     Expired,
     Over,
 }
 
-/// What became of the record an eviction asked a store to drop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Fate {
     Removed,
@@ -53,9 +49,8 @@ enum Fate {
     Stays,
 }
 
-/// Entries queue in insertion order, with touches and reinsertions moving IDs to the back.
-/// Only a sequence matching `live` may evict its ID. Stale entries left by deletions or
-/// newer appends must never evict a newer record.
+/// Only a sequence matching `live` may evict its ID; stale entries left by deletions or newer
+/// appends must never evict a newer record.
 struct Order<K> {
     queue: VecDeque<(DateTime<Utc>, u64, K)>,
     live: HashMap<K, u64>,
@@ -79,9 +74,7 @@ impl<K: Clone + Eq + Hash> Order<K> {
         self.queue.push_back((stamp, self.next, id));
     }
 
-    /// Only live IDs move to the back. Compact because each touch leaves a stale entry.
     fn touch(&mut self, now: DateTime<Utc>, id: &K) {
-        // Updating in place avoids copying the ID again for a map that already owns it.
         if let Some(sequence) = self.live.get_mut(id) {
             self.next += 1;
             *sequence = self.next;
@@ -100,7 +93,6 @@ impl<K: Clone + Eq + Hash> Order<K> {
         self.live.clear();
     }
 
-    /// Batch removal of stale entries for amortized constant time per write.
     fn compact(&mut self) {
         if self.queue.len() > 2 * self.live.len().max(64) {
             let live = &self.live;
@@ -118,9 +110,8 @@ impl<K: Clone + Eq + Hash> Order<K> {
         Some(self.queue[at].0)
     }
 
-    /// Pass the store's actual record count as `len`. Evict from the front while expired or
-    /// over capacity, asking `remove` for each live ID's fate. Limit the pass to the initial
-    /// queue length so requeued records are considered at most once. Return the number removed.
+    /// Pass the store's actual record count as `len`; the pass is limited to the initial queue
+    /// length so requeued records are seen at most once. Returns the number removed.
     fn evict(
         &mut self,
         bounds: &Bounds,
@@ -196,8 +187,8 @@ impl ConversationInner {
     }
 }
 
-/// Small conversation records follow [`MemoryConfig::retention_secs`] from last use.
-/// Their items have a separate count limit.
+/// In-memory conversation store with no count limit, where a conversation expires
+/// [`MemoryConfig::retention_secs`] after its last use.
 #[derive(Clone)]
 pub struct MemoryConversationStorage {
     inner: Arc<RwLock<ConversationInner>>,
@@ -223,12 +214,11 @@ impl MemoryConversationStorage {
         }
     }
 
-    /// Return the number evicted for inactivity as of `now`.
+    /// Evict the conversations unused for longer than the retention as of `now`; returns how many.
     pub fn evict_at(&self, now: DateTime<Utc>) -> usize {
         self.inner.write().evict(&self.bounds, now)
     }
 
-    /// The stamp the retention of `id` counts from.
     #[cfg(test)]
     pub(super) fn stamp_of(&self, id: &ConversationId) -> Option<DateTime<Utc>> {
         self.inner.read().order.stamp_of(id)
@@ -312,14 +302,28 @@ struct ConversationLinks {
 struct ConversationItemInner {
     /// Clone the `Arc` under lock and copy the item after unlocking so writers needn't wait.
     items: HashMap<ConversationItemId, Arc<ConversationItem>>,
-    /// Per-conversation links; a conversation without a link has no entry.
     links: HashMap<ConversationId, ConversationLinks>,
-    /// The conversations each item is linked into: an evicted item leaves all of them.
     item_conversations: HashMap<ConversationItemId, HashSet<ConversationId>>,
     order: Order<ConversationItemId>,
 }
 
 impl ConversationItemInner {
+    fn insert_or_get(
+        &mut self,
+        id: ConversationItemId,
+        item: &Arc<ConversationItem>,
+        bounds: &Bounds,
+    ) -> Arc<ConversationItem> {
+        if let Some(stored) = self.items.get(&id) {
+            Arc::clone(stored)
+        } else {
+            self.items.insert(id.clone(), Arc::clone(item));
+            self.order.push(item.created_at, id);
+            self.evict(bounds, item.created_at);
+            Arc::clone(item)
+        }
+    }
+
     /// Remove the previous key when the stamp changes, or a list would show the item twice
     /// and a delete would remove just one entry.
     fn link(
@@ -333,7 +337,6 @@ impl ConversationItemInner {
             return;
         }
         let key: LinkKey = (added_at, item_id.0.clone());
-        // Look up by reference to avoid cloning the conversation ID for an occupied entry.
         let links = match self.links.get_mut(conversation_id) {
             Some(links) => links,
             None => self.links.entry(conversation_id.clone()).or_default(),
@@ -348,7 +351,6 @@ impl ConversationItemInner {
             .insert(conversation_id.clone());
     }
 
-    /// Drop empty entries from both the conversation and item indexes.
     fn unlink(&mut self, conversation_id: &ConversationId, item_id: &ConversationItemId) {
         if let Some(links) = self.links.get_mut(conversation_id) {
             if let Some(key) = links.by_item.remove(&item_id.0) {
@@ -403,114 +405,14 @@ impl ConversationItemInner {
         }
         evicted
     }
-}
 
-/// Items follow the count and age limits in [`MemoryConfig`].
-#[derive(Clone)]
-pub struct MemoryConversationItemStorage {
-    inner: Arc<RwLock<ConversationItemInner>>,
-    bounds: Bounds,
-}
-
-impl Default for MemoryConversationItemStorage {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl MemoryConversationItemStorage {
-    /// A store with the default bounds ([`MemoryConfig::default`]).
-    pub fn new() -> Self {
-        Self::with_config(&MemoryConfig::default())
-    }
-
-    pub fn with_config(config: &MemoryConfig) -> Self {
-        Self {
-            inner: Arc::new(RwLock::new(ConversationItemInner::default())),
-            bounds: Bounds::new(Some(config.max_items), config.retention()),
-        }
-    }
-
-    /// Return the number of items evicted and unlinked under [`MemoryConfig`] at `now`.
-    pub fn evict_at(&self, now: DateTime<Utc>) -> usize {
-        self.inner.write().evict(&self.bounds, now)
-    }
-}
-
-#[async_trait]
-impl ConversationItemStorage for MemoryConversationItemStorage {
-    async fn create_item(
-        &self,
-        new_item: NewConversationItem,
-    ) -> ConversationItemResult<ConversationItem> {
-        let id = new_item
-            .id
-            .clone()
-            .unwrap_or_else(|| make_item_id(&new_item.item_type));
-        let created_at = Utc::now();
-        let item = Arc::new(ConversationItem {
-            id: id.clone(),
-            response_id: new_item.response_id,
-            item_type: new_item.item_type,
-            role: new_item.role,
-            content: new_item.content,
-            status: new_item.status,
-            created_at,
-            tenant: new_item.tenant,
-        });
-        // Keep lookup, insertion and eviction under one lock. Copy the item afterward.
-        let stored = {
-            let mut store = self.inner.write();
-            if let Some(stored) = store.items.get(&id) {
-                Arc::clone(stored)
-            } else {
-                store.items.insert(id.clone(), Arc::clone(&item));
-                store.order.push(created_at, id);
-                store.evict(&self.bounds, created_at);
-                item
-            }
-        };
-        #[cfg(test)]
-        LOCK_FREE_AT_COPY.with(|free| free.set(Some(self.inner.try_write().is_some())));
-        Ok(Arc::unwrap_or_clone(stored))
-    }
-
-    async fn link_item(
+    /// `None` when the conversation has no links.
+    fn page(
         &self,
         conversation_id: &ConversationId,
-        item_id: &ConversationItemId,
-        added_at: DateTime<Utc>,
-    ) -> ConversationItemResult<()> {
-        self.inner.write().link(conversation_id, item_id, added_at);
-        Ok(())
-    }
-
-    async fn link_items(
-        &self,
-        conversation_id: &ConversationId,
-        items: &[(ConversationItemId, DateTime<Utc>)],
-    ) -> ConversationItemResult<()> {
-        let mut store = self.inner.write();
-        for (item_id, added_at) in items {
-            store.link(conversation_id, item_id, *added_at);
-        }
-        Ok(())
-    }
-
-    async fn list_items(
-        &self,
-        conversation_id: &ConversationId,
-        params: ListParams,
-    ) -> ConversationItemResult<Vec<ConversationItem>> {
-        // The limit check runs after each push, so zero would otherwise return every item.
-        if params.limit == 0 {
-            return Ok(Vec::new());
-        }
-
-        let store = self.inner.read();
-        let Some(links) = store.links.get(conversation_id) else {
-            return Ok(Vec::new());
-        };
+        params: &ListParams,
+    ) -> Option<Vec<Arc<ConversationItem>>> {
+        let links = self.links.get(conversation_id)?;
         let map = &links.by_key;
 
         let after_key: Option<LinkKey> = if let Some(after_id) = &params.after {
@@ -525,7 +427,7 @@ impl ConversationItemStorage for MemoryConversationItemStorage {
         use std::ops::Bound::{Excluded, Unbounded};
 
         let mut push_item = |key: &ConversationItemId| -> bool {
-            if let Some(it) = store.items.get(key) {
+            if let Some(it) = self.items.get(key) {
                 shared.push(Arc::clone(it));
                 if shared.len() == take {
                     return true;
@@ -565,7 +467,123 @@ impl ConversationItemStorage for MemoryConversationItemStorage {
             }
         }
 
-        drop(store);
+        Some(shared)
+    }
+
+    fn item(&self, item_id: &ConversationItemId) -> Option<Arc<ConversationItem>> {
+        self.items.get(item_id).cloned()
+    }
+
+    fn is_linked(&self, conversation_id: &ConversationId, item_id: &ConversationItemId) -> bool {
+        self.links
+            .get(conversation_id)
+            .is_some_and(|links| links.by_item.contains_key(&item_id.0))
+    }
+
+    fn item_count(&self) -> usize {
+        self.items.len()
+    }
+}
+
+/// In-memory conversation item store bounded by the item count and retention of [`MemoryConfig`].
+#[derive(Clone)]
+pub struct MemoryConversationItemStorage {
+    inner: Arc<RwLock<ConversationItemInner>>,
+    bounds: Bounds,
+}
+
+impl Default for MemoryConversationItemStorage {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MemoryConversationItemStorage {
+    /// A store with the default bounds ([`MemoryConfig::default`]).
+    pub fn new() -> Self {
+        Self::with_config(&MemoryConfig::default())
+    }
+
+    pub fn with_config(config: &MemoryConfig) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(ConversationItemInner::default())),
+            bounds: Bounds::new(Some(config.max_items), config.retention()),
+        }
+    }
+
+    /// Evict and unlink the items over the count or retention limits as of `now`; returns how many.
+    pub fn evict_at(&self, now: DateTime<Utc>) -> usize {
+        self.inner.write().evict(&self.bounds, now)
+    }
+}
+
+#[async_trait]
+impl ConversationItemStorage for MemoryConversationItemStorage {
+    async fn create_item(
+        &self,
+        new_item: NewConversationItem,
+    ) -> ConversationItemResult<ConversationItem> {
+        let id = new_item
+            .id
+            .clone()
+            .unwrap_or_else(|| make_item_id(&new_item.item_type));
+        let created_at = Utc::now();
+        let item = Arc::new(ConversationItem {
+            id: id.clone(),
+            response_id: new_item.response_id,
+            item_type: new_item.item_type,
+            role: new_item.role,
+            content: new_item.content,
+            status: new_item.status,
+            created_at,
+            tenant: new_item.tenant,
+        });
+        #[cfg(test)]
+        let built = Arc::downgrade(&item);
+        // Keep lookup, insertion and eviction under one lock. Copy or free the item afterward.
+        let stored = self.inner.write().insert_or_get(id, &item, &self.bounds);
+        #[cfg(test)]
+        LOCK_FREE_AT_COPY.with(|free| free.set(Some(self.inner.try_write().is_some())));
+        #[cfg(test)]
+        BUILT_ITEM_OUTLIVES_LOCK.with(|alive| alive.set(Some(built.strong_count() > 0)));
+        Ok(Arc::unwrap_or_clone(stored))
+    }
+
+    async fn link_item(
+        &self,
+        conversation_id: &ConversationId,
+        item_id: &ConversationItemId,
+        added_at: DateTime<Utc>,
+    ) -> ConversationItemResult<()> {
+        self.inner.write().link(conversation_id, item_id, added_at);
+        Ok(())
+    }
+
+    async fn link_items(
+        &self,
+        conversation_id: &ConversationId,
+        items: &[(ConversationItemId, DateTime<Utc>)],
+    ) -> ConversationItemResult<()> {
+        let mut store = self.inner.write();
+        for (item_id, added_at) in items {
+            store.link(conversation_id, item_id, *added_at);
+        }
+        Ok(())
+    }
+
+    async fn list_items(
+        &self,
+        conversation_id: &ConversationId,
+        params: ListParams,
+    ) -> ConversationItemResult<Vec<ConversationItem>> {
+        // The limit check runs after each push, so zero would otherwise return every item.
+        if params.limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let Some(shared) = self.inner.read().page(conversation_id, &params) else {
+            return Ok(Vec::new());
+        };
         #[cfg(test)]
         LOCK_FREE_AT_COPY.with(|free| free.set(Some(self.inner.try_write().is_some())));
         Ok(shared.into_iter().map(Arc::unwrap_or_clone).collect())
@@ -575,7 +593,7 @@ impl ConversationItemStorage for MemoryConversationItemStorage {
         &self,
         item_id: &ConversationItemId,
     ) -> ConversationItemResult<Option<ConversationItem>> {
-        let shared = self.inner.read().items.get(item_id).cloned();
+        let shared = self.inner.read().item(item_id);
         #[cfg(test)]
         LOCK_FREE_AT_COPY.with(|free| free.set(Some(self.inner.try_write().is_some())));
         Ok(shared.map(Arc::unwrap_or_clone))
@@ -586,11 +604,7 @@ impl ConversationItemStorage for MemoryConversationItemStorage {
         conversation_id: &ConversationId,
         item_id: &ConversationItemId,
     ) -> ConversationItemResult<bool> {
-        let store = self.inner.read();
-        Ok(store
-            .links
-            .get(conversation_id)
-            .is_some_and(|links| links.by_item.contains_key(&item_id.0)))
+        Ok(self.inner.read().is_linked(conversation_id, item_id))
     }
 
     async fn delete_item(
@@ -603,18 +617,15 @@ impl ConversationItemStorage for MemoryConversationItemStorage {
     }
 
     fn stored_record_count(&self) -> Option<usize> {
-        Some(self.inner.read().items.len())
+        Some(self.inner.read().item_count())
     }
 }
 
 #[derive(Default)]
 struct InnerStore {
-    /// Share records with chains. On ID lookup or a conditional write returning `Closed`,
-    /// clone the `Arc` under lock and copy the record afterward so writers needn't wait.
     responses: HashMap<ResponseId, Arc<StoredResponse>>,
     /// Each ID appears once under its own safety identifier, if any, and nowhere else.
     identifier_index: HashMap<String, Vec<ResponseId>>,
-    /// Replacing a record preserves its eviction position.
     order: Order<ResponseId>,
 }
 
@@ -664,7 +675,6 @@ impl InnerStore {
         true
     }
 
-    /// Walk each affected list once for deferred removals. Drop any emptied lists.
     fn unlink(&mut self, gone: &[Arc<StoredResponse>]) {
         let mut by_identifier: HashMap<&str, HashSet<&ResponseId>> = HashMap::new();
         for response in gone {
@@ -726,7 +736,6 @@ impl InnerStore {
     }
 }
 
-/// For lists this short, immediate removal costs less than batching.
 const SHORT_LIST: usize = 16;
 
 #[cfg(test)]
@@ -747,15 +756,14 @@ fn listed_ids_read() -> u64 {
 
 #[cfg(test)]
 thread_local! {
-    /// Was the write lock free when this thread last copied a record or item?
     static LOCK_FREE_AT_COPY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static BUILT_ITEM_OUTLIVES_LOCK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// See [`MemoryConfig::max_responses`] for the count exception for `queued` and
 /// `in_progress` responses. They remain subject to retention.
 #[derive(Clone)]
 pub struct MemoryResponseStorage {
-    /// Single lock wrapping the maps to prevent deadlocks and ensure atomic updates
     store: Arc<RwLock<InnerStore>>,
     bounds: Bounds,
 }
@@ -773,17 +781,14 @@ impl MemoryResponseStorage {
         }
     }
 
-    /// Return the number evicted under [`MemoryConfig`] at `now`.
+    /// Evict the responses over the count or retention limits as of `now`; returns how many.
     pub fn evict_at(&self, now: DateTime<Utc>) -> usize {
         self.store.write().evict(&self.bounds, now)
     }
 
-    /// Apply [`ResponseStorage::store_response`] under one lock. A different tenant's record
-    /// blocks replacement unless eviction or expiry frees the ID. Check bounds after writing.
+    /// A different tenant's record blocks replacement unless eviction or expiry frees the ID.
     pub fn replace_response(&self, response: StoredResponse) -> ResponseResult<ResponseId> {
         let now = Utc::now();
-        // Prepare the shared record and ID copies before locking so readers and writers
-        // needn't wait for them.
         let response_id = response.id.clone();
         let ids = [response.id.clone(), response.id.clone()];
         let stored = Arc::new(response);
@@ -793,9 +798,8 @@ impl MemoryResponseStorage {
         Ok(response_id)
     }
 
-    /// For a streamed turn's final write, pass a response with the same ID as `held` from
-    /// [`Self::store_response_if_absent`]. Write only if that allocation still holds the ID.
-    /// Return false if it was evicted or replaced.
+    /// Write only if the allocation `held` from [`Self::store_response_if_absent`] still holds the
+    /// ID; returns false if it was evicted or replaced.
     pub fn replace_response_if_held(
         &self,
         held: &Arc<StoredResponse>,
@@ -821,9 +825,8 @@ impl MemoryResponseStorage {
         store.holds(held) && store.remove(&held.id)
     }
 
-    /// Evict before checking for an occupied ID so evicted records free their IDs. Check and
-    /// insert under one lock to serialize competing writers, then evict for the count limit.
-    /// Return the stored allocation for `_if_held` checks, or the submitted record on conflict.
+    /// Evict before checking for an occupied ID so evicted records free their IDs. Returns the
+    /// stored allocation, or the submitted record on conflict.
     pub fn store_response_if_absent(
         &self,
         response: StoredResponse,
@@ -855,7 +858,6 @@ impl MemoryResponseStorage {
         }
     }
 
-    /// The entries the order holds, the live ones and the ones left behind.
     #[cfg(test)]
     pub(super) fn order_len(&self) -> usize {
         self.store.read().order.queue.len()
@@ -889,10 +891,8 @@ impl InnerStore {
         stored
     }
 
-    /// Use the caller's two ID copies as map key and order entry. One map lookup covers
-    /// the tenant check and write unless tenants differ. On conflict evict and recheck.
-    /// Count eviction can requeue a running record behind newer entries, so the pass may
-    /// miss it. Check its own stamp too so an expired record cannot block the write.
+    /// Count eviction can requeue a running record behind newer entries, so the pass may miss it;
+    /// check its own stamp too so an expired record cannot block the write.
     fn insert_unless_held(
         &mut self,
         stored: Arc<StoredResponse>,
@@ -932,8 +932,7 @@ impl InnerStore {
         entry: ResponseId,
         now: DateTime<Utc>,
     ) {
-        // Each deletion unlinks the ID. When a safety identifier changes, scan the old list
-        // if present. The ID cannot already appear in the new list, so append without scanning.
+        // The ID cannot already appear in the new identifier's list, so append without scanning.
         let same_identifier = replaced
             .as_ref()
             .is_some_and(|old| old.safety_identifier == stored.safety_identifier);
@@ -1045,8 +1044,7 @@ impl ResponseStorage for MemoryResponseStorage {
         let mut chain = ResponseChain::new();
         let max_depth = max_depth.unwrap_or(CHAIN_DEPTH_LIMIT);
 
-        // Hold one read lock so writers cannot break the chain between hops. Borrow the
-        // next ID from each locked record.
+        // Hold one read lock so writers cannot break the chain between hops.
         let store = self.store.read();
         let mut current_id = Some(response_id);
         let mut depth = 0;
@@ -1076,7 +1074,6 @@ impl ResponseStorage for MemoryResponseStorage {
         response_id: &ResponseId,
         tenant: Option<&str>,
     ) -> ResponseResult<ResponseChain> {
-        // Filter the same depth-limited snapshot after releasing the lock.
         let mut chain = self.get_response_chain(response_id, None).await?;
         if chain.responses.last().is_some_and(|head| is_unstored(head)) {
             chain.responses.clear();
@@ -1170,7 +1167,6 @@ impl ResponseStorage for MemoryResponseStorage {
         let Some(user_response_ids) = store.identifier_index.remove(identifier) else {
             return Ok(0);
         };
-        // The records the caller may see go; the others keep their index entry.
         let (gone, kept): (Vec<ResponseId>, Vec<ResponseId>) =
             user_response_ids.into_iter().partition(|id| {
                 store

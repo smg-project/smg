@@ -1,10 +1,5 @@
-//! Here the body guards the reservation, unlike the bare channel in `usage`. Once the engine's
-//! terminal frame is on its way, reading to the end settles its counts and records token series.
-//! Leaving with the stream's terminal frames unsent closes the reservation as reserved-only
-//! and records no router series.
-//!
-//! For `SharedReservationHandle`, the first settlement, close or body guard drop wins.
-//! The current-thread runtime ensures the body drops before the detached reader polls again.
+//! For `SharedReservationHandle` the first settlement, close or body guard drop wins; the
+//! current-thread runtime drops the body before the detached reader polls again.
 
 use std::time::Duration;
 
@@ -27,14 +22,12 @@ const CACHED_TOKENS: u32 = 4;
 /// Exceed `frames::CHUNK_FLUSH_BYTES` so the delta leaves in its own frame mid-read.
 const FULL_DELTA: usize = 40_000;
 
-/// How long a case waits for a frame, or for the reading's end.
 const WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Shape {
     Chat,
     Messages,
-    /// Messages whose output a Symphony table reads.
     TableMessages,
 }
 
@@ -48,7 +41,6 @@ impl Shape {
         }
     }
 
-    /// What the first of the stream's own terminal frames carries.
     fn terminal(self) -> &'static str {
         match self {
             Shape::Chat => r#""finish_reason":"stop""#,
@@ -60,18 +52,13 @@ impl Shape {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Client {
     Stays,
-    /// The last read succeeds with a small delta and the engine's terminal frame. The client
-    /// leaves after the delta, while the stream's terminal frames wait behind it.
     LeavesBeforeTheTerminalFrames,
-    /// The last read includes a full delta, a small delta and the engine's terminal frame.
-    /// The client leaves after the full delta, before the read's final write.
     LeavesInsideTheLastRead,
 }
 
 struct Outcome {
     settlements: Vec<UsageSettlement>,
     closes: usize,
-    /// Only frames taken after the engine's last frames were released.
     frames: Vec<String>,
     scrape: String,
 }
@@ -162,7 +149,6 @@ where
     Some(String::from_utf8(frame.to_vec()).expect("UTF-8"))
 }
 
-/// Release the remaining engine frames together only after the client gets the first delta.
 async fn read_through(shape: Shape, client: Client) -> Outcome {
     let full = "a".repeat(FULL_DELTA);
     let texts = match client {
