@@ -1,10 +1,7 @@
 use std::{
     collections::BTreeMap,
     future::Future,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
+    sync::{atomic::AtomicBool, Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -12,7 +9,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use reqwest::Client;
 use serde::{Serialize, Serializer};
 use serde_json::Value;
-use tokio::{select, sync::oneshot, task::JoinSet, time::sleep};
+use tokio::{select, sync::watch, task::JoinSet, time::sleep};
 
 use crate::{
     bed::Bed,
@@ -38,12 +35,12 @@ const POLL: Duration = Duration::from_millis(50);
 const SPEC_GENERATION: &str = "smg_policy_spec_generation";
 
 pub(super) type OpenEnded = Arc<Mutex<BTreeMap<String, Vec<Option<Duration>>>>>;
-type StopSignal = (
-    oneshot::Sender<Result<()>>,
-    oneshot::Receiver<()>,
-    Arc<AtomicBool>,
-);
-pub(super) type GatewayOpen = BTreeMap<String, Vec<(String, oneshot::Sender<StopSignal>)>>;
+pub(super) struct GatewayOpenState {
+    pub(super) killing: Arc<AtomicBool>,
+    pub(super) reaped: watch::Sender<bool>,
+    pub(super) sends: Vec<String>,
+}
+pub(super) type GatewayOpen = BTreeMap<String, GatewayOpenState>;
 
 #[derive(Debug, Clone, Default)]
 pub struct StoppedGateway {
@@ -315,29 +312,30 @@ async fn run_steps<'a>(
         let at = || format!("step {} of the script", index + 1);
         match step {
             Step::Send(send) => {
-                let mut step_open = JoinSet::new();
+                let kill = (send.open && send.to.is_none()).then(|| {
+                    let via = send.via.as_ref().and_then(Option::as_deref);
+                    let gw = via.map_or_else(|| bed.gateway_names().remove(0), str::to_string);
+                    let entry = gw_open.entry(gw).or_insert_with(|| GatewayOpenState {
+                        killing: Arc::new(AtomicBool::new(false)),
+                        reaped: watch::channel(false).0,
+                        sends: Vec::new(),
+                    });
+                    entry.sends.push(send.name.clone());
+                    (Arc::clone(&entry.killing), entry.reaped.subscribe())
+                });
                 let mut state = send::State {
                     started,
-                    open: &mut step_open,
+                    open,
                     open_ended,
                     own,
                     held: &mut held,
                     seen,
                     id_headers: &id_headers,
+                    kill,
                 };
-                beside_open(open, send::run(send, bed, client, &mut state))
+                send::run(send, bed, client, &mut state)
                     .await
-                    .and_then(|ran| ran)
                     .with_context(at)?;
-                if !step_open.is_empty() {
-                    let via = send.via.as_ref().and_then(Option::as_deref);
-                    let gw = if send.to.is_some() {
-                        String::new()
-                    } else {
-                        via.map_or_else(|| bed.gateway_names().remove(0), str::to_string)
-                    };
-                    watch_open(gw, send.name.clone(), step_open, open, gw_open);
-                }
             }
             Step::Wait(wait) => sleep(Duration::from_millis(wait.ms)).await,
             Step::Mark(name) => {
@@ -398,50 +396,7 @@ async fn run_steps<'a>(
     Ok(())
 }
 
-fn watch_open(
-    gw: String,
-    send: String,
-    mut set: JoinSet<Result<()>>,
-    open: &mut JoinSet<Result<()>>,
-    gw_open: &mut GatewayOpen,
-) {
-    let (tx, mut stop_rx) = oneshot::channel::<StopSignal>();
-    gw_open.entry(gw).or_default().push((send, tx));
-    open.spawn(async move {
-        let flat = |r: Result<Result<()>, tokio::task::JoinError>| {
-            r.map_err(anyhow::Error::from).and_then(|v| v)
-        };
-        loop {
-            select! {
-                biased;
-                Ok((ack, reaped, killing)) = &mut stop_rx => {
-                    let mut prior = Ok(());
-                    while let Some(r) = set.try_join_next() {
-                        prior = prior.and_then(|()| flat(r));
-                    }
-                    let failed = prior.is_err();
-                    let _ = ack.send(prior);
-                    if failed { return Ok(()); }
-                    let _ = reaped.await;
-                    let killed = killing.load(Ordering::Acquire);
-                    set.abort_all();
-                    let mut after = Ok(());
-                    while let Some(r) = set.join_next().await {
-                        match r {
-                            Ok(Err(e)) if killed && is_cut(&e) => {}
-                            Err(e) if e.is_cancelled() => {}
-                            other => after = after.and_then(|()| flat(other)),
-                        }
-                    }
-                    return after;
-                }
-                done = set.join_next() => match done { Some(r) => r??, None => return Ok(()) },
-            }
-        }
-    });
-}
-
-fn is_cut(err: &anyhow::Error) -> bool {
+pub(super) fn is_cut(err: &anyhow::Error) -> bool {
     let text = format!("{err:#}");
     text.contains("ended with no answer") || text.contains("ended with its answer cut")
 }
@@ -468,48 +423,36 @@ async fn gateway_step(
         } else {
             Default::default()
         };
-        let killing = Arc::new(AtomicBool::new(false));
-        let mut held = Vec::new();
-        for (send, tx) in gw_open.remove(name).unwrap_or_default() {
-            let ((a_tx, a_rx), (r_tx, r_rx)) = (oneshot::channel(), oneshot::channel());
-            let reap = tx
-                .send((a_tx, r_rx, Arc::clone(&killing)))
-                .ok()
-                .map(|()| r_tx);
-            if reap.is_some() {
-                if let Ok(prior) = beside_open(open, a_rx).await? {
-                    prior?;
-                }
-            }
-            held.push((send, reap));
-        }
         while let Some(done) = open.try_join_next() {
             done??;
         }
+        let state = gw_open.remove(name);
+        let flag = state.as_ref().map(|s| s.killing.as_ref());
+        let stopped_at = started.elapsed();
+        let killed = beside_open(open, bed.kill_gateway_flag(name, flag)).await;
+        let at = started.elapsed();
+        if let Some(state) = state {
+            if killed.as_ref().is_ok_and(Result::is_ok) {
+                let _ = state.reaped.send(true);
+                let mut ends = open_ended
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for send in state.sends {
+                    for s in ends.get_mut(&send).into_iter().flatten() {
+                        s.get_or_insert(at);
+                    }
+                }
+            }
+        }
+        killed??;
         seen.stopped_gateways.push(StoppedGateway {
             name: name.to_string(),
             step,
             sent_end: seen.receipts.sent.len(),
-            stopped_at: started.elapsed(),
+            stopped_at,
             page,
             explained,
         });
-        killing.store(true, Ordering::Release);
-        let killed = beside_open(open, bed.kill_gateway(name)).await;
-        let at = started.elapsed();
-        let mut ends = open_ended
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (send, reap) in held {
-            if let Some(r_tx) = reap {
-                let _ = r_tx.send(());
-            }
-            for s in ends.get_mut(&send).into_iter().flatten() {
-                s.get_or_insert(at);
-            }
-        }
-        drop(ends);
-        killed??;
     }
     if let Some(new_ports) = start {
         seen.gateway_started_at

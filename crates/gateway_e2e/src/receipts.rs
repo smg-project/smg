@@ -306,20 +306,20 @@ impl Receipts {
             .collect()
     }
 
+    pub fn receipts_of_sent(&self, idx: usize) -> &[Receipt] {
+        if self.by_sent.len() == self.sent.len() {
+            self.by_sent.get(idx).map_or(&[], Vec::as_slice)
+        } else {
+            self.sent.get(idx).map_or(&[], |entry| self.of(&entry.id))
+        }
+    }
+
     pub fn of_send<'a>(&'a self, send: &'a str) -> impl Iterator<Item = (&'a Sent, &'a [Receipt])> {
-        let has_indexed = self.by_sent.len() == self.sent.len();
         self.sent
             .iter()
             .enumerate()
             .filter(move |(_, entry)| entry.send == send)
-            .map(move |(idx, entry)| {
-                let receipts = if has_indexed {
-                    self.by_sent[idx].as_slice()
-                } else {
-                    self.of(&entry.id)
-                };
-                (entry, receipts)
-            })
+            .map(move |(idx, entry)| (entry, self.receipts_of_sent(idx)))
     }
 
     pub fn gateway_sent(&self) -> impl Iterator<Item = &Sent> {

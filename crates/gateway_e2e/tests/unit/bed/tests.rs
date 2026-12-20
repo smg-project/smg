@@ -118,10 +118,14 @@ pub(crate) async fn with_standing_gateway(bed: &mut Bed, dir: &Path) {
     let program = dir.join("standing-gateway");
     fs::write(&program, "#!/bin/sh\nexec sleep 60\n").unwrap();
     fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    set_gateway_program(bed, dir, &program).await;
+}
+
+pub(crate) async fn set_gateway_program(bed: &mut Bed, dir: &Path, program: &Path) {
     bed.dir = dir.to_path_buf();
-    bed.paths.gateway = program.clone();
+    bed.paths.gateway = program.to_path_buf();
     bed.gateways[0].alive = true;
-    bed.spawn("gateway".to_string(), Command::new(&program), dir)
+    bed.spawn("gateway".to_string(), Command::new(program), dir)
         .await
         .unwrap();
 }

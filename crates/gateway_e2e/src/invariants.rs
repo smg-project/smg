@@ -402,7 +402,7 @@ fn placed_since_registration(seen: &Seen, worker: &Worker, counted: u64) -> bool
         if owner.is_some_and(|sg| has_booked(&sg.page)) {
             let count = seen
                 .receipts
-                .of(&sent.id)
+                .receipts_of_sent(idx)
                 .iter()
                 .filter(|r| r.worker == worker.name)
                 .count() as u64;

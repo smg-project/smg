@@ -361,6 +361,7 @@ async fn failed_prerequisite_read_does_not_register_unsent_requests() {
         held: &mut held,
         seen: &mut seen,
         id_headers: &[],
+        kill: None,
     };
     let err = run(&send, &mut bed, &client, &mut state)
         .await
@@ -384,6 +385,7 @@ async fn failed_prerequisite_read_does_not_register_unsent_requests() {
         held: &mut held,
         seen: &mut seen,
         id_headers: &[],
+        kill: None,
     };
     let err = run(&held_send, &mut bed, &client, &mut state)
         .await
@@ -424,6 +426,7 @@ async fn echoed_shared_request_id_keeps_answer_ids_distinct_and_records_echoed_i
         held: &mut held,
         seen: &mut seen,
         id_headers: &[],
+        kill: None,
     };
     run(&send, &mut bed, &client, &mut state).await.unwrap();
     let answers = &seen.answers["burst"];

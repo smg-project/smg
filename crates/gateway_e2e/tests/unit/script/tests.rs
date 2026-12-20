@@ -514,6 +514,37 @@ async fn the_steps_of_a_gateways_name_kill_restart_and_replace_its_process() {
     bed.stop().await;
 }
 
+fn spawn_gw_open(
+    gw: &str,
+    send: &str,
+    open: &mut JoinSet<Result<()>>,
+    gw_open: &mut GatewayOpen,
+    work: impl Future<Output = Result<()>> + Send + 'static,
+) {
+    use std::sync::atomic::Ordering;
+    let entry = gw_open
+        .entry(gw.to_string())
+        .or_insert_with(|| GatewayOpenState {
+            killing: Arc::new(AtomicBool::new(false)),
+            reaped: watch::channel(false).0,
+            sends: Vec::new(),
+        });
+    entry.sends.push(send.to_string());
+    let killing = Arc::clone(&entry.killing);
+    let mut reaped = entry.reaped.subscribe();
+    open.spawn(async move {
+        tokio::select! {
+            biased;
+            res = work => match res {
+                Ok(()) => Ok(()),
+                Err(err) if is_cut(&err) && killing.load(Ordering::Acquire) => Ok(()),
+                Err(err) => Err(err),
+            },
+            Ok(_) = reaped.wait_for(|&done| done) => Ok(()),
+        }
+    });
+}
+
 #[tokio::test]
 async fn gateway_kill_discards_its_open_requests_and_keeps_prior_and_other_failures() {
     use tokio::sync::{oneshot, Notify};
@@ -539,19 +570,11 @@ async fn gateway_kill_discards_its_open_requests_and_keeps_prior_and_other_failu
     set_before_reap(&mut bed, Arc::clone(&reap_entered));
     let mut open = JoinSet::new();
     let mut gw_open = GatewayOpen::new();
-    let mut g1_set = JoinSet::new();
     let (dropped_tx, mut dropped_rx) = oneshot::channel::<()>();
-    g1_set.spawn(async move {
+    spawn_gw_open("gateway", "g1", &mut open, &mut gw_open, async move {
         let _guard = dropped_tx;
         std::future::pending::<Result<()>>().await
     });
-    watch_open(
-        "gateway".to_string(),
-        "g1".to_string(),
-        g1_set,
-        &mut open,
-        &mut gw_open,
-    );
     let mut seen = Seen::default();
     let started = Instant::now();
     tokio::select! {
@@ -573,33 +596,17 @@ async fn gateway_kill_discards_its_open_requests_and_keeps_prior_and_other_failu
     with_standing_gateway(&mut bed, root.path()).await;
     let mut open = JoinSet::new();
     let mut gw_open = GatewayOpen::new();
-    let mut g1_set = JoinSet::new();
     let (dropped_tx, dropped_rx) = oneshot::channel::<()>();
-    g1_set.spawn(async move {
+    spawn_gw_open("gateway", "g1", &mut open, &mut gw_open, async move {
         let _guard = dropped_tx;
         std::future::pending::<Result<()>>().await
     });
-    watch_open(
-        "gateway".to_string(),
-        "g1".to_string(),
-        g1_set,
-        &mut open,
-        &mut gw_open,
-    );
 
-    let mut g2_set = JoinSet::new();
     let (fail_tx, fail_rx) = oneshot::channel::<()>();
-    g2_set.spawn(async move {
+    spawn_gw_open("g2", "other", &mut open, &mut gw_open, async move {
         let _ = fail_rx.await;
         Err(anyhow!("`other`: open request 1 ended with status 500"))
     });
-    watch_open(
-        "g2".to_string(),
-        "other".to_string(),
-        g2_set,
-        &mut open,
-        &mut gw_open,
-    );
 
     let mut seen = Seen::default();
     gateway_step(
@@ -622,19 +629,11 @@ async fn gateway_kill_discards_its_open_requests_and_keeps_prior_and_other_failu
     // 3. Dropping gw_open without signalling must not discard open request failures.
     let mut open = JoinSet::new();
     let mut gw_open = GatewayOpen::new();
-    let mut set = JoinSet::new();
     let (tx, rx) = oneshot::channel::<()>();
-    set.spawn(async move {
+    spawn_gw_open("gateway", "kept", &mut open, &mut gw_open, async move {
         let _ = rx.await;
         Err(anyhow!("`kept`: open request 1 ended with status 502"))
     });
-    watch_open(
-        "gateway".to_string(),
-        "kept".to_string(),
-        set,
-        &mut open,
-        &mut gw_open,
-    );
     gw_open.clear();
     let _ = tx.send(());
     let err = open::end_open(&mut open).await.unwrap_err();
@@ -665,18 +664,10 @@ async fn gateway_kill_catches_open_failure_that_finished_just_before_kill() {
         let mut open = JoinSet::new();
         let mut gw_open = GatewayOpen::new();
         let (tx, rx) = oneshot::channel::<()>();
-        let mut set = JoinSet::new();
-        set.spawn(async move {
+        spawn_gw_open("gateway", "race", &mut open, &mut gw_open, async move {
             let _ = rx.await;
             Err(anyhow!("`race`: open request 1 ended with status 503"))
         });
-        watch_open(
-            "gateway".to_string(),
-            "race".to_string(),
-            set,
-            &mut open,
-            &mut gw_open,
-        );
         let _ = tx.send(());
         let mut seen = Seen::default();
         let step_res = gateway_step(
@@ -741,14 +732,12 @@ async fn gateway_kill_records_interruption_time_in_open_ended() {
         "gone".to_string(),
         vec![None],
     )])));
-    let mut set = JoinSet::new();
-    set.spawn(std::future::pending::<Result<()>>());
-    watch_open(
-        "gateway".to_string(),
-        "gone".to_string(),
-        set,
+    spawn_gw_open(
+        "gateway",
+        "gone",
         &mut open,
         &mut gw_open,
+        std::future::pending::<Result<()>>(),
     );
     sleep(Duration::from_millis(5)).await;
     let mut seen = Seen::default();
@@ -829,18 +818,10 @@ async fn gateway_kill_catches_stream_cut_during_pre_kill_scrape() {
     let mut gw_open = GatewayOpen::new();
     let open_ended: OpenEnded = Arc::default();
     let (cut_tx, cut_rx) = oneshot::channel::<()>();
-    let mut set = JoinSet::new();
-    set.spawn(async move {
+    spawn_gw_open("gateway", "gone", &mut open, &mut gw_open, async move {
         let _ = cut_rx.await;
         Err(anyhow!("`gone`: open request 1 ended with its answer cut"))
     });
-    watch_open(
-        "gateway".to_string(),
-        "gone".to_string(),
-        set,
-        &mut open,
-        &mut gw_open,
-    );
 
     thread::spawn(move || {
         let _ = scrape_entered_rx.recv();
@@ -899,5 +880,157 @@ async fn gateway_kill_rejects_empty_or_malformed_pre_kill_metrics_page() {
         "{err:#}"
     );
     assert_eq!(bed.gateway_alive("gateway"), Some(true));
+    bed.stop().await;
+}
+
+#[tokio::test]
+async fn gateway_kill_rejects_gateway_that_already_exited() {
+    use std::{fs, os::unix::fs::PermissionsExt, sync::atomic::Ordering};
+
+    use crate::bed::tests::{set_gateway_program, with_controller};
+
+    let root = tempfile::tempdir().unwrap();
+    let client = http::client().unwrap();
+    let exit_flag = root.path().join("exit-now");
+    let program = root.path().join("crashing-gateway");
+    fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\nwhile [ ! -e '{}' ]; do sleep 0.01; done\nexit 1\n",
+            exit_flag.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let flag = exit_flag.clone();
+    let gw_metrics = writing(move |_| {
+        let _ = fs::write(&flag, b"1");
+        let body = "smg_policy_spec_generation 1\n";
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+
+    let mut bed = bed_of(&[]);
+    with_controller(
+        &mut bed,
+        "lead",
+        "127.0.0.1:7200",
+        "http://127.0.0.1:7203/metrics",
+    );
+    *metrics_of(&mut bed) = format!("{gw_metrics}/metrics");
+    set_gateway_program(&mut bed, root.path(), &program).await;
+    let _ = http::get_text(&client, bed.metrics_page(Some("gateway")).unwrap()).await;
+    sleep(Duration::from_millis(80)).await;
+
+    let killing = AtomicBool::new(false);
+    let err = bed
+        .kill_gateway_flag("gateway", Some(&killing))
+        .await
+        .expect_err("kill_gateway must reject an already-exited gateway");
+    assert!(
+        format!("{err:#}").contains("exited unexpectedly before kill"),
+        "{err:#}"
+    );
+    assert!(!killing.load(Ordering::Acquire));
+    bed.stop().await;
+}
+
+#[tokio::test]
+async fn gateway_kill_does_not_suppress_cut_between_watcher_acks() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::{
+            atomic::{AtomicU64, Ordering},
+            mpsc,
+        },
+        thread,
+    };
+
+    use crate::bed::tests::with_standing_gateway;
+
+    let root = tempfile::tempdir().unwrap();
+    let client = http::client().unwrap();
+    let (cut_tx, cut_rx) = mpsc::channel::<()>();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gw_addr = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0_u8; 4096];
+            let _ = stream.read(&mut buf);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\nconnection: close\r\n\r\n{");
+            let _ = stream.flush();
+            let _ = cut_rx.recv();
+            // Drop socket mid-body before SIGKILL starts -> reqwest returns IncompleteMessage -> `its answer cut`.
+        }
+    });
+    let ok_page = writing(|_| {
+        let body = "smg_policy_spec_generation 1\n";
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let counter = Arc::new(AtomicU64::new(0));
+    let c = Arc::clone(&counter);
+    let counting_admin = serving(move |_| {
+        let n = c.fetch_add(1, Ordering::SeqCst);
+        json!({ "workers": [{ "worker": "http:7001", "requests": u64::from(n > 0) }], "records": [], "next": 0 })
+    });
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    with_admin(&mut bed, "a", &counting_admin, "http:7001");
+    *gateway_of(&mut bed) = gw_addr;
+    *metrics_of(&mut bed) = format!("{ok_page}/metrics");
+    with_standing_gateway(&mut bed, root.path()).await;
+
+    let send_step: crate::cell::SendStep =
+        serde_yaml::from_str("{ as: first, open: true, body: { model: m, messages: [] } }")
+            .unwrap();
+    let mut open = JoinSet::new();
+    let mut gw_open = GatewayOpen::new();
+    let open_ended: OpenEnded = Arc::default();
+    let (mut own, mut held, mut seen) = (BTreeMap::new(), None, Seen::default());
+    let entry = gw_open
+        .entry("gateway".to_string())
+        .or_insert_with(|| GatewayOpenState {
+            killing: Arc::new(AtomicBool::new(false)),
+            reaped: watch::channel(false).0,
+            sends: vec!["first".to_string()],
+        });
+    let mut state = send::State {
+        started: Instant::now(),
+        open: &mut open,
+        open_ended: &open_ended,
+        own: &mut own,
+        held: &mut held,
+        seen: &mut seen,
+        id_headers: &[],
+        kill: Some((Arc::clone(&entry.killing), entry.reaped.subscribe())),
+    };
+    send::run(&send_step, &mut bed, &client, &mut state)
+        .await
+        .unwrap();
+
+    // Cut the stream while killing is still false, then run gateway_step (which sets killing=true).
+    let _ = cut_tx.send(());
+    sleep(Duration::from_millis(30)).await;
+
+    let step_res = gateway_step(
+        ("gateway", 0, None),
+        &mut bed,
+        &client,
+        Instant::now(),
+        &mut open,
+        (&mut gw_open, &open_ended, &mut seen),
+    )
+    .await;
+    let err = step_res
+        .and(open::end_open(&mut open).await)
+        .expect_err("pre-kill stream cut via send::run must never be suppressed");
+    assert!(format!("{err:#}").contains("its answer cut"), "{err:#}");
     bed.stop().await;
 }

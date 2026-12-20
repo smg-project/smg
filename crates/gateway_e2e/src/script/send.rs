@@ -1,6 +1,9 @@
 use std::{
     collections::BTreeMap,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -8,13 +11,15 @@ use anyhow::{bail, Context, Result};
 use reqwest::{header::CONTENT_TYPE, Client, RequestBuilder};
 use serde_json::{json, Value};
 use tokio::{
+    select,
+    sync::watch,
     task::JoinSet,
     time::{sleep, timeout},
 };
 
 use super::{
-    beside_open, fill, held_so_far, open::held_open, page_beside, Answer, OpenEnded, Seen, CHAT,
-    POLL,
+    beside_open, fill, held_so_far, is_cut, open::held_open, page_beside, Answer, OpenEnded, Seen,
+    CHAT, POLL,
 };
 use crate::{
     bed::Bed,
@@ -38,6 +43,7 @@ pub(super) struct State<'a, 'b> {
     pub(super) held: &'b mut Option<(f64, u64)>,
     pub(super) seen: &'b mut Seen,
     pub(super) id_headers: &'b [String],
+    pub(super) kill: Option<(Arc<AtomicBool>, watch::Receiver<bool>)>,
 }
 
 pub(super) async fn run<'a>(
@@ -75,16 +81,30 @@ pub(super) async fn run<'a>(
         for (number, (_, request)) in requests.into_iter().enumerate() {
             let name = send.name.clone();
             let ended = Arc::clone(state.open_ended);
+            let kill = state.kill.clone();
             state.open.spawn(async move {
-                held_open(name.clone(), number, request).await?;
-                let at = started.elapsed();
-                if let Some(slot) = ended
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .get_mut(&name)
-                    .and_then(|slots| slots.get_mut(number))
-                {
-                    *slot = Some(at);
+                let finished = match kill {
+                    Some((killing, mut reaped)) => select! {
+                        biased;
+                        res = held_open(name.clone(), number, request) => match res {
+                            Ok(()) => Ok(true),
+                            Err(err) if is_cut(&err) && killing.load(Ordering::Acquire) => Ok(false),
+                            Err(err) => Err(err),
+                        },
+                        Ok(_) = reaped.wait_for(|&done| done) => Ok(false),
+                    },
+                    None => held_open(name.clone(), number, request).await.map(|()| true),
+                }?;
+                if finished {
+                    let at = started.elapsed();
+                    if let Some(slot) = ended
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get_mut(&name)
+                        .and_then(|slots| slots.get_mut(number))
+                    {
+                        *slot = Some(at);
+                    }
                 }
                 Ok(())
             });

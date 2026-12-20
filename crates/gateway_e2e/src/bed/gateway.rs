@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     path::Path,
+    sync::atomic::{AtomicBool, Ordering},
     time::Instant,
 };
 
@@ -176,10 +177,42 @@ impl Bed {
     }
 
     pub async fn kill_gateway(&mut self, name: &str) -> Result<()> {
+        self.kill_gateway_flag(name, None).await
+    }
+
+    pub(crate) async fn kill_gateway_flag(
+        &mut self,
+        name: &str,
+        killing: Option<&AtomicBool>,
+    ) -> Result<()> {
         let idx = self.gateway_index(name)?;
-        let (at, running) = self.signal_program(name)?;
+        let at = self
+            .programs
+            .iter()
+            .position(|program| program.name == name)
+            .ok_or_else(|| anyhow!("the bed has no running program `{name}`"))?;
+        let program = &mut self.programs[at];
+        if let Some(status) = program.try_wait()? {
+            bail!(
+                "the gateway `{name}` exited unexpectedly before kill ({status})\n{}",
+                program.tail()
+            );
+        }
+        if let Some(flag) = killing {
+            flag.store(true, Ordering::Release);
+        }
+        if let Err(err) = program
+            .child
+            .start_kill()
+            .with_context(|| format!("stopping `{name}`"))
+        {
+            if let Some(flag) = killing {
+                flag.store(false, Ordering::Release);
+            }
+            return Err(err);
+        }
         self.gateways[idx].alive = false;
-        self.reap_program(at, running).await
+        self.reap_program(at, true).await
     }
 
     pub(crate) async fn start_gateway(&mut self, name: &str, new_ports: bool) -> Result<()> {

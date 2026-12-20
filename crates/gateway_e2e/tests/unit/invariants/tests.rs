@@ -3688,3 +3688,285 @@ fn a_restarted_gateway_partitions_policy_rate_limit_fallback_windows() {
     );
     assert!(findings.is_empty(), "{findings:?}");
 }
+
+#[test]
+fn stopped_gateway_grpc_receipts_with_repeated_request_id_are_credited() {
+    use crate::receipts::{Receipt, Receipts};
+
+    let bed = bed_of(&[("a", "grpc://127.0.0.1:7001")]);
+    let mut receipts = Receipts::default();
+    receipts.issue("s1", 0, None, false, Some("dup-id"), Some("rid-1"));
+    receipts.set_via("s1", 0, Some("g1"));
+    receipts.issue("s2", 0, None, false, Some("dup-id"), Some("rid-2"));
+    receipts.set_via("s2", 0, Some("g1"));
+    receipts.ingest([
+        Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 100,
+            request_id: "rid-1".to_string(),
+            x_request_id: None,
+        },
+        Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 2,
+            arrived_unix_ns: 200,
+            request_id: "rid-2".to_string(),
+            x_request_id: None,
+        },
+    ]);
+    let seen = Seen {
+        receipts,
+        stopped_gateways: vec![script::StoppedGateway {
+            name: "g1".to_string(),
+            step: 2,
+            sent_end: 2,
+            page: vec![sample(BOOKED, &[("worker", "grpc://127.0.0.1:7001")], 0.0)],
+            ..script::StoppedGateway::default()
+        }],
+        ..Seen::default()
+    };
+    assert!(
+        !placed_since_registration(&seen, bed.worker("a").unwrap(), 2),
+        "both gRPC receipts with repeated x-request-id must be credited to stopped g1"
+    );
+    assert!(placed_since_registration(
+        &seen,
+        bed.worker("a").unwrap(),
+        3
+    ));
+}
+
+#[test]
+fn controller_burst_is_checked_for_gateway_lifetimes_with_zero_local_admissions() {
+    let cell = cell::parse(
+        "shows: Controller burst check still runs for replacement lifetime with zero local admissions.\n\
+         controller: { replicas: [lead] }\n\
+         gateways: [g1]\n\
+         workers: [{ name: a }]\n\
+         script:\n\
+           - send: { as: early, via: g1 }\n\
+           - restart: g1\n\
+           - send: { as: burst, via: g1, count: 2 }\n\
+         expect:\n\
+           - answers: { of: early, status: 200 }\n\
+           - answers: { of: burst, status: 200 }\n",
+    )
+    .unwrap();
+    let spec = json!({
+        "profiles": { "default": { "pick": "round-robin" } },
+        "admissions": {
+            "ten": {
+                "share": 1,
+                "rate_limits": [{
+                    "shared": true,
+                    "requests_per_minute": 60,
+                    "burst_s": 1,
+                    "mode": "enforce"
+                }]
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "ten" }]
+    });
+    let mut seen = Seen::default();
+    seen.answers.insert(
+        "early".to_string(),
+        vec![script::Answer {
+            status: 200,
+            worker: Some("a".to_string()),
+            sent_at: Duration::from_millis(10),
+            ended_at: Duration::from_millis(20),
+            ..script::Answer::default()
+        }],
+    );
+    seen.answers.insert(
+        "burst".to_string(),
+        vec![
+            script::Answer {
+                status: 200,
+                worker: Some("a".to_string()),
+                sent_at: Duration::from_millis(5000),
+                ended_at: Duration::from_millis(5050),
+                ..script::Answer::default()
+            },
+            script::Answer {
+                status: 200,
+                worker: Some("a".to_string()),
+                sent_at: Duration::from_millis(5050),
+                ended_at: Duration::from_millis(5100),
+                ..script::Answer::default()
+            },
+        ],
+    );
+    seen.stopped_gateways.push(script::StoppedGateway {
+        name: "g1".to_string(),
+        step: 1,
+        stopped_at: Duration::from_secs(1),
+        page: rl_rows("ten", "0", 1.0).to_vec(),
+        ..script::StoppedGateway::default()
+    });
+    seen.gateway_started_at
+        .insert("g1".to_string(), vec![(1, Duration::from_secs(2))]);
+    let fill = |text: &str, _: u32| text.to_string();
+    let findings = rate_limit::check(
+        &cell,
+        &spec,
+        &seen,
+        &[("g1", &rl_rows("ten", "0", 0.0))],
+        Duration::from_secs(10),
+        Some(("lead", &rl_rows("ten", "0", 2.0))),
+        &fill,
+    );
+    assert!(
+        findings.iter().any(|f| f.contains("routed 2 requests")),
+        "expected controller burst violation for zero-local replacement lifetime, got: {findings:?}"
+    );
+}
+
+#[test]
+fn restarted_gateway_and_stopped_policy_lifetimes_use_own_windows() {
+    let fill = |text: &str, _: u32| text.to_string();
+    let plain_spec = json!({
+        "profiles": { "default": { "pick": "round-robin" } },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default" }]
+    });
+
+    // 1. Consecutive restarts: middle empty lifetime `2..2` must use step 1's start (5.0 s), not step 2's (9.9 s).
+    let back_to_back = cell::parse(
+        "shows: Consecutive restarts keep prior start time for middle lifetime.\n\
+         controller: { replicas: [lead] }\n\
+         gateways: [g1]\n\
+         gateway: { args: [--max-concurrent-requests, \"1\", --rate-limit-tokens-per-second, \"1\"] }\n\
+         workers: [{ name: a }]\n\
+         script:\n\
+           - send: { as: first, via: g1 }\n\
+           - restart: g1\n\
+           - restart: g1\n\
+           - send: { as: last, via: g1 }\n\
+         expect:\n\
+           - answers: { of: first, status: 200 }\n\
+           - answers: { of: last, status: 200 }\n",
+    )
+    .unwrap();
+    let mut seen_bb = Seen::default();
+    seen_bb.stopped_gateways.push(script::StoppedGateway {
+        name: "g1".to_string(),
+        step: 1,
+        stopped_at: Duration::from_secs(1),
+        page: vec![sample(
+            "smg_http_rate_limit_total",
+            &[("result", "allowed")],
+            1.0,
+        )],
+        ..script::StoppedGateway::default()
+    });
+    seen_bb.stopped_gateways.push(script::StoppedGateway {
+        name: "g1".to_string(),
+        step: 2,
+        stopped_at: Duration::from_millis(9500),
+        page: vec![sample(
+            "smg_http_rate_limit_total",
+            &[("result", "allowed")],
+            4.0,
+        )],
+        ..script::StoppedGateway::default()
+    });
+    seen_bb.gateway_started_at.insert(
+        "g1".to_string(),
+        vec![
+            (1, Duration::from_secs(5)),
+            (2, Duration::from_millis(9900)),
+        ],
+    );
+    let final_ok = [sample(
+        "smg_http_rate_limit_total",
+        &[("result", "allowed")],
+        1.0,
+    )];
+    let findings = rate_limit::check(
+        &back_to_back,
+        &plain_spec,
+        &seen_bb,
+        &[("g1", &final_ok)],
+        Duration::from_secs(10),
+        Some(("lead", &[])),
+        &fill,
+    );
+    assert!(
+        findings.is_empty(),
+        "middle lifetime born at 5.0 s and stopped at 9.5 s allows 4, got: {findings:?}"
+    );
+
+    // 2. Surviving lifetime born at 9.9 s of a 10 s run has only 0.1 s of refill (cap 1), so allowed=2 fails.
+    let final_over = [sample(
+        "smg_http_rate_limit_total",
+        &[("result", "allowed")],
+        2.0,
+    )];
+    let findings = rate_limit::check(
+        &back_to_back,
+        &plain_spec,
+        &seen_bb,
+        &[("g1", &final_over)],
+        Duration::from_secs(10),
+        Some(("lead", &[])),
+        &fill,
+    );
+    assert!(
+        findings.iter().any(|f| f.contains("allowed 2")),
+        "expected surviving lifetime cap violation with born=9.9s, got: {findings:?}"
+    );
+
+    // 3. Stopped gateway policy metric must use its own 0.1 s life_window (cap 1), not the full 120 s run (cap 3).
+    let policy_cell = cell::parse(
+        "shows: Stopped gateway policy metric uses its own lifetime window.\n\
+         controller: { replicas: [lead] }\n\
+         gateways: [g1]\n\
+         workers: [{ name: a }]\n\
+         script:\n\
+           - kill: lead\n\
+           - send: { as: early, via: g1 }\n\
+           - restart: lead\n\
+           - restart: g1\n\
+         expect:\n\
+           - answers: { of: early, status: 200 }\n",
+    )
+    .unwrap();
+    let policy_spec = json!({
+        "profiles": { "default": { "pick": "round-robin" } },
+        "admissions": {
+            "ten": {
+                "share": 1,
+                "rate_limits": [{
+                    "shared": true,
+                    "requests_per_minute": 1,
+                    "mode": "enforce"
+                }]
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "ten" }]
+    });
+    let mut seen_pol = Seen::default();
+    seen_pol.stopped_gateways.push(script::StoppedGateway {
+        name: "g1".to_string(),
+        step: 3,
+        stopped_at: Duration::from_millis(100),
+        page: rl_rows("ten", "0", 2.0).to_vec(),
+        ..script::StoppedGateway::default()
+    });
+    let findings = rate_limit::check(
+        &policy_cell,
+        &policy_spec,
+        &seen_pol,
+        &[("g1", &rl_rows("ten", "0", 0.0))],
+        Duration::from_secs(120),
+        Some(("lead", &rl_rows("ten", "0", 0.0))),
+        &fill,
+    );
+    assert!(
+        findings.iter().any(|f| f.contains("passed 2")),
+        "expected stopped-lifetime policy metric violation over 0.1 s, got: {findings:?}"
+    );
+}
