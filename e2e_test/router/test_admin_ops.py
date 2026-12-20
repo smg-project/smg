@@ -14,14 +14,18 @@ from __future__ import annotations
 
 import logging
 import time
+import uuid
 from pathlib import Path
 
 import httpx
 import pytest
+from infra.kv_events import VllmKvEventStream, grpc_target_from_worker_url
 
 logger = logging.getLogger(__name__)
 
 FLUSH_TIMEOUT = 60.0
+KV_EVENT_TIMEOUT = 10.0
+KV_INITIAL_DRAIN_IDLE = 0.25
 PROFILE_START_TIMEOUT = 120.0
 PROFILE_STOP_TIMEOUT = 300.0
 TRACE_EXPORT_WAIT = 60.0
@@ -42,16 +46,7 @@ def _wait_for_trace_artifacts(output_dir: Path) -> list[Path]:
 class FlushCacheBehavior:
     """Shared cache-flush assertions for engines exposing FlushCache."""
 
-    def test_flush_cache_full_cycle(self, setup_backend):
-        backend, model, client, gateway = setup_backend
-
-        # Populate the prefix cache so there is something to flush.
-        client.chat.completions.create(
-            model=model,
-            messages=[{"role": "user", "content": "Say hi"}],
-            max_tokens=8,
-        )
-
+    def _assert_flush_cache(self, gateway, backend: str) -> dict:
         resp = httpx.post(f"{gateway.base_url}/flush_cache", timeout=FLUSH_TIMEOUT)
         assert resp.status_code == 200, resp.text
         body = resp.json()
@@ -63,6 +58,19 @@ class FlushCacheBehavior:
             assert body["total_grpc_workers"] == 1
         else:
             assert body["total_http_workers"] == 1
+        return body
+
+    def test_flush_cache_full_cycle(self, setup_backend):
+        backend, model, client, gateway = setup_backend
+
+        # Populate the prefix cache so there is something to flush.
+        client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": "Say hi"}],
+            max_tokens=8,
+        )
+
+        self._assert_flush_cache(gateway, backend)
 
         # Generation still works against the flushed cache.
         completion = client.chat.completions.create(
@@ -160,7 +168,52 @@ class TestAdminOpsTokenSpeed(AdminOpsBehavior):
 @pytest.mark.e2e
 @pytest.mark.parametrize("setup_backend", ["grpc"], indirect=True)
 class TestFlushCacheVllm(FlushCacheBehavior):
-    """vLLM exposes cache flush over gRPC."""
+    """vLLM exposes cache flush over gRPC and publishes AllBlocksCleared immediately."""
+
+    def test_flush_cache_full_cycle(self, setup_backend):
+        backend, model, client, gateway = setup_backend
+
+        workers = gateway.list_workers(strict=True)
+        assert len(workers) == 1, f"expected 1 registered worker, got {workers}"
+        target = grpc_target_from_worker_url(workers[0].url)
+
+        # Unique, multi-block prompt so a pooled worker must store fresh KV blocks.
+        populate_prompt = f"Flush cache check {uuid.uuid4().hex}: " + " ".join(
+            f"item{i}" for i in range(64)
+        )
+
+        with VllmKvEventStream(target) as kv_stream:
+            kv_stream.drain_initial(
+                timeout=KV_EVENT_TIMEOUT,
+                idle_timeout=KV_INITIAL_DRAIN_IDLE,
+            )
+
+            client.chat.completions.create(
+                model=model,
+                messages=[{"role": "user", "content": populate_prompt}],
+                max_tokens=8,
+            )
+            stored_batch = kv_stream.wait_for_blocks_stored(timeout=KV_EVENT_TIMEOUT)
+            logger.info("pre-flush KV store batch: seq=%d", stored_batch.sequence_number)
+
+            self._assert_flush_cache(gateway, backend)
+
+            # Standalone AllBlocksCleared must arrive before the next generation starts (#13121).
+            cleared_batch = kv_stream.wait_for_all_blocks_cleared(timeout=KV_EVENT_TIMEOUT)
+            logger.info(
+                "post-flush standalone AllBlocksCleared batch: seq=%d",
+                cleared_batch.sequence_number,
+            )
+            if stored_batch.dp_rank == cleared_batch.dp_rank:
+                assert cleared_batch.sequence_number > stored_batch.sequence_number
+
+        # Generation still works against the flushed cache.
+        completion = client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": "Say hi again"}],
+            max_tokens=8,
+        )
+        assert completion.choices, "generation after cache flush should succeed"
 
 
 @pytest.mark.engine("mock")
