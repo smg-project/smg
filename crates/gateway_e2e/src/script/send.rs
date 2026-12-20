@@ -3,7 +3,10 @@
 
 use std::{
     collections::BTreeMap,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -16,8 +19,9 @@ use tokio::{
 };
 
 use super::{
-    beside_open, fill, held_so_far, open::held_open, page_beside, Answer, OpenEnded, Seen, CHAT,
-    POLL,
+    beside_open, fill, held_so_far,
+    open::{held_open, Outcome},
+    page_beside, Answer, OpenEnded, Seen, CHAT, POLL,
 };
 use crate::{
     bed::Bed,
@@ -89,12 +93,18 @@ pub(super) async fn run<'a>(
         let started = state.started;
         let cancel = send.cancel.flatten();
         let ends = send.ends.as_ref().and_then(Option::as_deref).unwrap_or(&[]);
+        let pre_dispatch = Arc::new(AtomicU64::new(0));
+        let to_gateway = send.to.is_none();
         for (number, (_, request)) in requests.into_iter().enumerate() {
             let name = send.name.clone();
             let ended = Arc::clone(state.open_ended);
+            let pre_dispatch = Arc::clone(&pre_dispatch);
             let ends = ends.to_vec();
             state.open.spawn(async move {
-                held_open(name.clone(), number, request, cancel, ends).await?;
+                let outcome = held_open(name.clone(), number, request, cancel, ends).await?;
+                if to_gateway && outcome == Outcome::PreDispatch {
+                    pre_dispatch.fetch_add(1, Ordering::Release);
+                }
                 let at = started.elapsed();
                 if let Some(slot) = ended
                     .lock()
@@ -114,7 +124,7 @@ pub(super) async fn run<'a>(
         // reads no worker's count behind them; the `until` behind their step waits for the
         // count of held requests to rise by their number.
         if !send.held {
-            until_counted(bed, client, state.open, target, before, sent).await?;
+            until_counted(bed, client, state.open, target, before, sent, &pre_dispatch).await?;
         }
     } else {
         let mut answers = if send.at_once.together() {
@@ -224,6 +234,7 @@ async fn until_counted(
     target: CountTarget<'_>,
     before: (u64, u64),
     sent: u64,
+    pre_dispatch: &AtomicU64,
 ) -> Result<()> {
     let deadline = Instant::now() + COUNT_TIMEOUT;
     let arrived = async {
@@ -233,8 +244,9 @@ async fn until_counted(
             while let Some(ended) = open.try_join_next() {
                 ended??;
             }
+            let needed = sent.saturating_sub(pre_dispatch.load(Ordering::Acquire));
             // A count read after the step's time does not end the wait.
-            if target.reached(before, count, sent) && Instant::now() < deadline {
+            if target.reached(before, count, needed) && Instant::now() < deadline {
                 return Ok::<(), anyhow::Error>(());
             }
             bed.all_alive()?;
@@ -243,12 +255,15 @@ async fn until_counted(
     };
     match timeout(COUNT_TIMEOUT, arrived).await {
         Ok(arrived) => arrived,
-        Err(_) => bail!(
-            "within {} s {} did not count the {sent} open requests of the step: a worker counts \
-             generation requests alone, and one that the gateway holds back reaches none",
-            COUNT_TIMEOUT.as_secs(),
-            target.describe()
-        ),
+        Err(_) => {
+            let needed = sent.saturating_sub(pre_dispatch.load(Ordering::Acquire));
+            bail!(
+                "within {} s {} did not count the {needed} open requests of the step: a worker counts \
+                 generation requests alone, and one that the gateway holds back reaches none",
+                COUNT_TIMEOUT.as_secs(),
+                target.describe()
+            )
+        }
     }
 }
 

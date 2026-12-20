@@ -181,6 +181,7 @@ async fn a_send_to_a_worker_itself_waits_until_that_worker_has_counted_it() {
         CountTarget::Worker("busy"),
         (0, 0),
         3,
+        &AtomicU64::new(0),
     )
     .await
     .unwrap();
@@ -208,6 +209,7 @@ async fn an_open_send_to_the_gateway_waits_until_the_workers_together_have_count
         CountTarget::SingleFleet,
         (0, 0),
         4,
+        &AtomicU64::new(0),
     )
     .await
     .unwrap();
@@ -236,13 +238,18 @@ async fn an_open_request_that_was_refused_fails_its_step_at_once_and_by_its_name
     let client = http::client().unwrap();
     let refusing = hanging_up("HTTP/1.1 429 Too Many Requests\r\ncontent-length: 0\r\n\r\n");
     let mut open = JoinSet::new();
-    open.spawn(held_open(
-        "backlog".to_string(),
-        1,
-        client.post(&refusing),
-        None,
-        Vec::new(),
-    ));
+    open.spawn(async move {
+        held_open(
+            "backlog".to_string(),
+            1,
+            client.post(&refusing),
+            None,
+            Vec::new(),
+        )
+        .await
+        .map(drop)
+    });
+    let client = http::client().unwrap();
     let refused = until_counted(
         &mut bed,
         &client,
@@ -250,6 +257,7 @@ async fn an_open_request_that_was_refused_fails_its_step_at_once_and_by_its_name
         CountTarget::Worker("busy"),
         (0, 0),
         1,
+        &AtomicU64::new(0),
     )
     .await
     .unwrap_err();
@@ -291,13 +299,18 @@ async fn an_open_request_that_failed_fails_its_step_on_the_read_that_reaches_the
     let client = http::client().unwrap();
     let refusing = hanging_up("HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n");
     let mut open = JoinSet::new();
-    let failed = open.spawn(held_open(
-        "backlog".to_string(),
-        0,
-        client.post(&refusing),
-        None,
-        Vec::new(),
-    ));
+    let failed = open.spawn(async move {
+        held_open(
+            "backlog".to_string(),
+            0,
+            client.post(&refusing),
+            None,
+            Vec::new(),
+        )
+        .await
+        .map(drop)
+    });
+    let client = http::client().unwrap();
     let finished = async {
         while !failed.is_finished() {
             sleep(POLL).await;
@@ -311,6 +324,7 @@ async fn an_open_request_that_failed_fails_its_step_on_the_read_that_reaches_the
         CountTarget::Worker("busy"),
         (0, 0),
         1,
+        &AtomicU64::new(0),
     )
     .await
     .unwrap_err();
@@ -752,4 +766,169 @@ async fn open_send_cancel_and_ends_record_open_ended_without_failing() {
     .await
     .unwrap();
     assert!(open_ended.lock().unwrap()["put_out"][0].is_some());
+}
+
+#[tokio::test]
+async fn non_held_open_send_counts_pre_dispatch_ends_without_weakening_arrivals() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use crate::bed::tests::gateway_of;
+
+    let client = http::client().unwrap();
+
+    let mixed_gateway = || {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for index in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0_u8; 4096];
+                let _ = stream.read(&mut buf);
+                if index == 0 {
+                    let body = r#"{"error":{"code":"policy_hold_full"}}"#;
+                    let reply = format!(
+                        "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes());
+                } else {
+                    held.push(stream);
+                }
+            }
+            for mut stream in held {
+                let mut buf = [0_u8; 16];
+                while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
+            }
+        });
+        addr
+    };
+
+    let idle_reads = Arc::new(AtomicUsize::new(0));
+    let reads = Arc::clone(&idle_reads);
+    let delayed_idle = serving(move |_| {
+        let n = reads.fetch_add(1, Ordering::SeqCst);
+        let count = u64::from(n >= 3);
+        json!({ "workers": [{ "worker": "http:7001", "requests": count }] })
+    });
+    let mut live_bed = bed();
+    *gateway_of(&mut live_bed) = mixed_gateway();
+    with_admin(&mut live_bed, "idle", &delayed_idle, "http:7001");
+    with_admin(
+        &mut live_bed,
+        "busy",
+        &idle_admin("http:7002", 0),
+        "http:7002",
+    );
+    let mut open = JoinSet::new();
+    let open_ended = OpenEnded::default();
+    let mut own = BTreeMap::new();
+    let mut held = None;
+    let mut seen = Seen::default();
+    let batch: SendStep = serde_yaml::from_str(
+        "{ as: mixed, count: 2, open: true, ends: [{ status: 429, code: policy_hold_full }] }",
+    )
+    .unwrap();
+    let mut state = State {
+        started: Instant::now(),
+        open: &mut open,
+        open_ended: &open_ended,
+        own: &mut own,
+        held: &mut held,
+        seen: &mut seen,
+        id_headers: &[],
+    };
+    run(&batch, &mut live_bed, &client, &mut state)
+        .await
+        .unwrap();
+    assert!(
+        idle_reads.load(Ordering::SeqCst) >= 4,
+        "must wait for the remaining dispatched request to arrive"
+    );
+    open.abort_all();
+
+    for (header_line, body, send_yaml) in [
+        (
+            "x-smg-routed-worker-id: http://127.0.0.1:7001\r\n",
+            "{}",
+            "{ as: routed, count: 2, open: true, ends: [{ status: 503 }] }",
+        ),
+        (
+            "x-smg-preempted: true\r\n",
+            r#"{"error":{"code":"policy_preempted"}}"#,
+            "{ as: preempted, count: 2, open: true, ends: [{ status: 503, code: policy_preempted }] }",
+        ),
+    ] {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for index in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0_u8; 4096];
+                let _ = stream.read(&mut buf);
+                if index == 0 {
+                    let reply = format!(
+                        "HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\n\
+                         {header_line}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes());
+                } else {
+                    held.push(stream);
+                }
+            }
+            for mut stream in held {
+                let mut buf = [0_u8; 16];
+                while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
+            }
+        });
+        let post_reads = Arc::new(AtomicUsize::new(0));
+        let reads = Arc::clone(&post_reads);
+        let counting_idle = serving(move |_| {
+            let n = reads.fetch_add(1, Ordering::SeqCst);
+            let count = match n {
+                0 => 0,
+                1 | 2 => 1,
+                _ => 2,
+            };
+            json!({ "workers": [{ "worker": "http:7001", "requests": count }] })
+        });
+        let mut post_bed = bed();
+        *gateway_of(&mut post_bed) = addr;
+        with_admin(&mut post_bed, "idle", &counting_idle, "http:7001");
+        with_admin(&mut post_bed, "busy", &idle_admin("http:7002", 0), "http:7002");
+        let mut open = JoinSet::new();
+        let open_ended = OpenEnded::default();
+        let mut own = BTreeMap::new();
+        let mut held = None;
+        let mut seen = Seen::default();
+        let step: SendStep = serde_yaml::from_str(send_yaml).unwrap();
+        let mut state = State {
+            started: Instant::now(),
+            open: &mut open,
+            open_ended: &open_ended,
+            own: &mut own,
+            held: &mut held,
+            seen: &mut seen,
+            id_headers: &[],
+        };
+        run(&step, &mut post_bed, &client, &mut state)
+            .await
+            .unwrap();
+        assert!(
+            post_reads.load(Ordering::SeqCst) >= 4,
+            "post-dispatch ending must not reduce expected arrivals ({send_yaml})"
+        );
+        open.abort_all();
+    }
 }

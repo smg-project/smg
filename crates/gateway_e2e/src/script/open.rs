@@ -4,12 +4,20 @@
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use reqwest::{header::CONTENT_TYPE, Body, Request, RequestBuilder, Response};
+use reqwest::{header::CONTENT_TYPE, Body, Client, Request, RequestBuilder, Response};
 use serde_json::Value;
 use tokio::{task::JoinSet, time::timeout};
 
-use super::{error_code, CHAT};
+use super::{error_code, CHAT, ROUTED_WORKER};
 use crate::cell::{Cancel, Ending};
+
+const PREEMPTED: &str = "x-smg-preempted";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Outcome {
+    Completed,
+    PreDispatch,
+}
 
 /// The most of one event's data that is kept. An event of a stream the
 /// harness asks for is far shorter.
@@ -46,30 +54,40 @@ enum Last {
 /// How long the open requests may end by themselves before they are ended.
 const END_GRACE: Duration = Duration::from_millis(250);
 
-/// Sends a request that stays open. Its answer is read to the end, a whole event at a time, so
-/// a streamed answer is not cut at its first bytes. The request ends with the cell at the latest,
-/// unless `cancel` drops it earlier or a non-success answer matches an outcome in `ends`.
-/// One that ends by itself with no answer, with a status that is no success and not listed in
-/// `ends`, with its answer cut (inside an event or short of its route's last event), or with an
-/// event that is no JSON, states an error or is longer than is kept, is an error that names it.
+/// Sends an open request and validates its answer to the end unless `cancel` drops it earlier
+/// or a non-success response matches `ends`. Returns [`Outcome::PreDispatch`] when a listed
+/// non-success response carries neither `x-smg-routed-worker-id` nor `x-smg-preempted`.
 pub(super) async fn held_open(
     name: String,
     number: usize,
     request: RequestBuilder,
     cancel: Option<Cancel>,
     ends: Vec<Ending>,
-) -> Result<()> {
+) -> Result<Outcome> {
+    let ended = |how: &str| format!("`{name}`: open request {} ended with {how}", number + 1);
+    let (client, request) = request.build_split();
+    let request = request.with_context(|| ended("no answer"))?;
+    let streamed = asks_stream(&request);
     match cancel.and_then(|cancel| cancel.after_ms) {
         Some(after_ms) => {
-            let read = read_open(&name, number, request, None, &ends);
+            let read = read_open(&name, number, client, request, streamed, None, &ends);
             match timeout(Duration::from_millis(after_ms), read).await {
                 Ok(result) => result,
-                Err(_) => Ok(()),
+                Err(_) => Ok(Outcome::Completed),
             }
         }
         None => {
             let after_events = cancel.and_then(|cancel| cancel.after_events);
-            read_open(&name, number, request, after_events, &ends).await
+            read_open(
+                &name,
+                number,
+                client,
+                request,
+                streamed,
+                after_events,
+                &ends,
+            )
+            .await
         }
     }
 }
@@ -77,14 +95,18 @@ pub(super) async fn held_open(
 async fn read_open(
     name: &str,
     number: usize,
-    request: RequestBuilder,
+    client: Client,
+    request: Request,
+    streamed: bool,
     after_events: Option<u64>,
     ends: &[Ending],
-) -> Result<()> {
+) -> Result<Outcome> {
     let ended = |how: &str| format!("`{name}`: open request {} ended with {how}", number + 1);
-    let (client, request) = request.build_split();
-    let request = request.with_context(|| ended("no answer"))?;
-    let streamed = asks_stream(&request);
+    let short = |seen: u64, want: u64| {
+        ended(&format!(
+            "only {seen} event(s), short of `cancel.after_events` {want}"
+        ))
+    };
     let mut response = client
         .execute(request)
         .await
@@ -100,6 +122,8 @@ async fn read_open(
             candidates().next().is_some(),
             ended(&format!("status {status}"))
         );
+        let pre_dispatch = !response.headers().contains_key(ROUTED_WORKER)
+            && !response.headers().contains_key(PREEMPTED);
         let body = read_body(&mut response, &ended, &cut).await?;
         let code = std::str::from_utf8(&body).ok().and_then(error_code);
         let matched = candidates().any(|ending| {
@@ -109,11 +133,15 @@ async fn read_open(
                 .is_none_or(|want| code.as_deref() == Some(want))
         });
         if matched {
-            return Ok(());
+            return Ok(if pre_dispatch {
+                Outcome::PreDispatch
+            } else {
+                Outcome::Completed
+            });
         }
         let detail = match code {
             Some(code) => format!("status {status} (code `{code}`)"),
-            None => format!("status {status}"),
+            None => format!("status {status} (no `error.code`)"),
         };
         bail!(ended(&detail));
     }
@@ -129,7 +157,7 @@ async fn read_open(
         let answer: Value =
             serde_json::from_slice(&body).with_context(|| ended("an answer that is no JSON"))?;
         ensure!(!fails(&answer), ended("an error answer"));
-        return Ok(());
+        return Ok(Outcome::Completed);
     }
     let (mut events, mut reached, mut seen_events) = (Events::default(), false, 0_u64);
     while let Some(part) = response.chunk().await.with_context(cut)? {
@@ -137,7 +165,12 @@ async fn read_open(
             let whole = events.read(byte).map_err(|how| anyhow!(ended(how)))?;
             let Some(data) = whole else { continue };
             if data == DONE.as_bytes() {
-                reached |= last == Some(Last::Done);
+                if last == Some(Last::Done) {
+                    reached = true;
+                    if let Some(want) = after_events {
+                        bail!(short(seen_events, want));
+                    }
+                }
                 continue;
             }
             let event: Value = serde_json::from_slice(&data)
@@ -145,11 +178,15 @@ async fn read_open(
             ensure!(!fails(&event), ended("an error event"));
             let is_last = matches!(last, Some(Last::OfType(kind)) if event["type"] == kind);
             reached |= is_last;
-            if !is_last {
-                seen_events += 1;
-                if after_events == Some(seen_events) {
-                    return Ok(());
+            if is_last {
+                if let Some(want) = after_events {
+                    bail!(short(seen_events, want));
                 }
+                continue;
+            }
+            seen_events += 1;
+            if after_events == Some(seen_events) {
+                return Ok(Outcome::Completed);
             }
         }
     }
@@ -160,11 +197,9 @@ async fn read_open(
         None => {}
     }
     if let Some(want) = after_events {
-        bail!(ended(&format!(
-            "only {seen_events} event(s), short of `cancel.after_events` {want}"
-        )));
+        bail!(short(seen_events, want));
     }
-    Ok(())
+    Ok(Outcome::Completed)
 }
 
 async fn read_body(

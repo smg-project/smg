@@ -9,7 +9,9 @@ use crate::{
 };
 
 async fn held_plain(name: String, number: usize, request: RequestBuilder) -> Result<()> {
-    held_open(name, number, request, None, Vec::new()).await
+    held_open(name, number, request, None, Vec::new())
+        .await
+        .map(drop)
 }
 
 #[tokio::test]
@@ -541,19 +543,20 @@ async fn cancel_after_ms_drops_the_connection_on_time_and_keeps_earlier_failures
         after_ms: Some(80),
         after_events: None,
     });
-    held_open(
-        "held".to_string(),
-        0,
-        client.post(&address),
-        cancel,
-        Vec::new(),
-    )
+    timeout(Duration::from_secs(2), async {
+        held_open(
+            "held".to_string(),
+            0,
+            client.post(&address),
+            cancel,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        disconnected.await.unwrap();
+    })
     .await
     .unwrap();
-    timeout(Duration::from_secs(2), disconnected)
-        .await
-        .unwrap()
-        .unwrap();
 
     let refusing = hanging_up("HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n");
     let err = held_open(
@@ -617,13 +620,14 @@ async fn cancel_after_events_drops_mid_stream_and_rejects_short_or_broken_stream
         after_events: Some(2),
     });
     let req = http::with_json(client.post(&address), &json!({ "stream": true }));
-    held_open("stream".to_string(), 0, req, cancel_two, Vec::new())
-        .await
-        .unwrap();
-    timeout(Duration::from_secs(2), disconnected)
-        .await
-        .unwrap()
-        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        held_open("stream".to_string(), 0, req, cancel_two, Vec::new())
+            .await
+            .unwrap();
+        disconnected.await.unwrap();
+    })
+    .await
+    .unwrap();
 
     let short = hanging_up(
         "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n\
@@ -794,5 +798,75 @@ async fn send_ends_accepts_listed_non_success_outcomes_and_refuses_others() {
     assert!(
         err.starts_with("`ahead`: open request 1 ended with its answer cut: "),
         "{err}"
+    );
+}
+
+#[tokio::test]
+async fn cancel_after_events_fails_on_terminator_even_with_trailing_events() {
+    let client = http::client().unwrap();
+    let cancel_two = Some(Cancel {
+        after_ms: None,
+        after_events: Some(2),
+    });
+    let trailing_done = hanging_up(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n\
+         data: {\"id\":1}\n\ndata: [DONE]\n\ndata: {\"id\":2}\n\n",
+    );
+    let req = http::with_json(
+        client.post(format!("{trailing_done}{CHAT}")),
+        &json!({ "stream": true }),
+    );
+    let err = format!(
+        "{:#}",
+        held_open("stream".to_string(), 0, req, cancel_two, Vec::new())
+            .await
+            .unwrap_err()
+    );
+    assert_eq!(
+        err,
+        "`stream`: open request 1 ended with only 1 event(s), short of `cancel.after_events` 2"
+    );
+
+    let trailing_stop = hanging_up(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n\
+         data: {\"type\":\"message_start\"}\n\ndata: {\"type\":\"message_stop\"}\n\n\
+         data: {\"type\":\"extra\"}\n\n",
+    );
+    let req = http::with_json(
+        client.post(format!("{trailing_stop}/v1/messages")),
+        &json!({ "stream": true }),
+    );
+    let err = format!(
+        "{:#}",
+        held_open("stream".to_string(), 0, req, cancel_two, Vec::new())
+            .await
+            .unwrap_err()
+    );
+    assert_eq!(
+        err,
+        "`stream`: open request 1 ended with only 1 event(s), short of `cancel.after_events` 2"
+    );
+}
+
+#[tokio::test]
+async fn send_ends_reports_missing_error_code_distinctly() {
+    let client = http::client().unwrap();
+    let bare_503 = writing(|_| {
+        "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            .to_string()
+    });
+    let ends = vec![Ending {
+        status: 503,
+        code: Some("policy_preempted".to_string()),
+    }];
+    let err = format!(
+        "{:#}",
+        held_open("ahead".to_string(), 0, client.post(&bare_503), None, ends)
+            .await
+            .unwrap_err()
+    );
+    assert_eq!(
+        err,
+        "`ahead`: open request 1 ended with status 503 Service Unavailable (no `error.code`)"
     );
 }

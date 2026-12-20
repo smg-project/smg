@@ -83,10 +83,6 @@ For a send to the gateway, the wait counts on each request reaching one worker, 
 A request that the gateway tried again at a second worker would be counted twice, and the step could end with another of its requests still on its way.
 So the harness holds the gateway of such a cell to one attempt a request.
 An open request that ends by itself with no answer at all, with a status that is no success and not listed in `ends`, or with its answer cut, fails the cell.
-When `ends` lists non-success outcomes (`status` in `100..600` outside `200..300`, and an optional non-empty `code`), an open request whose whole answer carries a listed status (and `error.code`, where named) ends cleanly there while the script goes on.
-With `cancel: { after_ms: N }` (`N >= 1`), the client drops each request `N` ms after it left if it is still open; a failure before then still fails the cell.
-With `cancel: { after_events: N }` (`N >= 1`), the client validates `N` non-terminal JSON events of the stream (leaving out `[DONE]` and `/v1/messages`'s `message_stop`) and drops the connection there, failing if the stream ends short of `N` events.
-Once a request cancels or ends by itself, later steps can wait on metrics and read them while the gateway stays up, and `ended_before` / `ended_after` reads when each request ended.
 A stream is read as the event-stream format reads it: a line ends at a CR, a LF or both, and a line of no text ends an event.
 A stream that stops inside an event, after any field of it, is cut too.
 So is one on `/v1/chat/completions`, `/v1/completions` or `/generate` short of its `data: [DONE]` event, and one on `/v1/messages` short of `message_stop`.
@@ -95,6 +91,12 @@ So does one whose stream holds an event that states an error, as the gateway end
 Such an event's data, its `data:` lines joined, is JSON of the type `error`, or holds an `error` that is not null.
 So is one that holds a choice whose `finish_reason` is `abort`, `error` or `failed`.
 An event whose data is over 64 KiB fails its request too: the harness keeps no more of one.
+When `ends` lists non-success outcomes (`status` in `100..600` outside `200..300`, and an optional non-empty `code`), an open request whose whole answer carries a listed status (and `error.code`, where named) ends cleanly there while the script goes on.
+On a non-held open send to the gateway, a listed refusal the gateway answers before dispatch (carrying neither `x-smg-routed-worker-id` nor `x-smg-preempted`) does not leave the step waiting for a worker count that cannot arrive, while every remaining request of the send still waits to be counted.
+On a `held` send, the `until` behind it still waits for `smg_policy_admission_requests_total{result="held"}` to rise by all `count` requests (so a refusal given instead of a hold times it out), and `cancel: { after_ms: N }` with `N` shorter than arrival time leaves a step's count short too.
+With `cancel: { after_ms: N }` (`N >= 1`), the client drops each request `N` ms after dispatch if it is still open; a failure before then still fails the cell.
+With `cancel: { after_events: N }` (`N >= 1`), the client validates `N` non-terminal JSON events of the stream (leaving out `[DONE]` and `/v1/messages`'s `message_stop`) and drops the connection there, failing immediately if the route's terminal marker or EOF arrives short of `N` events.
+Once a request cancels or ends by itself, later steps can wait on metrics and read them while the gateway stays up, and `ended_before` / `ended_after` reads when each request ended.
 A cell reads the refusals it expects with a send that is not open.
 
 **`wait`** pauses the script: `wait: { ms: 200 }`.
