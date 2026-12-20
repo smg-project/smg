@@ -335,6 +335,39 @@ fn non_plain_and_hostile_tiffs_fall_back_and_match_general_decoder() {
         let want = general_tiff(trunc);
         assert_eq!(got.is_err(), want.is_err(), "trunc len={len}");
     }
+
+    let mut last_strip_base = build_tiff(false, 5, 4, 2, None, &[], 0);
+    last_strip_base.push(0);
+    let last_cnt_pos = 8 + 2 + 10 * 12 + 4 + 6 + 2 * 4 + 4;
+    let expected_last = 2_u32 * 5 * 3;
+    assert_eq!(
+        u32::from_le_bytes(
+            last_strip_base[last_cnt_pos..last_cnt_pos + 4]
+                .try_into()
+                .unwrap()
+        ),
+        expected_last
+    );
+    assert!(plain_tiff_into_pool(&last_strip_base, (5, 4), u64::MAX).is_some());
+    for (label, count) in [
+        ("short_last_strip", expected_last - 1),
+        ("zero_last_strip", 0),
+        ("long_last_strip", expected_last + 1),
+    ] {
+        let mut mutated = last_strip_base.clone();
+        mutated[last_cnt_pos..last_cnt_pos + 4].copy_from_slice(&count.to_le_bytes());
+        assert!(
+            plain_tiff_into_pool(&mutated, (5, 4), u64::MAX).is_none(),
+            "{label}: fast path must refuse mismatched last-strip byte count {count}"
+        );
+        let got = decode_same_result(&mutated);
+        let want = general_tiff(&mutated);
+        match (got, want) {
+            (Ok(a), Ok(b)) => assert_eq!(a.as_bytes(), b.as_bytes(), "{label}"),
+            (Err(a), Err(b)) => assert_eq!(a, b, "{label}"),
+            (g, w) => panic!("{label}: got={g:?} want={w:?}"),
+        }
+    }
 }
 
 /// Every single-byte mutation of header and IFD directory in three small valid files
