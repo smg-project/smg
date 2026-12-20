@@ -2140,6 +2140,47 @@ fn registry_stats_publishes_worker_state_on_breaker_timeout() {
 
 #[test]
 fn circuit_breaker_state_repairs_state_after_concurrent_open_publish() {
+    use std::sync::mpsc;
+
+    use metrics::{
+        Counter, Gauge, Histogram, Key, KeyName, Metadata, Recorder, SharedString, Unit,
+    };
+
+    struct SignalOnGauge<'a, R> {
+        inner: &'a R,
+        name: &'static str,
+        tx: mpsc::SyncSender<()>,
+    }
+
+    impl<R: Recorder> Recorder for SignalOnGauge<'_, R> {
+        fn describe_counter(&self, key: KeyName, unit: Option<Unit>, description: SharedString) {
+            self.inner.describe_counter(key, unit, description);
+        }
+
+        fn describe_gauge(&self, key: KeyName, unit: Option<Unit>, description: SharedString) {
+            self.inner.describe_gauge(key, unit, description);
+        }
+
+        fn describe_histogram(&self, key: KeyName, unit: Option<Unit>, description: SharedString) {
+            self.inner.describe_histogram(key, unit, description);
+        }
+
+        fn register_counter(&self, key: &Key, metadata: &Metadata<'_>) -> Counter {
+            self.inner.register_counter(key, metadata)
+        }
+
+        fn register_gauge(&self, key: &Key, metadata: &Metadata<'_>) -> Gauge {
+            if key.name() == self.name {
+                let _ = self.tx.try_send(());
+            }
+            self.inner.register_gauge(key, metadata)
+        }
+
+        fn register_histogram(&self, key: &Key, metadata: &Metadata<'_>) -> Histogram {
+            self.inner.register_histogram(key, metadata)
+        }
+    }
+
     let recorder = PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
     metrics::with_local_recorder(&recorder, || {
@@ -2160,27 +2201,42 @@ fn circuit_breaker_state_repairs_state_after_concurrent_open_publish() {
             CircuitState::Open
         );
         let rt = worker.runtime.load_full();
-        let returned = thread::scope(|scope| {
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        let recorder_ref = &recorder;
+        let worker_ref = &worker;
+        let (early, returned) = thread::scope(|scope| {
             let guard = rt.publish_lock();
-            let reader = scope.spawn(|| {
-                metrics::with_local_recorder(&recorder, || worker.circuit_breaker_state())
+            let reader = scope.spawn(move || {
+                let signaling = SignalOnGauge {
+                    inner: recorder_ref,
+                    name: "smg_worker_cb_state",
+                    tx: entered_tx,
+                };
+                let out =
+                    metrics::with_local_recorder(&signaling, || worker_ref.circuit_breaker_state());
+                let _ = done_tx.send(out);
+                out
             });
-            while worker.circuit_breaker.load().peek_state() != CircuitState::HalfOpen {
-                thread::yield_now();
+            let entered = entered_rx.recv_timeout(Duration::from_secs(2));
+            if entered.is_err() {
+                drop(guard);
+                let _ = reader.join();
+                panic!("reader exited or timed out before transitioning the breaker: {entered:?}");
             }
-            for _ in 0..64 {
-                if reader.is_finished() {
-                    break;
-                }
-                thread::yield_now();
-            }
+            let early = done_rx.recv_timeout(Duration::from_millis(50));
             rt.swap_published_state(CIRCUIT_OPEN_CODE);
             Metrics::set_worker_state(worker.url(), "excluded", "circuit_open", true);
             Metrics::set_worker_state(worker.url(), "available", "none", false);
             drop(guard);
-            reader.join().expect("reader thread finished")
+            let returned = reader.join().expect("reader thread finished");
+            (early, returned)
         });
 
+        assert!(
+            early.is_err(),
+            "reader must wait on publish_lock before returning"
+        );
         assert_eq!(returned, CircuitState::HalfOpen);
         assert!(worker.published_available());
         assert_eq!(rt.published_state(), AVAILABLE_CODE);

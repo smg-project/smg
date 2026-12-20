@@ -1162,6 +1162,8 @@ impl BasicWorker {
         }
     }
 
+    /// A read that moves the breaker publishes even with `BREAKER_OPEN_BIT` clear: a publish in
+    /// flight may have read `Open` before the move and set the bit only after this check.
     #[inline]
     fn breaker_state(&self, rt: &WorkerRuntime) -> CircuitState {
         let (state, transitioned) = self.circuit_breaker.load().state_with_transition();
