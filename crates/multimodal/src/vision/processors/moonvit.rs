@@ -294,17 +294,17 @@ const PLANES_PATCH_MAX: usize = rgb_runs::WHOLE_RUN - 1;
 const PLANE_STEP: usize = 16;
 
 /// Writer driving both per-channel plane runs and bottom partial-row gathers.
-trait PatchPlanesWriter: StripWriter {
+trait PatchPlanesWriter<const N: usize>: StripWriter {
     fn write_below(
         &self,
         dst: &mut [u8],
         rgb: &[u8],
         layout: &PatchGrid,
-        pad: [[u8; 2]; 3],
+        pad: [[u8; N]; 3],
     ) -> bool;
 }
 
-impl PatchPlanesWriter for WireWriter {
+impl PatchPlanesWriter<2> for WireWriter {
     #[inline(always)]
     fn write_below(
         &self,
@@ -317,7 +317,7 @@ impl PatchPlanesWriter for WireWriter {
     }
 }
 
-impl PatchPlanesWriter for F16Formula {
+impl PatchPlanesWriter<2> for F16Formula {
     #[inline(always)]
     fn write_below(
         &self,
@@ -331,15 +331,47 @@ impl PatchPlanesWriter for F16Formula {
     }
 }
 
+impl StripWriter for F32PatchFormula {
+    #[inline(always)]
+    fn element_size(&self) -> usize {
+        4
+    }
+
+    #[inline(always)]
+    fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
+        #[cfg(target_arch = "x86_64")]
+        F32PatchFormula::write_run(self, dst, src, channel);
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (dst, src, channel);
+            match *self {}
+        }
+    }
+}
+
+impl PatchPlanesWriter<4> for F32PatchFormula {
+    #[inline(always)]
+    fn write_below(
+        &self,
+        dst: &mut [u8],
+        rgb: &[u8],
+        layout: &PatchGrid,
+        _pad: [[u8; 4]; 3],
+    ) -> bool {
+        self.write_patches(dst, rgb, layout);
+        true
+    }
+}
+
 /// Words past a run land on later cells of `dst`, which are written afterwards; returns `false`
 /// when the rows below were not written and the caller must rewrite them.
 #[inline(never)]
-fn write_patch_planes<W: PatchPlanesWriter>(
+fn write_patch_planes<const N: usize, W: PatchPlanesWriter<N>>(
     dst: &mut [u8],
     rgb: &[u8],
     layout: &PatchGrid,
     formula: &W,
-    pad: [[u8; 2]; 3],
+    pad: [[u8; N]; 3],
 ) -> bool {
     let PatchGrid {
         image: (image_w, image_h),
@@ -350,7 +382,7 @@ fn write_patch_planes<W: PatchPlanesWriter>(
         splits_short_rows(patch) && patch <= PLANES_PATCH_MAX,
         "a patch of {patch}: the planes road takes the short-row split's sides"
     );
-    debug_assert_eq!(dst.len(), grid_w * grid_h * 3 * patch * patch * 2);
+    debug_assert_eq!(dst.len(), grid_w * grid_h * 3 * patch * patch * N);
     let plane = patch * patch;
     let full = (image_h / patch).min(grid_h);
     // Three planes, and the bytes a run of the last reads past it.
@@ -364,8 +396,8 @@ fn write_patch_planes<W: PatchPlanesWriter>(
         if inside == 0 {
             for (channel, pad) in pad.into_iter().enumerate() {
                 let at = (3 * index + channel) * plane;
-                dst[2 * at..2 * (at + plane)]
-                    .as_chunks_mut::<2>()
+                dst[N * at..N * (at + plane)]
+                    .as_chunks_mut::<N>()
                     .0
                     .fill(pad);
             }
@@ -393,13 +425,13 @@ fn write_patch_planes<W: PatchPlanesWriter>(
         }
         for channel in 0..3 {
             let at = (3 * index + channel) * plane;
-            let cells = if 2 * (at + run) <= dst.len() {
+            let cells = if N * (at + run) <= dst.len() {
                 run
             } else {
                 plane
             };
             let source = &scratch[channel * plane..channel * plane + cells];
-            formula.write_run(&mut dst[2 * at..2 * (at + cells)], source, channel);
+            formula.write_run(&mut dst[N * at..N * (at + cells)], source, channel);
         }
     }
     // The patch rows below, after the planes' runs that reach into them.
@@ -409,7 +441,7 @@ fn write_patch_planes<W: PatchPlanesWriter>(
             grid: (grid_w, grid_h - full),
             patch,
         };
-        let cells = &mut dst[2 * full * grid_w * 3 * plane..];
+        let cells = &mut dst[N * full * grid_w * 3 * plane..];
         formula.write_below(cells, &rgb[full * patch * image_w * 3..], &below, pad)
     }
 }
@@ -450,7 +482,7 @@ impl MoonVitF16Road {
 }
 
 #[inline(always)]
-fn write_f16_image_wire<W: PatchPlanesWriter>(
+fn write_f16_image_wire<W: PatchPlanesWriter<2>>(
     cells: &mut [u8],
     rgb: &[u8],
     layout: &PatchGrid,
@@ -691,9 +723,7 @@ impl MoonVitF32Road {
                 normalized_levels(&params.mean, &params.std).map(|c| c.map(f32::to_le_bytes));
             let patch = params.patch_size;
             let road = match F32PatchFormula::reproducing(params.mean, params.std, &levels) {
-                Some(formula) if splits_short_rows(patch) && patch <= PLANES_PATCH_MAX => {
-                    PatchRoadF32::Planes(formula)
-                }
+                Some(formula) if PatchRoad::uses_planes(patch) => PatchRoadF32::Planes(formula),
                 Some(formula) => PatchRoadF32::Gathered(formula),
                 None => PatchRoadF32::Tables,
             };
@@ -701,100 +731,6 @@ impl MoonVitF32Road {
         });
         (*cached == key).then_some((road, levels))
     }
-}
-
-/// [`write_patch_planes`] for a `float32` wire (4 bytes per cell), writing short-row patches by
-/// planes and delegating any partial bottom row to `F32PatchFormula::write_patches`.
-#[cfg(target_arch = "x86_64")]
-#[inline(never)]
-fn write_patch_planes_f32(
-    dst: &mut [u8],
-    rgb: &[u8],
-    layout: &PatchGrid,
-    formula: &F32PatchFormula,
-    pad: [[u8; 4]; 3],
-) {
-    let PatchGrid {
-        image: (image_w, image_h),
-        grid: (grid_w, grid_h),
-        patch,
-    } = *layout;
-    debug_assert!(
-        splits_short_rows(patch) && patch <= PLANES_PATCH_MAX,
-        "a patch of {patch}: the planes road takes the short-row split's sides"
-    );
-    debug_assert_eq!(dst.len(), grid_w * grid_h * 3 * patch * patch * 4);
-    let plane = patch * patch;
-    let full = (image_h / patch).min(grid_h);
-    let mut scratch = [0u8; 3 * PLANES_PATCH_MAX * PLANES_PATCH_MAX + PLANE_STEP - 1];
-    let splitter = RgbSplitter::detect();
-    let run = plane.next_multiple_of(PLANE_STEP);
-    let corners = (0..full).flat_map(|row| (0..grid_w).map(move |column| (row, column)));
-    for (index, (row, column)) in corners.enumerate() {
-        let left = column * patch;
-        let inside = image_w.saturating_sub(left).min(patch);
-        if inside == 0 {
-            for (channel, pad) in pad.into_iter().enumerate() {
-                let at = (3 * index + channel) * plane;
-                dst[4 * at..4 * (at + plane)]
-                    .as_chunks_mut::<4>()
-                    .0
-                    .fill(pad);
-            }
-            continue;
-        }
-        if inside != patch {
-            scratch[..3 * plane].fill(0);
-        }
-        let (red, rest) = scratch[..3 * plane].split_at_mut(plane);
-        let (green, blue) = rest.split_at_mut(plane);
-        let first = row * patch * image_w + left;
-        if inside == patch {
-            splitter.split_rows_short(&rgb[first * 3..], image_w, red, green, blue, patch);
-        } else {
-            for patch_y in 0..patch {
-                let start = (first + patch_y * image_w) * 3;
-                let at = patch_y * patch;
-                splitter.split(
-                    &rgb[start..start + inside * 3],
-                    &mut red[at..at + inside],
-                    &mut green[at..at + inside],
-                    &mut blue[at..at + inside],
-                );
-            }
-        }
-        for channel in 0..3 {
-            let at = (3 * index + channel) * plane;
-            let cells = if 4 * (at + run) <= dst.len() {
-                run
-            } else {
-                plane
-            };
-            let source = &scratch[channel * plane..channel * plane + cells];
-            formula.write_run(&mut dst[4 * at..4 * (at + cells)], source, channel);
-        }
-    }
-    if full < grid_h {
-        let below = PatchGrid {
-            image: (image_w, image_h - full * patch),
-            grid: (grid_w, grid_h - full),
-            patch,
-        };
-        let cells = &mut dst[4 * full * grid_w * 3 * plane..];
-        formula.write_patches(cells, &rgb[full * patch * image_w * 3..], &below);
-    }
-}
-
-/// Unreachable off x86-64 (`F32PatchFormula` is uninhabited).
-#[cfg(not(target_arch = "x86_64"))]
-fn write_patch_planes_f32(
-    _: &mut [u8],
-    _: &[u8],
-    _: &PatchGrid,
-    formula: &F32PatchFormula,
-    _: [[u8; 4]; 3],
-) {
-    match *formula {}
 }
 
 fn preprocess_float32_wire(
@@ -827,7 +763,8 @@ fn preprocess_float32_wire(
             match road {
                 PatchRoadF32::Planes(formula) if size.1 >= patch => {
                     let pad = [0, 1, 2].map(|channel| levels[channel][0]);
-                    write_patch_planes_f32(cells, rgb, &layout, formula, pad);
+                    let wrote = write_patch_planes(cells, rgb, &layout, formula, pad);
+                    debug_assert!(wrote);
                 }
                 PatchRoadF32::Planes(formula) | PatchRoadF32::Gathered(formula) => {
                     formula.write_patches(cells, rgb, &layout);
@@ -1820,19 +1757,21 @@ mod tests {
                         assert!(matches!(road, PatchRoadF32::Gathered(_)), "patch={patch}");
                     }
                 }
-                for (w, h, extra_col) in [
-                    (1usize, 1usize, 0usize),
-                    (1, 30, 0),
-                    (30, 1, 0),
-                    (patch, patch, 0),
-                    (patch, patch, 1),
-                    (patch.saturating_sub(1).max(1), patch, 0),
-                    (patch, patch.saturating_sub(1).max(1), 0),
-                    (patch + 1, patch + 1, 0),
-                    (2 * patch + 5, 2 * patch + 3, 0),
+                for (w, h, extra_col, extra_row) in [
+                    (1usize, 1usize, 0usize, 0usize),
+                    (1, 30, 0, 0),
+                    (30, 1, 0, 0),
+                    (patch, patch, 0, 0),
+                    (patch, patch, 1, 0),
+                    (patch, patch, 0, 1),
+                    (patch, patch, 1, 1),
+                    (patch.saturating_sub(1).max(1), patch, 0, 0),
+                    (patch, patch.saturating_sub(1).max(1), 0, 0),
+                    (patch + 1, patch + 1, 0, 0),
+                    (2 * patch + 5, 2 * patch + 3, 0, 0),
                 ] {
                     let gw = w.div_ceil(patch) + extra_col;
-                    let gh = h.div_ceil(patch);
+                    let gh = h.div_ceil(patch) + extra_row;
                     let layout = PatchGrid {
                         image: (w, h),
                         grid: (gw, gh),
@@ -1844,7 +1783,7 @@ mod tests {
                     match road {
                         PatchRoadF32::Planes(formula) if h >= patch => {
                             let pad = [0, 1, 2].map(|ch| levels[ch][0]);
-                            write_patch_planes_f32(&mut got, &rgb, &layout, formula, pad);
+                            assert!(write_patch_planes(&mut got, &rgb, &layout, formula, pad));
                         }
                         PatchRoadF32::Planes(formula) | PatchRoadF32::Gathered(formula) => {
                             formula.write_patches(&mut got, &rgb, &layout);
@@ -1865,7 +1804,7 @@ mod tests {
                     let want: Vec<u8> = want_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
                     assert_eq!(
                         got, want,
-                        "dirty 0xA5 f32 wire mismatch patch={patch} {w}x{h} extra={extra_col}"
+                        "dirty 0xA5 f32 wire mismatch patch={patch} {w}x{h} extra=({extra_col},{extra_row})"
                     );
                 }
             }
@@ -1915,6 +1854,43 @@ mod tests {
             let ref_err = preprocess(p14, &[&empty], None).unwrap_err().to_string();
             assert_eq!(wire_err, ref_err, "zero-sided {w}x{h}");
         }
+    }
+
+    #[test]
+    fn float32_planes_request_pads_distinct_channel_column_and_bottom_row() {
+        use crate::vision::{execution, rgb_runs::split_counts};
+        // Merge padding widens 9x9 at patch 9 to a 2x2 grid (one padded column and one padded
+        // bottom row), and distinct per-channel norms expose channel swaps in `pad`.
+        let mut params = params_with_patch(9);
+        params.mean = [0.5, 0.25, 0.75];
+        params.std = [0.5, 0.5, 0.25];
+        let image = DynamicImage::ImageRgb8(
+            RgbImage::from_raw(9, 9, generated_bytes(9 * 9 * 3, 99)).unwrap(),
+        );
+        let want = preprocess(params, &[&image], None)
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::Float32);
+        let before = split_counts();
+        let wire = execution::on_caller(|| {
+            preprocess_wire(params, &[&image], None, EncoderDtype::Float32)
+        })
+        .unwrap()
+        .unwrap();
+        let after = split_counts();
+        let levels =
+            normalized_levels(&params.mean, &params.std).map(|ch| ch.map(f32::to_le_bytes));
+        let f32_formula = F32PatchFormula::reproducing(params.mean, params.std, &levels).is_some();
+        assert_eq!(
+            after.short - before.short,
+            usize::from(f32_formula),
+            "9x9 merge-padded float32 request must take the planes road when formula runs"
+        );
+        assert_eq!(
+            wire.encoder_input.write_as(EncoderDtype::Float32),
+            want,
+            "9x9 distinct-norm float32 wire mismatch"
+        );
     }
 
     thread_local! {
@@ -2203,7 +2179,7 @@ mod tests {
                             self.0.write_run(dst, src, channel);
                         }
                     }
-                    impl PatchPlanesWriter for FalseBelow {
+                    impl PatchPlanesWriter<2> for FalseBelow {
                         fn write_below(
                             &self,
                             _: &mut [u8],
