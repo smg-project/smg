@@ -1,12 +1,6 @@
-//! The gRPC status for a request an engine aborted with an HTTP-style status:
-//! one table for every wire whose engine attributes its aborts, the table the
-//! engines' Python servicers share, so the two front ends of one engine answer
-//! the same engine condition with the same status.
+//! The gRPC status for an engine-aborted request: the table the engines' Python servicers share, so
+//! both front ends answer the same condition with the same status.
 
-/// The gRPC status for a request the engine aborted with an HTTP-style
-/// status. 400 is the caller's fault, 404 a missing resource, 408 and 504 a
-/// deadline, 429 a full queue, 503 an unavailable engine; anything else, a
-/// missing status included, is internal.
 pub(crate) fn engine_abort_status(status: Option<u16>, message: String) -> tonic::Status {
     match status {
         Some(400) => tonic::Status::invalid_argument(message),

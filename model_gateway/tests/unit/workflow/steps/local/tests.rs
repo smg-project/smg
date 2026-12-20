@@ -17,10 +17,6 @@ use crate::{
     },
 };
 
-/// The removal workflow as a whole, its steps run in the definition's
-/// order, on a tokenizer the registration step loaded for a worker: it
-/// stays while a worker of the model remains and leaves the registry
-/// with the model's last worker.
 #[tokio::test(start_paused = true)]
 async fn removing_a_models_last_worker_releases_its_tokenizer() {
     let app_context = app_context_for_tests(
@@ -125,7 +121,6 @@ fn the_tokenizer_release_waits_on_the_registry_step_alone() {
     );
 }
 
-/// A policy cleanup that fails, in the step's place.
 struct FailingPolicyCleanup;
 
 #[async_trait::async_trait]
@@ -145,8 +140,6 @@ impl StepExecutor<WorkerRemovalWorkflowData> for FailingPolicyCleanup {
     }
 }
 
-/// The state once the engine has no step pending or running, read
-/// without the engine's own waiter (which cleans a terminal state up).
 async fn settled(
     engine: &WorkflowEngine<WorkerRemovalWorkflowData>,
     instance_id: WorkflowInstanceId,
@@ -162,11 +155,8 @@ async fn settled(
     state
 }
 
-/// The removal workflow through the engine with a policy cleanup that
-/// fails: the workflow ends failed, and the departed model's tokenizer
-/// leaves the registry all the same, since the release depends on the
-/// registry step and not on the cleanup (a failed step's dependents are
-/// never scheduled).
+/// A failed step's dependents are never scheduled, so the release depends on the registry step and
+/// not on the cleanup.
 #[tokio::test(start_paused = true)]
 async fn a_failed_policy_cleanup_does_not_keep_the_departed_models_tokenizer() {
     let app_context = app_context_for_tests(

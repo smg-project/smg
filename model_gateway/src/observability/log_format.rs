@@ -1,10 +1,6 @@
-//! With file and line numbers enabled in `tracing_subscriber`, [`JsonLine`] matches
-//! `flatten_event` output byte for byte and [`TextLine`] matches the full format with ANSI on
-//! or off except for escaping. When sanitizing, escape CR and LF in values to keep events
-//! on one line and extend stock message and error escaping to other fields.
-//!
-//! Write span entries directly to avoid reparsing JSON on updates and events, and write text
-//! styles directly to avoid formatting each styled fragment separately.
+//! With file and line numbers on, [`JsonLine`] matches the stock `flatten_event` JSON and
+//! [`TextLine`] the stock full format, except that sanitizing escapes CR and LF in values and
+//! extends escaping to all fields.
 
 use std::{fmt, fmt::Write as _, io};
 
@@ -31,13 +27,11 @@ const ENTRY_SEPARATOR: char = ENTRY_SEPARATOR_BYTE as char;
 
 const ENTRY_SEPARATOR_BYTE: u8 = 0x1f;
 
-/// Ordinary request spans record each field once or twice and stay below this byte threshold.
 const COMPACTED_ABOVE: usize = 2048;
 
-/// Initial capacity only. Spans may have more keys.
 const MOST_KEYS: usize = 32;
 
-/// Write UTC in [`TIME_FORMAT`] without parsing a pattern per line.
+/// A log timer that writes the UTC time in [`TIME_FORMAT`] without parsing a pattern per line.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct UtcSeconds;
 
@@ -47,7 +41,6 @@ impl FormatTime for UtcSeconds {
     }
 }
 
-/// For years 0 through 9999, match the fallback in one write without formatting six numbers.
 fn write_utc_seconds(w: &mut impl fmt::Write, time: DateTime<Utc>) -> fmt::Result {
     let (month, day) = (time.month(), time.day());
     let (hour, minute, second) = (time.hour(), time.minute(), time.second());
@@ -68,7 +61,6 @@ fn write_utc_seconds(w: &mut impl fmt::Write, time: DateTime<Utc>) -> fmt::Resul
     let text = [
         y3, y2, y1, y0, b'-', m1, m0, b'-', d1, d0, b' ', h1, h0, b':', n1, n0, b':', s1, s0,
     ];
-    // Digits and punctuation are always UTF-8.
     str::from_utf8(&text).map_or(Err(fmt::Error), |text| w.write_str(text))
 }
 
@@ -77,8 +69,7 @@ fn two_digits(value: u32) -> [u8; 2] {
     [b'0' + (value / 10 % 10) as u8, b'0' + (value % 10) as u8]
 }
 
-/// Append serialized `"name":value` entries in recording order. [`JsonLine`] must match the
-/// stock map's key order and keep the last value for each key.
+/// [`JsonLine`] must match the stock map's key order and keep the last value for each key.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SpanFields;
 
@@ -118,7 +109,7 @@ pub struct JsonLine<T = UtcSeconds> {
 }
 
 impl JsonLine {
-    /// The line format with the UTC timestamp.
+    /// The JSON line format, timed by [`UtcSeconds`].
     pub fn new() -> Self {
         Self { timer: UtcSeconds }
     }
@@ -230,8 +221,6 @@ fn entry_key(entry: &str) -> &str {
     entry[1..].split('"').next().unwrap_or("")
 }
 
-/// Preserve [`write_span`] output and recording order among surviving entries. Scanning
-/// backwards lets repeated fields in the same order match the expected key in one comparison.
 fn keep_last_entries(stored: &mut String) {
     let compact = {
         let text = stored.as_bytes();
@@ -251,7 +240,6 @@ fn keep_last_entries(stored: &mut String) {
                     expected += 1;
                 } else if let Some(at) = kept.iter().position(|slot| {
                     let key = key_of(slot);
-                    // The byte before the closing quote tells most keys apart.
                     let last = key.len().saturating_sub(2);
                     entry.get(last) == key.get(last) && entry.starts_with(key)
                 }) {
@@ -376,7 +364,6 @@ impl<W: fmt::Write> Visit for SpanEntries<'_, W> {
     }
 }
 
-/// Keep event field names as spelled, including for `Debug` values.
 struct EventEntries<'a, W: fmt::Write> {
     out: &'a mut W,
     result: fmt::Result,
@@ -456,7 +443,6 @@ impl fmt::Display for Styled<'_> {
     }
 }
 
-/// Match stock message and error escaping for ESC, BEL, BS, FF, DEL and C1 controls.
 struct Sanitizing<'a, W: fmt::Write + ?Sized>(&'a mut W);
 
 impl<W: fmt::Write + ?Sized> fmt::Write for Sanitizing<'_, W> {
@@ -536,8 +522,6 @@ fn debug_is_quoted_verbatim(text: &str) -> bool {
         .all(|byte| (0x20..=0x7e).contains(&byte) && byte != b'"' && byte != b'\\')
 }
 
-/// Match the stock text visitor's field layout. Messages omit the key, other strings use `Debug`
-/// and errors list any sources. See the module docs for escaping differences.
 struct TextVisitor<'a, W: fmt::Write + ?Sized> {
     out: &'a mut W,
     ansi: bool,
@@ -571,7 +555,6 @@ impl<'a, W: fmt::Write + ?Sized> TextVisitor<'a, W> {
         })();
     }
 
-    /// Messages follow the writer's setting. `sanitize_value` applies to other fields.
     fn debug_entry(&mut self, field: &Field, value: &dyn fmt::Debug, sanitize_value: bool) {
         let name = field.name();
         if name.starts_with("log.") {
@@ -655,8 +638,6 @@ impl<W: fmt::Write + ?Sized> Visit for TextVisitor<'_, W> {
 
 const PIECE_BYTES: usize = 512;
 
-/// Buffer a span's initial fields for one write so its field string allocates once.
-/// Spill to the heap if the fields exceed the stack buffer.
 struct Piece {
     stack: [u8; PIECE_BYTES],
     len: usize,
@@ -675,7 +656,6 @@ impl Piece {
     fn as_str(&self) -> Result<&str, fmt::Error> {
         match &self.heap {
             Some(heap) => Ok(heap),
-            // Whole `str`s were copied in, so the bytes are UTF-8.
             None => std::str::from_utf8(&self.stack[..self.len]).map_err(|_| fmt::Error),
         }
     }
@@ -742,7 +722,7 @@ pub struct TextLine<T = UtcSeconds> {
 }
 
 impl TextLine {
-    /// The line format with the UTC timestamp.
+    /// The text line format, timed by [`UtcSeconds`].
     pub fn new() -> Self {
         Self { timer: UtcSeconds }
     }

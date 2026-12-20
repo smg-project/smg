@@ -53,22 +53,17 @@ use crate::{
     },
 };
 
-/// Whether the engine's handshake declared the control reply
-/// (`positional_layouts["ControlReplySlim"]`): the scheduler then takes
-/// control calls (`FlushCache`, profiling) on its input socket and answers
-/// them on its output socket. A scheduler that declares no layout at all
-/// (today's) carries generate and abort only, and the servicer says so.
+/// A scheduler that declares no layout at all carries generate and abort only.
 pub fn wire_carries_control_calls(layouts: &BTreeMap<String, Vec<String>>) -> bool {
     layouts.contains_key(CONTROL_REPLY_SLIM_TAG)
 }
 
-/// The TokenSpeed engine protocol: drives [`TokenizedGenerateReqInput`] over
-/// the shared ZMQ transport and decodes [`BatchTokenIDOutSlim`](output::BatchTokenIDOutSlim) back.
+/// The TokenSpeed engine protocol: drives [`TokenizedGenerateReqInput`] over the shared ZMQ
+/// transport and decodes [`BatchTokenIDOutSlim`](output::BatchTokenIDOutSlim) back.
 pub struct TokenSpeedProtocol;
 
 impl TokenSpeedProtocol {
-    /// Whether this engine declares the request fields needed to send a cache
-    /// retention identity. Each intervening field must have its expected slot.
+    /// Whether this engine declares the request fields needed to send a cache retention identity.
     pub fn supports_cache_session_id(ready: &EngineCoreReadyResponse) -> bool {
         ready
             .positional_layouts
@@ -90,11 +85,8 @@ impl EngineProtocol for TokenSpeedProtocol {
         TokenSpeedRequestType::Abort.to_frame()
     }
 
-    /// A scheduler that declares the control reply declares its field order
-    /// too (a tagged struct's tag, element 0, is not a field): a reordered
-    /// or renamed reply fails here, naming the field, instead of decoding
-    /// wrong and leaving the caller to wait out its deadline. A scheduler
-    /// that declares nothing (today's) passes: it takes no control calls.
+    /// A tagged struct's tag, element 0, is not a field; a scheduler that declares nothing passes
+    /// since it takes no control calls.
     fn check_layouts(ready: &EngineCoreReadyResponse) -> Result<()> {
         check_prefix(
             CONTROL_REPLY_SLIM_TAG,
@@ -108,11 +100,8 @@ impl EngineProtocol for TokenSpeedProtocol {
     }
 
     fn reported_every_step(request: &Self::Request) -> bool {
-        // A request that does not stream is reported at its end (and at the
-        // scheduler's forced interval), a streaming one every
-        // `stream_interval` tokens (its own, else the server's, 1 unless
-        // raised); only a streaming request at an interval of one is
-        // reported every step.
+        // Only a streaming request at a `stream_interval` of one (its own, else the server's) is
+        // reported every step; others are reported at intervals.
         request.stream
             && request
                 .sampling_params
@@ -129,10 +118,8 @@ impl EngineProtocol for TokenSpeedProtocol {
     }
 
     fn data_parallel_rank(request: &Self::Request) -> Option<u32> {
-        // Rank routing is by ZMQ identity: the connector sends on the chosen
-        // rank's socket. The sender decides the rank as the engine's own
-        // dispatcher would (a disaggregated request by its room's residue, a
-        // pinned one by its pin); `None` is the least-loaded selection.
+        // Rank routing is by ZMQ identity: the connector sends on the chosen rank's socket; `None`
+        // is the least-loaded selection.
         request.data_parallel_rank
     }
 
@@ -141,16 +128,11 @@ impl EngineProtocol for TokenSpeedProtocol {
     }
 
     fn validate(_request: &Self::Request) -> Result<()> {
-        // The tokenized text path has no fields this client cannot represent.
         Ok(())
     }
 
-    /// Encode the request with its large multimodal tensors as auxiliary
-    /// frames ([`encode_with_aux_frames`]): the engine's `MsgpackDecoder`
-    /// resolves a tensor's frame index against the message's frames, the
-    /// payload being frame 0, as it resolves its own encoder's. A text
-    /// request, or one whose tensors are all small, keeps its one frame, in a
-    /// buffer sized from the prompt before the write.
+    /// The engine's `MsgpackDecoder` resolves a tensor's frame index against the message's frames,
+    /// the payload being frame 0.
     fn encode_add(
         request: &Self::Request,
         _layout: &SlimOutputLayout,
@@ -159,15 +141,12 @@ impl EngineProtocol for TokenSpeedProtocol {
     }
 
     fn encode_abort(request_id: &str) -> Result<Vec<u8>> {
-        // The abort payload is a positional msgpack array of request-id strings,
-        // decoded by the engine's `decode_abort` (a `msgspec.msgpack.Decoder(
-        // list[str])`) into abort requests. A single-element array aborts one rid.
+        // The engine's `decode_abort` decodes the payload as a
+        // `msgspec.msgpack.Decoder(list[str])`.
         encode_msgpack(&[request_id])
     }
 
     fn encode_start_wave(_wave: u64) -> Result<Option<(Bytes, Vec<u8>)>> {
-        // TokenSpeed has no wave protocol: its scheduler never pauses a group
-        // of ranks, so there is nothing to wake.
         Ok(None)
     }
 
@@ -176,11 +155,8 @@ impl EngineProtocol for TokenSpeedProtocol {
         method: &str,
         args: &[OpaqueValue],
     ) -> Result<Option<(Bytes, Vec<u8>)>> {
-        // `[engine, CONTROL, (call_id, method, args)]`, the triple the SGLang
-        // plugin takes: a scheduler of the control-wire revision builds its
-        // own control request from it and answers under the call id. The
-        // caller sends it only to a scheduler whose handshake declared the
-        // reply ([`wire_carries_control_calls`]).
+        // The caller sends it only to a scheduler whose handshake declared the reply
+        // ([`wire_carries_control_calls`]).
         Ok(Some((
             TokenSpeedRequestType::Control.to_frame(),
             encode_msgpack(&(call_id, method, args))?,
@@ -188,9 +164,6 @@ impl EngineProtocol for TokenSpeedProtocol {
     }
 
     fn read_layout(ready: &EngineCoreReadyResponse) -> SlimOutputLayout {
-        // The finish-detail columns are read where the engine declares them
-        // (`positional_layouts["BatchTokenIDOutSlim"]`), never at a pinned
-        // position: an engine that declares neither is read as before.
         SlimOutputLayout::declared(&ready.positional_layouts)
     }
 
@@ -209,7 +182,6 @@ impl EngineProtocol for TokenSpeedProtocol {
         }
         let empty = Bytes::new();
         let frame = frames.first().unwrap_or(&empty);
-        // Within the frame's scope, so every request id is a view of it, not a copy.
         let batch = match decode_within_frame(frame, || decode_wire_output(frame, layout))? {
             TokenSpeedWireOutput::Tokens(batch) => *batch,
             TokenSpeedWireOutput::ControlReply(reply) => {
@@ -238,10 +210,6 @@ impl EngineProtocol for TokenSpeedProtocol {
             estimated_prefill_token_rate: batch.estimated_prefill_token_rate,
         });
         let outputs = batch.into_outputs()?;
-        // TokenSpeed has no out-of-band finish channel: every finish is carried
-        // by its own output. Reporting them here anyway keeps the batch shape
-        // self-describing for consumers that only read the finished list.
-        // Each finish's id shared with its output, the list sized once.
         let finished_request_ids = finished_request_ids(&outputs);
         Ok(EngineBatch {
             engine_index,
@@ -278,8 +246,6 @@ mod tests {
         },
     };
 
-    /// A multimodal item whose feature has `feature` bytes and whose one side
-    /// tensor has `side` bytes.
     fn media_item(hash: u64, feature: usize, side: usize) -> TokenSpeedWireMmItem {
         TokenSpeedWireMmItem {
             modality: TokenSpeedWireModality::Image,
@@ -299,9 +265,6 @@ mod tests {
         }
     }
 
-    /// A request with two items: a feature of the auxiliary size beside a
-    /// small side tensor, then a small feature beside a side tensor of that
-    /// size.
     fn media_request() -> TokenizedGenerateReqInput {
         let pad = mm_pad_value(TokenSpeedWireModality::Image, 1);
         TokenizedGenerateReqInput {
@@ -321,8 +284,6 @@ mod tests {
         }
     }
 
-    /// The `(dtype, shape, data)` tuple's data slot of an item's feature
-    /// (slot 4) or of its one side tensor (slot 6, under its key).
     fn tensor_data(item: &Value, feature: bool) -> Value {
         let Value::Array(slots) = item else {
             panic!("an item is a positional array, got {item:?}");
@@ -341,9 +302,6 @@ mod tests {
         tuple[2].clone()
     }
 
-    /// The large tensors leave the payload as frames, in slot order, sharing
-    /// the request's buffers; the small ones stay inline; the payload
-    /// addresses the frames one-based and the request itself is untouched.
     #[test]
     fn large_media_tensors_ride_as_frames_the_payload_addresses() {
         let request = media_request();
@@ -367,7 +325,6 @@ mod tests {
             pointers,
             aux.iter().map(|bytes| bytes.as_ptr()).collect::<Vec<_>>()
         );
-        // The engine's view: the request array's multimodal slot, its items.
         let Value::Array(array) = decode_value(&payload).unwrap() else {
             panic!("a positional array");
         };
@@ -381,8 +338,6 @@ mod tests {
         assert!(matches!(tensor_data(&items[0], false), Value::Ext(3, _)));
         assert!(matches!(tensor_data(&items[1], true), Value::Ext(3, _)));
         assert_eq!(tensor_data(&items[1], false), Value::from(2u64));
-        // The frames resolve to the tensors' bytes, and the text prefix of
-        // the payload still decodes.
         let mut frames = vec![Bytes::from(payload.clone())];
         frames.extend(aux);
         let item = &request.multimodal_inputs.as_ref().unwrap().mm_items[1];
@@ -395,8 +350,6 @@ mod tests {
         assert_eq!(decoded.input_ids, request.input_ids);
     }
 
-    /// Requests whose tensors are all below the auxiliary size, and text
-    /// requests, are encoded as before: one frame, byte for byte.
     #[test]
     fn small_media_tensors_and_text_requests_keep_their_one_frame() {
         for size in [0, 255, 256, 4096, TENSOR_AUX_MIN_BYTES - 1] {
@@ -468,11 +421,6 @@ mod tests {
         }
     }
 
-    /// Which requests the engine reports every step, for the silence count:
-    /// a streaming request at an interval of one (the request's own, or the
-    /// server's default when unset); one that does not stream, or streams
-    /// every so many tokens, is reported at intervals. Every prompt counts
-    /// as pending prefill.
     #[test]
     fn a_streaming_request_at_interval_one_is_reported_every_step() {
         use crate::protocol::tokenspeed::sampling::SamplingParams;
@@ -512,10 +460,7 @@ mod tests {
         let decoded = TokenSpeedProtocol::decode_batch(&frames, &Default::default()).unwrap();
         assert_eq!(decoded.outputs.len(), 2);
         assert_eq!(decoded.finished_request_ids, vec!["b".to_string()]);
-        // The batch names its producing DP rank; the connector routes in-flight
-        // release and scoring by it.
         assert_eq!(decoded.engine_index, 1);
-        // The piggybacked snapshot surfaces as the engine-neutral load signal.
         assert_eq!(
             decoded.load,
             Some(EngineLoad {
@@ -529,8 +474,6 @@ mod tests {
 
     #[test]
     fn decode_batch_reports_no_load_without_a_snapshot() {
-        // kv_total_pages == 0 marks a pre-piggyback sender (or a snapshot the
-        // engine could not take): no load, not a fabricated empty scheduler.
         let batch = BatchTokenIDOutSlim {
             kv_total_pages: 0,
             ..slim_batch()
@@ -565,22 +508,11 @@ mod tests {
         assert_eq!(TokenSpeedRequestType::from_frame(b"\x09"), None);
     }
 
-    /// `[7, "flush_cache", [1.5]]` as the scheduler's msgspec decoder of the
-    /// control triple takes it.
     const FLUSH_CALL_VECTOR: &str = "9307ab666c7573685f636163686591cb3ff8000000000000";
-    /// `["ControlReplySlim", 7, True, None, 0]` from the scheduler's own
-    /// struct: an accepted flush on rank 0.
     const CONTROL_REPLY_ACCEPTED_VECTOR: &str = "95b0436f6e74726f6c5265706c79536c696d07c3c000";
-    /// `["ControlReplySlim", 9, False, "no profiler running", 1]`: a refused
-    /// profiler stop on rank 1.
     const CONTROL_REPLY_REFUSED_VECTOR: &str =
         "95b0436f6e74726f6c5265706c79536c696d09c2b36e6f2070726f66696c65722072756e6e696e6701";
 
-    /// A control call rides the `CONTROL` frame as the positional triple the
-    /// SGLang plugin takes; the reply comes back on the output socket as a
-    /// utility reply under the call id; and the handshake's layout
-    /// declaration is what tells a scheduler that takes control calls from
-    /// one that does not.
     #[test]
     fn control_calls_ride_the_control_frame_and_replies_resolve_by_call_id() {
         use crate::{codec::hex, protocol::control::ControlReplySlim};
@@ -595,9 +527,6 @@ mod tests {
             decoded,
             (7, "flush_cache".to_string(), vec![OpaqueValue::F64(1.5)])
         );
-        // Byte for byte what the scheduler's msgspec decoder of the triple
-        // takes, and what its `ControlReplySlim` struct emits for an accepted
-        // flush and for a refused profiler stop: the captured vectors.
         assert_eq!(payload, hex(FLUSH_CALL_VECTOR));
         let accepted = TokenSpeedProtocol::decode_batch(
             &[Bytes::from(hex(CONTROL_REPLY_ACCEPTED_VECTOR))],
@@ -653,7 +582,6 @@ mod tests {
             map.as_map().unwrap()[0],
             (OpaqueValue::from("success"), OpaqueValue::Boolean(false))
         );
-        // The token batch still decodes through the same dispatch.
         let frames = vec![Bytes::from(encode_msgpack(&slim_batch()).unwrap())];
         assert_eq!(
             TokenSpeedProtocol::decode_batch(&frames, &SlimOutputLayout::default())
@@ -677,16 +605,11 @@ mod tests {
 
     #[test]
     fn encode_abort_frames_rid_as_positional_array() {
-        // The abort payload is a positional msgpack array of request-id strings,
-        // matching the engine's `decode_abort` (`Decoder(list[str])`).
         let payload = TokenSpeedProtocol::encode_abort("req-1").unwrap();
         let decoded: Vec<String> = decode_msgpack(&payload).unwrap();
         assert_eq!(decoded, vec!["req-1".to_string()]);
     }
 
-    /// The declared control reply pins its field order: the scheduler's own
-    /// order passes, a reordered one fails at connect naming the field, and
-    /// a scheduler that declares nothing passes (it takes no control calls).
     #[test]
     fn check_layouts_pins_the_control_replys_field_order() {
         let ready = |fields: &[&str]| {
@@ -713,9 +636,6 @@ mod tests {
         );
     }
 
-    /// The connection's layout comes off the ready response by name, and the
-    /// batch decoder reads the finish details where it points; an engine that
-    /// declares nothing is read as before.
     #[test]
     fn the_layout_is_read_off_the_handshake_and_drives_the_batch_decode() {
         use crate::protocol::tokenspeed::output::{

@@ -1,19 +1,5 @@
-//! Microbenchmark for the `GET /workers` response path.
-//!
-//! Measures the full per-request cost (build + serialize) across three points,
-//! all using the real `WorkerInfo` type (no parallel/duplicate response shape):
-//!
-//!   1. `original_value_plus_deepclone` — the shipped `WorkerInfo` with its
-//!      `WorkerSpec` deep-cloned, then an intermediate `serde_json::Value`
-//!      (`json!`) serialized. A per-worker hash map plus a double pass.
-//!   2. `serde_direct_plus_deepclone` — still deep-clones the spec, but
-//!      serializes a typed struct directly (single `serde_json::to_vec`).
-//!   3. `serde_direct_plus_arc` — `WorkerSpec` is shared via `Arc`, so building
-//!      each `WorkerInfo` (`worker_to_info`) is a refcount bump, then serialize
-//!      directly. This is the shipped path.
-//!
-//! Worker data is entirely synthetic/generic (no proprietary specs).
-//! Run: `cargo bench -p smg --bench workers_endpoint`
+//! Microbenchmark for the `GET /workers` response path. Run: `cargo bench -p smg --bench
+//! workers_endpoint`.
 
 use std::{collections::HashMap, hint::black_box, sync::Arc};
 
@@ -27,7 +13,6 @@ use serde::Serialize;
 use smg::routers::grpc::backend_client::BasicWorkerBuilder;
 use smg_worker::identity::basic::{worker_to_info, Worker, WorkerType};
 
-/// ~16 generic labels approximating a realistic worker's label payload size.
 fn make_labels() -> HashMap<String, String> {
     let pairs = [
         ("tensor_parallel", "4"),
@@ -86,10 +71,7 @@ fn build_workers(n: usize) -> Vec<Arc<dyn Worker>> {
     (0..n).map(make_worker).collect()
 }
 
-/// Replicates the OLD per-worker cost: the shipped view with the whole
-/// `WorkerSpec` deep-cloned in place of the shared one. Deriving it from
-/// `worker_to_info` keeps every stage on one set of fields, so a field added
-/// to the endpoint's view cannot split the stages' JSON.
+/// Built from `worker_to_info` so every stage serializes the same fields.
 fn deep_clone_info(w: &Arc<dyn Worker>) -> WorkerInfo {
     let mut info = worker_to_info(w);
     info.spec = Arc::new((*info.spec).clone()); // deep clone, then wrap
@@ -133,19 +115,16 @@ fn serialize_direct(infos: &[WorkerInfo]) -> Vec<u8> {
     .unwrap_or_default()
 }
 
-// Stage 1: deep clone + serde_json::Value.
 fn stage_original(workers: &[Arc<dyn Worker>]) -> Vec<u8> {
     let infos: Vec<WorkerInfo> = workers.iter().map(deep_clone_info).collect();
     serialize_value(&infos)
 }
 
-// Stage 2: deep clone + direct serialize.
 fn stage_direct_deepclone(workers: &[Arc<dyn Worker>]) -> Vec<u8> {
     let infos: Vec<WorkerInfo> = workers.iter().map(deep_clone_info).collect();
     serialize_direct(&infos)
 }
 
-// Stage 3: Arc-shared spec (worker_to_info) + direct serialize. (Shipped.)
 fn stage_arc_direct(workers: &[Arc<dyn Worker>]) -> Vec<u8> {
     let infos: Vec<WorkerInfo> = workers.iter().map(worker_to_info).collect();
     serialize_direct(&infos)
@@ -155,8 +134,6 @@ fn bench_workers(c: &mut Criterion) {
     const N: usize = 2000;
     let workers = build_workers(N);
 
-    // Sanity: all three implementations produce equivalent JSON (the stages
-    // share one worker view, so a new field reaches all of them).
     let s1 = stage_original(&workers);
     let s2 = stage_direct_deepclone(&workers);
     let s3 = stage_arc_direct(&workers);

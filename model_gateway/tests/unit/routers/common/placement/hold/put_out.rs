@@ -1,18 +1,5 @@
-//! An `OVER` arrival may preempt an `UNDER` request. `watched` lends a cell only if
-//! the gateway has an engine and its spec grants a band `can_preempt`. Outside a watch
-//! nobody would hear the preemption, so the placement is never listed.
-//!
-//! A watch can list only the first successful placement. An unsuccessful attempt
-//! leaves the watch available for that placement, including at a ticket's turn.
-//! A retry after placement cannot replace the first wait in the cell.
-//!
-//! Preemption before the response head goes out yields a 503, even if the head is ready.
-//! If the head goes out first, the edge body takes the wait. Preemption then leaves
-//! the head intact and ends the body even if the first data frame is ready. Even under
-//! `QueuePreemptible::Always`, the edge commits the stream before sending that frame.
-//!
-//! Call `committed` before work a client retry cannot undo. Success rules out later
-//! preemption. If preemption won, the caller must skip that work.
+//! Preemption before the response head goes out yields a 503. Once the head is out, preemption
+//! leaves it intact and ends the body.
 
 use std::{
     convert::Infallible,
@@ -64,8 +51,6 @@ impl Noted {
     }
 }
 
-/// To isolate the preemption wake, keep the worker silent and omit the keep-alive timer.
-/// Poll the parked future again only when its own waker fires.
 fn poll_noting<F: Future>(parked: Pin<&mut F>) -> (Poll<F::Output>, Arc<Noted>) {
     let noted = Arc::new(Noted::default());
     let waker = Waker::from(Arc::clone(&noted));
@@ -73,7 +58,6 @@ fn poll_noting<F: Future>(parked: Pin<&mut F>) -> (Poll<F::Output>, Arc<Noted>) 
     (polled, noted)
 }
 
-/// The worker's only send must be occupied. Even an arrival that preempts waits for its turn.
 fn arrival(registry: &WorkerRegistry, policies: &PolicyRegistry) -> Turning {
     let hold = RequestHold::default();
     let asked = ask_as(registry, policies, ("", OVER), &hold);
@@ -100,7 +84,6 @@ fn put_out_rows(policies: &PolicyRegistry) -> Vec<String> {
     rows.map(str::to_owned).collect()
 }
 
-/// `X-SMG-Preempted` distinguishes this 503 from overload. `Retry-After` is in seconds.
 fn assert_put_out(refusal: &Response) {
     let unavailable = StatusCode::SERVICE_UNAVAILABLE;
     assert_eq!(read(refusal), (unavailable, PREEMPTED_CODE, Some("1")));
@@ -141,7 +124,6 @@ async fn a_request_put_out_ahead_of_its_head_reads_503_under_its_own_code() {
     placed_at_its_turn(turning, &registry, &policies).await;
 }
 
-/// The single-send limit applies to the prefill, but preemption covers the whole pair.
 #[tokio::test(start_paused = true)]
 async fn a_pair_put_out_ahead_of_its_head_reads_the_same_503() {
     let right = serde_json::to_value(banded_spec(serde_json::json!({ "can_preempt": true })));
@@ -204,7 +186,6 @@ async fn a_request_put_out_beside_its_ready_head_reads_the_503() {
     placed_at_its_turn(turning, &registry, &policies).await;
 }
 
-/// Work runs before the watch checks its wait, so a retry can occur in that same poll.
 #[tokio::test(start_paused = true)]
 async fn a_request_put_out_reads_the_503_where_its_work_asks_again_in_that_poll() {
     use tokio::sync::oneshot;
@@ -328,8 +309,6 @@ async fn a_request_that_committed_is_put_out_no_more() {
     placed_at_its_turn(turning, &registry, &policies).await;
 }
 
-/// A tool loop's first model call may finish before the watch polls again.
-/// Even after dropping the placement, the loop must check `committed` before its first tool.
 #[tokio::test(start_paused = true)]
 async fn a_request_put_out_ahead_of_its_tools_runs_none() {
     use tokio::sync::oneshot;
@@ -360,7 +339,6 @@ async fn a_request_put_out_ahead_of_its_tools_runs_none() {
     placed_at_its_turn(turning, &registry, &policies).await;
 }
 
-/// A background response commits before placement because its work outlives the response.
 #[tokio::test(start_paused = true)]
 async fn a_route_that_committed_ahead_of_its_placing_call_is_not_listed() {
     use tokio::sync::oneshot;
@@ -433,7 +411,6 @@ async fn a_request_placed_outside_a_watch_is_not_put_out() {
     placed_at_its_turn(turning, &registry, &policies).await;
 }
 
-/// The response defaults to 200. Its body captures `placed` for the stream's lifetime.
 fn stream_over(placed: Placed) -> (mpsc::Sender<Result<Bytes, Infallible>>, Response) {
     let (worker, frames) = mpsc::channel(1);
     let frames = ReceiverStream::new(frames).map(move |frame| {
@@ -472,6 +449,36 @@ async fn a_stream_put_out_behind_its_head_ends_with_no_frame() {
     assert!(
         waited < Duration::from_secs(1),
         "inside a second: {waited:?}"
+    );
+    assert!(worker.is_some(), "the worker's end stood open throughout");
+    placed_at_its_turn(turning, &registry, &policies).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_put_out_behind_the_head_of_a_fallible_path_ends_with_no_frame() {
+    let (registry, policies) = with_the_right();
+    let mut worker = None;
+    let work = async {
+        let hold = RequestHold::default();
+        let placed = ask_as(&registry, &policies, ("", UNDER), &hold);
+        let (frames, head) = stream_over(placed.expect("the load limit has room"));
+        worker = Some(frames);
+        Ok::<Response, &'static str>(head)
+    };
+    let head = watched_result(&policies, work)
+        .await
+        .expect("the path answers");
+    assert_eq!(head.status(), StatusCode::OK);
+    let mut body = at_the_edge(head).into_body();
+    let mut frame = pin!(body.frame());
+    let (parked, wake) = poll_noting(frame.as_mut());
+    assert!(parked.is_pending(), "the worker sent no frame");
+    let turning = arrival(&registry, &policies);
+    until("the put-out's own wake", || wake.woken()).await;
+    let (ended, _) = poll_noting(frame.as_mut());
+    assert!(
+        matches!(ended, Poll::Ready(None)),
+        "the body ends with no frame"
     );
     assert!(worker.is_some(), "the worker's end stood open throughout");
     placed_at_its_turn(turning, &registry, &policies).await;
@@ -534,4 +541,60 @@ async fn a_stream_whose_first_frame_went_is_not_put_out() {
     assert!(put_out_rows(&policies).is_empty(), "nobody is put out");
     drop(body);
     placed_at_its_turn(turning, &registry, &policies).await;
+}
+
+#[tokio::test]
+async fn a_preempted_handback_answers_503_instead_of_returning_err() {
+    let (registry, policies) = with_the_right();
+    let mut turning = None;
+    let work = async {
+        let hold = RequestHold::default();
+        let placed =
+            ask_as(&registry, &policies, ("", UNDER), &hold).expect("the load limit has room");
+        turning = Some(arrival(&registry, &policies));
+        drop(placed);
+        Err::<Response, &'static str>("handed_back")
+    };
+    let answer = watched_result(&policies, work)
+        .await
+        .expect("a ready preemption must answer 503 instead of returning Err");
+    assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        answer.headers().get("x-smg-preempted"),
+        Some(&HeaderValue::from_static("true"))
+    );
+    placed_at_its_turn(turning.expect("arrival queued"), &registry, &policies).await;
+}
+
+#[tokio::test]
+async fn a_handback_nobody_put_out_stays_a_handback() {
+    let (registry, policies) = with_the_right();
+    let work = async {
+        let hold = RequestHold::default();
+        let placed = ask_as(&registry, &policies, ("", UNDER), &hold);
+        drop(placed.expect("the load limit has room"));
+        Err::<Response, &'static str>("handed_back")
+    };
+    let back = watched_result(&policies, work).await;
+    assert_eq!(back.err(), Some("handed_back"));
+    assert!(put_out_rows(&policies).is_empty(), "nobody is put out");
+}
+
+#[test]
+fn a_watch_holds_its_work_once() {
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let work = || async {
+        let held = [7u8; 4096];
+        tokio::task::yield_now().await;
+        std::hint::black_box(&held);
+        head(StatusCode::OK)
+    };
+    let handing_back = || async { Ok::<_, ()>(work().await) };
+    let alone = size_of_val(&work());
+    let answering = size_of_val(&watched(&policies, work()));
+    let fallible = size_of_val(&watched_result(&policies, handing_back()));
+    assert!(
+        answering < alone + 256 && fallible < alone + 256,
+        "a work of {alone} bytes watched takes {answering}, and {fallible} where it may hand back"
+    );
 }
