@@ -1,17 +1,17 @@
 // Gemini Interactions API types
 // https://ai.google.dev/gemini-api/docs/interactions
 
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap, fmt};
 
-use serde::{Deserialize, Serialize};
+use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use serde_with::skip_serializing_none;
-use validator::{Validate, ValidationError};
+use validator::{Validate, ValidateArgs, ValidationError, ValidationErrors};
 
 use super::{
     common::{
-        default_true, deserialize_null_as_false, empty_tool_name, invalid,
-        validate_stop_sequence_len, Function, GenerationRequest,
+        deserialize_null_as_false, empty_tool_name, invalid, validate_stop_sequence_len, Function,
+        GenerationRequest,
     },
     sampling_params::validate_top_p_value,
     validated::Normalizable,
@@ -22,8 +22,7 @@ use super::{
 // ============================================================================
 
 #[skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize, Validate)]
-#[validate(schema(function = "validate_interactions_request"))]
+#[derive(Debug, Clone, Serialize)]
 pub struct InteractionsRequest {
     /// Model identifier (e.g., "gemini-2.5-flash")
     /// Required if agent is not provided
@@ -34,7 +33,6 @@ pub struct InteractionsRequest {
     pub agent: Option<String>,
 
     /// Input content - can be string or array of Content objects
-    #[validate(custom(function = "validate_input"))]
     pub input: InteractionsInput,
 
     /// System instruction for the model
@@ -42,7 +40,6 @@ pub struct InteractionsRequest {
     pub system_instruction: Option<String>,
 
     /// Available tools
-    #[validate(custom(function = "validate_tools"))]
     pub tools: Option<Vec<InteractionsTool>>,
 
     /// Response format for structured outputs
@@ -67,7 +64,6 @@ pub struct InteractionsRequest {
 
     /// Generation configuration
     #[serde(alias = "generationConfig")]
-    #[validate(nested)]
     pub generation_config: Option<GenerationConfig>,
 
     /// Agent configuration (only applicable when agent is specified)
@@ -92,7 +88,251 @@ pub struct InteractionsRequest {
     pub other: Map<String, Value>,
 }
 
+struct NullAsFalseSeed;
+
+impl<'de> de::DeserializeSeed<'de> for NullAsFalseSeed {
+    type Value = bool;
+
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserialize_null_as_false(deserializer)
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum InteractionsField {
+    Model,
+    Input,
+    Agent,
+    SystemInstruction,
+    Tools,
+    ResponseFormat,
+    ResponseMimeType,
+    Stream,
+    Store,
+    Background,
+    GenerationConfig,
+    AgentConfig,
+    ResponseModalities,
+    PreviousInteractionId,
+}
+
+impl InteractionsField {
+    const NAMES: [&'static str; 14] = [
+        "model",
+        "input",
+        "agent",
+        "system_instruction",
+        "tools",
+        "response_format",
+        "response_mime_type",
+        "stream",
+        "store",
+        "background",
+        "generation_config",
+        "agent_config",
+        "response_modalities",
+        "previous_interaction_id",
+    ];
+
+    const fn bit(self) -> u16 {
+        1u16 << (self as u8)
+    }
+
+    const fn name(self) -> &'static str {
+        Self::NAMES[self as usize]
+    }
+
+    #[inline]
+    fn from_str(key: &str) -> Option<Self> {
+        match key {
+            "model" => Some(Self::Model),
+            "input" => Some(Self::Input),
+            "agent" => Some(Self::Agent),
+            "system_instruction" | "systemInstruction" => Some(Self::SystemInstruction),
+            "tools" => Some(Self::Tools),
+            "response_format" | "responseFormat" => Some(Self::ResponseFormat),
+            "response_mime_type" | "responseMimeType" => Some(Self::ResponseMimeType),
+            "stream" => Some(Self::Stream),
+            "store" => Some(Self::Store),
+            "background" => Some(Self::Background),
+            "generation_config" | "generationConfig" => Some(Self::GenerationConfig),
+            "agent_config" | "agentConfig" => Some(Self::AgentConfig),
+            "response_modalities" | "responseModalities" => Some(Self::ResponseModalities),
+            "previous_interaction_id" | "previousInteractionId" => {
+                Some(Self::PreviousInteractionId)
+            }
+            _ => None,
+        }
+    }
+}
+
+// Exhaustiveness guard: adding or renaming a field fails to compile here.
+const _: fn(&InteractionsRequest) = |req| {
+    let InteractionsRequest {
+        model: _,
+        agent: _,
+        input: _,
+        system_instruction: _,
+        tools: _,
+        response_format: _,
+        response_mime_type: _,
+        stream: _,
+        store: _,
+        background: _,
+        generation_config: _,
+        agent_config: _,
+        response_modalities: _,
+        previous_interaction_id: _,
+        other: _,
+    } = req;
+};
+
+#[inline(never)]
+fn read_optional_interactions_field<'de, A: de::MapAccess<'de>>(
+    field: InteractionsField,
+    map: &mut A,
+    req: &mut InteractionsRequest,
+) -> Result<(), A::Error> {
+    match field {
+        InteractionsField::Model => req.model = map.next_value()?,
+        InteractionsField::Input => req.input = map.next_value()?,
+        InteractionsField::Agent => req.agent = map.next_value()?,
+        InteractionsField::SystemInstruction => req.system_instruction = map.next_value()?,
+        InteractionsField::Tools => req.tools = map.next_value()?,
+        InteractionsField::ResponseFormat => req.response_format = map.next_value()?,
+        InteractionsField::ResponseMimeType => req.response_mime_type = map.next_value()?,
+        InteractionsField::Stream => req.stream = map.next_value_seed(NullAsFalseSeed)?,
+        InteractionsField::Store => req.store = map.next_value()?,
+        InteractionsField::Background => req.background = map.next_value()?,
+        InteractionsField::GenerationConfig => req.generation_config = map.next_value()?,
+        InteractionsField::AgentConfig => req.agent_config = map.next_value()?,
+        InteractionsField::ResponseModalities => req.response_modalities = map.next_value()?,
+        InteractionsField::PreviousInteractionId => {
+            req.previous_interaction_id = map.next_value()?;
+        }
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn store_unknown_interactions_key(slot: &mut Option<String>, key: &str) {
+    *slot = Some(key.to_owned());
+}
+
+struct InteractionsKeySeed<'a>(&'a mut Option<String>);
+
+impl<'de> de::DeserializeSeed<'de> for InteractionsKeySeed<'_> {
+    type Value = Option<InteractionsField>;
+
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de> de::Visitor<'de> for InteractionsKeySeed<'_> {
+    type Value = Option<InteractionsField>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("field identifier")
+    }
+
+    #[inline]
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        if let Some(field) = InteractionsField::from_str(value) {
+            return Ok(Some(field));
+        }
+        store_unknown_interactions_key(self.0, value);
+        Ok(None)
+    }
+
+    fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+        if let Some(field) = InteractionsField::from_str(&value) {
+            return Ok(Some(field));
+        }
+        *self.0 = Some(value);
+        Ok(None)
+    }
+
+    fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+        let text = std::str::from_utf8(value)
+            .map_err(|_| de::Error::invalid_value(de::Unexpected::Bytes(value), &self))?;
+        self.visit_str(text)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn insert_unknown_interactions_field<'de, A: de::MapAccess<'de>>(
+    other: &mut Map<String, Value>,
+    unknown_key: &mut Option<String>,
+    map: &mut A,
+) -> Result<(), A::Error> {
+    let key = unknown_key.take().unwrap_or_default();
+    let value = map.next_value()?;
+    other.insert(key, value);
+    Ok(())
+}
+
+impl<'de> Deserialize<'de> for InteractionsRequest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct InteractionsRequestVisitor;
+
+        impl<'de> de::Visitor<'de> for InteractionsRequestVisitor {
+            type Value = InteractionsRequest;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("struct InteractionsRequest")
+            }
+
+            #[inline(never)]
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut req = InteractionsRequest::default();
+                let mut seen: u16 = 0;
+                {
+                    let mut unknown_key: Option<String> = None;
+                    while let Some(field) =
+                        map.next_key_seed(InteractionsKeySeed(&mut unknown_key))?
+                    {
+                        match field {
+                            Some(known) => {
+                                let bit = known.bit();
+                                if seen & bit != 0 {
+                                    return Err(de::Error::duplicate_field(known.name()));
+                                }
+                                seen |= bit;
+                                match known {
+                                    InteractionsField::Model => req.model = map.next_value()?,
+                                    InteractionsField::Input => req.input = map.next_value()?,
+                                    optional => read_optional_interactions_field(
+                                        optional, &mut map, &mut req,
+                                    )?,
+                                }
+                            }
+                            None => insert_unknown_interactions_field(
+                                &mut req.other,
+                                &mut unknown_key,
+                                &mut map,
+                            )?,
+                        }
+                    }
+                }
+                if seen & InteractionsField::Input.bit() == 0 {
+                    return Err(de::Error::missing_field(InteractionsField::Input.name()));
+                }
+                Ok(req)
+            }
+        }
+
+        deserializer.deserialize_map(InteractionsRequestVisitor)
+    }
+}
+
 impl Default for InteractionsRequest {
+    #[inline]
     fn default() -> Self {
         Self {
             model: None,
@@ -711,7 +951,7 @@ pub enum AgentConfig {
 
 /// Input can be Content, array of Content, array of Turn, or string
 /// See: <https://ai.google.dev/api/interactions-api#request-body>
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum InteractionsInput {
     /// Simple text input
@@ -722,6 +962,101 @@ pub enum InteractionsInput {
     Contents(Vec<Content>),
     /// Array of turns (conversation history)
     Turns(Vec<Turn>),
+}
+
+const INTERACTIONS_INPUT_MISMATCH: &str =
+    "data did not match any variant of untagged enum InteractionsInput";
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum InteractionsInputMap {
+    Content(Content),
+    Other(de::IgnoredAny),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum InteractionsInputSeq {
+    Contents(Vec<Content>),
+    Turns(Vec<Turn>),
+    Other(de::IgnoredAny),
+}
+
+#[inline(never)]
+fn deserialize_interactions_input_map<'de, A: de::MapAccess<'de>>(
+    map: A,
+) -> Result<Option<InteractionsInput>, A::Error> {
+    match InteractionsInputMap::deserialize(de::value::MapAccessDeserializer::new(map))? {
+        InteractionsInputMap::Content(content) => Ok(Some(InteractionsInput::Content(content))),
+        InteractionsInputMap::Other(_) => Ok(None),
+    }
+}
+
+#[inline(never)]
+fn deserialize_interactions_input_seq<'de, A: de::SeqAccess<'de>>(
+    seq: A,
+) -> Result<Option<InteractionsInput>, A::Error> {
+    match InteractionsInputSeq::deserialize(de::value::SeqAccessDeserializer::new(seq))? {
+        InteractionsInputSeq::Contents(contents) => Ok(Some(InteractionsInput::Contents(contents))),
+        InteractionsInputSeq::Turns(turns) => Ok(Some(InteractionsInput::Turns(turns))),
+        InteractionsInputSeq::Other(_) => Ok(None),
+    }
+}
+
+impl<'de> Deserialize<'de> for InteractionsInput {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct InteractionsInputVisitor;
+
+        impl<'de> de::Visitor<'de> for InteractionsInputVisitor {
+            type Value = Option<InteractionsInput>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str(INTERACTIONS_INPUT_MISMATCH)
+            }
+
+            #[inline]
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(Some(InteractionsInput::Text(value.to_owned())))
+            }
+
+            #[inline]
+            fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(Some(InteractionsInput::Text(value)))
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                deserialize_interactions_input_map(map)
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                deserialize_interactions_input_seq(seq)
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+        }
+
+        deserializer
+            .deserialize_any(InteractionsInputVisitor)?
+            .ok_or_else(|| de::Error::custom(INTERACTIONS_INPUT_MISMATCH))
+    }
 }
 
 /// A turn in a conversation with role and content
@@ -1163,8 +1498,87 @@ pub enum ResponseModality {
     Audio,
 }
 
+#[inline]
+fn is_blank(s: &str) -> bool {
+    for &byte in s.as_bytes() {
+        if !matches!(byte, b' ' | b'\t'..=b'\r') {
+            return byte >= 0x80 && s.trim().is_empty();
+        }
+    }
+    true
+}
+
+#[inline]
 fn is_option_blank(v: Option<&String>) -> bool {
-    v.map(|s| s.trim().is_empty()).unwrap_or(true)
+    v.is_none_or(|s| is_blank(s))
+}
+
+#[inline(never)]
+fn check_slow_fields(req: &InteractionsRequest) -> Result<(), ValidationErrors> {
+    let mut errors: Option<ValidationErrors> = None;
+    if let Err(mut err) = validate_input(&req.input) {
+        err.add_param(Cow::Borrowed("value"), &&req.input);
+        errors.get_or_insert_default().add("input", err);
+    }
+    if let Some(ref tools) = req.tools {
+        if let Err(mut err) = validate_tools(tools) {
+            err.add_param(Cow::Borrowed("value"), &tools);
+            errors.get_or_insert_default().add("tools", err);
+        }
+    }
+    if let Some(ref generation_config) = req.generation_config {
+        if let Err(nested) = generation_config.validate() {
+            errors
+                .get_or_insert_default()
+                .merge_self("generation_config", Err(nested));
+        }
+    }
+    errors.map_or(Ok(()), Err)
+}
+
+#[cold]
+#[inline(never)]
+fn collect_interactions_schema_error(req: &InteractionsRequest) -> ValidationErrors {
+    let mut errors = ValidationErrors::new();
+    if let Err(err) = validate_interactions_request(req) {
+        errors.add("__all__", err);
+    }
+    errors
+}
+
+impl Validate for InteractionsRequest {
+    #[inline]
+    fn validate(&self) -> Result<(), ValidationErrors> {
+        let needs_slow = match &self.input {
+            InteractionsInput::Text(s) => {
+                is_blank(s) || self.tools.is_some() || self.generation_config.is_some()
+            }
+            _ => true,
+        };
+        if needs_slow {
+            check_slow_fields(self)?;
+        }
+        let has_model = !is_option_blank(self.model.as_ref());
+        let has_agent = !is_option_blank(self.agent.as_ref());
+        if has_model == has_agent
+            || (self.response_format.is_some() && is_option_blank(self.response_mime_type.as_ref()))
+            || (has_agent && !self.background)
+            || (has_model && self.background)
+            || (self.background && self.stream)
+        {
+            return Err(collect_interactions_schema_error(self));
+        }
+        Ok(())
+    }
+}
+
+impl<'v_a> ValidateArgs<'v_a> for InteractionsRequest {
+    type Args = ();
+
+    #[inline]
+    fn validate_with_args(&self, (): Self::Args) -> Result<(), ValidationErrors> {
+        self.validate()
+    }
 }
 
 fn validate_interactions_request(req: &InteractionsRequest) -> Result<(), ValidationError> {
@@ -1228,7 +1642,7 @@ fn validate_tools(tools: &[InteractionsTool]) -> Result<(), ValidationError> {
 fn validate_input(input: &InteractionsInput) -> Result<(), ValidationError> {
     // Reject empty input
     let empty_msg = match input {
-        InteractionsInput::Text(s) if s.trim().is_empty() => Some("Input text cannot be empty"),
+        InteractionsInput::Text(s) if is_blank(s) => Some("Input text cannot be empty"),
         InteractionsInput::Content(content) if is_content_empty(content) => {
             Some("Input content cannot be empty")
         }
@@ -1304,7 +1718,7 @@ fn is_content_empty(content: &Content) -> bool {
 fn is_turn_empty(turn: &Turn) -> bool {
     match &turn.content {
         None => true,
-        Some(TurnContent::Text(s)) => s.trim().is_empty(),
+        Some(TurnContent::Text(s)) => is_blank(s),
         Some(TurnContent::Contents(contents)) => {
             contents.is_empty() || contents.iter().any(is_content_empty)
         }
@@ -1318,7 +1732,7 @@ fn validate_stop_sequences(seqs: &[String]) -> Result<(), ValidationError> {
             "Maximum 5 stop sequences allowed".to_string(),
         ));
     }
-    if seqs.iter().any(|s| s.trim().is_empty()) {
+    if seqs.iter().any(|s| is_blank(s)) {
         return Err(invalid(
             "stop_sequences_cannot_be_empty",
             "Stop sequences cannot contain empty strings".to_string(),
@@ -1734,5 +2148,193 @@ mod tests {
             };
             assert_eq!(request.extract_text_for_routing(), expected, "{input}");
         }
+    }
+
+    #[test]
+    fn interactions_deserialize_validate_and_is_blank_preserve_full_parity() {
+        // Every ASCII byte + Unicode whitespace matches str::trim().is_empty().
+        for byte in 0u8..=127 {
+            let s = String::from(byte as char);
+            assert_eq!(is_blank(&s), s.trim().is_empty(), "ascii byte {byte:#x}");
+        }
+        for s in [
+            "",
+            " \t\n\x0B\x0C\r ",
+            "\u{00A0}\u{2003}\u{3000}",
+            " \u{00A0}x",
+            "é",
+            "中",
+        ] {
+            assert_eq!(is_blank(s), s.trim().is_empty(), "{s:?}");
+        }
+
+        // Optional keys before required input, camelCase aliases, non-alphabetical unknown order,
+        // and explicit null on stream all decode identically across from_str/from_slice/from_value.
+        let body = r#"{
+            "z_extra": 1,
+            "systemInstruction": "be brief",
+            "responseFormat": {"type": "object"},
+            "responseMimeType": "application/json",
+            "stream": null,
+            "store": false,
+            "background": false,
+            "generationConfig": {"temperature": 0.5, "topP": 0.9, "maxOutputTokens": 64},
+            "agentConfig": {"type": "dynamic"},
+            "responseModalities": ["text"],
+            "previousInteractionId": "int_1",
+            "tools": [{"type": "function", "name": "f", "parameters": {"type": "object"}}],
+            "a_extra": "second",
+            "z_extra": 2,
+            "model": "m",
+            "input": "hello"
+        }"#;
+        let from_str: InteractionsRequest = serde_json::from_str(body).expect("from_str");
+        let from_slice: InteractionsRequest =
+            serde_json::from_slice(body.as_bytes()).expect("from_slice");
+        let val: Value = serde_json::from_str(body).expect("value");
+        let from_value: InteractionsRequest = serde_json::from_value(val).expect("from_value");
+        assert_eq!(from_str.model.as_deref(), Some("m"));
+        assert_eq!(from_str.system_instruction.as_deref(), Some("be brief"));
+        assert_eq!(
+            from_str.response_mime_type.as_deref(),
+            Some("application/json")
+        );
+        assert!(!from_str.stream);
+        assert!(!from_str.store);
+        assert!(!from_str.background);
+        assert_eq!(from_str.previous_interaction_id.as_deref(), Some("int_1"));
+        assert_eq!(from_str.tools.as_ref().map(Vec::len), Some(1));
+        assert_eq!(
+            from_str
+                .generation_config
+                .as_ref()
+                .and_then(|g| g.max_output_tokens),
+            Some(64)
+        );
+        assert!(from_str.agent_config.is_some());
+        assert_eq!(from_str.response_modalities.as_ref().map(Vec::len), Some(1));
+        assert_eq!(
+            from_str
+                .other
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["z_extra", "a_extra"]
+        );
+        assert_eq!(from_str.other["z_extra"], serde_json::json!(2));
+        assert_eq!(
+            serde_json::to_value(&from_str).unwrap(),
+            serde_json::to_value(&from_slice).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&from_str).unwrap(),
+            serde_json::to_value(&from_value).unwrap()
+        );
+
+        // Duplicate field (including alias collision), missing input, store:null, non-map refusals.
+        for (bad, needle) in [
+            (
+                r#"{"model":"m","input":"hi","system_instruction":"a","systemInstruction":"b"}"#,
+                "duplicate field `system_instruction`",
+            ),
+            (
+                r#"{"model":"m","model":"n","input":"hi"}"#,
+                "duplicate field `model`",
+            ),
+            (r#"{"model":"m"}"#, "missing field `input`"),
+            (
+                r#"{"model":"m","input":"hi","store":null}"#,
+                "invalid type: null",
+            ),
+            ("[]", "expected struct InteractionsRequest"),
+            (r#"{"model":"m","input":123}"#, INTERACTIONS_INPUT_MISMATCH),
+            (r#"{"model":"m","input":{}}"#, INTERACTIONS_INPUT_MISMATCH),
+            (
+                r#"{"model":"m","input":{"type":"text","text":"a","text":"b"}}"#,
+                INTERACTIONS_INPUT_MISMATCH,
+            ),
+            (
+                r#"{"model":"m","input":{"type":"text","type":"image","text":"a"}}"#,
+                INTERACTIONS_INPUT_MISMATCH,
+            ),
+            (
+                r#"{"model":"m","input":[{"role":"user","role":"model","content":"hi"}]}"#,
+                INTERACTIONS_INPUT_MISMATCH,
+            ),
+            (
+                r#"{"model":"m","input":[{"role":"user","content":"a","content":"b"}]}"#,
+                INTERACTIONS_INPUT_MISMATCH,
+            ),
+        ] {
+            let err = serde_json::from_str::<InteractionsRequest>(bad)
+                .expect_err("must fail")
+                .to_string();
+            assert!(err.contains(needle), "{bad}: {err}");
+        }
+
+        // Integer Content enum tags and duplicate-key Content seq fallback match derived untagged.
+        assert!(matches!(
+            serde_json::from_str::<InteractionsRequest>(
+                r#"{"model":"m","input":{"type":0,"text":"a"}}"#
+            )
+            .unwrap()
+            .input,
+            InteractionsInput::Content(Content::Text { text: Some(ref t), .. }) if t == "a"
+        ));
+        assert!(matches!(
+            serde_json::from_str::<InteractionsRequest>(
+                r#"{"model":"m","input":[{"type":0,"text":"a"}]}"#
+            )
+            .unwrap()
+            .input,
+            InteractionsInput::Contents(ref v) if v.len() == 1
+        ));
+        let dup_content_seq: InteractionsRequest = serde_json::from_str(
+            r#"{"model":"m","input":[{"type":"text","text":"a","text":"b"}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(dup_content_seq.input, InteractionsInput::Turns(ref v) if v.len() == 1));
+        assert!(dup_content_seq.validate().is_err());
+
+        // All four InteractionsInput shapes.
+        assert!(matches!(
+            serde_json::from_str::<InteractionsInput>("[]").unwrap(),
+            InteractionsInput::Contents(v) if v.is_empty()
+        ));
+        assert!(matches!(
+            serde_json::from_str::<InteractionsInput>(r#"{"type":"text","text":"a"}"#).unwrap(),
+            InteractionsInput::Content(_)
+        ));
+        assert!(matches!(
+            serde_json::from_str::<InteractionsInput>(r#"[{"role":"user","content":"a"}]"#).unwrap(),
+            InteractionsInput::Turns(v) if v.len() == 1
+        ));
+
+        // Validate + ValidateArgs<Args = ()> multi-field collection & skip_on_field_errors.
+        fn assert_both<'v_a, T: Validate + ValidateArgs<'v_a, Args = ()>>(req: &T) {
+            assert_eq!(req.validate(), req.validate_with_args(()));
+        }
+        let multi: InteractionsRequest = serde_json::from_str(
+            r#"{"input":" ","tools":[{"type":"function","name":""}],"generation_config":{"temperature":9.0}}"#,
+        )
+        .unwrap();
+        assert_both(&multi);
+        let errs = multi.validate().expect_err("multi-field must fail");
+        let keys: Vec<&str> = errs.errors().keys().map(|k| k.as_ref()).collect();
+        for expected in ["input", "tools", "generation_config"] {
+            assert!(keys.contains(&expected), "missing {expected}: {keys:?}");
+        }
+        assert!(
+            !keys.contains(&"__all__"),
+            "schema must skip on field errors"
+        );
+
+        let schema_only: InteractionsRequest = serde_json::from_str(r#"{"input":"hi"}"#).unwrap();
+        assert_both(&schema_only);
+        assert!(schema_only
+            .validate()
+            .expect_err("schema error")
+            .field_errors()
+            .contains_key("__all__"));
     }
 }
