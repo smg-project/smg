@@ -7,6 +7,7 @@ mod grafana_dashboard_test;
 mod marker_tokens_test;
 mod metrics_aggregator_test;
 mod metrics_catalogue_test;
+mod published_series_test;
 
 #[expect(clippy::expect_used, reason = "test helper")]
 fn repo_root() -> PathBuf {
