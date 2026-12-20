@@ -655,8 +655,8 @@ impl TurnBooking {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stands {
     Waiting,
-    /// Granted at the instant. If the turn booked, its [`TurnBooking`] room (and whether it used aged
-    /// headroom): the booking is handed to its request or released on that room only.
+    /// Granted at the instant. If the turn booked, its [`TurnBooking`] room (and whether it used
+    /// aged headroom): the booking is handed to its request or released on that room only.
     Turned(Instant, TurnBooking),
     Closed,
 }
