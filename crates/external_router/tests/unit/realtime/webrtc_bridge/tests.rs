@@ -1,7 +1,14 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use super::*;
-use crate::test_support::{answering, http_client, RefusedAddress};
+use crate::test_support::{
+    answering, http_client,
+    realtime_frames::{
+        DELTA_FRAME, ERROR_FRAME, PLAIN_ERROR_FRAME, RELAYED_ERROR_FRAME,
+        RELAYED_TRANSCRIPTION_FAILED_FRAME, TRANSCRIPTION_FAILED_FRAME,
+    },
+    RefusedAddress,
+};
 
 const TXN: [u8; 12] = [
     0xb7, 0xe7, 0xa7, 0x01, 0xbc, 0x34, 0xd6, 0x86, 0xfa, 0x87, 0xdf, 0xae,
@@ -344,20 +351,8 @@ async fn a_client_offer_with_no_sha256_fingerprint_fails_the_setup() {
     );
 }
 
-const ERROR_FRAME: &str = r#"{"type":"error","event_id":"event_1","error":{"type":"invalid_request_error","code":"rate_limit_exceeded","message":"Rate limit reached for realtime-model in organization org-abc123 project proj_xyz789 on tokens per min (TPM): Limit 40000, Used 39500, Requested 1000.","param":null,"event_id":null}}"#;
-
-const RELAYED_ERROR_FRAME: &str = r#"{"type":"error","event_id":"event_1","error":{"type":"invalid_request_error","code":"rate_limit_exceeded","message":"Rate limit reached for realtime-model in on tokens per min (TPM): Limit 40000, Used 39500, Requested 1000.","param":null,"event_id":null}}"#;
-
-const PLAIN_ERROR_FRAME: &str = r#"{"type":"error","event_id":"event_3","error":{"type":"invalid_request_error","code":"invalid_event","message":"The 'type' field is missing.","param":null,"event_id":"event_567"}}"#;
-
-const TRANSCRIPTION_FAILED_FRAME: &str = r#"{"type":"conversation.item.input_audio_transcription.failed","event_id":"event_4","item_id":"item_2","content_index":0,"error":{"type":"transcription_error","code":"rate_limit_exceeded","message":"Rate limit reached for transcription-model in organization org-abc123 project proj_xyz789 on requests per min (RPM): Limit 50, Used 50, Requested 1.","param":null}}"#;
-
-const RELAYED_TRANSCRIPTION_FAILED_FRAME: &str = r#"{"type":"conversation.item.input_audio_transcription.failed","event_id":"event_4","item_id":"item_2","content_index":0,"error":{"type":"transcription_error","code":"rate_limit_exceeded","message":"Rate limit reached for transcription-model in on requests per min (RPM): Limit 50, Used 50, Requested 1.","param":null}}"#;
-
 const AUDIO_DELTA_FRAME: &str =
     r#"{ "type" : "response.output_audio.delta", "event_id": "event_5", "delta": "AAAA" }"#;
-
-const TEXT_DELTA_FRAME: &str = r#"{"type":"response.output_text.delta","event_id":"event_2","response_id":"resp_1","item_id":"item_1","output_index":0,"content_index":0,"delta":"in organization org-abc123 project proj_xyz789"}"#;
 
 const BINARY_AUDIO: &[u8] = &[0x00, 0x7f, 0x80, 0xff];
 
@@ -538,11 +533,7 @@ fn upstream_test_cases() -> Vec<(bool, &'static [u8], &'static [u8])> {
             AUDIO_DELTA_FRAME.as_bytes(),
             AUDIO_DELTA_FRAME.as_bytes(),
         ),
-        (
-            false,
-            TEXT_DELTA_FRAME.as_bytes(),
-            TEXT_DELTA_FRAME.as_bytes(),
-        ),
+        (false, DELTA_FRAME.as_bytes(), DELTA_FRAME.as_bytes()),
         (true, BINARY_AUDIO, BINARY_AUDIO),
         (true, ERROR_FRAME.as_bytes(), ERROR_FRAME.as_bytes()),
         (false, INVALID_UTF8, INVALID_UTF8),
@@ -591,4 +582,24 @@ async fn upstream_channel_data_scrubs_provider_ids_before_buffering_and_flushes_
     assert!(link.bridge.client_channel.is_some());
     assert!(link.bridge.pending_to_client.is_empty());
     assert_relayed_frames(&link.received, &cases);
+}
+
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn dropped_upstream_error_still_logs_event_type_when_buffer_is_full() {
+    let mut link = ClientLink::new().await;
+    assert!(link.bridge.client_channel.is_none());
+
+    for _ in 0..1000 {
+        link.send_upstream(true, BINARY_AUDIO);
+    }
+    assert_eq!(link.bridge.pending_to_client.len(), 1000);
+
+    link.send_upstream(false, ERROR_FRAME.as_bytes());
+    assert_eq!(link.bridge.pending_to_client.len(), 1000);
+    assert!(logs_contain("Upstream→Client"));
+    assert!(logs_contain("event_type=\"error\""));
+    assert!(logs_contain(
+        "Pending-to-client buffer full, dropping message"
+    ));
 }

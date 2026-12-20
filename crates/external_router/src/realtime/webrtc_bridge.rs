@@ -631,18 +631,16 @@ impl WebRtcBridge {
                 self.flush_pending(Side::Upstream);
             }
             Event::ChannelData(data) => {
-                if self.client_channel.is_none() && self.pending_to_client.len() >= 1000 {
-                    warn!(
-                        call_id = self.call_id,
-                        "Pending-to-client buffer full, dropping message"
-                    );
-                    return;
-                }
                 let payload = relayed_upstream_payload(&self.call_id, data.binary, data.data);
                 if let Some(ch_id) = self.client_channel {
                     if let Some(mut ch) = self.client_rtc.channel(ch_id) {
                         let _ = ch.write(data.binary, &payload);
                     }
+                } else if self.pending_to_client.len() >= 1000 {
+                    warn!(
+                        call_id = self.call_id,
+                        "Pending-to-client buffer full, dropping message"
+                    );
                 } else {
                     trace!(
                         call_id = self.call_id,
