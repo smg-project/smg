@@ -7678,11 +7678,8 @@ mod tests {
                 cov |= run_prop(name, seed, p, (24, 10, 800)).1;
             }
             let want = COV_OVER_CAP
-                | if p.max_running > 1 {
-                    COV_PREEMPT
-                } else {
-                    COV_CACHED
-                };
+                | (u8::from(p.max_running > 1) * COV_PREEMPT)
+                | (u8::from(p.prefix_cache) * COV_CACHED);
             assert_eq!(
                 cov & want,
                 want,
