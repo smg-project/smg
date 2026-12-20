@@ -13,7 +13,7 @@ fn a_turn_counts_where_its_request_takes_it_up_and_as_abandoned_where_none_does(
         ended(spec.pool()).is_empty(),
         "a turn that stands is no end"
     );
-    assert_eq!(tickets.waiting(), [(Arc::<str>::from(ADMISSION), 0)]);
+    assert!(tickets.waiting().is_empty());
 
     let again = Asked {
         ticket: Some(taken),
@@ -105,7 +105,7 @@ fn the_close_counts_each_ticket_it_ends_and_a_give_up_behind_it_counts_none() {
     let unread = held(tickets.admit(&asked(-10, 2), spec.pool(), &spec, now));
     let closed_at = now + Duration::from_secs(3);
     assert_eq!(tickets.close(&spec, closed_at), Some(2));
-    assert_eq!(tickets.waiting(), [(Arc::<str>::from(ADMISSION), 0)]);
+    assert!(tickets.waiting().is_empty());
     let closed = |band| (band, TicketEnd::Closed, Duration::from_secs(3));
     let mut counted = ended(spec.pool());
     counted.sort_by_key(|(band, ..)| *band);

@@ -109,6 +109,18 @@ impl Rings {
         self.tenants.is_empty()
     }
 
+    pub(super) fn prepare_reuse(&mut self) -> bool {
+        let ok = self.tenants.is_empty()
+            && self.lines.is_empty()
+            && self.places.is_empty()
+            && self.places.capacity() <= 64
+            && self.tenants.capacity() <= 64;
+        if ok {
+            self.joined = 0;
+        }
+        ok
+    }
+
     pub(super) fn file(&mut self, band: i32, id: u64, tenant: u64) {
         let hash_map::Entry::Vacant(unfiled) = self.tenants.entry(id) else {
             return;
