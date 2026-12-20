@@ -8,6 +8,7 @@ artifacts to the requested output directory.
 
 Usage:
     pytest e2e_test/router/test_admin_ops.py -v
+    E2E_RUNTIME=vllm E2E_ENGINE=vllm pytest e2e_test/router/test_admin_ops.py -v
 """
 
 from __future__ import annotations
@@ -19,13 +20,13 @@ from pathlib import Path
 
 import httpx
 import pytest
+from infra.constants import Runtime, get_runtime
 from infra.kv_events import VllmKvEventStream, grpc_target_from_worker_url
 
 logger = logging.getLogger(__name__)
 
 FLUSH_TIMEOUT = 60.0
 KV_EVENT_TIMEOUT = 10.0
-KV_INITIAL_DRAIN_IDLE = 0.25
 PROFILE_START_TIMEOUT = 120.0
 PROFILE_STOP_TIMEOUT = 300.0
 TRACE_EXPORT_WAIT = 60.0
@@ -164,6 +165,10 @@ class TestAdminOpsTokenSpeed(AdminOpsBehavior):
 
 
 @pytest.mark.engine("vllm")
+@pytest.mark.skip_for_runtime(
+    *(r.value for r in Runtime if r != Runtime.VLLM),
+    reason="vLLM KV-event flush check requires E2E_RUNTIME=vllm",
+)
 @pytest.mark.gpu(1)
 @pytest.mark.e2e
 @pytest.mark.parametrize("setup_backend", ["grpc"], indirect=True)
@@ -171,6 +176,8 @@ class TestFlushCacheVllm(FlushCacheBehavior):
     """vLLM exposes cache flush over gRPC and publishes AllBlocksCleared immediately."""
 
     def test_flush_cache_full_cycle(self, setup_backend):
+        if get_runtime() != Runtime.VLLM:
+            pytest.skip("vLLM KV-event flush check requires E2E_RUNTIME=vllm")
         backend, model, client, gateway = setup_backend
 
         workers = gateway.list_workers(strict=True)
@@ -183,10 +190,7 @@ class TestFlushCacheVllm(FlushCacheBehavior):
         )
 
         with VllmKvEventStream(target) as kv_stream:
-            kv_stream.drain_initial(
-                timeout=KV_EVENT_TIMEOUT,
-                idle_timeout=KV_INITIAL_DRAIN_IDLE,
-            )
+            kv_stream.drain_until_heartbeat(timeout=KV_EVENT_TIMEOUT)
 
             client.chat.completions.create(
                 model=model,
@@ -196,6 +200,8 @@ class TestFlushCacheVllm(FlushCacheBehavior):
             stored_batch = kv_stream.wait_for_blocks_stored(timeout=KV_EVENT_TIMEOUT)
             logger.info("pre-flush KV store batch: seq=%d", stored_batch.sequence_number)
 
+            # Pre-POST boundary: exclude any clear already queued before /flush_cache.
+            kv_stream.drain_until_heartbeat(timeout=KV_EVENT_TIMEOUT)
             self._assert_flush_cache(gateway, backend)
 
             # Standalone AllBlocksCleared must arrive before the next generation starts (#13121).

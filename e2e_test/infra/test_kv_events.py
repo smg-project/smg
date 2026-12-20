@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from infra import constants
 from infra.constants import DEFAULT_HOST, host_port
 from infra.kv_events import (
     VllmKvEventStream,
@@ -249,12 +250,9 @@ def test_immediate_standalone_all_blocks_cleared_passes_and_ignores_heartbeats()
         assert sub._thread is not None and not sub._thread.is_alive()
 
 
-def test_delayed_all_blocks_cleared_fails_before_next_generation() -> None:
-    """Regressed vLLM (#12745): clear stays queued until next generation, so wait times out."""
+def test_wait_for_all_blocks_cleared_times_out_when_only_heartbeats_arrive() -> None:
+    """When only load_only heartbeats arrive after store, wait_for_all_blocks_cleared times out."""
     with _fake_vllm_server() as (target, ctrl, common_pb2):
-        queued_clear: list[Any] = []
-        post_flush_generation_called = False
-
         with VllmKvEventStream(target, connect_timeout=2.0, stream_timeout=10.0) as sub:
             ctrl.push(_load_only_batch(common_pb2, seq=0))
             sub.drain_initial(timeout=2.0, idle_timeout=0.05)
@@ -262,16 +260,65 @@ def test_delayed_all_blocks_cleared_fails_before_next_generation() -> None:
             ctrl.push(_stored_batch(common_pb2, seq=0))
             sub.wait_for_blocks_stored(timeout=2.0)
 
-            # Simulate broken FlushCache: queues clear instead of publishing while idle.
-            queued_clear.append(_cleared_batch(common_pb2, seq=1))
             ctrl.push(_load_only_batch(common_pb2, seq=0))
-
             with pytest.raises(AssertionError, match="no standalone AllBlocksCleared batch"):
                 sub.wait_for_all_blocks_cleared(timeout=0.2)
 
-            # Failure must occur before sending the post-flush generation.
-            assert not post_flush_generation_called
-            assert len(queued_clear) == 1
+
+def test_load_only_batch_carrying_events_is_rejected() -> None:
+    """Gateway indexing skips every load_only batch; any load_only batch with events must fail."""
+    with _fake_vllm_server() as (target, ctrl, common_pb2):
+        bad_clear = common_pb2.KvEventBatch(
+            sequence_number=1,
+            dp_rank=0,
+            events=[common_pb2.KvCacheEvent(event_id=1, cleared=common_pb2.KvCacheCleared())],
+            load=common_pb2.EngineLoad(load_only=True, sample=2),
+        )
+        assert is_load_only_batch(bad_clear)
+        assert not is_standalone_all_blocks_cleared(bad_clear)
+
+        with VllmKvEventStream(target, connect_timeout=2.0, stream_timeout=10.0) as sub:
+            ctrl.push(_load_only_batch(common_pb2, seq=0))
+            sub.drain_until_heartbeat(timeout=2.0)
+
+            ctrl.push(bad_clear)
+            with pytest.raises(AssertionError, match="load_only"):
+                sub.wait_for_all_blocks_cleared(timeout=2.0)
+
+            ctrl.push(bad_clear)
+            with pytest.raises(AssertionError, match="load_only"):
+                sub.wait_for_blocks_stored(timeout=2.0)
+
+            ctrl.push(bad_clear)
+            with pytest.raises(AssertionError, match="load_only"):
+                sub.drain_until_heartbeat(timeout=2.0)
+
+
+def test_multi_rank_snapshot_completes_with_global_chunk_progress_and_per_rank_watermarks() -> None:
+    """Multi-rank snapshots share one stream-wide index/count while watermarks stay per rank."""
+    with _fake_vllm_server() as (target, ctrl, common_pb2):
+        with VllmKvEventStream(target, connect_timeout=2.0, stream_timeout=10.0) as sub:
+            ctrl.push(
+                _snapshot_chunk(common_pb2, seq=10, index=0, count=2, dp_rank=0, include_clear=True)
+            )
+            ctrl.push(
+                _snapshot_chunk(
+                    common_pb2, seq=20, index=1, count=2, dp_rank=1, include_clear=False
+                )
+            )
+            ctrl.push(_load_only_batch(common_pb2, seq=10, dp_rank=0))
+
+            assert sub.drain_initial(timeout=0.5, idle_timeout=0.05) == 2
+
+            # Watermarks remain tracked independently per rank.
+            ctrl.push(_cleared_batch(common_pb2, seq=10, dp_rank=0))
+            ctrl.push(_cleared_batch(common_pb2, seq=20, dp_rank=1))
+            with pytest.raises(AssertionError, match="fresh=False"):
+                sub.wait_for_all_blocks_cleared(timeout=0.2)
+
+            ctrl.push(_cleared_batch(common_pb2, seq=21, dp_rank=1))
+            cleared = sub.wait_for_all_blocks_cleared(timeout=2.0)
+            assert (cleared.dp_rank, cleared.sequence_number) == (1, 21)
 
 
 def test_wrong_events_only_fail_and_report_observed_batches() -> None:
@@ -511,6 +558,11 @@ def _fake_flush_gateway(
         server.server_close()
 
 
+def _set_runtime(monkeypatch: pytest.MonkeyPatch, runtime: str) -> None:
+    monkeypatch.setattr(constants, "_RUNTIME_CACHE", None)
+    monkeypatch.setenv("E2E_RUNTIME", runtime)
+
+
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnknownMarkWarning:router.test_admin_ops")
 @pytest.mark.parametrize("emit_clear_on_flush", [True, False])
 def test_vllm_flush_cache_e2e_test_requires_immediate_all_blocks_cleared(
@@ -525,8 +577,8 @@ def test_vllm_flush_cache_e2e_test_requires_immediate_all_blocks_cleared(
     """
     from router import test_admin_ops as admin_ops
 
-    monkeypatch.setattr(admin_ops, "KV_EVENT_TIMEOUT", 0.3, raising=False)
-    monkeypatch.setattr(admin_ops, "KV_INITIAL_DRAIN_IDLE", 0.05, raising=False)
+    _set_runtime(monkeypatch, "vllm")
+    monkeypatch.setattr(admin_ops, "KV_EVENT_TIMEOUT", 0.3)
 
     with _fake_vllm_server() as (target, ctrl, common_pb2):
         # Simulate pre-existing warmup clear in relay history before subscribe.
@@ -547,6 +599,7 @@ def test_vllm_flush_cache_e2e_test_requires_immediate_all_blocks_cleared(
                 ctrl.push(_cleared_batch(common_pb2, seq=seq))
                 seq += 1
             ctrl.push(_stored_batch(common_pb2, seq=seq, block_hash=1000 + seq))
+            ctrl.push(_load_only_batch(common_pb2, seq=seq))
             return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))])
 
         def on_flush() -> None:
@@ -570,3 +623,129 @@ def test_vllm_flush_cache_e2e_test_requires_immediate_all_blocks_cleared(
                     case.test_flush_cache_full_cycle(("grpc", "fake-model", client, gateway))
                 # Must fail before sending the post-flush generation request.
                 assert len(prompts) == 1
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnknownMarkWarning:router.test_admin_ops")
+def test_delayed_historical_replay_cannot_satisfy_noop_flush(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pause in historical replay longer than 250ms must not let old stored/cleared
+    batches satisfy TestFlushCacheVllm when POST /flush_cache emits nothing."""
+    from router import test_admin_ops as admin_ops
+
+    _set_runtime(monkeypatch, "vllm")
+    monkeypatch.setattr(admin_ops, "KV_EVENT_TIMEOUT", 1.0)
+
+    with _fake_vllm_server() as (target, ctrl, common_pb2):
+        prompts: list[str] = []
+        replay_delivered = threading.Event()
+
+        def delayed_history() -> None:
+            assert ctrl.subscribed.wait(timeout=2.0)
+            time.sleep(0.35)
+            ctrl.push(_stored_batch(common_pb2, seq=10, block_hash=10))
+            ctrl.push(_cleared_batch(common_pb2, seq=11))
+            ctrl.push(_load_only_batch(common_pb2, seq=11))
+            replay_delivered.set()
+
+        replay_thread = threading.Thread(target=delayed_history, daemon=True)
+        replay_thread.start()
+
+        def on_chat_create(**kwargs: Any) -> Any:
+            messages = kwargs.get("messages", [])
+            prompts.append(messages[-1]["content"] if messages else "")
+            assert replay_delivered.wait(timeout=2.0)
+            ctrl.push(_stored_batch(common_pb2, seq=12, block_hash=12))
+            ctrl.push(_load_only_batch(common_pb2, seq=12))
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))])
+
+        client = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=on_chat_create))
+        )
+        with _fake_flush_gateway(f"grpc://{target}", lambda: None) as gateway:
+            case = admin_ops.TestFlushCacheVllm()
+            with pytest.raises(AssertionError, match="no standalone AllBlocksCleared batch"):
+                case.test_flush_cache_full_cycle(("grpc", "fake-model", client, gateway))
+            assert len(prompts) == 1
+        replay_thread.join(timeout=2.0)
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnknownMarkWarning:router.test_admin_ops")
+def test_pre_post_boundary_excludes_already_queued_clear(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An AllBlocksCleared emitted before POST /flush_cache must not satisfy a no-op flush."""
+    from router import test_admin_ops as admin_ops
+
+    _set_runtime(monkeypatch, "vllm")
+    monkeypatch.setattr(admin_ops, "KV_EVENT_TIMEOUT", 0.4)
+
+    with _fake_vllm_server() as (target, ctrl, common_pb2):
+        ctrl.push(_load_only_batch(common_pb2, seq=0))
+        prompts: list[str] = []
+
+        def on_chat_create(**kwargs: Any) -> Any:
+            messages = kwargs.get("messages", [])
+            prompts.append(messages[-1]["content"] if messages else "")
+            ctrl.push(_stored_batch(common_pb2, seq=1, block_hash=101))
+            ctrl.push(_cleared_batch(common_pb2, seq=2))
+            ctrl.push(_load_only_batch(common_pb2, seq=2))
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))])
+
+        client = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=on_chat_create))
+        )
+        with _fake_flush_gateway(f"grpc://{target}", lambda: None) as gateway:
+            case = admin_ops.TestFlushCacheVllm()
+            with pytest.raises(AssertionError, match="no standalone AllBlocksCleared batch"):
+                case.test_flush_cache_full_cycle(("grpc", "fake-model", client, gateway))
+            assert len(prompts) == 1
+
+
+def test_drain_until_heartbeat_flushes_clear_buffered_behind_heartbeat() -> None:
+    """Batches already buffered behind a heartbeat in the client queue are drained too."""
+    with _fake_vllm_server() as (target, ctrl, common_pb2):
+        with VllmKvEventStream(target, connect_timeout=2.0, stream_timeout=10.0) as sub:
+            ctrl.push(_load_only_batch(common_pb2, seq=1))
+            ctrl.push(_cleared_batch(common_pb2, seq=2))
+            deadline = time.monotonic() + 2.0
+            while sub._queue.qsize() < 2 and time.monotonic() < deadline:
+                time.sleep(0.005)
+            assert sub._queue.qsize() >= 2
+
+            assert sub.drain_until_heartbeat(timeout=2.0) == 1
+            with pytest.raises(AssertionError, match="no standalone AllBlocksCleared batch"):
+                sub.wait_for_all_blocks_cleared(timeout=0.2)
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnknownMarkWarning:router.test_admin_ops")
+def test_vllm_flush_cache_skips_for_non_vllm_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct pytest invocation defaults to sglang; TestFlushCacheVllm must skip non-vLLM."""
+    from router import test_admin_ops as admin_ops
+
+    _set_runtime(monkeypatch, "sglang")
+    marks = [
+        mark
+        for mark in getattr(admin_ops.TestFlushCacheVllm, "pytestmark", [])
+        if mark.name == "skip_for_runtime"
+    ]
+    assert any("sglang" in mark.args for mark in marks)
+
+    called = False
+
+    def fail_if_called(*args: Any, **kwargs: Any) -> Any:
+        nonlocal called
+        called = True
+        raise AssertionError("should have skipped before touching gateway or client")
+
+    gateway = SimpleNamespace(base_url="http://127.0.0.1:1", list_workers=fail_if_called)
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=fail_if_called))
+    )
+    with pytest.raises(pytest.skip.Exception):
+        admin_ops.TestFlushCacheVllm().test_flush_cache_full_cycle(
+            ("grpc", "fake-model", client, gateway)
+        )
+    assert not called

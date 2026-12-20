@@ -37,8 +37,8 @@ def grpc_target_from_worker_url(url: str) -> str:
 
 
 def is_load_only_batch(batch: Any) -> bool:
-    """Whether ``batch`` is a load-only heartbeat carrying no KV cache events."""
-    return batch.HasField("load") and batch.load.load_only and not batch.events
+    """Whether ``batch`` is flagged ``EngineLoad.load_only`` (skipped by gateway indexing)."""
+    return batch.HasField("load") and batch.load.load_only
 
 
 def batch_event_kinds(batch: Any) -> tuple[str, ...]:
@@ -47,21 +47,21 @@ def batch_event_kinds(batch: Any) -> tuple[str, ...]:
 
 
 def is_standalone_all_blocks_cleared(batch: Any) -> bool:
-    """Whether ``batch`` is a live, non-snapshot batch containing only cleared events."""
-    if batch.HasField("snapshot") or not batch.events:
+    """Whether ``batch`` is a live, non-snapshot, non-load-only batch with only cleared events."""
+    if is_load_only_batch(batch) or batch.HasField("snapshot") or not batch.events:
         return False
     return all(event.WhichOneof("data") == "cleared" for event in batch.events)
 
 
 def _is_mixed_clear_batch(batch: Any) -> bool:
-    if batch.HasField("snapshot") or not batch.events:
+    if is_load_only_batch(batch) or batch.HasField("snapshot") or not batch.events:
         return False
     kinds = batch_event_kinds(batch)
     return "cleared" in kinds and any(kind != "cleared" for kind in kinds)
 
 
 def _has_blocks_stored(batch: Any) -> bool:
-    if batch.HasField("snapshot") or not batch.events:
+    if is_load_only_batch(batch) or batch.HasField("snapshot") or not batch.events:
         return False
     return any(event.WhichOneof("data") == "stored" for event in batch.events)
 
@@ -73,10 +73,29 @@ def _rank_of(batch: Any) -> int | None:
 def _describe_batch(batch: Any, *, fresh: bool) -> str:
     rank = _rank_of(batch)
     snapshot = batch.HasField("snapshot")
+    load_only = is_load_only_batch(batch)
     kinds = batch_event_kinds(batch)
     return (
         f"seq={batch.sequence_number} dp_rank={rank} snapshot={snapshot} "
-        f"fresh={fresh} kinds={kinds}"
+        f"load_only={load_only} fresh={fresh} kinds={kinds}"
+    )
+
+
+def _advance_snapshot_progress(
+    progress: tuple[int, int] | None,
+    snap: Any,
+    target: str,
+) -> tuple[int, int] | None:
+    """Advance stream-wide snapshot chunk progress (matching gateway subscription.rs)."""
+    index, count = snap.index, snap.count
+    if index == 0 and count > 0:
+        return (1, count) if count > 1 else None
+    if progress is not None and count == progress[1] and index == progress[0]:
+        next_index = index + 1
+        return (next_index, count) if next_index < count else None
+    raise AssertionError(
+        f"malformed snapshot chunk sequence: expected={progress}, "
+        f"got index={index} count={count} (target={target})"
     )
 
 
@@ -207,70 +226,111 @@ class VllmKvEventStream:
         if prev is None or batch.sequence_number > prev:
             self._high_water[rank] = batch.sequence_number
 
-    def drain_initial(self, *, timeout: float = 10.0, idle_timeout: float = 0.25) -> int:
+    def _consume_drain_item(
+        self,
+        kind: str,
+        payload: Any,
+        snapshot_progress: tuple[int, int] | None,
+    ) -> tuple[tuple[int, int] | None, int, bool]:
+        if kind == "eof":
+            raise AssertionError(
+                f"SubscribeKvEvents stream closed during drain (target={self.target})"
+            )
+        if kind == "error":
+            raise AssertionError(
+                f"SubscribeKvEvents stream failed during drain (target={self.target}): {payload}"
+            ) from payload
+
+        batch = payload
+        if is_load_only_batch(batch):
+            if batch.events:
+                raise AssertionError(
+                    f"load_only batch unexpectedly carried KV events: "
+                    f"{_describe_batch(batch, fresh=False)} (target={self.target})"
+                )
+            return snapshot_progress, 0, snapshot_progress is None
+
+        self._record_watermark(batch)
+        if batch.HasField("snapshot"):
+            snapshot_progress = _advance_snapshot_progress(
+                snapshot_progress, batch.snapshot, self.target
+            )
+        return snapshot_progress, 1, False
+
+    def drain_initial(
+        self,
+        *,
+        timeout: float = 10.0,
+        idle_timeout: float = 0.25,
+        require_heartbeat: bool = False,
+    ) -> int:
         """Drain pre-existing history and snapshot chunks before issuing new traffic.
 
-        Stops once no snapshot chunk sequence is incomplete and either a
-        ``load_only`` heartbeat arrives (emitted only after snapshot and replay
-        drain on both servicers) or the stream stays quiet for ``idle_timeout``.
+        When ``require_heartbeat`` is True, returns only after any open snapshot
+        completes, a valid empty ``load_only`` heartbeat arrives, and all batches
+        already buffered behind it are drained. Otherwise also settles after
+        ``idle_timeout`` of silence once no snapshot is open.
         """
         self._ensure_open()
-        if timeout <= 0 or idle_timeout <= 0:
+        if timeout <= 0 or (not require_heartbeat and idle_timeout <= 0):
             raise ValueError("timeout and idle_timeout must be positive")
         now = time.monotonic()
         hard_deadline = now + timeout
         drained = 0
-        pending_snapshots: set[int | None] = set()
+        snapshot_progress: tuple[int, int] | None = None
 
         while True:
             remaining = hard_deadline - now
             if remaining <= 0:
                 raise AssertionError(
-                    f"SubscribeKvEvents initial drain did not settle within {timeout:.1f}s "
+                    f"SubscribeKvEvents drain did not settle within {timeout:.1f}s "
                     f"(target={self.target}, drained={drained}, "
-                    f"pending_snapshots={len(pending_snapshots)})"
+                    f"pending_snapshot={snapshot_progress})"
                 )
-            wait_slice = remaining if pending_snapshots else min(idle_timeout, remaining)
+            wait_slice = (
+                remaining
+                if (require_heartbeat or snapshot_progress is not None)
+                else min(idle_timeout, remaining)
+            )
             try:
                 kind, payload = self._queue.get(timeout=wait_slice)
             except queue.Empty:
-                if not pending_snapshots and (
-                    wait_slice >= idle_timeout or time.monotonic() < hard_deadline
+                if (
+                    not require_heartbeat
+                    and snapshot_progress is None
+                    and wait_slice >= idle_timeout
                 ):
                     return drained
                 raise AssertionError(
-                    f"SubscribeKvEvents initial drain did not settle within {timeout:.1f}s "
+                    f"SubscribeKvEvents drain did not settle within {timeout:.1f}s "
                     f"(target={self.target}, drained={drained}, "
-                    f"pending_snapshots={len(pending_snapshots)})"
+                    f"pending_snapshot={snapshot_progress})"
                 ) from None
 
-            if kind == "eof":
-                raise AssertionError(
-                    f"SubscribeKvEvents stream closed during initial drain (target={self.target})"
-                )
-            if kind == "error":
-                raise AssertionError(
-                    f"SubscribeKvEvents stream failed during initial drain "
-                    f"(target={self.target}): {payload}"
-                ) from payload
-
-            batch = payload
-            rank = _rank_of(batch)
-            if batch.HasField("snapshot"):
-                self._record_watermark(batch)
-                drained += 1
-                snap = batch.snapshot
-                if snap.count > 0 and snap.index + 1 < snap.count:
-                    pending_snapshots.add(rank)
-                else:
-                    pending_snapshots.discard(rank)
-            elif is_load_only_batch(batch):
-                if not pending_snapshots:
+            snapshot_progress, delta, saw_heartbeat = self._consume_drain_item(
+                kind, payload, snapshot_progress
+            )
+            drained += delta
+            if saw_heartbeat:
+                # Flush any batches already buffered behind the heartbeat so a
+                # pre-POST boundary cannot leave an earlier clear in the queue.
+                while True:
+                    try:
+                        next_kind, next_payload = self._queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    snapshot_progress, extra, _ = self._consume_drain_item(
+                        next_kind, next_payload, snapshot_progress
+                    )
+                    drained += extra
+                if snapshot_progress is None:
                     return drained
-            else:
-                self._record_watermark(batch)
-                drained += 1
             now = time.monotonic()
+
+    def drain_until_heartbeat(self, *, timeout: float = 10.0) -> int:
+        """Drain until no snapshot is open, a valid ``load_only`` heartbeat arrives,
+        and no further buffered batches remain in the local queue."""
+        return self.drain_initial(timeout=timeout, require_heartbeat=True)
 
     def wait_for_blocks_stored(self, *, timeout: float = 10.0) -> Any:
         """Wait for a fresh, live, non-snapshot batch containing ``KvBlocksStored``."""
@@ -299,6 +359,11 @@ class VllmKvEventStream:
 
             batch = payload
             if is_load_only_batch(batch):
+                if batch.events:
+                    raise AssertionError(
+                        f"load_only batch unexpectedly carried KV events: "
+                        f"{_describe_batch(batch, fresh=False)} (target={self.target})"
+                    )
                 load_only_count += 1
                 continue
             fresh = self._is_fresh(batch)
@@ -316,10 +381,10 @@ class VllmKvEventStream:
     def wait_for_all_blocks_cleared(self, *, timeout: float = 10.0) -> Any:
         """Wait for a fresh, live, standalone ``AllBlocksCleared`` batch.
 
-        Ignores ``load_only`` heartbeats, rejects relay snapshot chunks and stale
-        sequence numbers, and fails immediately on a live mixed batch combining
-        ``cleared`` with another event type (e.g. a queued clear piggybacked onto
-        a subsequent scheduler step).
+        Ignores empty ``load_only`` heartbeats, rejects ``load_only`` batches
+        carrying events, relay snapshot chunks, and stale sequence numbers, and
+        fails immediately on a live mixed batch combining ``cleared`` with
+        another event type.
         """
         self._ensure_open()
         if timeout <= 0:
@@ -346,6 +411,11 @@ class VllmKvEventStream:
 
             batch = payload
             if is_load_only_batch(batch):
+                if batch.events:
+                    raise AssertionError(
+                        f"load_only batch unexpectedly carried KV events: "
+                        f"{_describe_batch(batch, fresh=False)} (target={self.target})"
+                    )
                 load_only_count += 1
                 continue
             fresh = self._is_fresh(batch)
