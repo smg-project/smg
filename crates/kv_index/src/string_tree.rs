@@ -8,6 +8,7 @@ use std::{
     },
 };
 
+use crossbeam_utils::CachePadded;
 use dashmap::{mapref::entry::Entry, DashMap};
 use parking_lot::RwLock;
 use rustc_hash::FxBuildHasher;
@@ -132,14 +133,16 @@ fn take_chars(s: &str, n: usize) -> String {
 }
 
 #[cfg(test)]
-type MergeHook = Box<dyn FnOnce()>;
+type TestHook = Box<dyn FnOnce()>;
 
 #[cfg(test)]
 thread_local! {
     static SPLIT_WALK_CHARS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PATH_LOOKUP_RETRY_OVERRIDE: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
-    static MERGE_AFTER_CLONE_HOOK: std::cell::RefCell<Option<MergeHook>> =
+    static MERGE_AFTER_CLONE_HOOK: std::cell::RefCell<Option<TestHook>> =
+        const { std::cell::RefCell::new(None) };
+    static BEFORE_LOOKUP_TOUCH_HOOK: std::cell::RefCell<Option<TestHook>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -327,29 +330,35 @@ pub struct Tree {
     clear_epoch: Arc<AtomicU64>,
     active_merges: Arc<AtomicUsize>,
     merge_epoch: Arc<AtomicU64>,
-    mutations_started: AtomicU64,
-    mutations_finished: AtomicU64,
-    quiesce_waiters: AtomicUsize,
+    quiesce: Box<MutationQuiesce>,
+}
+
+struct MutationQuiesce {
+    mutations_started: CachePadded<AtomicU64>,
+    mutations_finished: CachePadded<AtomicU64>,
+    quiesce_waiters: CachePadded<AtomicUsize>,
     quiesce_lock: RwLock<()>,
 }
 
 struct MutationGuard<'a> {
-    tree: &'a Tree,
+    quiesce: &'a MutationQuiesce,
 }
 
 impl Drop for MutationGuard<'_> {
     fn drop(&mut self) {
-        self.tree.mutations_finished.fetch_add(1, Ordering::Release);
+        self.quiesce
+            .mutations_finished
+            .fetch_add(1, Ordering::Release);
     }
 }
 
 struct QuiesceWaitersGuard<'a> {
-    tree: &'a Tree,
+    quiesce: &'a MutationQuiesce,
 }
 
 impl Drop for QuiesceWaitersGuard<'_> {
     fn drop(&mut self) {
-        self.tree.quiesce_waiters.fetch_sub(1, Ordering::SeqCst);
+        self.quiesce.quiesce_waiters.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -520,20 +529,23 @@ impl Tree {
             clear_epoch: Arc::new(AtomicU64::new(0)),
             active_merges: Arc::new(AtomicUsize::new(0)),
             merge_epoch: Arc::new(AtomicU64::new(0)),
-            mutations_started: AtomicU64::new(0),
-            mutations_finished: AtomicU64::new(0),
-            quiesce_waiters: AtomicUsize::new(0),
-            quiesce_lock: RwLock::new(()),
+            quiesce: Box::new(MutationQuiesce {
+                mutations_started: CachePadded::new(AtomicU64::new(0)),
+                mutations_finished: CachePadded::new(AtomicU64::new(0)),
+                quiesce_waiters: CachePadded::new(AtomicUsize::new(0)),
+                quiesce_lock: RwLock::new(()),
+            }),
         }
     }
 
     #[inline]
     fn enter_mutation(&self) -> MutationGuard<'_> {
-        while self.quiesce_waiters.load(Ordering::Acquire) != 0 {
-            drop(self.quiesce_lock.read());
+        let q = &self.quiesce;
+        while q.quiesce_waiters.load(Ordering::Acquire) != 0 {
+            drop(q.quiesce_lock.read());
         }
-        self.mutations_started.fetch_add(1, Ordering::SeqCst);
-        MutationGuard { tree: self }
+        q.mutations_started.fetch_add(1, Ordering::SeqCst);
+        MutationGuard { quiesce: q }
     }
 
     pub fn insert_text(&self, text: &str, tenant: &str) {
@@ -1122,9 +1134,9 @@ impl Tree {
         // tenant so it never enters the tree.
         let epoch = get_epoch();
         if epoch & 0x7 == 0 && tenant.as_ref() != "empty" {
-            match_node
-                .tenant_last_access_time
-                .insert(TenantKey::clone(&tenant), epoch);
+            if let Some(mut entry) = match_node.tenant_last_access_time.get_mut(&tenant) {
+                *entry = epoch;
+            }
         }
 
         PrefixMatchResult {
@@ -1192,10 +1204,12 @@ impl Tree {
 
         let curr = prev;
 
-        if curr.tenant_last_access_time.contains_key(&tenant_id) {
-            let epoch = get_epoch();
-            curr.tenant_last_access_time
-                .insert(TenantKey::clone(&tenant_id), epoch);
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_LOOKUP_TOUCH_HOOK.with(|cell| cell.borrow_mut().take()) {
+            hook();
+        }
+        if let Some(mut entry) = curr.tenant_last_access_time.get_mut(&tenant_id) {
+            *entry = get_epoch();
         }
 
         take_chars(text, matched_chars)
@@ -2249,11 +2263,9 @@ impl Tree {
         self.merge_tree(&remote_tree);
     }
 
-    /// Merge another tree into this tree.
-    ///
-    /// Walks both trees iteratively. At each node, merges tenant maps
-    /// (remote wins on newer epoch) and reconciles children using the
-    /// three-case edge comparison.
+    /// Merge another tree into this tree from one consistent capture of `remote` (remote wins on a
+    /// newer epoch). After 8 tries that each meet a write to `remote` in flight, the capture blocks
+    /// new writes to `remote` until the in-flight ones finish and the capture ends.
     pub fn merge_tree(&self, remote: &Tree) {
         if Arc::ptr_eq(&self.root, &remote.root) {
             return;
@@ -2353,15 +2365,16 @@ impl Tree {
         let mut waiters_guard = None;
         let mut attempts = 0usize;
 
+        let q = &remote.quiesce;
         loop {
             if attempts == OPTIMISTIC_ATTEMPTS {
-                quiesce_guard = Some(remote.quiesce_lock.write());
-                remote.quiesce_waiters.fetch_add(1, Ordering::SeqCst);
-                waiters_guard = Some(QuiesceWaitersGuard { tree: remote });
+                quiesce_guard = Some(q.quiesce_lock.write());
+                q.quiesce_waiters.fetch_add(1, Ordering::SeqCst);
+                waiters_guard = Some(QuiesceWaitersGuard { quiesce: q });
             }
 
-            let f0 = remote.mutations_finished.load(Ordering::Acquire);
-            let s0 = remote.mutations_started.load(Ordering::SeqCst);
+            let f0 = q.mutations_finished.load(Ordering::Acquire);
+            let s0 = q.mutations_started.load(Ordering::SeqCst);
             if s0 != f0 {
                 attempts = attempts.saturating_add(1);
                 std::thread::yield_now();
@@ -2369,7 +2382,7 @@ impl Tree {
             }
 
             let arena = Self::capture_remote_tree(&remote.root);
-            if remote.mutations_started.load(Ordering::SeqCst) == s0 {
+            if q.mutations_started.load(Ordering::SeqCst) == s0 {
                 drop(waiters_guard);
                 drop(quiesce_guard);
                 return arena;
