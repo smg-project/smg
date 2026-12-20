@@ -1635,20 +1635,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             "step 3 of the script: `state_load.rank`",
         ),
         (
-            edited(
-                "      count: 20\n",
-                "      count: 20\n      cancel: { after_events: 40 }\n",
-            ),
-            "step 4 of the script: `send.cancel`",
-        ),
-        (
-            edited(
-                "open: true }",
-                "open: true, ends: [{ status: 503, code: policy_preempted }] }",
-            ),
-            "step 1 of the script: `send.ends`",
-        ),
-        (
             edited("at_once: true", "at_once: 512"),
             "step 4 of the script: `send.at_once` as a number",
         ),
@@ -1727,14 +1713,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
         (
             step("state_load: { worker: busy, rank: ~, load: { num_waiting_reqs: 8 } }"),
             "step 3 of the script: `state_load.rank`",
-        ),
-        (
-            edited("      count: 20\n", "      count: 20\n      cancel: ~\n"),
-            "step 4 of the script: `send.cancel`",
-        ),
-        (
-            edited("open: true }", "open: true, ends: ~ }"),
-            "step 1 of the script: `send.ends`",
         ),
         (
             metric("since: ~"),
@@ -3202,6 +3180,180 @@ expect:
         (
             valid.replace("{ as: one }", "{ as: one, to: d1 }"),
             "step 1 of the script: a send `to` a prefill or decode worker is not supported yet",
+        ),
+    ] {
+        let got = refusal(&text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[test]
+fn send_cancel_parses_and_refuses_where_it_does_not_apply() {
+    let cell = |send: &str| {
+        format!(
+            "shows: A cell.\nworkers: [{{ name: a }}]\nscript:\n  - send: {send}\n\
+             expect:\n  - metric: {{ name: smg_http_responses_total, min: 1 }}\n"
+        )
+    };
+    let held_cell = |send: &str| {
+        format!(
+            "shows: A cell.\nworkers: [{{ name: a }}]\nscript:\n  - send: {send}\n\
+             \x20 - until: {{ metric: {{ name: smg_policy_admission_held, is: 0 }} }}\n\
+             expect:\n  - metric: {{ name: smg_policy_admission_requests_total, labels: {{ result: held }}, is: 1 }}\n"
+        )
+    };
+    let after_ms = parse(&cell("{ as: s, open: true, cancel: { after_ms: 250 } }")).unwrap();
+    let Step::Send(send) = &after_ms.script[0] else {
+        panic!("expected send step");
+    };
+    assert_eq!(
+        send.cancel,
+        Some(Some(Cancel {
+            after_ms: Some(250),
+            after_events: None,
+        }))
+    );
+
+    let held = parse(&held_cell(
+        "{ as: s, open: true, held: true, cancel: { after_ms: 500 } }",
+    ))
+    .unwrap();
+    let Step::Send(send) = &held.script[0] else {
+        panic!("expected send step");
+    };
+    assert_eq!(
+        send.cancel,
+        Some(Some(Cancel {
+            after_ms: Some(500),
+            after_events: None,
+        }))
+    );
+
+    let after_events = parse(&cell(
+        "{ as: s, open: true, body: { model: mock-model, stream: true }, cancel: { after_events: 2 } }",
+    ))
+    .unwrap();
+    let Step::Send(send) = &after_events.script[0] else {
+        panic!("expected send step");
+    };
+    assert_eq!(
+        send.cancel,
+        Some(Some(Cancel {
+            after_ms: None,
+            after_events: Some(2),
+        }))
+    );
+
+    for (text, want) in [
+        (
+            cell("{ as: s, open: true, cancel: ~ }"),
+            "step 1 of the script: `send.cancel` is null",
+        ),
+        (
+            cell("{ as: s, open: true, cancel: {} }"),
+            "step 1 of the script: `send.cancel` states neither `after_ms` nor `after_events`",
+        ),
+        (
+            cell("{ as: s, open: true, body: { stream: true }, cancel: { after_ms: 10, after_events: 1 } }"),
+            "step 1 of the script: `send.cancel` states both `after_ms` and `after_events`",
+        ),
+        (
+            cell("{ as: s, open: true, cancel: { after_ms: 0 } }"),
+            "step 1 of the script: `send.cancel.after_ms` is 0",
+        ),
+        (
+            cell("{ as: s, open: true, body: { stream: true }, cancel: { after_events: 0 } }"),
+            "step 1 of the script: `send.cancel.after_events` is 0",
+        ),
+        (
+            cell("{ as: s, cancel: { after_ms: 100 } }"),
+            "step 1 of the script: a send with `cancel` is open and goes to the gateway",
+        ),
+        (
+            cell("{ as: s, to: a, open: true, cancel: { after_ms: 100 } }"),
+            "step 1 of the script: a send with `cancel` is open and goes to the gateway",
+        ),
+        (
+            cell("{ as: s, to: a, open: true, body: { stream: true }, cancel: { after_events: 2 } }"),
+            "step 1 of the script: a send with `cancel` is open and goes to the gateway",
+        ),
+        (
+            cell("{ as: s, open: true, cancel: { after_events: 2 } }"),
+            "step 1 of the script: `send.cancel.after_events` asks for a stream",
+        ),
+        (
+            cell("{ as: s, open: true, body: { stream: false }, cancel: { after_events: 2 } }"),
+            "step 1 of the script: `send.cancel.after_events` asks for a stream",
+        ),
+    ] {
+        let got = refusal(&text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[test]
+fn send_ends_parses_and_refuses_where_it_does_not_apply() {
+    let cell = |send: &str| {
+        format!(
+            "shows: A cell.\nworkers: [{{ name: a }}]\nscript:\n  - send: {send}\n\
+             expect:\n  - metric: {{ name: smg_http_responses_total, min: 1 }}\n"
+        )
+    };
+    let parsed = parse(&cell(
+        "{ as: s, open: true, ends: [{ status: 503, code: policy_preempted }, { status: 429 }] }",
+    ))
+    .unwrap();
+    let Step::Send(send) = &parsed.script[0] else {
+        panic!("expected send step");
+    };
+    assert_eq!(
+        send.ends,
+        Some(Some(vec![
+            Ending {
+                status: 503,
+                code: Some("policy_preempted".to_string()),
+            },
+            Ending {
+                status: 429,
+                code: None,
+            },
+        ]))
+    );
+
+    let direct = parse(&cell(
+        "{ as: s, to: a, open: true, ends: [{ status: 503 }] }",
+    ))
+    .unwrap();
+    assert!(matches!(direct.script[0], Step::Send(_)));
+
+    for (text, want) in [
+        (
+            cell("{ as: s, open: true, ends: ~ }"),
+            "step 1 of the script: `send.ends` is null",
+        ),
+        (
+            cell("{ as: s, open: true, ends: [] }"),
+            "step 1 of the script: `send.ends` names no outcome",
+        ),
+        (
+            cell("{ as: s, ends: [{ status: 503 }] }"),
+            "step 1 of the script: a send with `ends` is open",
+        ),
+        (
+            cell("{ as: s, open: true, ends: [{ status: 99 }] }"),
+            "step 1 of the script: `send.ends` names status 99",
+        ),
+        (
+            cell("{ as: s, open: true, ends: [{ status: 600 }] }"),
+            "step 1 of the script: `send.ends` names status 600",
+        ),
+        (
+            cell("{ as: s, open: true, ends: [{ status: 200 }] }"),
+            "step 1 of the script: `send.ends` names success status 200",
+        ),
+        (
+            cell("{ as: s, open: true, ends: [{ status: 503, code: \"\" }] }"),
+            "step 1 of the script: `send.ends` names an empty `code`",
         ),
     ] {
         let got = refusal(&text);

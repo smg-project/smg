@@ -236,7 +236,13 @@ async fn an_open_request_that_was_refused_fails_its_step_at_once_and_by_its_name
     let client = http::client().unwrap();
     let refusing = hanging_up("HTTP/1.1 429 Too Many Requests\r\ncontent-length: 0\r\n\r\n");
     let mut open = JoinSet::new();
-    open.spawn(held_open("backlog".to_string(), 1, client.post(&refusing)));
+    open.spawn(held_open(
+        "backlog".to_string(),
+        1,
+        client.post(&refusing),
+        None,
+        Vec::new(),
+    ));
     let refused = until_counted(
         &mut bed,
         &client,
@@ -285,7 +291,13 @@ async fn an_open_request_that_failed_fails_its_step_on_the_read_that_reaches_the
     let client = http::client().unwrap();
     let refusing = hanging_up("HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n");
     let mut open = JoinSet::new();
-    let failed = open.spawn(held_open("backlog".to_string(), 0, client.post(&refusing)));
+    let failed = open.spawn(held_open(
+        "backlog".to_string(),
+        0,
+        client.post(&refusing),
+        None,
+        Vec::new(),
+    ));
     let finished = async {
         while !failed.is_finished() {
             sleep(POLL).await;
@@ -653,4 +665,91 @@ fn pair_fleet_open_send_waits_for_both_prefill_and_decode_totals() {
     assert!(CountTarget::PairFleet.reached((0, 0), (2, 2), 2));
     assert!(CountTarget::PairFleet.reached((3, 5), (5, 7), 2));
     assert!(!CountTarget::PairFleet.reached((3, 5), (5, 6), 2));
+}
+
+#[tokio::test]
+async fn open_send_cancel_and_ends_record_open_ended_without_failing() {
+    use std::net::TcpListener;
+
+    use crate::bed::tests::{gateway_of, metrics_of, writing};
+
+    let client = http::client().unwrap();
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let silent = format!("http://{}", listener.local_addr().unwrap());
+    let mut live_bed = bed();
+    *gateway_of(&mut live_bed) = silent;
+    *metrics_of(&mut live_bed) = writing(|_| {
+        "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+    });
+    let mut open = JoinSet::new();
+    let open_ended = OpenEnded::default();
+    let mut own = BTreeMap::new();
+    let mut held = None;
+    let mut seen = Seen::default();
+    let held_cancel: SendStep = serde_yaml::from_str(
+        "{ as: held_cancel, open: true, held: true, cancel: { after_ms: 60 } }",
+    )
+    .unwrap();
+    let mut state = State {
+        started: Instant::now(),
+        open: &mut open,
+        open_ended: &open_ended,
+        own: &mut own,
+        held: &mut held,
+        seen: &mut seen,
+        id_headers: &[],
+    };
+    run(&held_cancel, &mut live_bed, &client, &mut state)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        while let Some(joined) = open.join_next().await {
+            joined.unwrap().unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert!(open_ended.lock().unwrap()["held_cancel"][0].is_some());
+
+    let mut ends_bed = bed();
+    let preempted = r#"{"error":{"code":"policy_preempted"}}"#;
+    let preempted_reply = format!(
+        "HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\n\
+         content-length: {}\r\nconnection: close\r\n\r\n{preempted}",
+        preempted.len()
+    );
+    *gateway_of(&mut ends_bed) = writing(move |_| preempted_reply.clone());
+    *metrics_of(&mut ends_bed) = writing(|_| {
+        "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+    });
+    let mut open = JoinSet::new();
+    let open_ended = OpenEnded::default();
+    let mut own = BTreeMap::new();
+    let mut held = None;
+    let mut seen = Seen::default();
+    let ends_send: SendStep = serde_yaml::from_str(
+        "{ as: put_out, open: true, held: true, ends: [{ status: 503, code: policy_preempted }] }",
+    )
+    .unwrap();
+    let mut state = State {
+        started: Instant::now(),
+        open: &mut open,
+        open_ended: &open_ended,
+        own: &mut own,
+        held: &mut held,
+        seen: &mut seen,
+        id_headers: &[],
+    };
+    run(&ends_send, &mut ends_bed, &client, &mut state)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        while let Some(joined) = open.join_next().await {
+            joined.unwrap().unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert!(open_ended.lock().unwrap()["put_out"][0].is_some());
 }

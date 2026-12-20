@@ -7,9 +7,7 @@ use reqwest::header::{HeaderName, HeaderValue};
 use serde::{de, Deserialize, Deserializer};
 use serde_json::Value;
 
-use super::{
-    each_text, first_written, kind, not_supported_yet, only_one, spec_change::SpecChange, Bound,
-};
+use super::{each_text, kind, not_supported_yet, only_one, spec_change::SpecChange, Bound};
 use crate::{
     metrics::Metric,
     written::{key_written, Written},
@@ -196,7 +194,7 @@ pub struct SendStep {
     pub at_once: AtOnce,
     /// Whether the requests stay open: no answer of them is read, and the
     /// script goes on when the workers have counted them. They end with the
-    /// cell.
+    /// cell at the latest, or earlier via `cancel` or an outcome in `ends`.
     #[serde(default)]
     pub open: bool,
     /// Whether the gateway holds the open requests: the script goes on when
@@ -507,16 +505,8 @@ impl SendStep {
         known: &impl Fn(&str) -> Result<()>,
         filled: &impl Fn(&str, bool) -> Result<()>,
     ) -> Result<()> {
-        let unsupported = first_written([
-            (self.cancel.is_some(), "`send.cancel`"),
-            (self.ends.is_some(), "`send.ends`"),
-            (
-                matches!(self.at_once, AtOnce::AtMost(_)),
-                "`send.at_once` as a number",
-            ),
-        ]);
-        if let Some(word) = unsupported {
-            return Err(not_supported_yet(word));
+        if matches!(self.at_once, AtOnce::AtMost(_)) {
+            return Err(not_supported_yet("`send.at_once` as a number"));
         }
         ensure!(
             self.via != Some(None),
@@ -535,6 +525,8 @@ impl SendStep {
             !self.held || (self.open && self.to.is_none()),
             "a send `held` is open and goes to the gateway"
         );
+        self.check_cancel()?;
+        self.check_ends()?;
         ensure!(
             self.body.is_none() || self.prompt_tokens.is_none(),
             "a send states `body` or `prompt_tokens`, not both"
@@ -568,6 +560,66 @@ impl SendStep {
         }
         if let Some(body) = &self.body {
             each_text(body, &mut |text| filled(text, true))?;
+        }
+        Ok(())
+    }
+
+    fn check_cancel(&self) -> Result<()> {
+        let Some(cancel) = self.cancel else {
+            return Ok(());
+        };
+        let Some(cancel) = cancel else {
+            bail!("`send.cancel` is null: name `after_ms` or `after_events`, or leave the key out");
+        };
+        ensure!(
+            self.open && self.to.is_none(),
+            "a send with `cancel` is open and goes to the gateway"
+        );
+        match (cancel.after_ms, cancel.after_events) {
+            (Some(0), None) => bail!("`send.cancel.after_ms` is 0: wait at least 1 ms"),
+            (None, Some(0)) => bail!("`send.cancel.after_events` is 0: read at least 1 event"),
+            (Some(_), None) => Ok(()),
+            (None, Some(_)) => {
+                ensure!(
+                    self.body
+                        .as_ref()
+                        .is_some_and(|body| body["stream"] == true),
+                    "`send.cancel.after_events` asks for a stream (`body.stream: true`)"
+                );
+                Ok(())
+            }
+            (None, None) => bail!("`send.cancel` states neither `after_ms` nor `after_events`"),
+            (Some(_), Some(_)) => bail!("`send.cancel` states both `after_ms` and `after_events`"),
+        }
+    }
+
+    fn check_ends(&self) -> Result<()> {
+        let Some(ends) = &self.ends else {
+            return Ok(());
+        };
+        let Some(ends) = ends else {
+            bail!("`send.ends` is null: name one or more outcomes, or leave the key out");
+        };
+        ensure!(self.open, "a send with `ends` is open");
+        ensure!(!ends.is_empty(), "`send.ends` names no outcome");
+        for ending in ends {
+            ensure!(
+                (100..600).contains(&ending.status),
+                "`send.ends` names status {}, which is no HTTP status",
+                ending.status
+            );
+            ensure!(
+                !(200..300).contains(&ending.status),
+                "`send.ends` names success status {}: a whole 2xx answer already ends cleanly",
+                ending.status
+            );
+            ensure!(
+                ending
+                    .code
+                    .as_deref()
+                    .is_none_or(|code| !code.trim().is_empty()),
+                "`send.ends` names an empty `code`"
+            );
         }
         Ok(())
     }

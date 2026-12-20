@@ -87,11 +87,14 @@ pub(super) async fn run<'a>(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(send.name.clone(), vec![None; send.count as usize]);
         let started = state.started;
+        let cancel = send.cancel.flatten();
+        let ends = send.ends.as_ref().and_then(Option::as_deref).unwrap_or(&[]);
         for (number, (_, request)) in requests.into_iter().enumerate() {
             let name = send.name.clone();
             let ended = Arc::clone(state.open_ended);
+            let ends = ends.to_vec();
             state.open.spawn(async move {
-                held_open(name.clone(), number, request).await?;
+                held_open(name.clone(), number, request, cancel, ends).await?;
                 let at = started.elapsed();
                 if let Some(slot) = ended
                     .lock()
