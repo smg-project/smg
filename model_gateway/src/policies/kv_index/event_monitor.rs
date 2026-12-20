@@ -39,7 +39,7 @@ pub(crate) struct KvBlockSize {
     pub(crate) from_events: bool,
 }
 
-/// Manages per-worker KV cache event subscriptions: one tokio task per gRPC worker feeds the
+/// Manages KV cache event subscriptions: one tokio task per gRPC engine feeds the
 /// backend's KV cache event stream into a [`KvIndex`] shared by the workers of a `model_id`.
 pub struct KvEventMonitor {
     /// `Arc` so the stats task shares the map without the monitor: `PeriodicTask` joins its thread
@@ -116,7 +116,7 @@ impl KvEventHost for IndexHost {
         let (engine, url, rank) = (worker.base_url(), worker.url(), worker.dp_rank());
         ticket.pending_engine = None;
         let index = Arc::clone(&ticket.index);
-        match self.sink.open(index, model, engine, url, rank, false) {
+        match self.sink.open(index, model, engine, url, rank, true) {
             Ok(row) => Some(row.into_feed()),
             Err(e) => {
                 warn!(

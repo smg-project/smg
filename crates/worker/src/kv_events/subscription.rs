@@ -386,7 +386,7 @@ impl Rounds {
             Round::RelayFailed => false,
             _ => return false,
         };
-        Self::set_unavailable(&worker, &worker_url, true);
+        Self::set_unavailable(&worker, &worker_url, &roster, true);
         if load_sink.is_some() {
             let loads = WorkerSubscription::<S> {
                 worker: &worker,
@@ -413,10 +413,24 @@ impl Rounds {
         false
     }
 
-    fn set_unavailable(worker: &Arc<dyn Worker>, worker_url: &str, unavailable: bool) {
+    fn set_unavailable(
+        worker: &Arc<dyn Worker>,
+        worker_url: &str,
+        roster: &Arc<ArcSwap<EngineRoster>>,
+        unavailable: bool,
+    ) {
         Metrics::set_kv_events_unavailable(worker_url, unavailable);
         if let Some(state) = worker.runtime_state() {
             state.set_kv_events_unavailable(unavailable);
+        }
+        for m in roster.load().all() {
+            let Some(state) = m.runtime_state().filter(|_| m.url() != worker_url) else {
+                continue;
+            };
+            if state.kv_event_totals().is_some_and(|t| t.events_subscribed) {
+                Metrics::set_kv_events_unavailable(m.url(), unavailable);
+                state.set_kv_events_unavailable(unavailable);
+            }
         }
     }
 
@@ -576,7 +590,7 @@ impl Rounds {
                 // its first message would retry at the initial delay; both wait for a delivered
                 // batch or record.
                 if let Role::Index { sink, id } = sub.role {
-                    Self::set_unavailable(sub.worker, worker_url, false);
+                    Self::set_unavailable(sub.worker, worker_url, &sub.roster, false);
                     sink.reconnected(id);
                 }
                 if let Some(sink) = sub.load_sink.and_then(Weak::upgrade) {

@@ -19,7 +19,8 @@ use smg_grpc_client::{
         token_speed_scheduler_server::{TokenSpeedScheduler, TokenSpeedSchedulerServer},
     },
 };
-use tokio::task::JoinHandle;
+use smg_worker::kv_events::stats::KvBatchDisposition;
+use tokio::{sync::mpsc, task::JoinHandle};
 use tonic::{transport::Server, Request, Response, Status};
 
 use super::*;
@@ -108,6 +109,8 @@ fn the_first_stored_block_replaces_a_provisional_seed() {
     assert_eq!(learned(&sizes), Some(128));
 }
 
+type FeedStreams = Arc<Mutex<Vec<mpsc::UnboundedSender<Result<KvEventBatch, Status>>>>>;
+
 enum Subscribe {
     Hang,
     Unimplemented,
@@ -119,6 +122,10 @@ enum Subscribe {
     StreamOpen(
         Arc<Mutex<Vec<common::SubscribeKvEventsRequest>>>,
         Vec<Result<KvEventBatch, Status>>,
+    ),
+    Feed(
+        Arc<Mutex<Vec<common::SubscribeKvEventsRequest>>>,
+        FeedStreams,
     ),
 }
 
@@ -205,6 +212,15 @@ impl TokenSpeedScheduler for TestScheduler {
                 Ok(Response::new(Box::pin(
                     futures::stream::iter(script.clone()).chain(futures::stream::pending()),
                 )))
+            }
+            Subscribe::Feed(seen, streams) => {
+                seen.lock().unwrap().push(request.into_inner());
+                let (tx, rx) = mpsc::unbounded_channel();
+                streams.lock().unwrap().push(tx);
+                Ok(Response::new(Box::pin(futures::stream::unfold(
+                    rx,
+                    |mut rx| async move { rx.recv().await.map(|item| (item, rx)) },
+                ))))
             }
         }
     }
@@ -328,7 +344,9 @@ async fn a_rank_worker_indexes_its_ranks_batches_only() {
             Ok(ranked(44, 3_000, 2, None)),
         ]
     };
-    for (pinned, indexed) in [(Some(1), 2), (Some(0), 2), (None, 3)] {
+    // Shared rows map unranked batches (`dp_rank = None`) to rank 0, so a lone
+    // rank-1 worker indexes only rank 1's batch.
+    for (pinned, indexed) in [(Some(1), 1), (Some(0), 2), (None, 3)] {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (addr, server) = serve(Subscribe::Once(Arc::clone(&seen), batches())).await;
         let worker = match pinned {
@@ -809,5 +827,119 @@ async fn an_exhausted_kv_index_falls_back_to_a_loads_only_stream() {
     assert!(requests[0].loads_only, "{requests:?}");
 
     monitor.on_worker_removed(&worker_url).await;
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_data_parallel_engine_shares_one_events_stream_with_zero_other_rank_drops() {
+    use smg_worker::kv_events::{MAX_CONCURRENT_SINK_REMOVALS, SINK_REMOVAL_PERMITS};
+
+    let ranked = |hash: i64, first_token: u32, seq: u64, dp_rank: i32| {
+        let mut batch = stored_batch(&[(hash, 16)]);
+        if let Some(kv_cache_event::Data::Stored(stored)) = batch.events[0].data.as_mut() {
+            stored.blocks[0].token_ids = (first_token..first_token + 16).collect();
+        }
+        batch.sequence_number = seq;
+        batch.dp_rank = Some(dp_rank);
+        batch
+    };
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let streams = Arc::new(Mutex::new(Vec::new()));
+    let (addr, server) = serve(Subscribe::Feed(Arc::clone(&seen), Arc::clone(&streams))).await;
+    let send = |batch: KvEventBatch| {
+        for tx in streams.lock().unwrap().iter() {
+            let _ = tx.send(Ok(batch.clone()));
+        }
+    };
+
+    let monitor = KvEventMonitor::new();
+    let ranks: Vec<_> = (0..4).map(|r| rank_worker(addr, r, 4)).collect();
+    for worker in &ranks {
+        monitor
+            .on_worker_added(worker, SubscriptionKind::Events)
+            .await;
+    }
+    until("the shared stream subscribes", || {
+        !streams.lock().unwrap().is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        1,
+        "one SubscribeKvEvents call for 4 ranks"
+    );
+
+    for r in 0..4 {
+        send(ranked(100 + r, 10_000 + r as u32 * 100, 1, r as i32));
+    }
+    let indexer = index_of(&monitor, &ranks[0]);
+    until("every rank's block enters the index", || {
+        ranks.iter().all(|w| {
+            indexer
+                .worker_id(w.url())
+                .is_some_and(|id| indexer.worker_block_count(id) == 1)
+        })
+    })
+    .await;
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        1,
+        "still one stream across all 4 ranks"
+    );
+    let totals = ranks[0]
+        .runtime_state()
+        .and_then(|s| s.kv_event_totals())
+        .expect("carrier tracks batch totals");
+    assert_eq!(
+        totals.batches[KvBatchDisposition::Applied as usize],
+        4,
+        "all 4 rank batches applied on the one shared stream"
+    );
+    assert_eq!(
+        totals.batches[KvBatchDisposition::Stale as usize],
+        0,
+        "0 batches skipped as other_rank or stale (0% vs 75% on 4 streams)"
+    );
+
+    // Exhaust permits and remove non-carrier rank 1: sibling rank 2's batch still lands.
+    let permits = SINK_REMOVAL_PERMITS
+        .acquire_many(MAX_CONCURRENT_SINK_REMOVALS as u32)
+        .await
+        .expect("semaphore open");
+    let mut removal = std::pin::pin!(monitor.on_worker_removed(ranks[1].url()));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut removal)
+            .await
+            .is_err(),
+        "rank 1's removal waits for a permit"
+    );
+    send(ranked(202, 20_200, 2, 2));
+    let rank2_id = indexer.worker_id(ranks[2].url()).expect("rank 2 interned");
+    until(
+        "sibling rank 2's batch lands while rank 1 waits on permit",
+        || indexer.worker_block_count(rank2_id) == 2,
+    )
+    .await;
+
+    drop(permits);
+    tokio::time::timeout(Duration::from_secs(5), removal)
+        .await
+        .expect("rank 1's removal completes once a permit frees");
+    let rank1_id = indexer.worker_id(ranks[1].url());
+    assert_eq!(
+        rank1_id.map_or(0, |id| indexer.worker_block_count(id)),
+        0,
+        "rank 1's blocks were purged"
+    );
+    assert_eq!(indexer.worker_block_count(rank2_id), 2);
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        1,
+        "no stream restart on non-carrier removal"
+    );
+
+    monitor.stop().await;
     server.abort();
 }

@@ -3,6 +3,8 @@ use std::{
     sync::{Arc, Weak},
 };
 
+use tokio::sync::watch;
+
 use super::subscription::SubscriptionKind;
 use crate::identity::basic::Worker;
 
@@ -10,11 +12,13 @@ struct Member {
     worker: Weak<dyn Worker>,
     model_id: String,
     kind: SubscriptionKind,
+    refused: bool,
 }
 
 /// Whether a stream may reach a worker object: the registry holds it.
 pub(super) type Held<'a> = &'a dyn Fn(&Arc<dyn Worker>) -> bool;
 type Wanted = (SubscriptionKind, Arc<dyn Worker>, String);
+pub(super) type Left = (SubscriptionKind, Weak<dyn Worker>, bool);
 
 struct EngineSlot<T> {
     members: HashMap<String, Member>,
@@ -32,10 +36,11 @@ impl<T> Default for EngineSlot<T> {
 
 impl<T> EngineSlot<T> {
     /// Events where a member asks for them, carried by the lowest rank that asks for that kind;
-    /// only a member whose object `held` passes asks.
+    /// only a live, non-refused member whose object `held` passes asks.
     fn wants(&self, held: Held<'_>) -> Option<Wanted> {
         self.members
             .iter()
+            .filter(|(_, member)| !member.refused)
             .filter_map(|(url, member)| Some((url, member, member.worker.upgrade().filter(held)?)))
             .min_by_key(|(url, member, worker)| {
                 let loads = member.kind != SubscriptionKind::Events;
@@ -52,6 +57,8 @@ pub(super) struct Slots<T> {
     engines: HashMap<String, EngineSlot<T>>,
     /// Each member's slot, by the member's URL: a URL has one member.
     keys: HashMap<String, String>,
+    /// In-flight per-member `remove_member` cleanups keyed by worker URL.
+    pub(super) leaving: HashMap<String, (u64, watch::Receiver<()>)>,
 }
 
 impl<T> Default for Slots<T> {
@@ -59,6 +66,7 @@ impl<T> Default for Slots<T> {
         Self {
             engines: HashMap::new(),
             keys: HashMap::new(),
+            leaving: HashMap::new(),
         }
     }
 }
@@ -108,6 +116,7 @@ impl<T> Slots<T> {
             worker: Arc::downgrade(worker),
             model_id,
             kind,
+            refused: false,
         };
         let filed = self.keys.get(worker.url()).filter(|old| *old != key);
         if let Some(old) = filed.cloned() {
@@ -118,13 +127,29 @@ impl<T> Slots<T> {
         slot.members.insert(worker.url().to_string(), member);
     }
 
-    pub(super) fn leave(&mut self, key: &str, worker_url: &str) {
+    pub(super) fn leave(&mut self, key: &str, worker_url: &str) -> Option<Left> {
+        let mut left = None;
         if let Some(slot) = self.engines.get_mut(key) {
-            if slot.members.remove(worker_url).is_some() {
+            if let Some(m) = slot.members.remove(worker_url) {
                 self.keys.remove(worker_url);
+                left = Some((m.kind, m.worker, m.refused));
             }
             self.prune(key);
         }
+        left
+    }
+
+    pub(super) fn refuse(&mut self, key: &str, url: &str) {
+        let slot = self.engines.get_mut(key);
+        if let Some(m) = slot.and_then(|s| s.members.get_mut(url)) {
+            m.refused = true;
+        }
+    }
+
+    pub(super) fn is_refused(&self, key: &str, url: &str) -> bool {
+        let slot = self.engines.get(key);
+        slot.and_then(|s| s.members.get(url))
+            .is_some_and(|m| m.refused)
     }
 
     pub(super) fn key_of(&self, worker_url: &str) -> Option<&str> {
@@ -134,8 +159,30 @@ impl<T> Slots<T> {
     pub(super) fn workers(&self, key: &str, held: Held<'_>) -> Vec<Arc<dyn Worker>> {
         let slot = self.engines.get(key);
         let members = slot.into_iter().flat_map(|slot| slot.members.values());
-        let live = members.filter_map(|member| member.worker.upgrade().filter(held));
+        let live = members
+            .filter(|m| !m.refused)
+            .filter_map(|member| member.worker.upgrade().filter(held));
         live.collect()
+    }
+
+    pub(super) fn events_members(
+        &self,
+        key: &str,
+        held: Held<'_>,
+    ) -> Vec<(Arc<dyn Worker>, String)> {
+        let slot = self.engines.get(key);
+        let ev = slot
+            .into_iter()
+            .flat_map(|s| s.members.values())
+            .filter(|m| !m.refused && m.kind == SubscriptionKind::Events);
+        ev.filter_map(|m| Some((m.worker.upgrade().filter(held)?, m.model_id.clone())))
+            .collect()
+    }
+
+    pub(super) fn has_events_member(&self, model: &str, held: Held<'_>) -> bool {
+        self.engines
+            .keys()
+            .any(|k| self.events_members(k, held).iter().any(|(_, m)| m == model))
     }
 
     /// Whether the slot's member under `worker`'s URL is this object (the
@@ -349,5 +396,31 @@ mod tests {
         assert_eq!(slots.values().copied().collect::<Vec<_>>(), [2]);
         assert_eq!(slots.drain(), [("grpc://elsewhere:9000".to_string(), 2)]);
         assert!(slots.engines.is_empty(), "a drain takes the members too");
+    }
+
+    #[test]
+    fn a_refused_member_asks_for_nothing_until_another_object_joins_in_its_place() {
+        let mut slots = Slots::<u8>::default();
+        let (events, loads) = (rank_worker(0), rank_worker(1));
+        slots.join(ENGINE, &events, "m".to_string(), Events);
+        slots.join(ENGINE, &loads, "m".to_string(), Loads);
+        assert_eq!(wanted(&slots), Some((Events, Some(0), "m".to_string())));
+        assert!(slots.has_events_member("m", &|_| true));
+
+        slots.refuse(ENGINE, events.url());
+        assert!(slots.is_refused(ENGINE, events.url()));
+        assert_eq!(wanted(&slots), Some((Loads, Some(1), "m".to_string())));
+        assert!(!slots.has_events_member("m", &|_| true));
+        assert!(slots.events_members(ENGINE, &|_| true).is_empty());
+        assert_eq!(slots.workers(ENGINE, &|_| true).len(), 1);
+        assert!(slots.holds(ENGINE, &events));
+
+        slots.leave(ENGINE, loads.url());
+        assert_eq!(wanted(&slots), None);
+
+        let again = rank_worker(0);
+        slots.join(ENGINE, &again, "m".to_string(), Events);
+        assert!(!slots.is_refused(ENGINE, again.url()));
+        assert_eq!(wanted(&slots), Some((Events, Some(0), "m".to_string())));
     }
 }
