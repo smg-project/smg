@@ -567,7 +567,7 @@ fn prepared_tools_render_as_the_values_they_were_made_of() {
 /// Every way a template reads a tool of a prepared value answers as the
 /// plain map does, on the first render (the texts are written and kept)
 /// and on the second (the texts are read); the kept texts are one per
-/// argument set of the filter, none for `sort_keys` or a sub-value.
+/// argument set of the filter, none for `sort_keys` or a depth > 2 sub-value.
 #[test]
 fn a_prepared_tool_reads_as_its_map_and_keeps_its_tojson_text_per_argument_set() {
     let state = ChatTemplateState::new(Some(
@@ -2440,8 +2440,6 @@ fn prepared_tools_handles_hostile_deep_wide_large_and_ref_schemas() {
     );
 }
 
-/// Nested `tojson` caches reject stale/mutated slices, pin depth <= 2, enforce
-/// tight shared-budget caps, and separate `ensure_ascii` keys on non-ASCII maps.
 #[test]
 fn prepared_tools_nested_cache_pins_stale_depth_budget_ensure_ascii_and_bounds() {
     let messages = [serde_json::json!({"role": "user", "content": "Hi"})];
@@ -2737,7 +2735,8 @@ fn prepared_tools_nested_cache_pins_stale_depth_budget_ensure_ascii_and_bounds()
                 },
             )
             .unwrap(),
-            "{}"
+            "{}",
+            "first render key_len={key_len} should_keep={should_keep}"
         );
         assert_eq!(p.used_tojson_bytes(), 0);
         assert_eq!(
@@ -2750,11 +2749,13 @@ fn prepared_tools_nested_cache_pins_stale_depth_budget_ensure_ascii_and_bounds()
                 },
             )
             .unwrap(),
-            "{}"
+            "{}",
+            "second render key_len={key_len} should_keep={should_keep}"
         );
         assert_eq!(
             p.kept_added_tojson_bytes(),
-            if should_keep { added_cap } else { 0 }
+            if should_keep { added_cap } else { 0 },
+            "key_len={key_len} should_keep={should_keep}"
         );
         assert_eq!(p.used_tojson_bytes(), p.kept_added_tojson_bytes());
     }
@@ -2855,13 +2856,130 @@ fn prepared_tools_nested_cache_pins_stale_depth_budget_ensure_ascii_and_bounds()
                 },
             )
             .unwrap();
-        assert_eq!(got, raw);
+        assert_eq!(got, raw, "1 MB parameters fmt={fmt}");
     }
     assert!(big_prep.used_tojson_bytes() <= big_nested_cap);
     assert_eq!(
         big_prep.kept_charged_tojson_bytes(),
         big_prep.used_tojson_bytes()
     );
+
+    // 5. Shallow nested width threshold (24 linear cached vs 25 unwrapped) at depths 1 and 2,
+    //    plus `sort_keys=true` on a 25-key hashed top-level tool and a cached nested map.
+    let make_obj = |n: usize| -> serde_json::Value {
+        let mut m = serde_json::Map::with_capacity(n);
+        for i in (0..n).rev() {
+            m.insert(format!("k{i:02}"), serde_json::json!(i));
+        }
+        serde_json::Value::Object(m)
+    };
+    let width_tools = vec![
+        serde_json::json!({"type": "function", "function": make_obj(LINEAR_MAP_MAX)}),
+        serde_json::json!({"type": "function", "function": make_obj(LINEAR_MAP_MAX + 1)}),
+        serde_json::json!({"type": "function", "function": {"parameters": make_obj(LINEAR_MAP_MAX)}}),
+        serde_json::json!({"type": "function", "function": {"parameters": make_obj(LINEAR_MAP_MAX + 1)}}),
+        make_obj(LINEAR_MAP_MAX + 1),
+    ];
+    let width_prep = PreparedTools::new(width_tools.clone());
+    let list_val = &width_prep.value;
+    let d1_24 = list_val
+        .get_item_by_index(0)
+        .unwrap()
+        .get_attr("function")
+        .unwrap();
+    let d1_25 = list_val
+        .get_item_by_index(1)
+        .unwrap()
+        .get_attr("function")
+        .unwrap();
+    let d2_24 = list_val
+        .get_item_by_index(2)
+        .unwrap()
+        .get_attr("function")
+        .unwrap()
+        .get_attr("parameters")
+        .unwrap();
+    let d2_25 = list_val
+        .get_item_by_index(3)
+        .unwrap()
+        .get_attr("function")
+        .unwrap()
+        .get_attr("parameters")
+        .unwrap();
+    assert!(
+        d1_24
+            .downcast_object_ref::<PreparedMap>()
+            .is_some_and(|m| m.cache.is_some()),
+        "depth-1 24-key map must be a cached PreparedMap"
+    );
+    assert!(
+        d1_25.downcast_object_ref::<PreparedMap>().is_none(),
+        "depth-1 25-key map must stay unwrapped"
+    );
+    assert!(
+        d2_24
+            .downcast_object_ref::<PreparedMap>()
+            .is_some_and(|m| m.cache.is_some()),
+        "depth-2 24-key map must be a cached PreparedMap"
+    );
+    assert!(
+        d2_25.downcast_object_ref::<PreparedMap>().is_none(),
+        "depth-2 25-key map must stay unwrapped"
+    );
+
+    let st_hashed_sorted =
+        ChatTemplateState::new(Some("{{ tools[4] | tojson(sort_keys=true) }}".into())).unwrap();
+    let raw_hashed_sorted = st_hashed_sorted
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(&width_tools),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let got_hashed_sorted = st_hashed_sorted
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(width_prep.tools()),
+                prepared_tools: Some(&width_prep),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(got_hashed_sorted, raw_hashed_sorted, "hashed sort_keys");
+
+    let st_fn_unsorted =
+        ChatTemplateState::new(Some("{{ tools[0].function | tojson }}".into())).unwrap();
+    let st_fn_sorted = ChatTemplateState::new(Some(
+        "{{ tools[0].function | tojson(sort_keys=true) }}".into(),
+    ))
+    .unwrap();
+    let raw_fn_sorted = st_fn_sorted
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(&width_tools),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let wp = || ChatTemplateParams {
+        tools: Some(width_prep.tools()),
+        prepared_tools: Some(&width_prep),
+        ..Default::default()
+    };
+    for _ in 0..3 {
+        let _ = st_fn_unsorted.apply(&messages, wp()).unwrap();
+    }
+    for pass in 0..3 {
+        assert_eq!(
+            st_fn_sorted.apply(&messages, wp()).unwrap(),
+            raw_fn_sorted,
+            "cached nested sort_keys pass={pass}"
+        );
+    }
     // All four formats fit under `4 * min_json_len - reserve` without exact sizing.
     assert_eq!(BUDGET_SIZE_CALLS.with(std::cell::Cell::get) - sz_big0, 0);
     assert!(!big_prep.budget_sized());
@@ -2900,13 +3018,65 @@ fn prepared_tools_nested_cache_pins_stale_depth_budget_ensure_ascii_and_bounds()
     );
 }
 
+fn assert_tojson_cache_separates(
+    tools: &[serde_json::Value],
+    a: (&ChatTemplateState, &str),
+    b: (&ChatTemplateState, &str),
+) {
+    let messages = [serde_json::json!({"role": "user", "content": "hi"})];
+    for rev in [false, true] {
+        let prep = PreparedTools::new(tools.to_vec());
+        let order = if rev { [b, a] } else { [a, b] };
+        let p = || ChatTemplateParams {
+            tools: Some(prep.tools()),
+            prepared_tools: Some(&prep),
+            ..Default::default()
+        };
+        for (slot, (st, exp)) in order.iter().enumerate() {
+            for pass in 0..3 {
+                assert_eq!(
+                    st.apply(&messages, p()).unwrap(),
+                    *exp,
+                    "rev={rev} slot={slot} marked={} pass={pass}",
+                    st.marked()
+                );
+            }
+            let s0 = TOJSON_STORE_CALLS.with(std::cell::Cell::get);
+            assert_eq!(
+                st.apply(&messages, p()).unwrap(),
+                *exp,
+                "rev={rev} slot={slot} marked={} hit",
+                st.marked()
+            );
+            assert_eq!(
+                TOJSON_STORE_CALLS.with(std::cell::Cell::get),
+                s0,
+                "rev={rev} slot={slot} marked={} stored on hit",
+                st.marked()
+            );
+        }
+        // Re-render `order[0]` after `order[1]` stored so a 1-slot overwrite fails.
+        let s0 = TOJSON_STORE_CALLS.with(std::cell::Cell::get);
+        assert_eq!(
+            order[0].0.apply(&messages, p()).unwrap(),
+            *order[0].1,
+            "rev={rev} order[0] coexist replay"
+        );
+        assert_eq!(
+            TOJSON_STORE_CALLS.with(std::cell::Cell::get),
+            s0,
+            "rev={rev} order[0] evicted by order[1]"
+        );
+    }
+}
+
 #[test]
 fn prepared_tools_tojson_cache_separates_marked_and_unmarked_templates() {
     let specs = [crate::native::Added::plain("<|im_start|>".to_owned(), 1)];
     let controls = AddedTokens::build(&specs).unwrap().unwrap();
     let messages = [serde_json::json!({"role": "user", "content": "hi"})];
     let make_pair = |expr: &str| {
-        let src = format!("<|im_start|>{{{{ {expr} }}}}");
+        let src = format!("{{{{ {expr} }}}}");
         let unmarked = ChatTemplateState::new(Some(src.clone())).unwrap();
         let mut marked = ChatTemplateState::new(Some(src)).unwrap();
         marked.mark_controls(&controls).unwrap();
@@ -2936,44 +3106,15 @@ fn prepared_tools_tojson_cache_separates_marked_and_unmarked_templates() {
             },
         )
         .unwrap();
-    assert_ne!(raw_u, raw_m);
-    assert!(raw_u.contains("\\ufdd0") && raw_m.contains('\u{FDD0}'));
-    for marked_first in [false, true] {
-        let prep = PreparedTools::new(ascii_ctrl_tools.clone());
-        let order: [(&ChatTemplateState, &str); 2] = if marked_first {
-            [(&m_asc, &raw_m), (&u_asc, &raw_u)]
-        } else {
-            [(&u_asc, &raw_u), (&m_asc, &raw_m)]
-        };
-        for (st, exp) in order {
-            for _ in 0..3 {
-                let got = st
-                    .apply(
-                        &messages,
-                        ChatTemplateParams {
-                            tools: Some(prep.tools()),
-                            prepared_tools: Some(&prep),
-                            ..Default::default()
-                        },
-                    )
-                    .unwrap();
-                assert_eq!(got, *exp);
-            }
-            let s0 = TOJSON_STORE_CALLS.with(std::cell::Cell::get);
-            let hit = st
-                .apply(
-                    &messages,
-                    ChatTemplateParams {
-                        tools: Some(prep.tools()),
-                        prepared_tools: Some(&prep),
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
-            assert_eq!(hit, *exp);
-            assert_eq!(TOJSON_STORE_CALLS.with(std::cell::Cell::get) - s0, 0);
-        }
-    }
+    assert_eq!(
+        raw_u,
+        r#"{"name": "f", "description": "\ufdd0<|ctrl|>\ufdd1"}"#
+    );
+    assert_eq!(
+        raw_m,
+        "{\"name\": \"f\", \"description\": \"\u{FDD0}<|ctrl|>\u{FDD1}\"}"
+    );
+    assert_tojson_cache_separates(&ascii_ctrl_tools, (&u_asc, &raw_u), (&m_asc, &raw_m));
 
     let err_cases = [
         (
@@ -3014,33 +3155,49 @@ fn prepared_tools_tojson_cache_separates_marked_and_unmarked_templates() {
             )
             .unwrap_err()
             .to_string();
-        assert!(raw_err.contains(err_needle), "unexpected err: {raw_err}");
-        let prep = PreparedTools::new(tools);
-        for _ in 0..3 {
-            let got = st_u
-                .apply(
-                    &messages,
-                    ChatTemplateParams {
-                        tools: Some(prep.tools()),
-                        prepared_tools: Some(&prep),
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
-            assert_eq!(got, raw_ok);
+        assert!(raw_err.contains(err_needle), "expr={expr} err={raw_err}");
+
+        // Success cached first, then marked error still raised.
+        let prep_ok_first = PreparedTools::new(tools.clone());
+        let p1 = || ChatTemplateParams {
+            tools: Some(prep_ok_first.tools()),
+            prepared_tools: Some(&prep_ok_first),
+            ..Default::default()
+        };
+        for pass in 0..3 {
+            assert_eq!(
+                st_u.apply(&messages, p1()).unwrap(),
+                raw_ok,
+                "ok-first expr={expr} pass={pass}"
+            );
         }
-        let got_err = st_m
-            .apply(
-                &messages,
-                ChatTemplateParams {
-                    tools: Some(prep.tools()),
-                    prepared_tools: Some(&prep),
-                    ..Default::default()
-                },
-            )
-            .unwrap_err()
-            .to_string();
-        assert_eq!(got_err, raw_err);
+        assert_eq!(
+            st_m.apply(&messages, p1()).unwrap_err().to_string(),
+            raw_err,
+            "ok-first marked err expr={expr}"
+        );
+
+        // Marked error twice (crossing `seen` into `store`), then unmarked success still works.
+        let prep_err_first = PreparedTools::new(tools);
+        let p2 = || ChatTemplateParams {
+            tools: Some(prep_err_first.tools()),
+            prepared_tools: Some(&prep_err_first),
+            ..Default::default()
+        };
+        for pass in 0..2 {
+            assert_eq!(
+                st_m.apply(&messages, p2()).unwrap_err().to_string(),
+                raw_err,
+                "err-first expr={expr} pass={pass}"
+            );
+        }
+        for pass in 0..3 {
+            assert_eq!(
+                st_u.apply(&messages, p2()).unwrap(),
+                raw_ok,
+                "err-first unmarked ok expr={expr} pass={pass}"
+            );
+        }
     }
 }
 
@@ -3051,7 +3208,6 @@ fn prepared_tools_tojson_cache_separates_item_separator() {
         "function": {"name": "f", "description": "d"}
     })];
     let messages = [serde_json::json!({"role": "user", "content": "hi"})];
-    // Vary only `separators.item` (`,` vs `, `) while keeping `separators.key` (`: `) fixed.
     let a = ChatTemplateState::new(Some(
         "{{ tools[0].function | tojson(separators=[',', ': ']) }}".to_owned(),
     ))
@@ -3078,28 +3234,9 @@ fn prepared_tools_tojson_cache_separates_item_separator() {
             },
         )
         .unwrap();
-    assert_ne!(raw_a, raw_b);
-    for rev in [false, true] {
-        let prep = PreparedTools::new(tools.clone());
-        let order: [(&ChatTemplateState, &str); 2] = if rev {
-            [(&b, &raw_b), (&a, &raw_a)]
-        } else {
-            [(&a, &raw_a), (&b, &raw_b)]
-        };
-        for (st, exp) in order {
-            let p = || ChatTemplateParams {
-                tools: Some(prep.tools()),
-                prepared_tools: Some(&prep),
-                ..Default::default()
-            };
-            for _ in 0..3 {
-                assert_eq!(st.apply(&messages, p()).unwrap(), *exp);
-            }
-            let s0 = TOJSON_STORE_CALLS.with(std::cell::Cell::get);
-            assert_eq!(st.apply(&messages, p()).unwrap(), *exp);
-            assert_eq!(TOJSON_STORE_CALLS.with(std::cell::Cell::get), s0);
-        }
-    }
+    assert_eq!(raw_a, r#"{"name": "f","description": "d"}"#);
+    assert_eq!(raw_b, r#"{"name": "f", "description": "d"}"#);
+    assert_tojson_cache_separates(&tools, (&a, &raw_a), (&b, &raw_b));
 }
 
 #[test]
@@ -3109,7 +3246,6 @@ fn prepared_tools_tojson_cache_separates_key_separator() {
         "function": {"name": "f", "description": "d"}
     })];
     let messages = [serde_json::json!({"role": "user", "content": "hi"})];
-    // Vary only `separators.key` (`:` vs `: `) while keeping `separators.item` (`, `) fixed.
     let a = ChatTemplateState::new(Some(
         "{{ tools[0].function | tojson(separators=[', ', ':']) }}".to_owned(),
     ))
@@ -3136,32 +3272,11 @@ fn prepared_tools_tojson_cache_separates_key_separator() {
             },
         )
         .unwrap();
-    assert_ne!(raw_a, raw_b);
-    for rev in [false, true] {
-        let prep = PreparedTools::new(tools.clone());
-        let order: [(&ChatTemplateState, &str); 2] = if rev {
-            [(&b, &raw_b), (&a, &raw_a)]
-        } else {
-            [(&a, &raw_a), (&b, &raw_b)]
-        };
-        for (st, exp) in order {
-            let p = || ChatTemplateParams {
-                tools: Some(prep.tools()),
-                prepared_tools: Some(&prep),
-                ..Default::default()
-            };
-            for _ in 0..3 {
-                assert_eq!(st.apply(&messages, p()).unwrap(), *exp);
-            }
-            let s0 = TOJSON_STORE_CALLS.with(std::cell::Cell::get);
-            assert_eq!(st.apply(&messages, p()).unwrap(), *exp);
-            assert_eq!(TOJSON_STORE_CALLS.with(std::cell::Cell::get), s0);
-        }
-    }
+    assert_eq!(raw_a, r#"{"name":"f", "description":"d"}"#);
+    assert_eq!(raw_b, r#"{"name": "f", "description": "d"}"#);
+    assert_tojson_cache_separates(&tools, (&a, &raw_a), (&b, &raw_b));
 }
 
-/// Property check: `min_json_len` never exceeds exact compact JSON length
-/// (both UTF-8 and `ensure_ascii=true`) across 10,000 generated JSON values.
 #[test]
 fn min_json_len_never_exceeds_compact_json_len_across_generated_values() {
     struct Rng(u64);
@@ -3259,28 +3374,42 @@ fn min_json_len_never_exceeds_compact_json_len_across_generated_values() {
     for s in STRS {
         fixed_sets.push(vec![JsonValue::String((*s).to_string())]);
     }
-    for set in &fixed_sets {
+    for (idx, set) in fixed_sets.iter().enumerate() {
         let min_l = min_json_len(set);
         let exact_utf8 = compact_json_len(set);
         let exact_ascii = serialize_with_python_json(set, None, JsonSeparators::compact(), true)
             .unwrap()
             .len();
-        assert!(min_l <= exact_utf8, "min={min_l} > utf8={exact_utf8}");
-        assert!(min_l <= exact_ascii, "min={min_l} > ascii={exact_ascii}");
+        assert!(
+            min_l <= exact_utf8,
+            "fixed idx={idx}: min={min_l} > utf8={exact_utf8}"
+        );
+        assert!(
+            min_l <= exact_ascii,
+            "fixed idx={idx}: min={min_l} > ascii={exact_ascii}"
+        );
     }
 
     let mut rng = Rng(0x0132_222b_2026_1220);
-    for _ in 0..10_000 {
+    for i in 0..10_000 {
         let n = rng.pick(4);
         let set: Vec<JsonValue> = (0..n).map(|_| gen_val(&mut rng, &nums, 3)).collect();
         let min_l = min_json_len(&set);
         let exact_utf8 = compact_json_len(&set);
-        assert!(min_l <= exact_utf8, "min={min_l} > utf8={exact_utf8}");
+        let exact_ascii = serialize_with_python_json(&set, None, JsonSeparators::compact(), true)
+            .unwrap()
+            .len();
+        assert!(
+            min_l <= exact_utf8,
+            "gen i={i}: min={min_l} > utf8={exact_utf8}"
+        );
+        assert!(
+            min_l <= exact_ascii,
+            "gen i={i}: min={min_l} > ascii={exact_ascii}"
+        );
     }
 }
 
-/// Sixteen threads charging sixteen different nested nodes at their second use
-/// run the `min_json_len` walk exactly once across the shared tool set.
 #[test]
 fn prepared_tools_min_json_len_runs_once_across_16_nodes() {
     let tools: Vec<serde_json::Value> = (0..16)
@@ -3351,8 +3480,6 @@ fn prepared_tools_min_json_len_runs_once_across_16_nodes() {
     }
 }
 
-/// Two threads synchronized at one nested node's first use claim the first-use
-/// bypass for exactly one caller so the third render hits the cache.
 #[test]
 fn prepared_tools_nested_first_use_barrier_hits_on_third_render() {
     let tools = vec![serde_json::json!({
