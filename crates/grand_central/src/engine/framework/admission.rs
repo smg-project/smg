@@ -2931,10 +2931,7 @@ impl Admitted {
                     prepare_rebind(replacement, needs_runtime)
                 })) {
                     Ok(rebind) => prepared.push((key, rebind)),
-                    Err(payload) => {
-                        deferred.workers.push(Arc::clone(replacement));
-                        deferred.payloads.push(payload);
-                    }
+                    Err(payload) => deferred.payloads.push(payload),
                 }
             }
             for (key, rebind) in prepared {
@@ -2970,6 +2967,19 @@ impl Admitted {
             // sequential consistency lets a send missed by the first restate see the joining
             // member.
             self.senders.store(Arc::new(senders));
+            // Pin workers in `alive` not held by `workers` so dropping `alive` under `kept`
+            // cannot run a destructor if the host releases the list mid-pass.
+            for (list, keys) in &alive {
+                let mut next = keys.iter().peekable();
+                for (place, w) in list.iter().enumerate() {
+                    let key = next
+                        .next_if(|&&(at, _)| at as usize == place)
+                        .map(|&(_, k)| k);
+                    if !key.is_some_and(|key| workers.get(&key).is_some_and(|h| h.holds(w))) {
+                        deferred.workers.push(Arc::clone(w));
+                    }
+                }
+            }
         }
         let (given, published) = if self.hears_no_report.load(Relaxed) {
             (None, None)

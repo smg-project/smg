@@ -1013,25 +1013,22 @@ fn cost_of_moving_keys_in_one_join() {
                     .collect()
             };
             let loads = LoadSnapshot::from_loads_for_test(Default::default());
+            let staff = |list: &Arc<[Arc<dyn Worker>]>| {
+                let mut deferred = super::super::DeferredDrops::default();
+                f.admitted.staffed_into(
+                    &f.plain,
+                    0,
+                    (list, &ids, None, true),
+                    Some(&loads),
+                    (&f.clock, f.now),
+                    &mut deferred,
+                );
+            };
             let first = list_of("first");
-            f.admitted.staffed(
-                &f.plain,
-                0,
-                (&first, &ids, None),
-                Some(&loads),
-                &f.clock,
-                f.now,
-            );
+            staff(&first);
             let second = list_of(if moves { "second" } else { "first" });
             let start = Instant::now();
-            f.admitted.staffed(
-                &f.plain,
-                0,
-                (&second, &ids, None),
-                Some(&loads),
-                &f.clock,
-                f.now,
-            );
+            staff(&second);
             took.push(start.elapsed());
             drop((first, second));
         }
