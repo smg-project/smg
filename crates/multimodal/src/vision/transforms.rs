@@ -12843,7 +12843,7 @@ mod tests {
                 ("short_band", &ok_src, 16, 8, 15),
                 ("short_src", &short_src, 16, 8, 16),
                 ("zero_rows", &ok_src, 16, 0, 16),
-                ("overflow_in_w", &ok_src, usize::MAX / 2, 8, 16),
+                ("in_w_past_band", &ok_src, usize::MAX / 2, 8, 16),
             ];
             for hidden in [false, true] {
                 for &(label, src, in_w, band_rows, band_len) in cases {
@@ -12934,29 +12934,15 @@ mod tests {
                     .iter()
                     .all(|&v| v.to_bits() == (-1.0_f32).to_bits()));
             }
-
-            // When fill_band_u8_f32_checked declines a short band, the inline fallback panics on
-            // `band[..in_w - 1]` identically whether AVX2 is enabled or hidden.
-            let inline_short = |hidden: bool| {
-                std::panic::catch_unwind(|| {
-                    let mut short = vec![[[-1.0_f32; 4]; 8]; 15];
-                    let ran = if hidden {
-                        torch_aa_test::without_band_avx2(|| {
-                            fill_band_u8_f32_checked(&ok_src, 16, 8, &mut short)
-                        })
-                    } else {
-                        fill_band_u8_f32_checked(&ok_src, 16, 8, &mut short)
-                    };
-                    if !ran {
-                        let _ = &mut short[..16 - 1];
-                        let _ = &mut short[15];
-                    }
-                })
-                .is_err()
-            };
-            assert!(
-                inline_short(false) && inline_short(true),
-                "short band must reach inline fallback panic on both direct and hidden roads"
+            assert_eq!(
+                band_fill_checked_rows(usize::MAX, usize::MAX / 2, 1, usize::MAX),
+                None,
+                "in_w * 3 overflow must return None"
+            );
+            assert_eq!(
+                band_fill_checked_rows(usize::MAX, usize::MAX / 4, 8, usize::MAX),
+                None,
+                "rows * row_bytes overflow must return None"
             );
         }
         #[cfg(any(not(target_arch = "x86_64"), target_feature = "avx2"))]
