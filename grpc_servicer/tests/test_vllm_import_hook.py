@@ -6,10 +6,13 @@ import importlib
 import importlib.abc
 import importlib.machinery
 import importlib.util
+import os
+import subprocess
 import sys
 import threading
 import types
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -433,13 +436,13 @@ def test_overlapping_finders_compose_without_recursion_or_double_wrap(
 def test_uninstall_preserves_concurrent_meta_path_insertions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Uninstalling an absent or present finder must not overwrite concurrent
-    sys.meta_path insertions, and concurrent install/uninstall calls serialize."""
+    """Uninstalling an absent or present finder must not overwrite or delete
+    concurrent sys.meta_path insertions."""
 
     def noop(mod: types.ModuleType) -> None:
         pass
 
-    # Deterministic interleaving: another thread inserts at index 0 mid-scan.
+    # Deterministic interleaving 1: another thread inserts at index 0 mid-scan.
     for remove_present in (False, True):
         third_party = _StaticSpecFinder("vllm._third_party", None)
         target_finder = import_hook.PostExecFinder(_LAUNCHER_TARGET, noop)
@@ -460,6 +463,49 @@ def test_uninstall_preserves_concurrent_meta_path_insertions(
         assert third_party in sys.meta_path
         assert target_finder not in sys.meta_path
         assert removed is remove_present
+
+    # Deterministic interleaving 2: third-party insert right before delete/pop.
+    third_party = _StaticSpecFinder("vllm._third_party_shift", None)
+    target_finder = import_hook.PostExecFinder(_LAUNCHER_TARGET, noop)
+    shifted = False
+
+    class _ShiftBeforeDeleteMetaPath(list[Any]):
+        def __getitem__(self, index: Any) -> Any:
+            nonlocal shifted
+            item = super().__getitem__(index)
+            if not shifted and item is target_finder:
+                shifted = True
+                self.insert(0, third_party)
+            return item
+
+        def pop(self, index: Any = -1) -> Any:
+            nonlocal shifted
+            if not shifted:
+                shifted = True
+                self.insert(0, third_party)
+            return super().pop(index)
+
+    monkeypatch.setattr(sys, "meta_path", _ShiftBeforeDeleteMetaPath([target_finder]))
+    assert import_hook.uninstall_post_exec_finder(target_finder) is True
+    assert shifted is True
+    assert third_party in sys.meta_path
+    assert target_finder not in sys.meta_path
+
+    # Deterministic interleaving 3: list shrinks before pop(index) runs.
+    shrunk = False
+
+    class _ShrinkingMetaPath(list[Any]):
+        def __iter__(self) -> Iterator[Any]:
+            nonlocal shrunk
+            snapshot = list(super().__iter__())
+            if not shrunk:
+                shrunk = True
+                self.clear()
+            return iter(snapshot)
+
+    monkeypatch.setattr(sys, "meta_path", _ShrinkingMetaPath([target_finder]))
+    assert import_hook.uninstall_post_exec_finder(target_finder) is False
+    assert sys.meta_path == []
 
     # Multi-threaded check: concurrent absent-uninstalls and installs lose nothing.
     monkeypatch.setattr(sys, "meta_path", [])
@@ -496,6 +542,94 @@ def test_uninstall_preserves_concurrent_meta_path_insertions(
     assert not errors
     assert len(installed) == 400
     assert {id(f) for f in installed} == {id(f) for f in sys.meta_path}
+
+
+def test_concurrent_same_key_install_returns_one_finder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A second thread installing the same (targets, hook) while the first is
+    mid-scan gets the first thread's finder, not a duplicate."""
+    monkeypatch.setattr(sys, "meta_path", [])
+    target = "vllm._same_key"
+    other: dict[str, Any] = {}
+
+    def hook(mod: types.ModuleType) -> None:
+        pass
+
+    def install_same_key() -> None:
+        other["finder"] = import_hook.install_post_exec_finder(target, hook)
+
+    class _InterleavingHook:
+        # install's idempotency scan calls __eq__ while it holds the lock.
+        spawned = False
+
+        def __call__(self, mod: types.ModuleType) -> None:
+            pass
+
+        def __eq__(self, rhs: object) -> bool:
+            if not self.spawned and rhs is hook:
+                self.spawned = True
+                other["thread"] = threading.Thread(target=install_same_key)
+                other["thread"].start()
+                other["thread"].join(timeout=0.2)
+            return False
+
+        __hash__ = object.__hash__
+
+    import_hook.install_post_exec_finder(target, _InterleavingHook())
+    first = import_hook.install_post_exec_finder(target, hook)
+    other["thread"].join(timeout=5)
+    assert other["finder"] is first
+    assert sum(getattr(f, "post_exec", None) is hook for f in sys.meta_path) == 1
+
+
+def test_forked_child_does_not_deadlock_when_parent_thread_holds_lock() -> None:
+    """A forked child resets _META_PATH_LOCK so hook registration does not
+    deadlock when another parent thread held the lock at fork time."""
+    if not hasattr(os, "fork"):
+        pytest.skip("os.fork unavailable")
+    script = (
+        "import os, signal, sys, threading, time\n"
+        "from smg_grpc_servicer.vllm import import_hook, plugin\n"
+        "locked = threading.Event()\n"
+        "release = threading.Event()\n"
+        "def hold():\n"
+        "    with import_hook._META_PATH_LOCK:\n"
+        "        locked.set()\n"
+        "        release.wait(5)\n"
+        "holder = threading.Thread(target=hold, daemon=True)\n"
+        "holder.start()\n"
+        "assert locked.wait(5)\n"
+        "pid = os.fork()\n"
+        "if pid == 0:\n"
+        "    signal.alarm(5)\n"
+        "    plugin.install_kv_flush_hook()\n"
+        "    os._exit(0)\n"
+        "release.set()\n"
+        "holder.join(5)\n"
+        "deadline = time.monotonic() + 3.0\n"
+        "while True:\n"
+        "    waited, status = os.waitpid(pid, os.WNOHANG)\n"
+        "    if waited == pid:\n"
+        "        break\n"
+        "    if time.monotonic() >= deadline:\n"
+        "        os.kill(pid, signal.SIGKILL)\n"
+        "        os.waitpid(pid, 0)\n"
+        "        sys.exit('forked child deadlocked on _META_PATH_LOCK')\n"
+        "    time.sleep(0.01)\n"
+        "assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status\n"
+        "print('OK')\n"
+    )
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
+    out = subprocess.run(
+        [sys.executable, "-W", "ignore::DeprecationWarning", "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert out.returncode == 0, out.stderr[-800:]
+    assert out.stdout.strip() == "OK"
 
 
 def test_loader_and_finder_edge_cases(monkeypatch: pytest.MonkeyPatch) -> None:

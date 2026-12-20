@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import importlib.abc
 import importlib.machinery
+import os
 import sys
 import threading
 import types
@@ -12,7 +13,17 @@ from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
 PostExecHook = Callable[[types.ModuleType], Any]
+# Orders SMG's own install/uninstall calls; other code writes sys.meta_path without it.
 _META_PATH_LOCK = threading.RLock()
+
+
+def _reset_meta_path_lock() -> None:
+    global _META_PATH_LOCK
+    _META_PATH_LOCK = threading.RLock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_meta_path_lock)
 
 
 def _normalize_targets(targets: str | Iterable[str]) -> frozenset[str]:
@@ -129,10 +140,16 @@ def uninstall_post_exec_finder(finder: PostExecFinder) -> bool:
     with _META_PATH_LOCK:
         while True:
             for index, entry in enumerate(list(sys.meta_path)):
-                if entry is finder:
-                    if index < len(sys.meta_path) and sys.meta_path[index] is finder:
-                        del sys.meta_path[index]
-                        removed = True
+                if entry is not finder:
+                    continue
+                try:
+                    popped = sys.meta_path.pop(index)
+                except IndexError:
                     break
+                if popped is finder:
+                    removed = True
+                else:
+                    sys.meta_path.insert(index, popped)
+                break
             else:
                 return removed
