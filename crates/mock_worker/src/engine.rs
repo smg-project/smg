@@ -1759,13 +1759,7 @@ impl BlockPool {
         if !self.fits(n, capacity) {
             return false;
         }
-        while capacity.saturating_sub(self.allocated) < n {
-            match self.evict_lru() {
-                Some(h) => evicted.push(h),
-                None => return false,
-            }
-        }
-        self.allocated += n;
+        self.force_reserve(n, capacity, evicted);
         true
     }
 
@@ -5482,6 +5476,44 @@ mod tests {
                 assert_eq!(st.pool.allocated, 3);
             }
         }
+    }
+
+    #[test]
+    fn ensure_forced_reserve_reclaims_and_publishes_idle_blocks() {
+        let p = EngineParams {
+            block_size: 4,
+            kv_capacity_tokens: 8,
+            max_batched_tokens: 8,
+            max_running: 2,
+            prefix_cache: true,
+            reserve_full_isl: false,
+            ..Default::default()
+        };
+        let mut st = SchedulerState::new();
+        let mut event_keys = BTreeSet::new();
+        let mut mirror_keys = BTreeSet::new();
+        let (r0, _rx0) = req("idle", (1..=4).collect(), 0);
+        let (r1, _rx1) = req("growing", (100..116).collect(), 0);
+        st.enqueue(r0, &p);
+        st.enqueue(r1, &p);
+
+        let step0 = st.step(&p);
+        apply_step_cache(&step0, &mut event_keys, &mut mirror_keys);
+        assert_cache_views_match(&st, &event_keys, &mirror_keys, "pass 0");
+        let idle_key = Engine::block_keys(&(1..=4).collect::<Vec<_>>(), 4)[0];
+        assert_eq!(st.running.len(), 1);
+        assert_eq!(st.pool.free_lru.len(), 1);
+
+        let step1 = st.step(&p);
+        apply_step_cache(&step1, &mut event_keys, &mut mirror_keys);
+        assert_cache_views_match(&st, &event_keys, &mirror_keys, "pass 1");
+        assert_eq!(
+            step1.evicted,
+            vec![idle_key],
+            "ensure's forced reserve must reclaim and publish the idle block"
+        );
+        assert_eq!(st.pool.allocated, 3);
+        assert!(st.pool.free_lru.is_empty());
     }
 
     #[test]
