@@ -1164,8 +1164,6 @@ pub struct Header<'a> {
 
 /// The mean of the in-flight counts of `rows` of `candidates`; zero over no
 /// row.
-// Forced into its callers: out of line the walk cost an affinity pass a call
-// and one instruction a row more than the loop that stood inside the pass.
 #[inline(always)]
 pub(crate) fn mean_in_flight(
     facts: &RequestFacts<'_>,

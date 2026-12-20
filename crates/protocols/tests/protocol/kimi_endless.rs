@@ -1,7 +1,3 @@
-//! Kimi K3 refuses a strict tool whose parameters no finite arguments
-//! satisfy. The check is one-sided: it refuses what it proves endless and
-//! serves the rest. The test normalizes first and then validates, as the
-//! HTTP extractor does.
 use std::time::{Duration, Instant};
 
 use openai_protocol::{chat::ChatCompletionRequest, validated::Normalizable};
@@ -10,7 +6,6 @@ use validator::Validate;
 
 const K3: &str = "kimi-k3";
 
-/// A request to `model` with one tool on the request.
 fn with_tool(model: &str, strict: Option<bool>, parameters: Value) -> Value {
     let mut function = json!({"name": "walk", "parameters": parameters});
     if let Some(strict) = strict {
@@ -23,12 +18,10 @@ fn with_tool(model: &str, strict: Option<bool>, parameters: Value) -> Value {
     })
 }
 
-/// A strict tool to K3 on the request.
 fn strict(parameters: Value) -> Value {
     with_tool(K3, Some(true), parameters)
 }
 
-/// `request` parsed and normalized, ready to validate.
 #[expect(clippy::expect_used, reason = "test helper")]
 fn parsed(request: Value) -> ChatCompletionRequest {
     let mut req: ChatCompletionRequest = serde_json::from_value(request).expect("request");
@@ -36,8 +29,6 @@ fn parsed(request: Value) -> ChatCompletionRequest {
     req
 }
 
-/// The `invalid_function_parameters` refusal of `req`, as its field and its
-/// message.
 fn refusal(req: &ChatCompletionRequest) -> Option<(String, String)> {
     let errors = req.validate().err()?;
     errors
@@ -52,7 +43,6 @@ fn refusal(req: &ChatCompletionRequest) -> Option<(String, String)> {
         })
 }
 
-/// A node whose `next` is required and is the node again.
 fn self_loop(reference: &str) -> Value {
     json!({
         "type": "object",
@@ -61,12 +51,10 @@ fn self_loop(reference: &str) -> Value {
     })
 }
 
-/// An object whose `name` property is required and has `schema`.
 fn requiring(schema: Value) -> Value {
     json!({"type": "object", "properties": {"name": schema}, "required": ["name"]})
 }
 
-/// `schema` with `defs` as its `$defs`.
 fn with_defs(mut schema: Value, defs: Value) -> Value {
     schema["$defs"] = defs;
     schema
@@ -125,7 +113,6 @@ fn a_strict_k3_tool_that_no_finite_arguments_satisfy_is_refused() {
         );
     }
 
-    // A tool declared on a system message is judged too, and its place named.
     let on_system = json!({
         "model": K3,
         "messages": [
@@ -280,9 +267,6 @@ fn a_strict_k3_tool_the_check_does_not_prove_endless_is_served() {
     }
 }
 
-/// Each definition needs the next. Ending in a loop they are refused; ending
-/// in a string they are served, the finite value carried back up the chain.
-/// The check reads each once, so 10,000 of them take far less than a second.
 #[test]
 fn a_chain_of_ten_thousand_definitions_is_judged_in_well_under_a_second() {
     const LENGTH: usize = 10_000;

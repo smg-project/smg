@@ -22,7 +22,6 @@ fn resolved(gateway: PathBuf) -> Programs {
     }
 }
 
-/// `path` written from the current folder.
 fn relative(path: &Path) -> Result<PathBuf> {
     let here = env::current_dir()?;
     let shared = here
@@ -438,7 +437,6 @@ async fn refused_print_checks_status_and_stderr() -> Result<()> {
 #[tokio::test]
 async fn matching_yaml_cannot_hide_a_failed_print() -> Result<()> {
     let out = tempfile::tempdir()?;
-    // smg can print the complete document before reporting its refusal.
     let gateway = stand_in(out.path(), "smg", "echo 'a: 1'\nexit 1")?;
     let case = Case::Printed {
         flags: Vec::new(),
@@ -965,7 +963,6 @@ async fn wait_worker_ready_requires_own_listener_and_live_process() -> Result<()
     let sleeper = stand_in(out.path(), "sleeper", "exec sleep 60")?;
     let dead = stand_in(out.path(), "dead", "exit 7")?;
 
-    // 1) Admin returns 200 without listing the worker's listener: must not pass.
     let worker_port = serve("ok".to_owned())?;
     let wrong_admin = serve(r#"{"workers":[]}"#.to_owned())?;
     let worker = parity::RunningWorker {
@@ -988,7 +985,6 @@ async fn wait_worker_ready_requires_own_listener_and_live_process() -> Result<()
     assert!(err.to_string().contains("did not answer"), "{err:#}");
     bed::stop_all(&mut live_procs).await;
 
-    // 2) Both endpoints answer validly (impostor), but the worker process exited: must fail.
     let right_admin = serve(format!(
         r#"{{"workers":[{{"worker":"http:{worker_port}"}}]}}"#
     ))?;
@@ -1128,7 +1124,6 @@ async fn parity_check_waits_for_next_load_poll_and_pins_single_runtime_thread() 
                 let body = if req.starts_with("POST /admin/load/") {
                     "{}".to_owned()
                 } else {
-                    // Advance http_load every few admin polls so each gateway must wait for it.
                     let seen = ops_calls.fetch_add(1, Ordering::SeqCst);
                     let count = 1 + (seen / 3);
                     loads_for_admin.store(count, Ordering::SeqCst);
@@ -1388,7 +1383,6 @@ async fn parity_check_waits_three_polls_after_request_load_update_and_deletes_on
                     let n = stream.read(&mut buf).unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]);
                     let response = if req.starts_with("GET /workers") {
-                        // Named field `num_running_reqs: 0` already matches before the POST.
                         let body = format!(
                             r#"{{"workers":[{{"url":"{worker_url}","is_healthy":true,"engine_load":{{"loads":[{{"num_running_reqs":0,"num_waiting_reqs":10}}]}}}}]}}"#
                         );
@@ -1559,7 +1553,6 @@ async fn parity_check_waits_for_unchanged_active_worker_on_partial_load_update()
                             }
                             "{}".to_owned()
                         } else {
-                            // Delay worker `a`'s load polls relative to `b`.
                             let step_divisor = if port_a_for_admin.load(Ordering::SeqCst) == port {
                                 3
                             } else {
@@ -1745,7 +1738,6 @@ async fn wait_load_polls_reports_actual_stall_cause() -> Result<()> {
     let mut worker_procs =
         vec![bed::Program::spawn("worker-a".to_owned(), Command::new(&sleeper), out.path()).await?];
 
-    // 1) Polls reached their target, but /workers still reports the wrong load.
     let worker_url = "http://127.0.0.1:41001".to_owned();
     let ready_admin = serve(
         "200 OK",
@@ -1783,7 +1775,6 @@ async fn wait_load_polls_reports_actual_stall_cause() -> Result<()> {
         "expected /workers mismatch diagnostic, got: {text}"
     );
 
-    // 2) Polls never reached their target.
     let slow_targets = [(&workers[0], 9_u64)];
     let err = parity::wait_load_polls(
         &client,
@@ -1802,7 +1793,6 @@ async fn wait_load_polls_reports_actual_stall_cause() -> Result<()> {
         "expected missing poll count diagnostic, got: {text}"
     );
 
-    // 3) Reading /admin/ops/all fails.
     let bad_admin = serve("500 Internal Server Error", "{}".to_owned())?;
     let broken_worker = parity::RunningWorker {
         admin: format!("http://127.0.0.1:{bad_admin}"),
@@ -1827,7 +1817,6 @@ async fn wait_load_polls_reports_actual_stall_cause() -> Result<()> {
         "expected admin read error diagnostic, got: {text}"
     );
 
-    // 4) Polls reached their target, but reading /workers fails.
     let bad_gw = serve("500 Internal Server Error", "{}".to_owned())?;
     let err = parity::wait_load_polls(
         &client,

@@ -1,5 +1,3 @@
-//! Admission when pushes and polls report different ranks of one worker.
-
 use std::sync::atomic::AtomicI32;
 
 use smg_worker::{
@@ -16,7 +14,6 @@ use crate::load::load_report::tests::{poll_steps, ranked_load};
 
 const ADDRESS: &str = "http://worker:8000";
 
-/// Rank 1 pushes one waiting request at `start`, before rank 0 starts.
 fn pushing(url: &str, start: Instant) -> (Room, Arc<WorkerMonitor>) {
     let mut room = room(vec![load_limit(&[(QUEUED, 1.0)], 100.0, None)], 0);
     room.workers = [ready_worker(url, MODEL)].into();

@@ -1,11 +1,5 @@
-//! An older leader's ticket at a new leader whose hold its new arrivals
-//! filled before the ticket's gateway asked.
-
 use super::*;
 
-/// The cap holds no room for a ticket the new leader did not issue: where its own new arrivals
-/// filled the hold first, a request that states an older leader's number is refused as at the cap,
-/// though that number would stand ahead of theirs, and nothing is filed under it.
 #[test]
 fn an_older_terms_ticket_is_refused_where_new_arrivals_filled_the_hold() {
     let (older, term) = (2 << LeaseId::MINTED_UNDER, 3 << LeaseId::MINTED_UNDER);

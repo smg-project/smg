@@ -863,7 +863,6 @@ fn start_with_blocked_stdout(
     let mut guard = ChildGuard::new(spawn_harness(&mut command)?)?;
     let stderr = guard.harness.stderr.take().context("missing stderr")?;
 
-    // Drain the banner line so the harness is inside the signal-installed run.
     let banner =
         read_line_with_timeout(&mut pipe_read, guard.harness.id(), Duration::from_secs(15))?;
     let (_, run_folder) = banner
@@ -931,8 +930,6 @@ fn assert_signal_interrupts_blocked_report(
     let mut harness =
         start_with_blocked_stdout(root.path(), subcommand, mutant, true, &stand_in_tail)?;
 
-    // Fill stdout completely while keeping blocking mode, then release the stand-in
-    // so bed teardown finishes and reporting blocks on the undrained pipe.
     harness.fill_stdout()?;
     writeln!(release_file, "go")?;
     release_file.flush()?;
@@ -1264,14 +1261,12 @@ fn child_guard_drop_does_not_kill_unrelated_process() -> Result<()> {
     let mut unrelated = Command::new("sleep").arg("60").spawn()?;
     let unrelated_pid = i32::try_from(unrelated.id())?;
     let outcome = (|| -> Result<()> {
-        // Clean teardown: reap_clean marks the guard finished so Drop sends no signal.
         let mut clean = ChildGuard::new(spawn_harness(&mut Command::new("true"))?)?;
         clean.pids.push(unrelated_pid);
         clean.wait_until_exited(Duration::from_secs(5))?;
         let _ = clean.reap_clean()?;
         drop(clean);
 
-        // Unclean drop: kills only the harness's process group, never unrelated pids.
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "sleep 60 >/dev/null & echo $!; wait"])
             .stdout(Stdio::piped())

@@ -4,8 +4,6 @@ use metrics_exporter_prometheus::PrometheusBuilder;
 
 use super::*;
 
-/// The scrape of a recorder of its own after `records`, as series lines
-/// (no `# HELP` or `# TYPE`), sorted.
 fn series_after(records: &dyn Fn()) -> Vec<String> {
     let recorder = PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
@@ -20,9 +18,6 @@ fn series_after(records: &dyn Fn()) -> Vec<String> {
     series
 }
 
-/// The request counter and the duration histogram recorded through
-/// kept handles render exactly as with a key built per record, and one
-/// handle is kept per label set and model.
 #[test]
 fn router_records_render_the_same_through_kept_handles() {
     let records = || {
@@ -82,10 +77,6 @@ fn router_records_render_the_same_through_kept_handles() {
     }
 }
 
-/// A router error known by its status alone reads as the worker's: the
-/// status classes an operator asks about first (a deadline, a dropped
-/// connection, capacity pushback, the worker's own failure) each get
-/// their reason, and a status outside them is `other`.
 #[test]
 fn a_status_alone_names_the_reason_of_the_workers_answer() {
     use metrics_labels::*;
@@ -104,7 +95,6 @@ fn a_status_alone_names_the_reason_of_the_workers_answer() {
     ] {
         assert_eq!(error_reason_from_status(status), reason, "{status}");
     }
-    // The pool's two refusals of a request it could not place.
     assert_eq!(
         error_reason_for_refused_selection(StatusCode::NOT_FOUND),
         REASON_MODEL_NOT_FOUND
@@ -121,10 +111,6 @@ fn a_status_alone_names_the_reason_of_the_workers_answer() {
     );
 }
 
-/// Every sample of the router error family carries its `reason` next to
-/// its `error_type`, so a sum over `reason` is the count the family had
-/// before the label existed, and two causes under one class are two
-/// series.
 #[test]
 fn a_router_error_is_counted_under_its_class_and_its_reason() {
     use metrics_exporter_prometheus::PrometheusBuilder;

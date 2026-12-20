@@ -342,7 +342,6 @@ fn open_run(out: Option<PathBuf>, cells: &Path) -> Result<(PathBuf, Option<RunFo
             (out, Some(folder))
         }
     };
-    // The run folder as the run writes to it: follow links before printing.
     let out = suite::whole(&out)?;
     suite::apart(&out, cells)?;
     Ok((out, made))
@@ -386,7 +385,6 @@ fn finish_documents(
     code
 }
 
-// A folder that could not be removed leaves the run's verdict as it is.
 fn close_folder(
     closed: Result<Option<String>>,
     stdout: &mut impl Write,
