@@ -390,10 +390,14 @@ impl<G: Generation> Objects<G> {
         let mut read = standing.remainder.row(standing.object.as_ref());
         read.status = told;
         let object = self.build_again(&read);
+        #[cfg(feature = "in-process")]
+        let stated = self.stated_of(&standing.remainder, object.as_ref());
         let laid = Laid {
             count: host_count::of(&object),
             since: Arc::new(Since::new(object.status(), Instant::now())),
             object,
+            #[cfg(feature = "in-process")]
+            stated,
             ..standing
         };
         self.held.write().replace(row, Some((id.clone(), laid)));

@@ -13,9 +13,9 @@ use crate::engine::{FixedFacts, LentList, ListCell, Role};
 
 /// The registry constructs a generation under its guard: take no lock there. With `in-process`
 /// the worker crate builds each role's routing summary there without blocking
-/// ([`PoolRoutingSummary::by_worker_type`]); cutting lists, facts and reach waits for first use.
-/// Each list keeps its own cell for the generation's lifetime. Membership changes publish a new
-/// generation with empty cells; [`Generation::again`] shares the summaries and an initialized cut.
+/// ([`PoolRoutingSummary::by_worker_type`]); `Objects` precomputes lists, facts and reach after
+/// publication, with lazy fallback for stray writes. Membership changes publish fresh cells;
+/// [`Generation::again`] shares the summaries and an initialized cut.
 #[derive(Debug)]
 pub struct Members {
     members: Arc<[Arc<dyn Worker>]>,
@@ -131,6 +131,13 @@ impl Members {
             .get_or_init(|| self.with_cells(self.cut(&state(&self.members))))
     }
 
+    pub(super) fn precompute(
+        &self,
+        state: impl FnOnce(&[Arc<dyn Worker>]) -> Box<[Option<Stated>]>,
+    ) {
+        let _ = self.by_role_or_init(state);
+    }
+
     #[inline]
     pub(super) fn cut_or_init(
         &self,
@@ -173,6 +180,11 @@ impl Members {
     }
 
     /// Check the count in every build. A short zip would silently omit workers.
+    #[cfg(test)]
+    pub(super) fn is_cut(&self) -> bool {
+        self.by_role.get().is_some()
+    }
+
     fn cut(&self, stated: &[Option<Stated>]) -> Arc<Cut> {
         assert_eq!(stated.len(), self.members.len(), "one answer a member");
         let mut workers: [Vec<Arc<dyn Worker>>; 4] = Default::default();
