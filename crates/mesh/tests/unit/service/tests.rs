@@ -7,7 +7,7 @@ use std::{
 };
 
 use rustls::crypto::ring;
-use tokio::net::{TcpListener, TcpSocket};
+use tokio::{net::TcpListener, sync::oneshot};
 use tonic::{
     transport::{
         server::TcpIncoming, Certificate, ClientTlsConfig, Endpoint, Identity, Server,
@@ -133,21 +133,8 @@ async fn test_state_synchronization() {
     )
     .await;
 
-    // A hard stop closes E's listener and streams at once, as a process exit does; the handler's
-    // `shutdown` leaves the listener draining open streams, which a probe meets as a wedge.
-    let member_e = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .unwrap();
-    member_e.spawn(async move {
-        let (listener_e, addr_e) = bind_node().await;
-        let (server, _handler_e) =
-            MeshServerBuilder::new("E".to_string(), addr_e, addr_e, vec![addr_d]).build();
-        if let Err(e) = server.start_with_listener(listener_e).await {
-            tracing::error!("Mesh server failed: {}", e);
-        }
-    });
+    let proxy_e = SwitchableProxy::start().await;
+    let member_e = hard_stoppable_member("E", &proxy_e, addr_d).await;
     for (handler, name) in [
         (&handler_a, "A"),
         (&handler_b, "B"),
@@ -161,7 +148,9 @@ async fn test_state_synchronization() {
         )
         .await;
     }
+    proxy_e.point_to(None);
     member_e.shutdown_background();
+    proxy_e.wait_idle().await;
 
     handler_d.graceful_shutdown().await.unwrap();
 
@@ -194,11 +183,7 @@ async fn a_member_keeps_dialing_its_join_peer_until_it_is_up() {
     init();
     // A's address is held by a bound, non-listening socket so B's dials are refused and no other
     // socket is handed the port before A listens.
-    let socket_a = TcpSocket::new_v4().unwrap();
-    socket_a
-        .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-        .unwrap();
-    let addr_a = socket_a.local_addr().unwrap();
+    let (socket_a, addr_a) = bind_non_listening();
     let (listener_b, addr_b) = bind_node().await;
     let handler_b = mesh_run!("B", listener_b, addr_b, vec![addr_a]);
 
@@ -321,17 +306,23 @@ fn mtls_config(certs: &MtlsTestCerts) -> MTLSConfig {
 async fn wait_for_grpc_ping(dialer: &Dialer, name: &str, addr: SocketAddr) {
     let target = node_state(name, addr);
     let payload = gossip_message::Payload::Ping(Ping { state_sync: None });
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    loop {
-        if dialer.ping(&target, Some(payload.clone())).await.is_ok() {
-            return;
+    let mut last_err = None;
+    let ready = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match dialer.ping(&target, Some(payload.clone())).await {
+                Ok(_) => return,
+                Err(err) => {
+                    last_err = Some(err);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "Timeout waiting for gRPC ping readiness on {name} at {addr}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    })
+    .await;
+    assert!(
+        ready.is_ok(),
+        "Timeout waiting for gRPC ping readiness on {name} at {addr} (last error: {last_err:?})"
+    );
 }
 
 async fn mtls_node(
@@ -636,7 +627,15 @@ async fn the_sync_stream_runs_on_the_channel_the_probes_keep() {
                     == Some(b"channel".as_slice())
         },
         Duration::from_secs(20),
-        "A's value reaches B over the sync stream",
+        std::fmt::from_fn(|f| {
+            write!(
+                f,
+                "A's value reaches B over the sync stream: tables A={} B={}, value={:?}",
+                handler_a.state.read().len(),
+                handler_b.state.read().len(),
+                handler_b.mesh_kv().configs().get("config:shared"),
+            )
+        }),
     )
     .await;
 
@@ -690,12 +689,15 @@ async fn gossip_only_node(name: &str) -> (SocketAddr, ClusterState, tokio::task:
         .prepare(Some(listener))
         .await
         .expect("prepare gossip service");
+    let node_name = name.to_string();
     #[expect(
         clippy::disallowed_methods,
         reason = "gossip server runs for the duration of the test and is aborted on teardown"
     )]
     let task = tokio::spawn(async move {
-        let _ = server.serve(std::future::pending()).await;
+        if let Err(e) = server.serve(std::future::pending()).await {
+            tracing::error!("Gossip node {node_name} failed: {e}");
+        }
     });
     wait_for_grpc_ping(&Dialer::new(None), name, addr).await;
     (addr, state, task)
@@ -1346,6 +1348,36 @@ async fn watch_membership_advances_on_join_and_leave_and_stays_quiet_when_steady
     handler_a.shutdown();
 }
 
+// A hard stop closes the listener and streams at once, as a process exit does; the handler's
+// `shutdown` leaves the listener draining open streams, which a probe meets as a wedge.
+async fn hard_stoppable_member(
+    name: &str,
+    proxy: &SwitchableProxy,
+    join_peer: SocketAddr,
+) -> tokio::runtime::Runtime {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let name = name.to_string();
+    let advertise = proxy.addr;
+    let backend = Arc::clone(&proxy.backend);
+    rt.spawn(async move {
+        let (listener, bind_addr) = bind_node().await;
+        *backend.write() = Some(bind_addr);
+        let _ = ready_tx.send(());
+        let (server, _handler) =
+            MeshServerBuilder::new(name.clone(), bind_addr, advertise, vec![join_peer]).build();
+        if let Err(e) = server.start_with_listener(listener).await {
+            tracing::error!("Mesh server {name} failed: {e}");
+        }
+    });
+    ready_rx.await.expect("hard-stoppable member bound");
+    rt
+}
+
 #[tokio::test]
 async fn watch_membership_advances_when_a_peer_crashes_without_leaving() {
     init();
@@ -1353,19 +1385,8 @@ async fn watch_membership_advances_when_a_peer_crashes_without_leaving() {
     let (addr_a, handler_a) = plain_node("A").await;
     let mut watch_a = handler_a.watch_membership();
 
-    let member_b = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .unwrap();
-    member_b.spawn(async move {
-        let (listener_b, addr_b) = bind_node().await;
-        let (server, _handler_b) =
-            MeshServerBuilder::new("B".to_string(), addr_b, addr_b, vec![addr_a]).build();
-        if let Err(e) = server.start_with_listener(listener_b).await {
-            tracing::error!("Mesh server B failed: {e}");
-        }
-    });
+    let proxy_b = SwitchableProxy::start().await;
+    let member_b = hard_stoppable_member("B", &proxy_b, addr_a).await;
 
     wait_for(
         || {
@@ -1381,7 +1402,9 @@ async fn watch_membership_advances_when_a_peer_crashes_without_leaving() {
     .await;
     let _ = watch_a.borrow_and_update();
 
+    proxy_b.point_to(None);
     member_b.shutdown_background();
+    proxy_b.wait_idle().await;
 
     tokio::time::timeout(budget, async {
         loop {
@@ -1400,6 +1423,31 @@ async fn watch_membership_advances_when_a_peer_crashes_without_leaving() {
     .expect("A sees crashed B Down via membership watch");
 
     handler_a.shutdown();
+}
+
+#[tokio::test]
+async fn shutdown_stops_the_serving_mesh_server() {
+    init();
+    let (listener, addr) = bind_node().await;
+    let (server, handler) = MeshServerBuilder::new("A".to_string(), addr, addr, Vec::new()).build();
+    let prepared = server
+        .prepare_with_listener(listener)
+        .await
+        .expect("prepare mesh node");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "serving task is awaited to completion after handler.shutdown()"
+    )]
+    let task = tokio::spawn(prepared.serve());
+    wait_for_grpc_ping(&Dialer::new(None), "A", addr).await;
+
+    handler.shutdown();
+
+    let result = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("mesh server task exits after handler.shutdown()")
+        .expect("mesh server task does not panic");
+    assert!(result.is_ok(), "mesh server exited with error: {result:?}");
 }
 
 #[tokio::test]

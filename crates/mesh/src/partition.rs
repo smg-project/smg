@@ -53,8 +53,12 @@ impl PartitionDetector {
 
     /// Update last seen time for a node.
     pub fn update_last_seen(&self, node_name: &str) {
+        self.update_last_seen_at(node_name, Instant::now());
+    }
+
+    fn update_last_seen_at(&self, node_name: &str, now: Instant) {
         let mut last_seen = self.last_seen.write();
-        last_seen.insert(node_name.to_string(), Instant::now());
+        last_seen.insert(node_name.to_string(), now);
     }
 
     /// Classify the partition from the `Alive` nodes of `cluster_state` and when each was last

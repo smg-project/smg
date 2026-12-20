@@ -93,12 +93,11 @@ fn test_detect_partition_with_quorum() {
 
     let t0 = Instant::now();
     let later = t0 + Duration::from_secs(35);
-    {
-        let mut last_seen = detector.last_seen.write();
-        last_seen.insert("node3".to_string(), t0);
-        last_seen.insert("node1".to_string(), later);
-        last_seen.insert("node2".to_string(), later);
-    }
+    detector.update_last_seen_at("node1", t0);
+    detector.update_last_seen_at("node2", t0);
+    detector.update_last_seen_at("node3", t0);
+    detector.update_last_seen_at("node1", later);
+    detector.update_last_seen_at("node2", later);
 
     let state = detector.detect_partition_at(&cluster_state, later);
     assert_eq!(state, PartitionState::PartitionedWithQuorum);
@@ -115,12 +114,10 @@ fn test_detect_partition_without_quorum() {
 
     let t0 = Instant::now();
     let later = t0 + Duration::from_secs(35);
-    {
-        let mut last_seen = detector.last_seen.write();
-        last_seen.insert("node1".to_string(), later);
-        last_seen.insert("node2".to_string(), t0);
-        last_seen.insert("node3".to_string(), t0);
-    }
+    detector.update_last_seen_at("node1", t0);
+    detector.update_last_seen_at("node2", t0);
+    detector.update_last_seen_at("node3", t0);
+    detector.update_last_seen_at("node1", later);
 
     let state = detector.detect_partition_at(&cluster_state, later);
     assert_eq!(state, PartitionState::PartitionedWithoutQuorum);
@@ -176,11 +173,8 @@ fn test_get_unreachable_nodes_with_recent_updates() {
     );
 
     let t0 = Instant::now();
-    {
-        let mut last_seen = detector.last_seen.write();
-        last_seen.insert("node1".to_string(), t0);
-        last_seen.insert("node2".to_string(), t0 + Duration::from_secs(15));
-    }
+    detector.update_last_seen_at("node1", t0);
+    detector.update_last_seen_at("node2", t0 + Duration::from_secs(15));
 
     let unreachable =
         detector.get_unreachable_nodes_at(&cluster_state, t0 + Duration::from_secs(35));
