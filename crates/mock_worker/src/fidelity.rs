@@ -239,7 +239,7 @@ pub fn compare(
             .zip(&noise.measures)
             .zip(contrib.iter().zip(&rep_contrib))
         {
-            if !need.is_empty() && got.len() == need.len() {
+            if !need.is_empty() && got == need {
                 m.noise = n.value.map(f64::abs);
             }
         }
@@ -723,6 +723,20 @@ mod tests {
             .expect("itl_mean_mape");
         approx(itl_m.value, 100.0);
         assert_eq!(itl_m.noise, None);
+        assert!(disjoint
+            .measures
+            .iter()
+            .filter(|m| m.metric.starts_with("itl_"))
+            .all(|m| m.noise.is_none()));
+        let partial_itl = compare(&r_itl, &r_itl, Some(&rep_itl)).expect("partial itl");
+        assert_eq!(
+            partial_itl
+                .measures
+                .iter()
+                .find(|m| m.metric == "itl_mean_mape")
+                .and_then(|m| m.noise),
+            None
+        );
 
         // One side with `trace_row` and an older side without it still joins on `row`.
         let mixed = compare(&off_a, &parse("0,ok,100,10,0,10.0,50.0,2.0\n"), None).expect("mixed");
