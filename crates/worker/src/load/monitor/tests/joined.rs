@@ -1643,6 +1643,7 @@ async fn a_reversed_rank_fallback_poll_replay_preserves_publication_and_cursor()
         .0
         .publication;
     let before_cursor = before.cursor();
+    let before_rows = monitor.poll_totals().rows;
 
     let mut reversed = answer_of(1, 9);
     reversed.dp_rank_count = 2;
@@ -1666,6 +1667,7 @@ async fn a_reversed_rank_fallback_poll_replay_preserves_publication_and_cursor()
         .publication;
     assert_eq!(after_pub, before_pub);
     assert_eq!(after.cursor(), before_cursor);
+    assert_eq!(monitor.poll_totals().rows, before_rows);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1680,7 +1682,6 @@ async fn suppressed_replays_do_not_increment_published_poll_rows() {
     registry
         .register(Arc::clone(&replayed))
         .expect("registered");
-    registry.register(Arc::clone(&fresh)).expect("registered");
     let asked = time::Instant::now().into_std();
     let received = asked + Duration::from_millis(1);
     monitor.apply_pushed_load(&replayed, 0, &pushed(3), received);
@@ -1695,6 +1696,7 @@ async fn suppressed_replays_do_not_increment_published_poll_rows() {
     .await;
     assert_eq!(monitor.poll_totals().rows, before_rows);
 
+    registry.register(Arc::clone(&fresh)).expect("registered");
     sink.said.lock().clear();
     let run = monitor.polls.lock().run;
     let members = [Arc::clone(&replayed), Arc::clone(&fresh)];

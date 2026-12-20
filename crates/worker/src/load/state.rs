@@ -934,7 +934,8 @@ impl<G: Generation> LoadState<G> {
 
     /// Only the current Ready registration may change a URL's load. Check
     /// every outcome under the writer lock and mirror scored changes to the
-    /// engine gauges once the watch lock is released.
+    /// engine gauges once the watch lock is released. Returns the rank rows
+    /// of exact push replays it left unpublished.
     pub(super) fn publish(&self, mut outcomes: Vec<(Arc<dyn Worker>, LoadOutcome)>) -> usize {
         if outcomes.is_empty() {
             return 0;
@@ -1265,6 +1266,8 @@ fn collect_gauge_updates(
     }
 }
 
+/// Whether a replayed push repeats the live report: rows pair one-to-one by
+/// `dp_rank` in any order, so a rank listed twice on file never matches.
 fn same_published_push(old: &Reading, new: &Reading) -> bool {
     let (ol, nl) = (&old.load, &new.load);
     old.state == SampleState::Live
