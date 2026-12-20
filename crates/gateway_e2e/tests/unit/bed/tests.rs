@@ -67,6 +67,15 @@ pub(crate) fn with_spec(bed: &mut Bed, dir: PathBuf, name: &str, bytes: &[u8]) {
     bed.specs.insert(name.to_string(), bytes.to_vec());
 }
 
+pub(crate) fn set_prior_receipts(
+    bed: &mut Bed,
+    idx: usize,
+    receipts: Vec<crate::receipts::Receipt>,
+) {
+    bed.workers[idx].prior_received_at_replace = receipts.len() as u64;
+    bed.workers[idx].prior_receipts = receipts;
+}
+
 pub(crate) fn gateway_of(bed: &mut Bed) -> &mut String {
     &mut bed.gateways[0].url
 }

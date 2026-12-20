@@ -53,6 +53,12 @@ impl Worker {
         self.prior_received_at_replace
     }
 
+    pub(crate) fn prior_receipts_before_registration(&self) -> &[Receipt] {
+        let n =
+            usize::try_from(self.prior_received_at_replace).unwrap_or(self.prior_receipts.len());
+        &self.prior_receipts[..n.min(self.prior_receipts.len())]
+    }
+
     #[cfg(test)]
     pub(crate) fn set_prior_before_registration(&mut self, count: u64) {
         self.prior_received_at_replace = count;

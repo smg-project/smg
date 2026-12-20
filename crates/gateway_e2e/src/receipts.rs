@@ -46,7 +46,7 @@ impl Sent {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Receipt {
     pub worker: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -343,55 +343,57 @@ impl Receipts {
         }
     }
 
-    /// Counts unmatched receipts for `worker` whose every candidate send satisfies `pred`.
-    pub(crate) fn count_unmatched_where(&self, worker: &str, pred: impl Fn(usize) -> bool) -> u64 {
+    /// Counts unmatched receipts for `worker` accepted by `keep_receipt` whose every
+    /// current-registration candidate send satisfies `pred`.
+    pub(crate) fn count_unmatched_where(
+        &self,
+        worker: &str,
+        after: usize,
+        mut keep_receipt: impl FnMut(&Receipt) -> bool,
+        pred: impl Fn(usize) -> bool,
+    ) -> u64 {
         if !self.unmatched.iter().any(|r| r.worker == worker) {
             return 0;
         }
-        let owners = owner_maps(&self.sent);
-        let mut http_ok: HashMap<&str, bool> = HashMap::new();
-        let mut eff_ok: HashMap<&str, bool> = HashMap::new();
-        let mut wire_ok: HashMap<&str, bool> = HashMap::new();
+        let (mut http, mut eff, mut wire) = (HashMap::new(), HashMap::new(), HashMap::new());
+        let (mut http_ok, mut eff_ok, mut wire_ok) =
+            (HashMap::new(), HashMap::new(), HashMap::new());
         for (idx, entry) in self.sent.iter().enumerate() {
-            let ok = pred(idx);
-            each_http_key(entry, |k| *http_ok.entry(k).or_insert(true) &= ok);
-            *eff_ok.entry(entry.effective_id()).or_insert(true) &= ok;
-            if let Some(wire_key) = entry.wire_key() {
-                *wire_ok.entry(wire_key).or_insert(true) &= ok;
-            }
-        }
-        let mut count = 0_u64;
-        for r in &self.unmatched {
-            if r.worker != worker {
+            if idx < after && !entry.open {
                 continue;
             }
-            let ok = match resolve(r, &owners.http, &owners.effective, &owners.wire, self.grpc) {
+            let ok = pred(idx);
+            each_http_key(entry, |k| {
+                record_owner(&mut http, k, idx);
+                *http_ok.entry(k).or_insert(true) &= ok;
+            });
+            record_owner(&mut eff, entry.effective_id(), idx);
+            *eff_ok.entry(entry.effective_id()).or_insert(true) &= ok;
+            if let Some(k) = entry.wire_key() {
+                record_owner(&mut wire, k, idx);
+                *wire_ok.entry(k).or_insert(true) &= ok;
+            }
+        }
+        self.unmatched
+            .iter()
+            .filter(|r| r.worker == worker && keep_receipt(r))
+            .filter(|r| match resolve(r, &http, &eff, &wire, self.grpc) {
                 Resolved::Matched(i) => pred(i),
-                Resolved::AmbiguousKey(key, _, AmbiguousKind::Http) => {
-                    http_ok.get(key).copied().unwrap_or(false)
+                Resolved::AmbiguousKey(k, _, AmbiguousKind::Http) => http_ok.get(k) == Some(&true),
+                Resolved::AmbiguousKey(k, _, AmbiguousKind::Effective) => {
+                    eff_ok.get(k) == Some(&true)
                 }
-                Resolved::AmbiguousKey(key, _, AmbiguousKind::Effective) => {
-                    eff_ok.get(key).copied().unwrap_or(false)
-                }
-                Resolved::AmbiguousKey(key, _, AmbiguousKind::Wire) => {
-                    wire_ok.get(key).copied().unwrap_or(false)
-                }
+                Resolved::AmbiguousKey(k, _, AmbiguousKind::Wire) => wire_ok.get(k) == Some(&true),
                 Resolved::AmbiguousOverlap {
                     uniques, shared, ..
                 } => {
                     (!uniques.is_empty() || !shared.is_empty())
                         && uniques.iter().all(|&i| pred(i))
-                        && shared
-                            .iter()
-                            .all(|(key, _)| wire_ok.get(key).copied().unwrap_or(false))
+                        && shared.iter().all(|(k, _)| wire_ok.get(k) == Some(&true))
                 }
                 Resolved::Unmatched => false,
-            };
-            if ok {
-                count = count.saturating_add(1);
-            }
-        }
-        count
+            })
+            .count() as u64
     }
 
     pub fn of_send<'a>(&'a self, send: &'a str) -> impl Iterator<Item = (&'a Sent, &'a [Receipt])> {
@@ -449,6 +451,11 @@ fn each_http_key<'a>(entry: &'a Sent, mut f: impl FnMut(&'a str)) {
     if !is_acceptable_inbound_id(&entry.id) {
         if let Some(echoed) = entry.echoed_id.as_deref() {
             f(echoed);
+        } else {
+            let trimmed = entry.id.trim_matches([' ', '\t']);
+            if trimmed != entry.id && is_acceptable_inbound_id(trimmed) {
+                f(trimmed);
+            }
         }
     }
 }

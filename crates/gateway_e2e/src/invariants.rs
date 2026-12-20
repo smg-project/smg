@@ -413,22 +413,35 @@ fn placed_since_registration(seen: &Seen, worker: &Worker, counted: u64) -> bool
             .find(|sg| sg.name == gw && idx < sg.sent_end)
             .is_some_and(|sg| has_booked(&sg.page))
     };
+    let mut pre = std::collections::HashMap::<&crate::receipts::Receipt, usize>::new();
+    for r in worker.prior_receipts_before_registration() {
+        *pre.entry(r).or_insert(0) += 1;
+    }
+    let mut take_pre = |r: &crate::receipts::Receipt| {
+        let Some(n) = pre.get_mut(r) else {
+            return false;
+        };
+        *n -= 1;
+        if *n == 0 {
+            pre.remove(r);
+        }
+        true
+    };
     let mut stopped = 0_u64;
-    for idx in after..seen.receipts.sent.len() {
-        if stopped_owned(idx) {
-            let count = seen
-                .receipts
-                .receipts_of_sent(idx)
-                .iter()
-                .filter(|r| r.worker == worker.name)
-                .count() as u64;
-            stopped = stopped.saturating_add(count);
+    for idx in 0..seen.receipts.sent.len() {
+        let owned = idx >= after && stopped_owned(idx);
+        for r in seen.receipts.receipts_of_sent(idx) {
+            if r.worker == worker.name && !take_pre(r) && owned {
+                stopped = stopped.saturating_add(1);
+            }
         }
     }
-    stopped = stopped.saturating_add(
-        seen.receipts
-            .count_unmatched_where(&worker.name, stopped_owned),
-    );
+    stopped = stopped.saturating_add(seen.receipts.count_unmatched_where(
+        &worker.name,
+        after,
+        |r| !take_pre(r),
+        stopped_owned,
+    ));
     since > own_since.saturating_add(stopped)
 }
 

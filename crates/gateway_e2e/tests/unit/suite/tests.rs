@@ -1874,13 +1874,13 @@ async fn post_restart_until_mark_does_not_exempt_stopped_process() {
                - resume: lead\n\
                - restart: gateway\n\
                - pause: lead\n\
-               - send: { as: later }\n\
+               - send: { as: later, count: 2 }\n\
                - resume: lead\n\
                - mark: m\n\
              expect:\n\
                - answers: { of: early, status: 200 }\n\
                - answers: { of: later, status: 200 }\n\
-               - metric: { name: smg_policy_placed_without_controller_total, labels: { reason: late }, until: m, is: 1 }\n",
+               - metric: { name: smg_policy_placed_without_controller_total, labels: { reason: late }, until: m, is: 2 }\n",
         )
         .unwrap(),
         spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
@@ -1893,7 +1893,7 @@ async fn post_restart_until_mark_does_not_exempt_stopped_process() {
     };
     let marks = BTreeMap::from([(
         "m".to_string(),
-        BTreeMap::from([("gateway".to_string(), vec![late(1.0)])]),
+        BTreeMap::from([("gateway".to_string(), vec![late(2.0)])]),
     )]);
     let stopped = vec![StoppedGateway {
         name: "gateway".to_string(),
@@ -1906,7 +1906,7 @@ async fn post_restart_until_mark_does_not_exempt_stopped_process() {
         local_hits: vec![("req-early".to_string(), "early".to_string())],
         ..StoppedGateway::default()
     }];
-    let final_page = vec![late(1.0)];
+    let final_page = vec![late(2.0)];
     let client = http::client().unwrap();
     let (_, findings) = trace::check_with_stopped(
         &loaded,
