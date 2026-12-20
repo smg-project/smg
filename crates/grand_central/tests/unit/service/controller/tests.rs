@@ -52,6 +52,17 @@ use crate::{
 #[cfg(feature = "follower")]
 mod silent_gateways;
 
+impl Controller {
+    async fn serve_until(
+        self,
+        shutdown: impl std::future::Future<Output = ()>,
+        fault: impl std::future::Future<Output = Error>,
+    ) -> Result<(), Error> {
+        let warm = super::warm_up::executable(self.config.controller_id.clone());
+        Box::pin(self.serve_with(shutdown, fault, warm)).await
+    }
+}
+
 struct GivesWay {
     lease: MemoryLease,
     writes: u32,
