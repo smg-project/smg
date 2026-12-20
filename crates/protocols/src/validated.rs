@@ -1040,10 +1040,19 @@ fn stock<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Response> {
 }
 
 #[cfg(feature = "axum")]
-fn checked<T: Validate + Normalizable>(mut data: T) -> Result<ValidatedJson<T>, Response> {
-    data.normalize();
+fn checked<T: Validate + Normalizable + 'static>(
+    mut data: T,
+) -> Result<ValidatedJson<T>, Response> {
+    let validated = if let Some(chat) =
+        (&mut data as &mut dyn std::any::Any).downcast_mut::<crate::chat::ChatCompletionRequest>()
+    {
+        chat.normalize_and_validate()
+    } else {
+        data.normalize();
+        data.validate()
+    };
 
-    data.validate().map_err(|validation_errors| {
+    validated.map_err(|validation_errors| {
         let (param, code) = first_violation(&validation_errors);
         rejection(
             StatusCode::BAD_REQUEST,
