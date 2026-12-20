@@ -1953,6 +1953,7 @@ async fn create_local_worker_deduplicates_cards_and_keeps_alias_overlapping_seco
     );
 }
 
+#[tracing_test::traced_test]
 #[tokio::test]
 async fn create_local_worker_keeps_single_card_for_grpc_and_zmq() {
     for (mode, url, model_path, models, expected_id, expected_ctx) in [
@@ -2015,6 +2016,79 @@ async fn create_local_worker_keeps_single_card_for_grpc_and_zmq() {
         assert_eq!(built[0].id, expected_id);
         assert_eq!(built[0].context_length, expected_ctx);
     }
+    assert!(logs_contain("Dropping secondary model cards"));
+    assert!(logs_contain("secondary"));
+}
+
+#[tokio::test]
+async fn create_local_worker_refresh_preserves_explicit_non_llm_secondary_model_type() {
+    let mut spec = WorkerSpec::new("http://worker-embed-sec:8000");
+    spec.models = WorkerModels::Multi(vec![
+        ModelCard::new("primary"),
+        ModelCard::new("embed").with_model_type(ModelType::EMBEDDINGS),
+    ]);
+    let initial = labels_of(&[("is_embedding", "true")]);
+    let mut data = local_data(spec, ConnectionMode::Http, ordinary_host());
+    data.discovered_labels = initial.clone();
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    assert_eq!(
+        CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+        StepResult::Success
+    );
+    let worker = ctx.data.actual_workers.unwrap().remove(0);
+    let embed = worker.models().remove(1);
+    assert_eq!(embed.id, "embed");
+    assert_eq!(embed.model_type, ModelType::EMBEDDINGS);
+
+    let refreshed = labels_of(&[("is_embedding", "false")]);
+    let (next, changed) = card_for_worker_labels(worker.as_ref(), &embed, &initial, &refreshed);
+    assert_eq!(next.model_type, ModelType::EMBEDDINGS);
+    assert!(changed.is_empty());
+
+    let with_vision = labels_of(&[("is_embedding", "false"), ("supports_vision", "true")]);
+    let (next, changed) = card_for_worker_labels(worker.as_ref(), &embed, &initial, &with_vision);
+    assert_eq!(next.model_type, ModelType::EMBEDDINGS | ModelType::VISION);
+    assert_eq!(changed, ["model_type"]);
+}
+
+#[tokio::test]
+async fn create_local_worker_applies_and_refreshes_per_model_max_model_len_independently() {
+    let mut spec = WorkerSpec::new("http://worker-per-model-len:8000");
+    spec.models = WorkerModels::Multi(vec![
+        ModelCard::new("m1"),
+        ModelCard::new("m2"),
+        ModelCard::new("m3"),
+    ]);
+    let initial = labels_of(&[
+        ("max_model_len", "4096"),
+        ("model_max_model_lens_json", r#"{"m1":4096,"m2":4096}"#),
+    ]);
+    let mut data = local_data(spec, ConnectionMode::Http, ordinary_host());
+    data.discovered_labels = initial.clone();
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    assert_eq!(
+        CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+        StepResult::Success
+    );
+    let worker = ctx.data.actual_workers.unwrap().remove(0);
+    assert_eq!(worker.context_length("m1"), Some(4096));
+    assert_eq!(worker.context_length("m2"), Some(4096));
+    assert_eq!(worker.models()[2].context_length, None);
+
+    let fresh = labels_of(&[
+        ("max_model_len", "8192"),
+        ("model_max_model_lens_json", r#"{"m1":8192,"m2":4096}"#),
+    ]);
+    let cards = worker.models();
+    let (m1, m1_changed) = card_for_worker_labels(worker.as_ref(), &cards[0], &initial, &fresh);
+    let (m2, m2_changed) = card_for_worker_labels(worker.as_ref(), &cards[1], &initial, &fresh);
+    let (m3, m3_changed) = card_for_worker_labels(worker.as_ref(), &cards[2], &initial, &fresh);
+    assert_eq!(m1.context_length, Some(8192));
+    assert_eq!(m1_changed, ["context_length"]);
+    assert_eq!(m2.context_length, Some(4096));
+    assert!(m2_changed.is_empty());
+    assert_eq!(m3.context_length, None);
+    assert!(m3_changed.is_empty());
 }
 
 #[tokio::test]

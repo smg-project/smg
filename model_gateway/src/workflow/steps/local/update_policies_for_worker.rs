@@ -8,7 +8,7 @@ use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowRe
 use super::remove_from_policy_registry::RemoveFromPolicyRegistryStep;
 use crate::{
     policies::as_cache_aware,
-    routers::common::pd_admission,
+    routers::common::{pd_admission, snapshot::WorkerRegistry},
     workflow::{
         data::{require_app_context, WorkerUpdateWorkflowData},
         steps::shared::{start_kv_stream, UpdatePoliciesStep},
@@ -55,7 +55,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdatePoliciesForWorkerStep {
 
         let affected_models: HashSet<String> = updated_workers
             .iter()
-            .map(|w| w.model_id().to_string())
+            .flat_map(WorkerRegistry::policy_model_ids)
             .collect();
 
         debug!(

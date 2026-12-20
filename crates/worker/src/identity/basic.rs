@@ -110,6 +110,8 @@ pub const CONTEXT_WINDOW_LABELS: [&str; 5] = [
     "max_seq_len",
 ];
 
+pub(crate) const MODEL_MAX_MODEL_LENS_LABEL: &str = "model_max_model_lens_json";
+
 /// A hand-set running or context window drops the engine's figure under every other spelling of
 /// that family, which the reader may otherwise prefer.
 pub fn merge_labels(
@@ -125,6 +127,13 @@ pub fn merge_labels(
                 }
             }
         }
+    }
+    if CONTEXT_WINDOW_LABELS
+        .iter()
+        .any(|key| by_hand.contains_key(*key))
+        && !by_hand.contains_key(MODEL_MAX_MODEL_LENS_LABEL)
+    {
+        labels.remove(MODEL_MAX_MODEL_LENS_LABEL);
     }
     for (key, value) in by_hand {
         labels.insert(key.clone(), value.clone());
@@ -923,30 +932,46 @@ pub(crate) enum ZmqRankDiscovery {
     },
 }
 
+struct ActiveCards {
+    models: Arc<WorkerModels>,
+    index: HashMap<String, usize>,
+}
+
 pub(crate) struct CardProviders {
-    spec: HashMap<String, Option<ProviderType>>,
-    active: ArcSwap<HashMap<String, Option<ProviderType>>>,
+    spec_index: HashMap<String, usize>,
+    active: ArcSwap<ActiveCards>,
     single_spec: Option<ProviderType>,
 }
 
 impl CardProviders {
     pub(crate) fn from_spec(cards: &[ModelCard]) -> Self {
         Self {
-            spec: index_card_providers(cards),
-            active: ArcSwap::from_pointee(HashMap::new()),
+            spec_index: index_card_names(cards),
+            active: ArcSwap::from_pointee(ActiveCards {
+                models: Arc::new(WorkerModels::Wildcard),
+                index: HashMap::new(),
+            }),
             single_spec: shared_card_provider(cards).cloned(),
         }
     }
 }
 
-fn index_card_providers(cards: &[ModelCard]) -> HashMap<String, Option<ProviderType>> {
-    let mut out: HashMap<String, Option<ProviderType>> = HashMap::with_capacity(cards.len());
-    for card in cards {
-        for name in std::iter::once(&card.id).chain(&card.aliases) {
-            let slot = out.entry(name.clone()).or_default();
-            if slot.is_none() {
-                slot.clone_from(&card.provider);
-            }
+fn card_by_name<'a>(
+    models: &'a WorkerModels,
+    index: &HashMap<String, usize>,
+    id: &str,
+) -> Option<&'a ModelCard> {
+    index.get(id).and_then(|&i| models.all().get(i))
+}
+
+fn index_card_names(cards: &[ModelCard]) -> HashMap<String, usize> {
+    let mut out = HashMap::with_capacity(cards.len());
+    for (idx, card) in cards.iter().enumerate() {
+        out.entry(card.id.clone()).or_insert(idx);
+    }
+    for (idx, card) in cards.iter().enumerate() {
+        for alias in &card.aliases {
+            out.entry(alias.clone()).or_insert(idx);
         }
     }
     out
@@ -1893,12 +1918,23 @@ impl Worker for BasicWorker {
         self.engine_connector.clone()
     }
 
+    fn provider_for_model(&self, model_id: &str) -> Option<&ProviderType> {
+        card_by_name(
+            &self.metadata.spec.models,
+            &self.card_providers.spec_index,
+            model_id,
+        )
+        .and_then(|c| c.provider.as_ref())
+        .or(self.metadata.spec.provider.as_ref())
+    }
+
     fn supports_model(&self, model_id: &str) -> bool {
-        let overridden = self.models_override.load();
-        if !overridden.is_wildcard() {
-            return overridden.supports(model_id);
+        let active = self.card_providers.active.load();
+        if !active.models.is_wildcard() {
+            return active.index.contains_key(model_id);
         }
-        self.metadata.supports_model(model_id)
+        self.metadata.spec.models.is_wildcard()
+            || self.card_providers.spec_index.contains_key(model_id)
     }
 
     fn models(&self) -> Vec<ModelCard> {
@@ -1911,9 +1947,17 @@ impl Worker for BasicWorker {
 
     fn known_card_provider(&self, model_id: &str) -> Option<Option<ProviderType>> {
         let active = self.card_providers.active.load();
-        match (active.get(model_id), self.card_providers.spec.get(model_id)) {
-            (Some(a), Some(s)) => Some(a.clone().or_else(|| s.clone())),
-            (a, s) => a.or(s).cloned(),
+        let active_provider =
+            card_by_name(&active.models, &active.index, model_id).map(|c| c.provider.clone());
+        let spec_provider = card_by_name(
+            &self.metadata.spec.models,
+            &self.card_providers.spec_index,
+            model_id,
+        )
+        .map(|c| c.provider.clone());
+        match (active_provider, spec_provider) {
+            (Some(a), Some(s)) => Some(a.or(s)),
+            (a, s) => a.or(s),
         }
     }
 
@@ -1922,12 +1966,15 @@ impl Worker for BasicWorker {
     }
 
     fn context_length(&self, model_id: &str) -> Option<u32> {
-        let overridden = self.models_override.load();
-        if overridden.is_wildcard() {
-            context_length_from(&self.metadata.spec.models, model_id)
+        let active = self.card_providers.active.load();
+        let (models, index) = if active.models.is_wildcard() {
+            (&self.metadata.spec.models, &self.card_providers.spec_index)
         } else {
-            context_length_from(&overridden, model_id)
-        }
+            (active.models.as_ref(), &active.index)
+        };
+        card_by_name(models, index, model_id)
+            .or_else(|| models.primary())
+            .and_then(|c| c.context_length)
     }
 
     fn set_models(&self, models: Vec<ModelCard>) {
@@ -1936,11 +1983,13 @@ impl Worker for BasicWorker {
             models.len(),
             self.metadata.redacted_url
         );
-        self.card_providers
-            .active
-            .store(Arc::new(index_card_providers(&models)));
-        self.models_override
-            .store(Arc::new(WorkerModels::from(models)));
+        let index = index_card_names(&models);
+        let models = Arc::new(WorkerModels::from(models));
+        self.card_providers.active.store(Arc::new(ActiveCards {
+            models: Arc::clone(&models),
+            index,
+        }));
+        self.models_override.store(models);
     }
 
     async fn load_source(&self) -> Option<Arc<dyn LoadSource>> {

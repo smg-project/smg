@@ -2095,3 +2095,62 @@ fn basic_worker_card_provider_index_tracks_spec_and_overrides() {
     let wildcard = BasicWorkerBuilder::new("http://proxy:8003").build();
     assert_eq!(wildcard.single_spec_provider(), None);
 }
+
+#[test]
+fn test_basic_worker_card_index_prefers_canonical_id_over_earlier_alias() {
+    use crate::worker::ProviderType;
+
+    let worker = BasicWorkerBuilder::new("http://proxy:8004")
+        .models(vec![
+            ModelCard::new("a")
+                .with_alias("b")
+                .with_provider(ProviderType::OpenAI)
+                .with_context_length(1024),
+            ModelCard::new("b").with_context_length(4096),
+        ])
+        .build();
+
+    assert_eq!(worker.known_card_provider("b"), Some(None));
+    assert_eq!(worker.provider_for_model("b"), None);
+    assert_eq!(worker.provider_for_model("a"), Some(&ProviderType::OpenAI));
+    assert_eq!(worker.context_length("b"), Some(4096));
+    assert!(worker.supports_model("b"));
+
+    let with_provider = BasicWorkerBuilder::new("http://proxy:8005")
+        .models(vec![
+            ModelCard::new("a")
+                .with_alias("b")
+                .with_provider(ProviderType::OpenAI)
+                .with_context_length(1024),
+            ModelCard::new("b")
+                .with_provider(ProviderType::Anthropic)
+                .with_context_length(4096),
+        ])
+        .build();
+
+    assert_eq!(
+        with_provider.provider_for_model("b"),
+        Some(&ProviderType::Anthropic)
+    );
+    assert_eq!(
+        with_provider.known_card_provider("b"),
+        Some(Some(ProviderType::Anthropic))
+    );
+    assert_eq!(with_provider.context_length("b"), Some(4096));
+
+    with_provider.set_models(vec![
+        ModelCard::new("a")
+            .with_alias("b")
+            .with_provider(ProviderType::OpenAI)
+            .with_context_length(2048),
+        ModelCard::new("b")
+            .with_provider(ProviderType::Gemini)
+            .with_context_length(8192),
+    ]);
+    assert_eq!(with_provider.context_length("b"), Some(8192));
+    assert!(with_provider.supports_model("b"));
+    assert_eq!(
+        with_provider.known_card_provider("b"),
+        Some(Some(ProviderType::Gemini))
+    );
+}

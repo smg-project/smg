@@ -727,3 +727,30 @@ async fn a_text_that_names_no_runtime_is_refused_before_a_connect() {
     );
     assert_eq!(connector.connects(), 0);
 }
+
+#[tokio::test]
+async fn http_discovery_records_per_model_max_model_len_by_canonical_id() {
+    use http::StatusCode;
+
+    let models = serde_json::json!({"data": [
+        {"id": "m1", "max_model_len": 8192},
+        {"id": "m2", "max_model_len": 4096},
+        {"id": "m3"}
+    ]});
+    let client = worker_client();
+    let base = serve_json_routes(vec![("/v1/models", StatusCode::OK, models)]).await;
+
+    let via_list = model_list_labels(&client, &base, None).await;
+    assert_eq!(label(&via_list, "max_model_len"), Some("8192"));
+    assert_eq!(
+        label(&via_list, "model_max_model_lens_json"),
+        Some(r#"{"m1":8192,"m2":4096}"#)
+    );
+
+    let via_info = read_info_routes(&client, &base, None, false).await.unwrap();
+    assert_eq!(label(&via_info, "max_model_len"), Some("8192"));
+    assert_eq!(
+        label(&via_info, "model_max_model_lens_json"),
+        Some(r#"{"m1":8192,"m2":4096}"#)
+    );
+}

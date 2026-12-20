@@ -2416,3 +2416,52 @@ async fn a_label_refresh_re_derives_every_card_of_a_multi_model_local_worker() {
         .expect("worker stays registered");
     assert!(Arc::ptr_eq(&kept, &rebuilt));
 }
+
+#[tokio::test]
+async fn a_multi_model_refresh_updates_only_the_model_whose_discovered_limit_changed() {
+    use smg_worker::workflow::{CreateLocalWorkerStep, WorkerKind};
+
+    use crate::workflow::{data::WorkerRegistrationMode, steps::create_worker_workflow_data};
+
+    let url = "http://w-per-model:8000";
+    let app_ctx = make_app_context(&[]);
+    let mut spec = WorkerSpec::new(url);
+    spec.models = WorkerModels::Multi(vec![ModelCard::new("m1"), ModelCard::new("m2")]);
+    let mut data = create_worker_workflow_data(
+        spec,
+        WorkerRegistrationMode::Upsert,
+        Arc::clone(&app_ctx),
+        WorkerJobAsker::Api,
+    );
+    data.worker_kind = Some(WorkerKind::Local);
+    data.connection_mode = Some(ConnectionMode::Http);
+    data.http_client_handle = Some(Arc::new(http_client()));
+    data.discovered_labels = labels_of(&[
+        ("max_model_len", "4096"),
+        ("model_max_model_lens_json", r#"{"m1":4096,"m2":4096}"#),
+    ]);
+    let mut registration = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    assert_eq!(
+        CreateLocalWorkerStep
+            .execute(&mut registration)
+            .await
+            .unwrap(),
+        StepResult::Success
+    );
+    let worker = Arc::clone(&registration.data.actual_workers.as_ref().unwrap()[0]);
+    app_ctx
+        .worker_registry
+        .register(Arc::clone(&worker))
+        .unwrap();
+
+    let fresh = labels_of(&[
+        ("max_model_len", "8192"),
+        ("model_max_model_lens_json", r#"{"m1":8192,"m2":4096}"#),
+    ]);
+    let mut refresh = make_refresh_context(Arc::clone(&app_ctx), worker, fresh);
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut refresh).await);
+
+    let rebuilt = app_ctx.worker_registry.get_by_url(url).unwrap();
+    assert_eq!(rebuilt.context_length("m1"), Some(8192));
+    assert_eq!(rebuilt.context_length("m2"), Some(4096));
+}

@@ -547,10 +547,18 @@ impl WorkerModels {
         match self {
             Self::Wildcard => None,
             Self::Single(card) => card.matches(id).then_some(card.as_ref()),
-            Self::Multi(cards) => cards
-                .iter()
-                .find(|m| m.id == id)
-                .or_else(|| cards.iter().find(|m| m.aliases.iter().any(|a| a == id))),
+            Self::Multi(cards) => {
+                let mut alias_match = None;
+                for card in cards {
+                    if card.id == id {
+                        return Some(card);
+                    }
+                    if alias_match.is_none() && card.aliases.iter().any(|a| a == id) {
+                        alias_match = Some(card);
+                    }
+                }
+                alias_match
+            }
         }
     }
 

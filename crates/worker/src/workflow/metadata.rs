@@ -16,7 +16,7 @@ use crate::{
         http_client::STALE_POOL_TLS_POLICY,
     },
     identity::{
-        basic::{ConnectionMode, RuntimeType},
+        basic::{ConnectionMode, RuntimeType, MODEL_MAX_MODEL_LENS_LABEL},
         endpoint::Endpoint,
         metadata::{check_worker_key, http_route_url},
         sampling_defaults::{SamplingDefaults, DEFAULT_SAMPLING_PARAMS_LABEL},
@@ -311,6 +311,7 @@ async fn read_info_routes_guarded(
                         .or_insert_with(|| len.to_string());
                 }
             }
+            record_model_max_lens(&mut labels, &models);
         }
         Err(MetadataError::PolicySuperseded(e)) => return Err(e),
         Err(MetadataError::Failed(e)) if strict => return Err(format!("/v1/models: {e}")),
@@ -362,6 +363,7 @@ async fn read_model_list_and_path_guarded(
                     labels.insert("max_model_len".to_string(), len.to_string());
                 }
             }
+            record_model_max_lens(&mut labels, &models);
         }
         Err(MetadataError::PolicySuperseded(e)) => return Err(e),
         Err(MetadataError::Failed(e)) if strict => return Err(format!("/v1/models: {e}")),
@@ -387,6 +389,23 @@ async fn read_model_list_and_path_guarded(
     }
 
     Ok(labels)
+}
+
+fn record_model_max_lens(labels: &mut HashMap<String, String>, models: &ModelsResponse) {
+    let mut per_model = std::collections::BTreeMap::new();
+    for entry in &models.data {
+        if let (Some(id), Some(len)) = (
+            entry.id.as_deref().filter(|id| !id.is_empty()),
+            entry.max_model_len.filter(|&n| n > 0),
+        ) {
+            per_model.entry(id).or_insert(len);
+        }
+    }
+    if !per_model.is_empty() {
+        if let Ok(json) = serde_json::to_string(&per_model) {
+            labels.insert(MODEL_MAX_MODEL_LENS_LABEL.to_string(), json);
+        }
+    }
 }
 
 #[cfg(test)]
