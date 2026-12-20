@@ -92,6 +92,14 @@ async fn connected_ranks_preserves_opaque_identity_handshake_ranks() {
         .await,
         Some((vec![0, 64], None))
     );
+    assert_eq!(
+        connect_pair([
+            (EngineId::from_engine_index(1), 0),
+            (EngineId::from(b"opaque-r2"), 2),
+        ])
+        .await,
+        Some((vec![1, 2], Some(0b110)))
+    );
 }
 
 #[tokio::test]
@@ -140,6 +148,61 @@ async fn tokenspeed_mixed_opaque_peer_keeps_logical_rank_of_indexed_engine() {
     let _second = second.expect("opaque engine");
     let link = EngineLink::default();
     let _ = link.client.set(client.expect("connect"));
+    assert_eq!(
+        link.connected_ranks()
+            .map(|(ranks, mask)| (ranks.to_vec(), mask)),
+        Some((vec![0, 1], Some(0b11)))
+    );
+}
+
+#[tokio::test]
+async fn tokenspeed_mixed_opaque_peer_preserves_distinct_declared_ranks() {
+    use engine_zmq_client::{
+        mock_engine::{connect_to_frontend, default_ready_response},
+        protocol::handshake::EngineCoreReadyResponse,
+        EngineId,
+    };
+    use openai_protocol::worker::RuntimeType;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+    let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+    let (client, indexed, opaque) = tokio::join!(
+        ZmqEngineClient::connect(
+            &hs,
+            &inp,
+            &out,
+            2,
+            "test-model".into(),
+            EosTokenIds::default(),
+            RuntimeType::TokenSpeed,
+            Duration::from_secs(10),
+        ),
+        connect_to_frontend(
+            &hs,
+            EngineId::from_engine_index(1),
+            EngineCoreReadyResponse {
+                data_parallel_size: 2,
+                data_parallel_rank: 1,
+                ..default_ready_response()
+            },
+        ),
+        connect_to_frontend(
+            &hs,
+            EngineId::from(b"opaque-r0"),
+            EngineCoreReadyResponse {
+                data_parallel_size: 2,
+                data_parallel_rank: 0,
+                ..default_ready_response()
+            },
+        ),
+    );
+    let _indexed = indexed.expect("indexed engine");
+    let _opaque = opaque.expect("opaque engine");
+    let client = client.expect("connect");
+    assert_eq!(client.rank_of_engine(1), Some(1));
+    let link = EngineLink::default();
+    let _ = link.client.set(client);
     assert_eq!(
         link.connected_ranks()
             .map(|(ranks, mask)| (ranks.to_vec(), mask)),

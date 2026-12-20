@@ -226,12 +226,28 @@ impl EngineLink {
         }
     }
 
-    pub(crate) fn rank_for(&self, engine_index: Option<u32>) -> i32 {
-        if engine_index.is_some() {
-            return crate::load_tracker::rank_of(engine_index);
+    /// Routing rank of the engine handling a request: its resolved index (or TokenSpeed logical
+    /// rank) for indexed identities, or its declared handshake rank for opaque identities.
+    pub(crate) fn rank_for_engine(&self, engine_id: &engine_zmq_client::EngineId) -> i32 {
+        if let Some(index) = engine_id.engine_index() {
+            if let Some(rank) = self
+                .client
+                .get()
+                .and_then(|client| client.rank_of_engine(index))
+            {
+                return i32::try_from(rank).unwrap_or(0);
+            }
+            return i32::try_from(index).unwrap_or(0);
         }
-        self.connected_ranks()
-            .and_then(|(ranks, _)| ranks.first().copied())
+        self.client
+            .get()
+            .and_then(|client| {
+                client
+                    .engines()
+                    .iter()
+                    .find(|engine| &engine.engine_id == engine_id)
+                    .and_then(|engine| i32::try_from(engine.ready_response.data_parallel_rank).ok())
+            })
             .unwrap_or(0)
     }
 

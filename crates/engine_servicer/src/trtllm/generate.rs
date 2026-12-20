@@ -37,12 +37,13 @@ pub(super) async fn generate(
         .map_or(1, |config| config.num_return_sequences.max(1));
     let subs = client.generate_trtllm_streams(req, trace_headers).await?;
     let at = Instant::now();
-    let rank = state.shared.engine.rank_for(
-        subs.iter()
-            .find(|sub| sub.index() == 0)
-            .or_else(|| subs.first())
-            .and_then(TrtllmGenerateStream::engine_index),
-    );
+    let rank = subs
+        .iter()
+        .find(|sub| sub.index() == 0)
+        .or_else(|| subs.first())
+        .map_or(0, |sub| {
+            state.shared.engine.rank_for_engine(sub.engine_id())
+        });
     let probe = state.shared.loads.submit(Submission {
         request_id: &request_id,
         rank,
@@ -62,7 +63,7 @@ pub(super) async fn generate(
         // Each choice's engine request went to its own rank (an unpinned
         // fan-out is placed per choice): its tokens are credited there.
         let load = ChoiceLoad::new(
-            state.shared.engine.rank_for(sub.engine_index()),
+            state.shared.engine.rank_for_engine(sub.engine_id()),
             sub.index(),
             probe,
         );

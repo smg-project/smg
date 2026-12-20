@@ -7329,3 +7329,82 @@ async fn lone_opaque_vllm_rank_keeps_queued_tokens_on_pending_unpinned_request()
     drop(stream);
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
+
+#[tokio::test]
+async fn mixed_indexed_and_opaque_vllm_ranks_credit_each_peers_queued_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let handshake = handshake_address(dir.path());
+    let mut cfg = config(dir.path(), &handshake, model_info());
+    cfg.servicer.engine_count = 2;
+    cfg.model.data_parallel_size = 2;
+    let server = VllmServicerServer::start(cfg).expect("servicer starts");
+    let (eng1, eng2) = tokio::join!(
+        connect_to_frontend(
+            &handshake,
+            EngineId::from_engine_index(1),
+            EngineCoreReadyResponse {
+                data_parallel_size: 2,
+                data_parallel_rank: 1,
+                ..ready_response()
+            },
+        ),
+        connect_to_frontend(
+            &handshake,
+            EngineId::from(b"opaque-r2"),
+            EngineCoreReadyResponse {
+                data_parallel_size: 2,
+                data_parallel_rank: 2,
+                ..ready_response()
+            },
+        ),
+    );
+    let (mut eng1_in, _eng1_out) = eng1.expect("indexed rank 1").split();
+    let (mut eng2_in, _eng2_out) = eng2.expect("opaque rank 2").split();
+    wait_until(|| server.engine_ready()).await;
+
+    async fn next_add(rx: &mut MockEngineInput) -> String {
+        loop {
+            match rx.recv().bounded().await.unwrap() {
+                EngineInbound::Add(req) => return req.request_id,
+                EngineInbound::StartDpWave { .. } => continue,
+                other => panic!("expected Add, got {other:?}"),
+            }
+        }
+    }
+
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
+    let mut pinned = generate_request("r1", true, Vec::new());
+    pinned.data_parallel_rank = Some(1);
+    let s1 = client
+        .generate(pinned)
+        .await
+        .expect("pinned rank 1")
+        .into_inner();
+    assert_eq!(next_add(&mut eng1_in).await, "r1");
+
+    let mut unpinned = generate_request("r2", true, Vec::new());
+    if let Some(vllm::generate_request::Input::Tokenized(tokenized)) = unpinned.input.as_mut() {
+        tokenized.input_ids.push(42);
+    }
+    let s2 = client
+        .generate(unpinned)
+        .await
+        .expect("unpinned opaque rank 2")
+        .into_inner();
+    assert_eq!(next_add(&mut eng2_in).await, "r2");
+
+    let loads = client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .expect("get_loads")
+        .into_inner();
+    let by_rank: Vec<(i32, i32)> = loads
+        .loads
+        .iter()
+        .map(|l| (l.dp_rank, l.num_waiting_uncached_tokens))
+        .collect();
+    assert_eq!(by_rank, vec![(1, 3), (2, 4)]);
+    drop(s1);
+    drop(s2);
+    server.stop(Duration::from_secs(5)).expect("clean stop");
+}

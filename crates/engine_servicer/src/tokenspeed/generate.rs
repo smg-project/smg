@@ -63,13 +63,16 @@ pub(super) async fn generate(
     let (probe, loads, metrics) = match origin {
         RequestOrigin::Client => {
             let at = Instant::now();
-            let rank_index = subs
+            let first = subs
                 .iter()
                 .find(|sub| sub.index() == 0)
-                .or_else(|| subs.first())
+                .or_else(|| subs.first());
+            let rank = first.map_or(0, |sub| {
+                state.shared.engine.rank_for_engine(sub.engine_id())
+            });
+            let rank_index = first
                 .and_then(TokenSpeedGenerateStream::engine_index)
                 .and_then(|index| client.rank_of_engine(index));
-            let rank = state.shared.engine.rank_for(rank_index);
             (
                 state.shared.loads.submit(Submission {
                     request_id: &request_id,
@@ -97,10 +100,7 @@ pub(super) async fn generate(
         // fan-out is placed per choice): its tokens are credited there.
         let load = match origin {
             RequestOrigin::Client => ChoiceLoad::new(
-                state.shared.engine.rank_for(
-                    sub.engine_index()
-                        .and_then(|index| client.rank_of_engine(index)),
-                ),
+                state.shared.engine.rank_for_engine(sub.engine_id()),
                 sub.index(),
                 probe,
             ),

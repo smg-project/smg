@@ -490,13 +490,28 @@ pub(crate) fn install_handshake_relay(
             && sources.len() == expected
             && !duplicate
         {
+            if !same_host {
+                warn!(
+                    endpoint = %boot_endpoint,
+                    ranks = expected,
+                    "connected engines reported no kv_events_config at handshake; \
+                     falling back to port-offsetting kv_events_endpoint on a \
+                     single host"
+                );
+            }
             shared.install_kv_relay(KvEventRelay::new(RelayConfig::from_sources(
                 sources, boot_topic,
             )));
         } else {
-            if duplicate {
-                warn!(endpoint = %boot_endpoint, "duplicate fallback KV-event endpoints; disabling relay");
-            }
+            warn!(
+                endpoint = %boot_endpoint,
+                replay_endpoint = %boot_replay_endpoint,
+                managed_ranks = ?managed,
+                engines = expected,
+                duplicate,
+                "fallback KV-event sources are not one distinct publisher per connected engine; \
+                 disabling relay"
+            );
             shared.disable_kv_relay();
         }
     };
@@ -527,13 +542,6 @@ pub(crate) fn install_handshake_relay(
                     );
                     shared.disable_kv_relay();
                 } else {
-                    warn!(
-                        endpoint = %boot_endpoint,
-                        ranks = client.engine_count(),
-                        "connected engines reported no kv_events_config at handshake; \
-                         falling back to port-offsetting kv_events_endpoint on a \
-                         single host"
-                    );
                     install_offset();
                 }
             } else if shared.kv_relay().is_none() {

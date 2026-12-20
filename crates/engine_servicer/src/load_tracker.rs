@@ -330,7 +330,7 @@ impl LoadTracker {
     }
 }
 
-/// An engine whose identity names no index counts as the first rank.
+#[cfg(test)]
 pub(crate) fn rank_of(engine_index: Option<u32>) -> i32 {
     engine_index
         .and_then(|index| i32::try_from(index).ok())

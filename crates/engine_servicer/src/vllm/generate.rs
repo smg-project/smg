@@ -289,12 +289,13 @@ async fn submit(
             return Err(status);
         }
     };
-    let rank = state.shared.engine.rank_for(
-        subs.iter()
-            .find(|sub| sub.index() == 0)
-            .or_else(|| subs.first())
-            .and_then(|sub| sub.engine_index()),
-    );
+    let rank = subs
+        .iter()
+        .find(|sub| sub.index() == 0)
+        .or_else(|| subs.first())
+        .map_or(0, |sub| {
+            state.shared.engine.rank_for_engine(sub.engine_id())
+        });
     state
         .shared
         .loads
@@ -312,7 +313,7 @@ async fn submit(
         let decoder = stop_rules.as_ref().map(RequestStops::decoder);
         // The prefill sample comes from the engine's timing, so the probe stays unarmed.
         let load = ChoiceLoad::new(
-            state.shared.engine.rank_for(sub.engine_index()),
+            state.shared.engine.rank_for_engine(sub.engine_id()),
             sub.index(),
             PrefillProbe::default(),
         );

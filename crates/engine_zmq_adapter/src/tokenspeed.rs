@@ -105,6 +105,11 @@ impl TokenSpeedGenerateStream {
     pub fn engine_index(&self) -> Option<u32> {
         self.inner.engine_index()
     }
+
+    /// The ZMQ identity of the engine serving this choice.
+    pub fn engine_id(&self) -> &EngineId {
+        self.inner.engine_id()
+    }
 }
 
 impl finish::Parts for TokenSpeedGenerateStream {
@@ -563,7 +568,7 @@ impl LogprobColumns {
 /// on the prefill rank of the room's residue, so a mismatch is a silent transfer miss.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RankIndices {
-    indices: Vec<u32>,
+    indices: Vec<Option<u32>>,
     decode: bool,
 }
 
@@ -573,30 +578,30 @@ impl RankIndices {
             && engines.iter().all(|engine| {
                 declared_worker_type(&engine.ready_response) == Some(WorkerType::Decode)
             });
-        let mut declared: Vec<(u32, u32)> = engines
+        let mut declared: Vec<(u32, Option<u32>)> = engines
             .iter()
-            .filter_map(|engine| {
-                Some((
+            .map(|engine| {
+                (
                     engine.ready_response.data_parallel_rank,
-                    engine.engine_id.engine_index()?,
-                ))
+                    engine.engine_id.engine_index(),
+                )
             })
             .collect();
         declared.sort_unstable();
-        let permutation = declared.len() == engines.len()
-            && declared
-                .iter()
-                .enumerate()
-                .all(|(rank, (declared_rank, _))| u32::try_from(rank) == Ok(*declared_rank));
+        let permutation = declared
+            .iter()
+            .enumerate()
+            .all(|(rank, (declared_rank, _))| u32::try_from(rank) == Ok(*declared_rank));
         if permutation {
             return Self {
                 indices: declared.into_iter().map(|(_, index)| index).collect(),
                 decode,
             };
         }
-        let mut indices: Vec<u32> = engines
+        let mut indices: Vec<Option<u32>> = engines
             .iter()
             .filter_map(|engine| engine.engine_id.engine_index())
+            .map(Some)
             .collect();
         indices.sort_unstable();
         Self { indices, decode }
@@ -605,7 +610,7 @@ impl RankIndices {
     #[cfg(test)]
     pub(crate) fn new(indices_by_rank: Vec<u32>) -> Self {
         Self {
-            indices: indices_by_rank,
+            indices: indices_by_rank.into_iter().map(Some).collect(),
             decode: false,
         }
     }
@@ -613,7 +618,7 @@ impl RankIndices {
     #[cfg(test)]
     pub(crate) fn decode(indices_by_rank: Vec<u32>) -> Self {
         Self {
-            indices: indices_by_rank,
+            indices: indices_by_rank.into_iter().map(Some).collect(),
             decode: true,
         }
     }
@@ -627,7 +632,10 @@ impl RankIndices {
     }
 
     pub(crate) fn index_of(&self, rank: u32) -> Option<u32> {
-        self.indices.get(usize::try_from(rank).ok()?).copied()
+        self.indices
+            .get(usize::try_from(rank).ok()?)
+            .copied()
+            .flatten()
     }
 }
 
@@ -651,11 +659,10 @@ impl TokenSpeedHandshakes {
         };
         // A room minted for a rank must follow its declared rank even if the ZMQ identities are
         // numbered in a different order.
-        let encoders = if ranks.len() == engines.len() && engines.iter().all(takes_encode) {
-            ranks
-                .indices
-                .iter()
-                .copied()
+        let indexed: Vec<u32> = ranks.indices.iter().flatten().copied().collect();
+        let encoders = if indexed.len() == engines.len() && engines.iter().all(takes_encode) {
+            indexed
+                .into_iter()
                 .map(EngineId::from_engine_index)
                 .collect()
         } else {
