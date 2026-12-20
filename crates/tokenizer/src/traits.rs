@@ -1067,6 +1067,24 @@ pub struct SpecialTokens {
     pub additional_special_tokens: Vec<String>,
 }
 
+impl SpecialTokens {
+    pub(crate) fn contains(&self, text: &str) -> bool {
+        [
+            &self.bos_token,
+            &self.eos_token,
+            &self.unk_token,
+            &self.sep_token,
+            &self.pad_token,
+            &self.cls_token,
+            &self.mask_token,
+        ]
+        .into_iter()
+        .flatten()
+        .chain(&self.additional_special_tokens)
+        .any(|token| token == text)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

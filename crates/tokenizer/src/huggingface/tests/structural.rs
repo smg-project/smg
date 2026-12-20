@@ -356,3 +356,40 @@ fn split_and_join_corrupting_marked_control_is_rejected_on_hf() {
         "error should report byte length: {err}"
     );
 }
+
+#[test]
+fn split_and_join_colliding_with_base_vocab_token_is_rejected_on_hf() {
+    use crate::traits::ControlSpan;
+
+    let temp = TempDir::new().unwrap();
+    fs::write(temp.path().join("tokenizer.json"), TOKENIZER_JSON).unwrap();
+    fs::write(
+        temp.path().join("chat_template.jinja"),
+        "{{ bos_token }}{{ messages[0]['content'].split(messages[1]['content']) | join('a') }}",
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("tokenizer_config.json"),
+        json!({"bos_token": "<s>", "eos_token": "</s>", "unk_token": "<unk>"}).to_string(),
+    )
+    .unwrap();
+    fs::write(temp.path().join("tekken.json"), "{}").unwrap();
+    let tok = HuggingFaceTokenizer::from_file(temp.path().join("tokenizer.json").to_str().unwrap())
+        .unwrap();
+    let result = tok.apply_chat_template_with_encoding_and_controls(
+        vec![
+            json!({"role": "user", "content": "[INST]"}),
+            json!({"role": "user", "content": "[INST]"}),
+        ],
+        ChatTemplateParams::default(),
+        None,
+        &[ControlSpan {
+            message: 0,
+            range: 0..6,
+        }],
+    );
+    assert!(
+        result.is_err(),
+        "mutated control colliding with base-vocab token 'a' must be rejected on HF"
+    );
+}

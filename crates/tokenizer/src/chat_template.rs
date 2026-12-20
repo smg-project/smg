@@ -3824,12 +3824,23 @@ fn replace_control_piece(
     }
 }
 
-/// Preserves control marks only around unchanged original control pieces (including unpaired halves).
-fn replace_preserving_marks(text: &str, old: &str, new: &str, limit: Option<usize>) -> String {
+/// Preserves control marks only around unchanged original control pieces (rejects edits to unpaired halves).
+fn replace_preserving_marks(
+    text: &str,
+    old: &str,
+    new: &str,
+    limit: Option<usize>,
+) -> std::result::Result<String, MinijinjaError> {
     let mut out = String::with_capacity(text.len());
     let mut rem = limit;
     let mut started = false;
     let mut rest = text;
+    let unmatched_edit = || {
+        MinijinjaError::new(
+            ErrorKind::InvalidOperation,
+            "replace cannot edit an unmatched control fragment",
+        )
+    };
     while let Some(pos) = rest.find([marks::START, marks::END]) {
         let before = &rest[..pos];
         let mut before_unchanged = true;
@@ -3866,23 +3877,25 @@ fn replace_preserving_marks(text: &str, old: &str, new: &str, limit: Option<usiz
                 .unwrap_or(after.len());
             let tail = &after[..tail_end];
             let replaced = replace_with_limit(tail, old, new, &mut rem, started);
-            if replaced == tail {
-                out.push(marks::START);
+            if replaced != tail {
+                return Err(unmatched_edit());
             }
+            out.push(marks::START);
             out.push_str(&replaced);
             started |= !tail.is_empty();
             rest = &after[tail_end..];
             continue;
         }
-        if before_unchanged {
-            out.push(mark);
+        if !before_unchanged {
+            return Err(unmatched_edit());
         }
+        out.push(mark);
         rest = after;
     }
     if !rest.is_empty() {
         out.push_str(&replace_with_limit(rest, old, new, &mut rem, started));
     }
-    out
+    Ok(out)
 }
 
 /// Jinja2's `replace` filter, `str(value).replace(old, new, count)`: a
@@ -3905,7 +3918,7 @@ fn python_replace_filter(
         {
             return Ok(Value::from(replace_preserving_marks(
                 text, &old, &new, limit,
-            )));
+            )?));
         }
         return Ok(match limit {
             Some(count) => Value::from(text.replacen(&*old, &new, count)),
@@ -3922,7 +3935,7 @@ fn python_replace_filter(
     {
         return Ok(Value::from(replace_preserving_marks(
             &text, &old, &new, limit,
-        )));
+        )?));
     }
     Ok(match limit {
         Some(count) => Value::from(text.replacen(&*old, &new, count)),

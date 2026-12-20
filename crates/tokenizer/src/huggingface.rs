@@ -4172,6 +4172,7 @@ impl HuggingFaceTokenizer {
         // for V3.2, which writes the header inside every user, developer and
         // tool-result render, before any trailing system text.
         let generation_prompt_unless_continued = params.generation_prompt_unless_continued();
+        let specials = params.special_tokens.unwrap_or(&self.special_tokens);
         let continued_by_encoder = matches!(self.renderer, Renderer::DeepseekV41(_))
             && continues_final_assistant_message(&messages, &params);
         let last_is_assistant = final_message_is_assistant(&messages);
@@ -4218,14 +4219,12 @@ impl HuggingFaceTokenizer {
             PromptEncoding::FromText
         } else {
             let mut segments = marks::segments(&marked)?;
-            if matches!(self.renderer, Renderer::Jinja) && !control_spans.is_empty() {
-                if let Some((idx, bad)) = segments
-                    .iter()
-                    .enumerate()
-                    .find(|(_, s)| s.allow_special && self.core.token_to_id(&s.text).is_none())
-                {
+            if matches!(self.renderer, Renderer::Jinja) {
+                if let Some((idx, bad)) = segments.iter().enumerate().find(|(_, s)| {
+                    s.allow_special && !self.core.is_added(&s.text) && !specials.contains(&s.text)
+                }) {
                     return Err(Error::msg(format!(
-                        "marked control segment {idx} ({} bytes) does not match a vocabulary token",
+                        "marked control segment {idx} ({} bytes) does not match a control token",
                         bad.text.len()
                     )));
                 }

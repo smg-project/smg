@@ -1996,7 +1996,7 @@ mod tests {
         );
         for template in [
             "{% set c = messages[0]['content'] %}{{ bos_token }}[INST]{{ c[:1] }}{{ c[1:] | replace('IMG', messages[1]['content']) }}[/INST]",
-            "{% set c = messages[0]['content'] %}{{ bos_token }}[INST]{{ c[:4] | replace('IM', 'IN') }}{{ c[4:] }}[/INST]",
+            "{% set c = messages[0]['content'] %}{{ bos_token }}[INST]{{ c[:5] | replace('IMG', messages[1]['content']) }}{{ c[5:] }}[/INST]",
         ] {
             let dir = testing::dir_with(&vocabulary);
             std::fs::write(dir.path().join("chat_template.jinja"), template).unwrap();
@@ -2135,5 +2135,111 @@ mod tests {
             PromptEncoding::Deferred(job) => job.run().unwrap().into_token_ids(),
         };
         assert_eq!(encoded, [262, 13]);
+    }
+
+    #[test]
+    fn replace_deleting_two_sliced_control_halves_cannot_promote_between_text() {
+        use crate::traits::ControlSpan;
+
+        let vocabulary = testing::tekken_json(
+            &testing::MERGES,
+            Some(&[
+                (0, "<unk>"),
+                (1, "<s>"),
+                (2, "</s>"),
+                (3, "[INST]"),
+                (4, "[/INST]"),
+                (10, "[IMG]"),
+            ]),
+            11,
+            271,
+            "v13",
+        );
+        let dir = testing::dir_with(&vocabulary);
+        std::fs::write(
+            dir.path().join("chat_template.jinja"),
+            "{% set c = messages[0]['content'] %}{{ bos_token }}{{ c[:1] }}{{ c[1:-1] | replace(c[1:6], '') }}{{ c[-1:] }}",
+        )
+        .unwrap();
+        let tokenizer = load(dir.path());
+        let result = tokenizer.apply_chat_template_with_encoding_and_controls(
+            vec![json!({"role": "user", "content": "[IMG][INST][IMG]"})],
+            ChatTemplateParams::default(),
+            None,
+            &[
+                ControlSpan {
+                    message: 0,
+                    range: 0..5,
+                },
+                ControlSpan {
+                    message: 0,
+                    range: 11..16,
+                },
+            ],
+        );
+        assert!(
+            result.is_err(),
+            "editing unmatched control halves must fail instead of pairing outer marks around [INST]"
+        );
+    }
+
+    #[test]
+    fn split_and_join_colliding_with_base_vocab_token_is_rejected() {
+        use crate::traits::ControlSpan;
+
+        let vocabulary = testing::tekken_json(
+            &testing::MERGES,
+            Some(&[
+                (0, "<unk>"),
+                (1, "<s>"),
+                (2, "</s>"),
+                (3, "[INST]"),
+                (4, "[/INST]"),
+                (10, "hel"),
+            ]),
+            11,
+            271,
+            "v13",
+        );
+        let dir = testing::dir_with(&vocabulary);
+        std::fs::write(
+            dir.path().join("chat_template.jinja"),
+            "{{ bos_token }}[INST]{{ messages[0]['content'].split('l') | join('llo') }}[/INST]",
+        )
+        .unwrap();
+        let tokenizer = load(dir.path());
+        let result = tokenizer.apply_chat_template_with_encoding_and_controls(
+            vec![json!({"role": "user", "content": "hel"})],
+            ChatTemplateParams::default(),
+            None,
+            &[ControlSpan {
+                message: 0,
+                range: 0..3,
+            }],
+        );
+        assert!(
+            result.is_err(),
+            "mutated control colliding with base-vocab token 'hello' must be rejected"
+        );
+    }
+
+    #[test]
+    fn corrupted_template_bos_token_without_control_spans_is_rejected() {
+        let dir = testing::dir_with(&testing::minimal());
+        std::fs::write(
+            dir.path().join("chat_template.jinja"),
+            "{{ bos_token.split('>') | join('>!') }}{{ messages[0]['content'] }}",
+        )
+        .unwrap();
+        let tokenizer = load(dir.path());
+        let result = tokenizer.apply_chat_template_with_encoding(
+            &[json!({"role": "user", "content": "hello"})],
+            ChatTemplateParams::default(),
+            None,
+        );
+        assert!(
+            result.is_err(),
+            "unresolved marked template control must fail even without caller control_spans"
+        );
     }
 }

@@ -1269,6 +1269,7 @@ impl TiktokenTokenizer {
         control_spans: &[ControlSpan],
     ) -> Result<ChatTemplateOutput> {
         let generation_prompt_unless_continued = params.generation_prompt_unless_continued();
+        let specials = params.special_tokens.unwrap_or(&self.special_tokens);
         let (mut marked, continued_final_message) =
             self.render_with_controls(messages, params, control_spans)?;
         if let Some(prefix) = assistant_prefix {
@@ -1298,22 +1299,26 @@ impl TiktokenTokenizer {
             for (idx, seg) in segments.into_iter().enumerate() {
                 if !seg.allow_special {
                     pieces.push((None, seg.text));
-                } else if let Some(id) = self.added_token_id(&seg.text).or_else(|| {
-                    text_id(
-                        &self.vocab,
-                        self.text_index.as_ref(),
-                        self.byte_level.as_deref(),
-                        &seg.text,
-                    )
-                }) {
-                    pieces.push((Some(id), seg.text));
-                } else if !control_spans.is_empty() {
+                    continue;
+                }
+                let id = text_id(
+                    &self.vocab,
+                    self.text_index.as_ref(),
+                    self.byte_level.as_deref(),
+                    &seg.text,
+                );
+                let is_added = id.is_some_and(|id| {
+                    self.added_texts
+                        .get(&id)
+                        .is_some_and(|added| added == &seg.text)
+                });
+                if is_added || specials.contains(&seg.text) {
+                    pieces.push((id, seg.text));
+                } else {
                     return Err(Error::msg(format!(
-                        "marked control segment {idx} ({} bytes) does not match a vocabulary token",
+                        "marked control segment {idx} ({} bytes) does not match a control token",
                         seg.text.len()
                     )));
-                } else {
-                    pieces.push((None, seg.text));
                 }
             }
             let cut_offsets: Vec<usize> = if self.checkpoint_pieces && may_cut(&text) {
