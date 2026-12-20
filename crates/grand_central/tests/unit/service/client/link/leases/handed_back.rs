@@ -1,7 +1,3 @@
-//! The ends a session's queue held unread when the session ended or its
-//! stream was dropped: a single's rides the next session. A pair's sides
-//! are in `pairs`.
-
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -12,9 +8,6 @@ use std::{
 
 use super::*;
 
-/// A single's end left unread in a dropped stream's queue rides the next
-/// session, ahead of an end reported after the drop. Its lease left the
-/// table with the queue: the hello lists the other lease alone.
 #[tokio::test]
 async fn a_singles_end_unread_by_a_dropped_stream_rides_the_next_session_in_order() {
     let mut peer = paged_session(&Link::idle());
@@ -33,9 +26,6 @@ async fn a_singles_end_unread_by_a_dropped_stream_rides_the_next_session_in_orde
     }
 }
 
-/// A session's end hands its unread end back though its stream is dropped
-/// after the next session starts: the end rides ahead of one reported
-/// between the two sessions.
 #[tokio::test]
 async fn a_singles_end_unread_at_its_sessions_end_rides_ahead_of_one_reported_after() {
     let mut peer = paged_session(&Link::idle());
@@ -55,7 +45,6 @@ async fn a_singles_end_unread_at_its_sessions_end_rides_ahead_of_one_reported_af
     }
 }
 
-/// Whether a waker was woken.
 #[derive(Default)]
 struct Woken(AtomicBool);
 
@@ -65,8 +54,6 @@ impl Wake for Woken {
     }
 }
 
-/// A report stream that waits on an empty queue is woken by its session's
-/// end, which reads the queue for unread ends, and then ends.
 #[tokio::test]
 async fn a_report_stream_waiting_on_an_empty_queue_is_woken_by_its_sessions_end() {
     let mut peer = paged_session(&Link::idle());
@@ -83,7 +70,6 @@ async fn a_report_stream_waiting_on_an_empty_queue_is_woken_by_its_sessions_end(
     assert_eq!(within(peer.reports.next()).await, None);
 }
 
-/// A late single pick's release unread when its session redials rides the next session.
 #[tokio::test]
 async fn a_late_singles_release_unread_at_redial_rides_the_next_session() {
     let mut peer = paged_session(&Link::idle());

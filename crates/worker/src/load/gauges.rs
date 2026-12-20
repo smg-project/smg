@@ -1,5 +1,3 @@
-//! Engine load gauges mirrored from the scored load snapshot.
-
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
@@ -26,9 +24,8 @@ struct WrittenGauges {
     pd: FxHashMap<(i32, Arc<str>), (u8, u8)>,
 }
 
-/// Mirrors `smg_engine_*` gauges to the scored entries of `LoadSnapshot`.
-/// Serialized with snapshot mutations outside the watch writer lock so gauge
-/// state follows scoring without stalling snapshot readers.
+/// Serialized with snapshot mutations outside the watch writer lock so gauge state follows scoring
+/// without stalling snapshot readers.
 #[derive(Default)]
 pub(super) struct EngineGauges {
     written: FxHashMap<Arc<str>, WrittenGauges>,

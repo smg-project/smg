@@ -1,7 +1,4 @@
-//! Build the backend generate request and its retry stamp after the worker
-//! is selected. Chat and Messages share the request ID, sampling defaults,
-//! stop tokens and PD handoff. Dynamic constraint stamps regenerate a table's
-//! tag for the retry worker's grammar start and vocabulary.
+//! Build the backend generate request and its retry stamp after the worker is selected.
 
 use std::sync::Arc;
 
@@ -25,53 +22,25 @@ use crate::routers::{
     },
 };
 
-/// What a stage hands [`build`] beside the request its client builds from.
 pub(crate) struct Inputs<'a> {
-    /// The stage's name on the log lines and the errors of the sequence.
     pub function: &'static str,
-    /// The prefix of a request id minted for the attempt
-    /// (`helpers::IdStamp::Minted`).
     pub id_prefix: &'static str,
-    /// The model the tool parser that shapes the constraint is resolved for.
     pub model: &'a str,
-    /// The rendered prompt; it rides on the wire only when the request
-    /// carries media (`helpers::wire_prompt_text`).
     pub processed_text: String,
-    /// A chat request's `return_prompt_text`: a request that sends no media
-    /// keeps the rendered prompt for its answer
-    /// (`ResponseState::prompt_text`).
     pub return_prompt_text: bool,
     pub token_ids: Vec<u32>,
-    /// The constraint as the request carries it, before the worker's shaping.
     pub tool_constraints: Option<(String, String)>,
-    /// Which of the body's own format fields the constraint answers (a
-    /// table's tag for a JSON `response_format`; the whole turn's grammar for
-    /// the `regex` and the `ebnf` too): the client's builders read them as
-    /// absent, so the engine's request carries the constraint alone.
+    /// The client's builders read these format fields as absent, so the engine's request carries
+    /// the constraint alone.
     pub format_set_aside: FormatSetAside,
-    /// What derives the table's tag for a worker's start, where the table
-    /// shapes it by the start (`regular::symphony::constraint::WorkerConstraint::table_tag`).
     pub table_tag: Option<Arc<dyn TagForStart>>,
-    /// The constraint was shaped for an engine that starts the grammar at the
-    /// first generated token.
     pub first_token_tag: bool,
-    /// The rendered prompt leaves the model inside its thought.
     pub require_reasoning: bool,
-    /// The request's media, assembled for the engine.
     pub multimodal_data: Option<MultimodalData>,
-    /// Which sampling knobs the client left unset, for the worker's defaults.
     pub sampling_mask: Option<SamplingDefaultsMask>,
-    /// The mode's plan settings: the plan the request becomes, the PD metadata.
     pub settings: PlanSettings,
 }
 
-/// Build the backend `GenerateRequest` from `inputs` through `build_request`,
-/// the client's builder for the stage's request type (its arguments: the
-/// builder client, the request id, the prompt text for the wire, the token
-/// ids and the build options), and return the plan and the attempt stamp.
-/// The errors are the stage's: a missing client selection, a constraint the
-/// worker's shaping refuses, a request the builder refuses, and what
-/// `helpers::finish_generate_request` refuses.
 pub(crate) fn build(
     ctx: &mut RequestContext,
     inputs: Inputs<'_>,
@@ -117,19 +86,14 @@ pub(crate) fn build(
         .filter(|(kind, _)| table_tag.is_none() && kind == "structural_tag")
         .cloned();
 
-    // The ids are the prompt; the text rides along only when the request
-    // carries media (see `helpers::wire_prompt_text`).
-    // Prepared input owns the references after ingress removes them from the
-    // legacy media builder. P still needs the rendered text to expand anchors.
+    // Prepared input owns the references after ingress removes them from the legacy media builder.
+    // P still needs the rendered text to expand anchors.
     let carries_media = multimodal_data.is_some()
         || ctx.state.multimodal_refs.is_some()
         || matches!(
             ctx.state.encode_outputs.as_ref(),
             Some(EncodeOutputs::PreparedInput(_))
         );
-    // A request that asked for its rendered prompt and sends no media keeps
-    // the text the wire lets go: it moves to the response state, for the
-    // answer.
     if return_prompt_text && !carries_media {
         ctx.state.response.prompt_text = Some(std::mem::take(&mut processed_text));
     }
@@ -207,8 +171,6 @@ pub(crate) fn build(
     ))
 }
 
-/// The body's own `response_format` as the builder read it: a chat body's,
-/// unless the constraint set it aside (`FormatSetAside::response_format`).
 fn own_format(request: &RequestType, set_aside: FormatSetAside) -> Option<&ResponseFormat> {
     match request {
         RequestType::Chat(chat) if !set_aside.response_format => chat.response_format.as_ref(),

@@ -1,5 +1,3 @@
-//! Enforce and rollback share a bounded queue with one active writer.
-
 use std::{
     collections::BTreeSet,
     sync::Arc,
@@ -46,7 +44,6 @@ fn an_enforce_is_persisted_and_runs_as_the_next_generation() {
         (read.generation, read.document.as_slice()),
         (1, LEAST_LOAD.as_bytes())
     );
-    // Enforce must report the same change in needs as a dry run.
     let needs = first.needs.map(wire::needs_diff).expect("the diff");
     assert_eq!(needs.before, Some(proto::NeedsSummary::default()));
     let runs = wire::needs_summary(needs_rows(store.snapshot().spec().engine()));
@@ -76,14 +73,13 @@ async fn a_write_call_past_the_waiting_ones_is_refused() {
     assert!(matches!(refused, Err(Unanswered::Waiting)), "{refused:?}");
     assert_eq!(standing(&store), (0, None));
     drop(taken);
-    // If each completed call kept its place, the last call would be refused.
+    // One call more than there are places: if a finished call kept its place, the last is refused.
     for _ in 0..=places {
         let ran = enforce().await.expect("a place is free").ran;
         assert_eq!(ran.map(|(number, _)| number), Ok(1));
     }
 }
 
-/// Size and guard length checks precede queue admission, even when the queue is full.
 #[tokio::test]
 async fn a_document_over_the_bound_and_a_long_guard_wait_on_no_apply() {
     let (dir, _store, generations) = stored();
@@ -114,7 +110,6 @@ async fn a_document_over_the_bound_and_a_long_guard_wait_on_no_apply() {
     assert_eq!(generations.apply_counts(), applied(0, 1));
 }
 
-/// A writer waits for its turn before starting its thread.
 #[tokio::test]
 async fn write_calls_take_their_turn_in_the_order_they_came() {
     let (_dir, store, generations) = stored();
@@ -127,7 +122,6 @@ async fn write_calls_take_their_turn_in_the_order_they_came() {
             let call = door.enforce_in_turn(String::new(), document, Format::Yaml);
             (n, call.await)
         });
-        // Give this call a chance to queue before spawning the next one.
         tokio::task::yield_now().await;
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -151,7 +145,6 @@ async fn places_free(door: &Generations, free: usize) {
     }
 }
 
-/// The active writer retains the turn even while blocked on the apply lock.
 #[tokio::test]
 #[expect(
     clippy::await_holding_lock,
@@ -191,7 +184,6 @@ async fn a_write_call_holds_its_place_until_its_write_ends() {
     assert_eq!(generations.write_turn.available(), WRITES_WAITING + 1);
 }
 
-/// Cancellation while waiting must free the caller's place.
 #[tokio::test]
 async fn a_write_call_whose_caller_left_while_it_waited_writes_nothing() {
     let (dir, store, generations) = stored();

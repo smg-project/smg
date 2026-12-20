@@ -273,8 +273,6 @@ struct Args {
     debug_first: bool,
 }
 
-// ---------------------------------------------------------------- prompts
-
 /// splitmix64: a small deterministic generator, no dependency.
 fn mix(mut z: u64) -> u64 {
     z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -499,7 +497,6 @@ fn chat_body(args: &Args, messages: Vec<Value>) -> Value {
         "stream": args.stream,
         "stream_options": if args.stream { json!({"include_usage": true}) } else { Value::Null },
     });
-    // Moved in, not copied: a conversation's messages grow by its turns.
     body["messages"] = Value::Array(messages);
     if args.json_schema {
         body["response_format"] = answer_schema();
@@ -609,8 +606,6 @@ fn responses_body(args: &Args, i: usize, previous: Option<&str>) -> Bytes {
     }
     Bytes::from(body.to_string())
 }
-
-// ------------------------------------------------------------ measurement
 
 /// A log-scale histogram of microseconds: 5 % buckets, lock-free recording.
 struct LogHist {
@@ -1015,7 +1010,6 @@ async fn one(shared: Arc<Shared>, i: u64, sampled: bool, turn: Option<&mut Turn>
                     // error frame on a stream that already said 200: not an ok request.
                     outcome = Err("sse-error".into());
                 } else if args.stream && !sse_last {
-                    // The stream closed before its terminator.
                     outcome = Err("sse-truncated".into());
                 } else if args.mode == Mode::Responses {
                     outcome = Ok(response_id(&body_head));
@@ -1255,9 +1249,8 @@ async fn run(args: Args) -> Result<Summary> {
     let mut tasks: JoinSet<()> = JoinSet::new();
     let mut ticker = tokio::time::interval(Duration::from_millis(1));
     let mut launched: u64 = 0;
-    // The interim lines are written by a thread of their own: a write to a
-    // slow file must not hold the pacing loop (a stalled loop releases its
-    // backlog as one burst, which is not the load asked for).
+    // A write to a slow file must not hold the pacing loop; a stalled loop releases its backlog as
+    // one burst, which is not the load asked for.
     let interim = (args.interim > 0).then(|| {
         let shared = Arc::clone(&shared);
         let every = Duration::from_secs(args.interim);
@@ -1275,8 +1268,6 @@ async fn run(args: Args) -> Result<Summary> {
         for _ in 0..callers.get() {
             let shared = Arc::clone(&shared);
             tasks.spawn(async move {
-                // This caller's conversation: its messages so far, and the
-                // worker of its last answer.
                 let mut messages: Vec<Value> = Vec::new();
                 let mut worker: Option<String> = None;
                 loop {
@@ -1296,8 +1287,6 @@ async fn run(args: Args) -> Result<Summary> {
                         continue;
                     };
                     let text = if messages.is_empty() {
-                        // An opening is the next of the `--distinct` prompts,
-                        // as a request outside a conversation is.
                         let opened = shared.stats.opened.fetch_add(1, Ordering::Relaxed);
                         prompt(args, opened as usize % args.distinct.max(1))
                     } else {
@@ -1336,9 +1325,8 @@ async fn run(args: Args) -> Result<Summary> {
                     }
                     if turn.ok && nth < turns.get() {
                         worker = turn.worker;
-                        // A caller whose next turn would start behind the
-                        // window leaves: asleep at the end of the drain it
-                        // would count as a request that did not finish.
+                        // A caller whose next turn would start behind the window leaves: asleep at
+                        // the end of the drain it would count as unfinished.
                         let think = Duration::from_millis(args.think_ms);
                         if start.elapsed() + think >= total {
                             break;
@@ -1399,8 +1387,7 @@ fn main() -> Result<()> {
         std::fs::write(&path, &text).with_context(|| format!("writing {}", path.display()))?;
     }
     println!("{text}");
-    // A run in which no request succeeded is a failed cell, not a measurement: the exit status
-    // carries that to cell.sh and run_all.sh.
+    // A run in which no request succeeded exits with failure, which cell.sh and run_all.sh read.
     if summary.sent > 0 && summary.ok == 0 {
         anyhow::bail!(
             "no request succeeded ({} failed): see the errors in the summary",
@@ -1603,7 +1590,6 @@ mod tests {
         let tools = build_bodies(&t).unwrap();
         let v: Value = serde_json::from_slice(&tools[1]).unwrap();
         assert_eq!(v["tools"].as_array().unwrap().len(), 2);
-        // system, question, then 3 x (assistant call, tool result, follow-up)
         assert_eq!(v["messages"].as_array().unwrap().len(), 2 + 3 * 3);
         assert_eq!(
             v["messages"][2]["tool_calls"][0]["function"]["name"],
@@ -1943,7 +1929,6 @@ mod tests {
             assert!(Args::try_parse_from(words).is_err(), "{refused:?}");
         }
 
-        // Each conversation's messages at its last turn, by its first message.
         let seen: Arc<Mutex<BTreeMap<String, Vec<Value>>>> = Arc::default();
         let answer = move |axum::Json(body): axum::Json<Value>| async move {
             let messages = body["messages"].as_array().cloned().unwrap_or_default();
@@ -1990,11 +1975,7 @@ mod tests {
         let read = serde_json::to_value(&summary).unwrap();
         let counts = summary.conversations.expect("the summary counts the turns");
         assert!(counts.finished > 0, "a conversation ends at its last turn");
-        // The one failure is the turn the server fails.
         assert_eq!((summary.failed, summary.unfinished), (1, 0));
-        // A whole conversation returns at its turns 2 and 4 and moves at 3;
-        // the window's end may cut each caller's last one short. The failed
-        // turn moved to the worker its header names.
         let moved = counts.moves_by_turn.get(&3).copied().unwrap_or(0);
         assert_eq!(counts.moves_by_turn.get(&4), Some(&1));
         assert_eq!(counts.moves_by_turn.len(), 2, "moves at turns 3 and 4");
@@ -2006,8 +1987,6 @@ mod tests {
         );
         assert_eq!(read["conversations"]["turns"], json!(4));
 
-        // A caller whose think time ends behind the window leaves at its
-        // answer: it is not a request that did not finish.
         let thinker = Args {
             closed_loop: NonZeroUsize::new(1),
             think_ms: 60_000,

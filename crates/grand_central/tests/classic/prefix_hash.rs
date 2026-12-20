@@ -1,16 +1,3 @@
-//! Classic prefix hash replay. Each `[first, count]` describes consecutive token IDs.
-//! For a prompt key the gateway policy hashes the full prefix at the chosen depth.
-//! Like the gateway host, the replay hashes each block independently. The local ring
-//! folds only whole blocks up to the chosen depth into the key.
-//! See `APART` for exceptions to the recorded outcomes.
-//!
-//! A ring row lists workers in the recorded ring order for its request. On rows without
-//! levels, the local replay keeps that order if the request lacks both a key and a whole block.
-//! [`replay_on_a_lent_ring`] also checks step rows that locate every request.
-//!
-//! On an idle pool, count prompt pairs placed together, then apart.
-//! Spreads list counts per worker, largest first.
-
 use serde::Deserialize;
 use smg_grand_central::{
     document::PolicySpec,
@@ -25,20 +12,16 @@ use crate::{same_outcome, Outcome};
 
 pub const POLICY: &str = "prefix_hash";
 
-/// The view's default block size, in tokens for IDs or characters for text.
 const BLOCK: usize = 16;
 
-/// Without a draw, fresh engines with different seeds must give the same sequence.
 const RUNS: u32 = 32;
 
-/// The policy's configuration, in the gateway's own spelling.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Config {
     prefix_token_count: u32,
     load_factor: f64,
     balance_abs_threshold: u32,
-    /// Ascending token boundaries. An empty list uses `prefix_token_count` alone.
     #[serde(default)]
     cache_boundaries: Vec<u32>,
 }
@@ -59,7 +42,6 @@ struct Request {
     tokens: Option<Vec<[u32; 2]>>,
     #[serde(default)]
     text: Option<Vec<[u32; 2]>>,
-    /// The workers an earlier attempt of the request already tried.
     #[serde(default)]
     tried: Vec<usize>,
 }
@@ -68,13 +50,10 @@ struct Request {
 #[serde(rename_all = "snake_case")]
 enum Step {
     Pick(Request),
-    /// In-flight requests per worker until the next load update.
     Loads(Vec<u32>),
-    /// Readiness per worker until the next readiness update.
     Ready(Vec<bool>),
 }
 
-/// Generated prompt IDs and twin substitutions must match the recorder's.
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Prompts {
@@ -86,7 +65,6 @@ struct Prompts {
     text: bool,
 }
 
-/// Worker order for the request's prefix at a shallower boundary it reaches.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Level {
@@ -103,7 +81,6 @@ pub struct Row {
     ring: Option<Request>,
     #[serde(default)]
     levels: Vec<Level>,
-    /// Initial in-flight requests per worker.
     workers: Vec<u32>,
     #[serde(default)]
     steps: Vec<Step>,
@@ -113,7 +90,6 @@ pub struct Row {
 }
 
 impl Config {
-    /// Rows recorded with gateway defaults must test the preset's own settings unchanged.
     fn spec(&self) -> PolicySpec {
         let preset = PolicySpec::preset(POLICY).expect("the preset's form");
         if *self == DEFAULT {
@@ -164,7 +140,6 @@ impl Hashed {
         }
     }
 
-    /// Each ID in the text fixtures occupies four hex digits.
     fn of_text(ids: &[u32]) -> Self {
         let text: String = ids.iter().map(|id| format!("{id:04x}")).collect();
         Self {
@@ -199,7 +174,6 @@ fn address(i: usize) -> String {
     format!("worker-{i}")
 }
 
-/// Position `n` walks workers in the gateway's recorded order `n`.
 #[derive(Debug)]
 struct ByOrders(Vec<Vec<usize>>);
 
@@ -214,7 +188,6 @@ impl LentRing for ByOrders {
     }
 }
 
-/// `places[i]` maps worker `i` in the row to its position in the replay pool.
 struct Bed {
     engine: Engine,
     pool: Vec<Candidate>,
@@ -225,7 +198,6 @@ struct Bed {
 }
 
 impl Bed {
-    /// `run` separates the seeds of successive runs of the same row.
     fn new(config: &Config, loads: &[u32], places: &[usize], run: u32) -> Result<Self, String> {
         assert_eq!(places.len(), loads.len(), "a place of every worker");
         let engine = config.spec().validate().map_err(|err| err.to_string())?;
@@ -274,7 +246,6 @@ impl Bed {
         }
     }
 
-    /// Return the first target's index in the row's worker order.
     fn place(&mut self, request: &Hashed) -> usize {
         self.seed += 1;
         let tried: Vec<WorkerId> = request
@@ -290,7 +261,6 @@ impl Bed {
             .as_deref()
             .map_or(Identity::NONE, Identity::plain);
         facts.prompt_tokens = request.tokens;
-        // On a lent ring the caller supplies positions instead of block hashes.
         facts.block_hashes = if ring.is_some() { &[] } else { &request.hashes };
         facts.hash_kind = request.kind;
         facts.tried = &tried;
@@ -324,8 +294,6 @@ fn in_order(workers: usize) -> Vec<usize> {
     (0..workers).collect()
 }
 
-/// Match the recorder's method for finding ring order. Start with all workers ready
-/// and idle, then mark each winner down for the remaining picks.
 fn ring_order(config: &Config, workers: usize, request: &Hashed) -> Result<Vec<usize>, String> {
     let mut order: Vec<usize> = Vec::with_capacity(workers);
     while order.len() < workers {
@@ -372,8 +340,6 @@ impl Row {
         }
     }
 
-    /// The rings can order the same heads differently. Look for the first run of consecutive
-    /// IDs of the recorded length that matches every shallower order relative to the deepest.
     fn level_request(&self) -> Result<(Hashed, Vec<usize>), String> {
         let workers = self.workers.len();
         let tokens = self
@@ -410,11 +376,6 @@ impl Row {
         Err("no prompt among a thousand stands as the row's levels do".to_string())
     }
 
-    /// Matching routing keys give position zero. With no key on either request, compare
-    /// heads through `prefix_token_count`. Matching nonempty heads of the same kind give
-    /// zero and the level positions. As in classic, a request with neither key nor head
-    /// has nothing to hash (an empty vector).
-    /// `None` means the row cannot locate the request.
     fn stands(&self, request: &Request) -> Option<Vec<u64>> {
         let head = |request: &Request| {
             let (runs, text) = match (&request.tokens, &request.text) {
@@ -437,7 +398,6 @@ impl Row {
             .then(|| (0..=self.levels.len() as u64).collect())
     }
 
-    /// On the local ring, `own` substitutes for the level row's ring request alone.
     fn run(
         &self,
         places: &[usize],
@@ -471,7 +431,6 @@ impl Row {
         Ok(answers)
     }
 
-    /// If sequences differ, count final picks so the result cannot match a recorded sequence.
     fn sequence(&self, lent: bool) -> Result<Outcome, String> {
         let (places, own) = if lent {
             (in_order(self.workers.len()), None)
@@ -564,8 +523,6 @@ impl Here {
     }
 }
 
-/// An exception must match `here`. Matching the recording makes the entry stale and
-/// also fails the replay.
 struct Apart {
     row: &'static str,
     here: Here,
@@ -633,9 +590,6 @@ pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
     (sheet.rows.len(), defects)
 }
 
-/// Replay step rows where `Row::stands` can locate every request. The caller supplies
-/// positions regardless of prompt length, so `APART` grants no exceptions here.
-/// Return the number replayed and any defects.
 pub fn replay_on_a_lent_ring(text: &str) -> (usize, Vec<String>) {
     let sheet: Sheet = serde_json::from_str(text).expect("a sheet of these rows");
     let replayed: Vec<(&Row, Result<Outcome, String>)> = sheet
@@ -654,8 +608,6 @@ pub fn replay_on_a_lent_ring(text: &str) -> (usize, Vec<String>) {
     (replayed.len(), defects.collect())
 }
 
-/// Through `InProcess::place` the caller lends the ring without stating positions.
-/// The engine cuts the heads and asks the lender for their positions.
 #[cfg(feature = "in-process")]
 pub mod through_the_one_call {
     use std::sync::Arc;
@@ -686,8 +638,6 @@ pub mod through_the_one_call {
         Text(String),
     }
 
-    /// Each requested head must occur in `heads`. Its index selects the corresponding
-    /// recorded worker order in `orders`.
     #[derive(Debug)]
     struct Lender {
         heads: Vec<Kept>,
@@ -695,7 +645,6 @@ pub mod through_the_one_call {
     }
 
     impl LentRing for Lender {
-        // Prefix lookups must use `head_position`. No worker is reachable from this position.
         fn position(&self, _: &str) -> u64 {
             u64::MAX
         }
@@ -717,8 +666,6 @@ pub mod through_the_one_call {
     }
 
     impl Row {
-        /// Keep a routing key whole. Otherwise a nonempty list of token runs takes precedence
-        /// over text, including when choosing the depth in `lender`.
         fn kept(request: &Request, tokens: usize) -> Option<Kept> {
             if let Some(key) = &request.key {
                 return Some(Kept::Text(key.clone()));
@@ -736,8 +683,6 @@ pub mod through_the_one_call {
             }
         }
 
-        /// Position zero uses row order at the deepest boundary reached, or at the configured
-        /// prefix depth if none is reached. Shallower levels follow in recorded order.
         fn lender(&self) -> Lender {
             let mut heads = Vec::new();
             if let Some(ring) = &self.ring {
@@ -763,12 +708,10 @@ pub mod through_the_one_call {
 
         fn through(&self) -> Result<Vec<usize>, String> {
             let spec = AppliedSpec::validate(&self.config.spec()).map_err(|err| err.to_string())?;
-            // An engine as its host holds it: for the life of the process.
             let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
             let list: Arc<[Arc<dyn Worker>]> = (0..self.workers.len())
                 .map(|i| ready_worker(&url(i), MODEL))
                 .collect();
-            // The list as its host lends it: with the cell it keeps beside it.
             let cell = ListCell::default();
             let members = LentList::of(&list, &cell);
             let hold = |loads: &[u32]| {
@@ -828,7 +771,6 @@ pub mod through_the_one_call {
         }
     }
 
-    /// Rows eligible for `replay_on_a_lent_ring` must match the recording on all four attempts.
     pub fn replay(text: &str) -> (usize, Vec<String>) {
         let sheet: Sheet = serde_json::from_str(text).expect("a sheet of these rows");
         let stated = |row: &&Row| row.on_a_lent_ring().is_some();
@@ -847,7 +789,6 @@ pub mod through_the_one_call {
     }
 }
 
-/// Include each row kind and every `APART` case so exceptions run even without a sheet.
 pub const INLINE: &str = r#"{
   "recorded_from": "d92647556e91a3601ef647f12ae5784df2080dc3",
   "policy": "prefix_hash",

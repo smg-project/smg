@@ -1,7 +1,3 @@
-//! The classic power-of-two rows: a pool of workers, the reports a router
-//! has of them and one request shape, under one of the policy's four load
-//! metrics.
-
 use std::time::Instant;
 
 use openai_protocol::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
@@ -19,12 +15,9 @@ use smg_grand_central::{
 
 use crate::{Outcome, Recorded, Replayed};
 
-/// The classic policy these rows record, as a sheet's head names it.
 pub const POLICY: &str = "power_of_two";
 
-/// What a worker's report says: running and waiting requests, the resident
-/// context tokens when the engine counts them, the token-work of its queue,
-/// the tokens per second it drains (`0`: unknown) and its KV-cache usage.
+/// `throughput` is the tokens per second the worker drains; `0` means unknown.
 #[derive(Clone, Copy, Debug, Deserialize)]
 pub(super) struct Report {
     running: u32,
@@ -35,8 +28,6 @@ pub(super) struct Report {
     kv_usage_permille: u16,
 }
 
-/// One worker of a row: the requests the host holds on it and its report,
-/// if there is one.
 #[derive(Clone, Copy, Debug, Deserialize)]
 pub(super) struct WorkerState {
     pub(super) in_flight: u32,
@@ -46,9 +37,7 @@ pub(super) struct WorkerState {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Step {
-    /// One decision; the picked worker then holds one more request.
     Pick,
-    /// A new report of every worker, sampled after the picks before it.
     Report(Vec<Option<Report>>),
 }
 
@@ -78,9 +67,6 @@ fn metric_of(text: &str) -> PowerOfTwoMetric {
     }
 }
 
-/// The report as an engine of one rank sends it: the counts and the queue's
-/// token-work as recorded, the KV usage as a ratio, the drain rate as the
-/// rank's generation rate, the resident tokens when the engine counts them.
 fn wire(report: Report) -> WorkerLoadResponse {
     let count = |n: u32| i32::try_from(n).expect("a recorded count fits the wire's field");
     WorkerLoadResponse {
@@ -98,17 +84,11 @@ fn wire(report: Report) -> WorkerLoadResponse {
     }
 }
 
-/// The report as a host writes it into the view: through the crate's own
-/// row builder, as the polled report of a worker outside a pair, read at
-/// the instant it was sampled.
 pub(super) fn load_row(report: Report) -> LoadRow {
     let now = Instant::now();
     smg_grand_central::load::load_row(&wire(report), Role::Single, now, now, SignalSource::Poll)
 }
 
-/// Each field of a recorded report reaches its field of the row: a report
-/// with no split of its KV usage carries the usage as the running requests'
-/// share too, and resident tokens are counted only when the report has them.
 #[test]
 fn a_recorded_report_reaches_the_row_field_for_field() {
     let report = Report {
@@ -135,9 +115,6 @@ fn a_recorded_report_reaches_the_row_field_for_field() {
     );
 }
 
-/// A recorded report of an idle worker with a rate replays with none:
-/// outside the prefill role the row builder writes a worker's rate only
-/// while it runs requests, and the sheet's workers carry no role.
 #[test]
 fn the_replay_carries_no_rate_for_an_idle_worker() {
     let idle = Report {
@@ -152,15 +129,11 @@ fn the_replay_carries_no_rate_for_an_idle_worker() {
     assert_eq!(load_row(Report { running: 1, ..idle }).live_rate, 100);
 }
 
-/// The engine of the row's form over the row's pool in its starting state,
-/// with the host's side of a dispatch: the lease, the credit and the
-/// in-flight count.
 struct Bed {
     engine: Engine,
     pool: Vec<Candidate>,
     scratch: Scratch,
-    /// The host's clock, microseconds: a report is sampled and a decision
-    /// issued each at its own instant.
+    /// The host's clock, in microseconds.
     clock: u64,
 }
 
@@ -195,7 +168,6 @@ impl Bed {
         }
     }
 
-    /// One decision over the pool as it stands.
     fn decide(&mut self, prompt_tokens: Option<u32>, seed: u64) -> usize {
         self.clock += 1_000;
         let mut facts = RequestFacts::default();
@@ -217,8 +189,6 @@ impl Bed {
         pick.targets.first().expect("a target").position as usize
     }
 
-    /// One decision and its dispatch: the engine is told, as a host tells
-    /// it, and the picked worker holds one more request.
     fn pick(&mut self, prompt_tokens: Option<u32>, seed: u64) -> usize {
         let picked = self.decide(prompt_tokens, seed);
         let candidate = &self.pool[picked];
@@ -247,7 +217,6 @@ impl Bed {
     }
 }
 
-/// This crate's outcome for the row, in the shape of the recorded one.
 fn replay(row: &Row) -> Outcome {
     match &row.outcome {
         Outcome::Sequence(_) => {
@@ -262,8 +231,6 @@ fn replay(row: &Row) -> Outcome {
             Outcome::Sequence(picked)
         }
         Outcome::Counts { draws, .. } => {
-            // Each draw decides from the starting state: nothing is
-            // dispatched, so the engine holds no credit between draws.
             let mut bed = Bed::new(row);
             let mut counts = vec![0u32; row.workers.len()];
             for seed in 1..=u64::from(*draws) {
