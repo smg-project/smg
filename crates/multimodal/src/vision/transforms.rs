@@ -8259,8 +8259,9 @@ pub(crate) fn resize_inter_area_f32_rgb_into_chw(
         let is_area_fast = (scale_x - iscale_x as f64).abs() < f64::EPSILON
             && (scale_y - iscale_y as f64).abs() < f64::EPSILON;
         if is_area_fast {
-            // Past 2^24 / 255 samples an `f32` cell sum rounds, and how depends on OpenCV's SIMD
-            // grouping of the adds; refuse rather than diverge from the reference.
+            // Past 2^24 / 255 samples an `f32` cell sum rounds, so the order of the adds shows.
+            // OpenCV's scalar loop adds groups of four (`CV_ENABLE_UNROLLED`) where this loop adds
+            // one at a time: refuse rather than diverge from the reference.
             if iscale_x * iscale_y > 65_793 {
                 return Err(TransformError::ShapeError(format!(
                     "INTER_AREA integer downscale cell {iscale_x}x{iscale_y} is too large to sum exactly"

@@ -2352,7 +2352,7 @@ mod tests {
     }
 
     /// An integer-area cell sums exactly in `f32` up to 65793 samples: 256x256 -> 1x1 white stays
-    /// exactly white, and 257x257 -> 1x1 is refused.
+    /// exactly white, 257x257 -> 1x1 is refused, and a 1-row cell pins the bound at 65793.
     #[test]
     fn mistral_common_refuses_an_integer_area_cell_too_large_to_sum_exactly() {
         let cfg = PreProcessorConfig {
@@ -2378,6 +2378,19 @@ mod tests {
             .preprocess(&[&white(257)])
             .expect_err("a 66049-sample cell must be refused");
         assert!(matches!(err, TransformError::ShapeError(_)), "{err:?}");
+
+        // The kernel takes any geometry, so a 1-row cell sits on the bound itself.
+        let norm = InterAreaPixelNorm {
+            rescale: InterAreaRescale::Div255,
+            normalize: None,
+        };
+        let mut out = [0.0_f32; 3];
+        for (cell, refused) in [(65_793_u32, false), (65_794, true)] {
+            let row = vec![255_u8; 3 * cell as usize];
+            let result =
+                resize_inter_area_f32_rgb_into_chw(&row, cell, 1, 1, 1, norm, &mut out, 1, 1);
+            assert_eq!(result.is_err(), refused, "{cell}-sample cell");
+        }
     }
 
     #[test]
