@@ -1,6 +1,3 @@
-//! Each side's load limit counts only listed workers matching the binding's labels. Sends
-//! to those workers count even from a binding that uses the full list and skips admission.
-
 use std::time::Instant;
 
 use smg_worker::{identity::basic::ConnectionMode, model_card::ModelCard};
@@ -85,12 +82,10 @@ fn a_load_limit_counts_the_workers_that_its_bindings_labels_keep() {
     drop((first, fifth));
 }
 
-/// The label restriction applies at the first ask and on later snapshots.
 #[tokio::test(start_paused = true)]
 async fn a_report_of_a_worker_outside_the_cut_restates_no_load_limit() {
     let load_limits = json!({ "single": [{ "limit": 10, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
-    let mut document = gold(admitting(stock("round_robin"), 1, load_limits));
-    document.view.max_report_age_ms = Some(15_000);
+    let document = gold(admitting(stock("round_robin"), 1, load_limits));
     let engine = holding(&document);
     let list = tiers(&[true, false, true]);
     let members = PublishedList::new(Arc::clone(&list));
@@ -127,7 +122,6 @@ async fn a_report_of_a_worker_outside_the_cut_restates_no_load_limit() {
     task.abort();
 }
 
-/// Only the long binding (at least eight tokens) uses `batch` and requires `tier=gold`.
 fn long_held(load_limits: Value) -> PolicySpec {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"labels":["tier=gold"]},
@@ -179,8 +173,6 @@ fn a_send_of_a_binding_that_names_no_admission_counts_on_a_worker_of_the_cut() {
     drop((short, long));
 }
 
-/// Labels belong to a registration. The first ask on a new list applies its labels, but the
-/// old membership lasts until a sweep after the old list is dropped.
 #[test]
 fn a_worker_registered_again_without_the_label_leaves_the_load_limit_at_the_next_pass() {
     let load_limits =
@@ -211,14 +203,10 @@ fn a_worker_registered_again_without_the_label_leaves_the_load_limit_at_the_next
     );
 }
 
-/// Only load limits read sends here. A plain placement owes none if no pool has named a
-/// listed worker. On re-registration with the label, the pool misses earlier sends until reported.
 #[tokio::test(start_paused = true)]
 async fn a_send_to_a_worker_ahead_of_its_labels_is_stated_by_its_report() {
     let load_limits = json!({ "single": [{ "limit": 10, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
     let mut document = beside_a_plain_model(gold(admitting(stock("round_robin"), 1, load_limits)));
-    document.view.max_report_age_ms = Some(15_000);
-    // The plain model's binding lists no label: it decides over its list.
     document.bindings[0].labels.clear();
     let engine = holding(&document);
     assert!(engine.loaded().document.first_ask.sends_serve_load_limits);
@@ -260,8 +248,6 @@ async fn a_send_to_a_worker_ahead_of_its_labels_is_stated_by_its_report() {
     task.abort();
 }
 
-/// No matches means an empty pool, distinct from a pool of uncounted workers. A request at
-/// a held priority passes without booking space before `binding-labels` sheds it.
 #[test]
 fn a_cut_that_keeps_no_worker_is_a_pool_with_no_worker() {
     let load_limits =
@@ -311,7 +297,6 @@ fn a_pairs_load_limits_count_the_workers_of_each_side_that_carry_the_labels() {
     });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let engine = holding(&gold(admitting(presets, 1, load_limits)));
-    // Both sides allow two sends. The full lists would allow three prefills and four decodes.
     let prefills = tiered_side("prefill", WorkerType::Prefill, &[true, false, true]);
     let decodes = tiered_side("decode", WorkerType::Decode, &[false, true]);
     let published = [&prefills, &decodes].map(|list| PublishedList::new(Arc::clone(list)));
@@ -348,7 +333,6 @@ fn a_pairs_load_limits_count_the_workers_of_each_side_that_carry_the_labels() {
     drop((first, third));
 }
 
-/// Apply [`long_held`]'s prompt threshold, labels and admission to both sides of a pair.
 fn long_held_pairs(load_limits: Value) -> PolicySpec {
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let mut document = gold(admitting(presets, 1, load_limits));

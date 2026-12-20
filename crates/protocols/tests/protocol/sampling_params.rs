@@ -62,8 +62,6 @@ fn generate_request_preserves_nested_custom_params_round_trip() {
     );
 }
 
-/// The generate form bounds no count of stop sequences; each one is held to
-/// the length bound of every form.
 #[test]
 fn a_stop_sequence_longer_than_the_bound_is_refused_and_the_count_is_free() {
     let params = |stop: Value| -> SamplingParams {
@@ -85,5 +83,117 @@ fn a_stop_sequence_longer_than_the_bound_is_refused_and_the_count_is_free() {
             "{:?}",
             error.message
         );
+    }
+}
+
+#[test]
+fn generate_request_implements_validate_and_validate_args_and_preserves_error_shapes() {
+    use validator::ValidateArgs;
+
+    fn assert_validate_args<T: Validate + for<'a> ValidateArgs<'a, Args = ()>>() {}
+    assert_validate_args::<GenerateRequest>();
+
+    let valid: GenerateRequest = serde_json::from_str(
+        r#"{"text":"hello","sampling_params":{"temperature":0.7,"max_new_tokens":16}}"#,
+    )
+    .expect("valid request");
+    assert_eq!(valid.model, "unknown");
+    assert!(valid.log_metrics);
+    assert!(valid.validate().is_ok());
+    assert!(valid.validate_with_args(()).is_ok());
+
+    let nested_bad: GenerateRequest =
+        serde_json::from_str(r#"{"sampling_params":{"temperature":-1.0,"n":0}}"#)
+            .expect("parses before validate");
+    let err = nested_bad.validate().unwrap_err();
+    let err_json = serde_json::to_value(&err).unwrap();
+    assert!(err_json.pointer("/sampling_params/temperature").is_some());
+    assert!(err_json.pointer("/sampling_params/n").is_some());
+    assert!(err_json.get("__all__").is_none());
+
+    let schema_bad: GenerateRequest = serde_json::from_str(r"{}").expect("empty object parses");
+    let schema_err = schema_bad.validate_with_args(()).unwrap_err();
+    assert_eq!(
+        schema_err.field_errors()["__all__"][0].code,
+        "missing_required_parameter"
+    );
+}
+
+#[test]
+fn generate_request_custom_deserialize_handles_all_fields_duplicates_nulls_and_paths() {
+    let full = r#"{
+        "text":"hello","model":"m","input_ids":[1,2],"input_embeds":[[0.1]],
+        "image_data":"a.png","video_data":null,"audio_data":["a.wav"],
+        "sampling_params":{"temperature":0.5,"max_new_tokens":8,"n":2},
+        "return_logprob":true,"logprob_start_len":0,"top_logprobs_num":3,
+        "token_ids_logprob":[1],"return_text_in_logprobs":true,
+        "return_prompt_token_ids":null,"stream":null,"log_metrics":false,
+        "return_hidden_states":true,"modalities":["image"],
+        "session_params":{"sid":"s1"},"lora_path":"/a","lora_id":"l1",
+        "custom_logit_processor":"p","bootstrap_host":"127.0.0.1",
+        "bootstrap_port":8000,"bootstrap_room":7,"bootstrap_pair_key":"k",
+        "data_parallel_rank":1,"background":true,"conversation_id":"c1",
+        "priority":2,"extra_key":"e","no_logs":true,"custom_labels":{"a":"b"},
+        "return_bytes":true,"return_entropy":true,"rid":"r1",
+        "ext_a":1,"ext_a":2,"\u0065xt_b":"ok"
+    }"#;
+    let req: GenerateRequest = serde_json::from_str(full).expect("full request parses");
+    assert_eq!(req.model, "m");
+    assert!(!req.stream);
+    assert!(!req.return_prompt_token_ids);
+    assert!(!req.log_metrics);
+    assert_eq!(req.other.get("ext_a"), Some(&json!(2)));
+    assert_eq!(req.other.get("ext_b"), Some(&json!("ok")));
+    assert!(req.validate().is_ok());
+
+    for bad in [
+        r#"{"text":"a","text":"b"}"#,
+        r#"{"text":"a","model":"m1","model":"m2"}"#,
+        r#"{"text":"a","rid":"1","rid":"2"}"#,
+        r#"{"text":"a","log_metrics":null}"#,
+        r#"{"text":"a","model":null}"#,
+        r#"["text"]"#,
+    ] {
+        assert!(
+            serde_json::from_str::<GenerateRequest>(bad).is_err(),
+            "{bad}"
+        );
+    }
+
+    #[cfg(feature = "axum")]
+    {
+        use axum::{
+            body::{to_bytes, Body},
+            extract::FromRequest,
+            http::{Request, StatusCode},
+        };
+        use openai_protocol::validated::ValidatedJson;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        for (body, expected_param) in [
+            (r#"{"text":"hi","priority":"bad"}"#, "priority"),
+            (
+                r#"{"text":"hi","sampling_params":{"temperature":"x"}}"#,
+                "sampling_params.temperature",
+            ),
+        ] {
+            let req = Request::builder()
+                .method("POST")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .expect("request");
+            let Err(resp) = rt.block_on(ValidatedJson::<GenerateRequest>::from_request(req, &()))
+            else {
+                panic!("expected refusal for {body}");
+            };
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let bytes = rt
+                .block_on(to_bytes(resp.into_body(), usize::MAX))
+                .expect("body");
+            let env: Value = serde_json::from_slice(&bytes).expect("json");
+            assert_eq!(env["error"]["param"], expected_param, "{env}");
+        }
     }
 }

@@ -2,7 +2,7 @@ use std::{borrow::Cow, collections::HashMap, fmt, sync::Arc};
 
 use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
-use validator::Validate;
+use validator::{Validate, ValidateArgs, ValidateRange, ValidationErrors};
 
 use super::{
     common::{
@@ -26,10 +26,6 @@ use crate::{
     strict_value::StrictValue,
     validated::Normalizable,
 };
-
-// ============================================================================
-// Chat Messages
-// ============================================================================
 
 crate::kind_read::by_kind! {
 /// One message of a chat conversation, tagged by its `role` (system, user,
@@ -271,7 +267,6 @@ impl<'de> Deserialize<'de> for MessageContent {
                         }
                     })?;
                     let Some(value) = next else { break };
-                    // The buffer's map is the part's fields: read by kind, not built a second time.
                     let part = match value {
                         Value::Object(fields) => ContentPart::from_fields(fields),
                         other => serde_json::from_value(other),
@@ -381,19 +376,13 @@ impl MessageContent {
     }
 }
 
-// ============================================================================
-// Chat Completion Request
-// ============================================================================
-
 /// A request to the chat completions route: the conversation so far, the model,
 /// and the sampling, tool, response-format and streaming parameters, validated
 /// together before dispatch.
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize, Default, Validate, schemars::JsonSchema)]
-#[validate(schema(function = "validate_chat_cross_parameters"))]
+#[derive(Debug, Clone, Deserialize, Serialize, Default, schemars::JsonSchema)]
 pub struct ChatCompletionRequest {
     /// A list of messages comprising the conversation so far
-    #[validate(custom(function = "validate_messages"))]
     #[serde(deserialize_with = "crate::kind_read::list")]
     pub messages: Vec<ChatMessage>,
 
@@ -401,7 +390,7 @@ pub struct ChatCompletionRequest {
     pub model: String,
 
     /// Number between -2.0 and 2.0. Positive values penalize new tokens based on their existing frequency in the text so far
-    #[validate(range(min = -2.0, max = 2.0))]
+    #[schemars(range(min = -2.0, max = 2.0))]
     pub frequency_penalty: Option<f32>,
 
     /// Deprecated: Replaced by tool_choice
@@ -414,7 +403,6 @@ pub struct ChatCompletionRequest {
 
     /// Modify the likelihood of specified tokens appearing in the completion:
     /// token id to a bias in -100..=100, applied by the engine's sampler
-    #[validate(custom(function = "validate_logit_bias"))]
     #[serde(serialize_with = "crate::common::serialize_with_sorted_keys")]
     pub logit_bias: Option<HashMap<String, f32>>,
 
@@ -424,11 +412,11 @@ pub struct ChatCompletionRequest {
 
     /// Deprecated: Replaced by max_completion_tokens
     #[deprecated(note = "Use max_completion_tokens instead")]
-    #[validate(range(min = 1))]
+    #[schemars(range(min = 1))]
     pub max_tokens: Option<u32>,
 
     /// An upper bound for the number of tokens that can be generated for a completion
-    #[validate(range(min = 1))]
+    #[schemars(range(min = 1))]
     pub max_completion_tokens: Option<u32>,
 
     /// Developer-defined tags and values used for filtering completions in the dashboard
@@ -442,14 +430,14 @@ pub struct ChatCompletionRequest {
     pub return_audio: Option<bool>,
 
     /// How many chat completion choices to generate for each input message (1 to 128)
-    #[validate(range(min = 1, max = 128))]
+    #[schemars(range(min = 1, max = 128))]
     pub n: Option<u32>,
 
     /// Whether to enable parallel function calling during tool use
     pub parallel_tool_calls: Option<bool>,
 
     /// Number between -2.0 and 2.0. Positive values penalize new tokens based on whether they appear in the text so far
-    #[validate(range(min = -2.0, max = 2.0))]
+    #[schemars(range(min = -2.0, max = 2.0))]
     pub presence_penalty: Option<f32>,
 
     /// Cache key for prompts (beta feature)
@@ -481,7 +469,6 @@ pub struct ChatCompletionRequest {
     pub service_tier: Option<String>,
 
     /// Up to 4 sequences where the API will stop generating further tokens
-    #[validate(custom(function = "validate_stop"))]
     pub stop: Option<StringOrArray>,
 
     /// If set, partial message deltas will be sent
@@ -492,50 +479,37 @@ pub struct ChatCompletionRequest {
     pub stream_options: Option<StreamOptions>,
 
     /// What sampling temperature to use, between 0 and 2
-    #[validate(range(min = 0.0, max = 2.0))]
+    #[schemars(range(min = 0.0, max = 2.0))]
     pub temperature: Option<f32>,
 
     /// Controls which (if any) tool is called by the model
     pub tool_choice: Option<ToolChoice>,
 
     /// A list of tools the model may call
-    // Shared, not copied, with what reads the set on the serving path (the
-    // response spec, the readers that type the calls): the parser allocates
-    // the list once and hands it over (`Self::shared_tool_list`).
     pub tools: Option<Arc<[Tool]>>,
 
     /// An integer between 0 and 20 specifying the number of most likely tokens to return
-    #[validate(range(min = 0, max = 20))]
+    #[schemars(range(min = 0, max = 20))]
     pub top_logprobs: Option<u32>,
 
     /// An alternative to sampling with temperature
-    #[validate(custom(function = "validate_top_p_value"))]
     pub top_p: Option<f32>,
 
     /// How verbose the answer should be: `low`, `medium` or `high`
-    #[validate(custom(function = "validate_verbosity"))]
     pub verbosity: Option<String>,
 
-    // =============================================================================
-    // Engine-Specific Sampling Parameters
-    // =============================================================================
-    // These parameters are extensions beyond the OpenAI API specification and
-    // control model generation behavior in engine-specific ways.
-    // =============================================================================
     /// Top-k sampling parameter (-1 to disable)
-    #[validate(custom(function = "validate_top_k_value"))]
     pub top_k: Option<i32>,
 
     /// Min-p nucleus sampling parameter
-    #[validate(range(min = 0.0, max = 1.0))]
+    #[schemars(range(min = 0.0, max = 1.0))]
     pub min_p: Option<f32>,
 
     /// Minimum number of tokens to generate
-    #[validate(range(min = 0))]
     pub min_tokens: Option<u32>,
 
     /// Repetition penalty for reducing repetitive text
-    #[validate(range(min = 0.0, max = 2.0))]
+    #[schemars(range(min = 0.0, max = 2.0))]
     pub repetition_penalty: Option<f32>,
 
     /// Regex constraint for output generation
@@ -839,10 +813,6 @@ where
     })
 }
 
-// ============================================================================
-// Validation Functions
-// ============================================================================
-
 fn validate_messages(messages: &[ChatMessage]) -> Result<(), validator::ValidationError> {
     if messages.is_empty() {
         return Err(invalid(
@@ -870,10 +840,11 @@ fn validate_verbosity(verbosity: &str) -> Result<(), validator::ValidationError>
 /// Schema-level validation for cross-field dependencies. Each rule names the
 /// field it is about (`invalid_at`), which the error envelope reports as
 /// `param`; the provider profiles' rules keep their own form.
+#[inline]
 fn validate_chat_cross_parameters(
     req: &ChatCompletionRequest,
+    provider: ProviderProfile,
 ) -> Result<(), validator::ValidationError> {
-    // 1. Validate logprobs dependency
     if req.top_logprobs.is_some() && !req.logprobs {
         return Err(invalid_at(
             "top_logprobs",
@@ -882,7 +853,6 @@ fn validate_chat_cross_parameters(
         ));
     }
 
-    // 2. Validate stream_options dependency
     if req.stream_options.is_some() && !req.stream {
         return Err(invalid_at(
             "stream_options",
@@ -891,7 +861,6 @@ fn validate_chat_cross_parameters(
         ));
     }
 
-    // 3. Validate token limits - min <= max
     if let (Some(min), Some(max)) = (req.min_tokens, req.output_token_cap()) {
         if min > max {
             return Err(invalid_at(
@@ -902,9 +871,6 @@ fn validate_chat_cross_parameters(
         }
     }
 
-    // 4. Validate structured output conflicts: a response format that
-    //    constrains the output (a JSON one, a structural tag) beside a grammar
-    //    of the request's own
     let has_format_constraint = matches!(
         req.response_format,
         Some(
@@ -930,7 +896,6 @@ fn validate_chat_cross_parameters(
         ));
     }
 
-    // 5. Validate mutually exclusive structured output constraints
     let constraint_count = [
         req.regex.is_some(),
         req.ebnf.is_some(),
@@ -950,14 +915,12 @@ fn validate_chat_cross_parameters(
         ));
     }
 
-    // 6. Validate response format JSON schema name and shape
     if let Some(ResponseFormat::JsonSchema { json_schema }) = &req.response_format {
         validate_json_schema_shape(&json_schema.name, &json_schema.schema)
             .map_err(|error| on_field(error, "response_format"))?;
     }
 
-    // 7. A function has a name. The rule stands ahead of the choice's, so
-    //    the unnamed tool is the one refused whatever `tool_choice` says
+    // Ahead of the `tool_choice` check, so an unnamed tool is refused whatever `tool_choice` says.
     for (index, tool) in req.tools.as_deref().into_iter().flatten().enumerate() {
         if tool.function.name.is_empty() {
             let field = format!("tools[{index}].function.name");
@@ -965,17 +928,10 @@ fn validate_chat_cross_parameters(
         }
     }
 
-    // The provider profile, derived once here for the tool-choice rule (8)
-    // and the contract rules (11).
-    let provider = ProviderProfile::for_model(&req.model);
-
-    // 8. A tool_choice against the tools the model will see
     if let Some(tool_choice) = &req.tool_choice {
         validate_tool_choice(req, provider, tool_choice)?;
     }
 
-    // 9. A function's `parameters`, when given, is a JSON Schema object (an
-    //    absent or null schema was read as none and passes)
     for (index, tool) in req.tools.as_deref().into_iter().flatten().enumerate() {
         let Some(schema) = &tool.function.parameters else {
             continue;
@@ -993,9 +949,8 @@ fn validate_chat_cross_parameters(
         }
     }
 
-    // 10. A continued final message and the generation header exclude each
-    //     other: the pair set together is refused, as the engine that has
-    //     the field refuses it; `continue_final_message` alone continues.
+    // Setting both is refused, as the engine that has the field refuses it;
+    // `continue_final_message` alone continues.
     if req.continue_final_message && req.add_generation_prompt == Some(true) {
         return Err(invalid_at(
             "add_generation_prompt",
@@ -1004,11 +959,8 @@ fn validate_chat_cross_parameters(
         ));
     }
 
-    // 11. Provider-profile contract rules, selected from the model id. Both
-    //     token limits at once are judged there: the request keeps whichever
-    //     the client wrote and `output_token_cap` reads `max_completion_tokens`
-    //     first, the precedence the serving engines apply themselves; only
-    //     OpenAI's own contract refuses the pair.
+    // Both token limits at once are judged here: `output_token_cap` reads `max_completion_tokens`
+    // first, as the serving engines do; only OpenAI's own contract refuses the pair.
     provider.validate_chat(req)?;
 
     Ok(())
@@ -1024,29 +976,38 @@ const SEARCHED_ALLOWED_ENTRIES: usize = 36;
 /// `provider`, the request's profile the caller derived. Only `none` and
 /// `auto` are allowed without tools; a named function must be declared; an
 /// allowed-tools choice names a mode and function tools only, each declared.
+#[inline]
 fn validate_tool_choice(
+    req: &ChatCompletionRequest,
+    provider: ProviderProfile,
+    tool_choice: &ToolChoice,
+) -> Result<(), validator::ValidationError> {
+    if matches!(
+        tool_choice,
+        ToolChoice::Value(ToolChoiceValue::None | ToolChoiceValue::Auto)
+    ) {
+        return Ok(());
+    }
+    validate_non_trivial_tool_choice(req, provider, tool_choice)
+}
+
+#[inline(never)]
+fn validate_non_trivial_tool_choice(
     req: &ChatCompletionRequest,
     provider: ProviderProfile,
     tool_choice: &ToolChoice,
 ) -> Result<(), validator::ValidationError> {
     // Lazy on purpose: most tool traffic only needs the emptiness check.
     let effective_tools = || req.effective_tools_for(provider);
-    let has_tools = effective_tools().next().is_some();
-    let requires_tools = !matches!(
-        tool_choice,
-        ToolChoice::Value(ToolChoiceValue::None | ToolChoiceValue::Auto)
-    );
-    if requires_tools && !has_tools {
+    let has_tools =
+        req.tools.as_deref().is_some_and(|t| !t.is_empty()) || effective_tools().next().is_some();
+    if !has_tools {
         return Err(invalid_at(
             "tool_choice",
             "tool_choice_requires_tools",
             "Invalid value for 'tool_choice': 'tool_choice' is only allowed when 'tools' are specified.",
         ));
     }
-    if !has_tools {
-        return Ok(());
-    }
-    // The names of the function tools the model will see, in their order.
     let function_names = || {
         effective_tools()
             .filter(|tool| tool.tool_type == "function")
@@ -1100,10 +1061,8 @@ fn validate_tool_choice(
                 ),
             ))
         }
-        // The Chat Completions API takes function tools only in an allowed-tools choice.
-        // A long list reads the declared names once for all its entries. Its entries
-        // are refused in the order a search for each refuses them: only the entries
-        // ahead of the first that is no function tool can be refused as undeclared.
+        // Entries are refused in the order a search for each refuses them: only entries ahead of
+        // the first non-function tool can be refused as undeclared.
         ToolChoice::AllowedTools { tools, .. } if tools.len() > SEARCHED_ALLOWED_ENTRIES => {
             let ahead = tools
                 .iter()
@@ -1257,9 +1216,166 @@ impl ChatCompletionRequest {
     }
 }
 
-// ============================================================================
-// Normalizable Implementation
-// ============================================================================
+#[cold]
+#[inline(never)]
+fn add_range_error<T: Serialize>(
+    errors: &mut Option<ValidationErrors>,
+    field: &'static str,
+    val: T,
+    min: Option<T>,
+    max: Option<T>,
+) {
+    let mut err = validator::ValidationError::new("range");
+    if let Some(min) = min {
+        err.add_param(Cow::from("min"), &min);
+    }
+    if let Some(max) = max {
+        err.add_param(Cow::from("max"), &max);
+    }
+    err.add_param(Cow::from("value"), &val);
+    errors
+        .get_or_insert_with(ValidationErrors::new)
+        .add(field, err);
+}
+
+#[cold]
+#[inline(never)]
+fn add_custom_error<T: Serialize + ?Sized>(
+    errors: &mut Option<ValidationErrors>,
+    field: &'static str,
+    value: &T,
+    mut err: validator::ValidationError,
+) {
+    err.add_param(Cow::from("value"), &value);
+    errors
+        .get_or_insert_with(ValidationErrors::new)
+        .add(field, err);
+}
+
+#[cold]
+#[inline(never)]
+fn schema_error(err: validator::ValidationError) -> ValidationErrors {
+    let mut errors = ValidationErrors::new();
+    errors.add("__all__", err);
+    errors
+}
+
+#[inline]
+fn check_range<T: ValidateRange<T> + Copy + Serialize>(
+    errors: &mut Option<ValidationErrors>,
+    field: &'static str,
+    value: Option<T>,
+    min: Option<T>,
+    max: Option<T>,
+) {
+    if let Some(val) = value {
+        if !val.validate_range(min, max, None, None) {
+            add_range_error(errors, field, val, min, max);
+        }
+    }
+}
+
+#[inline]
+fn check_custom<T: Serialize + ?Sized>(
+    errors: &mut Option<ValidationErrors>,
+    field: &'static str,
+    value: &T,
+    check: fn(&T) -> Result<(), validator::ValidationError>,
+) {
+    if let Err(err) = check(value) {
+        add_custom_error(errors, field, value, err);
+    }
+}
+
+#[inline]
+fn check_custom_copy<T: Copy + Serialize>(
+    errors: &mut Option<ValidationErrors>,
+    field: &'static str,
+    value: Option<T>,
+    check: fn(T) -> Result<(), validator::ValidationError>,
+) {
+    if let Some(val) = value {
+        if let Err(err) = check(val) {
+            add_custom_error(errors, field, &val, err);
+        }
+    }
+}
+
+impl ChatCompletionRequest {
+    #[inline]
+    fn validate_fields(&self, e: &mut Option<ValidationErrors>) {
+        check_custom(e, "messages", self.messages.as_slice(), validate_messages);
+        check_range(
+            e,
+            "frequency_penalty",
+            self.frequency_penalty,
+            Some(-2.0),
+            Some(2.0),
+        );
+        if let Some(bias) = &self.logit_bias {
+            check_custom(e, "logit_bias", bias, validate_logit_bias);
+        }
+        #[expect(deprecated, reason = "validating the deprecated max_tokens field")]
+        check_range(e, "max_tokens", self.max_tokens, Some(1), None);
+        check_range(
+            e,
+            "max_completion_tokens",
+            self.max_completion_tokens,
+            Some(1),
+            None,
+        );
+        check_range(e, "n", self.n, Some(1), Some(128));
+        check_range(
+            e,
+            "presence_penalty",
+            self.presence_penalty,
+            Some(-2.0),
+            Some(2.0),
+        );
+        if let Some(stop) = &self.stop {
+            check_custom(e, "stop", stop, validate_stop);
+        }
+        check_range(e, "temperature", self.temperature, Some(0.0), Some(2.0));
+        check_range(e, "top_logprobs", self.top_logprobs, Some(0), Some(20));
+        check_custom_copy(e, "top_p", self.top_p, validate_top_p_value);
+        if let Some(v) = &self.verbosity {
+            check_custom(e, "verbosity", v.as_str(), validate_verbosity);
+        }
+        check_custom_copy(e, "top_k", self.top_k, validate_top_k_value);
+        check_range(e, "min_p", self.min_p, Some(0.0), Some(1.0));
+        check_range(e, "min_tokens", self.min_tokens, Some(0), None);
+        check_range(
+            e,
+            "repetition_penalty",
+            self.repetition_penalty,
+            Some(0.0),
+            Some(2.0),
+        );
+    }
+
+    #[inline]
+    fn validate_with(
+        &self,
+        provider: impl FnOnce() -> ProviderProfile,
+    ) -> Result<(), ValidationErrors> {
+        let mut errors = None;
+        self.validate_fields(&mut errors);
+        if let Some(errors) = errors {
+            return Err(errors);
+        }
+        validate_chat_cross_parameters(self, provider()).map_err(schema_error)
+    }
+
+    /// Normalize and validate using one [`ProviderProfile::for_model`] lookup:
+    /// `normalize_with_profile` never mutates `self.model`.
+    #[cfg(feature = "axum")]
+    #[inline]
+    pub(crate) fn normalize_and_validate(&mut self) -> Result<(), ValidationErrors> {
+        let provider = ProviderProfile::for_model(&self.model);
+        self.normalize_with_profile(provider);
+        self.validate_with(|| provider)
+    }
+}
 
 impl Normalizable for ChatCompletionRequest {
     /// Normalize the request:
@@ -1277,7 +1393,14 @@ impl Normalizable for ChatCompletionRequest {
     /// its upstream with the cap under the name the client wrote, and the
     /// router reads the number through [`Self::output_token_cap`].
     fn normalize(&mut self) {
-        // Migrate deprecated functions → tools
+        self.normalize_with_profile(ProviderProfile::for_model(&self.model));
+    }
+}
+
+impl ChatCompletionRequest {
+    /// Shared normalization body using a pre-resolved [`ProviderProfile`].
+    #[inline]
+    fn normalize_with_profile(&mut self, provider: ProviderProfile) {
         #[expect(
             deprecated,
             reason = "the migration of the deprecated functions to tools"
@@ -1296,7 +1419,6 @@ impl Normalizable for ChatCompletionRequest {
             self.functions = None; // Clear deprecated field
         }
 
-        // Migrate deprecated function_call → tool_choice
         #[expect(
             deprecated,
             reason = "the migration of the deprecated function_call to tool_choice"
@@ -1314,9 +1436,8 @@ impl Normalizable for ChatCompletionRequest {
             self.function_call = None; // Clear deprecated field
         }
 
-        ProviderProfile::for_model(&self.model).normalize_chat(self);
+        provider.normalize_chat(self);
 
-        // Apply tool_choice defaults
         if self.tool_choice.is_none() {
             if let Some(tools) = &self.tools {
                 let choice_value = if tools.is_empty() {
@@ -1326,14 +1447,23 @@ impl Normalizable for ChatCompletionRequest {
                 };
                 self.tool_choice = Some(ToolChoice::Value(choice_value));
             }
-            // If tools is None, leave tool_choice as None (don't set it)
         }
     }
 }
 
-// ============================================================================
-// GenerationRequest Trait Implementation
-// ============================================================================
+impl Validate for ChatCompletionRequest {
+    fn validate(&self) -> Result<(), ValidationErrors> {
+        self.validate_with(|| ProviderProfile::for_model(&self.model))
+    }
+}
+
+impl<'v_a> ValidateArgs<'v_a> for ChatCompletionRequest {
+    type Args = ();
+
+    fn validate_with_args(&self, (): Self::Args) -> Result<(), ValidationErrors> {
+        self.validate()
+    }
+}
 
 impl GenerationRequest for ChatCompletionRequest {
     fn rid(&self) -> Option<&str> {
@@ -1458,10 +1588,6 @@ fn part_digest(part: &ContentPart) -> u64 {
     fold_sampled(fnv1a(FNV_OFFSET, kind.as_bytes()), reference, &mut budget)
 }
 
-// ============================================================================
-// Response Types
-// ============================================================================
-
 /// The complete (non-streamed) answer of the chat completions route, object
 /// `chat.completion`: the choices with their messages, and the usage.
 #[serde_with::skip_serializing_none]
@@ -1526,8 +1652,6 @@ pub struct ChatCompletionMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
     pub reasoning_content: Option<String>,
-    // Note: function_call is deprecated and not included
-    // Note: audio is not added yet
 }
 
 /// One generated alternative of a chat completion: its index, the assistant
@@ -2024,8 +2148,6 @@ mod tests {
                 None,
                 Some("none"),
             ),
-            // A kwarg switch is not this method's to read: the gateway applies
-            // it where the template reads that key.
             (
                 json!({"reasoning_effort": "high", "chat_template_kwargs": {"thinking_mode": "disabled"}}),
                 Some("high"),
@@ -2076,14 +2198,11 @@ mod tests {
 
     #[test]
     fn thinking_from_reasoning_effort_maps_disable_values() {
-        // "none"/"minimal" mean do-not-reason -> thinking OFF.
         assert_eq!(thinking_from_reasoning_effort(Some("none")), Some(false));
         assert_eq!(thinking_from_reasoning_effort(Some("minimal")), Some(false));
-        // Level values do not toggle thinking on their own.
         assert_eq!(thinking_from_reasoning_effort(Some("low")), None);
         assert_eq!(thinking_from_reasoning_effort(Some("medium")), None);
         assert_eq!(thinking_from_reasoning_effort(Some("high")), None);
-        // Unspecified / unknown -> defer.
         assert_eq!(thinking_from_reasoning_effort(None), None);
         assert_eq!(thinking_from_reasoning_effort(Some("bogus")), None);
     }
@@ -2162,7 +2281,6 @@ mod tests {
         let serialized = serde_json::to_value(request).expect("request must serialize");
         assert_eq!(serialized["thinking"], json!({"type": "adaptive"}));
 
-        // `type` omitted (KVV test_default_type_is_enabled sends `{"keep": "all"}`).
         let request = request_with_output_fields(&[("thinking", json!({"keep": "all"}))]);
         let thinking = request.thinking.as_ref().expect("thinking must be typed");
         assert_eq!(thinking.r#type, None);
@@ -2190,7 +2308,6 @@ mod tests {
         }
         assert_eq!(request_with_output_fields(&[]).thinking_toggle(), None);
 
-        // `thinking.effort` beats the top-level field; absent, the field applies.
         let request = request_with_output_fields(&[
             ("thinking", json!({"type": "enabled", "effort": "low"})),
             ("reasoning_effort", json!("max")),
@@ -2206,7 +2323,6 @@ mod tests {
             None
         );
 
-        // Unknown `type` values and non-object shapes fail deserialization.
         for thinking in [json!({"type": "bogus"}), json!("enabled"), json!(true)] {
             let mut request = json!({
                 "model": "test-model",
@@ -2222,8 +2338,6 @@ mod tests {
 
     #[test]
     fn chat_request_accepts_function_tool_without_parameters() {
-        // https://github.com/smg-project/smg/issues/1974 — omitting
-        // `parameters` is spec-legal and must not reject the request.
         let value = json!({
             "model": "test-model",
             "messages": [{"role": "user", "content": "hello"}],
@@ -2279,8 +2393,6 @@ mod tests {
             all_null[field] = Value::Null;
         }
 
-        // A client that serializes an unset option as null gets the default,
-        // the same request an absent key produces.
         let nulled: ChatCompletionRequest =
             serde_json::from_value(all_null).expect("null means the field's default");
         let absent: ChatCompletionRequest = serde_json::from_value(base).unwrap();
@@ -2347,8 +2459,6 @@ mod tests {
 
     #[test]
     fn completion_message_carries_the_always_present_annotations() {
-        // Parsed without annotations (an engine's answer), the message leaves
-        // with the public API's empty list.
         let message: super::ChatCompletionMessage = serde_json::from_value(json!({
             "role": "assistant", "content": "Hello!", "refusal": null, "reasoning_content": null
         }))
@@ -2359,8 +2469,6 @@ mod tests {
 
     #[test]
     fn an_upstreams_null_annotations_read_as_the_empty_list_and_a_list_is_kept() {
-        // An upstream that writes the key as `null` parses (the key was ignored
-        // before the field existed) and leaves as the empty list.
         let message: super::ChatCompletionMessage = serde_json::from_value(json!({
             "role": "assistant", "content": "Hello!", "refusal": null,
             "annotations": null, "reasoning_content": null
@@ -2368,7 +2476,6 @@ mod tests {
         .expect("a null annotations list parses");
         let value = serde_json::to_value(&message).expect("serialize");
         assert_eq!(value["annotations"], json!([]), "{value}");
-        // A list an upstream sent is kept as it was.
         let sent =
             json!([{"type": "url_citation", "url_citation": {"url": "https://example.com"}}]);
         let message: super::ChatCompletionMessage = serde_json::from_value(json!({
@@ -2473,8 +2580,6 @@ mod tests {
         assert_eq!(first.len(), 18 + 256 + 18);
         assert_eq!(first[18..274], first[18..34].repeat(16));
 
-        // An inline image far over the bytes its digest reads: its last
-        // byte still parts two keys.
         let inline = |last: char| {
             image(&format!(
                 "data:image/png;base64,{}{last}",
@@ -2500,10 +2605,6 @@ mod tests {
                 json!({"type": "file", "file": {"file_id": "file-1", "filename": "a.pdf"}}),
                 json!({"type": "file", "file": {"file_id": "file-2", "filename": "a.pdf"}}),
             ),
-            // Two kinds of value, two shapes of a list and two whole numbers
-            // that one float holds are each two parts; so are two members
-            // that change together, a string longer than its share and a
-            // list with an entry more behind what its share reads.
             (
                 json!({"type": "file", "file": {"file_id": 0}}),
                 json!({"type": "file", "file": {"file_id": ""}}),
@@ -2540,7 +2641,6 @@ mod tests {
             assert_ne!(one[18..34], two[18..34], "{one} / {two}");
         }
 
-        // A part replayed with its members in another order keeps its marker.
         assert_eq!(
             routed(around(
                 json!({"type": "file", "file": {"file_id": "file-1", "filename": "a.pdf"}})
@@ -2549,8 +2649,6 @@ mod tests {
                 json!({"file": {"filename": "a.pdf", "file_id": "file-1"}, "type": "file"})
             )),
         );
-        // So does a part whose inline data is longer than its digest reads:
-        // each member reads its own share, whatever stands in front of it.
         let (data, other) = ("QUJD".repeat(1024), "QUJE".repeat(1024));
         assert_eq!(
             routed(around(
@@ -2569,9 +2667,8 @@ mod tests {
             )),
         );
 
-        // One request carries 32 markers at most: the 32nd image still parts
-        // two keys, the 33rd no longer does, and the key stays a prefix of
-        // the key of the same parts with a turn behind them.
+        // One request carries 32 markers at most: the 32nd image still parts two keys, the 33rd no
+        // longer does.
         let images = |changed: usize| -> Vec<Value> {
             (0..40)
                 .map(|at| image(&format!("https://example.com/{at}-{}.png", at == changed)))
@@ -2613,7 +2710,6 @@ mod tests {
             mixed.extract_text_for_routing(),
             "be brief what does it show a cat four legs tabby"
         );
-        // A refusal part is text: it joins its text and has no marker.
         let refused = history(json!({"type": "refusal", "refusal": "no"}));
         assert_eq!(
             refused.extract_text_for_routing(),
@@ -3116,7 +3212,6 @@ mod content_tests {
                 json!([5]),
                 "invalid type: integer `5`, expected a map, in `content[0]`",
             ),
-            // A value the client sent that holds ", in `" does not move the place.
             (
                 json!(["see, in `x"]),
                 "invalid type: string \"see, in `x\", expected a map, in `content[0]`",

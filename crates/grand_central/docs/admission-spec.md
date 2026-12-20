@@ -12,7 +12,7 @@ The design still turns these words of [The spec](#the-spec), which stand below a
 |---|---|
 | `scheduler.mode` | Removed: a scheduler that is written holds requests. |
 | Under `share: auto`, a gateway running its own spec counts Ready, non-terminating pods under `--router-selector`, otherwise live mesh members once per address. With neither, it takes the whole. | A gateway takes one part in as many as there are gateways. A number still states the part. |
-| [Rate limits](rate-limit.md#the-spec) keep six amounts and their own `mode`. | Named tenants may override any of the six amounts. Requests with no tenant share one budget. |
+| [Rate limits](rate-limit.md#the-spec) keep six amounts and their own `mode`. A named tenant may override any amount that its limit states under a gateway that runs alone, and a controller refuses the key. | Named tenants may override any of the six amounts under a controller too. Requests with no tenant share one budget. |
 | The two example specs | Their filter `not-overloaded` and their `mode` are main's. |
 
 The target design also adds a block `refusal` and a queue's `limit_percent` and `preemptible`.
@@ -48,9 +48,7 @@ A limit with a `sent.` metric also controls the queue, even if it reads a report
 With only reports or signals, omit `scheduler`.
 
 For example, a `single` limit of 3 on `load.queued` steers requests away from workers with three queued requests.
-Set `view.max_report_age_ms` to bound the age of the report.
 A failed HTTP poll keeps the last sample.
-If that sample exceeds the age bound, the worker fails the limit.
 A withdrawn sample adds no queue capacity, and no limit that reads a report vetoes the worker until it reports again.
 
 **A binding's `admission` takes a name of that section, and an admission that a binding names is on.**
@@ -75,7 +73,10 @@ It also refuses these:
 | `admissions.NAME.rate_limits[N]` | A limit that states no amount. |
 | `admissions.NAME.rate_limits[N].shared` | A per-tenant limit in an active admission on a host that cannot state tenants. |
 | `admissions.NAME.scheduler.queues[N].order` | `tenant-fair` in an admission that is on, under a host that states no tenant. |
-| `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that is on, where an amount times a `share` written as a number is under 1. |
+| `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that is on, where an amount of the limit or of an entry, times a `share` written as a number, is under 1. |
+| `admissions.NAME.rate_limits[N].tenants` | An entry under `shared: true`, an entry `"*"`, a 65,537th entry, or an id that the top-level `tenants` does not list. |
+| `admissions.NAME.rate_limits[N].tenants` | Any entry in an admission that is on, under the standalone controller. |
+| `admissions.NAME.rate_limits[N].tenants.ID` | An entry that states no amount. An amount of 0, or an amount that the limit leaves out, is refused at its own field. |
 | `signals.NAME.max_age_ms` | Left unset while a load limit reads that signal. |
 | `bindings[N].admission` | A name that the spec does not list. |
 | `bindings[N].admission` | A load limit's role that the binding's plan does not have. |
@@ -117,8 +118,6 @@ Each writes only the words that it needs: [the policy spec](policy-spec.md#admis
 
 ```yaml
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 15000
 profiles:
   default:
     filter: [healthy, not-overloaded, not-tried]
@@ -152,8 +151,6 @@ Higher bands skip the queue and still use the worker verdict.
 
 ```yaml
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 15000
 profiles:
   prefill:
     filter: [healthy, not-overloaded, not-tried]

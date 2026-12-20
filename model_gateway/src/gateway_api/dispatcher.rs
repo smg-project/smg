@@ -1,10 +1,3 @@
-//! Native Kubernetes Gateway API v1 request dispatcher.
-//!
-//! Wires together the compiled [`smg_gateway_api`] routing snapshot,
-//! [`EndpointSliceStore`], [`ServiceProxy`], and an optional injected Axum
-//! inference [`Router`] without touching existing gateway server or router
-//! code paths.
-
 use std::{
     collections::HashMap,
     future::Future,
@@ -74,24 +67,17 @@ const DEFAULT_MAX_INFLIGHT_MIRROR_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_MIRROR_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_RETRY_ATTEMPTS: u32 = 16;
 
-/// Configuration for [`GatewayApiDispatcher`].
 #[derive(Clone, Debug)]
 pub struct GatewayApiDispatcherConfig {
-    /// Maximum request body bytes buffered in memory when a matched route
-    /// needs replay (async `RequestMirror` or `RouteRetry`). Routes without
-    /// mirrors or retries stream request bodies unbuffered, and requests whose
-    /// declared `Content-Length` exceeds this limit skip mirrors and retries
-    /// and stream to the primary backend instead.
+    /// Only routes with mirrors or retries buffer the body; requests whose declared
+    /// `Content-Length` exceeds this limit skip mirrors and retries and stream to the primary
+    /// backend.
     pub max_buffered_body_bytes: usize,
-    /// Maximum number of `RequestMirror` requests in flight at once. Mirrors
-    /// sampled while the cap is reached are dropped.
+    /// Mirrors sampled while the cap is reached are dropped.
     pub max_inflight_mirrors: usize,
-    /// Maximum aggregate request body bytes retained across all in-flight
-    /// `RequestMirror` tasks. Mirrors whose buffered body exceeds the
-    /// remaining budget are dropped.
+    /// Mirrors whose buffered body exceeds the remaining budget are dropped.
     pub max_inflight_mirror_bytes: usize,
-    /// Upper bound on a mirror request's lifetime when its rule sets no
-    /// (non-zero) `timeouts.request`.
+    /// Used when the mirror's rule sets no (non-zero) `timeouts.request`.
     pub mirror_timeout: Duration,
 }
 
@@ -109,42 +95,30 @@ impl Default for GatewayApiDispatcherConfig {
 /// One declared port of a Kubernetes Service.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServicePort {
-    /// The Service port (`spec.ports[].port`) a `backendRef` names.
     pub port: u16,
-    /// The port's name (`spec.ports[].name`); `None` for a Service's single
-    /// unnamed port. EndpointSlice ports carry the same name.
+    /// `None` for a Service's single unnamed port; EndpointSlice ports carry the same name.
     pub name: Option<String>,
 }
 
 /// How a `backendRef` Service port maps onto EndpointSlice ports.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ServicePortResolution {
-    /// The Service declares the port; endpoints are the ones whose
-    /// EndpointSlice port carries this name.
     Resolved(Option<String>),
-    /// The Service is known but declares no such port.
     MissingPort,
-    /// The Service is not (yet) known.
     Unknown,
 }
 
-/// Service port name lookup used to pick the EndpointSlice port backing a
-/// `backendRef` Service port.
-///
-/// EndpointSlices carry the Service port's *name* and its *target* port, never
-/// the Service port number a `backendRef` names, so a multi-port Service with
-/// `port != targetPort` can only be resolved through the Service spec. Feed
-/// this store from a Service watch.
+/// EndpointSlices carry the Service port's name and target port, never the Service port number a
+/// `backendRef` names, so a multi-port Service with `port != targetPort` resolves only through the
+/// Service spec.
 #[derive(Debug, Default)]
 pub struct ServicePortStore {
     services: RwLock<ServicePortsByNamespace>,
 }
 
-/// Declared Service ports keyed by namespace, then Service name.
 type ServicePortsByNamespace = HashMap<String, HashMap<String, Arc<[ServicePort]>>>;
 
 impl ServicePortStore {
-    /// Creates an empty store.
     pub fn new() -> Self {
         Self::default()
     }
@@ -196,15 +170,10 @@ impl ServicePortStore {
     }
 }
 
-/// A route's per-attempt time budget, keeping "not configured" distinct from
-/// "explicitly disabled" (`0s`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AttemptBudget {
-    /// No route timeout is configured; the proxy's default applies.
     Default,
-    /// The route disables its timeouts; no limit applies.
     Unbounded,
-    /// The attempt must finish within this duration.
     Limit(Duration),
 }
 
@@ -213,8 +182,7 @@ impl AttemptBudget {
         self == Self::Limit(Duration::ZERO)
     }
 
-    /// The [`ProxyTarget::timeout`] value for this budget: `None` inherits the
-    /// proxy default and `Some(Duration::ZERO)` disables the timeout.
+    /// `None` inherits the proxy default and `Some(Duration::ZERO)` disables the timeout.
     fn proxy_timeout(self) -> Option<Duration> {
         match self {
             Self::Default => None,
@@ -224,7 +192,6 @@ impl AttemptBudget {
     }
 }
 
-/// Why a Service backend has no endpoint to forward to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EndpointUnavailable {
     NotSynced,
@@ -264,8 +231,8 @@ impl<T> Default for SnapshotCacheSlot<T> {
     }
 }
 
-/// Request dispatcher executing the Gateway API v1 pipeline against a
-/// lock-free [`GatewaySnapshotHandle`].
+/// Request dispatcher executing the Gateway API v1 pipeline against a lock-free
+/// [`GatewaySnapshotHandle`].
 pub struct GatewayApiDispatcher {
     snapshot: GatewaySnapshotHandle,
     endpoint_slices: Arc<EndpointSliceStore>,
@@ -275,26 +242,14 @@ pub struct GatewayApiDispatcher {
     config: GatewayApiDispatcherConfig,
     mirror_permits: Arc<Semaphore>,
     mirror_byte_permits: Arc<Semaphore>,
-    /// Two-generation cache of per-backend Service TLS clients keyed by the
-    /// compiled policy digest. Unchanged policies are promoted across snapshot
-    /// bumps so unrelated Gateway/HTTPRoute edits do not flush warm TLS pools.
     tls_clients: RwLock<SnapshotCacheSlot<ServiceProxyClient>>,
-    /// Two-generation cache of validated `InferencePool` backend TLS contexts
-    /// keyed by the compiled policy digest, avoiding per-request PEM cloning
-    /// and keeping per-Pod TLS clients warm across snapshot bumps.
     pool_tls_contexts: RwLock<SnapshotCacheSlot<Arc<PoolTlsContext>>>,
 }
 
 impl GatewayApiDispatcher {
-    /// Creates a new dispatcher over the provided snapshot, endpoint store,
-    /// and service proxy.
-    ///
-    /// `inference_router` serves `InferencePool` backends. It receives a single
-    /// `Arc<InferencePoolScope>` request extension (carrying the selected
-    /// [`InferencePoolKey`] and any validated `PoolTlsContext`) and MUST
-    /// restrict worker selection to that pool and enforce that TLS policy. When
-    /// `None`, `InferencePool` backends fail closed with `503 Service
-    /// Unavailable`.
+    /// `inference_router` receives an `Arc<InferencePoolScope>` extension and MUST restrict worker
+    /// selection to that pool and enforce its TLS policy; when `None`, `InferencePool` backends
+    /// fail with 503.
     pub fn new(
         snapshot: GatewaySnapshotHandle,
         endpoint_slices: Arc<EndpointSliceStore>,
@@ -322,9 +277,7 @@ impl GatewayApiDispatcher {
         }
     }
 
-    /// Resolves `backendRef` Service ports to EndpointSlice port names through
-    /// `service_ports`, failing closed with `503` whenever a Service has not
-    /// been recorded in the store. Without a store, only Services whose ready
+    /// An unrecorded Service fails closed with `503`; without a store, only Services whose ready
     /// endpoints expose a single port are routable.
     #[must_use]
     pub fn with_service_ports(mut self, service_ports: Arc<ServicePortStore>) -> Self {
@@ -332,18 +285,14 @@ impl GatewayApiDispatcher {
         self
     }
 
-    /// Whether endpoint discovery has completed its initial sync, so a
-    /// readiness probe can hold traffic until Service backends are routable.
+    /// Whether endpoint discovery has completed its initial sync, so a readiness probe can hold
+    /// traffic until Service backends are routable.
     pub fn is_ready(&self) -> bool {
         self.endpoint_slices.is_synced()
     }
 
-    /// Wraps this dispatcher as an Axum [`Router`] bound to `listener_port`
-    /// without transport-scheme enforcement.
-    ///
-    /// Production listeners should prefer [`Self::into_router_with_scheme`] (or
-    /// [`Self::dispatch_with_scheme`]) so draining plaintext sockets reject
-    /// HTTPS-only listeners fail-closed with `421 Misdirected Request`.
+    /// Production listeners should prefer [`Self::into_router_with_scheme`] so draining plaintext
+    /// sockets reject HTTPS-only listeners with `421 Misdirected Request`.
     pub fn into_router(self: Arc<Self>, listener_port: u16) -> Router {
         let handler = move |req: Request<Body>| {
             let dispatcher = Arc::clone(&self);
@@ -352,8 +301,8 @@ impl GatewayApiDispatcher {
         Router::new().fallback(any(handler))
     }
 
-    /// Wraps this dispatcher as an Axum [`Router`] bound to `listener_port`
-    /// with transport-scheme enforcement enabled for `expected_scheme`.
+    /// Wraps this dispatcher as an Axum [`Router`] bound to `listener_port` with transport-scheme
+    /// enforcement enabled for `expected_scheme`.
     pub fn into_router_with_scheme(
         self: Arc<Self>,
         listener_port: u16,
@@ -370,8 +319,8 @@ impl GatewayApiDispatcher {
         Router::new().fallback(any(handler))
     }
 
-    /// Executes the full Gateway API v1 request pipeline for a request arriving
-    /// on `listener_port`.
+    /// Runs the Gateway API v1 pipeline on a request arriving on `listener_port`, with no check of
+    /// its transport scheme.
     pub async fn dispatch(
         self: &Arc<Self>,
         listener_port: u16,
@@ -380,13 +329,8 @@ impl GatewayApiDispatcher {
         self.dispatch_with_scheme(listener_port, None, req).await
     }
 
-    /// Executes the full Gateway API v1 request pipeline for a request arriving
-    /// on `listener_port`, verifying that the matched listener's protocol agrees
-    /// with `expected_scheme` when supplied by the accepting socket.
-    ///
-    /// Rejects protocol mismatches fail-closed with `421 Misdirected Request`
-    /// so a draining plaintext socket can never serve HTTPS-only routes during
-    /// a port protocol transition.
+    /// Runs the Gateway API v1 pipeline on a request arriving on `listener_port`, checking the
+    /// matched listener's protocol against `expected_scheme` when one is given.
     pub async fn dispatch_with_scheme(
         self: &Arc<Self>,
         listener_port: u16,
@@ -873,9 +817,6 @@ impl GatewayApiDispatcher {
         proxy_target.host_override = rewrite_host.map(str::to_owned);
         proxy_target.timeout = budget.proxy_timeout();
         let resp = match client {
-            // TLS clients pin the policy hostname as the wire SNI and
-            // verification identity while dialing the endpoint address, and
-            // never follow upstream redirects.
             Some(client) => {
                 self.service_proxy
                     .forward_with_client(&client, req, &proxy_target)
@@ -1122,17 +1063,11 @@ impl GatewayApiDispatcher {
             ServicePortResolution::MissingPort => return Err(EndpointUnavailable::MissingPort),
             ServicePortResolution::Unknown => {
                 if self.service_ports.is_some() {
-                    // A ServicePortStore is configured, so an unknown Service
-                    // either has not synced yet or does not exist. Fail closed
-                    // rather than inferring the port from ready EndpointSlices
-                    // (a multi-port Service whose pods currently expose only
-                    // one named targetPort would otherwise route a different
-                    // Service port to the wrong container port).
+                    // With a ServicePortStore configured, an unknown Service fails closed rather
+                    // than inferring the port from ready EndpointSlices, which could route to the
+                    // wrong container port.
                     return Err(EndpointUnavailable::UnknownService);
                 }
-                // Without a ServicePortStore the backendRef port cannot be
-                // mapped onto an EndpointSlice port; only a single-port Service
-                // is unambiguous.
                 let all = self.endpoint_slices.endpoints(namespace, name);
                 let Some(first) = all.first() else {
                     return Err(EndpointUnavailable::NoReadyEndpoints);
@@ -1233,12 +1168,8 @@ fn cached_for<T: Clone>(
     Ok(built)
 }
 
-/// Whether `state` contains any per-port (`sectionName`) `BackendTLSPolicy`
-/// targeting the `InferencePool` `(namespace, name)`.
-///
-/// Per-port (`sectionName`) `BackendTLSPolicy` on `InferencePool` is not yet
-/// supported; both discovery planning and request dispatch check this
-/// predicate to fail closed rather than falling back to plaintext.
+/// Per-port (`sectionName`) `BackendTLSPolicy` on `InferencePool` is not supported; discovery and
+/// dispatch both check this to fail closed rather than fall back to plaintext.
 pub(crate) fn has_section_scoped_pool_tls_policy(
     state: &CompiledGatewayState,
     namespace: &str,
@@ -1400,7 +1331,6 @@ fn strip_host_port(host: &str) -> &str {
     }
 }
 
-/// The request body length declared by `Content-Length`, if any.
 fn declared_body_len(headers: &HeaderMap) -> Option<u64> {
     headers
         .get(CONTENT_LENGTH)
@@ -1447,8 +1377,7 @@ fn request_deadline(timeouts: RouteTimeouts) -> Option<Instant> {
         .map(|d| Instant::now() + d)
 }
 
-/// The time budget of one backend attempt. A zero `request` or
-/// `backendRequest` disables that timeout, which is distinct from leaving it
+/// A zero `request` or `backendRequest` disables that timeout, which is distinct from leaving it
 /// unset (`AttemptBudget::Default`).
 fn attempt_budget(timeouts: RouteTimeouts, deadline: Option<Instant>) -> AttemptBudget {
     let remaining = deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
@@ -1488,9 +1417,6 @@ fn rebuild_request(parts: &Parts, body_bytes: Bytes) -> Request<Body> {
     req
 }
 
-/// Bounds an upstream response body stream by the matched route's deadline so
-/// an upstream that sends headers immediately and stalls mid-body cannot live
-/// past `timeouts.request` or `timeouts.backendRequest`.
 struct DeadlineBody {
     inner: Body,
     deadline: Pin<Box<Sleep>>,

@@ -3,8 +3,6 @@ use std::net::SocketAddr;
 use super::*;
 use crate::tests::test_utils::node_state;
 
-/// The transition line every writer of the membership shares: the member,
-/// its status, the version and the cause the writer names.
 #[test]
 fn a_member_transition_line_names_the_member_its_status_the_version_and_the_cause() {
     let entry = NodeState {
@@ -40,7 +38,6 @@ fn a_pod_trace_reads_back_each_socket_and_name_as_written() {
     assert_eq!(read, Some((sockets, names)));
 }
 
-/// Each row: a claim, and its pods and discoveries after `r1`, queued at `QUEUED`, takes `AT`.
 #[test]
 fn a_promoted_pod_takes_its_claims_confirmed_since_it_waited_and_unties_the_rest() {
     const AT: &str = "10.1.0.2:7100";
@@ -94,8 +91,6 @@ fn a_promoted_pod_takes_its_claims_confirmed_since_it_waited_and_unties_the_rest
     }
 }
 
-/// Every lock that writes the membership table writes through the rule,
-/// `write_member`: no writer stands outside it.
 #[test]
 fn every_write_into_the_membership_table_goes_through_the_rule() {
     let files = [

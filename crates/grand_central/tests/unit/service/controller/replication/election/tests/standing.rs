@@ -1,7 +1,5 @@
-//! The standing keeps the highest term read, written or accepted from a report. Reads count
-//! even on failed steps and after a moved write. Failed looks and lower terms name nobody.
-
 use super::*;
+use crate::tests::logs::CapturedLogs;
 
 struct Away {
     lease: MemoryLease,
@@ -70,8 +68,6 @@ fn a_failed_look_names_nobody() {
     });
     let following =
         start(follower, Arc::new(MemoryStore::new()), follower_standing).expect("a thread");
-    // If the leader pauses for longer than the lease, the follower may take over.
-    // Let a higher term end either wait so the timing check can catch that case.
     wait_for("the follower's look", fences, || {
         followed.borrow().holder == "a@127.0.0.1:1" || followed.borrow().term > 1
     });
@@ -162,7 +158,6 @@ fn a_lease_whose_term_fell_names_nobody_under_the_highest_term_seen() {
     ended(running);
 }
 
-/// Only a loss to an empty holder reads as no record. It may mean release or erasure.
 #[test]
 fn a_lease_lost_to_another_holder_names_that_holder_at_the_look_at_the_loss() {
     let settings = ElectionSettings {
@@ -194,7 +189,6 @@ fn a_lease_lost_to_another_holder_names_that_holder_at_the_look_at_the_loss() {
     assert_eq!(at_the_loss.term, 2, "{text}");
 }
 
-/// The loss tick reports our old term. The release between looks supplies the higher floor.
 #[test]
 fn a_term_read_at_the_look_that_loses_the_lease_stands_over_a_holder_restored_under_it() {
     let store = Losable::default();
@@ -235,7 +229,6 @@ fn a_term_read_at_the_look_that_loses_the_lease_stands_over_a_holder_restored_un
     assert_eq!(fallen, 1, "{text}");
 }
 
-/// The release lands between the renewal's read and write. Only the reread sees its term.
 #[test]
 fn a_release_read_again_after_a_moved_write_stands_over_a_holder_restored_under_it() {
     let store = Losable::default();
@@ -277,7 +270,6 @@ fn a_release_read_again_after_a_moved_write_stands_over_a_holder_restored_under_
     assert_eq!(fallen, 1, "{text}");
 }
 
-/// Here the write fails after the follower reads the release on each take attempt.
 #[test]
 fn a_term_read_at_a_step_that_then_failed_is_counted_while_the_steps_fail() {
     let store = Losable::default();
@@ -314,7 +306,6 @@ fn a_term_read_at_a_step_that_then_failed_is_counted_while_the_steps_fail() {
     assert_eq!(failed, 1, "{text}");
 }
 
-/// The first read sets the term floor before the same step can name a holder on reread.
 #[test]
 fn a_step_that_reads_a_term_and_then_a_holder_restored_under_it_names_nobody() {
     const FALLEN: &str = "the lease's term is under the highest";
@@ -325,45 +316,46 @@ fn a_step_that_reads_a_term_and_then_a_holder_restored_under_it_names_nobody() {
         ..LeaseRecord::default()
     };
     let store = Losable::default();
-    let holder = Elector::new(Box::new(store.clone()), "a@127.0.0.1:1", brisk())
+    store.put(&LeaseRecord {
+        term: 8,
+        ..LeaseRecord::default()
+    });
+    let mut elector = Elector::new(Box::new(store.clone()), "a@127.0.0.1:1", brisk())
         .expect("the settings are in order");
-    let fence = holder.fence();
-    let (standing, stood) = watch::channel(ElectionObservation::default());
-    let looping = looping(holder, standing);
-    until("the first lead", || {
-        fence.leader_term(Instant::now()) == Some(1)
-    });
-    // While this release is pending, each step that reads the lease retries instead of renewing.
-    store.fail_writes(true);
-    looping
-        .stop
-        .send(Word::StepDown(None))
-        .expect("the loop runs");
-    until("the failed release", || {
-        looping.said("the release failed and is tried again")
-    });
-    // Queue both changes together so the retry that reads term 9 gets the scripted write.
-    // It bypasses failure mode and forces a reread of the restored holder at term 7.
-    store.ahead([
-        Ahead::Read(Some(held("z@127.0.0.1:9", 9))),
-        Ahead::Write(held("y@127.0.0.1:7", 7)),
-    ]);
-    until("the step that read both", || stood.borrow().term == 9);
+    let now = Instant::now();
     assert_eq!(
-        *stood.borrow(),
-        ElectionObservation {
-            holder: String::new(),
-            term: 9,
-            looked: true,
-            takeovers: [0; 2],
-        }
+        elector.tick(now).expect("the first take"),
+        TickOutcome::Acquired { term: 9 }
     );
-    until("the line of the fallen term", || looping.said(FALLEN));
-    let (fallen, text) = looping.stopped_with(FALLEN);
-    assert_eq!(fallen, 1, "{text}");
+    store.fail_writes(true);
+    elector
+        .step_down(None, now)
+        .expect_err("the initial release fails");
+    // Bypass failure mode on the retry write to force a reread of the restored holder at term 7.
+    store.ahead([Ahead::Write(held("y@127.0.0.1:7", 7))]);
+    let (standing, stood) = watch::channel(ElectionObservation::default());
+    let (words, heard) = mpsc::channel();
+    words.send(Word::Stop).expect("the stop is queued");
+    let logs = CapturedLogs::start();
+    let seen = run_loop(
+        &mut elector,
+        &Arc::new(MemoryStore::new()),
+        &standing,
+        &heard,
+        &StepFailures::default(),
+    );
+    let text = logs.text();
+    let expected = ElectionObservation {
+        holder: String::new(),
+        term: 9,
+        looked: true,
+        takeovers: [0; 2],
+    };
+    assert_eq!(seen, expected, "{text}");
+    assert_eq!(*stood.borrow(), expected, "{text}");
+    assert_eq!(lines_with(&text, FALLEN), 1, "{text}");
 }
 
-/// Erasure can leave the old fence open until the next successful look or the renew deadline.
 #[test]
 fn a_record_lost_under_a_live_holder_is_taken_only_after_its_duration() {
     unheld(
@@ -373,8 +365,6 @@ fn a_record_lost_under_a_live_holder_is_taken_only_after_its_duration() {
     );
 }
 
-/// Both replicas saw the record held. From first noticing the loss, each waits the record's
-/// duration and names nobody. The stagger favors the standby unless it is delayed.
 fn a_lost_record_is_waited_out() {
     let store = Losable::default();
     let settings = ElectionSettings {
@@ -403,16 +393,12 @@ fn a_lost_record_is_waited_out() {
 
     let renewals = store.landed();
     until("a renewal", || store.landed() > renewals);
-    // One renew deadline is enough to close the fence. A pause past the lease duration
-    // can also change the term before the loss.
     bound!(
         leader_fence.leader_term(Instant::now()) == Some(1),
         "the holder did not lead under term 1 at the loss"
     );
     let lost = Instant::now();
     store.lose();
-    // Bracket the standby read as in `wait_for`. Watch for another renew deadline after
-    // the first observed take so the old fence has time to expire.
     let (mut samples, mut both, mut unnamed) = (0_u32, 0_u32, (false, false));
     // The fence answers only for instants in its window. Date the take at the query so a
     // pause after the read cannot inflate the wait and hide an early take.
@@ -455,7 +441,6 @@ fn a_lost_record_is_waited_out() {
     } else {
         (holder, unnamed.0, &followed)
     };
-    // Check both before the term bound. No pause excuses two open fences or an early take.
     assert_eq!(
         both, 0,
         "two open fences in {both} of {samples} samples after the loss"
@@ -464,12 +449,10 @@ fn a_lost_record_is_waited_out() {
         took >= settings.duration,
         "{taker} led {took:?} after the loss, sooner than the lost record's duration"
     );
-    // A pause longer than the lease can hide term 2 behind a later take.
     bound!(
         term == 2,
         "the first take read after the loss leads under term {term}"
     );
-    // The page's row reads this line.
     writeln!(
         std::io::stdout(),
         "LOST_RECORD samples={samples} both_open={both} took_ms={} by={taker}",

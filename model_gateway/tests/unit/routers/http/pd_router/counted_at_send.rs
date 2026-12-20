@@ -1,9 +1,3 @@
-//! The count of a pair the router placed in its controller's stead
-//! (`smg_policy_placed_without_controller_total`): one, made by the first
-//! of its legs handed to the transport. The case's gateway asks a
-//! controller whose address nothing listens at, so each ask comes back with
-//! no session.
-
 use serde_json::json;
 use smg_grand_central::{
     document::{AppliedSpec, PolicySpec},
@@ -22,8 +16,6 @@ use super::{
 };
 use crate::{routers::common::placement::tests::engine_on, tenant::TenantKey};
 
-/// A pair of `n` samples counts once: a pair at its prefill's send, and a
-/// fan-out, which sends no prefill, at its decode's.
 #[tokio::test]
 async fn a_pair_counts_once_at_its_first_legs_send() {
     for (n, prefills_sent) in [(1, 1), (2, 0)] {
@@ -57,8 +49,6 @@ async fn a_pair_counts_once_at_its_first_legs_send() {
     }
 }
 
-/// A concurrent-write pair counts once where its decode's send fails ahead
-/// of its prefill's, whichever side the dispatch polls first.
 #[tokio::test]
 async fn a_concurrent_write_pair_counts_once_whichever_side_goes_out_first() {
     let no_wait = std::time::Duration::ZERO;
@@ -83,8 +73,6 @@ async fn a_concurrent_write_pair_counts_once_whichever_side_goes_out_first() {
     }
 }
 
-/// The router's engine on a pair spec, placing for a controller that gives
-/// no answer.
 fn under_no_session(router: &PDRouter) -> (LinkKeeper, RefusedAddress) {
     let policies = &router.policy_registry;
     let document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
@@ -98,8 +86,6 @@ fn under_no_session(router: &PDRouter) -> (LinkKeeper, RefusedAddress) {
     (keeper, unserved)
 }
 
-/// The count the router's page reads under `no-session`: 0 where it
-/// writes none.
 fn counted(router: &PDRouter) -> u64 {
     let mut page = String::new();
     let engine = router.policy_registry.engine().expect("an engine");

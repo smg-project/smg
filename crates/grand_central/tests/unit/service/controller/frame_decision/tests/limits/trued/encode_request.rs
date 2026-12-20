@@ -1,7 +1,3 @@
-//! The pair's lease holds any charge record even for a pick with zero items. A later decode
-//! call names the lease and carries no items. It keeps the record without charging again.
-//! If the prefill ends with the decode still chosen, the record is discarded and the charge stands.
-
 use super::{
     pair::{band_counts, side_ended, side_sent},
     *,
@@ -21,7 +17,6 @@ fn encode_bed_of(spec: &PolicySpec, each: u8) -> Bed {
     (store, objects)
 }
 
-/// One encoder and two workers per pair side, with no queue.
 pub(super) fn encode_bed(limits: &Value) -> Bed {
     encode_bed_of(&encoding(1, limits), 2)
 }
@@ -57,7 +52,6 @@ pub(super) fn asked_encode(
     })
 }
 
-/// Requires a pick. Returns the prefill lease and the decode lease if issued with it.
 pub(super) fn filed_encode(bed: &Bed, frame: proto::DecideRequest) -> (Lease, Option<Lease>) {
     let (decision, filed) = asked_encode(bed, frame, 1, &|| ());
     let filed = filed.expect("the store's own term");
@@ -151,7 +145,6 @@ fn an_encode_requests_pick_that_is_filed_no_lease_keeps_no_word() {
     assert!(!waits.any(), "the refused filing took the word: {waits:?}");
 }
 
-/// The rate check must honor the early rejection of a request requiring images on a later decode.
 #[test]
 fn an_encode_request_that_its_decision_declines_ahead_is_charged_nothing() {
     let bed = encode_bed(&sixty());
@@ -174,7 +167,6 @@ fn encodes_admitting(admission: &Value) -> PolicySpec {
     let written = json!({
         "apiVersion": "smg.policy/v1",
         "generation": 1,
-        "view": { "max_report_age_ms": 60000 },
         "profiles": { "p": { "pick": "random" } },
         "admissions": { "batch": admission },
         "bindings": [{ "plan": "epd", "admission": "batch", "profile": sides }]
@@ -182,7 +174,6 @@ fn encodes_admitting(admission: &Value) -> PolicySpec {
     serde_json::from_value(written).expect("a well-formed document")
 }
 
-/// Priority zero can wait when one send per worker fills either pool.
 fn holding_encodes() -> PolicySpec {
     encodes_admitting(&json!({
         "load_limits": {
@@ -205,7 +196,6 @@ fn held_encode(n: u8, size: u32, ticket: Option<u64>) -> proto::DecideRequest {
     frame
 }
 
-/// The record rebuilt at the turn (see `turned`) shares the pair's lease with the booking.
 #[test]
 fn a_held_encode_requests_turn_keeps_the_word_made_again_under_its_lease() {
     let bed = encode_bed_of(&holding_encodes(), 1);
@@ -242,7 +232,6 @@ fn a_held_encode_requests_turn_keeps_the_word_made_again_under_its_lease() {
     );
 }
 
-/// The scheduler defaults to count-only and must judge priority zero once after the rate check.
 #[test]
 fn a_charged_encode_request_is_judged_once_behind_its_charge() {
     let admission = json!({

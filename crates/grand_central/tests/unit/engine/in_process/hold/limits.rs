@@ -1,7 +1,3 @@
-//! Rate limits charge new singles and pairs once before the hold, even for priorities outside
-//! the hold. A queue ticket or a shed at the cap keeps that charge. Retries and ticket turns
-//! add no charge.
-
 use std::{sync::Arc, time::Instant};
 
 use serde_json::{json, Value};
@@ -24,8 +20,8 @@ use crate::{
 mod enforced;
 mod estimated;
 mod trued;
+mod unwind_paid;
 
-/// No test reaches this rate budget.
 fn limited(document: PolicySpec, number: u64, load_limits: Value, queue_size: u16) -> PolicySpec {
     let mut document = holding(document, number, load_limits, queue_size);
     let limits = json!([{ "by": "admission", "requests_per_minute": 1_000_000 }]);
@@ -35,7 +31,6 @@ fn limited(document: PolicySpec, number: u64, load_limits: Value, queue_size: u1
     document
 }
 
-/// The limit's passed count measures charges.
 fn charged(engine: &InProcess) -> u64 {
     let document = engine.in_force();
     let admitted = document.spec.engine().admitted();
@@ -100,8 +95,6 @@ async fn a_single_request_is_charged_once_ahead_of_its_hold_whatever_the_hold_an
     drop(placed);
 }
 
-/// Within one attempt, `asked_again` without a ticket bypasses the hold, counts and charge.
-/// A turned ticket takes precedence and uses the part booked at its turn.
 #[tokio::test]
 async fn an_ask_made_again_passes_the_hold_and_a_ticket_beside_it_is_the_tickets() {
     let load_limits =
@@ -145,7 +138,6 @@ async fn an_ask_made_again_passes_the_hold_and_a_ticket_beside_it_is_the_tickets
 
 #[tokio::test]
 async fn a_pair_is_charged_once_ahead_of_its_hold_whatever_the_hold_answers() {
-    // Two prefills at one send each limit the pair pool to two despite spare decode capacity.
     let load_limits = json!({
         "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
         "decode": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
@@ -220,7 +212,6 @@ fn a_call_that_decides_again_under_a_hold_charges_its_request_once() {
     drop(placement);
 }
 
-/// Deciding the decode again bypasses the limits for held and unheld bands alike.
 #[test]
 fn a_pairs_decode_asked_again_is_charged_nothing() {
     let load_limits = json!({
@@ -246,8 +237,6 @@ fn a_pairs_decode_asked_again_is_charged_nothing() {
     }
 }
 
-/// Only another model holds this band. The pair's own admission has a rate limit alone,
-/// so even calls that bypass the hold must charge it.
 #[test]
 fn a_pair_is_charged_by_every_call_under_a_document_that_holds_its_band() {
     let load_limits = json!({
@@ -312,7 +301,6 @@ fn asked_by_a_controller(engine: &InProcess, sides: &Sides, seed: u64) -> Decisi
     asked_again_by_a_controller(engine, sides, seed, None)
 }
 
-/// The controller's `Asker` lets this entry run the hold without issuing a lease.
 fn asked_again_by_a_controller(
     engine: &InProcess,
     sides: &Sides,

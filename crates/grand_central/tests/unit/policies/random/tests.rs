@@ -29,10 +29,6 @@ fn random_draws_distinct_alternates_and_spreads_across_seeds() {
     assert!(picks.iter().all(|&n| n > 50), "{picks:?}");
 }
 
-/// Random's pick and its draw name the row the loops they replace
-/// named: the j-th position not taken yet, found by stepping over the
-/// positions taken, which stand ascending behind each step. Every
-/// pool size the whole pass and the draw meet, over many seeds.
 #[test]
 fn a_random_draw_steps_over_the_positions_taken_as_the_loop_did() {
     for n in 1..=40usize {
@@ -43,7 +39,6 @@ fn a_random_draw_steps_over_the_positions_taken_as_the_loop_did() {
             for slot in 0..MAX_TARGETS.min(n) {
                 let j = draw.below(n - slot);
                 let stepped = step_over(&mut taken, slot, j);
-                // The loop as it stood: the j-th position not taken.
                 let (mut seen, mut chosen) = (0usize, 0usize);
                 for i in 0..n {
                     if looped[..slot].contains(&i) {

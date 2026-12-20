@@ -48,19 +48,11 @@ fn delta(hash: u64, worker: &str) -> TreeDelta {
     }
 }
 
-/// Test-only [`TreeHandle`]: a set of known `(model, kind,
-/// hash)` tuples plus a log of every applied call so tests
-/// can assert on apply-side effects. Apply succeeds (returns
-/// `true`) iff the hash is in the known set. `streams` lets
-/// d-2b tests pre-load `RepairEntry` sequences for
-/// `open_repair_stream` lookups.
 #[derive(Debug, Default)]
 struct MockTreeHandle {
     known: DashMap<(String, TreeKind, u64), ()>,
     applied: parking_lot::Mutex<Vec<(String, TreeKind, u64, String)>>,
     streams: DashMap<(String, TreeKind), Vec<RepairEntry>>,
-    /// Pages received via `apply_repair_page` (d-2c). Tests
-    /// use this to assert what the receiver actually applied.
     applied_pages: parking_lot::Mutex<Vec<TreeRepairPage>>,
 }
 
@@ -113,9 +105,6 @@ impl TreeHandle for MockTreeHandle {
     }
 
     fn apply_repair_page(&self, page: &TreeRepairPage) -> usize {
-        // Variant-matching count: only entries whose variant
-        // matches `page.tree_kind` count toward the applied
-        // total — mirroring the production impl's semantics.
         let applied = page
             .entries
             .iter()
@@ -136,7 +125,6 @@ fn empty_handle() -> Arc<MockTreeHandle> {
     Arc::new(MockTreeHandle::default())
 }
 
-/// Test-only [`PeerList`] returning a fixed list of peers.
 #[derive(Debug, Default)]
 struct MockPeerList {
     peers: parking_lot::Mutex<Vec<String>>,
@@ -160,8 +148,6 @@ fn empty_peers() -> Arc<MockPeerList> {
     Arc::new(MockPeerList::default())
 }
 
-/// The adapter the tests drive: the three namespaces over `mesh`, `tree`
-/// behind it, `peers` in reach, named `node-a`.
 fn adapter_over(
     mesh: &MeshKV,
     tree: Arc<dyn TreeHandle>,
@@ -213,10 +199,6 @@ async fn on_local_insert_buffers_per_model() {
 
 #[tokio::test]
 async fn inserts_after_the_first_land_in_the_same_buffer_in_order() {
-    // The first insert of a model builds its buffer; the inserts after it
-    // find the buffer by a borrowed lookup. All land in one buffer, in
-    // order, drain as one batch, and an insert after the drain rebuilds
-    // the buffer.
     let mesh = MeshKV::new("node-a".into());
     let adapter = adapter_with_empty_handle(&mesh);
 
@@ -263,7 +245,6 @@ async fn drain_batches_per_model_and_clears_buffer() {
     let entries = adapter.drain_pending_deltas();
     assert_eq!(entries.len(), 2, "one batch per model");
 
-    // Each batch round-trips into the original per-model deltas.
     let mut by_key: std::collections::HashMap<String, Vec<TreeDelta>> =
         std::collections::HashMap::new();
     for (key, bytes) in entries {
@@ -273,13 +254,11 @@ async fn drain_batches_per_model_and_clears_buffer() {
     assert_eq!(by_key.get("td:model-1").unwrap().len(), 2);
     assert_eq!(by_key.get("td:model-2").unwrap().len(), 1);
 
-    // Buffer is emptied on drain so the next round starts fresh.
     assert!(adapter.pending_deltas.is_empty());
 }
 
 #[tokio::test]
 async fn drain_skips_empty_model_buffers() {
-    // Cleared model buckets must not emit empty batches.
     let mesh = MeshKV::new("node-a".into());
     let adapter = adapter_with_empty_handle(&mesh);
 
@@ -293,8 +272,6 @@ async fn drain_skips_empty_model_buffers() {
 
 #[tokio::test]
 async fn start_registers_drain_with_mesh_round_collector() {
-    // End-to-end outbound: start → drain registration →
-    // collect_round_batch pulls our entries.
     let mesh = MeshKV::new("node-a".into());
     let adapter = adapter_with_empty_handle(&mesh);
     adapter.start();
@@ -311,9 +288,6 @@ async fn start_registers_drain_with_mesh_round_collector() {
 
 #[tokio::test]
 async fn drain_closure_uses_weak_reference() {
-    // Dropping the last strong Arc must actually drop the
-    // adapter; a strong Arc in the drain closure would cycle
-    // through DrainRegistry and leak it.
     let mesh = MeshKV::new("node-a".into());
     let adapter = adapter_with_empty_handle(&mesh);
     adapter.start();
@@ -325,7 +299,6 @@ async fn drain_closure_uses_weak_reference() {
         "drain closure must not strongly hold the adapter",
     );
 
-    // Drain is now a no-op; round produces no td: entries.
     let round = mesh.collect_round_batch();
     let td_entries: Vec<_> = round
         .drain_entries
@@ -337,11 +310,6 @@ async fn drain_closure_uses_weak_reference() {
 
 #[tokio::test]
 async fn handle_incoming_batch_applies_known_and_skips_unknown() {
-    // Known deltas hit `apply_known_remote_insert`; unknown
-    // ones don't (and trigger repair, exercised in dedicated
-    // tests below). Kinds must not alias: same hash on a
-    // different `TreeKind` is a different (model, kind, hash)
-    // tuple and stays unknown.
     let mesh = MeshKV::new("node-a".into());
     let tree = Arc::new(MockTreeHandle::default());
     tree.mark_known("model-1", TreeKind::String, 42);
@@ -383,9 +351,6 @@ async fn handle_incoming_batch_applies_known_and_skips_unknown() {
     );
 }
 
-/// A remote delta's lines name its worker masked, applied or not: the
-/// address is the one the publishing gateway registered. The tree is still
-/// given it whole, as the key its tenants are held under.
 #[tokio::test]
 async fn a_remote_deltas_lines_name_its_worker_masked() {
     use crate::observability::logging::test_support::every_line;
@@ -400,6 +365,7 @@ async fn a_remote_deltas_lines_name_its_worker_masked() {
     let bytes = Bytes::from(bincode::serialize(&batch).unwrap());
     adapter.handle_incoming_batch("model-1", &[bytes]);
 
+    // The tree gets the address whole, as the key its tenants are held under; only logs mask it.
     assert_eq!(
         tree.applied_calls(),
         vec![(
@@ -431,16 +397,12 @@ async fn a_remote_deltas_lines_name_its_worker_masked() {
 
 #[tokio::test]
 async fn handle_incoming_batch_ignores_malformed_payload() {
-    // Corrupt batch → no propagation, no panic.
     let mesh = MeshKV::new("node-a".into());
     let adapter = adapter_with_empty_handle(&mesh);
 
     adapter.handle_incoming_batch("model-1", &[Bytes::from_static(b"not-bincode")]);
 }
 
-/// A fragment set that does not decode is dropped on each of the three
-/// paths with one warning and nothing else: no delta reaches the tree, no
-/// page is published, no repair session is opened.
 #[tokio::test]
 async fn an_undecodable_payload_is_dropped_with_one_warning_on_each_path() {
     use crate::observability::logging::test_support::every_line;
@@ -472,7 +434,6 @@ async fn an_undecodable_payload_is_dropped_with_one_warning_on_each_path() {
 #[tokio::test]
 #[should_panic(expected = "TreeSyncAdapter requires a tenant-delta namespace scoped to `td:`")]
 async fn new_rejects_wrong_td_prefix() {
-    // Pass the repair-request namespace as the td: arg.
     let mesh = MeshKV::new("node-a".into());
     let req = req_namespace(&mesh);
     let pages = page_namespace(&mesh);
@@ -493,7 +454,6 @@ async fn new_rejects_wrong_td_prefix() {
     expected = "TreeSyncAdapter requires a repair-request namespace scoped to `tree:req:`"
 )]
 async fn new_rejects_wrong_repair_prefix() {
-    // Pass the td: namespace as the repair-request arg.
     let mesh = MeshKV::new("node-a".into());
     let td = td_namespace(&mesh);
     let pages = page_namespace(&mesh);
@@ -524,8 +484,6 @@ async fn new_rejects_empty_node_name() {
 #[tokio::test]
 #[should_panic(expected = "drain already registered for prefix 'td:'")]
 async fn start_is_fused() {
-    // Second start must panic at the mesh's
-    // one-drain-per-prefix invariant.
     let mesh = MeshKV::new("node-a".into());
     let adapter = adapter_with_empty_handle(&mesh);
     adapter.start();
@@ -548,8 +506,6 @@ async fn tree_repair_request_bincode_round_trip() {
     assert_eq!(decoded, req);
 }
 
-/// Drain the targeted-stream side buffer for repair requests
-/// so we can inspect what the adapter published.
 fn drain_repair_publishes(mesh: &MeshKV) -> Vec<(String, String, Bytes)> {
     let round = mesh.collect_round_batch();
     round
@@ -564,7 +520,6 @@ async fn unknown_hash_publishes_repair_request_to_alive_peer() {
     let mesh = MeshKV::new("node-a".into());
     let adapter = adapter_over(&mesh, empty_handle(), MockPeerList::with(&["node-b"]));
 
-    // Single unknown delta → one targeted publish to node-b.
     let batch = vec![delta(99, "http://w1")];
     let bytes = Bytes::from(bincode::serialize(&batch).unwrap());
     adapter.handle_incoming_batch("model-1", &[bytes]);
@@ -583,7 +538,6 @@ async fn unknown_hash_publishes_repair_request_to_alive_peer() {
     assert_eq!(request.reason, RepairReason::UnknownHash(99));
     assert!(request.cursor.is_none());
 
-    // Outstanding-session bookkeeping records the in-flight key.
     assert!(adapter
         .outstanding_repairs
         .contains_key(&("model-1".to_string(), TreeKind::String)),);
@@ -591,9 +545,6 @@ async fn unknown_hash_publishes_repair_request_to_alive_peer() {
 
 #[tokio::test]
 async fn coalesces_duplicate_repair_for_same_model_kind() {
-    // Two unknown hashes for the same (model, kind) within one
-    // batch must produce only one repair request — the
-    // in-flight session covers both.
     let mesh = MeshKV::new("node-a".into());
     let adapter = adapter_over(&mesh, empty_handle(), MockPeerList::with(&["node-b"]));
 
@@ -607,8 +558,6 @@ async fn coalesces_duplicate_repair_for_same_model_kind() {
 
 #[tokio::test]
 async fn separate_kinds_get_separate_repair_sessions() {
-    // String and Token unknown hashes for the same model are
-    // distinct sessions — coalescing keys on (model, kind).
     let mesh = MeshKV::new("node-a".into());
     let adapter = adapter_over(&mesh, empty_handle(), MockPeerList::with(&["node-b"]));
 
@@ -635,8 +584,6 @@ async fn separate_kinds_get_separate_repair_sessions() {
 
 #[tokio::test]
 async fn no_alive_peers_skips_repair_silently() {
-    // Empty peer list → no publish, no panic, and no entry
-    // recorded so a future delta retries once peers come up.
     let mesh = MeshKV::new("node-a".into());
     let adapter = adapter_with_empty_handle(&mesh);
 
@@ -666,8 +613,6 @@ async fn known_hashes_do_not_trigger_repair() {
     let publishes = drain_repair_publishes(&mesh);
     assert!(publishes.is_empty(), "known hash skips repair entirely");
 }
-
-// ----- d-2b: repair page wire format + responder -----
 
 fn string_entry(path: &str, tenants: &[(&str, u64)]) -> RepairEntry {
     RepairEntry::String {
@@ -730,7 +675,6 @@ async fn repair_entry_and_page_round_trip_through_bincode() {
     let decoded: TreeRepairPage = bincode::deserialize(&bytes).unwrap();
     assert_eq!(decoded, page);
 
-    // Token variant round-trips too.
     let tk_entries = vec![token_entry(&[1, 2, 3, 4], &[("worker-1", 0)])];
     let tk_page = TreeRepairPage {
         session_id: Uuid::now_v7(),
@@ -748,10 +692,8 @@ async fn repair_entry_and_page_round_trip_through_bincode() {
 
 #[tokio::test]
 async fn paging_drops_entries_above_wire_ceiling() {
-    // Entry serialized size > REPAIR_ENTRY_HARD_CEILING must be
-    // dropped, not emitted — otherwise the mesh chunking layer
-    // would split the page across wire frames and the spec
-    // forbids `tree:page:*` from entering that path.
+    // An entry above REPAIR_ENTRY_HARD_CEILING is dropped, because the mesh chunking layer would
+    // split the page across wire frames and `tree:page:*` must not take that path.
     let huge_path: String = "x".repeat(REPAIR_ENTRY_HARD_CEILING + 1024);
     let small = string_entry("small", &[("w1", 1)]);
     let entries: Vec<RepairEntry> = vec![
@@ -772,9 +714,6 @@ async fn paging_drops_entries_above_wire_ceiling() {
         &|| true,
     );
     let pages: Vec<_> = pager.collect();
-    // The huge entry is dropped; only `small` survives. We
-    // should see exactly one page (the terminal one) carrying
-    // just the small entry.
     let surviving: Vec<RepairEntry> = pages.iter().flat_map(|p| p.entries.clone()).collect();
     assert_eq!(surviving, vec![small], "huge entry dropped, small survives");
     assert!(pages.last().unwrap().is_last);
@@ -782,10 +721,6 @@ async fn paging_drops_entries_above_wire_ceiling() {
 
 #[tokio::test]
 async fn paging_pages_never_exceed_wire_ceiling() {
-    // Invariant test: no `TreeRepairPage` produced by paging
-    // serializes above `TREE_REPAIR_PAGE_HARD_CEILING`. Mix
-    // entries at three sizes — small, between soft and hard,
-    // and above hard — and assert every emitted page fits.
     let between = "y".repeat(TREE_REPAIR_PAGE_BYTE_CAP + 16 * 1024); // ~2 MB + 16 KB
     let above = "z".repeat(REPAIR_ENTRY_HARD_CEILING + 1024);
 
@@ -826,7 +761,6 @@ async fn paging_pages_never_exceed_wire_ceiling() {
 
 #[tokio::test]
 async fn paging_empty_stream_emits_one_is_last_page() {
-    // Empty input → one page so the requester sees an ACK.
     let stream: Box<dyn Iterator<Item = RepairEntry> + Send> = Box::new(std::iter::empty());
     let pager = PagingIter::new(
         stream,
@@ -847,9 +781,6 @@ async fn paging_empty_stream_emits_one_is_last_page() {
 
 #[tokio::test]
 async fn paging_chunks_by_byte_cap_and_marks_last() {
-    // Build entries large enough that a tiny cap forces
-    // multiple pages. Use ~1 KB string paths and a 4 KB
-    // entry budget so each page holds ~3-4 entries.
     let big_path: String = "a".repeat(1024);
     let entries: Vec<RepairEntry> = (0..12)
         .map(|i| RepairEntry::String {
@@ -859,7 +790,6 @@ async fn paging_chunks_by_byte_cap_and_marks_last() {
         .collect();
     let total = entries.len();
 
-    // 4 KB cap; entry size ~1 KB + bincode overhead.
     let pager = PagingIter::new(
         Box::new(entries.clone().into_iter()),
         Uuid::now_v7(),
@@ -872,8 +802,6 @@ async fn paging_chunks_by_byte_cap_and_marks_last() {
     let pages: Vec<_> = pager.collect();
     assert!(pages.len() >= 2, "small cap must produce multiple pages");
 
-    // Total entries preserved; only the final page is marked
-    // last; each non-last page carries a non-None cursor.
     let total_entries: usize = pages.iter().map(|p| p.entries.len()).sum();
     assert_eq!(total_entries, total);
     for (i, p) in pages.iter().enumerate() {
@@ -881,20 +809,13 @@ async fn paging_chunks_by_byte_cap_and_marks_last() {
         assert_eq!(p.is_last, is_last, "page {i} is_last");
         assert_eq!(p.next_cursor.is_none(), is_last, "page {i} cursor parity");
         assert_eq!(p.page_index, i as u32, "page index sequential");
-        // Every page that's not the last must have at least
-        // one entry (we always pack at least one per page).
         if !is_last {
             assert!(!p.entries.is_empty(), "non-last page must be non-empty");
         }
     }
 
-    // Each non-last page's serialized bincode size stays
-    // close to the cap once header overhead is added back.
     for p in &pages {
         let size = bincode::serialized_size(p).unwrap() as usize;
-        // Final page may be smaller; just assert non-final
-        // pages don't exceed `cap + slop` for the slop budget
-        // (header overhead already reserved).
         assert!(
             size <= 4 * 1024 + TREE_REPAIR_PAGE_HEADER_OVERHEAD,
             "page size {size} exceeds cap + header budget",
@@ -904,8 +825,6 @@ async fn paging_chunks_by_byte_cap_and_marks_last() {
 
 #[tokio::test]
 async fn paging_oversized_single_entry_still_emits_one_per_page() {
-    // A single entry larger than the cap must still go out
-    // — we never produce an empty non-last page.
     let huge: RepairEntry = RepairEntry::String {
         path: "x".repeat(8 * 1024),
         tenants: vec![(Arc::from("w1"), 0)],
@@ -935,7 +854,6 @@ async fn paging_cursor_resume_yields_same_total() {
         })
         .collect();
 
-    // Full pass.
     let full: Vec<RepairEntry> = PagingIter::new(
         Box::new(entries.clone().into_iter()),
         Uuid::now_v7(),
@@ -950,7 +868,6 @@ async fn paging_cursor_resume_yields_same_total() {
     assert_eq!(full.len(), entries.len());
     assert_eq!(full, entries);
 
-    // Resume halfway: skip 5 → final pass yields the last 5.
     let resumed: Vec<RepairEntry> = PagingIter::new(
         Box::new(entries.clone().into_iter()),
         Uuid::now_v7(),
@@ -968,8 +885,6 @@ async fn paging_cursor_resume_yields_same_total() {
 
 #[tokio::test]
 async fn paging_cursor_encodes_cumulative_count() {
-    // Each non-last page's `next_cursor` must decode to the
-    // total items consumed so far — usable as a resume key.
     let big_path: String = "c".repeat(1024);
     let entries: Vec<RepairEntry> = (0..8)
         .map(|i| RepairEntry::String {
@@ -1037,8 +952,6 @@ async fn responder_publishes_pages_targeted_at_requester() {
         );
     }
 
-    // Reconstruct the page sequence and verify entries cover
-    // the input set.
     let mut all_entries: Vec<RepairEntry> = Vec::new();
     for (_, _, payload) in &publishes {
         let page: TreeRepairPage = bincode::deserialize(payload).unwrap();
@@ -1049,8 +962,6 @@ async fn responder_publishes_pages_targeted_at_requester() {
 
 #[tokio::test]
 async fn responder_emits_empty_ack_for_unknown_model() {
-    // Same shape as "tree exists but is empty" — one is_last
-    // page with no entries — gives the requester an ACK.
     let mesh = MeshKV::new("node-a".into());
     let adapter = adapter_with_empty_handle(&mesh);
 
@@ -1083,7 +994,6 @@ async fn responder_drops_request_with_mismatched_target() {
     );
     let adapter = adapter_over(&mesh, tree.clone(), empty_peers());
 
-    // Target is some other peer — drop, no spawn, no publish.
     let request = make_request(
         Uuid::now_v7(),
         "node-elsewhere",
@@ -1094,8 +1004,7 @@ async fn responder_drops_request_with_mismatched_target() {
     );
     let bytes = bincode::serialize(&request).unwrap();
     adapter.handle_incoming_repair_request(&[Bytes::from(bytes)]);
-    // Yield once to let any spurious spawn observe state;
-    // none is expected.
+    // Gives a responder spawned by mistake a chance to publish before the empty drain below.
     tokio::task::yield_now().await;
 
     let publishes = drain_page_publishes(&mesh);
@@ -1155,7 +1064,6 @@ async fn responder_handles_two_distinct_sessions_independently() {
     }
     assert!(by_session.contains_key(&session_a));
     assert!(by_session.contains_key(&session_b));
-    // Each session ends with exactly one is_last=true page.
     for pages in by_session.values() {
         let last = pages.iter().filter(|p| p.is_last).count();
         assert_eq!(last, 1, "each session has exactly one terminal page");
@@ -1176,7 +1084,6 @@ async fn responder_resumes_from_request_cursor() {
     tree.set_repair_stream("model-1", TreeKind::String, canned.clone());
     let adapter = adapter_over(&mesh, tree.clone(), empty_peers());
 
-    // Resume at offset 4 → response covers the last 2 entries.
     let cursor = bincode::serialize(&4u64).unwrap();
     adapter.respond_to_repair_request(
         make_request(
@@ -1205,7 +1112,6 @@ async fn responder_resumes_from_request_cursor() {
     expected = "TreeSyncAdapter requires a repair-page namespace scoped to `tree:page:`"
 )]
 async fn new_rejects_wrong_pages_prefix() {
-    // Pass the repair-request namespace as the pages arg.
     let mesh = MeshKV::new("node-a".into());
     let td = td_namespace(&mesh);
     let req = req_namespace(&mesh);
@@ -1220,8 +1126,6 @@ async fn new_rejects_wrong_pages_prefix() {
     let peers: Arc<dyn PeerList> = empty_peers();
     let _ = TreeSyncAdapter::new(td, req, req_again, tree, peers, "node-a".into());
 }
-
-// ----- d-2c: receiver side of the repair protocol -----
 
 fn make_page(
     session_id: Uuid,
@@ -1284,14 +1188,11 @@ async fn receiver_applies_page_and_records_session_progress() {
     );
     adapter.handle_incoming_repair_page(&[page_bytes(&page)]);
 
-    // Page was applied via TreeHandle.
     let calls = applied_pages(&tree);
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].session_id, session);
     assert_eq!(calls[0].page_index, 0);
 
-    // Session progress recorded with cursor and no terminal
-    // page observed yet.
     let entry = adapter
         .outstanding_repairs
         .get(&("model-1".to_string(), TreeKind::String))
@@ -1339,7 +1240,6 @@ async fn receiver_drops_page_for_unknown_session() {
     let tree = Arc::new(MockTreeHandle::default());
     let adapter = adapter_over(&mesh, tree.clone(), empty_peers());
 
-    // No outstanding session — page should be dropped.
     let page = make_page(
         Uuid::now_v7(),
         "model-1",
@@ -1363,8 +1263,6 @@ async fn receiver_drops_page_with_mismatched_session_id() {
     let tree = Arc::new(MockTreeHandle::default());
     let adapter = adapter_over(&mesh, tree.clone(), empty_peers());
 
-    // Live session is `live_session`; incoming page carries
-    // a different session_id (e.g., a delayed retry response).
     let live_session = Uuid::now_v7();
     let stale_session = Uuid::now_v7();
     seed_outstanding(
@@ -1387,7 +1285,6 @@ async fn receiver_drops_page_with_mismatched_session_id() {
     adapter.handle_incoming_repair_page(&[page_bytes(&page)]);
 
     assert!(applied_pages(&tree).is_empty(), "stale session_id rejected");
-    // Live session not affected.
     let entry = adapter
         .outstanding_repairs
         .get(&("model-1".to_string(), TreeKind::String))
@@ -1474,9 +1371,6 @@ async fn contiguous_cursor_handles_out_of_order_pages() {
     let session = Uuid::now_v7();
     seed_outstanding(&adapter, "model-1", TreeKind::String, session, "node-b");
 
-    // Apply page 0 (cursor=1), then page 2 (cursor=3),
-    // skipping page 1. contiguous cursor must reflect
-    // page 0 only — not page 2.
     let p0 = make_page(
         session,
         "model-1",
@@ -1521,8 +1415,6 @@ async fn retry_scan_reissues_stale_session_with_contiguous_cursor() {
         MockPeerList::with(&["node-b", "node-c"]),
     );
 
-    // Seed an old session that has applied page 0; pretend
-    // it started 10s ago (> 5s timeout).
     let old_session = Uuid::now_v7();
     let mut progress = RepairProgress::new(
         old_session,
@@ -1536,11 +1428,8 @@ async fn retry_scan_reissues_stale_session_with_contiguous_cursor() {
         .outstanding_repairs
         .insert(("model-1".to_string(), TreeKind::String), progress);
 
-    // Run scan with retry_timeout=5s, max_retries=3.
     adapter.scan_for_retries(Instant::now(), Duration::from_secs(5), 3);
 
-    // A new request was published — same model+kind, fresh
-    // session_id, cursor = bincode(5).
     let publishes = drain_repair_publishes(&mesh);
     assert_eq!(publishes.len(), 1, "exactly one retry request");
     let (_target, _key, payload) = &publishes[0];
@@ -1554,8 +1443,6 @@ async fn retry_scan_reissues_stale_session_with_contiguous_cursor() {
         "retry carries contiguous cursor",
     );
 
-    // outstanding_repairs replaced with a fresh progress
-    // entry under the new session_id, retry_count=1.
     let entry = adapter
         .outstanding_repairs
         .get(&("model-1".to_string(), TreeKind::String))
@@ -1659,9 +1546,6 @@ async fn retry_scan_prefers_different_peer() {
 
 #[tokio::test]
 async fn variant_mismatch_is_skipped_not_panic() {
-    // A page declared as String containing a Token entry
-    // must drop the Token entry without panicking and not
-    // count it toward the applied total.
     let mesh = MeshKV::new("node-a".into());
     let tree = Arc::new(MockTreeHandle::default());
     let adapter = adapter_over(&mesh, tree.clone(), empty_peers());
@@ -1682,15 +1566,10 @@ async fn variant_mismatch_is_skipped_not_panic() {
     );
     adapter.handle_incoming_repair_page(&[page_bytes(&page)]);
 
-    // Mock counts only matching variants — string entry yes,
-    // token entry no.
     let calls = applied_pages(&tree);
     assert_eq!(calls.len(), 1);
 }
 
-/// The walks a [`HeldWalkTree`] opened, the pulls that reached the gate and
-/// the walks that ended, and the gate that holds each walk at its first
-/// entry until the case lets it go, in the order the walks opened.
 #[derive(Debug, Default)]
 struct WalkGate {
     started: AtomicUsize,
@@ -1713,7 +1592,6 @@ impl WalkGate {
         self.ended.load(Ordering::SeqCst)
     }
 
-    /// Lets the next held walk go, in the order the walks opened.
     fn let_go_next(&self) {
         *self.let_go.lock() += 1;
         self.wake.notify_all();
@@ -1725,8 +1603,6 @@ impl WalkGate {
     }
 }
 
-/// Opens its gate when dropped, so a case that fails still lets every held
-/// walk end.
 struct LetGoOnDrop(Arc<WalkGate>);
 
 impl Drop for LetGoOnDrop {
@@ -1735,8 +1611,6 @@ impl Drop for LetGoOnDrop {
     }
 }
 
-/// One repair walk of a [`HeldWalkTree`]: two entries of more than half a
-/// page each, so that each fills a page; the first waits for the gate.
 struct HeldWalk {
     gate: Arc<WalkGate>,
     walk: usize,
@@ -1763,7 +1637,6 @@ impl Drop for HeldWalk {
     }
 }
 
-/// Test-only [`TreeHandle`] whose every repair walk is a [`HeldWalk`].
 #[derive(Debug, Default)]
 struct HeldWalkTree(Arc<WalkGate>);
 
@@ -1794,8 +1667,6 @@ impl TreeHandle for HeldWalkTree {
     }
 }
 
-/// Waits up to ten seconds for `count` to read at least `at_least` and
-/// returns the count it read last.
 async fn count_within(count: impl Fn() -> usize, at_least: usize) -> usize {
     let deadline = Instant::now() + Duration::from_secs(10);
     while count() < at_least && Instant::now() < deadline {
@@ -1826,8 +1697,6 @@ async fn a_repair_retry_replaces_the_walk_in_flight() {
         format!("{REPAIR_PAGE_PREFIX}{session_id}:{page_index}")
     };
 
-    // node-b asks and its walk waits at the gate; its retry, a new session
-    // for the same tree, lands while that walk runs and is walked too.
     let first = Uuid::now_v7();
     adapter.handle_incoming_repair_request(&ask(first));
     assert_eq!(count_within(|| gate.waiting(), 1).await, 1);
@@ -1839,8 +1708,6 @@ async fn a_repair_retry_replaces_the_walk_in_flight() {
         "the retry is walked"
     );
 
-    // The first walk ends after the page it was on; the retry is walked to
-    // its last page.
     gate.let_go_next();
     assert_eq!(count_within(|| gate.ended(), 1).await, 1);
     gate.let_go_next();
@@ -1855,9 +1722,6 @@ async fn a_repair_retry_replaces_the_walk_in_flight() {
     );
 }
 
-/// Test-only [`TreeHandle`] whose repair walk yields `entries` entries of
-/// more than half a page each, so that a page budget holds two of them,
-/// and counts the entries its walks pulled.
 #[derive(Debug, Default)]
 struct CountingTree {
     entries: usize,
@@ -1915,7 +1779,6 @@ async fn a_replaced_repair_walk_stops_ahead_of_and_inside_its_skip() {
         "a walk replaced before it starts pulls no entry"
     );
 
-    // The key holds at the first read and is gone at the next.
     let reads = AtomicUsize::new(0);
     let first_read_only = || reads.fetch_add(1, Ordering::SeqCst) == 0;
     adapter.respond_to_repair_request(resume(), first_read_only);

@@ -34,8 +34,6 @@ fn at(key: &str) -> WorkerFacts {
     }
 }
 
-/// The facts `read` against the facts that `stood`: each fact under its
-/// name, then the two whole.
 fn same_facts(read: &WorkerFacts, stood: &WorkerFacts, case: &str) {
     macro_rules! fact {
         ($($name:ident),+) => {
@@ -76,8 +74,6 @@ fn same_facts(read: &WorkerFacts, stood: &WorkerFacts, case: &str) {
     assert_eq!(read, stood, "{case}");
 }
 
-/// The row `read` against the row that `stood`: its facts, then what a
-/// row holds beside them, then the two whole.
 fn same(read: &WorkerRow, stood: &WorkerRow, case: &str) {
     same_facts(&read.facts, &stood.facts, case);
     assert_eq!(read.id, stood.id, "{case}: id");
@@ -88,18 +84,11 @@ fn same(read: &WorkerRow, stood: &WorkerRow, case: &str) {
     assert_eq!(read, stood, "{case}");
 }
 
-/// Write the row `facts` state through the holder: the row's id.
 fn laid(objects: &Objects<Members>, store: &MemoryStore, facts: WorkerFacts) -> WorkerId {
     let written = objects.upsert(store, facts, Registrant::Control);
     written.expect("the store takes the write").id()
 }
 
-/// Hold every row the holder states over `store` against the row its
-/// object and its remainder state, and that row's facts against the
-/// facts its write stated: `wrote` holds them, one a standing row. The
-/// store keeps no row a holder wrote, so the stated facts are the one
-/// witness of a row that is not read off its object. Return how many
-/// rows were held.
 fn read_back(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -124,8 +113,6 @@ fn read_back(
     rows.len()
 }
 
-/// A row for each form a fact takes that its object holds narrower or
-/// not at all, each under an address of its own.
 fn fleet() -> Vec<WorkerFacts> {
     let wires = [
         ("http://http:8000", WireModes::HTTP),
@@ -166,16 +153,12 @@ fn fleet() -> Vec<WorkerFacts> {
         ("http://encode:8000", Role::Encode),
     ];
     let mut fleet = vec![
-        // What a registration leaves unsaid: no engine, no wire, no
-        // width, no model.
         at("http://bare:8000"),
-        // Its own engine, named.
         WorkerFacts {
             engine: "http://own:8000".to_owned(),
             dp_size: 1,
             ..at("http://own:8000")
         },
-        // A rank of an engine, with every fact the object holds whole.
         WorkerFacts {
             engine: "grpc://engine:9000".to_owned(),
             models: vec!["m".to_owned(), "n".to_owned()],
@@ -189,19 +172,16 @@ fn fleet() -> Vec<WorkerFacts> {
             bootstrap_port: Some(8_998),
             ..at("grpc://engine:9000@1")
         },
-        // The engine whole: the object holds its width and no rank.
         WorkerFacts {
             engine: "http://whole:8000".to_owned(),
             dp_size: 4,
             ..at("http://whole:8000")
         },
-        // A rank beside a width of one: the object holds neither.
         WorkerFacts {
             dp_rank: 3,
             dp_size: 1,
             ..at("http://rank:8000")
         },
-        // Every fact no field of the object holds.
         WorkerFacts {
             incarnation: 7,
             zone: Some("east".to_owned()),
@@ -268,11 +248,6 @@ fn fleet() -> Vec<WorkerFacts> {
     fleet
 }
 
-/// Every row reads back from its object and what the holder keeps
-/// beside it, fact by fact: under a holder that asks nothing, under one
-/// that builds a host-local row with its checks off, as a controller's
-/// does, and under one whose objects state thresholds. No table of rows
-/// is read for it.
 #[test]
 fn a_row_reads_back_from_its_object_and_what_stands_beside_it() {
     let defaults = OverloadThresholds {
@@ -294,13 +269,6 @@ fn a_row_reads_back_from_its_object_and_what_stands_beside_it() {
     }
 }
 
-/// A row's context window reads back as the row states it, and not as its
-/// object's cards do: the object a holder builds of a row has cards that
-/// state no window, and the read-back takes the demand facts from what
-/// stands beside the object. Two rows on the gRPC wire. One states its
-/// block as a registration over the wire does, whole. The other holds
-/// the facts a provider reads of a worker it found, whose card states a
-/// window.
 #[test]
 fn a_rows_context_window_reads_back_as_the_row_states_it() {
     let store = MemoryStore::new();
@@ -343,9 +311,6 @@ fn a_rows_context_window_reads_back_as_the_row_states_it() {
     assert_eq!(windows, [(4_096, 0), (8_192, 0)]);
 }
 
-/// A row's maker, its status and its later revisions read back too: a
-/// patch moves the revision and the facts it names, another incarnation
-/// is another row, and a row that left reads back nothing.
 #[test]
 fn a_rows_maker_its_status_and_its_later_lives_read_back() {
     const URL: &str = "http://w:8000";
@@ -360,7 +325,6 @@ fn a_rows_maker_its_status_and_its_later_lives_read_back() {
     let made = objects.read_row(id).expect("the row").maker;
     assert_eq!(made, maker, "the maker its write named");
 
-    // A status stands on the object, and the store is told it.
     for status in [
         WorkerStatus::Ready,
         WorkerStatus::NotReady,
@@ -383,7 +347,6 @@ fn a_rows_maker_its_status_and_its_later_lives_read_back() {
         overload: Some(overload),
     };
     objects.patch(&store, id, patch, revision).expect("a patch");
-    // The row's facts are the stated ones with the three the patch named.
     wrote[0] = WorkerFacts {
         labels,
         priority: 3,
@@ -416,9 +379,6 @@ fn a_rows_maker_its_status_and_its_later_lives_read_back() {
     assert_eq!(objects.remainder(&object), None);
 }
 
-/// Another history of the store may hold a row under a held id and
-/// revision, with equal facts, that another made: a whole read keeps
-/// the object and takes the remainder again.
 #[test]
 fn a_row_another_history_made_reads_back_its_maker_under_the_kept_object() {
     const URL: &str = "http://w:8000";
@@ -452,7 +412,6 @@ fn a_row_another_history_made_reads_back_its_maker_under_the_kept_object() {
     assert!(Arc::ptr_eq(&built, &kept), "the object is kept");
 }
 
-/// A rank's row that states every fact.
 fn stated() -> WorkerFacts {
     WorkerFacts {
         key: "grpc://engine:9000@1".to_owned(),
@@ -508,12 +467,8 @@ fn stated() -> WorkerFacts {
     }
 }
 
-/// One move of a row's fact, under the fact's name.
 type Move = (&'static str, fn(&mut WorkerFacts));
 
-/// One move of each fact a row can change within one life: every fact
-/// but the key and the incarnation. Each moves [`stated`]'s row, and the
-/// row a bare worker is found with.
 fn moves() -> [Move; 24] {
     [
         ("engine", |facts: &mut WorkerFacts| {
@@ -606,11 +561,6 @@ fn moves() -> [Move; 24] {
     ]
 }
 
-/// Each fact of a row changed alone reads back as it was changed, under
-/// a holder that builds its objects, as a controller's does: a fact the
-/// object holds comes back off the object built again in the standing
-/// one's place, under its id. Another key is another row beside the
-/// first, and another incarnation is another row in its place.
 #[test]
 fn each_fact_changed_alone_reads_back_as_it_was_changed() {
     for (fact, change) in moves() {
@@ -657,16 +607,6 @@ fn each_fact_changed_alone_reads_back_as_it_was_changed() {
     assert_eq!(objects.object(id), None);
 }
 
-/// A cut laid whole holds each row against the row read back off its
-/// object. A row that did not read back as stated would be laid again at
-/// every cut. So a second cut keeps the very object of each row of a
-/// varied fleet. The fleet is [`fleet`], the row that states every fact
-/// and a row for each fact moved alone. It also holds a key that ends in
-/// a slash, and blank labels under the two names a worker's pairing
-/// facts are read from.
-///
-/// Each holds under a plain holder, under one that builds a host-local
-/// row with its checks off, and under one whose objects state thresholds.
 #[test]
 fn a_second_cut_keeps_the_very_object_of_each_row_of_a_varied_fleet() {
     let defaults = OverloadThresholds {

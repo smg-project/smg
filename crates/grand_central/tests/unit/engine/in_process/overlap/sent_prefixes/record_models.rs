@@ -1,8 +1,3 @@
-//! The matching card's ID keys the record, its index settings and both lent trees. On the
-//! first worker, an exact ID beats an alias. An unknown name falls back to its first model.
-//! Once a list reads a model behind its first, the smallest block size requested since record
-//! creation sets the bound, including sizes from lists that put that model first.
-
 use super::*;
 
 #[test]
@@ -11,7 +6,6 @@ fn a_request_under_another_name_leaves_the_records_bound() {
     let (affinity, _, _) = hosted(false);
     let mut document = PolicySpec::preset("cache_aware").expect("the preset");
     document.generation = 1;
-    // One placement under any other name, the default under the workers'.
     let one = IndexSpec {
         max_size: u64::from(BLOCK),
         ..IndexSpec::default()
@@ -278,7 +272,6 @@ fn a_shared_models_record_keeps_the_block_size_its_own_head_asked_with() {
     assert_eq!(named.holders, [(0, 0, 8)], "behind a sweep");
 }
 
-/// Both bounds must agree even if the thread that chose the larger block size finishes last.
 #[test]
 fn two_lists_that_size_a_shared_record_at_once_leave_it_at_the_smallest_size() {
     for round in 0..10_000 {

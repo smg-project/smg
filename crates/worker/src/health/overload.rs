@@ -1,12 +1,5 @@
-//! Absolute per-worker overload protection.
-//!
-//! The predicate runs once per ingested load report, never per request; the verdict is
-//! latched into routing state, which selection already reads.
-//!
-//! On by default, steering only: a worker over either threshold is left out of selection
-//! while another is under them; when every worker is over them the request goes to the
-//! least-loaded (see `routers::common::overload`). A 503 instead is the opt-in
-//! `--worker-overload-shed`.
+//! The predicate runs once per ingested load report, never per request; the verdict is latched into
+//! routing state.
 
 #[cfg(feature = "runtime")]
 use tracing::info;
@@ -15,38 +8,30 @@ use tracing::info;
 use crate::identity::basic::Worker;
 use crate::worker::{OverloadUpdate, WorkerLoadResponse};
 
-/// Default KV token-usage ceiling (mean across DP ranks). On the replay harness it keeps
-/// `cache_aware`'s hit rate while cutting its tail; the hardware fleet sits near 0.9 under
-/// load, so a higher ceiling never fires there.
+/// Default KV token-usage ceiling (mean across DP ranks).
 pub const DEFAULT_TOKEN_USAGE_CEILING: f64 = 0.8;
 
-/// Default waiting-requests ceiling (summed across DP ranks): the signal that trips first
-/// on the hardware fleet, where the KV pools fill slowly and the queue forms in front of
-/// the engine.
+/// Default waiting-requests ceiling (summed across DP ranks).
 pub const DEFAULT_WAITING_REQUESTS: usize = 8;
 
-/// Decision-log branch: every worker selection could have used is overloaded, so the
-/// request is shed immediately instead of queued.
+/// Decision-log branch: every worker selection could have used is overloaded, so the request is
+/// shed immediately instead of queued.
 pub const BRANCH_ALL_OVERLOADED_SHED: &str = "all_overloaded_shed";
 
-/// Decision-log branch: the chosen worker crossed the threshold between selection and
-/// dispatch; others may be idle.
+/// Decision-log branch: the chosen worker crossed the threshold between selection and dispatch;
+/// others may be idle.
 pub const BRANCH_OVERLOADED_AT_DISPATCH: &str = "overloaded_at_dispatch";
 
-/// Decision-log branch: all candidates are over the thresholds and shedding is off, so the
-/// request goes to the least-loaded instead of being refused (a cache-aware prefill pool of
-/// a prefill/decode pair, or a regular request consistent_hashing places by its routing
-/// key, is placed by its policy instead).
+/// Decision-log branch: every ready candidate is vetoed and shedding is off, so the request goes to
+/// an overloaded worker instead of being refused.
 pub const BRANCH_ALL_OVERLOADED_FALLBACK: &str = "all_overloaded_fallback";
 
-/// Decision-log branch: every candidate is vetoed and those still ready are vetoed by the
-/// liveness tracker, so the request goes to the least-loaded of them (a veto steers, it
-/// never empties the pool).
+/// Decision-log branch: every ready candidate is vetoed and none can take the overload fallback, so
+/// the request goes to a worker the liveness tracker vetoed.
 pub const BRANCH_ALL_STALLED_FALLBACK: &str = "all_stalled_fallback";
 
-/// Decision-log branch: the decode side of a disaggregated pair ran its full engine window
-/// and no slot freed within the admission wait. Not the threshold predicate: the gateway
-/// has nowhere to put another bootstrap room.
+/// Decision-log branch: the decode worker of a prefill/decode pair could not admit the request
+/// within its running window, so the request is shed.
 pub const BRANCH_PD_ADMISSION_SHED: &str = "pd_admission_shed";
 
 /// Shed detected while assembling the candidate pool.
@@ -58,8 +43,6 @@ pub const STAGE_DISPATCH: &str = "dispatch";
 /// Shed detected by the PD admission gate, between selection and the paired dispatch.
 pub const STAGE_PD_ADMISSION: &str = "pd_admission";
 
-/// Absolute thresholds above which a worker is vetoed from routing.
-///
 /// Both fields unset disables the feature: the flag is never written.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct OverloadThresholds {
@@ -70,14 +53,8 @@ pub struct OverloadThresholds {
     pub token_usage: Option<f64>,
 }
 
-/// What the veto's edge line states of the worker beside the verdict: its load figures
-/// as the writer read them, and its thresholds.
-///
-/// The line does not say a figure crossed a threshold. A writer that judges the worker's
-/// own report against its own thresholds states what it judged on; one that mirrors a verdict
-/// judged elsewhere states the figures and thresholds it holds, which need not explain
-/// the verdict (the judge may weigh several ranks together, or use thresholds the worker
-/// does not name). The line's `source` says who judged.
+/// The line does not say a figure crossed a threshold: a writer mirroring a verdict judged
+/// elsewhere states figures that need not explain it; `source` says who judged.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OverloadReading {
     pub waiting_requests: i64,
@@ -85,11 +62,7 @@ pub struct OverloadReading {
     pub thresholds: OverloadThresholds,
 }
 
-/// Write the INFO line of an overload veto's edge on `worker`: the verdict, its figures
-/// and thresholds ([`OverloadReading`]) and who judged (`source`). A refusal line reads
-/// an overload-vetoed worker as "unavailable", like one with an open breaker; the breaker
-/// and the liveness veto already log their edges. Every writer of the veto calls this.
-/// Logs under the load monitor's target.
+/// Every writer of the overload veto calls this to log its edge.
 #[cfg(feature = "runtime")]
 pub fn log_overload_edge(
     worker: &dyn Worker,
@@ -112,14 +85,13 @@ pub fn log_overload_edge(
 }
 
 impl OverloadThresholds {
-    /// Whether any signal is configured. Gates the monitor's polling requirement and every
-    /// flag write.
+    /// Whether any signal is configured.
     pub const fn is_enabled(&self) -> bool {
         self.waiting_requests.is_some() || self.token_usage.is_some()
     }
 
-    /// Per-worker effective thresholds: each signal takes the worker's spec override, else
-    /// the gateway value. Resolved once at registration.
+    /// Per-worker effective thresholds: each signal takes the worker's spec override, else the
+    /// gateway value.
     pub fn resolve(overrides: &OverloadUpdate, gateway: Self) -> Self {
         Self {
             waiting_requests: overrides.waiting_requests.or(gateway.waiting_requests),
@@ -127,10 +99,8 @@ impl OverloadThresholds {
         }
     }
 
-    /// Evaluate the veto for one load report. O(DP ranks), i.e. O(1) per report.
-    ///
-    /// Both comparisons are `>=`: the excluded ends of the validated ranges (`0` waiting
-    /// requests, `0.0` token usage) would mark every worker overloaded.
+    /// Both comparisons are `>=`: the excluded ends of the validated ranges (`0` waiting, `0.0`
+    /// usage) would mark every worker overloaded.
     pub fn is_overloaded(&self, load: &WorkerLoadResponse) -> bool {
         if let Some(threshold) = self.waiting_requests {
             if load.total_waiting_reqs() >= threshold as i64 {
@@ -202,8 +172,6 @@ mod tests {
         assert!(thresholds.is_overloaded(&response(0, 0.8)));
     }
 
-    /// Per-signal resolution: a worker override beats the gateway default for
-    /// its signal only; the other signal keeps the gateway value.
     #[test]
     fn resolve_applies_worker_overrides_per_signal() {
         let gateway = OverloadThresholds {
@@ -225,7 +193,6 @@ mod tests {
             }
         );
 
-        // A spec block alone enables the worker even with protection off.
         let solo = OverloadThresholds::resolve(
             &OverloadUpdate {
                 waiting_requests: Some(4),
@@ -237,7 +204,6 @@ mod tests {
         assert_eq!(solo.waiting_requests, Some(4));
         assert_eq!(solo.token_usage, None);
 
-        // No block, protection off: resolution stays disabled.
         assert!(!OverloadThresholds::resolve(
             &OverloadUpdate::default(),
             OverloadThresholds::default()
@@ -264,7 +230,6 @@ mod tests {
             ],
             ..Default::default()
         };
-        // Mean 0.75 — one saturated rank does not veto the whole worker.
         assert!(!thresholds.is_overloaded(&load));
     }
 }

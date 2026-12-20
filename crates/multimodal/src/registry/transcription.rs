@@ -1,14 +1,3 @@
-//! Transcription family contract, consumed by the gateway's transcription endpoint pipeline.
-//!
-//! Protocol-free on purpose: a family module (e.g. [`super::qwen3_asr`]) owns what is true of
-//! its model (identifiers, language set, prompt sanitation, prefill convention, output
-//! framing, capability limits). How that surfaces on an HTTP endpoint (request shapes, error
-//! codes, the chat pipeline) is the gateway's business. Errors here are plain data for the
-//! caller to render.
-//!
-//! A family is resolved via [`FAMILIES`]; the gateway's generic preparation stage reads its
-//! data to shape the request and the output parser, so no per-model code lives in the router.
-
 use super::{nemotron_transcribe, qwen3_asr};
 
 /// One transcription-capable model family, expressed protocol-free so the gateway's generic
@@ -20,11 +9,10 @@ pub trait TranscriptionFamily: Send + Sync {
     /// Whether a model id, path, or worker-label value names this family.
     fn is_identifier(&self, value: &str) -> bool;
 
-    /// Sanitize a caller-supplied prompt (size cap + control-token strip).
+    /// Caps the size and strips control tokens; the gateway checks neither.
     fn sanitize_prompt(&self, text: String) -> Result<String, PromptTooLong>;
 
-    /// The assistant continuation string that forces the transcript for a requested language,
-    /// or `None` when no language was given. `Err` for an unsupported language.
+    /// `None` when no language was given; `Err` for an unsupported language.
     fn assistant_prefill(
         &self,
         language: Option<&str>,
@@ -33,8 +21,7 @@ pub trait TranscriptionFamily: Send + Sync {
     /// Post-process raw model output into the transcript text.
     fn parse_transcript(&self, raw: &str) -> String;
 
-    /// The text that goes with the audio in the user turn (the audio part first; the family's
-    /// template places the text ahead of the audio anchor), or `None` for the audio alone.
+    /// The audio part goes first; the family's template places the text ahead of the audio anchor.
     fn instruction(&self) -> Option<&'static str> {
         None
     }

@@ -1,10 +1,5 @@
-//! For 4xx and 5xx on `/v1/messages` and its subpaths (including `count_tokens`), wrap even
-//! plain text and empty bodies in the envelope Anthropic SDKs decode. It carries `type: error`,
-//! `error.type`, `error.message`, optional `error.details` and `request_id`.
-//!
-//! The rewrite omits OpenAI's `error.code` but preserves `x-smg-error-code` when present.
-//! For extractor refusals the outer HTTP metrics layer adds the header from an extension.
-//! Other OpenAI errors with body-only codes, such as relayed worker refusals, get no such header.
+//! Wraps 4xx and 5xx on `/v1/messages` and subpaths, even plain text and empty bodies, in the
+//! Anthropic error envelope; OpenAI's `error.code` is dropped but `x-smg-error-code` is kept.
 
 use std::{
     convert::Infallible,
@@ -45,8 +40,7 @@ pub fn wants_messages_envelope(headers: &HeaderMap, path: &str) -> bool {
     is_messages_route(path) || headers.contains_key(ANTHROPIC_VERSION)
 }
 
-/// Use Anthropic's error types, including `timeout_error` for 504. Unlisted 4xx default to
-/// `invalid_request_error` and unlisted 5xx to `api_error`.
+/// Returns the Anthropic Messages error type for `status`, such as `timeout_error` for `504`.
 pub fn messages_error_type(status: StatusCode) -> &'static str {
     match status {
         StatusCode::UNAUTHORIZED => "authentication_error",
@@ -62,12 +56,8 @@ pub fn messages_error_type(status: StatusCode) -> &'static str {
     }
 }
 
-/// Wrap route middleware to cover auth, admission and body timeouts. Also wrap the edge body
-/// limit, which can reject a declared length before routing. See [`into_messages_envelope`]
-/// for errors that pass through both layers.
-///
-/// Keep other routes on their own futures. `axum::middleware::from_fn` would clone and box
-/// the inner service and box a future on every request.
+/// Keep other routes on their own futures; `axum::middleware::from_fn` would clone and box the
+/// inner service and box a future on every request.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MessagesErrorEnvelopeLayer;
 
@@ -110,7 +100,8 @@ where
 }
 
 pin_project! {
-    /// Run the inner future in place so only errors allocate a boxed rewrite.
+    /// Passes a success of the inner future through and rewrites a `4xx` or `5xx` answer into a
+    /// Messages error envelope.
     pub struct EnvelopeFuture<F> {
         #[pin]
         inner: F,
@@ -142,7 +133,7 @@ where
     }
 }
 
-/// Uses the ID echoed in `x-request-id` or generates one if the request lacks a `RequestId`.
+/// Returns the request's `RequestId`, or a newly generated ID when it has none.
 pub fn request_id_of(request: &Request) -> String {
     request.extensions().get::<RequestId>().map_or_else(
         || generate_request_id(request.uri().path()),
@@ -150,9 +141,8 @@ pub fn request_id_of(request: &Request) -> String {
     )
 }
 
-/// Keep status, extensions and headers like `WWW-Authenticate` and `Retry-After`. Update framing
-/// and encoding for plain JSON. Reuse a Messages error's type, message and decodable `details`
-/// (including thread refusal codes) with the supplied ID. Otherwise derive the type from status.
+/// Rewrites the body of `response` as a Messages error envelope carrying `request_id`, keeping its
+/// status, extensions and headers such as `WWW-Authenticate` and `Retry-After`.
 pub async fn into_messages_envelope(response: Response, request_id: String) -> Response {
     let (mut parts, body) = response.into_parts();
     let status = parts.status;

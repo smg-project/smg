@@ -6,15 +6,6 @@ use crate::document::spec::{
     AcrossRanks, Pairing, PdPairPlanSpec, PluginFailure, PRESETS,
 };
 
-/// The digest copies none of the document: what it hashes is, byte for
-/// byte, the JSON the document itself writes under a zeroed line, except
-/// that `view` is omitted from the digest only at the v1 baseline
-/// (`max_block_hashes: 256` with all other fields default) rather than
-/// at the current default (`4_096`). Held for every preset, under a line
-/// and under none, for a document that writes every field the schema
-/// names and for one that writes the least. None of these lists runtimes:
-/// the next case holds the key that such a document is hashed under by
-/// another name.
 #[test]
 fn a_digest_hashes_what_the_document_itself_writes_under_a_zeroed_line() {
     let base = PolicySpec::preset("least_load").expect("a preset");
@@ -93,9 +84,8 @@ fn a_digest_hashes_what_the_document_itself_writes_under_a_zeroed_line() {
     }
 }
 
-/// Canonical view omission uses the frozen v1 baseline (`max_block_hashes: 256`
-/// with all other view fields default) so an explicit 256 keeps its pre-upgrade
-/// omitted-view digest while 4,096 hashes explicitly and matches an omitted view.
+/// Canonical view omission uses the frozen v1 baseline (`max_block_hashes: 256`, other view fields
+/// default), so an explicit 256 keeps its pre-upgrade digest.
 #[test]
 fn canonical_view_omission_uses_the_v1_256_baseline() {
     let omitted = doc(r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"best"}}}"#);
@@ -125,7 +115,6 @@ fn canonical_view_omission_uses_the_v1_256_baseline() {
         explicit_256.digest().expect("a digest"),
         explicit_4096.digest().expect("a digest")
     );
-    // The cap alone leaves no view out: one that moves another field as well stays in.
     let moved: [fn(&mut ViewSpec); 2] = [
         |view| view.block_size = Some(32),
         |view| view.priority.default = 1,
@@ -146,9 +135,6 @@ fn canonical_view_omission_uses_the_v1_256_baseline() {
     }
 }
 
-/// The priority table is a word of the document: a change of it alone is
-/// another view and another digest. No stage is built from it, so the two
-/// views are the same for a profile's stages.
 #[test]
 fn a_change_to_only_the_priority_table_changes_the_view_and_the_digest() {
     let first = spec_with_view(r#"{"headers":["x-team"]}"#);
@@ -163,13 +149,8 @@ fn a_change_to_only_the_priority_table_changes_the_view_and_the_digest() {
     );
 }
 
-/// A document that lists runtimes is hashed with the list under the key's
-/// first name, `engines`. Its canonical form is the JSON the document
-/// itself writes, but for that key: held for a view that writes the list
-/// alone and for one that writes every field the schema names for a view.
-/// The digest below is the one the build printed for the list alone
-/// while `engines` was the key. Either name reads as the same document
-/// and gives the same digest.
+/// A document that lists runtimes is hashed with the list under the key's first name, `engines`, so
+/// its digest stays the one it had.
 #[test]
 fn a_document_that_lists_runtimes_keeps_the_digest_it_had_under_engines() {
     let document = |view: &str| {
@@ -178,7 +159,7 @@ fn a_document_that_lists_runtimes_keeps_the_digest_it_had_under_engines() {
         ))
     };
     let list_alone = r#"{"runtimes":["alpha","beta"]}"#;
-    let every_field = r#"{"headers":["x-team"],"priority":{"default":4},"block_size":128,"boundaries":[256,1024],"max_block_hashes":512,"max_report_age_ms":4000,"labels":["tier=gold"],"zones":["east"],"runtimes":["alpha","beta"],"routing_key":{"sources":[{"rid":true}]}}"#;
+    let every_field = r#"{"headers":["x-team"],"priority":{"default":4},"block_size":128,"boundaries":[256,1024],"max_block_hashes":512,"labels":["tier=gold"],"zones":["east"],"runtimes":["alpha","beta"],"routing_key":{"sources":[{"rid":true}]}}"#;
     let fields = |of: &serde_json::Value| -> BTreeSet<String> {
         let fields = of.as_object().expect("a map of fields");
         fields.keys().cloned().collect()

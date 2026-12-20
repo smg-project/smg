@@ -29,6 +29,8 @@ INTERPRETER_ENV = {
 
 import check_comment_limit as limit  # noqa: E402
 
+ROOM = limit.COMMENT_ALLOWANCE + limit.COMMENTS_PER_100_CODE  # for 100 net new code lines
+DOC_CAP = limit.BLOCK_CAPS["///"]
 LONG_DOC = "".join(f"/// Line {i}.\n" for i in range(30)) + "pub fn long() {}\n"
 BASE = {"src/lib.rs": "pub fn one() {}\n", "src/long.rs": LONG_DOC, "README.md": "# x\n"}
 
@@ -118,8 +120,10 @@ def run(tree: Tree, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
 # --- the amount ----------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("comments,over", [(20, False), (21, True)])
-def test_a_change_of_comments_alone_may_add_twenty_lines(tree, comments, over) -> None:
+@pytest.mark.parametrize(
+    "comments,over", [(limit.COMMENT_ALLOWANCE, False), (limit.COMMENT_ALLOWANCE + 1, True)]
+)
+def test_a_change_of_comments_alone_may_add_the_allowance(tree, comments, over) -> None:
     tree.write({"src/lib.rs": functions(25)})
     tree.base = tree.commit("code")
     result = tree.measure({"src/lib.rs": functions(25, comments)})
@@ -128,17 +132,17 @@ def test_a_change_of_comments_alone_may_add_twenty_lines(tree, comments, over) -
     assert not result.blocks
 
 
-@pytest.mark.parametrize("comments,over", [(30, False), (31, True)])
-def test_a_hundred_code_lines_allow_ten_more(tree, comments, over) -> None:
+@pytest.mark.parametrize("comments,over", [(ROOM, False), (ROOM + 1, True)])
+def test_a_hundred_code_lines_allow_their_share_more(tree, comments, over) -> None:
     result = tree.measure({"src/new.rs": notes(comments) + functions(100 - comments)})
-    assert (result.comments_added, result.net_code, result.allowance) == (comments, 100, 30)
+    assert (result.comments_added, result.net_code, result.allowance) == (comments, 100, ROOM)
     assert result.over_amount is over
 
 
 def test_code_removed_allows_nothing_more(tree) -> None:
     tree.write({"src/lib.rs": functions(100)})
     tree.base = tree.commit("code")
-    result = tree.measure({"src/lib.rs": notes(21)})
+    result = tree.measure({"src/lib.rs": notes(limit.COMMENT_ALLOWANCE + 1)})
     assert result.net_code < 0
     assert result.allowance == limit.COMMENT_ALLOWANCE
     assert result.over_amount
@@ -169,7 +173,7 @@ def test_block_comments_count_by_their_lines_and_nest(tree) -> None:
     result = tree.measure({"src/new.rs": nested})
     assert result.comments_added == 6
     assert [(b.style, b.length) for b in result.blocks] == [("//", 6)]
-    header = "/*!\n" + "".join(f" * {i}\n" for i in range(23)) + " */\n"
+    header = "/*!\n" + "".join(f" * {i}\n" for i in range(limit.BLOCK_CAPS["//!"] - 2)) + " */\n"
     assert not tree.measure({"src/new.rs": header + "fn a() {}\n"}).blocks
 
 
@@ -215,33 +219,34 @@ def test_a_long_block_made_longer_is_reported(tree) -> None:
     longer = LONG_DOC.replace("/// Line 3.\n", "/// Line 3.\n/// And more.\n")
     (grown,) = tree.measure({"src/long.rs": longer}).blocks
     assert grown == limit.Block("src/long.rs", 1, "///", 31, 30)
-    assert grown.describe() == "a /// block, was 30, now 31, cap 12: do not make it longer"
+    assert grown.describe() == f"a /// block, was 30, now 31, cap {DOC_CAP}: do not make it longer"
 
 
 def test_a_block_that_crosses_its_cap_is_told_to_be_cut_to_it(tree) -> None:
-    tree.write({"src/lib.rs": block("///", 12) + "pub fn one() {}\n"})
+    tree.write({"src/lib.rs": block("///", DOC_CAP) + "pub fn one() {}\n"})
     tree.base = tree.commit("a block at its cap")
-    (crossed,) = tree.measure({"src/lib.rs": block("///", 13) + "pub fn one() {}\n"}).blocks
-    assert crossed == limit.Block("src/lib.rs", 1, "///", 13, 12)
-    assert crossed.describe() == "a /// block, 13 lines, cap 12"
+    longer = block("///", DOC_CAP + 1) + "pub fn one() {}\n"
+    (crossed,) = tree.measure({"src/lib.rs": longer}).blocks
+    assert crossed == limit.Block("src/lib.rs", 1, "///", DOC_CAP + 1, DOC_CAP)
+    assert crossed.describe() == f"a /// block, {DOC_CAP + 1} lines, cap {DOC_CAP}"
 
 
 def test_fenced_doc_lines_are_tests_and_count_for_neither_rule(tree) -> None:
     fence = "/// ```\n" + "/// let x = 1; // inside\n" * 20 + "/// ```\n"
-    text = block("///", 12) + fence + "/// ```rust\n/// x\n/// ```\npub fn a() {}\n"
+    text = block("///", DOC_CAP) + fence + "/// ```rust\n/// x\n/// ```\npub fn a() {}\n"
     result = tree.measure({"src/new.rs": text})
-    assert result.comments_added == 12
+    assert result.comments_added == DOC_CAP
     assert result.blocks == []
     assert not result.over
 
 
 def test_safety_comments_and_the_errors_section_do_not_lengthen_a_block(tree) -> None:
     safety = "// SAFETY: the pointer is valid\n" + block("//", 8) + "unsafe { a() };\n"
-    errors = block("///", 12) + "/// # Errors\n" + block("///", 6)
+    errors = block("///", DOC_CAP) + "/// # Errors\n" + block("///", 6)
     panics = "/// # Panics\n" + block("///", 3) + "/// # Examples\n"
     assert tree.measure({"src/new.rs": safety + errors + "pub fn a() {}\n"}).blocks == []
     result = tree.measure({"src/new.rs": safety + errors + panics + "pub fn a() {}\n"})
-    assert result.blocks == [limit.Block("src/new.rs", 11, "///", 13)]
+    assert result.blocks == [limit.Block("src/new.rs", 11, "///", DOC_CAP + 1)]
     plain = block("//", 3) + "// SAFETY: still valid\n" + block("//", 9) + "fn a() {}\n"
     assert tree.measure({"src/new.rs": plain}).blocks == []
 
@@ -553,18 +558,18 @@ def test_the_command_line_exits_0_within_1_over_and_0_over_under_warn(tree) -> N
     done = run(tree, tree.base, within)
     assert done.returncode == 0, done.stderr
     assert done.stdout.startswith("comment limit within the limits. Comment lines +2 -0 = +2")
-    over = tree.head({"src/new.rs": block("///", 13) + notes(15) + "pub fn a() {}\n"})
+    over = tree.head({"src/new.rs": block("///", 6) + notes(19) + "pub fn a() {}\n"})
     done = run(tree, tree.base, over)
     assert done.returncode == 1
     lines = done.stdout.splitlines()
     assert lines[0].startswith("comment limit over: the amount, 1 block(s) over their cap.")
-    assert "allowance 20 + 10 per 100 code lines = 21." in lines[0]
+    assert "allowance 5 + 5 per 100 code lines = 6." in lines[0]
     assert lines[1:4] == [
         "Files that add the most comment lines:",
-        "  src/new.rs: +28 -0",
+        "  src/new.rs: +25 -0",
         "Blocks over their cap:",
     ]
-    assert lines[4] == "  src/new.rs:1: a /// block, 13 lines, cap 12"
+    assert lines[4] == "  src/new.rs:1: a /// block, 6 lines, cap 5"
     warned = run(tree, "--warn", tree.base, over)
     assert warned.returncode == 0
     assert "(a warning for now)" in warned.stdout
@@ -592,9 +597,9 @@ def test_under_actions_it_annotates_and_writes_the_summary(tree, tmp_path: Path)
     env = {"GITHUB_ACTIONS": "true", "GITHUB_STEP_SUMMARY": str(summary)}
     warned = run(tree, "--warn", tree.base, over, **env)
     assert warned.returncode == 0
-    assert "::warning file=src/new.rs,line=1::A // block, 6 lines, cap 5." in warned.stdout
+    assert "::warning file=src/new.rs,line=1::A // block, 6 lines, cap 3." in warned.stdout
     assert "::warning file=src/new.rs,line=1::This file adds 26 comment lines" in warned.stdout
-    assert "| `src/new.rs:1` | a // block, 6 lines, cap 5 |" in summary.read_text()
+    assert "| `src/new.rs:1` | a // block, 6 lines, cap 3 |" in summary.read_text()
     blocked = run(tree, tree.base, over, **env)
     assert blocked.returncode == 1
     assert "::error file=src/new.rs,line=1::" in blocked.stdout

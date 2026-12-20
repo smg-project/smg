@@ -1,5 +1,5 @@
 use gateway_perf::cells::Results;
-use grand_central_perf::cells::{CellRecord, RESULTS_FILE};
+use grand_central_perf::cells::{CellRecord, HEAD_CELLS_FILE, RESULTS_FILE};
 
 use super::*;
 
@@ -36,7 +36,6 @@ fn a_run_takes_its_lists_by_commas() {
     assert_eq!(cmd.counts, [2000, 6000]);
     assert_eq!(cmd.counters, Counters::Off);
     assert_eq!(cmd.cores.as_deref(), Some("2-5"));
-    // A run that names no repeats takes its gate file's.
     assert_eq!(cmd.repeats, None);
     assert_eq!(run_of(&["--repeats", "5"]).repeats, Some(5));
     let counted = run_of(&[
@@ -93,13 +92,11 @@ fn a_report_gives_a_finished_runs_code_again() {
         ..CellRecord::default()
     };
     assert_eq!(report(std::slice::from_ref(&sound)), 0);
-    // A run that failed by a cell's warning fails again where it is printed again.
     let warned = CellRecord {
         warnings: vec!["the long run ended before its memory was read".to_string()],
         ..sound
     };
     assert_eq!(report(std::slice::from_ref(&warned)), 2);
-    // A folder that takes no `results.txt` still gives the pages and the run's code.
     let lines = dir.path().join(RESULT_LINES_FILE);
     fs::remove_file(&lines).unwrap();
     fs::create_dir(&lines).unwrap();
@@ -134,7 +131,6 @@ fn a_run_refuses_lengths_and_sizes_that_cannot_count() {
     assert!(refused(&["--counted-repeats", "0"]));
     // A metric no table is made for would never fail the run.
     assert!(refused(&["--fail-on", "allocations_per_decision"]));
-    // One length, or two the wrong way round, is refused before a folder is opened.
     for switch in ["--counts", "--counted-counts"] {
         for counts in ["2000", "6000,2000", "2000,2000", "0,2000", "1,2,3"] {
             let error = run_settings(&run_of(&[switch, counts])).unwrap_err();
@@ -207,4 +203,197 @@ fn a_run_takes_the_full_five_size_preset() {
         panic!("not a report");
     };
     assert_eq!(cmd.growth, Some(PathBuf::from("/g")));
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a run with no memory read fails; only Linux has /proc"
+)]
+fn run_subcommand_refuses_a_misspelled_explicit_growth_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = "sizes = [4]\ncounts = [100, 300]\n\
+                 [program.engine]\npackage = \"p\"\nbench = \"b\"\ncounted = \"decisions\"\n\
+                 [[cell]]\nname = \"cache-aware-held\"\npart = \"A part.\"\nprogram = \"engine\"\n\
+                 args = \"--workers {workers} --decisions {count}\"\n";
+    let base = dir.path().join("base");
+    let head = dir.path().join("head");
+    for side in [&base, &head] {
+        fs::create_dir_all(side).unwrap();
+        fs::write(side.join("cells.toml"), table).unwrap();
+        fs::write(side.join("engine"), "#!/bin/sh\nexit 0\n").unwrap();
+    }
+    let bad_growth = dir.path().join("bad-growth.toml");
+    fs::write(
+        &bad_growth,
+        "[[bound]]\ncell = \"cache-aware-hled\"\nunder = 1.12\n",
+    )
+    .unwrap();
+    let out = dir.path().join("out");
+    let cli = Cli::try_parse_from([
+        "grand-central-perf",
+        "run",
+        "--base",
+        base.to_str().unwrap(),
+        "--head",
+        head.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+        "--counters",
+        "off",
+        "--growth",
+        bad_growth.to_str().unwrap(),
+    ])
+    .unwrap();
+    let err = format!("{:#}", run(cli).unwrap_err());
+    assert!(
+        err.contains("cache-aware-hled") && err.contains("bound"),
+        "{err}"
+    );
+    assert!(!out.exists());
+}
+
+#[test]
+fn report_subcommand_refuses_a_misspelled_explicit_growth_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join(RESULTS_FILE),
+        serde_json::to_string(&Results::default()).unwrap(),
+    )
+    .unwrap();
+    let records = [CellRecord {
+        side: "pr".to_string(),
+        cell: "cache-aware-held".to_string(),
+        ..CellRecord::default()
+    }];
+    fs::write(
+        dir.path().join(CELLS_FILE),
+        serde_json::to_string(&records).unwrap(),
+    )
+    .unwrap();
+    let bad_growth = dir.path().join("bad-growth.toml");
+    fs::write(
+        &bad_growth,
+        "[[bound]]\ncell = \"cache-aware-hled\"\nunder = 1.12\n",
+    )
+    .unwrap();
+    let cmd = ReportCmd {
+        out: dir.path().to_path_buf(),
+        gates: None,
+        bars: None,
+        growth: Some(bad_growth),
+        fail_on: Vec::new(),
+    };
+    let err = format!("{:#}", run_report(&cmd).unwrap_err());
+    assert!(
+        err.contains("cache-aware-hled") && err.contains("bound"),
+        "{err}"
+    );
+
+    let no_bars = dir.path().join("no-bars.toml");
+    fs::write(&no_bars, "").unwrap();
+    let legacy_full_pass = dir.path().join("legacy-full-pass.toml");
+    fs::write(
+        &legacy_full_pass,
+        "per_candidate_under = 1.02\nfull_pass = [\"custom-cell\"]\n",
+    )
+    .unwrap();
+    let legacy_cmd = ReportCmd {
+        out: dir.path().to_path_buf(),
+        gates: None,
+        bars: Some(no_bars),
+        growth: Some(legacy_full_pass),
+        fail_on: Vec::new(),
+    };
+    assert_eq!(run_report(&legacy_cmd).unwrap(), 0);
+
+    fs::write(dir.path().join(HEAD_CELLS_FILE), "[\"cache-aware-held\"]").unwrap();
+    let bad_full_pass = dir.path().join("bad-full-pass.toml");
+    fs::write(
+        &bad_full_pass,
+        "per_candidate_under = 1.02\nfull_pass = [\"admitted-typo\"]\n",
+    )
+    .unwrap();
+    let fp_cmd = ReportCmd {
+        out: dir.path().to_path_buf(),
+        gates: None,
+        bars: None,
+        growth: Some(bad_full_pass),
+        fail_on: Vec::new(),
+    };
+    let fp_err = format!("{:#}", run_report(&fp_cmd).unwrap_err());
+    assert!(
+        fp_err.contains("admitted-typo") && fp_err.contains("full_pass"),
+        "{fp_err}"
+    );
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a run with no memory read fails; only Linux has /proc"
+)]
+fn run_and_report_subcommands_round_trip_a_filtered_custom_head_growth_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let table = "sizes = [4]\ncounts = [100, 300]\n\
+                 [program.engine]\npackage = \"p\"\nbench = \"b\"\ncounted = \"decisions\"\n\
+                 allocations = \"allocations_per_decision\"\nnanos = \"ns_per_decision\"\n\
+                 [[cell]]\nname = \"plain\"\npart = \"A part.\"\nprogram = \"engine\"\n\
+                 args = \"--workers {workers} --decisions {count}\"\n\
+                 [[cell]]\nname = \"custom-cell\"\npart = \"Custom.\"\nprogram = \"engine\"\n\
+                 args = \"--workers {workers} --decisions {count}\"\n";
+    let script = "#!/bin/sh\ncount=0\nwhile [ $# -gt 0 ]; do\n  \
+                  case \"$1\" in --decisions) count=$2; shift ;; esac\n  shift\ndone\n\
+                  sleep 0.05\n\
+                  echo \"cell=stand_in decisions=$count allocations_per_decision=1.0000 ns_per_decision=100.0\"\n";
+    let base = dir.path().join("base");
+    let head = dir.path().join("head");
+    for side in [&base, &head] {
+        fs::create_dir_all(side).unwrap();
+        fs::write(side.join("cells.toml"), table).unwrap();
+        let exe = side.join("engine");
+        fs::write(&exe, script).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let no_bars = dir.path().join("no-bars.toml");
+    let custom_growth = dir.path().join("custom-growth.toml");
+    fs::write(&no_bars, "").unwrap();
+    fs::write(
+        &custom_growth,
+        "[[bound]]\ncell = \"custom-cell\"\nunder = 1.12\n",
+    )
+    .unwrap();
+    let out = dir.path().join("out");
+    let cli = Cli::try_parse_from([
+        "grand-central-perf",
+        "run",
+        "--base",
+        base.to_str().unwrap(),
+        "--head",
+        head.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+        "--cells",
+        "plain",
+        "--repeats",
+        "1",
+        "--counters",
+        "off",
+        "--bars",
+        no_bars.to_str().unwrap(),
+        "--growth",
+        custom_growth.to_str().unwrap(),
+    ])
+    .unwrap();
+    assert_eq!(run(cli).unwrap(), 0);
+    let report_cmd = ReportCmd {
+        out,
+        gates: None,
+        bars: Some(no_bars),
+        growth: Some(custom_growth),
+        fail_on: Vec::new(),
+    };
+    assert_eq!(run_report(&report_cmd).unwrap(), 0);
 }

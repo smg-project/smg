@@ -1,8 +1,3 @@
-//! For requests covered by the plan, `enforce` checks pair capacity on the first ask,
-//! with or without items. See the empty encoder pool cases for the exception. A held
-//! request gets a ticket before any decision, lease or encoder choice. The pair's lease
-//! keeps a prefill booking until the host sends to the prefill or releases the placement.
-
 use std::{
     pin::pin,
     time::{Duration, Instant},
@@ -24,7 +19,6 @@ use crate::{
 
 const KEYS: [Identity<'static>; 1] = [Identity::hashed(1)];
 
-/// The host supplies priority and can hold up to eight tickets for priorities below zero.
 fn holding(mut document: PolicySpec, lines: Value) -> &'static InProcess {
     let written = json!({
         "load_limits": lines,
@@ -109,7 +103,6 @@ fn an_encode_request_books_its_part_as_its_pair_does() {
     let second = place(Some(item)).expect("room on both pools");
     assert_eq!(held(engine), (vec![2.0, 2.0], 1));
 
-    // Round-robin leaves one send free on each prefill.
     let fitted: Vec<_> = (0..2).map(|_| place(Some(item)).expect("room")).collect();
     assert_eq!(held(engine), (vec![4.0, 4.0], 3));
     let waits = place(Some(item)).map(drop);
@@ -173,8 +166,6 @@ async fn a_held_encode_request_is_placed_at_its_tickets_turn() {
     assert_eq!(held(engine), (vec![0.0], 0));
 }
 
-/// Giving up the first decision because of the lighter encoder's open breaker ends its
-/// booking. The later ask books nothing, so the prefill limit counts only the send here.
 #[test]
 fn a_request_given_up_at_an_encoder_books_no_part_at_its_later_ask() {
     let lines = json!({ "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }] });
@@ -210,7 +201,6 @@ fn a_request_given_up_at_an_encoder_books_no_part_at_its_later_ask() {
     );
 }
 
-/// Encoder work is still on its way to the prefill. A sweep cannot expire that booking.
 #[test]
 fn a_booking_stands_until_its_send_or_until_its_host_lets_the_request_go() {
     let lines = json!({ "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }] });
@@ -237,13 +227,9 @@ fn gated_by_encoders() -> &'static InProcess {
         "prefill": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
         "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
     });
-    let mut document = by_turns();
-    document.view.max_report_age_ms = Some(15_000);
-    holding(document, lines)
+    holding(by_turns(), lines)
 }
 
-/// Without encoders, a request with an item can pass admission but fail placement,
-/// leaving no booking. Without items only the pair's limits apply.
 #[test]
 fn a_model_with_no_encoder_holds_no_request_by_its_encoders_line() {
     let engine = gated_by_encoders();
@@ -281,17 +267,13 @@ fn a_model_with_no_encoder_holds_no_request_by_its_encoders_line() {
     drop(bare);
 }
 
-/// An empty encoder pool lets a first ask with an item bypass a full prefill limit without
-/// booking. A ticket for a request without items must still wait for prefill room.
 #[tokio::test(start_paused = true)]
 async fn an_empty_pool_of_the_encoders_gives_no_ticket_its_turn() {
     let lines = json!({
         "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
         "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
     });
-    let mut document = by_turns();
-    document.view.max_report_age_ms = Some(15_000);
-    let engine = holding(document, lines);
+    let engine = holding(by_turns(), lines);
     let three = Three::of([1, 1, 0], |_, _| false);
     let said: Said<'_> = (&[], &[1; 1]);
     let item = EncodeItems {
@@ -313,7 +295,6 @@ async fn an_empty_pool_of_the_encoders_gives_no_ticket_its_turn() {
     assert_eq!(counted(engine, AdmissionResult::Held), 1, "one ticket");
     assert_eq!(held(engine).1, 1, "the first request's part alone");
 
-    // Keep the same wait across both sweeps and the timeout. Dropping it gives up the ticket.
     let mut turn = pin!(engine.turn(ticket));
     engine.sweep(Instant::now());
     engine.sweep(Instant::now());
@@ -336,9 +317,7 @@ async fn a_ticket_with_an_item_whose_encoders_left_waits_for_its_pairs_line() {
         "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }, { "name": "load.queued" }] }],
         "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
     });
-    let mut document = by_turns();
-    document.view.max_report_age_ms = Some(15_000);
-    let engine = holding(document, lines);
+    let engine = holding(by_turns(), lines);
     let mut three = Three::of([1, 1, 1], |_, _| false);
     let reports = |waiting| {
         let mut stated = queued(&[1]);
@@ -390,7 +369,6 @@ async fn a_ticket_with_an_item_whose_encoders_left_waits_for_its_pairs_line() {
         matches!(shed, Err(Unplaced::Shed { .. })),
         "no encoder for its item: {shed:?}"
     );
-    // The turn reserves the prefill's room until the decision sheds the request.
     let next = engine.place(&request(&three, left, None, None));
     let next = next.expect("the turn ended with the answer");
     let (used, booked) = held(engine);
@@ -422,8 +400,6 @@ async fn an_overloaded_encoder_holds_no_request() {
     drop((first, placed, bare));
 }
 
-/// An item falls outside the pair plan. Even at capacity the binding declines the request
-/// for the host to place, with no scheduler count, booking or ticket.
 #[test]
 fn no_hold_takes_a_request_with_an_item_of_another_plans_binding() {
     let lines = json!({ "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
