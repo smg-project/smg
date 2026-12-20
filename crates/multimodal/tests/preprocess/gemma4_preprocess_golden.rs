@@ -1,14 +1,3 @@
-//! Gemma 4 image preprocessing pinned to transformers' `Gemma4ImageProcessor`
-//! (the torchvision backend, the processor the engine runs for images and
-//! for video frames).
-//!
-//! `scripts/generate_gemma4_preprocess_fingerprints.py` runs the reference
-//! over synthetic seeded images (rebuilt here with the same formula) and PNG
-//! fixtures (PNG so PIL and the `image` crate decode identical pixels), at the
-//! image budget and at the video-frame budget, recording the resized size, the
-//! soft-token count and FNV-1a fingerprints of the exact float32 patch bytes,
-//! of the bfloat16 bits the engine receives and of the int64 position ids.
-//! This test reproduces every one of them, padding included.
 #![allow(clippy::expect_used, clippy::panic)]
 
 use image::DynamicImage;
@@ -26,11 +15,9 @@ use serde_json::json;
 
 use super::{fnv1a, make_seeded_image};
 
-/// SHA-256 of the reference `image_processing_gemma4.py` the fixtures were
-/// recorded from; a regeneration against a different file fails here.
+/// SHA-256 of the reference `image_processing_gemma4.py` the fixtures were recorded from.
 const REFERENCE_SHA256: &str = "5d280d5448b1c219183a27e95b6aa7178b350275772d07881c91c65f13fa815e";
 
-/// The released checkpoints' `processor_config.json` sections.
 const IMAGE_CONFIG: &str = r#"{
     "do_convert_rgb": true, "do_normalize": false, "do_rescale": true, "do_resize": true,
     "image_mean": [0.0, 0.0, 0.0], "image_std": [1.0, 1.0, 1.0],
@@ -223,7 +210,6 @@ fn preprocess_matches_the_reference_fingerprints() {
                 check(case, &out, "pixel_position_ids");
             }
             70 => {
-                // The engine's video frames: the image processor at the video budget.
                 let out = video_processor
                     .preprocess_video(&images, &VideoClipOptions::sampled_at(2.0))
                     .unwrap_or_else(|e| panic!("{}: preprocess_video failed: {e}", case.name));
@@ -287,8 +273,6 @@ impl Tokenizer for VocabTokenizer {
     }
 }
 
-/// The model spec resolves the family by `model_type` and builds its vision
-/// processor.
 #[test]
 fn the_spec_resolves_the_family_and_builds_its_processor() {
     let config = json!({

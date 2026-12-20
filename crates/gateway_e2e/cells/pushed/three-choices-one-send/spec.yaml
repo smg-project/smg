@@ -1,0 +1,24 @@
+# One worker may carry four sends. The profile counts a send for ten
+# minutes, whatever a load report or its request's end says, so the load
+# limit shows what a request sent. The scheduler counts only: every request
+# is placed.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+    sent_ttl_ms: 600000
+    sent_report_delay_ms: 600000
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 4
+          metrics: [{ name: sent.requests }]
+    scheduler:
+      mode: count-only
+      retry_after_s: { min: 1, max: 1 }
+      queues: [{ size: 1, timeout_ms: 1000 }]
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: gate

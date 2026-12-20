@@ -1,8 +1,3 @@
-//! Seeded mock engine streams for index tests and the decision bench. Shared prefixes,
-//! multi-turn sessions and unique prompts exercise chained stores and evictions through
-//! the mock worker's wire encoder and the relay's decoder and normalizer.
-//! At each checkpoint the index must predict the engine's prefix hit for each prompt.
-
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     time::Duration,
@@ -25,38 +20,21 @@ use smg_grpc_client::common_proto::{
 };
 use tokio::{runtime::Builder, sync::mpsc, time::timeout};
 
-/// The engines' page size in tokens.
 pub const BLOCK: usize = 16;
-/// KV capacity in blocks: a few hundred requests turn it over many times.
 const CAPACITY_BLOCKS: u64 = 256;
-/// Blocks the host tier holds before it evicts, oldest write-back first.
 const HOST_BLOCKS: usize = 96;
 const IN_FLIGHT: usize = 6;
-/// Checkpoints asked for per stream, spread over the completed requests.
 const CHECKPOINTS: usize = 32;
-/// Sessions kept at once; a new one beyond this replaces one at random.
 const SESSIONS: usize = 48;
-/// A session this long, in blocks, ends; the next turn starts a new one.
 const SESSION_BLOCKS: usize = 96;
-/// Simulated time the engines get to finish every request.
 const SIMULATED_LIMIT: Duration = Duration::from_secs(3600);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shape {
-    /// One vLLM engine with second copies and a mid-run reset (`AllBlocksCleared`).
-    /// Stores use unsigned hashes and carry the medium, cache group and spec kind.
     Vllm,
-    /// One SGLang engine on SGLang's layout (signed hashes, one removal per
-    /// node, no medium, no rank), scheduling prefill first.
     Sglang,
-    /// Two vLLM ranks of one worker, merged in receive order. Continuing turns cross ranks
-    /// with probability 1/4, so either rank may lose a shared block's last copy.
     TwoRank,
-    /// Two attention-DP ranks of one SGLang worker on SGLang's layout, each
-    /// batch naming its rank; otherwise as [`Shape::TwoRank`].
     SglangTwoRank,
-    /// One SGLang engine with host write-back. Keep a block indexed until its last copy
-    /// on either tier is gone.
     HostTier,
 }
 
@@ -97,7 +75,6 @@ pub struct Checkpoint {
     pub held: HashSet<u64>,
 }
 
-/// Payloads in receive order, all request prompts and the engine's checkpoints.
 pub struct Stream {
     pub payloads: Vec<Payload>,
     pub prompts: Vec<Vec<u32>>,
@@ -105,7 +82,6 @@ pub struct Stream {
 }
 
 impl Stream {
-    /// The paused clock simulates engine pass times for the seeded requests.
     pub fn generate(shape: Shape, seed: u64, requests: usize) -> Self {
         let runtime = Builder::new_current_thread()
             .enable_all()
@@ -135,7 +111,6 @@ impl Stream {
             .collect()
     }
 
-    /// Cache hits count consecutive full blocks held from the start of the prompt.
     pub fn prefix_match(held: &HashSet<u64>, prompt: &[u32]) -> usize {
         Engine::block_keys(prompt, BLOCK)
             .iter()
@@ -144,7 +119,6 @@ impl Stream {
     }
 }
 
-/// SplitMix64: one seed, one request mix.
 struct Rng(u64);
 
 impl Rng {
@@ -160,7 +134,6 @@ impl Rng {
         (self.next() % n as u64) as usize
     }
 
-    /// Uniform in `[lo, hi]`.
     fn range(&mut self, lo: usize, hi: usize) -> usize {
         lo + self.below(hi - lo + 1)
     }
@@ -170,7 +143,6 @@ impl Rng {
     }
 }
 
-/// Aim for distinct block content per (stream, position) pair.
 fn tokens(stream: u64, position: usize) -> Vec<u32> {
     (0..BLOCK as u32)
         .map(|i| {
@@ -190,7 +162,6 @@ struct Session {
     generation: u64,
 }
 
-/// The prompt and output seed the next turn if the session's (slot, generation) still matches.
 struct InFlight {
     session: Option<(usize, u64)>,
     prompt: Vec<u32>,
@@ -202,7 +173,6 @@ struct Draw {
     session: Option<(usize, u64)>,
 }
 
-/// A request's index and output tokens, once it is done.
 type Completion = LocalBoxFuture<'static, (usize, Vec<u32>)>;
 
 struct Generator {
@@ -212,13 +182,11 @@ struct Generator {
     prefixes: Vec<Vec<u32>>,
     sessions: Vec<Session>,
     generations: u64,
-    /// The next token stream nobody has used (see [`tokens`]).
     next_stream: u64,
     engines: Vec<Engine>,
     in_flight: HashMap<usize, InFlight>,
     submitted: usize,
     completed: usize,
-    /// The last sequence number received from each rank.
     received: Vec<u64>,
     checkpoint_due: bool,
     host: Option<HostTier>,
@@ -329,7 +297,6 @@ impl Generator {
         if let Some(bytes) = self.host.as_mut().and_then(|host| host.write_back(&batch)) {
             self.stream.payloads.push(Payload { rank, bytes });
         }
-        // Full-attention events carry no sparse spans.
         // Single-rank batches use the wire default (vLLM 0, SGLang nil).
         let named = (self.shape.ranks() > 1).then_some(rank as i32);
         let bytes = encode_batch(&batch, named, self.shape.wire(), &[]);
@@ -340,7 +307,6 @@ impl Generator {
         }
     }
 
-    /// After the simulated pass time the actor publishes its batch, cache mirror and load together.
     /// When counts match on every rank, the mirror reflects exactly the batches received.
     fn caught_up(&self) -> bool {
         self.engines
@@ -510,7 +476,6 @@ impl Generator {
         }
     }
 
-    /// Append `lo` to `hi` fresh blocks plus zero to `BLOCK - 1` tokens.
     fn append_blocks(&mut self, prompt: &mut Vec<u32>, lo: usize, hi: usize) {
         let stream = self.next_stream;
         self.next_stream += 1;
@@ -523,15 +488,10 @@ impl Generator {
     }
 }
 
-/// Host write-backs use a separate SGLang `medium: "CPU"` batch before the device eviction.
-/// A known block absent from the host has a 2 in 3 chance of write-back if it is a root
-/// or its parent is on either tier.
-/// Here and in `SecondCopies`, `blocks` keeps tokens and parents by hash even after eviction.
 struct HostTier {
     rng: Rng,
     blocks: HashMap<i64, (Vec<u32>, Option<i64>)>,
     device: HashSet<i64>,
-    /// What the host holds, and the order it was written back in.
     held: HashSet<i64>,
     order: VecDeque<i64>,
 }
@@ -619,15 +579,12 @@ impl HostTier {
     }
 }
 
-/// When concurrent vLLM requests compute the same prefix, the later store can start with
-/// second copies under the same hashes, followed by new blocks. The mock engine keeps one
-/// block per hash, so this layer tries to add second copies to a quarter of chained stores.
-/// They keep a block held independently of the first copy until removal or a clear.
+/// When concurrent vLLM requests compute the same prefix, a later store can start with second
+/// copies under the same hashes, followed by new blocks.
 struct SecondCopies {
     rng: Rng,
     blocks: HashMap<i64, (Vec<u32>, Option<i64>)>,
     device: HashSet<i64>,
-    /// Blocks whose second copy is held, with the batch count it goes at.
     second: BTreeMap<i64, usize>,
     batches: usize,
 }
@@ -692,8 +649,6 @@ impl SecondCopies {
         });
     }
 
-    /// Only consecutive ancestors still on the device without a second copy qualify.
-    /// The store must link to the parent above the copied blocks.
     fn prepend_second_copies(&mut self, stored: &mut KvBlocksStored) {
         let Some(parent) = stored.parent_block_hash else {
             return;

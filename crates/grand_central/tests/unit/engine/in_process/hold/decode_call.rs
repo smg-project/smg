@@ -1,7 +1,3 @@
-//! If a decode call takes no decode, the pair keeps its chosen decode and regains its booking
-//! without another room check, even when a route rule panics. The booking ends when the host
-//! sends that decode, a later call issues its decode, or the prefill ends.
-
 use std::{
     cell::Cell,
     collections::HashMap,
@@ -24,7 +20,6 @@ fn load_limits(decodes: u32) -> Value {
     })
 }
 
-/// Enforce the send limits and defer the decode decision until after prefill.
 fn later() -> PolicySpec {
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let mut document = holding(presets, 1, load_limits(4), 8);
@@ -46,7 +41,6 @@ fn reports() -> HashMap<String, WorkerLoadResponse> {
     names.into_iter().map(report).collect()
 }
 
-/// Include booking records with and without a pool.
 fn kept_records(engine: &InProcess) -> usize {
     let document = engine.in_force();
     let admitted = document.spec.engine().admitted();
@@ -111,7 +105,6 @@ async fn a_decode_call_that_takes_no_decode_books_the_pairs_part_again() {
     task.abort();
 }
 
-/// With a fractional share, `count-only` keeps bookings without holding requests.
 #[tokio::test(start_paused = true)]
 async fn under_count_only_at_a_share_under_one_the_part_booked_again_is_counted() {
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
@@ -139,7 +132,6 @@ async fn under_count_only_at_a_share_under_one_the_part_booked_again_is_counted(
     settle().await;
     assert_eq!(held(engine), (vec![0.0, 1.0], 1), "its part stands again");
 
-    // The restored booking fills this host's half, yet one more pair can book alongside it.
     let second = engine.place(&request).expect("placed at once");
     assert_eq!(counted(engine, AdmissionResult::Passed), 2);
     assert_eq!(counted(engine, AdmissionResult::WouldHold), 0);
@@ -157,8 +149,6 @@ async fn under_count_only_at_a_share_under_one_the_part_booked_again_is_counted(
     task.abort();
 }
 
-/// A session pin bypasses the profile. No send count takes over at issue, so release ends
-/// the booking. The call restores it, and admission counts the chosen decode when sent.
 #[test]
 fn a_kept_decode_whose_call_takes_no_decode_books_its_part_again() {
     let mut document = later();
@@ -176,7 +166,6 @@ fn a_kept_decode_whose_call_takes_no_decode_books_its_part_again() {
         ..sides.request(true)
     };
 
-    // The first pair uses the profiles and establishes the session pins.
     let mut first = engine.place(&request).expect("room on both pools");
     first.sent(Side::Prefill);
     assert_eq!(first.decode_again(&request), Ok(()));

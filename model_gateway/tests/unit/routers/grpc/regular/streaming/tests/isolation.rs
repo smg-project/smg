@@ -1,11 +1,3 @@
-//! A panic in the reading of a response is that request's failure, on every
-//! path: the chat stream ends with the error event under `reader_panicked`
-//! and `[DONE]`, the Messages stream with its error event, the whole
-//! responses are a 500 under the same code, the output is counted under the
-//! table that read it and one line names the request; nothing of the task or
-//! the process is touched (`utils::isolation`). The panic is the test trap's,
-//! sprung by a marker in the output ([`arm_test_trap`]).
-
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -37,7 +29,6 @@ use crate::routers::{
     },
 };
 
-/// The text that springs the trap: no other test's output carries it.
 const MARKER: &str = "TRAP-7f3a-READER";
 const PROMPT: &str = "<|im_start|>assistant\n";
 
@@ -45,7 +36,6 @@ fn output() -> String {
     format!("Hello {MARKER} world")
 }
 
-/// A `Complete` frame whose output is `text`, one token per character.
 fn whole(text: &str) -> proto::GenerateResponse {
     let mut frame = complete(0, "stop");
     if let Some(proto::generate_response::Response::Complete(complete)) = &mut frame.response {
@@ -55,8 +45,6 @@ fn whole(text: &str) -> proto::GenerateResponse {
     frame
 }
 
-/// The `data:` payloads of the SSE `body`, read to its end within five
-/// seconds, in order.
 async fn sse_payloads(body: Body) -> Vec<String> {
     let bytes = tokio::time::timeout(Duration::from_secs(5), to_bytes(body, 1 << 20))
         .await
@@ -73,9 +61,6 @@ async fn sse_payloads(body: Body) -> Vec<String> {
         .collect()
 }
 
-/// The JSON body of a 500 under `reader_panicked`, the failure named and
-/// nothing of the panic's message in it; the answer is final (the pipeline
-/// retries it on no worker).
 async fn reader_panicked_body(response: Response) -> Value {
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     assert!(
@@ -98,7 +83,6 @@ fn whole_reader() -> ResponseProcessor {
     ResponseProcessor::new()
 }
 
-/// The one `panicked` output of the qwen3 table in `scrape`.
 fn assert_counted_once(scrape: &str) {
     let outputs = series_line(
         scrape,
@@ -139,7 +123,6 @@ async fn a_reader_panic_ends_the_chat_stream_with_an_error_event_and_done() {
     })
     .await;
     server.abort();
-    // The terminal frames: the error event under its code, then `[DONE]`.
     let [.., error, done] = payloads.as_slice() else {
         panic!("two terminal frames: {payloads:?}");
     };
@@ -147,7 +130,6 @@ async fn a_reader_panic_ends_the_chat_stream_with_an_error_event_and_done() {
     let error: Value = serde_json::from_str(error).expect("the error event");
     assert_eq!(error["error"]["type"], "internal_error", "{error}");
     assert_eq!(error["error"]["code"], READER_PANICKED_CODE, "{error}");
-    // The event names the failure; the panic's message is the log line's.
     assert_eq!(
         error["error"]["message"], "the gateway's reader of the response panicked",
         "{error}"
@@ -225,12 +207,10 @@ async fn a_reader_panic_ends_the_messages_stream_with_its_error_event() {
     })
     .await;
     server.abort();
-    // The Messages API's terminal event for a failure on the server's side.
     let last: Value =
         serde_json::from_str(payloads.last().expect("an event")).expect("the error event");
     assert_eq!(last["type"], "error", "{last}");
     assert_eq!(last["error"]["type"], "api_error", "{last}");
-    // The event names the failure; the panic's message is the log line's.
     assert_eq!(
         last["error"]["message"], "the gateway's reader of the response panicked",
         "{last}"
@@ -265,9 +245,6 @@ async fn a_reader_panic_answers_the_whole_message_with_a_500_under_its_code() {
     assert_counted_once(&scrape);
 }
 
-/// An output without the marker reads as before with the trap armed: the
-/// trap is one branch per step, and a request whose reading does not panic
-/// is untouched by the isolation.
 #[tokio::test]
 async fn a_reading_that_does_not_panic_is_untouched_by_the_isolation() {
     arm_test_trap(MARKER);
@@ -311,9 +288,6 @@ async fn a_reading_that_does_not_panic_is_untouched_by_the_isolation() {
     );
 }
 
-/// A long whole answer is read a chunk of tokens at a time under the
-/// isolation: on the test's one thread another task finds the output partly
-/// decoded, which it cannot while the read holds the thread to its end.
 #[tokio::test(flavor = "current_thread")]
 async fn another_task_runs_while_a_long_whole_chat_answer_is_read() {
     const TOKENS: usize = 2_000;
@@ -366,8 +340,6 @@ async fn another_task_runs_while_a_long_whole_chat_answer_is_read() {
     );
 }
 
-/// A byte-fallback tokenizer can hold part of an output token. The reader
-/// accounts for those tokens from the decoder's spans in a single pass.
 #[tokio::test]
 async fn a_whole_byte_fallback_answer_counts_thinking_without_replaying_its_tokens() {
     const THOUGHT: usize = 1_000;
@@ -410,10 +382,6 @@ async fn a_whole_byte_fallback_answer_counts_thinking_without_replaying_its_toke
     }
 }
 
-/// A long whole message is read a chunk of tokens at a time under the
-/// isolation, as a long whole chat answer is: on the test's one thread
-/// another task finds the output partly decoded, which it cannot while the
-/// read holds the thread to its end.
 #[tokio::test(flavor = "current_thread")]
 async fn another_task_runs_while_a_long_whole_message_is_read() {
     const TOKENS: usize = 2_000;

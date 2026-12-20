@@ -1,7 +1,3 @@
-//! Where a prefill request goes: to its size's owner, or to the least
-//! booked survivor where the most booked stands too far ahead of it.
-//! The preset and a host whose leases are on file stand here too.
-
 use super::*;
 
 #[test]
@@ -26,7 +22,6 @@ fn a_fresh_listing_splits_the_span_evenly_and_a_size_goes_to_its_range_s_owner()
             (3, 3_072, u32::MAX)
         ]
     );
-    // A span that does not divide leaves the rest to the open end.
     let thirds = self::scorer(NEVER, 1.5, 5);
     let three = self::pool(3);
     led(&thirds, &three, 0, SECOND);
@@ -36,12 +31,8 @@ fn a_fresh_listing_splits_the_span_evenly_and_a_size_goes_to_its_range_s_owner()
     );
 }
 
-/// A request of text alone is placed and booked by its text's length in
-/// characters, as the classic `bucket` sizes one
-/// (`model_gateway/src/policies/bucket.rs:104-110`) and books it
-/// (`:178-181`). A request that states token ids is placed and booked
-/// by their count, whatever length stands beside it. A dispatch on
-/// another worker books the same size there.
+/// A request of text alone is placed and booked by its text's length in characters; a request that
+/// states token ids is placed and booked by their count, whatever length stands beside it.
 #[test]
 fn a_request_of_text_alone_is_placed_and_booked_by_its_characters() {
     let scorer = scorer(NEVER, 1.5, 5);
@@ -53,7 +44,6 @@ fn a_request_of_text_alone_is_placed_and_booked_by_its_characters() {
         };
         led_by(&scorer, &facts, &pool, &all(&pool))
     };
-    // 2,500 characters and no token id: the third quarter's owner.
     assert_eq!(led(0, 2_500), Some(2));
     // Token ids win: 100 of them go to the first quarter's owner.
     assert_eq!(led(100, 2_500), Some(0));
@@ -67,8 +57,6 @@ fn a_request_of_text_alone_is_placed_and_booked_by_its_characters() {
     issue(&scorer, &pool, 2, &sized(0, 2_500, 0));
     issue(&scorer, &pool, 0, &sized(100, 2_500, 0));
     assert_eq!(loads(&scorer), (vec![100, 0, 2_500, 0], 2_600));
-    // The text's request is sent to its pick's second target, the last
-    // row: that worker is booked its characters too.
     let target = Target {
         id: pool[3].id,
         ..Target::default()
@@ -82,8 +70,6 @@ fn an_owner_that_is_no_survivor_hands_its_size_down_then_up() {
     let scorer = scorer(NEVER, 1.5, 5);
     let pool = pool(4);
     let over = |tokens, kept: &[u32]| led_by(&scorer, &prefill("m", tokens, SECOND), &pool, kept);
-    // The first decision lists every row of its view, survivor or not:
-    // row 1 owns its range from the start.
     assert_eq!(over(1_500, &[0, 2, 3]), Some(0), "the nearest below");
     assert_eq!(ranges(&scorer).len(), 4);
     assert_eq!(
@@ -109,12 +95,6 @@ fn an_owner_that_is_no_survivor_hands_its_size_down_then_up() {
     );
 }
 
-/// The stage orders a prefill's rows and says so of no other phase
-/// ([`Scorer::orders_at`]). At each phase it says no for, both halves of that
-/// word hold. Every row is given one value. And the stage is left as it
-/// stood: a fresh one lists nobody and starts no cadence, and one that
-/// lists workers, holds bookings and owes a cut keeps its ranges, its
-/// bookings and the cut's instant.
 #[test]
 fn only_a_prefill_decision_is_placed() {
     let scorer = scorer(NEVER, 1.5, 5);
@@ -146,9 +126,6 @@ fn only_a_prefill_decision_is_placed() {
         "a decision with no survivor"
     );
 
-    // Three workers listed at ten seconds and booked at eleven: the cut
-    // falls due at fifteen. A request of another phase a minute in makes
-    // no cut and moves no booking. The same request as a prefill does.
     let (scorer, pool) = three_classes();
     let state = |scorer: &Bucket| {
         let next_cut = of(scorer, "m").lock().next_cut_micros;
@@ -173,7 +150,6 @@ fn only_a_prefill_decision_is_placed() {
 
 #[test]
 fn the_balance_rule_spills_to_the_least_booked_survivor_when_both_its_parts_hold() {
-    // Size 0 is the first row's in an even split of three.
     let spilled = |abs, rel, tokens: &[u32]| {
         let (scorer, pool) = booked(abs, rel, tokens);
         led(&scorer, &pool, 0, SECOND)
@@ -207,8 +183,6 @@ fn the_balance_rule_spills_to_the_least_booked_survivor_when_both_its_parts_hold
         "the first of two least"
     );
     assert_eq!(spilled(32, 1.5, &[0, 0, 0]), Some(0), "nothing booked");
-    // The rule weighs the survivors alone: the least booked worker of the
-    // listing draws no spill while it is no survivor.
     let (scorer, pool) = booked(32, 1.5, &[100, 10, 80]);
     let facts = prefill("m", 0, SECOND);
     assert_eq!(led_by(&scorer, &facts, &pool, &[0, 2]), Some(0), "20 apart");
@@ -312,8 +286,7 @@ fn the_balance_rule_spills_to_every_row_of_the_least_booked_worker() {
     );
     book(&scorer, &candidates, 2, 100, SECOND);
 
-    // 3,000 is worker 101's size in the even split of two: worker 100's
-    // rows lead only because 100 booked against 0 spills.
+    // 3,000 is worker 101's size: worker 100's rows lead only by the spill.
     scorer.score(
         &prefill("m", 3_000, SECOND),
         &candidates,
@@ -325,9 +298,6 @@ fn the_balance_rule_spills_to_every_row_of_the_least_booked_worker() {
 
 #[test]
 fn the_balance_rule_leads_by_the_row_that_took_the_least_booked_worker() {
-    // The second of three workers is the least booked: 40 apart, 100 over
-    // 90. In another order of the view it stands in the last row, off its
-    // member's place, and that row leads.
     let (scorer, pool) = booked(32, 1.5, &[100, 60, 80]);
     let turned: Vec<Candidate> = [2, 0, 1]
         .iter()
@@ -339,9 +309,6 @@ fn the_balance_rule_leads_by_the_row_that_took_the_least_booked_worker() {
         .collect();
     assert_eq!(led(&scorer, &turned, 0, SECOND), Some(2));
 
-    // Two rows of one worker behind the row of the least booked one: the
-    // lead is told by the place of the row that took its member, and no
-    // row of the other worker leads.
     let pool = self::pool(2);
     let listed = [
         pool[0],
@@ -411,16 +378,9 @@ fn the_preset_places_a_prefill_request_by_its_size_and_books_what_is_issued() {
         let pick = decision.pick().expect("a pick");
         placed.push(pick.targets.first().expect("a target").position);
     }
-    // The owner of 3,000 tokens in an even split of four, then the
-    // preset's balance rule (64 tokens and 1.5): the first idle worker,
-    // then the next.
     assert_eq!(placed, [2, 0, 1]);
 }
 
-/// The stage and its preset are built by the stock catalog, the one a
-/// host that holds its decisions and one whose leases are on file, the
-/// standalone controller, both validate by: each makes the calls the stage
-/// needs.
 #[test]
 fn every_host_builds_the_stage_and_the_preset() {
     let stock = StageRegistry::builtin();
@@ -437,13 +397,6 @@ fn every_host_builds_the_stage_and_the_preset() {
     }
 }
 
-/// The engine writes a decision's rows with no read of a worker object
-/// under this scorer, by its name
-/// ([`Engine::rows_stand_under`](crate::engine::framework::Engine)), and
-/// such rows state no count. The scorer reads none: over rows that state
-/// their requests in flight, a load report and a session's requests it
-/// scores each row as it scores a row that states none, through a spill
-/// and a cut, and at a phase it orders nothing at.
 #[test]
 fn rows_that_state_counts_are_scored_as_rows_that_state_none() {
     let bare = pool(3);
@@ -463,11 +416,8 @@ fn rows_that_state_counts_are_scored_as_rows_that_state_none() {
             ..*row
         })
         .collect();
-    // A balance rule that spills only toward a worker with no booking.
     let scorers = [scorer(64, 1_000.0, 5), scorer(64, 1_000.0, 5)];
     let pools = [&bare, &counted];
-    // What each scorer says of one request over its pool, with the
-    // request's tokens booked on the worker it leads with.
     let said = |phase: Phase, tokens: u32, at: u64| {
         [0, 1].map(|side| {
             let (scorer, pool) = (&scorers[side], pools[side]);
@@ -500,9 +450,6 @@ fn rows_that_state_counts_are_scored_as_rows_that_state_none() {
         assert_eq!(bare, counted, "{tokens} tokens at {at}");
         leaders.push(bare.2);
     }
-    // The owner of 400 tokens in an even split of three, two spills to
-    // the idle workers, two sizes led by their owners, and the ranges cut
-    // at fifteen seconds: 400 tokens are another worker's.
     let leaders: Vec<usize> = leaders.into_iter().flatten().collect();
     assert_eq!(leaders, [0, 1, 2, 0, 2, 1, 0, 2], "a spill and a cut");
     let cut = [(0, 0, 100), (1, 101, 400), (2, 401, u32::MAX)];
@@ -512,10 +459,6 @@ fn rows_that_state_counts_are_scored_as_rows_that_state_none() {
     assert_eq!(bare.2, None);
 }
 
-/// Loads at the top of their type are seated as any others. No load
-/// reads under the value the pass starts its least from, so the first
-/// worker seated holds the least, nothing spills, and each size's owner
-/// leads.
 #[test]
 fn loads_at_the_top_of_their_type_are_seated() {
     let (scorer, pool) = booked(64, 1.5, &[1, 1, 1]);
@@ -526,7 +469,6 @@ fn loads_at_the_top_of_their_type_are_seated() {
             member.load = u64::MAX;
         }
     }
-    // An even split of the span over three workers.
     assert_eq!(led(&scorer, &pool, 100, SECOND), Some(0));
     assert_eq!(led(&scorer, &pool, 2_000, SECOND), Some(1));
     assert_eq!(led(&scorer, &pool, 4_000, SECOND), Some(2));

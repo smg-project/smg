@@ -1,30 +1,13 @@
-//! Inkling 2: Inkling's messages, each opened by `<|message_model|>`, its kind said after the
-//! opener (`<|content_thinking|>` the thought, `<|content_text|>` the answer, a tool's name and
-//! `<|content_invoke_tool_json|>` a call written as one JSON object) and closed by
-//! `<|end_message|>`, from a template that opens no turn for the model: it writes the message
-//! headers and closes as tokens and no generation opener, so a prompt ends with the last message's
-//! close, whatever the request says, and the model writes `<|message_model|>` itself.
-//!
-//! The table is Inkling's rows with the unopened row for that start: a prompt that holds no
-//! `<|message_model|>`, or whose last one is followed by `<|end_message|>` (an assistant message in
-//! the history), starts the output between the messages, from where the opener leads into the
-//! header; a prompt that continues an assistant message replays from its opener as Inkling's does.
-//! An opener said again inside a body is framing (see the comment in `inkling2()`). Recorded as
-//! `inkling-2-small` (thinkingmachines/Inkling-2-Small); the MXFP8 build ships the same template
-//! and reads with it.
-//!
-//! Notes on this table, and on what it leaves open: `docs/tables.md`.
+//! Inkling 2: Inkling's messages from a template that opens no turn for the model, so a prompt ends
+//! with the last message's close and the model writes `<|message_model|>` itself.
 
 use crate::format::Format;
 
 pub fn inkling2() -> Format {
     super::inkling::rows(Format::new("inkling2"))
         .unopened_turn_starts_in("ended", "<|end_message|>")
-        // The opener said again inside a body is framing, as a kind said again is, and the kind
-        // marker after it is the kind. The answer tag's optional way in admits them after an engine
-        // that consumed them (a start other than the first token cannot say), and Inkling's rows
-        // read `message` out of `ended` alone: without these rows a second opener would be the
-        // answer's text.
+        // An opener said again inside a body is framing; without these rows it would be the
+        // body's text, since Inkling's rows read `message` out of `ended` alone.
         .transition("content", "message", "content")
         .transition("reasoning", "message", "reasoning")
 }
@@ -48,11 +31,8 @@ mod tests {
         Declared, ForcedCall, OutputPosition,
     };
 
-    /// A prompt that opens no turn: the user's message closed, as the template leaves it.
     const UNOPENED: &str = "<|end_message|>";
 
-    /// A recorded output of the group: the model opens its turn, thinks, answers with nothing and
-    /// calls a tool, each in a message of its own.
     const OUTPUT: &str = concat!(
         "<|message_model|><|content_thinking|>The user asks about Paris.<|end_message|>",
         "<|message_model|><|content_text|><|end_message|>",
@@ -60,7 +40,6 @@ mod tests {
         "{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|>"
     );
 
-    /// An engine whose ids count from the one nonce, so that the events of two engines compare.
     fn engine(format: Format) -> Engine {
         let ids = CallIds::from_nonce("0123456789abcdef00000000").expect("24 hex");
         Engine::with_call_ids(Arc::new(format), Declared::default(), ids)
@@ -127,21 +106,15 @@ mod tests {
             "Weather in Paris?<|end_message|>"
         );
         assert_eq!(said(&run(history, &[OUTPUT])), whole);
-        // A prompt that ends at the opener (Inkling's generation prompt) opens the turn: the
-        // output is read from the header, every byte still in one event.
         assert_eq!(bytes(&run("<|message_model|>", &[OUTPUT])), OUTPUT);
     }
 
     #[test]
     fn a_continued_message_and_an_empty_prompt_read_as_inklings_do() {
-        // The template's continuation leaves the answer open: the replay from the opener finds
-        // the stay begun, as Inkling's does.
         let continued = "<|end_message|><|message_model|><|content_text|>Partly";
         let tail = [" cloudy.<|end_message|>"];
         assert_eq!(run(continued, &tail), run_inkling(continued, &tail));
         assert_eq!(content(&run(continued, &tail)), " cloudy.");
-        // No prompt at all (the contract's and the robustness tests' form) starts in the header,
-        // as every table starts without one: the shapes after the opener read as Inkling's.
         let after_the_opener = &OUTPUT["<|message_model|>".len()..];
         assert_eq!(
             run("", &[after_the_opener]),
@@ -151,8 +124,6 @@ mod tests {
 
     #[test]
     fn a_generation_prompt_keeps_the_end_alone() {
-        // The prompt ends with the last message's close and no opener: nothing before that close is
-        // kept or searched, on a first turn and after an assistant message alike.
         let first = "<|message_user|>What is the capital of France?<|end_message|>";
         let later = concat!(
             "<|message_user|>Hi<|end_message|><|message_model|><|content_text|>Hello.",
@@ -170,9 +141,6 @@ mod tests {
 
     #[test]
     fn what_a_table_or_its_variant_keeps_replays_as_the_whole_prompt() {
-        // A forced call's variant has no unopened row (the row's state is not a thought's) and
-        // walks what was kept, the close alone included: it rests where the whole prompt leaves
-        // it, whichever table kept the text.
         let table = inkling2();
         let variants = [
             table.clone(),
@@ -217,9 +185,6 @@ mod tests {
 
     #[test]
     fn a_continued_thought_goes_on_past_an_opener_said_again_inside_it() {
-        // The last opener stands inside the thought the prompt left open, where no row reads it as
-        // an opener: the replay starts at the message's own, so the output goes on as the thought
-        // under both tables.
         let prompt = "<|end_message|><|message_model|><|content_thinking|>Par<|message_model|>is";
         let tail = [" a city.<|end_message|><|message_model|><|content_text|>Yes.<|end_message|>"];
         for (table, events) in [
@@ -231,8 +196,6 @@ mod tests {
             assert!(names(&events).is_empty(), "{table}: {events:?}");
             assert_eq!(malformed_count(&events), 0, "{table}: {events:?}");
         }
-        // Under a forced call the table keeps the opener's row and the thought's close: the
-        // continued thought replays from the same opener.
         for format in [inkling(), inkling2()] {
             let forced = format.with_forced_call(ForcedCall::Arguments);
             assert_eq!(forced.replay(prompt), &prompt["<|end_message|>".len()..]);
@@ -254,7 +217,6 @@ mod tests {
 
     #[test]
     fn a_prompt_that_ends_at_an_opener_said_again_inside_a_thought_is_inside_it() {
-        // The output grammar's position reads the turn's start, as the replay does.
         let prompt = "<|end_message|><|message_model|><|content_thinking|>Par<|message_model|>";
         for format in [inkling(), inkling2()] {
             assert_eq!(
@@ -268,8 +230,6 @@ mod tests {
 
     #[test]
     fn a_prompt_past_a_thought_with_an_opener_said_again_inside_it_is_past_the_thought() {
-        // A prompt that ends at an opener is past its thought when the message before that opener
-        // was one, and that message too is read from its own opener.
         let prompt = concat!(
             "<|end_message|><|message_model|><|content_thinking|>Pl<|message_model|>an",
             "<|end_message|><|message_model|>"
@@ -319,16 +279,11 @@ mod tests {
     #[test]
     fn the_answer_tag_writes_the_opener_before_the_thought_and_the_marker() {
         let lead = json!({"type": "const_string", "value": "<|message_model|>"});
-        // From the first token the opener is owed outright, then Inkling's tag: the thought the
-        // model may write first, the text marker, the schema and the message's close.
         let first = answer_elements(&inkling2(), GrammarStart::FirstToken);
         let inklings = answer_elements(&inkling(), GrammarStart::FirstToken);
         assert_eq!(first.len(), inklings.len() + 1);
         assert_eq!(first[0], lead);
         assert_eq!(first[1..], inklings[..]);
-        // Where the engine does not say, starts after its reasoning parser, or may be of either
-        // kind, the opener stands inside the optional way in, which that parser may have consumed
-        // with the marker.
         for (i, start) in [
             GrammarStart::Unknown,
             GrammarStart::AfterReasoning,
@@ -348,19 +303,11 @@ mod tests {
             assert_eq!(ours[0]["content"], way, "start {i}");
             assert_eq!(ours[1..], theirs[1..], "start {i}");
         }
-        // A thought the prompt left open reaches the answer only through the next message's
-        // header, which reads calls: no answer tag, as for Inkling.
         assert!(inkling2().answer_grammar(&answer_schema(), true).is_none());
     }
 
     #[test]
     fn the_answer_tags_optional_way_in_reads_as_framing_where_the_engine_consumed_it() {
-        // An engine that gates the answer's grammar on its reasoning parser has consumed the opener
-        // and the kind marker when the tag starts, and the tag's optional way in (the engine's
-        // start cannot say) still admits them: the model may write the opener again from inside the
-        // answer, with or without a thought first, and, outside the tag's constraint, again inside
-        // the thought. The answer is the JSON alone, whole and at every cut, with and without the
-        // JSON-answer option.
         let consumed = "<|end_message|><|message_model|><|content_text|>";
         let answer = "{\"city\":\"Paris\"}";
         let plain = format!("<|message_model|><|content_text|>{answer}<|end_message|>");
@@ -415,9 +362,6 @@ mod tests {
                 .clone()
         };
         let lead = json!({"type": "const_string", "value": "<|message_model|>"});
-        // No turn is open, so the first call the request owes starts between the messages: from
-        // the first token the opener is owed before Inkling's tag, and it is optional where the
-        // engine may have passed it already.
         assert_eq!(
             tag(inkling2(), GrammarStart::FirstToken),
             json!({"type": "sequence", "elements": [lead, tag(inkling(), GrammarStart::FirstToken)]})
@@ -436,8 +380,6 @@ mod tests {
                 "{start:?}"
             );
         }
-        // A call the request does not owe, or one after a thought the prompt left open, has
-        // Inkling's tag.
         for (owed, open) in [(false, false), (true, true)] {
             let payload = |format: Format| {
                 format

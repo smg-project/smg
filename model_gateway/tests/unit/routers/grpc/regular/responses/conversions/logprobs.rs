@@ -185,7 +185,7 @@ async fn a_visible_score_requires_the_entire_sampled_sequence_in_order() {
                 mismatches += 1;
                 assert!(logs_contain(&counts), "{counts}");
             }
-            logs_assert(|lines| {
+            traced_lines_assert(|lines| {
                 log_count(
                     lines,
                     &[
@@ -291,7 +291,7 @@ async fn only_finite_samples_and_alternatives_reach_the_wire() {
             assert_eq!(part.get("logprobs"), expected, "{sample} {candidate}");
         }
     }
-    logs_assert(|lines| {
+    traced_lines_assert(|lines| {
         log_count(
             lines,
             &["WARN", "non-finite sampled logprob", "request_id=\"req\""],
@@ -1169,7 +1169,7 @@ async fn an_unknown_candidate_leaves_the_answer_and_other_scores_intact() {
             let part = &output[0]["content"][0];
             assert_eq!(part["text"], "Hello world");
             warnings += usize::from(include && count > 0);
-            logs_assert(|lines| {
+            traced_lines_assert(|lines| {
                 log_count(
                     lines,
                     &["WARN", "request_id=\"req\"", "token_id=42"],

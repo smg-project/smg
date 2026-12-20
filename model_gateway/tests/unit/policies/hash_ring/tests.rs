@@ -1,9 +1,5 @@
 use super::*;
 
-/// The engine's walk from where a key stands asks the workers a lookup
-/// of that key asks, in the lookup's order, and ends at the worker
-/// taken. An empty ring and an unfilled one answer a position and ask
-/// nobody.
 #[test]
 fn the_lent_walk_from_a_keys_position_is_the_lookups_own() {
     let urls: Vec<String> = (0..40).map(|i| format!("http://w{i}:8000")).collect();
@@ -38,13 +34,9 @@ fn the_lent_walk_from_a_keys_position_is_the_lookups_own() {
     LentRing::walk(&Unfilled, 7, &mut |_| panic!("nobody to ask"));
 }
 
-/// The ring stands where the wire contract records it
-/// (`RequestFacts.ring_positions` of Grand Central's `policy_plugin.proto`):
-/// over the contract's three workers each recorded value has its recorded
-/// place, and its walk asks the workers in the recorded order. A
-/// controller lays its own ring by that recipe and is held to the same
-/// answers, so a routing key has one worker in a gateway's own process and
-/// under its controller. The ring of no worker says the same places.
+/// The ring stands where the wire contract records it (`RequestFacts.ring_positions` of Grand
+/// Central's `policy_plugin.proto`); a controller lays its own ring by that recipe and must give
+/// the same answers.
 #[test]
 fn the_ring_stands_where_the_wire_contract_records_it() {
     let urls = ["http://w0:8000", "http://w1:8000", "http://w2:8000"];
@@ -70,7 +62,6 @@ fn the_ring_stands_where_the_wire_contract_records_it() {
         });
         assert_eq!(walk, order.map(|at| urls[at]), "{text:?}");
     }
-    // A worker's points: its first and its last.
     assert_eq!(
         HashRing::hash_position("http://w0:8000#0"),
         0x001a_5042_2e0e_b1fb
@@ -81,9 +72,6 @@ fn the_ring_stands_where_the_wire_contract_records_it() {
     );
 }
 
-/// The engine's walk by ids names the workers of its walk by URLs, each
-/// by its URL's id and in that order: on a ring built whole, and on one
-/// reconciled from it with URLs gone, kept and added.
 #[test]
 fn the_lent_walk_by_ids_names_the_walks_workers_by_their_urls_ids() {
     let urls: Vec<String> = (0..40).map(|i| format!("http://w{i}:8000")).collect();
@@ -159,8 +147,6 @@ fn find_healthy_url_returns_none_when_all_unhealthy() {
     assert_eq!(ring.find_healthy_url("k", |_| false), None);
 }
 
-/// Every worker is asked once while a lookup walks the whole ring, on a
-/// fleet the stack marks cover and on one past them.
 #[test]
 fn find_healthy_url_asks_each_worker_once_on_small_and_large_fleets() {
     for workers in [
@@ -231,8 +217,6 @@ fn updated_with_same_membership_is_a_cheap_clone() {
 
 #[test]
 fn updated_survives_a_registration_wave() {
-    // Grow one URL at a time — the registration pattern — and verify the
-    // final ring is indistinguishable from a single full build.
     let urls: Vec<String> = (0..40).map(|i| format!("http://w{i}:8000")).collect();
     let mut ring = HashRing::new(std::iter::empty::<&str>());
     for i in 0..urls.len() {
@@ -270,8 +254,6 @@ fn a_ring_is_over_its_own_urls_in_its_own_order() {
         "a repeat"
     );
 
-    // Retained URLs keep their place and a new one goes behind them, as
-    // a membership list does when a worker leaves and another joins.
     let moved = ring.updated(["http://a", "http://c", "http://d"]);
     assert!(moved.is_over(["http://a", "http://c", "http://d"]));
 }
@@ -286,7 +268,6 @@ fn updated_dedupes_repeated_urls() {
 
 #[test]
 fn new_dedupes_repeated_urls() {
-    // A repeated URL must not carry extra virtual-node weight.
     let deduped = HashRing::new(["http://a", "http://a"]);
     let single = HashRing::new(["http://a"]);
     assert_eq!(deduped.worker_count(), 1);

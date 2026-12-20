@@ -1,37 +1,3 @@
-//! The classic rows of a pair whose request names its worker under
-//! `x-smg-target-worker`. They are rows of the pair placement's own shape
-//! ([`pair_select`](super::pair_select)) on a sheet of their own. Each
-//! states the text its requests carry under that header (`target`) and,
-//! where its requests are retries, the pair a failed attempt was sent to
-//! (`tried`). No row draws.
-//!
-//! The gateway's hash policy alone reads the header, once a side, over the
-//! workers the placement hands that side's policy
-//! (`model_gateway/src/routers/common/placement.rs:2900-2901`,
-//! `:2960-2966`; `model_gateway/src/policies/consistent_hashing.rs:150-162`).
-//! The prefill side is handed the prefills that can be sent to and have a
-//! partner that can (`:2800-2817`), and the decode side the partners of
-//! the picked prefill that can be sent to (`:2930-2933`). A side under that
-//! policy is narrowed by no admission filter and by no retry
-//! (`:2850-2860`, `:2872`, `:2941`, `:2948`). A number that reaches no
-//! worker of a side is the policy's refusal (`:2919`, `:2965`). A pool over
-//! its thresholds on every worker is paired by load, and no header is read
-//! for it (`:2699-2701`, `:2775-2793`, `:2955-2958`). The lines are those
-//! of the commit the sheet was recorded from.
-//!
-//! The replay places each request through the one call of a host in
-//! process ([`InProcess::place`]), under the engine a document builds of
-//! the row's two presets. A row's workers are worker objects in the row's
-//! state. They are lent as a pair's two lists, with the classes of the
-//! row's partner lists, each prefill's first partners on the wire that
-//! carries one runtime's request, and a host's admission that answers the
-//! row's bound and rooms. A retry states the two workers its failed attempt
-//! was sent to. Of a refusal the replay holds why and the role, as the
-//! pair placement's replay does: the engine sheds a number that reaches no
-//! worker under `target-worker`, which is the gateway's `declined`, on the
-//! side the worker was missed on, which is the role of the policy that
-//! refused. The wait at the prefill admission's bound is the prefill's.
-
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -48,46 +14,32 @@ use smg_worker::{
     worker::{HealthCheckConfig, WorkerStatus, WorkerType},
 };
 
-/// What a sheet's head names these rows.
 pub const POLICY: &str = "pair-named";
 
-/// The model every worker of a row serves.
 const MODEL: &str = "m";
 
-/// The header a request names its worker under.
 const TARGET: &str = "x-smg-target-worker";
 
-/// The stage a request is shed under where the worker it names cannot take
-/// it.
 const TARGET_STAGE: &str = "target-worker";
 
-/// The policy that takes the fewest requests in flight, with no draw and no
-/// state, in the gateway's spelling.
 const FEWEST: &str = "power_of_two:least_requests";
 
-/// The gateway's hash policy: the one that reads the header.
 const RING: &str = "consistent_hashing";
 
-/// What the router holds of a worker besides its requests.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum State {
-    /// Ready and under its overload thresholds.
     Free,
-    /// Ready and over its overload thresholds.
     Over,
-    /// Not ready.
     Down,
 }
 
-/// A decode's running window and the rooms of it the admission has claimed.
 #[derive(Clone, Copy, Debug, Deserialize)]
 struct Rooms {
     window: u32,
     admitted: u32,
 }
 
-/// One worker of a row.
 #[derive(Clone, Debug, Deserialize)]
 struct Member {
     in_flight: u32,
@@ -101,7 +53,6 @@ struct Member {
 }
 
 impl Member {
-    /// The runtime the worker is known to be on, none for `unknown`.
     fn runtime(&self) -> Option<&str> {
         match self.runtime.as_deref() {
             None => Some("own"),
@@ -111,9 +62,6 @@ impl Member {
     }
 }
 
-/// The gateway's answer to one request: the pair, the prefill's place and
-/// then the decode's, or no pair, with the role it refuses for (`prefill`
-/// or `decode`) and why.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Answer {
@@ -121,7 +69,6 @@ enum Answer {
     None { role: String, why: String },
 }
 
-/// What a row recorded: each request's answer, in order.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Outcome {
@@ -133,20 +80,12 @@ struct Row {
     name: String,
     prefill_policy: String,
     decode_policy: String,
-    /// Whether a pool over on every worker is shed: the binding's
-    /// `overload.shed_when_all_vetoed`.
     shed: bool,
-    /// The most requests the prefill admission lets one prefill hold.
     #[serde(default)]
     prefill_bound: Option<u32>,
-    /// `grpc`, where the pair is placed on the wire that carries one
-    /// runtime's request.
     #[serde(default)]
     wire: Option<String>,
-    /// The text the row's requests carry under the header.
     target: String,
-    /// The pair a failed attempt of each request was sent to, where the
-    /// row's requests are retries: the prefill's place, then the decode's.
     #[serde(default)]
     tried: Option<[usize; 2]>,
     prefills: Vec<Member>,
@@ -160,10 +99,6 @@ struct Sheet {
     rows: Vec<Row>,
 }
 
-/// The engine of a row, as a host holds it: its two presets under the pair
-/// plan, a side that takes the fewest requests picking by count with no
-/// draw, and the row's word for a pool vetoed on every worker. A side under
-/// the hash policy sets the view's target source.
 fn engine(row: &Row) -> Result<&'static InProcess, String> {
     let preset = |policy: &str| match policy {
         FEWEST => Ok("power_of_two"),
@@ -191,8 +126,6 @@ fn engine(row: &Row) -> Result<&'static InProcess, String> {
     Ok(Box::leak(Box::new(InProcess::new(applied))))
 }
 
-/// One worker object of a row's list, in the row's state, with the requests
-/// the router holds on it as its object's own count.
 fn object(side: &str, at: usize, role: WorkerType, member: &Member) -> Arc<dyn Worker> {
     let object = <BasicWorkerBuilder>::new(format!("http://{side}-{at}:8000"))
         .worker_type(role)
@@ -215,11 +148,8 @@ fn object(side: &str, at: usize, role: WorkerType, member: &Member) -> Arc<dyn W
     Arc::new(object)
 }
 
-/// Each prefill's partners as places of the decode list, ascending, and
-/// those of them it pairs with first: its partners on its own known
-/// runtime, on the wire that carries one runtime's request. Two workers
-/// pair when their transports are equal or one of them names none, and
-/// never on two known runtimes.
+/// Two workers pair unless both name a transport and the two differ, or both name a runtime and
+/// the two differ.
 fn partners(row: &Row) -> Vec<[Vec<u32>; 2]> {
     let apart = row.wire.as_deref() == Some("grpc");
     let known = |one: Option<&str>, other: Option<&str>| match (one, other) {
@@ -246,8 +176,6 @@ fn partners(row: &Row) -> Vec<[Vec<u32>; 2]> {
         .collect()
 }
 
-/// A row's host: the prefill admission's bound and the decodes' rooms, as
-/// the row states them.
 #[derive(Debug)]
 struct Gates<'r>(&'r Row);
 
@@ -263,17 +191,12 @@ impl PairAdmission for Gates<'_> {
     }
 }
 
-/// What this crate answers one request of a row: the pair, or why none
-/// and for which side.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Here {
     Pair([usize; 2]),
     None(&'static str, Option<PairSide>),
 }
 
-/// The side the call's answer names: a shed's own, and the prefills' for
-/// the wait at the prefill admission's bound, which alone left the request
-/// no prefill.
 fn side(unplaced: Unplaced) -> Option<PairSide> {
     match unplaced {
         Unplaced::PrefillsFull => Some(PairSide::Prefill),
@@ -282,9 +205,6 @@ fn side(unplaced: Unplaced) -> Option<PairSide> {
     }
 }
 
-/// Why the gateway answers no pair, read from the call's answer: the wait
-/// at the prefill admission's bound, an overload shed, the refusal of a
-/// number that reaches no worker, and `unavailable` for every other.
 fn why(unplaced: Unplaced) -> &'static str {
     match unplaced {
         Unplaced::PrefillsFull => "at_capacity",
@@ -300,9 +220,6 @@ fn why(unplaced: Unplaced) -> &'static str {
     }
 }
 
-/// The row's requests placed one after another through the one call. A
-/// placement is let go unsent, so the next request meets the lists as the
-/// row states them.
 fn run(row: &Row) -> Result<Vec<Here>, String> {
     let engine = engine(row)?;
     let list = |side: &str, role: WorkerType, members: &[Member]| -> Arc<[Arc<dyn Worker>]> {
@@ -353,9 +270,6 @@ fn run(row: &Row) -> Result<Vec<Here>, String> {
         .map_err(str::to_string)
 }
 
-/// Whether an answer of this crate is the recorded one: the pair, or no
-/// pair for the recorded reason and for the recorded role, which is the
-/// side the answer names.
 fn same(recorded: &Answer, here: &Here, eligible: Option<&[[usize; 2]]>) -> bool {
     match (recorded, here) {
         (Answer::Pair(pair), Here::Pair(ours)) => {
@@ -384,8 +298,6 @@ fn a_named_overload_replay_keeps_the_unaffected_prefill() {
     }
 }
 
-/// What of one row's outcome this crate does not replay: nothing when its
-/// answers are the recorded ones.
 fn replay(row: &Row) -> Vec<String> {
     let eligible = crate::overload_pairs(&row.name);
     let here = match run(row) {
@@ -404,7 +316,6 @@ fn replay(row: &Row) -> Vec<String> {
         .collect()
 }
 
-/// The rows of a sheet replayed: how many, and what did not replay.
 pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
     let sheet: Sheet = match serde_json::from_str(text) {
         Ok(sheet) => sheet,
@@ -428,12 +339,6 @@ pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
     (sheet.rows.len(), defects)
 }
 
-/// The rows replay answer for answer: each side's count of the workers that
-/// can be sent to, the refusal of a number that reaches none, the named
-/// prefill's wait at the admission's bound, the named decode taken with no
-/// free room, the pair by load where a pool is over its thresholds whole, a
-/// retry handed the named worker again, and the decode counted behind the
-/// prefill its own policy picks.
 #[test]
 fn the_named_rows_replay_answer_for_answer() {
     let (rows, found) = replay_rows(INLINE, "inline");
@@ -441,9 +346,8 @@ fn the_named_rows_replay_answer_for_answer() {
     assert_eq!(found, Vec::<String>::new());
 }
 
-/// The recorded sheet's rows, whole.
 pub const INLINE: &str = r#"{
-  "recorded_from": "4541c6c312394e13b49ae89b91c7321a78ddd270",
+  "recorded_from": "beb90858007f246ae9462bd7c41be89f7c678db9",
   "policy": "pair-named",
   "rows": [
     {
@@ -561,6 +465,7 @@ pub const INLINE: &str = r#"{
       "prefill_policy": "consistent_hashing",
       "decode_policy": "consistent_hashing",
       "shed": false,
+      "wire": "grpc",
       "target": "0",
       "prefills": [
         {"in_flight": 0, "state": "free", "transport": null},
@@ -687,6 +592,7 @@ pub const INLINE: &str = r#"{
       "prefill_policy": "consistent_hashing",
       "decode_policy": "power_of_two:least_requests",
       "shed": false,
+      "wire": "grpc",
       "target": "1",
       "prefills": [
         {"in_flight": 0, "state": "free", "transport": null},
@@ -801,6 +707,7 @@ pub const INLINE: &str = r#"{
       "prefill_policy": "power_of_two:least_requests",
       "decode_policy": "consistent_hashing",
       "shed": false,
+      "wire": "grpc",
       "target": "0",
       "prefills": [
         {"in_flight": 1, "state": "free", "transport": null},

@@ -1,7 +1,5 @@
-//! For a local rate-limit refusal, the host can read the limit's block alongside the refusal
-//! via [`PlaceRequest::refusal_block`]. Lend an empty [`PlaceRequest::refusal_block_kept`]
-//! cell per call. A refusal with no answering block leaves the cell untouched, as with the
-//! amount cell.
+//! Lend an empty `refusal_block_kept` cell per call; a refusal with no answering block leaves it
+//! untouched.
 
 use http::StatusCode;
 
@@ -54,7 +52,6 @@ fn a_refused_request_reads_the_block_of_the_limit_that_refused() {
     assert_eq!(headers(&block), [("x-busy", "tokens"), ("x-site", "east")]);
     assert_eq!(block.status(), StatusCode::from_u16(529).expect("a status"));
     assert_eq!(over.refusal_block(), Some(block), "read twice, one block");
-    // A fresh tenant isolates the admission limit, which has no custom block.
     drop(engine.place(&bare("b")).expect("a placement"));
     let third = request("c", 2);
     assert!(engine.place(&third).is_err());
@@ -65,7 +62,6 @@ fn a_refused_request_reads_the_block_of_the_limit_that_refused() {
     assert_eq!(unlent.refusal_block(), None, "no cell");
 }
 
-/// A `count-only` limit cannot supply the block even if it comes first with the same budget.
 #[test]
 fn a_counted_limits_block_answers_no_refusal() {
     let limits = json!([
@@ -87,8 +83,6 @@ fn a_counted_limits_block_answers_no_refusal() {
     assert_eq!(status(&block), 529);
 }
 
-/// For a limit with no custom block, the spec supplies a shared 429 with no headers at apply
-/// time, even on a host without custom block support.
 #[test]
 fn a_document_with_no_block_answers_a_limits_refusal_by_its_own_status() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 1, "mode": "enforce" }]);
@@ -109,7 +103,6 @@ fn a_document_with_no_block_answers_a_limits_refusal_by_its_own_status() {
     assert_eq!(third.refusal_block(), Some(block));
 }
 
-/// An empty list can prevent placement without triggering a refusal block.
 #[test]
 fn a_refusal_that_no_block_answers_leaves_the_cell_as_it_was_lent() {
     let written = json!({ "status": 529 });

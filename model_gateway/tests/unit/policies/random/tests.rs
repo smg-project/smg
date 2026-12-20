@@ -17,7 +17,6 @@ fn test_random_selection() {
         }
     }
 
-    // All workers should be selected at least once
     assert_eq!(counts.len(), 3);
     assert!(counts.values().all(|&count| count > 0));
 }
@@ -27,10 +26,8 @@ fn test_random_with_unhealthy_workers() {
     let policy = RandomPolicy::new();
     let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
 
-    // Mark first worker as unhealthy
     workers[0].set_status(WorkerStatus::NotReady);
 
-    // Should always select the healthy worker (index 1)
     for _ in 0..10 {
         assert_eq!(
             policy.select_worker(&workers, &SelectWorkerInfo::default()),
@@ -51,9 +48,6 @@ fn test_random_no_healthy_workers() {
     );
 }
 
-/// Eight workers, two of them not ready: each eligible worker is picked
-/// one time in six and a vetoed worker never. The draw is uniform over
-/// the eligible workers, as the listed pick was.
 #[test]
 fn a_pick_is_uniform_over_the_eligible_workers_and_never_a_vetoed_one() {
     let policy = RandomPolicy::new();

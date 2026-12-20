@@ -662,7 +662,8 @@ Under `enforce` they work with a hold like this:
 | The priority scheduler, `--priority-scheduler-enabled` | The gateway refuses the two together. |
 | The request queue, `--queue-size` and `--queue-timeout-secs` | It stays, ahead of the hold; the time a request is held does not count toward its timeout. |
 | The tenant rate limiter, `--tenant-rate-limit-enabled` | It stays, ahead of the hold: a request is charged, then held. |
-| The limit of prefill requests in flight, `--prefill-max-inflight-requests-per-worker` | It stays, after the hold: a request whose turn has come waits for a prefill slot like any other. |
+| The limit of prefill requests in flight, `--prefill-max-inflight-requests-per-worker` | Beside `--policy-spec` the gateway refuses it, with its two queue flags. Under a controller with no `--policy-spec` it stays, after the hold. |
+| The decode admission, `--pd-admission-wait-secs` and `--disable-pd-admission` | It stays, after the hold: over gRPC or ZMQ a pair can wait a second time, for a free place on its decode worker. |
 
 A gateway alone refuses a spec whose `enforce` schedulers' caps add up to `--max-concurrent-requests` or more, where that bound is on.
 That bound is on by default: 1,024 requests for each core that the gateway can use, 4,096 at the least; a value of 0 switches it off.
@@ -670,7 +671,16 @@ Under a controller a scheduler's cap counts for all the gateways, so no gateway 
 Each gateway there keeps fewer held requests than `--max-concurrent-requests`.
 It refuses the next one with a 429 `policy_hold_full`, and a `Retry-After` of 1 second.
 
-A request whose turn has come can wait a second time, for a prefill slot under `--prefill-max-inflight-requests-per-worker`.
+Beside `--policy-spec` a request waits for no prefill slot: the start refuses `--prefill-max-inflight-requests-per-worker`, `--prefill-queue-size` and `--prefill-queue-timeout-secs`.
+It refuses them under a controller too, where the gateway states `--policy-spec`.
+In the spec, write the cap as a load limit of the `prefill` role on `sent.requests`, and the wait as a queue of that admission's scheduler.
+
+That load limit is not a strict cap on the requests in flight.
+`sent.requests` counts a send until its request ends or its worker's report states it, so more requests than the limit can prefill on one worker at once.
+[Load limits](#load-limits) shows how a `load.` name beside it counts the work a report states.
+Where the cap must be strict, keep the three flags and state no `--policy-spec`.
+
+Under a controller with no `--policy-spec`, a request whose turn has come can still wait a second time, for a prefill slot under `--prefill-max-inflight-requests-per-worker`.
 That limit is off unless its flag is above zero, and it counts the requests in flight on each prefill worker.
 
 ## Several gateways
@@ -737,6 +747,8 @@ The values of `end`:
 | `closed` | The request was still held at the gateway's shutdown. |
 | `client` | The gateway gave the ticket up, as when the client left. |
 | `abandoned` | The turn came, and the gateway did not ask again in time. |
+
+Under a controller, a request still held at a gateway's shutdown counts `client` on the controller's page, not `closed`.
 
 No series counts the tickets that wait in one band.
 Subtract instead: the band's count of `smg_policy_admission_requests_total` under `held`, less its counts of `smg_policy_admission_tickets_total` under every `end`.

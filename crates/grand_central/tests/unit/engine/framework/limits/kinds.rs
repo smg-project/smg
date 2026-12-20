@@ -1,6 +1,3 @@
-//! Without a cache estimate the whole body counts as uncached. Only settlement charges
-//! cached input and output in these cases. Either budget can block a request while in debt.
-
 use std::thread;
 
 use super::*;
@@ -8,7 +5,6 @@ use super::*;
 /// One token per microsecond makes the refill an integer.
 pub(super) const A_MICRO: u32 = 60_000_000;
 
-/// Per-minute budgets, omitting a separate limit on the whole input.
 fn by_kind(by: RateLimitBy, plain: (Option<u32>, Option<u32>), kinds: [Option<u32>; 3]) -> Limit {
     let (requests, tokens) = plain;
     let [output, uncached, cached] = kinds;
@@ -35,7 +31,6 @@ fn ended(limits: &[Limit], word: Charged, counts: (u32, u32, u32), now: u64) {
     true_up(limits, by_kind, word, counts, || now);
 }
 
-/// Admission spend follows `AMOUNTS`, the refusal order.
 fn spent(limit: &Limit) -> [f64; 6] {
     AMOUNTS.map(|amount| limit.spent_of(NOBODY, amount).expect("an amount it keeps"))
 }
@@ -76,7 +71,6 @@ fn a_decision_charges_the_whole_body_as_uncached_and_no_other_kind() {
     );
 }
 
-/// For this charge, uncached input is prompt minus cached. The total includes prompt and output.
 #[test]
 fn a_good_end_corrects_each_kinds_budget_and_tells_its_tokens() {
     let limits = [by_kind(
@@ -92,7 +86,6 @@ fn a_good_end_corrects_each_kinds_budget_and_tells_its_tokens() {
     assert_eq!(limits[0].tally(), ([1, 0, 0, 0, 0], 1), "counted once");
 }
 
-/// A cached count without a prompt count is ignored, even when output is reported.
 #[test]
 fn an_end_that_states_its_output_alone_moves_no_input_budget() {
     let limits = [by_kind(
@@ -136,7 +129,6 @@ fn a_cached_count_is_held_to_the_prompts_and_a_give_back_stops_at_full() {
     assert_eq!((uncached, cached), (0.0, 60.0));
 }
 
-/// Zero remaining output is enough at decision time. Only spending past the bucket creates debt.
 #[test]
 fn a_budget_in_debt_has_no_room_until_the_refill_has_paid() {
     let limits = [by_kind(
@@ -211,7 +203,6 @@ fn a_kinds_bucket_holds_its_seconds_and_a_debt_is_paid_down_to_it() {
     assert!(judge_marking(&whole, NOBODY, 0, MINUTE, |_| ()).is_ok());
 }
 
-/// A short burst limits the bucket. The full minute still sets the threshold for no retry.
 #[test]
 fn a_request_over_a_minutes_amount_names_its_budget_under_a_short_bucket() {
     let limits = of_seconds(Some(6_000), [None, Some(1_000_000), None, None], 1);
@@ -228,7 +219,6 @@ fn a_request_over_a_minutes_amount_names_its_budget_under_a_short_bucket() {
     assert_eq!(limits[0].read().refused, [0, 2, 0, 0, 0, 0]);
 }
 
-/// `lacks` and `kept_out_by` must agree on the first shortfall in `AMOUNTS` order.
 #[test]
 fn a_counter_of_six_names_the_first_amount_with_no_room() {
     let budget = Budget::of(
@@ -323,7 +313,6 @@ fn a_limit_keeps_the_slot_that_its_amounts_ask_for() {
     }
 }
 
-/// Usage totals include ends that need no counter, even after the tenant's counter was dropped.
 #[test]
 fn a_limit_by_tenant_corrects_each_tenant_and_tells_every_end() {
     let limits = [by_kind(
@@ -355,14 +344,12 @@ fn a_limit_by_tenant_corrects_each_tenant_and_tells_every_end() {
     ended(&limits, of_c, (50, 0, 0), 3 * MINUTE);
     assert_eq!((limits[0].held(), of(c)), (0, [None; 3]));
     assert_eq!(limits[0].read().told, Some([210, 90, 30]));
-    // After the sweep, only a positive adjustment needs a new counter.
     ended(&limits, of_d, (0, 0, 40), 3 * MINUTE);
     assert_eq!(limits[0].held(), 1);
     assert_eq!(of(d), [Some(40.0), Some(0.0), Some(0.0)]);
     assert_eq!(limits[0].read().told, Some([210, 90, 70]));
 }
 
-/// An unchanged total can still shift spend between input budgets. Plain limits use only the total.
 #[test]
 fn a_list_with_a_limit_by_kind_trues_each_limit_up_by_what_it_keeps() {
     let limits = [
@@ -380,7 +367,6 @@ fn a_list_with_a_limit_by_kind_trues_each_limit_up_by_what_it_keeps() {
     assert_eq!((tokens, uncached, cached), (100.0, 20.0, 80.0));
     assert_eq!(limits[0].read().told, None);
     assert_eq!(limits[1].read().told, Some([20, 80, 0]));
-    // Even in a mixed list, plain limits must leave the per-kind sums under their locks untouched.
     let Slot::Plain(Counters::Admission(lock)) = &limits[0].state().counters else {
         panic!("a limit by admission that states no kind keeps one lock");
     };
@@ -413,7 +399,6 @@ fn a_list_with_a_limit_by_kind_trues_each_limit_up_by_what_it_keeps() {
     assert_eq!(plain[0].spent(NOBODY), Some(100.0));
 }
 
-/// With no inherited counts, `WouldRefuse` rows cover exactly the stated amounts, even at zero.
 #[test]
 fn a_limit_by_kind_that_does_not_enforce_counts_what_it_would_refuse_by_kind() {
     let limit = Limit::new(RateLimitBy::Admission, Some(9), None, 1.0);
@@ -435,8 +420,6 @@ fn a_limit_by_kind_that_does_not_enforce_counts_what_it_would_refuse_by_kind() {
     );
 }
 
-/// A fresh limit inherits spend and counts only if both key and slot match.
-/// Adding the first kind or dropping the last changes the slot.
 #[test]
 fn a_limit_that_changes_its_slot_starts_full_and_one_that_keeps_it_goes_on() {
     let plain = || Limit::new(RateLimitBy::Admission, Some(2), None, 1.0);
@@ -458,8 +441,6 @@ fn a_limit_that_changes_its_slot_starts_full_and_one_that_keeps_it_goes_on() {
     assert_eq!(no_kind.passes(5, MINUTE), 2, "the first slot again: full");
 }
 
-/// In a shard that passed a tenant uncounted, rebuilt charges suppress refunds per amount.
-/// Positive adjustments and usage totals still count.
 #[test]
 fn a_word_made_again_takes_and_gives_nothing_back_where_a_tenant_passed_uncounted() {
     let limits = [by_kind(
@@ -483,12 +464,10 @@ fn a_word_made_again_takes_and_gives_nothing_back_where_a_tenant_passed_uncounte
     let of = || kinds.map(|amount| limits[0].spent_of(a, amount));
     assert_eq!(of(), [Some(5.0), Some(100.0), Some(30.0)]);
     assert_eq!(limits[0].read().told, Some([10, 30, 5]));
-    // The word of the decision that charged settles both ways.
     ended(&limits, first, (40, 30, 5), MINUTE);
     assert_eq!(of(), [Some(10.0), Some(10.0), Some(60.0)]);
 }
 
-/// `Again::Taking` discards refunds per budget, even for admission limits. Usage still counts.
 #[test]
 fn a_word_that_takes_alone_takes_each_kinds_part_and_gives_none_back() {
     let limits = [by_kind(
@@ -508,7 +487,6 @@ fn a_word_that_takes_alone_takes_each_kinds_part_and_gives_none_back() {
     assert_eq!(limits[0].read().told, Some([160, 30, 15]));
 }
 
-/// Each end must contribute exactly once across all shards.
 #[test]
 fn the_tokens_told_sum_over_every_lock_at_many_threads() {
     let limits = [by_kind(
