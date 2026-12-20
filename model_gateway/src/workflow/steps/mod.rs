@@ -44,48 +44,13 @@ use crate::{
     workflow::data::{WorkerRegistrationMode, WorkerWorkflowData},
 };
 
-/// Create the unified worker registration workflow definition.
-///
-/// DAG structure:
-/// ```text
-///            classify_worker_type
-///                    |
-///       +------------+------------------+
-///       |  (LOCAL branch)               |  (EXTERNAL branch)
-///       v                               v
-///  detect_connection_mode         discover_models
-///       |                               |
-///  detect_backend                       |
-///       |                               |
-///  discover_metadata                    |
-///       |                               |
-///  discover_dp_info                     |
-///       |                               |
-///  discover_zmq_labels                  |
-///  (ZMQ only)                           |
-///       |                               |
-///  create_local_worker           create_external_workers
-///       |                               |
-///  check_local_worker                   |
-///       |                               |
-///       +---------------+---------------+
-///                        |
-///                 register_workers  (shared)
-///                        |
-///           +------------+------------+
-///           |            |            |
-///      update_policies  submit_tok  activate_workers
-///                       (local only)
-/// ```
+/// Returns the workflow that registers a local or external worker, timed by `router_config`.
 pub fn create_worker_registration_workflow(
     router_config: &RouterConfig,
 ) -> WorkflowDefinition<WorkerWorkflowData> {
     let settings = router_config.registration_settings();
     let startup_delay = Duration::from_secs(settings.startup_delay_secs);
 
-    // The entry step carries the one-time startup grace period: leave the engine alone for
-    // `worker_startup_delay_secs` before the first probe, then let the downstream steps poll at
-    // the startup cadence.
     let mut classify_worker_type = StepDefinition::new(
         "classify_worker_type",
         "Classify Worker Type",
@@ -97,11 +62,8 @@ pub fn create_worker_registration_workflow(
         classify_worker_type = classify_worker_type.with_delay(startup_delay);
     }
 
-    // The worker crate detects and builds local workers. The ZMQ label read
-    // stands between the detection and the creation, and the check and the
-    // encoding steps behind the creation, one after another: the engine
-    // writes a step's whole copy of the run's data back, so two steps that
-    // wait on one step would each drop what the other wrote.
+    // Each local step waits on the one before it: the engine writes a step's whole copy of the
+    // run's data back, so two steps that wait on one step would each drop what the other wrote.
     let check_local_worker = StepDefinition::new(
         CHECK_LOCAL_WORKER_STEP,
         "Check Local Worker",
@@ -119,10 +81,8 @@ pub fn create_worker_registration_workflow(
         },
     )
     .add_step(classify_worker_type)
-    // === LOCAL BRANCH ===
-    // The ZMQ label step: what the gateway knows of a ZMQ worker ahead of its handshake. It waits
-    // on the crate's DP read, the last step of the crate's detection, so the two write the run's
-    // data one after the other. The crate's metadata read reads nothing for such a worker.
+    // The ZMQ label step waits on the crate's DP read, the last detection step, so the two write
+    // the run's data one after the other.
     .add_step(
         StepDefinition::new(
             ZMQ_LABELS_STEP,
@@ -138,7 +98,6 @@ pub fn create_worker_registration_workflow(
         .depends_on(&[DISCOVER_DP_STEP]),
     )
     .add_step(check_local_worker)
-    // === EXTERNAL BRANCH ===
     .add_step(
         StepDefinition::new(
             "discover_models",
@@ -166,7 +125,6 @@ pub fn create_worker_registration_workflow(
         .with_failure_action(FailureAction::FailWorkflow)
         .depends_on(&["discover_models"]),
     )
-    // === SHARED (both branches converge) ===
     .add_step(
         StepDefinition::new(
             REGISTER_WORKERS_STEP,
@@ -209,8 +167,6 @@ pub fn create_worker_registration_workflow(
     )
 }
 
-/// Apply count hints where every registration enters the gateway. A worker
-/// spec can supply its own width; the engine's later DP read resolves it.
 fn apply_engine_count(spec: &mut WorkerSpec, router: &RouterConfig, asker: &WorkerJobAsker) {
     if spec.dp_size.is_some() || provider_support::targets_provider(spec) {
         return;

@@ -1,6 +1,3 @@
-//! The checks of a `refusal` block ([`RefusalSpec`]): its status, its headers, and that the
-//! limits of one admission which can refuse with the same amount answer alike.
-//!
 //! A refusal names the amount that had no room, not a limit: the engine finds the block by that
 //! amount, so one amount names one answer.
 
@@ -11,8 +8,6 @@ use crate::document::spec::{Admission, AdmissionMode, AdmissionRateLimit, Refusa
 
 const STATUS: &str = "a status from 400 to 599";
 
-/// The reason given to a block that names a header of the answer's own
-/// ([`RefusalSpec::KEPT_HEADERS`]).
 const KEPT_HEADER: &str =
     "a header that a refusal may add: the answer's host writes the retry hint, the headers of \
      the answer's body and those of its connection itself";
@@ -23,15 +18,12 @@ const HEADERS_COUNT: &str = "a map of at most 64 headers";
 
 const HEADERS_BYTES: &str = "names and texts of at most 8192 bytes together";
 
-/// The reason given to the later of two `enforce` limits that state one amount and answer apart.
 const ONE_ANSWER_AN_AMOUNT: &str =
     "the answer of every limit in `enforce` of its admission that states the same amount: a \
      refusal is answered by the amount that it names";
 
-/// The `refusal` block under `at`: a status from 400 to 599, and headers that the answer's host
-/// does not write itself, each a lowercase name with a printable text, within the block's bounds.
 /// A text may not begin or end with a space: such a field value is malformed over HTTP/2, and its
-/// peer may refuse the whole answer. An empty text and a space inside a text are allowed.
+/// peer may refuse the whole answer.
 pub(super) fn check_refusal(refusal: &RefusalSpec, at: &At) -> Result<(), SpecError> {
     let at = at.sub("refusal");
     if let Some(status) = refusal.status {
@@ -68,16 +60,12 @@ pub(super) fn check_refusal(refusal: &RefusalSpec, at: &At) -> Result<(), SpecEr
     Ok(())
 }
 
-/// The limits of one admission, under `at`, answer alike by amount: an `enforce` limit that
-/// states an amount an earlier `enforce` limit states has the same status and headers. A status
-/// left out is the place's own, so a block that writes 429 and one that writes none answer
-/// alike. A `count-only` limit refuses nobody: it is held to no other limit's answer, nor they
-/// to its.
+/// A status left out is the place's own, so 429 written and none written answer alike; a
+/// `count-only` limit is held to no other's answer.
 pub(super) fn check_one_block_an_amount(
     limits: &[AdmissionRateLimit],
     at: &At,
 ) -> Result<(), SpecError> {
-    /// The status (the place's own where none is written) and headers `limit` refuses with.
     fn answer(limit: &AdmissionRateLimit) -> (u16, &BTreeMap<String, String>) {
         let status = limit.refusal.status_or(RefusalSpec::RATE_LIMIT_STATUS);
         (status, &limit.refusal.headers)
@@ -110,10 +98,6 @@ fn stated(limit: &AdmissionRateLimit) -> impl Iterator<Item = &'static str> {
     amounts.filter_map(|(name, amount)| amount.map(|_| name))
 }
 
-/// The path of the first `refusal` block `admission`, under `at`, writes: a rate limit's, in list
-/// order, ahead of the scheduler's; `None` if no place writes one. A host that does not answer by
-/// the block is refused the spec there: its stage registry says `answering_refusal_blocks` where
-/// it does.
 pub(super) fn written_at(admission: &Admission, at: &At) -> Option<String> {
     let unwritten = RefusalSpec::default();
     let limits = &admission.rate_limits;

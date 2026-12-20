@@ -1,14 +1,3 @@
-//! TokenSpeed workers register through `POST /workers` and advertise their
-//! HTTP control endpoints and capabilities in gRPC server info. The proxy
-//! keeps the caller's bearer out of control requests. Fan-out reaches each
-//! worker once and names missing endpoints in `failed[]`. The gRPC `/generate`
-//! path reports the version the engine stamped on the response.
-//!
-//! Each test builds its own fleet on ephemeral mock HTTP ports (the HTTP mock
-//! picks a free port when given 0, and the request recorder is registered under
-//! that port before the gateway sends anything), so the tests in one binary can
-//! run concurrently without racing for a listener.
-
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use axum::{
@@ -42,15 +31,11 @@ use tower::ServiceExt;
 use crate::common;
 
 const MODEL: &str = "rl-ts-test-model";
-/// What the mock engine stamps on every generate response it produces.
 const ENGINE_VERSION: &str = "v7";
-/// What the workers carry as their registration-time `weight_version` label,
-/// so a response that reports `ENGINE_VERSION` can only have come from the
-/// engine rather than from the label.
+/// The workers carry this as their registration-time `weight_version` label, so a response
+/// reporting `ENGINE_VERSION` can only have come from the engine.
 const REGISTERED_VERSION: &str = "registered";
 
-/// What a current TokenSpeed engine puts in its server info for the RL
-/// control plane, with its control app at `control_url`.
 fn advertisement(control_url: &str) -> BTreeMap<String, String> {
     [
         ("rl.control_url", control_url),
@@ -66,8 +51,6 @@ fn advertisement(control_url: &str) -> BTreeMap<String, String> {
     .collect()
 }
 
-/// A canned mock TokenSpeed gRPC engine that advertises `server_args` and
-/// stamps `ENGINE_VERSION` on every generate response.
 #[expect(
     clippy::expect_used,
     clippy::disallowed_methods,
@@ -105,10 +88,6 @@ async fn start_mock_grpc_engine(server_args: BTreeMap<String, String>) -> u16 {
     port
 }
 
-/// A gRPC-transport regular router context with the RL control plane mounted
-/// and a tokenizer preloaded for `MODEL`: the gRPC router needs one, and the
-/// mock engine carries no tokenizer artifacts of its own, so autoload stays
-/// off.
 #[expect(
     clippy::unwrap_used,
     reason = "test helper - panicking on failure is intentional"
@@ -146,7 +125,6 @@ async fn grpc_rl_context() -> Arc<AppContext> {
     common::create_test_context_with_tokenizer_registry(config, registry).await
 }
 
-/// The port a started mock reports in its URL.
 #[expect(
     clippy::unwrap_used,
     reason = "test helper - panicking on failure is intentional"
@@ -174,7 +152,6 @@ async fn json_of(resp: axum::response::Response) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// Register `spec` through the worker API, as an operator or a launcher does.
 #[expect(
     clippy::unwrap_used,
     reason = "test helper - panicking on failure is intentional"
@@ -211,12 +188,6 @@ async fn a_keyed_grpcs_url_is_refused_before_it_is_reserved() {
         .is_none());
 }
 
-/// Register a TokenSpeed gRPC worker straight into the registry, bypassing
-/// discovery. `tagged` gives it a model card for `MODEL`; untagged, it has no
-/// model card and no `model_id` label, so `Worker::model_id`'s fallback
-/// reports [`UNKNOWN_MODEL_ID`] and the registry's model index carries an
-/// extra `"unknown"` entry alongside the real model -- the shape the
-/// model-less `/generate` default must see through.
 #[expect(
     clippy::expect_used,
     reason = "test helper - panicking on failure is intentional"
@@ -238,8 +209,6 @@ fn register_directly(ctx: &Arc<AppContext>, grpc_port: u16, tagged: bool) {
         .expect("TokenSpeed worker registered");
 }
 
-/// The discovery rows once `n` workers are registered and ready. Registration
-/// runs in the background, so poll.
 #[expect(
     clippy::unwrap_used,
     reason = "test helper - panicking on failure is intentional"
@@ -281,14 +250,10 @@ fn generate_request(stream: bool) -> GenerateRequest {
     .unwrap()
 }
 
-/// Two TokenSpeed gRPC workers (one whose engine advertises a control app at
-/// an HTTP mock that records what it receives, one whose engine advertises
-/// nothing) plus one HTTP SGLang mock, all registered through `POST /workers`.
 struct Fleet {
     ctx: Arc<AppContext>,
     app: axum::Router,
     router: Arc<dyn RouterTrait>,
-    /// The discovery rows, in the order `GET /v1/rl/workers` listed them.
     workers: Vec<Value>,
     control_recorder: Arc<RequestRecorder>,
     sglang_recorder: Arc<RequestRecorder>,
@@ -359,8 +324,6 @@ async fn fleet() -> Fleet {
 }
 
 impl Fleet {
-    /// The one discovery row for `engine` whose `control_url` is (or is not)
-    /// set.
     #[expect(
         clippy::expect_used,
         reason = "test helper - panicking on failure is intentional"
@@ -579,7 +542,6 @@ async fn fanout_names_the_worker_without_an_endpoint() {
     assert_eq!(failed[0]["connection_mode"], "grpc");
     assert_eq!(failed[0]["worker_id"], f.id("tokenspeed", false));
 
-    // Control calls never touch breakers or load accounting.
     for worker in f.ctx.worker_registry.get_all() {
         assert!(worker.circuit_breaker_can_execute(), "{}", worker.url());
         assert_eq!(worker.load(), 0, "{}", worker.url());
@@ -622,10 +584,6 @@ async fn grpc_generate_reports_the_engine_stamped_version() {
     );
 }
 
-/// slime's rollout client sends one prompt per `/generate` call and indexes
-/// `meta_info` straight off the response; SGLang answers that shape with a
-/// single JSON object rather than a one-element list, and the gRPC path
-/// must match.
 #[tokio::test]
 async fn single_prompt_generate_answers_with_an_object_like_sglang() {
     let f = fleet().await;
@@ -639,10 +597,6 @@ async fn single_prompt_generate_answers_with_an_object_like_sglang() {
     assert_eq!(body["meta_info"]["weight_version"], ENGINE_VERSION);
 }
 
-/// slime never sends `model` on `/generate`; when the gateway serves exactly
-/// one model, the gRPC router defaults the wildcard placeholder to it
-/// instead of 404ing. The mixed fleet serves two (the HTTP mock registers
-/// under its own model id), so this case builds a one-model context.
 #[tokio::test]
 async fn model_less_generate_defaults_to_the_single_served_model() {
     let ctx = grpc_rl_context().await;
@@ -668,10 +622,6 @@ async fn model_less_generate_defaults_to_the_single_served_model() {
     assert_eq!(body["meta_info"]["weight_version"], ENGINE_VERSION);
 }
 
-/// An untagged worker (no model card, no `model_id` label) registers under
-/// the wildcard itself and must not defeat the single-model default: the
-/// registry then carries one real model plus the wildcard's own entry, and
-/// the default has to see through the latter.
 #[tokio::test]
 async fn model_less_generate_defaults_when_an_untagged_worker_is_also_registered() {
     let ctx = grpc_rl_context().await;

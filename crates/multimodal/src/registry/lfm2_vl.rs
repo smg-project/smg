@@ -21,13 +21,7 @@ const IMAGE_START: &str = "<|image_start|>";
 const IMAGE_END: &str = "<|image_end|>";
 const THUMBNAIL: &str = "<|img_thumbnail|>";
 
-/// The `lfm2_vl` family. Its chat template writes ONE image token, the one
-/// `image_token_id` names, and the serving engine expands it in place: the
-/// image's start marker, then for a split image each tile's row and column
-/// marker and its tokens, row-major, and the thumbnail marker with the
-/// thumbnail's tokens; an unsplit image's tokens alone; then the end marker.
-/// The layout is the processor's own (its [`Params`]), read again from
-/// the image's size as the engine does. Images alone.
+/// The chat template writes one image token, which the serving engine expands in place.
 pub(super) struct Lfm2VlSpec;
 
 impl Lfm2VlSpec {
@@ -55,7 +49,6 @@ impl Lfm2VlSpec {
             })
     }
 
-    /// One image's expansion: its markers around its tokens.
     fn expansion(
         metadata: &ModelMetadata,
         params: &Params,
@@ -212,13 +205,10 @@ mod tests {
         json!({ "model_type": "lfm2_vl", "image_token_id": IMAGE })
     }
 
-    /// The id of the marker of the tile at `row` and `column`.
     fn tile(row: u32, column: u32) -> u32 {
         400 + 10 * row + column
     }
 
-    /// The image token, the start, end and thumbnail markers, and the tile
-    /// markers of a grid of up to 3 columns and 2 rows.
     fn tokenizer() -> TestTokenizer {
         let tiles: Vec<(String, u32)> = (1..=2)
             .flat_map(|row| {
@@ -237,8 +227,6 @@ mod tests {
         TestTokenizer::new(&pairs)
     }
 
-    /// The expansion of one image of `width` by `height` pixels under the
-    /// family's default sizes, and the pad count its processor reports.
     fn expand(width: u32, height: u32) -> (Vec<TokenId>, usize) {
         let tokenizer = tokenizer();
         let config = config();
@@ -264,9 +252,6 @@ mod tests {
         )
     }
 
-    /// A 1536 x 1024 image is too large for one tile: it takes the 3 x 2 grid
-    /// of its aspect ratio, each tile's marker and 256 tokens row by row, then
-    /// the thumbnail marker and the 13 x 19 tokens of its 416 x 608 thumbnail.
     #[test]
     fn a_split_image_expands_to_its_tiles_row_major_then_its_thumbnail() {
         let (tokens, pads) = expand(1536, 1024);
@@ -284,8 +269,6 @@ mod tests {
         assert_eq!(pads, 6 * 256 + 13 * 19);
     }
 
-    /// A 256 x 256 image fits unsplit: its 8 x 8 tokens between the start and
-    /// end markers, with no tile or thumbnail marker.
     #[test]
     fn an_unsplit_image_expands_to_its_tokens_alone() {
         let (tokens, pads) = expand(256, 256);
@@ -296,8 +279,6 @@ mod tests {
         assert_eq!(pads, 64);
     }
 
-    /// The expansion of one image of `width` by `height` pixels under the
-    /// sizes of `sizes`, as the media path reads a checkpoint's own.
     fn expand_under(sizes: Value, width: u32, height: u32) -> Vec<TokenId> {
         let tokenizer = tokenizer();
         let config = config();
@@ -317,13 +298,6 @@ mod tests {
         replacements.remove(0).tokens
     }
 
-    /// Prompt expansion, which runs on every request, reads the config's
-    /// sizes alone. Handed a config whose sizes are the defaults and whose
-    /// std of zero the load refuses (a config no request meets), it expands
-    /// to the tokens of the default config: it does not go through the
-    /// processor's normalization checks. A config whose sizes are refused is
-    /// still refused there. This catches expansion reaching the
-    /// normalization's refusal, not every read of the table.
     #[test]
     fn prompt_expansion_reads_the_sizes_alone() {
         let tokenizer = tokenizer();
@@ -361,7 +335,6 @@ mod tests {
         ));
     }
 
-    /// With the thumbnail turned off, a split image expands to its tiles alone.
     #[test]
     fn a_split_image_with_no_thumbnail_expands_to_its_tiles_alone() {
         let tokens = expand_under(json!({ "use_thumbnail": false }), 1536, 1024);
@@ -376,8 +349,6 @@ mod tests {
         assert_eq!(tokens, expected);
     }
 
-    /// An image whose closest grid is one tile is laid as that one tile: its
-    /// 256 tokens between the start and end markers, with no tile marker.
     #[test]
     fn an_image_of_a_one_tile_grid_expands_to_its_tokens_alone() {
         let tokens = expand_under(json!({ "min_tiles": 1, "max_tiles": 2 }), 960, 800);
@@ -387,11 +358,6 @@ mod tests {
         assert_eq!(tokens, expected);
     }
 
-    /// A config that gives no usable normalization is refused when the model
-    /// loads, as the registry's own error: a mean or std of other than three
-    /// channels, and a mean and std whose table holds a value that is not
-    /// finite (a std of zero, a std small enough that a value passes `f32`,
-    /// a mean past `f32`).
     #[test]
     fn a_config_with_no_usable_normalization_is_refused_at_load() {
         let config = config();
@@ -429,8 +395,6 @@ mod tests {
             .is_ok());
     }
 
-    /// The family serves images alone, and a worker expands the image token
-    /// itself.
     #[test]
     fn video_stays_unsupported() {
         let tokenizer = tokenizer();

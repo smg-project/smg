@@ -1,20 +1,5 @@
 //! How a shaped call's values read: the template's parser for a value's text, and the reader that
 //! types it, behind one hook.
-//!
-//! A response template says how a tagged value's text reads before it is typed (its
-//! `value_parser`: the text as it is or stripped, JSON, a number, a boolean), and the library
-//! that reads the template types the result by the parameter's schema. Neither is the crate's to
-//! decide: a table names its reader ([`Format::reads_values_with`]), and every shaped call of the
-//! table reads its values through it. [`Inferred`], the default, reads them as the tagged tables
-//! do; a crate that implements a template library's own semantics gives its reader instead, so
-//! that the compiled table and that library's reader type a value with one implementation.
-//!
-//! The reader is asked four things: the JSON for a tagged value's text ([`ValueRead::read`]);
-//! whether a member of JSON arguments may stream as the model's bytes before it is whole
-//! ([`ValueRead::streams`]), and, when it may not, the JSON written for it once it is
-//! ([`ValueRead::member`]); and what a key written twice means ([`ValueRead::duplicates`]).
-//!
-//! [`Format::reads_values_with`]: crate::Format::reads_values_with
 
 use std::{fmt, sync::Arc};
 
@@ -30,8 +15,6 @@ pub enum ValueParser {
     Raw,
     /// `text`: the text, stripped of Python's whitespace at both ends when `strip`.
     Text { strip: bool },
-    /// `json`: JSON in `dialect`; with `allow_non_json`, text that is not JSON reads as `text`
-    /// does, stripped when `strip`.
     Json {
         dialect: Dialect,
         allow_non_json: bool,
@@ -60,51 +43,36 @@ impl ValueParser {
 /// tool's whole `parameters`, where a `$ref` in it points.
 #[derive(Clone, Copy, Debug)]
 pub struct Schema<'a> {
-    /// The tool's `parameters`.
     pub root: &'a Value,
-    /// The parameter's own schema, `parameters.properties[key]`.
     pub property: &'a Value,
 }
 
 /// What a key written twice in one call means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Duplicates {
-    /// The later value is written as a second member, which a JSON reader takes as the last value
-    /// at the first one's place, as a Python dict does.
     Last,
-    /// The first value stands; a later one is returned as `Malformed`.
     First,
 }
 
-/// How a table's shaped calls read their values. A table names its reader and shares it with every
-/// engine that reads the table; the crate holds no template library's semantics, only this hook.
+/// How a table's shaped calls read their values.
 pub trait ValueRead: Send + Sync + fmt::Debug {
-    /// The JSON for one tagged value's `text`, read by `parser` and typed by its parameter's
-    /// `schema` (`None` when the request's tools declare no such parameter). The result is one JSON
-    /// value.
+    /// `schema` is `None` when the request's tools declare no such parameter; the result is one
+    /// JSON value.
     fn read(&self, parser: &ValueParser, text: &str, schema: Option<Schema<'_>>) -> String;
 
-    /// Whether a value of `schema`, read by `parser`, may be sent before it is whole. A string
-    /// member of JSON arguments' top level ([`Arguments::Json`](super::Arguments::Json)) is asked
-    /// with [`ValueParser::json`]: one that may not is held from its opening quote until it closes,
-    /// and written as [`member`](Self::member) says. A tagged value is written whole, when its
-    /// parameter ends, whatever this says.
+    /// A string member of top-level JSON arguments that may not stream is held until it closes; a
+    /// tagged value is written whole whatever this says.
     fn streams(&self, parser: &ValueParser, schema: Option<Schema<'_>>) -> bool;
 
-    /// The JSON written for a string member of JSON arguments that was held until it closed, `raw`
-    /// its JSON text, typed by its `schema`; `None` writes the model's bytes.
+    /// `None` writes the model's bytes.
     fn member(&self, raw: &str, schema: Option<Schema<'_>>) -> Option<String>;
 
-    /// What a key written twice in one call means. It is asked at every parameter, and a reader
-    /// gives one answer for a call.
+    /// It is asked at every parameter, and a reader gives one answer for a call.
     fn duplicates(&self) -> Duplicates;
 }
 
-/// The values of a shaped call as the tagged tables read theirs, the default for every table: a
-/// value's text is a declared string as it is, a declared integer when it is one, and otherwise
-/// the JSON or Python literal it spells, or the string; the template's parser is not applied. A
-/// member of JSON arguments is the model's bytes, sent as they arrive, and a key written twice is
-/// written again.
+/// The default reading of a shaped call's values: a declared string as written, a declared integer
+/// when it is one, else the JSON or Python literal the text spells, else the string.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Inferred;
 
@@ -129,18 +97,14 @@ impl ValueRead for Inferred {
     }
 }
 
-/// The reader a table names for its values: the default, or one reader the table was given, which
-/// the engines that read the table share. Two tables name the same reader when it is one value.
+/// Two tables name the same reader when it is one value.
 #[derive(Clone)]
 pub(crate) enum Values {
-    /// [`Inferred`], the default.
     Inferred,
-    /// A reader the table was given.
     Reader(Arc<dyn ValueRead>),
 }
 
 impl Values {
-    /// The reader itself.
     pub(crate) fn reader(&self) -> &dyn ValueRead {
         match self {
             Self::Inferred => &Inferred,

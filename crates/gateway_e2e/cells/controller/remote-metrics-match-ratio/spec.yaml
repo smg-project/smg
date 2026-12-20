@@ -1,3 +1,8 @@
+# The queue takes every band, so a gateway whose controller answers after the
+# answer wait keeps the request waiting for that answer, five seconds at the
+# most, and does not place it itself. On a loaded machine, or on a first run
+# whose programs are not yet in memory, the controller's first answer can be
+# that late. The limit of 100 sends is never reached.
 apiVersion: smg.policy/v1
 profiles:
   cache:
@@ -6,6 +11,19 @@ profiles:
       - prefix-affinity: { weight: 4 }
       - least-load
     pick: best
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 100
+          metrics: [{ name: sent.requests }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - size: 4
+          timeout_ms: 5000
 bindings:
   - match: { model: "*" }
     profile: cache
+    admission: gate

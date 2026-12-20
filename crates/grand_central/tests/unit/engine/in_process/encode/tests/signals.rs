@@ -1,6 +1,3 @@
-//! Each side that reads named signals uses its own list in the call's load snapshot. The host
-//! supplies no signal cells. A profile that reads no signals receives none.
-
 use std::mem;
 
 use smg_worker::worker::{NamedValue, SchedulerLoadSnapshot};
@@ -14,7 +11,6 @@ const SIDES: [Phase; 3] = [Phase::Prefill, Phase::Decode, Phase::Encode];
 /// Track `held` by worker ID because the engine renumbers encoders for each key.
 type SideRead = Arc<Mutex<Vec<(Phase, WorkerId, Option<f64>)>>>;
 
-/// Whether each scored side received signal cells.
 type SideSeen = Arc<Mutex<Vec<(Phase, bool)>>>;
 
 #[derive(Debug)]
@@ -112,7 +108,6 @@ const HELD: &str = r#""held":{"unit":"tokens"}"#;
 const COUNTS: &str = r#""kv_tokens_capacity":{"unit":"tokens"},"kv_tokens_used":{"unit":"tokens"}"#;
 const READS: &str = r#"{"score":["reads-side"],"pick":"best"}"#;
 const SEES: &str = r#"{"score":["sees-side"],"pick":"best"}"#;
-/// Used tokens plus the request's prompt tokens must fit the worker's capacity.
 const ROOM: &str = r#"{"filter":[{"has-room":{
     "used":{"signal.kv_tokens_used":1,"request.prompt_tokens":1},
     "capacity_per_worker":"signal.kv_tokens_capacity"}}],"score":["least-requests"],"pick":"best"}"#;
@@ -153,7 +148,6 @@ fn stepped(host: &Host, bases: [f64; 3]) -> Arc<LoadSnapshot> {
     })
 }
 
-/// On each ruled list only `fits` has room for the test request.
 fn room_at(host: &Host, ruled: &[usize], fits: usize) -> Arc<LoadSnapshot> {
     stated(host, |list, place| {
         let full = ruled.contains(&list) && place != fits;
@@ -170,7 +164,6 @@ fn stepped_sides(bases: [f64; 3], places: [&[usize]; 3]) -> Vec<(Phase, usize, O
     read.collect()
 }
 
-/// Drain reads since the last call, mapping worker IDs to their own list and removing duplicates.
 fn read_of(reading: &Reading) -> Vec<(Phase, usize, Option<f64>)> {
     let read = mem::take(&mut *reading.read.lock());
     let placed = |(side, id, value): (Phase, WorkerId, Option<f64>)| {
@@ -187,7 +180,6 @@ fn read_of(reading: &Reading) -> Vec<(Phase, usize, Option<f64>)> {
     read.into_iter().map(sided).collect()
 }
 
-/// Drain distinct observations since the last call in host list order.
 fn seen_of(reading: &Reading) -> Vec<(Phase, bool)> {
     let mut seen = mem::take(&mut *reading.seen.lock());
     seen.sort_by_key(|&(side, cells)| (SIDES.iter().position(|&of| of == side), cells));
@@ -202,7 +194,6 @@ fn items<'a>(keys: &'a [Identity<'a>]) -> EncodeItems<'a> {
     }
 }
 
-/// Distinct values at equal places expose a read from the wrong list at either entry.
 #[test]
 fn each_side_of_an_encode_request_reads_its_own_lists_values() {
     let mut reading = reading(&epd(HELD, [READS; 3]), [2, 3, 4]);
@@ -227,7 +218,6 @@ fn each_side_of_an_encode_request_reads_its_own_lists_values() {
     assert_eq!(read_of(&reading), all, "no lease");
 }
 
-/// The encoder rule runs both when finding open encoders by list position and when placing a key.
 #[test]
 fn a_rule_bounded_by_a_named_value_keeps_the_workers_an_encode_request_fits() {
     let mut reading = reading(&epd(COUNTS, [PLAIN, ROOM, ROOM]), [2, 4, 4]);
@@ -282,7 +272,6 @@ fn a_side_of_an_encode_request_that_reads_no_signal_is_lent_no_cells() {
     }
 }
 
-/// Pair rows keep their positions. Encoder cells must follow the renumbered rows offered to a key.
 #[test]
 fn the_rows_admitted_for_an_encode_requests_items_read_their_own_values() {
     let mut reading = reading(&epd(HELD, [READS; 3]), [3, 3, 4]);
@@ -329,7 +318,6 @@ fn under_no_snapshot_the_three_sides_read_no_value_and_the_request_is_decided() 
     assert_eq!(read_of(&reading), stepped_sides(bases, [&[0, 1]; 3]));
 }
 
-/// The second call uses its own snapshot and asks no prefill or encode stage.
 #[test]
 fn the_decode_asked_again_of_an_encode_request_reads_its_lists_values() {
     let mut reading = reading(&epd(HELD, [READS; 3]), [2, 3, 2]);
