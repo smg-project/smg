@@ -2695,3 +2695,228 @@ async fn a_listing_that_does_not_end_in_time_gives_way_with_a_warning() {
         ["Listing prompts from 'slow' did not end in time"]
     );
 }
+
+#[derive(Clone, Copy)]
+enum ListToolsOutcome {
+    Empty,
+    Error(&'static str),
+}
+
+struct DynamicListServer {
+    url: String,
+    deletes: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    addr: std::net::SocketAddr,
+}
+
+impl DynamicListServer {
+    fn start(outcome: ListToolsOutcome) -> Self {
+        use std::{net::TcpListener, thread};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let deletes = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (counted, stopped) = (Arc::clone(&deletes), Arc::clone(&stop));
+        thread::spawn(move || {
+            for socket in listener.incoming() {
+                let Ok(socket) = socket else { break };
+                if stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                let counted = Arc::clone(&counted);
+                thread::spawn(move || Self::answer(socket, &counted, outcome));
+            }
+        });
+        Self {
+            url: format!("http://{addr}/mcp"),
+            deletes,
+            stop,
+            addr,
+        }
+    }
+
+    fn answer(mut socket: std::net::TcpStream, deletes: &AtomicUsize, outcome: ListToolsOutcome) {
+        use std::io::{Read, Write};
+
+        let mut request = Vec::new();
+        let mut buf = [0u8; 4096];
+        let (head, body) = loop {
+            let n = socket.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                return;
+            }
+            request.extend_from_slice(&buf[..n]);
+            let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+            let length = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|length| length.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if request.len() >= end + 4 + length {
+                break (head, request.split_off(end + 4));
+            }
+        };
+        if head.starts_with("delete ") {
+            deletes.fetch_add(1, Ordering::AcqRel);
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        if !head.starts_with("post ") {
+            let _ = socket.write_all(
+                b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            return;
+        }
+        let request: Value = serde_json::from_slice(&body).unwrap_or_default();
+        if request.get("id").is_none() {
+            let _ = socket.write_all(
+                b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            return;
+        }
+        let method = request["method"].as_str().unwrap_or_default();
+        let (extra_header, payload) = match method {
+            "initialize" => (
+                "Mcp-Session-Id: dyn-session\r\n",
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": {
+                        "protocolVersion": request["params"]["protocolVersion"],
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "dyn-list", "version": "0" },
+                    },
+                }),
+            ),
+            "tools/list" => match outcome {
+                ListToolsOutcome::Empty => (
+                    "",
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": request["id"],
+                        "result": { "tools": [] },
+                    }),
+                ),
+                ListToolsOutcome::Error(message) => (
+                    "",
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": request["id"],
+                        "error": { "code": -32603, "message": message },
+                    }),
+                ),
+            },
+            _ => (
+                "",
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": {},
+                }),
+            ),
+        };
+        let body = payload.to_string();
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{extra_header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = socket.write_all(answer.as_bytes());
+    }
+}
+
+impl Drop for DynamicListServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(self.addr);
+    }
+}
+
+#[tokio::test]
+async fn request_context_add_dynamic_server_propagates_list_tools_error_and_does_not_register() {
+    let server = DynamicListServer::start(ListToolsOutcome::Error("catalog unavailable"));
+    let orchestrator = McpOrchestrator::new_test();
+    orchestrator
+        .tool_inventory
+        .insert_entry(ToolEntry::from_server_tool(
+            "static",
+            create_test_tool("base_tool"),
+        ));
+
+    let ctx = orchestrator.create_request_context(
+        "req-add-dyn-fail",
+        TenantContext::new("tenant-1"),
+        ApprovalMode::PolicyOnly,
+    );
+    let config = McpServerConfig {
+        transport: McpTransport::Streamable {
+            url: server.url.clone(),
+            token: None,
+            headers: HashMap::new(),
+        },
+        ..sse_server("dyn-failing", &server.url)
+    };
+
+    let err = ctx
+        .add_dynamic_server(&config)
+        .await
+        .expect_err("failed tools/list must propagate an error");
+    assert!(
+        matches!(
+            &err,
+            McpError::ConnectionFailed(message)
+                if message.contains("dyn-failing") && message.contains("catalog unavailable")
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert!(ctx.dynamic_server_keys().is_empty());
+    let listed: Vec<String> = ctx
+        .list_tools()
+        .into_iter()
+        .map(|entry| entry.tool_name().to_string())
+        .collect();
+    assert_eq!(listed, vec!["base_tool".to_string()]);
+    assert_eq!(server.deletes.load(Ordering::Acquire), 1);
+}
+
+#[tokio::test]
+async fn request_context_add_dynamic_server_allows_empty_tool_list() {
+    let server = DynamicListServer::start(ListToolsOutcome::Empty);
+    let orchestrator = McpOrchestrator::new_test();
+    orchestrator
+        .tool_inventory
+        .insert_entry(ToolEntry::from_server_tool(
+            "static",
+            create_test_tool("base_tool"),
+        ));
+
+    let ctx = orchestrator.create_request_context(
+        "req-add-dyn-empty",
+        TenantContext::new("tenant-1"),
+        ApprovalMode::PolicyOnly,
+    );
+    let config = McpServerConfig {
+        transport: McpTransport::Streamable {
+            url: server.url.clone(),
+            token: None,
+            headers: HashMap::new(),
+        },
+        ..sse_server("dyn-empty", &server.url)
+    };
+
+    ctx.add_dynamic_server(&config)
+        .await
+        .expect("empty tools/list must succeed");
+    assert_eq!(ctx.dynamic_server_keys(), vec!["dyn-empty".to_string()]);
+    let listed: Vec<String> = ctx
+        .list_tools()
+        .into_iter()
+        .map(|entry| entry.tool_name().to_string())
+        .collect();
+    assert_eq!(listed, vec!["base_tool".to_string()]);
+    assert_eq!(server.deletes.load(Ordering::Acquire), 0);
+}

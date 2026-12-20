@@ -2154,11 +2154,19 @@ impl<'a> McpRequestContext<'a> {
             .orchestrator
             .connect_server_impl(config, handler)
             .await?;
-        let client = Arc::new(client);
 
-        let entries = tools_of(client.as_ref(), &config.name, ToolCategory::Dynamic)
-            .await
-            .unwrap_or_default();
+        let entries = match tools_of(&client, &config.name, ToolCategory::Dynamic).await {
+            Ok(entries) => entries,
+            Err(e) => {
+                if let Err(close_err) = client.cancel().await {
+                    warn!("Error closing dynamic client: {}", close_err);
+                }
+                return Err(McpError::ConnectionFailed(format!(
+                    "list tools from '{}': {e}",
+                    config.name
+                )));
+            }
+        };
         if !entries.is_empty() {
             let mut tools = self.dynamic_tools.write();
             for entry in entries {
@@ -2168,7 +2176,7 @@ impl<'a> McpRequestContext<'a> {
 
         self.dynamic_clients
             .write()
-            .insert(config.name.clone(), client);
+            .insert(config.name.clone(), Arc::new(client));
         Ok(())
     }
 
