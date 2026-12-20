@@ -1811,6 +1811,7 @@ impl ReasoningSummary {
 #[serde(untagged)]
 pub enum StringOrContentParts {
     String(String),
+    #[serde(deserialize_with = "crate::kind_read::list")]
     Array(Vec<ResponseContentPart>),
 }
 
@@ -1905,6 +1906,7 @@ pub enum ResponseInputOutputItem {
     Message {
         id: String,
         role: String,
+        #[serde(deserialize_with = "crate::kind_read::list")]
         content: Vec<ResponseContentPart>,
         #[serde(skip_serializing_if = "Option::is_none")]
         status: Option<String>,
@@ -1920,11 +1922,11 @@ pub enum ResponseInputOutputItem {
         /// strips non-conforming IDs before resending history.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
-        #[serde(default, deserialize_with = "deserialize_null_as_empty_vec")]
+        #[serde(default, deserialize_with = "crate::kind_read::list_or_null")]
         summary: Vec<SummaryTextContent>,
         #[serde(
             default,
-            deserialize_with = "deserialize_null_as_empty_vec",
+            deserialize_with = "crate::kind_read::list_or_null",
             skip_serializing_if = "Vec::is_empty"
         )]
         content: Vec<ResponseReasoningContent>,
@@ -2590,8 +2592,12 @@ fn simple_input_message(
 }
 
 /// The parts under `field`, each from its buffered value so a refusal names
-/// the part and its field.
+/// the part and its field. Inside [`crate::kind_read::direct`], reads through
+/// `ByKind` directly; any refusal retries outside `direct` to format the path.
 fn content_parts(field: &str, parts: &[Value]) -> Result<Vec<ResponseContentPart>, String> {
+    if crate::kind_read::is_direct() {
+        return crate::kind_read::slice(parts).map_err(|error| error.to_string());
+    }
     parts
         .iter()
         .enumerate()
@@ -2728,6 +2734,7 @@ enum TaggedItem {
     Message {
         id: String,
         role: String,
+        #[serde(deserialize_with = "crate::kind_read::list")]
         content: Vec<ResponseContentPart>,
         status: Option<String>,
         #[serde(default)]
@@ -2737,9 +2744,9 @@ enum TaggedItem {
     Reasoning {
         #[serde(default)]
         id: Option<String>,
-        #[serde(default, deserialize_with = "deserialize_null_as_empty_vec")]
+        #[serde(default, deserialize_with = "crate::kind_read::list_or_null")]
         summary: Vec<SummaryTextContent>,
-        #[serde(default, deserialize_with = "deserialize_null_as_empty_vec")]
+        #[serde(default, deserialize_with = "crate::kind_read::list_or_null")]
         content: Vec<ResponseReasoningContent>,
         #[serde(default)]
         encrypted_content: Option<String>,
@@ -3242,7 +3249,8 @@ pub enum Annotation {
     FilePath { file_id: String, index: u32 },
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+crate::kind_read::by_kind! {
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[serde(tag = "type")]
 #[serde(rename_all = "snake_case")]
 pub enum ResponseContentPart {
@@ -3255,7 +3263,7 @@ pub enum ResponseContentPart {
         logprobs: Option<ChatLogProbs>,
     },
     #[serde(rename = "input_text")]
-    InputText { text: String },
+    InputText { text: String, },
     /// `type: "input_image"` — reference to an image supplied by the client.
     /// Exactly one of `file_id` / `image_url` is typically set; both may be
     /// absent when only `detail` is being conveyed.
@@ -3286,7 +3294,8 @@ pub enum ResponseContentPart {
     /// `type: "refusal"` — model refusal surfaced as a content part (spec's
     /// `ResponseOutputRefusal`).
     #[serde(rename = "refusal")]
-    Refusal { refusal: String },
+    Refusal { refusal: String, },
+}
 }
 
 impl ResponseContentPart {
@@ -3312,25 +3321,29 @@ impl ResponseContentPart {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+crate::kind_read::by_kind! {
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[serde(tag = "type")]
 #[serde(rename_all = "snake_case")]
 pub enum ResponseReasoningContent {
     #[serde(rename = "reasoning_text")]
-    ReasoningText { text: String },
+    ReasoningText { text: String, },
+}
 }
 
+crate::kind_read::by_kind! {
 /// Tagged content element carried in `Reasoning.summary`.
 ///
 /// OpenAI spec: `summary: array of SummaryTextContent { text, type: "summary_text" }`.
 /// Replaces the prior `Vec<String>` wire-type that broke bidirectional
 /// interoperability with spec-compliant clients.
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[serde(tag = "type")]
 #[serde(rename_all = "snake_case")]
 pub enum SummaryTextContent {
     #[serde(rename = "summary_text")]
-    SummaryText { text: String },
+    SummaryText { text: String, },
+}
 }
 
 /// MCP Tool information for the mcp_list_tools output item
@@ -4560,23 +4573,25 @@ impl Normalizable for ResponsesRequest {
     /// 2. Apply parallel_tool_calls defaults
     /// 3. Apply store field defaults
     fn normalize(&mut self) {
-        let has_declared_tools = all_declared_tools(self).next().is_some();
+        if self.tool_choice.is_none() || self.parallel_tool_calls.is_none() {
+            let has_declared_tools = has_declared_tools(self);
 
-        if self.tool_choice.is_none() {
-            if has_declared_tools {
-                self.tool_choice = Some(ResponsesToolChoice::Options(ToolChoiceOptions::Auto));
-            } else if self.tools.is_some()
-                && self.previous_response_id.is_none()
-                && self.conversation.is_none()
-            {
-                // A continuation can inherit inline tools. Leave its choice
-                // open until the backend has loaded the preceding turn.
-                self.tool_choice = Some(ResponsesToolChoice::Options(ToolChoiceOptions::None));
+            if self.tool_choice.is_none() {
+                if has_declared_tools {
+                    self.tool_choice = Some(ResponsesToolChoice::Options(ToolChoiceOptions::Auto));
+                } else if self.tools.is_some()
+                    && self.previous_response_id.is_none()
+                    && self.conversation.is_none()
+                {
+                    // A continuation can inherit inline tools. Leave its choice
+                    // open until the backend has loaded the preceding turn.
+                    self.tool_choice = Some(ResponsesToolChoice::Options(ToolChoiceOptions::None));
+                }
             }
-        }
 
-        if self.parallel_tool_calls.is_none() && (self.tools.is_some() || has_declared_tools) {
-            self.parallel_tool_calls = Some(true);
+            if self.parallel_tool_calls.is_none() && (self.tools.is_some() || has_declared_tools) {
+                self.parallel_tool_calls = Some(true);
+            }
         }
 
         if self.store.is_none() {
@@ -4713,6 +4728,57 @@ pub fn validate_conversation_id(conv: &ConversationRef) -> Result<(), Validation
         ));
     }
     Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn any_valid_discovered_tool(tools: &[Value]) -> bool {
+    tools
+        .iter()
+        .any(|value| ResponseTool::deserialize(value).is_ok())
+}
+
+#[inline(never)]
+fn items_have_declared_tools(items: &[ResponseInputOutputItem]) -> bool {
+    items.iter().any(|item| match item {
+        ResponseInputOutputItem::AdditionalTools { tools, .. } => !tools.is_empty(),
+        ResponseInputOutputItem::ToolSearchOutput { tools, .. } => {
+            !tools.is_empty() && any_valid_discovered_tool(tools)
+        }
+        _ => false,
+    })
+}
+
+#[inline(never)]
+fn items_have_tool_source(items: &[ResponseInputOutputItem]) -> bool {
+    items.iter().any(|item| match item {
+        ResponseInputOutputItem::AdditionalTools { tools, .. } => !tools.is_empty(),
+        ResponseInputOutputItem::ToolSearchOutput { tools, .. } => !tools.is_empty(),
+        _ => false,
+    })
+}
+
+/// Whether `request` declares any top-level, inline, or valid discovered tool.
+fn has_declared_tools(request: &ResponsesRequest) -> bool {
+    if request.tools.as_deref().is_some_and(|t| !t.is_empty()) {
+        return true;
+    }
+    match &request.input {
+        ResponseInput::Items(items) => items_have_declared_tools(items),
+        ResponseInput::Text(_) => false,
+    }
+}
+
+/// Whether `request` carries any non-empty tool declaration source without
+/// deserializing discovered tool payloads.
+fn has_any_tool_source(request: &ResponsesRequest) -> bool {
+    if request.tools.as_deref().is_some_and(|t| !t.is_empty()) {
+        return true;
+    }
+    match &request.input {
+        ResponseInput::Items(items) => items_have_tool_source(items),
+        ResponseInput::Text(_) => false,
+    }
 }
 
 /// Iterate over top-level, inline, and discovered tool declarations.
@@ -4978,7 +5044,7 @@ fn validate_responses_cross_parameters(request: &ResponsesRequest) -> Result<(),
 
     // The public API's content rules hold for OpenAI's own models only; a self-hosted model passes
     // these shapes to the engine, whose grammar compiler decides.
-    if is_openai_vendor_model(&request.model) {
+    if needs_openai_structured_output_rules(request) && is_openai_vendor_model(&request.model) {
         validate_openai_structured_output_rules(request)?;
     }
 
@@ -4988,27 +5054,44 @@ fn validate_responses_cross_parameters(request: &ResponsesRequest) -> Result<(),
     Ok(())
 }
 
+/// Whether `request` has a declared tool or a structured text format that
+/// `validate_openai_structured_output_rules` inspects.
+fn needs_openai_structured_output_rules(request: &ResponsesRequest) -> bool {
+    matches!(
+        request.text.as_ref().and_then(|t| t.format.as_ref()),
+        Some(
+            TextFormat::JsonSchema {
+                strict: Some(true),
+                ..
+            } | TextFormat::JsonObject
+        )
+    ) || has_any_tool_source(request)
+}
+
 /// The public OpenAI API's structured-output rules: a strict function schema
 /// (a top-level function's or a namespace member's) or a strict `json_schema`
 /// text format pins `additionalProperties: false` on every object node, and a
 /// `json_object` format needs the word "json" somewhere in the prompt
 /// (instructions or input text).
+#[inline(never)]
 fn validate_openai_structured_output_rules(
     request: &ResponsesRequest,
 ) -> Result<(), ValidationError> {
-    for (tool, _) in all_declared_tools(request) {
-        match tool.as_ref() {
-            ResponseTool::Function(function_tool) => {
-                validate_strict_function_schema(&function_tool.function)?;
-            }
-            ResponseTool::Namespace(namespace) => {
-                for member in &namespace.tools {
-                    if let NamespaceTool::Function(function_tool) = member {
-                        validate_strict_function_schema(&function_tool.function)?;
+    if has_any_tool_source(request) {
+        for (tool, _) in all_declared_tools(request) {
+            match tool.as_ref() {
+                ResponseTool::Function(function_tool) => {
+                    validate_strict_function_schema(&function_tool.function)?;
+                }
+                ResponseTool::Namespace(namespace) => {
+                    for member in &namespace.tools {
+                        if let NamespaceTool::Function(function_tool) = member {
+                            validate_strict_function_schema(&function_tool.function)?;
+                        }
                     }
                 }
+                _ => {}
             }
-            _ => {}
         }
     }
 

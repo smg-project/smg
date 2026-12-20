@@ -16,7 +16,6 @@ use smg_grand_central::{
     stages::{Lifecycle, StageRegistry},
 };
 
-const MAX_AGE_MS: u64 = 250;
 const NOW: u64 = 7_400_000;
 const SAMPLED_AT: u64 = NOW - 100_000;
 
@@ -73,7 +72,7 @@ impl Scorer for ThroughReader {
     }
 }
 
-fn engine(name: &str, max_age_ms: Option<u64>) -> Engine {
+fn engine(name: &str) -> Engine {
     let mut catalog = StageRegistry::builtin();
     catalog
         .scorer("from-row", || Box::new(FromRow))
@@ -84,7 +83,6 @@ fn engine(name: &str, max_age_ms: Option<u64>) -> Engine {
         .expect("a free name");
     let document: PolicySpec = serde_json::from_value(serde_json::json!({
         "apiVersion": API_VERSION,
-        "view": { "max_report_age_ms": max_age_ms },
         "profiles": { "work": { "score": [name], "pick": "best" } }
     }))
     .expect("a document");
@@ -93,11 +91,7 @@ fn engine(name: &str, max_age_ms: Option<u64>) -> Engine {
 
 fn reports(c: &mut Criterion) {
     let mut group = c.benchmark_group("policy_reports");
-    let cells = [
-        ("from_row", "from-row", Some(MAX_AGE_MS)),
-        ("reader", "through-reader", Some(MAX_AGE_MS)),
-        ("reader_any_age", "through-reader", None),
-    ];
+    let cells = [("from_row", "from-row"), ("reader", "through-reader")];
     for n in [8, 64, 512] {
         let rows: Vec<_> = (0..n)
             .map(|position| {
@@ -118,8 +112,8 @@ fn reports(c: &mut Criterion) {
         let mut facts = RequestFacts::default();
         facts.now_micros = NOW;
         let constraints = Constraints::default();
-        for (cell, name, max_age_ms) in cells {
-            let engine = engine(name, max_age_ms);
+        for (cell, name) in cells {
+            let engine = engine(name);
             let mut scratch = Scratch::new();
             group.bench_function(BenchmarkId::new(cell, n), |b| {
                 b.iter(|| {
