@@ -395,9 +395,8 @@ impl Rounds {
     /// the worker left; without one it streams the worker's load records
     /// alone. Returns `true` when a failed-relay fallback disconnected and the
     /// caller should reopen events. A panic inside a round is an exit too: the
-    /// sink hears that the worker left, then the panic goes on to the task that
-    /// runs the loop. `freed` runs once the sink has heard it, ahead of a
-    /// loads fallback, which can outlast the feed by long.
+    /// sink hears that the worker left before the panic unwinds, and `freed`
+    /// runs once the sink has heard it, ahead of any loads fallback.
     #[expect(
         clippy::too_many_arguments,
         reason = "subscription loop takes carrier, roster, feed, shutdown, load sink, backoff, and the freed call"

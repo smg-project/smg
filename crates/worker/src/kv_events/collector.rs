@@ -57,12 +57,10 @@ pub trait KvEventHost: Send + Sync + 'static {
     /// call the collector.
     fn enroll(&self, worker: &Arc<dyn Worker>, model: &str) -> Self::Ticket;
 
-    /// The task opens the worker's place in the sink ahead of its first round,
-    /// and again behind each later [`Self::enroll`] (a reopen, or a refusal
-    /// asked again), unless the collector was stopped or dropped by then.
-    /// Through the default [`Self::open_stream`], `None` ends the
-    /// task: the host has said why and counted it, and the slot stays taken
-    /// until removal or re-registration.
+    /// Opens the worker's place in the sink ahead of its first round and behind
+    /// each later [`Self::enroll`] (reopen or retry), unless stopped or dropped.
+    /// Through [`Self::open_stream`], `None` ends the task while the slot stays
+    /// taken until removal or re-registration.
     fn open(
         &self,
         ticket: Self::Ticket,
@@ -128,12 +126,10 @@ pub struct KvEventCollector<H: KvEventHost> {
     /// sink, a peer in the host. Unset in a collector built alone (the
     /// tests), which holds every object.
     worker_registry: OnceLock<Weak<dyn WorkerLookup>>,
-    /// Set by [`Self::stop`] and never cleared: a stopped collector starts
-    /// no subscription. Written and read under the slot lock, so an add
-    /// finds it on the turn that would have started its task.
-    /// The drop sets it too and fences ahead of its try of that lock; a task
-    /// fences and reads it behind the turn of its enroll. A task that held
-    /// the lock at that try so reads it set, and opens no stream.
+    /// Set by [`Self::stop`] under the slot lock and never cleared: a stopped
+    /// collector starts no subscription. `Drop` sets it and fences before
+    /// `try_lock`, and a task fences and reads it behind its enroll turn, so a
+    /// task holding the lock at that try reads it set and opens no stream.
     stopped: Arc<AtomicBool>,
     /// Says each place the sink has let go: its model, and a mark. A task
     /// whose open the host answered `LoadsOnly` listens, and the one that
@@ -593,12 +589,10 @@ impl<H: KvEventHost> KvEventCollector<H> {
         );
     }
 
-    /// A refused task's wait for a place in the sink. For a freed place of
-    /// its model that no other listener has asked for, it enrolls the worker
-    /// again under the slot lock, as a reopen does, and asks the host to
-    /// open: the feed, once the host opens one. Refused again it waits on.
-    /// Skipped, it says the place again and returns `None`: the task ends.
-    /// With the collector stopped or its slot gone it waits for the shutdown.
+    /// Waits for a freed place of `model` no other listener has marked, enrolls
+    /// under the slot lock, and asks the host to open: `Some(feed)` on open,
+    /// waits on `LoadsOnly`, says the place again and returns `None` on `Skip`,
+    /// or waits for shutdown once stopped or the slot is gone.
     #[expect(clippy::too_many_arguments, reason = "what the task's loop holds")]
     async fn open_at_a_freed_place(
         freed: &mut broadcast::Receiver<(Arc<str>, Arc<AtomicBool>)>,

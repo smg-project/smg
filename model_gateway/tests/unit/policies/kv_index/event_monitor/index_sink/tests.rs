@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use openai_protocol::worker::ConnectionMode;
 use smg_grpc_client::common_proto::{KvBlock, KvBlocksStored, KvCacheEvent, KvSnapshotChunk};
 use smg_worker::{
@@ -1258,8 +1260,18 @@ async fn an_add_ended_ahead_of_its_open_leaves_no_pending_engine() {
             pending.push(host.sink.engine_rows.lock().len());
         } else {
             drop(collector);
-            // One turn of the runtime ends the task that the drop aborted.
-            tokio::task::yield_now().await;
+            let mut released = false;
+            for _ in 0..200 {
+                if Arc::strong_count(&host) == 1 {
+                    released = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                released,
+                "timed out waiting until the aborted task lets go of the host"
+            );
             pending.push(host.sink.engine_rows.lock().len());
         }
         assert_eq!(

@@ -14,15 +14,11 @@ use crate::{
     test_support::{Script, ScriptedEngine},
 };
 
-/// A sink with `places` places a model: a place is free once `removed` returns.
 struct Places {
     places: usize,
-    /// The model and the worker of each place taken, by the place's id.
     taken: parking_lot::Mutex<HashMap<usize, (String, String)>>,
     next_id: AtomicUsize,
-    /// What the next `removed` waits for before it frees its place.
     removal_held: parking_lot::Mutex<Option<mpsc::Receiver<()>>>,
-    /// Told once a held `removed` is in the sink.
     removing: Notify,
 }
 
@@ -71,21 +67,13 @@ impl KvEventSink for Places {
     fn set_block_size(&self, _: &str, _: u32) {}
 }
 
-/// A host over [`Places`] that answers `LoadsOnly` where no place of the
-/// worker's model is left, and notes what the collector asks of it.
 struct PlacesHost {
     sink: Arc<Places>,
     calls: parking_lot::Mutex<Vec<String>>,
-    /// Refuse the next open whatever places are free, as where another add took the place.
     refuses_next: AtomicBool,
-    /// The worker the host skips, as one whose registration it no longer holds.
     skips: parking_lot::Mutex<Option<String>>,
-    /// What the next refusal or skip waits for before the host answers it.
     refusal_held: parking_lot::Mutex<Option<mpsc::Receiver<()>>>,
-    /// Told once the host has given no place and holds its answer.
     refusing: Notify,
-    /// The collector, once a case hands it over: the host's next `enroll`
-    /// drops it, under the turn of the slot lock its caller holds.
     drops_at_enroll: parking_lot::Mutex<Option<Arc<KvEventCollector<PlacesHost>>>>,
 }
 
@@ -209,7 +197,6 @@ async fn refused(
     .await;
 }
 
-/// A gRPC worker of `model` at `url` that never connects.
 fn worker_of(model: &str, url: &str) -> Arc<dyn Worker> {
     Arc::new(
         BasicWorkerBuilder::new(url)
@@ -225,8 +212,6 @@ fn worker_of(model: &str, url: &str) -> Arc<dyn Worker> {
     )
 }
 
-/// Whether each subscribe call of `engine` asked for load records alone,
-/// read once the engine has had `count` calls.
 async fn loads_only_calls(engine: &ScriptedEngine, count: usize) -> Vec<bool> {
     let calls = tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(count))
         .await
@@ -234,8 +219,6 @@ async fn loads_only_calls(engine: &ScriptedEngine, count: usize) -> Vec<bool> {
     calls.iter().map(|request| request.loads_only).collect()
 }
 
-/// A worker the host refused for want of a place is asked for again once a
-/// place of its model frees: one more enroll, and the host opens its place.
 #[tokio::test]
 async fn a_refused_enrollment_is_tried_again_once_a_place_of_its_model_frees() {
     let (host, collector) = one_place_a_model();
@@ -263,8 +246,6 @@ async fn a_refused_enrollment_is_tried_again_once_a_place_of_its_model_frees() {
     collector.stop().await;
 }
 
-/// The same with the retirement first: an add waits for a removal under its
-/// own address alone, so it is refused while the sink clears another's place.
 #[tokio::test]
 async fn an_enrollment_refused_during_a_retirement_is_tried_again_at_its_end() {
     let (host, collector) = one_place_a_model();
@@ -292,8 +273,6 @@ async fn an_enrollment_refused_during_a_retirement_is_tried_again_at_its_end() {
     collector.stop().await;
 }
 
-/// A place can free while the host still answers a refusal: the task listens
-/// from before its open, so it hears of that place and asks again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_place_freed_while_the_host_refuses_an_open_is_not_missed() {
     let (host, collector) = one_place_a_model();
@@ -317,8 +296,6 @@ async fn a_place_freed_while_the_host_refuses_an_open_is_not_missed() {
     collector.stop().await;
 }
 
-/// A freed place is asked for once: one refused worker of its model enrolls
-/// again and takes it, and the other is asked for at the next place.
 #[tokio::test]
 async fn a_freed_place_asks_for_one_refused_worker_of_its_model() {
     let (host, collector) = one_place_a_model();
@@ -355,8 +332,6 @@ async fn a_freed_place_asks_for_one_refused_worker_of_its_model() {
     collector.stop().await;
 }
 
-/// The host may refuse again, as where another add took the freed place: the
-/// task keeps its loads stream, and its engine sees one loads-only call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_task_refused_again_keeps_its_loads_stream() {
     let (host, collector) = one_place_a_model();
@@ -388,9 +363,6 @@ async fn a_task_refused_again_keeps_its_loads_stream() {
     collector.stop().await;
 }
 
-/// An engine may publish its events and serve no load records alone. Its
-/// refused worker is then left with no stream, and still takes the place
-/// that frees: it asks for its events then, and for its loads never again.
 #[tokio::test(start_paused = true)]
 async fn a_refused_worker_whose_engine_streams_no_loads_alone_takes_a_freed_place() {
     let (host, collector) = one_place_a_model();
@@ -423,9 +395,6 @@ async fn a_refused_worker_whose_engine_streams_no_loads_alone_takes_a_freed_plac
     collector.stop().await;
 }
 
-/// A host may skip a worker it refused before. The retry then ends the
-/// subscription, as a skipped first open does, and says the place again:
-/// the next refused worker of the model takes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_retry_the_host_skips_ends_the_subscription_and_says_the_place_again() {
     let (host, collector) = one_place_a_model();
@@ -463,9 +432,6 @@ async fn a_retry_the_host_skips_ends_the_subscription_and_says_the_place_again()
     collector.stop().await;
 }
 
-/// Hand the collector to the host and let go of the slot lock: the first
-/// task in line enrolls, and the host drops the collector under that turn.
-/// The enroll that dropped it, and what the host was asked to open behind.
 async fn dropped_at_the_next_enroll(
     host: &Arc<PlacesHost>,
     collector: Arc<KvEventCollector<PlacesHost>>,
@@ -485,10 +451,6 @@ async fn dropped_at_the_next_enroll(
     (calls[dropped - 1].clone(), opens.cloned().collect())
 }
 
-/// Dropping the collector under a retry's enroll stops that task without
-/// opening. A second listener waits for the lock with the slot map in hand,
-/// so the map outlives the first's turn: the flag stops the first, not the
-/// map's end. On one thread the second cannot run ahead of the first's open.
 #[tokio::test]
 async fn dropping_collector_during_a_retrys_enroll_stops_the_task_without_opening() {
     let (host, collector) = one_place_a_model();
@@ -518,8 +480,6 @@ async fn dropping_collector_during_a_retrys_enroll_stops_the_task_without_openin
     );
 }
 
-/// The same for a task that enrolls again to reopen behind its relay's
-/// failure: a listener of another model waits behind it with the map in hand.
 #[tokio::test]
 async fn dropping_collector_during_a_reopens_enroll_stops_the_task_behind_a_listener() {
     let (host, collector) = one_place_a_model();
@@ -557,8 +517,6 @@ async fn dropping_collector_during_a_reopens_enroll_stops_the_task_behind_a_list
     );
 }
 
-/// Dropping the collector ahead of a task's first open stops the task. The
-/// case holds the slot lock, so the drop cannot take it and stops no task.
 #[tokio::test]
 async fn dropping_collector_ahead_of_a_first_open_stops_the_task_without_opening() {
     let (host, collector) = one_place_a_model();
@@ -580,7 +538,6 @@ async fn dropping_collector_ahead_of_a_first_open_stops_the_task_without_opening
     );
 }
 
-/// A load sink that drops its records: with one, a loads fallback streams on.
 struct DroppedLoads;
 
 impl PushedLoadSink for DroppedLoads {
@@ -589,9 +546,6 @@ impl PushedLoadSink for DroppedLoads {
     fn stream_connected(&self, _: &Arc<dyn Worker>) {}
 }
 
-/// A worker whose engine serves no events gives its place up and streams its
-/// loads on. The place is said freed when the sink lets it go, not when that
-/// stream ends: a refused worker takes it meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_place_given_up_ahead_of_a_loads_fallback_is_asked_for_at_once() {
     let (host, collector) = one_place_a_model();
@@ -624,8 +578,6 @@ async fn a_place_given_up_ahead_of_a_loads_fallback_is_asked_for_at_once() {
     collector.stop().await;
 }
 
-/// A relay failure gives the worker's place up, and another add can take it:
-/// the reopen is then refused, and asked for again once a place frees.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reopen_refused_after_a_relay_failure_is_tried_again_once_a_place_frees() {
     let (host, collector) = one_place_a_model();
@@ -662,8 +614,6 @@ async fn a_reopen_refused_after_a_relay_failure_is_tried_again_once_a_place_free
     collector.stop().await;
 }
 
-/// A listener that falls further behind than the channel keeps cannot name
-/// the places it missed: it asks the host again whatever their models were.
 #[tokio::test]
 async fn a_listener_that_lagged_asks_again_whatever_the_places_were() {
     let (host, collector) = one_place_a_model();
@@ -684,8 +634,6 @@ async fn a_listener_that_lagged_asks_again_whatever_the_places_were() {
     collector.stop().await;
 }
 
-/// A freed place asks for the refused workers of its own model alone: one of
-/// another model is asked for again only when a place of that model frees.
 #[tokio::test]
 async fn a_freed_place_asks_for_no_worker_of_another_model_again() {
     let (host, collector) = one_place_a_model();
