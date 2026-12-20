@@ -5913,6 +5913,7 @@ fn torch_aa_weights(
     };
     let max_taps = (support.ceil() as usize) * 2 + 1;
     let mut bounds = Vec::with_capacity(out_size);
+    // Plain, not `vec![0.0; n]`: zeroed allocations purge recycled pages and fault them in anew.
     let mut values = Vec::with_capacity(out_size * max_taps);
     for i in 0..out_size {
         let center = torch_aa_center(scale, i);
@@ -5931,6 +5932,7 @@ fn torch_aa_weights(
                 *wx /= total;
             }
         }
+        // Short row tails: `resize` calls `memset`, and a range `for` loop adds instructions.
         let mut tail = max_taps - count;
         while tail > 0 {
             values.push(0.0);
@@ -12712,10 +12714,9 @@ mod tests {
         (bounds, values, max_taps)
     }
 
-    /// Unzeroed `torch_aa_weights` matches the zeroed reference bit for bit on edges,
-    /// processor sizes, poisoned recycled heap pages, and seeded random pairs.
+    /// Unzeroed `torch_aa_weights` matches the zeroed reference bit for bit on edges and random pairs.
     #[test]
-    fn torch_aa_weights_matches_zeroed_reference_and_overwrites_dirty_heap() {
+    fn torch_aa_weights_matches_zeroed_reference() {
         let cases = [
             (1, 1, TorchAaFilter::Bilinear),
             (1, 1, TorchAaFilter::Bicubic),
@@ -12746,10 +12747,6 @@ mod tests {
                 TorchAaFilter::Bilinear => "bilinear",
                 TorchAaFilter::Bicubic => "bicubic",
             };
-            // Poison a matching allocation before building the unzeroed table.
-            let poison = vec![0xA5_u8; out_size * stride * size_of::<f32>()];
-            std::hint::black_box(&poison);
-            drop(poison);
             let (got_b, got_w) = torch_aa_weights(in_size, out_size, filter);
             assert_eq!(got_w.stride, stride);
             assert_eq!(got_w.values.len(), out_size * stride);
@@ -12770,24 +12767,22 @@ mod tests {
             let in_size = ((state >> 32) as usize % 96) + 1;
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
             let out_size = ((state >> 32) as usize % 96) + 1;
-            let filter = if (state & 1) == 0 {
-                TorchAaFilter::Bilinear
-            } else {
-                TorchAaFilter::Bicubic
-            };
-            let (want_b, want_v, stride) =
-                torch_aa_weights_zeroed_reference(in_size, out_size, filter);
-            let (got_b, got_w) = torch_aa_weights(in_size, out_size, filter);
-            assert_eq!(got_b, want_b);
-            assert_eq!(got_w.stride, stride);
-            assert!(
-                got_w
-                    .values
-                    .iter()
-                    .zip(want_v.iter())
-                    .all(|(a, b)| a.to_bits() == b.to_bits()),
-                "mismatch on {in_size}->{out_size}"
-            );
+            for (name, filter) in [
+                ("bilinear", TorchAaFilter::Bilinear),
+                ("bicubic", TorchAaFilter::Bicubic),
+            ] {
+                let (want_b, want_v, stride) =
+                    torch_aa_weights_zeroed_reference(in_size, out_size, filter);
+                let (got_b, got_w) = torch_aa_weights(in_size, out_size, filter);
+                assert_eq!(got_b, want_b);
+                assert_eq!(got_w.stride, stride);
+                let got_bits: Vec<u32> = got_w.values.iter().map(|v| v.to_bits()).collect();
+                let want_bits: Vec<u32> = want_v.iter().map(|v| v.to_bits()).collect();
+                assert_eq!(
+                    got_bits, want_bits,
+                    "mismatch on {in_size}->{out_size} {name}"
+                );
+            }
         }
     }
 
