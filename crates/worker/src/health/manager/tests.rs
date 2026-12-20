@@ -3981,19 +3981,24 @@ struct FlushGate {
 }
 
 /// An engine connection that carries the admin calls and counts the cache flushes it is
-/// asked for. The first `timed_out` of them time out, and each later one passes.
+/// asked for. Each flush fails with `status` when it is set; otherwise the first
+/// `timed_out` of them time out, and each later one passes.
 #[derive(Clone, Debug, Default)]
 struct FlushedEngine {
     flushes: Arc<AtomicUsize>,
     timed_out: usize,
-    unavailable: bool,
-    policy_refused: bool,
-    unauthenticated: bool,
     status: Option<tonic::Status>,
     gate: Option<Arc<FlushGate>>,
 }
 
 impl FlushedEngine {
+    fn failing(status: tonic::Status) -> Self {
+        Self {
+            status: Some(status),
+            ..Default::default()
+        }
+    }
+
     fn flushes(&self) -> usize {
         self.flushes.load(Ordering::SeqCst)
     }
@@ -4033,17 +4038,6 @@ impl EngineConnection for FlushedEngine {
         let n = self.flushes.fetch_add(1, Ordering::SeqCst);
         if let Some(status) = &self.status {
             return Err(status.clone());
-        }
-        if self.policy_refused {
-            let mut status = tonic::Status::unavailable(STALE_POOL_TLS_POLICY);
-            status.set_source(Arc::new(GrpcPolicyRefusal(STALE_POOL_TLS_POLICY)));
-            return Err(status);
-        }
-        if self.unavailable {
-            return Err(tonic::Status::unavailable("keep-alive timed out"));
-        }
-        if self.unauthenticated {
-            return Err(tonic::Status::unauthenticated("stale key"));
         }
         if n < self.timed_out {
             return Err(tonic::Status::deadline_exceeded("the flush timed out"));
@@ -4616,10 +4610,7 @@ async fn a_grpc_dp_engine_deduplicates_timeouts_and_falls_back_past_a_broken_ran
     );
     assert!(result.failed.is_empty(), "{:?}", result.failed);
 
-    let unavail = FlushedEngine {
-        unavailable: true,
-        ..Default::default()
-    };
+    let unavail = FlushedEngine::failing(tonic::Status::unavailable("keep-alive timed out"));
     let healthy = FlushedEngine::default();
     let unavail_reg = WorkerRegistry::new();
     for (rank, engine, key) in [(0, &unavail, "key-0"), (1, &healthy, "key-1")] {
@@ -4650,10 +4641,7 @@ async fn a_grpc_dp_engine_deduplicates_timeouts_and_falls_back_past_a_broken_ran
         );
     }
 
-    let unauth = FlushedEngine {
-        unauthenticated: true,
-        ..Default::default()
-    };
+    let unauth = FlushedEngine::failing(tonic::Status::unauthenticated("stale key"));
     let auth_ok = FlushedEngine::default();
     let auth_reg = WorkerRegistry::new();
     for (rank, engine, key) in [(0, &unauth, "old-key"), (1, &auth_ok, "new-key")] {
@@ -4872,10 +4860,9 @@ async fn a_grpc_dp_engine_falls_back_past_a_rank_with_unsupported_runtime() {
 
 #[tokio::test]
 async fn a_grpc_dp_engine_falls_back_past_a_local_policy_refusal() {
-    let refused = FlushedEngine {
-        policy_refused: true,
-        ..Default::default()
-    };
+    let mut policy_status = tonic::Status::unavailable(STALE_POOL_TLS_POLICY);
+    policy_status.set_source(Arc::new(GrpcPolicyRefusal(STALE_POOL_TLS_POLICY)));
+    let refused = FlushedEngine::failing(policy_status);
     let permitted = FlushedEngine::default();
     let registry = WorkerRegistry::new();
     for (rank, engine, key) in [(0, &refused, "key-0"), (1, &permitted, "key-1")] {
@@ -4989,10 +4976,7 @@ async fn an_uninitialized_grpc_dp_engine_deduplicates_auth_failures_by_connector
     let stale_only = Arc::new(KeyedAuthConnector {
         stale_connects: AtomicUsize::new(0),
         fresh_connects: AtomicUsize::new(0),
-        stale_engine: FlushedEngine {
-            unauthenticated: true,
-            ..Default::default()
-        },
+        stale_engine: FlushedEngine::failing(tonic::Status::unauthenticated("stale key")),
         fresh_engine: FlushedEngine::default(),
     });
     let stale_reg = WorkerRegistry::new();
@@ -5024,10 +5008,7 @@ async fn an_uninitialized_grpc_dp_engine_deduplicates_auth_failures_by_connector
     let mixed_keys = Arc::new(KeyedAuthConnector {
         stale_connects: AtomicUsize::new(0),
         fresh_connects: AtomicUsize::new(0),
-        stale_engine: FlushedEngine {
-            unauthenticated: true,
-            ..Default::default()
-        },
+        stale_engine: FlushedEngine::failing(tonic::Status::unauthenticated("stale key")),
         fresh_engine: FlushedEngine::default(),
     });
     let mixed_reg = WorkerRegistry::new();
@@ -5061,14 +5042,57 @@ async fn an_uninitialized_grpc_dp_engine_deduplicates_auth_failures_by_connector
         ]
     );
     assert!(result.failed.is_empty(), "{:?}", result.failed);
+
+    let rejecting_connector = Arc::new(KeyedAuthConnector {
+        stale_connects: AtomicUsize::new(0),
+        fresh_connects: AtomicUsize::new(0),
+        stale_engine: FlushedEngine::failing(tonic::Status::unauthenticated("stale key")),
+        fresh_engine: FlushedEngine::default(),
+    });
+    let working_connector = Arc::new(KeyedAuthConnector {
+        stale_connects: AtomicUsize::new(0),
+        fresh_connects: AtomicUsize::new(0),
+        stale_engine: FlushedEngine::default(),
+        fresh_engine: FlushedEngine::default(),
+    });
+    let distinct_conn_reg = WorkerRegistry::new();
+    for (rank, connector) in [
+        (0, Arc::clone(&rejecting_connector)),
+        (1, Arc::clone(&working_connector)),
+    ] {
+        let worker = BasicWorkerBuilder::new("grpc://distinct-conn-auth:9000")
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(rank, 2)
+            .api_key("same-key")
+            .engine_connector(connector as Arc<dyn EngineConnector>)
+            .build();
+        distinct_conn_reg.register(Arc::new(worker)).unwrap();
+    }
+    let (result, mut flushed) = WorkerManager::flush_cache_all_with_keys(&distinct_conn_reg).await;
+    assert_eq!(
+        (
+            rejecting_connector.stale_connects.load(Ordering::SeqCst),
+            rejecting_connector.stale_engine.flushes(),
+            working_connector.stale_connects.load(Ordering::SeqCst),
+            working_connector.stale_engine.flushes(),
+        ),
+        (1, 1, 1, 1),
+        "distinct connectors sharing the same key must both be tried"
+    );
+    flushed.sort();
+    assert_eq!(
+        flushed,
+        [
+            "grpc://distinct-conn-auth:9000@0",
+            "grpc://distinct-conn-auth:9000@1",
+        ]
+    );
+    assert!(result.failed.is_empty(), "{:?}", result.failed);
 }
 
 #[tokio::test]
 async fn a_grpc_dp_engine_falls_back_across_independently_authenticated_prebuilt_channels() {
-    let unauth = FlushedEngine {
-        unauthenticated: true,
-        ..Default::default()
-    };
+    let unauth = FlushedEngine::failing(tonic::Status::unauthenticated("stale key"));
     let valid = FlushedEngine::default();
     let registry = WorkerRegistry::new();
     for (rank, engine) in [(0, &unauth), (1, &valid)] {
