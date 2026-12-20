@@ -586,7 +586,7 @@ pub(crate) fn on_live_read_step(step: impl FnMut(u8) + 'static) {
 }
 
 pub(crate) fn clear_live_read_step() {
-    LIVE_READ_STEP.with(|cell| *cell.borrow_mut() = None);
+    drop(LIVE_READ_STEP.with(RefCell::take));
 }
 
 #[test]

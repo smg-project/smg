@@ -112,6 +112,8 @@ impl InProcess {
     #[cold]
     #[inline(never)]
     fn decode_stands_again(&self, key: BookingKey) {
+        // A thread's kept document can trail the cell between an apply's two stores, and the
+        // pair's booking may stand in the newer one.
         let document = self.document.load_full();
         hold::decode_stands_again(self.under(&document), key);
     }
