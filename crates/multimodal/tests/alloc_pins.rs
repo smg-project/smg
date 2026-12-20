@@ -2997,10 +2997,9 @@ fn a_glm53_flash_malformed_video_frame_builds_no_resize_kernels() {
         assert_eq!(cnt.large, 0, "{label}: {cnt:?}");
     }
 
-    // A good-frame-0 / empty-frame-1 resized clip must stay on the one-off road
-    // (never admitting a kernel set into KEPT_KERNELS on the first refusal):
-    // a second refusal therefore still builds the kernel (plus Arc on Found::Again),
-    // whereas premature ClipResize admission would cache-hit and allocate far less.
+    // On the one-off road the first call builds frame 0's kernel set without keeping it
+    // (`Found::Not`) and the second builds it again (`Found::Again`); a `ClipResize` built before
+    // frame 1 is refused would keep the set on the first call, so the second would allocate less.
     let budget_video = PreProcessorConfig::from_json(
         r#"{"do_resize":true,"video_processor_type":"glm","max_image_tokens":200}"#,
     )
@@ -3120,10 +3119,9 @@ fn a_glm53_flash_resized_video_clip_builds_shared_kernels_once() {
     };
     let registry = ModelRegistry::new();
     let spec = registry.lookup(&metadata).expect("the glm53_flash spec");
-    // Equal per-group budgets (6,272 for 1 temporal group; 12,544 for 2) keep the resize target
-    // identical across 1-, 2-, and 3-frame clips. Widths near 300,000 push every kernel buffer
-    // past 1 MiB (and each kernel set past KEPT_BYTES = 4 MiB) on all three width arms while
-    // keeping per-frame scratch under 1 MiB (Portable 0 B, AVX2 241,081 B, AVX-512 514,880 B).
+    // Budgets of 6,272 px per temporal group give all three clips one target. Widths near 300,000
+    // put every kernel buffer over 1 MiB and each set over KEPT_BYTES (none is kept) on all three
+    // width arms, while per-frame scratch stays under 1 MiB (AVX2 241,081 B, AVX-512 514,880 B).
     const KERNEL_MIN_BYTES: usize = 1 << 20;
     let budget_1g =
         PreProcessorConfig::from_json(r#"{"do_resize":true,"min_pixels":1,"max_pixels":6272}"#)
@@ -3158,8 +3156,6 @@ fn a_glm53_flash_resized_video_clip_builds_shared_kernels_once() {
             "recording overflowed: {seen} > {}",
             sizes.len()
         );
-        // Count only kernel buffers (>= 1 MiB: f64 weights, i32 taps, AVX2 lo/wide, AVX-512
-        // LongTaps) so AVX-512's 514,880 B per-frame h_long_band scratch is excluded.
         let kernel_buffers = sizes
             .iter()
             .filter(|&&size| size >= KERNEL_MIN_BYTES)
@@ -3215,8 +3211,6 @@ fn a_glm53_flash_resized_video_clip_builds_shared_kernels_once() {
         "3-frame clip must build exactly 1 shared kernel set: k3={k3} k1={k1} three={c3:?} one={c1:?}"
     );
 
-    // An unresized clip already on the patch grid allocates zero large kernel buffers and stays
-    // within its single output patch buffer plus small metadata.
     let unresized_raw = vec![5_u8; 28 * 28 * 3];
     let unresized = [RgbFrameRef {
         width: 28,
