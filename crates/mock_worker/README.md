@@ -455,7 +455,10 @@ least zero beyond the last point) — when present it replaces the utilisation
 polynomial and makes that polynomial optional (the `calibrate` binary does not
 yet write this key); or, without the table, from
 `decode_fit_vs_utilisation_ms` / `decode_ms` (`{"d","e","f"}` or `[d,e,f]`, ms
-over KV utilisation). Capacity is `kv_capacity_tokens` or
+over KV utilisation). A pass whose total modelled time (prefill, decode and
+shared-tier restore combined) is zero still takes the scheduler's 1 ms floor
+while work remains, as with a zero-cost `--timing linear`. Capacity is
+`kv_capacity_tokens` or
 `kv_capacity_blocks` with `block_size`; `request_overhead_ms` shifts every
 event of a stream. Unknown keys are ignored, and `--block-size`,
 `--kv-tokens`/`--kv-blocks` and `--request-overhead-ms` given explicitly win
