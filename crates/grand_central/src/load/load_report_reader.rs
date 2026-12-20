@@ -60,7 +60,7 @@ impl LoadReportReader {
         self.max_age_ms
     }
 
-    /// The report cutoff for the decision of `facts`, worked out once for all the decision's rows.
+    /// Reuse one pass across all rows of a decision.
     #[inline]
     pub fn pass(&self, facts: &RequestFacts<'_>) -> LoadReportPass {
         LoadReportPass {
@@ -79,7 +79,7 @@ impl LoadReportReader {
     }
 }
 
-/// The shared report cutoff for one request, from [`LoadReportReader::pass`].
+/// One request's reading of the rows, from [`LoadReportReader::pass`].
 #[derive(Clone, Copy, Debug)]
 pub struct LoadReportPass {
     cutoff: LoadReportCutoff,
