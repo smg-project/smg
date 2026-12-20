@@ -1,24 +1,15 @@
-//! The administrative calls a worker forwards to its engine (flush the KV
-//! cache, start and stop a profile): the HTTP form with its timeouts, the
-//! backend-client form with its refusals, and the mapping of either outcome
-//! to a [`WorkerResult`]. The `Worker` methods of `BasicWorker` call these.
-
 use std::{sync::Arc, time::Duration};
 
 use super::engine::{AdminAnswer, EngineConnection};
 use crate::identity::error::{WorkerError, WorkerResult};
 
-/// Timeout for worker HTTP `flush_cache` requests. Matches the gRPC
-/// client's local flush deadline.
+/// Matches the gRPC client's local flush deadline.
 pub(crate) const FLUSH_HTTP_TIMEOUT: Duration = Duration::from_secs(45);
 
-/// Timeout for worker HTTP profile requests. Stopping a profile can take
-/// a long time while the backend serializes large traces. Matches the
-/// gRPC client's profile deadline.
+/// Stopping a profile can take long while the backend serializes large traces; matches the gRPC
+/// client's profile deadline.
 pub(crate) const PROFILE_HTTP_TIMEOUT: Duration = Duration::from_secs(630);
 
-/// An admin call's failure as the worker reports it: the worker, the call
-/// and why.
 pub(crate) fn failed(url: &str, operation: &str, reason: String) -> WorkerError {
     WorkerError::OperationFailed {
         url: url.to_string(),
@@ -27,8 +18,6 @@ pub(crate) fn failed(url: &str, operation: &str, reason: String) -> WorkerError 
     }
 }
 
-/// POST an admin endpoint on an HTTP worker and map the outcome to a
-/// [`WorkerResult`].
 pub(crate) async fn admin_http_post(
     client: &reqwest::Client,
     url: String,
@@ -51,7 +40,6 @@ pub(crate) async fn admin_http_post(
     }
 }
 
-/// Unwrap the optional gRPC client for an admin op, erroring when absent.
 fn require_backend_client(
     url: &str,
     operation: &str,
@@ -60,9 +48,6 @@ fn require_backend_client(
     client.ok_or_else(|| failed(url, operation, "no backend client available".to_string()))
 }
 
-/// A ZMQ engine whose wire carries no control calls (an engine core with
-/// none, a scheduler that declares none) has no admin RPC: refused before
-/// anything is sent.
 fn zmq_admin_unsupported(url: &str, operation: &str) -> WorkerError {
     failed(
         url,
@@ -71,8 +56,6 @@ fn zmq_admin_unsupported(url: &str, operation: &str) -> WorkerError {
     )
 }
 
-/// The worker's backend client for an admin op, refused when the backend
-/// answers none ([`zmq_admin_unsupported`]).
 pub(crate) fn admin_backend_client(
     url: &str,
     operation: &str,
@@ -85,8 +68,6 @@ pub(crate) fn admin_backend_client(
     Ok(client)
 }
 
-/// Map a gRPC admin-op outcome (`success` flag plus message) to a
-/// [`WorkerResult`].
 pub(crate) fn admin_grpc_result(
     url: &str,
     operation: &str,

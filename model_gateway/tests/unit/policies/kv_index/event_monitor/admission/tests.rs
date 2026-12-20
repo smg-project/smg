@@ -1066,6 +1066,36 @@ fn another_ranks_snapshot_chunk_counts_toward_the_snapshot_and_stays_out_of_the_
     assert_eq!(sim.state.resume_sequence(), 4);
 }
 
+/// The relay sends no chunk for a rank that holds no block, so another rank's first chunk
+/// can be all a pinned worker hears of a snapshot: its blocks gauge follows that clear.
+#[test]
+fn another_ranks_snapshot_clears_a_pinned_workers_index_blocks_gauge() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let gauge = || {
+        series_value(
+            &handle,
+            "smg_kv_index_blocks",
+            &["worker=\"grpc://w1:9000\""],
+        )
+    };
+    metrics::with_local_recorder(&recorder, || {
+        let mut sim = Sim::new();
+        sim.state.rank = Some(1);
+        assert_eq!(
+            sim.feed(&batch(1, Some(1), vec![stored(None, &[1, 2, 3])])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(gauge(), Some(3.0));
+        let chunks = snapshot_chunks(5, Some(0), &[vec![stored(None, &[7])]], 1);
+        assert_eq!(sim.feed(&chunks[0]), BatchOutcome::Skipped);
+        assert_eq!(sim.indexer.worker_block_count(sim.worker), 0);
+        assert_eq!(gauge(), Some(0.0), "the gauge after the snapshot's clear");
+    });
+}
+
 /// A pinned worker resyncs once for its own restart. Another rank's restart says nothing
 /// about this worker's blocks.
 #[test]
@@ -1182,6 +1212,59 @@ fn an_unranked_batch_puts_rank_zeros_cursor_in_a_pinned_workers_gauge() {
             gauge(),
             Some(1.0),
             "the gauge is republished on the batch that put the cursor in"
+        );
+    });
+}
+
+/// A pinned worker counts rank 0's degraded cursor from its first batch naming no rank on,
+/// also where the cursor answers that batch with a gap or drops it as stale.
+#[test]
+fn a_first_unranked_batch_the_cursor_does_not_apply_still_moves_a_pinned_workers_gauge() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let gauge = || {
+        series_value(
+            &handle,
+            "smg_kv_event_degraded_ranks",
+            &["worker=\"grpc://w1:9000\""],
+        )
+    };
+    metrics::with_local_recorder(&recorder, || {
+        // Beside a worker pinned to rank 1, rank 0 lost a gap for good: degraded, not yet counted.
+        let pinned = || {
+            Metrics::init_kv_event_series("grpc://w1:9000");
+            let mut sim = Sim::new();
+            sim.state.rank = Some(1);
+            for seq in [1, 4, 4] {
+                sim.feed(&batch(seq, Some(0), vec![]));
+            }
+            assert_eq!((sim.state.degraded_ranks(), gauge()), (0, Some(0.0)));
+            sim
+        };
+
+        let mut sim = pinned();
+        assert_eq!(
+            sim.feed(&batch(6, None, vec![])),
+            BatchOutcome::Gap {
+                expected: 5,
+                received: 6
+            }
+        );
+        let at_the_gap = (sim.state.degraded_ranks(), gauge());
+        assert_eq!(sim.feed(&batch(5, None, vec![])), BatchOutcome::Applied);
+        assert_eq!(sim.feed(&batch(6, None, vec![])), BatchOutcome::Applied);
+        let after_the_replay = (sim.state.degraded_ranks(), gauge());
+
+        let mut sim = pinned();
+        assert_eq!(sim.feed(&batch(4, None, vec![])), BatchOutcome::Skipped);
+        let at_the_stale_batch = (sim.state.degraded_ranks(), gauge());
+
+        assert_eq!(
+            [at_the_gap, after_the_replay, at_the_stale_batch],
+            [(1, Some(1.0)); 3],
+            "degraded ranks and their gauge at the gap, after the replay, at the stale batch"
         );
     });
 }

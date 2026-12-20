@@ -137,7 +137,6 @@ async fn explain_requests_records_gateway_hits_and_leaves_misses_unclassified() 
     let mut receipts = Receipts::default();
     let local_id = receipts.issue("burst", 0, None, false, Some("req/with/slash"), None);
     let remote_id = receipts.issue("burst", 1, None, false, None, None);
-    // Direct sends to a worker are skipped.
     receipts.issue("direct", 0, Some("a"), false, None, None);
 
     let client = http::client().unwrap();
@@ -153,7 +152,6 @@ async fn explain_requests_records_gateway_hits_and_leaves_misses_unclassified() 
 #[tokio::test]
 async fn explain_requests_checks_rid_when_gateway_ring_keys_body_rid() {
     let gateway = writing(|number| match number {
-        // First lookup by `x-request-id` misses; second lookup by `rid` hits.
         0 => {
             let body = r#"{"error":"No decision of that request id is in the ring","code":"DECISION_NOT_KEPT"}"#;
             format!(
@@ -392,7 +390,6 @@ expect:
         !findings.iter().any(|finding| finding.contains("`gateway`")),
         "{findings:?}"
     );
-    // An `of: each` expectation exempts both gateways.
     let each = cell::parse(
         "
 shows: Each gateway is exempted by of each.
@@ -411,7 +408,6 @@ expect:
     .unwrap();
     assert!(expects_local_placement_for(&each.expect, "gateway", true));
     assert!(expects_local_placement_for(&each.expect, "g2", false));
-    // Omitting `of` exempts only the first gateway.
     let omitted = cell::parse(
         "
 shows: Omitted of exempts only the first gateway.
@@ -607,7 +603,6 @@ expect:
         "expected g2 fallback finding even after gateway explain failure: {findings:?}"
     );
 
-    // A missing gateway URL on the first entry must still check and merge `g2`.
     let (missing_trace, missing_findings) = check(
         &loaded,
         &receipts,
@@ -730,8 +725,6 @@ expect:
     );
 }
 
-/// The findings of decision origin for a one-gateway controller cell whose
-/// `expect` holds `entries` beside its answers, on the gateway's `page`.
 async fn origin_findings(entries: &str, page: &str) -> Vec<String> {
     use crate::bed::tests::bed_of;
 
@@ -766,7 +759,6 @@ async fn a_count_the_cell_states_is_its_own_and_every_other_row_is_a_finding() {
     let sheds = "  - metric: { name: smg_policy_sheds_total, \
                  labels: { reason: flow-limit, name: admission-limit }, is: 3 }\n";
 
-    // One reason stated: the other reason and the refusals are still findings.
     let findings = origin_findings(no_session, page).await;
     assert_eq!(findings.len(), 2, "{findings:?}");
     assert!(
@@ -780,12 +772,10 @@ async fn a_count_the_cell_states_is_its_own_and_every_other_row_is_a_finding() {
         "{findings:?}"
     );
 
-    // An entry of no label states every reason, and the refusals are stated beside it.
     let every = "  - metric: { name: smg_policy_placed_without_controller_total, is: 5 }\n";
     let findings = origin_findings(&format!("{every}{sheds}"), page).await;
     assert!(findings.is_empty(), "{findings:?}");
 
-    // An entry of another label value, or of another gateway's page, states nothing here.
     let other = "  - metric: { name: smg_policy_placed_without_controller_total, \
                  labels: { reason: busy }, min: 1 }\n\
                  \x20 - metric: { of: c1, name: smg_policy_sheds_total, is: 3 }\n";

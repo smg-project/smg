@@ -1,9 +1,5 @@
-//! Persistent string-keyed map with structural sharing.
-//!
-//! Snapshots clone in O(1) by sharing the root `Arc`. A write copies only the
-//! nodes along the changed key's path, leaving unrelated subtrees untouched so
-//! readers holding older snapshots keep their point-in-time view without
-//! copying the fleet. Unshared nodes mutate in place.
+//! Persistent string-keyed map whose snapshots clone in O(1); a write copies only the nodes on the
+//! changed key's path, and unshared nodes mutate in place.
 
 use std::{hash::BuildHasher, sync::Arc};
 

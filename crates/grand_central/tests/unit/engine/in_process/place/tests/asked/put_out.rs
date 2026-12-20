@@ -1,10 +1,3 @@
-//! A `Preempt` frame can travel on any session version. For a controller placement, it needs a
-//! live wait on the named lease to stop the first byte.
-//! After eviction the host reports the ordinary lease end. Giving up before send releases the
-//! lease as abandoned. After send, a cancelled completion with no time to first token tells the
-//! controller that the request it named was evicted.
-//! Both sides of a pair share one wait under the lease ID, including for encode requests.
-
 use serde_json::json;
 
 use super::*;
@@ -32,8 +25,6 @@ fn later_with_the_right() -> InProcess {
     granting(document, &load_limits)
 }
 
-/// Priorities 1 through 100 may evict requests at priority 0 or below before the first byte. The
-/// host supports holding requests as a gateway does.
 fn granting(mut document: PolicySpec, load_limits: &serde_json::Value) -> InProcess {
     let written = json!({
         "load_limits": load_limits,
@@ -61,7 +52,6 @@ fn granting(mut document: PolicySpec, load_limits: &serde_json::Value) -> InProc
     InProcess::new(applied.expect("the document validates"))
 }
 
-/// Use a higher term so the raised term floor tells us the link reader took the frame.
 async fn named(host: &Host, peer: &Peer, lease: u64) {
     let term = host.link.term_floor() + 1;
     let frame = proto::Preempt {
@@ -236,7 +226,6 @@ async fn a_frame_read_beside_the_requests_end_puts_nobody_out() {
     assert!(wait.first_byte(), "the buffered answer may go");
 }
 
-/// Without eviction rights in the host spec, the link keeps no wait alongside the lease.
 #[tokio::test(start_paused = true)]
 async fn a_host_takes_no_wait_under_a_document_that_states_no_right() {
     let mut peer = Peer::new(1);
@@ -273,7 +262,6 @@ fn cancelled_decode() -> (u64, i32, i32, u32) {
     (LEASE, side.into(), class.into(), 0)
 }
 
-/// The decode retains the shared mark after the prefill leaves the link.
 #[tokio::test(start_paused = true)]
 async fn a_pair_is_put_out_behind_its_prefills_end() {
     let mut peer = Peer::new(1);
@@ -310,7 +298,6 @@ async fn a_pair_is_put_out_behind_its_prefills_end() {
     assert!(silent(&mut peer));
 }
 
-/// The replacement decode must inherit the original wait's mark.
 #[tokio::test(start_paused = true)]
 async fn a_pair_whose_decode_a_call_placed_keeps_its_wait() {
     let mut peer = Peer::speaking(2, 2);
@@ -352,8 +339,6 @@ async fn a_pair_whose_decode_a_call_placed_keeps_its_wait() {
     assert!(silent(&mut peer));
 }
 
-/// Encoders have no side on the pair's lease. Before either pair send, eviction still releases the
-/// whole lease as abandoned when the host gives up.
 #[tokio::test(start_paused = true)]
 async fn an_encode_request_takes_its_pairs_one_wait() {
     let mut peer = Peer::new(4);

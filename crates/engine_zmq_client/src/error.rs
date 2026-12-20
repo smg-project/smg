@@ -2,16 +2,12 @@
 // Apache-2.0 reference `vllm-engine-core-client` (vllm-project/vllm,
 // rust/src/engine-core-client/src/error.rs). See crate root for provenance.
 
-//! The crate's `Error` variants (encode, decode, transport, a dead engine, the handshake's
-//! deadlines) and its `Result` alias.
-
 use std::{sync::Arc, time::Duration};
 
 use thiserror::Error;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Public error type for the engine ZMQ client.
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("messagepack encode failed for {target_type}: {message}")]
@@ -48,9 +44,8 @@ pub enum Error {
     InputRegistrationTimeout { timeout: Duration },
     #[error("unexpected startup handshake message: {message}")]
     UnexpectedHandshakeMessage { message: String },
-    /// The field order the engine declared for a positional struct at its
-    /// handshake differs from the prefix this client encodes for it: no
-    /// request goes out to be refused one by one.
+    /// The engine's handshake-declared field order for a positional struct differs from the prefix
+    /// this client encodes for it.
     #[error("wire layout mismatch: {message}")]
     WireLayoutMismatch { message: String },
     #[error("unsupported field `{field}` in {context}")]
@@ -84,7 +79,6 @@ pub enum Error {
         limit_frames: usize,
         limit_bytes: usize,
     },
-    /// Queued and actively sending payloads would exceed the client's byte budget.
     #[error(
         "engine input retains {retained_bytes} bytes; request of {request_bytes} bytes exceeds the {limit_bytes} byte budget"
     )]
@@ -100,13 +94,11 @@ pub enum Error {
     #[error("utility call `{method}` is not available on this engine protocol")]
     UtilityUnsupported { method: String },
 
-    /// Allows cloning the same error across multiple request streams.
     #[error(transparent)]
     Shared(Arc<Self>),
 }
 
 impl Error {
-    /// Construct an [`Error::Encode`] for `T`.
     pub fn encode<T>(err: impl std::fmt::Display) -> Self {
         Self::Encode {
             target_type: std::any::type_name::<T>(),
@@ -114,7 +106,6 @@ impl Error {
         }
     }
 
-    /// Construct an [`Error::Decode`] for `T`.
     pub fn decode<T>(err: impl std::fmt::Display) -> Self {
         Self::Decode {
             target_type: std::any::type_name::<T>(),

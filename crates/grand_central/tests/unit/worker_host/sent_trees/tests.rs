@@ -1,5 +1,3 @@
-//! Each page counts as one spec block regardless of request size. Allow at least one page.
-
 use super::*;
 use crate::document::spec::PolicySpec;
 
@@ -47,7 +45,6 @@ fn a_models_tree_is_made_once_with_a_page_of_two_ids() {
     assert_eq!(trees.models(), 2);
 }
 
-/// `left` queues the address. A tick with no trees drains the queue without starting a pass.
 #[test]
 fn a_pass_takes_a_worker_that_left_out_of_every_tree() {
     let trees = SentTrees::default();
@@ -71,7 +68,6 @@ fn a_pass_takes_a_worker_that_left_out_of_every_tree() {
     assert!(trees.due(&spec, now).is_none(), "told once");
 }
 
-/// An updated index entry applies to the existing tree on its next pass.
 #[test]
 fn a_tree_is_held_to_its_own_models_index_entry() {
     let trees = SentTrees::default();
@@ -95,7 +91,6 @@ fn a_tree_is_held_to_its_own_models_index_entry() {
         .due(&halved, made + 2 * second)
         .expect("the next")
         .run();
-    // A prompt leaves whole: the four ids that stood are one prompt's.
     assert_eq!((m.total_token_size(), n.total_token_size()), (0, 8));
     assert!(Arc::ptr_eq(&m, &trees.token_tree("m")));
     trees
@@ -105,7 +100,6 @@ fn a_tree_is_held_to_its_own_models_index_entry() {
     assert_eq!(n.total_token_size(), 8, "under its entry's size");
 }
 
-/// `max_size` counts tokens and holds whole pages of the document's block size, at least one.
 #[test]
 fn a_trees_size_is_its_bound_in_tokens_over_the_documents_block_size() {
     let spec = |max_size: u64, block: u32| {
@@ -133,7 +127,6 @@ fn a_trees_size_is_its_bound_in_tokens_over_the_documents_block_size() {
     assert_eq!(left(u64::MAX, 1), 10);
 }
 
-/// `u32::MAX` disables size enforcement even after that many seconds.
 #[test]
 fn a_cadence_at_its_longest_starts_no_pass() {
     let trees = SentTrees::default();
@@ -145,7 +138,6 @@ fn a_cadence_at_its_longest_starts_no_pass() {
     assert_eq!(m.total_token_size(), 8);
 }
 
-/// Departures during a pass wait for the next tick after it finishes.
 #[test]
 fn a_tick_that_finds_a_pass_running_starts_none_and_keeps_who_left() {
     let trees = SentTrees::default();
@@ -161,7 +153,6 @@ fn a_tick_that_finds_a_pass_running_starts_none_and_keeps_who_left() {
     assert_eq!((held(&m, A), held(&m, B)), (0, 4));
     trees.due(&spec, now).expect("the second's turn").run();
     assert_eq!(held(&m, B), 0);
-    // A pass that never ran lets the next tick start one all the same.
     trees.left(A);
     drop(trees.due(&spec, now).expect("a pass"));
     trees.left(A);

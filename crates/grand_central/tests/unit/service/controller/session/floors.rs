@@ -1,5 +1,3 @@
-//! A gateway's floor above the term: its refusal, its word to the election, and that word's bounds.
-
 use super::*;
 use crate::tests::logs::CapturedLogs;
 
@@ -21,13 +19,11 @@ async fn a_floor_above_the_term_is_refused_at_the_hello_and_at_a_frame() {
 
     let mut session = open(bed.addr).await;
     session.welcomed(1).await;
-    // A floor equal to the term leaves the session open for the next frame.
     session.send(frame(1, None)).await;
     session.send(frame(2, None)).await;
     assert_eq!(session.status().await, refusal);
 }
 
-/// For believed floors above the term, `Hello` and later frames share the last floor sent.
 #[tokio::test]
 async fn a_floor_above_the_term_is_said_to_the_election_once_a_rising_floor() {
     let mut bed = bed(PATIENT).await;
@@ -108,10 +104,8 @@ async fn the_floors_word_logs_one_line_a_rising_floor() {
     );
 }
 
-/// Retaking above the floor proves no rows. A watch resuming from the prior run is still held.
 #[tokio::test]
 async fn a_floor_that_makes_a_fresh_leader_take_again_leaves_its_list_unproven() {
-    /// The store learns the take, then its term. The first opening dates the list's bound.
     async fn leads_under(shared: &Shared, store: &MemoryStore, term: u64) {
         let dated = || !store.list_unproven(Instant::now() + MemoryStore::UNPROVEN_FOR);
         let begun = Instant::now();
@@ -206,7 +200,6 @@ async fn a_floor_past_the_budget_of_terms_is_refused_as_before_and_says_nothing(
     assert_eq!(logged.matches(line).count(), 1, "{logged}");
 }
 
-/// Across processes the take at `floor + 1` may reach `FLOOR_REACH` but may go no higher.
 #[tokio::test]
 async fn a_floor_past_the_reach_is_refused_as_before_and_says_nothing() {
     let logs = CapturedLogs::start();

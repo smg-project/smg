@@ -1,6 +1,5 @@
-//! The worker's engine connection: made once through the connector the
-//! worker was built with, refused without one, kept by a rebuild. The builder
-//! named here is the one without a default connector.
+//! The worker's engine connection: made once through the connector the worker was built with,
+//! refused without one, kept by a rebuild.
 
 use std::{
     sync::{
@@ -59,9 +58,6 @@ fn a_worker_prepares_its_grpc_key_once_per_registration() {
     assert!(EngineDial::for_worker(&http).is_err());
 }
 
-/// A gRPC worker connects through the connector it was built with, once: a
-/// second acquisition hands out the connection the first one made, and the
-/// host reads its own type back as the same allocation.
 #[tokio::test]
 async fn a_grpc_worker_connects_once_through_its_connector() {
     let connector = Arc::new(CountingConnector::default());
@@ -81,8 +77,6 @@ async fn a_grpc_worker_connects_once_through_its_connector() {
     assert!(std::ptr::addr_eq(Arc::as_ptr(&typed), Arc::as_ptr(&first)));
 }
 
-/// A gRPC worker's connection is made with the worker's API key, which the
-/// connection sends on every call; a worker with no key brings none.
 #[tokio::test]
 async fn a_grpc_worker_connects_with_its_api_key() {
     for (key, expected) in [
@@ -134,7 +128,6 @@ async fn a_malformed_grpc_key_refuses_both_new_and_cached_connections() {
     assert!(!logs_contain("made-up"));
 }
 
-/// A gRPC worker built without a connector refuses its connect and says so.
 #[tokio::test]
 async fn a_grpc_worker_built_without_a_connector_refuses_its_connect() {
     let worker = grpc_worker().build();
@@ -154,8 +147,6 @@ async fn a_grpc_worker_built_without_a_connector_refuses_its_connect() {
     assert!(worker.engine_connection_if_initialized().is_none());
 }
 
-/// A connector whose gRPC connect is counted and fails at a bound, as a
-/// connect to an engine that does not answer does.
 #[derive(Debug, Default)]
 struct Unanswered {
     connects: AtomicUsize,
@@ -182,10 +173,6 @@ impl EngineConnector for Unanswered {
     }
 }
 
-/// The acquisitions that queue behind a connect that fails take its
-/// failure: one connect between them, where each queued acquisition
-/// connected again and waited out its own bound. The next one connects
-/// anew.
 #[tokio::test(start_paused = true)]
 async fn the_acquisitions_queued_behind_a_failed_connect_take_its_failure() {
     let connector = Arc::new(Unanswered::default());
@@ -218,9 +205,6 @@ async fn the_acquisitions_queued_behind_a_failed_connect_take_its_failure() {
     assert!(worker.engine_connection_if_initialized().is_none());
 }
 
-/// A ZMQ worker built without a connector refuses its connect as well, at
-/// once and in the same words. No handshake driver starts, for an
-/// acquisition or for a probe, and the slot stays empty.
 #[tokio::test]
 async fn a_zmq_worker_built_without_a_connector_refuses_its_connect() {
     let worker = <BasicWorkerBuilder>::new("ipc://engine.ipc")
@@ -249,9 +233,6 @@ async fn a_zmq_worker_built_without_a_connector_refuses_its_connect() {
     assert!(worker.engine_connection_if_initialized().is_none());
 }
 
-/// A ZMQ worker built without a connector answers its health check with the
-/// acquisition's refusal: the health log names the cause, where a probe
-/// that only read not ready named none.
 #[tokio::test]
 async fn a_zmq_worker_built_without_a_connector_names_it_at_its_health_check() {
     let worker = <BasicWorkerBuilder>::new("ipc://engine.ipc")
@@ -276,9 +257,6 @@ async fn a_zmq_worker_built_without_a_connector_names_it_at_its_health_check() {
     );
 }
 
-/// A ZMQ worker the builder was handed a connection for needs no connector
-/// at its health check: the check serves the connection in the slot, as the
-/// acquisition does, and starts no driver.
 #[tokio::test]
 async fn a_zmq_worker_handed_its_connection_is_healthy_without_a_connector() {
     let worker = <BasicWorkerBuilder>::new("ipc://engine.ipc")
@@ -297,8 +275,6 @@ async fn a_zmq_worker_handed_its_connection_is_healthy_without_a_connector() {
     );
 }
 
-/// A rebuild over a live worker keeps the connector the worker was built
-/// with: the replacement connects the way the worker it replaces does.
 #[tokio::test]
 async fn a_rebuild_keeps_the_engine_connector() {
     let connector = Arc::new(CountingConnector::default());
@@ -313,9 +289,6 @@ async fn a_rebuild_keeps_the_engine_connector() {
     assert_eq!(connector.connects(), 1);
 }
 
-/// The rank workers of one ZMQ engine group run one handshake between them:
-/// each probe finds the connection the first one made, and a dead connection
-/// one rank's probe retires is retired for every rank.
 #[tokio::test]
 async fn the_rank_workers_of_a_zmq_group_connect_once_between_them() {
     let connector = Arc::new(CountingConnector::default());
@@ -352,10 +325,6 @@ async fn the_rank_workers_of_a_zmq_group_connect_once_between_them() {
     }
 }
 
-/// Revoking a gRPC `InferencePool` worker's plaintext policy while
-/// `connect_grpc` is in flight must reject `engine_connection()`, drop the
-/// opened connection instead of caching it, and fail subsequent calls at the
-/// entry check without dialing again.
 #[tokio::test]
 async fn grpc_engine_connection_fails_closed_when_pool_tls_guard_turns_stale_during_connect() {
     use std::collections::{HashMap, HashSet};
@@ -428,7 +397,6 @@ async fn grpc_engine_connection_fails_closed_when_pool_tls_guard_turns_stale_dur
     );
     assert_eq!(connector.connects.load(Ordering::SeqCst), 1);
 
-    // Subsequent call must fail at the entry check without dialing again.
     let second_err = worker
         .engine_connection()
         .await
@@ -443,9 +411,8 @@ async fn grpc_engine_connection_fails_closed_when_pool_tls_guard_turns_stale_dur
     );
     assert_eq!(connector.connects.load(Ordering::SeqCst), 1);
 
-    // Restoring plaintext makes `engine_connection_if_initialized()` read the
-    // cell directly; an empty result confirms the revoked connection was
-    // dropped rather than merely hidden behind the stale guard.
+    // Restoring plaintext makes `engine_connection_if_initialized()` read the cell directly; an
+    // empty result confirms the revoked connection was dropped, not hidden behind the stale guard.
     connector.registry.replace_snapshot(
         HashMap::new(),
         HashSet::from([InferencePoolKey::new("ml", "grpc-pool").unwrap()]),

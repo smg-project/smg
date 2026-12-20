@@ -1,9 +1,3 @@
-//! With `explain.sample` set to N above zero, each thread keeps every Nth identifiable
-//! decision in these single-request cases. A nonempty request ID wins. Otherwise use
-//! the host's ID, reading its named header only if sampling is enabled and the host
-//! left `explain_id` unset. An empty result neither advances the count nor creates a record.
-//! A lone pick uses the caller's timestamp if supplied, otherwise the time it was kept.
-
 use std::{
     cell::Cell,
     sync::{atomic::Ordering, Arc},
@@ -86,7 +80,6 @@ fn placed(
     at.expect("a worker of the list")
 }
 
-/// A sampled round-robin request still takes exactly one turn.
 #[test]
 fn a_sample_changes_no_answer() {
     let turns = |sample: u32| {
@@ -113,7 +106,6 @@ fn a_sample_changes_no_answer() {
     }
 }
 
-/// Here the plain pick needs no lease ID.
 #[test]
 fn a_kept_place_is_the_pick_as_it_was_taken() {
     let engine = hosted(&sampling("round_robin", 2));
@@ -150,7 +142,6 @@ fn a_kept_place_is_the_pick_as_it_was_taken() {
     );
 }
 
-/// A route-filtered pick needs no lease ID either.
 #[test]
 fn a_request_held_to_its_rules_workers_is_kept_as_the_pick_it_was() {
     let engine = hosted(&sampling("round_robin", 2));
@@ -197,7 +188,6 @@ fn a_kept_place_is_dated_at_the_instant_its_caller_states() {
     assert_eq!(record.at, taken, "the instant its caller stated");
 }
 
-/// As for a noted pick, use the registered rank even when it differs from the list position.
 #[test]
 fn a_kept_place_names_the_rank_its_worker_registered() {
     const RANKS: [u16; 3] = [2, 0, 1];
@@ -354,7 +344,6 @@ fn the_header_a_host_names_is_read_under_a_sample_alone() {
     assert_eq!(reads(1, None, Some("host")), (0, false), "its host's word");
 }
 
-/// The flags mark single-pick placement and lease events needed by a stage or send count.
 #[test]
 fn a_place_a_noted_place_and_a_whole_decision_are_kept_under_a_hosts_id() {
     let roads = [
@@ -382,7 +371,6 @@ fn a_place_a_noted_place_and_a_whole_decision_are_kept_under_a_hosts_id() {
     }
 }
 
-/// Even a session header visible to stages and used as the routing key must stay out of the JSON.
 #[test]
 fn a_records_json_holds_no_fact_of_its_request() {
     let mut document = sampling("least_load", 1);
@@ -421,7 +409,6 @@ fn a_records_json_holds_no_fact_of_its_request() {
     assert!(written.contains("\"decision\""), "{written}");
 }
 
-/// Scoring every worker requires building the request even if a plain pick could skip it.
 #[test]
 fn a_whole_decision_is_kept_as_it_was_answered() {
     let engine = hosted(&sampling("least_load", 1));
@@ -450,7 +437,6 @@ fn a_whole_decision_is_kept_as_it_was_answered() {
     assert_eq!((record.decision, record.at), (shed, later));
 }
 
-/// The recorded shadow verdict must agree with the binding's counter.
 #[test]
 fn a_singles_record_holds_what_its_shadow_said() {
     let mut document = sampling("power_of_two", 1);
@@ -478,7 +464,6 @@ fn a_singles_record_holds_what_its_shadow_said() {
     assert_eq!(*written, picked.0.to_string(), "{json}");
 }
 
-/// A noted pick shares the decision and timestamp of its lease.
 #[test]
 fn a_noted_place_is_kept_as_it_was_noted() {
     let engine = hosted(&noting(1));
@@ -537,7 +522,6 @@ fn a_request_held_to_its_rules_workers_is_noted_as_the_pick_it_was() {
     assert_eq!(turns, [2, 1, 2, 1, 2, 1], "turn about");
 }
 
-/// Only the session table needs lease notifications, and this binding has no session rule.
 #[test]
 fn a_place_is_kept_under_a_table_that_alone_takes_a_word() {
     let engine = hosted(&ruled_ahead(sampling("round_robin", 2)));
@@ -559,7 +543,6 @@ fn a_place_is_kept_under_a_table_that_alone_takes_a_word() {
     );
 }
 
-/// If the maker cannot supply the ID directly, sampling builds the plain request once for its ID.
 #[test]
 fn a_request_that_is_never_made_is_asked_its_id_under_a_sample_alone() {
     let placed_under = |sample: u32, requests: u32| {
@@ -612,7 +595,6 @@ fn the_count_is_each_threads_own_and_starts_over_under_another_document() {
     assert_eq!(kept(engine, &["b-1", "b-2", "b-3"]), [false, false, true]);
 }
 
-/// Applying a new spec also resets the thread's count, even at the same sampling rate.
 #[test]
 fn a_document_put_in_force_starts_with_an_empty_ring() {
     let engine = hosted(&sampling("round_robin", 2));

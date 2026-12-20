@@ -1,5 +1,3 @@
-//! A matched binding's labels restrict all three pools by registration.
-
 use std::{collections::BTreeSet, sync::Arc, time::Instant};
 
 use super::{
@@ -18,7 +16,6 @@ use crate::{
     worker_host::{Members, Objects},
 };
 
-/// The encoders and prefills share one runtime and form one push class.
 fn of_tier(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -54,7 +51,6 @@ fn of_tier(
     written_ready(store, objects, facts)
 }
 
-/// Each role uses a seeded draw among eligible workers.
 fn long_requests_held_to_gold() -> AppliedSpec {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"labels":["tier=gold"]},
@@ -109,7 +105,6 @@ fn a_fact_of_the_request_chooses_an_encode_requests_labels_through_a_served_cont
     assert_eq!((decodes.len(), encoders.len()), (3, 3), "a short request");
 }
 
-/// Only the decode ring reads the worker number.
 fn named_decodes_held_to_gold() -> AppliedSpec {
     let presets = PolicySpec::epd_presets("random", "round_robin", "consistent_hashing");
     let mut document = presets.expect("presets of this build");
