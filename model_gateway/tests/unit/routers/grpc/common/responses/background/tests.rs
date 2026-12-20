@@ -1832,7 +1832,14 @@ async fn expires_once(scripted: &Arc<ScriptedUnstoredStorage>, status: &str, aft
     let storage: Arc<dyn ResponseStorage> = scripted.clone();
     tokio::task::yield_now().await;
     assert!(scripted.write_actions.lock().is_empty());
-    assert_eq!(scripted.expirations(), [("resp_u".to_string(), after)]);
+    let asked = scripted.expirations();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0].0, "resp_u");
+    assert!(
+        asked[0].1 <= after && asked[0].1 + Duration::from_secs(2) >= after,
+        "expected expiry within 2 s of {after:?}, got {:?}",
+        asked[0].1
+    );
     let deadline = scripted.deadline("resp_u").expect("deadline recorded");
     tokio::time::sleep_until(deadline - Duration::from_secs(1)).await;
     assert_eq!(stored_status(&storage, "resp_u").await, status);
@@ -2046,7 +2053,7 @@ async fn an_unstored_record_closed_by_its_own_work_gets_one_expiry() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_unstored_record_its_work_found_committed_gets_one_expiry() {
+async fn an_unstored_record_its_work_found_committed_tightens_its_expiry_to_the_write() {
     let scripted = Arc::new(ScriptedUnstoredStorage::new());
     let started = tokio::time::Instant::now();
     let store = scripted.clone();
@@ -2059,13 +2066,16 @@ async fn an_unstored_record_its_work_found_committed_gets_one_expiry() {
     tokio::task::yield_now().await;
     tokio::task::yield_now().await;
     let tightened = UNSTORED_RETENTION - Duration::from_secs(5) - STATUS_WATCH;
-    assert_eq!(
-        scripted.expirations(),
-        [
-            ("resp_u".to_string(), UNSTORED_RETENTION),
-            ("resp_u".to_string(), tightened),
-        ]
+    let asked = scripted.expirations();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert_eq!(asked[0].0, "resp_u");
+    assert!(
+        asked[0].1 <= UNSTORED_RETENTION
+            && asked[0].1 + Duration::from_secs(2) >= UNSTORED_RETENTION,
+        "expected first expiry near {UNSTORED_RETENTION:?}, got {:?}",
+        asked[0].1
     );
+    assert_eq!(asked[1], ("resp_u".to_string(), tightened));
     let expected_deadline = started + UNSTORED_RETENTION;
     assert_eq!(scripted.deadline("resp_u"), Some(expected_deadline));
     let storage: Arc<dyn ResponseStorage> = scripted.clone();
@@ -2265,6 +2275,111 @@ async fn an_unstored_record_retries_transient_delete_failures_after_window() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_unstored_record_overdue_starts_delete_immediately_and_bounds_delayed_zero_ttl_expiry() {
+    let scripted = Arc::new(ScriptedUnstoredStorage::new());
+    let storage = queue_unstored(&scripted).await;
+    lose_next_answer(&scripted);
+    let eleven_min_ago = chrono::Utc::now().timestamp() - 11 * 60;
+    let _ = transition(&storage, "resp_u", None, |mut raw| {
+        raw["completed_at"] = json!(eleven_min_ago);
+        with_status(raw, "cancelled", None)
+    })
+    .await;
+    scripted.push_expire_action(ExpireAction::Delay(Duration::from_secs(5)));
+    scripted.fail_deletes(usize::MAX);
+    let registry = Arc::new(BackgroundResponses::new(4));
+    let slot = registry.admit("resp_u").unwrap();
+    drive(storage.clone(), None, slot, async { Ok(()) }).await;
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+    assert_eq!(scripted.delete_contexts.lock().len(), 1);
+    assert!(scripted.expirations().is_empty());
+
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(
+        scripted.expirations(),
+        [("resp_u".to_string(), Duration::ZERO)]
+    );
+    assert!(scripted.deadline("resp_u").is_some());
+    assert!(stored_raw(&storage, "resp_u").await.is_object());
+
+    // A hung overdue zero-TTL expiry is still bounded and releases its timer slot.
+    let hung = Arc::new(ScriptedUnstoredStorage::new());
+    let h_storage = queue_unstored(&hung).await;
+    let closed = json!({"store": false, "status": "cancelled"});
+    hung.push_expire_action(ExpireAction::Delay(Duration::from_secs(120)));
+    hung.fail_deletes(usize::MAX);
+    retire_unstored(&h_storage, None, "resp_u", &closed, Duration::ZERO);
+    tokio::time::sleep(terminal_write_window(STATUS_WATCH) + Duration::from_secs(2)).await;
+    assert!(hung.expirations().is_empty());
+    retire_unstored(&h_storage, None, "resp_u", &closed, Duration::ZERO);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(hung.expirations(), [("resp_u".to_string(), Duration::ZERO)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unstored_record_local_run_supplies_missing_context_without_extending_deadline() {
+    struct OnDrop<F: FnOnce()>(Option<F>);
+    impl<F: FnOnce()> Drop for OnDrop<F> {
+        fn drop(&mut self) {
+            if let Some(f) = self.0.take() {
+                f();
+            }
+        }
+    }
+
+    let scripted = Arc::new(ScriptedUnstoredStorage::new());
+    let storage = queue_unstored(&scripted).await;
+    let registry = Arc::new(BackgroundResponses::new(4));
+    let slot = registry.admit("resp_u").unwrap();
+    let (started_tx, started_rx) = oneshot::channel::<()>();
+    let mut run_ctx = StorageRequestContext::new();
+    run_ctx.set("x-tenant", "run-tenant");
+    let run_storage = Arc::clone(&storage);
+    let work_scripted = Arc::clone(&scripted);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test awaits the background run task before finishing"
+    )]
+    let run = tokio::spawn(async move {
+        drive(run_storage, Some(run_ctx), slot, async move {
+            let on_cancel = Arc::clone(&work_scripted);
+            let _arm = OnDrop(Some(move || on_cancel.fail_reads(3)));
+            work_scripted
+                .push_write_action(WriteAction::CommitThenTimeout(Duration::from_secs(120)));
+            let _ = started_tx.send(());
+            finish_as(work_scripted, "completed").await;
+            Ok(())
+        })
+        .await;
+    });
+
+    started_rx.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(stored_status(&storage, "resp_u").await, "completed");
+    assert!(scripted.expirations().is_empty());
+
+    let answer = cancel_with(&registry, &storage, None, None, "resp_u").await;
+    assert_eq!(answer.status(), StatusCode::BAD_REQUEST);
+    tokio::task::yield_now().await;
+    let claimed_deadline = scripted.deadline("resp_u").expect("cancel claimed timer");
+    assert_eq!(*scripted.expire_contexts.lock(), vec![None]);
+
+    run.await.unwrap();
+    assert_eq!(scripted.deadline("resp_u"), Some(claimed_deadline));
+    assert_eq!(scripted.expirations().len(), 1);
+
+    tokio::time::sleep_until(claimed_deadline - Duration::from_secs(1)).await;
+    assert_eq!(stored_status(&storage, "resp_u").await, "completed");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(stored_raw(&storage, "resp_u").await, Value::Null);
+    assert_eq!(
+        *scripted.delete_contexts.lock(),
+        vec![Some("run-tenant".to_string())]
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_unstored_record_read_closed_late_never_extends_shared_deadline() {
     let closer = Arc::new(ScriptedUnstoredStorage::new());
     let reader = Arc::new(closer.share_backend());
@@ -2276,9 +2391,13 @@ async fn an_unstored_record_read_closed_late_never_extends_shared_deadline() {
     store_record(&closing, &queued, &request, None, None)
         .await
         .unwrap();
-    let closed = set_stored_status(&closing, "resp_u", "cancelled", None, None)
-        .await
-        .unwrap();
+    let nine_min_ago = chrono::Utc::now().timestamp() - 9 * 60;
+    let closed = transition(&closing, "resp_u", None, |mut raw| {
+        raw["completed_at"] = json!(nine_min_ago);
+        with_status(raw, "cancelled", None)
+    })
+    .await
+    .unwrap();
     assert!(matches!(closed, Transition::Moved(_)));
     tokio::task::yield_now().await;
     let first_deadline = closer.deadline("resp_u").expect("closer set deadline");
@@ -2294,9 +2413,13 @@ async fn an_unstored_record_read_closed_late_never_extends_shared_deadline() {
         closer.expirations(),
         [("resp_u".to_string(), UNSTORED_RETENTION)]
     );
-    assert_eq!(
-        reader.expirations(),
-        [("resp_u".to_string(), UNSTORED_RETENTION)]
+    let reader_asked = reader.expirations();
+    assert_eq!(reader_asked.len(), 1, "{reader_asked:?}");
+    assert_eq!(reader_asked[0].0, "resp_u");
+    assert!(
+        reader_asked[0].1 <= Duration::from_secs(61) && reader_asked[0].1 > Duration::from_secs(30),
+        "expected remaining ~61 s window, got {:?}",
+        reader_asked[0].1
     );
     assert_eq!(reader.deadline("resp_u"), Some(first_deadline));
     tokio::time::sleep(Duration::from_secs(26)).await;
