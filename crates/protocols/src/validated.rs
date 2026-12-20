@@ -1275,7 +1275,7 @@ fn typed<T: DeserializeOwned + Validate + Normalizable + 'static>(
 }
 
 /// Serves only the `Err` arm in `typed`, which never runs: `check` only
-/// borrows the payload. Worded as `json_rejection` words a syntax error.
+/// borrows the payload. Shares the `"JSON syntax error: "` prefix with `json_rejection`.
 #[cfg(feature = "axum")]
 #[cold]
 fn json_parse_rejection(err: &serde_json::Error) -> Response {
