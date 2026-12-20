@@ -995,6 +995,7 @@ async fn messages_realistic_body(
 ) -> Response {
     let mut completion_tokens = 0u32;
     let mut finish_reason = "stop";
+    let mut done = false;
     while let Some(ev) = rx.recv().await {
         match ev {
             engine::GenEvent::Token { .. } => {
@@ -1013,8 +1014,12 @@ async fn messages_realistic_body(
             } => {
                 completion_tokens = c;
                 finish_reason = reason;
+                done = true;
             }
         }
+    }
+    if !done {
+        return engine_closed_response();
     }
     let answer = MessageAnswer {
         text: "mock".to_string(),
@@ -1096,7 +1101,7 @@ fn messages_realistic_frames(
                             finish_reason,
                         },
                     ),
-                    None => return None,
+                    None => return Some((Err(engine_closed_error()), (St::Ended, model))),
                 },
                 St::MessageDelta {
                     served,
@@ -1183,7 +1188,7 @@ fn canned_stream(
             let id = endpoint.mock_id();
             let token = token_chunk(endpoint, id, &cfg.model_id).to_string();
             for _ in 0..cfg.output_tokens {
-                events.push(Ok(Event::default().data(token.clone())));
+                events.push(Ok(Event::default().data(token.as_str())));
             }
             let frame = final_chunk(endpoint, id, &cfg.model_id);
             events.push(Ok(Event::default().data(frame.to_string())));
@@ -1498,6 +1503,26 @@ fn injected_error(status: u16) -> Response {
         .into_response()
 }
 
+fn engine_closed_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        "engine closed stream before completion",
+    )
+}
+
+fn engine_closed_response() -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({
+            "error": {
+                "message": "engine closed stream before completion",
+                "type": "server_error",
+            }
+        })),
+    )
+        .into_response()
+}
+
 fn realistic_usage(prompt_tokens: u32, completion_tokens: u32, cached_tokens: u32) -> Value {
     json!({
         "prompt_tokens": prompt_tokens,
@@ -1518,6 +1543,7 @@ async fn realistic_completion(
 ) -> Response {
     let mut completion_tokens = 0u32;
     let mut cached_tokens = 0u32;
+    let mut done = false;
     while let Some(ev) = rx.recv().await {
         match ev {
             engine::GenEvent::Token { .. } => {
@@ -1536,8 +1562,12 @@ async fn realistic_completion(
             } => {
                 completion_tokens = c;
                 cached_tokens = cached;
+                done = true;
             }
         }
+    }
+    if !done {
+        return engine_closed_response();
     }
     let usage = realistic_usage(prompt_tokens, completion_tokens, cached_tokens);
     let body = match endpoint {
@@ -1615,7 +1645,7 @@ fn realistic_frames(
                             }
                         }
                         (
-                            Event::default().data(token_frame.clone()),
+                            Event::default().data(token_frame.as_str()),
                             St::Active {
                                 rx,
                                 served: served + 1,
@@ -1640,11 +1670,10 @@ fn realistic_frames(
                         (Event::default().data(frame.to_string()), next)
                     }
                     None => {
-                        let err = io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "engine closed stream before completion",
-                        );
-                        return Some((Err(err), (St::Ended, request_id, model, token_frame)));
+                        return Some((
+                            Err(engine_closed_error()),
+                            (St::Ended, request_id, model, token_frame),
+                        ));
                     }
                 },
                 St::Usage(frame) => (Event::default().data(frame.to_string()), St::Closing),
@@ -2070,12 +2099,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_dropped_engine_channel_ends_the_stream_in_an_error() {
-        let (tx, rx) = mpsc::unbounded_channel();
-        tx.send(token()).unwrap();
-        drop(tx);
+    async fn a_dropped_engine_channel_ends_realistic_answers_in_an_error() {
+        let truncated = || {
+            let (tx, rx) = mpsc::unbounded_channel();
+            tx.send(token()).unwrap();
+            rx
+        };
         let frames: Vec<Result<Event, io::Error>> = realistic_frames(
-            rx,
+            truncated(),
             "mock-http-0".to_string(),
             "m".to_string(),
             Endpoint::Chat,
@@ -2090,6 +2121,44 @@ mod tests {
             matches!(&frames[1], Err(e) if e.kind() == io::ErrorKind::UnexpectedEof),
             "{:?}",
             frames[1]
+        );
+
+        let completion = realistic_completion(
+            truncated(),
+            "mock-http-0".to_string(),
+            "m".to_string(),
+            3,
+            Endpoint::Chat,
+            None,
+        )
+        .await;
+        assert_eq!(completion.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            json_of(completion).await["error"]["message"],
+            "engine closed stream before completion"
+        );
+
+        let msg_frames: Vec<Result<Event, io::Error>> =
+            messages_realistic_frames(truncated(), "m".to_string(), 3, None)
+                .collect()
+                .await;
+        assert_eq!(
+            msg_frames.len(),
+            4,
+            "start, block start, token, unexpected EOF"
+        );
+        assert!(msg_frames[..3].iter().all(Result::is_ok));
+        assert!(
+            matches!(&msg_frames[3], Err(e) if e.kind() == io::ErrorKind::UnexpectedEof),
+            "{:?}",
+            msg_frames[3]
+        );
+
+        let msg_body = messages_realistic_body(truncated(), "m", 3, None).await;
+        assert_eq!(msg_body.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            json_of(msg_body).await["error"]["message"],
+            "engine closed stream before completion"
         );
     }
 
