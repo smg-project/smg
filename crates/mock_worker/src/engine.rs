@@ -7054,4 +7054,471 @@ mod tests {
             }
         }
     }
+
+    fn rng_next(state: &mut u64, n: usize) -> usize {
+        *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((z ^ (z >> 31)) as usize) % n
+    }
+
+    #[derive(Default)]
+    struct PropReq {
+        id: String,
+        arrive: usize,
+        prompt: Vec<u32>,
+        max_new: u32,
+        abort_at: Option<usize>,
+        drop_at: Option<usize>,
+        rx: Option<mpsc::UnboundedReceiver<GenEvent>>,
+        tokens: Vec<u32>,
+        cached: Option<u32>,
+        done: Option<&'static str>,
+        aborted: bool,
+        dropped: bool,
+    }
+
+    const COV_REMOVED: u8 = 1;
+    const COV_CLEARED: u8 = 2;
+    const COV_CACHED: u8 = 4;
+    const COV_OVER_CAP: u8 = 8;
+    const COV_ABORT: u8 = 16;
+    const COV_DROP: u8 = 32;
+    const COV_ZERO_NEW: u8 = 64;
+
+    type PropTrace = (
+        Vec<(u64, Vec<common::KvCacheEvent>)>,
+        Vec<(String, Vec<u32>, Option<&'static str>, Option<u32>)>,
+        u64,
+        usize,
+    );
+
+    impl PropReq {
+        fn drain(&mut self, p: &EngineParams, cov: &mut u8, ctx: &str) {
+            let bs = p.block_size.max(1);
+            let Some(rx) = self.rx.as_mut() else { return };
+            while let Ok(ev) = rx.try_recv() {
+                assert!(self.done.is_none(), "{ctx}: post-Done {}", self.id);
+                let (pt, ct) = match ev {
+                    GenEvent::Token {
+                        token_id,
+                        prompt_tokens,
+                        cached_tokens,
+                    } => {
+                        self.tokens.push(token_id);
+                        assert!(self.tokens.len() <= self.max_new as usize, "{ctx}: extra");
+                        (prompt_tokens, cached_tokens)
+                    }
+                    GenEvent::Done {
+                        finish_reason,
+                        prompt_tokens,
+                        completion_tokens,
+                        cached_tokens,
+                    } => {
+                        assert_eq!(completion_tokens, self.tokens.len() as u32, "{ctx}: compl");
+                        match finish_reason {
+                            "length" => {
+                                assert!(
+                                    !self.aborted && completion_tokens == self.max_new,
+                                    "{ctx}"
+                                );
+                                *cov |= u8::from(self.max_new == 0) * COV_ZERO_NEW;
+                            }
+                            "abort" => assert!(self.aborted, "{ctx}: unexpected abort"),
+                            other => panic!("{ctx}: finish_reason {other}"),
+                        }
+                        self.done = Some(finish_reason);
+                        (prompt_tokens, cached_tokens)
+                    }
+                };
+                let lim = if p.prefix_cache && pt > 0 {
+                    ((pt - 1) / bs) * bs
+                } else {
+                    0
+                };
+                assert_eq!(pt, self.prompt.len() as u32, "{ctx}: prompt_tokens");
+                assert!(ct % bs == 0 && ct <= lim, "{ctx}: cached {ct} for {pt}");
+                assert!(self.cached.replace(ct).is_none_or(|x| x == ct), "{ctx}: ct");
+                *cov |= u8::from(ct > 0) * COV_CACHED;
+            }
+        }
+    }
+
+    fn gen_workload(
+        mut s: u64,
+        bs: usize,
+        max_p: usize,
+        max_n: u32,
+    ) -> (Vec<PropReq>, Option<usize>) {
+        let reqs = (0..3 + rng_next(&mut s, 9))
+            .map(|idx| {
+                let arrive = rng_next(&mut s, 7);
+                let len = if rng_next(&mut s, 3) == 0 {
+                    let m = 1 + rng_next(&mut s, (max_p / bs.max(1)).max(1));
+                    (m * bs + rng_next(&mut s, 3))
+                        .saturating_sub(1)
+                        .clamp(1, max_p)
+                } else {
+                    1 + rng_next(&mut s, max_p)
+                };
+                let prompt: Vec<u32> = if rng_next(&mut s, 3) < 2 {
+                    let (shared, stem) = (
+                        rng_next(&mut s, len + 1),
+                        1_000 * (1 + rng_next(&mut s, 3) as u32),
+                    );
+                    (0..shared as u32)
+                        .map(|i| stem + i)
+                        .chain((shared..len).map(|_| 50_000 + rng_next(&mut s, 200) as u32))
+                        .collect()
+                } else {
+                    (0..len as u32)
+                        .map(|i| 100_000 + (idx as u32) * 1_000 + i)
+                        .collect()
+                };
+                let max_new = match rng_next(&mut s, 8) {
+                    0 => 0,
+                    1 => 1,
+                    _ => 2 + rng_next(&mut s, max_n.saturating_sub(1).max(1) as usize) as u32,
+                };
+                let (abort_at, drop_at) = match rng_next(&mut s, 10) {
+                    0 => (Some(arrive + rng_next(&mut s, 6)), None),
+                    1 => (None, Some(arrive + rng_next(&mut s, 6))),
+                    _ => (None, None),
+                };
+                PropReq {
+                    id: format!("req-{idx}"),
+                    arrive,
+                    prompt,
+                    max_new,
+                    abort_at,
+                    drop_at,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        (
+            reqs,
+            (rng_next(&mut s, 5) == 0).then(|| 1 + rng_next(&mut s, 8)),
+        )
+    }
+
+    fn verify_pool(st: &SchedulerState, p: &EngineParams, ctx: &str) -> bool {
+        let (pool, bs) = (&st.pool, p.block_size.max(1));
+        assert_eq!(pool.free_lru.len(), pool.tick_of.len(), "{ctx}: lru len");
+        let lru = pool
+            .free_lru
+            .iter()
+            .all(|&(t, h)| pool.tick_of.get(&h) == Some(&t) && pool.refs.get(&h) == Some(&0));
+        assert!(lru, "{ctx}: lru/tick/ref mismatch");
+        let part = st.running.iter().filter(|r| r.partial).count() as u64;
+        if p.prefix_cache {
+            let mut want: KeyMap<u32> = KeyMap::default();
+            for h in st.running.iter().flat_map(|r| r.held.iter().copied()) {
+                *want.entry(h).or_default() += 1;
+            }
+            for (&h, &r) in &pool.refs {
+                assert_eq!(r, want.get(&h).copied().unwrap_or(0), "{ctx}: ref {h}");
+                assert_eq!(r == 0, pool.tick_of.contains_key(&h), "{ctx}: lru {h}");
+            }
+            assert!(
+                want.iter().all(|(h, w)| pool.refs.get(h) == Some(w)),
+                "{ctx}"
+            );
+            assert_eq!(pool.allocated, pool.refs.len() as u64 + part, "{ctx}");
+        } else {
+            assert!(pool.refs.is_empty() && pool.free_lru.is_empty(), "{ctx}");
+            let held: u64 = st.running.iter().map(|r| r.held.len() as u64).sum::<u64>() + part;
+            assert_eq!(pool.allocated, held, "{ctx}: anon alloc");
+        }
+        let (cap, used) = (p.capacity_blocks(), pool.referenced());
+        // A lone request that cannot fit is over-allocated rather than deadlocked.
+        let lim = if st.running.len() == 1 {
+            cap.max(blocks_for(st.running[0].seq_len(), bs))
+        } else {
+            cap
+        };
+        assert!(
+            used <= lim && st.running.len() <= p.max_running,
+            "{ctx}: cap"
+        );
+        assert_eq!(st.held_ids.values().sum::<usize>(), st.in_flight(), "{ctx}");
+        used > cap
+    }
+
+    fn run_prop(
+        label: &str,
+        seed: u64,
+        p: &EngineParams,
+        shape: (usize, u32, usize),
+    ) -> (PropTrace, u8) {
+        let (bs, (max_p, max_n, max_passes)) = (p.block_size.max(1), shape);
+        let (mut reqs, reset_pass) = gen_workload(seed, bs as usize, max_p, max_n);
+        let main_idx = p
+            .kv_cache_groups
+            .iter()
+            .position(|g| KvCacheGroup::MAIN_KINDS.contains(&g.kind.as_str()));
+        let unrec = unrecorded_mask(&p.kv_cache_groups);
+        let last_ev = reqs
+            .iter()
+            .map(|r| {
+                r.arrive
+                    .max(r.abort_at.unwrap_or(0))
+                    .max(r.drop_at.unwrap_or(0))
+            })
+            .chain(reset_pass)
+            .max()
+            .unwrap_or(0);
+        let mut st = SchedulerState::new();
+        let mut sets = vec![BTreeSet::<u64>::new(); p.kv_cache_groups.len().clamp(1, 8)];
+        let mut mirror: KeyMap<u8> = KeyMap::default();
+        let (mut seq, mut eid, mut passes, mut cov, mut trace_ev) =
+            (0u64, 0u64, 0, 0u8, Vec::new());
+
+        for pass in 0..max_passes {
+            passes = pass + 1;
+            let ctx = format!("{label} seed={seed} pass={pass}");
+            for t in &mut reqs {
+                if t.arrive == pass {
+                    let (r, rx) = req(&t.id, t.prompt.clone(), t.max_new);
+                    st.enqueue(r, p);
+                    t.rx = Some(rx);
+                }
+                if t.drop_at == Some(pass) {
+                    (t.rx, t.dropped, cov) = (None, true, cov | COV_DROP);
+                }
+                if t.abort_at == Some(pass) {
+                    let active = pass >= t.arrive && !t.dropped && !t.aborted && t.done.is_none();
+                    let out = st.abort(&t.id, p);
+                    if active {
+                        assert_eq!(out.len(), 1, "{ctx}: abort {}", t.id);
+                        (t.aborted, cov) = (true, cov | COV_ABORT);
+                    } else if t.done.is_some() {
+                        assert!(out.is_empty(), "{ctx}: abort after Done");
+                    }
+                    for (tx, ev) in out {
+                        let _ = tx.send(ev);
+                    }
+                    t.drain(p, &mut cov, &ctx);
+                    if active {
+                        assert_eq!(t.done, Some("abort"), "{ctx}: abort Done");
+                        assert!(st.abort(&t.id, p).is_empty(), "{ctx}: repeat abort");
+                    }
+                    cov |= u8::from(verify_pool(&st, p, &ctx)) * COV_OVER_CAP;
+                }
+            }
+            if reset_pass == Some(pass) {
+                st.reset();
+            }
+            let step = st.step(p);
+            for (tx, ev) in step.sends {
+                let _ = tx.send(ev);
+            }
+            for t in &mut reqs {
+                t.drain(p, &mut cov, &ctx);
+            }
+            if let Some(b) = &step.batch {
+                assert!(
+                    p.prefix_cache && b.sequence_number == seq + 1,
+                    "{ctx}: batch/seq"
+                );
+                seq = b.sequence_number;
+                for ev in &b.events {
+                    assert!(ev.event_id > eid, "{ctx}: event_id");
+                    eid = ev.event_id;
+                    match &ev.data {
+                        Some(common::kv_cache_event::Data::Cleared(_)) => {
+                            cov |= COV_CLEARED;
+                            sets.iter_mut().for_each(BTreeSet::clear);
+                        }
+                        Some(common::kv_cache_event::Data::Removed(r)) => {
+                            cov |= COV_REMOVED;
+                            let g = r.group_idx.expect("group_idx") as usize;
+                            for &h in &r.block_hashes {
+                                assert!(sets[g].remove(&(h as u64)), "{ctx}: absent {h:#x}");
+                            }
+                        }
+                        Some(common::kv_cache_event::Data::Stored(s)) => {
+                            let g = s.group_idx.expect("group_idx") as usize;
+                            for blk in &s.blocks {
+                                assert!(sets[g].insert(blk.block_hash as u64), "{ctx}: dup");
+                            }
+                        }
+                        None => panic!("{ctx}: empty KvCacheEvent"),
+                    }
+                }
+                trace_ev.push((b.sequence_number, b.events.clone()));
+            }
+            if step.cleared {
+                mirror.clear();
+            }
+            for k in &step.evicted {
+                mirror.remove(k);
+            }
+            mirror.extend(step.inserted.iter().copied());
+            if p.prefix_cache {
+                let refs = &st.pool.refs;
+                for (g, set) in sets.iter().enumerate() {
+                    let want = refs
+                        .keys()
+                        .copied()
+                        .filter(|&k| st.pool.groups_of(k, unrec) & (1 << g) != 0)
+                        .collect();
+                    assert_eq!(set, &want, "{ctx}: events != pool g={g}");
+                }
+                if let Some(m) = main_idx {
+                    assert_eq!(sets[m], refs.keys().copied().collect(), "{ctx}: main");
+                }
+                let ok = mirror.len() == refs.len()
+                    && refs
+                        .keys()
+                        .all(|&k| mirror.get(&k) == Some(&st.pool.groups_of(k, unrec)));
+                assert!(ok, "{ctx}: mirror != pool");
+            } else {
+                assert!(mirror.is_empty(), "{ctx}: mirror with cache off");
+            }
+            cov |= u8::from(verify_pool(&st, p, &ctx)) * COV_OVER_CAP;
+            let s = &step.snapshot;
+            assert!(
+                s.num_running_reqs == st.running.len() as i32
+                    && s.num_waiting_reqs == st.waiting.len() as i32
+                    && s.num_used_tokens == (st.pool.referenced() * u64::from(bs)) as i32
+                    && s.num_cached_blocks == st.pool.cached() as i32
+                    && s.num_kv_batches == seq as i64,
+                "{ctx}: snapshot mismatch"
+            );
+            if pass >= last_ev && st.is_idle() {
+                break;
+            }
+        }
+        let end = format!("{label} seed={seed} end");
+        assert!(
+            st.is_idle()
+                && st.in_flight() == 0
+                && st.pool.referenced() == 0
+                && st.pool.allocated == st.pool.free_lru.len() as u64
+                && st.held_ids.is_empty()
+                && st.snapshot(p).num_resident_tokens == Some(0),
+            "{end}: did not drain cleanly in {max_passes} passes"
+        );
+        let outcomes = reqs
+            .into_iter()
+            .map(|t| {
+                if !t.dropped {
+                    assert_eq!(
+                        t.done,
+                        Some(if t.aborted { "abort" } else { "length" }),
+                        "{end}"
+                    );
+                    assert!(t.aborted || t.tokens.len() == t.max_new as usize, "{end}");
+                }
+                (t.id, t.tokens, t.done, t.cached)
+            })
+            .collect();
+        ((trace_ev, outcomes, st.preemptions, passes), cov)
+    }
+
+    fn pp(cap: u64, budget: u32, run: usize, pc: bool, pf: bool, isl: bool) -> EngineParams {
+        EngineParams {
+            block_size: 4,
+            kv_capacity_tokens: cap,
+            max_batched_tokens: budget,
+            max_running: run,
+            prefix_cache: pc,
+            prefill_first: pf,
+            reserve_full_isl: isl,
+            ..EngineParams::default()
+        }
+    }
+
+    #[test]
+    fn scheduler_invariants_hold_across_roomy_and_pressured_workloads() {
+        let mut pseed = pp(20, 5, 4, true, false, true);
+        pseed.output_seed = OutputSeed::Prompt;
+        let (r, t) = ((24, 10, 600), (10, 10, 600));
+        let configs = [
+            ("roomy", pp(512, 64, 8, true, false, true), r),
+            ("tiny_default", pp(20, 5, 4, true, false, true), t),
+            ("tiny_no_reserve", pp(20, 5, 4, true, false, false), t),
+            ("tiny_prefill_first", pp(20, 5, 4, true, true, true), t),
+            ("tiny_big_budget", pp(20, 128, 4, true, false, true), t),
+            ("tiny_prompt_seed", pseed, t),
+        ];
+        let (mut cov, mut preempts) = (0u8, 0u64);
+        for (name, p, shape) in &configs {
+            for seed in 0..400u64 {
+                let (tr, c) = run_prop(name, seed, p, *shape);
+                (cov, preempts) = (cov | c, preempts + tr.2);
+            }
+        }
+        let want = COV_REMOVED | COV_CLEARED | COV_CACHED | COV_ABORT | COV_DROP | COV_ZERO_NEW;
+        assert_eq!(cov & want, want, "coverage {cov:#b} missing {want:#b}");
+        assert!(preempts > 0, "workloads must exercise preemption");
+    }
+
+    #[test]
+    fn scheduler_invariants_hold_for_lone_oversized_requests_and_single_slot() {
+        let configs = [
+            ("single_slot", pp(8, 5, 1, true, true, false)),
+            ("oversized_no_cache", pp(8, 5, 4, false, false, true)),
+            ("oversized_no_isl", pp(8, 5, 4, false, false, false)),
+        ];
+        let (mut cov, mut preempts) = (0u8, 0u64);
+        for (name, p) in &configs {
+            for seed in 0..300u64 {
+                let (tr, c) = run_prop(name, seed, p, (24, 10, 800));
+                (cov, preempts) = (cov | c, preempts + tr.2);
+            }
+        }
+        assert_ne!(cov & COV_OVER_CAP, 0, "must exercise over-allocation");
+        assert!(preempts > 0, "workloads must exercise preemption");
+    }
+
+    #[test]
+    fn scheduler_invariants_hold_across_multiple_kv_cache_groups() {
+        let sw = KvCacheGroup {
+            kind: "sliding_window".into(),
+            sliding_window: 8,
+        };
+        let mamba = KvCacheGroup {
+            kind: "mamba".into(),
+            sliding_window: 0,
+        };
+        let (mut hybrid, mut win_only) = (
+            pp(20, 5, 4, true, false, true),
+            pp(20, 5, 4, true, false, true),
+        );
+        hybrid.kv_cache_groups = vec![sw.clone(), KvCacheGroup::full_attention(), mamba];
+        win_only.kv_cache_groups = vec![sw];
+        let mut cov = 0u8;
+        for (name, p) in [("hybrid_groups", hybrid), ("window_only", win_only)] {
+            for seed in 0..300u64 {
+                cov |= run_prop(name, seed, &p, (12, 8, 600)).1;
+            }
+        }
+        assert_eq!(cov & (COV_REMOVED | COV_CACHED), COV_REMOVED | COV_CACHED);
+    }
+
+    #[test]
+    fn scheduler_step_is_deterministic_for_the_same_seed_and_params() {
+        let sw = KvCacheGroup {
+            kind: "sliding_window".into(),
+            sliding_window: 8,
+        };
+        let mut hybrid = pp(20, 5, 4, true, false, true);
+        hybrid.kv_cache_groups = vec![sw, KvCacheGroup::full_attention()];
+        let configs = [
+            ("det_roomy", pp(512, 64, 8, true, false, true)),
+            ("det_tiny", pp(20, 5, 4, true, false, true)),
+            ("det_prefill_first", pp(20, 5, 4, true, true, true)),
+            ("det_hybrid", hybrid),
+        ];
+        for (name, p) in &configs {
+            for seed in 0..150u64 {
+                let (a, _) = run_prop(name, seed, p, (10, 10, 600));
+                let (b, _) = run_prop(name, seed, p, (10, 10, 600));
+                assert_eq!(a, b, "{name} seed={seed}: non-deterministic trace");
+            }
+        }
+    }
 }
