@@ -233,6 +233,7 @@ pub fn zmq_worker(id: &str, calls: Arc<FakeCalls>) -> RlWorkerInfo {
 pub struct FakeCacheClear {
     cleared: Mutex<Vec<Vec<String>>>,
     error: Option<String>,
+    inactive: bool,
 }
 
 impl FakeCacheClear {
@@ -244,6 +245,15 @@ impl FakeCacheClear {
         Arc::new(Self {
             cleared: Mutex::new(Vec::new()),
             error: Some(message.to_string()),
+            inactive: false,
+        })
+    }
+
+    pub fn inactive() -> Arc<Self> {
+        Arc::new(Self {
+            cleared: Mutex::new(Vec::new()),
+            error: None,
+            inactive: true,
         })
     }
 
@@ -276,5 +286,9 @@ impl crate::state::RlCacheClear for FakeCacheClear {
             Some(err) => Err(err.clone()),
             None => Ok(()),
         }
+    }
+
+    fn needs_clear(&self) -> bool {
+        !self.inactive
     }
 }

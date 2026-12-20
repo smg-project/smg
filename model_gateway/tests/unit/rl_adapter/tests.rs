@@ -1776,10 +1776,112 @@ fn registry_rl_view_dp_rank_urls_uses_snapshot_for_encoders_and_trailing_slashes
 
     use openai_protocol::{
         model_card::ModelCard,
-        worker::{HealthCheckConfig, WorkerType},
+        worker::{HealthCheckConfig, WorkerStatus, WorkerType},
     };
-    use smg_worker::test_support::counting_url_reads;
+    use smg_worker::{
+        connection::engine::EngineConnection,
+        health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+        identity::{basic::WorkerMetadata, error::WorkerResult},
+    };
 
+    #[derive(Debug)]
+    struct CountingReadsWorker {
+        inner: Arc<dyn Worker>,
+        url_reads: Arc<AtomicUsize>,
+        metadata_reads: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Worker for CountingReadsWorker {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn url(&self) -> &str {
+            self.url_reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.url()
+        }
+        fn api_key(&self) -> Option<&String> {
+            self.inner.api_key()
+        }
+        fn worker_type(&self) -> &WorkerType {
+            self.inner.worker_type()
+        }
+        fn connection_mode(&self) -> &ConnectionMode {
+            self.inner.connection_mode()
+        }
+        fn status(&self) -> WorkerStatus {
+            self.inner.status()
+        }
+        fn set_status(&self, status: WorkerStatus) {
+            self.inner.set_status(status);
+        }
+        fn load(&self) -> usize {
+            self.inner.load()
+        }
+        fn increment_load(&self) {
+            self.inner.increment_load();
+        }
+        fn decrement_load(&self) {
+            self.inner.decrement_load();
+        }
+        fn routing_key_load(&self) -> usize {
+            self.inner.routing_key_load()
+        }
+        fn routing_key_inflight(&self, key: &str) -> usize {
+            self.inner.routing_key_inflight(key)
+        }
+        fn increment_routing_key_load(&self, key: &str) {
+            self.inner.increment_routing_key_load(key);
+        }
+        fn decrement_routing_key_load(&self, key: &str) {
+            self.inner.decrement_routing_key_load(key);
+        }
+        fn processed_requests(&self) -> usize {
+            self.inner.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.inner.increment_processed();
+        }
+        fn metadata(&self) -> &WorkerMetadata {
+            self.metadata_reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.metadata()
+        }
+        fn circuit_breaker_state(&self) -> CircuitState {
+            self.inner.circuit_breaker_state()
+        }
+        fn circuit_breaker_can_execute(&self) -> bool {
+            self.inner.circuit_breaker_can_execute()
+        }
+        fn record_circuit_breaker_outcome(&self, success: bool) {
+            self.inner.record_circuit_breaker_outcome(success);
+        }
+        fn resilience(&self) -> &ResolvedResilience {
+            self.inner.resilience()
+        }
+        fn http_client(&self) -> Arc<reqwest::Client> {
+            self.inner.http_client()
+        }
+        fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+            self.inner.http_client_handle_if_initialized()
+        }
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.inner.check_health_async().await
+        }
+        async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+            self.inner.engine_connection().await
+        }
+    }
+
+    let wrap = |inner: Arc<dyn Worker>| {
+        let u = Arc::new(AtomicUsize::new(0));
+        let m = Arc::new(AtomicUsize::new(0));
+        let w: Arc<dyn Worker> = Arc::new(CountingReadsWorker {
+            inner,
+            url_reads: Arc::clone(&u),
+            metadata_reads: Arc::clone(&m),
+        });
+        (w, u, m)
+    };
     let encode_dp = |rank: usize| -> Arc<dyn Worker> {
         Arc::new(
             BasicWorkerBuilder::new("http://dp-enc:30000/")
@@ -1796,20 +1898,25 @@ fn registry_rl_view_dp_rank_urls_uses_snapshot_for_encoders_and_trailing_slashes
                 .build(),
         )
     };
-    let unrelated_reads = Arc::new(AtomicUsize::new(0));
-    let unrelated_dp = counting_url_reads(
-        rl_sglang_worker("http://other-dp:30000", Some((0, 2))),
-        Arc::clone(&unrelated_reads),
-    );
+    let (enc0, enc0_u, enc0_m) = wrap(encode_dp(0));
+    let (enc1, enc1_u, enc1_m) = wrap(encode_dp(1));
+    let (unrelated, unrel_u, unrel_m) =
+        wrap(rl_sglang_worker("http://other-dp:30000", Some((0, 2))));
     let view = view_over(vec![
-        encode_dp(0),
-        encode_dp(1),
+        enc0,
+        enc1,
         rl_sglang_worker("http://dp-enc:30000/", None),
-        unrelated_dp,
+        unrelated,
         grpc_worker("grpc://unrelated:50051"),
     ]);
-    unrelated_reads.store(0, Ordering::SeqCst);
+    for c in [&enc0_u, &enc0_m, &enc1_u, &enc1_m, &unrel_u, &unrel_m] {
+        c.store(0, Ordering::SeqCst);
+    }
 
+    assert_eq!(
+        view.dp_rank_url("http://dp-enc:30000", 0),
+        Some("http://dp-enc:30000/@0".to_string())
+    );
     let mut urls = view.dp_rank_urls("http://dp-enc:30000");
     urls.sort();
     assert_eq!(
@@ -1819,11 +1926,20 @@ fn registry_rl_view_dp_rank_urls_uses_snapshot_for_encoders_and_trailing_slashes
             "http://dp-enc:30000/@1".to_string(),
         ]
     );
-    assert_eq!(
-        unrelated_reads.load(Ordering::SeqCst),
-        0,
-        "cold dp_rank_urls lookup must not read unrelated workers"
-    );
+    for (name, c) in [
+        ("enc0 url", &enc0_u),
+        ("enc0 metadata", &enc0_m),
+        ("enc1 url", &enc1_u),
+        ("enc1 metadata", &enc1_m),
+        ("unrelated url", &unrel_u),
+        ("unrelated metadata", &unrel_m),
+    ] {
+        assert_eq!(
+            c.load(Ordering::SeqCst),
+            0,
+            "cold dp_rank lookup must not read {name}"
+        );
+    }
     assert!(
         view.control_clients
             .lock()
@@ -1831,4 +1947,17 @@ fn registry_rl_view_dp_rank_urls_uses_snapshot_for_encoders_and_trailing_slashes
             .is_empty(),
         "dp_rank_urls must read RoutingSnapshot directly without building control clients"
     );
+}
+
+#[test]
+fn policy_cache_clear_needs_clear_matches_live_cache_aware_policies() {
+    use crate::config::PolicyConfig;
+
+    let rr = PolicyCacheClear(Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)));
+    assert!(!rr.needs_clear());
+
+    let ca = PolicyCacheClear(Arc::new(
+        PolicyRegistry::new(rl_cache_aware_policy_config()),
+    ));
+    assert!(ca.needs_clear());
 }

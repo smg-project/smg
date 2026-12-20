@@ -1479,6 +1479,14 @@ impl PolicyRegistry {
         self.each_policy(|policy| policy.remove_worker(worker_url));
     }
 
+    pub(crate) fn has_cache_aware_policy(&self) -> bool {
+        let mut found = false;
+        if self.classic {
+            self.each_policy(|p| found |= as_cache_aware(p.as_ref()).is_some());
+        }
+        found
+    }
+
     pub(crate) fn clear_cache_for_workers(&self, worker_urls: &[String]) {
         if !self.classic || worker_urls.is_empty() {
             return;

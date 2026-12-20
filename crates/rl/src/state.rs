@@ -7,6 +7,10 @@ use crate::{config::RlConfig, view::RlWorkerView};
 #[async_trait]
 pub trait RlCacheClear: Send + Sync {
     async fn clear_cache_for_workers(&self, worker_urls: Vec<String>) -> Result<(), String>;
+
+    fn needs_clear(&self) -> bool {
+        true
+    }
 }
 
 pub struct RlState {

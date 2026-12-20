@@ -24,7 +24,7 @@ use crate::{
     metrics::{op_label, record_control_call},
     path::{passthrough_query, validate_engine_path},
     selector::Selector,
-    state::RlState,
+    state::{RlCacheClear, RlState},
     view::RlWorkerInfo,
 };
 
@@ -150,27 +150,34 @@ async fn clear_cache(
     state: &RlState,
     worker: &RlWorkerInfo,
     req: &ProxyRequest,
-    ok_ranks: Option<&std::collections::HashSet<usize>>,
+    ok_ranks: Option<&[usize]>,
 ) -> Option<String> {
-    let hook = state.cache_clear.as_ref()?;
+    let hook = state.cache_clear.as_deref().filter(|h| h.needs_clear())?;
     if !request_flushes_cache(req) {
         return None;
     }
-    let mut urls = if worker.is_dp_aware {
+    let mut urls = if !worker.is_dp_aware {
+        vec![worker.url.clone()]
+    } else if let Some(ranks) = ok_ranks {
+        let target = worker
+            .url
+            .rsplit_once('@')
+            .and_then(|(_, r)| r.parse().ok());
+        ranks
+            .iter()
+            .filter_map(|&r| {
+                state
+                    .view
+                    .dp_rank_url(&worker.base_url, r)
+                    .or_else(|| (target == Some(r)).then(|| worker.url.clone()))
+            })
+            .collect()
+    } else {
         let mut urls = state.view.dp_rank_urls(&worker.base_url);
         if !urls.iter().any(|u| u == &worker.url) {
             urls.push(worker.url.clone());
         }
-        if let Some(ranks) = ok_ranks {
-            urls.retain(|u| {
-                u.rsplit_once('@')
-                    .and_then(|(_, r)| r.parse::<usize>().ok())
-                    .is_some_and(|r| ranks.contains(&r))
-            });
-        }
         urls
-    } else {
-        vec![worker.url.clone()]
     };
     urls.sort();
     urls.dedup();
@@ -439,17 +446,21 @@ async fn call_over_engine_connection(
         && replies
             .iter()
             .all(|(_, res)| matches!(res, Ok(r) if r.success));
-    let cleanup_error = if any_ok && state.cache_clear.is_some() && request_flushes_cache(req) {
+    let hook_active = state
+        .cache_clear
+        .as_deref()
+        .is_some_and(RlCacheClear::needs_clear);
+    let cleanup_error = if any_ok && hook_active && request_flushes_cache(req) {
         let partial = worker.is_dp_aware && !all_ok;
         let unmapped = partial
             && replies
                 .iter()
                 .any(|(rank, res)| rank.is_none() && matches!(res, Ok(r) if r.success));
-        let ok: std::collections::HashSet<usize> = replies
+        let ok: Vec<usize> = replies
             .iter()
             .filter_map(|(rank, res)| matches!(res, Ok(r) if r.success).then_some(*rank).flatten())
             .collect();
-        let hook_err = clear_cache(state, worker, req, partial.then_some(&ok)).await;
+        let hook_err = clear_cache(state, worker, req, partial.then_some(ok.as_slice())).await;
         let unmapped_err =
             unmapped.then(|| "one or more flushed ranks had no mapped DP rank".to_string());
         match (hook_err, unmapped_err) {

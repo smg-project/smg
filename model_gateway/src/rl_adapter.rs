@@ -253,10 +253,18 @@ impl RlWorkerView for RegistryRlView {
         self.registry
             .global_generation()
             .routing()
-            .dp_ranks_at(base_url)
+            .dp_rank_urls(base_url)
             .iter()
-            .map(|w| w.url().to_string())
+            .map(ToString::to_string)
             .collect()
+    }
+
+    fn dp_rank_url(&self, base_url: &str, rank: usize) -> Option<String> {
+        self.registry
+            .global_generation()
+            .routing()
+            .dp_rank_url(base_url, rank)
+            .map(str::to_owned)
     }
 }
 
@@ -300,6 +308,10 @@ impl RlCacheClear for PolicyCacheClear {
             tokio::task::spawn_blocking(move || policies.clear_cache_for_workers(&urls)),
         )
         .await
+    }
+
+    fn needs_clear(&self) -> bool {
+        self.0.has_cache_aware_policy()
     }
 }
 

@@ -128,6 +128,8 @@ impl InferencePoolCounts {
     }
 }
 
+type DpRankIndex = FxHashMap<Box<str>, (Box<[Box<str>]>, FxHashMap<usize, Box<str>>)>;
+
 /// A generation's workers sorted into routing pools, with their counts, built whole before any
 /// request reads it.
 pub struct RoutingSnapshot {
@@ -136,7 +138,7 @@ pub struct RoutingSnapshot {
     pool_summaries: [Option<Arc<PoolRoutingSummary>>; RoutingPool::COUNT],
     on_wire: FxHashMap<(RoutingPool, Wire), Workers>,
     ranks: [RanksByUrl; RoutingPool::COUNT],
-    dp_ranks: RanksByUrl,
+    dp_ranks: DpRankIndex,
     empty: Workers,
     sglang_grpc: [usize; RoutingPool::COUNT],
     scoped: FxHashMap<InferencePoolKey, InferencePoolCounts>,
@@ -162,12 +164,18 @@ impl Generation for RoutingSnapshot {
         let mut pools: [Vec<_>; RoutingPool::COUNT] = Default::default();
         let mut parts = FxHashMap::<(RoutingPool, Wire), Vec<_>>::default();
         let mut ranks: [FxHashMap<&str, Vec<_>>; RoutingPool::COUNT] = Default::default();
-        let mut dp_ranks: FxHashMap<&str, Vec<_>> = FxHashMap::default();
+        let mut dp_ranks: FxHashMap<&str, _> = FxHashMap::default();
         let mut sglang_grpc = [0; RoutingPool::COUNT];
         let mut scoped = FxHashMap::<&str, InferencePoolCounts>::default();
         for worker in members.iter() {
             if worker.is_dp_aware() {
-                dp_ranks.entry(worker.base_url()).or_default().push(worker);
+                let (all, by_rank): &mut (Vec<Box<str>>, FxHashMap<usize, Box<str>>) =
+                    dp_ranks.entry(worker.base_url()).or_default();
+                let url: Box<str> = worker.url().into();
+                if let Some(rank) = worker.dp_rank() {
+                    by_rank.insert(rank, url.clone());
+                }
+                all.push(url);
             }
             let spec = &worker.metadata().spec;
             let pool = RoutingPool::of(worker.as_ref(), spec.runtime_type);
@@ -244,7 +252,7 @@ impl Generation for RoutingSnapshot {
         });
         let dp_ranks = dp_ranks
             .into_iter()
-            .map(|(url, ranks)| (url.into(), ranks.into_iter().cloned().collect()))
+            .map(|(url, (all, by_rank))| (url.into(), (all.into_boxed_slice(), by_rank)))
             .collect();
         let mut first = None;
         let several_models = members.iter().any(|worker| {
@@ -311,11 +319,14 @@ impl RoutingSnapshot {
             .map_or(&[][..], |ranks| &**ranks)
     }
 
-    /// All DP-aware workers at `base_url` across every worker role (including HTTP encoders).
-    pub fn dp_ranks_at(&self, base_url: &str) -> &[Arc<dyn Worker>] {
-        self.dp_ranks
-            .get(base_url)
-            .map_or(&[][..], |ranks| &**ranks)
+    /// Exact registered URLs of all DP-aware workers at `base_url` across every worker role.
+    pub fn dp_rank_urls(&self, base_url: &str) -> &[Box<str>] {
+        self.dp_ranks.get(base_url).map_or(&[][..], |(all, _)| all)
+    }
+
+    /// Exact registered URL of one DP rank at `base_url`, without reading workers on the request task.
+    pub fn dp_rank_url(&self, base_url: &str, rank: usize) -> Option<&str> {
+        self.dp_ranks.get(base_url)?.1.get(&rank).map(AsRef::as_ref)
     }
 
     pub fn sglang_grpc_count(&self, pool: RoutingPool) -> usize {
@@ -791,8 +802,111 @@ mod tests {
     fn dp_ranks_at_indexes_all_roles_at_publication_and_cold_lookup_reads_no_unrelated_workers() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        use crate::test_support::counting_url_reads;
+        use crate::{
+            connection::engine::EngineConnection,
+            health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+            identity::{basic::WorkerMetadata, error::WorkerResult},
+            worker::WorkerStatus,
+        };
 
+        #[derive(Debug)]
+        struct CountingReadsWorker {
+            inner: Arc<dyn Worker>,
+            url_reads: Arc<AtomicUsize>,
+            metadata_reads: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl Worker for CountingReadsWorker {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn url(&self) -> &str {
+                self.url_reads.fetch_add(1, Ordering::SeqCst);
+                self.inner.url()
+            }
+            fn api_key(&self) -> Option<&String> {
+                self.inner.api_key()
+            }
+            fn worker_type(&self) -> &WorkerType {
+                self.inner.worker_type()
+            }
+            fn connection_mode(&self) -> &ConnectionMode {
+                self.inner.connection_mode()
+            }
+            fn status(&self) -> WorkerStatus {
+                self.inner.status()
+            }
+            fn set_status(&self, status: WorkerStatus) {
+                self.inner.set_status(status);
+            }
+            fn load(&self) -> usize {
+                self.inner.load()
+            }
+            fn increment_load(&self) {
+                self.inner.increment_load();
+            }
+            fn decrement_load(&self) {
+                self.inner.decrement_load();
+            }
+            fn routing_key_load(&self) -> usize {
+                self.inner.routing_key_load()
+            }
+            fn routing_key_inflight(&self, key: &str) -> usize {
+                self.inner.routing_key_inflight(key)
+            }
+            fn increment_routing_key_load(&self, key: &str) {
+                self.inner.increment_routing_key_load(key);
+            }
+            fn decrement_routing_key_load(&self, key: &str) {
+                self.inner.decrement_routing_key_load(key);
+            }
+            fn processed_requests(&self) -> usize {
+                self.inner.processed_requests()
+            }
+            fn increment_processed(&self) {
+                self.inner.increment_processed();
+            }
+            fn metadata(&self) -> &WorkerMetadata {
+                self.metadata_reads.fetch_add(1, Ordering::SeqCst);
+                self.inner.metadata()
+            }
+            fn circuit_breaker_state(&self) -> CircuitState {
+                self.inner.circuit_breaker_state()
+            }
+            fn circuit_breaker_can_execute(&self) -> bool {
+                self.inner.circuit_breaker_can_execute()
+            }
+            fn record_circuit_breaker_outcome(&self, success: bool) {
+                self.inner.record_circuit_breaker_outcome(success);
+            }
+            fn resilience(&self) -> &ResolvedResilience {
+                self.inner.resilience()
+            }
+            fn http_client(&self) -> Arc<reqwest::Client> {
+                self.inner.http_client()
+            }
+            fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+                self.inner.http_client_handle_if_initialized()
+            }
+            async fn check_health_async(&self) -> WorkerResult<()> {
+                self.inner.check_health_async().await
+            }
+            async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+                self.inner.engine_connection().await
+            }
+        }
+
+        let wrap = |inner: Arc<dyn Worker>| {
+            let url_reads = Arc::new(AtomicUsize::new(0));
+            let metadata_reads = Arc::new(AtomicUsize::new(0));
+            let worker: Arc<dyn Worker> = Arc::new(CountingReadsWorker {
+                inner,
+                url_reads: Arc::clone(&url_reads),
+                metadata_reads: Arc::clone(&metadata_reads),
+            });
+            (worker, url_reads, metadata_reads)
+        };
         let encode_dp = |rank: usize| -> Arc<dyn Worker> {
             Arc::new(
                 BasicWorkerBuilder::new("http://dp-enc:30000/")
@@ -804,49 +918,66 @@ mod tests {
                     .build(),
             )
         };
-        let non_dp: Arc<dyn Worker> = Arc::new(
+        let (enc0, enc0_u, enc0_m) = wrap(encode_dp(0));
+        let (enc1, enc1_u, enc1_m) = wrap(encode_dp(1));
+        let (non_dp, non_dp_u, non_dp_m) = wrap(Arc::new(
             BasicWorkerBuilder::new("http://dp-enc:30000/")
                 .model(ModelCard::new("llama"))
                 .connection_mode(ConnectionMode::Http)
                 .runtime_type(RuntimeType::Sglang)
                 .build(),
-        );
-        let unrelated_reads = Arc::new(AtomicUsize::new(0));
-        let unrelated = counting_url_reads(
-            Arc::new(
-                BasicWorkerBuilder::new("http://other-dp:30000")
-                    .model(ModelCard::new("llama"))
-                    .connection_mode(ConnectionMode::Http)
-                    .runtime_type(RuntimeType::Sglang)
-                    .dp_config(0, 2)
-                    .build(),
-            ),
-            Arc::clone(&unrelated_reads),
-        );
+        ));
+        let (unrelated, unrel_u, unrel_m) = wrap(Arc::new(
+            BasicWorkerBuilder::new("http://other-dp:30000")
+                .model(ModelCard::new("llama"))
+                .connection_mode(ConnectionMode::Http)
+                .runtime_type(RuntimeType::Sglang)
+                .dp_config(0, 2)
+                .build(),
+        ));
 
         let registry = WorkerRegistry::<RoutingSnapshot>::new();
-        registry.register(encode_dp(0)).unwrap();
-        registry.register(encode_dp(1)).unwrap();
+        registry.register(enc0).unwrap();
+        registry.register(enc1).unwrap();
         registry.register(non_dp).unwrap();
         registry.register(unrelated).unwrap();
 
         let snapshot = registry.global_generation();
-        unrelated_reads.store(0, Ordering::SeqCst);
+        for c in [
+            &enc0_u, &enc0_m, &enc1_u, &enc1_m, &non_dp_u, &non_dp_m, &unrel_u, &unrel_m,
+        ] {
+            c.store(0, Ordering::SeqCst);
+        }
 
+        assert_eq!(
+            snapshot.dp_rank_url("http://dp-enc:30000", 0),
+            Some("http://dp-enc:30000/@0")
+        );
         let mut urls: Vec<&str> = snapshot
-            .dp_ranks_at("http://dp-enc:30000")
+            .dp_rank_urls("http://dp-enc:30000")
             .iter()
-            .map(|w| w.url())
+            .map(AsRef::as_ref)
             .collect();
         urls.sort_unstable();
         assert_eq!(
             urls,
             vec!["http://dp-enc:30000/@0", "http://dp-enc:30000/@1"]
         );
-        assert_eq!(
-            unrelated_reads.load(Ordering::SeqCst),
-            0,
-            "cold dp_ranks_at lookup must not read unrelated workers"
-        );
+        for (name, c) in [
+            ("enc0 url", &enc0_u),
+            ("enc0 metadata", &enc0_m),
+            ("enc1 url", &enc1_u),
+            ("enc1 metadata", &enc1_m),
+            ("non_dp url", &non_dp_u),
+            ("non_dp metadata", &non_dp_m),
+            ("unrelated url", &unrel_u),
+            ("unrelated metadata", &unrel_m),
+        ] {
+            assert_eq!(
+                c.load(Ordering::SeqCst),
+                0,
+                "cold lookup must not read {name}"
+            );
+        }
     }
 }

@@ -70,6 +70,12 @@ pub trait RlWorkerView: Send + Sync {
             .map(|other| other.url)
             .collect()
     }
+    /// Exact registered URL of one DP rank sharing `base_url`.
+    fn dp_rank_url(&self, base_url: &str, rank: usize) -> Option<String> {
+        self.dp_rank_urls(base_url)
+            .into_iter()
+            .find(|u| u.rsplit_once('@').and_then(|(_, r)| r.parse().ok()) == Some(rank))
+    }
 }
 
 #[cfg(test)]

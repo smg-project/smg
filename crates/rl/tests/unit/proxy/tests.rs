@@ -1146,6 +1146,145 @@ async fn non_flushing_partial_call_with_unmapped_rank_returns_engine_status_not_
 }
 
 #[tokio::test]
+async fn unmapped_acknowledged_rank_with_inactive_hook_returns_engine_status() {
+    use crate::testing::FakeCacheClear;
+
+    let mixed = FakeCalls::answering_ranked(Ok(vec![
+        (
+            None,
+            Ok(RankReply {
+                success: false,
+                message: "wide busy".to_string(),
+            }),
+        ),
+        (
+            None,
+            Ok(RankReply {
+                success: true,
+                message: String::new(),
+            }),
+        ),
+    ]));
+    let mut r0 = zmq_worker("dp0", mixed);
+    r0.url = "ipc:///tmp/smg-zmq/dp@0".to_string();
+    r0.base_url = "ipc:///tmp/smg-zmq/dp".to_string();
+    r0.is_dp_aware = true;
+    r0.dp_size = Some(2);
+
+    let hook = FakeCacheClear::inactive();
+    let app = router::<()>(state_with_cache_clear(vec![r0], 5, Arc::clone(&hook)));
+
+    let resp = app
+        .oneshot(
+            Request::post("/workers/dp0/engine/flush_cache")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(hook.take_flattened().is_empty());
+}
+
+#[tokio::test]
+async fn partial_dp_flush_resolves_only_acknowledged_rank_without_listing_siblings() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::testing::FakeCacheClear;
+
+    struct RankLookupView {
+        workers: Vec<RlWorkerInfo>,
+        all_calls: Arc<AtomicUsize>,
+    }
+
+    impl crate::view::RlWorkerView for RankLookupView {
+        fn list(&self) -> Vec<RlWorkerInfo> {
+            self.workers.clone()
+        }
+        fn get(&self, id: &str) -> Option<RlWorkerInfo> {
+            self.workers.iter().find(|w| w.id == id).cloned()
+        }
+        fn dp_rank_urls(&self, base_url: &str) -> Vec<String> {
+            self.all_calls.fetch_add(1, Ordering::SeqCst);
+            self.workers
+                .iter()
+                .filter(|w| w.is_dp_aware && w.base_url == base_url)
+                .map(|w| w.url.clone())
+                .collect()
+        }
+        fn dp_rank_url(&self, base_url: &str, rank: usize) -> Option<String> {
+            let expected = format!("{base_url}@{rank}");
+            self.workers
+                .iter()
+                .find(|w| w.is_dp_aware && w.url == expected)
+                .map(|w| w.url.clone())
+        }
+    }
+
+    let partial = FakeCalls::answering_ranked(Ok(vec![
+        (
+            Some(0),
+            Ok(RankReply {
+                success: true,
+                message: String::new(),
+            }),
+        ),
+        (
+            Some(1),
+            Ok(RankReply {
+                success: false,
+                message: "rank 1 busy".to_string(),
+            }),
+        ),
+    ]));
+    let mut r0 = zmq_worker("dp0", partial.clone());
+    r0.url = "ipc:///tmp/smg-zmq/dp@0".to_string();
+    r0.base_url = "ipc:///tmp/smg-zmq/dp".to_string();
+    r0.is_dp_aware = true;
+    r0.dp_size = Some(2);
+    let mut r1 = zmq_worker("dp1", partial);
+    r1.url = "ipc:///tmp/smg-zmq/dp@1".to_string();
+    r1.base_url = "ipc:///tmp/smg-zmq/dp".to_string();
+    r1.is_dp_aware = true;
+    r1.dp_size = Some(2);
+
+    let all_calls = Arc::new(AtomicUsize::new(0));
+    let hook = FakeCacheClear::new();
+    let view = Arc::new(RankLookupView {
+        workers: vec![r0, r1],
+        all_calls: Arc::clone(&all_calls),
+    });
+    let cfg = RlConfig {
+        enabled: true,
+        control_timeout_secs: 5,
+        fanout_concurrency: 4,
+    };
+    let state = Arc::new(
+        RlState::new(view, cfg).with_cache_clear(Arc::clone(&hook) as Arc<dyn RlCacheClear>),
+    );
+    let resp = router::<()>(state)
+        .oneshot(
+            Request::post("/workers/dp0/engine/flush_cache")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        all_calls.load(Ordering::SeqCst),
+        0,
+        "partial flush must resolve acknowledged ranks directly without listing all DP siblings"
+    );
+    assert_eq!(
+        hook.take_flattened(),
+        vec!["ipc:///tmp/smg-zmq/dp@0".to_string()]
+    );
+}
+
+#[tokio::test]
 async fn dp_flush_falls_back_to_target_url_when_dp_rank_urls_omits_it() {
     use crate::testing::FakeCacheClear;
 
@@ -1174,7 +1313,7 @@ async fn dp_flush_falls_back_to_target_url_when_dp_rank_urls_omits_it() {
     };
     let state = Arc::new(
         RlState::new(Arc::new(MissingRankView(target)), cfg)
-            .with_cache_clear(Arc::clone(&hook) as Arc<dyn crate::RlCacheClear>),
+            .with_cache_clear(Arc::clone(&hook) as Arc<dyn RlCacheClear>),
     );
     let resp = router::<()>(state)
         .oneshot(
