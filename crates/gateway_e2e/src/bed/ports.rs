@@ -45,14 +45,14 @@ impl Handed {
 }
 
 #[derive(Debug, Clone)]
-pub(super) enum Source {
+pub(crate) enum Source {
     Handed(&'static Handed),
     #[cfg(test)]
     Fixed(Arc<Mutex<VecDeque<u16>>>),
 }
 
 impl Source {
-    pub(super) fn pick(&self, count: usize) -> Result<Ports> {
+    pub(crate) fn pick(&self, count: usize) -> Result<Ports> {
         match self {
             Self::Handed(handed) => handed.pick(count),
             #[cfg(test)]
@@ -74,7 +74,7 @@ impl Source {
 }
 
 #[cfg(test)]
-pub(super) fn preset(numbers: impl IntoIterator<Item = u16>) -> Source {
+pub(crate) fn preset(numbers: impl IntoIterator<Item = u16>) -> Source {
     Source::Fixed(Arc::new(Mutex::new(numbers.into_iter().collect())))
 }
 
