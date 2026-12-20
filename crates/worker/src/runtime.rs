@@ -409,21 +409,64 @@ struct RoutingSummaries {
 }
 
 impl RoutingSummaries {
-    fn push(&mut self, observer: Weak<PoolRoutingSummary>) -> Option<Weak<PoolRoutingSummary>> {
-        for (weak, weight) in self.inline.iter_mut().flatten().chain(&mut self.overflow) {
-            if weak.ptr_eq(&observer) {
-                *weight += 1;
-                return Some(observer);
+    fn push(&mut self, summary: &Arc<PoolRoutingSummary>) -> Option<Weak<PoolRoutingSummary>> {
+        let ptr = Arc::as_ptr(summary);
+        let mut free = None;
+        for (i, slot) in self.inline.iter_mut().enumerate() {
+            match slot {
+                Some((w, wt)) if std::ptr::eq(w.as_ptr(), ptr) => {
+                    *wt += 1;
+                    return None;
+                }
+                Some((w, _)) if free.is_none() && w.strong_count() == 0 => free = Some(i),
+                None if free.is_none() => free = Some(i),
+                _ => {}
             }
         }
-        for slot in &mut self.inline {
-            if slot.as_ref().is_none_or(|(w, _)| w.strong_count() == 0) {
-                return slot.replace((observer, 1)).map(|(old, _)| old);
-            }
+        if !self.overflow.is_empty() {
+            return self.push_with_overflow(summary, free);
         }
-        self.overflow.retain(|(w, _)| w.strong_count() > 0);
-        self.overflow.push((observer, 1));
+        let entry = (Arc::downgrade(summary), 1);
+        if let Some(i) = free {
+            return self.inline[i].replace(entry).map(|(old, _)| old);
+        }
+        self.overflow.push(entry);
         None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_with_overflow(
+        &mut self,
+        summary: &Arc<PoolRoutingSummary>,
+        free: Option<usize>,
+    ) -> Option<Weak<PoolRoutingSummary>> {
+        let ptr = Arc::as_ptr(summary);
+        let replaced = if let Some((_, wt)) = self
+            .overflow
+            .iter_mut()
+            .find(|(w, _)| std::ptr::eq(w.as_ptr(), ptr))
+        {
+            *wt += 1;
+            None
+        } else if let Some(i) = free {
+            self.inline[i]
+                .replace((Arc::downgrade(summary), 1))
+                .map(|(old, _)| old)
+        } else {
+            self.overflow.retain(|(w, _)| w.strong_count() > 0);
+            self.overflow.push((Arc::downgrade(summary), 1));
+            return None;
+        };
+        if free.is_some() {
+            self.overflow.retain(|(w, _)| w.strong_count() > 0);
+            for slot in &mut self.inline {
+                if slot.as_ref().is_none_or(|(w, _)| w.strong_count() == 0) {
+                    *slot = self.overflow.pop();
+                }
+            }
+        }
+        replaced
     }
 
     fn notify(
@@ -445,12 +488,26 @@ impl RoutingSummaries {
             }
         }
         let mut overflow = Vec::new();
-        self.overflow.retain(|(w, wt)| {
-            w.upgrade().is_some_and(|s| {
-                overflow.push((s, *wt));
-                true
-            })
-        });
+        if !self.overflow.is_empty() {
+            let mut i = 0;
+            while i < self.overflow.len() {
+                let Some(s) = self.overflow[i].0.upgrade() else {
+                    self.overflow.swap_remove(i);
+                    continue;
+                };
+                let wt = self.overflow[i].1;
+                if n < 4 {
+                    if let Some(slot) = self.inline.iter_mut().find(|slot| slot.is_none()) {
+                        *slot = Some(self.overflow.swap_remove(i));
+                        inline[n] = Some((s, wt));
+                        n += 1;
+                        continue;
+                    }
+                }
+                overflow.push((s, wt));
+                i += 1;
+            }
+        }
         if n == 0 && overflow.is_empty() {
             return publish();
         }
@@ -608,6 +665,8 @@ pub struct WorkerRuntime {
     /// Held from the read of the facts to the last gauge write: racing publishes would otherwise
     /// leave two series at 1, or a stale code over a fresh one.
     publish_lock: Mutex<()>,
+    /// Fast-path flag paired with `pending_summaries` so uncontended unlocks skip `ArcSwap::load`.
+    has_pending_summaries: AtomicBool,
     routing_summaries: Mutex<RoutingSummaries>,
     pending_summaries: ArcSwapOption<PendingSummary>,
     /// In [`super::health::liveness::now_ms`] milliseconds.
@@ -959,6 +1018,7 @@ impl WorkerRuntime {
             liveness_signalled: AtomicBool::new(false),
             published_state: AtomicU8::new(0),
             publish_lock: Mutex::new(()),
+            has_pending_summaries: AtomicBool::new(false),
             routing_summaries: Mutex::new(RoutingSummaries::default()),
             pending_summaries: ArcSwapOption::empty(),
             last_contact_ms: AtomicU64::new(super::health::liveness::now_ms()),
@@ -1104,17 +1164,27 @@ impl WorkerRuntime {
         Guard(self, Some(self.routing_summaries.lock()))
     }
 
+    #[inline]
     fn drain_pending(&self, summaries: &mut RoutingSummaries) {
-        if self.pending_summaries.load().is_none() {
-            return;
+        if self.has_pending_summaries.load(Ordering::Relaxed) {
+            self.drain_pending_slow(summaries);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drain_pending_slow(&self, summaries: &mut RoutingSummaries) {
+        // Cleared before the take, so a push after the take raises the flag again.
+        // Acquire pairs with every producer's Release RMW sequence on `has_pending_summaries`.
+        self.has_pending_summaries.swap(false, Ordering::Acquire);
+        summary_hook(15);
         let Some(mut node) = self.pending_summaries.swap(None) else {
             return;
         };
         let state = classify_published_state(self.published_state.load(Ordering::Relaxed));
         loop {
             if let Some(summary) = node.observer.upgrade() {
-                let _ = summaries.push(Arc::downgrade(&summary));
+                let _ = summaries.push(&summary);
                 summary.counts[state as usize].fetch_add(1, Ordering::AcqRel);
                 summary.complete_init_step();
             }
@@ -1125,12 +1195,14 @@ impl WorkerRuntime {
         }
     }
 
+    #[inline]
     fn unlock_and_drain<'a>(&'a self, mut guard: MutexGuard<'a, RoutingSummaries>) {
         loop {
             self.drain_pending(&mut guard);
+            summary_hook(13);
             drop(guard);
             fence(Ordering::SeqCst);
-            if self.pending_summaries.load().is_none() {
+            if !self.has_pending_summaries.load(Ordering::Relaxed) {
                 return;
             }
             let Some(next) = self.routing_summaries.try_lock() else {
@@ -1145,12 +1217,19 @@ impl WorkerRuntime {
         summary: &Arc<PoolRoutingSummary>,
     ) -> Option<PublishedRouting> {
         if let Some(mut guard) = self.routing_summaries.try_lock() {
-            let replaced = guard.push(Arc::downgrade(summary));
+            let replaced = guard.push(summary);
             let code = self.published_state.load(Ordering::Relaxed);
             self.unlock_and_drain(guard);
             drop(replaced);
             return Some(classify_published_state(code));
         }
+        self.attach_routing_summary_deferred(summary);
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn attach_routing_summary_deferred(&self, summary: &Arc<PoolRoutingSummary>) {
         summary.pending_init.fetch_add(1, Ordering::Relaxed);
         let observer = Arc::downgrade(summary);
         self.pending_summaries.rcu(|head| {
@@ -1159,11 +1238,13 @@ impl WorkerRuntime {
                 next: head.as_ref().cloned(),
             }))
         });
+        summary_hook(14);
+        // Release RMW preserves C++20 release sequences across concurrent producers.
+        self.has_pending_summaries.swap(true, Ordering::Release);
         fence(Ordering::SeqCst);
         if let Some(guard) = self.routing_summaries.try_lock() {
             self.unlock_and_drain(guard);
         }
-        None
     }
 
     fn update_published_state(&self, next: impl FnOnce(u8) -> Option<u8>) -> u8 {

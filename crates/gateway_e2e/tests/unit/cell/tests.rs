@@ -1501,7 +1501,7 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
                 "to: busy, count: 6, prompt_tokens: 16000",
                 "count: 6, body: {}",
             ),
-            "an open send of a `body` to a gateway of gRPC workers",
+            "an open send of a `body` without `messages` to a gateway of gRPC workers",
         ),
         (worker("ranks: 2"), "the worker `idle`: `workers[].ranks`"),
         (
@@ -3246,6 +3246,284 @@ expect:
         (sglang_worker_only, "non-tokenspeed `--grpc-wire`"),
         (at_once_encode_worker, "goes at once"),
     ] {
+        let got = refusal(&text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[test]
+fn an_open_send_of_a_chat_body_over_grpc_is_accepted() {
+    let grpc = |send: &str| {
+        format!(
+            "
+shows: Open send with body over gRPC.
+workers:
+  - name: a
+    wire: grpc
+script:
+  - send: {{ {send} }}
+expect:
+  - received: {{ a: 1 }}
+"
+        )
+    };
+    let chat =
+        "{ model: mock-model, n: 3, max_tokens: 4, messages: [{ role: user, content: hi }] }";
+    for send in [
+        format!("as: s, open: true, body: {chat}"),
+        format!("as: s, open: true, path: /v1/chat/completions, body: {chat}"),
+        format!("as: s, open: true, path: /v1/chat/completions?foo=1, body: {chat}"),
+    ] {
+        parse(&grpc(&send)).unwrap_or_else(|err| panic!("should accept `{send}`: {err:#}"));
+    }
+
+    let pair = |send: &str| {
+        format!(
+            "
+shows: Open send with body over disaggregated gRPC.
+workers:
+  - name: p1
+    role: prefill
+    wire: grpc
+  - name: d1
+    role: decode
+    wire: grpc
+script:
+  - send: {{ {send} }}
+expect:
+  - received: {{ p1: 1, d1: 1 }}
+"
+        )
+    };
+    for send in [
+        "as: s, open: true, body: { model: mock-model, messages: [{ role: user, content: hi }] }",
+        "as: s, open: true, body: { model: mock-model, n: ~, messages: [{ role: user, content: hi }] }",
+        "as: s, open: true, body: { model: mock-model, n: 1, messages: [{ role: user, content: hi }] }",
+    ] {
+        parse(&pair(send)).unwrap_or_else(|err| panic!("should accept `{send}`: {err:#}"));
+    }
+}
+
+#[test]
+fn an_open_send_of_a_single_prompt_completion_over_grpc_is_accepted() {
+    let grpc = |send: &str| {
+        format!(
+            "
+shows: Open send with single-prompt completion over gRPC.
+workers:
+  - name: a
+    wire: grpc
+script:
+  - send: {{ {send} }}
+expect:
+  - received: {{ a: 1 }}
+"
+        )
+    };
+    for send in [
+        "as: s, open: true, path: /v1/completions, body: { model: mock-model, prompt: hello, n: 3 }",
+        "as: s, open: true, path: /v1/completions, body: { model: mock-model, prompt: [1, 2, 3] }",
+    ] {
+        parse(&grpc(send)).unwrap_or_else(|err| panic!("should accept `{send}`: {err:#}"));
+    }
+
+    let pair = |send: &str| {
+        format!(
+            "
+shows: Open send with single-prompt completion over disaggregated gRPC.
+workers:
+  - name: p1
+    role: prefill
+    wire: grpc
+  - name: d1
+    role: decode
+    wire: grpc
+script:
+  - send: {{ {send} }}
+expect:
+  - received: {{ p1: 1, d1: 1 }}
+"
+        )
+    };
+    for send in [
+        "as: s, open: true, path: /v1/completions, body: { model: mock-model, prompt: hello, n: 1 }",
+        "as: s, open: true, path: /v1/completions, body: { model: mock-model, prompt: hello }",
+    ] {
+        parse(&pair(send)).unwrap_or_else(|err| panic!("should accept `{send}`: {err:#}"));
+    }
+}
+
+#[test]
+fn an_open_send_of_a_batch_or_ambiguous_body_over_grpc_is_refused() {
+    let grpc = |send: &str| {
+        format!(
+            "
+shows: Open send with batch or ambiguous body over gRPC.
+workers:
+  - name: a
+    wire: grpc
+script:
+  - send: {{ {send} }}
+expect:
+  - received: {{ a: 1 }}
+"
+        )
+    };
+    let pair = |send: &str| {
+        format!(
+            "
+shows: Open send with multi-sample body over disaggregated gRPC.
+workers:
+  - name: p1
+    role: prefill
+    wire: grpc
+  - name: d1
+    role: decode
+    wire: grpc
+script:
+  - send: {{ {send} }}
+expect:
+  - received: {{ p1: 1, d1: 1 }}
+"
+        )
+    };
+    let closed = |send: &str| {
+        format!(
+            "
+shows: Closed batch send over gRPC stays accepted.
+workers:
+  - name: a
+    wire: grpc
+script:
+  - send: {{ {send} }}
+expect:
+  - answers: {{ of: s, status: 200 }}
+"
+        )
+    };
+    for send in [
+        "as: s, path: /v1/completions, body: { model: mock-model, prompt: [a, b] }",
+        "as: s, path: /v1/embeddings, body: { model: mock-model, input: [a, b] }",
+    ] {
+        parse(&closed(send))
+            .unwrap_or_else(|err| panic!("closed `{send}` stays accepted: {err:#}"));
+    }
+
+    for (text, want) in [
+        (
+            grpc("as: s, open: true, body: ~"),
+            "an open send of a non-object `body` to a gateway of gRPC workers is not supported yet",
+        ),
+        (
+            grpc("as: s, open: true, body: [1, 2]"),
+            "an open send of a non-object `body` to a gateway of gRPC workers is not supported yet",
+        ),
+        (
+            grpc("as: s, open: true, body: hello"),
+            "an open send of a non-object `body` to a gateway of gRPC workers is not supported yet",
+        ),
+        (
+            grpc("as: s, open: true, body: {}"),
+            "an open send of a `body` without `messages` to a gateway of gRPC workers is not supported yet",
+        ),
+        (
+            grpc("as: s, open: true, body: { model: mock-model, messages: [] }"),
+            "an open send of a `body` without `messages` to a gateway of gRPC workers is not supported yet",
+        ),
+        (
+            grpc("as: s, open: true, path: /v1/completions, body: { model: mock-model, prompt: [a, b] }"),
+            "an open send of a batched or non-single `prompt` to a gateway of gRPC workers is not supported yet",
+        ),
+        (
+            grpc("as: s, open: true, path: /v1/completions?x=1, body: { model: mock-model, prompt: [a, b] }"),
+            "an open send of a batched or non-single `prompt` to a gateway of gRPC workers is not supported yet",
+        ),
+        (
+            grpc("as: s, open: true, path: /v1/completions, body: { model: mock-model, prompt: [a] }"),
+            "an open send of a batched or non-single `prompt` to a gateway of gRPC workers is not supported yet",
+        ),
+        (
+            grpc("as: s, open: true, path: /v1/completions, body: { model: mock-model, prompt: [[1, 2], [3, 4]] }"),
+            "an open send of a batched or non-single `prompt` to a gateway of gRPC workers is not supported yet",
+        ),
+        (
+            grpc("as: s, open: true, path: /v1/completions, body: { model: mock-model, prompt: [] }"),
+            "an open send of a batched or non-single `prompt` to a gateway of gRPC workers is not supported yet",
+        ),
+        (
+            grpc("as: s, open: true, path: /v1/completions, body: { model: mock-model, prompt: [-1, 2] }"),
+            "an open send of a batched or non-single `prompt` to a gateway of gRPC workers is not supported yet",
+        ),
+        (
+            grpc("as: s, open: true, path: /v1/completions, body: { model: mock-model }"),
+            "an open send of a batched or non-single `prompt` to a gateway of gRPC workers is not supported yet",
+        ),
+        (
+            pair("as: s, open: true, body: { model: mock-model, n: 3, messages: [{ role: user, content: hi }] }"),
+            "an open send with `n` other than 1 to disaggregated gRPC workers is not supported yet",
+        ),
+        (
+            pair("as: s, open: true, path: /v1/completions, body: { model: mock-model, prompt: hi, n: 3 }"),
+            "an open send with `n` other than 1 to disaggregated gRPC workers is not supported yet",
+        ),
+        (
+            grpc("as: s, open: true, path: /v1/decisions, body: { model: mock-model, input: hi, questions: [{ name: q1 }, { name: q2 }] }"),
+            "an open send of a `body` on a route other than `/v1/chat/completions` or `/v1/completions` to a gateway of gRPC workers is not supported yet",
+        ),
+        (
+            grpc("as: s, open: true, path: /v1/responses, body: { model: mock-model, input: hi }"),
+            "an open send of a `body` on a route other than `/v1/chat/completions` or `/v1/completions` to a gateway of gRPC workers is not supported yet",
+        ),
+    ] {
+        let got = refusal(&text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[test]
+fn an_open_send_on_embeddings_or_classify_over_grpc_is_refused() {
+    let want = "an open send of a `body` on a route other than `/v1/chat/completions` or `/v1/completions` to a gateway of gRPC workers is not supported yet";
+    for send in [
+        "as: s, open: true, path: /v1/embeddings, body: { model: mock-model, input: hello }",
+        "as: s, open: true, path: /v1/embeddings, body: { model: mock-model, input: [1, 2, 3] }",
+        "as: s, open: true, path: /v1/embeddings, body: { model: mock-model, input: [a, b] }",
+        "as: s, open: true, path: /v1/classify, body: { model: mock-model, input: hello }",
+        "as: s, open: true, path: /v1/classify, body: { model: mock-model, input: [a, b] }",
+    ] {
+        let text = format!(
+            "shows: Refused open embed.\nworkers: [{{ name: a, wire: grpc }}]\nscript: [{{ send: {{ {send} }} }}]\nexpect: [{{ received: {{ a: 1 }} }}]\n"
+        );
+        let got = refusal(&text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[test]
+fn an_open_send_on_messages_over_grpc_is_refused() {
+    let want = "an open send of a `body` on a route other than `/v1/chat/completions` or `/v1/completions` to a gateway of gRPC workers is not supported yet";
+    for send in [
+        "as: s, open: true, path: /v1/messages, body: { model: mock-model, max_tokens: 0, messages: [{ role: user, content: hi }] }",
+        "as: s, open: true, path: /v1/messages, body: { model: mock-model, max_tokens: 4, messages: [{ role: user, content: hi }] }",
+    ] {
+        let text = format!(
+            "shows: Refused open messages.\nworkers: [{{ name: a, wire: grpc }}]\nscript: [{{ send: {{ {send} }} }}]\nexpect: [{{ received: {{ a: 1 }} }}]\n"
+        );
+        let got = refusal(&text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[test]
+fn an_open_send_on_generate_over_grpc_is_refused() {
+    let want = "an open send of a `body` on a route other than `/v1/chat/completions` or `/v1/completions` to a gateway of gRPC workers is not supported yet";
+    for send in [
+        "as: s, open: true, path: /generate, body: { text: hello }",
+        "as: s, open: true, path: /generate, body: { input_ids: [1, 2, 3] }",
+        "as: s, open: true, path: /generate, body: { text: hello, sampling_params: { n: 3 } }",
+    ] {
+        let text = format!(
+            "shows: Refused open generate.\nworkers: [{{ name: a, wire: grpc }}]\nscript: [{{ send: {{ {send} }} }}]\nexpect: [{{ received: {{ a: 1 }} }}]\n"
+        );
         let got = refusal(&text);
         assert!(got.contains(want), "expected `{want}`, got `{got}`");
     }

@@ -55,7 +55,7 @@ pub(crate) async fn start_kv_stream(
 }
 
 /// Adds each registered worker to its model's policy in the policy registry and starts its stream
-/// on the KV event monitor.
+/// of KV events or loads where one is wanted (`start_kv_stream`).
 pub struct UpdatePoliciesStep;
 
 impl UpdatePoliciesStep {

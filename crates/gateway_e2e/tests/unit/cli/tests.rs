@@ -849,6 +849,153 @@ fn finish_interruptibly_writes_the_error_line_and_keeps_the_exit_code() {
     );
 }
 
+#[test]
+fn finish_interruptibly_exits_when_stopped_run_grace_expires() {
+    let _serial = SIGNAL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ended = [StopSignal::Interrupt, StopSignal::Terminate].map(|stop| {
+        let runtime = Builder::new_multi_thread().enable_all().build().unwrap();
+        let mut signals = runtime.block_on(async { Signals::install() }).unwrap();
+        let expired = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        signals.stopped = Some((stop, Some(expired)));
+        let (release, wait) = mpsc::channel::<()>();
+        let (written, done) = mpsc::channel();
+        let mut after_ran = false;
+        let code = finish_interruptibly(
+            runtime,
+            signals,
+            move || {
+                let _ = wait.recv_timeout(Duration::from_secs(10));
+                let _ = written.send(());
+                FinishOutcome::Keep(suite::ALL_PASSED)
+            },
+            |_| {
+                after_ran = true;
+                (suite::ALL_PASSED, None)
+            },
+            io::sink(),
+        );
+        let report = done.try_recv();
+        drop(release);
+        (code, report, after_ran)
+    });
+    let still_blocked = Err(mpsc::TryRecvError::Empty);
+    assert_eq!(
+        ended,
+        [
+            (
+                ExitCode::from(StopSignal::Interrupt.exit_code()),
+                still_blocked,
+                false,
+            ),
+            (
+                ExitCode::from(StopSignal::Terminate.exit_code()),
+                still_blocked,
+                false,
+            ),
+        ]
+    );
+}
+
+#[test]
+fn finish_interruptibly_honors_second_signal_and_fast_report_before_grace_expires() {
+    let _serial = SIGNAL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let runtime = Builder::new_multi_thread().enable_all().build().unwrap();
+    let mut signals = runtime.block_on(async { Signals::install() }).unwrap();
+    signals.stopped = Some((
+        StopSignal::Interrupt,
+        Some(Instant::now() + Duration::from_secs(60)),
+    ));
+    let mut after_ran = false;
+    let fast = finish_interruptibly(
+        runtime,
+        signals,
+        || FinishOutcome::Keep(StopSignal::Interrupt.exit_code()),
+        |_| {
+            after_ran = true;
+            (StopSignal::Interrupt.exit_code(), None)
+        },
+        io::sink(),
+    );
+    assert_eq!(fast, ExitCode::from(StopSignal::Interrupt.exit_code()));
+    assert!(
+        after_ran,
+        "report before grace expired skipped after_report"
+    );
+
+    let runtime = Builder::new_multi_thread().enable_all().build().unwrap();
+    let mut signals = runtime.block_on(async { Signals::install() }).unwrap();
+    signals.stopped = Some((
+        StopSignal::Interrupt,
+        Some(Instant::now() + Duration::from_secs(60)),
+    ));
+    let (release, wait) = mpsc::channel::<()>();
+    let (written, done) = mpsc::channel();
+    let code = finish_interruptibly(
+        runtime,
+        signals,
+        move || {
+            RaiseOnFlush.flush().unwrap();
+            let _ = wait.recv_timeout(Duration::from_secs(10));
+            let _ = written.send(());
+            FinishOutcome::Keep(StopSignal::Interrupt.exit_code())
+        },
+        |_| (StopSignal::Interrupt.exit_code(), None),
+        io::sink(),
+    );
+    let report = done.try_recv();
+    drop(release);
+    assert_eq!(
+        (code, report),
+        (
+            ExitCode::from(StopSignal::Terminate.exit_code()),
+            Err(mpsc::TryRecvError::Empty),
+        )
+    );
+}
+
+#[test]
+fn finish_stop_arms_grace_after_signal_without_run_stopped() {
+    let _serial = SIGNAL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let runtime = Builder::new_multi_thread().enable_all().build().unwrap();
+    let (signals, before, after) = runtime.block_on(async {
+        let mut signals = Signals::install().unwrap();
+        RaiseOnFlush.flush().unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(10), signals.next())
+            .await
+            .expect("SIGTERM was not delivered within 10 s");
+        assert_eq!(received, StopSignal::Terminate);
+        let before = Instant::now();
+        signals.finish_stop().await;
+        let after = Instant::now();
+        (signals, before, after)
+    });
+    let Some((signal, Some(deadline))) = signals.stopped else {
+        panic!("stop grace was not armed after signal");
+    };
+    assert_eq!(signal, StopSignal::Terminate);
+    assert_eq!(STOP_REPORT_GRACE, Duration::from_secs(2));
+    assert!(
+        before + STOP_REPORT_GRACE <= deadline && deadline <= after + STOP_REPORT_GRACE,
+        "armed deadline {deadline:?} outside [{before:?}, {after:?}] + {STOP_REPORT_GRACE:?}"
+    );
+
+    let runtime = Builder::new_multi_thread().enable_all().build().unwrap();
+    let signals = runtime.block_on(async {
+        let mut signals = Signals::install().unwrap();
+        signals.finish_stop().await;
+        signals
+    });
+    assert_eq!(signals.stopped, None);
+}
+
 fn killed_mutant_report(out: &Path) -> Report {
     let entry = mutants::MutantOutcome {
         cell: "plans/one".to_string(),

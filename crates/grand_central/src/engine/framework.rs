@@ -19,9 +19,6 @@ use super::{
     records::{PoolRecords, RowWords},
     RefusedPlaces,
 };
-// `Membership` is named only by doc links of this module.
-#[cfg(doc)]
-use crate::tracking::lease::Membership;
 use crate::{
     document::spec::{Assignment, Needs},
     engine::{
