@@ -1,7 +1,8 @@
 //! For a first attempt placed under the same spec through completion, the engine keeps the
 //! token charge under the lease. A successful end reporting both counts settles the charging
 //! limits against actual prompt and output tokens. Unused tokens return to the budget.
-//! Debt can block requests until refill.
+//! Debt can block requests until refill. Held requests: `in_process/hold/limits`; the
+//! counters: `framework/limits` (in `tests/unit/engine`).
 
 use super::*;
 use crate::{

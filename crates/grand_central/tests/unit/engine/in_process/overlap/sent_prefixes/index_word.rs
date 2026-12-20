@@ -282,7 +282,8 @@ fn a_stage_that_reads_the_indexs_holders_keeps_the_lookup_beside_a_reader_of_sen
         stages::{lifecycle::Lifecycle, registry::StageRegistry},
     };
 
-    /// Without the lookup, a filter that kept only holders would reject every worker.
+    /// Only declares that it reads event holders: the filter keeps every row and the picker picks
+    /// nothing. A filter that kept only holders would reject every worker without the lookup.
     #[derive(Debug)]
     struct ReadsHolders;
     fn declared() -> Needs {

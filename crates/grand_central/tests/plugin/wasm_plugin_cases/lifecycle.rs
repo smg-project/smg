@@ -704,7 +704,7 @@ fn an_instance_that_hears_a_snapshot_for_what_it_missed_hears_no_left_word() {
     plugin.warm().expect("it warms");
     let warmed = plugin.stats().observed;
     engine.on_membership(&Membership::left(WorkerId(100), &models));
-    // The feed keeps 64 changes: with the left word, these 64 resizes make 65.
+    // The feed keeps `FEED_CHANGES` (64) changes: with the left word, these 64 resizes make 65.
     for _ in 0..64 {
         engine.on_membership(&Membership::Resized(WorkerId(101)));
     }

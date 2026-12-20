@@ -193,6 +193,16 @@ impl Members {
         }
         self.at = to;
     }
+
+    /// The held strings that have closed by `by`, taken out of those not yet written.
+    fn take_closed(&mut self, by: usize) -> Vec<(usize, usize, String)> {
+        let ready = self
+            .closed
+            .iter()
+            .take_while(|&&(_, close, _)| close <= by)
+            .count();
+        self.closed.drain(..ready).collect()
+    }
 }
 
 /// A key as it stands between its quotes, decoded where it is a JSON string's text.
@@ -400,13 +410,7 @@ impl Arguments {
         out: &mut Events<'d>,
     ) {
         let valid_end = self.invalid_from.unwrap_or(upto).min(upto);
-        let ready = self
-            .members
-            .closed
-            .iter()
-            .take_while(|&&(_, close, _)| close <= valid_end)
-            .count();
-        let closed: Vec<(usize, usize, String)> = self.members.closed.drain(..ready).collect();
+        let closed = self.members.take_closed(valid_end);
         for (start, close, key) in closed {
             self.fragment(start, arrived, out);
             let raw = Arrived::bytes(&self.value, start, close, arrived);
