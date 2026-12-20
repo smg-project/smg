@@ -1756,8 +1756,8 @@ static STORE: LazyLock<redis::Script> = LazyLock::new(|| redis::Script::new(&sto
 static STORE_IF_OPEN: LazyLock<redis::Script> =
     LazyLock::new(|| redis::Script::new(&store_if_open_script()));
 
-/// Monotonic single-key expiry (`KEYS[1]`, `ARGV[1]` = ms >= 1): sets missing (`-1`) or tightens
-/// longer (`ms < pttl`) deadlines, leaving missing (`-2`), imminent (`0`), and earlier ones as-is.
+/// Monotonic single-key expiry (`KEYS[1]`, `ARGV[1]` = ms >= 1): sets a missing deadline (`-1`) or
+/// tightens a later one, leaving a gone key (`-2`), imminent (`0`), equal and earlier ones as-is.
 const EXPIRE_IF_EARLIER_SCRIPT: &str = "
 local pttl = redis.call('PTTL', KEYS[1])
 local ms = tonumber(ARGV[1])
