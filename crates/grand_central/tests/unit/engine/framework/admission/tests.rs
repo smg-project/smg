@@ -62,6 +62,26 @@ const MAX_AGE: Duration = Duration::from_secs(15);
 const COUNT_ONLY: Hold = Hold::NONE;
 
 impl Admitted {
+    pub(crate) fn staffed(
+        &self,
+        load_limits: &Arc<LoadLimits>,
+        pool: usize,
+        listed: (&super::Workers, &[WorkerId], Option<&[u32]>),
+        loads: Option<&LoadSnapshot>,
+        clock: &DecisionClock,
+        now: Instant,
+    ) -> bool {
+        let mut deferred = super::DeferredDrops::default();
+        self.staffed_into(
+            load_limits,
+            pool,
+            listed,
+            loads,
+            (clock, now),
+            &mut deferred,
+        )
+    }
+
     pub(crate) fn untold_counts(&self) -> usize {
         self.untold.len()
     }

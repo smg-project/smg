@@ -1841,20 +1841,43 @@ fn unindex_url(by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>, url: &str, key:
     debug_assert!(removed, "{key:?} was not filed under {url}");
 }
 
-struct DeferredDrops(Vec<Arc<dyn Worker>>);
+/// Registrations and lists a whole pass replaced, retired, or upgraded. Declare it before the
+/// `kept` guard so they drop after the pass publishes, delivers ticket wakes, and unlocks `kept`.
+#[derive(Default)]
+pub(crate) struct DeferredDrops {
+    workers: Vec<Arc<dyn Worker>>,
+    lists: Vec<Workers>,
+}
+
+fn drop_one<T>(value: T, first: &mut Option<Box<dyn std::any::Any + Send>>) {
+    if thread::panicking() || first.is_some() {
+        contained(|| drop(value));
+    } else {
+        *first = catch_unwind(AssertUnwindSafe(|| drop(value))).err();
+    }
+}
 
 impl Drop for DeferredDrops {
     fn drop(&mut self) {
         let mut first = None;
-        for w in self.0.drain(..) {
-            if thread::panicking() || first.is_some() {
-                contained(|| drop(w));
-            } else {
-                first = catch_unwind(AssertUnwindSafe(|| drop(w))).err();
-            }
+        for w in self.workers.drain(..) {
+            drop_one(w, &mut first);
+        }
+        for list in self.lists.drain(..) {
+            drop_one(list, &mut first);
         }
         if let Some(panic) = first {
             resume_unwind(panic);
+        }
+    }
+}
+
+struct DueOnUnwind<'a>(&'a AtomicU64, bool);
+
+impl Drop for DueOnUnwind<'_> {
+    fn drop(&mut self) {
+        if self.1 && thread::panicking() {
+            self.0.store(0, Release);
         }
     }
 }
@@ -2317,16 +2340,15 @@ impl Admitted {
     /// the latest publication across request, admission task and pool for each worker.
     /// Only label matches contribute reports and sends. Supply their positions in ascending
     /// order as `cut`, or `None` for the whole list.
-    pub(crate) fn staffed(
+    pub(crate) fn staffed_into(
         &self,
         load_limits: &Arc<LoadLimits>,
         pool: usize,
         (workers, ids, cut): (&Workers, &[WorkerId], Option<&[u32]>),
         loads: Option<&LoadSnapshot>,
-        clock: &DecisionClock,
-        now: Instant,
+        (clock, now): (&DecisionClock, Instant),
+        deferred: &mut DeferredDrops,
     ) -> bool {
-        let mut deferred = DeferredDrops(Vec::new());
         let mut kept = self.kept.lock();
         let Kept {
             known,
@@ -2359,7 +2381,7 @@ impl Admitted {
                         // not count. After its list drops, a whole pass can restore the current
                         // object. A sweep reads no report: a later snapshot must supply it.
                         let old = rebind_held(held, worker, key, wake, by_url, expiries);
-                        deferred.0.push(old);
+                        deferred.workers.push(old);
                     }
                     held
                 }
@@ -2378,7 +2400,7 @@ impl Admitted {
         if !keys.is_empty() || !standing.iter().any(|(list, _)| list.ptr_eq(&listed)) {
             standing.push((listed, keys));
         }
-        self.restated(&mut kept, Update::Join(loads), &mut deferred.0, clock, now)
+        self.restated(&mut kept, Update::Join(loads), Some(deferred), clock, now)
     }
 
     /// Call when [`LoadLimits::needs_unobservable_recheck`] is true; holds `kept` through count and
@@ -2410,17 +2432,17 @@ impl Admitted {
     pub(crate) fn reported(&self, loads: &Arc<LoadSnapshot>, clock: &DecisionClock, now: Instant) {
         let mut kept = self.kept.lock();
         kept.latest = self.has_load_limits().then(|| Arc::clone(loads));
-        let _ = self.restated(&mut kept, Update::Publication, &mut Vec::new(), clock, now);
+        let _ = self.restated(&mut kept, Update::Publication, None, clock, now);
     }
 
     /// Once a second, refresh health, report age and list membership. Sweep ended eviction
     /// entries after restating, even for lists nobody visits. Outside the restate lock,
     /// drop refilled rate counters and report once why a request passed uncounted.
-    pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) {
-        let mut deferred = DeferredDrops(Vec::new());
+    pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) -> DeferredDrops {
+        let mut deferred = DeferredDrops::default();
         {
             let mut kept = self.kept.lock();
-            let _ = self.restated(&mut kept, Update::Sweep, &mut deferred.0, clock, now);
+            let _ = self.restated(&mut kept, Update::Sweep, Some(&mut deferred), clock, now);
             for known in &kept.known {
                 known.load_limits.sweep_put_out();
             }
@@ -2432,6 +2454,7 @@ impl Admitted {
                 limit.say(&limited.name, place);
             }
         }
+        deferred
     }
 
     /// Set during validation when an automatic share gets the whole amount because the
@@ -2528,7 +2551,7 @@ impl Admitted {
         &self,
         kept: &mut Kept,
         update: Update<'_>,
-        deferred: &mut Vec<Arc<dyn Worker>>,
+        deferred: Option<&mut DeferredDrops>,
         clock: &DecisionClock,
         now: Instant,
     ) -> bool {
@@ -2544,13 +2567,16 @@ impl Admitted {
         } = kept;
         let latest = latest.as_deref();
         let refresh = matches!(update, Update::Refresh);
-        let (whole, given, published, is_sweep) = match update {
-            Update::Join(loads) => (true, loads, latest, false),
-            Update::Publication => (false, None, latest, false),
-            Update::Refresh => (false, None, None, false),
-            Update::Sweep => (true, None, None, true),
+        let (given, published, is_sweep) = match update {
+            Update::Join(loads) => (loads, latest, false),
+            Update::Publication => (None, latest, false),
+            Update::Refresh => (None, None, false),
+            Update::Sweep => (None, None, true),
         };
-        if whole {
+        let whole = deferred.is_some();
+        debug_assert_eq!(whole, matches!(update, Update::Join(_) | Update::Sweep));
+        let mut due_on_unwind = DueOnUnwind(&self.valid_through, false);
+        if let Some(deferred) = deferred {
             let mut standing = FxHashSet::default();
             for (at, known) in known.iter_mut().enumerate() {
                 // A ticket can survive a reload onto limits no request has used.
@@ -2592,7 +2618,7 @@ impl Admitted {
                         list.get(*at as usize)
                     });
                     if let Some(stands) = stands {
-                        deferred.push(rebind_held(
+                        deferred.workers.push(rebind_held(
                             held,
                             stands,
                             *key,
@@ -2611,7 +2637,7 @@ impl Admitted {
             }
             for (key, held) in workers.extract_if(|_, held| !held.in_a_pool()) {
                 unindex_url(by_url, &held.filed, key);
-                deferred.push(held.worker);
+                deferred.workers.push(held.worker);
             }
             if is_sweep {
                 expiries
@@ -2625,6 +2651,8 @@ impl Admitted {
             // sequential consistency lets a send missed by the first restate see the joining
             // member.
             self.senders.store(Arc::new(senders));
+            due_on_unwind.1 = true;
+            deferred.lists.extend(alive.into_iter().map(|(l, _)| l));
         }
         let (given, published) = if self.hears_no_report.load(Relaxed) {
             (None, None)
@@ -2722,6 +2750,7 @@ impl Admitted {
         }
         self.latched(known);
         self.valid_through.store(through, Release);
+        due_on_unwind.1 = false;
         reopened | self.takes_owed()
     }
 

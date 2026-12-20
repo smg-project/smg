@@ -571,7 +571,7 @@ fn a_drop_panic_in_a_move_leaves_the_key_filed_where_it_is_bound() {
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn a_drop_panic_in_a_rebind_still_resets_cursor_and_deadline() {
+async fn a_drop_panic_in_a_rebind_still_resets_the_cursor_and_restates() {
     let registry = Arc::new(WorkerRegistry::new());
     let incoming = ready_worker("http://drop-recover-b:8000", MODEL);
     let outgoing = ready_worker("http://drop-recover-a:8000", MODEL);
@@ -805,6 +805,114 @@ fn two_drop_panics_in_one_pass_commit_and_unwind_without_aborting() {
     assert!(fired1.load(SeqCst) && fired2.load(SeqCst), "both drops ran");
     assert!(index_matches_bindings(&f.admitted));
     assert!(f.admitted.kept.lock().workers.is_empty());
+}
+
+#[test]
+fn a_restate_panic_after_rebind_marks_valid_through_due() {
+    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
+    let mut admitted = Admitted::new(1, max_age);
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+    admitted.admit("limited", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
+    let limits = admitted.load_limits(0, MODEL).expect("limited admission");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+
+    let incoming = ready_worker("http://restate-due-b:8000", MODEL);
+    let outgoing = ready_worker("http://restate-due-a:8000", MODEL);
+    outgoing.set_status(WorkerStatus::NotReady);
+    let id = worker_id(&*outgoing);
+
+    let _standing: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&incoming)]);
+    admitted.staffed(&limits, 0, (&_standing, &[id], None), None, &clock, now);
+    let outgoing_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&outgoing)]);
+    admitted.staffed(&limits, 0, (&outgoing_list, &[id], None), None, &clock, now);
+    assert!(!limits.open(), "not-ready outgoing worker closes the gate");
+
+    drop(outgoing_list);
+    let t_sweep = now + Duration::from_secs(1);
+    look::at_the_look(|| panic!("one-shot restate read"));
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        admitted.swept(&clock, t_sweep);
+    }));
+    assert!(result.is_err());
+
+    assert_eq!(
+        admitted.valid_through.load(Relaxed),
+        0,
+        "unwind between senders.store and valid_through.store must leave deadline due"
+    );
+    admitted.refresh(&clock, t_sweep + Duration::from_millis(10));
+    assert!(limits.open(), "refresh must restate and reopen the gate");
+    admitted.sent(id, 0, Part::default());
+    assert!(
+        !limits.open(),
+        "first send must charge the live replacement and close the gate"
+    );
+}
+
+#[test]
+fn deferred_worker_and_list_drops_run_after_kept_unlocks() {
+    #[derive(Debug)]
+    struct CheckUnlocked {
+        admitted: &'static Admitted,
+        saw_unlocked: Arc<AtomicBool>,
+    }
+
+    impl RequestCompletionSink for CheckUnlocked {
+        fn request_completed(&self, _worker: &dyn Worker) {}
+    }
+
+    impl Drop for CheckUnlocked {
+        fn drop(&mut self) {
+            assert!(
+                !self.admitted.kept.is_locked(),
+                "worker destructor must run after kept unlocks"
+            );
+            self.saw_unlocked.store(true, SeqCst);
+        }
+    }
+
+    let f: &'static Fixture = Box::leak(Box::new(Fixture::new()));
+
+    // 1. Outgoing worker replaced during a sweep drops after kept unlocks.
+    let incoming = ready_worker("http://unlocked-b:8000", MODEL);
+    let outgoing = ready_worker("http://unlocked-a:8000", MODEL);
+    let id = worker_id(&*outgoing);
+    let saw_worker = Arc::new(AtomicBool::new(false));
+    outgoing.set_completion_sink(Some(Arc::new(CheckUnlocked {
+        admitted: &f.admitted,
+        saw_unlocked: Arc::clone(&saw_worker),
+    })));
+    let _standing = f.staffed(&f.plain, id, &incoming);
+    drop(f.staffed(&f.plain, id, &outgoing));
+    drop(outgoing);
+    f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
+    assert!(saw_worker.load(SeqCst));
+
+    // 2. A list upgraded into `alive` whose external ref drops mid-pass also drops after kept unlocks.
+    let old_in_list = ready_worker("http://unlocked-list-a:8000", MODEL);
+    let active = ready_worker("http://unlocked-list-b:8000", MODEL);
+    let id2 = worker_id(&*old_in_list);
+    let saw_list_worker = Arc::new(AtomicBool::new(false));
+    old_in_list.set_completion_sink(Some(Arc::new(CheckUnlocked {
+        admitted: &f.admitted,
+        saw_unlocked: Arc::clone(&saw_list_worker),
+    })));
+    let list_to_drop = std::cell::RefCell::new(Some(f.staffed(&f.plain, id2, &old_in_list)));
+    let _active_list = f.staffed(&f.plain, id2, &active);
+    drop(old_in_list);
+    // Flip active's readiness so the sweep invokes `Held::restate` and runs the look hook.
+    active.set_status(WorkerStatus::NotReady);
+    let saw_look = Arc::new(AtomicBool::new(false));
+    let look_ran = Arc::clone(&saw_look);
+    look::at_the_look(move || {
+        look_ran.store(true, SeqCst);
+        drop(list_to_drop.borrow_mut().take());
+    });
+    f.admitted.swept(&f.clock, f.now + Duration::from_secs(2));
+    assert!(saw_look.load(SeqCst));
+    assert!(saw_list_worker.load(SeqCst));
 }
 
 #[test]
