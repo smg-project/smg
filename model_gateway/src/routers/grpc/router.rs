@@ -291,6 +291,7 @@ impl GrpcRouter {
                 pipeline
                     .execute_chat(
                         body,
+                        None,
                         headers.cloned(),
                         model_id,
                         self.shared_components.clone(),

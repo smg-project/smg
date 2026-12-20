@@ -12,6 +12,7 @@ use crate::{
     },
 };
 
+mod invalid_tool_index;
 mod logprobs;
 
 #[test]
@@ -898,10 +899,10 @@ fn pending_mcp_results_flush_at_turn_boundaries_and_single_calls_stay_unchanged(
         });
     }
     let mut folded = FoldedInput::default();
-    let sent_0 = Arc::new(
-        responses_to_chat_in_tool_loop(&turn_0, &[], &mut folded).expect("turn 0 converts"),
-    );
-    folded.take_back(sent_0);
+    let (sent_0, indices_0) =
+        responses_to_chat_in_tool_loop_mapped(&turn_0, &[], &mut folded, None)
+            .expect("turn 0 converts");
+    folded.take_back(Arc::new(sent_0), Arc::new(indices_0));
     let incremental =
         responses_to_chat_in_tool_loop(&turn_1, &[], &mut folded).expect("turn 1 converts");
     let whole = responses_to_chat_with_tools(&turn_1, Some(&[])).expect("whole turn 1 converts");
@@ -2355,10 +2356,13 @@ fn a_text_tool_loop_whose_requests_come_back_folds_the_new_items_alone() {
         let mut sent = None;
         let bytes = bytes_allocated_during(|| {
             sent = Some(
-                responses_to_chat_in_tool_loop(request, &[], &mut folded).expect("the loop's turn"),
+                responses_to_chat_in_tool_loop_mapped(request, &[], &mut folded, None)
+                    .expect("the loop's turn"),
             );
         });
-        let sent = Arc::new(sent.expect("a request"));
+        let (sent, indices) = sent.expect("a request");
+        let sent = Arc::new(sent);
+        let indices = Arc::new(indices);
         assert_eq!(
             serde_json::to_value(&whole).expect("a chat request"),
             serde_json::to_value(&*sent).expect("a chat request"),
@@ -2366,6 +2370,6 @@ fn a_text_tool_loop_whose_requests_come_back_folds_the_new_items_alone() {
         if turn > 0 {
             assert!(bytes < TEXT as u64, "turn {turn} allocates {bytes} bytes");
         }
-        folded.take_back(sent);
+        folded.take_back(sent, indices);
     }
 }

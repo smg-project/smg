@@ -25,10 +25,15 @@ use super::{
 use crate::routers::{
     common::{
         persistence_utils::split_stored_message_content,
-        responses_compat::lower_responses_request_for_local_backend,
+        responses_compat::lower_responses_request_for_local_backend_mapped,
     },
     error,
 };
+
+pub(crate) struct LoadedHistory {
+    pub request: ResponsesRequest,
+    pub kept_item_indices: Option<Vec<usize>>,
+}
 
 /// A cut window begins at its first turn boundary (a client message, or a call with its output).
 const MAX_CONVERSATION_HISTORY_ITEMS: usize = 100;
@@ -51,11 +56,22 @@ impl ResponsesContext {
 }
 
 /// A previous response or a conversation of another tenant answers as a missing one does.
+#[cfg(test)]
 pub(crate) async fn load_history(
     stores: HistoryStores<'_>,
     request: &ResponsesRequest,
     tenant: Option<&str>,
 ) -> Result<ResponsesRequest, Response> {
+    load_history_mapped(stores, request, tenant)
+        .await
+        .map(|loaded| loaded.request)
+}
+
+pub(crate) async fn load_history_mapped(
+    stores: HistoryStores<'_>,
+    request: &ResponsesRequest,
+    tenant: Option<&str>,
+) -> Result<LoadedHistory, Response> {
     let mut history: Vec<ResponseInputOutputItem> = Vec::new();
     let mut continues = false;
 
@@ -116,7 +132,7 @@ pub(crate) async fn load_history(
 
     // The caller's `request` stays untouched for persistence, so later turns can replay its
     // `additional_tools` and `agent_message` items.
-    lower_responses_request_for_local_backend(&mut loaded)?;
+    let kept_item_indices = lower_responses_request_for_local_backend_mapped(&mut loaded)?;
     if continues && loaded.tool_choice.is_none() {
         loaded.normalize();
     }
@@ -130,7 +146,10 @@ pub(crate) async fn load_history(
         "Loaded conversation history"
     );
 
-    Ok(loaded)
+    Ok(LoadedHistory {
+        request: loaded,
+        kept_item_indices,
+    })
 }
 
 pub(crate) fn current_input_items(input: ResponseInput) -> Vec<ResponseInputOutputItem> {

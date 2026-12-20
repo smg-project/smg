@@ -16,8 +16,8 @@ use bytes::Bytes;
 use llm_multimodal::{MediaPartOrder, Modality};
 use llm_tokenizer::{
     chat_template::{
-        ChatTemplateContentFormat, ChatTemplateParams, PreparedTools, TemplateFailure,
-        TemplateRefusal, ThinkingKeyName,
+        ChatTemplateContentFormat, ChatTemplateParams, IndexedMessageError, PreparedTools,
+        TemplateFailure, TemplateRefusal, ThinkingKeyName,
     },
     traits::{ChatTemplateOutput, Encoding, PromptEncoding, Tokenizer},
     StopRules, StopSequenceConfig, StopSequenceDecoder,
@@ -1815,7 +1815,22 @@ impl PromptError {
     /// set, a render that stops on a value, a check of the request the render
     /// makes) is neither.
     pub(crate) fn of_render(error: &anyhow::Error) -> Self {
-        let message = format!("Failed to apply chat template: {error}");
+        Self::of_render_mapped(error, None)
+    }
+
+    pub(crate) fn of_render_mapped(
+        error: &anyhow::Error,
+        message_index_map: Option<&[Option<usize>]>,
+    ) -> Self {
+        let translated = message_index_map.and_then(|map| {
+            let indexed = IndexedMessageError::find(error)?;
+            let mapped = map.get(indexed.index()).copied().flatten()?;
+            Some(indexed.format_with_index(mapped))
+        });
+        let message = match translated {
+            Some(translated) => format!("Failed to apply chat template: {translated}"),
+            None => format!("Failed to apply chat template: {error}"),
+        };
         if TemplateRefusal::is(error) {
             Self::Refused(message)
         } else if TemplateFailure::is(error) {
@@ -2063,6 +2078,7 @@ impl ChatRender {
         self,
         tokenizer: &dyn Tokenizer,
         placeholder_tokens: Option<&PlaceholderTokens>,
+        message_index_map: Option<&[Option<usize>]>,
     ) -> Result<ChatRenderResult, PromptError> {
         match self {
             Self::Ready(result) => Ok(result),
@@ -2077,7 +2093,7 @@ impl ChatRender {
                         prepared.assistant_prefix.as_deref(),
                     )
                     .await
-                    .map_err(|error| PromptError::of_render(&error))?;
+                    .map_err(|error| PromptError::of_render_mapped(&error, message_index_map))?;
                 Ok(finish_chat_render(
                     placeholder_tokens,
                     rendered,
@@ -2119,6 +2135,7 @@ pub(crate) async fn render_chat_blocking<'a, T, D, E>(
     placeholder_tokens: Option<&PlaceholderTokens>,
     media_order: MediaPartOrder,
     provider: ProviderProfile,
+    message_index_map: Option<&Arc<Vec<Option<usize>>>>,
     call_turns: &(dyn Fn() -> CallTurns + Sync),
     needs_tool_descriptions: &(dyn Fn() -> bool + Sync),
     clamps_effort: &(dyn Fn() -> bool + Sync),
@@ -2129,6 +2146,7 @@ where
     D: Fn() -> bool + Send + 'static,
     E: Fn() -> bool + Send + 'static,
 {
+    let index_slice = message_index_map.map(|map| map.as_slice());
     if message_text_bytes(&rendered.messages) < RENDER_OFFLOAD_MIN_BYTES {
         return render_or_prepare_chat(
             rendered,
@@ -2136,21 +2154,23 @@ where
             placeholder_tokens,
             media_order,
             provider,
+            index_slice,
             call_turns,
             needs_tool_descriptions,
             clamps_effort,
         )?
-        .finish(tokenizer.as_ref(), placeholder_tokens)
+        .finish(tokenizer.as_ref(), placeholder_tokens, index_slice)
         .await;
     }
     let narrowed = match std::mem::replace(rendered, std::borrow::Cow::Borrowed(&**request)) {
         std::borrow::Cow::Owned(narrowed) => Some(narrowed),
         std::borrow::Cow::Borrowed(_) => None,
     };
-    let (shared, on_pool, placeholders) = (
+    let (shared, on_pool, placeholders, index_map_on_pool) = (
         Arc::clone(request),
         Arc::clone(tokenizer),
         placeholder_tokens.cloned(),
+        message_index_map.cloned(),
     );
     let (turns_on_pool, descriptions_on_pool, effort_on_pool) = owned_askers();
     // The semaphore is never closed, so a permit is always handed.
@@ -2167,6 +2187,7 @@ where
             placeholders.as_ref(),
             media_order,
             provider,
+            index_map_on_pool.as_deref().map(Vec::as_slice),
             &turns_on_pool,
             &descriptions_on_pool,
             &effort_on_pool,
@@ -2195,6 +2216,7 @@ where
                     placeholder_tokens,
                     media_order,
                     provider,
+                    index_slice,
                     call_turns,
                     needs_tool_descriptions,
                     clamps_effort,
@@ -2202,7 +2224,9 @@ where
             }
         },
     }?;
-    render.finish(tokenizer.as_ref(), placeholder_tokens).await
+    render
+        .finish(tokenizer.as_ref(), placeholder_tokens, index_slice)
+        .await
 }
 
 #[expect(
@@ -2215,6 +2239,7 @@ fn render_or_prepare_chat(
     placeholder_tokens: Option<&PlaceholderTokens>,
     media_order: MediaPartOrder,
     provider: ProviderProfile,
+    message_index_map: Option<&[Option<usize>]>,
     call_turns: &dyn Fn() -> CallTurns,
     needs_tool_descriptions: &dyn Fn() -> bool,
     clamps_effort: &dyn Fn() -> bool,
@@ -2233,7 +2258,7 @@ fn render_or_prepare_chat(
         return Ok(ChatRender::Python(prepared));
     }
     prepared
-        .render_sync(tokenizer, placeholder_tokens)
+        .render_sync(tokenizer, placeholder_tokens, message_index_map)
         .map(ChatRender::Ready)
 }
 
@@ -2286,7 +2311,7 @@ pub(crate) fn process_chat_messages_with_kept_calls(
         needs_tool_descriptions,
         clamps_effort,
     )?
-    .render_sync(tokenizer, placeholder_tokens)
+    .render_sync(tokenizer, placeholder_tokens, None)
 }
 
 struct PreparedChat {
@@ -2317,6 +2342,7 @@ impl PreparedChat {
         mut self,
         tokenizer: &dyn Tokenizer,
         placeholder_tokens: Option<&PlaceholderTokens>,
+        message_index_map: Option<&[Option<usize>]>,
     ) -> Result<ChatRenderResult, PromptError> {
         let rendered = tokenizer
             .apply_chat_template_with_encoding_owned(
@@ -2324,7 +2350,7 @@ impl PreparedChat {
                 self.params(),
                 self.assistant_prefix.as_deref(),
             )
-            .map_err(|error| PromptError::of_render(&error))?;
+            .map_err(|error| PromptError::of_render_mapped(&error, message_index_map))?;
         Ok(finish_chat_render(
             placeholder_tokens,
             rendered,

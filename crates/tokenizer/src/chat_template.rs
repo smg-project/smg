@@ -2101,6 +2101,53 @@ impl std::fmt::Display for TemplateFailure {
 
 impl std::error::Error for TemplateFailure {}
 
+/// Render error naming an offending index in the `messages` slice passed to the renderer.
+#[derive(Debug)]
+pub struct IndexedMessageError {
+    prefix: &'static str,
+    index: usize,
+    context: String,
+}
+
+impl IndexedMessageError {
+    pub(crate) fn new(prefix: &'static str, index: usize, context: String) -> Self {
+        Self {
+            prefix,
+            index,
+            context,
+        }
+    }
+
+    pub fn find(error: &anyhow::Error) -> Option<&Self> {
+        error.chain().find_map(|cause| cause.downcast_ref::<Self>())
+    }
+
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
+    pub fn format_with_index(&self, index: usize) -> String {
+        format!(
+            "{}: {}",
+            self.prefix,
+            crate::encoders::InvalidToolMessagesDisplay(index, &self.context)
+        )
+    }
+}
+
+impl std::fmt::Display for IndexedMessageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: {}",
+            self.prefix,
+            crate::encoders::InvalidToolMessagesDisplay(self.index, &self.context)
+        )
+    }
+}
+
+impl std::error::Error for IndexedMessageError {}
+
 /// Whether an error of rendering `template` is the template's own, whatever
 /// its caller handed it ([`TemplateFailure`]).
 ///

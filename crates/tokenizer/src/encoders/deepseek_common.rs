@@ -136,7 +136,7 @@ pub enum DsEncodingError {
     #[error("Unknown role: {0}")]
     UnknownRole(String),
     // --- V3.2 only -----------------------------------------------------
-    #[error("Invalid messages at {index}: {context}")]
+    #[error("{}", InvalidToolMessagesDisplay(*index, context))]
     InvalidToolMessages { index: usize, context: String },
     #[error("No tool calls but found tool output")]
     NoToolCalls,
@@ -158,6 +158,14 @@ pub enum DsEncodingError {
     InvalidReasoningEffort(String),
     #[error("Unsupported content part type `{0}`: only text and image parts are supported")]
     UnsupportedContentPart(String),
+}
+
+pub(crate) struct InvalidToolMessagesDisplay<'a>(pub(crate) usize, pub(crate) &'a str);
+
+impl std::fmt::Display for InvalidToolMessagesDisplay<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Invalid messages at {}: {}", self.0, self.1)
+    }
 }
 
 /// Mirrors V4's `find_last_user_index`: returns `None` if no user/developer
