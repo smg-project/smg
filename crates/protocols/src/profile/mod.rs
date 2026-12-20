@@ -394,10 +394,10 @@ impl ProviderProfile {
     /// segments of a self-hosted id) is passed without a comparison. A chat
     /// request is read through here several times: once to normalize it,
     /// once to validate it, once more for the stages. A name added under a
-    /// new first letter needs its arm here: the lists of names kept outside
-    /// this function check their first letters when the crate is built, and
-    /// the tests hold the plain reading, every test on every segment, and
-    /// compare the two.
+    /// new first letter needs its arm in `from_model_segments_scan` (and
+    /// `is_openai_vendor_model_scan` for OpenAI names): external lists check
+    /// their first letters when the crate is built, and the tests compare
+    /// the plain reading of every test on every segment.
     fn from_model_segments(model: &str) -> Self {
         let bytes = model.as_bytes();
         if bytes.len() < MIN_VENDOR_SEGMENT_LEN {
@@ -878,8 +878,8 @@ fn is_openai_vendor_model_scan(bytes: &[u8]) -> bool {
 }
 
 /// Whether every name starts with one of `letters`, whatever its case: the
-/// compile-time check that ties a list of names kept outside
-/// [`ProviderProfile::from_model_segments`] to its arm there.
+/// compile-time check that ties external name lists to their arms in
+/// `from_model_segments_scan` and `is_openai_vendor_model_scan`.
 const fn every_name_starts_with(names: &[&str], letters: &[u8]) -> bool {
     let mut name = 0;
     while name < names.len() {
