@@ -133,7 +133,7 @@ use crate::{
             pool_route_unsupported, pool_unavailable, scope_of_extensions, scope_of_meta,
             with_pool_filter, InferencePoolScope, Outbound,
         },
-        BodyPolicy, RouterTrait,
+        provider_support, BodyPolicy, RouterTrait,
     },
     wasm::module::{MiddlewareAttachPoint, WasmModuleAttachPoint},
 };
@@ -1316,15 +1316,17 @@ impl Router {
         endpoint: &str,
         method: Method,
     ) -> Response {
-        // A background response lives in the memory of the HTTP worker that answered it, or of a PD
-        // pair's decode worker, so all of them are asked. The provider and PD routers have no
-        // cancel: this one asks their workers.
+        // A background response lives on a self-hosted HTTP regular or PD decode worker; exclude
+        // external provider workers so unscoped fan-out never leaks caller auth to external APIs.
         let workers: Vec<_> = {
             let fleet = self.worker_registry.global_generation();
             [RoutingPool::HttpRegular, RoutingPool::HttpDecode]
                 .into_iter()
                 .flat_map(|family| fleet.pool(family).iter())
-                .filter(|worker| scope.is_none_or(|pool| pool.accepts(worker.as_ref())))
+                .filter(|worker| {
+                    !provider_support::targets_provider(&worker.metadata().spec)
+                        && scope.is_none_or(|pool| pool.accepts(worker.as_ref()))
+                })
                 .cloned()
                 .collect()
         };
@@ -3783,6 +3785,10 @@ pub(super) mod body_sizes;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/router/callers.rs"]
 mod callers;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/router/cancel_response.rs"]
+mod cancel_response;
 
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/router/counted_at_send.rs"]
