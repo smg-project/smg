@@ -1,9 +1,8 @@
-# Each family has its described type or recorded=kind for a recording without a matching
-# description. A | separates label sets. A dash means no labels. A ? marks unknown keys or
-# no resolved records. Unresolved names leave no mark on other sets.
-# Macro-described histograms include the gateway exporter's bucket bounds or summary type.
-# Add new families here. For a changed or removed line, name the change as breaking or explain why
-# the published series stay the same.
+# One published family a line: its name, its described type, `recorded=` a type no description gives,
+# the label keys of its records (sets apart by `|`) and, for a histogram a macro describes, its buckets
+# or `summary`. `-` stands for no labels, `?` for what the scan cannot read. A new family gets its line
+# here. For a changed or removed line, name the change as breaking or say why the published series stay
+# the same.
 router_mesh_peer_ack_total counter labels=peer,status
 router_mesh_peer_connections gauge labels=peer
 router_mesh_peer_nack_total counter labels=peer

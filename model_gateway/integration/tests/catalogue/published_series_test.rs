@@ -1,8 +1,7 @@
-//! Each row of `published_series.txt` keeps one family, described or not: its kind, the distinct
-//! label sets of its records and, for a histogram described by a macro, the buckets the gateway's
-//! exporter renders. `-` means no labels, `?` keys this scan cannot read, as on every hand-written
-//! page. A name that reaches a record through a local closure's first parameter is followed once;
-//! any other unresolved name leaves no mark.
+//! Each family the scan finds in the product's sources has one line in `published_series.txt`, whose
+//! header explains the line. The scan reads a record's family from a literal, a constant or the calls
+//! of a local closure (`closure_calls`). A record whose family it cannot read leaves no mark, while
+//! such a description macro fails the test.
 //! Run: `cargo test -p smg-gateway-tests --test catalogue_tests`.
 
 #![expect(clippy::expect_used, reason = "test failures should panic")]
@@ -636,6 +635,8 @@ fn visible_binding<'a>(before: &'a str, variable: &'a str, tokens: &Regex) -> &'
     scopes.into_iter().flatten().next_back().unwrap_or(variable)
 }
 
+/// The arguments of the calls of a `let` closure whose first parameter names the record's family. No
+/// other brace may stand between the body's opening brace and the record.
 fn closure_calls<'a>(
     closure: &Regex,
     before: &str,
