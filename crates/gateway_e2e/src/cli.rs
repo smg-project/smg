@@ -271,7 +271,8 @@ fn run_cells(args: RunCmd) -> Result<ExitCode> {
                 FinishOutcome::Keep(NO_RUN)
             }
         },
-        |outcome| close_after_report(outcome, &out, made, &mut io::stdout(), &mut io::stderr()),
+        |outcome| close_after_report(outcome, &out, made),
+        io::stderr(),
     ))
 }
 
@@ -324,7 +325,8 @@ fn run_mutants(args: MutantsCmd) -> Result<ExitCode> {
                 FinishOutcome::Keep(NO_RUN)
             }
         },
-        |outcome| close_after_report(outcome, &out, made, &mut io::stdout(), &mut io::stderr()),
+        |outcome| close_after_report(outcome, &out, made),
+        io::stderr(),
     ))
 }
 
@@ -414,15 +416,13 @@ fn close_after_report(
     outcome: FinishOutcome,
     out: &Path,
     made: Option<RunFolder>,
-    stdout: &mut impl Write,
-    stderr: &mut impl Write,
-) -> u8 {
+) -> (u8, Option<String>) {
     match outcome {
         FinishOutcome::RemoveIfMade => {
-            let _ = close_folder(suite::close_run_folder(out, made, &[]), stdout, stderr);
-            suite::ALL_PASSED
+            let error = suite::close_run_folder(out, made, &[]).err();
+            (suite::ALL_PASSED, error.map(|error| format!("{error:#}")))
         }
-        FinishOutcome::Keep(code) => code,
+        FinishOutcome::Keep(code) => (code, None),
     }
 }
 
@@ -430,35 +430,31 @@ fn finish_interruptibly<T: Send + 'static>(
     runtime: Runtime,
     mut signals: Signals,
     report: impl FnOnce() -> T + Send + 'static,
-    after_report: impl FnOnce(T) -> u8,
+    after_report: impl FnOnce(T) -> (u8, Option<String>),
+    mut stderr: impl Write + Send + 'static,
 ) -> ExitCode {
     let outcome = runtime.block_on(async {
-        let mut task = tokio::task::spawn_blocking(report);
-        tokio::select! {
-            result = &mut task => match result {
-                Ok(value) => Ok(value),
-                Err(error) => {
-                    let _ = writeln!(io::stderr(), "gateway-e2e: reporting failed: {error}");
-                    Err((NO_RUN, false))
-                }
-            },
-            signal = signals.next() => Err((signal.exit_code(), true)),
+        let (code, error) = match signals.race(report).await? {
+            Ok(value) => after_report(value),
+            Err(error) => (NO_RUN, Some(format!("reporting failed: {error}"))),
+        };
+        if let Some(error) = error {
+            let write = move || writeln!(stderr, "gateway-e2e: {error}");
+            let _ = signals.race(write).await?;
         }
+        Ok::<_, StopSignal>(code)
     });
     match outcome {
-        Ok(value) => {
-            let code = after_report(value);
+        Ok(code) => {
             drop(signals);
             ExitCode::from(code)
         }
-        Err((code, stopped)) => {
+        Err(signal) => {
             drop(signals);
-            // Reporting may still be blocked on an undrained pipe after a signal; exit
-            // without waiting for that blocking thread to return.
-            if stopped {
-                runtime.shutdown_background();
-            }
-            ExitCode::from(code)
+            // The report or the error line may still be blocked on an undrained pipe after a
+            // signal; exit without waiting for that blocking thread to return.
+            runtime.shutdown_background();
+            ExitCode::from(signal.exit_code())
         }
     }
 }
@@ -621,6 +617,18 @@ impl Signals {
             biased;
             _ = self.terminate.recv() => {}
             () = std::future::ready(()) => {}
+        }
+    }
+
+    /// Runs `work` on a blocking thread until it returns or a stop signal comes. A signal
+    /// leaves `work` running: end the runtime with `shutdown_background`, not a drop.
+    async fn race<T: Send + 'static>(
+        &mut self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<Result<T, tokio::task::JoinError>, StopSignal> {
+        tokio::select! {
+            result = tokio::task::spawn_blocking(work) => Ok(result),
+            signal = self.next() => Err(signal),
         }
     }
 }

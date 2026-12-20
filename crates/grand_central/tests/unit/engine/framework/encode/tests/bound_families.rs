@@ -138,8 +138,9 @@ fn a_document_binds_the_families_the_engine_finds_a_binding_for() {
     }
 }
 
-/// A binding that takes some requests of its models alone, by a fact of the request does not end
-/// the walk; one that lists labels and no such fact ends it, as its labels choose no request.
+/// A binding that takes some requests of its models alone, by a fact of the request, does not end
+/// the walk; one that lists labels and no such fact ends it: its labels choose no request, so it
+/// takes all its models' requests.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_binding_narrowed_by_a_request_fact_does_not_end_the_walk() {
