@@ -1,14 +1,14 @@
 use std::collections::HashSet;
 
 use async_trait::async_trait;
-use smg_worker::registry::event::WorkerConnected;
+use smg_worker::{identity::basic::RuntimeType, registry::event::WorkerConnected};
 use tracing::debug;
 use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
 use super::remove_from_policy_registry::RemoveFromPolicyRegistryStep;
 use crate::{
     policies::as_cache_aware,
-    routers::common::pd_admission,
+    routers::common::{pd_admission, snapshot::WorkerRegistry},
     workflow::{
         data::{require_app_context, WorkerUpdateWorkflowData},
         steps::shared::{start_kv_stream, UpdatePoliciesStep},
@@ -55,7 +55,13 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdatePoliciesForWorkerStep {
 
         let affected_models: HashSet<String> = updated_workers
             .iter()
-            .map(|w| w.model_id().to_string())
+            .flat_map(|w| {
+                if w.metadata().spec.runtime_type == RuntimeType::External {
+                    vec![w.model_id().to_string()]
+                } else {
+                    WorkerRegistry::policy_model_ids(w)
+                }
+            })
             .collect();
 
         debug!(

@@ -1763,3 +1763,609 @@ async fn malformed_configured_bootstrap_port_label_is_rejected_before_merge() {
         );
     }
 }
+
+#[tokio::test]
+async fn create_local_worker_preserves_and_enriches_secondary_model_cards() {
+    let settings = RegistrationSettings {
+        model_aliases: alias_map(&[
+            ("prim-alias", "primary-model"),
+            ("sec-alias", "secondary-model"),
+            ("sec-own", "secondary-model"),
+            ("secondary-model", "secondary-model"),
+            ("other-alias", "other-model"),
+        ]),
+        ..registration_settings()
+    };
+    let host = ProbingHost::with_settings(settings, ScriptedConnector::default());
+
+    let primary = ModelCard::new("primary-model")
+        .with_context_length(16384)
+        .with_tool_parser("hermes");
+    let secondary = ModelCard::new("secondary-model")
+        .with_display_name("Secondary Model")
+        .with_alias("sec-own")
+        .with_model_type(ModelType::EMBEDDINGS)
+        .with_tokenizer_path("/tok/secondary")
+        .with_chat_template("sec-template")
+        .with_reasoning_parser("qwen")
+        .with_provider(ProviderType::OpenAI);
+
+    let mut spec = WorkerSpec::new("http://worker-multi:8000");
+    spec.models = WorkerModels::Multi(vec![primary, secondary]);
+
+    let mut data = local_data(spec, ConnectionMode::Http, Arc::clone(&host));
+    data.discovered_labels = labels_of(&[
+        ("served_model_name", "engine-ignored"),
+        ("model_type", "llama"),
+        ("architectures", r#"["LlamaForCausalLM"]"#),
+        ("max_model_len", "32768"),
+        ("tokenizer_path", "/tok/shared"),
+        ("tool_parser", "json"),
+        ("reasoning_parser", "deepseek"),
+        ("supports_vision", "true"),
+        ("dp_size", "2"),
+    ]);
+    data.dp_info = dp_info_from_labels(&data.discovered_labels).unwrap();
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+
+    assert_eq!(
+        CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+        StepResult::Success
+    );
+
+    let workers = ctx.data.actual_workers.as_ref().unwrap();
+    assert_eq!(workers.len(), 2);
+
+    for worker in workers {
+        assert!(matches!(
+            worker.metadata().spec.models,
+            WorkerModels::Multi(_)
+        ));
+        assert_eq!(worker.model_id(), "primary-model");
+
+        let models = worker.models();
+        assert_eq!(models.len(), 2);
+
+        let first = &models[0];
+        assert_eq!(first.id, "primary-model");
+        assert_eq!(first.aliases, ["prim-alias"]);
+        assert_eq!(first.context_length, Some(16384));
+        assert_eq!(first.tokenizer_path.as_deref(), Some("/tok/shared"));
+        assert_eq!(first.tool_parser.as_deref(), Some("hermes"));
+        assert_eq!(first.reasoning_parser.as_deref(), Some("deepseek"));
+        assert_eq!(first.hf_model_type.as_deref(), Some("llama"));
+        assert_eq!(first.architectures, ["LlamaForCausalLM"]);
+        assert_eq!(first.model_type, ModelType::LLM | ModelType::VISION);
+
+        let second = &models[1];
+        assert_eq!(second.id, "secondary-model");
+        assert_eq!(second.display_name.as_deref(), Some("Secondary Model"));
+        assert_eq!(second.aliases, ["sec-own", "sec-alias"]);
+        assert_eq!(second.provider, Some(ProviderType::OpenAI));
+        assert_eq!(second.chat_template.as_deref(), Some("sec-template"));
+        assert_eq!(second.context_length, Some(32768));
+        assert_eq!(second.tokenizer_path.as_deref(), Some("/tok/secondary"));
+        assert_eq!(second.tool_parser.as_deref(), Some("json"));
+        assert_eq!(second.reasoning_parser.as_deref(), Some("qwen"));
+        assert_eq!(second.hf_model_type.as_deref(), Some("llama"));
+        assert_eq!(second.architectures, ["LlamaForCausalLM"]);
+        assert_eq!(second.model_type, ModelType::EMBEDDINGS | ModelType::VISION);
+
+        assert!(worker.supports_model("primary-model"));
+        assert!(worker.supports_model("prim-alias"));
+        assert!(worker.supports_model("secondary-model"));
+        assert!(worker.supports_model("sec-own"));
+        assert!(worker.supports_model("sec-alias"));
+        assert_eq!(worker.context_length("primary-model"), Some(16384));
+        assert_eq!(worker.context_length("secondary-model"), Some(32768));
+        assert_eq!(
+            worker.known_card_provider("secondary-model"),
+            Some(Some(ProviderType::OpenAI))
+        );
+    }
+
+    let registry = WorkerRegistry::new();
+    registry.register(Arc::clone(&workers[0])).unwrap();
+    assert_eq!(registry.get_by_model("primary-model").len(), 1);
+    assert_eq!(registry.get_by_model("secondary-model").len(), 1);
+    assert_eq!(registry.get_by_model("sec-own").len(), 1);
+    assert_eq!(registry.get_by_model("sec-alias").len(), 1);
+    assert_eq!(
+        registry.resolve_model_alias("sec-alias").as_deref(),
+        Some("secondary-model")
+    );
+}
+
+#[tokio::test]
+async fn create_local_worker_deduplicates_cards_and_keeps_alias_overlapping_secondary() {
+    async fn run(models: WorkerModels) -> Arc<dyn Worker> {
+        let mut spec = WorkerSpec::new("http://worker-dedup:8000");
+        spec.models = models;
+        let mut ctx = WorkflowContext::new(
+            WorkflowInstanceId::new(),
+            local_data(spec, ConnectionMode::Http, ordinary_host()),
+        );
+        assert_eq!(
+            CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+            StepResult::Success
+        );
+        ctx.data.actual_workers.unwrap().remove(0)
+    }
+
+    let worker = run(WorkerModels::Multi(vec![
+        ModelCard::new("a").with_context_length(1024),
+        ModelCard::new("b").with_context_length(2048),
+        ModelCard::new("a").with_context_length(9999),
+        ModelCard::new("c"),
+        ModelCard::new("b").with_context_length(8888),
+    ]))
+    .await;
+    assert!(matches!(
+        worker.metadata().spec.models,
+        WorkerModels::Multi(_)
+    ));
+    let models = worker.models();
+    assert_eq!(
+        models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        ["a", "b", "c"]
+    );
+    assert_eq!(models[0].context_length, Some(1024));
+    assert_eq!(models[1].context_length, Some(2048));
+
+    let collapsed = run(WorkerModels::Multi(vec![
+        ModelCard::new("a").with_context_length(1024),
+        ModelCard::new("a").with_context_length(2048),
+    ]))
+    .await;
+    assert!(matches!(
+        collapsed.metadata().spec.models,
+        WorkerModels::Single(_)
+    ));
+    assert_eq!(collapsed.models().len(), 1);
+    assert_eq!(collapsed.models()[0].context_length, Some(1024));
+
+    let alias_overlap = run(WorkerModels::Multi(vec![
+        ModelCard::new("a").with_alias("b"),
+        ModelCard::new("b").with_context_length(4096),
+    ]))
+    .await;
+    let models = alias_overlap.models();
+    assert_eq!(
+        models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    assert_eq!(models[0].aliases, ["b"]);
+    assert_eq!(models[1].context_length, Some(4096));
+    assert_eq!(alias_overlap.context_length("b"), Some(4096));
+    assert_eq!(
+        alias_overlap
+            .metadata()
+            .find_model("b")
+            .map(|c| c.id.as_str()),
+        Some("b")
+    );
+    assert_eq!(
+        alias_overlap
+            .metadata()
+            .find_model("a")
+            .map(|c| c.id.as_str()),
+        Some("a")
+    );
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn create_local_worker_keeps_single_card_for_grpc_and_zmq() {
+    for (mode, url, model_path, models, expected_id, expected_ctx) in [
+        (
+            ConnectionMode::Grpc,
+            "grpc://worker-grpc:50051",
+            None,
+            vec![
+                ModelCard::new("primary").with_context_length(1024),
+                ModelCard::new("secondary").with_context_length(4096),
+            ],
+            "primary",
+            Some(1024),
+        ),
+        (
+            ConnectionMode::Zmq,
+            "ipc:///tmp/worker-zmq.ipc",
+            Some("/models/local"),
+            vec![
+                ModelCard::new(UNKNOWN_MODEL_ID),
+                ModelCard::new("secondary").with_context_length(4096),
+            ],
+            "/models/local",
+            None,
+        ),
+        (
+            ConnectionMode::Zmq,
+            "ipc:///tmp/worker-zmq-match.ipc",
+            Some("/models/local"),
+            vec![
+                ModelCard::new(UNKNOWN_MODEL_ID),
+                ModelCard::new("/models/local").with_context_length(4096),
+            ],
+            "/models/local",
+            Some(4096),
+        ),
+    ] {
+        let settings = RegistrationSettings {
+            model_path: model_path.map(str::to_string),
+            ..registration_settings()
+        };
+        let host = ProbingHost::with_settings(settings, ScriptedConnector::default());
+        let mut spec = WorkerSpec::new(url);
+        spec.models = WorkerModels::Multi(models);
+        let mut ctx = WorkflowContext::new(
+            WorkflowInstanceId::new(),
+            local_data(spec, mode, Arc::clone(&host)),
+        );
+        assert_eq!(
+            CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+            StepResult::Success
+        );
+        let worker = ctx.data.actual_workers.unwrap().remove(0);
+        assert!(
+            matches!(worker.metadata().spec.models, WorkerModels::Single(_)),
+            "{mode:?} must stay Single until multi-model tokenizer autoload covers secondaries"
+        );
+        let built = worker.models();
+        assert_eq!(built.len(), 1);
+        assert_eq!(built[0].id, expected_id);
+        assert_eq!(built[0].context_length, expected_ctx);
+    }
+    assert!(logs_contain("Dropping secondary model cards"));
+    assert!(logs_contain("secondary"));
+}
+
+#[tokio::test]
+async fn create_local_worker_refresh_preserves_explicit_non_llm_secondary_model_type() {
+    let mut spec = WorkerSpec::new("http://worker-embed-sec:8000");
+    spec.models = WorkerModels::Multi(vec![
+        ModelCard::new("primary"),
+        ModelCard::new("embed").with_model_type(ModelType::EMBEDDINGS),
+    ]);
+    let initial = labels_of(&[("is_embedding", "true")]);
+    let mut data = local_data(spec, ConnectionMode::Http, ordinary_host());
+    data.discovered_labels = initial.clone();
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    assert_eq!(
+        CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+        StepResult::Success
+    );
+    let worker = ctx.data.actual_workers.unwrap().remove(0);
+    let embed = worker.models().remove(1);
+    assert_eq!(embed.id, "embed");
+    assert_eq!(embed.model_type, ModelType::EMBEDDINGS);
+
+    let refreshed = labels_of(&[("is_embedding", "false")]);
+    let (next, changed) = card_for_worker_labels(worker.as_ref(), &embed, &initial, &refreshed);
+    assert_eq!(next.model_type, ModelType::EMBEDDINGS);
+    assert!(changed.is_empty());
+
+    let with_vision = labels_of(&[("is_embedding", "false"), ("supports_vision", "true")]);
+    let (next, changed) = card_for_worker_labels(worker.as_ref(), &embed, &initial, &with_vision);
+    assert_eq!(next.model_type, ModelType::EMBEDDINGS | ModelType::VISION);
+    assert_eq!(changed, ["model_type"]);
+}
+
+#[tokio::test]
+async fn create_local_worker_applies_and_refreshes_per_model_max_model_len_independently() {
+    let mut spec = WorkerSpec::new("http://worker-per-model-len:8000");
+    spec.models = WorkerModels::Multi(vec![
+        ModelCard::new("m1"),
+        ModelCard::new("m2"),
+        ModelCard::new("m3"),
+    ]);
+    let initial = labels_of(&[
+        ("max_model_len", "4096"),
+        (MODEL_MAX_MODEL_LENS_LABEL, r#"{"m1":4096,"m2":4096}"#),
+    ]);
+    let mut data = local_data(spec, ConnectionMode::Http, ordinary_host());
+    data.discovered_labels = initial.clone();
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    assert_eq!(
+        CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+        StepResult::Success
+    );
+    let worker = ctx.data.actual_workers.unwrap().remove(0);
+    assert_eq!(worker.context_length("m1"), Some(4096));
+    assert_eq!(worker.context_length("m2"), Some(4096));
+    assert_eq!(worker.models()[2].context_length, Some(4096));
+
+    let fresh = labels_of(&[
+        ("max_model_len", "8192"),
+        (MODEL_MAX_MODEL_LENS_LABEL, r#"{"m1":8192,"m2":4096}"#),
+    ]);
+    let cards = worker.models();
+    let (m1, m1_changed) = card_for_worker_labels(worker.as_ref(), &cards[0], &initial, &fresh);
+    let (m2, m2_changed) = card_for_worker_labels(worker.as_ref(), &cards[1], &initial, &fresh);
+    let (m3, m3_changed) = card_for_worker_labels(worker.as_ref(), &cards[2], &initial, &fresh);
+    assert_eq!(m1.context_length, Some(8192));
+    assert_eq!(m1_changed, ["context_length"]);
+    assert_eq!(m2.context_length, Some(4096));
+    assert!(m2_changed.is_empty());
+    assert_eq!(m3.context_length, None);
+    assert_eq!(m3_changed, ["context_length"]);
+}
+
+#[tokio::test]
+async fn create_local_worker_omits_model_limits_label_from_spec_labels_for_large_catalog() {
+    let entries: Vec<(String, u64)> = (0..100)
+        .map(|i| (format!("model-{i:034}"), 4096 + (i as u64 % 2) * 4096))
+        .collect();
+    let map: std::collections::BTreeMap<&str, u64> = entries
+        .iter()
+        .map(|(id, len)| (id.as_str(), *len))
+        .collect();
+    let huge_json = serde_json::to_string(&map).unwrap();
+    assert!(huge_json.len() > 4096);
+
+    let mut spec = WorkerSpec::new("http://worker-large-cat:8000");
+    spec.models = WorkerModels::Multi(vec![
+        ModelCard::new(&entries[0].0),
+        ModelCard::new(&entries[1].0),
+    ]);
+    let mut data = local_data(spec, ConnectionMode::Http, ordinary_host());
+    data.discovered_labels = HashMap::from([
+        ("max_model_len".to_string(), "4096".to_string()),
+        (MODEL_MAX_MODEL_LENS_LABEL.to_string(), huge_json.clone()),
+    ]);
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    assert_eq!(
+        CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+        StepResult::Success
+    );
+    let worker = ctx.data.actual_workers.unwrap().remove(0);
+    assert!(
+        !worker
+            .metadata()
+            .spec
+            .labels
+            .contains_key(MODEL_MAX_MODEL_LENS_LABEL),
+        "spec.labels must not carry the discovery model-limits map"
+    );
+    assert!(worker
+        .metadata()
+        .spec
+        .labels
+        .values()
+        .all(|v| v.len() <= 4096));
+    assert_eq!(worker.context_length(&entries[0].0), Some(4096));
+    assert_eq!(worker.context_length(&entries[1].0), Some(8192));
+    let kept = worker
+        .metadata()
+        .discovered_labels
+        .get(MODEL_MAX_MODEL_LENS_LABEL)
+        .unwrap();
+    assert!(kept.len() < 256, "kept only installed cards: {kept}");
+}
+
+#[tokio::test]
+async fn create_local_worker_rejects_reserved_model_limits_label_from_operator() {
+    let mut spec = WorkerSpec::new("http://worker-reserved:8000");
+    spec.models = WorkerModels::Multi(vec![ModelCard::new("a"), ModelCard::new("b")]);
+    spec.labels = labels_of(&[(MODEL_MAX_MODEL_LENS_LABEL, r#"{"a":8192,"b":"4096"}"#)]);
+    let mut ctx = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        local_data(spec, ConnectionMode::Http, ordinary_host()),
+    );
+    let err = CreateLocalWorkerStep
+        .execute(&mut ctx)
+        .await
+        .expect_err("operator-provided discovery limits label must fail");
+    assert!(
+        err.to_string().contains(MODEL_MAX_MODEL_LENS_LABEL),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn create_local_worker_deduplicated_single_card_agrees_with_refresh_fallback() {
+    let mut spec = WorkerSpec::new("http://worker-dedup-fallback:8000");
+    spec.models = WorkerModels::Multi(vec![ModelCard::new("a"), ModelCard::new("a")]);
+    let initial = labels_of(&[
+        ("max_model_len", "4096"),
+        (MODEL_MAX_MODEL_LENS_LABEL, r#"{"b":4096,"c":2048}"#),
+    ]);
+    let mut data = local_data(spec, ConnectionMode::Http, ordinary_host());
+    data.discovered_labels = initial.clone();
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    assert_eq!(
+        CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+        StepResult::Success
+    );
+    let worker = ctx.data.actual_workers.unwrap().remove(0);
+    assert!(matches!(
+        worker.metadata().spec.models,
+        WorkerModels::Single(_)
+    ));
+    assert_eq!(worker.context_length("a"), Some(4096));
+
+    let fresh = labels_of(&[
+        ("max_model_len", "4096"),
+        (
+            MODEL_MAX_MODEL_LENS_LABEL,
+            r#"{"a":8192,"b":4096,"c":2048}"#,
+        ),
+    ]);
+    let card = worker.models().remove(0);
+    let (next, changed) = card_for_worker_labels(worker.as_ref(), &card, &initial, &fresh);
+    assert_eq!(next.context_length, Some(8192));
+    assert_eq!(changed, ["context_length"]);
+}
+
+#[tokio::test]
+async fn create_local_worker_refresh_preserves_operator_id2label_on_num_labels_update() {
+    let id2label = HashMap::from([(0, "negative".to_string()), (1, "positive".to_string())]);
+    let mut spec = WorkerSpec::new("http://worker-cls:8000");
+    spec.models = WorkerModels::Multi(vec![
+        ModelCard::new("primary"),
+        ModelCard::new("cls").with_id2label(id2label.clone()),
+    ]);
+    let mut ctx = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        local_data(spec, ConnectionMode::Http, ordinary_host()),
+    );
+    assert_eq!(
+        CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+        StepResult::Success
+    );
+    let worker = ctx.data.actual_workers.unwrap().remove(0);
+    let cls = worker.models().remove(1);
+    assert_eq!(cls.id2label, id2label);
+
+    let now = labels_of(&[("num_labels", "2")]);
+    let (next, changed) = card_for_worker_labels(worker.as_ref(), &cls, &HashMap::new(), &now);
+    assert_eq!(next.id2label, id2label);
+    assert_eq!(next.num_labels, 2);
+    assert!(changed.is_empty());
+
+    let deser: ModelCard =
+        serde_json::from_str(r#"{"id":"cls","id2label":{"0":"negative","1":"positive"}}"#).unwrap();
+    assert_eq!(deser.num_labels, 0);
+    assert!(!deser.is_classifier());
+    let mut spec_deser = WorkerSpec::new("http://worker-cls-deser:8000");
+    spec_deser.models = WorkerModels::Multi(vec![ModelCard::new("primary"), deser]);
+    let mut ctx_deser = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        local_data(spec_deser, ConnectionMode::Http, ordinary_host()),
+    );
+    assert_eq!(
+        CreateLocalWorkerStep.execute(&mut ctx_deser).await.unwrap(),
+        StepResult::Success
+    );
+    let worker_deser = ctx_deser.data.actual_workers.unwrap().remove(0);
+    let cls_deser = worker_deser.models().remove(1);
+    let (next_deser, changed_deser) =
+        card_for_worker_labels(worker_deser.as_ref(), &cls_deser, &HashMap::new(), &now);
+    assert_eq!(next_deser.id2label, id2label);
+    assert_eq!(next_deser.num_labels, 2);
+    assert!(next_deser.is_classifier());
+    assert_eq!(changed_deser, ["num_labels"]);
+}
+
+#[tokio::test]
+async fn create_local_worker_incomplete_catalog_is_order_independent_and_keeps_sentinel() {
+    for (name, discovered) in [
+        (
+            "a_first",
+            labels_of(&[
+                ("max_model_len", "8192"),
+                (MODEL_MAX_MODEL_LENS_LABEL, r#"{"":0,"a":8192}"#),
+            ]),
+        ),
+        (
+            "b_first",
+            labels_of(&[(MODEL_MAX_MODEL_LENS_LABEL, r#"{"":0,"a":8192}"#)]),
+        ),
+    ] {
+        let mut spec = WorkerSpec::new(format!("http://worker-incomplete-{name}:8000"));
+        spec.models = WorkerModels::Multi(vec![ModelCard::new("a"), ModelCard::new("b")]);
+        let mut data = local_data(spec, ConnectionMode::Http, ordinary_host());
+        data.discovered_labels = discovered.clone();
+        let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        assert_eq!(
+            CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+            StepResult::Success
+        );
+        let worker = ctx.data.actual_workers.unwrap().remove(0);
+        let models = worker.models();
+        assert_eq!(models[0].context_length, Some(8192), "{name}");
+        assert_eq!(models[1].context_length, None, "{name}");
+
+        let kept = worker
+            .metadata()
+            .discovered_labels
+            .get(MODEL_MAX_MODEL_LENS_LABEL)
+            .expect("sentinel preserved");
+        assert!(kept.contains(r#""":0"#), "{name}: {kept}");
+        let mut before = worker.metadata().spec.labels.clone();
+        before.insert(MODEL_MAX_MODEL_LENS_LABEL.to_string(), kept.clone());
+        let mut gained = worker.metadata().spec.labels.clone();
+        gained.insert(
+            MODEL_MAX_MODEL_LENS_LABEL.to_string(),
+            r#"{"a":8192,"b":4096}"#.to_string(),
+        );
+        let (a_gained, a_gained_changed) =
+            card_for_worker_labels(worker.as_ref(), &models[0], &before, &gained);
+        let (b_gained, b_gained_changed) =
+            card_for_worker_labels(worker.as_ref(), &models[1], &before, &gained);
+        assert_eq!(a_gained.context_length, Some(8192), "{name}");
+        assert!(a_gained_changed.is_empty(), "{name}");
+        assert_eq!(b_gained.context_length, Some(4096), "{name}");
+        assert_eq!(b_gained_changed, ["context_length"], "{name}");
+
+        let (a_lost, a_lost_changed) =
+            card_for_worker_labels(worker.as_ref(), &a_gained, &gained, &before);
+        let (b_lost, b_lost_changed) =
+            card_for_worker_labels(worker.as_ref(), &b_gained, &gained, &before);
+        assert_eq!(a_lost.context_length, Some(8192), "{name}");
+        assert!(a_lost_changed.is_empty(), "{name}");
+        assert_eq!(b_lost.context_length, None, "{name}");
+        assert_eq!(b_lost_changed, ["context_length"], "{name}");
+    }
+}
+
+#[tokio::test]
+async fn create_local_worker_handles_single_and_empty_spec_models() {
+    async fn run(models: WorkerModels, discovered: &[(&str, &str)]) -> Arc<dyn Worker> {
+        let mut spec = WorkerSpec::new("http://worker-single:8000");
+        spec.models = models;
+        let mut data = local_data(spec, ConnectionMode::Http, ordinary_host());
+        data.discovered_labels = labels_of(discovered);
+        let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        assert_eq!(
+            CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+            StepResult::Success
+        );
+        ctx.data.actual_workers.unwrap().remove(0)
+    }
+
+    let wildcard = run(
+        WorkerModels::Wildcard,
+        &[
+            ("served_model_name", "discovered-m"),
+            ("max_model_len", "4096"),
+        ],
+    )
+    .await;
+    assert!(matches!(
+        wildcard.metadata().spec.models,
+        WorkerModels::Single(_)
+    ));
+    let models = wildcard.models();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].id, "discovered-m");
+    assert_eq!(models[0].context_length, Some(4096));
+
+    let single = run(
+        WorkerModels::Single(Box::new(ModelCard::new("only-m").with_alias("o"))),
+        &[("max_model_len", "8192")],
+    )
+    .await;
+    assert!(matches!(
+        single.metadata().spec.models,
+        WorkerModels::Single(_)
+    ));
+    let models = single.models();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].id, "only-m");
+    assert_eq!(models[0].aliases, ["o"]);
+    assert_eq!(models[0].context_length, Some(8192));
+
+    let empty_multi = run(
+        WorkerModels::Multi(vec![]),
+        &[("served_model_name", "from-empty")],
+    )
+    .await;
+    assert!(matches!(
+        empty_multi.metadata().spec.models,
+        WorkerModels::Single(_)
+    ));
+    let models = empty_multi.models();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].id, "from-empty");
+}

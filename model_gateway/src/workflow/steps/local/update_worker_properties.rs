@@ -1,14 +1,18 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 use async_trait::async_trait;
 use openai_protocol::worker::{GrammarStart, WorkerModels, WorkerSpec, WorkerStatus};
 use smg_service_discovery::DISCOVERY_PROVIDER_LABEL;
 use smg_worker::{
     connection::http_client::STALE_POOL_TLS_POLICY,
-    identity::basic::{merge_labels, BasicWorker, RuntimeType, Worker},
+    identity::basic::{
+        merge_labels, BasicWorker, RuntimeType, Worker, CONTEXT_WINDOW_LABELS,
+        MODEL_MAX_MODEL_LENS_LABEL,
+    },
     workflow::{
-        card_for_worker_labels, kv_transfer_value, report_for_rank, unnamed_grammar_start_warning,
-        validate_bootstrap_port_label, validate_constrained_decoding_label, DP_WIDTH_LABELS,
+        card_for_worker_labels, filter_model_limits_label, kv_transfer_value, report_for_rank,
+        unnamed_grammar_start_warning, validate_bootstrap_port_label,
+        validate_constrained_decoding_label, validate_reserved_model_limits_label, DP_WIDTH_LABELS,
     },
 };
 use tracing::{debug, info, warn};
@@ -68,7 +72,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
             .iter()
             .map(|worker| {
                 let existing = &worker.metadata().spec.labels;
-                let updated_labels = if let (true, Some(fresh)) =
+                let mut updated_labels = if let (true, Some(fresh)) =
                     (refresh, fresh_engine_labels.as_ref())
                 {
                     let labels = refreshed_labels(
@@ -104,6 +108,11 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                                 worker.url(),
                                 "update_worker_properties",
                             )?;
+                            validate_reserved_model_limits_label(
+                                new_labels,
+                                worker.url(),
+                                "update_worker_properties",
+                            )?;
                             merge_labels(existing, new_labels)
                         }
                         None => existing.clone(),
@@ -129,8 +138,15 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                     }
                     updated_labels
                 };
+                updated_labels.remove(MODEL_MAX_MODEL_LENS_LABEL);
+                let (before_cards, now_cards, next_limits) = resolve_card_labels(
+                    worker,
+                    &updated_labels,
+                    refresh.then_some(fresh_engine_labels.as_ref()).flatten(),
+                    request.labels.as_ref(),
+                );
                 let (models, card_fields) =
-                    models_for_labels(worker.as_ref(), existing, &updated_labels);
+                    models_for_labels(worker.as_ref(), &before_cards, &now_cards);
                 if card_fields
                     .iter()
                     .any(|field| matches!(*field, "tool_parser" | "reasoning_parser"))
@@ -151,11 +167,11 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                         );
                     }
                 }
-                Ok((updated_labels, models, card_fields))
+                Ok((updated_labels, models, card_fields, next_limits))
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        for (index, (worker, (updated_labels, models, card_fields))) in
+        for (index, (worker, (updated_labels, models, card_fields, next_limits))) in
             workers_to_update.iter().zip(merged).enumerate()
         {
             if refresh {
@@ -165,6 +181,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
             }
             if refresh
                 && updated_labels == worker.metadata().spec.labels
+                && card_fields.is_empty()
                 && !fresh_kv.fills_a_field_of(&worker.metadata().spec)
             {
                 debug!(
@@ -186,7 +203,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
             }
             // A key an update sets is the operator's from then on: it leaves the discovered set, so
             // a later refresh keeps it even when the engine reports another value.
-            let discovered_labels = match (refresh, fresh_engine_labels.as_ref()) {
+            let mut discovered_labels = match (refresh, fresh_engine_labels.as_ref()) {
                 (true, Some(fresh)) => {
                     let before = &worker.metadata().discovered_labels;
                     let current = &worker.metadata().spec.labels;
@@ -208,6 +225,14 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                 }
                 _ => (*worker.metadata().discovered_labels).clone(),
             };
+            match next_limits {
+                Some(limits) => {
+                    discovered_labels.insert(MODEL_MAX_MODEL_LENS_LABEL.to_string(), limits);
+                }
+                None => {
+                    discovered_labels.remove(MODEL_MAX_MODEL_LENS_LABEL);
+                }
+            }
             let updated_priority = request.priority.unwrap_or_else(|| worker.priority());
             let updated_cost = request.cost.unwrap_or_else(|| worker.cost());
 
@@ -359,6 +384,47 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
     }
 }
 
+type LabelMap<'a> = Cow<'a, HashMap<String, String>>;
+
+fn resolve_card_labels<'a>(
+    worker: &'a Arc<dyn Worker>,
+    updated: &'a HashMap<String, String>,
+    fresh: Option<&HashMap<String, String>>,
+    patch: Option<&HashMap<String, String>>,
+) -> (LabelMap<'a>, LabelMap<'a>, Option<String>) {
+    let existing = &worker.metadata().spec.labels;
+    let disc = &worker.metadata().discovered_labels;
+    let hand_ctx = CONTEXT_WINDOW_LABELS
+        .iter()
+        .any(|k| existing.get(*k).is_some_and(|v| disc.get(*k) != Some(v)));
+    let before_lim = (!hand_ctx)
+        .then(|| disc.get(MODEL_MAX_MODEL_LENS_LABEL).map(String::as_str))
+        .flatten();
+    let patch_ctx = patch.is_some_and(|p| CONTEXT_WINDOW_LABELS.iter().any(|k| p.contains_key(*k)));
+    let next_lim = if hand_ctx || patch_ctx {
+        None
+    } else if let Some(fresh) = fresh {
+        fresh
+            .get(MODEL_MAX_MODEL_LENS_LABEL)
+            .and_then(|raw| filter_model_limits_label(raw, worker.metadata().spec.models.all()))
+    } else {
+        before_lim.map(str::to_string)
+    };
+    let with = |base: &'a HashMap<String, String>, lim: Option<&str>| match lim {
+        Some(v) => {
+            let mut m = base.clone();
+            m.insert(MODEL_MAX_MODEL_LENS_LABEL.to_string(), v.to_string());
+            Cow::Owned(m)
+        }
+        None => Cow::Borrowed(base),
+    };
+    (
+        with(existing, before_lim),
+        with(updated, next_lim.as_deref()),
+        next_lim,
+    )
+}
+
 fn models_for_labels(
     worker: &dyn Worker,
     labels_before: &HashMap<String, String>,
@@ -369,6 +435,23 @@ fn models_for_labels(
         WorkerModels::Single(card) if spec.runtime_type != RuntimeType::External => {
             let (card, changed) = card_for_worker_labels(worker, card, labels_before, labels_now);
             (WorkerModels::Single(Box::new(card)), changed)
+        }
+        WorkerModels::Multi(cards) if spec.runtime_type != RuntimeType::External => {
+            let mut changed = Vec::new();
+            let updated = cards
+                .iter()
+                .map(|card| {
+                    let (card, fields) =
+                        card_for_worker_labels(worker, card, labels_before, labels_now);
+                    for field in fields {
+                        if !changed.contains(&field) {
+                            changed.push(field);
+                        }
+                    }
+                    card
+                })
+                .collect();
+            (WorkerModels::Multi(updated), changed)
         }
         models => (models.clone(), Vec::new()),
     }

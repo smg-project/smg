@@ -17,7 +17,7 @@ use crate::{
     identity::{
         basic::{
             merge_labels, BasicWorker, ConnectionMode, RuntimeType, Worker, ZmqRankDiscovery,
-            CONTEXT_WINDOW_LABELS, WINDOW_LABELS,
+            CONTEXT_WINDOW_LABELS, MODEL_MAX_MODEL_LENS_LABEL, WINDOW_LABELS,
         },
         builder::BasicWorkerBuilder,
         endpoint::Endpoint,
@@ -70,6 +70,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
         // Validated before merging: a malformed override fails instead of discarding a
         // valid discovered port.
         validate_bootstrap_port_label(&config.labels, &config.url, "create_worker")?;
+        validate_reserved_model_limits_label(&config.labels, &config.url, "create_worker")?;
 
         // Labels from the spec take precedence over discovered labels.
         let mut labels = merge_labels(&context.data.discovered_labels, &config.labels);
@@ -96,8 +97,12 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
             model_id
         };
 
-        let model_card = build_model_card(model_id, config, &labels, &settings.model_aliases);
-        let operator_card = config.models.find(model_id).cloned().map(Arc::new);
+        let model_cards = build_model_cards(model_id, *connection_mode, config, &labels, settings);
+        let filtered_model_limits = labels
+            .remove(MODEL_MAX_MODEL_LENS_LABEL)
+            .and_then(|raw| filter_model_limits_label(&raw, model_cards.all()));
+        let operator_cards: Option<Arc<[ModelCard]>> =
+            (!config.models.is_wildcard()).then(|| Arc::from(config.models.all()));
         let runtime_type = match context.data.detected_runtime_type.as_deref() {
             Some(s) => s.parse::<RuntimeType>().unwrap_or(config.runtime_type),
             None => config.runtime_type,
@@ -217,7 +222,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
             .into_iter()
             .map(|dp| {
                 let mut builder: BasicWorkerBuilder = BasicWorkerBuilder::from_spec(spec.clone())
-                    .model(model_card.clone())
+                    .models(model_cards.clone())
                     .connection_mode(*connection_mode)
                     .engine_connector(host.engine_connector())
                     .runtime_type(runtime_type)
@@ -233,12 +238,21 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
                     .overload_defaults(defaults)
                     .labels(labels_for_rank(&labels, dp, &config.labels))
                     // A later refresh leaves every label in the spec as the operator set it.
-                    .discovered_labels(
-                        report_for_rank(&context.data.discovered_labels, dp, &labels)
-                            .into_iter()
-                            .filter(|(key, _)| !config.labels.contains_key(key))
-                            .collect(),
-                    );
+                    .discovered_labels({
+                        let mut discovered: HashMap<String, String> =
+                            report_for_rank(&context.data.discovered_labels, dp, &labels)
+                                .into_iter()
+                                .filter(|(key, _)| {
+                                    !config.labels.contains_key(key)
+                                        && key != MODEL_MAX_MODEL_LENS_LABEL
+                                })
+                                .collect();
+                        if let Some(ref limits) = filtered_model_limits {
+                            discovered
+                                .insert(MODEL_MAX_MODEL_LENS_LABEL.to_string(), limits.clone());
+                        }
+                        discovered
+                    });
 
                 if let Some((rank, size)) = dp {
                     builder = builder.dp_config(rank, size);
@@ -269,7 +283,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
                 if let Some(ref slot) = zmq_rank_connection {
                     builder = builder.shared_engine_connection(Arc::clone(slot));
                 }
-                builder.operator_card.clone_from(&operator_card);
+                builder.operator_cards.clone_from(&operator_cards);
                 builder = builder.connect_signal_tx(registry.connect_signal_sender());
 
                 Arc::new(builder.build()) as Arc<dyn Worker>
@@ -490,16 +504,84 @@ pub fn resolve_model_id<'a>(
         .unwrap_or(UNKNOWN_MODEL_ID)
 }
 
-/// The card a worker is registered with: the spec's card for `model_id` completed from the labels,
-/// or one from the labels alone, plus the aliases `model_aliases` gives it.
+/// Fails the `step` when operator labels contain the discovery-only model-limits label.
+pub fn validate_reserved_model_limits_label(
+    labels: &HashMap<String, String>,
+    url: &str,
+    step: &str,
+) -> WorkflowResult<()> {
+    if labels.contains_key(MODEL_MAX_MODEL_LENS_LABEL) {
+        return Err(WorkflowError::StepFailed {
+            step_id: StepId::new(step),
+            message: format!(
+                "Worker {}: {MODEL_MAX_MODEL_LENS_LABEL} is reserved for worker discovery",
+                Endpoint::redacted_str(url)
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Retains only entries of `raw` for `installed` model IDs, keeping a sentinel when the full
+/// discovery response was incomplete or reported differing limits.
+pub fn filter_model_limits_label(raw: &str, installed: &[ModelCard]) -> Option<String> {
+    let parsed: HashMap<String, u64> = serde_json::from_str(raw).ok()?;
+    let mut all_vals = parsed.values().copied().filter(|&n| n > 0);
+    let first = all_vals.next()?;
+    let all_equal = !parsed.contains_key("") && all_vals.all(|n| n == first);
+    let mut kept = std::collections::BTreeMap::new();
+    for card in installed {
+        if let Some(&len) = parsed.get(&card.id).filter(|&&n| n > 0) {
+            kept.insert(card.id.as_str(), len);
+        }
+    }
+    if !all_equal {
+        let mut vals = kept.values().copied();
+        let kept_equal = vals
+            .next()
+            .is_none_or(|first_kept| vals.all(|n| n == first_kept));
+        if kept_equal {
+            kept.insert("", 0);
+        }
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    serde_json::to_string(&kept).ok()
+}
+
+/// One model card for a worker: the spec's card for `model_id` completed from the labels, or one
+/// from the labels alone, plus the aliases `model_aliases` gives it.
 pub fn build_model_card(
     model_id: &str,
     config: &WorkerSpec,
     labels: &HashMap<String, String>,
     model_aliases: &HashMap<String, String>,
 ) -> ModelCard {
+    build_model_card_with_fallback(
+        model_id,
+        config,
+        labels,
+        model_aliases,
+        config.models.all().len() <= 1,
+    )
+}
+
+fn build_model_card_with_fallback(
+    model_id: &str,
+    config: &WorkerSpec,
+    labels: &HashMap<String, String>,
+    model_aliases: &HashMap<String, String>,
+    allow_first_model_fallback: bool,
+) -> ModelCard {
     let name = config.redacted_url();
-    let mut card = card_from_labels(config.models.find(model_id), model_id, labels, Some(&name));
+    let mut card = card_from_labels(
+        config.models.find(model_id),
+        model_id,
+        labels,
+        Some(&name),
+        allow_first_model_fallback,
+    );
 
     // Attach each new alias once. The map names an alias once, so only the card's own
     // aliases (searched here) can repeat one.
@@ -513,6 +595,63 @@ pub fn build_model_card(
     card
 }
 
+fn build_model_cards(
+    model_id: &str,
+    connection_mode: ConnectionMode,
+    config: &WorkerSpec,
+    labels: &HashMap<String, String>,
+    settings: &crate::settings::RegistrationSettings,
+) -> crate::worker::WorkerModels {
+    let configured = config.models.all();
+    let primary_id = config
+        .models
+        .find(model_id)
+        .map_or(model_id, |card| card.id.as_str());
+    let mut seen = std::collections::HashSet::with_capacity(configured.len().saturating_sub(1));
+    let secondary_ids: Vec<&str> = if configured.len() > 1 {
+        configured[1..]
+            .iter()
+            .filter(|c| c.id != primary_id && seen.insert(c.id.as_str()))
+            .map(|c| c.id.as_str())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let aliases = &settings.model_aliases;
+    if connection_mode.uses_grpc_pipeline() {
+        if !secondary_ids.is_empty() {
+            warn!(
+                worker = %Endpoint::redacted_str(&config.url),
+                ?connection_mode,
+                dropped = ?secondary_ids,
+                "Dropping secondary model cards on gRPC/ZMQ local worker until multi-model tokenizer autoload is supported"
+            );
+        }
+        let primary = build_model_card_with_fallback(model_id, config, labels, aliases, true);
+        return crate::worker::WorkerModels::Single(Box::new(primary));
+    }
+
+    let allow_first_model_fallback = secondary_ids.is_empty();
+    let primary = build_model_card_with_fallback(
+        model_id,
+        config,
+        labels,
+        aliases,
+        allow_first_model_fallback,
+    );
+    if secondary_ids.is_empty() {
+        return crate::worker::WorkerModels::Single(Box::new(primary));
+    }
+    let mut cards = Vec::with_capacity(1 + secondary_ids.len());
+    cards.push(primary);
+    cards.extend(
+        secondary_ids
+            .into_iter()
+            .map(|id| build_model_card_with_fallback(id, config, labels, aliases, false)),
+    );
+    cards.into()
+}
+
 /// Re-derives label-backed fields of a model card by value alone: any field
 /// matching `labels_before` follows `labels_now`, even if set by hand. Call
 /// [`card_for_worker_labels`] on a live worker to keep operator-card overrides.
@@ -522,8 +661,30 @@ pub fn model_card_for_labels(
     labels_before: &HashMap<String, String>,
     labels_now: &HashMap<String, String>,
 ) -> (ModelCard, Vec<&'static str>) {
-    let before = card_from_labels(None, &card.id, labels_before, None);
-    let now = card_from_labels(None, &card.id, labels_now, None);
+    diff_card_for_labels(card, None, true, labels_before, labels_now)
+}
+
+fn diff_card_for_labels(
+    card: &ModelCard,
+    operator_card: Option<&ModelCard>,
+    allow_first_model_fallback: bool,
+    labels_before: &HashMap<String, String>,
+    labels_now: &HashMap<String, String>,
+) -> (ModelCard, Vec<&'static str>) {
+    let before = card_from_labels(
+        operator_card,
+        &card.id,
+        labels_before,
+        None,
+        allow_first_model_fallback,
+    );
+    let now = card_from_labels(
+        operator_card,
+        &card.id,
+        labels_now,
+        None,
+        allow_first_model_fallback,
+    );
     let mut next = card.clone();
     let mut changed = Vec::new();
     macro_rules! follow {
@@ -555,25 +716,13 @@ pub fn card_for_worker_labels(
     before: &HashMap<String, String>,
     now: &HashMap<String, String>,
 ) -> (ModelCard, Vec<&'static str>) {
-    let (mut next, mut changed) = model_card_for_labels(card, before, now);
-    if let Some(own) = worker
+    let own = worker
         .as_any()
         .downcast_ref::<BasicWorker>()
-        .and_then(|w| w.operator_card.as_deref())
-        .filter(|own| own.id == card.id)
-    {
-        macro_rules! keep {
-            ($($f:ident),+) => {$(
-                if own.$f.is_some() {
-                    next.$f.clone_from(&card.$f);
-                    changed.retain(|&n| n != stringify!($f));
-                }
-            )+};
-        }
-        keep!(context_length, tokenizer_path);
-        keep!(tool_parser, reasoning_parser);
-    }
-    (next, changed)
+        .and_then(|w| w.operator_cards.as_deref())
+        .and_then(|cards| cards.iter().find(|own| own.id == card.id));
+    let allow_first_model_fallback = worker.metadata().spec.models.all().len() <= 1;
+    diff_card_for_labels(card, own, allow_first_model_fallback, before, now)
 }
 
 /// `operator_card` completed from the labels, or a card from the labels alone.
@@ -582,6 +731,7 @@ fn card_from_labels(
     model_id: &str,
     labels: &HashMap<String, String>,
     worker: Option<&str>,
+    allow_first_model_fallback: bool,
 ) -> ModelCard {
     let user_provided = operator_card.is_some();
     let mut card = operator_card
@@ -612,12 +762,18 @@ fn card_from_labels(
         .and_then(|s| s.parse::<u32>().ok())
         .filter(|&n| n > 0)
     {
-        let id2label: HashMap<u32, String> = (0..n).map(|i| (i, format!("LABEL_{i}"))).collect();
-        card = card.with_id2label(id2label);
+        if card.id2label.is_empty() {
+            let id2label: HashMap<u32, String> =
+                (0..n).map(|i| (i, format!("LABEL_{i}"))).collect();
+            card = card.with_id2label(id2label);
+        } else if card.num_labels == 0 {
+            card.num_labels = n;
+        }
     }
 
     if card.context_length.is_none() {
-        card.context_length = first_count(labels, &CONTEXT_WINDOW_LABELS, worker);
+        card.context_length =
+            context_length_for_card(labels, &card.id, allow_first_model_fallback, worker);
     }
 
     if card.tokenizer_path.is_none() {
@@ -653,6 +809,46 @@ fn card_from_labels(
     }
 
     card
+}
+
+fn context_length_for_card(
+    labels: &HashMap<String, String>,
+    model_id: &str,
+    allow_first_model_fallback: bool,
+    worker: Option<&str>,
+) -> Option<u32> {
+    let per_model = labels
+        .get(MODEL_MAX_MODEL_LENS_LABEL)
+        .and_then(|raw| serde_json::from_str::<HashMap<String, u64>>(raw).ok());
+    let Some(per_model) = per_model else {
+        return first_count(labels, &CONTEXT_WINDOW_LABELS, worker);
+    };
+    let one_limit = !per_model.contains_key("") && {
+        let mut vals = per_model.values();
+        vals.next().is_some_and(|first| vals.all(|n| n == first))
+    };
+    let pos = CONTEXT_WINDOW_LABELS
+        .iter()
+        .position(|&k| k == "max_model_len")
+        .unwrap_or(CONTEXT_WINDOW_LABELS.len());
+    if let Some(limit) = first_count(labels, &CONTEXT_WINDOW_LABELS[..pos], worker) {
+        return Some(limit);
+    }
+    if let Some(len) = per_model
+        .get(model_id)
+        .and_then(|&n| u32::try_from(n).ok())
+        .filter(|&n| n > 0)
+    {
+        return Some(len);
+    }
+    if allow_first_model_fallback || one_limit {
+        return first_count(labels, &CONTEXT_WINDOW_LABELS[pos..], worker);
+    }
+    first_count(
+        labels,
+        &CONTEXT_WINDOW_LABELS[(pos + 1).min(CONTEXT_WINDOW_LABELS.len())..],
+        worker,
+    )
 }
 
 fn infer_non_generation_type(labels: &HashMap<String, String>) -> ModelType {

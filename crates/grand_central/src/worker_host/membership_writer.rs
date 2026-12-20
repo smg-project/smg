@@ -13,7 +13,7 @@ use smg_worker::{
     settings::UnhealthyRemovalScope,
 };
 
-use super::object::KV_ENGINE_ID_LABEL;
+use super::object::{CARD_CONTEXT_LENGTHS_LABEL, KV_ENGINE_ID_LABEL};
 use crate::{
     engine::{
         view::{Phase, Role, WireModes, WorkerId},
@@ -308,6 +308,9 @@ fn ready_row(
     // The host states the row's stream in the write that makes the row: the follow is told of
     // a worker once for each object laid, and reads the row then.
     facts.signals.events = turn.asks_events(&facts);
+    if facts.bounded(maker).is_err() {
+        facts.labels.remove(CARD_CONTEXT_LENGTHS_LABEL);
+    }
     if let Some(row) = &standing {
         facts.incarnation = row.facts.incarnation;
         keep_engine_id(&mut facts, row, maker);

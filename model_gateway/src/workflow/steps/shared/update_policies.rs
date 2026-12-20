@@ -12,6 +12,7 @@ use wfaas::{
 
 use crate::{
     app_context::AppContext,
+    routers::common::snapshot::WorkerRegistry,
     workflow::data::{require_app_context, WorkerRegistrationData},
 };
 
@@ -163,29 +164,36 @@ impl UpdatePoliciesStep {
         let mut updated_models = Vec::new();
 
         for worker in workers {
-            let model_id = worker.model_id().to_string();
-
-            app_context
-                .policy_registry
-                .on_worker_added(&model_id, policy_hint);
             worker.set_completion_sink(app_context.policy_registry.worker_completion_sink());
+            let model_ids = if worker.metadata().spec.runtime_type == RuntimeType::External {
+                vec![worker.model_id().to_string()]
+            } else {
+                WorkerRegistry::policy_model_ids(worker)
+            };
+            for model_id in &model_ids {
+                app_context
+                    .policy_registry
+                    .on_worker_added(model_id, policy_hint);
 
-            let all_workers = app_context.worker_registry.get_by_model(&model_id);
+                let all_workers = app_context.worker_registry.get_by_model(model_id);
 
-            Self::check_worker_conflicts(&model_id, &all_workers);
-            app_context
-                .policy_registry
-                .init_cache_aware_policy(&model_id, &all_workers);
+                Self::check_worker_conflicts(model_id, &all_workers);
+                app_context
+                    .policy_registry
+                    .init_cache_aware_policy(model_id, &all_workers);
+
+                if !updated_models.contains(model_id) {
+                    updated_models.push(model_id.clone());
+                }
+            }
 
             let needs_kv_events = app_context
                 .policy_registry
                 .worker_needs_kv_events(worker.as_ref());
             start_kv_stream(app_context, worker, needs_kv_events).await;
 
-            Self::warn_on_cache_aware_without_kv_events(&model_id, worker, needs_kv_events);
-
-            if !updated_models.contains(&model_id) {
-                updated_models.push(model_id);
+            for model_id in &model_ids {
+                Self::warn_on_cache_aware_without_kv_events(model_id, worker, needs_kv_events);
             }
         }
 
@@ -252,7 +260,7 @@ mod tests {
             as_cache_aware, kv_index::event_monitor::KvEventMonitor, BucketPolicy,
             LoadBalancingPolicy, PolicyFactory, PolicyRegistry, SelectWorkerInfo,
         },
-        routers::{common::snapshot::WorkerRegistry, grpc::backend_client::BasicWorkerBuilder},
+        routers::grpc::backend_client::BasicWorkerBuilder,
         workflow::{data::WorkerRegistrationMode, steps::create_worker_workflow_data},
     };
 
@@ -698,5 +706,73 @@ mod tests {
         use crate::observability::logging::test_support::every_line;
         let logs = every_line();
         only_the_warned_pairs_log("has dp_size > 1", |text| logs.contain(text));
+    }
+
+    #[tokio::test]
+    async fn multi_model_http_worker_registers_policy_label_for_every_card() {
+        use openai_protocol::worker::WorkerModels;
+
+        let (app_context, _) = context_over(PolicyConfig::Random);
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://127.0.0.1:8010")
+                .models(WorkerModels::Multi(vec![
+                    ModelCard::new("m1"),
+                    ModelCard::new("m2"),
+                ]))
+                .label("policy", "cache_aware")
+                .build(),
+        );
+        register(&app_context, worker, &[("policy", "cache_aware")]).await;
+
+        assert_eq!(
+            app_context
+                .policy_registry
+                .get_policy("m1")
+                .map(|p| p.name()),
+            Some("cache_aware")
+        );
+        assert_eq!(
+            app_context
+                .policy_registry
+                .get_policy("m2")
+                .map(|p| p.name()),
+            Some("cache_aware")
+        );
+    }
+
+    #[tokio::test]
+    async fn external_multi_model_worker_does_not_claim_secondary_model_policies() {
+        use openai_protocol::worker::WorkerModels;
+
+        let (app_context, _) = context_over(PolicyConfig::Random);
+        let external: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("https://api.example.com/v1")
+                .runtime_type(RuntimeType::External)
+                .models(WorkerModels::Multi(vec![
+                    ModelCard::new("a"),
+                    ModelCard::new("b"),
+                ]))
+                .build(),
+        );
+        register(&app_context, Arc::clone(&external), &[]).await;
+        assert!(app_context.policy_registry.get_policy("b").is_none());
+
+        app_context
+            .worker_registry
+            .refresh_models(&external, vec![ModelCard::new("a")]);
+        let local: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://127.0.0.1:8011")
+                .model(ModelCard::new("b"))
+                .label("policy", "cache_aware")
+                .build(),
+        );
+        register(&app_context, local, &[("policy", "cache_aware")]).await;
+        assert_eq!(
+            app_context
+                .policy_registry
+                .get_policy("b")
+                .map(|p| p.name()),
+            Some("cache_aware")
+        );
     }
 }

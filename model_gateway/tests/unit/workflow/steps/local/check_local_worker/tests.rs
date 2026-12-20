@@ -1174,3 +1174,73 @@ async fn tokenspeed_discovery_bounds_each_rank_by_its_local_window() {
         }
     }
 }
+
+#[tokio::test]
+async fn check_local_worker_validates_parser_overrides_on_secondary_cards() {
+    use openai_protocol::worker::WorkerModels;
+
+    use crate::observability::logging::test_support::every_line;
+
+    async fn run(host: Arc<AppContext>, secondary: ModelCard) -> WorkflowResult<StepResult> {
+        let mut spec = WorkerSpec::new("http://worker-sec-check:8000");
+        spec.models = WorkerModels::Multi(vec![
+            ModelCard::new("primary").with_tool_parser("json"),
+            secondary,
+        ]);
+        let mut data = create_worker_workflow_data(
+            spec,
+            WorkerRegistrationMode::Upsert,
+            host,
+            WorkerJobAsker::Api,
+        );
+        data.worker_kind = Some(WorkerKind::Local);
+        data.connection_mode = Some(ConnectionMode::Http);
+        data.http_client_handle = Some(Arc::new(http_client()));
+        let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        assert_eq!(
+            CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+            StepResult::Success
+        );
+        CheckLocalWorkerStep.execute(&mut ctx).await
+    }
+
+    let err = run(
+        make_app_context(),
+        ModelCard::new("secondary").with_tool_parser("definitely-not-a-parser"),
+    )
+    .await
+    .expect_err("unknown secondary tool_parser must fail registration");
+    let message = err.to_string();
+    assert!(
+        message.contains("secondary") && message.contains("definitely-not-a-parser"),
+        "{message}"
+    );
+
+    let err = run(
+        make_app_context(),
+        ModelCard::new("secondary").with_reasoning_parser("bad\nparser"),
+    )
+    .await
+    .expect_err("control character on secondary card must fail registration");
+    assert!(err.to_string().contains("control characters"), "{err}");
+
+    let host = make_app_context();
+    let peer: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://peer-sec-check:8000")
+            .model(ModelCard::new("secondary").with_tool_parser("json"))
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    host.worker_registry.register(peer).unwrap();
+    let logs = every_line();
+    assert_eq!(
+        run(
+            host,
+            ModelCard::new("secondary").with_tool_parser("steptml")
+        )
+        .await
+        .unwrap(),
+        StepResult::Success
+    );
+    assert!(logs.contain("conflicting parser overrides"));
+}

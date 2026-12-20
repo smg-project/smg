@@ -247,3 +247,51 @@ fn a_patch_is_held_to_the_bounds_of_the_row_it_would_make() {
     let other = keyed(vec![("a".to_owned(), "b".repeat(VALUE_BYTES))]);
     assert!(patch(&other, &stated).is_ok_and(|made| made.is_some()));
 }
+
+#[test]
+fn patch_with_context_window_invalidates_card_windows_and_wire_rejects_reserved_keys() {
+    let reserved_card_key = "smg.ai/gc-card-context-lengths";
+    let reserved_disc_key = "smg.ai/discovery-model-max-model-lens";
+
+    let mut reg_spec = spec();
+    reg_spec
+        .labels
+        .insert(reserved_card_key.to_owned(), "4096".to_owned());
+    assert!(facts(&reg_spec, None).is_err());
+
+    let mut reg_disc = spec();
+    reg_disc
+        .labels
+        .insert(reserved_disc_key.to_owned(), r#"{"a":4096}"#.to_owned());
+    assert!(facts(&reg_disc, None).is_err());
+
+    let standing = WorkerFacts {
+        wire_modes: WireModes::HTTP,
+        models: vec!["a".to_owned(), "b".to_owned()],
+        labels: BTreeMap::from([
+            ("max_model_len".to_owned(), "8192".to_owned()),
+            (reserved_card_key.to_owned(), "8192,4096".to_owned()),
+        ]),
+        ..full().facts
+    };
+
+    let patch_reserved = proto::PatchWorkerRequest {
+        labels: [(reserved_card_key.to_owned(), "2048,2048".to_owned())].into(),
+        ..Default::default()
+    };
+    assert!(patch(&patch_reserved, &standing).is_err());
+
+    let patch_ctx = proto::PatchWorkerRequest {
+        labels: [("context_length".to_owned(), "2048".to_owned())].into(),
+        ..Default::default()
+    };
+    let applied = patch(&patch_ctx, &standing)
+        .expect("context_length patch succeeds")
+        .and_then(|p| p.labels)
+        .expect("labels updated");
+    assert_eq!(
+        applied.get("context_length").map(String::as_str),
+        Some("2048")
+    );
+    assert!(!applied.contains_key(reserved_card_key));
+}

@@ -4,7 +4,7 @@ use std::{
 };
 
 use smg_worker::{
-    identity::basic::Worker,
+    identity::basic::{Worker, CONTEXT_WINDOW_LABELS},
     labels::{accepts_media_refs, runs_gateway_pipeline, SUPPORTS_VISION_LABEL},
     pd::{
         encode::{ec_role, encode_handoff, prepared_contract, EncodeHandoff as Form},
@@ -18,7 +18,7 @@ use smg_worker::{
 
 use super::{
     membership_writer::Over,
-    object::{role, KV_CONNECTOR_LABEL, KV_ENGINE_ID_LABEL},
+    object::{role, CARD_CONTEXT_LENGTHS_LABEL, KV_CONNECTOR_LABEL, KV_ENGINE_ID_LABEL},
 };
 #[cfg(feature = "controller")]
 use crate::engine::view::Role;
@@ -41,16 +41,18 @@ pub(super) fn engine_of(worker: &dyn Worker) -> &str {
 
 /// Use the widest window so no request its model accepts is rejected; no cards or any missing or
 /// zero window leaves the worker unbounded.
-fn cards(worker: &dyn Worker) -> (Vec<String>, Option<u32>) {
+fn cards(worker: &dyn Worker) -> (Vec<String>, Option<u32>, Vec<Option<u32>>) {
     let mut ids = Vec::new();
+    let mut windows = Vec::new();
     let mut widest = Some(0_u32);
     worker.any_model(&mut |card| {
         ids.push(card.id.clone());
         let own = card.context_length.filter(|&window| window > 0);
+        windows.push(own);
         widest = widest.zip(own).map(|(held, own)| held.max(own));
         false
     });
-    (ids, widest.filter(|&window| window > 0))
+    (ids, widest.filter(|&window| window > 0), windows)
 }
 
 /// Only a literal `false` in `supports_vision` excludes images; a missing label means supported.
@@ -128,7 +130,7 @@ fn reading(worker: &dyn Worker, standing: Option<&WorkerFacts>) -> (WorkerFacts,
     let metadata = worker.metadata();
     let spec = &metadata.spec;
     let checks = &metadata.health_config;
-    let (models, widest) = cards(worker);
+    let (models, widest, windows) = cards(worker);
     let context_window = widest.filter(|_| spec.connection_mode == ConnectionMode::Grpc);
     let references = accepts_media_refs(worker);
     let encode = match spec.worker_type {
@@ -152,7 +154,7 @@ fn reading(worker: &dyn Worker, standing: Option<&WorkerFacts>) -> (WorkerFacts,
         models,
         dp_rank: u16::try_from(spec.dp_rank.unwrap_or(0)).unwrap_or(u16::MAX),
         dp_size: u16::try_from(spec.dp_size.unwrap_or(1)).unwrap_or(u16::MAX),
-        labels: labels(spec, worker.kv_engine_id()),
+        labels: labels(spec, worker.kv_engine_id(), &windows),
         zone: standing.zone.clone(),
         pairing: standing.pairing.clone(),
         encode,
@@ -197,12 +199,33 @@ fn reading(worker: &dyn Worker, standing: Option<&WorkerFacts>) -> (WorkerFacts,
 }
 
 /// A blank protocol removes the label.
-fn labels(spec: &WorkerSpec, engine_id: Option<String>) -> BTreeMap<String, String> {
+fn labels(
+    spec: &WorkerSpec,
+    engine_id: Option<String>,
+    windows: &[Option<u32>],
+) -> BTreeMap<String, String> {
     let mut labels: BTreeMap<String, String> = spec
         .labels
         .iter()
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
+    labels.remove(CARD_CONTEXT_LENGTHS_LABEL);
+    if spec.connection_mode == ConnectionMode::Http {
+        let scalar = CONTEXT_WINDOW_LABELS
+            .iter()
+            .find_map(|k| spec.labels.get(*k)?.parse::<u32>().ok().filter(|&n| n > 0));
+        if windows.iter().any(|&w| w != scalar) {
+            let encoded = windows
+                .iter()
+                .map(|w| w.map_or(String::new(), |n| n.to_string()))
+                .collect::<Vec<_>>()
+                .join(",");
+            if labels.len() < WorkerFacts::LABELS && encoded.len() <= WorkerFacts::LABEL_VALUE_BYTES
+            {
+                labels.insert(CARD_CONTEXT_LENGTHS_LABEL.to_owned(), encoded);
+            }
+        }
+    }
     match spec.pairing_protocol.as_deref().map(str::trim) {
         Some("") => {
             labels.remove(PAIRING_PROTOCOL_LABEL);
@@ -233,8 +256,14 @@ pub(super) fn untold_engine_id(worker: &dyn Worker) -> Option<String> {
 
 pub(super) fn as_built(row: &WorkerRow, worker: &dyn Worker) -> WorkerRow {
     let spec = &worker.metadata().spec;
+    let preserved = row.facts.labels.get(CARD_CONTEXT_LENGTHS_LABEL).cloned();
     let mut row = row.clone();
-    row.facts.labels = labels(spec, spec.kv_engine_id.clone());
+    row.facts.labels = labels(spec, spec.kv_engine_id.clone(), &[]);
+    if let Some(windows) = preserved {
+        row.facts
+            .labels
+            .insert(CARD_CONTEXT_LENGTHS_LABEL.to_owned(), windows);
+    }
     row
 }
 

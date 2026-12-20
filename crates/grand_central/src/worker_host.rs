@@ -72,7 +72,7 @@ pub use membership_writer::{
 };
 pub use object::object;
 #[cfg(feature = "controller")]
-pub(crate) use object::{dial_address, runtime, wire_number};
+pub(crate) use object::{dial_address, runtime, wire_number, CARD_CONTEXT_LENGTHS_LABEL};
 #[cfg(feature = "follower")]
 pub(crate) use objects::HeldRows;
 pub use objects::Objects;
