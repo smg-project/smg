@@ -59,9 +59,13 @@ impl Admitted {
     }
 
     pub(crate) fn refresh(&self, clock: &DecisionClock, now: Instant) -> bool {
+        let through = self.valid_through.load(Acquire);
+        if through == u64::MAX {
+            return false;
+        }
         let at = clock.micros(now);
         let due = |through| through == 0 || at > through;
-        if due(self.valid_through.load(Acquire)) {
+        if due(through) {
             let mut kept = self.kept.lock();
             if due(self.valid_through.load(Relaxed)) {
                 return self.restated(&mut kept, Update::Refresh, None, clock, now);
@@ -76,15 +80,13 @@ impl Held {
         &mut self,
         key: Key,
         now: u64,
-        age: u64,
         columns: &[SignalColumn],
         changed: bool,
     ) -> (u64, bool) {
         if !changed && self.valid_through != 0 && now <= self.valid_through {
             return (self.valid_through, false);
         }
-        let reopened = self.restate(key, now, age, true);
-        let report = self.report.map(|(_, sampled)| sampled.saturating_add(age));
+        let reopened = self.restate(key, now, true);
         let signals = ReportSignals::new(self.cells.row(0).unwrap_or_default());
         let ends = columns.iter().filter_map(|column| {
             let cell = column.told(signals)?;
@@ -93,11 +95,7 @@ impl Held {
                     .saturating_add(column.max_age_micros()?),
             )
         });
-        self.valid_through = ends
-            .chain(report)
-            .filter(|&end| end >= now)
-            .min()
-            .unwrap_or(u64::MAX);
+        self.valid_through = ends.filter(|&end| end >= now).min().unwrap_or(u64::MAX);
         (self.valid_through, reopened)
     }
 }

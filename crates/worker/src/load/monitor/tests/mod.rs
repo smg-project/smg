@@ -5462,7 +5462,21 @@ async fn release_reservation_same_url_prefill_race_stops_regular_group() {
         .recv_timeout(Duration::from_secs(5))
         .expect("removal paused right after leaving workers");
 
-    registry.release_reservation(url);
+    let base_refs = registry.mutation_lock_strong_count(&regular_id);
+    let (step_tx, step_rx) = mpsc::channel();
+    registry.arm_reservation_lock_contended(step_tx.clone());
+    let reg_release = Arc::clone(&registry);
+    let release_handle = std::thread::spawn(move || {
+        reg_release.release_reservation(url);
+        let _ = step_tx.send(false);
+    });
+    assert!(
+        step_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("release_reservation either contended on the lock or finished"),
+        "release_reservation must contend on global_routing_update while remove_inner tears down"
+    );
+
     let prefill_polls = Arc::new(AtomicUsize::new(0));
     let prefill = make(
         url,
@@ -5476,23 +5490,28 @@ async fn release_reservation_same_url_prefill_race_stops_regular_group() {
     let prefill_handle = std::thread::spawn(move || reg_prefill.register(prefill_thread).unwrap());
 
     let deadline = Instant::now() + Duration::from_secs(5);
-    let claimed_id = loop {
-        if let Some(id) = registry.get_id_by_url_or_reservation(url) {
-            break id;
-        }
+    while registry.mutation_lock_strong_count(&regular_id) <= base_refs {
         assert!(
             Instant::now() < deadline,
-            "concurrent registration did not claim released URL"
+            "concurrent registration did not queue behind departing worker lock"
         );
         std::thread::yield_now();
-    };
+    }
+    assert_eq!(
+        registry.get_id_by_url_or_reservation(url),
+        Some(regular_id.clone()),
+        "release_reservation must not unbind the URL while remove_inner is still tearing down"
+    );
 
     resume_tx.send(()).expect("resume removal");
     handle.join().expect("removal completes");
+    release_handle
+        .join()
+        .expect("release_reservation completes");
     let prefill_id = prefill_handle.join().expect("registration completes");
-    assert_eq!(
-        prefill_id, claimed_id,
-        "resumed removal must preserve the URL binding claimed by the concurrent registration"
+    assert_ne!(
+        prefill_id, regular_id,
+        "concurrent registration must receive a fresh id after removal finishes"
     );
 
     let (tx, rx) = broadcast::channel(8);

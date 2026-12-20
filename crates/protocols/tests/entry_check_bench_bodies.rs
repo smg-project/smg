@@ -18,6 +18,7 @@ const PINS_SRC: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/allocation_pins.rs"
 ));
+const VALIDATED_SRC: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/validated.rs"));
 
 #[test]
 fn every_entry_check_bench_body_appears_in_allocation_pins() {
@@ -107,4 +108,32 @@ fn every_entry_check_bench_body_appears_in_allocation_pins() {
             "benches/entry_check.rs {name} ({literal}) is missing from tests/allocation_pins.rs"
         );
     }
+}
+
+fn const_usize_expr<'a>(src: &'a str, name: &str) -> Option<&'a str> {
+    let prefix = format!("const {name}: usize =");
+    src.lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with("//"))
+        .find_map(|line| line.strip_prefix(&prefix))
+        .and_then(|rhs| rhs.trim().strip_suffix(';'))
+        .map(str::trim)
+}
+
+#[test]
+fn offload_bench_body_size_matches_parse_offload_threshold() {
+    let bench = const_usize_expr(BENCH_SRC, "OFFLOAD_BODY_BYTES");
+    let validated = const_usize_expr(VALIDATED_SRC, "PARSE_OFFLOAD_MIN_BYTES");
+    assert!(
+        bench.is_some(),
+        "missing `const OFFLOAD_BODY_BYTES: usize = ...;` in benches/entry_check.rs"
+    );
+    assert!(
+        validated.is_some(),
+        "missing `const PARSE_OFFLOAD_MIN_BYTES: usize = ...;` in src/validated.rs"
+    );
+    assert_eq!(
+        bench, validated,
+        "benches/entry_check.rs OFFLOAD_BODY_BYTES must match src/validated.rs PARSE_OFFLOAD_MIN_BYTES"
+    );
 }
