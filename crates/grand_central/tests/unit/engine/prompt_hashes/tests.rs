@@ -410,3 +410,14 @@ fn the_default_depth_hashes_past_256_blocks_up_to_4096() {
     let capped = hashed(Some(&over), None, HashSeeds::PLAIN);
     assert_eq!(written(&capped).block_hashes.len(), 4_096);
 }
+
+#[cfg(feature = "in-process")]
+#[test]
+fn keep_held_tokens_round_trips_zero_and_u32_max() {
+    let hashes = PromptHashes::default();
+    assert_eq!(hashes.held_tokens(), None);
+    for tokens in [0, 1, u32::MAX - 1, u32::MAX] {
+        hashes.keep_held_tokens(tokens);
+        assert_eq!(hashes.held_tokens(), Some(tokens));
+    }
+}
