@@ -1423,3 +1423,32 @@ fn a_leaving_tick_reports_a_rival_that_wins_before_the_release_write() {
     );
     assert!(!a.is_holder());
 }
+
+#[test]
+fn a_leaving_tick_releases_a_renewal_that_landed_with_its_answer_lost() {
+    let lease = MemoryLease::new();
+    let lost_answers = Arc::new(AtomicU32::new(0));
+    let write_fails = Arc::new(AtomicU32::new(0));
+    let backend = Blips {
+        lease: lease.clone(),
+        read_fails: Arc::new(AtomicU32::new(0)),
+        lost_answers: Arc::clone(&lost_answers),
+        write_fails: Arc::clone(&write_fails),
+    };
+    let mut a = Elector::new(Box::new(backend), "a@host:1", settings()).expect("settings");
+    let t0 = Instant::now() + AHEAD;
+    a.lead_at(t0);
+    lost_answers.store(1, Ordering::Relaxed);
+    a.tick(t0 + S).expect_err("the answer was lost");
+    write_fails.store(1, Ordering::Relaxed);
+    a.step_down(None, t0 + S)
+        .expect_err("the write was refused");
+    assert_eq!(
+        a.tick(t0 + 2 * S).expect("the landed renewal is released"),
+        TickOutcome::Waiting { term: 1 }
+    );
+    assert!(!a.is_holder());
+    let stored = lease.clone().read().expect("read").expect("the record");
+    assert!(stored.is_released(), "{stored:?}");
+    assert_eq!(stored.released_by, Some(("a@host:1".to_owned(), 1)));
+}

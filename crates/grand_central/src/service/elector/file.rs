@@ -46,7 +46,13 @@ impl FileLease {
     fn read_record(&self, empty_is_free: bool) -> Result<Option<LeaseRecord>, ElectError> {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return match fs::metadata(directory_of(&self.path)) {
+                    Ok(meta) if meta.is_dir() => Ok(None),
+                    Ok(_) => Err(self.io(err)),
+                    Err(dir_err) => Err(self.io(dir_err)),
+                };
+            }
             Err(err) => return Err(self.io(err)),
         };
         // An empty lease is free. An empty term file has lost the bound we need.

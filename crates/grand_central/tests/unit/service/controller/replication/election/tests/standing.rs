@@ -319,36 +319,47 @@ fn a_step_that_reads_a_term_and_then_a_holder_restored_under_it_names_nobody() {
         term: 8,
         ..LeaseRecord::default()
     });
-    let holder = Elector::new(Box::new(store.clone()), "a@127.0.0.1:1", brisk())
+    let mut elector = Elector::new(Box::new(store.clone()), "a@127.0.0.1:1", brisk())
         .expect("the settings are in order");
-    let fence = holder.fence();
-    let (standing, stood) = watch::channel(ElectionObservation::default());
-    let looping = looping(holder, standing);
-    until("the first lead", || {
-        fence.leader_term(Instant::now()) == Some(9)
-    });
+    let now = Instant::now();
+    assert_eq!(
+        elector.tick(now).expect("the first take"),
+        TickOutcome::Acquired { term: 9 }
+    );
     store.fail_writes(true);
-    looping
-        .stop
-        .send(Word::StepDown(None))
-        .expect("the loop runs");
-    until("the failed release", || {
-        looping.said("the release failed and is tried again")
-    });
+    elector
+        .step_down(None, now)
+        .expect_err("the initial release fails");
     // Bypass failure mode on the retry write to force a reread of the restored holder at term 7.
     store.ahead([Ahead::Write(held("y@127.0.0.1:7", 7))]);
-    until("the line of the fallen term", || looping.said(FALLEN));
-    assert_eq!(
-        *stood.borrow(),
-        ElectionObservation {
-            holder: String::new(),
-            term: 9,
-            looked: true,
-            takeovers: [1, 0],
-        }
-    );
-    let (fallen, text) = looping.stopped_with(FALLEN);
-    assert_eq!(fallen, 1, "{text}");
+    let (standing, stood) = watch::channel(ElectionObservation::default());
+    let (words, heard) = mpsc::channel();
+    words.send(Word::Stop).expect("the stop is queued");
+    let lines = Logged(Arc::new(Mutex::new(Vec::new())));
+    let writer = lines.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let seen = tracing::subscriber::with_default(subscriber, || {
+        run_loop(
+            &mut elector,
+            &Arc::new(MemoryStore::new()),
+            &standing,
+            &heard,
+            &StepFailures::default(),
+        )
+    });
+    let text = String::from_utf8(lines.0.lock().clone()).expect("tracing writes utf-8");
+    let expected = ElectionObservation {
+        holder: String::new(),
+        term: 9,
+        looked: true,
+        takeovers: [0; 2],
+    };
+    assert_eq!(seen, expected, "{text}");
+    assert_eq!(*stood.borrow(), expected, "{text}");
+    assert_eq!(lines_with(&text, FALLEN), 1, "{text}");
 }
 
 #[test]

@@ -780,6 +780,44 @@ fn a_missing_directory_is_an_io_error_naming_the_path() {
     assert!(!a.is_holder());
 }
 
+#[cfg(feature = "controller")]
+#[test]
+fn a_temporarily_missing_directory_keeps_a_failed_step_down_until_restored(
+) -> Result<(), ElectError> {
+    let root = tempfile::tempdir().expect("a temp dir");
+    let sub = root.path().join("lease_dir");
+    let moved = root.path().join("lease_dir.away");
+    fs::create_dir(&sub).expect("create lease dir");
+    let path = sub.join("lease");
+    assert_eq!(FileLease::new(&path).read()?, None);
+    let mut a = Elector::on_file(
+        FileLease::new(&path),
+        "a@host:1".to_owned(),
+        ElectionSettings::default(),
+    )?;
+    let t0 = Instant::now() + AHEAD;
+    assert_eq!(a.tick(t0)?, TickOutcome::Acquired { term: 1 });
+    fs::rename(&sub, &moved).expect("hide lease dir");
+    assert!(matches!(
+        a.step_down(None, t0 + S),
+        Err(ElectError::Io { .. })
+    ));
+    assert!(a.is_holder());
+    let missing = a.tick(t0 + 2 * S);
+    assert!(
+        matches!(&missing, Err(ElectError::Io { place, .. }) if place == &path.display().to_string()),
+        "{missing:?}"
+    );
+    assert!(a.is_holder());
+    fs::rename(&moved, &sub).expect("restore lease dir");
+    assert_eq!(a.tick(t0 + 3 * S)?, TickOutcome::Waiting { term: 1 });
+    assert!(!a.is_holder());
+    let stored = FileLease::new(&path).read()?.expect("released");
+    assert!(stored.is_released(), "{stored:?}");
+    assert_eq!(stored.released_by, Some(("a@host:1".to_owned(), 1)));
+    Ok(())
+}
+
 #[test]
 fn two_candidates_over_one_file_elect_one_and_hand_over_on_expiry() {
     let dir = tempfile::tempdir().expect("a temp dir");
