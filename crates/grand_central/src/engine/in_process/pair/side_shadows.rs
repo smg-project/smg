@@ -4,6 +4,8 @@
 #[cfg(doc)]
 use super::decided;
 use super::{first_decode, under_canary, Beside, Held};
+#[cfg(doc)]
+use crate::engine::in_process::pair::decided;
 use crate::engine::{
     decision::{Decision, PairSide, Pick, ShadowKind},
     explain::shadow::{budget_left, ShadowSide, Shadowed, SHADOW_FLOOR},
