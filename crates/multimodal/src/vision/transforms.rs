@@ -12903,6 +12903,38 @@ mod tests {
                 .iter()
                 .all(|&v| v.to_bits() == (-1.0_f32).to_bits()));
 
+            let mut band = vec![[[-1.0_f32; 4]; 8]; 16];
+            let _ = torch_aa_test::take_band_fill();
+            let expect_avx2 = band_fill_avx2_available();
+            let ran = fill_band_u8_f32_checked(&ok_src, 16, 8, &mut band);
+            assert_eq!(
+                ran, expect_avx2,
+                "direct valid-bounds call must match band_fill_avx2_available()"
+            );
+            if expect_avx2 {
+                assert_eq!(
+                    torch_aa_test::take_band_fill(),
+                    (32, 32, 0, 0),
+                    "AVX2 clone must record 32 full-band quads on 16x8"
+                );
+                assert!(band
+                    .as_flattened()
+                    .as_flattened()
+                    .iter()
+                    .all(|&v| v.to_bits() != (-1.0_f32).to_bits()));
+            } else {
+                assert_eq!(
+                    torch_aa_test::take_band_fill(),
+                    (0, 0, 0, 0),
+                    "default clone must record zero counters on 16x8"
+                );
+                assert!(band
+                    .as_flattened()
+                    .as_flattened()
+                    .iter()
+                    .all(|&v| v.to_bits() == (-1.0_f32).to_bits()));
+            }
+
             // When fill_band_u8_f32_checked declines a short band, the inline fallback panics on
             // `band[..in_w - 1]` identically whether AVX2 is enabled or hidden.
             let inline_short = |hidden: bool| {
