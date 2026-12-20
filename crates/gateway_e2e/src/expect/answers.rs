@@ -149,6 +149,16 @@ pub(super) fn answers(
                 index + 1,
                 first.id
             ));
+        } else if let Some((n, a, r)) = (1..)
+            .zip(got)
+            .find_map(|(n, a)| Some((n, a, a.came().then(|| receipts.unowned_for(&a.id).next())??)))
+        {
+            let (id, w, hdr, wire) = (&a.id, &r.worker, &r.x_request_id, &r.request_id);
+            findings.push(format!(
+                "`{of}`: answer {n} (id `{id}`) has no receipts while a receipt of `{w}` matches \
+                 no request (x-request-id {hdr:?}, id {wire:?}), so `attempts` cannot tell its \
+                 receipts apart"
+            ));
         } else {
             let mut breaking = got.iter().enumerate().filter(|(_, answer)| {
                 answer.came() && !bound.holds(receipts.attempts(&answer.id) as u64)
