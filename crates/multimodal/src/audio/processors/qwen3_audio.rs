@@ -1604,6 +1604,81 @@ mod tests {
         }
     }
 
+    /// Pins non-finite refusals across positions and dual-refusal order via `audio::finite`.
+    #[test]
+    fn refuses_non_finite_samples_across_positions_and_preserves_refusal_order() {
+        let processor = Qwen3AudioProcessor::new();
+        let make = |samples: Vec<f32>, sample_rate: usize| DecodedAudio {
+            samples,
+            sample_rate,
+        };
+        let expect_non_finite = |clips: &[&DecodedAudio], label: &str| {
+            let err = processor.preprocess_decoded_clips(clips).expect_err(label);
+            match err {
+                TransformError::ShapeError(msg) => {
+                    assert_eq!(msg, "decoded audio contains a non-finite sample", "{label}");
+                }
+                other => panic!("{label}: expected ShapeError, got {other}"),
+            }
+        };
+
+        // First, last, partial vector tail (len 255 & 259), and every 257th position.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for (len, pos) in [
+                (160usize, 0usize),
+                (160, 159),
+                (255, 252),
+                (259, 257),
+                (1025, 0),
+                (1025, 257),
+                (1025, 514),
+                (1025, 771),
+                (1025, 1024),
+            ] {
+                let mut s = vec![0.25_f32; len];
+                s[pos] = bad;
+                let clip = make(s, 16_000);
+                expect_non_finite(&[&clip], &format!("bad={bad} len={len} pos={pos}"));
+            }
+        }
+
+        // Subnormal and negative zero are finite and accepted.
+        let finite_edge = make([f32::MIN_POSITIVE * 0.5, -0.0_f32].repeat(128), 16_000);
+        assert!(processor.preprocess_decoded_clips(&[&finite_edge]).is_ok());
+
+        // Batch whose second clip has a tail NaN is refused.
+        let good = make(vec![0.1_f32; 256], 16_000);
+        let mut bad_tail = vec![0.1_f32; 255];
+        bad_tail[253] = f32::NAN;
+        let bad_clip = make(bad_tail, 16_000);
+        expect_non_finite(&[&good, &bad_clip], "second clip tail NaN");
+
+        // Dual-refusal order: rate == 0 and empty run before finiteness; finiteness before feature cap.
+        let bad_rate = make(vec![f32::NAN; 160], 0);
+        assert_eq!(
+            processor
+                .preprocess_decoded_clips(&[&bad_rate])
+                .unwrap_err()
+                .to_string(),
+            "Shape error: decoded audio sample rate must be positive"
+        );
+        let empty = make(Vec::new(), 16_000);
+        assert_eq!(
+            processor
+                .preprocess_decoded_clips(&[&empty, &bad_clip])
+                .unwrap_err()
+                .to_string(),
+            "Shape error: decoded audio contains no samples"
+        );
+        let err = processor
+            .preprocess_decoded_clips_within(&[&bad_clip], 1)
+            .expect_err("finiteness must run ahead of feature byte cap");
+        assert_eq!(
+            err.to_string(),
+            "Shape error: decoded audio contains a non-finite sample"
+        );
+    }
+
     #[test]
     fn bounds_min_length_like_the_other_sizes() {
         assert!(padding_processor(1 << 24).validate_params().is_ok());
