@@ -506,17 +506,24 @@ async fn loads_only_unimplemented_logs_servicer_reason_and_stops() {
         let (_leave, mut leaving) = oneshot::channel();
         let mut backoff = Backoff::new();
 
-        let reopen = Rounds::subscription_loop(
-            Arc::clone(&worker),
-            worker.url().to_string(),
-            EngineRoster::single_cell(&worker),
-            None::<KvEventFeed<Said>>,
-            model_id.to_string(),
-            &mut leaving,
-            None,
-            &mut backoff,
+        let reopen = tokio::time::timeout(
+            Duration::from_secs(5),
+            Rounds::subscription_loop(
+                Arc::clone(&worker),
+                worker.url().to_string(),
+                EngineRoster::single_cell(&worker),
+                None::<KvEventFeed<Said>>,
+                model_id.to_string(),
+                &mut leaving,
+                None,
+                &mut backoff,
+                || {},
+            ),
         )
-        .await;
+        .await
+        .unwrap_or_else(|_| {
+            panic!("{model_id}: UNIMPLEMENTED must stop the loads loop without retrying")
+        });
         assert!(!reopen, "{model_id}: UNIMPLEMENTED stops the loads loop");
         let asked: Vec<bool> = engine
             .calls()
@@ -593,17 +600,22 @@ async fn events_fallback_to_loads_only_unimplemented_logs_both_reasons() {
     let (_leave, mut leaving) = oneshot::channel();
     let mut backoff = Backoff::new();
 
-    let reopen = Rounds::subscription_loop(
-        Arc::clone(&worker),
-        worker.url().to_string(),
-        EngineRoster::single_cell(&worker),
-        Some((Arc::new(Said::default()), 7)),
-        model_id.to_string(),
-        &mut leaving,
-        Some(weak_loads),
-        &mut backoff,
+    let reopen = tokio::time::timeout(
+        Duration::from_secs(5),
+        Rounds::subscription_loop(
+            Arc::clone(&worker),
+            worker.url().to_string(),
+            EngineRoster::single_cell(&worker),
+            Some((Arc::new(Said::default()), 7)),
+            model_id.to_string(),
+            &mut leaving,
+            Some(weak_loads),
+            &mut backoff,
+            || {},
+        ),
     )
-    .await;
+    .await
+    .expect("UNIMPLEMENTED on both streams must stop the loop without retrying");
     assert!(!reopen, "UNIMPLEMENTED on both streams stops the loop");
     let asked: Vec<bool> = engine
         .calls()
