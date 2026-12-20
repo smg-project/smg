@@ -5238,23 +5238,36 @@ mod tests {
             ..Default::default()
         };
         let next_img = lcg_rgb_image(336, 336, 79);
-        let next_warm = LlavaNextProcessor::new();
-        for dtype in [EncoderDtype::Float16, EncoderDtype::Float32] {
-            let _ = next_warm
-                .preprocess_wire(&[&next_img], dtype)
-                .unwrap()
-                .unwrap();
-        }
-        let next_reconf = next_warm.clone().with_preprocessor_config(&next_cfg_b);
-        let mut next_base_swap = next_warm;
+        let warm_next = || {
+            let proc = LlavaNextProcessor::new();
+            let _ = take_wire_road_counts();
+            for dtype in [EncoderDtype::Float16, EncoderDtype::Float32] {
+                let _ = proc.preprocess_wire(&[&next_img], dtype).unwrap().unwrap();
+            }
+            let cw = take_wire_road_counts();
+            assert_eq!((cw.f16_verdicts, cw.f32_inits), (1, 1), "{cw:?}");
+            proc
+        };
+        let next_reconf = warm_next().with_preprocessor_config(&next_cfg_b);
+        let mut next_base_swap = warm_next();
         next_base_swap.base = LlavaProcessor::new().with_preprocessor_config(&next_cfg_b);
+        let next_cold_b = LlavaNextProcessor::new().with_preprocessor_config(&next_cfg_b);
         for dtype in [EncoderDtype::Float16, EncoderDtype::Float32] {
-            let want = next_reconf
+            let want = next_cold_b
                 .preprocess(&[&next_img])
                 .unwrap()
                 .encoder_input
                 .into_bytes_as(dtype)
                 .unwrap();
+            let want_cold_wire = next_cold_b
+                .preprocess_wire(&[&next_img], dtype)
+                .unwrap()
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(dtype)
+                .unwrap();
+            assert_eq!(want_cold_wire, want, "llava_next cold {dtype}");
+            let _ = take_wire_road_counts();
             let got_reconf = next_reconf
                 .preprocess_wire(&[&next_img], dtype)
                 .unwrap()
@@ -5262,6 +5275,7 @@ mod tests {
                 .encoder_input
                 .into_bytes_as(dtype)
                 .unwrap();
+            let cr = take_wire_road_counts();
             let got_swap = next_base_swap
                 .preprocess_wire(&[&next_img], dtype)
                 .unwrap()
@@ -5269,11 +5283,27 @@ mod tests {
                 .encoder_input
                 .into_bytes_as(dtype)
                 .unwrap();
+            let cs = take_wire_road_counts();
             assert_eq!(
                 got_reconf, want,
                 "llava_next with_preprocessor_config {dtype}"
             );
             assert_eq!(got_swap, want, "llava_next base swap {dtype}");
+            let expected_counts = if dtype == EncoderDtype::Float16 {
+                (1, 0)
+            } else {
+                (0, 1)
+            };
+            assert_eq!(
+                (cr.f16_verdicts, cr.f32_inits),
+                expected_counts,
+                "llava_next with_preprocessor_config counts {dtype}: {cr:?}"
+            );
+            assert_eq!(
+                (cs.f16_verdicts, cs.f32_inits),
+                expected_counts,
+                "llava_next base swap counts {dtype}: {cs:?}"
+            );
         }
 
         // F32Formula::for_table refuses any single-field mismatch (scale, offset[0..3], divisor[0..3]).
