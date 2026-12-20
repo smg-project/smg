@@ -1621,6 +1621,7 @@ async fn final_process_metric_expectation_does_not_hide_pre_restart_local_decisi
             locally: std::collections::BTreeSet::from(["req-before".to_string()]),
             ambiguous: std::collections::BTreeSet::new(),
         },
+        ..StoppedGateway::default()
     }];
     let final_page = vec![sample_late(1.0)];
     let client = http::client().unwrap();
@@ -1735,4 +1736,119 @@ async fn stopped_gateway_rate_limit_uses_its_own_lifetime_duration() {
         "expected stopped-process lifetime cap violation, got: {findings:?}"
     );
     bed.stop().await;
+}
+
+#[tokio::test]
+async fn marked_pre_restart_expectation_exempts_only_its_stopped_process() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use crate::{bed::tests::bed_of, metrics::Sample, script::StoppedGateway, trace::Explained};
+
+    let root = tempfile::tempdir().unwrap();
+    let bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    let loaded = Loaded {
+        name: "controller/marked-pre-restart-fallback".to_string(),
+        dir: root.path().to_path_buf(),
+        cell: cell::parse(
+            "shows: Marked pre-restart fallback is exempted on that stopped process only.\n\
+             controller: { replicas: [lead] }\n\
+             workers: [{ name: a }]\n\
+             script:\n\
+               - pause: lead\n\
+               - send: { as: early }\n\
+               - resume: lead\n\
+               - mark: before\n\
+               - restart: gateway\n\
+               - send: { as: after }\n\
+             expect:\n\
+               - answers: { of: early, status: 200 }\n\
+               - answers: { of: after, status: 200 }\n\
+               - metric: { name: smg_policy_placed_without_controller_total, labels: { reason: late }, until: before, is: 1 }\n",
+        )
+        .unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+        specs: Default::default(),
+    };
+    let late = |v: f64| Sample {
+        name: "smg_policy_placed_without_controller_total".to_string(),
+        labels: [("reason".to_string(), "late".to_string())].into(),
+        value: v,
+    };
+    let marks = BTreeMap::from([(
+        "before".to_string(),
+        BTreeMap::from([("gateway".to_string(), vec![late(1.0)])]),
+    )]);
+    let stopped_exact = vec![StoppedGateway {
+        name: "gateway".to_string(),
+        step: 4,
+        page: vec![late(1.0)],
+        explained: Explained {
+            locally: BTreeSet::from(["req-early".to_string()]),
+            ambiguous: BTreeSet::new(),
+        },
+        local_hits: vec![("req-early".to_string(), "early".to_string())],
+        ..StoppedGateway::default()
+    }];
+    let client = http::client().unwrap();
+    let (_, ok_findings) = trace::check_with_stopped(
+        &loaded,
+        &Default::default(),
+        &stopped_exact,
+        &bed,
+        &client,
+        &[("gateway", &[])],
+        &marks,
+    )
+    .await;
+    assert!(
+        ok_findings.is_empty(),
+        "declared until: before fallback on stopped process must pass: {ok_findings:?}"
+    );
+
+    // An extra undeclared fallback between `before` and `restart` must still fail.
+    let stopped_extra = vec![StoppedGateway {
+        name: "gateway".to_string(),
+        step: 4,
+        page: vec![late(2.0)],
+        explained: Explained {
+            locally: BTreeSet::from(["req-after-mark".to_string()]),
+            ambiguous: BTreeSet::new(),
+        },
+        ..StoppedGateway::default()
+    }];
+    let (_, extra_findings) = trace::check_with_stopped(
+        &loaded,
+        &Default::default(),
+        &stopped_extra,
+        &bed,
+        &client,
+        &[("gateway", &[])],
+        &marks,
+    )
+    .await;
+    assert!(
+        extra_findings
+            .iter()
+            .any(|f| f.contains("placed 1 request(s) without its controller")),
+        "undeclared post-mark pre-restart fallback must fail: {extra_findings:?}"
+    );
+
+    // A fallback on the surviving process after restart must NOT be exempted by `until: before`.
+    let survivor_late = vec![late(1.0)];
+    let (_, survivor_findings) = trace::check_with_stopped(
+        &loaded,
+        &Default::default(),
+        &stopped_exact,
+        &bed,
+        &client,
+        &[("gateway", &survivor_late)],
+        &marks,
+    )
+    .await;
+    assert!(
+        survivor_findings
+            .iter()
+            .any(|f| f.contains("placed 1 request(s) without its controller")),
+        "post-restart fallback must not be exempted by pre-restart `until: before`: {survivor_findings:?}"
+    );
 }

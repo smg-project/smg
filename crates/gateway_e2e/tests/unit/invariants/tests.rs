@@ -4311,3 +4311,68 @@ async fn malformed_at_rest_metrics_page_fails_gateway_and_controller_checks() {
         "{ctl_findings:?}"
     );
 }
+
+#[test]
+fn ambiguous_grpc_receipt_owned_solely_by_one_stopped_gateway_is_credited() {
+    use crate::receipts::{Receipt, Receipts};
+
+    let bed = bed_of(&[("a", "grpc://127.0.0.1:7001")]);
+    let mut receipts = Receipts::default();
+    receipts.issue("served", 0, None, false, Some("id-1"), Some("-p0"));
+    receipts.set_via("served", 0, Some("g1"));
+    receipts.issue("rejected", 0, None, false, Some("id-2"), Some(""));
+    receipts.set_via("rejected", 0, Some("g1"));
+    receipts.ingest([Receipt {
+        worker: "a".to_string(),
+        role: None,
+        seq: 1,
+        arrived_unix_ns: 100,
+        request_id: "-p0".to_string(),
+        x_request_id: None,
+    }]);
+    assert_eq!(receipts.unmatched.len(), 1);
+    let seen = Seen {
+        receipts,
+        stopped_gateways: vec![script::StoppedGateway {
+            name: "g1".to_string(),
+            step: 2,
+            sent_end: 2,
+            page: vec![sample(BOOKED, &[("worker", "grpc://127.0.0.1:7001")], 0.0)],
+            ..script::StoppedGateway::default()
+        }],
+        ..Seen::default()
+    };
+    assert!(
+        !placed_since_registration(&seen, bed.worker("a").unwrap(), 1),
+        "ambiguous gRPC receipt owned solely by stopped g1 must be credited once"
+    );
+    assert!(placed_since_registration(
+        &seen,
+        bed.worker("a").unwrap(),
+        2
+    ));
+
+    // If the overlapping empty-rid send went through surviving g2, do not credit the receipt to stopped g1.
+    let mut mixed = Receipts::default();
+    mixed.issue("served", 0, None, false, Some("id-1"), Some("-p0"));
+    mixed.set_via("served", 0, Some("g1"));
+    mixed.issue("other", 0, None, false, Some("id-2"), Some(""));
+    mixed.set_via("other", 0, Some("g2"));
+    mixed.ingest([Receipt {
+        worker: "a".to_string(),
+        role: None,
+        seq: 1,
+        arrived_unix_ns: 100,
+        request_id: "-p0".to_string(),
+        x_request_id: None,
+    }]);
+    let seen_mixed = Seen {
+        receipts: mixed,
+        stopped_gateways: seen.stopped_gateways,
+        ..Seen::default()
+    };
+    assert!(
+        placed_since_registration(&seen_mixed, bed.worker("a").unwrap(), 1),
+        "ambiguous receipt shared with surviving g2 must not be credited to stopped g1"
+    );
+}

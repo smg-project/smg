@@ -51,6 +51,7 @@ pub struct StoppedGateway {
     pub stopped_at: Duration,
     pub page: Vec<Sample>,
     pub explained: crate::trace::Explained,
+    pub local_hits: Vec<(String, String)>,
 }
 
 fn ms(duration: Duration) -> u64 {
@@ -440,7 +441,7 @@ async fn gateway_step(
             page.iter().any(|s| s.name == SPEC_GENERATION),
             "the gateway `{name}` metrics page before kill lacks `{SPEC_GENERATION}`"
         );
-        let explained = if bed.explain_sample {
+        let (explained, local_hits) = if bed.explain_sample {
             let first = bed.gateway_names().first().map(String::as_str) == Some(name);
             let url = bed.gateway(Some(name))?;
             let fut = crate::trace::explain_requests_via(url, name, first, client, &seen.receipts);
@@ -477,6 +478,7 @@ async fn gateway_step(
             stopped_at,
             page,
             explained,
+            local_hits,
         });
     }
     if let Some(new_ports) = start {

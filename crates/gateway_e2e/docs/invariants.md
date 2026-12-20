@@ -82,7 +82,7 @@ The entry holds the value of the rows it states, and the rule holds every other 
 An entry that names `until` states what its rows reached by that mark, or only what they gained from `since` when it expects `rose` alone.
 An entry with `since` and `rose` alone, and no `until`, states what its rows gained from `since` on.
 The rule holds whatever the rows gained outside those spans.
-After the gateways come to rest, the harness checks three signals on every gateway of the bed (plus each stopped gateway's pre-kill metrics page and sampled explain records captured before `SIGKILL`, which must carry `smg_policy_spec_generation` and are never exempted by final-process `expect` rules):
+After the gateways come to rest, the harness checks three signals on every gateway of the bed (plus each stopped gateway's pre-kill metrics page and sampled explain records captured before `SIGKILL`, which must carry `smg_policy_spec_generation` and are exempted only by expectations whose `until` mark falls within that stopped process's lifetime, never by final-only expectations):
 
 - `smg_policy_placed_without_controller_total` must be zero under every `reason` that the cell states no count of.
 - `smg_policy_sheds_total` on each gateway's own page must be zero in every row that the cell states no count of (refusals decided by the controller count on the controller's page alone).
@@ -92,7 +92,7 @@ After the gateways come to rest, the harness checks three signals on every gatew
   `DECISION_NOT_KEPT` leaves a request unclassified, and any other refusal, such as `EXPLAIN_SAMPLE_OFF`, fails the cell.
 
 The summary is written into `trace` in `seen.json`: `explained_locally` names the requests with a local decision, and `explained_ambiguous` names the shared IDs (prefixed with `<gateway>:` when the bed has more than one gateway).
-The unit tests `a_restarted_gateway_preserves_prior_local_decision_evidence`, `a_restarted_gateway_preserves_prior_explain_records` and `final_process_metric_expectation_does_not_hide_pre_restart_local_decisions` cover stopped gateway processes.
+The unit tests `a_restarted_gateway_preserves_prior_local_decision_evidence`, `a_restarted_gateway_preserves_prior_explain_records`, `final_process_metric_expectation_does_not_hide_pre_restart_local_decisions` and `marked_pre_restart_expectation_exempts_only_its_stopped_process` cover stopped gateway processes.
 
 ## No rule reads a worker's peak
 

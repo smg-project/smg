@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{ensure, Context, Result};
 
@@ -22,6 +22,7 @@ pub(super) struct Tracker<'a> {
     alive: BTreeSet<&'a str>,
     gateways: &'a [String],
     live_gateways: BTreeSet<&'a str>,
+    gateway_gen: BTreeMap<&'a str, u32>,
     leader: Option<&'a str>,
     replica: Replica,
     replica_gen: u32,
@@ -63,6 +64,7 @@ impl<'a> Tracker<'a> {
             alive,
             gateways,
             live_gateways: gateways.iter().map(String::as_str).collect(),
+            gateway_gen: gateways.iter().map(|g| (g.as_str(), 0)).collect(),
             leader: cell.leader(),
             replica: Replica::Running,
             replica_gen: 0,
@@ -308,8 +310,22 @@ impl<'a> Tracker<'a> {
             ensure!(ok, "the gateway `{name}` is already stopped");
         } else {
             self.live_gateways.insert(name);
+            *self.gateway_gen.entry(name).or_default() += 1;
         }
         Ok(true)
+    }
+
+    pub(super) fn gateway_generations(&self) -> BTreeMap<&'a str, Option<u32>> {
+        self.gateways
+            .iter()
+            .map(|g| {
+                let s = g.as_str();
+                (
+                    s,
+                    self.live_gateways.contains(s).then(|| self.gateway_gen[s]),
+                )
+            })
+            .collect()
     }
 
     fn require_gateways(&self, of: Option<&str>, why: &str) -> Result<()> {

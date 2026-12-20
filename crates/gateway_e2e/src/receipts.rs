@@ -343,6 +343,51 @@ impl Receipts {
         }
     }
 
+    /// Candidate `Sent` indices for each receipt in `unmatched` (empty when truly unowned).
+    pub(crate) fn unmatched_candidate_owners(&self, grpc: bool) -> Vec<(&Receipt, Vec<usize>)> {
+        if self.unmatched.is_empty() {
+            return Vec::new();
+        }
+        let owners = owner_maps(&self.sent);
+        let match_key = |key: &str, kind: AmbiguousKind| -> Vec<usize> {
+            self.sent
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| match kind {
+                    AmbiguousKind::Http => s.id == key,
+                    AmbiguousKind::Effective => s.effective_id() == key,
+                    AmbiguousKind::Wire => s.wire_key() == Some(key),
+                })
+                .map(|(i, _)| i)
+                .collect()
+        };
+        self.unmatched
+            .iter()
+            .map(|r| {
+                let ids = match resolve(r, &owners.http, &owners.effective, &owners.wire, grpc) {
+                    Resolved::Matched(i) => vec![i],
+                    Resolved::AmbiguousKey(key, _, kind) => match_key(key, kind),
+                    Resolved::AmbiguousOverlap {
+                        mut uniques,
+                        shared,
+                        ..
+                    } => {
+                        for (key, _) in shared {
+                            for i in match_key(key, AmbiguousKind::Wire) {
+                                if !uniques.contains(&i) {
+                                    uniques.push(i);
+                                }
+                            }
+                        }
+                        uniques
+                    }
+                    Resolved::Unmatched => Vec::new(),
+                };
+                (r, ids)
+            })
+            .collect()
+    }
+
     pub fn of_send<'a>(&'a self, send: &'a str) -> impl Iterator<Item = (&'a Sent, &'a [Receipt])> {
         self.sent
             .iter()

@@ -240,3 +240,90 @@ fn no_worker_bears_the_name_of_a_gateway() {
     let refused = format!("{:#}", parse(text).unwrap_err());
     assert_eq!(refused, "a worker and a gateway are both named `g1`");
 }
+
+#[test]
+fn metric_rose_across_gateway_restart_or_replace_is_refused() {
+    let make = |script: &str, expect: &str| {
+        format!(
+            "shows: Metric rose across gateway restart.\n\
+             controller: {{ replicas: [lead] }}\n\
+             gateways: [g1, g2]\n\
+             workers: [{{ name: a }}]\n\
+             script: {script}\n\
+             expect: {expect}"
+        )
+    };
+    let refuse =
+        |script: &str, expect: &str| format!("{:#}", parse(&make(script, expect)).unwrap_err());
+    for op in ["restart", "replace"] {
+        let s = format!(
+            "[{{ mark: m }}, {{ send: {{ as: s, via: g1 }} }}, {{ {op}: g1 }}, {{ mark: after }}]"
+        );
+        for (of, gw) in [("of: g1, ", "g1"), ("", "g1"), ("of: each, ", "g1")] {
+            let to_end = format!(
+                "[{{ answers: {{ of: s, status: 200 }} }}, {{ metric: {{ {of}name: smg_worker_selection_total, since: m, rose: 1 }} }}]"
+            );
+            assert_eq!(
+                refuse(&s, &to_end),
+                format!("entry 2 of the expected answers: the gateway `{gw}` restarted or was replaced after mark `m`: `rose` cannot span a restart"),
+                "{op} / {of} to end"
+            );
+            let to_mark = format!(
+                "[{{ answers: {{ of: s, status: 200 }} }}, {{ metric: {{ {of}name: smg_worker_selection_total, since: m, until: after, rose: 1 }} }}]"
+            );
+            assert_eq!(
+                refuse(&s, &to_mark),
+                format!("entry 2 of the expected answers: the gateway `{gw}` restarted or was replaced after mark `m`: `rose` cannot span a restart"),
+                "{op} / {of} to mark"
+            );
+        }
+        // Same-generation spans (before restart, after restart, or on untouched g2) remain accepted.
+        let valid = format!(
+            "[{{ mark: m }}, {{ send: {{ as: s, via: g1 }} }}, {{ mark: before }}, {{ {op}: g1 }}, {{ mark: after }}, {{ send: {{ as: t, via: g1 }} }}]"
+        );
+        let ok_expect = "[{ answers: { of: s, status: 200 } }, { answers: { of: t, status: 200 } }, \
+            { metric: { of: g1, name: smg_worker_selection_total, since: m, until: before, rose: 1 } }, \
+            { metric: { of: g1, name: smg_worker_selection_total, since: after, rose: 1 } }, \
+            { metric: { of: g2, name: smg_worker_selection_total, since: m, rose: 0 } }]";
+        parse(&make(&valid, ok_expect)).unwrap();
+    }
+}
+
+#[test]
+fn metric_mark_while_gateway_is_stopped_is_refused() {
+    let make = |expect: &str| {
+        format!(
+            "shows: Metric mark while gateway is stopped.\n\
+             controller: {{ replicas: [lead] }}\n\
+             gateways: [g1, g2]\n\
+             workers: [{{ name: a }}]\n\
+             script: [{{ kill: g1 }}, {{ mark: down }}, {{ send: {{ as: s, via: g2 }} }}, {{ restart: g1 }}]\n\
+             expect: {expect}"
+        )
+    };
+    let refuse = |expect: &str| format!("{:#}", parse(&make(expect)).unwrap_err());
+    for of in ["of: g1, ", "", "of: each, "] {
+        let until_down = format!(
+            "[{{ answers: {{ of: s, status: 200 }} }}, {{ metric: {{ {of}name: smg_worker_selection_total, until: down, is: 0 }} }}]"
+        );
+        assert_eq!(
+            refuse(&until_down),
+            "entry 2 of the expected answers: the gateway `g1` is not running at mark `down`",
+            "{of} until"
+        );
+        let since_down = format!(
+            "[{{ answers: {{ of: s, status: 200 }} }}, {{ metric: {{ {of}name: smg_worker_selection_total, since: down, rose: 0 }} }}]"
+        );
+        assert_eq!(
+            refuse(&since_down),
+            "entry 2 of the expected answers: the gateway `g1` is not running at mark `down`",
+            "{of} since"
+        );
+    }
+    // Timing-only mark or reading running g2 at `down` stays allowed.
+    parse(&make(
+        "[{ answers: { of: s, status: 503, headers: { retry-after: { min: 1, less_seconds_since: down } } } }, \
+          { metric: { of: g2, name: smg_worker_selection_total, until: down, is: 0 } }]",
+    ))
+    .unwrap();
+}
