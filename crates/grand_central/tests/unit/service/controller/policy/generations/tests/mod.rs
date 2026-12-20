@@ -5,6 +5,7 @@ mod follow;
 mod lead;
 mod overload_switch;
 mod read;
+mod ring_warm;
 mod rollback;
 mod start;
 

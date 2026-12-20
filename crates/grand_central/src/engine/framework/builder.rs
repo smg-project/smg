@@ -2,9 +2,12 @@
 
 use std::sync::Arc;
 
+use parking_lot::RwLock;
+
 use super::{Binding, Engine, Profile};
 use crate::{
     document::spec::Needs,
+    policies::consistent_hashing::Ring,
     tracking::dispatch_credit::{DispatchCredit, SentSettings},
 };
 
@@ -12,6 +15,7 @@ pub(crate) struct EngineBuilder {
     profiles: Vec<Profile>,
     sent_credits: Vec<Arc<DispatchCredit>>,
     sent_of: Vec<Option<usize>>,
+    rings: Vec<(usize, Arc<RwLock<Ring>>)>,
     #[cfg(feature = "in-process")]
     stage_table: u64,
 }
@@ -24,6 +28,7 @@ impl EngineBuilder {
             profiles: Vec::new(),
             sent_credits: Vec::new(),
             sent_of: Vec::new(),
+            rings: Vec::new(),
             #[cfg(feature = "in-process")]
             stage_table,
         }
@@ -48,6 +53,10 @@ impl EngineBuilder {
 
     pub(crate) fn len(&self) -> usize {
         self.profiles.len()
+    }
+
+    pub(crate) fn push_ring(&mut self, ring: Arc<RwLock<Ring>>) {
+        self.rings.push((self.profiles.len(), ring));
     }
 
     pub(crate) fn push(&mut self, profile: Profile, asked: Option<Arc<DispatchCredit>>) {
@@ -81,6 +90,7 @@ impl Engine {
     ) -> Self {
         let mut engine = Self::new(build.profiles, bindings, generation, needs);
         engine.sent_credits = build.sent_credits;
+        engine.rings = build.rings.into_boxed_slice();
         engine.count_sends();
         engine.made_by_a_catalog();
         engine.leave_unasked(&build.sent_of);

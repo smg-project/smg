@@ -734,7 +734,10 @@ impl InProcess {
         }
         // The program is asked of its workers ahead of the first change: a
         // panic of its code leaves the engine as the call found it.
-        let ids = self.members.standing_ids();
+        let (ids, keyed) = self
+            .members
+            .standing_members(spec.engine().has_rings())
+            .map_or((None, Vec::new()), |(ids, keyed)| (Some(ids), keyed));
         spec.share_sessions(Arc::clone(&self.sessions));
         spec.keep_from(&standing.spec);
         let next = Arc::new(InForce::of(spec).behind(Some(&*standing)));
@@ -763,6 +766,9 @@ impl InProcess {
         // One instant serves the settle and the follow behind it; at a later instant the follow
         // would drop the refill between.
         let turned = Instant::now();
+        if !keyed.is_empty() {
+            next.spec.engine().warm_new_rings(&keyed, turned);
+        }
         // The standing document's limits settle their counters as the last step ahead of the swap,
         // so each document's amounts pay only their own time.
         if standing.charges {

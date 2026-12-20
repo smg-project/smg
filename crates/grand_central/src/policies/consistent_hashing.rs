@@ -1,7 +1,7 @@
 //! The `consistent_hashing` policy: the ring owner of a decision's key scores first and the ring's
 //! next members after it, so a commit that misses the owner falls to the member the key walks to.
 
-use std::{cell::RefCell, cmp::Ordering, iter, mem, time::Instant};
+use std::{cell::RefCell, cmp::Ordering, iter, mem, sync::Arc, time::Instant};
 
 use parking_lot::{RwLock, RwLockReadGuard};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -478,7 +478,7 @@ impl Iterator for Keys<'_> {
 pub struct ConsistentHash {
     bounded: Option<(f64, u32)>,
     prefix: Option<Prefix>,
-    ring: RwLock<Ring>,
+    ring: Arc<RwLock<Ring>>,
 }
 
 impl ConsistentHash {
@@ -487,8 +487,12 @@ impl ConsistentHash {
             bounded: bounded
                 .map(|rule| (rule.factor.unwrap_or(1.25), rule.abs_margin.unwrap_or(10))),
             prefix: None,
-            ring: RwLock::new(Ring::new()),
+            ring: Arc::new(RwLock::new(Ring::new())),
         }
+    }
+
+    pub(crate) fn shared_ring(&self) -> Arc<RwLock<Ring>> {
+        Arc::clone(&self.ring)
     }
 
     #[cold]

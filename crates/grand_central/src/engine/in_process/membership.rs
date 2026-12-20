@@ -62,6 +62,8 @@ impl<G: Generation> Members for WorkerRegistry<G> {
     }
 }
 
+pub(super) type StandingMembers = (Vec<WorkerId>, Vec<(WorkerId, u32)>);
+
 #[derive(Default)]
 pub(super) struct Handed(OnceLock<Arc<dyn Members>>, AtomicBool);
 
@@ -70,12 +72,20 @@ impl Handed {
         self.0.get()
     }
 
-    pub(super) fn standing_ids(&self) -> Option<Vec<WorkerId>> {
+    pub(super) fn standing_members(&self, with_keys: bool) -> Option<StandingMembers> {
         let registry = self.get()?;
-        let id = |(_, worker): (_, Arc<dyn Worker>)| {
-            registry.facts_of(&worker).id_or(worker_id(worker.as_ref()))
-        };
-        Some(registry.standing().into_iter().map(id).collect())
+        let standing = registry.standing();
+        let mut ids = Vec::with_capacity(standing.len());
+        let mut keyed = Vec::with_capacity(if with_keys { standing.len() } else { 0 });
+        for (_, worker) in standing {
+            let address = worker_id(worker.as_ref());
+            let id = registry.facts_of(&worker).id_or(address);
+            ids.push(id);
+            if with_keys {
+                keyed.push((id, address.0 as u32));
+            }
+        }
+        Some((ids, keyed))
     }
 
     /// The `Release` store publishes the spec stored before it: a task that reads the flag set

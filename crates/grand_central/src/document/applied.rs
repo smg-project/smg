@@ -1,6 +1,6 @@
 #[cfg(feature = "in-process")]
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use super::{Build, BuildFor, NamedBuilds};
 #[cfg(doc)]
@@ -20,7 +20,7 @@ use crate::{
     },
     engine::{
         framework::Engine,
-        view::{blocks_within, HashKind, Phase, RequestFacts},
+        view::{self, blocks_within, HashKind, Phase, RequestFacts},
     },
     load::signals::SignalColumn,
     policies::cache_aware::Gates,
@@ -380,10 +380,17 @@ impl AppliedSpec {
     /// name can take over notifications through the end of in-flight leases.
     #[cfg(feature = "in-process")]
     pub(crate) fn keep_from(&mut self, standing: &Self) {
-        let (new, old) = (&self.built_from, &standing.built_from);
+        self.engine.keep_from(
+            &standing.engine,
+            Self::profile_kept_from(&self.built_from, &standing.built_from),
+        );
+    }
+
+    #[cfg(feature = "in-process")]
+    fn profile_kept_from<'a>(new: &'a BuiltFrom, old: &'a BuiltFrom) -> impl Fn(&str) -> bool + 'a {
         let read_alike = new.view.same_for_stages(&old.view) && new.signals == old.signals;
-        let moved = |stage: &str| new.plugins.get(stage) != old.plugins.get(stage);
-        let same = |name: &str| {
+        let moved = move |stage: &str| new.plugins.get(stage) != old.plugins.get(stage);
+        move |name: &str| {
             let block = new.profiles.get(name);
             let names_moved = block.is_some_and(|p| {
                 let filters = p.filter.iter().map(|stage| stage.name());
@@ -391,8 +398,30 @@ impl AppliedSpec {
                 filters.chain(scorers).chain([p.pick.name()]).any(moved)
             });
             read_alike && block.is_some() && block == old.profiles.get(name) && !names_moved
-        };
-        self.engine.keep_from(&standing.engine, same);
+        }
+    }
+
+    pub(crate) fn warm_new_rings_over(
+        &self,
+        standing: &Self,
+        mut members: impl FnMut() -> Vec<(view::WorkerId, u32)>,
+        now: Instant,
+    ) {
+        if !self.engine.has_rings() {
+            return;
+        }
+        #[cfg(feature = "in-process")]
+        self.engine.warm_rings_outside(
+            &standing.engine,
+            Self::profile_kept_from(&self.built_from, &standing.built_from),
+            &mut members,
+            now,
+        );
+        #[cfg(not(feature = "in-process"))]
+        {
+            let _ = standing;
+            self.engine.warm_new_rings(&members(), now);
+        }
     }
 
     /// Fallback block size in tokens when neither the request nor a record specifies one.
