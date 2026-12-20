@@ -466,11 +466,7 @@ impl Shared {
             let read = lists.of(request);
             let mut facts = request.facts(&read, 0, 0);
             if estimates {
-                let (held, block) = frame_decision::estimate_taken();
-                if held != 0 {
-                    facts.held_blocks = held;
-                    facts.block_size = block;
-                }
+                facts.held_tokens = frame_decision::estimate_taken();
             }
             let binding = match request.decode_of() {
                 Some(_) => engine.pair_position_of(&facts),

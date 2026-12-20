@@ -11,7 +11,7 @@ pub(super) struct Paid {
     pub(super) under: u64,
     pub(super) filed_under: u64,
     pub(super) cached: u32,
-    pub(super) held_blocks: u16,
+    pub(super) held_tokens: u32,
     issued: Instant,
     gateway: GatewayId,
     admission: Arc<str>,
@@ -81,7 +81,7 @@ impl ChargedHere {
                 under: ticket.under,
                 filed_under: ticket.filed_under,
                 cached: ticket.charged_cached,
-                held_blocks: ticket.held_blocks,
+                held_tokens: ticket.held_tokens,
                 issued: ticket.issued,
                 gateway: ticket.gateway,
                 admission: Arc::clone(&ticket.admission),
@@ -169,9 +169,9 @@ impl ChargedHere {
             .then_some((paid.under, paid.filed_under))
     }
 
-    pub(super) fn held_blocks(&self, id: u64, gateway: GatewayId, model: &str) -> Option<u16> {
+    pub(super) fn held_tokens(&self, id: u64, gateway: GatewayId, model: &str) -> Option<u32> {
         let paid = self.0.get(&id)?;
-        (paid.gateway == gateway && *paid.model == *model).then_some(paid.held_blocks)
+        (paid.gateway == gateway && *paid.model == *model).then_some(paid.held_tokens)
     }
 
     pub(super) fn take(

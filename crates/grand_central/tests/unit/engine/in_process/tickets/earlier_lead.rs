@@ -261,18 +261,18 @@ fn a_request_answered_again_after_a_take_is_no_longer_charged_here() {
 }
 
 #[test]
-fn a_dropped_ticket_keeps_its_count_of_held_blocks_for_its_gateway_only() {
+fn a_dropped_ticket_keeps_its_count_of_held_tokens_for_its_gateway_only() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
     let asked = Asked {
-        held_blocks: 5,
+        held_tokens: 5,
         ..under(1, NORTH, 1)
     };
     let id = held(tickets.admit(&asked, spec.pool(), &spec, now));
     assert!(tickets.lead_taken(&spec, led(3), now));
 
-    assert_eq!(tickets.held_blocks(id, NORTH, MODEL), Some(5));
-    assert_eq!(tickets.held_blocks(id, SOUTH, MODEL), None);
-    assert_eq!(tickets.held_blocks(id, NORTH, "model-b"), None);
+    assert_eq!(tickets.held_tokens(id, NORTH, MODEL), Some(5));
+    assert_eq!(tickets.held_tokens(id, SOUTH, MODEL), None);
+    assert_eq!(tickets.held_tokens(id, NORTH, "model-b"), None);
 }
 
 #[test]
@@ -479,10 +479,10 @@ fn a_gateway_stating_the_number_of_a_dropped_ticket_of_another_is_given_a_new_nu
 }
 
 #[test]
-fn a_ticket_of_an_earlier_lead_asked_again_keeps_its_count_of_held_blocks() {
+fn a_ticket_of_an_earlier_lead_asked_again_keeps_its_count_of_held_tokens() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
     let first = Asked {
-        held_blocks: 5,
+        held_tokens: 5,
         ..under(1, NORTH, 1)
     };
     let id = held(tickets.admit(&first, spec.pool(), &spec, now));
@@ -493,7 +493,7 @@ fn a_ticket_of_an_earlier_lead_asked_again_keeps_its_count_of_held_blocks() {
         ..under(3, NORTH, 1)
     };
     assert_eq!(held(tickets.admit(&again, spec.pool(), &spec, now)), id);
-    assert_eq!(tickets.held_blocks(id, NORTH, MODEL), Some(5));
+    assert_eq!(tickets.held_tokens(id, NORTH, MODEL), Some(5));
 }
 
 #[test]

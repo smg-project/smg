@@ -345,7 +345,7 @@ pub(crate) struct Asked<'a> {
     pub minted_under: u64,
     pub holds: bool,
     pub gateway: GatewayId,
-    pub held_blocks: u16,
+    pub held_tokens: u32,
 }
 
 /// Under a controller's term the count starts at `base` and wraps in the lower half; terms start at
@@ -682,7 +682,8 @@ struct Ticket {
     counts: Counts,
     starved: bool,
     seek: Seek,
-    held_blocks: u16,
+    /// Index count ahead of the binding; [`Self::charged_cached`] is the limits' share in the decision.
+    held_tokens: u32,
     charged_cached: u32,
     waiter: Arc<Waiter>,
 }
@@ -754,7 +755,7 @@ impl Ticket {
             let carried = Carried {
                 seed,
                 waited: self.waited(until),
-                held_blocks: self.held_blocks,
+                held_tokens: self.held_tokens,
                 under: Some(self.under),
             };
             room.took_turn(self.part, self.pools, self.stated, carried);
@@ -2023,20 +2024,20 @@ impl Tickets {
                 };
                 (admission, model)
             });
-            let (under, filed_under, charged_cached, held_blocks, starved) =
+            let (under, filed_under, charged_cached, held_tokens, starved) =
                 paid.take().map_or_else(
                     || {
                         let under = rooms.number();
                         let (gateway, stated) = (asked.gateway, asked.ticket);
                         let word = found::filed_under(gateway, stated, under, asked.minted_under);
-                        (under, word, 0, asked.held_blocks, false)
+                        (under, word, 0, asked.held_tokens, false)
                     },
                     |paid| {
                         (
                             paid.under,
                             paid.filed_under,
                             paid.cached,
-                            paid.held_blocks,
+                            paid.held_tokens,
                             paid.starved(),
                         )
                     },
@@ -2075,7 +2076,7 @@ impl Tickets {
                     counts: Counts::End,
                     starved,
                     seek: Seek::Idle,
-                    held_blocks,
+                    held_tokens,
                     charged_cached,
                     waiter,
                 },
@@ -2307,7 +2308,7 @@ impl Tickets {
             minted_under: PUT_BACK,
             holds: true,
             gateway: GatewayId::LOCAL,
-            held_blocks: back.carried.held_blocks,
+            held_tokens: back.carried.held_tokens,
         };
         let filed = self.admit(&asked, on, rooms, now);
         let (id, max_wait_micros) = match filed {
@@ -2593,13 +2594,13 @@ impl Tickets {
         own
     }
 
-    pub(crate) fn held_blocks(&self, id: u64, gateway: GatewayId, model: &str) -> Option<u16> {
+    pub(crate) fn held_tokens(&self, id: u64, gateway: GatewayId, model: &str) -> Option<u32> {
         let file = self.file.lock();
         let Some(ticket) = file.tickets.get(&id) else {
-            return file.charged_here.held_blocks(id, gateway, model);
+            return file.charged_here.held_tokens(id, gateway, model);
         };
         let theirs = ticket.gateway == gateway && ticket.stands != Stands::Closed;
-        (theirs && *ticket.model == *model).then_some(ticket.held_blocks)
+        (theirs && *ticket.model == *model).then_some(ticket.held_tokens)
     }
 
     /// Returns `false` if lent a spec older than the spec in force so the caller can retry under
