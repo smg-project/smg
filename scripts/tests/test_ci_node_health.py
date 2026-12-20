@@ -1776,3 +1776,47 @@ def test_prom_query_parses_success_and_rejects_malformed_payloads(mod, monkeypat
         monkeypatch.setattr(mod.urllib.request, "urlopen", lambda *a, raw=raw, **k: io.BytesIO(raw))
         with pytest.raises(mod.PromError):
             mod.Prom("http://127.0.0.1:1").query("up")
+
+
+def test_main_node_discovery_gap_preserves_full_held_issue_refs_over_200_chars(mod, monkeypatch):
+    ops = []
+    monkeypatch.setattr(mod, "apply_ops", lambda gh, planned, dry_run: ops.extend(planned))
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    monkeypatch.delenv("RUNNER_FAILURES_JSON", raising=False)
+    first = datetime.now(UTC) - timedelta(hours=5)
+    held_pairs = [
+        (13001, "node_not_ready"),
+        (13002, "npd_condition"),
+        (13003, "disk_full"),
+        (13004, "node_cordoned"),
+        (13005, "gpu_mem_leak"),
+        (13006, "gpu_hot"),
+        (13007, "node_not_ready"),
+        (13008, "gpu_row_remap_failure"),
+    ]
+    open_issues = [
+        _issue(mod, number, key, first, first, nodes=["10.0.98.28"]) for number, key in held_pairs
+    ]
+    monkeypatch.setattr(
+        mod,
+        "Prom",
+        lambda *a, **k: FakeProm({mod.H100_NODES_QUERY: [_sample({"node": "10.0.121.183"}, 8)]}),
+    )
+    monkeypatch.setattr(
+        mod,
+        "GitHub",
+        lambda *a, **k: FakeGitHub(
+            {
+                "actions/runs": {"workflow_runs": []},
+                **NO_ACTIVE_RUNS,
+                **NO_ISSUES,
+                "issues?state=open": open_issues,
+            }
+        ),
+    )
+    assert mod.main(["--dry-run", "--repo", "x/y"]) == 1
+    assert [(op.kind, op.number, op.key) for op in ops] == [("create", None, "node_discovery_gap")]
+    expected_refs = ", ".join(f"#{number} {key}" for number, key in held_pairs)
+    expected_detail = f"omitted from 8-GPU discovery; open alert(s) held: {expected_refs}"
+    assert len(expected_detail) > 200
+    assert f"| 10.0.98.28 | {expected_detail} |" in ops[0].body

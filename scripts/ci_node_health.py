@@ -1181,7 +1181,7 @@ def main(argv: list[str] | None = None) -> int:
             refs = ", ".join(f"#{number} {key}" for number, key in sorted(held))
             detail = f"omitted from 8-GPU discovery; open alert(s) held: {refs}"
             print(f"::error::{node}: {detail}")
-            findings.append(Finding(CHECKS["node_discovery_gap"], node, detail[:200]))
+            findings.append(Finding(CHECKS["node_discovery_gap"], node, detail))
 
     ops = plan_ops(
         open_states,
