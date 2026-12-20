@@ -790,6 +790,10 @@ async fn responses_unmapped_history_and_mcp_generated_items_omit_bogus_index() {
     let params = ResponsesCallContext {
         headers: None,
         model_id: model.to_string(),
+        profile: ResponsesProfile {
+            provider: ProviderProfile::for_model(model),
+            prompt_effort: None,
+        },
         response_id: Some("resp_mcp_gen".to_string()),
         tenant_request_meta: TenantRequestMeta::new(TenantKey::new("anonymous")),
     };
@@ -1005,6 +1009,10 @@ async fn responses_end_of_input_deferred_mcp_flush_and_mcp_loops_translate_indic
     let sync_params = ResponsesCallContext {
         headers: None,
         model_id: model.to_string(),
+        profile: ResponsesProfile {
+            provider: ProviderProfile::for_model(model),
+            prompt_effort: None,
+        },
         response_id: Some("resp_sync_loop".to_string()),
         tenant_request_meta: TenantRequestMeta::new(TenantKey::new("anonymous")),
     };
@@ -1024,6 +1032,10 @@ async fn responses_end_of_input_deferred_mcp_flush_and_mcp_loops_translate_indic
     let stream_params = ResponsesCallContext {
         headers: None,
         model_id: model.to_string(),
+        profile: ResponsesProfile {
+            provider: ProviderProfile::for_model(model),
+            prompt_effort: None,
+        },
         response_id: None,
         tenant_request_meta: TenantRequestMeta::new(TenantKey::new("anonymous")),
     };

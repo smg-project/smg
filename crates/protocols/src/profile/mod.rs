@@ -282,11 +282,18 @@ impl ProviderProfile {
             crate::chat::validate_tool_choice(req, self, tool_choice)?;
         }
         match self {
-            Self::Zai if self.is_resolved_series(requested, canonical, zai::is_glm53_name) => {
-                zai::prepare_resolved_glm53(req)
+            Self::Zai => {
+                let flash = self.is_resolved_series(requested, canonical, zai::is_glm53_flash_name);
+                if flash {
+                    zai::apply_flash_sampling(req);
+                }
+                if flash || self.is_resolved_series(requested, canonical, zai::is_glm53_name) {
+                    zai::map_glm53_efforts(req);
+                }
+                Ok(())
             }
             Self::Kimi if self.is_resolved_series(requested, canonical, kimi::is_k3_name) => {
-                kimi::prepare_resolved_k3(req)
+                kimi::validate_strict_tools(req)
             }
             _ => Ok(()),
         }

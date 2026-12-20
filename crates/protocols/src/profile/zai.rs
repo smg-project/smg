@@ -67,6 +67,10 @@ pub(super) fn is_glm53_flash(model: &str) -> bool {
     is_series(model, &GLM53_FLASH_MARKERS)
 }
 
+pub(super) fn is_glm53_flash_name(model: &str) -> bool {
+    model_matches(model, &GLM53_FLASH_MARKERS)
+}
+
 /// z.ai reads minimal as low, medium as high and xhigh as max; `none` gives `None` because the
 /// series cannot switch thinking off.
 pub(super) fn glm53_level(effort: &str) -> Option<&'static str> {
@@ -85,22 +89,10 @@ pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
         req.top_p.get_or_insert(DEFAULT_TOP_P);
     }
     if flash {
-        if req.other.get(DO_SAMPLE).and_then(Value::as_bool) == Some(false) {
-            req.temperature = Some(0.0);
-            req.top_p = Some(1.0);
-            req.top_k = Some(1);
-        } else if req.top_p == Some(0.0) {
-            // The gRPC backends interpret a zero top_p as unset, so zero top-p is encoded as top-1.
-            req.top_p = Some(1.0);
-            req.top_k = Some(1);
-        }
+        apply_flash_sampling(req);
     }
     if is_glm53(&req.model) {
-        for effort in super::effort_fields(req) {
-            if let Some(level) = glm53_level(effort) {
-                *effort = level.into();
-            }
-        }
+        map_glm53_efforts(req);
     }
     if let Some(clear) = req.thinking.as_ref().and_then(|t| t.clear_thinking) {
         req.chat_template_kwargs
@@ -111,23 +103,24 @@ pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
     req.other.remove(TOOL_STREAM);
 }
 
-pub(super) fn prepare_resolved_glm53(
-    req: &mut ChatCompletionRequest,
-) -> Result<(), validator::ValidationError> {
-    req.temperature.get_or_insert(DEFAULT_TEMPERATURE);
-    req.top_p.get_or_insert(DEFAULT_TOP_P);
+pub(super) fn apply_flash_sampling(req: &mut ChatCompletionRequest) {
+    if req.other.get(DO_SAMPLE).and_then(Value::as_bool) == Some(false) {
+        req.temperature = Some(0.0);
+        req.top_p = Some(1.0);
+        req.top_k = Some(1);
+    } else if req.top_p == Some(0.0) {
+        // The gRPC backends interpret a zero top_p as unset, so zero top-p is encoded as top-1.
+        req.top_p = Some(1.0);
+        req.top_k = Some(1);
+    }
+}
+
+pub(super) fn map_glm53_efforts(req: &mut ChatCompletionRequest) {
     for effort in super::effort_fields(req) {
         if let Some(level) = glm53_level(effort) {
             *effort = level.into();
         }
     }
-    validate_thinking_type(req, true)?;
-    validate_thinking_enabled(req)?;
-    validate_efforts(
-        req,
-        |effort| glm53_level(effort).is_some(),
-        "low, high or max, or minimal, medium or xhigh",
-    )
 }
 
 pub(super) fn validate_chat(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {

@@ -625,3 +625,140 @@ async fn an_active_kimi_k3_alias_chain_rejects_endless_strict_system_tool_before
         )
     );
 }
+
+#[tokio::test]
+async fn a_card_only_flash_alias_with_do_sample_false_sends_greedy_sampling_to_engine() {
+    const FAST: &str = "card-flash-greedy/fast";
+
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(
+        &ctx,
+        &seen,
+        ModelCard::new("card-flash-greedy/glm-5.3-flash").with_alias(FAST),
+    )
+    .await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+
+    let chat: ChatCompletionRequest = validated(json!({
+        "model": FAST,
+        "messages": [{"role": "user", "content": "hi"}],
+        "do_sample": false,
+    }))
+    .await;
+    let response = router.route_chat(None, &tenant, Arc::new(chat), FAST).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let sp = seen
+        .lock()
+        .expect("recorded request")
+        .take()
+        .expect("reached engine")
+        .sampling_params
+        .expect("sampling params");
+    assert_eq!(
+        (sp.temperature, sp.top_p, sp.top_k),
+        (Some(0.0), Some(1.0), Some(1))
+    );
+}
+
+#[tokio::test]
+async fn an_inactive_flash_alias_over_kimi_k3_does_not_reject_rewritten_top_p() {
+    const FAST: &str = "inactive-flash-k3/fast";
+    ProviderProfile::register_model_aliases([(FAST, "inactive-flash-k3/glm-5.3-flash")]);
+
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(
+        &ctx,
+        &seen,
+        ModelCard::new("inactive-flash-k3/kimi-k3").with_alias(FAST),
+    )
+    .await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+
+    let chat: ChatCompletionRequest = validated(json!({
+        "model": FAST,
+        "messages": [{"role": "user", "content": "hi"}],
+        "do_sample": false,
+        "top_p": 0.95,
+    }))
+    .await;
+    let response = router.route_chat(None, &tenant, Arc::new(chat), FAST).await;
+    assert_eq!(
+        (response.status(), prompt_sent(&seen).is_some()),
+        (StatusCode::OK, true)
+    );
+}
+
+#[tokio::test]
+async fn a_card_only_alias_of_k3_or_glm53_applies_resolved_rules_without_configured_aliases() {
+    const K3_ALIAS: &str = "card-only-series/fast-k3";
+    const GLM53_ALIAS: &str = "card-only-series/fast-glm53";
+
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(
+        &ctx,
+        &seen,
+        ModelCard::new("card-only-series/moonshotai/Kimi-K3").with_alias(K3_ALIAS),
+    )
+    .await;
+    serve(
+        &ctx,
+        &seen,
+        ModelCard::new("card-only-series/zai-org/GLM-5.3").with_alias(GLM53_ALIAS),
+    )
+    .await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+
+    let endless_tool = json!({
+        "type": "function",
+        "function": {
+            "name": "recurse",
+            "strict": true,
+            "parameters": {
+                "type": "object",
+                "properties": {"next": {"$ref": "#"}},
+                "required": ["next"],
+                "additionalProperties": false
+            }
+        }
+    });
+    let bad_k3: ChatCompletionRequest = validated(json!({
+        "model": K3_ALIAS,
+        "messages": [{"role": "user", "content": "recurse"}],
+        "tools": [endless_tool],
+        "tool_choice": "required",
+    }))
+    .await;
+    let resp = router
+        .route_chat(None, &tenant, Arc::new(bad_k3), K3_ALIAS)
+        .await;
+    let k3_status = resp.status();
+    let k3_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body"),
+    )
+    .expect("json");
+    assert_eq!(
+        (
+            k3_status,
+            k3_body["error"]["code"].as_str(),
+            prompt_sent(&seen).is_some(),
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            Some("invalid_function_parameters"),
+            false,
+        )
+    );
+
+    assert_eq!(
+        minimal_effort_prompts(&router, &seen, GLM53_ALIAS).await,
+        [[EFFORT_ID, LOW_ID]; 3].map(Vec::from)
+    );
+}
