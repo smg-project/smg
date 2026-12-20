@@ -514,11 +514,19 @@ fn length_code(error: &ValidationError) -> String {
 /// A strict subset of what axum's extractor accepts; anything else is left to that extractor.
 #[cfg(feature = "axum")]
 fn has_plain_json_content_type(req: &Request) -> bool {
-    let Some(value) = req
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-    else {
+    let Some(value) = req.headers().get(CONTENT_TYPE) else {
+        return false;
+    };
+    if value.as_bytes() == b"application/json" {
+        return true;
+    }
+    has_plain_json_content_type_slow(value)
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+fn has_plain_json_content_type_slow(value: &HeaderValue) -> bool {
+    let Ok(value) = value.to_str() else {
         return false;
     };
     let mut parts = value.split(';');
@@ -550,16 +558,24 @@ fn is_mime_parameter(part: &str) -> bool {
 /// body under `gzip` alone through [`gunzipped`].
 #[cfg(feature = "axum")]
 pub fn undecodable_content_encoding(req: &Request) -> Option<String> {
-    req.headers()
-        .get_all(CONTENT_ENCODING)
-        .iter()
-        .flat_map(|value| {
-            String::from_utf8_lossy(value.as_bytes())
-                .split(',')
-                .map(|coding| coding.trim().to_string())
-                .collect::<Vec<_>>()
-        })
-        .find(|encoding| !encoding.is_empty() && !encoding.eq_ignore_ascii_case("identity"))
+    if !req.headers().contains_key(CONTENT_ENCODING) {
+        return None;
+    }
+    undecodable_content_encoding_present(req)
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+fn undecodable_content_encoding_present(req: &Request) -> Option<String> {
+    for value in req.headers().get_all(CONTENT_ENCODING) {
+        for coding in String::from_utf8_lossy(value.as_bytes()).split(',') {
+            let coding = coding.trim();
+            if !coding.is_empty() && !coding.eq_ignore_ascii_case("identity") {
+                return Some(coding.to_string());
+            }
+        }
+    }
+    None
 }
 
 #[cfg(feature = "axum")]
@@ -1387,6 +1403,158 @@ mod tests {
                 "a byte that is not UTF-8 inside a string the type skips does not refuse the body: {content_type}"
             );
         }
+    }
+
+    /// Plain JSON content-type detection handles the exact lowercase fast path,
+    /// mixed case, well-formed parameters, malformed or non-UTF-8 headers, and
+    /// duplicate headers (first value wins, matching axum's extractor).
+    #[tokio::test]
+    async fn has_plain_json_content_type_matches_fast_and_fallback_header_cases() {
+        for (headers, expect_plain) in [
+            (&[][..], false),
+            (&[b"application/json".as_slice()][..], true),
+            (&[b"Application/JSON".as_slice()][..], true),
+            (&[b"APPLICATION/JSON".as_slice()][..], true),
+            (&[b"application/json; charset=utf-8".as_slice()][..], true),
+            (&[b"application/json;charset=utf-8".as_slice()][..], true),
+            (
+                &[b"Application/JSON; charset=\"utf-8\"".as_slice()][..],
+                true,
+            ),
+            (&[b"application/json ".as_slice()][..], false),
+            (&[b"application/json; charset".as_slice()][..], false),
+            (&[b"application/vnd.api+json".as_slice()][..], false),
+            (&[b"text/plain".as_slice()][..], false),
+            (&[b"application/json\xff".as_slice()][..], false),
+            (
+                &[b"application/json".as_slice(), b"text/plain".as_slice()][..],
+                true,
+            ),
+            (
+                &[b"text/plain".as_slice(), b"application/json".as_slice()][..],
+                false,
+            ),
+        ] {
+            let mut request = Request::builder().method("POST").uri("/");
+            for raw in headers {
+                let Ok(value) = HeaderValue::from_bytes(raw) else {
+                    panic!("test header bytes must build a HeaderValue: {raw:?}");
+                };
+                request = request.header(CONTENT_TYPE, value);
+            }
+            let request = request.body(Body::empty()).unwrap_or_default();
+            assert_eq!(
+                has_plain_json_content_type(&request),
+                expect_plain,
+                "{headers:?}"
+            );
+        }
+
+        let good = r#"{"value":0.5,"name":"x"}"#;
+        let dup_json_first = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_TYPE, "text/plain")
+            .body(Body::from(good))
+            .unwrap_or_default();
+        assert!(extracted(dup_json_first).await.is_ok());
+
+        let dup_plain_first = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header(CONTENT_TYPE, "text/plain")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(good))
+            .unwrap_or_default();
+        let (status, body) = extracted(dup_plain_first).await.err().unwrap_or_default();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.to_string().contains("Missing Content-Type"), "{body}");
+
+        let Ok(non_utf8) = HeaderValue::from_bytes(b"application/json\xff") else {
+            panic!("obs-text byte is valid in HeaderValue");
+        };
+        let bad_utf8 = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header(CONTENT_TYPE, non_utf8)
+            .body(Body::from(good))
+            .unwrap_or_default();
+        let (status, body) = extracted(bad_utf8).await.err().unwrap_or_default();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.to_string().contains("Missing Content-Type"), "{body}");
+    }
+
+    /// `undecodable_content_encoding` returns `None` when absent, empty, or
+    /// `identity`-only, and returns the first non-identity coding across
+    /// comma-separated lists, repeated headers, and non-UTF-8 obs-text bytes.
+    #[tokio::test]
+    async fn undecodable_content_encoding_reads_absent_identity_multi_header_and_obs_text() {
+        for (headers, expected) in [
+            (&[][..], None),
+            (&[b"".as_slice()][..], None),
+            (&[b" , \t , ".as_slice()][..], None),
+            (&[b"identity".as_slice()][..], None),
+            (&[b"Identity , identity".as_slice()][..], None),
+            (&[b"identity".as_slice(), b"IDENTITY".as_slice()][..], None),
+            (&[b"gzip".as_slice()][..], Some("gzip")),
+            (&[b"identity".as_slice(), b"br".as_slice()][..], Some("br")),
+            (&[b"identity, br".as_slice()][..], Some("br")),
+            (
+                &[b"x-gzip".as_slice(), b"deflate, br".as_slice()][..],
+                Some("x-gzip"),
+            ),
+            (
+                &[b" , identity , deflate , br".as_slice()][..],
+                Some("deflate"),
+            ),
+            (&[b"\xff".as_slice()][..], Some("\u{FFFD}")),
+            (&[b"identity, \x80br".as_slice()][..], Some("\u{FFFD}br")),
+        ] {
+            let mut request = Request::builder().method("POST").uri("/");
+            for raw in headers {
+                let Ok(value) = HeaderValue::from_bytes(raw) else {
+                    panic!("test encoding bytes must build a HeaderValue: {raw:?}");
+                };
+                request = request.header(CONTENT_ENCODING, value);
+            }
+            let request = request.body(Body::empty()).unwrap_or_default();
+            assert_eq!(
+                undecodable_content_encoding(&request).as_deref(),
+                expected,
+                "{headers:?}"
+            );
+        }
+
+        let Ok(obs_text) = HeaderValue::from_bytes(b"identity, \x80br") else {
+            panic!("obs-text byte is valid in HeaderValue");
+        };
+        let req = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_ENCODING, obs_text)
+            .body(Body::from(r#"{"value":0.5,"name":"x"}"#))
+            .unwrap_or_default();
+        let Err(response) = ValidatedJson::<BodyRequest>::from_request(req, &()).await else {
+            panic!("obs-text content-encoding must be refused with 415");
+        };
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(
+            response
+                .headers()
+                .get(ACCEPT_ENCODING)
+                .map(HeaderValue::as_bytes),
+            Some(&b"identity"[..])
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap_or_default();
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        assert_eq!(
+            body["error"]["message"].as_str(),
+            Some("Content-Encoding `\u{FFFD}br` is not decoded: send the JSON body unencoded")
+        );
     }
 
     #[tokio::test]
