@@ -21,11 +21,16 @@ use tokio::{
     sync::{broadcast, mpsc, Notify},
     task::JoinHandle,
 };
+use tonic::Code;
 use tracing::{debug, error, info, warn};
 
 use crate::{
     connection::{
-        engine::NO_ENGINE_CONNECTOR, engine_admin::admin_grpc_result,
+        engine::{AdminAnswer, NO_ENGINE_CONNECTOR},
+        engine_admin::{
+            self, admin_backend_client, admin_grpc_result, admin_http_post, no_backend_client,
+            FLUSH_HTTP_TIMEOUT,
+        },
         http_client::STALE_POOL_TLS_POLICY,
     },
     health::{
@@ -38,7 +43,7 @@ use crate::{
             WorkerType, WorkerTypeExt,
         },
         endpoint::{grpc_base_url, Endpoint},
-        error::WorkerResult,
+        error::{WorkerError, WorkerResult},
     },
     jobs::{WorkerJobAsker, WorkerJobs},
     labels::DISCOVERY_PROVIDER_LABEL,
@@ -78,6 +83,8 @@ struct WorkerResponse {
     url: String,
     result: Result<reqwest::Response, FanOutError>,
 }
+
+type FlushOutcome = (Vec<(String, String)>, Vec<(String, String)>);
 
 /// Addressed to `worker.base_url()`: `url()` carries an SMG-internal `@{dp_rank}` suffix. Callers
 /// wanting one request per base worker must dedupe by base URL first.
@@ -1851,6 +1858,112 @@ impl WorkerManager {
         Self::flush_cache_all_with_keys(worker_registry).await.0
     }
 
+    fn map_grpc_flush(
+        ranks: Vec<(String, String)>,
+        outcome: Result<AdminAnswer, tonic::Status>,
+    ) -> FlushOutcome {
+        let (mut ok, mut err) = (Vec::new(), Vec::new());
+        for pair in ranks {
+            match admin_grpc_result(&pair.1, "flush_cache", outcome.clone()) {
+                Ok(()) => ok.push(pair),
+                Err(e) => err.push((pair.0, e.to_string())),
+            }
+        }
+        (ok, err)
+    }
+
+    fn flush_pairs(members: &[Arc<dyn Worker>]) -> Vec<(String, String)> {
+        members
+            .iter()
+            .map(|w| (w.redacted_url().to_string(), w.url().to_string()))
+            .collect()
+    }
+
+    async fn flush_http_group(members: Vec<Arc<dyn Worker>>) -> FlushOutcome {
+        let pairs = Self::flush_pairs(&members);
+        let mut per_rank = Vec::with_capacity(members.len());
+        let mut tried_auth: Vec<(Arc<reqwest::Client>, Option<String>, String)> = Vec::new();
+        for (worker, (redacted, raw)) in members.into_iter().zip(pairs.iter()) {
+            let client = match try_http_client(worker.as_ref()) {
+                Ok(c) => c,
+                Err(cause) => {
+                    let err = engine_admin::failed(raw, "flush_cache", cause.to_string());
+                    per_rank.push((redacted.clone(), err.to_string()));
+                    continue;
+                }
+            };
+            let api_key = worker.api_key().cloned();
+            if let Some((_, _, prior_err)) = tried_auth
+                .iter()
+                .find(|(c, k, _)| Arc::ptr_eq(c, &client) && *k == api_key)
+            {
+                per_rank.push((redacted.clone(), prior_err.clone()));
+                continue;
+            }
+            let endpoint = worker.endpoint_url("/flush_cache");
+            drop(worker);
+            let res = admin_http_post(
+                &client,
+                endpoint,
+                api_key.as_ref(),
+                None,
+                "flush_cache",
+                FLUSH_HTTP_TIMEOUT,
+            )
+            .await;
+            let Err(e) = res else {
+                return (pairs, Vec::new());
+            };
+            let msg = e.to_string();
+            if matches!(
+                &e,
+                WorkerError::OperationFailed { reason, .. }
+                    if reason.starts_with("HTTP 401") || reason.starts_with("HTTP 403")
+            ) {
+                tried_auth.push((client, api_key, msg.clone()));
+                per_rank.push((redacted.clone(), msg));
+                continue;
+            }
+            return (
+                Vec::new(),
+                pairs.into_iter().map(|(r, _)| (r, msg.clone())).collect(),
+            );
+        }
+        (Vec::new(), per_rank)
+    }
+
+    async fn flush_grpc_group(members: Vec<Arc<dyn Worker>>) -> FlushOutcome {
+        let pairs = Self::flush_pairs(&members);
+        let mut per_rank = Vec::with_capacity(members.len());
+        for (worker, (redacted, raw)) in members.into_iter().zip(pairs.iter()) {
+            let client = match worker
+                .engine_connection()
+                .await
+                .and_then(|c| admin_backend_client(raw, "flush_cache", c))
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    per_rank.push((redacted.clone(), e.to_string()));
+                    continue;
+                }
+            };
+            drop(worker);
+            let outcome = client.flush_cache(0.0).await;
+            if let Err(ref status) = outcome {
+                if matches!(
+                    status.code(),
+                    Code::Unavailable | Code::Unauthenticated | Code::PermissionDenied
+                ) {
+                    let err = engine_admin::failed(raw, "flush_cache", status.to_string());
+                    per_rank.push((redacted.clone(), err.to_string()));
+                    continue;
+                }
+            }
+            return Self::map_grpc_flush(pairs, outcome);
+        }
+        (Vec::new(), per_rank)
+    }
+
     /// As [`Self::flush_cache_all`], plus the raw URLs of the workers that succeeded.
     pub async fn flush_cache_all_with_keys<G: Generation>(
         worker_registry: &WorkerRegistry<G>,
@@ -1861,22 +1974,41 @@ impl WorkerManager {
             .iter()
             .filter(|w| matches!(w.connection_mode(), ConnectionMode::Http))
             .count();
-        let mut workers = Vec::with_capacity(all_workers.len());
+        let mut direct: HashMap<(ConnectionMode, bool, String), Vec<Arc<dyn Worker>>> =
+            HashMap::new();
         let mut zmq = HashMap::new();
+        let mut prefailed = Vec::new();
         let mut zmq_skipped = 0usize;
         for worker in all_workers {
-            if matches!(worker.connection_mode(), ConnectionMode::Zmq) {
-                match worker.engine_connection().await {
+            match *worker.connection_mode() {
+                ConnectionMode::Zmq => match worker.engine_connection().await {
                     Ok(Some(client)) if client.carries_admin_calls() => {
                         let names = (worker.redacted_url().to_string(), worker.url().to_string());
                         let key = Arc::as_ptr(&client).cast::<()>().addr();
                         zmq.entry(key).or_insert((client, Vec::new())).1.push(names);
                     }
-                    _ => zmq_skipped += 1,
+                    Ok(Some(_)) => zmq_skipped += 1,
+                    Ok(None) => {
+                        let err = no_backend_client(worker.url(), "flush_cache");
+                        prefailed.push((worker.redacted_url().to_string(), err.to_string()));
+                    }
+                    Err(e) => prefailed.push((worker.redacted_url().to_string(), e.to_string())),
+                },
+                mode @ (ConnectionMode::Http | ConnectionMode::Grpc) => {
+                    let ranked = worker.dp_rank().is_some();
+                    let addr = if !ranked {
+                        worker.url()
+                    } else if mode == ConnectionMode::Http {
+                        worker.http_base_url()
+                    } else {
+                        worker.base_url()
+                    };
+                    direct
+                        .entry((mode, ranked, addr.to_string()))
+                        .or_default()
+                        .push(worker);
                 }
-                continue;
             }
-            workers.push(worker);
         }
         let eligible = total_workers - zmq_skipped;
         let grpc_workers = total_workers - http_workers - zmq_skipped;
@@ -1908,48 +2040,38 @@ impl WorkerManager {
             eligible, http_workers, grpc_workers, zmq_skipped
         );
 
-        // Workers sharing one ZMQ connection (ranks or expansion overlap) share one flush;
-        // HTTP, gRPC, and ZMQ flushes share the single MAX_CONCURRENT bound.
-        let mut flushes: Vec<_> = workers
+        // One flush per DP engine (or shared ZMQ handle); all groups share MAX_CONCURRENT.
+        let flushes: Vec<_> = direct
             .into_iter()
-            .map(|w| {
-                let pair = (w.redacted_url().to_string(), w.url().to_string());
+            .map(|((mode, _, _), mut members)| {
+                members.sort_by_key(|w| w.dp_rank());
                 futures::future::Either::Left(async move {
-                    match w.flush_cache().await {
-                        Ok(()) => (vec![pair], vec![]),
-                        Err(e) => (vec![], vec![(pair, e.to_string())]),
+                    match mode {
+                        ConnectionMode::Http => Self::flush_http_group(members).await,
+                        ConnectionMode::Grpc | ConnectionMode::Zmq => {
+                            Self::flush_grpc_group(members).await
+                        }
                     }
                 })
             })
+            .chain(zmq.into_values().map(|(c, ranks)| {
+                futures::future::Either::Right(async move {
+                    Self::map_grpc_flush(ranks, c.flush_cache(0.0).await)
+                })
+            }))
             .collect();
-        flushes.extend(zmq.into_values().map(|(c, ranks)| {
-            futures::future::Either::Right(async move {
-                let outcome = c.flush_cache(0.0).await;
-                let (mut ok, mut err) = (Vec::new(), Vec::new());
-                for pair in ranks {
-                    match admin_grpc_result(&pair.1, "flush_cache", outcome.clone()) {
-                        Ok(()) => ok.push(pair),
-                        Err(e) => err.push((pair, e.to_string())),
-                    }
-                }
-                (ok, err)
-            })
-        }));
-        let (mut ok_pairs, mut failed_pairs) = (Vec::new(), Vec::new());
         let outcomes: Vec<_> = stream::iter(flushes)
             .buffer_unordered(MAX_CONCURRENT)
             .collect()
             .await;
+        let mut ok_pairs = Vec::new();
+        let mut failed = prefailed;
         for (ok, err) in outcomes {
             ok_pairs.extend(ok);
-            failed_pairs.extend(err);
+            failed.extend(err);
         }
         let (successful, successful_keys): (Vec<String>, Vec<String>) =
             ok_pairs.into_iter().unzip();
-        let failed: Vec<(String, String)> = failed_pairs
-            .into_iter()
-            .map(|((redacted, _raw), err)| (redacted, err))
-            .collect();
 
         let mut message = if failed.is_empty() {
             format!(

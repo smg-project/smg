@@ -40,12 +40,16 @@ pub(crate) async fn admin_http_post(
     }
 }
 
+pub(crate) fn no_backend_client(url: &str, operation: &str) -> WorkerError {
+    failed(url, operation, "no backend client available".to_string())
+}
+
 fn require_backend_client(
     url: &str,
     operation: &str,
     client: Option<Arc<dyn EngineConnection>>,
 ) -> WorkerResult<Arc<dyn EngineConnection>> {
-    client.ok_or_else(|| failed(url, operation, "no backend client available".to_string()))
+    client.ok_or_else(|| no_backend_client(url, operation))
 }
 
 fn zmq_admin_unsupported(url: &str, operation: &str) -> WorkerError {
