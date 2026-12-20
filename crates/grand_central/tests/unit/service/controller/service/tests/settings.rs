@@ -151,6 +151,7 @@ fn hello(place: Position, digest: Vec<u8>, copies: bool) -> proto::ReplicaHello 
 #[tokio::test]
 async fn a_replica_spec_mismatch_clears_when_log_replay_converges() {
     let leader = leader(vec![7]);
+    tokio::time::pause();
     let metrics = leader.shared.metrics();
     let breaker = CircuitBreakerConfig::default();
 
@@ -190,8 +191,9 @@ async fn a_replica_spec_mismatch_clears_when_log_replay_converges() {
 
 #[tokio::test]
 async fn a_replica_spec_mismatch_clears_when_snapshot_restore_converges() {
-    for copies in [false, true] {
-        let leader = leader(vec![7]);
+    let cases = [(false, leader(vec![7])), (true, leader(vec![7]))];
+    tokio::time::pause();
+    for (copies, leader) in cases {
         let metrics = leader.shared.metrics();
         let breaker = CircuitBreakerConfig::default();
 
@@ -237,6 +239,7 @@ async fn a_replica_spec_mismatch_clears_when_snapshot_restore_converges() {
 #[tokio::test]
 async fn a_replica_spec_mismatch_waits_past_a_superseded_generation_without_document() {
     let leader = leader(vec![7]);
+    tokio::time::pause();
     let metrics = leader.shared.metrics();
     let breaker = CircuitBreakerConfig::default();
 
@@ -284,6 +287,7 @@ async fn a_replica_spec_mismatch_waits_past_a_superseded_generation_without_docu
 #[tokio::test]
 async fn a_replica_non_spec_mismatch_stays_after_replication_converges() {
     let leader = leader(vec![7]);
+    tokio::time::pause();
     let metrics = leader.shared.metrics();
     let breaker = CircuitBreakerConfig::default();
 
@@ -309,6 +313,7 @@ async fn a_replica_non_spec_mismatch_stays_after_replication_converges() {
 #[tokio::test]
 async fn a_replica_spec_mismatch_waits_for_a_later_standing_generation_to_be_acknowledged() {
     let leader = leader(vec![7]);
+    tokio::time::pause();
     let metrics = leader.shared.metrics();
     let breaker = CircuitBreakerConfig::default();
 
@@ -355,6 +360,7 @@ async fn a_replica_spec_mismatch_waits_for_a_later_standing_generation_to_be_ack
 #[tokio::test]
 async fn a_replica_mismatch_on_an_initially_unknown_spec_clears_once_the_leader_enters_it() {
     let leader = leader(vec![7]);
+    tokio::time::pause();
     let metrics = leader.shared.metrics();
     let breaker = CircuitBreakerConfig::default();
 

@@ -232,6 +232,7 @@ impl Link {
 
     /// Answers the push of `generation`: accepted (every later hello states it) or refused. Sent
     /// on the open session only (the next hello states what the holder runs); a full queue ends it.
+    /// After a redial, an earlier push's answer goes to the new session; `apply_pushes` drops it.
     pub fn spec_ack(&self, generation: u64, taken: Result<(), String>) {
         self.shared.spec_ack(None, generation, taken);
     }
