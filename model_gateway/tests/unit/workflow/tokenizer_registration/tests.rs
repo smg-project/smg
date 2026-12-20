@@ -22,7 +22,9 @@ use crate::{
     config::RouterConfig,
     observability::logging::test_support::{test_subscriber, TestSubscriber},
     routers::grpc::{
-        backend_client::BasicWorkerBuilder, multimodal::HubEnv, test_engine::serve_on_loopback,
+        backend_client::{BackendConnector, BasicWorkerBuilder},
+        multimodal::HubEnv,
+        test_engine::serve_on_loopback,
     },
 };
 
@@ -494,7 +496,7 @@ async fn a_failed_fetch_names_its_first_failure_alone() {
             ))
             .expect("register worker");
     }
-    let error = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None)
+    let error = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None, false)
         .await
         .err()
         .expect("no worker serves a tokenizer");
@@ -1014,21 +1016,330 @@ async fn a_released_load_and_an_untrusted_load_of_one_directory_hold_two_tokeniz
     assert!(!Arc::ptr_eq(&released, &untrusted));
 }
 
+/// A worker bundle of a tiktoken model beside a template file that does not load.
+fn tiktoken_bundle_beside_a_broken_template() -> StreamBundle {
+    bundle_of([
+        ("tiktoken.model", "YQ== 0\nYg== 1\n".to_owned()),
+        ("tokenizer_config.json", "{}".to_owned()),
+        ("chat_template.json", "{ not json".to_owned()),
+    ])
+}
+
 /// A worker bundle of a tiktoken model beside a template file that does not
 /// load registers where the gateway runs without remote code, as before the
 /// Python renderer; with remote code the load fails on it.
 #[test]
 fn a_tiktoken_bundle_beside_a_template_that_does_not_load_registers_without_remote_code() {
-    let bundle = bundle_of([
-        ("tiktoken.model", "YQ== 0\nYg== 1\n".to_owned()),
-        ("tokenizer_config.json", "{}".to_owned()),
-        ("chat_template.json", "{ not json".to_owned()),
-    ]);
+    let bundle = tiktoken_bundle_beside_a_broken_template();
 
     let released = load_tokenizer_from_bundle(&bundle, None, false);
 
     assert!(released.is_ok(), "{:?}", released.err());
     assert!(load_tokenizer_from_bundle(&bundle, None, true).is_err());
+}
+
+/// A bundle whose own chat template renders as `built_in`.
+fn bundle_rendering(built_in: &str) -> Arc<StreamBundle> {
+    let dir = test_support::tokenizer_dir();
+    Arc::new(bundle_of([
+        (
+            "tokenizer.json",
+            std::fs::read_to_string(dir.path().join("tokenizer.json")).unwrap(),
+        ),
+        (
+            "tokenizer_config.json",
+            serde_json::json!({ "chat_template": built_in }).to_string(),
+        ),
+    ]))
+}
+
+/// A chat template file in `dir` that renders as its own `name`.
+fn template(dir: &tempfile::TempDir, name: &str) -> String {
+    let path = dir.path().join(format!("{name}.jinja"));
+    std::fs::write(&path, name).unwrap();
+    path.to_str().unwrap().to_owned()
+}
+
+/// A ready gRPC worker of model `m` whose card names `chat_template`, and the count of the
+/// bundle requests its engine got. The engine serves `bundle`, or answers `Unimplemented`.
+async fn supplier(
+    bundle: Option<Arc<StreamBundle>>,
+    chat_template: Option<&str>,
+) -> (Arc<dyn Worker>, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (addr, _server) = spawn_tokenizer_engine(Arc::clone(&calls), bundle, None).await;
+    let mut card = ModelCard::new("m");
+    if let Some(path) = chat_template {
+        card = card.with_chat_template(path);
+    }
+    let worker = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(card)
+        .health_config(no_health_check())
+        .status(WorkerStatus::Ready)
+        .build();
+    (Arc::new(worker), calls)
+}
+
+/// A worker's autoload job for model `m`: a source no file stands behind, and `chat_template`.
+fn worker_job(chat_template: Option<&str>) -> TokenizerConfigRequest {
+    TokenizerConfigRequest {
+        chat_template_path: chat_template.map(str::to_owned),
+        for_worker: true,
+        ..request("m", std::path::Path::new("/no/such/source"))
+    }
+}
+
+/// The registration step run for `request`: the error it ends with.
+async fn failed(app_context: &Arc<AppContext>, request: TokenizerConfigRequest) -> String {
+    let mut context = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(request, Arc::clone(app_context)),
+    );
+    let ended = LoadTokenizerStep.execute(&mut context).await;
+    ended.expect_err("the load fails").to_string()
+}
+
+/// A worker's load whose own chat template is not on this node installs a peer's bundle all
+/// the same, with the peer's own template.
+#[tokio::test]
+async fn a_workers_load_installs_a_peers_bundle_behind_a_template_only_the_selected_worker_names() {
+    let only_selected = "/no/such/selected.jinja";
+    let (selected, selected_calls) =
+        supplier(Some(bundle_rendering("selected")), Some(only_selected)).await;
+    let (peer, peer_calls) = supplier(Some(bundle_rendering("peer")), None).await;
+    let workers = WorkerRegistry::new();
+    workers.register(selected).unwrap();
+    workers.register(peer).unwrap();
+
+    let entry = registered(&app_context(workers), worker_job(Some(only_selected))).await;
+
+    assert_eq!(rendered(&entry), "peer");
+    assert_eq!(selected_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(peer_calls.load(Ordering::SeqCst), 1);
+}
+
+/// A worker's load installs each supplier's bundle with that supplier's own chat template,
+/// not with the job's.
+#[tokio::test]
+async fn a_workers_load_installs_each_suppliers_bundle_with_its_own_template() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = template(&dir, "jobs");
+    for serving in ["template_a", "template_b"] {
+        let workers = WorkerRegistry::new();
+        for own in ["template_a", "template_b"] {
+            let bundle = (own == serving).then(|| bundle_rendering("built_in"));
+            let (worker, _) = supplier(bundle, Some(&template(&dir, own))).await;
+            workers.register(worker).unwrap();
+        }
+
+        let entry = registered(&app_context(workers), worker_job(Some(&jobs))).await;
+
+        assert_eq!(rendered(&entry), serving);
+    }
+}
+
+/// A worker's load rejects the bundle of a supplier whose own chat template does not load,
+/// though the job's template loads: a bundle renders no other worker's template.
+#[tokio::test]
+async fn a_workers_load_rejects_a_bundle_whose_suppliers_own_template_does_not_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let (only, calls) = supplier(
+        Some(bundle_rendering("built_in")),
+        Some("/no/such/own.jinja"),
+    )
+    .await;
+    let workers = WorkerRegistry::new();
+    workers.register(only).unwrap();
+    let app_context = app_context(workers);
+
+    let error = failed(&app_context, worker_job(Some(&template(&dir, "jobs")))).await;
+
+    assert!(
+        error.contains("Failed to read chat template file"),
+        "{error}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(app_context.tokenizer_registry.get_by_name("m").is_none());
+}
+
+/// A supplier's own template follows its origin, as its own job's does: a local worker's
+/// card stands though its file is not on this node, and an imported worker's gives way to
+/// the router's `--chat-template`.
+#[tokio::test]
+async fn a_bundle_is_installed_with_its_suppliers_template_by_the_suppliers_origin() {
+    use smg_worker::registry::RemoteWorkerState;
+
+    let dir = tempfile::tempdir().unwrap();
+    let on_the_owners_node = "/no/such/owners.jinja";
+    let (local, local_calls) =
+        supplier(Some(bundle_rendering("built_in")), Some(on_the_owners_node)).await;
+    let (imported, imported_calls) =
+        supplier(Some(bundle_rendering("built_in")), Some(on_the_owners_node)).await;
+    // An import connects through the connector the gateway hands its registry.
+    let workers = WorkerRegistry::new().with_engine_connector(BackendConnector::shared());
+    workers.register(local).unwrap();
+    workers.on_remote_worker_state(&RemoteWorkerState {
+        worker_id: "peer-m".to_string(),
+        model_id: "m".to_string(),
+        url: imported.url().to_owned(),
+        health: true,
+        version: 1,
+        spec: serde_json::to_vec(&imported.metadata().spec).unwrap(),
+    });
+    let mut config = RouterConfig::builder()
+        .round_robin_policy()
+        .build_unchecked();
+    config.chat_template = Some(template(&dir, "routers"));
+    let app_context = app_context_for_tests(config, Arc::new(workers));
+
+    let entry = registered(&app_context, worker_job(Some(&template(&dir, "jobs")))).await;
+
+    assert_eq!(rendered(&entry), "routers");
+    assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(imported_calls.load(Ordering::SeqCst), 1);
+}
+
+/// A supplier that serves several models installs its bundle with the template of the model
+/// being loaded, not of its first.
+#[tokio::test]
+async fn a_multi_model_suppliers_bundle_is_installed_with_the_loaded_models_template() {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = Some(bundle_rendering("built_in"));
+    let (addr, _server) = spawn_tokenizer_engine(Arc::default(), bundle, None).await;
+    let worker = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .models(vec![
+            ModelCard::new("first").with_chat_template(template(&dir, "firsts")),
+            ModelCard::new("m").with_chat_template(template(&dir, "ms")),
+        ])
+        .health_config(no_health_check())
+        .status(WorkerStatus::Ready)
+        .build();
+    let workers = WorkerRegistry::new();
+    workers.register(Arc::new(worker)).unwrap();
+
+    let entry = registered(&app_context(workers), worker_job(None)).await;
+
+    assert_eq!(rendered(&entry), "ms");
+}
+
+/// An operator's load and the startup load install a bundle with the template they name,
+/// whatever its supplier's own.
+#[tokio::test]
+async fn an_operators_load_installs_a_bundle_with_the_template_it_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let suppliers = template(&dir, "suppliers");
+    let (worker, _) = supplier(Some(bundle_rendering("built_in")), Some(&suppliers)).await;
+    let workers = WorkerRegistry::new();
+    workers.register(worker).unwrap();
+    let named = TokenizerConfigRequest {
+        for_worker: false,
+        ..worker_job(Some(&template(&dir, "operators")))
+    };
+
+    let entry = registered(&app_context(workers), named).await;
+
+    assert_eq!(rendered(&entry), "operators");
+}
+
+/// The application context under remote code, `workers` registered in their order.
+fn under_remote_code(workers: [Arc<dyn Worker>; 2]) -> Arc<AppContext> {
+    let registry = WorkerRegistry::new();
+    for worker in workers {
+        registry.register(worker).unwrap();
+    }
+    let mut config = RouterConfig::builder()
+        .round_robin_policy()
+        .build_unchecked();
+    config.trust_remote_code = true;
+    app_context_for_tests(config, Arc::new(registry))
+}
+
+/// Under remote code a ready peer whose own chat template does not load is asked ahead of
+/// the job's own pending worker and leaves it its turn: that worker's bundle is installed.
+#[tokio::test]
+async fn under_remote_code_a_peers_template_that_does_not_load_leaves_a_pending_worker_its_turn() {
+    let (peer, peer_calls) = supplier(
+        Some(bundle_rendering("peers")),
+        Some("/no/such/peers.jinja"),
+    )
+    .await;
+    let (own, own_calls) = supplier(Some(bundle_rendering("own")), None).await;
+    own.set_status(WorkerStatus::Pending);
+    let app_context = under_remote_code([own, peer]);
+
+    let entry = registered(&app_context, worker_job(None)).await;
+
+    assert_eq!(rendered(&entry), "own");
+    assert_eq!(peer_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(own_calls.load(Ordering::SeqCst), 1);
+}
+
+/// Under remote code a bundle whose own chat template does not load leaves the next supplier
+/// its turn, in a worker's load and in an operator's.
+#[tokio::test]
+async fn under_remote_code_a_bundles_own_template_that_does_not_load_leaves_the_next_its_turn() {
+    for for_worker in [true, false] {
+        let broken = Arc::new(tiktoken_bundle_beside_a_broken_template());
+        let (broken, broken_calls) = supplier(Some(broken), None).await;
+        let (next, next_calls) = supplier(Some(bundle_rendering("next")), None).await;
+        let app_context = under_remote_code([broken, next]);
+        let job = TokenizerConfigRequest {
+            for_worker,
+            ..worker_job(None)
+        };
+
+        let entry = registered(&app_context, job).await;
+
+        assert_eq!(rendered(&entry), "next", "for a worker: {for_worker}");
+        assert_eq!(broken_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(next_calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+/// Under remote code a job's own chat template that does not load ends its load at the
+/// supplier that names it: the next supplier is not asked.
+#[tokio::test]
+async fn under_remote_code_a_jobs_own_template_that_does_not_load_ends_its_load() {
+    let jobs_template = "/no/such/jobs.jinja";
+    let (own, own_calls) = supplier(Some(bundle_rendering("own")), Some(jobs_template)).await;
+    let (next, next_calls) = supplier(Some(bundle_rendering("next")), None).await;
+    let app_context = under_remote_code([own, next]);
+
+    let error = failed(&app_context, worker_job(Some(jobs_template))).await;
+
+    assert!(
+        error.contains("Failed to read chat template file"),
+        "{error}"
+    );
+    assert_eq!(own_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(next_calls.load(Ordering::SeqCst), 0);
+    assert!(app_context.tokenizer_registry.get_by_name("m").is_none());
+}
+
+/// Which failure of a bundle is a chat template that does not load: a named one, and under
+/// remote code the bundle's own. No other failure is.
+#[test]
+fn a_bundles_failure_tells_a_chat_template_that_does_not_load_apart() {
+    let template_failed = |bundle: &StreamBundle, named: Option<&str>, remote_code: bool| {
+        let failure = load_tokenizer_from_bundle(bundle, named, remote_code).err();
+        failure.map(|(_, template_failed)| template_failed)
+    };
+    let sound = bundle_rendering("built_in");
+    let named = Some("/no/such/named.jinja");
+    let own_broken = tiktoken_bundle_beside_a_broken_template();
+    let no_tokenizer = bundle_of([("notes.txt", "no tokenizer".to_owned())]);
+
+    assert_eq!(template_failed(&sound, None, true), None);
+    assert_eq!(template_failed(&sound, named, true), Some(true));
+    assert_eq!(template_failed(&sound, named, false), Some(true));
+    assert_eq!(template_failed(&own_broken, None, true), Some(true));
+    assert_eq!(template_failed(&no_tokenizer, None, true), Some(false));
 }
 
 type TokenizerStream<T> = std::pin::Pin<Box<dyn futures::Stream<Item = Result<T, Status>> + Send>>;
@@ -1220,7 +1531,7 @@ async fn three_workers_that_never_answer_leave_the_fourth_its_turn() {
     let app_context = app_context(workers);
 
     let bound = tokenizer_bundle::MAX_STREAM_SILENCE;
-    let fetch = fetch_tokenizer_from_worker(&app_context, "t", "m", None);
+    let fetch = fetch_tokenizer_from_worker(&app_context, "t", "m", None, false);
     tokio::pin!(fetch);
     for worker in 1..=3 {
         tokio::select! {
@@ -1326,7 +1637,7 @@ async fn dp_ranks_of_one_failing_engine_query_get_tokenizer_once_before_failover
         .build();
     workers.register(Arc::new(serving_worker)).unwrap();
 
-    let tokenizer = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None)
+    let tokenizer = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None, false)
         .await
         .expect("failover to second engine should succeed");
 
@@ -1411,7 +1722,7 @@ async fn dp_ranks_with_different_api_keys_fail_over_to_working_rank() {
         workers.register(Arc::new(worker)).unwrap();
     }
 
-    let tokenizer = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None)
+    let tokenizer = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None, false)
         .await
         .expect("failover to rank with valid key should succeed");
 

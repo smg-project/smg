@@ -27,6 +27,7 @@ use wfaas::{
 use super::{
     data::{require_app_context, TokenizerWorkflowData},
     tokenizer_shares::{self, FilesRead},
+    worker_events::registered_by_no_workflow,
 };
 use crate::{
     app_context::AppContext,
@@ -41,7 +42,7 @@ use crate::{
             },
         },
     },
-    workflow::steps::local::ReleaseTokenizerStep,
+    workflow::steps::local::{submit_tokenizer_job::worker_chat_template, ReleaseTokenizerStep},
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -273,6 +274,7 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
                         &source,
                         chat_template.as_deref(),
                         cache_cfg,
+                        for_worker,
                     )
                     .await?;
                     // Record ownership under the per-name lock before publication so readers
@@ -325,6 +327,7 @@ async fn load_tokenizer(
     source: &str,
     chat_template: Option<&str>,
     cache_cfg: Option<TokenizerCacheConfig>,
+    for_worker: bool,
 ) -> Result<Arc<dyn Tokenizer>, String> {
     let config = &app_context.router_config;
     // Only the source selected at startup may execute checkpoint code.
@@ -346,7 +349,7 @@ async fn load_tokenizer(
                     source, local_err
                 );
 
-            fetch_tokenizer_from_worker(app_context, tokenizer_id, model_id, chat_template)
+            fetch_tokenizer_from_worker(app_context, tokenizer_id, model_id, chat_template, for_worker)
                     .await
                     .map_err(|worker_err| {
                         format!(
@@ -442,13 +445,17 @@ fn with_optional_cache(
     }
 }
 
+/// A bundle's failure, and whether it is a chat template that does not load.
+type BundleFailure = (String, bool);
+
 /// With remote code disabled, use the blocking factory's `Readings::Released` rules
 /// and skip marking the bundle as lacking Python modules.
 fn load_tokenizer_from_bundle(
     bundle: &StreamBundle,
     chat_template_path: Option<&str>,
     trust_remote_code: bool,
-) -> Result<(Arc<dyn Tokenizer>, Option<MultimodalModelConfig>), String> {
+) -> Result<(Arc<dyn Tokenizer>, Option<MultimodalModelConfig>), BundleFailure> {
+    let mut template_failed = false;
     tokenizer_bundle::with_extracted_bundle(bundle, |tokenizer_dir| {
         let tokenizer_path = tokenizer_dir.to_string_lossy().into_owned();
         info!(
@@ -464,7 +471,10 @@ fn load_tokenizer_from_bundle(
                 chat_template_path,
             )
         }
-        .map_err(|e| format!("tokenizer load failed: {e}"))?;
+        .map_err(|e| {
+            template_failed = e.is::<ChatTemplateLoadError>();
+            format!("tokenizer load failed: {e}")
+        })?;
         if trust_remote_code {
             factory::note_worker_bundle(&*tokenizer, tokenizer_dir);
         }
@@ -474,6 +484,7 @@ fn load_tokenizer_from_bundle(
         Ok((tokenizer, mm_config))
     })
     .map_err(|e| format!("bundle extraction/load failed: {e}"))
+    .map_err(|failure| (failure, template_failed))
 }
 
 /// Return `None` only if `config.json` is missing, unreadable or fails to parse as JSON.
@@ -558,11 +569,27 @@ fn tokenizer_workers(registry: &WorkerRegistry, model_id: &str) -> Vec<Arc<dyn W
     ready
 }
 
+/// The chat template `worker`'s own tokenizer job names for `model_id`.
+async fn supplier_chat_template(
+    app_context: &AppContext,
+    worker: &dyn Worker,
+    model_id: &str,
+) -> Option<String> {
+    let registry = &app_context.worker_registry;
+    let imported = registry
+        .get_id_by_url(worker.url())
+        .is_some_and(|id| registered_by_no_workflow(app_context, &id));
+    let card = worker.metadata().spec.models.find(model_id);
+    let card = card.and_then(|card| card.chat_template.clone());
+    worker_chat_template(app_context, card, imported).await
+}
+
 async fn fetch_tokenizer_from_worker(
     app_context: &AppContext,
     tokenizer_id: &str,
     model_id: &str,
     chat_template_path: Option<&str>,
+    for_worker: bool,
 ) -> Result<Arc<dyn Tokenizer>, String> {
     let workers = tokenizer_workers(&app_context.worker_registry, model_id);
 
@@ -601,6 +628,17 @@ async fn fetch_tokenizer_from_worker(
             }
         };
 
+        // In a worker's autoload a bundle takes its supplier's own template, resolved in its turn.
+        let own_template;
+        let mut jobs_own = false;
+        let chat_template_path = if for_worker {
+            own_template = supplier_chat_template(app_context, worker.as_ref(), model_id).await;
+            jobs_own = own_template.is_some() && own_template.as_deref() == chat_template_path;
+            own_template.as_deref()
+        } else {
+            chat_template_path
+        };
+
         match install_bundle(
             app_context,
             tokenizer_id,
@@ -611,8 +649,12 @@ async fn fetch_tokenizer_from_worker(
         .await
         {
             Ok(tokenizer) => return Ok(tokenizer),
-            Err(e) => {
+            Err((e, template_failed)) => {
                 let failure = format!("worker {} (runtime: {runtime}) {e}", worker.redacted_url());
+                // Under remote code a job never skips its own template; a peer's it passes over.
+                if jobs_own && template_failed && app_context.router_config.trust_remote_code {
+                    return Err(failure);
+                }
                 if !load_warned {
                     load_warned = true;
                     warn!("Tokenizer fetch for model '{model_id}': {failure}");
@@ -686,7 +728,7 @@ async fn install_bundle(
     model_id: &str,
     bundle: StreamBundle,
     chat_template_path: Option<&str>,
-) -> Result<Arc<dyn Tokenizer>, String> {
+) -> Result<Arc<dyn Tokenizer>, BundleFailure> {
     let chat_template_path = chat_template_path.map(str::to_owned);
     let trust_remote_code = app_context.router_config.trust_remote_code;
     let (tokenizer, mm_config) = on_the_pool(move || {
