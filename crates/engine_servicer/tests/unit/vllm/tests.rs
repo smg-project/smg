@@ -1906,11 +1906,13 @@ async fn encoder_cache_producer_checks_handles_on_parked_complete_for_abort_and_
         handles
     };
 
-    for (id, shutdown, short) in [
-        ("ec-abort-short", false, true),
-        ("ec-shutdown-short", true, true),
-        ("ec-abort-full", false, false),
-        ("ec-shutdown-full", true, false),
+    for (id, shutdown, params, expect_err) in [
+        ("ec-abort-short", false, Some(handles(true)), true),
+        ("ec-shutdown-short", true, Some(handles(true)), true),
+        ("ec-abort-missing", false, None, true),
+        ("ec-shutdown-missing", true, None, true),
+        ("ec-abort-full", false, Some(handles(false)), false),
+        ("ec-shutdown-full", true, Some(handles(false)), false),
     ] {
         let mut stream = generate::generate(&h.server.state, encoder_request(id), None)
             .await
@@ -1918,7 +1920,7 @@ async fn encoder_cache_producer_checks_handles_on_parked_complete_for_abort_and_
         assert_eq!(recv_add(&mut h.engine_in).await.request_id, id);
         let mut outputs = batch(id, vec![7], Some(EngineCoreFinishReason::Length), None);
         if let EngineCoreOutputs::RequestBatch(batch) = &mut outputs {
-            batch.outputs[0].ec_transfer_params = Some(Box::new(handles(short)));
+            batch.outputs[0].ec_transfer_params = params.map(Box::new);
         }
         h.engine_out.send_outputs(&outputs).await.unwrap();
         assert_eq!(
@@ -1943,7 +1945,7 @@ async fn encoder_cache_producer_checks_handles_on_parked_complete_for_abort_and_
             .bounded()
             .await
             .expect("terminal response or status");
-        if short {
+        if expect_err {
             let status = terminal.expect_err("incomplete handle must fail");
             assert_eq!(status.code(), Code::Internal, "{id}");
             assert!(

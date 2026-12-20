@@ -331,7 +331,7 @@ fn plain_choice(engine: FakeEngine) -> Plain<CheckedShape> {
 #[test]
 fn direct_abort_and_finished_close_choice_on_handle_error() {
     let mut choice = plain_choice(FakeEngine::parked(Some(r#"{"h0":{}}"#)));
-    assert!(choice.is_open());
+    assert!(choice.inner.as_ref().unwrap().has_parked_complete());
     let status = choice
         .abort()
         .expect("terminal result")

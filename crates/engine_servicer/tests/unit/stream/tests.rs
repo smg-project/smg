@@ -11,7 +11,7 @@ use tonic::Code;
 
 use super::*;
 use crate::{
-    metrics::{Identity, ServicerMetrics},
+    metrics::{Identity, ServicerMetrics, Snapshot},
     requests::RequestRegistry,
 };
 
@@ -275,11 +275,17 @@ async fn a_shutdown_with_nothing_open_ends_the_stream_without_a_status() {
 #[tokio::test]
 async fn abort_and_shutdown_yield_valid_terminals_before_a_terminal_error() {
     let (registry, mut stream) = request(vec![
-        Scripted::parked_err(&[], Status::internal("bad handle")),
         Scripted::parked(&[], "length"),
+        Scripted::parked_err(&[], Status::internal("bad handle")),
+        Scripted::parked(&[], "stop"),
     ]);
     assert_eq!(registry.abort(&["r1".to_string()]).unwrap(), 1);
-    assert_eq!(stream.next().await.unwrap().unwrap(), "length");
+    let mut done = [
+        stream.next().await.unwrap().unwrap(),
+        stream.next().await.unwrap().unwrap(),
+    ];
+    done.sort_unstable();
+    assert_eq!(done, ["length", "stop"]);
     let status = stream
         .next()
         .await
@@ -289,10 +295,29 @@ async fn abort_and_shutdown_yield_valid_terminals_before_a_terminal_error() {
     assert_eq!(status.message(), "bad handle");
     assert!(stream.next().await.is_none());
 
-    let (registry, mut stream) = request(vec![
-        Scripted::parked_err(&[], Status::internal("bad handle")),
-        Scripted::open(&[]),
-    ]);
+    let servicer_metrics = ServicerMetrics::new(
+        &Identity {
+            model: "served".to_string(),
+            wire: "test",
+            ranks: 1,
+            max_model_len: 100,
+            matches_string_stops: true,
+            processes_media: false,
+        },
+        true,
+    )
+    .expect("metrics recorder");
+    let registry = Arc::new(RequestRegistry::default());
+    let (registration, cancel) = registry.register("r1").expect("a fresh id");
+    let mut all = Choices::new();
+    all.push(Scripted::parked_err(&[], Status::internal("bad handle")));
+    all.push(Scripted::open(&[]));
+    let mut stream = RequestStream::new(
+        all,
+        cancel,
+        registration,
+        servicer_metrics.request(Instant::now(), Some(0), 0, None, 2),
+    );
     registry.cancel_all().unwrap();
     let status = stream
         .next()
@@ -302,6 +327,20 @@ async fn abort_and_shutdown_yield_valid_terminals_before_a_terminal_error() {
     assert_eq!(status.code(), Code::Internal);
     assert_eq!(status.message(), "bad handle");
     assert!(stream.next().await.is_none());
+    drop(stream);
+    let rendered = servicer_metrics.render(Snapshot::default());
+    assert!(
+        rendered.contains(
+            r#"smg_servicer_requests_total{model="served",wire="test",rank="0",finish_reason="cut"} 1"#
+        ),
+        "expected finish_reason=\"cut\" when open sibling was cut: {rendered}"
+    );
+    assert!(
+        rendered.contains(
+            r#"smg_servicer_request_errors_total{model="served",wire="test",code="internal"} 1"#
+        ),
+        "{rendered}"
+    );
 }
 
 #[tokio::test]

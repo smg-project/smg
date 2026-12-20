@@ -52,8 +52,10 @@ fn collect_terminals<C: Stream + Unpin, R>(
 }
 
 /// What a shutdown yields for a request's choices, in this order: every terminal a choice
-/// already holds, any error a held terminal returned, then whether a choice was still open
-/// (only then does the stream end with a shutdown status), before dropping the choices.
+/// already holds, the first error a held terminal returned, then whether a choice was still open
+/// (only then, absent that error, does the stream end with a shutdown status), before dropping
+/// the choices. Taking the terminals first keeps the completion of a request the engine finished
+/// on the tick before.
 pub(crate) fn settle_shutdown<C: HeldTerminal + Stream + Unpin>(
     choices: &mut Choices<C>,
 ) -> (VecDeque<C::Response>, Option<Status>, bool) {
@@ -247,14 +249,11 @@ where
                     // open is cut, and only then does the stream end with the status.
                     let (finished, error, cut) = settle_shutdown(&mut this.choices);
                     this.aborted = Some(finished);
-                    this.error = match error {
-                        Some(status) => Some(status),
-                        None if cut => {
-                            this.metrics.cut();
-                            Some(Status::unavailable(SHUTDOWN_MESSAGE))
-                        }
-                        None => None,
-                    };
+                    if cut {
+                        this.metrics.cut();
+                    }
+                    this.error =
+                        error.or_else(|| cut.then(|| Status::unavailable(SHUTDOWN_MESSAGE)));
                     continue;
                 }
                 // A dropped sender (registry entry gone) is treated as an abort.
