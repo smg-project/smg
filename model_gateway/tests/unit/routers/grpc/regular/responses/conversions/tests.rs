@@ -13,10 +13,9 @@ use crate::{
     },
 };
 
+mod invalid_tool_index;
 mod logprobs;
 
-/// The conversions as these tests ask them: under the profile the request's own model name
-/// selects.
 fn profile_of(req: &ResponsesRequest) -> ResponsesProfile {
     ResponsesProfile {
         provider: ProviderProfile::for_model(&req.model),
@@ -28,11 +27,20 @@ fn responses_to_chat(req: &ResponsesRequest) -> Result<ChatCompletionRequest, Co
     super::responses_to_chat(req, profile_of(req))
 }
 
+fn identity_indices(req: &ResponsesRequest) -> Vec<Option<usize>> {
+    match &req.input {
+        ResponseInput::Items(items) => (0..items.len()).map(Some).collect(),
+        ResponseInput::Text(_) => Vec::new(),
+    }
+}
+
 fn responses_to_chat_with_tools(
     req: &ResponsesRequest,
     mcp_chat_tools: Option<&[Tool]>,
 ) -> Result<ChatCompletionRequest, ConversionError> {
-    super::responses_to_chat_with_tools(req, mcp_chat_tools, profile_of(req))
+    let indices = identity_indices(req);
+    responses_to_chat_with_tools_mapped(req, mcp_chat_tools, &indices, profile_of(req))
+        .map(|(request, _)| request)
 }
 
 fn responses_to_chat_in_tool_loop(
@@ -40,7 +48,9 @@ fn responses_to_chat_in_tool_loop(
     mcp_chat_tools: &[Tool],
     folded: &mut FoldedInput,
 ) -> Result<ChatCompletionRequest, ConversionError> {
-    super::responses_to_chat_in_tool_loop(req, mcp_chat_tools, folded, profile_of(req))
+    let indices = identity_indices(req);
+    responses_to_chat_in_tool_loop_mapped(req, mcp_chat_tools, folded, &indices, profile_of(req))
+        .map(|(request, _)| request)
 }
 
 #[test]
@@ -927,10 +937,12 @@ fn pending_mcp_results_flush_at_turn_boundaries_and_single_calls_stay_unchanged(
         });
     }
     let mut folded = FoldedInput::default();
-    let sent_0 = Arc::new(
-        responses_to_chat_in_tool_loop(&turn_0, &[], &mut folded).expect("turn 0 converts"),
-    );
-    folded.take_back(sent_0);
+    let idx_0 = identity_indices(&turn_0);
+    let (sent_0, indices_0) =
+        responses_to_chat_in_tool_loop_mapped(&turn_0, &[], &mut folded, &idx_0)
+            .expect("turn 0 converts");
+    assert_eq!(indices_0, vec![Some(0), Some(1), Some(2)]);
+    folded.take_back(Arc::new(sent_0), Arc::new(indices_0));
     let incremental =
         responses_to_chat_in_tool_loop(&turn_1, &[], &mut folded).expect("turn 1 converts");
     let whole = responses_to_chat_with_tools(&turn_1, Some(&[])).expect("whole turn 1 converts");
@@ -2381,13 +2393,17 @@ fn a_text_tool_loop_whose_requests_come_back_folds_the_new_items_alone() {
     let mut folded = FoldedInput::default();
     for (turn, request) in requests.iter().enumerate() {
         let whole = responses_to_chat_with_tools(request, Some(&[])).expect("the whole road");
+        let item_indices = identity_indices(request);
         let mut sent = None;
         let bytes = bytes_allocated_during(|| {
             sent = Some(
-                responses_to_chat_in_tool_loop(request, &[], &mut folded).expect("the loop's turn"),
+                responses_to_chat_in_tool_loop_mapped(request, &[], &mut folded, &item_indices)
+                    .expect("the loop's turn"),
             );
         });
-        let sent = Arc::new(sent.expect("a request"));
+        let (sent, indices) = sent.expect("a request");
+        let sent = Arc::new(sent);
+        let indices = Arc::new(indices);
         assert_eq!(
             serde_json::to_value(&whole).expect("a chat request"),
             serde_json::to_value(&*sent).expect("a chat request"),
@@ -2395,6 +2411,6 @@ fn a_text_tool_loop_whose_requests_come_back_folds_the_new_items_alone() {
         if turn > 0 {
             assert!(bytes < TEXT as u64, "turn {turn} allocates {bytes} bytes");
         }
-        folded.take_back(sent);
+        folded.take_back(sent, indices);
     }
 }

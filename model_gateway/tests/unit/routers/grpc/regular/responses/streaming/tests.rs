@@ -1879,8 +1879,12 @@ async fn run_two_turn_streaming_mcp_loop(
         pool_key: None,
     }];
 
+    let loaded = LoadedHistory {
+        request,
+        input_item_indices: Vec::new(),
+    };
     let response =
-        execute_tool_loop_streaming(&ctx, request, &original, params, bindings, None).await;
+        execute_tool_loop_streaming(&ctx, loaded, &original, params, bindings, None).await;
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await

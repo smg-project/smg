@@ -111,6 +111,7 @@ async fn glm53_media_returns_normal_completion_and_stream_without_media_processi
             .execute_chat(
                 request,
                 None,
+                None,
                 MODEL.into(),
                 provider,
                 components,
