@@ -6188,13 +6188,12 @@ async fn engine_load_sample_tracks_cold_idle_rollback_and_pending_abort() {
 
     assert_eq!(client.engine_load_sample(0, true), Err(Duration::ZERO));
 
-    let (_, seq) = client.inner.select_engine(Some(0), "cold", PLAIN).unwrap();
+    let _ = client.inner.select_engine(Some(0), "cold", PLAIN).unwrap();
     tokio::time::sleep(Duration::from_millis(60)).await;
     let cold_age = client.engine_load_sample(0, true).unwrap_err();
     assert!(cold_age >= Duration::from_millis(50), "{cold_age:?}");
 
     // Rollback before ZMQ write restores fresh cold idle.
-    let _ = seq;
     client.inner.release_one(&engine_id, "cold", None);
     assert_eq!(client.engine_load_sample(0, true), Err(Duration::ZERO));
 

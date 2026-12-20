@@ -228,7 +228,7 @@ impl RankLoads for State {
         // the connected ones gets no record, an encode worker none at all.
         let (load, reported, age) = info::rank_load_with_status(self, dp_rank)?;
         Some((
-            record_with_queue(&load, load.num_waiting_uncached_tokens, age),
+            record_with_queue(&load, load.num_waiting_uncached_tokens, reported, age),
             reported,
         ))
     }

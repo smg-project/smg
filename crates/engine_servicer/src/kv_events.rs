@@ -526,16 +526,39 @@ pub(crate) trait RankLoads: Send + Sync {
     fn rank_count(&self) -> usize;
 }
 
-/// Sets `waiting_uncached_tokens` from `queued` and `age_ms` from `age` (rounded up so a sample
-/// never reads younger than it is).
-pub(crate) fn record_with_queue<L>(load: &L, queued: i32, age: Duration) -> common::EngineLoad
+/// Sets `waiting_uncached_tokens` from `queued` (`0` for cold placeholders, whose aged timestamp
+/// predates pending prompts so post-sample dispatches keep gateway credit) and `age_ms` from `age`
+/// (rounded up so a sample never reads younger than it is).
+pub(crate) fn record_with_queue<L>(
+    load: &L,
+    queued: i32,
+    reported: bool,
+    age: Duration,
+) -> common::EngineLoad
 where
     common::EngineLoad: for<'a> From<&'a L>,
 {
     let mut record = common::EngineLoad::from(load);
-    record.waiting_uncached_tokens = Some(u32::try_from(queued).unwrap_or(0));
+    record.waiting_uncached_tokens = Some(if reported {
+        u32::try_from(queued).unwrap_or(0)
+    } else {
+        0
+    });
     record.age_ms = u32::try_from(age.as_nanos().div_ceil(1_000_000)).unwrap_or(u32::MAX);
     record
+}
+
+/// Adds rounded-up time spent queued in a stream buffer to `batch.load.age_ms`.
+pub(crate) fn add_queue_age(
+    mut batch: common::KvEventBatch,
+    queued_at: tokio::time::Instant,
+) -> common::KvEventBatch {
+    let queued = queued_at.elapsed();
+    if let Some(load) = (!queued.is_zero()).then_some(batch.load.as_mut()).flatten() {
+        let extra = u32::try_from(queued.as_nanos().div_ceil(1_000_000)).unwrap_or(u32::MAX);
+        load.age_ms = load.age_ms.saturating_add(extra);
+    }
+    batch
 }
 
 /// The relay's load source over a servicer state, held weakly (the relay
@@ -1734,7 +1757,7 @@ struct Subscriber {
     /// A deadline that stands across batches, so a rank that publishes faster than the tick cannot
     /// keep the other ranks' records waiting.
     next_tick: tokio::time::Instant,
-    due: VecDeque<common::KvEventBatch>,
+    due: VecDeque<(common::KvEventBatch, tokio::time::Instant)>,
     sample: u64,
     last_telemetry_at: BTreeMap<Option<i32>, tokio::time::Instant>,
 }
@@ -1834,14 +1857,15 @@ impl Subscriber {
             if let Some(clock) = self.clocks.get_mut(index) {
                 clock.sent(&record, now);
             }
-            self.due.push_back(common::KvEventBatch {
+            let batch = common::KvEventBatch {
                 sequence_number,
                 timestamp: unix_seconds(),
                 events: Vec::new(),
                 dp_rank: Some(rank),
                 snapshot: None,
                 load: Some(record),
-            });
+            };
+            self.due.push_back((batch, now));
         }
     }
 
@@ -1850,8 +1874,8 @@ impl Subscriber {
             return None;
         }
         loop {
-            if let Some(batch) = self.due.pop_front() {
-                return Some(Ok(batch));
+            if let Some((batch, queued_at)) = self.due.pop_front() {
+                return Some(Ok(add_queue_age(batch, queued_at)));
             }
             match &mut self.snapshot {
                 SnapshotPhase::Building(build) => {
@@ -1921,6 +1945,9 @@ impl Subscriber {
                     // batches arrive meanwhile.
                     self.next_tick = tokio::time::Instant::now() + self.load_tick;
                     self.queue_due_records();
+                    if let Some((batch, _)) = self.due.pop_front() {
+                        return Some(Ok(batch));
+                    }
                     continue;
                 }
                 Waited::Live(received) => received,

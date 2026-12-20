@@ -436,3 +436,26 @@ async fn a_throughput_in_its_window_is_read_again_every_load_tick() {
         "nothing in motion: the heartbeat is the only read"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn queued_records_include_queue_wait_in_age_ms() {
+    let mut r0 = record(1, 0);
+    r0.age_ms = 10;
+    let mut r1 = record(2, 0);
+    r1.age_ms = 25;
+    let ranks = Ranks::new(vec![Some(r0), Some(r1)]);
+    let mut stream = ranks.stream(cadence());
+
+    let first = read(&mut stream).await;
+    assert_eq!(first.dp_rank, Some(0));
+    assert_eq!(first.load.as_ref().expect("rank 0 load").age_ms, 10);
+
+    tokio::time::advance(Duration::from_millis(150)).await;
+    let second = read(&mut stream).await;
+    assert_eq!(second.dp_rank, Some(1));
+    assert_eq!(
+        second.load.as_ref().expect("rank 1 load").age_ms,
+        175,
+        "queued rank 1 record must include 150ms queue wait"
+    );
+}

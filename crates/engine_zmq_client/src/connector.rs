@@ -2040,7 +2040,7 @@ impl<P: EngineProtocol> Client<P> {
 
     /// Latest load, receipt time, and sample age as of now (`Err(age)` before the rank's first
     /// load batch). With `idle_is_current`, a confirmed-idle rank with nothing in flight reads zero
-    /// age and a rank awaiting its first output after idle ages from when idle ended.
+    /// age, and a rank that left idle ages from when idle ended until its next load batch.
     pub fn engine_load_sample(
         &self,
         engine_index: u32,

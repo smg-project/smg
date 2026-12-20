@@ -11,8 +11,8 @@ use tonic::Status;
 
 use crate::{
     kv_events::{
-        unix_seconds, LoadFromState, LoadSource, RankClock, RankLoads, DEFAULT_HEARTBEAT_BACKOFF,
-        DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_LOAD_TICK,
+        add_queue_age, unix_seconds, LoadFromState, LoadSource, RankClock, RankLoads,
+        DEFAULT_HEARTBEAT_BACKOFF, DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_LOAD_TICK,
     },
     BoxStream,
 };
@@ -69,7 +69,7 @@ struct LoadRecordStream {
     signal: Option<LoadSignal>,
     cadence: Cadence,
     ranks: Vec<RankClock>,
-    pending: VecDeque<common::KvEventBatch>,
+    pending: VecDeque<(common::KvEventBatch, Instant)>,
     last_read: Option<(Instant, u64)>,
     read_by: Instant,
     sample: u64,
@@ -124,14 +124,15 @@ impl LoadRecordStream {
                 record.sample = self.sample;
                 record.load_only = true;
                 clock.sent(&record, now);
-                self.pending.push_back(common::KvEventBatch {
+                let batch = common::KvEventBatch {
                     sequence_number: 0,
                     timestamp: unix_seconds(),
                     events: Vec::new(),
                     dp_rank: Some(rank),
                     snapshot: None,
                     load: Some(record),
-                });
+                };
+                self.pending.push_back((batch, now));
             }
             if let Some(at) = clock.heartbeat_at(heartbeat_interval, heartbeat_backoff) {
                 read_by = read_by.min(at);
@@ -143,8 +144,8 @@ impl LoadRecordStream {
 
     async fn next(&mut self) -> Option<common::KvEventBatch> {
         loop {
-            if let Some(batch) = self.pending.pop_front() {
-                return Some(batch);
+            if let Some((batch, queued_at)) = self.pending.pop_front() {
+                return Some(add_queue_age(batch, queued_at));
             }
             if let Some((read_at, seen)) = self.last_read {
                 let earliest = read_at + self.cadence.min_gap;
@@ -166,6 +167,9 @@ impl LoadRecordStream {
             self.last_read = Some((now, seen));
             if !self.collect_due(now) {
                 return None;
+            }
+            if let Some((batch, _)) = self.pending.pop_front() {
+                return Some(batch);
             }
         }
     }

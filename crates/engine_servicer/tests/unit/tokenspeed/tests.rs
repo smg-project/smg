@@ -4303,3 +4303,69 @@ async fn pushed_load_age_tracks_time_since_last_engine_batch() {
 
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
+
+#[tokio::test]
+async fn pushed_load_preserves_prefill_work_while_get_loads_rebases() {
+    use engine_zmq_client::protocol::tokenspeed::output::{
+        BASE_COLUMN_NAMES, BATCH_TOKEN_ID_OUT_SLIM_TAG, FINISHED_MESSAGES, FINISHED_STATUS_CODES,
+        NUM_RESIDENT_TOKENS, NUM_WAITING_UNCACHED_TOKENS,
+    };
+
+    let mut ready = default_ready_response();
+    ready.positional_layouts.insert(
+        BATCH_TOKEN_ID_OUT_SLIM_TAG.into(),
+        BASE_COLUMN_NAMES
+            .into_iter()
+            .chain([
+                FINISHED_STATUS_CODES,
+                FINISHED_MESSAGES,
+                NUM_RESIDENT_TOKENS,
+                NUM_WAITING_UNCACHED_TOKENS,
+                "estimated_running_prefill_tokens",
+                "estimated_prefill_token_rate",
+            ])
+            .map(str::to_string)
+            .collect(),
+    );
+    let mut h = harness_with_ready(model_info(), None, ready).await;
+    let source = kv_events::LoadFromState(Arc::downgrade(&h.server.state));
+    let mut stream = h
+        .client
+        .generate(generate_request("ts-prefill", true, Vec::new()))
+        .await
+        .expect("generate")
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+
+    let mut step = batch("ts-prefill", vec![10], 1, None, Some((1, 0, 10, 100)));
+    step.estimated_running_prefill_tokens = Some(10_000.0);
+    step.estimated_prefill_token_rate = Some(10_000.0);
+    send(&mut h.engine_out, &step).await;
+    stream.message().bounded().await.unwrap().unwrap();
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let pushed = kv_events::LoadSource::load(&source, Some(0)).expect("pushed load");
+    assert!(pushed.age_ms >= 100, "pushed load must age: {pushed:?}");
+    assert_eq!(
+        pushed.estimated_running_prefill_tokens,
+        Some(10_000.0),
+        "age-bearing pushed load must not pre-decay prefill work: {pushed:?}"
+    );
+    assert_eq!(pushed.estimated_prefill_token_rate, Some(10_000.0));
+
+    let polled = h
+        .client
+        .get_loads(ts::GetLoadsRequest::default())
+        .await
+        .expect("get_loads")
+        .into_inner();
+    let rebased = polled.loads[0]
+        .estimated_running_prefill_tokens
+        .expect("polled prefill work");
+    assert!(
+        rebased < 9_500.0,
+        "undated GetLoads must still rebase prefill work to now: {rebased}"
+    );
+
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}

@@ -2054,21 +2054,20 @@ impl ZmqEngineClient {
     /// The load of the connected engine at index `dp_rank`, its prefill work rebased to now; `None`
     /// when no such engine has reported.
     pub fn rank_load(&self, dp_rank: u32) -> Option<SchedulerLoadSnapshot> {
-        self.engines()
-            .iter()
-            .any(|engine| {
-                #[cfg(test)]
-                self.meta.engines_compared.fetch_add(1, Ordering::Relaxed);
-                engine.engine_id.engine_index() == Some(dp_rank)
-            })
-            .then(|| self.relay_load(dp_rank))
-            .flatten()
-    }
-
-    fn relay_load(&self, engine_index: u32) -> Option<SchedulerLoadSnapshot> {
-        let (mut load, received_at) = self.observed_load(engine_index)?;
+        let (mut load, received_at, _) = self
+            .has_engine(dp_rank)
+            .then(|| self.relay_load_sample(dp_rank))?
+            .ok()?;
         load.rebase_prefill_work(received_at, std::time::Instant::now());
         Some(load)
+    }
+
+    fn has_engine(&self, engine_index: u32) -> bool {
+        self.engines().iter().any(|engine| {
+            #[cfg(test)]
+            self.meta.engines_compared.fetch_add(1, Ordering::Relaxed);
+            engine.engine_id.engine_index() == Some(engine_index)
+        })
     }
 
     fn engine_load_sample(
@@ -2089,11 +2088,27 @@ impl ZmqEngineClient {
     fn relay_load_sample(
         &self,
         engine_index: u32,
-    ) -> Result<(SchedulerLoadSnapshot, Duration), Duration> {
+    ) -> Result<(SchedulerLoadSnapshot, std::time::Instant, Duration), Duration> {
         let (load, received_at, age) = self.engine_load_sample(engine_index)?;
-        let mut snapshot = Self::snapshot_of(engine_index, load);
-        snapshot.rebase_prefill_work(received_at, std::time::Instant::now());
-        Ok((snapshot, age))
+        Ok((Self::snapshot_of(engine_index, load), received_at, age))
+    }
+
+    fn rank_sample(
+        &self,
+        dp_rank: u32,
+    ) -> Option<Result<(SchedulerLoadSnapshot, std::time::Instant, Duration), Duration>> {
+        if let ZmqBackend::TokenSpeed(_) = &self.backend {
+            let index = self.engine_index_of_rank(dp_rank)?;
+            return match self.relay_load_sample(index) {
+                Ok((mut load, received_at, age)) => {
+                    load.dp_rank = i32::try_from(dp_rank).ok()?;
+                    Some(Ok((load, received_at, age)))
+                }
+                Err(age) => Some(Err(age)),
+            };
+        }
+        self.has_engine(dp_rank)
+            .then(|| self.relay_load_sample(dp_rank))
     }
 
     /// Connected engine load at `dp_rank` (resolved through TokenSpeed's handshake rank table when
@@ -2103,24 +2118,8 @@ impl ZmqEngineClient {
         &self,
         dp_rank: u32,
     ) -> Option<Result<(SchedulerLoadSnapshot, Duration), Duration>> {
-        if let ZmqBackend::TokenSpeed(_) = &self.backend {
-            let index = self.engine_index_of_rank(dp_rank)?;
-            return match self.relay_load_sample(index) {
-                Ok((mut load, age)) => {
-                    load.dp_rank = i32::try_from(dp_rank).ok()?;
-                    Some(Ok((load, age)))
-                }
-                Err(age) => Some(Err(age)),
-            };
-        }
-        self.engines()
-            .iter()
-            .any(|engine| {
-                #[cfg(test)]
-                self.meta.engines_compared.fetch_add(1, Ordering::Relaxed);
-                engine.engine_id.engine_index() == Some(dp_rank)
-            })
-            .then(|| self.relay_load_sample(dp_rank))
+        self.rank_sample(dp_rank)
+            .map(|sample| sample.map(|(load, _, age)| (load, age)))
     }
 
     fn engine_index_of_rank(&self, dp_rank: u32) -> Option<u32> {
@@ -2133,12 +2132,8 @@ impl ZmqEngineClient {
     /// [`Self::rank_load`] for the rank a pin reaches, resolved on TokenSpeed through the handshake
     /// rank table.
     pub fn rank_load_by_rank(&self, dp_rank: u32) -> Option<SchedulerLoadSnapshot> {
-        let ZmqBackend::TokenSpeed(_) = &self.backend else {
-            return self.rank_load(dp_rank);
-        };
-        let index = self.engine_index_of_rank(dp_rank)?;
-        let mut load = self.relay_load(index)?;
-        load.dp_rank = i32::try_from(dp_rank).ok()?;
+        let (mut load, received_at, _) = self.rank_sample(dp_rank)?.ok()?;
+        load.rebase_prefill_work(received_at, std::time::Instant::now());
         Some(load)
     }
 
@@ -3641,6 +3636,15 @@ mod tests {
                 let (_, received_at) = client.engine_load_observation(index).unwrap();
                 assert_eq!(by_rank.loads[pin].sampled_at, Some(received_at));
             }
+            let (sampled, _) = client
+                .rank_load_sample_by_rank(0)
+                .expect("connected rank 0")
+                .expect("reported rank 0");
+            assert_eq!(
+                (sampled.dp_rank, sampled.num_running_reqs),
+                (0, running_of(count - 1))
+            );
+            assert!(client.rank_load_sample_by_rank(count).is_none());
             compared_by_both_reads.push((count, compared()));
 
             let last = *listed.last().unwrap();
@@ -4982,7 +4986,17 @@ mod tests {
 
         let loads = client.get_loads();
         assert_eq!(loads.loads.len(), 1);
-        for snapshot in [&loads.loads[0], &client.rank_load(0).expect("rank 0 load")] {
+        client.meta.engines_compared.store(0, Ordering::Relaxed);
+        let (sampled, _) = client
+            .rank_load_sample_by_rank(0)
+            .expect("connected rank 0")
+            .expect("rank 0 load sample");
+        assert_eq!(client.meta.engines_compared.load(Ordering::Relaxed), 1);
+        for snapshot in [
+            &loads.loads[0],
+            &sampled,
+            &client.rank_load(0).expect("rank 0 load"),
+        ] {
             assert_eq!(
                 (snapshot.num_running_reqs, snapshot.num_waiting_reqs),
                 (0, 0)

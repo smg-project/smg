@@ -5963,6 +5963,7 @@ async fn pushed_load_age_tracks_snapshot_staleness_and_idle_stays_fresh() {
     tokio::time::sleep(Duration::from_millis(120)).await;
     let cold_prefill = source.load(Some(0)).expect("cold placeholder with request");
     assert_eq!(cold_prefill.running_requests, 0);
+    assert_eq!(cold_prefill.waiting_uncached_tokens, Some(0));
     assert!(
         cold_prefill.age_ms >= 100,
         "cold placeholder must age once a request is in flight: {cold_prefill:?}"
@@ -6003,13 +6004,17 @@ async fn pushed_load_age_tracks_snapshot_staleness_and_idle_stays_fresh() {
     )
     .await;
     while wave1.message().bounded().await.unwrap().is_some() {}
-    let wire_idle = loop {
-        let batch = loads_stream.message().bounded().await.unwrap().unwrap();
-        let load = batch.load.expect("pushed load");
-        if load.running_requests == 0 && load.active_token_usage == Some(0.0) {
-            break load;
+    let wire_idle = async {
+        loop {
+            let batch = loads_stream.message().await.unwrap().unwrap();
+            let load = batch.load.expect("pushed load");
+            if load.running_requests == 0 && load.active_token_usage == Some(0.0) {
+                break load;
+            }
         }
-    };
+    }
+    .bounded()
+    .await;
     assert_eq!(
         wire_idle.age_ms, 0,
         "confirmed idle wire batch: {wire_idle:?}"
@@ -6038,13 +6043,17 @@ async fn pushed_load_age_tracks_snapshot_staleness_and_idle_stays_fresh() {
         "cached running=0 snapshot during wave 2 must report real age: {reemitted:?}"
     );
 
-    let pushed_wave2 = loop {
-        let batch = loads_stream.message().bounded().await.unwrap().unwrap();
-        let load = batch.load.expect("pushed load");
-        if load.running_requests == 0 && load.prefill_pending_tokens.unwrap_or(0) > 0 {
-            break load;
+    let pushed_wave2 = async {
+        loop {
+            let batch = loads_stream.message().await.unwrap().unwrap();
+            let load = batch.load.expect("pushed load");
+            if load.running_requests == 0 && load.prefill_pending_tokens.unwrap_or(0) > 0 {
+                break load;
+            }
         }
-    };
+    }
+    .bounded()
+    .await;
     assert!(
         pushed_wave2.age_ms > 0,
         "pushed wire EngineLoad during wave 2 must not report age_ms=0: {pushed_wave2:?}"

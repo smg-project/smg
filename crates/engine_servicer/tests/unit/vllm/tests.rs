@@ -7271,3 +7271,52 @@ async fn pushed_load_age_tracks_staleness_and_idle_stays_fresh() {
 
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
+
+#[tokio::test]
+async fn cold_pushed_placeholder_excludes_post_reservation_queued_work() {
+    let mut h = harness(model_info(), None).await;
+    let source = kv_events::LoadFromState(Arc::downgrade(&h.server.state));
+
+    let _first = h
+        .client
+        .generate(generate_request("c1", true, Vec::new()))
+        .await
+        .expect("first cold request")
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let _second = h
+        .client
+        .generate(generate_request("c2", true, Vec::new()))
+        .await
+        .expect("second cold request")
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let pushed = kv_events::LoadSource::load(&source, Some(0)).expect("cold pushed placeholder");
+    assert_eq!(pushed.running_requests, 0);
+    assert!(
+        pushed.age_ms >= 100,
+        "cold placeholder must date back to the first reservation: {pushed:?}"
+    );
+    assert_eq!(
+        pushed.waiting_uncached_tokens,
+        Some(0),
+        "aged cold placeholder must not count prompts dispatched after its sample time: {pushed:?}"
+    );
+
+    let polled = h
+        .client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .expect("get_loads")
+        .into_inner();
+    assert_eq!(
+        polled.loads[0].num_waiting_uncached_tokens, 6,
+        "undated GetLoads keeps estimating both pending cold prompts: {polled:?}"
+    );
+
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}

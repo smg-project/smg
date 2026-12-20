@@ -1358,6 +1358,7 @@ async fn pushed_load_age_tracks_staleness_and_idle_stays_fresh() {
     tokio::time::sleep(Duration::from_millis(120)).await;
     let cold_prefill = kv_events::LoadSource::load(&source, Some(0)).expect("cold prefill");
     assert_eq!(cold_prefill.running_requests, 0);
+    assert_eq!(cold_prefill.waiting_uncached_tokens, Some(0));
     assert!(
         cold_prefill.age_ms >= 100,
         "cold TRT-LLM placeholder must age once a request is in flight: {cold_prefill:?}"
