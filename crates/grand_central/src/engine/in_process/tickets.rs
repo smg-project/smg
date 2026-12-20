@@ -624,6 +624,13 @@ impl Turned {
         self.tickets.lock().remove(&place);
     }
 
+    #[cfg(any(test, feature = "controller"))]
+    fn clear(&self) {
+        self.tickets.lock().clear();
+        #[cfg(feature = "controller")]
+        let _ = self.take_named();
+    }
+
     #[cfg(feature = "controller")]
     pub(crate) fn again(&self) {
         self.wake.notify_one();
@@ -1631,16 +1638,15 @@ impl File {
             held.waiting = 0;
         }
         self.keep_waiting();
-        for (id, mut ticket) in std::mem::take(&mut self.tickets) {
-            if let (Some(place), Some(turned)) =
-                (ticket.place(id), self.turned.get(&ticket.gateway))
-            {
-                turned.left(place);
-            }
+        for mut ticket in std::mem::take(&mut self.tickets).into_values() {
             ticket.counts = Counts::Nothing;
             self.left(&ticket, true, (TicketEnd::Client, now), rooms, now);
             self.spare_waiters.keep(ticket.waiter);
         }
+        for turned in self.turned.values() {
+            turned.clear();
+        }
+        self.turned.clear();
     }
 
     fn each_order<'a, R: Rooms>(
@@ -3223,6 +3229,14 @@ impl InProcess {
     pub(crate) fn lead_taken(&self, led: u64) {
         let now = Instant::now();
         until_taken(|| self.tickets.lead_taken(&*self.in_force(), led, now));
+    }
+
+    /// Drops held tickets on leadership loss while keeping charges; when `term > 0`, blocks late
+    /// decisions of that ended term without overflowing `LeaseId::OWN` at `TERM_CEILING - 1`.
+    #[cfg(feature = "controller")]
+    pub(crate) fn lead_left(&self, term: u64) {
+        let led = (term << LeaseId::MINTED_UNDER) | u64::from(term != 0);
+        self.lead_taken(led);
     }
 
     pub(super) fn close_tickets(&self) {
