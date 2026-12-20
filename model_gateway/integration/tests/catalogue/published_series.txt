@@ -1,4 +1,4 @@
-# One published family a line: its name, its described type, `recorded=` a type no description gives,
+# Each line gives the family name, its described types, `recorded=` for any undescribed types,
 # the label keys of its records (sets apart by `|`) and, for a histogram a macro describes, its buckets
 # or `summary`. `-` stands for no labels, `?` for what the scan cannot read. A new family gets its line
 # here. For a changed or removed line, name the change as breaking or say why the published series stay

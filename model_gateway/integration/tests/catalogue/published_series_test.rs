@@ -62,9 +62,10 @@ impl Family {
             line.push(' ');
             line.push_str(&join(&self.types, "/"));
         }
-        if self.types.is_empty() || !self.recorded_types.is_subset(&self.types) {
+        let undescribed = &self.recorded_types - &self.types;
+        if self.types.is_empty() || !undescribed.is_empty() {
             line.push_str(" recorded=");
-            line.push_str(&join(&self.recorded_types, "/"));
+            line.push_str(&join(&undescribed, "/"));
         }
         format!("{line} labels={}", join(&self.label_sets, "|"))
     }
@@ -361,6 +362,30 @@ fn page_rows(code: &str) -> Vec<String> {
         .iter()
         .map(|(name, family)| family.line(name))
         .collect()
+}
+
+#[test]
+fn recorded_lists_only_types_without_a_matching_description() {
+    for (code, expected) in [
+        (
+            r#"describe_counter!("x", "help"); counter!("x"); gauge!("x");"#,
+            "x counter recorded=gauge labels=-",
+        ),
+        (
+            r##"writeln!(page, "# TYPE x gauge"); counter!("x");"##,
+            "x gauge recorded=counter labels=-|?",
+        ),
+        (
+            r#"describe_counter!("x", "help"); counter!("x");"#,
+            "x counter labels=-",
+        ),
+        (
+            r#"gauge!("x"); counter!("x");"#,
+            "x recorded=counter/gauge labels=-",
+        ),
+    ] {
+        assert_eq!(page_rows(code), [expected], "{code}");
+    }
 }
 
 #[test]
