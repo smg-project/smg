@@ -7582,7 +7582,6 @@ mod tests {
 
     #[test]
     fn scheduler_invariants_hold_across_roomy_and_pressured_workloads() {
-        // prefill_first + !reserve_full_isl with max_running > 1 is covered after #13568.
         let tiny = base_params(4, 20, 5, 4);
         let t = (10, 10, 600);
         let configs = [
@@ -7609,6 +7608,8 @@ mod tests {
                 EngineParams {
                     prefill_first: true,
                     reserve_full_isl: false,
+                    // Under one block: a first chunk caches nothing, so a self-preempted prefill
+                    // re-admitted in the same pass would redo it forever and starve the decoders.
                     max_batched_tokens: 3,
                     ..tiny.clone()
                 },
@@ -7654,7 +7655,6 @@ mod tests {
 
     #[test]
     fn scheduler_invariants_hold_for_lone_oversized_requests_and_single_slot() {
-        // Multi-slot oversized + prefix_cache is covered after #13566.
         let tiny = base_params(4, 8, 5, 4);
         let configs = [
             ("oversized_cache", tiny.clone()),
