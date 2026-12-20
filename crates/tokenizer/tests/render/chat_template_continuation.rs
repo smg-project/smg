@@ -890,4 +890,143 @@ mod tests {
         assert!(rendered.continued_final_message);
         assert!(rendered.text.ends_with("f0000499()]<|tool_call_end|>"));
     }
+
+    #[test]
+    fn keeps_calls_regardless_of_argument_key_order() {
+        for args in [
+            json!({"limit": 1, "q": "search tips"}),
+            json!({"q": "search tips", "limit": 1}),
+        ] {
+            let messages = chat(json!({
+                "content": "OK",
+                "tool_calls": [{
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "search", "arguments": args}
+                }]
+            }));
+            assert_eq!(
+                continue_final(ANSWER_ONLY_WITH_CALLS, &messages),
+                "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nOK<call>search tips</call>"
+            );
+        }
+    }
+
+    #[test]
+    fn probes_arguments_before_renaming_declared_tools() {
+        let validates_tool_name = r"
+{%- for m in messages -%}
+{%- if m.role == 'assistant' and m.tool_calls is defined -%}
+{%- for tc in m.tool_calls -%}
+{%- if tc.function.name != tools[0].function.name -%}{{ raise_exception('undeclared tool') }}{%- endif -%}
+{%- endfor -%}
+{%- set _cfm_tag = 'CONTINUE_FINAL_MESSAGE_TAG ' -%}
+{%- set _has_cfm = m.content.endswith(_cfm_tag) -%}
+{{- '<|im_start|>assistant\n' -}}
+{{- m.content[:(m.content | length) - (_cfm_tag | length)] if _has_cfm else m.content -}}
+{{- '<call>' + m.tool_calls[0].function.name + '(' + m.tool_calls[0].function.arguments.q + ')</call>' -}}
+{%- if _has_cfm -%}{{- _cfm_tag -}}{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- else -%}
+{{- '<|im_start|>' + m.role + '\n' + m.content + '<|im_end|>\n' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}";
+        let tools = [json!({
+            "type": "function",
+            "function": {"name": "lookup", "parameters": {"type": "object"}}
+        })];
+        let messages = chat(json!({
+            "content": "OK",
+            "tool_calls": [{
+                "id": "c1",
+                "type": "function",
+                "function": {"name": "lookup", "arguments": {"q": "hi"}}
+            }]
+        }));
+        let out = ChatTemplateProcessor::new(validates_tool_name.to_string())
+            .unwrap()
+            .apply_chat_template(
+                &messages,
+                ChatTemplateParams {
+                    add_generation_prompt: false,
+                    continue_final_message: true,
+                    tools: Some(&tools),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            out,
+            "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nOK<call>lookup(hi)</call>"
+        );
+    }
+
+    #[test]
+    fn rejects_partial_tool_call_lists_before_marker() {
+        let mk = |name: &str| {
+            json!({
+                "id": name,
+                "type": "function",
+                "function": {"name": name, "arguments": {}}
+            })
+        };
+        let with_reasoning = chat(json!({
+            "content": "OK",
+            "reasoning_content": "plan",
+            "tool_calls": [mk("lookup"), mk("fetch")]
+        }));
+        let refused = render(REQUIRES_TOOL_CALLS, &with_reasoning, false, true, None);
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("reasoning_content")),
+            "{refused:?}"
+        );
+
+        let last_call_only = r"
+{%- for m in messages -%}
+{%- if m.role == 'assistant' and m.tool_calls is defined -%}
+{%- set _cfm_tag = 'CONTINUE_FINAL_MESSAGE_TAG ' -%}
+{%- set _has_cfm = m.content.endswith(_cfm_tag) -%}
+{{- '<|im_start|>assistant\n' -}}
+{{- m.content[:(m.content | length) - (_cfm_tag | length)] if _has_cfm else m.content -}}
+{{- '<call>' + m.tool_calls[-1].function.name + '()</call>' -}}
+{%- if _has_cfm -%}{{- _cfm_tag -}}{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- else -%}
+{{- '<|im_start|>' + m.role + '\n' + m.content + '<|im_end|>\n' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}";
+        let two = chat(json!({"content": "OK", "tool_calls": [mk("lookup"), mk("search")]}));
+        assert_eq!(
+            continue_final(last_call_only, &two),
+            prompt_then_text(last_call_only, &two, "OK")
+        );
+
+        let first_and_last_only = r"
+{%- for m in messages -%}
+{%- if m.role == 'assistant' and m.tool_calls is defined -%}
+{%- set _cfm_tag = 'CONTINUE_FINAL_MESSAGE_TAG ' -%}
+{%- set _has_cfm = m.content.endswith(_cfm_tag) -%}
+{{- '<|im_start|>assistant\n' -}}
+{{- m.content[:(m.content | length) - (_cfm_tag | length)] if _has_cfm else m.content -}}
+{{- '<call>' + m.tool_calls[0].function.name + '(),' + m.tool_calls[-1].function.name + '()</call>' -}}
+{%- if _has_cfm -%}{{- _cfm_tag -}}{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- else -%}
+{{- '<|im_start|>' + m.role + '\n' + m.content + '<|im_end|>\n' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}";
+        let three = chat(json!({
+            "content": "OK",
+            "tool_calls": [mk("lookup"), mk("middle"), mk("fetch")]
+        }));
+        assert_eq!(
+            continue_final(first_and_last_only, &three),
+            prompt_then_text(first_and_last_only, &three, "OK")
+        );
+    }
 }
