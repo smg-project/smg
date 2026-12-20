@@ -238,6 +238,7 @@ async fn the_engine_id_read_asks_nothing_once_the_pool_revokes_plaintext() {
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use http::{header::AUTHORIZATION, HeaderMap};
+use tokio::sync::watch;
 
 use super::*;
 use crate::{
@@ -4310,12 +4311,21 @@ async fn test_flush_cache_all_redacts_credentialed_urls() {
     assert_eq!(raw_keys, vec![ok_url]);
 }
 
+#[derive(Debug)]
+struct FlushGate {
+    in_flight: AtomicUsize,
+    peak: AtomicUsize,
+    entered: watch::Sender<usize>,
+    release: watch::Receiver<bool>,
+}
+
 /// An engine connection that carries the admin calls and counts the cache flushes it is
 /// asked for. The first `timed_out` of them time out, and each later one passes.
 #[derive(Clone, Debug, Default)]
 struct FlushedEngine {
     flushes: Arc<AtomicUsize>,
     timed_out: usize,
+    gate: Option<Arc<FlushGate>>,
 }
 
 impl FlushedEngine {
@@ -4347,6 +4357,14 @@ impl EngineConnection for FlushedEngine {
     }
 
     async fn flush_cache(&self, _timeout_s: f32) -> Result<AdminAnswer, tonic::Status> {
+        if let Some(gate) = &self.gate {
+            let now = gate.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            gate.peak.fetch_max(now, Ordering::SeqCst);
+            gate.entered.send_modify(|n| *n += 1);
+            let mut release = gate.release.clone();
+            let _ = release.wait_for(|&go| go).await;
+            gate.in_flight.fetch_sub(1, Ordering::SeqCst);
+        }
         if self.flushes.fetch_add(1, Ordering::SeqCst) < self.timed_out {
             return Err(tonic::Status::deadline_exceeded("the flush timed out"));
         }
@@ -4530,6 +4548,58 @@ async fn a_fleet_flush_during_zmq_rank_expansion_flushes_the_shared_connection_o
     let mut named = result.successful;
     named.sort();
     assert_eq!(named, all);
+    assert!(result.failed.is_empty(), "{:?}", result.failed);
+}
+
+#[tokio::test]
+async fn a_mixed_fleet_flush_holds_one_concurrency_cap_across_grpc_and_zmq() {
+    let (entered_tx, mut entered_rx) = watch::channel(0usize);
+    let (release_tx, release_rx) = watch::channel(false);
+    let gate = Arc::new(FlushGate {
+        in_flight: AtomicUsize::new(0),
+        peak: AtomicUsize::new(0),
+        entered: entered_tx,
+        release: release_rx,
+    });
+    let registry = WorkerRegistry::new();
+    for i in 0..MAX_CONCURRENT {
+        let engine = FlushedEngine {
+            gate: Some(Arc::clone(&gate)),
+            ..Default::default()
+        };
+        let grpc = BasicWorkerBuilder::new(format!("grpc://engine-{i}:9000"))
+            .connection_mode(ConnectionMode::Grpc)
+            .engine_connection(engine.clone())
+            .build();
+        registry.register(Arc::new(grpc)).unwrap();
+        let zmq = BasicWorkerBuilder::new(format!("ipc:///tmp/engine-{i}"))
+            .connection_mode(ConnectionMode::Zmq)
+            .shared_engine_connection(shared_zmq_slot(&engine))
+            .build();
+        registry.register(Arc::new(zmq)).unwrap();
+    }
+
+    let flush = WorkerManager::flush_cache_all_with_keys(&registry);
+    let driver = async {
+        entered_rx.wait_for(|&n| n >= MAX_CONCURRENT).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let held = gate.in_flight.load(Ordering::SeqCst);
+        let _ = release_tx.send(true);
+        held
+    };
+    let ((result, flushed), held) = tokio::join!(flush, driver);
+
+    assert_eq!(
+        held, MAX_CONCURRENT,
+        "in-flight flushes while held across mixed gRPC and ZMQ fleet"
+    );
+    assert!(
+        gate.peak.load(Ordering::SeqCst) <= MAX_CONCURRENT,
+        "peak concurrent flushes {} exceeded MAX_CONCURRENT ({MAX_CONCURRENT})",
+        gate.peak.load(Ordering::SeqCst)
+    );
+    assert_eq!(result.successful.len(), 2 * MAX_CONCURRENT);
+    assert_eq!(flushed.len(), 2 * MAX_CONCURRENT);
     assert!(result.failed.is_empty(), "{:?}", result.failed);
 }
 

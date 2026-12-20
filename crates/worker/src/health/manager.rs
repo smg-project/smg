@@ -51,7 +51,7 @@ use crate::{
             WorkerType, WorkerTypeExt,
         },
         endpoint::{grpc_base_url, Endpoint},
-        error::{WorkerError, WorkerResult},
+        error::WorkerResult,
     },
     jobs::{WorkerJobAsker, WorkerJobs},
     labels::DISCOVERY_PROVIDER_LABEL,
@@ -2150,31 +2150,41 @@ impl WorkerManager {
             eligible, http_workers, grpc_workers, zmq_skipped
         );
 
-        let http_grpc = Self::admin_fan_out(
-            workers,
-            |w| (w.redacted_url().to_string(), w.url().to_string()),
-            |w| async move { w.flush_cache().await },
-        );
-        // Workers sharing one ZMQ connection (ranks or expansion overlap) share one flush.
-        let zmq_flushes = stream::iter(
-            zmq.into_values()
-                .map(|(c, ranks)| async move { (ranks, c.flush_cache(0.0).await) })
-                .collect::<Vec<_>>(),
-        )
-        .buffer_unordered(MAX_CONCURRENT)
-        .collect::<Vec<_>>();
-        let ((mut ok_pairs, mut failed_pairs), zmq_outcomes) = tokio::join!(http_grpc, zmq_flushes);
-        for (ranks, outcome) in zmq_outcomes {
-            match admin_grpc_result("", "flush_cache", outcome) {
-                Ok(()) => ok_pairs.extend(ranks),
-                Err(WorkerError::OperationFailed { reason, .. }) => {
-                    for pair in ranks {
-                        let msg = format!("flush_cache failed for worker {}: {reason}", pair.0);
-                        failed_pairs.push((pair, msg));
+        // Workers sharing one ZMQ connection (ranks or expansion overlap) share one flush;
+        // HTTP, gRPC, and ZMQ flushes share the single MAX_CONCURRENT bound.
+        let mut flushes: Vec<_> = workers
+            .into_iter()
+            .map(|w| {
+                let pair = (w.redacted_url().to_string(), w.url().to_string());
+                futures::future::Either::Left(async move {
+                    match w.flush_cache().await {
+                        Ok(()) => (vec![pair], vec![]),
+                        Err(e) => (vec![], vec![(pair, e.to_string())]),
+                    }
+                })
+            })
+            .collect();
+        flushes.extend(zmq.into_values().map(|(c, ranks)| {
+            futures::future::Either::Right(async move {
+                let outcome = c.flush_cache(0.0).await;
+                let (mut ok, mut err) = (Vec::new(), Vec::new());
+                for pair in ranks {
+                    match admin_grpc_result(&pair.1, "flush_cache", outcome.clone()) {
+                        Ok(()) => ok.push(pair),
+                        Err(e) => err.push((pair, e.to_string())),
                     }
                 }
-                Err(e) => failed_pairs.extend(ranks.into_iter().map(|p| (p, e.to_string()))),
-            }
+                (ok, err)
+            })
+        }));
+        let (mut ok_pairs, mut failed_pairs) = (Vec::new(), Vec::new());
+        let outcomes: Vec<_> = stream::iter(flushes)
+            .buffer_unordered(MAX_CONCURRENT)
+            .collect()
+            .await;
+        for (ok, err) in outcomes {
+            ok_pairs.extend(ok);
+            failed_pairs.extend(err);
         }
         let (successful, successful_keys): (Vec<String>, Vec<String>) =
             ok_pairs.into_iter().unzip();
