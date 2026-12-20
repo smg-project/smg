@@ -109,6 +109,29 @@ impl ModelTrees {
         }
     }
 
+    /// Purges `tenant` from every model's trees except those where `keep_model(model_id)` is true.
+    pub fn remove_tenant_where(&self, tenant: &str, keep_model: impl Fn(&str) -> bool) {
+        let tenant = TenantId::from(tenant);
+        let strings: Vec<Arc<Tree>> = self
+            .string_trees
+            .iter()
+            .filter(|entry| !keep_model(entry.key()))
+            .map(|entry| Arc::clone(entry.value()))
+            .collect();
+        let tokens: Vec<Arc<TokenTree>> = self
+            .token_trees
+            .iter()
+            .filter(|entry| !keep_model(entry.key()))
+            .map(|entry| Arc::clone(entry.value()))
+            .collect();
+        for tree in strings {
+            tree.remove_tenant_all(&tenant);
+        }
+        for tree in tokens {
+            tree.remove_tenant_all(&tenant);
+        }
+    }
+
     /// Purges `tenants` from the two trees of `model_id`, and from no other model's.
     pub fn remove_tenants_from_model(&self, model_id: &str, tenants: &[TenantId]) {
         if let Some(tree) = self.string_tree(model_id) {

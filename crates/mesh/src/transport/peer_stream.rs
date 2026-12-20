@@ -64,7 +64,8 @@ pub(crate) enum RoundOutcome {
     Closed,
 }
 
-/// Only `CrdtAck` advances the watermark, so unacked ops remain eligible next round.
+/// Emits CRDT ops before stream batches so same-round watermarks arrive ahead of stream deltas;
+/// only `CrdtAck` advances the watermark, so unacked ops remain eligible next round.
 pub(crate) fn send_round<S: StreamSink>(
     state: &mut SenderState,
     stream_batch: &Arc<RoundBatch>,
@@ -74,9 +75,38 @@ pub(crate) fn send_round<S: StreamSink>(
     next_sequence: &mut impl FnMut() -> u64,
     sink: &S,
 ) -> RoundOutcome {
+    let crdt_ops: Vec<_> = {
+        let acked = acked.read();
+        stream_batch
+            .crdt_ops
+            .operations()
+            .iter()
+            .filter(|op| acked.allows(op))
+            .cloned()
+            .collect()
+    };
+    let mut crdt_backpressured = false;
+    for crdt_batch in build_crdt_batches(&crdt_ops, MAX_STREAM_CHUNK_BYTES) {
+        match sink.try_send(wrap_crdt_batch(crdt_batch, next_sequence(), self_name)) {
+            Ok(()) => {}
+            Err(SinkError::Full) => {
+                log::debug!(
+                    peer = peer.unwrap_or_default(),
+                    "crdt batch dropped on backpressure"
+                );
+                crdt_backpressured = true;
+                break;
+            }
+            Err(SinkError::Closed) => return RoundOutcome::Closed,
+        }
+    }
+
     let tick = plan_sender_tick(state.last_stream_batch.as_ref(), stream_batch, peer);
     if let SenderTick::Emit(batches) = tick {
         state.last_stream_batch = Some(Arc::clone(stream_batch));
+        if crdt_backpressured {
+            return RoundOutcome::Sent;
+        }
         for batch in batches {
             match sink.try_send(wrap_stream_batch(batch, next_sequence(), self_name)) {
                 Ok(()) => {}
@@ -93,29 +123,6 @@ pub(crate) fn send_round<S: StreamSink>(
         }
     }
 
-    let crdt_ops: Vec<_> = {
-        let acked = acked.read();
-        stream_batch
-            .crdt_ops
-            .operations()
-            .iter()
-            .filter(|op| acked.allows(op))
-            .cloned()
-            .collect()
-    };
-    for crdt_batch in build_crdt_batches(&crdt_ops, MAX_STREAM_CHUNK_BYTES) {
-        match sink.try_send(wrap_crdt_batch(crdt_batch, next_sequence(), self_name)) {
-            Ok(()) => {}
-            Err(SinkError::Full) => {
-                log::debug!(
-                    peer = peer.unwrap_or_default(),
-                    "crdt batch dropped on backpressure"
-                );
-                break;
-            }
-            Err(SinkError::Closed) => return RoundOutcome::Closed,
-        }
-    }
     RoundOutcome::Sent
 }
 

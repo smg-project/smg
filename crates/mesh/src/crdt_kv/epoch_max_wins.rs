@@ -222,10 +222,31 @@ impl RateLimitState {
         }
     }
 
-    fn into_operation(self, key: String) -> Option<Operation> {
+    pub(super) fn current_value(&self) -> Option<EpochCount> {
+        match self {
+            Self::Live(shard) => shard.current_value(),
+            Self::Tombstone(_) => None,
+        }
+    }
+
+    pub(super) fn newest_version(&self) -> Option<RateLimitVersion> {
+        match self {
+            Self::Live(shard) => shard.newest_live_version(),
+            Self::Tombstone(version) => Some(*version),
+        }
+    }
+
+    fn into_operation(
+        self,
+        key: String,
+        relay_version: Option<RateLimitVersion>,
+    ) -> Option<Operation> {
         match self {
             Self::Live(shard) => {
-                let live_version = shard.newest_live_version()?;
+                let mut live_version = shard.newest_live_version()?;
+                if let Some(relay_version) = relay_version {
+                    live_version = live_version.max(relay_version);
+                }
                 Some(Operation::insert(
                     key,
                     encode_shard(&shard)?,
@@ -262,6 +283,7 @@ pub(super) fn compact_operations<'a>(
 ) -> Option<Operation> {
     let mut key = None;
     let mut state: Option<RateLimitState> = None;
+    let mut max_insert_version: Option<RateLimitVersion> = None;
 
     for operation in operations {
         key.get_or_insert_with(|| operation.key().to_string());
@@ -272,9 +294,14 @@ pub(super) fn compact_operations<'a>(
                 replica_id,
                 ..
             } => {
-                match state_from_insert_value(value, RateLimitVersion::new(*timestamp, *replica_id))
-                {
-                    Some(state) => state,
+                let version = RateLimitVersion::new(*timestamp, *replica_id);
+                match state_from_insert_value(value, version) {
+                    Some(state) => {
+                        max_insert_version = Some(
+                            max_insert_version.map_or(version, |current| current.max(version)),
+                        );
+                        state
+                    }
                     None => continue,
                 }
             }
@@ -290,7 +317,7 @@ pub(super) fn compact_operations<'a>(
         });
     }
 
-    state.and_then(|state| state.into_operation(key?))
+    state.and_then(|state| state.into_operation(key?, max_insert_version))
 }
 
 #[cfg(test)]

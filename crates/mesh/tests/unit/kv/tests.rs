@@ -390,3 +390,29 @@ fn test_register_prunes_closed_subscribers_and_empty_buckets_before_notify() {
 
     drop((live_a, live_b));
 }
+
+#[test]
+fn tree_clear_subscriber_delivers_burst_over_default_capacity() {
+    let kv = MeshKV::new("router-1".to_string());
+    let ns = kv.configure_crdt_prefix("tree:clear:", MergeStrategy::EpochMaxWins);
+    let mut sub = ns.subscribe("");
+
+    assert_eq!(subscriber_capacity_for_prefix("tree:clear:"), 1000);
+
+    let burst = 250usize;
+    for i in 0..burst {
+        ns.put(
+            &format!("tree:clear:w:http://w-{i}"),
+            crate::crdt_kv::encode(i as u64 + 1, 0).to_vec(),
+        );
+    }
+
+    let mut received = 0usize;
+    while sub.receiver.try_recv().is_ok() {
+        received += 1;
+    }
+    assert_eq!(
+        received, burst,
+        "tree:clear: burst above default capacity 100 must not drop notifications"
+    );
+}

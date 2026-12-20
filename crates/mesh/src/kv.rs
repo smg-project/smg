@@ -199,7 +199,7 @@ impl DrainRegistry {
 
 fn subscriber_capacity_for_prefix(prefix: &str) -> usize {
     match prefix {
-        "worker:" => 1000,
+        "worker:" | "tree:clear:" => 1000,
         "policy:" => 100,
         "rl:" => 100,
         "config:" => 100,

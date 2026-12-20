@@ -378,3 +378,273 @@ fn filter_is_per_key_selective() {
     assert_eq!(r_ns.get("worker:a"), Some(b"a".to_vec()));
     assert_eq!(r_ns.get("worker:b"), Some(b"b".to_vec()));
 }
+
+#[test]
+fn epoch_max_wins_relay_forwards_lower_lamport_higher_epoch_after_ack() {
+    let key = "tree:clear:w:http://w1";
+    let node_a = MeshKV::new("node-a".to_string());
+    let node_b = MeshKV::new("node-b".to_string());
+    let node_c = MeshKV::new("node-c".to_string());
+    let a_ns = node_a.configure_crdt_prefix("tree:clear:", MergeStrategy::EpochMaxWins);
+    let b_ns = node_b.configure_crdt_prefix("tree:clear:", MergeStrategy::EpochMaxWins);
+    let c_ns = node_c.configure_crdt_prefix("tree:clear:", MergeStrategy::EpochMaxWins);
+
+    for i in 0..20 {
+        a_ns.put(
+            &format!("tree:clear:warmup:{i}"),
+            encode_epoch_count(1, 0).to_vec(),
+        );
+    }
+    a_ns.put(key, encode_epoch_count(100, 0).to_vec());
+
+    let mut acked_a_to_c = CrdtWatermark::new();
+    deliver_crdt_watermarked(&node_a, &node_c, &mut acked_a_to_c);
+    assert_eq!(
+        decode_epoch_count(&c_ns.get(key).expect("initial clear delivered")),
+        Some(EpochCount {
+            epoch: 100,
+            count: 0,
+        })
+    );
+
+    b_ns.put(key, encode_epoch_count(200, 0).to_vec());
+    deliver_crdt(&node_b, &node_a);
+    assert_eq!(
+        decode_epoch_count(&a_ns.get(key).expect("relay merges higher epoch")),
+        Some(EpochCount {
+            epoch: 200,
+            count: 0,
+        })
+    );
+
+    deliver_crdt_watermarked(&node_a, &node_c, &mut acked_a_to_c);
+    assert_eq!(
+        decode_epoch_count(&c_ns.get(key).expect("peer C receives relayed epoch")),
+        Some(EpochCount {
+            epoch: 200,
+            count: 0,
+        }),
+        "relay must advance version so peer C sees higher epoch from lower-Lamport writer"
+    );
+
+    let mut acked_c_to_b = CrdtWatermark::new();
+    deliver_crdt_watermarked(&node_c, &node_b, &mut acked_c_to_b);
+    let mut acked_b_to_c = CrdtWatermark::new();
+    deliver_crdt_watermarked(&node_b, &node_c, &mut acked_b_to_c);
+    assert!(
+        pending_ops(&node_c, &acked_c_to_b).is_empty(),
+        "converged peer must not cascade-bump on redelivery"
+    );
+    assert!(
+        pending_ops(&node_a, &acked_a_to_c).is_empty(),
+        "relay watermark must settle after forwarding bumped winner"
+    );
+}
+
+#[test]
+fn epoch_max_wins_relay_forwards_restarted_same_name_writer_after_ack() {
+    let key = "tree:clear:w:http://w2";
+    let writer_v1 = MeshKV::new("gateway-a".to_string());
+    let relay = MeshKV::new("gateway-relay".to_string());
+    let peer_c = MeshKV::new("gateway-c".to_string());
+    let w1_ns = writer_v1.configure_crdt_prefix("tree:clear:", MergeStrategy::EpochMaxWins);
+    let r_ns = relay.configure_crdt_prefix("tree:clear:", MergeStrategy::EpochMaxWins);
+    let c_ns = peer_c.configure_crdt_prefix("tree:clear:", MergeStrategy::EpochMaxWins);
+
+    for i in 0..20 {
+        w1_ns.put(
+            &format!("tree:clear:warmup:{i}"),
+            encode_epoch_count(1, 0).to_vec(),
+        );
+    }
+    w1_ns.put(key, encode_epoch_count(100, 0).to_vec());
+    deliver_crdt(&writer_v1, &relay);
+
+    let mut acked_r_to_c = CrdtWatermark::new();
+    deliver_crdt_watermarked(&relay, &peer_c, &mut acked_r_to_c);
+    assert_eq!(
+        decode_epoch_count(&c_ns.get(key).expect("initial clear reaches peer C")),
+        Some(EpochCount {
+            epoch: 100,
+            count: 0,
+        })
+    );
+
+    let writer_v2 = MeshKV::new("gateway-a".to_string());
+    let w2_ns = writer_v2.configure_crdt_prefix("tree:clear:", MergeStrategy::EpochMaxWins);
+    w2_ns.put(key, encode_epoch_count(200, 0).to_vec());
+    deliver_crdt(&writer_v2, &relay);
+    assert_eq!(
+        decode_epoch_count(&r_ns.get(key).expect("relay merges restarted writer")),
+        Some(EpochCount {
+            epoch: 200,
+            count: 0,
+        })
+    );
+
+    deliver_crdt_watermarked(&relay, &peer_c, &mut acked_r_to_c);
+    assert_eq!(
+        decode_epoch_count(&c_ns.get(key).expect("peer C receives restarted writer")),
+        Some(EpochCount {
+            epoch: 200,
+            count: 0,
+        }),
+        "relay must forward higher epoch after same-name writer restarts at Lamport 1"
+    );
+}
+
+#[test]
+fn epoch_max_wins_relay_does_not_bump_on_lower_epoch_or_pre_tombstone_insert() {
+    let key = "tree:clear:w:http://w3";
+    let node_a = MeshKV::new("node-a".to_string());
+    let node_b = MeshKV::new("node-b".to_string());
+    let observer = MeshKV::new("node-observer".to_string());
+    let a_ns = node_a.configure_crdt_prefix("tree:clear:", MergeStrategy::EpochMaxWins);
+    let b_ns = node_b.configure_crdt_prefix("tree:clear:", MergeStrategy::EpochMaxWins);
+    let _o_ns = observer.configure_crdt_prefix("tree:clear:", MergeStrategy::EpochMaxWins);
+
+    for i in 0..10 {
+        a_ns.put(
+            &format!("tree:clear:warmup:{i}"),
+            encode_epoch_count(1, 0).to_vec(),
+        );
+    }
+    a_ns.put(key, encode_epoch_count(100, 0).to_vec());
+
+    let mut acked = CrdtWatermark::new();
+    deliver_crdt_watermarked(&node_a, &observer, &mut acked);
+
+    b_ns.put(key, encode_epoch_count(50, 0).to_vec());
+    deliver_crdt(&node_b, &node_a);
+    assert!(
+        pending_ops(&node_a, &acked).is_empty(),
+        "lower-epoch remote op must not trigger a relay version bump"
+    );
+
+    a_ns.delete(key);
+    assert_eq!(a_ns.get(key), None);
+    deliver_crdt_watermarked(&node_a, &observer, &mut acked);
+
+    let late_writer = MeshKV::new("node-late".to_string());
+    let late_ns = late_writer.configure_crdt_prefix("tree:clear:", MergeStrategy::EpochMaxWins);
+    late_ns.put(key, encode_epoch_count(999, 0).to_vec());
+    deliver_crdt(&late_writer, &node_a);
+
+    assert_eq!(
+        a_ns.get(key),
+        None,
+        "pre-tombstone lower-Lamport insert must stay suppressed"
+    );
+    assert!(
+        pending_ops(&node_a, &acked).is_empty(),
+        "suppressed pre-tombstone insert must not bump tombstone version"
+    );
+}
+
+#[test]
+fn epoch_max_wins_relay_forwards_same_epoch_higher_count_and_keeps_tombstone_boundary() {
+    let key = "rl:global:shared";
+    let node_a = MeshKV::new("node-a".to_string());
+    let node_b = MeshKV::new("node-b".to_string());
+    let node_c = MeshKV::new("node-c".to_string());
+    let a_ns = node_a.configure_crdt_prefix("rl:", MergeStrategy::EpochMaxWins);
+    let b_ns = node_b.configure_crdt_prefix("rl:", MergeStrategy::EpochMaxWins);
+    let c_ns = node_c.configure_crdt_prefix("rl:", MergeStrategy::EpochMaxWins);
+
+    let stale = MeshKV::new("node-stale".to_string());
+    let stale_ns = stale.configure_crdt_prefix("rl:", MergeStrategy::EpochMaxWins);
+    stale_ns.put(key, encode_epoch_count(999, 0).to_vec());
+
+    for i in 0..5 {
+        a_ns.put(&format!("rl:warmup:{i}"), encode_epoch_count(1, 0).to_vec());
+    }
+    a_ns.delete(key);
+    for i in 5..20 {
+        a_ns.put(&format!("rl:warmup:{i}"), encode_epoch_count(1, 0).to_vec());
+    }
+    a_ns.put(key, encode_epoch_count(100, 1).to_vec());
+
+    let mut acked_a_to_c = CrdtWatermark::new();
+    deliver_crdt_watermarked(&node_a, &node_c, &mut acked_a_to_c);
+
+    for i in 0..10 {
+        b_ns.put(&format!("rl:b:{i}"), encode_epoch_count(1, 0).to_vec());
+    }
+    b_ns.put(key, encode_epoch_count(100, 7).to_vec());
+    deliver_crdt(&node_b, &node_a);
+
+    deliver_crdt_watermarked(&node_a, &node_c, &mut acked_a_to_c);
+    assert_eq!(
+        decode_epoch_count(&c_ns.get(key).expect("higher count relayed to C")),
+        Some(EpochCount {
+            epoch: 100,
+            count: 7,
+        })
+    );
+
+    deliver_crdt(&stale, &node_c);
+    assert_eq!(
+        decode_epoch_count(&c_ns.get(key).expect("key stays live after stale insert")),
+        Some(EpochCount {
+            epoch: 100,
+            count: 7,
+        }),
+        "tombstone boundary must survive relay version bump and reject pre-tombstone insert"
+    );
+}
+
+#[test]
+fn epoch_max_wins_relay_preserves_live_point_timestamps_and_relays_mid_version_tombstone() {
+    let key = "rl:global:mid-tombstone";
+    let relay = MeshKV::new("node-relay".to_string());
+    let peer_c = MeshKV::new("node-c".to_string());
+    let r_ns = relay.configure_crdt_prefix("rl:", MergeStrategy::EpochMaxWins);
+    let c_ns = peer_c.configure_crdt_prefix("rl:", MergeStrategy::EpochMaxWins);
+
+    let op_post = Operation::insert(
+        key.to_string(),
+        encode_epoch_count(5, 100).to_vec(),
+        100,
+        crate::crdt_kv::ReplicaId::new(),
+    );
+    let op_pre = Operation::insert(
+        key.to_string(),
+        encode_epoch_count(6, 0).to_vec(),
+        90,
+        crate::crdt_kv::ReplicaId::new(),
+    );
+    let op_mid_tombstone = Operation::remove(key.to_string(), 95, crate::crdt_kv::ReplicaId::new());
+
+    for op in [op_post, op_pre] {
+        for batch in build_crdt_batches(&[op], MAX_STREAM_CHUNK_BYTES) {
+            dispatch_crdt_batch(&relay, batch);
+        }
+    }
+    let mut acked_r_to_c = CrdtWatermark::new();
+    deliver_crdt_watermarked(&relay, &peer_c, &mut acked_r_to_c);
+    assert_eq!(
+        decode_epoch_count(&c_ns.get(key).expect("peer C sees epoch 6 before tombstone")),
+        Some(EpochCount { epoch: 6, count: 0 })
+    );
+
+    for batch in build_crdt_batches(&[op_mid_tombstone], MAX_STREAM_CHUNK_BYTES) {
+        dispatch_crdt_batch(&relay, batch);
+    }
+    assert_eq!(
+        decode_epoch_count(&r_ns.get(key).expect("relay filters ts=90 and keeps ts=100")),
+        Some(EpochCount {
+            epoch: 5,
+            count: 100,
+        })
+    );
+
+    deliver_crdt_watermarked(&relay, &peer_c, &mut acked_r_to_c);
+    assert_eq!(
+        decode_epoch_count(&c_ns.get(key).expect("peer C receives rolled-back survivor")),
+        Some(EpochCount {
+            epoch: 5,
+            count: 100,
+        }),
+        "mid-version tombstone must filter original ts=90 point and relay survivor to peer C"
+    );
+}
