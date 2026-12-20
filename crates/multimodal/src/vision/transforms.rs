@@ -4707,9 +4707,14 @@ impl<const C: usize> BandedPasses<'_, C> {
         rows.saturating_add(PIL_WIDTH_ROWS - 1).min(self.in_h)
     }
 
-    fn rows(&self, y0: usize, mut out: &mut [u8]) {
+    fn rows(&self, y0: usize, mut out: &mut [u8], shared_mid: Option<&mut Vec<u8>>) {
         let row_len = self.out_w * C;
-        let mut mid = self.buffers.band(|| self.band_rows() * row_len);
+        let mut owned = if shared_mid.is_none() {
+            self.buffers.band(|| self.band_rows() * row_len)
+        } else {
+            Vec::new()
+        };
+        let mid = shared_mid.unwrap_or(&mut owned);
         let mut scratch = BandScratch::default();
         let (mut mid_start, mut mid_end) = (0, 0);
         let mut y = y0;
@@ -4736,7 +4741,10 @@ impl<const C: usize> BandedPasses<'_, C> {
                     0,
                 );
             }
-            mid.resize((stop - start) * row_len, 0);
+            let needed = (stop - start) * row_len;
+            if mid.len() < needed {
+                mid.resize(needed, 0);
+            }
             if kept < stop {
                 self.width_pass.rows::<C>(
                     self.src,
@@ -4744,29 +4752,29 @@ impl<const C: usize> BandedPasses<'_, C> {
                     self.in_w,
                     self.out_w,
                     kept,
-                    &mut mid[(kept - start) * row_len..],
+                    &mut mid[(kept - start) * row_len..needed],
                     &mut scratch,
                 );
             }
             (mid_start, mid_end) = (start, stop);
             let (band, rest) = out.split_at_mut((y1 - y) * row_len);
             self.height_pass
-                .rows(&mid, mid_start, self.height, row_len, y, band);
+                .rows(&mid[..needed], mid_start, self.height, row_len, y, band);
             out = rest;
             y = y1;
         }
-        self.buffers.release(mid);
+        if owned.capacity() > 0 {
+            self.buffers.release(owned);
+        }
     }
 }
 
 /// The width pass runs first and rounds to bytes before the height pass, as Pillow and torch do.
 fn pil_resample_both_into<const C: usize>(
     src: &[u8],
-    (in_w, in_h): (usize, usize),
-    (out_w, out_h): (usize, usize),
+    ((in_w, in_h), (out_w, out_h)): ((usize, usize), (usize, usize)),
     (width, width_pass, height): (&FixedKernel, &WidthPass, &FixedKernel),
-    band_bytes: usize,
-    buffers: Buffers,
+    (band_bytes, buffers, mid): (usize, Buffers, Option<&mut Vec<u8>>),
     out: &mut [u8],
 ) {
     let row_len = out_w * C;
@@ -4784,7 +4792,7 @@ fn pil_resample_both_into<const C: usize>(
     };
     let tasks = par_threads(out.len(), out_h);
     if tasks <= 1 {
-        passes.rows(0, out);
+        passes.rows(0, out, mid);
         return;
     }
     let band_rows = out_h.div_ceil(tasks);
@@ -4796,7 +4804,7 @@ fn pil_resample_both_into<const C: usize>(
             let (band, tail) = rest.split_at_mut(n * row_len);
             rest = tail;
             let start = y0;
-            scope.spawn(move |_| passes.rows(start, band));
+            scope.spawn(move |_| passes.rows(start, band, None));
             y0 += n;
         }
     });
@@ -5173,6 +5181,18 @@ impl ResampleKernels {
         buffers: Buffers,
         out: &mut [u8],
     ) {
+        self.resample_into_with_mid::<C>(data, (in_w, in_h), (out_w, out_h), buffers, None, out);
+    }
+
+    fn resample_into_with_mid<const C: usize>(
+        &self,
+        data: &[u8],
+        (in_w, in_h): (usize, usize),
+        (out_w, out_h): (usize, usize),
+        buffers: Buffers,
+        mid: Option<&mut Vec<u8>>,
+        out: &mut [u8],
+    ) {
         match (&self.width, &self.height) {
             (None, None) => out.copy_from_slice(data),
             (None, Some(height)) => pil_resample_vertical_into::<C>(data, out_h, in_w, height, out),
@@ -5181,11 +5201,9 @@ impl ResampleKernels {
             }
             (Some((width, pass)), Some(height)) => pil_resample_both_into::<C>(
                 data,
-                (in_w, in_h),
-                (out_w, out_h),
+                ((in_w, in_h), (out_w, out_h)),
                 (width, pass, height),
-                PIL_BAND_BYTES,
-                buffers,
+                (PIL_BAND_BYTES, buffers, mid),
                 out,
             ),
         }
@@ -5500,6 +5518,96 @@ pub fn resize_bicubic_torch_aa_rgb(
     })
 }
 
+/// Clip-local scratch reused across frames of a [`ClipBicubic`] resize (nothing kept after drop).
+/// Reuses `mid` when `par_threads <= 1` (single-task resizes or inside `parallel_scope`); larger
+/// standalone resizes use the pooled per-band path instead.
+#[derive(Default)]
+pub(crate) struct ClipResizeScratch {
+    mid: Vec<u8>,
+    slots: Vec<Vec<u8>>,
+}
+
+impl ClipResizeScratch {
+    /// Resizes `data` into caller-owned `out`, reusing `self.mid` when `par_threads <= 1`.
+    pub(crate) fn resize_into(
+        &mut self,
+        kernels: &ClipBicubic,
+        width: u32,
+        height: u32,
+        data: &[u8],
+        out: &mut [u8],
+    ) -> bool {
+        let Some(expected_out) = kernels.checked_lens(width, height, data.len()) else {
+            return false;
+        };
+        if out.len() != expected_out {
+            return false;
+        }
+        kernels.kernels.resample_into_with_mid::<3>(
+            data,
+            kernels.source,
+            kernels.target,
+            Buffers::Fresh,
+            Some(&mut self.mid),
+            out,
+        );
+        true
+    }
+
+    /// Resizes `data` into `self.slots[slot_idx]`, reusing prior slot storage (and `self.mid`
+    /// when `par_threads <= 1`).
+    pub(crate) fn resize_slot(
+        &mut self,
+        kernels: &ClipBicubic,
+        width: u32,
+        height: u32,
+        data: &[u8],
+        slot_idx: usize,
+    ) -> std::result::Result<bool, std::collections::TryReserveError> {
+        let Some(expected_out) = kernels.checked_lens(width, height, data.len()) else {
+            return Ok(false);
+        };
+        if slot_idx >= self.slots.len() {
+            self.slots.resize_with(slot_idx + 1, Vec::new);
+        }
+        let slot = &mut self.slots[slot_idx];
+        if slot.len() < expected_out {
+            slot.try_reserve_exact(expected_out - slot.len())?;
+            slot.resize(expected_out, 0);
+        } else {
+            slot.truncate(expected_out);
+        }
+        kernels.kernels.resample_into_with_mid::<3>(
+            data,
+            kernels.source,
+            kernels.target,
+            Buffers::Fresh,
+            Some(&mut self.mid),
+            slot,
+        );
+        Ok(true)
+    }
+
+    /// Borrow a previously filled output slot.
+    pub(crate) fn slot(&self, slot_idx: usize) -> &[u8] {
+        &self.slots[slot_idx]
+    }
+
+    /// Resizes `data` into slot `0`, propagating reservation errors to callers.
+    pub(crate) fn resize(
+        &mut self,
+        kernels: &ClipBicubic,
+        width: u32,
+        height: u32,
+        data: &[u8],
+    ) -> std::result::Result<Option<&[u8]>, std::collections::TryReserveError> {
+        if !self.resize_slot(kernels, width, height, data, 0)? {
+            return Ok(None);
+        }
+        Ok(Some(self.slot(0)))
+    }
+}
+
 pub(crate) struct ClipBicubic {
     source: (usize, usize),
     target: (usize, usize),
@@ -5570,17 +5678,25 @@ impl ClipBicubic {
         (width as usize, height as usize) == self.source
     }
 
+    pub(crate) fn takes_to(&self, source: (u32, u32), target: (u32, u32)) -> bool {
+        (source.0 as usize, source.1 as usize) == self.source
+            && (target.0 as usize, target.1 as usize) == self.target
+    }
+
+    fn checked_lens(&self, width: u32, height: u32, data_len: usize) -> Option<usize> {
+        let ((in_w, in_h), (out_w, out_h)) = (self.source, self.target);
+        let expected_in = in_w.checked_mul(in_h)?.checked_mul(3)?;
+        let expected_out = out_w.checked_mul(out_h)?.checked_mul(3)?;
+        (self.takes(width, height) && data_len == expected_in).then_some(expected_out)
+    }
+
     /// Resizes `data` (`width` x `height` RGB) directly into `out` (`target` RGB
     /// bytes, overwritten whole), returning `false` on a size or length mismatch.
     pub(crate) fn resize_into(&self, width: u32, height: u32, data: &[u8], out: &mut [u8]) -> bool {
-        let ((in_w, in_h), (out_w, out_h)) = (self.source, self.target);
-        let Some(expected_in) = in_w.checked_mul(in_h).and_then(|p| p.checked_mul(3)) else {
+        let Some(expected_out) = self.checked_lens(width, height, data.len()) else {
             return false;
         };
-        let Some(expected_out) = out_w.checked_mul(out_h).and_then(|p| p.checked_mul(3)) else {
-            return false;
-        };
-        if !self.takes(width, height) || data.len() != expected_in || out.len() != expected_out {
+        if out.len() != expected_out {
             return false;
         }
         self.kernels
