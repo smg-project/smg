@@ -4290,18 +4290,23 @@ fn tag_final_message(message: &mut JsonValue, marker: &str) -> Result<()> {
     Ok(())
 }
 
-/// Cut a rendering of the tagged conversation right after the continued
-/// text: at `marker`, and also past the whitespace before it when the
-/// template trimmed the marker's trailing space. The text must end right
-/// there (whitespace aside), so the cut belongs to the final message;
-/// transformers only checks that the text appears somewhere in the prompt.
-fn cut_at_final_message(mut rendered: String, text: &str, marker: &str) -> Result<String> {
+/// Cut a rendering of the tagged conversation at `marker` (and past any
+/// whitespace before it when the template trimmed the marker's space). The
+/// continued text must end right there (whitespace aside), or `after_calls`
+/// must confirm the template moved `marker` behind the turn's tool calls.
+fn cut_at_final_message(
+    mut rendered: String,
+    text: &str,
+    marker: &str,
+    after_calls: impl FnOnce(&str) -> bool,
+) -> Result<String> {
     let tag_at = rendered
         .rfind(marker.trim_end())
         .filter(|&at| {
             rendered[..at]
                 .trim_end_matches(python_isspace)
                 .ends_with(text.trim_matches(python_isspace))
+                || after_calls(&rendered[..at])
         })
         .ok_or_else(|| anyhow!("the final message does not appear in the rendered chat"))?;
     let cut = if rendered[tag_at..].starts_with(marker) {
@@ -4355,19 +4360,56 @@ pub(crate) fn continue_final_message(
         return Err(anyhow!("no final message to continue"));
     };
     let marker = continuation_marker(messages, &params);
+    let has_calls = last
+        .get("tool_calls")
+        .and_then(JsonValue::as_array)
+        .is_some_and(|calls| !calls.is_empty());
+    let params = if has_calls && params.now.is_none() {
+        ChatTemplateParams {
+            now: Some(render_instant()),
+            ..params
+        }
+    } else {
+        params
+    };
     let continued = (|| {
         let text =
             final_text(last).ok_or_else(|| anyhow!("the final message has no text to continue"))?;
         let mut tagged = last.clone();
         tag_final_message(&mut tagged, &marker)?;
-        let params = ChatTemplateParams {
-            continue_final_message: false,
-            ..params
-        };
         let mut tagged_messages = head.to_vec();
         tagged_messages.push(tagged);
-        let rendered = render(&tagged_messages, params)?;
-        cut_at_final_message(rendered, text, &marker)
+        let rendered = render(
+            &tagged_messages,
+            ChatTemplateParams {
+                continue_final_message: false,
+                ..params
+            },
+        )?;
+        cut_at_final_message(rendered, text, &marker, |before_tag| {
+            if !has_calls {
+                return false;
+            }
+            let Some(plain_last) = tagged_messages
+                .last_mut()
+                .and_then(JsonValue::as_object_mut)
+            else {
+                return false;
+            };
+            plain_last.remove("tool_calls");
+            // Re-render without tool_calls so text-stripping templates still fail.
+            render(
+                &tagged_messages,
+                ChatTemplateParams {
+                    continue_final_message: false,
+                    ..params
+                },
+            )
+            .and_then(|plain| cut_at_final_message(plain, text, &marker, |_| false))
+            .is_ok_and(|plain_cut| {
+                before_tag.starts_with(plain_cut.trim_end_matches(python_isspace))
+            })
+        })
     })();
     let reason = match continued {
         Ok(prompt) => return Ok((prompt, true)),

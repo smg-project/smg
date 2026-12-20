@@ -351,4 +351,128 @@ mod tests {
         );
         assert!(!rendered.continued_final_message);
     }
+
+    const MOVES_TAG_BEHIND_CALLS: &str = r#"
+{%- macro parse_content(content) -%}
+{%- if content is string -%}{{- content -}}
+{%- else -%}{%- for p in content -%}{%- if p['type'] == 'text' -%}{{- p['text'] -}}{%- endif -%}{%- endfor -%}
+{%- endif -%}
+{%- endmacro -%}
+{{- '<|im_start|>system\nDate: ' + strftime_now('%Y-%m-%d') + '<|im_end|>\n' -}}
+{%- for m in messages -%}
+{{- '<|im_start|>' + m.role + '\n' -}}
+{%- if m.role == 'assistant' -%}
+{%- set _cfm_tag = 'CONTINUE_FINAL_MESSAGE_TAG ' -%}
+{%- set _has_cfm = false -%}
+{%- if m.content is defined -%}
+{%- set content = parse_content(m.content) -%}
+{%- if m.tool_calls is defined and content.endswith(_cfm_tag) -%}
+{%- set _has_cfm = true -%}
+{{- content[:(content | length) - (_cfm_tag | length)] -}}
+{%- else -%}{{- content -}}{%- endif -%}
+{%- endif -%}
+{%- if m.tool_calls is defined -%}
+{{- '<|tool_call_start|>[' -}}
+{%- for tc in m.tool_calls -%}{{- tc['function']['name'] + '(' -}}
+{%- for k, v in tc['function']['arguments'].items() -%}{{- k + "='" + v + "'" -}}{%- if not loop.last -%}{{- ', ' -}}{%- endif -%}{%- endfor -%}
+{{- ')' -}}{%- if not loop.last -%}{{- ', ' -}}{%- endif -%}{%- endfor -%}
+{{- ']<|tool_call_end|>' -}}
+{%- endif -%}
+{%- if _has_cfm -%}{{- _cfm_tag -}}{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- else -%}
+{{- parse_content(m.content) + '<|im_end|>\n' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}"#;
+
+    const ANSWER_ONLY_WITH_CALLS: &str = r"
+{%- for m in messages -%}
+{%- if m.role == 'assistant' -%}
+{%- set content = m.content.split('</think>')[-1] -%}
+{%- set _cfm_tag = 'CONTINUE_FINAL_MESSAGE_TAG ' -%}
+{%- set _has_cfm = m.tool_calls is defined and content.endswith(_cfm_tag) -%}
+{{- '<|im_start|>assistant\n' -}}
+{{- content[:(content | length) - (_cfm_tag | length)] if _has_cfm else content -}}
+{%- if m.tool_calls is defined -%}{{- '<call>' + m.tool_calls[0].function.arguments.q + '</call>' -}}{%- endif -%}
+{%- if _has_cfm -%}{{- _cfm_tag -}}{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- else -%}
+{{- '<|im_start|>' + m.role + '\n' + m.content + '<|im_end|>\n' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}";
+
+    #[test]
+    fn continues_behind_tool_calls_when_the_template_moves_the_marker() {
+        let dir = TempDir::new().unwrap();
+        let tokenizer_path = dir.path().join("tokenizer.json");
+        let template_path = dir.path().join("chat_template.jinja");
+        fs::write(
+            &tokenizer_path,
+            r#"{"version": "1.0", "model": {"type": "BPE", "vocab": {"a": 0}, "merges": []}}"#,
+        )
+        .unwrap();
+        fs::write(&template_path, MOVES_TAG_BEHIND_CALLS).unwrap();
+        let tokenizer = HuggingFaceTokenizer::from_file_with_chat_template(
+            tokenizer_path.to_str().unwrap(),
+            template_path.to_str(),
+        )
+        .unwrap();
+        let call = json!({
+            "id": "c1",
+            "type": "function",
+            "function": {"name": "get_weather", "arguments": {"city": "Paris"}}
+        });
+        for content in [
+            json!("Checking now."),
+            json!([{"type": "text", "text": "Checking now."}]),
+        ] {
+            let messages = vec![
+                json!({"role": "user", "content": "Weather in Paris?"}),
+                json!({"role": "assistant", "content": content, "tool_calls": [call]}),
+            ];
+            let rendered = tokenizer
+                .apply_chat_template_with_encoding(
+                    &messages,
+                    ChatTemplateParams {
+                        continue_final_message: true,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap();
+            assert!(rendered.continued_final_message);
+            assert!(
+                rendered.text.ends_with(
+                    "<|im_start|>user\nWeather in Paris?<|im_end|>\n\
+                     <|im_start|>assistant\nChecking now.\
+                     <|tool_call_start|>[get_weather(city='Paris')]<|tool_call_end|>"
+                ),
+                "{:?}",
+                rendered.text
+            );
+        }
+
+        // A template that strips part of the text must still fail even when calls quote it.
+        let stripped = vec![
+            json!({"role": "user", "content": "Quote <think>Asked.</think>The weather"}),
+            json!({
+                "role": "assistant",
+                "content": "<think>Asked.</think>The weather",
+                "reasoning_content": "Asked.",
+                "tool_calls": [{"id": "c1", "type": "function", "function": {
+                    "name": "echo",
+                    "arguments": {"q": "<think>Asked.</think>The weather"}
+                }}]
+            }),
+        ];
+        let refused = render(ANSWER_ONLY_WITH_CALLS, &stripped, false, true, None);
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("reasoning_content")),
+            "{refused:?}"
+        );
+    }
 }
