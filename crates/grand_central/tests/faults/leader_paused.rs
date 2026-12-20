@@ -329,14 +329,31 @@ fn try_lock_lease(lease_path: &Path) -> Result<Option<File>, String> {
     let lock_path = lease_lock_path(lease_path)?;
     let file = OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(false)
         .open(&lock_path)
         .map_err(|error| format!("open {}: {error}", lock_path.display()))?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(error)) => Err(format!("lock {}: {error}", lock_path.display())),
+    }
+}
+
+async fn acquire_lock_by<T>(
+    latest: time::Instant,
+    mut try_lock: impl FnMut() -> Result<Option<T>, String>,
+) -> Result<Option<T>, String> {
+    loop {
+        let now = time::Instant::now();
+        if now > latest {
+            return Ok(None);
+        }
+        if let Some(lock) = try_lock()? {
+            return Ok((time::Instant::now() <= latest).then_some(lock));
+        }
+        if now == latest {
+            return Ok(None);
+        }
+        time::sleep(LEASE_LOOK.min(latest - now)).await;
     }
 }
 
@@ -348,6 +365,18 @@ async fn bracket_wall(
     let wall = read_wall.await;
     let after = time::Instant::now();
     (after <= latest && after - before <= DECISION_PRECISION).then_some((after, wall))
+}
+
+async fn bracket_wall_by(
+    latest: time::Instant,
+    mut read_wall: impl FnMut() -> SystemTime,
+) -> Option<(time::Instant, SystemTime)> {
+    while time::Instant::now() <= latest {
+        if let Some(sample) = bracket_wall(latest, async { read_wall() }).await {
+            return Some(sample);
+        }
+    }
+    None
 }
 
 fn check_traffic(
@@ -478,10 +507,9 @@ async fn expect_fenced_session_end(
                 }
             }
             None => {
-                if saw_not_leader {
-                    return Ok(());
-                }
-                return Err("Session closed without NotLeader after SIGCONT".to_owned());
+                return Err(format!(
+                    "Session closed cleanly without Aborted status after SIGCONT (saw_not_leader={saw_not_leader})"
+                ));
             }
             Some(Err(status)) if status.code() == Code::Aborted => {
                 if saw_not_leader {
@@ -844,7 +872,9 @@ impl PausedPair {
                 continue;
             };
             checked?;
-            let Some(lease_lock) = try_lock_lease(self.lease_file.path())? else {
+            let Some(lease_lock) =
+                acquire_lock_by(latest, || try_lock_lease(self.lease_file.path())).await?
+            else {
                 continue;
             };
             if self
@@ -853,8 +883,7 @@ impl PausedPair {
             {
                 continue;
             }
-            let Some((paused_at, paused_wall)) =
-                bracket_wall(latest, async { SystemTime::now() }).await
+            let Some((paused_at, paused_wall)) = bracket_wall_by(latest, SystemTime::now).await
             else {
                 continue;
             };
@@ -1956,15 +1985,27 @@ async fn pause_guard_resumes_a_stopped_child_on_drop() {
 fn try_lock_lease_retries_while_file_lease_lock_is_held() {
     let dir = tempfile::tempdir().expect("temp dir");
     let lease_path = dir.path().join("lease");
-    let lock_path = lease_lock_path(&lease_path).expect("lock path");
-    assert_eq!(lock_path, dir.path().join("lease.lock"));
+    assert!(
+        try_lock_lease(&lease_path).is_err(),
+        "missing FileLease lock file must error instead of creating an unused file"
+    );
 
+    let mut file_lease = FileLease::new(&lease_path);
+    let mut record = LeaseRecord::default();
+    "leader@127.0.0.1:1".clone_into(&mut record.holder);
+    record.term = 1;
+    record.acquired_at_micros = 10;
+    record.renewed_at_micros = 10;
+    record.duration_ms = 3_000;
+    file_lease
+        .write(None, &record)
+        .expect("FileLease creates its lock file");
+
+    let lock_path = lease_lock_path(&lease_path).expect("lock path");
     let held = OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(false)
         .open(&lock_path)
-        .expect("open lock");
+        .expect("open FileLease lock");
     held.lock().expect("hold flock");
     assert!(
         try_lock_lease(&lease_path)
@@ -1977,6 +2018,32 @@ fn try_lock_lease_retries_while_file_lease_lock_is_held() {
         .expect("nonblocking try_lock after release")
         .expect("lock available after drop");
     drop(acquired);
+}
+
+#[tokio::test(start_paused = true)]
+async fn acquire_lock_by_retries_busy_lock_until_deadline() {
+    let start = time::Instant::now();
+    let mut tries = 0u32;
+    let got = acquire_lock_by(start + Duration::from_millis(5), || {
+        tries += 1;
+        Ok((tries >= 4).then_some(tries))
+    })
+    .await
+    .expect("no lock error");
+    assert_eq!(got, Some(4));
+    assert_eq!(time::Instant::now(), start + Duration::from_millis(3));
+
+    let second = time::Instant::now();
+    let mut busy_tries = 0u32;
+    let timed_out = acquire_lock_by(second + Duration::from_millis(3), || {
+        busy_tries += 1;
+        Ok::<Option<()>, String>(None)
+    })
+    .await
+    .expect("no lock error");
+    assert_eq!(timed_out, None);
+    assert_eq!(busy_tries, 4);
+    assert_eq!(time::Instant::now(), second + Duration::from_millis(3));
 }
 
 #[tokio::test(start_paused = true)]
@@ -2110,24 +2177,35 @@ async fn drain_leases_fails_if_session_closes_or_rejects_even_behind_a_frame() {
     );
     drop(tx);
 
-    for (label, still_held, events) in [
+    for (label, still_held, close_sender, events, expected_err) in [
         (
             "rejected behind frame after empty",
+            false,
             false,
             vec![
                 Ok(proto::ControllerFrame::default()),
                 Err(Status::invalid_argument("bad Completed")),
             ],
+            "bad Completed",
         ),
         (
             "rejected while lease still held",
             true,
+            false,
             vec![Err(Status::invalid_argument("bad Completed"))],
+            "bad Completed",
         ),
-        ("unexpected close", false, vec![]),
+        (
+            "unexpected close",
+            false,
+            true,
+            vec![],
+            "closed unexpectedly",
+        ),
         (
             "not leader",
             true,
+            false,
             vec![Ok({
                 let mut frame = proto::ControllerFrame::default();
                 frame.frame = Some(controller_frame::Frame::NotLeader(
@@ -2135,23 +2213,29 @@ async fn drain_leases_fails_if_session_closes_or_rejects_even_behind_a_frame() {
                 ));
                 frame
             })],
+            "received NotLeader",
         ),
+        ("drain timeout", true, false, vec![], "did not drain leases"),
     ] {
         let (tx, rx) = mpsc::channel(4);
         for event in events {
             tx.send(event).await.expect("queue event");
         }
-        drop(tx);
+        let _keep_open = (!close_sender).then_some(tx);
         let mut stream = ReceiverStream::new(rx);
-        let result = drain_leases_on_live_session(&mut stream, async || {
+        let err = drain_leases_on_live_session(&mut stream, async || {
             Ok(if still_held {
                 vec![lease_row()]
             } else {
                 vec![]
             })
         })
-        .await;
-        assert!(result.is_err(), "{label}: expected failure, got {result:?}");
+        .await
+        .expect_err("expected drain failure");
+        assert!(
+            err.contains(expected_err),
+            "{label}: expected {expected_err:?}, got {err:?}"
+        );
     }
 }
 
@@ -2164,20 +2248,24 @@ async fn fenced_session_end_requires_not_leader_before_aborted() {
         ));
         frame
     };
-    for (label, events, expected_ok) in [
+    for (label, events, expected_err) in [
         (
             "not leader then aborted",
             vec![
                 Ok(not_leader_frame()),
                 Err(Status::aborted("no longer leads")),
             ],
-            true,
+            None,
         ),
-        ("not leader then close", vec![Ok(not_leader_frame())], true),
+        (
+            "not leader then clean close",
+            vec![Ok(not_leader_frame())],
+            Some("without Aborted status"),
+        ),
         (
             "bare aborted without not leader",
             vec![Err(Status::aborted("replaced"))],
-            false,
+            Some("aborted without NotLeader"),
         ),
         (
             "other frame then bare aborted",
@@ -2185,12 +2273,12 @@ async fn fenced_session_end_requires_not_leader_before_aborted() {
                 Ok(proto::ControllerFrame::default()),
                 Err(Status::aborted("replaced")),
             ],
-            false,
+            Some("aborted without NotLeader"),
         ),
         (
             "not leader then internal",
             vec![Ok(not_leader_frame()), Err(Status::internal("boom"))],
-            false,
+            Some("unexpected Session end"),
         ),
     ] {
         let (tx, rx) = mpsc::channel(4);
@@ -2200,6 +2288,15 @@ async fn fenced_session_end_requires_not_leader_before_aborted() {
         drop(tx);
         let mut stream = ReceiverStream::new(rx);
         let result = expect_fenced_session_end(&mut stream).await;
-        assert_eq!(result.is_ok(), expected_ok, "{label}: {result:?}");
+        match expected_err {
+            None => assert!(result.is_ok(), "{label}: {result:?}"),
+            Some(substr) => {
+                let err = result.expect_err("expected fenced session failure");
+                assert!(
+                    err.contains(substr),
+                    "{label}: expected {substr:?}, got {err:?}"
+                );
+            }
+        }
     }
 }
