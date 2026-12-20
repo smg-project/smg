@@ -8404,6 +8404,7 @@ impl Engine {
     pub(crate) fn selection_thresholds(&self) -> Arc<[f32]> {
         Arc::clone(&self.selection_thresholds)
     }
+
     #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn prefill_holders(&self, facts: &RequestFacts<'_>) -> PrefillHolders {

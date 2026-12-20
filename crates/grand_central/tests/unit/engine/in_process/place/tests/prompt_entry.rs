@@ -897,7 +897,7 @@ thread_local! {
 const MISS: SelectionClass = SelectionClass::new(B::ExpectedWaitFallback, O::Miss);
 const HIT: SelectionClass = SelectionClass::new(B::TreeMatch, O::DeepestHolder);
 
-/// Every placement in these tests uses a lifecycle-hearing picker and therefore holds a lease.
+/// Each placement passed here comes from a document with a lease listener and holds a lease.
 fn class_of(placed: &mut Placement<'_>) -> Option<SelectionClass> {
     let held = placed.lease_mut().expect("the placement holds its lease");
     held.decision().pick().and_then(|pick| pick.selection())

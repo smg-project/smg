@@ -348,8 +348,8 @@ fn a_booked_word_reads_as_its_plain_word() {
     }
 }
 
-/// Selection class bits sit above `Placing` in the same byte (offsets `[160, 166, 167]`),
-/// leaving `Pick`/`Targets` sizes, equality, debug output, booking, `lead` and `clear` intact.
+/// Selection class bits sit above `Placing` in the same byte (offsets `[160, 166, 167]`): sizes,
+/// placement and booking stay intact while equality and `Debug` distinguish class codes.
 #[cfg(feature = "in-process")]
 #[test]
 fn the_selection_class_costs_the_pick_no_byte() {
