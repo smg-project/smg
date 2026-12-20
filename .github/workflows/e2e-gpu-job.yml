@@ -267,6 +267,19 @@ jobs:
         if: inputs.engine == 'tokenspeed'
         uses: ./.github/actions/setup-tokenspeed
 
+      - name: Setup persistent JIT cache
+        if: inputs.gpu_vendor == 'amd'
+        env:
+          E2E_GPU_VENDOR: ${{ inputs.gpu_vendor }}
+        run: |
+          if [ "$E2E_GPU_VENDOR" = "amd" ]; then
+            # Retain existing entries on shared AMD model storage.
+            SMG_JIT_CACHE_MAX_AGE_DAYS=0 bash scripts/ci_setup_jit_cache.sh "${{ inputs.engine }}"
+          else
+            bash scripts/ci_setup_jit_cache.sh "${{ inputs.engine }}"
+          fi
+
+
       - name: Download build artifacts
         uses: ./.github/actions/download-build-artifacts
         with:
