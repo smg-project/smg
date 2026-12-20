@@ -689,3 +689,36 @@ def test_callable_load_source_with_unrelated_snapshot_method_is_not_treated_as_s
     )
     beats = recorder.heartbeats()
     assert [(b.dp_rank, b.load.running_requests) for b in beats] == [(0, 4), (1, 7)]
+
+
+def test_dp_rank_mask_bounds_and_load_changed():
+    assert load_record.dp_rank_mask(()) is None
+    assert load_record.dp_rank_mask((0, 1)) == 0b11
+    assert load_record.dp_rank_mask((4, 5)) == (1 << 4) | (1 << 5)
+    assert load_record.dp_rank_mask(range(64)) == (1 << 64) - 1
+    assert load_record.dp_rank_mask(range(65)) is None
+    assert load_record.dp_rank_mask((-1, 0)) is None
+
+    if "dp_rank_mask" not in common_pb2.EngineLoad.DESCRIPTOR.fields_by_name:
+        pytest.skip("smg_grpc_proto predates EngineLoad.dp_rank_mask")
+
+    a = _record(dp_rank_count=2, dp_rank_mask=0b0011)
+    b = _record(dp_rank_count=2, dp_rank_mask=0b1100)
+    assert load_record.load_changed(a, b)
+    assert not load_record.load_changed(a, _record(dp_rank_count=2, dp_rank_mask=0b0011))
+
+    load_record.core_only(a)
+    assert a.HasField("dp_rank_mask") and a.dp_rank_mask == 0b0011
+
+    parsed = common_pb2.EngineLoad.FromString(b.SerializeToString())
+    assert parsed.HasField("dp_rank_mask") and parsed.dp_rank_mask == 0b1100
+    older = common_pb2.EngineLoad.FromString(b"")
+    assert not older.HasField("dp_rank_mask")
+    zero = common_pb2.EngineLoad.FromString(
+        common_pb2.EngineLoad(dp_rank_mask=0).SerializeToString()
+    )
+    assert zero.HasField("dp_rank_mask") and zero.dp_rank_mask == 0
+
+    load_record.stamp_dp_ranks(b, range(65))
+    assert b.dp_rank_count == 65
+    assert not b.HasField("dp_rank_mask")

@@ -55,6 +55,13 @@ fn load_from_state_adds_the_links_liveness_and_ends_with_the_state() {
     let record = source.load(Some(1)).expect("the state's record");
     assert_eq!(record.running_requests, 3);
     assert_eq!(record.dp_rank_count, Some(1));
+    assert_eq!(record.dp_rank_mask, Some(1));
+    let wire = prost::Message::encode_to_vec(&record);
+    let decoded = <common::EngineLoad as prost::Message>::decode(wire.as_slice()).unwrap();
+    assert_eq!(
+        openai_protocol::worker::LoadRecord::dp_rank_mask(&decoded),
+        Some(1)
+    );
     assert_eq!(
         record.engine_silence_ms, None,
         "the link's silence, not the stale figure"
@@ -3580,11 +3587,24 @@ fn request_and_resident_token_counts_alone_change_the_load_record() {
             num_resident_tokens: Some(100),
             ..idle.clone()
         },
+        common::EngineLoad {
+            dp_rank_mask: Some(0b1100),
+            ..idle.clone()
+        },
     ] {
         assert!(load_changed(&idle, &changed));
         assert!(load_changed(&changed, &idle));
         assert!(!load_changed(&changed, &changed));
     }
+}
+
+#[test]
+fn dp_rank_mask_bounds_cover_1_to_64_and_omit_0_or_wider() {
+    assert_eq!(dp_rank_mask(0), None);
+    assert_eq!(dp_rank_mask(1), Some(0b1));
+    assert_eq!(dp_rank_mask(63), Some((1_u64 << 63) - 1));
+    assert_eq!(dp_rank_mask(64), Some(u64::MAX));
+    assert_eq!(dp_rank_mask(65), None);
 }
 
 /// A replay ROUTER bound on a free port, and its endpoint.

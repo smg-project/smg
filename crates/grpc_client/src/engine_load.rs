@@ -697,11 +697,13 @@ mod tests {
             memory: Some(common::EngineMemory::default()),
             queues: Some(common::EngineQueues::default()),
             disaggregation: Some(common::EngineDisaggregation::default()),
+            dp_rank_mask: Some(0b1100),
             ..Default::default()
         };
         assert_eq!(full.telemetry(), LoadTelemetry::all());
         core_only(&mut full);
         assert_eq!(full.telemetry(), LoadTelemetry::empty());
+        assert_eq!(LoadRecord::dp_rank_mask(&full), Some(0b1100));
 
         let record = common::EngineLoad {
             running_requests: 3,
@@ -710,6 +712,7 @@ mod tests {
             engine_reports_steps: Some(true),
             prefill_pending_tokens: Some(9),
             dp_rank_count: Some(4),
+            dp_rank_mask: Some(0b1111),
             ..Default::default()
         };
         assert_eq!(record.age(), Duration::from_millis(40));
@@ -717,6 +720,7 @@ mod tests {
         assert!(record.reports_every_step());
         assert_eq!(record.prefill_pending(), Some(9));
         assert_eq!(LoadRecord::dp_rank_count(&record), Some(4));
+        assert_eq!(LoadRecord::dp_rank_mask(&record), Some(0b1111));
         assert_eq!(record.snapshot().num_running_reqs, 3);
         let quiet = common::EngineLoad::default();
         assert_eq!(
@@ -725,8 +729,9 @@ mod tests {
                 quiet.engine_silence(),
                 quiet.prefill_pending(),
                 LoadRecord::dp_rank_count(&quiet),
+                LoadRecord::dp_rank_mask(&quiet),
             ),
-            (Duration::ZERO, None, None, None)
+            (Duration::ZERO, None, None, None, None)
         );
         assert!(!quiet.reports_every_step());
     }

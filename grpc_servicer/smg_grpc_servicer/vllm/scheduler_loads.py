@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 
 from smg_grpc_proto import vllm_engine_pb2 as pb
 
-from smg_grpc_servicer.load_record import engine_load_from
+from smg_grpc_servicer.load_record import dp_rank_mask, engine_load_from, stamp_dp_ranks
 from smg_grpc_servicer.vllm.loads import scheduler_load_fields
 
 _MAX_INT32 = 2**31 - 1
@@ -179,7 +179,7 @@ def load_record_lookup(engine, *, trackers=None):
     snapshots = _scheduler_stats_by_rank(engine, ranks)
     capacity, max_running = _engine_capacity(engine)
     queued_token_work = trackers is not None
-    dp_rank_count = len(ranks)
+    rank_mask = dp_rank_mask(ranks)
     only_rank = ranks[0] if len(ranks) == 1 else None
 
     def lookup(dp_rank):
@@ -193,8 +193,7 @@ def load_record_lookup(engine, *, trackers=None):
         if load is None:
             return None
         record = engine_load_from(load, queued_token_work=queued_token_work)
-        if "dp_rank_count" in record.DESCRIPTOR.fields_by_name:
-            record.dp_rank_count = dp_rank_count
+        stamp_dp_ranks(record, ranks, mask=rank_mask)
         return record
 
     return lookup

@@ -3037,18 +3037,12 @@ async fn a_disaggregated_request_is_placed_on_the_rank_of_its_rooms_residue() {
     assert!(!all.dp_rank_count_verified);
     assert!(all.loads[0].is_placeholder && !all.loads[1].is_placeholder);
     let source = kv_events::LoadFromState(Arc::downgrade(&server.state));
-    assert_eq!(
-        kv_events::LoadSource::load(&source, Some(1))
-            .expect("rank 1 record")
-            .dp_rank_count,
-        Some(2)
-    );
-    assert_eq!(
-        kv_events::LoadSource::load(&source, Some(0))
-            .expect("rank 0 placeholder")
-            .dp_rank_count,
-        Some(0)
-    );
+    let rank1 = kv_events::LoadSource::load(&source, Some(1)).expect("rank 1 record");
+    assert_eq!(rank1.dp_rank_count, Some(2));
+    assert_eq!(rank1.dp_rank_mask, Some(0b11));
+    let rank0 = kv_events::LoadSource::load(&source, Some(0)).expect("rank 0 placeholder");
+    assert_eq!(rank0.dp_rank_count, Some(0));
+    assert_eq!(rank0.dp_rank_mask, Some(0b11));
 
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
