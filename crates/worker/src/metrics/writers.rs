@@ -920,6 +920,15 @@ impl Metrics {
         }
     }
 
+    pub(crate) fn record_worker_stall_transition(worker_url: &str, reason: &'static str) {
+        counter!(
+            "smg_worker_stall_transitions_total",
+            "worker" => intern_string(worker_url),
+            "reason" => reason
+        )
+        .increment(1);
+    }
+
     /// 0 when the model's last subscription ended and no size is known.
     pub fn set_kv_block_size(model_id: &str, tokens: usize) {
         gauge!(
