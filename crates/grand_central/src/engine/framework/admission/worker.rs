@@ -1,9 +1,10 @@
 //! Each membership tracks its own load, overload marks and remaining room.
 
 use std::{
+    any::Any,
     sync::{
         atomic::{
-            fence, AtomicI64, AtomicU32, AtomicU64,
+            fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8,
             Ordering::{Acquire, Relaxed, SeqCst},
         },
         Arc,
@@ -12,15 +13,17 @@ use std::{
 };
 
 use arc_swap::Guard;
+use smg_worker::identity::basic::Worker;
 use tracing::warn;
 
 use super::{
     fits, has_room, member_among, over_bit, reaches, uncounted_bit, under, Admitted, BandEntries,
     Held, Key, LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, Since, Stated, Tally, Update,
-    NOT_READY, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED,
+    NOT_READY, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED, USAGE_FAILED, USAGE_WARNED,
 };
 use crate::{
     engine::{
+        framework::{contained, release},
         records::{DecisionClock, WorkerVerdict},
         view::{Role, WorkerId},
     },
@@ -60,7 +63,7 @@ impl Admitted {
         if due(self.valid_through.load(Acquire)) {
             let mut kept = self.kept.lock();
             if due(self.valid_through.load(Relaxed)) {
-                return self.restated(&mut kept, Update::Refresh, clock, now);
+                return self.restated(&mut kept, Update::Refresh, None, clock, now);
             }
         }
         false
@@ -459,26 +462,37 @@ impl Since {
             self.load.add_unsent(1);
         }
         if self.unobservable {
-            struct UndoOnUnwind<F: FnMut()> {
-                undo: F,
-                armed: bool,
-            }
-            impl<F: FnMut()> Drop for UndoOnUnwind<F> {
-                fn drop(&mut self) {
-                    if self.armed {
-                        (self.undo)();
-                    }
-                }
-            }
-            let mut rollback = UndoOnUnwind {
-                undo: || self.unpicked_without_rejudge(part, left, true),
-                armed: true,
-            };
-            self.judged();
-            rollback.armed = false;
+            self.judged_unobservable(part, left);
         } else {
             self.judged();
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn judged_unobservable(&self, part: Part, left: i64) {
+        struct UndoOnUnwind<'a> {
+            since: &'a Since,
+            part: Part,
+            left: i64,
+            armed: bool,
+        }
+        impl Drop for UndoOnUnwind<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.since
+                        .unpicked_without_rejudge(self.part, self.left, true);
+                }
+            }
+        }
+        let mut rollback = UndoOnUnwind {
+            since: self,
+            part,
+            left,
+            armed: true,
+        };
+        self.judged();
+        rollback.armed = false;
     }
 
     #[inline(always)]
@@ -519,7 +533,7 @@ impl Since {
         self.rejudged();
     }
 
-    /// Unwind-safe: uses only atomics, never calls custom `Worker::load()`, and marks unobservable
+    /// Unwind-safe for non-`load()` rollback: uses only atomics and marks unobservable
     /// capacity stale.
     pub(super) fn unpicked_without_rejudge(&self, part: Part, left: i64, release_in_flight: bool) {
         self.load.on.less(one(part, left));
@@ -623,6 +637,9 @@ impl Since {
         let cleared = self.stabilize(false);
         let after = self.load.in_flight();
         self.last_unobservable_in_flight.store(after, SeqCst);
+        if after == i64::MAX {
+            return self.stabilize(false);
+        }
         if cleared {
             return true;
         }
@@ -717,6 +734,13 @@ impl Since {
                 continue;
             }
             if next == was {
+                if self.load.load_panicked.load(SeqCst) {
+                    let now = self.load.over.load(SeqCst);
+                    if now != was {
+                        was = now;
+                        continue;
+                    }
+                }
                 // A smaller part can let a ticket fit without clearing a mark.
                 if notify_resized {
                     let _ = load_limits.resized(self.pool);
@@ -803,6 +827,56 @@ impl Since {
 impl LoadLimitRule {
     pub(super) fn unbound(&self, cap: f64) -> bool {
         cap.is_infinite() && matches!(self.capacity, Some(OwnLimit::RunningWindow))
+    }
+}
+
+/// Ends a restate's turn on [`super::WorkerLoad::restating`] even if the turn unwinds.
+pub(super) struct Turn<'a>(&'a AtomicU32);
+
+impl<'a> Turn<'a> {
+    pub(super) fn begin(restating: &'a AtomicU32) -> Self {
+        restating.fetch_add(1, SeqCst);
+        Self(restating)
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, SeqCst);
+    }
+}
+
+/// Contains a panic from [`Worker::load`]: latches `panicked` (electing the single logger per
+/// failure episode), releases the payload, and warns once with the worker's masked address.
+#[cold]
+#[inline(never)]
+pub(super) fn unread(worker: &dyn Worker, panicked: &AtomicBool, panic: Box<dyn Any + Send>) {
+    let first = !panicked.swap(true, SeqCst);
+    release(panic);
+    if first {
+        contained(|| {
+            warn!(
+                worker = %worker.redacted_url(),
+                "a worker's load read panicked: it reads as full"
+            );
+        });
+    }
+}
+
+/// Contains a scrape-only [`Worker::load`] panic without latching admission, marking the scrape
+/// pass failed and warning once per failure episode with the worker's masked address.
+#[cold]
+#[inline(never)]
+pub(super) fn usage_unread(worker: &dyn Worker, state: &AtomicU8, panic: Box<dyn Any + Send>) {
+    let prev = state.fetch_or(USAGE_WARNED | USAGE_FAILED, Relaxed);
+    release(panic);
+    if prev & USAGE_WARNED == 0 {
+        contained(|| {
+            warn!(
+                worker = %worker.redacted_url(),
+                "a worker's load read panicked during a usage scrape: it reports ceiling"
+            );
+        });
     }
 }
 

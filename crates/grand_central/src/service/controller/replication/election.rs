@@ -736,7 +736,9 @@ fn run_loop(
                         under,
                         "the leader that left named this replica its successor; its step follows at once"
                     );
-                    break false;
+                    named = true;
+                    next = began;
+                    continue;
                 }
                 Ok(Word::Named(false, under, take)) => {
                     elector.named_under(under, &take);

@@ -77,13 +77,16 @@ A cell that declares `controller` expects its controller, not a gateway's own en
 A cell states a count with a `metric` entry of `expect` that reads the series on that gateway: the first gateway when `of` is omitted, every gateway under `of: each`, or the named gateway.
 The entry states the rows that carry its labels, and an entry of no label states every row of the series.
 The entry holds the value of the rows it states, and the rule holds every other row, so a gateway that decides alone for a reason the cell did not name still fails the cell.
+An entry that names `until` states what its rows reached by that mark, or only what they gained from `since` when it expects `rose` alone.
+An entry with `since` and `rose` alone, and no `until`, states what its rows gained from `since` on.
+The rule holds whatever the rows gained outside those spans.
 After the gateways come to rest, the harness checks three signals on every gateway of the bed:
 
 - `smg_policy_placed_without_controller_total` must be zero under every `reason` that the cell states no count of.
 - `smg_policy_sheds_total` on each gateway's own page must be zero in every row that the cell states no count of (refusals decided by the controller count on the controller's page alone).
-- When `spec.yaml` sets `explain.sample`, `GET /policy/explain/{id}` on each gateway must not hold a local decision for any request sent to that gateway, unless the cell expects a positive `smg_policy_placed_without_controller_total` there.
+- When `spec.yaml` sets `explain.sample`, `GET /policy/explain/{id}` on each gateway must not hold a local decision for any request sent to that gateway, unless that request's send falls inside a positive `smg_policy_placed_without_controller_total` expectation there (positive `is`, `min`, or `rose` exact/`min`).
   The records are read either way, and an error reading them still fails the cell.
-  A hit on an ID that several requests to that gateway share fails too, since one record cannot be pinned to one request.
+  A hit on an ID that several requests to that gateway share always fails, since one record cannot be pinned to one request.
   `DECISION_NOT_KEPT` leaves a request unclassified, and any other refusal, such as `EXPLAIN_SAMPLE_OFF`, fails the cell.
 
 The summary is written into `trace` in `seen.json`: `explained_locally` names the requests with a local decision, and `explained_ambiguous` names the shared IDs (prefixed with `<gateway>:` when the bed has more than one gateway).

@@ -874,6 +874,16 @@ impl ZmqEngineClient {
         self.engines().first().map(|engine| &engine.ready_response)
     }
 
+    /// The handshake `READY` response of the engine serving `dp_rank`, resolving TokenSpeed's
+    /// handshake rank table when running on TokenSpeed and matching by engine index otherwise.
+    pub fn ready_response_for_rank(&self, dp_rank: u32) -> Option<&EngineCoreReadyResponse> {
+        let index = self.engine_index_of_rank(dp_rank)?;
+        self.engines()
+            .iter()
+            .find(|engine| engine.engine_id.engine_index() == Some(index))
+            .map(|engine| &engine.ready_response)
+    }
+
     /// The handshake's `data_parallel_size` is not this figure: ranks launched independently each
     /// report a size of one.
     pub fn engine_count(&self) -> usize {

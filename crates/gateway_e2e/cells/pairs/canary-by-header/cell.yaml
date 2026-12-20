@@ -24,7 +24,7 @@ expect:
   - answers:
       of: trial
       status: 200
-      worker: { d1: 3, d2: 3 }
+      worker: { p1: 3, p2: 3, d1: 3, d2: 3 }
       in_turn: true
       attempts: 2
   - metric:

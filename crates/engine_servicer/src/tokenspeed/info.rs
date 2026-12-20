@@ -10,7 +10,7 @@ use tonic::Status;
 use super::{generate, State};
 use crate::{
     health_probe::{self, Verdict},
-    load_report::{mean, rank_entries_verified, rank_entry_with_status, Capacity, RankFigures},
+    load_report::{mean, rank_entries_verified, rank_entry_with_status, RankFigures},
     proto_json::{insert_capacity, struct_from_json},
     servicer::{proto_token_ids, RequestOrigin},
 };
@@ -182,7 +182,9 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<ts::GetLoadsR
             dp_rank_count_verified: false,
         });
     }
-    let capacity = Capacity::of(&state.shared, state.model.max_running_requests);
+    let max_running_requests = state
+        .shared
+        .running_window(state.model.max_running_requests);
     let ranks = crate::kv_events::RankLoads::managed_ranks(state);
     let mut snapshot = client.get_loads_by_rank();
     let now = std::time::Instant::now();
@@ -193,11 +195,13 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<ts::GetLoadsR
     }
     let (loads, aggregate, dp_rank_count_verified) = rank_entries_verified(
         snapshot,
-        capacity.max_total_num_tokens,
+        |rank| state.shared.kv_capacity_tokens_for_rank(rank),
         &ranks,
         dp_rank,
-        |load, figures| reported_entry(state, load, figures, &capacity, client),
-        |dp_rank| unreported_entry(state, dp_rank, &capacity),
+        |load, figures| reported_entry(state, load, figures, max_running_requests, client),
+        |dp_rank, max_total_num_tokens| {
+            unreported_entry(state, dp_rank, max_running_requests, max_total_num_tokens)
+        },
     );
     let aggregate = ts::AggregateMetrics {
         total_running_reqs: aggregate.running,
@@ -227,15 +231,19 @@ pub(super) fn rank_load_with_status(
     if state.encode_role.is_some() {
         return None;
     }
-    let capacity = Capacity::of(&state.shared, state.model.max_running_requests);
+    let max_running_requests = state
+        .shared
+        .running_window(state.model.max_running_requests);
     let ranks = crate::kv_events::RankLoads::managed_ranks(state);
     rank_entry_with_status(
         |rank| client.rank_load_by_rank(rank),
-        capacity.max_total_num_tokens,
+        |rank| state.shared.kv_capacity_tokens_for_rank(rank),
         &ranks,
         dp_rank,
-        |load, figures| reported_entry(state, load, figures, &capacity, client),
-        |rank| unreported_entry(state, rank, &capacity),
+        |load, figures| reported_entry(state, load, figures, max_running_requests, client),
+        |rank, max_total_num_tokens| {
+            unreported_entry(state, rank, max_running_requests, max_total_num_tokens)
+        },
     )
 }
 
@@ -245,7 +253,7 @@ fn reported_entry(
     state: &State,
     load: &SchedulerLoadSnapshot,
     figures: &RankFigures,
-    capacity: &Capacity,
+    max_running_requests: i32,
     client: &ZmqEngineClient,
 ) -> ts::SchedulerLoad {
     let estimate = state
@@ -259,8 +267,8 @@ fn reported_entry(
         num_waiting_reqs: figures.waiting,
         num_total_reqs: figures.total,
         num_used_tokens: figures.used_tokens,
-        max_total_num_tokens: capacity.max_total_num_tokens,
-        max_running_requests: capacity.max_running_requests,
+        max_total_num_tokens: figures.max_total_num_tokens,
+        max_running_requests,
         token_usage: figures.usage,
         utilization: figures.usage,
         // The direct TokenSpeed wire reports active pages, excluding retained cache, unlike the
@@ -283,13 +291,18 @@ fn reported_entry(
     }
 }
 
-fn unreported_entry(state: &State, dp_rank: i32, capacity: &Capacity) -> ts::SchedulerLoad {
+fn unreported_entry(
+    state: &State,
+    dp_rank: i32,
+    max_running_requests: i32,
+    max_total_num_tokens: i32,
+) -> ts::SchedulerLoad {
     let estimate = state.shared.loads.estimate(dp_rank, i32::MAX);
     ts::SchedulerLoad {
         is_placeholder: true,
         dp_rank,
-        max_running_requests: capacity.max_running_requests,
-        max_total_num_tokens: capacity.max_total_num_tokens,
+        max_running_requests,
+        max_total_num_tokens,
         num_waiting_uncached_tokens: estimate.queued_token_work,
         gen_throughput: estimate.gen_throughput,
         prefill_throughput: estimate.prefill_throughput,

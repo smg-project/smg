@@ -73,11 +73,16 @@ fn a_counted_window_reads_its_own_thread_alone() {
     std::thread::scope(|scope| {
         scope.spawn(|| {
             start.wait();
+            done.wait();
+            start.wait();
             for _ in 0..1000 {
                 drop(std::hint::black_box(Vec::<u8>::with_capacity(64)));
             }
             done.wait();
         });
+        // A barrier may allocate its lock on first use: one round before the window.
+        start.wait();
+        done.wait();
         let ((), count) = counted(|| {
             start.wait();
             done.wait();
@@ -3944,4 +3949,156 @@ fn muse_spark_reuses_resized_frame_buffers_for_clips_and_batches() {
         matches!(batch_err, TransformError::ReserveRefused(ref m) if m.contains("resized frame")),
         "batch frame OOM must name resized frame, got {batch_err:?}"
     );
+}
+
+/// Invalid Muse Spark clips refuse before allocating strip or output buffers.
+#[test]
+fn muse_spark_invalid_clips_refuse_without_large_allocations() {
+    use std::process::Command;
+
+    use llm_multimodal::audio::{DecodedAudio, MuseSparkAudioProcessor};
+
+    const CHILD: &str = "SMG_MUSE_SPARK_ALLOC_PIN_CHILD";
+    const PINNED_CAP_BYTES: usize = 1024 * 1024;
+    let Some(completed) = std::env::var_os(CHILD) else {
+        // Pin SMG_AUDIO_MAX_DECODED_BYTES in a child process so host env values
+        // neither allow the over-cap clip nor preempt the kernel-size refusals.
+        let dir = tempfile::tempdir().expect("completion directory");
+        let completed = dir.path().join("completed");
+        let output = Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "muse_spark_invalid_clips_refuse_without_large_allocations",
+                "--nocapture",
+            ])
+            .env(CHILD, &completed)
+            .env("SMG_AUDIO_MAX_DECODED_BYTES", PINNED_CAP_BYTES.to_string())
+            .output()
+            .expect("run muse_spark refusal pin child");
+        assert!(
+            output.status.success(),
+            "muse_spark refusal child failed ({}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(
+            completed.is_file(),
+            "muse_spark refusal child did not run the pinned test"
+        );
+        return;
+    };
+
+    let processor = MuseSparkAudioProcessor::default();
+    // 1,610 samples at 161 Hz resample to 240,000 f32s (960,000 B: >= LARGE, < 1 MiB cap)
+    // and reach resample_kernel_size (kernel_len 175, 4,200,000 table values).
+    let impractical_161 = DecodedAudio {
+        samples: vec![0.0_f32; 1_610],
+        sample_rate: 161,
+    };
+    // 48,000 samples at 23,999 Hz resample to 48,003 f32s (192,012 B < 1 MiB cap) and reach
+    // resample_kernel_size with 3 blocks (72,011-i64 strip = 576,088 B >= LARGE).
+    let impractical_23999 = DecodedAudio {
+        samples: vec![0.0_f32; 48_000],
+        sample_rate: 23_999,
+    };
+    // 40,000 samples at 1 kHz (1:24, 15 taps) reach ensure_resampled_within_cap with a
+    // 32,782-i64 strip (262,256 B >= LARGE) and 960,000 outputs (3,840,000 B > 1 MiB cap).
+    let over_cap = DecodedAudio {
+        samples: vec![0.0_f32; 40_000],
+        sample_rate: 1_000,
+    };
+    // 65,536 samples at 16 kHz (rejected by preprocess_decoded before resampling;
+    // would also require a 32,782-i64 = 262,256 B strip and 393,216 B output).
+    let mut nan_samples = vec![0.0_f32; 65_536];
+    nan_samples[65_535] = f32::NAN;
+    let nan_clip = DecodedAudio {
+        samples: nan_samples,
+        sample_rate: 16_000,
+    };
+    let zero_rate = DecodedAudio {
+        samples: vec![0.1_f32; 16],
+        sample_rate: 0,
+    };
+    let empty = DecodedAudio {
+        samples: Vec::new(),
+        sample_rate: 16_000,
+    };
+    // Exact minimum premature buffer sizes (from transforms.rs formulas) so each case's
+    // byte allowance sits above clean refusal bookkeeping (31..256 B) and below the
+    // smallest kernel, strip, or output buffer that premature work would allocate.
+    const PHASE_SPAN_BYTES: usize = 8;
+    // 1 kHz -> 24 kHz (1:24, width 7): 2,728 B taps + 192 B phases = 2,920 B.
+    const OVER_CAP_KERNEL_BYTES: usize =
+        (24 * (2 * 7) + 5) * size_of::<i64>() + 24 * PHASE_SPAN_BYTES;
+    // 16 kHz -> 24 kHz (2:3, width 7): 376 B taps + 24 B phases = 400 B.
+    const NAN_KERNEL_BYTES: usize = (3 * (2 * 7) + 5) * size_of::<i64>() + 3 * PHASE_SPAN_BYTES;
+    // 161 Hz -> 24 kHz: 1,624-i64 strip = 12,992 B; 23,999 Hz -> 24 kHz: 48,003 f32 = 192,012 B.
+    const IMPRACTICAL_161_STRIP_BYTES: usize = ((10 - 1) * 161 + (2 * 7 + 161)) * size_of::<i64>();
+    const IMPRACTICAL_23999_OUT_BYTES: usize = 48_003 * size_of::<f32>();
+    const REFUSAL_SIMPLE_LIMIT: usize = 512;
+    const REFUSAL_IMPRACTICAL_LIMIT: usize = 1_024;
+    const NAN_LIMIT: usize = NAN_KERNEL_BYTES - 1;
+    const OVER_CAP_LIMIT: usize = OVER_CAP_KERNEL_BYTES / 2;
+    const _: () = assert!(REFUSAL_IMPRACTICAL_LIMIT < IMPRACTICAL_161_STRIP_BYTES);
+    const _: () = assert!(REFUSAL_IMPRACTICAL_LIMIT < IMPRACTICAL_23999_OUT_BYTES);
+    const _: () = assert!(NAN_LIMIT < NAN_KERNEL_BYTES);
+    const _: () = assert!(OVER_CAP_LIMIT < OVER_CAP_KERNEL_BYTES);
+
+    let cases: [(&str, Vec<DecodedAudio>, &str, usize); 6] = [
+        (
+            "zero_rate",
+            vec![zero_rate],
+            "no sample rate",
+            REFUSAL_SIMPLE_LIMIT,
+        ),
+        ("empty", vec![empty], "no samples", REFUSAL_SIMPLE_LIMIT),
+        ("nan", vec![nan_clip], "non-finite", NAN_LIMIT),
+        ("over_cap", vec![over_cap], "decoded", OVER_CAP_LIMIT),
+        (
+            "impractical_161hz",
+            vec![impractical_161],
+            "practical size",
+            REFUSAL_IMPRACTICAL_LIMIT,
+        ),
+        (
+            "impractical_23999hz",
+            vec![impractical_23999],
+            "practical size",
+            REFUSAL_IMPRACTICAL_LIMIT,
+        ),
+    ];
+
+    for (label, batch, want_needle, max_bytes) in cases {
+        let (result, count) = std::thread::scope(|scope| {
+            scope
+                .spawn(|| counted(|| processor.preprocess_decoded(&batch)))
+                .join()
+                .expect("muse_spark refusal thread")
+        });
+        let err = result.expect_err("invalid clip must refuse");
+        match want_needle {
+            "decoded" => assert!(
+                matches!(
+                    err,
+                    TransformError::DecodedTooLarge { limit, .. } if limit == PINNED_CAP_BYTES
+                ),
+                "{label}: expected DecodedTooLarge with limit {PINNED_CAP_BYTES}, got {err}"
+            ),
+            needle => assert!(
+                matches!(&err, TransformError::ShapeError(msg) if msg.contains(needle)),
+                "{label}: expected ShapeError containing {needle:?}, got {err}"
+            ),
+        }
+        assert_eq!(
+            count.large, 0,
+            "{label}: expected 0 large allocations before refusal, got {count:?}"
+        );
+        assert!(
+            count.bytes <= max_bytes,
+            "{label}: expected <= {max_bytes} B allocated before refusal, got {count:?}"
+        );
+    }
+
+    std::fs::write(&completed, b"ok").expect("record child completion");
 }

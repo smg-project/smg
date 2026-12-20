@@ -3,14 +3,13 @@ use std::collections::BTreeMap;
 use engine_zmq_client::ConnectedEngine;
 use openai_protocol::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
 
-use crate::servicer::Shared;
-
 pub(crate) struct RankFigures {
     pub(crate) dp_rank: i32,
     pub(crate) running: i32,
     pub(crate) waiting: i32,
     pub(crate) total: i32,
     pub(crate) used_tokens: i32,
+    pub(crate) max_total_num_tokens: i32,
     pub(crate) usage: f64,
 }
 
@@ -23,22 +22,8 @@ impl RankFigures {
             waiting: load.num_waiting_reqs,
             total: load.num_running_reqs.saturating_add(load.num_waiting_reqs),
             used_tokens: used_tokens.clamp(0.0, f64::from(i32::MAX)) as i32,
+            max_total_num_tokens: kv_capacity_tokens,
             usage: load.token_usage,
-        }
-    }
-}
-
-pub(crate) struct Capacity {
-    pub(crate) max_running_requests: i32,
-    pub(crate) max_total_num_tokens: i32,
-}
-
-impl Capacity {
-    /// `launcher_running_window` is zero when the launcher reported none.
-    pub(crate) fn of(shared: &Shared, launcher_running_window: i32) -> Self {
-        Self {
-            max_running_requests: shared.running_window(launcher_running_window),
-            max_total_num_tokens: shared.kv_capacity_tokens(),
         }
     }
 }
@@ -134,17 +119,17 @@ pub(crate) fn mean(values: impl ExactSizeIterator<Item = f64>) -> f64 {
 
 pub(crate) fn rank_entries<L>(
     snapshot: Vec<SchedulerLoadSnapshot>,
-    kv_capacity_tokens: i32,
+    mut kv_capacity_tokens: impl FnMut(i32) -> i32,
     ranks: &[i32],
     dp_rank: Option<i32>,
     mut reported: impl FnMut(&SchedulerLoadSnapshot, &RankFigures) -> L,
-    mut unreported: impl FnMut(i32) -> L,
+    mut unreported: impl FnMut(i32, i32) -> L,
 ) -> (Vec<L>, Aggregate) {
     let asked = |rank: i32| dp_rank.is_none_or(|wanted| wanted == rank);
     let mut entries: Vec<(i32, L)> = Vec::with_capacity(ranks.len());
     let mut shares = Vec::with_capacity(ranks.len());
     for load in snapshot.into_iter().filter(|load| asked(load.dp_rank)) {
-        let figures = RankFigures::of(&load, kv_capacity_tokens);
+        let figures = RankFigures::of(&load, kv_capacity_tokens(load.dp_rank));
         shares.push(RankLoad {
             running: figures.running,
             waiting: figures.waiting,
@@ -159,7 +144,7 @@ pub(crate) fn rank_entries<L>(
             waiting: 0,
             usage: 0.0,
         });
-        entries.push((rank, unreported(rank)));
+        entries.push((rank, unreported(rank, kv_capacity_tokens(rank))));
     }
     entries.sort_by_key(|(rank, _)| *rank);
     (
@@ -172,11 +157,11 @@ pub(crate) fn rank_entries<L>(
 /// the snapshots covered all `ranks`.
 pub(crate) fn rank_entries_verified<L>(
     reported: WorkerLoadResponse,
-    kv_capacity_tokens: i32,
+    kv_capacity_tokens: impl FnMut(i32) -> i32,
     ranks: &[i32],
     dp_rank: Option<i32>,
     reported_fn: impl FnMut(&SchedulerLoadSnapshot, &RankFigures) -> L,
-    mut unreported_fn: impl FnMut(i32) -> L,
+    mut unreported_fn: impl FnMut(i32, i32) -> L,
 ) -> (Vec<L>, Aggregate, bool) {
     let reported_unverified = reported.dp_rank_count_unverified;
     let reported_count = reported.loads.len();
@@ -188,9 +173,9 @@ pub(crate) fn rank_entries_verified<L>(
         ranks,
         dp_rank,
         reported_fn,
-        |rank| {
+        |rank, max_total_num_tokens| {
             any_placeholder = true;
-            unreported_fn(rank)
+            unreported_fn(rank, max_total_num_tokens)
         },
     );
     let verified = !loads.is_empty()
@@ -206,20 +191,18 @@ pub(crate) fn rank_entries_verified<L>(
 /// a zero-filled managed rank, `None` for any unmanaged rank.
 pub(crate) fn rank_entry_with_status<L>(
     load: impl FnOnce(u32) -> Option<SchedulerLoadSnapshot>,
-    kv_capacity_tokens: i32,
+    mut kv_capacity_tokens: impl FnMut(i32) -> i32,
     ranks: &[i32],
     dp_rank: Option<i32>,
     reported: impl FnOnce(&SchedulerLoadSnapshot, &RankFigures) -> L,
-    unreported: impl FnOnce(i32) -> L,
+    unreported: impl FnOnce(i32, i32) -> L,
 ) -> Option<(L, bool)> {
     let rank = dp_rank.or_else(|| ranks.first().copied()).unwrap_or(0);
     let index = u32::try_from(rank).ok()?;
+    let kv_capacity = kv_capacity_tokens(rank);
     match load(index) {
-        Some(load) => Some((
-            reported(&load, &RankFigures::of(&load, kv_capacity_tokens)),
-            true,
-        )),
-        None if ranks.contains(&rank) => Some((unreported(rank), false)),
+        Some(load) => Some((reported(&load, &RankFigures::of(&load, kv_capacity)), true)),
+        None if ranks.contains(&rank) => Some((unreported(rank, kv_capacity), false)),
         None => None,
     }
 }

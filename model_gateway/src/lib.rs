@@ -14,6 +14,7 @@ pub mod middleware;
 pub mod observability;
 pub mod policies;
 pub mod rate_limit;
+pub mod rayon_pool;
 pub mod rl_adapter;
 pub mod routers;
 pub mod secrets;

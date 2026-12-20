@@ -213,15 +213,14 @@ pub(super) fn server_info(state: &State) -> sg::GetServerInfoResponse {
 
 pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<sg::GetLoadsResponse, Status> {
     let client = state.shared.loads_engine()?;
-    let kv_capacity = state.shared.kv_capacity_tokens();
     let ranks = crate::kv_events::RankLoads::managed_ranks(state);
     let (loads, aggregate, dp_rank_count_verified) = rank_entries_verified(
         client.get_loads(),
-        kv_capacity,
+        |rank| state.shared.kv_capacity_tokens_for_rank(rank),
         &ranks,
         dp_rank,
-        |load, figures| reported_entry(state, load, figures, kv_capacity),
-        |dp_rank| unreported_entry(state, dp_rank, kv_capacity),
+        |load, figures| reported_entry(state, load, figures),
+        |dp_rank, max_total_num_tokens| unreported_entry(state, dp_rank, max_total_num_tokens),
     );
     let aggregate = sg::AggregateMetrics {
         total_running_reqs: aggregate.running,
@@ -249,15 +248,14 @@ pub(super) fn rank_load_with_status(
     dp_rank: Option<i32>,
 ) -> Option<(sg::SchedulerLoad, bool)> {
     let client = state.shared.engine().ok()?;
-    let kv_capacity = state.shared.kv_capacity_tokens();
     let ranks = crate::kv_events::RankLoads::managed_ranks(state);
     rank_entry_with_status(
         |index| client.rank_load(index),
-        kv_capacity,
+        |rank| state.shared.kv_capacity_tokens_for_rank(rank),
         &ranks,
         dp_rank,
-        |load, figures| reported_entry(state, load, figures, kv_capacity),
-        |rank| unreported_entry(state, rank, kv_capacity),
+        |load, figures| reported_entry(state, load, figures),
+        |rank, max_total_num_tokens| unreported_entry(state, rank, max_total_num_tokens),
     )
 }
 
@@ -265,7 +263,6 @@ fn reported_entry(
     state: &State,
     load: &SchedulerLoadSnapshot,
     figures: &RankFigures,
-    max_total_num_tokens: i32,
 ) -> sg::SchedulerLoad {
     let estimate = state
         .shared
@@ -278,7 +275,7 @@ fn reported_entry(
         num_waiting_reqs: figures.waiting,
         num_total_reqs: figures.total,
         num_used_tokens: figures.used_tokens,
-        max_total_num_tokens,
+        max_total_num_tokens: figures.max_total_num_tokens,
         max_running_requests: state.rank_window(figures.dp_rank),
         token_usage: figures.usage,
         active_token_usage: load.active_token_usage,
