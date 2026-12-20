@@ -1253,8 +1253,23 @@ mod tests {
         let reused = |pool: &'static BufferPool, kept: usize, run: &dyn Fn() -> Vec<u8>| {
             buffer_pool::with_pool(pool, || {
                 let first = run();
+                assert_eq!(pool.held(), 0, "the moved patch buffer is owned by caller");
+                let address = first.as_ptr();
+                let reference = first.clone();
+                buffer_pool::recycle(first);
                 assert_eq!(pool.held(), kept, "the buffers went back to their classes");
-                assert!(run() == first, "the bytes differ on the reused buffers");
+                let second = run();
+                assert_eq!(
+                    second.as_ptr(),
+                    address,
+                    "the second run took the first run's buffer"
+                );
+                assert!(
+                    second == reference,
+                    "the bytes differ on the reused buffers"
+                );
+                buffer_pool::recycle(second);
+                assert_eq!(pool.held(), kept);
             });
         };
         reused(&BATCH, 4 << 20, &|| bytes(image.preprocess(&[&frame])));
