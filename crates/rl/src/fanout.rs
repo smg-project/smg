@@ -110,17 +110,14 @@ pub async fn run_fanout_with_selector(
                     } => Some(connection_mode.clone()),
                     _ => None,
                 };
-                let (error, message) = match cleanup_error {
-                    Some(err) => (
-                        "cache_cleanup_failed",
-                        format!("{e}; gateway cache cleanup failed: {err}"),
-                    ),
-                    None => (e.code(), e.to_string()),
+                let message = match cleanup_error {
+                    Some(err) => format!("{e}; gateway cache cleanup failed: {err}"),
+                    None => e.to_string(),
                 };
                 report.failed.push(RlFailedCall {
                     worker_id: w.id.clone(),
                     url: w.url.clone(),
-                    error: error.to_string(),
+                    error: e.code().to_string(),
                     message,
                     status: None,
                     connection_mode,

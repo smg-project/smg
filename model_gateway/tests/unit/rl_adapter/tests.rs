@@ -1772,10 +1772,13 @@ async fn rl_flush_cache_clears_trailing_slash_http_dp_siblings() {
 
 #[test]
 fn registry_rl_view_dp_rank_urls_uses_snapshot_for_encoders_and_trailing_slashes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use openai_protocol::{
         model_card::ModelCard,
         worker::{HealthCheckConfig, WorkerType},
     };
+    use smg_worker::test_support::counting_url_reads;
 
     let encode_dp = |rank: usize| -> Arc<dyn Worker> {
         Arc::new(
@@ -1793,12 +1796,19 @@ fn registry_rl_view_dp_rank_urls_uses_snapshot_for_encoders_and_trailing_slashes
                 .build(),
         )
     };
+    let unrelated_reads = Arc::new(AtomicUsize::new(0));
+    let unrelated_dp = counting_url_reads(
+        rl_sglang_worker("http://other-dp:30000", Some((0, 2))),
+        Arc::clone(&unrelated_reads),
+    );
     let view = view_over(vec![
         encode_dp(0),
         encode_dp(1),
         rl_sglang_worker("http://dp-enc:30000/", None),
+        unrelated_dp,
         grpc_worker("grpc://unrelated:50051"),
     ]);
+    unrelated_reads.store(0, Ordering::SeqCst);
 
     let mut urls = view.dp_rank_urls("http://dp-enc:30000");
     urls.sort();
@@ -1809,11 +1819,16 @@ fn registry_rl_view_dp_rank_urls_uses_snapshot_for_encoders_and_trailing_slashes
             "http://dp-enc:30000/@1".to_string(),
         ]
     );
+    assert_eq!(
+        unrelated_reads.load(Ordering::SeqCst),
+        0,
+        "cold dp_rank_urls lookup must not read unrelated workers"
+    );
     assert!(
         view.control_clients
             .lock()
             .expect("control_clients")
             .is_empty(),
-        "dp_rank_urls must read ModelWorkerSnapshot directly without building control clients"
+        "dp_rank_urls must read RoutingSnapshot directly without building control clients"
     );
 }

@@ -136,6 +136,7 @@ pub struct RoutingSnapshot {
     pool_summaries: [Option<Arc<PoolRoutingSummary>>; RoutingPool::COUNT],
     on_wire: FxHashMap<(RoutingPool, Wire), Workers>,
     ranks: [RanksByUrl; RoutingPool::COUNT],
+    dp_ranks: RanksByUrl,
     empty: Workers,
     sglang_grpc: [usize; RoutingPool::COUNT],
     scoped: FxHashMap<InferencePoolKey, InferencePoolCounts>,
@@ -161,9 +162,13 @@ impl Generation for RoutingSnapshot {
         let mut pools: [Vec<_>; RoutingPool::COUNT] = Default::default();
         let mut parts = FxHashMap::<(RoutingPool, Wire), Vec<_>>::default();
         let mut ranks: [FxHashMap<&str, Vec<_>>; RoutingPool::COUNT] = Default::default();
+        let mut dp_ranks: FxHashMap<&str, Vec<_>> = FxHashMap::default();
         let mut sglang_grpc = [0; RoutingPool::COUNT];
         let mut scoped = FxHashMap::<&str, InferencePoolCounts>::default();
         for worker in members.iter() {
+            if worker.is_dp_aware() {
+                dp_ranks.entry(worker.base_url()).or_default().push(worker);
+            }
             let spec = &worker.metadata().spec;
             let pool = RoutingPool::of(worker.as_ref(), spec.runtime_type);
             let wire = Self::wire_of(worker.as_ref());
@@ -237,6 +242,10 @@ impl Generation for RoutingSnapshot {
                 .map(|(url, ranks)| (url.into(), ranks.into_iter().cloned().collect()))
                 .collect()
         });
+        let dp_ranks = dp_ranks
+            .into_iter()
+            .map(|(url, ranks)| (url.into(), ranks.into_iter().cloned().collect()))
+            .collect();
         let mut first = None;
         let several_models = members.iter().any(|worker| {
             any_model_shown(worker.as_ref(), &mut |model_id| {
@@ -249,6 +258,7 @@ impl Generation for RoutingSnapshot {
             pool_summaries,
             on_wire,
             ranks,
+            dp_ranks,
             empty,
             sglang_grpc,
             scoped,
@@ -297,6 +307,13 @@ impl RoutingSnapshot {
     /// order.
     pub fn ranks_at(&self, pool: RoutingPool, base_url: &str) -> &[Arc<dyn Worker>] {
         self.ranks[pool.index()]
+            .get(base_url)
+            .map_or(&[][..], |ranks| &**ranks)
+    }
+
+    /// All DP-aware workers at `base_url` across every worker role (including HTTP encoders).
+    pub fn dp_ranks_at(&self, base_url: &str) -> &[Arc<dyn Worker>] {
+        self.dp_ranks
             .get(base_url)
             .map_or(&[][..], |ranks| &**ranks)
     }
@@ -768,5 +785,68 @@ mod tests {
             .generation("m")
             .pool_summary(RoutingPool::GrpcPipelineRegular)
             .is_none());
+    }
+
+    #[test]
+    fn dp_ranks_at_indexes_all_roles_at_publication_and_cold_lookup_reads_no_unrelated_workers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::test_support::counting_url_reads;
+
+        let encode_dp = |rank: usize| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new("http://dp-enc:30000/")
+                    .model(ModelCard::new("llama"))
+                    .worker_type(WorkerType::Encode)
+                    .connection_mode(ConnectionMode::Http)
+                    .runtime_type(RuntimeType::Sglang)
+                    .dp_config(rank, 2)
+                    .build(),
+            )
+        };
+        let non_dp: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://dp-enc:30000/")
+                .model(ModelCard::new("llama"))
+                .connection_mode(ConnectionMode::Http)
+                .runtime_type(RuntimeType::Sglang)
+                .build(),
+        );
+        let unrelated_reads = Arc::new(AtomicUsize::new(0));
+        let unrelated = counting_url_reads(
+            Arc::new(
+                BasicWorkerBuilder::new("http://other-dp:30000")
+                    .model(ModelCard::new("llama"))
+                    .connection_mode(ConnectionMode::Http)
+                    .runtime_type(RuntimeType::Sglang)
+                    .dp_config(0, 2)
+                    .build(),
+            ),
+            Arc::clone(&unrelated_reads),
+        );
+
+        let registry = WorkerRegistry::<RoutingSnapshot>::new();
+        registry.register(encode_dp(0)).unwrap();
+        registry.register(encode_dp(1)).unwrap();
+        registry.register(non_dp).unwrap();
+        registry.register(unrelated).unwrap();
+
+        let snapshot = registry.global_generation();
+        unrelated_reads.store(0, Ordering::SeqCst);
+
+        let mut urls: Vec<&str> = snapshot
+            .dp_ranks_at("http://dp-enc:30000")
+            .iter()
+            .map(|w| w.url())
+            .collect();
+        urls.sort_unstable();
+        assert_eq!(
+            urls,
+            vec!["http://dp-enc:30000/@0", "http://dp-enc:30000/@1"]
+        );
+        assert_eq!(
+            unrelated_reads.load(Ordering::SeqCst),
+            0,
+            "cold dp_ranks_at lookup must not read unrelated workers"
+        );
     }
 }

@@ -252,9 +252,10 @@ impl RlWorkerView for RegistryRlView {
     fn dp_rank_urls(&self, base_url: &str) -> Vec<String> {
         self.registry
             .global_generation()
-            .dp_rank_urls(base_url)
+            .routing()
+            .dp_ranks_at(base_url)
             .iter()
-            .map(ToString::to_string)
+            .map(|w| w.url().to_string())
             .collect()
     }
 }

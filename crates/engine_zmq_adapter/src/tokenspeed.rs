@@ -643,6 +643,9 @@ pub(crate) struct TokenSpeedHandshakes {
 }
 
 fn control_ranks_of(engines: &[ConnectedEngine], ranks: &RankIndices) -> Vec<Option<u32>> {
+    if engines.len() > 1 && ranks.len() <= 1 {
+        return vec![None; engines.len()];
+    }
     let by_idx: std::collections::HashMap<u32, u32> = ranks
         .indices
         .iter()

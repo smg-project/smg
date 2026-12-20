@@ -4065,87 +4065,91 @@ mod tests {
             protocol::control::ControlReplySlim,
         };
 
-        let dir = tempfile::tempdir().unwrap();
-        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
-        let (handshake, input, output) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
-        let ready_for = |declared_rank: u32| EngineCoreReadyResponse {
-            data_parallel_rank: declared_rank,
-            data_parallel_size: 2,
-            positional_layouts: BTreeMap::from([(
-                "ControlReplySlim".to_string(),
-                ["call_id", "success", "message", "engine_index"]
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect(),
-            )]),
-            ..default_ready_response()
-        };
-        let (client, eng_wide, eng_idx1) = tokio::join!(
-            ZmqEngineClient::connect(
-                &handshake,
-                &input,
-                &output,
-                2,
-                "org/repo".to_string(),
-                EosTokenIds::default(),
-                RuntimeType::TokenSpeed,
-                Duration::from_secs(10),
-            ),
-            connect_to_frontend(&handshake, EngineId::from(b"abc"), ready_for(0)),
-            connect_to_frontend(&handshake, EngineId::from_engine_index(1), ready_for(1)),
-        );
-        let client = client.expect("adapter connect");
-        let (mut in_wide, mut out_wide) = eng_wide.expect("wide engine").split();
-        let (mut in_idx1, mut out_idx1) = eng_idx1.expect("idx1 engine").split();
-        let (replies, (), ()) = tokio::join!(
-            client.rl_control_call_with_ranks("flush_cache", None, Duration::from_secs(10)),
-            async {
-                let frames = in_wide.recv_frames().await.unwrap();
-                let (call_id, _, _): (i64, String, Vec<OpaqueValue>) =
-                    decode_msgpack(frames[1].as_ref()).unwrap();
-                let reply = ControlReplySlim {
-                    call_id,
-                    success: true,
-                    message: None,
-                    engine_index: 0,
-                };
-                out_wide
-                    .send_frames(vec![bytes::Bytes::from(encode_msgpack(&reply).unwrap())])
-                    .await
-                    .unwrap();
-            },
-            async {
-                let frames = in_idx1.recv_frames().await.unwrap();
-                let (call_id, _, _): (i64, String, Vec<OpaqueValue>) =
-                    decode_msgpack(frames[1].as_ref()).unwrap();
-                let reply = ControlReplySlim {
-                    call_id,
-                    success: false,
-                    message: Some("rank 1 busy".to_string()),
-                    engine_index: 1,
-                };
-                out_idx1
-                    .send_frames(vec![bytes::Bytes::from(encode_msgpack(&reply).unwrap())])
-                    .await
-                    .unwrap();
-            },
-        );
-        let mut replies: Vec<(Option<u32>, bool, String)> = replies
-            .expect("ranked replies")
-            .into_iter()
-            .map(|(rank, res)| {
-                let (ok, msg) = res.expect("rank reply");
-                (rank, ok, msg)
-            })
-            .collect();
-        replies.sort_by_key(|(rank, _, _)| *rank);
-        assert_eq!(
-            replies,
-            vec![
-                (None, true, String::new()),
-                (Some(0), false, "rank 1 busy".to_string()),
-            ]
-        );
+        for (wide_ok, idx1_ok, wide_msg, idx1_msg) in [
+            (true, false, None, Some("rank 1 busy")),
+            (false, true, Some("wide busy"), None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+            let (handshake, input, output) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+            let ready_for = |declared_rank: u32| EngineCoreReadyResponse {
+                data_parallel_rank: declared_rank,
+                data_parallel_size: 2,
+                positional_layouts: BTreeMap::from([(
+                    "ControlReplySlim".to_string(),
+                    ["call_id", "success", "message", "engine_index"]
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect(),
+                )]),
+                ..default_ready_response()
+            };
+            let (client, eng_wide, eng_idx1) = tokio::join!(
+                ZmqEngineClient::connect(
+                    &handshake,
+                    &input,
+                    &output,
+                    2,
+                    "org/repo".to_string(),
+                    EosTokenIds::default(),
+                    RuntimeType::TokenSpeed,
+                    Duration::from_secs(10),
+                ),
+                connect_to_frontend(&handshake, EngineId::from(b"abc"), ready_for(0)),
+                connect_to_frontend(&handshake, EngineId::from_engine_index(1), ready_for(1)),
+            );
+            let client = client.expect("adapter connect");
+            let (mut in_wide, mut out_wide) = eng_wide.expect("wide engine").split();
+            let (mut in_idx1, mut out_idx1) = eng_idx1.expect("idx1 engine").split();
+            let (replies, (), ()) = tokio::join!(
+                client.rl_control_call_with_ranks("flush_cache", None, Duration::from_secs(10)),
+                async {
+                    let frames = in_wide.recv_frames().await.unwrap();
+                    let (call_id, _, _): (i64, String, Vec<OpaqueValue>) =
+                        decode_msgpack(frames[1].as_ref()).unwrap();
+                    let reply = ControlReplySlim {
+                        call_id,
+                        success: wide_ok,
+                        message: wide_msg.map(str::to_string),
+                        engine_index: 0,
+                    };
+                    out_wide
+                        .send_frames(vec![bytes::Bytes::from(encode_msgpack(&reply).unwrap())])
+                        .await
+                        .unwrap();
+                },
+                async {
+                    let frames = in_idx1.recv_frames().await.unwrap();
+                    let (call_id, _, _): (i64, String, Vec<OpaqueValue>) =
+                        decode_msgpack(frames[1].as_ref()).unwrap();
+                    let reply = ControlReplySlim {
+                        call_id,
+                        success: idx1_ok,
+                        message: idx1_msg.map(str::to_string),
+                        engine_index: 1,
+                    };
+                    out_idx1
+                        .send_frames(vec![bytes::Bytes::from(encode_msgpack(&reply).unwrap())])
+                        .await
+                        .unwrap();
+                },
+            );
+            let mut replies: Vec<(Option<u32>, bool, String)> = replies
+                .expect("ranked replies")
+                .into_iter()
+                .map(|(rank, res)| {
+                    let (ok, msg) = res.expect("rank reply");
+                    (rank, ok, msg)
+                })
+                .collect();
+            replies.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+            let mut expected = vec![
+                (None, wide_ok, wide_msg.unwrap_or_default().to_string()),
+                (None, idx1_ok, idx1_msg.unwrap_or_default().to_string()),
+            ];
+            expected.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+            assert_eq!(replies, expected);
+        }
     }
 
     #[tokio::test]

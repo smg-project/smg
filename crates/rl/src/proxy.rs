@@ -150,7 +150,7 @@ async fn clear_cache(
     state: &RlState,
     worker: &RlWorkerInfo,
     req: &ProxyRequest,
-    ok_ranks: Option<&[usize]>,
+    ok_ranks: Option<&std::collections::HashSet<usize>>,
 ) -> Option<String> {
     let hook = state.cache_clear.as_ref()?;
     if !request_flushes_cache(req) {
@@ -445,11 +445,11 @@ async fn call_over_engine_connection(
             && replies
                 .iter()
                 .any(|(rank, res)| rank.is_none() && matches!(res, Ok(r) if r.success));
-        let ok: Vec<usize> = replies
+        let ok: std::collections::HashSet<usize> = replies
             .iter()
             .filter_map(|(rank, res)| matches!(res, Ok(r) if r.success).then_some(*rank).flatten())
             .collect();
-        let hook_err = clear_cache(state, worker, req, partial.then_some(ok.as_slice())).await;
+        let hook_err = clear_cache(state, worker, req, partial.then_some(&ok)).await;
         let unmapped_err =
             unmapped.then(|| "one or more flushed ranks had no mapped DP rank".to_string());
         match (hook_err, unmapped_err) {
