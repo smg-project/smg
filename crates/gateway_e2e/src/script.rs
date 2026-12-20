@@ -177,7 +177,7 @@ pub struct Seen {
     #[serde(skip)]
     pub gateway_started_at: BTreeMap<String, Vec<(usize, Duration)>>,
     #[serde(skip)]
-    pub replaced_at: BTreeMap<String, usize>,
+    pub replaced_at: BTreeMap<String, (usize, usize)>,
 }
 
 impl Seen {
@@ -417,7 +417,7 @@ async fn run_steps<'a>(
                 let prior_own = own.get(worker.as_str()).copied().unwrap_or(0);
                 seen.own_before_replace.insert(worker.clone(), prior_own);
                 seen.replaced_at
-                    .insert(worker.clone(), seen.receipts.sent.len());
+                    .insert(worker.clone(), (seen.receipts.sent.len(), index));
             }
             Step::Kill(Kill::Process(worker)) => {
                 membership::kill(worker, bed, open).await.with_context(at)?;

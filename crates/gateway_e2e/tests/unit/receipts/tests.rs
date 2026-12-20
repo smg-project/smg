@@ -478,3 +478,20 @@ fn bare_empty_wire_id_resolves_only_for_grpc_empty_rid_owners() {
     assert_eq!(http.attempts(&with_rid), 0);
     assert_eq!(http.unowned_for(&refused).count(), 1);
 }
+
+#[test]
+fn direct_untrimmed_http_send_does_not_collide_with_open_gateway_body_rid() {
+    let mut receipts = Receipts::default();
+    let direct = receipts.issue("direct", 0, Some("a"), false, Some(" dup"), None);
+    let _gw = receipts.issue("gw", 0, None, true, Some("bad id"), Some("dup"));
+    receipts.ingest([
+        receipt("a", 1, 100, "", Some("dup")),
+        receipt("a", 2, 200, "dup", Some("smg-minted")),
+    ]);
+    assert_eq!(
+        receipts.ambiguity(&direct),
+        None,
+        "direct HTTP send with `\" dup\"` must not collide on wire key `dup` with open gateway body.rid"
+    );
+    assert_eq!(receipts.attempts(&direct), 1);
+}

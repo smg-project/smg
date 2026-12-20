@@ -640,3 +640,72 @@ fn pair_fleet_open_send_waits_for_both_prefill_and_decode_totals() {
     assert!(CountTarget::PairFleet.reached((3, 5), (5, 7), 2));
     assert!(!CountTarget::PairFleet.reached((3, 5), (5, 6), 2));
 }
+
+#[test]
+fn configured_request_id_header_trims_ows_and_does_not_assume_sent_id_selected() {
+    let bed = bed();
+    let client = http::client().unwrap();
+    let u1 = "01945a2b-1234-7def-89ab-cdef01234567";
+    let u2 = "01945a2b-1234-7def-89ab-cdef01234568";
+
+    // With `--request-id-headers x-correlation-id x-request-id`, open `x-request-id: " dup"`
+    // and open `x-correlation-id: " dup"` both trim to wire base `dup`.
+    let id_headers = vec!["x-correlation-id".to_string(), "x-request-id".to_string()];
+    let mut receipts = Receipts::default();
+    receipts.grpc = true;
+    let first: SendStep =
+        serde_yaml::from_str("{ as: s1, open: true, headers: { x-request-id: \" dup\" } }")
+            .unwrap();
+    let second: SendStep =
+        serde_yaml::from_str("{ as: s2, open: true, headers: { x-correlation-id: \" dup\" } }")
+            .unwrap();
+    requests(&first, &id_headers, &bed, &client, &mut receipts).unwrap();
+    requests(&second, &id_headers, &bed, &client, &mut receipts).unwrap();
+    assert_eq!(receipts.sent[0].echoed_id.as_deref(), Some("dup"));
+    assert_eq!(
+        receipts.sent[1].echoed_id.as_deref(),
+        Some("dup"),
+        "selected custom header `x-correlation-id: \" dup\"` must trim OWS before validation"
+    );
+    receipts.ingest([
+        crate::receipts::Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 100,
+            request_id: format!("dup-{u1}"),
+            x_request_id: None,
+        },
+        crate::receipts::Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 2,
+            arrived_unix_ns: 200,
+            request_id: format!("dup-{u2}"),
+            x_request_id: None,
+        },
+    ]);
+    assert!(
+        receipts.receipts_of_sent(0).is_empty() && receipts.unmatched.len() == 2,
+        "both gRPC receipts must be shared across s1 and s2 rather than matched to s1 alone"
+    );
+
+    // When `x-request-id` is NOT in `--request-id-headers`, sending `x-request-id: " dup"`
+    // must NOT claim wire base `dup`.
+    let custom_only = vec!["x-correlation-id".to_string()];
+    let mut unselected = Receipts::default();
+    unselected.grpc = true;
+    requests(&first, &custom_only, &bed, &client, &mut unselected).unwrap();
+    unselected.ingest([crate::receipts::Receipt {
+        worker: "a".to_string(),
+        role: None,
+        seq: 1,
+        arrived_unix_ns: 100,
+        request_id: format!("dup-{u1}"),
+        x_request_id: None,
+    }]);
+    assert!(
+        unselected.receipts_of_sent(0).is_empty(),
+        "unselected `x-request-id: \" dup\"` must not claim wire base `dup`"
+    );
+}

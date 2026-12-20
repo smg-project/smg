@@ -313,9 +313,7 @@ fn requests(
                 receipts.set_via(&send.name, number, Some(via));
             }
             let selected = match selected_id {
-                Some(crate::cell::SelectedRequestId::Known { name, value })
-                    if !name.eq_ignore_ascii_case(REQUEST_ID_HEADER) =>
-                {
+                Some(crate::cell::SelectedRequestId::Known { value, .. }) => {
                     Some(fill(value, Some(number), bed))
                 }
                 Some(crate::cell::SelectedRequestId::Transport(name)) => {
@@ -324,8 +322,9 @@ fn requests(
                 _ => None,
             };
             if let Some(selected) = selected {
-                if crate::receipts::is_acceptable_inbound_id(&selected) {
-                    receipts.rebind(&send.name, number, &selected);
+                let selected = selected.trim_matches([' ', '\t']);
+                if crate::receipts::is_acceptable_inbound_id(selected) {
+                    receipts.rebind(&send.name, number, selected);
                 }
             }
             let request = if typed {

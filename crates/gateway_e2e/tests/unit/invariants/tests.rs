@@ -4647,6 +4647,7 @@ fn open_untrimmed_grpc_request_id_blocks_stopped_credit() {
     one_restart.set_via("s1", 0, Some("g1"));
     one_restart.issue("s2", 0, None, true, Some(" dup"), None);
     one_restart.set_via("s2", 0, Some("g1"));
+    one_restart.rebind("s2", 0, "dup");
     one_restart.ingest([
         mk_receipt(1, 100, "11111111-2222-3333-4444-555555555555"),
         mk_receipt(2, 200, "66666666-7777-8888-9999-aaaaaaaaaaaa"),
@@ -4676,6 +4677,7 @@ fn open_untrimmed_grpc_request_id_blocks_stopped_credit() {
     two_restarts.set_via("s2", 0, Some("g1"));
     two_restarts.issue("s3", 0, None, true, Some(" dup"), None);
     two_restarts.set_via("s3", 0, Some("g1"));
+    two_restarts.rebind("s3", 0, "dup");
     two_restarts.ingest([
         mk_receipt(1, 100, "11111111-2222-3333-4444-555555555555"),
         mk_receipt(2, 200, "66666666-7777-8888-9999-aaaaaaaaaaaa"),
@@ -4745,7 +4747,7 @@ fn pre_replace_rebound_send_does_not_block_post_replace_stopped_credit() {
     let page = vec![sample(BOOKED, &[("worker", "http://127.0.0.1:7001")], 0.0)];
     let seen = Seen {
         receipts,
-        replaced_at: [("a".to_string(), 1)].into(),
+        replaced_at: [("a".to_string(), (1, 1))].into(),
         stopped_gateways: vec![script::StoppedGateway {
             name: "gateway".to_string(),
             step: 3,
@@ -4784,7 +4786,7 @@ fn pre_replace_rebound_send_does_not_block_post_replace_stopped_credit() {
     ]);
     let seen_live = Seen {
         receipts: with_survivor,
-        replaced_at: [("a".to_string(), 1)].into(),
+        replaced_at: [("a".to_string(), (1, 1))].into(),
         stopped_gateways: vec![script::StoppedGateway {
             name: "gateway".to_string(),
             step: 3,
@@ -4797,5 +4799,97 @@ fn pre_replace_rebound_send_does_not_block_post_replace_stopped_credit() {
     assert!(
         placed_since_registration(&seen_live, bed.worker("a").unwrap(), 3),
         "pre-replace receipt must not be credited toward the new registration's count"
+    );
+}
+
+#[test]
+fn terminated_open_send_before_worker_replace_does_not_block_credit() {
+    use crate::{
+        bed::tests::set_prior_receipts,
+        receipts::{Receipt, Receipts},
+    };
+
+    let mut bed = bed_of(&[("a", "grpc://127.0.0.1:7001")]);
+    let r0 = Receipt {
+        worker: "a".to_string(),
+        role: None,
+        seq: 1,
+        arrived_unix_ns: 100,
+        request_id: "dup-11111111-2222-3333-4444-555555555555".to_string(),
+        x_request_id: None,
+    };
+    let r1 = Receipt {
+        worker: "a".to_string(),
+        role: None,
+        seq: 1,
+        arrived_unix_ns: 200,
+        request_id: "dup-66666666-7777-8888-9999-aaaaaaaaaaaa".to_string(),
+        x_request_id: None,
+    };
+    set_prior_receipts(&mut bed, 0, vec![r0.clone()]);
+
+    let mut receipts = Receipts::default();
+    receipts.grpc = true;
+    receipts.issue("before", 0, None, true, Some(" dup"), None);
+    receipts.set_via("before", 0, Some("g1"));
+    receipts.rebind("before", 0, "dup");
+    receipts.issue("after", 0, None, false, Some("dup"), None);
+    receipts.set_via("after", 0, Some("g1"));
+    receipts.ingest([r0, r1]);
+    assert_eq!(receipts.unmatched.len(), 2);
+
+    let page = vec![sample(BOOKED, &[("worker", "grpc://127.0.0.1:7001")], 0.0)];
+    let seen = Seen {
+        receipts: receipts.clone(),
+        replaced_at: [("a".to_string(), (1, 2))].into(),
+        stopped_gateways: vec![
+            script::StoppedGateway {
+                name: "g1".to_string(),
+                step: 1,
+                sent_end: 1,
+                page: page.clone(),
+                ..script::StoppedGateway::default()
+            },
+            script::StoppedGateway {
+                name: "g1".to_string(),
+                step: 4,
+                sent_end: 2,
+                page: page.clone(),
+                ..script::StoppedGateway::default()
+            },
+        ],
+        ..Seen::default()
+    };
+    assert!(
+        !placed_since_registration(&seen, bed.worker("a").unwrap(), 2),
+        "open send terminated by gateway restart before worker replace must not block post-replace credit"
+    );
+
+    // Converse: if g1 stopped AFTER worker replace (even with no sends between replace and stop),
+    // the pre-replace open send stays a candidate so its unbooked post-replace receipt is not hidden.
+    let seen_after = Seen {
+        receipts,
+        replaced_at: [("a".to_string(), (1, 1))].into(),
+        stopped_gateways: vec![
+            script::StoppedGateway {
+                name: "g1".to_string(),
+                step: 2,
+                sent_end: 1,
+                page: Vec::new(),
+                ..script::StoppedGateway::default()
+            },
+            script::StoppedGateway {
+                name: "g1".to_string(),
+                step: 4,
+                sent_end: 2,
+                page,
+                ..script::StoppedGateway::default()
+            },
+        ],
+        ..Seen::default()
+    };
+    assert!(
+        placed_since_registration(&seen_after, bed.worker("a").unwrap(), 2),
+        "open send whose gateway stopped after worker replace must remain a candidate"
     );
 }
