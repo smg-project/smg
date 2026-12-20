@@ -732,11 +732,11 @@ impl Assembler {
     /// naming nothing open is refused at no cost ([`Self::refuse_stray_close`]). Inside an element
     /// holding text, or nothing yet, a closing tag is text unless the template's separator stands
     /// right before it (never inside a value); then it closes through as between elements, but one
-    /// that pairs with a tag the value took as its text (`nested`, a count) stays text, and a value
-    /// with the start of a tag in its text closes at its own tag alone. Without the separator, an
-    /// element declared a list or an object holding only whitespace is written empty as the tag
-    /// naming the element directly around it closes through it; where that would nest past
-    /// [`DEEPEST`] the tag is text.
+    /// that pairs with a tag the value took as its text behind a separator, or inside one
+    /// (`nested`), stays text, and a held value with the start of a tag in its text closes at its
+    /// own tag alone. Without the separator, an element declared a list or an object holding only
+    /// whitespace is written empty as the tag naming the element directly around it closes through
+    /// it; where that would nest past [`DEEPEST`] the tag is text.
     fn close_tag(&mut self, name: &str, bytes: String, declared: &Declared, out: &mut Events) {
         if self.open.last().is_some_and(|element| element.key == name) {
             self.close_element(&bytes, out);
