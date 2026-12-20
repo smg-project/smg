@@ -1,0 +1,93 @@
+shows: A request held behind a full load limit is cancelled by the client, bringing smg_policy_admission_held back to 0, counting its ticket as ended by client, and freeing its queue slot for a later request.
+
+not_under:
+  - file: not-under-size-two.yaml
+    why: A queue of size two holds `while-held` alongside `queued` instead of refusing it with 429 policy_hold_full.
+
+workers:
+  # One decode pass every 250 ms: a request of N output tokens runs N - 1 passes.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Until the load limit counts the worker: in the bulk band so band 0 counts leave it out.
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  # Runs ~7 seconds and fills the load limit while it runs.
+  - send:
+      as: ahead
+      headers: { x-smg-priority: bulk }
+      open: true
+      body: { model: mock-model, max_tokens: 28, messages: [{ role: user, content: hello }] }
+  - until:
+      report_read: { worker: a, running: 1 }
+  # Held in the size-1 queue, then dropped by the client after 1.5 seconds.
+  - send:
+      as: queued
+      open: true
+      held: true
+      cancel: { after_ms: 1500 }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 }
+  # While `queued` holds the queue's one slot, this request finds it full.
+  - send:
+      as: while-held
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  # Once `queued` cancels, the held gauge drops back to 0 and its ticket ends as `client`.
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 0 }
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: client }
+        is: 1
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions, status_code: "499" }
+        is: 1
+  # The freed slot takes a new request while `ahead` still runs, then places it when `ahead` ends.
+  - send:
+      as: after-cancel
+      body: { model: mock-model, max_tokens: 2, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        min: 1
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+  - answers:
+      of: while-held
+      status: 429
+      code: policy_hold_full
+      ended_before: ahead
+  - answers:
+      of: after-cancel
+      status: 200
+      worker: { a: 1 }
+      ended_after: ahead
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 2
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: full }
+      is: 1

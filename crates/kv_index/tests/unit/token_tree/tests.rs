@@ -3136,3 +3136,118 @@ fn match_and_insert_replay_refreshes_co_owner_timestamp() {
     assert!(*node.tenant_last_access_time.get(&w1).unwrap() > 1);
     assert_eq!(*node.tenant_last_access_time.get(&w2).unwrap(), 1);
 }
+
+#[test]
+fn root_bitset_handles_overflow_removal_eviction_and_clear() {
+    let tree = TokenTree::new();
+    let names: Vec<String> = (0..70)
+        .map(|i| format!("http://tok-root-bitset-{i}:8000"))
+        .collect();
+    let mut overflow_idx = None;
+    for (i, name) in names.iter().enumerate() {
+        let tokens = make_tokens((i as u32 + 1) * 100, 1);
+        tree.insert_tokens(&tokens, name);
+        let key = intern_tenant(name);
+        assert!(tree.root_tenants.contains(key.slot()));
+        if key.slot() >= 64 {
+            overflow_idx = Some(i);
+        }
+    }
+    let idx = overflow_idx.expect("at least one tenant with slot >= 64");
+    let target_name = &names[idx];
+    let target_key = intern_tenant(target_name);
+    let target_id: TenantId = target_key.clone().into();
+    let tokens = make_tokens((idx as u32 + 1) * 100, 1);
+
+    tree.remove_tenant_all(&target_id);
+    assert!(!tree.root_tenants.contains(target_key.slot()));
+    assert!(!tree.root.tenant_last_access_time.contains_key(&target_key));
+    assert!(!tree.tenant_token_count.contains_key(&target_key));
+
+    tree.match_and_insert(&tokens, target_name);
+    assert!(tree.root_tenants.contains(target_key.slot()));
+    assert!(tree.root.tenant_last_access_time.contains_key(&target_key));
+    assert!(tree.tenant_token_count.contains_key(&target_key));
+
+    let newer_tokens = make_tokens(99_000, 1);
+    tree.insert_tokens(&newer_tokens, "http://tok-root-bitset-newer:8000");
+    tree.evict_tenant_by_size(0);
+    assert!(!tree.root.tenant_last_access_time.contains_key(&target_key));
+    assert!(!tree.root_tenants.contains(target_key.slot()));
+
+    tree.match_and_insert(&tokens, target_name);
+    assert!(tree.root_tenants.contains(target_key.slot()));
+    assert!(tree.root.tenant_last_access_time.contains_key(&target_key));
+
+    tree.drop_count_at_zero(&target_id);
+    assert!(tree.root_tenants.contains(target_key.slot()));
+    assert!(tree.tenant_token_count.contains_key(&target_key));
+
+    tree.evict_tenant(&target_id, 0);
+    tree.drop_count_at_zero(&target_id);
+    assert!(!tree.root_tenants.contains(target_key.slot()));
+    assert!(!tree.tenant_token_count.contains_key(&target_key));
+
+    tree.insert_tokens(&tokens, target_name);
+    assert!(tree.root_tenants.contains(target_key.slot()));
+    tree.clear();
+    assert!(!tree.root_tenants.contains(target_key.slot()));
+    tree.insert_tokens(&tokens, target_name);
+    assert!(tree.root_tenants.contains(target_key.slot()));
+    assert!(tree.root.tenant_last_access_time.contains_key(&target_key));
+    assert!(tree.tenant_token_count.contains_key(&target_key));
+}
+
+#[test]
+fn node_parent_is_and_stale_parent_ptr_retries_probe() {
+    let make_split_case = |fused: bool| {
+        let tree = TokenTree::new();
+        let mut full = make_tokens(1, 1);
+        let suffix = make_tokens(500, 1);
+        full.extend_from_slice(&suffix);
+        tree.insert_tokens(&full, "stale-w");
+
+        let p1_key = page_key_of(&full[..PAGE_SIZE], PAGE_SIZE);
+        let p2_key = page_key_of(&suffix, PAGE_SIZE);
+        let child = Arc::clone(tree.root.children.get(&p1_key).unwrap().value());
+        assert!(node_parent_is(&child, &tree.root));
+        assert!(!node_parent_is(&child, &child));
+
+        let intermediate = Arc::new(Node::new(full[..PAGE_SIZE].to_vec()));
+        intermediate.set_parent(&tree.root, p1_key);
+        let stale_key = intern_tenant("stale-w");
+        intermediate
+            .tenant_last_access_time
+            .insert(stale_key.clone(), 1);
+        *intermediate.last_tenant.write() = Some(stale_key);
+
+        let result = thread::scope(|scope| {
+            let mut tokens_guard = child.tokens.write();
+            let full_ref = &full;
+            let reader = scope.spawn(|| {
+                if fused {
+                    tree.match_and_insert_with(full_ref, |_| Some("stale-w"))
+                } else {
+                    tree.match_prefix_with_counts(full_ref)
+                }
+            });
+            while Arc::strong_count(&child) < 3 {
+                thread::yield_now();
+            }
+            intermediate.children.insert(p2_key, Arc::clone(&child));
+            *tokens_guard = suffix.clone();
+            child.set_parent(&intermediate, p2_key);
+            tree.root.children.insert(p1_key, Arc::clone(&intermediate));
+            drop(tokens_guard);
+            reader.join().unwrap()
+        });
+        assert_eq!(result.matched_token_count, full.len());
+        assert_eq!(result.tenant.as_ref(), "stale-w");
+        assert!(node_parent_is(&intermediate, &tree.root));
+        assert!(node_parent_is(&child, &intermediate));
+        assert!(!node_parent_is(&child, &tree.root));
+    };
+
+    make_split_case(false);
+    make_split_case(true);
+}

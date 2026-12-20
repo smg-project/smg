@@ -1,5 +1,6 @@
 use openai_protocol::{
     chat::{ChatCompletionRequest, ChatMessage},
+    common::{FunctionCallResponse, ToolCall},
     profile::ProviderProfile,
     validated::Normalizable,
 };
@@ -482,6 +483,230 @@ fn an_unnamed_function_is_refused_for_its_name_before_its_parameters() {
     }))
     .unwrap();
     assert!(valid.validate().is_ok());
+}
+
+#[test]
+fn tool_call_and_function_call_response_custom_deserialize_cover_all_fields_and_errors() {
+    let reordered = r#"{
+        "function": {"arguments": {"z": 1, "a": 2}, "name": "get_weather", "extra_fn": [1, 2]},
+        "type": "function",
+        "extra_tc": {"ignored": true},
+        "id": "call_1"
+    }"#;
+    let call: ToolCall = serde_json::from_str(reordered).expect("reordered tool call parses");
+    assert_eq!(call.id, "call_1");
+    assert_eq!(call.tool_type, "function");
+    assert_eq!(call.function.name, "get_weather");
+    assert_eq!(call.function.arguments.as_deref(), Some(r#"{"z":1,"a":2}"#));
+
+    let from_val: ToolCall =
+        serde_json::from_value(serde_json::from_str::<Value>(reordered).unwrap()).unwrap();
+    assert_eq!(
+        serde_json::to_string(&from_val).unwrap(),
+        serde_json::to_string(&call).unwrap()
+    );
+
+    let big_obj = (0..20)
+        .map(|i| format!(r#""k{i}":{i}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    let big_body = format!(r#"{{"name":"big","arguments":{{{big_obj},"k0":99,"k19":199}}}}"#);
+    let big: FunctionCallResponse = serde_json::from_str(&big_body).unwrap();
+    let expected_big = format!(
+        "{{{}}}",
+        (0..20)
+            .map(|i| format!(
+                r#""k{i}":{}"#,
+                if i == 0 {
+                    99
+                } else if i == 19 {
+                    199
+                } else {
+                    i
+                }
+            ))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    assert_eq!(big.arguments.as_deref(), Some(expected_big.as_str()));
+
+    let escaped: ToolCall = serde_json::from_str(
+        r#"{"\u0069d":"c2","\u0074ype":"function","fun\u0063tion":{"\u006eame":"f","ar\u0067uments":"{\"k\":\"v\"}"}}"#,
+    )
+    .expect("escaped keys parse");
+    assert_eq!(escaped.id, "c2");
+    assert_eq!(escaped.function.name, "f");
+    assert_eq!(escaped.function.arguments.as_deref(), Some(r#"{"k":"v"}"#));
+
+    let seq_fcr: FunctionCallResponse = serde_json::from_str(r#"["f"]"#).unwrap();
+    assert_eq!(seq_fcr.name, "f");
+    assert_eq!(seq_fcr.arguments, None);
+    let seq_tc: ToolCall =
+        serde_json::from_str(r#"["c3","function",{"name":"f","arguments":{"z":1,"a":2}}]"#)
+            .unwrap();
+    assert_eq!(seq_tc.id, "c3");
+    assert_eq!(seq_tc.tool_type, "function");
+    assert_eq!(
+        seq_tc.function.arguments.as_deref(),
+        Some(r#"{"z":1,"a":2}"#)
+    );
+
+    for (body, expected) in [
+        ("{}", "missing field `name`"),
+        (r#"{"arguments":"{}"}"#, "missing field `name`"),
+        ("[]", "struct FunctionCallResponse with 2 elements"),
+        (r#"{"name":"a","name":"b"}"#, "duplicate field `name`"),
+        (
+            r#"{"name":"a","arguments":null,"arguments":"{}"}"#,
+            "duplicate field `arguments`",
+        ),
+        (
+            r#"{"name":"a","arguments":"{}","arguments":null}"#,
+            "duplicate field `arguments`",
+        ),
+        (
+            r#"{"name":"a","arguments":null,"arguments":null}"#,
+            "duplicate field `arguments`",
+        ),
+        (
+            r#"{"name":"a","arguments":[1,2]}"#,
+            "expected a JSON string or an object",
+        ),
+        (
+            r#"{"name":"a","arguments":["\uD800"]}"#,
+            "unexpected end of hex escape",
+        ),
+        (
+            r#"{"name":"a","arguments":true}"#,
+            "expected a JSON string or an object",
+        ),
+        (
+            r#"{"name":"a","arguments":-7}"#,
+            "invalid type: a number, expected a JSON string or an object",
+        ),
+        (
+            r#"{"name":"a","arguments":1.5}"#,
+            "invalid type: a number, expected a JSON string or an object",
+        ),
+    ] {
+        let err = serde_json::from_str::<FunctionCallResponse>(body)
+            .expect_err(body)
+            .to_string();
+        assert!(err.contains(expected), "{body}: {err}");
+    }
+
+    for (body, expected) in [
+        ("{}", "missing field `id`"),
+        (r#"{"id":"c1"}"#, "missing field `type`"),
+        (
+            r#"{"id":"c1","type":"function"}"#,
+            "missing field `function`",
+        ),
+        (r#"["c1","function"]"#, "struct ToolCall with 3 elements"),
+        (
+            r#"{"id":"c1","id":"c2","type":"function","function":{"name":"f"}}"#,
+            "duplicate field `id`",
+        ),
+        (
+            r#"{"id":"c1","type":"a","type":"b","function":{"name":"f"}}"#,
+            "duplicate field `type`",
+        ),
+        (
+            r#"{"id":"c1","type":"function","function":{"name":"f"},"function":{"name":"g"}}"#,
+            "duplicate field `function`",
+        ),
+    ] {
+        let err = serde_json::from_str::<ToolCall>(body)
+            .expect_err(body)
+            .to_string();
+        assert!(err.contains(expected), "{body}: {err}");
+    }
+
+    let strict_surrogate = r#"{"model":"m","messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}","bad":"\uD800"}}]}]}"#;
+    let err = serde_json::from_str::<ChatCompletionRequest>(strict_surrogate)
+        .expect_err("lone surrogate in ignored tool_call field must fail")
+        .to_string();
+    assert!(err.contains("unexpected end of hex escape"), "{err}");
+}
+
+#[test]
+fn validate_tool_choice_fast_path_and_non_trivial_choices_hold() {
+    for body in [
+        json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "tool_choice": "auto"}),
+        json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "tool_choice": "none"}),
+        json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [], "tool_choice": "auto"}),
+        json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "f"}}], "tool_choice": "auto"}),
+        json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "f"}}], "tool_choice": "required"}),
+        json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "f"}}], "tool_choice": {"type": "function", "function": {"name": "f"}}}),
+    ] {
+        let req: ChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
+        assert!(req.validate().is_ok(), "{body}");
+    }
+
+    for (body, code) in [
+        (
+            json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "tool_choice": "required"}),
+            "tool_choice_requires_tools",
+        ),
+        (
+            json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [], "tool_choice": "required"}),
+            "tool_choice_requires_tools",
+        ),
+        (
+            json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "f"}}], "tool_choice": {"type": "function", "function": {"name": "missing"}}}),
+            "tool_choice_function_not_found",
+        ),
+    ] {
+        let req: ChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
+        let errs = req.validate().expect_err("invalid tool_choice refused");
+        assert!(
+            errs.field_errors()
+                .values()
+                .flat_map(|v| v.iter())
+                .any(|e| e.code == code),
+            "{body}: {errs:?}"
+        );
+    }
+}
+
+#[cfg(feature = "axum")]
+#[tokio::test]
+async fn chat_tool_call_arguments_and_tool_choice_preserve_validated_json_envelopes() {
+    use axum::{
+        body::{to_bytes, Body},
+        extract::FromRequest,
+        http::{Request, StatusCode},
+    };
+    use openai_protocol::validated::ValidatedJson;
+
+    async fn extract_err(body: &'static str) -> (StatusCode, Value) {
+        let req = Request::builder()
+            .method("POST")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let resp = ValidatedJson::<ChatCompletionRequest>::from_request(req, &())
+            .await
+            .err()
+            .expect("request should be refused");
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    let (status, err) = extract_err(
+        r#"{"model":"m","messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":[1,2]}}]}]}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "invalid_type");
+
+    let (status, err) = extract_err(
+        r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tool_choice":"required"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "tool_choice_requires_tools");
 }
 
 #[test]
