@@ -1462,129 +1462,6 @@ fn a_lent_ring_walked_to_its_most_hands_out_the_first_rows_of_one_walk() {
 }
 
 #[test]
-fn an_unordered_pool_with_places_walks_the_scorers_own_ring() {
-    let scorer = ConsistentHash::new(None);
-    let rows: Vec<Candidate> = (0..8u32)
-        .rev()
-        .enumerate()
-        .map(|(position, id)| Candidate {
-            position: position as u32,
-            id: WorkerId(1_000 + u64::from(id)),
-            key: 1_000 + id,
-            health: Health {
-                healthy: true,
-                ..Health::default()
-            },
-            ..Candidate::default()
-        })
-        .collect();
-    let places_map: FxHashMap<WorkerId, u32> = rows
-        .iter()
-        .enumerate()
-        .map(|(at, row)| (row.id, at as u32))
-        .collect();
-    let (places, ends): (Vec<u32>, Vec<u32>) = ((0..8).collect(), (1..=8).collect());
-    let pool = PoolFacts {
-        pool_size: 8,
-        membership_epoch: 1,
-        engines: view::Engines::new(1, &places, &ends),
-        places: Some(&places_map),
-        ..PoolFacts::default()
-    };
-    let plain = ConsistentHash::new(None);
-    for key in 1..=32u64 {
-        let mut kept = Vec::new();
-        assert!(
-            scorer.own(&keyed(key), &pool, &rows, &mut |_| true, &mut kept),
-            "key {key}: own should walk an unordered pool with places"
-        );
-        let scores = scored(&plain, &keyed(key), &rows);
-        let mut expected: Vec<(f32, u32)> = scores
-            .into_iter()
-            .enumerate()
-            .filter(|&(_, s)| s > 0.0)
-            .map(|(i, s)| (s, i as u32))
-            .collect();
-        expected.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let expected: Vec<u32> = expected.into_iter().map(|(_, i)| i).collect();
-        assert_eq!(kept, expected, "key {key}");
-    }
-    assert_eq!(
-        scorer.ring().shown(1, 1),
-        Some(false),
-        "unordered indexed pool must not report ordered via Ring::shown"
-    );
-
-    let swapped_scorer = ConsistentHash::new(None);
-    let mut swapped_rows: Vec<Candidate> = (0..8u32)
-        .map(|id| Candidate {
-            position: id,
-            id: WorkerId(1_000 + u64::from(id)),
-            key: 1_000 + id,
-            health: Health {
-                healthy: true,
-                ..Health::default()
-            },
-            ..Candidate::default()
-        })
-        .collect();
-    swapped_rows.swap(2, 3);
-    for (pos, row) in swapped_rows.iter_mut().enumerate() {
-        row.position = pos as u32;
-    }
-    let swapped_map: FxHashMap<WorkerId, u32> = swapped_rows
-        .iter()
-        .enumerate()
-        .map(|(at, row)| (row.id, at as u32))
-        .collect();
-    let swapped_pool = PoolFacts {
-        places: Some(&swapped_map),
-        ..pool
-    };
-    assert!(swapped_scorer.own(
-        &keyed(1),
-        &swapped_pool,
-        &swapped_rows,
-        &mut |_| true,
-        &mut Vec::new()
-    ));
-    let without_places = PoolFacts {
-        places: None,
-        ..swapped_pool
-    };
-    let mut kept = Vec::new();
-    assert!(
-        !swapped_scorer.own(
-            &keyed(1),
-            &without_places,
-            &swapped_rows,
-            &mut |_| panic!("unordered fallback without places must not call keep"),
-            &mut kept
-        ),
-        "an unordered pool without places must fall back"
-    );
-    assert!(kept.is_empty());
-    let mut short_map = swapped_map.clone();
-    short_map.remove(&swapped_rows[0].id);
-    let partial_places = PoolFacts {
-        places: Some(&short_map),
-        ..swapped_pool
-    };
-    let mut kept = Vec::new();
-    assert!(
-        !swapped_scorer.own(
-            &keyed(1),
-            &partial_places,
-            &swapped_rows,
-            &mut |_| panic!("unordered fallback with partial places must not call keep"),
-            &mut kept
-        ),
-        "a partial places map must fall back"
-    );
-    assert!(kept.is_empty());
-}
-
-#[test]
 fn the_bucket_directory_matches_binary_search_across_sizes_and_mutations() {
     let assert_exact = |ring: &Ring, label: &str| {
         if ring.entries.is_empty() {
@@ -1653,13 +1530,21 @@ fn the_bucket_directory_matches_binary_search_across_sizes_and_mutations() {
             "direct entries override at={at}"
         );
     }
+    for entries in [
+        vec![(0, 0)],
+        vec![(u64::MAX, 0)],
+        vec![(10, 0), (10, 1), (u64::MAX, 0), (u64::MAX, 1)],
+    ] {
+        ring.entries = entries;
+        ring.rebuild_buckets();
+        assert_exact(&ring, "edge-and-duplicate");
+    }
 }
 
 #[test]
-fn high_bit_pool_number_does_not_alias_an_indexed_pool() {
-    let scorer = ConsistentHash::new(None);
-    let make = |n: u32| -> Vec<Candidate> {
-        (1..=n)
+fn ordered_pool_beside_shared_pools_walks_past_draw_bound_foreign_misses() {
+    let make = |range: std::ops::RangeInclusive<u32>| -> (Vec<Candidate>, Vec<u32>, Vec<u32>) {
+        let rows: Vec<Candidate> = range
             .enumerate()
             .map(|(position, id)| Candidate {
                 position: position as u32,
@@ -1671,394 +1556,41 @@ fn high_bit_pool_number_does_not_alias_an_indexed_pool() {
                 },
                 ..Candidate::default()
             })
-            .collect()
-    };
-    let four = make(4);
-    let map4: FxHashMap<WorkerId, u32> = four
-        .iter()
-        .enumerate()
-        .map(|(i, c)| (c.id, i as u32))
-        .collect();
-    let (r4, e4): (Vec<u32>, Vec<u32>) = ((0..4).collect(), (1..=4).collect());
-    let indexed_pool = PoolFacts {
-        pool_size: 4,
-        membership_epoch: 1,
-        engines: view::Engines::new(1, &r4, &e4),
-        places: Some(&map4),
-        ..PoolFacts::default()
-    };
-    assert!(scorer.own(
-        &keyed(1),
-        &indexed_pool,
-        &four,
-        &mut |_| true,
-        &mut Vec::new()
-    ));
-
-    let five = make(5);
-    let (r5, e5): (Vec<u32>, Vec<u32>) = ((0..5).collect(), (1..=5).collect());
-    let high_bit_pool = PoolFacts {
-        pool_size: 5,
-        membership_epoch: 1,
-        engines: view::Engines::new(0x8000_0001, &r5, &e5),
-        ..PoolFacts::default()
-    };
-    let mut kept = Vec::new();
-    assert!(scorer.own(&keyed(5), &high_bit_pool, &five, &mut |_| true, &mut kept));
-    assert!(scorer.ring().contains(WorkerId(5)));
-    let expected = owner(
-        &{
-            let mut r = Ring::new();
-            r.add_many((1..=5u64).map(|id| (WorkerId(id), id as u32)));
-            r
-        },
-        5,
-    );
-    assert_eq!(five[kept[0] as usize].id, expected);
-}
-
-#[test]
-fn reusing_a_pool_number_across_epochs_relearns_its_members() {
-    let scorer = ConsistentHash::new(None);
-    let make = |ids: &[u32]| -> (Vec<Candidate>, FxHashMap<WorkerId, u32>) {
-        let rows: Vec<Candidate> = ids
-            .iter()
-            .enumerate()
-            .map(|(position, &id)| Candidate {
-                position: position as u32,
-                id: WorkerId(u64::from(id)),
-                key: id,
-                health: Health {
-                    healthy: true,
-                    ..Health::default()
-                },
-                ..Candidate::default()
-            })
-            .collect();
-        let map = rows
-            .iter()
-            .enumerate()
-            .map(|(i, c)| (c.id, i as u32))
-            .collect();
-        (rows, map)
-    };
-    let (r5, e5): (Vec<u32>, Vec<u32>) = ((0..5).collect(), (1..=5).collect());
-    let (rows1, map1) = make(&[1, 2, 3, 4, 6]);
-    let pool1 = PoolFacts {
-        pool_size: 5,
-        membership_epoch: 1,
-        engines: view::Engines::new(1, &r5, &e5),
-        places: Some(&map1),
-        ..PoolFacts::default()
-    };
-    assert!(scorer.own(&keyed(5), &pool1, &rows1, &mut |_| true, &mut Vec::new()));
-
-    let (rows2, map2) = make(&[1, 2, 3, 4, 5]);
-    let pool2 = PoolFacts {
-        pool_size: 5,
-        membership_epoch: 2,
-        engines: view::Engines::new(1, &r5, &e5),
-        places: Some(&map2),
-        ..PoolFacts::default()
-    };
-    let mut kept = Vec::new();
-    assert!(scorer.own(&keyed(5), &pool2, &rows2, &mut |_| true, &mut kept));
-    let expected = owner(
-        &{
-            let mut r = Ring::new();
-            r.add_many([1u64, 2, 3, 4, 5].map(|id| (WorkerId(id), id as u32)));
-            r
-        },
-        5,
-    );
-    assert_eq!(rows2[kept[0] as usize].id, expected);
-}
-
-#[test]
-fn stale_or_out_of_bounds_places_map_declines_own_walk() {
-    let make = |ids: &[u32]| -> Vec<Candidate> {
-        ids.iter()
-            .enumerate()
-            .map(|(position, &id)| Candidate {
-                position: position as u32,
-                id: WorkerId(u64::from(id)),
-                key: id,
-                health: Health {
-                    healthy: true,
-                    ..Health::default()
-                },
-                ..Candidate::default()
-            })
-            .collect()
-    };
-    let rows = make(&[1001, 1000, 1002, 1003, 1004, 1005, 1006, 1007]);
-    let (r, e): (Vec<u32>, Vec<u32>) = ((0..8).collect(), (1..=8).collect());
-    let mut ring = Ring::new();
-    ring.add_many(rows.iter().map(|c| (c.id, c.key)));
-    let key = (1..=128u64)
-        .find(|&k| owner(&ring, k) == WorkerId(1000))
-        .expect("a key owned by 1000");
-
-    let stale_map: FxHashMap<WorkerId, u32> = (0..8u32)
-        .map(|i| (WorkerId(1000 + u64::from(i)), i))
-        .collect();
-    let stale_pool = PoolFacts {
-        pool_size: 8,
-        membership_epoch: 1,
-        engines: view::Engines::new(1, &r, &e),
-        places: Some(&stale_map),
-        ..PoolFacts::default()
-    };
-    let scorer = ConsistentHash::new(None);
-    let mut kept = Vec::new();
-    assert!(
-        !scorer.own(&keyed(key), &stale_pool, &rows, &mut |_| true, &mut kept),
-        "stale places map pointing at the wrong id must decline"
-    );
-
-    let mut oob_map: FxHashMap<WorkerId, u32> = rows
-        .iter()
-        .enumerate()
-        .map(|(i, c)| (c.id, i as u32))
-        .collect();
-    oob_map.insert(WorkerId(1000), 99);
-    let oob_pool = PoolFacts {
-        places: Some(&oob_map),
-        ..stale_pool
-    };
-    let mut kept = Vec::new();
-    assert!(
-        !scorer.own(&keyed(key), &oob_pool, &rows, &mut |_| true, &mut kept),
-        "out-of-bounds places entry must decline without panicking"
-    );
-}
-
-#[test]
-fn unordered_indexed_pool_walks_apart_and_shared_with_marks() {
-    let make = |ids: &[u32]| -> (Vec<Candidate>, FxHashMap<WorkerId, u32>, Vec<u32>, Vec<u32>) {
-        let rows: Vec<Candidate> = ids
-            .iter()
-            .enumerate()
-            .map(|(position, &id)| Candidate {
-                position: position as u32,
-                id: WorkerId(u64::from(id)),
-                key: id,
-                health: Health {
-                    healthy: true,
-                    ..Health::default()
-                },
-                ..Candidate::default()
-            })
-            .collect();
-        let map = rows
-            .iter()
-            .enumerate()
-            .map(|(i, c)| (c.id, i as u32))
             .collect();
         let n = rows.len() as u32;
-        (rows, map, (0..n).collect(), (1..=n).collect())
+        (rows, (0..n).collect(), (1..=n).collect())
     };
-    let expected_for = |rows: &[Candidate], key: u64| -> Vec<u32> {
-        let plain = ConsistentHash::new(None);
-        let mut ranked: Vec<(f32, u32)> = scored(&plain, &keyed(key), rows)
-            .into_iter()
-            .enumerate()
-            .filter(|&(_, s)| s > 0.0)
-            .map(|(i, s)| (s, i as u32))
-            .collect();
-        ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
-        ranked.into_iter().map(|(_, i)| i).collect()
-    };
-
     let scorer = ConsistentHash::new(None);
-    let (rows1, _, r1, e1) = make(&[1, 2, 3, 4, 5, 6, 7, 8]);
-    let pool1 = PoolFacts {
-        pool_size: 8,
-        membership_epoch: 1,
-        engines: view::Engines::new(1, &r1, &e1),
-        ..PoolFacts::default()
-    };
-    assert!(scorer.own(&keyed(1), &pool1, &rows1, &mut |_| true, &mut Vec::new()));
-
-    let (rows2, map2, r2, e2) = make(&[1007, 1006, 1005, 1004, 1003, 1002, 1001, 1000]);
-    let pool2 = PoolFacts {
-        pool_size: 8,
-        membership_epoch: 1,
-        engines: view::Engines::new(2, &r2, &e2),
-        places: Some(&map2),
-        ..PoolFacts::default()
-    };
-    for key in 1..=32u64 {
-        let mut kept = Vec::new();
-        assert!(
-            scorer.own(&keyed(key), &pool2, &rows2, &mut |_| true, &mut kept),
-            "APART key {key}"
-        );
-        assert_eq!(kept, expected_for(&rows2, key), "APART key {key}");
-    }
-    {
-        let ring = scorer.ring();
-        let (marks, many) = ring.marks();
-        assert!(!many, "disjoint pools stay APART");
-        for row in &rows2 {
-            let member = ring.member_index(row.id).expect("pool2 member");
-            assert_eq!(marks[member as usize], 2, "pool2 mark for {:?}", row.id);
-        }
-    }
-
-    let (rows3, map3, r3, e3) = make(&[2003, 2002, 2001, 2000, 1003, 1002, 1001, 1000]);
-    let pool3 = PoolFacts {
-        pool_size: 8,
-        membership_epoch: 1,
-        engines: view::Engines::new(3, &r3, &e3),
-        places: Some(&map3),
-        ..PoolFacts::default()
-    };
-    for key in 1..=32u64 {
-        let mut kept = Vec::new();
-        assert!(
-            scorer.own(&keyed(key), &pool3, &rows3, &mut |_| true, &mut kept),
-            "SHARED pool3 key {key}"
-        );
-        assert_eq!(kept, expected_for(&rows3, key), "SHARED pool3 key {key}");
-        kept.clear();
-        assert!(
-            scorer.own(&keyed(key), &pool2, &rows2, &mut |_| true, &mut kept),
-            "SHARED pool2 key {key}"
-        );
-        assert_eq!(kept, expected_for(&rows2, key), "SHARED pool2 key {key}");
-    }
-    {
-        let ring = scorer.ring();
-        let (marks, many) = ring.marks();
-        assert!(many, "overlapping pools enter SHARED");
-        for id in 1000..=1003u64 {
-            let member = ring.member_index(WorkerId(id)).expect("shared member");
-            assert_eq!(marks[member as usize], MANY_POOLS);
-        }
-        for id in 2000..=2003u64 {
-            let member = ring.member_index(WorkerId(id)).expect("pool3 member");
-            assert_eq!(marks[member as usize], 3);
-        }
-    }
-}
-
-#[test]
-fn shared_indexed_walk_bounds_foreign_misses_and_declines() {
-    let make = |ids: &[u32]| -> (Vec<Candidate>, FxHashMap<WorkerId, u32>, Vec<u32>, Vec<u32>) {
-        let rows: Vec<Candidate> = ids
-            .iter()
-            .enumerate()
-            .map(|(position, &id)| Candidate {
-                position: position as u32,
-                id: WorkerId(u64::from(id)),
-                key: id,
-                health: Health {
-                    healthy: true,
-                    ..Health::default()
-                },
-                ..Candidate::default()
-            })
-            .collect();
-        let map = rows
-            .iter()
-            .enumerate()
-            .map(|(i, c)| (c.id, i as u32))
-            .collect();
-        let n = rows.len() as u32;
-        (rows, map, (0..n).collect(), (1..=n).collect())
-    };
-
-    let scorer = ConsistentHash::new(None);
-    let shared_ids: Vec<u32> = (1..=64).collect();
-    let (shared_rows, _, rs, es) = make(&shared_ids);
-    for pool_num in [1u32, 2] {
+    let (shared, rs, es) = make(1..=1024);
+    for number in [1u32, 2] {
         let pool = PoolFacts {
-            pool_size: shared_rows.len() as u32,
+            pool_size: shared.len() as u32,
             membership_epoch: 1,
-            engines: view::Engines::new(pool_num, &rs, &es),
+            engines: view::Engines::new(number, &rs, &es),
             ..PoolFacts::default()
         };
-        assert!(scorer.own(
-            &keyed(1),
-            &pool,
-            &shared_rows,
-            &mut |_| true,
-            &mut Vec::new()
-        ));
+        assert!(scorer.own(&keyed(1), &pool, &shared, &mut |_| true, &mut Vec::new()));
     }
-
-    let (tiny_rows, tiny_map, rt, et) = make(&[1002, 1001]);
-    let tiny_pool = PoolFacts {
-        pool_size: 2,
+    let (third, r3, e3) = make(1025..=2048);
+    let pool3 = PoolFacts {
+        pool_size: third.len() as u32,
         membership_epoch: 1,
-        engines: view::Engines::new(3, &rt, &et),
-        places: Some(&tiny_map),
+        engines: view::Engines::new(3, &r3, &e3),
         ..PoolFacts::default()
-    };
-    let _ = scorer.own(
-        &keyed(1),
-        &tiny_pool,
-        &tiny_rows,
-        &mut |_| true,
-        &mut Vec::new(),
-    );
-    let key = {
-        let ring = scorer.ring();
-        (1..=256u64)
-            .find(|&k| {
-                ring.around(k).take(DRAW_BOUND as usize).all(|m| {
-                    ring.member_id(m)
-                        .is_some_and(|id| !tiny_map.contains_key(&id))
-                })
-            })
-            .expect("key with at least DRAW_BOUND leading foreign MANY_POOLS vnodes")
     };
     let mut kept = Vec::new();
     assert!(
-        !scorer.own(
-            &keyed(key),
-            &tiny_pool,
-            &tiny_rows,
-            &mut |_| true,
-            &mut kept
-        ),
-        "tiny pool behind foreign MANY_POOLS workers must decline on miss exhaustion"
+        scorer.own(&keyed(3292), &pool3, &third, &mut |_| true, &mut kept),
+        "key 3292: healthy ordered pool must walk past DRAW_BOUND foreign MANY_POOLS misses"
     );
-}
-
-#[test]
-fn unwalkable_show_short_circuits_membership_scan_and_records_false() {
-    #[derive(Clone)]
-    struct Counted<'a> {
-        items: &'a [(WorkerId, u32)],
-        pos: usize,
-        reads: &'a std::cell::Cell<usize>,
-    }
-    impl Iterator for Counted<'_> {
-        type Item = (WorkerId, u32);
-        fn next(&mut self) -> Option<Self::Item> {
-            let item = *self.items.get(self.pos)?;
-            self.pos += 1;
-            self.reads.set(self.reads.get() + 1);
-            Some(item)
-        }
-    }
-
-    let items: Vec<(WorkerId, u32)> = (1..=8u32).map(|i| (WorkerId(u64::from(i)), i)).collect();
-    let reads = std::cell::Cell::new(0);
-    let iter = Counted {
-        items: &items,
-        pos: 0,
-        reads: &reads,
-    };
-    let mut ring = Ring::new();
-    ring.show(1, 0, false, iter, Instant::now());
-    assert_eq!(ring.len(), 8);
-    assert_eq!(ring.shown(1, 0), Some(false));
-    assert_eq!(
-        reads.get(),
-        8,
-        "flags == 0 must skip the second membership scan after learn"
-    );
+    let plain = ConsistentHash::new(None);
+    let mut expected: Vec<(f32, u32)> = scored(&plain, &keyed(3292), &third)
+        .into_iter()
+        .enumerate()
+        .filter(|&(_, s)| s > 0.0)
+        .map(|(i, s)| (s, i as u32))
+        .collect();
+    expected.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let expected: Vec<u32> = expected.into_iter().map(|(_, i)| i).collect();
+    assert_eq!(kept, expected);
 }
