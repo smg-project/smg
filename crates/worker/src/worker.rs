@@ -2356,7 +2356,8 @@ impl WorkerLoadResponse {
     ///
     /// Returns `None` for those workers, mismatched [`WorkerSpec::dp_rank`],
     /// unverified or incomplete reports, excluded ranks, negative running
-    /// counts, missing capacity, and non-finite or out-of-range ratios. Legacy
+    /// counts, missing capacity, and non-finite or out-of-range ratios. Native
+    /// HTTP polls lack verified coverage and metrics scrapes lack capacity. Legacy
     /// usage must agree with running work (`0.0` when idle gives `Some(0)`);
     /// explicit active usage can measure zero or a transfer before decode.
     pub fn decode_active_kv_tokens(&self, spec: &WorkerSpec) -> Option<u32> {
