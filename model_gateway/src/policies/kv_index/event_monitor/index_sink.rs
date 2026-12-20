@@ -375,8 +375,8 @@ impl IndexSink {
         worker_url: &str,
         rank: Option<usize>,
     ) -> MemberEnroll {
-        let Some(dp_rank) = rank.and_then(|r| i32::try_from(r).ok()) else {
-            warn!(worker_url = %Endpoint::redacted_str(worker_url), ?rank, "Ignoring KV-event member: missing DP rank");
+        let Some(dp_rank) = rank.and_then(|r| u16::try_from(r).ok()).map(i32::from) else {
+            warn!(worker_url = %Endpoint::redacted_str(worker_url), ?rank, "Ignoring KV-event member: missing or out-of-range DP rank");
             return MemberEnroll::Unavailable;
         };
         let open_id = match self.engine_rows.lock().get_mut(engine_key) {

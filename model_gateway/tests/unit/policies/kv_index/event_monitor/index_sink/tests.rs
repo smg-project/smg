@@ -1953,3 +1953,46 @@ fn remove_member_count_and_removed_count_report_exact_freed_ids() {
     assert_eq!(solo.removed_count(solo.id), 1);
     assert_eq!(solo.removed_count(solo.id), 0);
 }
+
+#[test]
+fn enroll_member_checked_validates_u16_dp_rank_bounds() {
+    let index = Arc::new(KvIndex::chain());
+    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+    let engine = "grpc://rank-bounds:9000";
+    let carrier_url = format!("{engine}@0");
+    let max_url = format!("{engine}@65535");
+    let over_url = format!("{engine}@65536");
+
+    let pending = sink.prepare_engine(engine);
+    assert_eq!(
+        sink.enroll_member_checked(engine, &over_url, Some(65_536)),
+        MemberEnroll::Unavailable
+    );
+    let row = sink
+        .open(
+            Arc::clone(&index),
+            "m",
+            &carrier_url,
+            Some(0),
+            Some(pending),
+        )
+        .expect("shared row opens");
+
+    assert_eq!(
+        sink.enroll_member_checked(engine, &over_url, Some(65_536)),
+        MemberEnroll::Unavailable
+    );
+    assert!(index.worker_id(&over_url).is_none());
+
+    assert_eq!(
+        sink.enroll_member_checked(engine, &max_url, Some(65_535)),
+        MemberEnroll::Attached
+    );
+    assert!(index.worker_id(&max_url).is_some());
+    assert_eq!(
+        admit(&sink, row.id, &stored(1, 2_000, Some(65_535))),
+        BatchOutcome::Applied
+    );
+    assert_eq!(applied(&sink, row.id, u16::MAX), Some(1));
+    assert_eq!(row.removed_count(row.id), 2);
+}
