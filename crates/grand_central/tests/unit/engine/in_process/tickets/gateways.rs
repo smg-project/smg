@@ -252,10 +252,7 @@ fn a_gateways_tickets_stay_where_a_call_is_lent_an_earlier_document() {
     assert_eq!(after.pool().booked.get(), 0, "no part stays booked");
 }
 
-/// A gateway's word that a wait ran out counts the wait the ticket stood here. The word can
-/// come ahead of the deadline on file: a ticket that took the place of one its gateway held
-/// before waits there to the earlier deadline. A ticket whose turn came counts to that turn,
-/// as `waited` all the same since its client was refused so, and its turn goes to the next.
+/// An expiry ahead of the deadline counts to `now`; a turned ticket counts `waited` to its turn.
 #[cfg(feature = "controller")]
 #[test]
 fn an_expired_ticket_counts_the_wait_it_stood_to_its_deadline_at_most_or_to_its_turn() {

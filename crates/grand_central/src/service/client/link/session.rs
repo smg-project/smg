@@ -849,8 +849,15 @@ impl Shared {
     /// whatever token its host read, and no byte goes behind that end.
     /// `single` says the caller knows `frame` ends a single's lease, which
     /// the table may not hold (a late answer's).
-    pub(super) fn report(&self, mut frame: gateway_frame::Frame, single: bool) {
-        let mut state = self.state.lock();
+    pub(super) fn report(&self, frame: gateway_frame::Frame, single: bool) {
+        Self::report_locked(self.state.lock(), frame, single);
+    }
+
+    fn report_locked(
+        mut state: MutexGuard<'_, State>,
+        mut frame: gateway_frame::Frame,
+        single: bool,
+    ) {
         if let gateway_frame::Frame::Completed(ended) = &mut frame {
             let cancelled = ended.class() == completed::Class::Cancelled;
             let wait = state.wait_of(ended.lease_id);
@@ -1310,12 +1317,24 @@ impl Shared {
     ///
     /// [`Link::lets_go`]: super::Link::lets_go
     pub(super) fn lets_go(&self, id: u64) {
+        self.lets_go_with(id, None);
+    }
+
+    /// [`Self::lets_go`] and queues `frame` under one lock, ahead of any late answer for `id`.
+    pub(super) fn lets_go_with(&self, id: u64, frame: Option<gateway_frame::Frame>) {
         let mut state = self.state.lock();
         state.tickets.remove(&id);
         state.unfiled.retain(|(read, _)| *read != id);
         state.turned.retain(|(turn, _)| *turn != id);
         state.gone.push_front(id);
         state.gone.truncate(TURNS);
+        if let Some(frame) = frame {
+            Self::report_locked(state, frame, false);
+        } else {
+            drop(state);
+        }
+        #[cfg(test)]
+        test_hook::after_lets_go(id);
     }
 }
 
@@ -1420,5 +1439,36 @@ impl<S: Deref<Target = Shared>> Drop for Pending<S> {
         if let Ok(Answer::Decision(decision, _)) = self.answer.try_recv() {
             self.shared.release(decision);
         }
+    }
+}
+
+#[cfg(test)]
+pub(super) mod test_hook {
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn FnOnce(u64)>;
+
+    thread_local! {
+        static AFTER_LETS_GO: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn after_lets_go(id: u64) {
+        let hook = AFTER_LETS_GO.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook(id);
+        }
+    }
+
+    pub(crate) struct Clear;
+
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            AFTER_LETS_GO.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    pub(crate) fn on_after_lets_go(hook: impl FnOnce(u64) + 'static) -> Clear {
+        AFTER_LETS_GO.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        Clear
     }
 }

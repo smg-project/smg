@@ -406,10 +406,7 @@ async fn a_pairs_sides_ends_unread_at_its_sessions_end_are_not_handed_back() {
     assert!(poll(pin!(next.reports.next())).is_pending());
 }
 
-/// A pair's ends lost with their session's queue leave the pair dispatched at its controller,
-/// which releases a pair that no page lists only where the hello states all. So an expired
-/// ticket's release in the line holds that word back from no hello. With no page the word
-/// drops the ticket too, ahead of that release: its wait is then counted as given up.
+/// An expired ticket's queued release never suppresses `Hello.resume`, so lost pairs are freed.
 #[tokio::test]
 async fn an_expired_tickets_release_in_the_line_holds_the_word_back_from_no_hello() {
     let expired = || {

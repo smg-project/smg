@@ -708,8 +708,7 @@ fn a_ticket_a_take_drops_ends_once_by_how_its_request_goes_on() {
     }
 }
 
-/// A dropped ticket whose turn came before the take counts its wait to that turn, also where
-/// its gateway gives it up as expired: its client was refused for a wait that ran out.
+/// A dropped ticket turned before the take counts `waited` to its turn on `Expired`.
 #[cfg(feature = "controller")]
 #[test]
 fn a_dropped_ticket_whose_turn_came_before_the_take_ends_expired_with_its_wait_to_the_turn() {

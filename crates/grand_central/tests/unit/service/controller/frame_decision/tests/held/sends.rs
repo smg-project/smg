@@ -594,9 +594,7 @@ fn a_replaced_sessions_hello_drops_no_ticket() {
     assert_eq!(waits, [own[0], own[1], theirs], "each ticket waits on");
 }
 
-/// A hold's wait ran out while its gateway had no session, and the gateway's next `Hello` lists
-/// nothing, so it says that it holds nothing. The ticket leaves at that word as its host's
-/// give-up, and its release as expired behind the `Welcome` finds no ticket to count as `waited`.
+/// An empty `Hello` drops the ticket as `client` ahead of `Expired`; a future fix turns this.
 #[test]
 fn a_wait_that_ran_out_reads_client_where_the_hello_ahead_of_its_release_holds_nothing() {
     let bed = holding();

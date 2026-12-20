@@ -160,3 +160,42 @@ async fn a_kept_ticket_ends_at_its_longest_wait() {
     assert!(began.elapsed() < 2 * LEFT, "the wait of its first answer");
     assert_eq!(report(&mut peer).await, given_up(TICKET, Reason::Expired));
 }
+
+/// Letting a timed-out ticket go and queueing `Expired` hold the link's lock together, so a
+/// late retry answer returning the same ticket cannot queue `LateDecision` ahead of `Expired`.
+#[tokio::test(start_paused = true)]
+async fn an_expired_ticket_leaves_ahead_of_a_late_retry_for_the_same_ticket() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let host = Host::of(holding(false), 2, &peer);
+    let ticket = held(&host, &mut peer, &host.request(), queued(TICKET)).await;
+    let Answer::Decision(late) = queued(TICKET) else {
+        panic!("queued returns a decision");
+    };
+    let link = host.link.clone();
+    let late_ran = Arc::new(AtomicBool::new(false));
+    let fired = Arc::clone(&late_ran);
+    let _clear = Link::on_after_lets_go(move |id| {
+        assert_eq!(id, TICKET);
+        fired.store(true, Ordering::Relaxed);
+        link.release_late(late);
+    });
+    let ended = host.engine.turn(ticket).await;
+    assert!(matches!(ended, Turn::Waited { .. }), "{ended:?}");
+    assert!(
+        late_ran.load(Ordering::Relaxed),
+        "the late retry ran behind lets_go"
+    );
+    assert_eq!(
+        report(&mut peer).await,
+        given_up(TICKET, Reason::Expired),
+        "expiration leaves ahead of LateDecision"
+    );
+    assert_eq!(
+        report(&mut peer).await,
+        given_up(TICKET, Reason::LateDecision),
+        "the late retry follows behind"
+    );
+}

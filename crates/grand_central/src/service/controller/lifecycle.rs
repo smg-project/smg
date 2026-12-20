@@ -108,8 +108,7 @@ pub(crate) fn completed(
 ///
 /// A ticket holds no lease, so no file is handed it: the engine's file of tickets ends it here, at
 /// the word of the hand's gateway. A turn it held frees what it booked, and the tickets behind it
-/// move up. A ticket that another gateway holds stands. One on file no more is no error. The
-/// frame's reason says how the end is counted ([`ticket_given_up`]).
+/// move up. A ticket that another gateway holds stands. One on file no more is no error.
 ///
 /// # Errors
 ///

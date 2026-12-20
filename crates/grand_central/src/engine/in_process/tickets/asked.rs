@@ -606,10 +606,12 @@ impl InProcess {
         let held = self.tickets.asked.file.lock().leave(id);
         let follows_own = held.as_ref().is_some_and(|held| held.follows_own);
         if let Some(held) = held {
-            let_go(&held.link, id);
             let closed = matches!(held.waiter.read(), Some(Wait::Closed { .. }));
             if let Some(reason) = said.filter(|_| !closed && wired(id)) {
-                held.link.queue_frame(wire::ticket_released(id, reason));
+                held.link
+                    .lets_go_with(id, wire::ticket_released(id, reason));
+            } else {
+                let_go(&held.link, id);
             }
             if let Some(mine) = &held.own {
                 let at = if end == TicketEnd::Waited {
@@ -706,11 +708,10 @@ impl InProcess {
     /// ended as `ended`. `None` for a ticket of the engine's own file. At its turn the ticket stays
     /// on file: the ask that follows states it, and that ask's answer ends it. A wait that ended by
     /// the clock ahead of the ticket's longest one ended for an ask ([`Self::asked_kept`]): it
-    /// reads as a turn, and its waiter is told so. Where its longest wait passes it is given up by
-    /// name as expired, the one reason its controller counts as `waited`; where the wait is dropped
-    /// (the wait's guard), as abandoned. The close gave it up already: it leaves the file where
-    /// its host reads that end. A ticket the file minted itself waits by the same rule, and no word
-    /// of it is said to a controller.
+    /// reads as a turn, and its waiter is told so. Where its longest wait passes it is given up as
+    /// expired (counted `waited`); where dropped, as abandoned. The close gave it up already: it
+    /// leaves the file where its host reads that end. A ticket the file minted itself waits by the
+    /// same rule, and no word of it is said to a controller.
     pub(super) fn asked_turned(&self, id: u64, waiter: &Waiter, ended: Wait) -> Option<Turn> {
         if !asked(id) {
             return None;

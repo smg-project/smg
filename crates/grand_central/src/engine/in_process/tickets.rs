@@ -3958,12 +3958,10 @@ impl InProcess {
         until_taken(|| self.tickets.give_up(id, &*self.in_force(), now));
     }
 
-    /// Gives up ticket `id` for `gateway`, by `reason`: its `Released` names it to a controller,
-    /// or the answer that minted it never left. Its longest wait runs on its gateway's clock, so
-    /// only the gateway says that it ran out: as expired, counted `waited`, where any other
-    /// reason counts `client`. Another gateway's ticket stays, and so does one no longer on
-    /// file. If a spec change lands between this call's read of the spec and the file's lock,
-    /// it asks once more under the spec in force.
+    /// Gives up ticket `id` for `gateway`, by `reason`: `Expired` counts `waited`, any other
+    /// counts `client`. Another gateway's ticket stays, and so does one no longer on file. If a
+    /// spec change lands between this call's read of the spec and the file's lock, it asks once
+    /// more under the spec in force.
     #[cfg(feature = "controller")]
     pub(crate) fn given_up_by(&self, gateway: GatewayId, id: u64, reason: ReleaseReason) {
         let now = Instant::now();
