@@ -1,5 +1,3 @@
-//! Registry generations and the lists a host lends to the in-process engine.
-
 use std::sync::Arc;
 #[cfg(feature = "in-process")]
 use std::sync::OnceLock;
@@ -54,7 +52,6 @@ impl Generation for Members {
     }
 }
 
-/// The holder supplies row facts and [`Reach`] (wires and gateways) together.
 #[cfg(feature = "in-process")]
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Stated {
@@ -62,7 +59,6 @@ pub(super) struct Stated {
     pub(super) reach: Reach,
 }
 
-/// Membership-derived projections shared across policy-only republishes.
 /// Workers, facts and reach must align at each position within a role.
 #[cfg(feature = "in-process")]
 #[derive(Debug)]
@@ -71,11 +67,8 @@ pub(super) struct Cut {
     facts: [Box<[FixedFacts]>; 4],
     reach: [ListReach; 4],
     /// Indirection keeps the cell at two words while weak references retain the allocation.
-    /// The host can keep the ring for reuse past this generation.
     ring: OnceLock<Arc<MembersRing>>,
-    /// One set of prefill and decode pair classes per pairing mode.
     pairs: pairs::PairSets,
-    /// Derived on first use for decisions over the encoder and prefill lists.
     encode: OnceLock<Box<EncodeColumns>>,
 }
 
@@ -108,9 +101,8 @@ impl Members {
         }
     }
 
-    /// The first call to `lent`, [`Self::reach`] or [`Self::ring`] cuts all roles in one pass.
-    /// `state` must supply one answer per member in registry order. `None` excludes that member.
-    /// Concurrent calls wait for initialization. Later calls skip `state`.
+    /// `state` must supply one answer per member in registry order; `None` excludes that member.
+    /// Only the first call runs `state`; concurrent calls wait.
     pub(super) fn lent(
         &self,
         role: Role,
@@ -128,9 +120,7 @@ impl Members {
         &self.cut_or_init(state).reach[place(role)]
     }
 
-    /// Build the shared ring only on first use. A generation with no request positions needs
-    /// none. [`Self::lent`] governs `state`. Only the initializer calls `before` for a ring the
-    /// host kept from an earlier generation. See [`MembersRing::over`] for point reuse.
+    /// Only the initializer calls `before` for a ring the host kept from an earlier generation.
     pub(super) fn ring(
         &self,
         state: impl FnOnce(&[Arc<dyn Worker>]) -> Box<[Option<Stated>]>,
