@@ -909,13 +909,42 @@ fn a_cut_that_names_an_id_twice_lays_its_last_row_alone() {
             ..first
         };
         cut.rows.push(again.clone());
-        assert!(lay(&standby.objects, &standby.store, cut), "{name}");
+        assert!(lay(&standby.objects, &standby.store, cut.clone()), "{name}");
         let registry = standby.objects.registry();
         assert!(registry.get_by_url(A).is_none(), "{name}: the first row");
         let object = standby.object(B).expect("the last row's object");
-        assert_eq!(standby.objects.row_of(&object), Some(again), "{name}");
+        assert_eq!(
+            standby.objects.row_of(&object),
+            Some(again.clone()),
+            "{name}"
+        );
         assert_eq!(registry.len(), 1, "{name}: one object an id");
         assert_eq!(standby.objects.object(id), Some(object), "{name}");
+
+        let replay = StoreCheckpoint {
+            at: Position {
+                seq: cut.at.seq + 1,
+                term: cut.at.term,
+            },
+            epoch: cut.epoch + 1,
+            rows: cut.rows,
+        };
+        assert!(
+            lay(&standby.objects, &standby.store, replay),
+            "{name}: replay"
+        );
+        assert!(
+            registry.get_by_url(A).is_none(),
+            "{name}: replay keeps A absent"
+        );
+        let object = standby.object(B).expect("replay keeps B");
+        assert_eq!(
+            standby.objects.row_of(&object),
+            Some(again),
+            "{name}: replay"
+        );
+        assert_eq!(registry.len(), 1, "{name}: replay keeps one object");
+        assert_eq!(standby.objects.object(id), Some(object), "{name}: replay");
         let left = MembershipChange::Removed { id };
         assert!(hand(&standby, 1, left, None), "{name}: the removal");
         assert!(registry.is_empty(), "{name}: no object with no row");

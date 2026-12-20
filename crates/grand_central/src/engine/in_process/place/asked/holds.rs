@@ -7,6 +7,7 @@ use std::{iter, ptr, sync::Arc, time::Duration};
 use smg_worker::{
     identity::basic::{BasicWorker, Worker},
     registry::Generation,
+    UNKNOWN_MODEL_ID,
 };
 
 use super::opens;
@@ -162,23 +163,35 @@ pub(super) fn object_in<G: Generation>(
 fn half_snapshot<G: Generation>(
     objects: &Objects<G>,
     request: &PlaceRequest<'_>,
+    list: LentList<'_>,
     missing: WorkerId,
-    taken: WorkerId,
-    taken_worker: &dyn Worker,
 ) -> bool {
-    if objects.reconciling() {
-        return true;
-    }
-    let Some((own, snap)) = objects.snapshot_entry(missing).filter(|(_, s)| *s != 0) else {
+    let Some(entry) = objects.reconcile_entry(missing) else {
         return false;
     };
-    objects
-        .snapshot_entry(taken)
-        .is_some_and(|(_, taken_snap)| taken_snap == snap)
-        && own.worker_type() == taken_worker.worker_type()
-        && own.connection_mode() == taken_worker.connection_mode()
-        && (!request.demands.realtime || own.is_realtime_capable())
-        && own.supports_model(request.model)
+    let (own, replaced, in_flight) = (entry.worker, entry.replaced, entry.in_flight);
+    if request.demands.realtime && !own.is_realtime_capable() {
+        return false;
+    }
+    let same_pool = |other: &dyn Worker| {
+        own.worker_type() == other.worker_type() && own.connection_mode() == other.connection_mode()
+    };
+    if in_flight {
+        let pool_fits = list.workers.first().is_none_or(|w| same_pool(w.as_ref()));
+        let model_fits = request.model == UNKNOWN_MODEL_ID || own.supports_model(request.model);
+        return pool_fits && model_fits;
+    }
+    let old_in_list = replaced
+        .and_then(|old| old.upgrade())
+        .filter(|old| list.cell.place_of(list.workers, old).is_some());
+    let stale_list = match old_in_list {
+        Some(old) => same_pool(old.as_ref()),
+        None => {
+            objects.is_partial_list(list.workers)
+                && list.workers.first().is_none_or(|w| same_pool(w.as_ref()))
+        }
+    };
+    stale_list && objects.in_generation(request.model, &own)
 }
 
 pub(super) fn holds<G: Generation>(
@@ -193,24 +206,25 @@ pub(super) fn holds<G: Generation>(
         link,
         list: list.workers,
     };
-    let mut missed = None;
-    pick.targets.iter().enumerate().find_map(|(index, target)| {
+    let mut first = true;
+    for (index, target) in pick.targets.iter().enumerate() {
         if target.pair.is_some() {
-            return None;
+            continue;
         }
+        let is_first = std::mem::replace(&mut first, false);
         let Some((object, place)) = object_in(objects, list, target.id) else {
-            if index == 0 {
-                missed = Some(target.id);
+            if is_first && half_snapshot(objects, request, list, target.id) {
+                return None;
             }
-            return None;
+            continue;
         };
-        if missed.is_some_and(|m| half_snapshot(objects, request, m, target.id, &*object)) {
-            return None;
-        }
         let sent = sends(found, request, target.id, object.as_ref())
             && on_held_runtime(request, Role::Single, place);
-        sent.then_some((index, object, None))
-    })
+        if sent {
+            return Some((index, object, None));
+        }
+    }
+    None
 }
 
 pub(super) fn on_held_runtime(request: &PlaceRequest<'_>, role: Role, place: usize) -> bool {
@@ -256,39 +270,38 @@ pub(super) fn pair_holds<G: Generation>(
         list,
     };
     let (prefills, decodes) = (found(lists.prefill.workers), found(lists.decode.workers));
-    let mut missed = (None, None);
-    pick.targets.iter().enumerate().find_map(|(index, target)| {
-        let decode_row = target.pair?.decode_id;
+    let mut first = true;
+    for (index, target) in pick.targets.iter().enumerate() {
+        let Some(pair) = target.pair else {
+            continue;
+        };
+        let is_first = std::mem::replace(&mut first, false);
+        let decode_row = pair.decode_id;
         let prefill = object_in(objects, lists.prefill, target.id);
         let decode = object_in(objects, lists.decode, decode_row);
         let (prefill, at, decode, decode_at) = match (prefill, decode) {
             (Some((p, a)), Some((d, da))) => (p, a, d, da),
             (p, d) => {
-                if index == 0 {
-                    missed = (
-                        p.is_none().then_some(target.id),
-                        d.is_none().then_some(decode_row),
-                    );
+                if is_first
+                    && ((p.is_none() && half_snapshot(objects, request, lists.prefill, target.id))
+                        || (d.is_none()
+                            && half_snapshot(objects, request, lists.decode, decode_row)))
+                {
+                    return None;
                 }
-                return None;
+                continue;
             }
         };
-        if missed
-            .0
-            .is_some_and(|m| half_snapshot(objects, request, m, target.id, &*prefill))
-            || missed
-                .1
-                .is_some_and(|m| half_snapshot(objects, request, m, decode_row, &*decode))
-        {
-            return None;
-        }
         let both = opens(lists, at, decode_at, false)
             && sends(prefills, request, target.id, prefill.as_ref())
             && sends(decodes, request, decode_row, decode.as_ref())
             && on_held_runtime(request, Role::Prefill, at)
             && on_held_runtime(request, Role::Decode, decode_at);
-        both.then_some(((index, prefill, Some(decode)), at))
-    })
+        if both {
+            return Some(((index, prefill, Some(decode)), at));
+        }
+    }
+    None
 }
 
 pub(super) fn encode_holds<G: Generation>(
