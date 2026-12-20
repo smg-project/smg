@@ -43,7 +43,6 @@ from __future__ import annotations
 import argparse
 import functools
 import importlib
-import importlib.abc
 import inspect
 import logging
 import os
@@ -61,6 +60,7 @@ from smg_grpc_servicer.vllm import (
     attach_vllm_logging,
     settle_logging,
 )
+from smg_grpc_servicer.vllm.import_hook import install_post_exec_finder
 from smg_grpc_servicer.vllm.launcher_switch import (
     LAUNCHER_MODULES,
     SUPPORTED_VLLM_RELEASES,
@@ -382,42 +382,6 @@ def _wrap_engine_core_module(module: types.ModuleType) -> bool:
     return True
 
 
-class _EngineCoreLoader(importlib.abc.Loader):
-    def __init__(self, inner: Any) -> None:
-        self.inner = inner
-
-    def create_module(self, spec: Any) -> Any:
-        create = getattr(self.inner, "create_module", None)
-        return create(spec) if create is not None else None
-
-    def exec_module(self, module: types.ModuleType) -> None:
-        self.inner.exec_module(module)
-        _wrap_engine_core_module(module)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self.inner, name)
-
-
-class _EngineCoreFinder(importlib.abc.MetaPathFinder):
-    def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> Any:
-        if fullname != _ENGINE_CORE_MODULE:
-            return None
-        for finder in list(sys.meta_path):
-            if finder is self or not hasattr(finder, "find_spec"):
-                continue
-            spec = finder.find_spec(fullname, path, target)
-            if spec is not None:
-                loader = spec.loader
-                if (
-                    loader is not None
-                    and not isinstance(loader, _EngineCoreLoader)
-                    and hasattr(loader, "exec_module")
-                ):
-                    spec.loader = _EngineCoreLoader(loader)
-                return spec
-        return None
-
-
 class _PendingEngineCoreModule(types.ModuleType):
     """One-shot wrapper for ``vllm.v1.engine.core`` when registered mid-import."""
 
@@ -435,8 +399,7 @@ def install_kv_flush_hook() -> bool:
     one-shot post-import wrap if it is mid-import, and installs a meta-path
     hook for deferred imports so forked children inherit it without eagerly
     importing engine core on CLI invocations."""
-    if not any(isinstance(finder, _EngineCoreFinder) for finder in sys.meta_path):
-        sys.meta_path.insert(0, _EngineCoreFinder())
+    install_post_exec_finder(_ENGINE_CORE_MODULE, _wrap_engine_core_module)
     module = sys.modules.get(_ENGINE_CORE_MODULE)
     if module is None:
         return False

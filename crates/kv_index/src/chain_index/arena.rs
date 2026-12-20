@@ -41,8 +41,8 @@ pub(super) fn slots_for(needed: usize) -> usize {
     slots
 }
 
-/// Below this word offset, at least three full chunks remain before the arena cap, so eager table
-/// splitting cannot starve a later table allocation in the same operation.
+/// Reserves three full bump chunks below the arena cap against single-lane self-starvation after
+/// an eager split; concurrent writers share the bump pointer and can still exhaust those chunks.
 pub(super) const SPLIT_BUMP_LIMIT: u64 = ((WORD_DIR - 3) * WORD_CHUNK) as u64;
 
 /// An allocation never crosses a chunk, so any array is one slice.
