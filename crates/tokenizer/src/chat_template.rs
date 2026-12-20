@@ -1208,8 +1208,8 @@ const LIMIT_VALUE_MASK: usize = !EXACT_LIMIT_BIT;
 /// charge via `min_json_len` and upgraded to exact `compact_json_len` on overflow.
 struct TojsonBudget {
     tools: Vec<JsonValue>,
-    /// Monotone lazy cap: `0` unsized, else `4 * min_json_len` upgraded once to
-    /// `4 * compact_json_len | EXACT_LIMIT_BIT` under `sizing`.
+    /// Monotone lazy cap: `0` unsized, else `KEPT_TOJSON_TEXTS_PER_TOOL * min_json_len`
+    /// upgraded once to `KEPT_TOJSON_TEXTS_PER_TOOL * compact_json_len | EXACT_LIMIT_BIT`.
     limit: AtomicUsize,
     /// Capped bytes reserved by list/nested texts and every entry's owned option
     /// keys (never exceeds `limit`); top-level tool texts sit outside this cap.
@@ -1224,7 +1224,7 @@ enum CacheKind {
     /// Whole tool list (`tools | tojson`): reserves text plus keys within unreserved budget.
     List,
     /// Top-level tool (`depth == 0`): reserves owned option keys against full `limit`;
-    /// rendered text stays kept as on `main` (up to `KEPT_TOJSON_TEXTS_PER_TOOL` sets).
+    /// rendered text stays kept up to `KEPT_TOJSON_TEXTS_PER_TOOL` argument sets.
     Tool,
     /// Shallow nested map (`depth 1..=2`): reserves text plus keys within unreserved budget.
     Nested,
@@ -1233,11 +1233,11 @@ enum CacheKind {
 impl TojsonBudget {
     #[cold]
     #[inline(never)]
-    fn ensure_min_limit(&self) -> usize {
+    fn ensure_min_limit(&self) -> (usize, bool) {
         let _guard = self.sizing.lock().unwrap_or_else(PoisonError::into_inner);
         let cur = self.limit.load(Ordering::Acquire);
         if cur != 0 {
-            return cur;
+            return (cur & LIMIT_VALUE_MASK, (cur & EXACT_LIMIT_BIT) != 0);
         }
         #[cfg(test)]
         MIN_SIZE_CALLS.with(|c| c.set(c.get() + 1));
@@ -1245,7 +1245,7 @@ impl TojsonBudget {
             .saturating_mul(KEPT_TOJSON_TEXTS_PER_TOOL)
             .min(LIMIT_VALUE_MASK);
         self.limit.store(min_lim, Ordering::Release);
-        min_lim
+        (min_lim, false)
     }
 
     #[cold]
@@ -1302,9 +1302,9 @@ impl TojsonBudget {
         } else if raw != 0 {
             raw & LIMIT_VALUE_MASK
         } else {
-            let initialized = self.ensure_min_limit();
-            exact_checked = (initialized & EXACT_LIMIT_BIT) != 0;
-            initialized & LIMIT_VALUE_MASK
+            let (lim, exact) = self.ensure_min_limit();
+            exact_checked = exact;
+            lim
         };
         let mut cap = limit.saturating_sub(reserve);
         let mut cur = self.used.load(Ordering::Relaxed);
@@ -1508,11 +1508,11 @@ impl ToolValueBuilder<'_> {
                     .collect::<Vec<_>>(),
             ),
             JsonValue::Object(map) => {
-                // Wide nested maps stay unwrapped hashed maps as on `main` (0 extra alloc).
+                // Wide nested maps stay unwrapped hashed maps (0 extra alloc).
                 if map.len() > LINEAR_MAP_MAX && depth > 0 {
                     return Value::from_serialize(json);
                 }
-                // Reserve shallow cache slot before recursing so parents precede siblings.
+                // Reserve shallow cache slot before recursing so parents precede children.
                 let cache = (depth <= MAX_CACHED_MAP_DEPTH && self.map_slots > 0).then(|| {
                     self.map_slots -= 1;
                     let kind = if depth == 0 {
@@ -1556,11 +1556,16 @@ impl TojsonArgs {
         ensure_ascii: bool,
         preserve_marks: bool,
     ) -> bool {
-        self.ensure_ascii == ensure_ascii
-            && self.preserve_marks == preserve_marks
-            && self.indent.as_deref() == indent
-            && self.separators.item == separators.item
-            && self.separators.key == separators.key
+        let Self {
+            indent: s_ind,
+            separators: s_sep,
+            ensure_ascii: s_asc,
+            preserve_marks: s_marks,
+        } = self;
+        *s_asc == ensure_ascii
+            && *s_marks == preserve_marks
+            && s_ind.as_deref() == indent
+            && s_sep == separators
     }
 }
 
@@ -1620,15 +1625,20 @@ impl TojsonCache {
     ) -> std::result::Result<Value, MinijinjaError> {
         #[cfg(test)]
         TOJSON_STORE_CALLS.with(|c| c.set(c.get() + 1));
-        let rendered = serialize_with_python_json(value, indent, separators.clone(), ensure_ascii)?;
+        let rendered = serialize_with_python_json_marks(
+            value,
+            indent,
+            separators.clone(),
+            ensure_ascii,
+            preserve_marks,
+        )?;
         let text_bytes = rendered.len();
         let key_bytes = option_bytes(indent, &separators);
         let compact_list = (self.kind == CacheKind::List
             && indent.is_none()
             && !ensure_ascii
-            && separators.item.as_ref() == b","
-            && separators.key.as_ref() == b":")
-            .then_some(text_bytes);
+            && separators == JsonSeparators::compact())
+        .then_some(text_bytes);
         let text = Value::from_safe_string(rendered);
         let mut texts = self.texts.lock().unwrap_or_else(PoisonError::into_inner);
         if texts.len() < KEPT_TOJSON_TEXTS_PER_TOOL
@@ -1800,7 +1810,7 @@ const TOJSON_BUFFER_BYTES: usize = 1024;
 
 /// JSON separator pair passed through HuggingFace's `tojson` filter. The
 /// defaults are the static bytes; only a `separators` argument owns its own.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct JsonSeparators {
     item: Cow<'static, [u8]>,
     key: Cow<'static, [u8]>,
@@ -1846,14 +1856,19 @@ impl<'a> PythonJsonFormatter<'a> {
     /// filter call that owns them, `None` for compact output; an empty indent
     /// breaks the lines and indents nothing, as Python's `json.dumps(indent=0)`
     /// does.
-    fn new(indent: Option<&'a [u8]>, separators: JsonSeparators, ensure_ascii: bool) -> Self {
+    fn new(
+        indent: Option<&'a [u8]>,
+        separators: JsonSeparators,
+        ensure_ascii: bool,
+        preserve_marks: bool,
+    ) -> Self {
         Self {
             current_indent: 0,
             has_value: false,
             indent,
             separators,
             ensure_ascii,
-            preserve_marks: PRESERVE_MARKS.with(std::cell::Cell::get),
+            preserve_marks,
             in_mark: false,
         }
     }
@@ -2160,7 +2175,23 @@ pub(crate) fn serialize_with_python_json<T: Serialize>(
     separators: JsonSeparators,
     ensure_ascii: bool,
 ) -> std::result::Result<String, MinijinjaError> {
-    let formatter = PythonJsonFormatter::new(indent, separators, ensure_ascii);
+    serialize_with_python_json_marks(
+        value,
+        indent,
+        separators,
+        ensure_ascii,
+        PRESERVE_MARKS.with(std::cell::Cell::get),
+    )
+}
+
+fn serialize_with_python_json_marks<T: Serialize>(
+    value: &T,
+    indent: Option<&[u8]>,
+    separators: JsonSeparators,
+    ensure_ascii: bool,
+    preserve_marks: bool,
+) -> std::result::Result<String, MinijinjaError> {
+    let formatter = PythonJsonFormatter::new(indent, separators, ensure_ascii, preserve_marks);
     // Sized for a tool schema up front: a buffer grown from empty is
     // reallocated at every doubling on the way to the same size.
     let mut buf = Vec::with_capacity(TOJSON_BUFFER_BYTES);
