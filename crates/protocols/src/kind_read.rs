@@ -1,10 +1,11 @@
-//! Direct tagged-item reads: chat `messages` (by `role`), Responses content
-//! parts and reasoning elements (by `type`), and Decisions / System One
-//! `questions` (by `type`, via `common::read_direct`). Inside [`direct`] an
-//! item is read straight into the variant its kind names, holding values
-//! before that key until the kind is known. Non-objects and reads outside
-//! [`direct`] take the derived read; both accept the same bodies, validate
-//! ignored values, and let the derived read word every refusal.
+//! Direct reads of tagged object lists: `ChatCompletionRequest` messages by
+//! `role`, and `ResponsesRequest` content parts and reasoning elements by
+//! `type`. Inside [`direct`] an item is read straight into the variant its
+//! kind names; values before that key are kept until the kind is known. Every
+//! read outside [`direct`] uses the derived read, which buffers into a generic
+//! tree. Both read the same values and refuse the same bodies: ignored values
+//! are parsed before they are dropped, and every refusal is worded by the
+//! derived read.
 
 use std::{borrow::Cow, cell::Cell, fmt, marker::PhantomData};
 
