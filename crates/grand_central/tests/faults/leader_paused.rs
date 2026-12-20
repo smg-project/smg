@@ -4,11 +4,13 @@
 #![cfg(target_os = "linux")]
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ffi::OsStr,
+    fs::{File, OpenOptions, TryLockError},
+    future::Future,
     io::{self, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    ops::{AsyncFnMut, RangeInclusive},
+    ops::{AsyncFnMut, Range, RangeInclusive},
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -27,14 +29,16 @@ use smg_grand_central::service::{
 };
 use tokio::{sync::mpsc, time};
 use tonic::{
-    codegen::tokio_stream::wrappers::ReceiverStream, metadata::AsciiMetadataValue,
-    transport::Channel, Code, Request, Streaming,
+    codegen::tokio_stream::{wrappers::ReceiverStream, Stream, StreamExt},
+    metadata::AsciiMetadataValue,
+    transport::Channel,
+    Code, Request, Status, Streaming,
 };
 
 use crate::{
     bed::{local_pick, Decisions, Fleet, Gateway, Recovery, Replication, PACE},
     by_deadline,
-    load::{Load, MODEL, REQUEST_WAIT},
+    load::{Load, WriteTimes, MODEL, REQUEST_WAIT},
     pair,
     replicas::{lease_dir, not_leader, Lease, Record, Replica, ROOM},
 };
@@ -52,8 +56,9 @@ const UNSYNCED_EXTRA_PERIODS: u32 = 2;
 const SYNC_ATTEMPTS: u32 = 3;
 const LEASE_LOOK: Duration = Duration::from_millis(1);
 const PAUSE_TOLERANCE: Duration = Duration::from_millis(50);
-const WALL_PRECISION: Duration = Duration::from_millis(1);
+const DECISION_PRECISION: Duration = Duration::from_micros(1);
 const STOP_WAIT: Duration = Duration::from_secs(2);
+const DRAIN_WAIT: Duration = Duration::from_secs(5);
 const TERMS_FROM: Duration = Duration::from_secs(1_767_225_600);
 
 const BUFFERED_PROBES: usize = 16;
@@ -68,6 +73,7 @@ const LEADER_PERCENT_AFTER: u64 = 95;
 const LIMIT: usize = 4;
 const WORKERS: usize = 4;
 const HOLD: Duration = Duration::from_millis(400);
+const MAX_WRITE_GAP: Duration = Duration::from_millis(800);
 const STEADY_RATE: u32 = 20;
 const STEADY_ANSWERS: usize = 40;
 const AFTER_ANSWERS: usize = 40;
@@ -145,15 +151,21 @@ struct PauseGuard {
 
 impl PauseGuard {
     async fn pause(raw_pid: u32) -> Result<(Self, RangeInclusive<Instant>), String> {
+        Self::pause_from(raw_pid, Instant::now()).await
+    }
+
+    async fn pause_from(
+        raw_pid: u32,
+        started: Instant,
+    ) -> Result<(Self, RangeInclusive<Instant>), String> {
         let pid = pid_of(raw_pid)?;
-        let before = Instant::now();
         kill_process(pid, Signal::STOP)
             .map_err(|error| format!("SIGSTOP pid {raw_pid}: {error}"))?;
         let guard = Self { pid, paused: true };
         let deadline = Instant::now() + STOP_WAIT;
         loop {
             if all_threads_stopped(raw_pid)? {
-                return Ok((guard, before..=Instant::now()));
+                return Ok((guard, started..=Instant::now()));
             }
             if Instant::now() >= deadline {
                 return Err(format!(
@@ -301,6 +313,189 @@ fn check_unique_leases(rows: &[proto::LeaseRow]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn lease_lock_path(lease_path: &Path) -> Result<PathBuf, String> {
+    let mut name = lease_path
+        .file_name()
+        .ok_or_else(|| format!("lease path has no file name: {}", lease_path.display()))?
+        .to_os_string();
+    name.push(".lock");
+    Ok(lease_path.with_file_name(name))
+}
+
+// Acquire FileLease's write lock nonblockingly so SIGSTOP never freezes a lock holder.
+fn try_lock_lease(lease_path: &Path) -> Result<Option<File>, String> {
+    let lock_path = lease_lock_path(lease_path)?;
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|error| format!("open {}: {error}", lock_path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(format!("lock {}: {error}", lock_path.display())),
+    }
+}
+
+async fn bracket_wall(
+    latest: time::Instant,
+    read_wall: impl Future<Output = SystemTime>,
+) -> Option<(time::Instant, SystemTime)> {
+    let before = time::Instant::now();
+    let wall = read_wall.await;
+    let after = time::Instant::now();
+    (after <= latest && after - before <= DECISION_PRECISION).then_some((after, wall))
+}
+
+fn check_traffic(
+    gateways: [SocketAddr; 2],
+    paused: Instant,
+    outage: Range<Instant>,
+    writes: impl Iterator<Item = (SocketAddr, WriteTimes)>,
+    totals: &[Decisions; 2],
+) -> Result<(), String> {
+    let span = paused - MAX_WRITE_GAP..outage.end;
+    let windows = [
+        ("before SIGSTOP", span.start..paused),
+        ("during the outage", outage),
+    ];
+    let mut traffic: HashMap<_, (u64, [u32; 2], Vec<Instant>)> = HashMap::new();
+    for (gateway, write) in writes {
+        let (total, requests, times) = traffic.entry(gateway).or_default();
+        *total += 1;
+        if span.contains(write.end()) {
+            times.push(*write.end());
+        }
+        for ((_, window), count) in windows.iter().zip(requests) {
+            if window.contains(write.start()) && window.contains(write.end()) {
+                *count += 1;
+            }
+        }
+    }
+    let mut counts = [[0u32; 2]; 2];
+    for (n, gateway) in gateways.into_iter().enumerate() {
+        let (total, requests, mut times) = traffic.remove(&gateway).unwrap_or_default();
+        counts[n] = requests;
+        let selections = totals[n].by_controller() + totals[n].alone();
+        if total != selections {
+            return Err(format!(
+                "{gateway} made {selections} selections for {total} requests"
+            ));
+        }
+        times.extend([span.start, span.end]);
+        times.sort_unstable();
+        if let Some(gap) = times
+            .windows(2)
+            .find(|pair| pair[1] - pair[0] >= MAX_WRITE_GAP)
+        {
+            return Err(format!(
+                "{gateway} had no completed write for {:?} from {:?}",
+                gap[1] - gap[0],
+                gap[0]
+            ));
+        }
+    }
+    let per_gateway_rate = STEADY_RATE / 2;
+    for (index, (phase, window)) in windows.into_iter().enumerate() {
+        let requests = counts.map(|gateway| gateway[index]);
+        let elapsed = window.end.saturating_duration_since(window.start);
+        let below_floor = requests.iter().any(|&count| {
+            count == 0 || Duration::from_secs(1) * count * 2 < elapsed * per_gateway_rate
+        });
+        if below_floor {
+            return Err(format!(
+                "{phase}: gateway writes {requests:?} in {elapsed:?} (steady share {per_gateway_rate}/s each)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_live_session_event(
+    event: Option<Result<proto::ControllerFrame, Status>>,
+) -> Result<(), String> {
+    match event {
+        Some(Ok(frame)) => match frame.frame {
+            Some(controller_frame::Frame::NotLeader(info)) => Err(format!(
+                "active session received NotLeader during lease drain: {info:?}"
+            )),
+            _ => Ok(()),
+        },
+        Some(Err(status)) => Err(format!(
+            "active session rejected report or failed during lease drain: {status}"
+        )),
+        None => Err("active session closed unexpectedly during lease drain".to_owned()),
+    }
+}
+
+async fn drain_leases_on_live_session(
+    session_rx: &mut (impl Stream<Item = Result<proto::ControllerFrame, Status>> + Unpin),
+    mut read_leases: impl AsyncFnMut() -> Result<Vec<proto::LeaseRow>, String>,
+) -> Result<(), String> {
+    let deadline = time::Instant::now() + DRAIN_WAIT;
+    loop {
+        let rows = by_deadline(deadline, read_leases())
+            .await
+            .ok_or_else(|| format!("new leader did not drain leases in {DRAIN_WAIT:?}"))??;
+        check_unique_leases(&rows)?;
+        if rows.is_empty() {
+            let check_until = time::Instant::now() + PACE;
+            while let Some(event) = by_deadline(check_until, session_rx.next()).await {
+                check_live_session_event(event)?;
+            }
+            return Ok(());
+        }
+        if time::Instant::now() >= deadline {
+            return Err(format!(
+                "new leader did not drain leases in {DRAIN_WAIT:?}: {rows:?}"
+            ));
+        }
+        let next_poll = deadline.min(time::Instant::now() + PACE);
+        tokio::select! {
+            biased;
+            event = session_rx.next() => check_live_session_event(event)?,
+            () = time::sleep_until(next_poll) => {}
+        }
+    }
+}
+
+async fn expect_fenced_session_end(
+    session_rx: &mut (impl Stream<Item = Result<proto::ControllerFrame, Status>> + Unpin),
+) -> Result<(), String> {
+    let deadline = time::Instant::now() + ROOM;
+    let mut saw_not_leader = false;
+    loop {
+        let Some(next) = by_deadline(deadline, session_rx.next()).await else {
+            return Err("resumed old leader did not end Session after SIGCONT".to_owned());
+        };
+        match next {
+            Some(Ok(frame)) => {
+                if matches!(frame.frame, Some(controller_frame::Frame::NotLeader(_))) {
+                    saw_not_leader = true;
+                }
+            }
+            None => {
+                if saw_not_leader {
+                    return Ok(());
+                }
+                return Err("Session closed without NotLeader after SIGCONT".to_owned());
+            }
+            Some(Err(status)) if status.code() == Code::Aborted => {
+                if saw_not_leader {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "Session aborted without NotLeader after SIGCONT: {status}"
+                ));
+            }
+            Some(Err(status)) => {
+                return Err(format!("unexpected Session end after SIGCONT: {status}"));
+            }
+        }
+    }
 }
 
 fn stating<T>(message: T, principal: &str) -> Result<Request<T>, String> {
@@ -649,19 +844,21 @@ impl PausedPair {
                 continue;
             };
             checked?;
+            let Some(lease_lock) = try_lock_lease(self.lease_file.path())? else {
+                continue;
+            };
             if self
                 .latest
                 .advance(LeaseRead::read(&mut self.lease_file)?)?
             {
                 continue;
             }
-            let before = time::Instant::now();
-            let paused_wall = SystemTime::now();
-            let now = time::Instant::now();
-            if now > latest || now - before > WALL_PRECISION {
+            let Some((paused_at, paused_wall)) =
+                bracket_wall(latest, async { SystemTime::now() }).await
+            else {
                 continue;
-            }
-            let (guard, signal) = PauseGuard::pause(leader_pid).await?;
+            };
+            let (guard, signal) = PauseGuard::pause_from(leader_pid, paused_at.into_std()).await?;
             let after_stop = LeaseRead::read(&mut self.lease_file)?;
             if after_stop.record != self.latest.record {
                 return Err(format!(
@@ -669,8 +866,9 @@ impl PausedPair {
                     self.latest.record, after_stop.record
                 ));
             }
+            drop(lease_lock);
             self.latest = after_stop;
-            let renewal_age = (*signal.start()).saturating_duration_since(previous.into_std());
+            let renewal_age = paused_at.saturating_duration_since(previous);
             return Ok(Paused {
                 guard,
                 signal,
@@ -1088,30 +1286,14 @@ impl ProbeClient {
     }
 
     async fn expect_session_ended(&mut self) -> Result<(), String> {
-        let deadline = time::Instant::now() + ROOM;
-        let mut saw_not_leader = false;
-        loop {
-            let Some(next) = by_deadline(deadline, self.session_rx.message()).await else {
-                return Err("resumed old leader did not end Session after SIGCONT".to_owned());
-            };
-            match next {
-                Ok(Some(frame)) => {
-                    if matches!(frame.frame, Some(controller_frame::Frame::NotLeader(_))) {
-                        saw_not_leader = true;
-                    }
-                }
-                Ok(None) => {
-                    if saw_not_leader {
-                        return Ok(());
-                    }
-                    return Err("Session closed without NotLeader after SIGCONT".to_owned());
-                }
-                Err(status) if status.code() == Code::Aborted => return Ok(()),
-                Err(status) => {
-                    return Err(format!("unexpected Session end after SIGCONT: {status}"));
-                }
-            }
-        }
+        expect_fenced_session_end(&mut self.session_rx).await
+    }
+
+    async fn drain_leases(
+        &mut self,
+        read_leases: impl AsyncFnMut() -> Result<Vec<proto::LeaseRow>, String>,
+    ) -> Result<(), String> {
+        drain_leases_on_live_session(&mut self.session_rx, read_leases).await
     }
 }
 
@@ -1393,19 +1575,10 @@ async fn a_paused_leader_fences_itself_on_resume_while_standby_leads() {
             .send_completed(&in_flight)
             .await
             .expect("complete restored lease");
-        let wait_drained = Instant::now();
-        loop {
-            let rows = pair.leases_on(1).await.expect("final lease snapshot");
-            check_unique_leases(&rows).expect("unique leases while draining");
-            if rows.is_empty() {
-                break;
-            }
-            assert!(
-                wait_drained.elapsed() < ROOM,
-                "new leader drained all leases: {rows:?}"
-            );
-            time::sleep(PACE).await;
-        }
+        new_probe
+            .drain_leases(async || pair.leases_on(1).await)
+            .await
+            .expect("new leader drained all leases on live session");
         pair.check_final(takeover.term)
             .await
             .expect("final cluster state");
@@ -1575,6 +1748,16 @@ async fn a_synced_standby_takes_over_a_paused_leader_and_resumed_leader_fences_u
             &failed[..failed.len().min(5)]
         );
         let routes = outcomes.routes();
+        check_traffic(
+            addresses,
+            paused_start,
+            outage.clone(),
+            routes
+                .values()
+                .map(|(gateway, _, write)| (*gateway, write.clone())),
+            &totals,
+        )
+        .expect("steady traffic reached both gateways before SIGSTOP and across the outage");
         let usage = workers
             .usage(routes, paused_start, paused_wall, outage, &mut recovery)
             .expect("every request matched one receipt and valid placement");
@@ -1767,4 +1950,256 @@ async fn pause_guard_resumes_a_stopped_child_on_drop() {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[test]
+fn try_lock_lease_retries_while_file_lease_lock_is_held() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let lease_path = dir.path().join("lease");
+    let lock_path = lease_lock_path(&lease_path).expect("lock path");
+    assert_eq!(lock_path, dir.path().join("lease.lock"));
+
+    let held = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .expect("open lock");
+    held.lock().expect("hold flock");
+    assert!(
+        try_lock_lease(&lease_path)
+            .expect("nonblocking try_lock")
+            .is_none(),
+        "held lease lock must report busy"
+    );
+    drop(held);
+    let acquired = try_lock_lease(&lease_path)
+        .expect("nonblocking try_lock after release")
+        .expect("lock available after drop");
+    drop(acquired);
+}
+
+#[tokio::test(start_paused = true)]
+async fn bracket_wall_rejects_skew_past_one_microsecond_or_deadline() {
+    for (delay_us, within_deadline, expected) in [
+        (0, true, true),
+        (1, true, true),
+        (2, true, false),
+        (1, false, false),
+    ] {
+        let base = time::Instant::now();
+        let cap = if within_deadline {
+            base + Duration::from_micros(10)
+        } else {
+            base
+        };
+        let sample = bracket_wall(cap, async {
+            time::advance(Duration::from_micros(delay_us)).await;
+            UNIX_EPOCH
+        })
+        .await;
+        assert_eq!(
+            sample.is_some(),
+            expected,
+            "delay={delay_us}us within_deadline={within_deadline}"
+        );
+        if let Some((at, _)) = sample {
+            assert_eq!(at, base + Duration::from_micros(delay_us));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn steady_traffic_check_requires_writes_on_both_gateways_through_the_outage() {
+    let gateways = [1, 2].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+    let start = time::Instant::now().into_std();
+    let paused = start + MAX_WRITE_GAP;
+    let stopped = paused + PACE;
+    let led = stopped + Duration::from_secs(3);
+    let paced = |gateway: SocketAddr, window: Range<Instant>, count: u32| {
+        let step = (window.end - window.start) / (count + 1);
+        (1..=count).map(move |n| {
+            let at = window.start + step * n;
+            (gateway, at..=at)
+        })
+    };
+    let selections = |count: u32| {
+        Decisions::from_metrics(&format!(
+            "smg_worker_selection_total{{policy=\"controller\"}} {count}"
+        ))
+        .expect("decisions")
+    };
+    for (before, during, expected) in [
+        ([8, 8], [30, 30], true),
+        ([4, 4], [15, 15], true),
+        ([8, 8], [0, 30], false),
+        ([8, 8], [30, 0], false),
+        ([8, 8], [14, 30], false),
+        ([0, 8], [30, 30], false),
+        ([3, 8], [30, 30], false),
+        ([8, 8], [3, 30], false),
+    ] {
+        let writes = [0, 1].into_iter().flat_map(|i| {
+            paced(gateways[i], start..paused, before[i]).chain(paced(
+                gateways[i],
+                stopped..led,
+                during[i],
+            ))
+        });
+        let totals = [0, 1].map(|i| selections(before[i] + during[i]));
+        let result = check_traffic(gateways, paused, stopped..led, writes, &totals);
+        assert_eq!(
+            result.is_ok(),
+            expected,
+            "before={before:?} during={during:?}: {result:?}"
+        );
+    }
+    let gap_writes = [0, 1].into_iter().flat_map(|i| {
+        let before = paced(gateways[i], start..paused, 8);
+        let outage_writes: Vec<_> = if i == 0 {
+            paced(gateways[0], stopped..stopped + Duration::from_secs(1), 20).collect()
+        } else {
+            paced(gateways[1], stopped..led, 30).collect()
+        };
+        before.chain(outage_writes)
+    });
+    let totals = [selections(28), selections(38)];
+    let gap_err = check_traffic(gateways, paused, stopped..led, gap_writes, &totals)
+        .expect_err("long silence during outage must fail");
+    assert!(gap_err.contains("no completed write"), "{gap_err}");
+    let mismatched_writes = [0, 1].into_iter().flat_map(|i| {
+        paced(gateways[i], start..paused, 8).chain(paced(gateways[i], stopped..led, 30))
+    });
+    let mismatch_err = check_traffic(
+        gateways,
+        paused,
+        stopped..led,
+        mismatched_writes,
+        &[selections(39), selections(38)],
+    )
+    .expect_err("mismatched selection count must fail");
+    assert!(mismatch_err.contains("selections for"), "{mismatch_err}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn drain_leases_fails_if_session_closes_or_rejects_even_behind_a_frame() {
+    let lease_row = || {
+        let mut lease = proto::Lease::default();
+        lease.id = 1;
+        lease.side = proto::Side::Single.into();
+        let mut row = proto::LeaseRow::default();
+        row.lease = Some(lease);
+        PROBE_GATEWAY.clone_into(&mut row.gateway_id);
+        row.request_id = b"r1".to_vec();
+        row
+    };
+    let (tx, rx) = mpsc::channel(4);
+    tx.send(Ok(proto::ControllerFrame::default()))
+        .await
+        .expect("queue harmless frame");
+    let mut stream = ReceiverStream::new(rx);
+    let mut polls = 0usize;
+    let ok = drain_leases_on_live_session(&mut stream, async || {
+        polls += 1;
+        Ok(if polls < 2 { vec![lease_row()] } else { vec![] })
+    })
+    .await;
+    assert!(
+        ok.is_ok(),
+        "live session with harmless frame drains: {ok:?}"
+    );
+    drop(tx);
+
+    for (label, still_held, events) in [
+        (
+            "rejected behind frame after empty",
+            false,
+            vec![
+                Ok(proto::ControllerFrame::default()),
+                Err(Status::invalid_argument("bad Completed")),
+            ],
+        ),
+        (
+            "rejected while lease still held",
+            true,
+            vec![Err(Status::invalid_argument("bad Completed"))],
+        ),
+        ("unexpected close", false, vec![]),
+        (
+            "not leader",
+            true,
+            vec![Ok({
+                let mut frame = proto::ControllerFrame::default();
+                frame.frame = Some(controller_frame::Frame::NotLeader(
+                    proto::NotLeader::default(),
+                ));
+                frame
+            })],
+        ),
+    ] {
+        let (tx, rx) = mpsc::channel(4);
+        for event in events {
+            tx.send(event).await.expect("queue event");
+        }
+        drop(tx);
+        let mut stream = ReceiverStream::new(rx);
+        let result = drain_leases_on_live_session(&mut stream, async || {
+            Ok(if still_held {
+                vec![lease_row()]
+            } else {
+                vec![]
+            })
+        })
+        .await;
+        assert!(result.is_err(), "{label}: expected failure, got {result:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn fenced_session_end_requires_not_leader_before_aborted() {
+    let not_leader_frame = || {
+        let mut frame = proto::ControllerFrame::default();
+        frame.frame = Some(controller_frame::Frame::NotLeader(
+            proto::NotLeader::default(),
+        ));
+        frame
+    };
+    for (label, events, expected_ok) in [
+        (
+            "not leader then aborted",
+            vec![
+                Ok(not_leader_frame()),
+                Err(Status::aborted("no longer leads")),
+            ],
+            true,
+        ),
+        ("not leader then close", vec![Ok(not_leader_frame())], true),
+        (
+            "bare aborted without not leader",
+            vec![Err(Status::aborted("replaced"))],
+            false,
+        ),
+        (
+            "other frame then bare aborted",
+            vec![
+                Ok(proto::ControllerFrame::default()),
+                Err(Status::aborted("replaced")),
+            ],
+            false,
+        ),
+        (
+            "not leader then internal",
+            vec![Ok(not_leader_frame()), Err(Status::internal("boom"))],
+            false,
+        ),
+    ] {
+        let (tx, rx) = mpsc::channel(4);
+        for event in events {
+            tx.send(event).await.expect("queue event");
+        }
+        drop(tx);
+        let mut stream = ReceiverStream::new(rx);
+        let result = expect_fenced_session_end(&mut stream).await;
+        assert_eq!(result.is_ok(), expected_ok, "{label}: {result:?}");
+    }
 }
