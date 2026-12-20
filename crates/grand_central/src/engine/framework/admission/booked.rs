@@ -518,18 +518,20 @@ impl Booking {
         }
     }
 
-    fn ends(&mut self, pools: u8) {
+    fn take_pools(&mut self, pools: u8) -> (u8, bool) {
         let ending = self.pools & pools;
         self.pools &= !pools;
-        let release_first_in_flight = if ending & FIRST_POOL != 0 {
-            match self.in_flight.take() {
+        let release_first_in_flight = ending & FIRST_POOL != 0
+            && match self.in_flight.take() {
                 None => true,
                 Some(super::UnsentInFlight::Taken) => false,
                 Some(super::UnsentInFlight::Ahead(state)) => state.finish_booking(true),
-            }
-        } else {
-            false
-        };
+            };
+        (ending, release_first_in_flight)
+    }
+
+    fn ends(&mut self, pools: u8) {
+        let (ending, release_first_in_flight) = self.take_pools(pools);
         for (pool, member) in self.on.iter().enumerate() {
             if ending & (1 << pool) != 0 {
                 if let Some(member) = member {
@@ -544,42 +546,25 @@ impl Booking {
     }
 
     fn take_ending(&mut self, pools: u8) -> Ending {
-        let ending = self.pools & pools;
-        self.pools &= !pools;
-        let release_first_in_flight = if ending & FIRST_POOL != 0 {
-            match self.in_flight.take() {
-                None => true,
-                Some(super::UnsentInFlight::Taken) => false,
-                Some(super::UnsentInFlight::Ahead(state)) => state.finish_booking(true),
-            }
-        } else {
-            false
-        };
+        let (ending, release_first_in_flight) = self.take_pools(pools);
         let on = std::array::from_fn(|pool| {
             (ending & (1 << pool) != 0)
-                .then(|| self.on[pool].as_ref().map(Arc::clone))
+                .then(|| {
+                    self.on[pool]
+                        .as_ref()
+                        .map(|member| (Arc::clone(member), self.left_in(pool)))
+                })
                 .flatten()
         });
         Ending {
             on,
             part: self.part,
-            left: self.left,
             release_first_in_flight,
         }
     }
 
     fn ends_without_rejudge(&mut self, pools: u8) {
-        let ending = self.pools & pools;
-        self.pools &= !pools;
-        let release_first_in_flight = if ending & FIRST_POOL != 0 {
-            match self.in_flight.take() {
-                None => true,
-                Some(super::UnsentInFlight::Taken) => false,
-                Some(super::UnsentInFlight::Ahead(state)) => state.finish_booking(true),
-            }
-        } else {
-            false
-        };
+        let (ending, release_first_in_flight) = self.take_pools(pools);
         for (pool, member) in self.on.iter().enumerate() {
             if ending & (1 << pool) != 0 {
                 if let Some(member) = member {
@@ -638,17 +623,15 @@ impl Booking {
 }
 
 struct Ending {
-    on: [Option<Arc<Since>>; 2],
+    on: [Option<(Arc<Since>, i64)>; 2],
     part: Part,
-    left: i64,
     release_first_in_flight: bool,
 }
 
 impl Ending {
     fn unpick(self) {
-        for (pool, member) in self.on.into_iter().enumerate() {
-            if let Some(member) = member {
-                let left = if pool == 0 { self.left } else { 0 };
+        for (pool, entry) in self.on.into_iter().enumerate() {
+            if let Some((member, left)) = entry {
                 member.unpicked(self.part, left, pool == 0 && self.release_first_in_flight);
             }
         }

@@ -548,7 +548,7 @@ fn a_load_panic_during_release_still_removes_the_record_and_prunes_the_table() {
         (Arc::downgrade(admitted), worker_on_reader(admitted, 0))
     };
     assert_eq!(on(), 1);
-    engine.apply(spec(2)).expect("applies");
+    engine.apply(validated(&singles(2))).expect("applies");
     drop(place().expect("gen 2 drops gen 1"));
     assert_eq!(gone.strong_count(), 0, "gen 1 Admitted was dropped");
 
@@ -561,7 +561,7 @@ fn a_load_panic_during_release_still_removes_the_record_and_prunes_the_table() {
     );
     assert_eq!(on(), 0, "booking tally cleared before rejudge panicked");
 
-    engine.apply(spec(3)).expect("applies");
+    engine.apply(validated(&singles(3))).expect("applies");
     assert_eq!(
         kept_documents(engine),
         2,
@@ -686,7 +686,7 @@ fn a_release_whose_load_read_drops_the_last_spec_handle_does_not_deadlock() {
         (Arc::downgrade(admitted), worker_on_reader(admitted, 0))
     };
     assert_eq!(on(), 1);
-    engine.apply(spec(2)).expect("applies");
+    engine.apply(validated(&singles(2))).expect("applies");
     drop(place().expect("gen 2 drops thread-local ref to gen 1"));
     assert_eq!(
         gone.strong_count(),
@@ -696,22 +696,24 @@ fn a_release_whose_load_read_drops_the_last_spec_handle_does_not_deadlock() {
 
     let (done_tx, done_rx) = mpsc::channel();
     let releasing = thread::spawn(move || {
-        at_the_in_flight_read(move || drop(old));
+        let ran = Rc::new(Cell::new(false));
+        let mark = Rc::clone(&ran);
+        at_the_in_flight_read(move || {
+            drop(old);
+            mark.set(true);
+        });
         drop(first);
-        done_tx.send(()).expect("test waits for release");
+        done_tx
+            .send((ran.get(), gone.strong_count()))
+            .expect("test waits for release");
     });
     assert_eq!(
         done_rx.recv_timeout(Duration::from_secs(5)),
-        Ok(()),
-        "releasing must not deadlock when Worker::load drops the last SpecHandle"
+        Ok((true, 0)),
+        "the retired generation's load read dropped the last SpecHandle without deadlocking"
     );
     releasing.join().expect("release thread");
-    assert_eq!(
-        gone.strong_count(),
-        0,
-        "old SpecHandle dropped inside Worker::load"
-    );
     assert_eq!(on(), 0);
-    engine.apply(spec(3)).expect("applies");
+    engine.apply(validated(&singles(3))).expect("applies");
     assert_eq!(kept_documents(engine), 2);
 }
