@@ -4794,7 +4794,7 @@ fn pick_drawn_written(
             ([buf.scores()[0], buf.scores()[1]], band)
         }
     };
-    // Restore the entry seed so a `None` fallback starts from it.
+    // Only the scorers read the advanced seed; the caller gets `facts` back unchanged.
     facts.seed = saved_seed;
     let picked = match score_order(&scores, band, 0, 1) {
         Ordering::Less => a,
