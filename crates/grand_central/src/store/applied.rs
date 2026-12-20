@@ -1,8 +1,8 @@
 //! Each published world keeps the spec its decisions run under (`Applied::front`).
-//! With `in-process`, one engine owns stage state for the store's lifetime. Each spec
-//! is validated once. Lease issue, dispatch and end go to the deciding stages still
-//! in force or the parts that forward to surviving state. The store dates leases
-//! when it reads their file. The engine uses the store's clock origin across specs.
+//! With `in-process`, one engine owns stage state for the store's lifetime. Each spec is
+//! validated once. Lease issue, dispatch and end go to the deciding stages still in force or
+//! the parts that forward to surviving state. The store dates leases when it reads their file.
+//! The engine uses the store's clock origin across specs.
 //!
 //! The engine runs no task here. The store forwards membership changes via
 //! [`Applied::on_membership`]. The host drives `Applied::sweep` and `Applied::reported`.
@@ -70,12 +70,12 @@ impl Applied {
     }
 
     /// Take the workers lock then the loads lock. With both held, call this after the
-    /// last check that can refuse the generation. Publish the spec on success.
-    /// The locks exclude another apply between the engine switch and the spec read.
-    /// With `in-process`, direct engine reads see the switch immediately.
-    /// `InProcess::apply` preserves sessions, sent prefixes and unchanged profiles'
-    /// stages by its own rules. Without it, no stage survives and send counts pass
-    /// through [`Engine::succeed`](crate::engine::Engine::succeed).
+    /// last check that can refuse the generation. Publish the spec on success. The locks
+    /// exclude another apply between the engine switch and the spec read. With `in-process`,
+    /// direct engine reads see the switch immediately, and `InProcess::apply` preserves
+    /// sessions, sent prefixes and unchanged profiles' stages by its own rules. Without it, no
+    /// stage survives and send counts pass through
+    /// [`Engine::succeed`](crate::engine::Engine::succeed).
     ///
     /// # Errors
     ///
@@ -155,8 +155,8 @@ impl Applied {
     }
 
     /// Call on each controller presence sweep (one tenth of the grace period, at least
-    /// 1 ms, normally once a second like the gateway task). The engine catches upkeep
-    /// panics. Upkeep includes expiring sessions and advancing pending sent-prefix work.
+    /// 1 ms, normally once a second). The engine catches upkeep panics. Upkeep includes
+    /// expiring sessions and advancing pending sent-prefix work.
     #[cfg(feature = "in-process")]
     #[cfg_attr(
         not(feature = "controller"),
@@ -166,9 +166,9 @@ impl Applied {
         self.engine.upkeep(now);
     }
 
-    /// The controller forwards each snapshot it reads from the load monitor, as the
-    /// gateway task does. The engine catches panics as active admission limits account
-    /// for each worker with a new report in `loads`.
+    /// The controller forwards each snapshot it reads from the load monitor. The engine
+    /// catches panics as active admission limits account for each worker with a new
+    /// report in `loads`.
     #[cfg(feature = "in-process")]
     #[cfg_attr(
         not(feature = "controller"),

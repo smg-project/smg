@@ -8,21 +8,8 @@ use super::{
     BindingSpec, ExplainSpec, KeySourceSpec, PlanName, PlansSpec, PolicySpec, ProfileNames,
     RoutingKeySpec, SpecError, ViewSpec, API_VERSION,
 };
+pub use crate::names::PRESETS;
 use crate::policies;
-
-/// The ten preset names of today, as whole profiles.
-pub const PRESETS: [&str; 10] = [
-    "random",
-    "round_robin",
-    "passthrough",
-    "power_of_two",
-    "least_load",
-    "consistent_hashing",
-    "prefix_hash",
-    "manual",
-    "cache_aware",
-    "bucket",
-];
 
 /// The header the `manual` preset names as its session key, the gateway's
 /// routing-key header; the host feeds the key it resolved under it.

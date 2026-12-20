@@ -3,13 +3,13 @@
 //! Four layers have a duty that ends with the response body: metrics (in-flight guard, response
 //! count), request span (open until the body ends, plus the access log's client-close line),
 //! admission (permit held until the body ends) and SSE keep-alive. `EdgeBody`, built by the
-//! metrics layer (the outermost of the four; it wraps every response), is the one wrapper: the
-//! inner layers hand it their duties through the response's extensions (`BodyDuties`).
+//! metrics layer (the outermost of the four), is the one wrapper of every response; the inner
+//! layers hand it their duties through the response's extensions (`BodyDuties`).
 //!
 //! The hand-over holds across layers that keep the extensions:
 //! - A layer between a producer and the edge that rebuilds the response from scratch (for example
-//!   with `Response::builder()`) drops the duties handed so far with the old response: the permit
-//!   and keep-alive end there and the span closes with the head (`BodyDuties`' drop).
+//!   with `Response::builder()`) drops the duties handed so far: the permit and keep-alive end
+//!   there and the span closes with the head (`BodyDuties`' drop).
 //! - A layer that replaces the body but keeps the parts (the Messages error envelope, the WASM
 //!   hooks) keeps the duties.
 //! - A layer that drops the parts but keeps a body whose producer carried the cell
@@ -74,39 +74,35 @@ pub(crate) struct BodyDuties {
     /// The request span, open until the body ends, with the client-close line the access log
     /// owes if the body is dropped first.
     pub(crate) span: Option<SpanDuty>,
-    /// The response's cell, when the producer holds it for its word ([`BodyFailure`]); set by
-    /// [`take`](Self::take) alone, read at the body's end. Private: a word handed through
-    /// [`hand`](Self::hand) would be overwritten by `take`'s shared-cell arm, and a carried cell
-    /// handed too would sit inside its own mutex, a cycle only `take` breaks.
-    /// [`carry`](BodyFailure::carry) is the one way in.
+    /// The cell the producer holds for its word ([`BodyFailure`]), set by [`take`](Self::take)
+    /// alone. Private: a word handed through [`hand`](Self::hand) would be overwritten by `take`'s
+    /// shared-cell arm, and a carried cell handed too would sit inside its own mutex, a cycle
+    /// only `take` breaks.
     failure: Option<BodyFailure>,
 }
 
 #[cfg(test)]
 impl BodyDuties {
-    /// The cell taken out, for the tests that read the word through it.
     pub(crate) fn take_failure(&mut self) -> Option<BodyFailure> {
         self.failure.take()
     }
 }
 
 /// The one shared cell of a response: the [`BodyDuties`] on their way to the metrics layer and
-/// the producer's word on the body ([`BodyFailure`]). `http::Extensions` holds `Clone` values
-/// only, so the duties (none clonable) travel behind a lock; the metrics layer takes them out
-/// before the response reaches the server.
+/// the producer's word ([`BodyFailure`]). `http::Extensions` holds `Clone` values only, so the
+/// duties (none clonable) travel behind a lock; the metrics layer takes them out before the
+/// response reaches the server.
 #[derive(Default)]
 struct DutyCell {
     duties: Mutex<BodyDuties>,
     failed: AtomicBool,
 }
 
-/// The response extension that carries the [`DutyCell`].
 #[derive(Clone, Default)]
 struct DutySlot(Arc<DutyCell>);
 
 impl BodyDuties {
-    /// Hands the edge's body wrapper a duty through `response`'s extensions: `fill` sets it on
-    /// the duties handed over so far.
+    /// Hands the edge's body wrapper a duty: `fill` sets it on the duties handed over so far.
     pub(crate) fn hand(response: &mut Response, fill: impl FnOnce(&mut Self)) {
         let slot = response
             .extensions_mut()
@@ -136,13 +132,12 @@ impl BodyDuties {
     }
 }
 
-/// The word of a streamed body's producer that the body told the client of a failure: the
-/// error event a stream the worker failed ends with, before its `[DONE]`. Such a body ends with
-/// its own last frame, so its frames alone say it went out in full. The word lives in the
-/// response's one cell: the producer puts the cell on the response ([`carry`](Self::carry)) and
-/// tells the word from the body; the edge reads it once the body has ended and counts the
-/// response as its head's status with [`BODY_FAILED_CODE`]. A body with no word is counted by
-/// its frames alone.
+/// The word of a streamed body's producer that the body told the client of a failure (the
+/// error event a stream the worker failed ends with, before its `[DONE]`), which its frames
+/// alone do not show. The word shares the response's one cell, with no allocation of its own:
+/// the producer puts the cell on the response ([`carry`](Self::carry)) and tells the word from
+/// the body; the edge reads it once the body has ended and counts the response as its head's
+/// status with [`BODY_FAILED_CODE`]. A body with no word is counted by its frames alone.
 ///
 /// [`BODY_FAILED_CODE`]: super::metrics::BODY_FAILED_CODE
 #[derive(Clone, Default)]
@@ -167,7 +162,6 @@ impl BodyFailure {
         self.0.failed.store(true, Ordering::Release);
     }
 
-    /// Whether the producer told of a failure.
     pub(crate) fn told(&self) -> bool {
         self.0.failed.load(Ordering::Acquire)
     }
@@ -184,8 +178,7 @@ impl Drop for BodyDuties {
     }
 }
 
-/// The edge's response body: the handler's body and every duty that ends with it, under one
-/// `poll_frame`.
+/// The edge's response body: the handler's body and every duty that ends with it.
 pub(crate) struct EdgeBody {
     inner: Body,
     guard: Option<InFlightGuard>,
@@ -248,8 +241,8 @@ impl EdgeBody {
         }
     }
 
-    /// The body reached its end: the response counts as its head's status, or as a body that
-    /// failed when its producer told the client of a failure; everything held for the body goes.
+    /// The body reached its end: counted as its head's status, or as a failed body when its
+    /// producer told the client of a failure; everything held for the body goes.
     fn finished(&mut self) {
         self.release();
         if self.failure.as_ref().is_some_and(BodyFailure::told) {
@@ -276,8 +269,8 @@ impl EdgeBody {
         self.keep_alive = None;
     }
 
-    /// The body failed after its head: the response ends here, truncated, counted as its
-    /// head's status with the failure named, and logged.
+    /// The body failed after its head: truncated here, counted as its head's status with the
+    /// failure named, and logged.
     fn failed(&mut self, error: &axum::Error) {
         self.release();
         self.outcome.body_failed();
@@ -288,15 +281,14 @@ impl EdgeBody {
         self.keep_alive = None;
     }
 
-    /// A data frame is about to go out: whether the placed request's wait and the permit let
-    /// it. Only the first one is asked about.
+    /// Whether the placed request's wait and the permit let a data frame out; only the first
+    /// is asked about.
     fn data_frame_allowed(&mut self) -> bool {
         if self.first_data_out {
             return true;
         }
         self.first_data_out = true;
-        // Preempted ahead of this frame: the body ends here, and the end of the placement
-        // hands the request's room on.
+        // Preempted ahead of this frame: the end of the placement hands the room on.
         if let Some(placed) = self.placed.take() {
             if !placed.commit() {
                 self.inner = Body::empty();
@@ -358,8 +350,8 @@ impl HttpBody for EdgeBody {
                 Poll::Ready(Some(Err(error)))
             }
             Poll::Pending => {
-                // Preempted while its first frame is awaited: the body ends here, and the end
-                // of its placement hands the room on.
+                // Preempted while its first frame is awaited: the end of the placement hands the
+                // room on.
                 let put_out = |placed: &Preemptible| pin!(placed.preempted()).poll(cx).is_ready();
                 if this.placed.as_ref().is_some_and(put_out) {
                     this.inner = Body::empty();
@@ -373,9 +365,8 @@ impl HttpBody for EdgeBody {
                 if !this.data_frame_allowed() {
                     return this.end_before_first_byte();
                 }
-                // Keep-alive bytes reach the client like any frame, so the access log counts
-                // them. A keep-alive rides only a body with no declared length, so this is never
-                // its end.
+                // Keep-alive bytes reach the client, so the access log counts them. A keep-alive
+                // rides only a body with no declared length, so this is never its end.
                 let frame = Frame::data(frame);
                 if this.progress.frame_out(&frame, false) {
                     this.finished();
@@ -409,12 +400,10 @@ impl Drop for EdgeBody {
                 span.unpolled();
             }
         }
-        // The permit, held this long, goes with the fields.
     }
 }
 
-/// What the metrics layer does to a response, for the tests of the layers that hand it a duty:
-/// the duties taken out and the body wrapped once.
+/// What the metrics layer does to a response: the duties taken out, the body wrapped once.
 #[cfg(test)]
 pub(crate) fn at_the_edge(mut response: Response) -> Response {
     let tracker = InFlightRequestTracker::new();

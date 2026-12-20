@@ -349,7 +349,7 @@ fn presets_with_no_cell<'p>(table: &Table, shipped: &[&'p str]) -> Vec<&'p str> 
 /// A gate holds the cells that exist: a preset with no cell gets slower unseen.
 #[test]
 fn every_shipped_preset_runs_as_its_own_document_by_a_placing_call() {
-    let presets = include_str!("../../../../grand_central/src/document/spec/presets.rs");
+    let presets = include_str!("../../../../grand_central/src/names.rs");
     let (_, list) = presets
         .split_once("pub const PRESETS")
         .expect("the presets' list");
