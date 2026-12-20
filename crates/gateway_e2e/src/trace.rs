@@ -7,9 +7,9 @@ use serde_json::Value;
 
 use crate::{
     bed::Bed,
-    cell::{Entry, Expectation, Loaded},
+    cell::{Cell, Entry, Expectation, Loaded, Step},
     http,
-    metrics::{Metric, Sample, EACH_GATEWAY},
+    metrics::{Metric, Rise, Sample, EACH_GATEWAY},
     receipts::{Receipts, Sent},
 };
 
@@ -135,16 +135,76 @@ pub fn expects_local_placement_for(expected: &[Entry], gateway: &str, is_first: 
     read_on(expected, gateway, is_first).any(|metric| {
         metric.name == PLACED_WITHOUT_CONTROLLER
             && (metric.is.is_some_and(|value| value > 0.0)
-                || metric.min.is_some_and(|value| value > 0.0))
+                || metric.min.is_some_and(|value| value > 0.0)
+                || matches!(
+                    metric.rose,
+                    Some(Some(Rise::Exactly(v) | Rise::Between { min: Some(v), .. })) if v > 0.0
+                ))
     })
 }
 
-fn states(expected: &[Entry], gateway: &str, is_first: bool, sample: &Sample) -> bool {
-    read_on(expected, gateway, is_first).any(|metric| {
-        let mut labels = metric.labels.iter();
-        metric.name == sample.name
-            && labels.all(|(name, value)| sample.labels.get(name) == Some(value))
-    })
+fn unstated_sample(
+    cell: &Cell,
+    marks: &BTreeMap<String, BTreeMap<String, Vec<Sample>>>,
+    gw: &str,
+    is_first: bool,
+    sample: &Sample,
+) -> Option<Sample> {
+    let pos = |m: &str| {
+        Some(
+            cell.script
+                .iter()
+                .position(|s| matches!(s, Step::Mark(n) if n == m))?
+                + 1,
+        )
+    };
+    let end = cell.script.len() + 1;
+    let mut spans = Vec::new();
+    for m in read_on(&cell.expect, gw, is_first) {
+        let mut labels = m.labels.iter();
+        if m.name != sample.name || !labels.all(|(k, v)| sample.labels.get(k) == Some(v)) {
+            continue;
+        }
+        let [since, until] = m.marks();
+        let has_val = m.is.is_some() || m.min.is_some() || m.max.is_some();
+        if until.is_none() && (since.is_none() || has_val) {
+            return None;
+        }
+        let lo = has_val.then_some(0).or_else(|| since.and_then(pos));
+        spans.extend(lo.zip(until.map_or(Some(end), pos)).filter(|(a, b)| a < b));
+    }
+    if spans.is_empty() || !sample.value.is_finite() {
+        return Some(sample.clone());
+    }
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (lo, hi) in spans {
+        match merged.last_mut() {
+            Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
+            _ => merged.push((lo, hi)),
+        }
+    }
+    let val_at = |p: usize| -> Option<f64> {
+        if p == 0 || p == end {
+            return Some(if p == 0 { 0.0 } else { sample.value });
+        }
+        let Step::Mark(mk) = cell.script.get(p - 1)? else {
+            return None;
+        };
+        let page = marks.get(mk)?.get(gw)?;
+        page.iter()
+            .filter(|s| s.name == sample.name && s.labels == sample.labels)
+            .try_fold(0.0, |acc, s| s.value.is_finite().then_some(acc + s.value))
+    };
+    let mut rem = sample.value;
+    for (a, b) in merged {
+        if let (Some(x), Some(y)) = (val_at(a), val_at(b)) {
+            rem -= (y - x).max(0.0);
+        }
+    }
+    let mut out = sample.clone();
+    out.value = rem;
+    (rem > 1e-9).then_some(out)
 }
 
 pub fn check_controller(trace: &Trace) -> Vec<String> {
@@ -280,6 +340,7 @@ pub async fn check(
     bed: &Bed,
     client: &Client,
     at_rest: &[(&str, &[Sample])],
+    mark_metrics: &BTreeMap<String, BTreeMap<String, Vec<Sample>>>,
 ) -> (Option<Trace>, Vec<String>) {
     let under_controller = cell.cell.states_controller();
     let sample = cell.final_spec().and_then(spec_explain_sample);
@@ -335,8 +396,11 @@ pub async fn check(
         }
         if under_controller {
             let expected = &cell.cell.expect;
-            let unstated = (page.iter()).filter(|sample| !states(expected, name, is_first, sample));
-            let mut rest = Trace::from_metrics(unstated);
+            let unstated: Vec<Sample> = page
+                .iter()
+                .filter_map(|s| unstated_sample(&cell.cell, mark_metrics, name, is_first, s))
+                .collect();
+            let mut rest = Trace::from_metrics(&unstated);
             if !expects_local_placement_for(expected, name, is_first) {
                 rest.explained_locally
                     .clone_from(&gw_trace.explained_locally);

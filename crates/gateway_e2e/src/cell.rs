@@ -546,7 +546,7 @@ impl Cell {
         let mut read: BTreeMap<&str, &SendStep> = BTreeMap::new();
         let mut open = BTreeSet::new();
         let mut send_at: BTreeMap<&str, usize> = BTreeMap::new();
-        let mut marks: BTreeMap<&str, (usize, bool)> = BTreeMap::new();
+        let mut marks: BTreeMap<&str, (usize, Option<u32>)> = BTreeMap::new();
         // The first held send: its requests may reach a worker at any step after it.
         let mut held_at = None;
         for (index, step) in self.script.iter().enumerate() {
@@ -633,7 +633,7 @@ impl Cell {
                         return Err(not_supported_yet("`report_read: every`")).with_context(at);
                     }
                     Condition::Metric(metric) => {
-                        if let Some(word) = metric.unsupported() {
+                        if let Some(word) = metric.unsupported_in_until() {
                             return Err(not_supported_yet(&format!("{word} in `until`")))
                                 .with_context(at);
                         }
@@ -668,9 +668,10 @@ impl Cell {
                         "{}: the mark name `{name}` is not small letters, digits and dashes",
                         at()
                     );
-                    let entry = (index, membership.controller_running());
                     ensure!(
-                        marks.insert(name.as_str(), entry).is_none(),
+                        marks
+                            .insert(name.as_str(), (index, membership.controller_generation()))
+                            .is_none(),
                         "{}: two marks are named `{name}`",
                         at()
                     );
@@ -718,6 +719,7 @@ impl Cell {
             membership.check_step(step).with_context(at)?;
         }
         membership.finish()?;
+        let end_gen = membership.controller_generation();
         ensure!(!self.expect.is_empty(), "`expect` expects nothing");
         let mut unread: BTreeSet<&str> = read.keys().copied().collect();
         for (index, entry) in self.expect.iter().enumerate() {
@@ -920,34 +922,49 @@ impl Cell {
                     metric.check(&filled, &known_page).with_context(at)?;
                     let ctl =
                         leader.is_some() && metric.of.as_ref().and_then(Option::as_deref) == leader;
-                    let u_at = (|| -> Result<Option<usize>> {
+                    let u_at = (|| -> Result<Option<(usize, &str)>> {
                         let mut pos = [None, None];
                         for (i, m) in metric.marks().into_iter().enumerate() {
                             let Some(m) = m else { continue };
-                            let &(p, up) = marks
+                            let &(p, g) = marks
                                 .get(m)
                                 .with_context(|| format!("no mark is named `{m}`"))?;
                             ensure!(
-                                up || !ctl,
+                                g.is_some() || !ctl,
                                 "the controller replica is not running at mark `{m}`"
                             );
-                            pos[i] = Some((p, m));
+                            pos[i] = Some((p, m, g));
                         }
-                        if let [Some((sa, s)), Some((ua, u))] = pos {
+                        if let [Some((sa, s, _)), Some((ua, u, _))] = pos {
                             ensure!(ua != sa, "`since` and `until` both name the mark `{s}`");
                             ensure!(ua > sa, "the mark `{u}` stands before `{s}`");
                         }
-                        Ok(pos[1].map(|(p, _)| p))
+                        if let Some((_, s, sg)) = pos[0].filter(|_| ctl) {
+                            let ug = pos[1].map_or(end_gen, |(_, _, g)| g);
+                            ensure!(
+                                sg == ug,
+                                "the controller replica restarted after mark `{s}`: `rose` cannot \
+                                 span a restart"
+                            );
+                        }
+                        Ok(pos[1].map(|(p, u, _)| (p, u)))
                     })()
                     .with_context(at)?;
                     let name = metric.name.as_str();
-                    let after = u_at.is_none_or(|p| held_at.is_some_and(|h| p + 1 >= h));
+                    let after = u_at.is_none_or(|(p, _)| held_at.is_some_and(|h| p + 1 >= h));
                     if let Some(held) =
                         held_at.filter(|_| after && !COUNTED_AT_DECISION.contains(&name))
                     {
+                        let why = match u_at {
+                            Some((_, u)) => format!(
+                                "and the entry reads it at the mark `{u}`, after step {held}: \
+                                 name an earlier mark in `until`, or read it in an `until` step"
+                            ),
+                            None => "after the script's end: read it in an `until`".to_string(),
+                        };
                         bail!(
                             "{}: `{name}` can move when a held request of step {held} is placed, \
-                             after the script's end: read it in an `until`",
+                             {why}",
                             at()
                         );
                     }

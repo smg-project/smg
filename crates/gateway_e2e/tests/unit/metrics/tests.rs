@@ -120,8 +120,10 @@ fn null_or_mismatched_metric_keys_are_refused() {
 
 #[test]
 fn series_between_checks_deltas_missing_series_differences_and_nan() {
-    let before = parse("jobs{k=\"a\"} 2\ndropped 5\nnan_before NaN\n");
-    let after = parse("jobs{k=\"a\"} 5\ncreated{k=\"a\"} 3\nnan_before 5\nnan_after NaN\n");
+    let before = parse("jobs{k=\"a\"} 2\nother{k=\"a\"} 1\ndropped 5\nnan_before NaN\n");
+    let after = parse(
+        "jobs{k=\"a\"} 5\nother{k=\"a\"} 2\ncreated{k=\"a\"} 3\nnan_before 5\nnan_after NaN\n",
+    );
     let check = |yaml: &str| {
         let want: Metric = serde_yaml::from_str(yaml).unwrap();
         series_between(&want, Some(&before), &after, &str::to_string)
@@ -134,32 +136,39 @@ fn series_between_checks_deltas_missing_series_differences_and_nan() {
         check("{ name: jobs, labels: { k: a }, since: m1, until: m2, rose: { min: 2, max: 4 }, is: 5 }"),
         None
     );
-    // Missing at `since` counts as 0; missing at both reads rose by 0.
+    // Missing at `since` counts as 0; unused label set of an existing family rose by 0.
     assert_eq!(
         check("{ name: created, labels: { k: a }, since: m1, rose: 3 }"),
         None
     );
-    assert_eq!(check("{ name: absent, since: m1, rose: 0 }"), None);
     assert_eq!(
-        check("{ name: absent, since: m1, rose: 1 }"),
-        Some("absent{} rose by 0 since `m1`, where the cell expects 1".to_string())
+        check("{ name: jobs, labels: { k: unused }, since: m1, rose: 0 }"),
+        None
+    );
+    assert_eq!(
+        check("{ name: jobs, labels: { k: unused }, since: m1, rose: 1 }"),
+        Some("jobs{k=\"unused\"} rose by 0 since `m1`, where the cell expects 1".to_string())
     );
     // Present at `since` but missing at later read fails as missing.
     assert_eq!(
         check("{ name: dropped, since: m1, until: m2, rose: 0 }"),
         Some("the metrics page at `m2` has no sample of dropped{}".to_string())
     );
-    // Difference expression `a - b` where `b` appears only after `since`: (5-3) - (2-0) = 0.
+    // Asymmetric rises (jobs +3, other +1) pin subtraction order: (5-2) - (2-1) = 2.
     assert_eq!(
-        check("{ name: 'jobs{k=\"a\"} - created', labels: { k: a }, since: m1, rose: 0 }"),
+        check("{ name: 'jobs{k=\"a\"} - other', labels: { k: a }, since: m1, rose: 2 }"),
         None
     );
     assert_eq!(
-        check("{ name: 'jobs{k=\"a\"} - created', labels: { k: a }, since: m1, rose: 1 }"),
+        check("{ name: 'jobs{k=\"a\"} - other', labels: { k: a }, since: m1, rose: -2 }"),
         Some(
-            "jobs{k=\"a\"} - created{k=\"a\"} rose by 0 since `m1`, where the cell expects 1"
+            "jobs{k=\"a\"} - other{k=\"a\"} rose by 2 since `m1`, where the cell expects -2"
                 .to_string()
         )
+    );
+    assert_eq!(
+        check("{ name: 'jobs{k=\"a\"} - created', labels: { k: a }, since: m1, rose: 0 }"),
+        None
     );
     // Value and rise findings are both reported when both fail.
     assert_eq!(
@@ -177,6 +186,28 @@ fn series_between_checks_deltas_missing_series_differences_and_nan() {
     assert_eq!(
         check("{ name: nan_after, since: m1, until: m2, rose: 0 }"),
         Some("nan_after{} at `m2` reads NaN, which is no value".to_string())
+    );
+}
+
+#[test]
+fn missing_at_both_reads_requires_metric_family_on_either_page() {
+    let before = parse("jobs{k=\"a\"} 2\n");
+    let after = parse("jobs{k=\"a\"} 2\n");
+    let check = |yaml: &str| {
+        let want: Metric = serde_yaml::from_str(yaml).unwrap();
+        series_between(&want, Some(&before), &after, &str::to_string)
+    };
+    assert_eq!(
+        check("{ name: jobs, labels: { k: unused }, since: m1, rose: 0 }"),
+        None
+    );
+    assert_eq!(
+        check("{ name: jobs, labels: { k: unused }, since: m1, rose: 1 }"),
+        Some("jobs{k=\"unused\"} rose by 0 since `m1`, where the cell expects 1".to_string())
+    );
+    assert_eq!(
+        check("{ name: typo_jobs, since: m1, rose: 0 }"),
+        Some("the metrics page has no sample of typo_jobs{}".to_string())
     );
 }
 

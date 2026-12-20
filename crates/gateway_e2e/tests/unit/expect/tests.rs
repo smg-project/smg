@@ -847,7 +847,7 @@ fn a_metric_reads_values_and_rises_between_marks_across_programs() {
         gateways: vec!["g1".to_string(), "g2".to_string()],
         metrics: metrics::parse("smg_picks 5\n"),
         metrics_of: BTreeMap::from([
-            ("g2".to_string(), metrics::parse("smg_picks 4\n")),
+            ("g2".to_string(), metrics::parse("smg_picks 10\n")),
             ("lead".to_string(), metrics::parse("smg_sheds 3\n")),
         ]),
         marks: BTreeMap::from([
@@ -859,7 +859,7 @@ fn a_metric_reads_values_and_rises_between_marks_across_programs() {
                 "m1".to_string(),
                 BTreeMap::from([
                     ("g1".to_string(), metrics::parse("smg_picks 2\n")),
-                    ("g2".to_string(), metrics::parse("smg_picks 2\n")),
+                    ("g2".to_string(), metrics::parse("smg_picks 1\n")),
                     ("lead".to_string(), metrics::parse("smg_sheds 1\n")),
                 ]),
             ),
@@ -867,7 +867,7 @@ fn a_metric_reads_values_and_rises_between_marks_across_programs() {
                 "paused".to_string(),
                 BTreeMap::from([
                     ("g1".to_string(), metrics::parse("smg_picks 3\n")),
-                    ("g2".to_string(), metrics::parse("smg_picks 3\n")),
+                    ("g2".to_string(), metrics::parse("smg_picks 9\n")),
                 ]),
             ),
         ]),
@@ -876,9 +876,11 @@ fn a_metric_reads_values_and_rises_between_marks_across_programs() {
     let held = findings_of(
         &seen,
         "
-  - metric: { of: each, name: smg_picks, since: m1, until: paused, rose: 1 }
+  - metric: { of: each, name: smg_picks, since: m1, until: paused, rose: { min: 1, max: 8 } }
+  - metric: { of: g2, name: smg_picks, since: m1, until: paused, rose: 8 }
   - metric: { of: lead, name: smg_sheds, since: m1, rose: 2 }
   - metric: { name: smg_picks, until: paused, is: 3 }
+  - metric: { name: smg_picks, since: m1, rose: 3 }
 ",
     );
     assert_eq!(held, Vec::<String>::new());

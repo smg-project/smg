@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     future::Future,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -13,7 +13,7 @@ use tokio::{select, task::JoinSet, time::sleep};
 
 use crate::{
     bed::Bed,
-    cell::{placeholders, Cell, Kill, Step, REQUEST_NUMBER},
+    cell::{placeholders, Cell, Expectation, Kill, Step, REQUEST_NUMBER},
     http,
     metrics::{self, Sample},
     receipts::{Receipts, REQUEST_ID_HEADER},
@@ -169,10 +169,8 @@ impl Seen {
             return name.map_or(Some(&self.metrics), |n| self.page(n));
         };
         let gw = self.gateways.first().map_or("gateway", String::as_str);
-        self.mark_metrics
-            .get(m)?
-            .get(name.unwrap_or(gw))
-            .map(Vec::as_slice)
+        let pages = self.mark_metrics.get(m)?;
+        pages.get(name.unwrap_or(gw)).map(Vec::as_slice)
     }
 }
 
@@ -294,7 +292,7 @@ async fn run_steps<'a>(
 ) -> Result<()> {
     let mut held: Option<(f64, u64)> = None;
     let id_headers = cell.request_id_headers();
-    let mut controller_running = bed.controller_name().is_some();
+    let targets_by_mark = mark_targets(cell, bed);
     for (index, step) in cell.script.iter().enumerate() {
         let at = || format!("step {} of the script", index + 1);
         match step {
@@ -315,18 +313,15 @@ async fn run_steps<'a>(
             Step::Wait(wait) => sleep(Duration::from_millis(wait.ms)).await,
             Step::Mark(name) => {
                 let at_mark = started.elapsed();
-                let mut pages = BTreeMap::new();
-                let mut targets = bed.gateway_names();
-                let ctl = controller_running.then(|| bed.controller_name()).flatten();
-                targets.extend(ctl.map(str::to_string));
-                for p in targets {
-                    let page = page_beside(open, client, bed, Some(&p))
-                        .await
-                        .with_context(at)?;
-                    pages.insert(p, page);
+                if let Some(targets) = targets_by_mark.get(name.as_str()) {
+                    let mut pages = BTreeMap::new();
+                    for p in targets {
+                        let res = page_beside(open, client, bed, Some(p)).await;
+                        pages.insert(p.clone(), res.with_context(at)?);
+                    }
+                    seen.mark_metrics.insert(name.clone(), pages);
                 }
                 seen.marks.insert(name.clone(), at_mark);
-                seen.mark_metrics.insert(name.clone(), pages);
             }
             Step::StateLoad(state) => state_load::run(state, bed, client).await.with_context(at)?,
             Step::Spec(spec) => {
@@ -362,15 +357,6 @@ async fn run_steps<'a>(
             Step::Pause(_) => bed.pause_controller().await.with_context(at)?,
             Step::Resume(_) => membership::resume(bed, open).await.with_context(at)?,
             unbuilt => bail!("{}: `{}` is not supported yet", at(), unbuilt.word()),
-        }
-        let ctl = bed.controller_name();
-        match step {
-            Step::Pause(_) => controller_running = false,
-            Step::Resume(_) => controller_running = true,
-            Step::Kill(Kill::Process(p)) | Step::Restart(p) if ctl == Some(p.as_str()) => {
-                controller_running = matches!(step, Step::Restart(_));
-            }
-            _ => {}
         }
         bed.all_alive().with_context(at)?;
     }
@@ -462,6 +448,26 @@ async fn beside_open<T>(
     }
 }
 
+fn mark_targets<'a>(cell: &'a Cell, bed: &Bed) -> BTreeMap<&'a str, BTreeSet<String>> {
+    let gws = bed.gateway_names();
+    let mut out: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for entry in &cell.expect {
+        let Expectation::Metric(m) = &entry.expectation else {
+            continue;
+        };
+        let of = m.of.as_ref().and_then(Option::as_deref);
+        for mk in m.marks().into_iter().flatten() {
+            let set = out.entry(mk).or_default();
+            match of {
+                None => set.extend(gws.first().cloned()),
+                Some(n) if n == metrics::EACH_GATEWAY => set.extend(gws.iter().cloned()),
+                Some(n) => set.extend([n.to_string()]),
+            }
+        }
+    }
+    out
+}
+
 async fn page_beside(
     open: &mut JoinSet<Result<()>>,
     client: &Client,
@@ -469,7 +475,7 @@ async fn page_beside(
     of: Option<&str>,
 ) -> Result<Vec<Sample>> {
     let page = beside_open(open, http::get_text(client, bed.metrics_page(of)?)).await??;
-    Ok(metrics::parse(&page))
+    metrics::parse_strict(&page)
 }
 
 #[cfg(test)]

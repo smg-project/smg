@@ -375,6 +375,7 @@ expect:
         &bed,
         &client,
         &[("gateway", g1_page.as_slice()), ("g2", g2_page.as_slice())],
+        &BTreeMap::new(),
     )
     .await;
     assert_eq!(trace.unwrap().placed_locally(), 2);
@@ -515,6 +516,7 @@ expect:
         &bed,
         &client,
         &[("gateway", &[]), ("g2", &[])],
+        &BTreeMap::new(),
     )
     .await;
     let trace = trace.unwrap();
@@ -582,6 +584,7 @@ expect:
         &bed,
         &client,
         &[("gateway", g1_page.as_slice()), ("g2", g2_page.as_slice())],
+        &BTreeMap::new(),
     )
     .await;
     let trace = trace.unwrap();
@@ -609,6 +612,7 @@ expect:
         &bed,
         &client,
         &[("gone", g1_page.as_slice()), ("g2", g2_page.as_slice())],
+        &BTreeMap::new(),
     )
     .await;
     assert_eq!(missing_trace.unwrap().placed_locally(), 1);
@@ -697,6 +701,7 @@ expect:
                 &bed,
                 client,
                 &[("gateway", &[]), ("g2", &[])],
+                &BTreeMap::new(),
             )
             .await
             .0
@@ -744,9 +749,16 @@ async fn origin_findings(entries: &str, page: &str) -> Vec<String> {
     let page = metrics::parse(page);
     let client = http::client().unwrap();
     let pages = [("gateway", page.as_slice())];
-    check(&loaded, &Receipts::default(), &bed, &client, &pages)
-        .await
-        .1
+    check(
+        &loaded,
+        &Receipts::default(),
+        &bed,
+        &client,
+        &pages,
+        &BTreeMap::new(),
+    )
+    .await
+    .1
 }
 
 #[tokio::test]
@@ -784,5 +796,185 @@ async fn a_count_the_cell_states_is_its_own_and_every_other_row_is_a_finding() {
     assert!(
         findings[0].contains("placed 5 request(s) without its controller"),
         "{findings:?}"
+    );
+}
+
+#[test]
+fn positive_rose_exempts_local_explain_and_zero_rose_does_not() {
+    let parse_one = |rule: &str| {
+        cell::parse(&format!(
+            "shows: A cell.\nworkers: [{{ name: a }}]\nscript: [{{ mark: start }}, {{ send: {{ as: one }} }}]\n\
+             expect:\n  - answers: {{ of: one, status: 200 }}\n  - metric: {{ name: {PLACED_WITHOUT_CONTROLLER}, {rule} }}\n"
+        ))
+        .unwrap()
+    };
+    assert!(expects_local_placement_for(
+        &parse_one("since: start, rose: 1").expect,
+        "gateway",
+        true
+    ));
+    assert!(expects_local_placement_for(
+        &parse_one("since: start, rose: { min: 1 }").expect,
+        "gateway",
+        true
+    ));
+    assert!(!expects_local_placement_for(
+        &parse_one("since: start, rose: 0").expect,
+        "gateway",
+        true
+    ));
+    assert!(!expects_local_placement_for(
+        &parse_one("since: start, rose: { min: 0, max: 2 }").expect,
+        "gateway",
+        true
+    ));
+}
+
+#[tokio::test]
+async fn windowed_metric_expectation_does_not_exempt_fallbacks_outside_its_interval() {
+    use crate::bed::tests::bed_of;
+
+    let bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    let text = format!(
+        "shows: Windowed fallback check.\ncontroller: {{ replicas: [c1] }}\nworkers: [{{ name: a }}]\n\
+         script:\n  - mark: m1\n  - send: {{ as: one }}\n  - mark: m2\n  - send: {{ as: two }}\n\
+         expect:\n  - answers: {{ of: one, status: 200 }}\n  - answers: {{ of: two, status: 200 }}\n\
+         \x20 - metric: {{ name: {PLACED_WITHOUT_CONTROLLER}, labels: {{ reason: late }}, since: m1, until: m2, rose: 0 }}\n"
+    );
+    let loaded = Loaded {
+        name: "controller/windowed-fallback".to_string(),
+        dir: Default::default(),
+        cell: cell::parse(&text).unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+        specs: BTreeMap::new(),
+    };
+    let page = metrics::parse(&format!(
+        "{PLACED_WITHOUT_CONTROLLER}{{reason=\"late\"}} 1\n"
+    ));
+    let client = http::client().unwrap();
+    let (_, findings) = check(
+        &loaded,
+        &Receipts::default(),
+        &bed,
+        &client,
+        &[("gateway", page.as_slice())],
+        &BTreeMap::new(),
+    )
+    .await;
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(
+        findings[0].contains("placed 1 request(s) without its controller")
+            && findings[0].contains("late=1"),
+        "{findings:?}"
+    );
+
+    // With mark scrapes: m1=0, m2=0, final=1 -> still catches fallback after m2.
+    let marks_zero = BTreeMap::from([
+        (
+            "m1".to_string(),
+            BTreeMap::from([("gateway".to_string(), Vec::new())]),
+        ),
+        (
+            "m2".to_string(),
+            BTreeMap::from([("gateway".to_string(), Vec::new())]),
+        ),
+    ]);
+    let (_, after_m2) = check(
+        &loaded,
+        &Receipts::default(),
+        &bed,
+        &client,
+        &[("gateway", page.as_slice())],
+        &marks_zero,
+    )
+    .await;
+    assert_eq!(after_m2.len(), 1, "{after_m2:?}");
+    assert!(
+        after_m2[0].contains("placed 1 request(s) without its controller"),
+        "{after_m2:?}"
+    );
+
+    // Interval covers [m1, m2] where count rose from 0 to 2, and final is 2 -> no finding.
+    let cover_text = format!(
+        "shows: Covered rise passes.\ncontroller: {{ replicas: [c1] }}\nworkers: [{{ name: a }}]\n\
+         script:\n  - mark: m1\n  - send: {{ as: one }}\n  - mark: m2\n  - send: {{ as: two }}\n\
+         expect:\n  - answers: {{ of: one, status: 200 }}\n  - answers: {{ of: two, status: 200 }}\n\
+         \x20 - metric: {{ name: {PLACED_WITHOUT_CONTROLLER}, labels: {{ reason: late }}, since: m1, until: m2, rose: 2 }}\n\
+         \x20 - metric: {{ name: {SHEDS}, labels: {{ reason: flow-limit, name: gate }}, since: m1, until: m2, rose: 0 }}\n"
+    );
+    let covered_cell = Loaded {
+        name: "controller/windowed-covered".to_string(),
+        dir: Default::default(),
+        cell: cell::parse(&cover_text).unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+        specs: BTreeMap::new(),
+    };
+    let m1_page = metrics::parse(&format!(
+        "{PLACED_WITHOUT_CONTROLLER}{{reason=\"late\"}} 0\n"
+    ));
+    let m2_page = metrics::parse(&format!(
+        "{PLACED_WITHOUT_CONTROLLER}{{reason=\"late\"}} 2\n"
+    ));
+    let marks_covered = BTreeMap::from([
+        (
+            "m1".to_string(),
+            BTreeMap::from([("gateway".to_string(), m1_page)]),
+        ),
+        (
+            "m2".to_string(),
+            BTreeMap::from([("gateway".to_string(), m2_page.clone())]),
+        ),
+    ]);
+    let (_, none) = check(
+        &covered_cell,
+        &Receipts::default(),
+        &bed,
+        &client,
+        &[("gateway", m2_page.as_slice())],
+        &marks_covered,
+    )
+    .await;
+    assert!(none.is_empty(), "{none:?}");
+
+    // Fallback before m1 (+1) and after m2 (+1) plus a shed after m2 (+1) are all caught.
+    let m1_pre = metrics::parse(&format!(
+        "{PLACED_WITHOUT_CONTROLLER}{{reason=\"late\"}} 1\n"
+    ));
+    let m2_mid = metrics::parse(&format!(
+        "{PLACED_WITHOUT_CONTROLLER}{{reason=\"late\"}} 3\n"
+    ));
+    let end_extra = metrics::parse(&format!(
+        "{PLACED_WITHOUT_CONTROLLER}{{reason=\"late\"}} 4\n\
+         {SHEDS}{{reason=\"flow-limit\",name=\"gate\"}} 1\n"
+    ));
+    let marks_extra = BTreeMap::from([
+        (
+            "m1".to_string(),
+            BTreeMap::from([("gateway".to_string(), m1_pre)]),
+        ),
+        (
+            "m2".to_string(),
+            BTreeMap::from([("gateway".to_string(), m2_mid)]),
+        ),
+    ]);
+    let (_, extra) = check(
+        &covered_cell,
+        &Receipts::default(),
+        &bed,
+        &client,
+        &[("gateway", end_extra.as_slice())],
+        &marks_extra,
+    )
+    .await;
+    assert_eq!(extra.len(), 2, "{extra:?}");
+    assert!(
+        extra[0].contains("placed 2 request(s) without its controller")
+            && extra[0].contains("late=2"),
+        "{extra:?}"
+    );
+    assert!(
+        extra[1].contains("refused 1 request(s) without its controller")
+            && extra[1].contains("flow-limit/gate=1"),
+        "{extra:?}"
     );
 }

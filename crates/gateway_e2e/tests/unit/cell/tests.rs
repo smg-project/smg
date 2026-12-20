@@ -3209,7 +3209,7 @@ expect:
         ),
         (
             held_before.replace("until: before-hold", "until: after-hold"),
-            "can move when a held request of step 3 is placed",
+            "at the mark `after-hold`, after step 3: name an earlier mark in `until`, or read it in an `until` step",
         ),
         (
             ctl.replace("of: lead, since: running", "of: lead, since: paused"),
@@ -3223,6 +3223,55 @@ expect:
             "the controller replica is not running at mark `paused`",
         ),
     ] {
+        let got = refusal(&text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[test]
+fn malformed_metric_names_and_empty_difference_operands_are_refused() {
+    for bad in ["jobs - errors", "jobs{} - ", "", "{} - jobs"] {
+        let text = format!(
+            "shows: Bad metric name.\nworkers: [{{ name: a }}]\nscript: [{{ mark: m1 }}]\n\
+             expect:\n  - metric: {{ name: '{bad}', since: m1, rose: 0 }}\n"
+        );
+        let got = refusal(&text);
+        assert!(
+            got.contains("is not a valid series name"),
+            "`{bad}`: got `{got}`"
+        );
+    }
+}
+
+#[test]
+fn controller_metric_rose_across_controller_restart_is_refused() {
+    let base = "
+shows: Controller restart across marks.
+controller: { replicas: [lead] }
+workers: [{ name: a }]
+script:
+  - mark: m1
+  - restart: lead
+  - mark: m2
+  - send: { as: one }
+expect:
+  - answers: { of: one, status: 200 }
+  - metric: { name: smg_ctl, of: lead, until: m1, is: 1 }
+  - metric: { name: smg_ctl, of: lead, since: m2, rose: 1 }
+";
+    parse(base).unwrap();
+
+    for (entry, want) in [
+        (
+            "of: lead, since: m1, rose: 1",
+            "restarted after mark `m1`: `rose` cannot span a restart",
+        ),
+        (
+            "of: lead, since: m1, until: m2, rose: 1",
+            "restarted after mark `m1`: `rose` cannot span a restart",
+        ),
+    ] {
+        let text = base.replace("of: lead, since: m2, rose: 1", entry);
         let got = refusal(&text);
         assert!(got.contains(want), "expected `{want}`, got `{got}`");
     }

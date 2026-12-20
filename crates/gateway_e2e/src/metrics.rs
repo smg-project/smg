@@ -71,7 +71,7 @@ pub enum Rise {
 }
 
 impl Metric {
-    pub(crate) fn unsupported(&self) -> Option<&'static str> {
+    pub(crate) fn unsupported_in_until(&self) -> Option<&'static str> {
         [
             (self.since.is_some(), "`metric.since`"),
             (self.until.is_some(), "`metric.until`"),
@@ -117,11 +117,8 @@ impl Metric {
         let has_since = self.marks()[0].is_some();
         let empty_r = rose.is_some_and(|b| b.iter().all(Option::is_none));
         let no_b = val.iter().all(Option::is_none) && rose.is_none();
-        let has_nan = val
-            .into_iter()
-            .chain(rose.unwrap_or_default())
-            .flatten()
-            .any(f64::is_nan);
+        let nums = [val, rose.unwrap_or_default()];
+        let has_nan = nums.iter().flatten().flatten().any(|v| v.is_nan());
         // No value compares with NaN, so no sample could break it.
         for (bad, msg) in [
             (empty_r, "has `rose` with neither `min` nor `max`"),
@@ -159,6 +156,23 @@ pub fn parse(page: &str) -> Vec<Sample> {
     page.lines().filter_map(sample).collect()
 }
 
+pub fn parse_strict(page: &str) -> Result<Vec<Sample>> {
+    let mut out = Vec::new();
+    for (i, line) in page.lines().map(str::trim).enumerate() {
+        if !line.is_empty() && !line.starts_with('#') {
+            let err = || anyhow::anyhow!("malformed metrics sample on line {}: `{line}`", i + 1);
+            out.push(sample(line).ok_or_else(err)?);
+        }
+    }
+    Ok(out)
+}
+
+fn valid_metric_name(name: &str) -> bool {
+    let mut b = name.bytes();
+    let ok = |c: u8| c.is_ascii_alphabetic() || matches!(c, b'_' | b':');
+    b.next().is_some_and(ok) && b.all(|c| ok(c) || c.is_ascii_digit())
+}
+
 type Labels = BTreeMap<String, String>;
 
 // A quoted label value may itself contain `} - `.
@@ -184,6 +198,12 @@ fn terms<'a>(
         name = next;
     }
     terms.push((name, last_labels));
+    for &(s, _) in &terms {
+        ensure!(
+            valid_metric_name(s),
+            "the metric `{s}` is not a valid series name"
+        );
+    }
     Ok(terms)
 }
 
@@ -265,6 +285,10 @@ pub fn series_between(
         });
     }
     if let (Some(s), Some(rb)) = (since, want.rose_bounds()) {
+        let span = until.map_or_else(
+            || format!("since `{s}`"),
+            |u| format!("from `{s}` to `{u}`"),
+        );
         parts.extend(match baseline.map(|b| rise_delta(b, page, &terms)) {
             None => Some(format!("no metrics page was read at mark `{s}`")),
             Some(Err(None)) => Some(format!("the metrics page{at} has no sample of {series}")),
@@ -272,13 +296,8 @@ pub fn series_between(
                 let w = if at_s { format!(" at `{s}`") } else { at };
                 Some(format!("{series}{w} reads NaN, which is no value"))
             }
-            Some(Ok(d)) => out_of_bounds(d, rb).map(|e| {
-                let span = until.map_or_else(
-                    || format!("since `{s}`"),
-                    |u| format!("from `{s}` to `{u}`"),
-                );
-                format!("{series} rose by {d} {span}, where the cell expects {e}")
-            }),
+            Some(Ok(d)) => out_of_bounds(d, rb)
+                .map(|e| format!("{series} rose by {d} {span}, where the cell expects {e}")),
         });
     }
     (!parts.is_empty()).then(|| parts.join("; "))
@@ -306,8 +325,8 @@ fn rise_delta(a: &[Sample], b: &[Sample], t: &[(&str, Labels)]) -> Result<f64, O
             (_, Some(y)) if y.is_nan() => return Err(Some(false)),
             (Some(x), Some(y)) => y - x,
             (None, Some(y)) => y,
-            (None, None) => 0.0,
-            (Some(_), None) => return Err(None),
+            (None, None) if a.iter().chain(b).any(|s| s.name == *n) => 0.0,
+            (None, None) | (Some(_), None) => return Err(None),
         };
         d = Some(d.map_or(s, |p: f64| p - s));
     }
@@ -325,7 +344,10 @@ fn sample(line: &str) -> Option<Sample> {
         Some(inner) => labels(inner)?,
         None => (BTreeMap::new(), rest),
     };
-    let value = rest.split_whitespace().next()?.parse().ok()?;
+    (valid_metric_name(name) && rest.starts_with([' ', '\t'])).then_some(())?;
+    let mut tail = rest.split_whitespace();
+    let value = tail.next()?.parse().ok()?;
+    (tail.next().is_none_or(|t| t.parse::<i64>().is_ok()) && tail.next().is_none()).then_some(())?;
     Some(Sample {
         name: name.to_string(),
         labels,
