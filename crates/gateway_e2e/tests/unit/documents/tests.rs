@@ -1881,8 +1881,8 @@ fn read_http_request_discards_truncated_body_and_keeps_complete_request() -> Res
     let (listener, port) = bind_loopback()?;
     let addr = ("127.0.0.1", port);
 
+    let mut client = TcpStream::connect(addr)?;
     let truncated = thread::spawn(move || {
-        let mut client = TcpStream::connect(addr).unwrap();
         client
             .write_all(b"POST /admin/load/a HTTP/1.1\r\ncontent-length: 22\r\n\r\n{\"num_")
             .unwrap();
@@ -1892,8 +1892,8 @@ fn read_http_request_discards_truncated_body_and_keeps_complete_request() -> Res
     truncated.join().unwrap();
 
     let body = r#"{"num_running_reqs":5}"#;
+    let mut client = TcpStream::connect(addr)?;
     let complete = thread::spawn(move || {
-        let mut client = TcpStream::connect(addr).unwrap();
         write!(
             client,
             "POST /admin/load/a HTTP/1.1\r\ncontent-length: {}\r\n\r\n",
