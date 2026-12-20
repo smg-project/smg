@@ -1039,6 +1039,8 @@ impl WorkerSpec {
         }
     }
 
+    /// An `external` runtime or an explicit `provider` always targets a provider; a known
+    /// provider URL does only while the runtime is unspecified.
     pub fn is_external_provider(&self) -> bool {
         self.runtime_type == RuntimeType::External
             || self.provider.is_some()
@@ -3774,7 +3776,7 @@ mod provider_host_tests {
     }
 
     #[test]
-    fn worker_spec_is_external_provider_matches_classification_rules() {
+    fn worker_spec_is_external_provider_rules() {
         let spec = |url: &str, runtime: RuntimeType, provider: Option<ProviderType>| {
             let mut s = WorkerSpec::new(url);
             s.runtime_type = runtime;

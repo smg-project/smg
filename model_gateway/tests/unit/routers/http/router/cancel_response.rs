@@ -636,17 +636,17 @@ async fn cancel_response_snapshot_keeps_worker_box_ai_and_excludes_api_x_ai() {
         .collect();
     assert_eq!(eligible, ["http://worker.box.ai:8000"]);
 
-    let xai_only = streaming_router(
-        PolicyConfig::RoundRobin,
-        1024 * 1024,
-        vec![spec_worker(
-            "https://api.x.ai".to_owned(),
-            WorkerType::Regular,
-            RuntimeType::Unspecified,
-            None,
-            None,
-        )],
+    let xai_seen: Seen = Arc::default();
+    let app = AxumRouter::new().route(
+        "/v1/responses/{id}/cancel",
+        record_status(Arc::clone(&xai_seen), StatusCode::NOT_FOUND),
     );
+    let (addr, server) = spawn_stub(app).await;
+    let xai_worker = BasicWorkerBuilder::from_spec(WorkerSpec::new("https://api.x.ai"))
+        .http_request_base_url(format!("http://{addr}"))
+        .health_config(no_health_check())
+        .build();
+    let xai_only = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![xai_worker]);
     let mut headers = HeaderMap::new();
     headers.insert(
         AUTHORIZATION,
@@ -656,8 +656,10 @@ async fn cancel_response_snapshot_keeps_worker_box_ai_and_excludes_api_x_ai() {
     let resp = xai_only
         .cancel_response(Some(&headers), &tenant, "resp_1")
         .await;
+    server.abort();
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(extract_error_code_from_response(&resp), "no_workers");
+    assert!(xai_seen.lock().is_empty(), "api.x.ai stub must not be hit");
 }
 
 #[cfg(feature = "gateway-api")]

@@ -5,7 +5,7 @@ use axum::{http::StatusCode, response::IntoResponse};
 use openai_protocol::{model_card::ModelCard, worker::WorkerStatus};
 use smg_worker::{
     health::circuit_breaker::CircuitBreakerConfig,
-    identity::basic::{RuntimeType, WorkerType},
+    identity::basic::{RuntimeType, Worker, WorkerType},
 };
 
 use super::*;
@@ -1921,4 +1921,71 @@ async fn a_thread_turn_sends_its_lineage_key_under_the_first_configured_name() {
         "a client header under the second name wins: nothing is added under the first"
     );
     assert_eq!(placed(&seen).as_deref(), Some("mine"));
+}
+
+#[tokio::test]
+async fn the_info_routes_skip_regular_http_when_only_external_workers_are_healthy() {
+    let gateway = info_gateway();
+    gateway.register_router(router_ids::HTTP_PD, Arc::new(PdInfoRouter));
+    gateway
+        .worker_registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("https://api.openai.com")
+                .connection_mode(ConnectionMode::Http)
+                .worker_type(WorkerType::Regular)
+                .runtime_type(RuntimeType::External)
+                .model(ModelCard::new("gpt-4o"))
+                .status(WorkerStatus::Ready)
+                .build(),
+        ))
+        .expect("register external worker");
+    register_worker_in(
+        &gateway,
+        "http://prefill:8000",
+        ConnectionMode::Http,
+        WorkerType::Prefill,
+        WorkerStatus::Ready,
+    );
+
+    let empty = || Request::new(Body::empty());
+    let pd = (StatusCode::OK, "pd".to_string());
+    for call in 0..20 {
+        assert_eq!(
+            answered_by(gateway.get_server_info(empty()).await).await,
+            pd,
+            "server info with external regular + healthy prefill, call {call}"
+        );
+        assert_eq!(
+            answered_by(gateway.get_model_info(empty()).await).await,
+            pd,
+            "model info with external regular + healthy prefill, call {call}"
+        );
+    }
+
+    let local: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://local:8000")
+            .connection_mode(ConnectionMode::Http)
+            .worker_type(WorkerType::Regular)
+            .runtime_type(RuntimeType::Sglang)
+            .model(ModelCard::new("m"))
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    gateway
+        .worker_registry
+        .register(Arc::clone(&local))
+        .expect("register local worker");
+    local.set_status(WorkerStatus::NotReady);
+    for call in 0..20 {
+        assert_eq!(
+            answered_by(gateway.get_server_info(empty()).await).await,
+            pd,
+            "server info after local regular flips NotReady, call {call}"
+        );
+        assert_eq!(
+            answered_by(gateway.get_model_info(empty()).await).await,
+            pd,
+            "model info after local regular flips NotReady, call {call}"
+        );
+    }
 }

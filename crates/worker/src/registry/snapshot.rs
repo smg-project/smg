@@ -5,7 +5,7 @@ use rustc_hash::FxHashMap;
 use super::{ConnectionMode, Generation, RuntimeType, Worker, WorkerType};
 use crate::{
     inference_pool::{is_inference_pool_spec, InferencePoolKey, INFERENCE_POOL_LABEL},
-    runtime::PoolRoutingSummary,
+    runtime::{PoolRoutingSnapshot, PoolRoutingSummary},
     UNKNOWN_MODEL_ID,
 };
 
@@ -140,6 +140,7 @@ pub struct RoutingSnapshot {
     sglang_grpc: [usize; RoutingPool::COUNT],
     scoped: FxHashMap<InferencePoolKey, InferencePoolCounts>,
     self_hosted_http: [Workers; 2],
+    self_hosted_http_regular_summary: Option<Arc<PoolRoutingSummary>>,
     scoped_self_hosted_http: FxHashMap<InferencePoolKey, [Workers; 2]>,
     several_models: bool,
 }
@@ -259,6 +260,16 @@ impl Generation for RoutingSnapshot {
                 pool_summaries[i] = PoolRoutingSummary::from_workers(&pools[i]);
             }
         }
+        let self_hosted_http_regular_summary = if self_hosted_http[0].is_empty() {
+            None
+        } else if Arc::ptr_eq(
+            &self_hosted_http[0],
+            &pools[RoutingPool::HttpRegular as usize],
+        ) {
+            pool_summaries[RoutingPool::HttpRegular as usize].clone()
+        } else {
+            PoolRoutingSummary::from_workers(&self_hosted_http[0])
+        };
         let on_wire = parts
             .into_iter()
             .map(|((pool, wire), part)| ((pool, wire), part_of(part, &pools[pool.index()])))
@@ -285,6 +296,7 @@ impl Generation for RoutingSnapshot {
             sglang_grpc,
             scoped,
             self_hosted_http,
+            self_hosted_http_regular_summary,
             scoped_self_hosted_http,
             several_models,
         }
@@ -360,6 +372,30 @@ impl RoutingSnapshot {
 
     pub fn self_hosted_http_cancel(&self, pool: Option<&InferencePoolKey>) -> &Workers {
         self.self_hosted(pool, 1)
+    }
+
+    fn healthy_in(workers: &Workers, summary: Option<&Arc<PoolRoutingSummary>>) -> usize {
+        if workers.is_empty() {
+            return 0;
+        }
+        summary.and_then(|s| s.try_snapshot()).map_or_else(
+            || workers.iter().filter(|w| w.is_healthy()).count(),
+            PoolRoutingSnapshot::healthy,
+        )
+    }
+
+    pub fn healthy_count(&self, pool: RoutingPool) -> usize {
+        Self::healthy_in(
+            &self.pools[pool.index()],
+            self.pool_summaries[pool.index()].as_ref(),
+        )
+    }
+
+    pub fn healthy_self_hosted_http_regular(&self) -> usize {
+        Self::healthy_in(
+            &self.self_hosted_http[0],
+            self.self_hosted_http_regular_summary.as_ref(),
+        )
     }
 
     /// Whether the snapshot's workers show more than one model, a worker without a model counting
@@ -1001,6 +1037,72 @@ mod tests {
         assert!(Arc::ptr_eq(
             regular_only.self_hosted_http_regular(None),
             regular_only.self_hosted_http_regular(Some(&pool_a))
+        ));
+    }
+
+    #[test]
+    fn healthy_self_hosted_http_regular_tracks_live_status_and_excludes_external_workers() {
+        use crate::worker::WorkerStatus;
+
+        let ext: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("https://api.openai.com")
+                .runtime_type(RuntimeType::External)
+                .connection_mode(ConnectionMode::Http)
+                .status(WorkerStatus::Ready)
+                .build(),
+        );
+        let local: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://local:8000")
+                .runtime_type(RuntimeType::Sglang)
+                .connection_mode(ConnectionMode::Http)
+                .status(WorkerStatus::Ready)
+                .build(),
+        );
+        let prefill: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://prefill:8000")
+                .worker_type(WorkerType::Prefill)
+                .runtime_type(RuntimeType::Sglang)
+                .connection_mode(ConnectionMode::Http)
+                .status(WorkerStatus::Ready)
+                .build(),
+        );
+
+        let ext_and_prefill =
+            RoutingSnapshot::of(Arc::from([Arc::clone(&ext), Arc::clone(&prefill)]));
+        assert_eq!(ext_and_prefill.healthy_self_hosted_http_regular(), 0);
+        assert_eq!(ext_and_prefill.healthy_count(RoutingPool::HttpPrefill), 1);
+
+        let mixed = RoutingSnapshot::of(Arc::from([
+            Arc::clone(&ext),
+            Arc::clone(&local),
+            Arc::clone(&prefill),
+        ]));
+        assert_eq!(mixed.healthy_self_hosted_http_regular(), 1);
+        assert_eq!(mixed.healthy_count(RoutingPool::HttpRegular), 2);
+        assert_eq!(mixed.healthy_count(RoutingPool::HttpPrefill), 1);
+
+        assert!(local.set_overloaded(true));
+        assert_eq!(mixed.healthy_self_hosted_http_regular(), 1);
+
+        local.set_status(WorkerStatus::NotReady);
+        assert_eq!(mixed.healthy_self_hosted_http_regular(), 0);
+        assert_eq!(mixed.healthy_count(RoutingPool::HttpRegular), 1);
+
+        local.set_status(WorkerStatus::Ready);
+        assert_eq!(mixed.healthy_self_hosted_http_regular(), 1);
+
+        prefill.set_status(WorkerStatus::NotReady);
+        assert_eq!(mixed.healthy_count(RoutingPool::HttpPrefill), 0);
+
+        let pure_local = RoutingSnapshot::of(Arc::from([Arc::clone(&local)]));
+        assert!(Arc::ptr_eq(
+            pure_local
+                .pool_summary(RoutingPool::HttpRegular)
+                .expect("http regular summary"),
+            pure_local
+                .self_hosted_http_regular_summary
+                .as_ref()
+                .expect("self-hosted summary")
         ));
     }
 }
