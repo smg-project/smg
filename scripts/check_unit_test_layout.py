@@ -467,11 +467,12 @@ def attribute_cfg(text, code):
     return CONST_TRUE if body == CONST_TRUE else ("any", (("not", guard), body))
 
 
-def first_disabled(spans, env=None):
+def first_disabled(spans, env=None, base=CONST_TRUE):
     """The first `(place, text)` in `spans` at which the accumulated cfg
-    constraints become unsatisfiable under `env`, and the satisfiable predicate
-    accumulated before it (or over all `spans` when none fails)."""
-    acc = CONST_TRUE
+    constraints become unsatisfiable under `env` and `base`, and the satisfiable
+    predicate accumulated from `base` and all compatible constraints in `spans`."""
+    dead = None
+    acc = simplify(base, env)
     for place, text in spans:
         if "cfg" not in text:
             continue
@@ -479,10 +480,11 @@ def first_disabled(spans, env=None):
         if gate == CONST_TRUE:
             continue
         next_acc = simplify(("all", (acc, gate)), env)
-        if not is_sat(next_acc):
-            return (place, text), acc
-        acc = next_acc
-    return None, acc
+        if is_sat(next_acc):
+            acc = next_acc
+        elif dead is None:
+            dead = (place, text)
+    return dead, acc
 
 
 def item_head(code, at):
@@ -542,7 +544,7 @@ def attribute_paths(text, code, env=None, context=CONST_TRUE):
         return []
     start, stop = items[0]
     guard = simplify(parse_cfg(text[start:stop], code[start:stop]), env)
-    if not is_sat(guard):
+    if not is_sat(simplify(("all", (context, guard)), env)):
         return []
     if not is_sat(simplify(("all", (context, ("not", guard))), env)):
         effective = CONST_TRUE
@@ -551,7 +553,7 @@ def attribute_paths(text, code, env=None, context=CONST_TRUE):
             attribute_cfg(text[begin:finish], code[begin:finish]) for begin, finish in items[1:]
         )
         effective = simplify(("all", (guard, *sibling_cfgs)), env)
-        if not is_sat(effective):
+        if not is_sat(simplify(("all", (context, effective)), env)):
             return []
     out = []
     for begin, finish in items[1:]:
@@ -576,11 +578,12 @@ def path_of(attributes):
     return next((path for path, guard in module_paths(attributes) if guard == CONST_TRUE), None)
 
 
-def paths_of(attributes, test_value=None, gate=None):
-    """Each path the attributes may give their module, and whether those paths
-    cover every build where the module compiles (leaving the module's own name
-    unread). `test_value` fixes `cfg(test)` when known; `gate`, when satisfiable,
-    narrows reachability to builds satisfying the module's enclosing cfg gates."""
+def guarded_paths_of(attributes, test_value=None, gate=None):
+    """Each `(path, guard)` that `attributes` may give their module, and the
+    guard under which no explicit path applies (`CONST_FALSE` when the paths
+    cover every build where the module compiles). `test_value` fixes `cfg(test)`
+    when known; `gate`, when satisfiable, narrows reachability to builds
+    satisfying the module's enclosing cfg gates."""
     env = env_for(test_value)
     if gate is not None:
         active_gate = simplify(gate, env)
@@ -590,21 +593,28 @@ def paths_of(attributes, test_value=None, gate=None):
         _, active_gate = first_disabled([(0, attr) for attr in attributes], env)
     found = module_paths(attributes, env, active_gate)
     if not found:
-        return [], False
+        return [], CONST_TRUE
     found = [
         (path, guard)
         for path, guard in found
         if is_sat(simplify(("all", (active_gate, guard)), env))
     ]
     if not found:
-        return [], False
-    paths = [path for path, _ in found]
+        return [], CONST_TRUE
     if any(guard == CONST_TRUE for _, guard in found):
-        return paths, True
+        return found, CONST_FALSE
     uncovered = simplify(("all", tuple(("not", guard) for _, guard in found)), env)
-    if not is_sat(uncovered):
-        return paths, True
-    return paths, not is_sat(simplify(("all", (active_gate, uncovered)), env))
+    if not is_sat(uncovered) or not is_sat(simplify(("all", (active_gate, uncovered)), env)):
+        return found, CONST_FALSE
+    return found, uncovered
+
+
+def paths_of(attributes, test_value=None, gate=None):
+    """Each path the attributes may give their module, and whether those paths
+    cover every build where the module compiles (leaving the module's own name
+    unread)."""
+    found, uncovered = guarded_paths_of(attributes, test_value, gate)
+    return [path for path, _ in found], uncovered == CONST_FALSE
 
 
 class Source:
@@ -670,27 +680,45 @@ class Source:
             if not any(start <= found.start() < end for start, end in macros)
         ]
 
-    def children(self, at, own, folder, test_value=None, gate=None):
-        """Each folder where a child of the `mod` line at `at` may stand: `own`,
-        the folder of the file's first-level children, and each inline module
-        the line stands in adds its name. An inline module's path names that
-        folder itself, from `folder` (the file's own) at the first level; see
-        `paths_of` for how `test_value` and `gate` narrow conditional paths."""
-        # Each folder so far: where a path counts from, and where a name is added.
-        places = [(folder, own)]
+    def guarded_children(self, at, own, folder, test_value=None, gate=None):
+        """Each `(folder, guard)` where a child of the `mod` line at `at` may
+        stand: `own`, the folder of the file's first-level children, and each
+        inline module the line stands in adds its name or `#[path]` under the
+        conjunction of their guards with `gate`."""
+        env = env_for(test_value)
+        start_guard = CONST_TRUE if gate is None else simplify(gate, env)
+        if not is_sat(start_guard):
+            start_guard = CONST_TRUE
+        # Each folder so far: where a path counts from, where a name is added, and its guard.
+        places = [(folder, own, start_guard)]
         for head, start, end, name in self.inline:
             if not start < at < end:
                 continue
-            paths, always = paths_of(self.attributes(head)[0], test_value, gate)
-            inner = [
-                posixpath.normpath(posixpath.join(base, path))
-                for base, _ in places
-                for path in paths
-            ]
-            if not always:
-                inner += [posixpath.join(parent, raw(name)) for _, parent in places]
-            places = [(place, place) for place in inner]
-        return [parent for _, parent in places]
+            paths, uncovered = guarded_paths_of(self.attributes(head)[0], test_value, start_guard)
+            merged = {}
+            for base, parent, place_guard in places:
+                for path, path_guard in paths:
+                    combined = simplify(("all", (place_guard, path_guard)), env)
+                    if is_sat(combined):
+                        place = posixpath.normpath(posixpath.join(base, path))
+                        key = (place, place)
+                        merged[key] = (
+                            combined
+                            if key not in merged
+                            else simplify(("any", (merged[key], combined)), env)
+                        )
+                if uncovered != CONST_FALSE:
+                    combined = simplify(("all", (place_guard, uncovered)), env)
+                    if is_sat(combined):
+                        place = posixpath.join(parent, raw(name))
+                        key = (place, place)
+                        merged[key] = (
+                            combined
+                            if key not in merged
+                            else simplify(("any", (merged[key], combined)), env)
+                        )
+            places = [(base, parent, guard) for (base, parent), guard in merged.items()]
+        return [(parent, guard) for _, parent, guard in places]
 
     def in_macro(self, at):
         return any(start <= at < end for start, end in self.macros)
@@ -762,21 +790,26 @@ class Source:
             at = end
         return out
 
-    def file_disabled(self, test_value=None):
-        """Where a never-true inner cfg opens this file under `test_value`, as
-        `(place, text)`, or None."""
+    def file_gate(self, test_value=None, base=CONST_TRUE):
+        """Where a never-true inner cfg opens this file under `test_value` and
+        `base`, as `(place, text)` or None, and the accumulated inner cfg."""
         if "#!" not in self.text or "cfg" not in self.text:
-            return None
+            return None, simplify(base, env_for(test_value))
         spans = self.inner_attributes(0)
         if test_value is None and any(gates_to_tests(text) for _, text in spans):
             test_value = True
-        return first_disabled(spans, env_for(test_value))[0]
+        return first_disabled(spans, env_for(test_value), base)
 
-    def item_gate(self, at, test_value=None):
+    def file_disabled(self, test_value=None, base=CONST_TRUE):
+        """Where a never-true inner cfg opens this file under `test_value` and
+        `base`, as `(place, text)`, or None."""
+        return self.file_gate(test_value, base)[0]
+
+    def item_gate(self, at, test_value=None, include_file_inner=None, base=CONST_TRUE):
         """The outermost never-true cfg covering the item at `at` (from the
         file's satisfiable inner attributes, an enclosing inline module, or the
-        item itself) under `test_value`, as `(place, text)` or None, the
-        effective `test` value, and the accumulated cfg predicate."""
+        item itself) under `test_value` and `base`, as `(place, text)` or None,
+        the effective `test` value, and the accumulated cfg predicate."""
         spans = []
         for head, start, end, _ in self.inline:
             if start < at < end:
@@ -786,21 +819,25 @@ class Source:
         if file_inner and not any("cfg" in text for _, text in file_inner):
             file_inner = []
         if not file_inner and not any("cfg" in text for _, text in spans):
-            return None, test_value, CONST_TRUE
+            return None, test_value, simplify(base, env_for(test_value))
         file_in_test = any(gates_to_tests(text) for _, text in file_inner)
         item_in_test = any(gates_to_tests(text) for _, text in spans)
         if test_value is None and (item_in_test or file_in_test):
             effective_test = True
         else:
             effective_test = test_value
-        if file_inner and self.file_disabled(test_value) is None:
+        if file_inner and (
+            self.file_disabled(test_value, base) is None
+            if include_file_inner is None
+            else include_file_inner
+        ):
             spans = file_inner + spans
-        dead, gate = first_disabled(spans, env_for(effective_test))
+        dead, gate = first_disabled(spans, env_for(effective_test), base)
         return dead, effective_test, gate
 
-    def disabled_gate(self, at, test_value=None):
+    def disabled_gate(self, at, test_value=None, base=CONST_TRUE):
         """The outermost never-true cfg covering the item at `at`, as (place, text), or None."""
-        return self.item_gate(at, test_value)[0]
+        return self.item_gate(at, test_value, base=base)[0]
 
 
 def named_by_path(path):
@@ -810,6 +847,99 @@ def named_by_path(path):
     return path, posixpath.dirname(path)
 
 
+def mod_targets(source, at, name, chain, children, folder, test_value, gate):
+    """Each reachable `(child_file, child_dir, guard)` of the `mod` line at `at`,
+    filtering out mutually exclusive inline-module folder and child path guards."""
+    env = env_for(test_value)
+    paths, uncovered = guarded_paths_of(source.attributes(at)[0], test_value, gate)
+    out = []
+    for place, place_guard in source.guarded_children(at, children, folder, test_value, gate):
+        for path, path_guard in paths:
+            combined = simplify(("all", (place_guard, path_guard)), env)
+            if is_sat(combined):
+                child_file, child_dir = named_by_path(
+                    posixpath.join(place if chain else folder, path)
+                )
+                out.append((child_file, child_dir, combined))
+        if uncovered != CONST_FALSE:
+            combined = simplify(("all", (place_guard, uncovered)), env)
+            if is_sat(combined):
+                own = posixpath.join(place, name)
+                out.append((own + ".rs", own, combined))
+                out.append((posixpath.join(own, "mod.rs"), own, combined))
+    return out
+
+
+def non_test_reached(package, roots, sources):
+    """All `(file, children)` pairs reachable from non-test `roots` under some
+    satisfiable cfg assignment with `test = False`, carrying accumulated cfg
+    predicates across file boundaries and merging satisfiable alternative routes."""
+    env = {TEST_ATOM: False}
+    guards = {}
+    merges = {}
+    home = package.as_posix()
+    queue = [(*named_by_path(root), CONST_TRUE) for root in roots]
+
+    while queue:
+        file, children, route = queue.pop()
+        file = posixpath.relpath(posixpath.join(home, file), home)
+        children = posixpath.relpath(posixpath.join(home, children), home)
+        if not (package / file).is_file():
+            continue
+        if file not in sources:
+            sources[file] = Source((package / file).read_text(encoding="utf-8"))
+        source = sources[file]
+        file_dead, file_gate = source.file_gate(False)
+        if file_dead is not None:
+            continue
+        file_cond = simplify(("all", (route, file_gate)), env)
+        if not is_sat(file_cond):
+            continue
+        key = (file, children)
+        old = guards.get(key)
+        if old is not None:
+            if not is_sat(simplify(("all", (file_cond, ("not", old))), env)):
+                continue
+            count = merges.get(key, 0) + 1
+            merges[key] = count
+            file_cond = CONST_TRUE if count > 8 else simplify(("any", (old, file_cond)), env)
+        guards[key] = file_cond
+        folder = posixpath.dirname(file)
+        for at, name, body, chain in source.mods:
+            if body:
+                continue
+            dead, _, gate = source.item_gate(at, False)
+            if dead is not None:
+                continue
+            mod_cond = simplify(("all", (file_cond, gate)), env)
+            if not is_sat(mod_cond):
+                continue
+            queue += mod_targets(source, at, name, chain, children, folder, False, mod_cond)
+        for head, path in source.includes:
+            dead, _, gate = source.item_gate(head, False)
+            if dead is not None:
+                continue
+            inc_cond = simplify(("all", (file_cond, gate)), env)
+            if not is_sat(inc_cond):
+                continue
+            child_file, child_dir = named_by_path(posixpath.join(folder, path))
+            queue.append((child_file, child_dir, inc_cond))
+    return guards
+
+
+def test_context(inc, exc, key):
+    """`(test_value, base)` for `key` given test-only scope `inc` (or None for
+    all keys) and non-test reachability map `exc` (`key -> guard`)."""
+    if inc is not None and key not in inc:
+        return None, CONST_TRUE
+    guard = exc.get(key)
+    if guard is None:
+        return True, CONST_TRUE
+    if guard == CONST_TRUE:
+        return None, CONST_TRUE
+    return None, simplify(("any", (("var", TEST_ATOM), guard)))
+
+
 def loaded(
     package,
     roots,
@@ -817,8 +947,9 @@ def loaded(
     includes=True,
     watch=None,
     disabled=None,
-    test_value=None,
-    non_test=None,
+    test_only=None,
+    reached_out=None,
+    skip_prefix=None,
 ):
     """The files a set of roots loads, each by its path from the package's
     folder: the roots, and each file a `mod name;` line of a loaded file names.
@@ -838,12 +969,12 @@ def loaded(
     a file opening with one, is skipped when `disabled` is None; otherwise, when
     it touches a file in `watch`, the walk records `(file, line, target)`
     (`target` is None for a file's own inner cfg) in `disabled` and still walks
-    that file so its children are not reported as unbuilt. `test_value` fixes
-    `cfg(test)` across the walk when given; `non_test`, when given, treats every
-    file absent from it as compiled solely under `cfg(test)`. Any other cfg
-    loads its file, and each file a path under a `cfg_attr` names where its
-    predicate can hold. A file reached in two ways looks for its children in
-    each of their folders."""
+    that file so its children are not reported as unbuilt. `test_only`, when
+    given as `(inc_files, inc_pairs, exc_files, exc_pairs)`, treats files and
+    `(file, children)` pairs matching `inc` and absent from `exc` as compiled
+    solely under `cfg(test)`. Any other cfg loads its file, and each file a path
+    under a `cfg_attr` names where its predicate can hold. A file reached in two
+    ways looks for its children in each of their folders."""
     named = set()
     # Each file with the folder of its children, as it was reached.
     reached = set()
@@ -864,6 +995,8 @@ def loaded(
         # A path that leaves the package's folder and comes back is a path in it.
         file = posixpath.relpath(posixpath.join(home, file), home)
         children = posixpath.relpath(posixpath.join(home, children), home)
+        if skip_prefix and file.startswith(skip_prefix):
+            continue
         if (file, children) in reached or not (package / file).is_file():
             continue
         reached.add((file, children))
@@ -871,8 +1004,14 @@ def loaded(
         if file not in sources:
             sources[file] = Source((package / file).read_text(encoding="utf-8"))
         source = sources[file]
-        file_test = (None if file in non_test else True) if non_test is not None else test_value
-        own_gate = source.file_disabled(file_test)
+        if test_only is not None:
+            inc_files, inc_pairs, exc_files, exc_pairs = test_only
+            file_test, file_base = test_context(inc_files, exc_files, file)
+            pair_test, pair_base = test_context(inc_pairs, exc_pairs, (file, children))
+        else:
+            file_test = pair_test = None
+            file_base = pair_base = CONST_TRUE
+        own_gate = source.file_disabled(file_test, file_base)
         if own_gate is not None:
             if disabled is None or watch is None or file not in watch:
                 continue
@@ -881,24 +1020,47 @@ def loaded(
         for at, name, body, chain in source.mods:
             if body:
                 continue
-            dead, effective_test, gate = source.item_gate(at, file_test)
+            if (file_test, file_base) != (pair_test, pair_base) and not chain:
+                dead_f, eff_f, gate_f = source.item_gate(at, file_test, own_gate is None, file_base)
+                if dead_f is None or disabled is not None:
+                    paths_f, _ = guarded_paths_of(source.attributes(at)[0], eff_f, gate_f)
+                    enqueue(
+                        file,
+                        source,
+                        dead_f,
+                        [named_by_path(posixpath.join(folder, path)) for path, _ in paths_f],
+                    )
+                dead_p, eff_p, gate_p = source.item_gate(at, pair_test, own_gate is None, pair_base)
+                if dead_p is None or disabled is not None:
+                    _, uncovered_p = guarded_paths_of(source.attributes(at)[0], eff_p, gate_p)
+                    if uncovered_p != CONST_FALSE:
+                        own = posixpath.join(children, name)
+                        enqueue(
+                            file,
+                            source,
+                            dead_p,
+                            [(own + ".rs", own), (posixpath.join(own, "mod.rs"), own)],
+                        )
+                continue
+            dead, effective_test, gate = source.item_gate(
+                at, pair_test, own_gate is None, pair_base
+            )
             if dead is not None and disabled is None:
                 continue
-            paths, always = paths_of(source.attributes(at)[0], effective_test, gate)
-            for place in source.children(at, children, folder, effective_test, gate):
-                targets = [
-                    named_by_path(posixpath.join(place if chain else folder, path))
-                    for path in paths
-                ]
-                if not always:
-                    own = posixpath.join(place, name)
-                    targets += [(own + ".rs", own), (posixpath.join(own, "mod.rs"), own)]
-                enqueue(file, source, dead, targets)
+            targets = [
+                (cf, cd)
+                for cf, cd, _ in mod_targets(
+                    source, at, name, chain, children, folder, effective_test, gate
+                )
+            ]
+            enqueue(file, source, dead, targets)
         for head, path in source.includes if includes else ():
-            dead = source.disabled_gate(head, file_test)
+            dead = source.disabled_gate(head, file_test, file_base)
             if dead is not None and disabled is None:
                 continue
             enqueue(file, source, dead, [named_by_path(posixpath.join(folder, path))])
+    if reached_out is not None:
+        reached_out.update(reached)
     return named
 
 
@@ -1160,16 +1322,22 @@ def check_package(package, label, sources, moving=False):
             )
     unit_files = {path.relative_to(package).as_posix() for path in rust_files(package / UNIT)}
     disabled = set()
-    non_test = (
-        loaded(
+    non_test_pairs = (
+        non_test_reached(
             package,
-            [target.path for target in targets if target.kind != "test" or not target.tested],
+            [target.path for target in targets if target.kind != "test"],
             sources,
-            test_value=False,
         )
         if pointers
-        else set()
+        else {}
     )
+    non_test_files = {}
+    for (file, _), guard in non_test_pairs.items():
+        non_test_files[file] = (
+            guard
+            if file not in non_test_files
+            else simplify(("any", (non_test_files[file], guard)))
+        )
     # The rule names a file by a pointer or a `mod` line; an `include!` names none.
     named = loaded(
         package,
@@ -1178,7 +1346,7 @@ def check_package(package, label, sources, moving=False):
         includes=False,
         watch=unit_files,
         disabled=disabled,
-        non_test=non_test,
+        test_only=(None, None, non_test_files, non_test_pairs),
     )
     faults += disabled_faults(label, disabled)
     for rel in sorted(unit_files):
@@ -1189,10 +1357,10 @@ def check_package(package, label, sources, moving=False):
                 f"{label}/{rel}: no pointer under src and no module of a named file names it: "
                 "its cases run nowhere"
             )
-    return faults
+    return faults, (pointers, targets, non_test_files, non_test_pairs)
 
 
-def check_test_files(package, label, sources, bound):
+def check_test_files(package, label, sources, bound, unit_context=None):
     """The faults of a package's `tests` folder: each `.rs` file there that no
     target of the package loads, and each never-true cfg that disables one.
     Where `bound`, the unit rule holds `tests/unit`. A package nested under
@@ -1210,13 +1378,34 @@ def check_test_files(package, label, sources, bound):
         test_files.add(rel)
     if not test_files:
         return []
+    targets = unit_context[1] if unit_context is not None else targets_of(package)
+    test_only = None
+    if unit_context is not None:
+        pointers, _, non_test_files, non_test_pairs = unit_context
+        if pointers:
+            unit_pairs = set()
+            unit_files_all = loaded(package, pointers, sources, reached_out=unit_pairs)
+            programs = [target.path for target in targets if target.kind == "test"]
+            prog_pairs = set()
+            prog_files = (
+                loaded(package, programs, sources, reached_out=prog_pairs, skip_prefix=UNIT + "/")
+                if programs
+                else set()
+            )
+            test_only = (
+                unit_files_all,
+                unit_pairs,
+                {**non_test_files, **{f: CONST_TRUE for f in prog_files}},
+                {**non_test_pairs, **{p: CONST_TRUE for p in prog_pairs}},
+            )
     disabled = set()
     built = loaded(
         package,
-        [target.path for target in targets_of(package)],
+        [target.path for target in targets],
         sources,
         watch=test_files,
         disabled=disabled,
+        test_only=test_only,
     )
     faults = disabled_faults(label, disabled)
     for rel in sorted(test_files):
@@ -1274,17 +1463,18 @@ def check(root):
         label = package.relative_to(root).as_posix()
         bound = (package / UNIT).is_dir() and (package / "src").is_dir()
         sources = {}
+        unit_context = None
         if bound:
             moving = (package / UNIT / MOVING).is_file()
-            found = check_package(package, label, sources, moving)
+            found, unit_context = check_package(package, label, sources, moving)
             # Mid-move only takes faults away: where it takes none, nothing waits to move.
-            if moving and found == check_package(package, label, sources):
+            if moving and found == check_package(package, label, sources)[0]:
                 found.append(
                     f"{label}/{UNIT}/{MOVING}: nothing under src waits to move, "
                     "so the move is done: this file goes"
                 )
             faults += found
-        faults += check_test_files(package, label, sources, bound)
+        faults += check_test_files(package, label, sources, bound, unit_context)
     return faults
 
 

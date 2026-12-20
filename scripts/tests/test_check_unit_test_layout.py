@@ -6,8 +6,10 @@ faults. The last cases hold the repository's own tree and the hook's entry.
 """
 
 import ast
+import itertools
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -1722,15 +1724,261 @@ def test_complementary_cfg_attr_paths_skip_unreachable_default_file(tmp_path, fi
     assert faults(tmp_path, files) == expected
 
 
-def test_solver_is_bounded_on_large_non_trivial_formula(tmp_path):
-    clauses = "\n".join(
-        f"#[cfg(any(a{i}, not(a{(i + 1) % 24}), a{(i + 2) % 24}))]" for i in range(24)
-    )
-    files = {
-        "tests/suite/main.rs": f"{clauses}\nmod cases;\n",
+def test_dead_attribute_preserves_later_compatible_guards_for_path_selection(tmp_path):
+    dead_first = {
+        "tests/suite/main.rs": (
+            "#[cfg(all(windows, not(windows)))]\n"
+            "#[cfg(unix)]\n"
+            '#[cfg_attr(unix, path = "missing.rs")]\n'
+            'mod cases;\ninclude!("cases.rs");\n'
+        ),
         "tests/suite/cases.rs": "",
     }
-    assert faults(tmp_path, files) == []
+    assert faults(tmp_path / "dead-first", dead_first) == []
+
+    unix_first = {
+        "tests/suite/main.rs": (
+            "#[cfg(unix)]\n"
+            "#[cfg(all(windows, not(windows)))]\n"
+            '#[cfg_attr(unix, path = "missing.rs")]\n'
+            'mod cases;\ninclude!("cases.rs");\n'
+        ),
+        "tests/suite/cases.rs": "",
+    }
+    assert faults(tmp_path / "unix-first", unix_first) == []
+
+    without_include = {
+        "tests/suite/main.rs": (
+            "#[cfg(all(windows, not(windows)))]\n"
+            "#[cfg(unix)]\n"
+            '#[cfg_attr(unix, path = "missing.rs")]\n'
+            "mod cases;\n"
+        ),
+        "tests/suite/cases.rs": "",
+    }
+    assert faults(tmp_path / "without-include", without_include) == [
+        f"tests/suite/cases.rs: {UNBUILT}"
+    ]
+
+
+def test_mutually_exclusive_inline_folder_and_child_path_guards_are_not_combined(tmp_path):
+    live = {
+        "tests/suite/main.rs": (
+            '#[cfg_attr(unix, path = "u")]\n'
+            "mod outer {\n"
+            '    #[cfg_attr(not(unix), path = "other.rs")]\n'
+            "    mod inner;\n"
+            "}\n"
+        ),
+        "tests/suite/u/inner.rs": "",
+        "tests/suite/outer/other.rs": "",
+        "tests/suite/u/other.rs": "",
+        "tests/suite/outer/inner.rs": "",
+    }
+    assert faults(tmp_path / "live", live) == [
+        f"tests/suite/outer/inner.rs: {UNBUILT}",
+        f"tests/suite/u/other.rs: {UNBUILT}",
+    ]
+
+    dead = {
+        "tests/suite/main.rs": (
+            '#[cfg_attr(unix, path = "u")]\n'
+            "mod outer {\n"
+            "    #[cfg(any())]\n"
+            '    #[cfg_attr(not(unix), path = "other.rs")]\n'
+            "    mod inner;\n"
+            "}\n"
+            'include!("u/other.rs");\n'
+        ),
+        "tests/suite/u/inner.rs": "",
+        "tests/suite/outer/other.rs": "",
+        "tests/suite/u/other.rs": "",
+    }
+    assert faults(tmp_path / "dead", dead) == [
+        f"tests/suite/main.rs:3: {DISABLED_LOAD} tests/suite/outer/other.rs",
+        f"tests/suite/main.rs:3: {DISABLED_LOAD} tests/suite/u/inner.rs",
+    ]
+
+
+def test_cfg_not_test_include_or_path_from_test_only_unit_file_to_outside_tests_is_flagged(
+    tmp_path,
+):
+    via_include = dict(VIEW)
+    via_include["tests/unit/view/tests.rs"] = (
+        '#[cfg(not(test))]\ninclude!("../../common/helper.rs");\n'
+    )
+    via_include["tests/common/helper.rs"] = ""
+    assert faults(tmp_path / "include", via_include) == [
+        f"tests/unit/view/tests.rs:1: {DISABLED_LOAD} tests/common/helper.rs"
+    ]
+
+    via_mod_path = dict(VIEW)
+    via_mod_path["tests/unit/view/tests.rs"] = (
+        '#[cfg(not(test))]\n#[path = "../../common/helper.rs"]\nmod helper;\n'
+    )
+    via_mod_path["tests/common/helper.rs"] = ""
+    assert faults(tmp_path / "mod-path", via_mod_path) == [
+        f"tests/unit/view/tests.rs:1: {DISABLED_LOAD} tests/common/helper.rs"
+    ]
+
+    transitive = dict(VIEW)
+    transitive["tests/unit/view/tests.rs"] = 'include!("../../common/mid.rs");\n'
+    transitive["tests/common/mid.rs"] = '#[cfg(not(test))]\ninclude!("helper.rs");\n'
+    transitive["tests/common/helper.rs"] = ""
+    assert faults(tmp_path / "transitive", transitive) == [
+        f"tests/common/mid.rs:1: {DISABLED_LOAD} tests/common/helper.rs"
+    ]
+
+    exempt_by_example = dict(via_include)
+    exempt_by_example["examples/demo.rs"] = (
+        '#[path = "../tests/unit/view/tests.rs"]\nmod demo_view;\n'
+    )
+    assert faults(tmp_path / "exempt", exempt_by_example) == []
+
+
+def test_non_test_exemption_carries_cfg_predicates_across_module_boundaries(tmp_path):
+    contradictory = dict(VIEW)
+    contradictory["src/lib.rs"] = '#[cfg(not(feature = "bench"))]\nmod view;\n'
+    contradictory["src/view.rs"] = (
+        '#[cfg(any(test, feature = "bench"))]\n#[path = "../tests/unit/view/tests.rs"]\nmod shared;\n'
+        + pointer("../tests/unit/view/tests.rs")
+    )
+    contradictory["tests/unit/view/tests.rs"] = "#[cfg(not(test))]\nmod helper;\n"
+    contradictory["tests/unit/view/helper.rs"] = ""
+    assert faults(tmp_path / "contradictory", contradictory) == [
+        f"tests/unit/view/tests.rs:1: {DISABLED_LOAD} tests/unit/view/helper.rs"
+    ]
+
+    alternative_route = dict(contradictory)
+    alternative_route["src/lib.rs"] = (
+        '#[cfg(not(feature = "bench"))]\nmod view;\n'
+        '#[cfg(feature = "bench")]\n#[path = "view.rs"]\nmod view_bench;\n'
+    )
+    assert faults(tmp_path / "alternative", alternative_route) == []
+
+    contradicts_non_test_guard = dict(alternative_route)
+    contradicts_non_test_guard["tests/unit/view/tests.rs"] = (
+        '#[cfg(all(not(test), not(feature = "bench")))]\nmod helper;\n'
+    )
+    assert faults(tmp_path / "contradicts-guard", contradicts_non_test_guard) == [
+        f"tests/unit/view/tests.rs:1: {DISABLED_LOAD} tests/unit/view/helper.rs"
+    ]
+
+
+def test_non_test_exemption_tracks_child_directory_per_file(tmp_path):
+    mod_child = dict(VIEW)
+    mod_child["examples/demo.rs"] = '#[path = "../tests/unit/view/helper.rs"]\nmod helper;\n'
+    mod_child["tests/unit/view/tests.rs"] = "mod cases;\nmod helper;\n"
+    mod_child["tests/unit/view/helper.rs"] = "#[cfg(not(test))]\nmod cases;\n"
+    mod_child["tests/unit/view/cases.rs"] = ""
+    mod_child["tests/unit/view/helper/cases.rs"] = ""
+    assert faults(tmp_path / "mod-child", mod_child) == [
+        f"tests/unit/view/helper.rs:1: {DISABLED_LOAD} tests/unit/view/helper/cases.rs"
+    ]
+
+    explicit_sibling = dict(VIEW)
+    explicit_sibling["examples/demo.rs"] = '#[path = "../tests/unit/view/helper.rs"]\nmod helper;\n'
+    explicit_sibling["tests/unit/view/tests.rs"] = "mod helper;\n"
+    explicit_sibling["tests/unit/view/helper.rs"] = (
+        '#[cfg(not(test))]\n#[path = "sibling.rs"]\nmod sibling;\n'
+    )
+    explicit_sibling["tests/unit/view/sibling.rs"] = ""
+    assert faults(tmp_path / "explicit-sibling", explicit_sibling) == []
+
+    inner_not_test = dict(VIEW)
+    inner_not_test["examples/demo.rs"] = '#[path = "../tests/unit/view/helper.rs"]\nmod helper;\n'
+    inner_not_test["tests/unit/view/tests.rs"] = "mod cases;\nmod helper;\n"
+    inner_not_test["tests/unit/view/helper.rs"] = "#![cfg(not(test))]\nmod cases;\n"
+    inner_not_test["tests/unit/view/cases.rs"] = ""
+    inner_not_test["tests/unit/view/helper/cases.rs"] = ""
+    assert faults(tmp_path / "inner-not-test", inner_not_test) == [
+        f"tests/unit/view/helper.rs:1: {DISABLED_LOAD} tests/unit/view/helper/cases.rs"
+    ]
+
+
+def test_disabled_test_target_does_not_exempt_unit_file_from_cfg_test(tmp_path):
+    files = {
+        **VIEW,
+        "Cargo.toml": '[package]\nname = "pkg"\n\n[[test]]\nname = "it"\n'
+        'path = "tests/it.rs"\ntest = false\n',
+        "tests/it.rs": '#[path = "unit/view/tests.rs"]\nmod view_tests;\n',
+        "tests/unit/view/tests.rs": "#[cfg(not(test))]\nmod shared;\n",
+        "tests/unit/view/shared.rs": "",
+    }
+    assert faults(tmp_path, files) == [
+        f"tests/unit/view/tests.rs:1: {DISABLED_LOAD} tests/unit/view/shared.rs"
+    ]
+
+
+def test_solver_budget_exhaustion_falls_back_conservatively(tmp_path, monkeypatch):
+    unsat = {
+        "tests/suite/main.rs": (
+            "#[cfg(any(a, b))]\n"
+            "#[cfg(any(a, not(b)))]\n"
+            "#[cfg(any(not(a), b))]\n"
+            "#[cfg(any(not(a), not(b)))]\n"
+            "mod cases;\n"
+        ),
+        "tests/suite/cases.rs": "",
+    }
+    assert faults(tmp_path / "default-cap", unsat) == [
+        f"tests/suite/main.rs:4: {DISABLED_LOAD} tests/suite/cases.rs"
+    ]
+    monkeypatch.setattr(layout, "SAT_STEP_LIMIT", 0)
+    assert faults(tmp_path / "zero-cap", unsat) == []
+    monkeypatch.undo()
+
+    pigeons, holes = 8, 7
+    clauses = [
+        ("any", tuple(("var", (f"p{p}h{h}", None)) for h in range(holes))) for p in range(pigeons)
+    ]
+    clauses += [
+        ("any", (("not", ("var", (f"p{a}h{h}", None))), ("not", ("var", (f"p{b}h{h}", None)))))
+        for h in range(holes)
+        for a, b in itertools.combinations(range(pigeons), 2)
+    ]
+    budget = [layout.SAT_STEP_LIMIT]
+    assert layout._dpll(layout.to_nnf(layout.simplify(("all", tuple(clauses)))), budget) is True
+    assert budget[0] == 0
+
+
+def test_is_sat_matches_truth_table_on_small_formulas():
+    atoms = [("a", None), ("b", None), ("c", None), ("d", None), ("test", None)]
+    rng = random.Random(2026)
+
+    def gen(depth):
+        if depth == 0 or rng.random() < 0.35:
+            if rng.random() < 0.15:
+                return ("const", rng.choice([True, False]))
+            return ("var", rng.choice(atoms))
+        if rng.random() < 0.3:
+            return ("not", gen(depth - 1))
+        op = rng.choice(["all", "any"])
+        return (op, tuple(gen(depth - 1) for _ in range(rng.randint(0, 3))))
+
+    def evaluate(expr, assign):
+        kind, payload = expr
+        if kind == "const":
+            return payload
+        if kind == "var":
+            return assign[payload]
+        if kind == "not":
+            return not evaluate(payload, assign)
+        if kind == "all":
+            return all(evaluate(item, assign) for item in payload)
+        return any(evaluate(item, assign) for item in payload)
+
+    assignments = [dict(zip(atoms, bits)) for bits in itertools.product([False, True], repeat=5)]
+    for _ in range(300):
+        expr = gen(3)
+        for tv in (None, True, False):
+            env = layout.env_for(tv)
+            want = any(
+                evaluate(expr, assign)
+                for assign in assignments
+                if tv is None or assign[layout.TEST_ATOM] == tv
+            )
+            assert layout.is_sat(expr, env) is want
 
 
 # A manifest under `tests`, and whether it makes its folder a package of its own.
