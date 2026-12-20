@@ -292,3 +292,131 @@ async fn what_the_stream_holds_lives_as_long_as_it_does() {
     drop(stream);
     assert!(dropped.load(Ordering::SeqCst));
 }
+
+mod shutdown {
+    use super::*;
+
+    /// A choice as the shutdown sees it, in the shape of the servicers' own:
+    /// a `Complete` queued for the next poll, an engine stream that may hold
+    /// the engine's parked `Complete`, or no engine stream once the
+    /// completion is out (or the choice ended). Never polled here.
+    struct Choice {
+        pending: Option<&'static str>,
+        inner: Option<Inner>,
+    }
+
+    struct Inner {
+        parked: Option<&'static str>,
+    }
+
+    impl Choice {
+        fn open() -> Self {
+            Self {
+                pending: None,
+                inner: Some(Inner { parked: None }),
+            }
+        }
+
+        fn queued(terminal: &'static str) -> Self {
+            Self {
+                pending: Some(terminal),
+                inner: Some(Inner { parked: None }),
+            }
+        }
+
+        fn parked(terminal: &'static str) -> Self {
+            Self {
+                pending: None,
+                inner: Some(Inner {
+                    parked: Some(terminal),
+                }),
+            }
+        }
+
+        /// The completion already went out (or the choice ended).
+        fn done() -> Self {
+            Self {
+                pending: None,
+                inner: None,
+            }
+        }
+    }
+
+    impl Stream for Choice {
+        type Item = &'static str;
+
+        fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Pending
+        }
+    }
+
+    impl HeldTerminal for Choice {
+        type Response = &'static str;
+
+        fn finished(&mut self) -> Option<&'static str> {
+            if let Some(terminal) = self.pending.take() {
+                self.inner = None;
+                return Some(terminal);
+            }
+            let parked = self.inner.as_mut()?.parked.take()?;
+            self.inner = None;
+            Some(parked)
+        }
+
+        fn is_open(&self) -> bool {
+            self.pending.is_none() && self.inner.is_some()
+        }
+    }
+
+    fn choices(items: Vec<Choice>) -> Choices<Choice> {
+        let mut all = Choices::new();
+        for item in items {
+            all.push(item);
+        }
+        all
+    }
+
+    #[test]
+    fn a_held_terminal_goes_out_and_an_open_choice_is_cut() {
+        let mut all = choices(vec![Choice::queued("length"), Choice::open()]);
+        let (finished, cut) = settle_shutdown(&mut all);
+        assert_eq!(finished, ["length"]);
+        assert!(cut, "the choice still open is what the shutdown cuts");
+        assert_eq!(all.iter().count(), 0, "the choices are dropped afterwards");
+    }
+
+    #[test]
+    fn a_request_whose_every_choice_had_finished_is_not_cut() {
+        let mut all = choices(vec![Choice::queued("stop"), Choice::parked("length")]);
+        let (finished, cut) = settle_shutdown(&mut all);
+        // `SelectAll` has no order of its own; both completions are there.
+        let mut finished: Vec<_> = finished.into_iter().collect();
+        finished.sort_unstable();
+        assert_eq!(finished, ["length", "stop"]);
+        assert!(
+            !cut,
+            "nothing was open: the stream ends with its completions, no status"
+        );
+    }
+
+    #[test]
+    fn an_ended_choice_neither_yields_nor_cuts() {
+        let mut all = choices(vec![Choice::done()]);
+        let (finished, cut) = settle_shutdown(&mut all);
+        assert!(finished.is_empty());
+        assert!(!cut);
+    }
+
+    /// A choice whose completion already went out next to one still
+    /// generating: only the latter is cut. (That a choice stream drops its
+    /// engine stream as the engine's own `Complete` goes out, so it is
+    /// `done` here and not `open`, is pinned per servicer by
+    /// `a_shutdown_after_the_engines_completion_ends_the_stream_cleanly`.)
+    #[test]
+    fn a_choice_whose_completion_already_went_out_is_not_cut() {
+        let mut mixed = choices(vec![Choice::done(), Choice::open()]);
+        let (finished, cut) = settle_shutdown(&mut mixed);
+        assert!(finished.is_empty());
+        assert!(cut, "the choice still generating is the one cut");
+    }
+}

@@ -17,7 +17,7 @@ use tonic::Status;
 
 use crate::{
     metrics::{ChoiceMetrics, RequestMetrics},
-    requests::{settle_shutdown, CancelReason, HeldTerminal, Registration, SHUTDOWN_MESSAGE},
+    requests::{CancelReason, Registration, SHUTDOWN_MESSAGE},
 };
 
 /// A choice of a request's stream as the `Abort` RPC sees it (shutdown sees it as
@@ -29,6 +29,34 @@ pub(crate) trait Choice:
     /// engine's parked one, or a synthesized `abort` one; `None` once it has already
     /// ended. Dropping the engine stream aborts the engine side.
     fn abort(&mut self) -> Option<Self::Response>;
+}
+
+/// A choice of a request's stream as a shutdown sees it: it may already hold its terminal
+/// (the engine finished it on the tick before, or a stop string matched, and the `Complete`
+/// waits for the next poll), still be open, or have ended.
+pub(crate) trait HeldTerminal {
+    type Response;
+    /// Takes the terminal this choice already holds; `None` if still open (left as it is)
+    /// or already ended.
+    fn finished(&mut self) -> Option<Self::Response>;
+    /// Whether the choice is neither ended nor holding its terminal.
+    fn is_open(&self) -> bool;
+}
+
+/// What a shutdown yields for a request's choices, in this order: every terminal a choice
+/// already holds, then whether a choice was still open (only then does the stream end with a
+/// status), then the choices are dropped (which aborts the engine side). Taking the
+/// terminals first keeps the completion of a request the engine finished on the tick before.
+pub(crate) fn settle_shutdown<C: HeldTerminal + Stream + Unpin>(
+    choices: &mut Choices<C>,
+) -> (VecDeque<C::Response>, bool) {
+    let finished = choices
+        .iter_mut()
+        .filter_map(HeldTerminal::finished)
+        .collect();
+    let cut = choices.iter().any(HeldTerminal::is_open);
+    choices.clear();
+    (finished, cut)
 }
 
 /// Poll the engine stream behind a choice. `Continue` carries the engine's next item;
