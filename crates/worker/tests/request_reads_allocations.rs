@@ -1,17 +1,12 @@
 #![cfg(feature = "test-util")]
-#![expect(
-    unsafe_code,
-    reason = "count allocation calls through the test allocator"
-)]
 #![expect(clippy::print_stderr, reason = "report the measured allocation counts")]
 
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
-    hint::black_box,
-    sync::Arc,
-};
+#[path = "common/counting_alloc.rs"]
+mod counting_alloc;
 
+use std::{hint::black_box, sync::Arc};
+
+use counting_alloc::calls_of;
 use smg_worker::{
     identity::basic::Worker,
     load::inflight::WorkerLoadGuard,
@@ -19,47 +14,11 @@ use smg_worker::{
     test_support::{ready_worker, BasicWorkerBuilder, WorkerRegistry},
 };
 
-thread_local! {
-    static CALLS: Cell<usize> = const { Cell::new(0) };
-}
-
-struct Counting;
-
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        CALLS.with(|calls| calls.set(calls.get() + 1));
-        // SAFETY: the caller's layout is passed through to the system allocator.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: the system allocator returned this pointer for this layout.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        CALLS.with(|calls| calls.set(calls.get() + 1));
-        // SAFETY: the caller upholds the system allocator's reallocation contract.
-        unsafe { System.realloc(ptr, layout, size) }
-    }
-}
-
-#[global_allocator]
-static GLOBAL: Counting = Counting;
-
 const MODEL: &str = "served-model";
 
 const WORKERS: [usize; 4] = [2, 8, 32, 128];
 
 const REGISTRY_READS: usize = 10;
-
-fn calls_of<T>(read: impl FnOnce() -> T) -> usize {
-    let before = CALLS.with(Cell::get);
-    let answer = read();
-    let calls = CALLS.with(Cell::get) - before;
-    drop(black_box(answer));
-    calls
-}
 
 fn registry_of(workers: usize) -> (WorkerRegistry, Arc<dyn Worker>) {
     let registry = WorkerRegistry::new();
