@@ -5706,14 +5706,9 @@ fn a_v4_checkpoint_with_a_parts_template_keeps_a_text_part_messages_text() {
     );
 }
 
-/// Through the DeepSeek V4.1 encoder, a DeepSeek request that opens with a
-/// user message writes its tools on an empty system message at the start, as
-/// DeepSeek's API does: deepseek-flash counted 267 prompt tokens for this
-/// request on 2026-12-15, the count of this prompt under the checkpoint's
-/// tokenizer. The system message after the user message stays a turn of its
-/// own, without the tools. The encoder puts the empty message there, not
-/// `normalize`: the request keeps the messages as sent, so validation names
-/// the client's positions and an HTTP engine receives them unchanged.
+/// Through the V4.1 encoder, a request that opens with a user message gets its tools on an empty
+/// system message at the start, as DeepSeek's API writes them; `normalize` leaves the messages as
+/// sent, so validation names the client's positions and an HTTP engine receives them unchanged.
 #[test]
 fn a_deepseek_v41_prompt_writes_the_tools_on_a_system_message_at_the_start() {
     let dir = tempfile::tempdir().unwrap();

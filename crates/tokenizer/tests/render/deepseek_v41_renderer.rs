@@ -123,14 +123,8 @@ fn as_the_generator_folded(messages: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-/// A case's conversation and request tools as the generator laid the tools:
-/// on the first system message wherever it stands, the checkpoint encoder's
-/// rule. The shim follows DeepSeek's API instead and puts them on a system
-/// message at the very start (the encoder's unit tests pin that). The two
-/// rules part only where a conversation opens with another role and holds a
-/// system message further on (`mid_system_with_tools`), so that case gets its
-/// tools on that message, the path it was recorded on. Every other case keeps
-/// its request tools.
+/// The tools as the generator laid them, by the checkpoint's rule: on the first system message
+/// wherever it stands (`mid_system_with_tools`). Twin of the one in `huggingface/tests/segment.rs`.
 fn as_the_generator_laid(
     mut messages: Vec<Value>,
     tools: Option<&[Value]>,
@@ -219,9 +213,7 @@ fn load(dir: &Path) -> HuggingFaceTokenizer {
 /// with an integer budget is refused, as a number and as the string the
 /// gateway makes of one, since DeepSeek's API takes effort names alone; the
 /// encoder's own test holds its text (`render_fixtures_match_recorded_text`)
-/// and its ids are checked on that text. A case whose tools the generator
-/// laid where DeepSeek's API does not lay them renders on the generator's
-/// path ([`as_the_generator_laid`]).
+/// and its ids are checked on that text.
 #[test]
 #[expect(
     clippy::print_stderr,

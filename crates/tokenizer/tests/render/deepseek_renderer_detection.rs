@@ -1107,11 +1107,8 @@ DEFAULT_REASONING_EFFORT = "high""#;
 
     #[test]
     fn v41_tools_go_on_a_system_message_at_the_start_not_on_a_mid_conversation_one() {
-        // DeepSeek's API's V4.1 rule, as V3.2 and V4 already have it: a
-        // conversation that opens with a user turn gets an empty system
-        // message first, which carries the tools; a system message further on
-        // renders where it stands, without them. The checkpoint's encoder
-        // writes them on the first system message wherever it stands instead.
+        // DeepSeek's API's V4.1 rule, as V3.2 and V4 have it: the tools go on a system message at
+        // the start, not on the first system message wherever it stands (the checkpoint's rule).
         let (_tmp, tok) = write_dir(Some(&["DeepseekV41ForCausalLM"]));
         let tokenizer = HuggingFaceTokenizer::from_file(&tok).unwrap();
         let messages = vec![
@@ -1140,8 +1137,6 @@ DEFAULT_REASONING_EFFORT = "high""#;
         let out = tokenizer.apply_chat_template(&messages, params).unwrap();
         assert!(out.contains("get_weather"), "tool name missing: {out}");
         assert_eq!(out.matches("## Tools").count(), 1, "{out}");
-        // The tools open the prompt, ahead of the first user turn, and the
-        // mid-conversation system message keeps its own content alone.
         assert!(
             out.starts_with(&format!("{V41_BOS}{V41_DEFAULT_EFFORT_HEADER}\n\n## Tools")),
             "tools not on a system message at the start: {out}"

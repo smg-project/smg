@@ -841,19 +841,9 @@ pub(crate) fn render_messages(
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
 ) -> Result<PromptScratchHold, DsEncodingError> {
-    // The request's tools and its response format go on a system message at
-    // the start of the conversation, the format after the tools: the
-    // conversation's first message when it is a system message, else an
-    // empty one put ahead of it, even where a system message stands further
-    // on. That is DeepSeek's API's rule (deepseek-recipe 0.2.3, V4.1's
-    // `render_conversation`); the checkpoint's encoder writes the tools on
-    // the first system message wherever it stands. The tools are read where
-    // they lie, never copied into the message, and the format is the
-    // message's own `response_format`. The carrier is the first message,
-    // found by its place: no step below moves it (the merge and the sort
-    // keep it first, and system turns survive the thinking drop). Its role
-    // is read as sent, so a first turn that reads as a system turn only once
-    // its marks are stripped gets an empty one ahead of it.
+    // The tools and the response format go on a system message at the start, an empty one put
+    // first when the conversation opens with another role (DeepSeek's API's rule); the
+    // checkpoint's encoder writes the tools on the first system message wherever it stands.
     let request_tools = request_tools.filter(|tools| !tools.is_empty());
     let request_response_format = request_response_format.filter(truthy);
     if (request_tools.is_some() || request_response_format.is_some())
@@ -917,7 +907,7 @@ pub(crate) fn render_messages(
     if params.add_default_bos_token {
         prompt.push_str(BOS);
     }
-    // The first message carries the request's tools (see above).
+    // The first message carries the tools; no step above moves it.
     let carrier = request_tools.is_some().then_some(0);
     let carried_tools: Option<Vec<&Value>> = request_tools
         .as_deref()
@@ -1513,8 +1503,7 @@ mod tests {
                 messages = rewritten;
             }
 
-            // Rule D4, as the generator applied it (the checkpoint's rule;
-            // `render_messages` follows DeepSeek's API instead): the
+            // Rule D4 as the generator applies it (the checkpoint's, not `render_messages`'s): the
             // request's tools land on the first system message wherever it
             // sits; without one, an empty system message is inserted up front
             // and carries them.
@@ -1780,8 +1769,6 @@ mod tests {
         }
     }
 
-    /// The marked chat-mode prompt of a render with the request's tools and
-    /// response format.
     fn render(messages: Vec<Value>, tools: Option<&[Value]>, format: Option<Value>) -> String {
         render_messages(
             Cow::Owned(messages),
@@ -1802,15 +1789,9 @@ mod tests {
         } })]
     }
 
-    /// The request's tools go on a system message at the start of the
-    /// conversation, as DeepSeek's API puts them: the conversation's first
-    /// message when it is a system message, else an empty one put first,
-    /// even where a system message stands further on, which then renders
-    /// where it stands without them. The tools are read where they lie: the
-    /// prompt is the one of a copy that carries them on that message. A first
-    /// turn whose role reads `system` only once its marks go is not a system
-    /// message, and the turns behind the carrier do not take its tools. A
-    /// request that lists no tool keeps its messages.
+    /// The tools render as if carried by the system message at the start (an empty one put first
+    /// when the conversation opens with another role, a marked `system` role included); a later
+    /// system message renders without them, and a request listing no tool keeps its messages.
     #[test]
     fn request_tools_go_on_a_system_message_at_the_start_of_the_conversation() {
         let tools = weather_tools();
@@ -1885,10 +1866,6 @@ mod tests {
         }
     }
 
-    /// With tools and a response format, both go on the system message at
-    /// the start, the format after the tools, as DeepSeek's API writes them:
-    /// an empty one put ahead of a user turn, even where a system message
-    /// stands further on, which renders where it stands without either.
     #[test]
     fn the_response_format_follows_the_tools_on_the_system_message_at_the_start() {
         let tools = weather_tools();
