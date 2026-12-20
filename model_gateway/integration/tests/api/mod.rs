@@ -1,5 +1,3 @@
-//! API endpoint integration tests
-
 mod api_endpoints_test;
 mod content_encoding_test;
 mod conversation_bounds_test;

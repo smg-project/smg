@@ -105,7 +105,6 @@ fn snapshot_to_listener_set_maps_http_multi_sni_https_and_fails_closed() {
 
     let state = CompiledGatewayState {
         routes: RouteTable::new(vec![
-            // Port 80: plain HTTP.
             CompiledListener::new(
                 gw.clone(),
                 "http".to_owned(),
@@ -115,7 +114,6 @@ fn snapshot_to_listener_set_maps_http_multi_sni_https_and_fails_closed() {
                 None,
                 vec![],
             ),
-            // Port 443: multiple HTTPS hostnames + default sharing one port.
             CompiledListener::new(
                 gw.clone(),
                 "https-api".to_owned(),
@@ -152,8 +150,6 @@ fn snapshot_to_listener_set_maps_http_multi_sni_https_and_fails_closed() {
                 }),
                 vec![],
             ),
-            // Port 443: a listener whose certificate does not cover its
-            // hostname is skipped on its own; the port's other listeners stay.
             CompiledListener::new(
                 gw.clone(),
                 "https-mismatch".to_owned(),
@@ -166,7 +162,6 @@ fn snapshot_to_listener_set_maps_http_multi_sni_https_and_fails_closed() {
                 }),
                 vec![],
             ),
-            // Port 8443: HTTPS with corrupt PEM -> omitted fail-closed (never plaintext).
             CompiledListener::new(
                 gw.clone(),
                 "https-bad".to_owned(),
@@ -179,7 +174,6 @@ fn snapshot_to_listener_set_maps_http_multi_sni_https_and_fails_closed() {
                 }),
                 vec![],
             ),
-            // Port 8444: HTTPS with missing Secret -> omitted fail-closed.
             CompiledListener::new(
                 gw.clone(),
                 "https-missing".to_owned(),
@@ -192,7 +186,6 @@ fn snapshot_to_listener_set_maps_http_multi_sni_https_and_fails_closed() {
                 }),
                 vec![],
             ),
-            // Port 9000: conflicting HTTP + HTTPS on same port -> omitted fail-closed.
             CompiledListener::new(
                 gw.clone(),
                 "conflict-http".to_owned(),
@@ -251,7 +244,6 @@ fn snapshot_to_listener_set_maps_http_multi_sni_https_and_fails_closed() {
         ListenerProtocol::Http => panic!("port 443 must remain HTTPS"),
     }
 
-    // Empty snapshot produces zero bindings (triggers port removal drain).
     assert!(snapshot_to_listener_bindings(&CompiledGatewayState::default()).is_empty());
 }
 
@@ -380,22 +372,18 @@ fn plan_inference_pools_resolves_tls_client_certs_invalid_and_section_scoped_fai
             .insert(ObjectKey::new("ml", name), make_pool(name, proto));
     }
 
-    // Valid pool-wide policy.
     state.backend_tls.insert(
         BackendTlsTargetKey::inference_pool("ml", "tls-ok", None),
         Ok(Arc::clone(&base_tls)),
     );
-    // Invalid pool-wide policy.
     state.backend_tls.insert(
         BackendTlsTargetKey::inference_pool("ml", "tls-err", None),
         Err("unresolvable CA ConfigMap".to_owned()),
     );
-    // Section-scoped policy only (must fail closed).
     state.backend_tls.insert(
         BackendTlsTargetKey::inference_pool("ml", "tls-section-only", Some("8000".to_owned())),
         Ok(Arc::clone(&base_tls)),
     );
-    // Both whole-pool and section-scoped policy (must still fail closed).
     state.backend_tls.insert(
         BackendTlsTargetKey::inference_pool("ml", "tls-section-and-whole", None),
         Ok(Arc::clone(&base_tls)),
@@ -410,7 +398,6 @@ fn plan_inference_pools_resolves_tls_client_certs_invalid_and_section_scoped_fai
         BackendTlsTargetKey::service("ml", "plain", Some("8000".to_owned())),
         Ok(Arc::clone(&base_tls)),
     );
-    // Valid policy on a gRPC pool.
     state.backend_tls.insert(
         BackendTlsTargetKey::inference_pool("ml", "grpc-tls", None),
         Ok(Arc::clone(&base_tls)),
@@ -451,7 +438,6 @@ fn plan_inference_pools_resolves_tls_client_certs_invalid_and_section_scoped_fai
         }
     );
 
-    // Only the valid HTTP TLS pool appears in the process-local registry.
     assert_eq!(policies.len(), 1);
     let ok_policy = &policies[&InferencePoolKey::new("ml", "tls-ok").unwrap()];
     assert_eq!(ok_policy.ca_certificates, vec![b"ca-pem".to_vec()]);
@@ -461,8 +447,6 @@ fn plan_inference_pools_resolves_tls_client_certs_invalid_and_section_scoped_fai
         Some(b"cert-a\nkey-a".as_slice())
     );
 
-    // Gateway with broken clientCertificateRef fails closed on TLS pools while
-    // leaving Plaintext pools unaffected.
     let (broken_targets, broken_policies) = plan_inference_pools(&state, Some(&gw_broken));
     let broken_by_name: BTreeMap<String, &InferencePoolTarget> = broken_targets
         .iter()
@@ -478,9 +462,6 @@ fn plan_inference_pools_resolves_tls_client_certs_invalid_and_section_scoped_fai
     );
     assert!(broken_policies.is_empty());
 
-    // Without target_gateway, conflicting healthy Gateways (distinct client
-    // certificates on gw_a vs gw_b, excluding gw_broken via referenced_by) must
-    // fail closed on TLS pools.
     state
         .inference_pools
         .get_mut(&ObjectKey::new("ml", "tls-ok"))
@@ -557,10 +538,9 @@ async fn runtime_reconciler_populates_pool_backend_tls_before_pool_targets_and_r
     publisher.publish(state_with_ca(Some(b"ca-v1"), None));
 
     let registry = Arc::new(PoolBackendTlsRegistry::new());
-    // Synchronously capture PoolBackendTlsRegistry at the exact moment
-    // pool_targets is published (inside send_modify), so reversing
-    // `pool_backend_tls.replace_snapshot` and `pool_targets_tx` fails
-    // deterministically even on a single-threaded Tokio runtime.
+    // Synchronously capture PoolBackendTlsRegistry at the exact moment pool_targets is published
+    // (inside send_modify), so reversing `pool_backend_tls.replace_snapshot` and `pool_targets_tx`
+    // fails deterministically even on a single-threaded runtime.
     let observed = Arc::new(parking_lot::Mutex::new(Vec::<(
         PoolTransport,
         Option<Vec<Vec<u8>>>,
@@ -597,7 +577,6 @@ async fn runtime_reconciler_populates_pool_backend_tls_before_pool_targets_and_r
     )
     .unwrap();
 
-    // 1. Initial policy is visible synchronously at initial target publication.
     let mut targets_rx = runtime.pool_targets();
     let v1_digest = match targets_rx.borrow()[0].transport() {
         PoolTransport::Tls { digest } => *digest,
@@ -611,7 +590,6 @@ async fn runtime_reconciler_populates_pool_backend_tls_before_pool_targets_and_r
         assert!(!log[0].2);
     }
 
-    // 2. CA rotation updates PoolBackendTlsRegistry BEFORE pool_targets fires.
     publisher.publish(state_with_ca(Some(b"ca-v2"), None));
     timeout(Duration::from_secs(3), targets_rx.changed())
         .await
@@ -634,8 +612,6 @@ async fn runtime_reconciler_populates_pool_backend_tls_before_pool_targets_and_r
         assert!(!log[1].2);
     }
 
-    // 3. Invalid policy clears PoolBackendTlsRegistry and marks pool blocked
-    //    BEFORE publishing Invalid targets.
     publisher.publish(state_with_ca(None, Some("broken CA")));
     timeout(Duration::from_secs(3), targets_rx.changed())
         .await
@@ -816,7 +792,6 @@ async fn plaintext_inference_pool_worker_stops_probing_immediately_when_pool_swi
         }
     };
 
-    // 1. Plaintext pool registers and passes health check.
     assert_eq!(
         register_plain(Arc::clone(&app_ctx), &http_url).await,
         WorkflowStatus::Completed
@@ -832,10 +807,8 @@ async fn plaintext_inference_pool_worker_stops_probing_immediately_when_pool_swi
     let hits_before_tls = hits.load(Ordering::SeqCst);
     assert!(hits_before_tls > 0);
 
-    // 2. Pool switches to TLS (backend still only speaks HTTP, so HTTPS
-    //    registration would fail). The already-registered HTTP worker MUST stop
-    //    probing immediately with 0 bearer-key hits, and queued plaintext
-    //    registrations MUST fail closed with 0 hits.
+    // The already-registered HTTP worker must stop probing immediately with 0 bearer-key hits, and
+    // queued plaintext registrations must fail closed with 0 hits.
     let ca_cert = generate_cert("vllm.ml.svc", 99);
     publisher.publish(build_state(Some(Ok(Arc::new(CompiledBackendTls::new(
         vec![ca_cert.cert_pem],
@@ -867,7 +840,6 @@ async fn plaintext_inference_pool_worker_stops_probing_immediately_when_pool_swi
         "zero plaintext probes may hit the backend after pool switches to TLS"
     );
 
-    // 3. Invalid BackendTLSPolicy keeps the plaintext worker blocked with 0 hits.
     publisher.publish(build_state(Some(Err("broken CA".to_owned()))));
     timeout(Duration::from_secs(3), targets_rx.changed())
         .await
@@ -883,9 +855,8 @@ async fn plaintext_inference_pool_worker_stops_probing_immediately_when_pool_swi
     );
     assert_eq!(hits.load(Ordering::SeqCst), hits_before_tls);
 
-    // 4. Removing the last HTTPRoute omits the pool from `inference_pools`
-    //    while `backend_tls` still holds its policy. Plaintext must stay
-    //    blocked fail-closed (never re-enabled by an absent registry entry).
+    // Removing the last HTTPRoute omits the pool from `inference_pools` while `backend_tls` still
+    // holds its policy; plaintext must stay blocked, never re-enabled by an absent registry entry.
     let mut unreferenced = CompiledGatewayState {
         gateways: vec![CompiledGateway {
             key: gw.clone(),
@@ -1283,8 +1254,6 @@ async fn e2e_runtime_snapshot_drives_mtls_inference_pool_projection_registration
     )
     .unwrap();
 
-    // 1. Snapshot produces PoolTransport::Tls -> https://127.0.0.1:<port> endpoint
-    //    and AppContext.pool_backend_tls is populated -> worker registers & passes health check.
     let mut targets_rx = runtime.pool_targets();
     let targets_v1 = targets_rx.borrow().clone();
     let endpoints_v1 =
@@ -1348,12 +1317,7 @@ async fn e2e_runtime_snapshot_drives_mtls_inference_pool_projection_registration
         .await
         .expect("mTLS health check over projected https:// worker must succeed");
 
-    // 2. Rotate client cert to untrusted CA against the SAME populated AppContext:
-    //    - Digest changes and PoolBackendTlsRegistry updates atomically.
-    //    - Existing registered v1 worker is IMMEDIATELY invalidated (0 probes hit
-    //      the mock server with superseded v1 credentials).
-    //    - Upsert with the new untrusted cert fails closed.
-    //    - A queued stale-digest registration (ABA race) fails before probing.
+    // Rotate to an untrusted client certificate on the same AppContext.
     publisher.publish(build_state(Some(bad_client_compiled), None));
     timeout(Duration::from_secs(3), targets_rx.changed())
         .await
@@ -1398,8 +1362,6 @@ async fn e2e_runtime_snapshot_drives_mtls_inference_pool_projection_registration
         "neither untrusted cert nor stale-digest registration may complete an HTTP probe"
     );
 
-    // 3. Rotate to a second valid client certificate on the SAME AppContext ->
-    //    Upsert replaces the invalidated worker and health checks resume.
     publisher.publish(build_state(Some(good_client_v2_compiled), None));
     timeout(Duration::from_secs(3), targets_rx.changed())
         .await
@@ -1430,8 +1392,6 @@ async fn e2e_runtime_snapshot_drives_mtls_inference_pool_projection_registration
         "valid rotated worker must reach mTLS server"
     );
 
-    // 4. Broken BackendTLSPolicy clears pool_backend_tls, invalidates worker_v3,
-    //    and projects 0 endpoints.
     let hits_before_invalid = server_hits.load(Ordering::SeqCst);
     publisher.publish(build_state(None, Some("broken CA")));
     timeout(Duration::from_secs(3), targets_rx.changed())
@@ -1644,7 +1604,6 @@ async fn in_process_runtime_binds_ephemeral_listener_serves_service_and_pool_and
 
     publisher.publish(state);
 
-    // Wait for reconciler to bind ephemeral port 0 and publish InferencePoolTarget.
     timeout(Duration::from_secs(3), targets_rx.changed())
         .await
         .expect("timed out waiting for pool targets update")
@@ -1669,7 +1628,6 @@ async fn in_process_runtime_binds_ephemeral_listener_serves_service_and_pool_and
         .build()
         .unwrap();
 
-    // 1. Verbatim Service proxy route.
     let raw = Bytes::from_static(&[0xDE, 0xAD, 0xBE, 0xEF]);
     let svc_resp = client
         .post(format!("http://{bound_addr}/svc/echo"))
@@ -1680,7 +1638,6 @@ async fn in_process_runtime_binds_ephemeral_listener_serves_service_and_pool_and
     assert_eq!(svc_resp.status(), StatusCode::CREATED);
     assert_eq!(svc_resp.bytes().await.unwrap(), raw);
 
-    // 2. InferencePool route carrying Extension(InferencePoolKey).
     let pool_resp = client
         .get(format!("http://{bound_addr}/v1/completions"))
         .send()
@@ -1689,7 +1646,6 @@ async fn in_process_runtime_binds_ephemeral_listener_serves_service_and_pool_and
     assert_eq!(pool_resp.status(), StatusCode::OK);
     assert_eq!(pool_resp.text().await.unwrap(), "pool:ml/llama-pool");
 
-    // 3. Clean graceful shutdown closes the bound listener.
     runtime.shutdown().await;
     assert!(client
         .get(format!("http://{bound_addr}/v1/completions"))
@@ -1773,8 +1729,6 @@ fn runtime_options_from_router_config_and_gateway_port_filtering() {
         BTreeSet::from([29000, 30000, 30001, 30002, 39527])
     );
 
-    // Filtering restricts bindings to target_gateway, excludes reserved static ports,
-    // and deduplicates case/trailing-dot equivalent SNI hostnames without failing the port.
     let target_gw = ObjectKey::new("prod", "inference-gw");
     let other_gw = ObjectKey::new("prod", "other-gw");
     let cert = generate_cert("api.example.com", 42);
@@ -1894,7 +1848,6 @@ fn scoped_snapshot_never_matches_another_gateways_listener_on_a_shared_port() {
     let headers = HeaderMap::new();
     let method = Method::GET;
 
-    // Unscoped, the more specific listener of the other Gateway wins.
     let unscoped = state
         .match_request(8080, "admin.internal", &method, "/", None, &headers)
         .unwrap();
@@ -1915,7 +1868,6 @@ fn scoped_snapshot_never_matches_another_gateways_listener_on_a_shared_port() {
         ObjectKey::new("prod", "public-route")
     );
 
-    // Without a target Gateway, mixed HTTP + HTTPS on port 8080 fails closed.
     assert!(scope_snapshot_to_gateway(&state, None)
         .routes
         .listeners()
@@ -2013,8 +1965,6 @@ fn failed_https_listener_is_excluded_from_dispatcher_route_table() {
 
     let headers = HeaderMap::new();
     let method = Method::GET;
-    // Requests to failed-cert hostnames fall back to the accepted wildcard
-    // listener and never match the rejected listener's routes.
     for host in ["admin.example.com", "secret.example.com"] {
         let matched = scoped
             .match_request(443, host, &method, "/", None, &headers)
@@ -2096,7 +2046,6 @@ fn bind_retry_backs_off_exponentially_and_only_for_bind_failures() {
 
 #[tokio::test]
 async fn reconciler_retries_a_port_that_failed_to_bind() {
-    // Hold a port so the first bind fails, then release it.
     let blocker = StdTcpListener::bind("127.0.0.1:0").unwrap();
     let port = blocker.local_addr().unwrap().port();
 
@@ -2341,8 +2290,6 @@ async fn runtime_dispatcher_isolates_target_gateway_and_fails_closed_on_inferenc
         .build()
         .unwrap();
 
-    // 1. Even with Host: admin.internal, the other Gateway's HTTPS listener on
-    // the shared port is never matched over this Gateway's HTTP socket.
     let resp = client
         .get(format!("http://{bound}/check"))
         .header(HOST, "admin.internal")
@@ -2352,7 +2299,6 @@ async fn runtime_dispatcher_isolates_target_gateway_and_fails_closed_on_inferenc
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.text().await.unwrap(), "public-svc");
 
-    // 2. Without a pool-scoped inference router, InferencePool fails closed (503).
     let pool_resp = client
         .get(format!("http://{bound}/pool"))
         .send()
@@ -2479,11 +2425,8 @@ async fn dynamic_dispatch_router_enforces_socket_tls_against_listener_protocol()
         }
     };
 
-    // Draining plaintext socket hitting a newly published HTTPS listener -> 421.
     assert_eq!(send(8443, false).await, StatusCode::MISDIRECTED_REQUEST);
-    // Draining TLS socket hitting a newly published HTTP listener -> 421.
     assert_eq!(send(8080, true).await, StatusCode::MISDIRECTED_REQUEST);
-    // Matching socket transports succeed.
     assert_eq!(send(8443, true).await, StatusCode::OK);
     assert_eq!(send(8080, false).await, StatusCode::OK);
 }
@@ -2503,7 +2446,6 @@ async fn inference_pool_router_enforces_post_only_exact_allow_list() {
         .route("/generate", post(|| async { StatusCode::OK }));
     let guarded = inference_pool_router(inner);
 
-    // Allowed POST exact paths reach inner router.
     for path in ["/v1/chat/completions", "/generate"] {
         let req = Request::builder()
             .method(Method::POST)
@@ -2514,7 +2456,6 @@ async fn inference_pool_router_enforces_post_only_exact_allow_list() {
         assert_eq!(resp.status(), StatusCode::OK, "POST {path} should pass");
     }
 
-    // Disallowed methods/paths fail closed with 404 route_not_available_for_inference_pool.
     for (method, path) in [
         (Method::GET, "/v1/chat/completions"),
         (Method::GET, "/v1/models"),
@@ -2606,7 +2547,6 @@ fn plan_listeners_propagates_frontend_client_validation_and_fails_closed_on_conf
 
     let state = CompiledGatewayState {
         routes: RouteTable::new(vec![
-            // Port 443: two listeners sharing identical valid client_validation -> bound with it.
             CompiledListener::new(
                 gw.clone(),
                 "https-a".to_owned(),
@@ -2631,7 +2571,6 @@ fn plan_listeners_propagates_frontend_client_validation_and_fails_closed_on_conf
                 }),
                 vec![],
             ),
-            // Port 8443: conflicting client_validation across listeners -> omitted fail-closed.
             CompiledListener::new(
                 gw.clone(),
                 "conflict-a".to_owned(),
@@ -2656,7 +2595,6 @@ fn plan_listeners_propagates_frontend_client_validation_and_fails_closed_on_conf
                 }),
                 vec![],
             ),
-            // Port 9443: invalid CA PEM -> omitted fail-closed.
             CompiledListener::new(
                 gw.clone(),
                 "bad-ca".to_owned(),
@@ -2669,9 +2607,9 @@ fn plan_listeners_propagates_frontend_client_validation_and_fails_closed_on_conf
                 }),
                 vec![],
             ),
-            // Port 10443: duplicate hostname where first listener has None and
-            // second asks for client_validation -> must fail closed (never
-            // silently drop the stricter second listener via duplicate skip).
+            // Duplicate hostname where the first listener has no client_validation and the second
+            // asks for it must fail closed, not drop the stricter second listener via duplicate
+            // skip.
             CompiledListener::new(
                 gw.clone(),
                 "dup-open".to_owned(),

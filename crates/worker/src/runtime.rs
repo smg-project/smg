@@ -45,7 +45,7 @@ use crate::{
         port::ResyncReason,
         stats::{KvBatchDisposition, KvEventStats, KvEventTotals, KvGapOutcome},
     },
-    worker::WorkerStatus,
+    worker::{WorkerStatus, WorkerType},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -290,6 +290,21 @@ impl PoolRoutingSummary {
         }
         summary.finish_initial(initial);
         Some(summary)
+    }
+
+    /// [`Self::from_workers`] of each of the `N` parts that `part_of` puts a worker's type in. A
+    /// type whose part is `N` or more is in none. It blocks on nothing.
+    pub fn by_worker_type<const N: usize>(
+        workers: &[Arc<dyn Worker>],
+        part_of: impl Fn(WorkerType) -> usize,
+    ) -> [Option<Arc<Self>>; N] {
+        let mut parts: [Vec<Arc<dyn Worker>>; N] = std::array::from_fn(|_| Vec::new());
+        for worker in workers {
+            if let Some(part) = parts.get_mut(part_of(*worker.worker_type())) {
+                part.push(Arc::clone(worker));
+            }
+        }
+        parts.map(|part| Self::from_workers(&part))
     }
 
     /// Number of pool members tracked by this summary.
