@@ -1,5 +1,7 @@
 use super::*;
-use crate::{document::spec::QueuePreemptible, engine::framework::admission::BandTerms};
+#[cfg(feature = "controller")]
+use crate::document::spec::QueuePreemptible;
+use crate::engine::framework::admission::BandTerms;
 
 const NORTH: GatewayId = GatewayId(7);
 const SOUTH: GatewayId = GatewayId(8);
@@ -764,6 +766,7 @@ fn a_dropped_ticket_whose_admission_a_later_spec_holds_no_more_ends_at_that_spec
     }
 }
 
+#[cfg(feature = "controller")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Counted {
     Never,
