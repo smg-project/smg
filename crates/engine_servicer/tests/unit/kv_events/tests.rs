@@ -31,8 +31,8 @@ impl RankLoads for FixedLoads {
         1
     }
 
-    fn rank_mask(&self) -> Option<u64> {
-        smg_grpc_client::engine_load::dp_rank_mask_of([self.rank])
+    fn managed_ranks(&self) -> std::borrow::Cow<'_, [i32]> {
+        std::borrow::Cow::Owned(vec![self.rank])
     }
 }
 
@@ -3284,25 +3284,6 @@ fn a_rank_mask_change_alone_changes_the_load_record() {
         assert!(load_changed(&after, &before));
     }
     assert!(!load_changed(&before, &before.clone()));
-}
-
-#[test]
-fn engine_rank_mask_uses_handshake_rank_ids_and_omits_above_63() {
-    use engine_zmq_client::{
-        mock_engine::default_ready_response, protocol::handshake::EngineCoreReadyResponse,
-        transport::ConnectedEngine, EngineId,
-    };
-
-    let engine = |rank: u32| ConnectedEngine {
-        engine_id: EngineId::from_engine_index(rank),
-        ready_response: EngineCoreReadyResponse {
-            data_parallel_rank: rank,
-            ..default_ready_response()
-        },
-    };
-    assert_eq!(engine_rank_mask(&[]), None);
-    assert_eq!(engine_rank_mask(&[engine(4), engine(5)]), Some(0b11_0000));
-    assert_eq!(engine_rank_mask(&[engine(0), engine(64)]), None);
 }
 
 /// A replay ROUTER bound on a free port, and its endpoint.

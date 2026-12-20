@@ -142,6 +142,7 @@ pub(crate) async fn connect_engine(
 #[derive(Default)]
 pub(crate) struct EngineLink {
     pub(crate) client: OnceLock<ZmqEngineClient>,
+    managed_ranks: OnceLock<(Vec<i32>, Option<u64>)>,
     pub(crate) error: Mutex<Option<String>>,
     pub(crate) liveness: EngineLiveness,
     /// Bumped on connect, when the state drops, and at every write that may move a rank's load
@@ -182,6 +183,29 @@ impl EngineLink {
     pub(crate) fn prefill_pending_tokens(&self) -> Option<u32> {
         let tokens = self.client.get()?.prefill_pending_tokens();
         Some(u32::try_from(tokens).unwrap_or(u32::MAX))
+    }
+
+    pub(crate) fn connected_ranks(&self) -> Option<(&[i32], Option<u64>)> {
+        let client = self.client.get()?;
+        let (ranks, mask) = self.managed_ranks.get_or_init(|| {
+            let mut ranks: Vec<i32> = client
+                .load_rank_indices(None)
+                .into_iter()
+                .map(|(rank, _)| rank)
+                .collect();
+            ranks.sort_unstable();
+            ranks.dedup();
+            let mask = smg_grpc_client::engine_load::dp_rank_mask_of(ranks.iter().copied());
+            (ranks, mask)
+        });
+        (!ranks.is_empty()).then_some((ranks.as_slice(), *mask))
+    }
+
+    pub(crate) fn managed_ranks(&self, fallback_count: usize) -> std::borrow::Cow<'_, [i32]> {
+        match self.connected_ranks() {
+            Some((ranks, _)) => std::borrow::Cow::Borrowed(ranks),
+            None => std::borrow::Cow::Owned(crate::load_report::rank_ids(fallback_count).collect()),
+        }
     }
 
     pub(crate) fn note_engine_progress(&self) {

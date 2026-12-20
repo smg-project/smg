@@ -1641,7 +1641,7 @@ fn encoder_server_prepare_warmup_image_does_not_start_processor_after_deadline()
 }
 
 #[test]
-fn encoder_rank_record_stamps_single_rank_count_and_mask() {
+fn encoder_rank_record_stamps_single_rank_mask() {
     use crate::load_stream::RankedLoads;
 
     let dir = tempfile::tempdir().unwrap();
@@ -1658,7 +1658,7 @@ fn encoder_rank_record_stamps_single_rank_count_and_mask() {
         runtime: server.runtime.clone(),
     };
     let record = service.rank_record(0).expect("rank 0 record");
-    assert_eq!(record.dp_rank_count, Some(1));
+    assert_eq!(record.dp_rank_count, None);
     assert_eq!(record.dp_rank_mask, Some(0b1));
     assert!(service.rank_record(1).is_none());
     server.stop(Duration::from_secs(2)).unwrap();

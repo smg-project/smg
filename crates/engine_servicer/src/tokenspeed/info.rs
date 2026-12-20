@@ -228,10 +228,11 @@ pub(super) fn rank_load_with_status(
         return None;
     }
     let capacity = Capacity::of(&state.shared, state.model.max_running_requests);
+    let ranks = crate::kv_events::RankLoads::managed_ranks(state);
     rank_entry_with_status(
         |rank| client.rank_load_by_rank(rank),
         capacity.max_total_num_tokens,
-        state.shared.rank_count(state.model.data_parallel_size),
+        &ranks,
         dp_rank,
         |load, figures| reported_entry(state, load, figures, &capacity, client),
         |rank| unreported_entry(state, rank, &capacity),

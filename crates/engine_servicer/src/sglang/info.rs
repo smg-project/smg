@@ -250,10 +250,11 @@ pub(super) fn rank_load_with_status(
 ) -> Option<(sg::SchedulerLoad, bool)> {
     let client = state.shared.engine().ok()?;
     let kv_capacity = state.shared.kv_capacity_tokens();
+    let ranks = crate::kv_events::RankLoads::managed_ranks(state);
     rank_entry_with_status(
         |index| client.rank_load(index),
         kv_capacity,
-        state.shared.rank_count(state.model.data_parallel_size),
+        &ranks,
         dp_rank,
         |load, figures| reported_entry(state, load, figures, kv_capacity),
         |rank| unreported_entry(state, rank, kv_capacity),

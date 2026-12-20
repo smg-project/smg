@@ -1549,7 +1549,6 @@ impl crate::load_stream::RankedLoads for EncoderService {
             running_requests: load.num_running_reqs as u32,
             waiting_requests: load.num_waiting_reqs as u32,
             max_running_requests: load.max_running_requests as u32,
-            dp_rank_count: Some(1),
             dp_rank_mask: smg_grpc_client::engine_load::dp_rank_mask(1),
             ..Default::default()
         })

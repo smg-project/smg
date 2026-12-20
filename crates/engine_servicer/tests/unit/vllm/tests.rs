@@ -7007,3 +7007,72 @@ async fn tcp_servicer_subscribe_kv_events_surfaces_connection_failure_when_hands
 
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
+
+#[tokio::test]
+async fn loads_only_subscription_for_lone_nonzero_rank_streams_and_masks_that_rank() {
+    let dir = tempfile::tempdir().unwrap();
+    let handshake = handshake_address(dir.path());
+    let mut cfg = config(dir.path(), &handshake, model_info());
+    cfg.servicer.engine_count = 1;
+    cfg.model.data_parallel_size = 1;
+    let server = VllmServicerServer::start(cfg).expect("servicer starts");
+    let engine = connect_to_frontend(
+        &handshake,
+        EngineId::from_engine_index(1),
+        EngineCoreReadyResponse {
+            data_parallel_rank: 1,
+            ..ready_response()
+        },
+    )
+    .await
+    .expect("rank 1 handshake");
+    let (_engine_in, mut engine_out) = engine.split();
+    wait_until(|| server.engine_ready()).await;
+
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
+    let mut stream = client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest {
+            loads_only: true,
+            ..Default::default()
+        })
+        .await
+        .expect("loads_only subscribes")
+        .into_inner();
+    let placeholder = tokio::time::timeout(Duration::from_secs(5), stream.message())
+        .await
+        .expect("placeholder in time")
+        .expect("stream ok")
+        .expect("placeholder batch");
+    assert_eq!(placeholder.dp_rank, Some(1));
+    let load = placeholder.load.expect("placeholder EngineLoad");
+    assert_eq!(load.dp_rank_count, Some(0));
+    assert_eq!(load.dp_rank_mask, Some(0b10));
+
+    engine_out
+        .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 1,
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 3,
+                num_waiting_reqs: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let batch = tokio::time::timeout_at(deadline, stream.message())
+            .await
+            .expect("reported rank 1 in time")
+            .expect("stream ok")
+            .expect("reported batch");
+        assert_eq!(batch.dp_rank, Some(1));
+        let load = batch.load.expect("reported EngineLoad");
+        assert_eq!(load.dp_rank_mask, Some(0b10));
+        if load.dp_rank_count == Some(1) && load.running_requests == 3 {
+            break;
+        }
+    }
+    server.stop(Duration::from_secs(5)).expect("clean stop");
+}

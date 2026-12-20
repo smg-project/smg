@@ -152,7 +152,7 @@ fn a_rank_read_alone_is_its_entry_of_the_full_answer() {
                     .cloned()
             },
             1_000,
-            3,
+            &[0, 1, 2],
             dp_rank,
             reported,
             unreported,
@@ -197,15 +197,27 @@ fn rank_entries_verified_rejects_placeholders_including_nonzero_lone_engine() {
             .cloned()
     };
     assert_eq!(
-        rank_entry_with_status(lookup, 1_000, 2, Some(1), |_, f| f.dp_rank, |r| r),
+        rank_entry_with_status(lookup, 1_000, &[0, 1], Some(1), |_, f| f.dp_rank, |r| r),
         Some((1, true))
     );
     assert_eq!(
-        rank_entry_with_status(lookup, 1_000, 2, Some(0), |_, f| f.dp_rank, |r| r),
+        rank_entry_with_status(lookup, 1_000, &[0, 1], Some(0), |_, f| f.dp_rank, |r| r),
         Some((0, false))
     );
     assert_eq!(
-        rank_entry_with_status(lookup, 1_000, 2, Some(2), |_, f| f.dp_rank, |r| r),
+        rank_entry_with_status(lookup, 1_000, &[0, 1], Some(2), |_, f| f.dp_rank, |r| r),
+        None
+    );
+    assert_eq!(
+        rank_entry_with_status(|_| None, 1_000, &[1], Some(1), |_, f| f.dp_rank, |r| r),
+        Some((1, false))
+    );
+    assert_eq!(
+        rank_entry_with_status(|_| None, 1_000, &[1], None, |_, f| f.dp_rank, |r| r),
+        Some((1, false))
+    );
+    assert_eq!(
+        rank_entry_with_status(|_| None, 1_000, &[1], Some(0), |_, f| f.dp_rank, |r| r),
         None
     );
 }
