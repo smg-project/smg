@@ -1579,6 +1579,7 @@ enum WriteAction {
         release: oneshot::Receiver<()>,
     },
     CommitThenTimeout(Duration),
+    CloseExternallyThenForward(String),
 }
 
 enum ExpireAction {
@@ -1589,6 +1590,8 @@ enum ExpireAction {
 struct ScriptedUnstoredStorage {
     inner: MemoryResponseStorage,
     read_failures: AtomicUsize,
+    read_calls: AtomicUsize,
+    fail_read_on_call: AtomicUsize,
     write_actions: Mutex<std::collections::VecDeque<WriteAction>>,
     update_attempts: AtomicUsize,
     reject_output_writes: AtomicBool,
@@ -1596,6 +1599,9 @@ struct ScriptedUnstoredStorage {
     expirations: Mutex<Vec<(String, Duration)>>,
     expire_actions: Mutex<std::collections::VecDeque<ExpireAction>>,
     expire_attempts: AtomicUsize,
+    delete_failures: AtomicUsize,
+    expire_contexts: Mutex<Vec<Option<String>>>,
+    delete_contexts: Mutex<Vec<Option<String>>>,
     deadlines: Arc<Mutex<HashMap<String, tokio::time::Instant>>>,
 }
 
@@ -1604,6 +1610,8 @@ impl ScriptedUnstoredStorage {
         Self {
             inner: MemoryResponseStorage::new(),
             read_failures: AtomicUsize::new(0),
+            read_calls: AtomicUsize::new(0),
+            fail_read_on_call: AtomicUsize::new(0),
             write_actions: Mutex::new(std::collections::VecDeque::new()),
             update_attempts: AtomicUsize::new(0),
             reject_output_writes: AtomicBool::new(false),
@@ -1611,6 +1619,9 @@ impl ScriptedUnstoredStorage {
             expirations: Mutex::new(Vec::new()),
             expire_actions: Mutex::new(std::collections::VecDeque::new()),
             expire_attempts: AtomicUsize::new(0),
+            delete_failures: AtomicUsize::new(0),
+            expire_contexts: Mutex::new(Vec::new()),
+            delete_contexts: Mutex::new(Vec::new()),
             deadlines: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -1625,6 +1636,15 @@ impl ScriptedUnstoredStorage {
 
     fn fail_reads(&self, count: usize) {
         self.read_failures.store(count, Ordering::SeqCst);
+    }
+
+    fn fail_read_on_nth_call(&self, n: usize) {
+        self.read_calls.store(0, Ordering::SeqCst);
+        self.fail_read_on_call.store(n, Ordering::SeqCst);
+    }
+
+    fn fail_deletes(&self, count: usize) {
+        self.delete_failures.store(count, Ordering::SeqCst);
     }
 
     fn push_write_action(&self, action: WriteAction) {
@@ -1662,11 +1682,19 @@ impl ScriptedUnstoredStorage {
 
 response_storage_over! {
     ScriptedUnstoredStorage.inner;
-    passes store_response, store_response_if_open, delete_response, list_identifier_responses, delete_identifier_responses;
+    passes store_response, store_response_if_open, list_identifier_responses, delete_identifier_responses;
     async fn get_response(
         &self,
         response_id: &ResponseId,
     ) -> Result<Option<StoredResponse>, ResponseStorageError> {
+        let call = self.read_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let target = self.fail_read_on_call.load(Ordering::SeqCst);
+        if target > 0 && call == target {
+            self.fail_read_on_call.store(0, Ordering::SeqCst);
+            return Err(ResponseStorageError::Unavailable(
+                "injected read failure".to_string(),
+            ));
+        }
         let left = self.read_failures.load(Ordering::SeqCst);
         if left > 0 {
             self.read_failures.store(left - 1, Ordering::SeqCst);
@@ -1713,6 +1741,13 @@ response_storage_over! {
                     "index refresh timed out".to_string(),
                 ))
             }
+            Some(WriteAction::CloseExternallyThenForward(status)) => {
+                if let Some(existing) = self.inner.get_response(id).await? {
+                    let closed = with_status(existing.raw_response, &status, None);
+                    let _ = self.inner.update_response_object_if_open(id, closed).await?;
+                }
+                self.inner.update_response_object_if_open(id, raw_response).await
+            }
             None => self.inner.update_response_object_if_open(id, raw_response).await,
         }
     }
@@ -1723,6 +1758,9 @@ response_storage_over! {
         after: Duration,
     ) -> Result<(), ResponseStorageError> {
         self.expire_attempts.fetch_add(1, Ordering::SeqCst);
+        self.expire_contexts.lock().push(
+            current_request_context().and_then(|ctx| ctx.get("x-tenant").map(str::to_string)),
+        );
         let action = self.expire_actions.lock().pop_front();
         match action {
             Some(ExpireAction::Fail(err)) => return Err(err),
@@ -1739,6 +1777,23 @@ response_storage_over! {
         }
         self.expirations.lock().push((response_id.0.clone(), after));
         self.inner.expire_response(response_id, after).await
+    }
+
+    async fn delete_response(
+        &self,
+        response_id: &ResponseId,
+    ) -> Result<(), ResponseStorageError> {
+        self.delete_contexts.lock().push(
+            current_request_context().and_then(|ctx| ctx.get("x-tenant").map(str::to_string)),
+        );
+        let left = self.delete_failures.load(Ordering::SeqCst);
+        if left > 0 {
+            self.delete_failures.store(left - 1, Ordering::SeqCst);
+            return Err(ResponseStorageError::Unavailable(
+                "delete connection refused".to_string(),
+            ));
+        }
+        self.inner.delete_response(response_id).await
     }
 }
 
@@ -1892,10 +1947,89 @@ async fn an_unstored_record_cancelled_without_a_run_gets_its_expiry() {
     lose_next_answer(&scripted);
     let first = cancel_with(&registry, &storage, None, None, "resp_u").await;
     assert_eq!(first.status(), StatusCode::SERVICE_UNAVAILABLE);
+    tokio::task::yield_now().await;
     assert!(scripted.expirations().is_empty());
 
     let retry = cancel_with(&registry, &storage, None, None, "resp_u").await;
     assert_eq!(retry.status(), StatusCode::OK);
+    expires_once(&scripted, "cancelled", UNSTORED_RETENTION).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unstored_record_cancelled_concurrently_without_a_run_gets_its_expiry() {
+    let scripted = Arc::new(ScriptedUnstoredStorage::new());
+    let storage = queue_unstored(&scripted).await;
+    let registry = BackgroundResponses::new(4);
+
+    scripted.push_write_action(WriteAction::CloseExternallyThenForward(
+        "cancelled".to_string(),
+    ));
+    let answer = cancel_with(&registry, &storage, None, None, "resp_u").await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    expires_once(&scripted, "cancelled", UNSTORED_RETENTION).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unstored_record_cancelled_without_a_run_retires_on_first_visible_read_before_second_read_fails(
+) {
+    let scripted = Arc::new(ScriptedUnstoredStorage::new());
+    let storage = queue_unstored(&scripted).await;
+    let registry = BackgroundResponses::new(4);
+
+    lose_next_answer(&scripted);
+    let first = cancel_with(&registry, &storage, None, None, "resp_u").await;
+    assert_eq!(first.status(), StatusCode::SERVICE_UNAVAILABLE);
+    tokio::task::yield_now().await;
+    assert!(scripted.expirations().is_empty());
+
+    scripted.fail_read_on_nth_call(2);
+    let retry = cancel_with(&registry, &storage, None, None, "resp_u").await;
+    assert_eq!(retry.status(), StatusCode::SERVICE_UNAVAILABLE);
+    expires_once(&scripted, "cancelled", UNSTORED_RETENTION).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unstored_record_cancel_retirement_preserves_task_local_request_context() {
+    let scripted = Arc::new(ScriptedUnstoredStorage::new());
+    let storage = queue_unstored(&scripted).await;
+    let registry = BackgroundResponses::new(4);
+
+    lose_next_answer(&scripted);
+    let _ = set_stored_status(&storage, "resp_u", "cancelled", None, None).await;
+    let mut ctx = StorageRequestContext::new();
+    ctx.set("x-tenant", "alpha");
+    let answer =
+        with_request_context(ctx, cancel_with(&registry, &storage, None, None, "resp_u")).await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    tokio::time::sleep(UNSTORED_RETENTION + Duration::from_secs(1)).await;
+    assert_eq!(
+        *scripted.expire_contexts.lock(),
+        vec![Some("alpha".to_string())]
+    );
+    assert_eq!(
+        *scripted.delete_contexts.lock(),
+        vec![Some("alpha".to_string())]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unstored_record_closed_before_stream_failure_gets_its_expiry() {
+    let scripted = Arc::new(ScriptedUnstoredStorage::new());
+    let storage = queue_unstored(&scripted).await;
+    lose_next_answer(&scripted);
+    assert!(
+        set_stored_status(&storage, "resp_u", "cancelled", None, None)
+            .await
+            .is_err()
+    );
+    let response = close_before_stream(
+        &storage,
+        None,
+        "resp_u",
+        error::internal_error("boom", "boom"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     expires_once(&scripted, "cancelled", UNSTORED_RETENTION).await;
 }
 
@@ -1914,6 +2048,7 @@ async fn an_unstored_record_closed_by_its_own_work_gets_one_expiry() {
 #[tokio::test(start_paused = true)]
 async fn an_unstored_record_its_work_found_committed_gets_one_expiry() {
     let scripted = Arc::new(ScriptedUnstoredStorage::new());
+    let started = tokio::time::Instant::now();
     let store = scripted.clone();
     let work = async move {
         lose_next_answer(&store);
@@ -1921,7 +2056,23 @@ async fn an_unstored_record_its_work_found_committed_gets_one_expiry() {
         Ok(())
     };
     drive_unstored(&scripted, work).await;
-    expires_once(&scripted, "completed", UNSTORED_RETENTION).await;
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+    let tightened = UNSTORED_RETENTION - Duration::from_secs(5) - STATUS_WATCH;
+    assert_eq!(
+        scripted.expirations(),
+        [
+            ("resp_u".to_string(), UNSTORED_RETENTION),
+            ("resp_u".to_string(), tightened),
+        ]
+    );
+    let expected_deadline = started + UNSTORED_RETENTION;
+    assert_eq!(scripted.deadline("resp_u"), Some(expected_deadline));
+    let storage: Arc<dyn ResponseStorage> = scripted.clone();
+    tokio::time::sleep_until(expected_deadline - Duration::from_secs(1)).await;
+    assert_eq!(stored_status(&storage, "resp_u").await, "completed");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(stored_raw(&storage, "resp_u").await, Value::Null);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1951,8 +2102,99 @@ async fn an_unstored_record_cancelled_while_running_gets_one_expiry() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_unstored_record_observed_late_without_a_deadline_uses_completed_at_window() {
+    let scripted = Arc::new(ScriptedUnstoredStorage::new());
+    let storage = queue_unstored(&scripted).await;
+    lose_next_answer(&scripted);
+    let nine_min_ago = chrono::Utc::now().timestamp() - 9 * 60;
+    let _ = transition(&storage, "resp_u", None, |mut raw| {
+        raw["completed_at"] = json!(nine_min_ago);
+        with_status(raw, "cancelled", None)
+    })
+    .await;
+    let registry = Arc::new(BackgroundResponses::new(4));
+    let slot = registry.admit("resp_u").unwrap();
+    drive(storage.clone(), None, slot, async { Ok(()) }).await;
+    tokio::task::yield_now().await;
+    let asked = scripted.expirations();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(
+        asked[0].1 <= Duration::from_secs(61) && asked[0].1 > Duration::from_secs(30),
+        "expected remaining ~61 s window, got {:?}",
+        asked[0].1
+    );
+    tokio::time::sleep(asked[0].1 + Duration::from_secs(1)).await;
+    assert_eq!(stored_raw(&storage, "resp_u").await, Value::Null);
+
+    let overdue = Arc::new(ScriptedUnstoredStorage::new());
+    let o_storage = queue_unstored(&overdue).await;
+    lose_next_answer(&overdue);
+    let eleven_min_ago = chrono::Utc::now().timestamp() - 11 * 60;
+    let _ = transition(&o_storage, "resp_u", None, |mut raw| {
+        raw["completed_at"] = json!(eleven_min_ago);
+        with_status(raw, "cancelled", None)
+    })
+    .await;
+    let slot2 = registry.admit("resp_u").unwrap();
+    drive(o_storage.clone(), None, slot2, async { Ok(()) }).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        overdue.expirations(),
+        [("resp_u".to_string(), Duration::ZERO)]
+    );
+    assert_eq!(stored_raw(&o_storage, "resp_u").await, Value::Null);
+
+    for (id, raw, min_s, max_s) in [
+        (
+            "resp_edge_60",
+            json!({"store": false, "status": "cancelled", "completed_at": chrono::Utc::now().timestamp() - 60}),
+            530,
+            541,
+        ),
+        (
+            "resp_edge_none",
+            json!({"store": false, "status": "cancelled"}),
+            600,
+            600,
+        ),
+        (
+            "resp_edge_future",
+            json!({"store": false, "status": "cancelled", "completed_at": chrono::Utc::now().timestamp() + 60}),
+            600,
+            600,
+        ),
+    ] {
+        let edge = Arc::new(ScriptedUnstoredStorage::new());
+        let e_storage: Arc<dyn ResponseStorage> = edge.clone();
+        retire_observed(&e_storage, None, id, &raw);
+        tokio::task::yield_now().await;
+        let asked = edge.expirations();
+        assert_eq!(asked.len(), 1, "{id}: {asked:?}");
+        assert!(
+            (min_s..=max_s).contains(&asked[0].1.as_secs()),
+            "{id}: got {:?}",
+            asked[0].1
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unstored_record_slow_expire_does_not_delay_deletion_past_retire_at() {
+    let scripted = Arc::new(ScriptedUnstoredStorage::new());
+    let storage = queue_unstored(&scripted).await;
+    let closed = json!({"store": false, "status": "cancelled"});
+    scripted.push_expire_action(ExpireAction::Delay(Duration::from_secs(120)));
+    retire_unstored(&storage, None, "resp_u", &closed, Duration::from_secs(10));
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    assert!(stored_raw(&storage, "resp_u").await.is_object());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(stored_raw(&storage, "resp_u").await, Value::Null);
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_unstored_record_retries_transient_expire_failures_until_recovery() {
     let scripted = Arc::new(ScriptedUnstoredStorage::new());
+    let storage = queue_unstored(&scripted).await;
     for err in [
         ResponseStorageError::Unavailable("blip 1".to_string()),
         ResponseStorageError::Timeout("blip 2".to_string()),
@@ -1960,44 +2202,66 @@ async fn an_unstored_record_retries_transient_expire_failures_until_recovery() {
     ] {
         scripted.push_expire_action(ExpireAction::Fail(err));
     }
-    let store = scripted.clone();
-    let work = async move {
-        lose_next_answer(&store);
-        finish_as(store, "completed").await;
-        Ok(())
-    };
-    drive_unstored(&scripted, work).await;
-    tokio::time::sleep(Duration::from_secs(10)).await;
+    let closed = json!({"store": false, "status": "completed"});
+    retire_unstored(&storage, None, "resp_u", &closed, UNSTORED_RETENTION);
+    tokio::time::sleep(Duration::from_secs(15)).await;
     assert_eq!(scripted.expire_attempts(), 4);
     let remaining = UNSTORED_RETENTION - Duration::from_secs(14);
     assert_eq!(scripted.expirations(), [("resp_u".to_string(), remaining)]);
     let deadline = scripted.deadline("resp_u").expect("deadline recorded");
-    let storage: Arc<dyn ResponseStorage> = scripted.clone();
     tokio::time::sleep_until(deadline - Duration::from_secs(1)).await;
-    assert_eq!(stored_status(&storage, "resp_u").await, "completed");
+    assert!(stored_raw(&storage, "resp_u").await.is_object());
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(stored_raw(&storage, "resp_u").await, Value::Null);
+}
 
-    let permanent = Arc::new(ScriptedUnstoredStorage::new());
-    permanent.push_expire_action(ExpireAction::Fail(ResponseStorageError::StorageError(
+#[tokio::test(start_paused = true)]
+async fn an_unstored_record_stops_retrying_permanent_expire_error_and_still_deletes() {
+    let scripted = Arc::new(ScriptedUnstoredStorage::new());
+    let storage = queue_unstored(&scripted).await;
+    scripted.push_expire_action(ExpireAction::Fail(ResponseStorageError::StorageError(
         "wrongtype".to_string(),
     )));
-    let p_storage: Arc<dyn ResponseStorage> = permanent.clone();
     let closed = json!({"store": false, "status": "cancelled"});
-    retire_unstored(&p_storage, None, "resp_perm", &closed, UNSTORED_RETENTION);
-    tokio::time::sleep(Duration::from_secs(30)).await;
-    assert_eq!(permanent.expire_attempts(), 1);
+    retire_unstored(&storage, None, "resp_u", &closed, UNSTORED_RETENTION);
+    tokio::time::sleep(UNSTORED_RETENTION - Duration::from_secs(1)).await;
+    assert_eq!(scripted.expire_attempts(), 1);
+    assert!(stored_raw(&storage, "resp_u").await.is_object());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(stored_raw(&storage, "resp_u").await, Value::Null);
+}
 
-    let down = Arc::new(ScriptedUnstoredStorage::new());
+#[tokio::test(start_paused = true)]
+async fn an_unstored_record_caps_expire_retries_before_retire_at_and_still_deletes() {
+    let scripted = Arc::new(ScriptedUnstoredStorage::new());
+    let storage = queue_unstored(&scripted).await;
     for _ in 0..32 {
-        down.push_expire_action(ExpireAction::Fail(ResponseStorageError::Unavailable(
+        scripted.push_expire_action(ExpireAction::Fail(ResponseStorageError::Unavailable(
             "still down".to_string(),
         )));
     }
-    let d_storage: Arc<dyn ResponseStorage> = down.clone();
-    retire_unstored(&d_storage, None, "resp_down", &closed, UNSTORED_RETENTION);
-    tokio::time::sleep(UNSTORED_RETENTION + Duration::from_secs(1)).await;
-    assert_eq!(down.expire_attempts(), 14);
+    let closed = json!({"store": false, "status": "cancelled"});
+    retire_unstored(&storage, None, "resp_u", &closed, UNSTORED_RETENTION);
+    tokio::time::sleep(UNSTORED_RETENTION - Duration::from_secs(1)).await;
+    assert_eq!(scripted.expire_attempts(), 14);
+    assert!(stored_raw(&storage, "resp_u").await.is_object());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(stored_raw(&storage, "resp_u").await, Value::Null);
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert_eq!(scripted.expire_attempts(), 14);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unstored_record_retries_transient_delete_failures_after_window() {
+    let scripted = Arc::new(ScriptedUnstoredStorage::new());
+    let storage = queue_unstored(&scripted).await;
+    scripted.fail_deletes(2);
+    let closed = json!({"store": false, "status": "cancelled"});
+    retire_unstored(&storage, None, "resp_u", &closed, Duration::from_secs(10));
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    assert!(stored_raw(&storage, "resp_u").await.is_object());
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(stored_raw(&storage, "resp_u").await, Value::Null);
 }
 
 #[tokio::test(start_paused = true)]

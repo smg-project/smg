@@ -2,7 +2,7 @@
 //! refuses conditional writes once any gateway closes the record.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     future::Future,
     panic::AssertUnwindSafe,
     sync::Arc,
@@ -19,9 +19,9 @@ use openai_protocol::responses::{ResponseStatus, ResponsesRequest, ResponsesResp
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use smg_data_connector::{
-    with_request_context, ConditionalStore, RequestContext as StorageRequestContext, ResponseId,
-    ResponseStorage, ResponseStorageError, StorageFailure, StoredResponse,
-    TERMINAL_RESPONSE_STATUSES,
+    current_request_context, with_request_context, ConditionalStore,
+    RequestContext as StorageRequestContext, ResponseId, ResponseStorage, ResponseStorageError,
+    StorageFailure, StoredResponse, TERMINAL_RESPONSE_STATUSES,
 };
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -329,12 +329,46 @@ async fn transition(
     Ok(transition)
 }
 
+type RetireKey = (usize, String);
+
 /// Active timers by `(store handle address, id)`; `Retiring` keeps the `Arc` until `Drop`.
-static RETIRING: Mutex<BTreeSet<(usize, String)>> = Mutex::new(BTreeSet::new());
+static RETIRING: Mutex<BTreeMap<RetireKey, watch::Sender<tokio::time::Instant>>> =
+    Mutex::new(BTreeMap::new());
 
 struct Retiring {
     storage: Arc<dyn ResponseStorage>,
-    key: (usize, String),
+    key: RetireKey,
+}
+
+impl Retiring {
+    fn claim(
+        storage: &Arc<dyn ResponseStorage>,
+        id: &str,
+        retire_at: tokio::time::Instant,
+    ) -> Option<(Self, watch::Receiver<tokio::time::Instant>)> {
+        let key = (Arc::as_ptr(storage).addr(), id.to_string());
+        let mut map = RETIRING.lock();
+        if let Some(tx) = map.get(&key) {
+            tx.send_if_modified(|current| {
+                if retire_at < *current {
+                    *current = retire_at;
+                    true
+                } else {
+                    false
+                }
+            });
+            return None;
+        }
+        let (tx, rx) = watch::channel(retire_at);
+        map.insert(key.clone(), tx);
+        Some((
+            Self {
+                storage: Arc::clone(storage),
+                key,
+            },
+            rx,
+        ))
+    }
 }
 
 impl Drop for Retiring {
@@ -343,13 +377,23 @@ impl Drop for Retiring {
     }
 }
 
+fn window_left(raw: &Value) -> Duration {
+    let Some(closed_at) = raw["completed_at"].as_i64() else {
+        return UNSTORED_RETENTION;
+    };
+    let elapsed = chrono::Utc::now()
+        .timestamp()
+        .saturating_sub(closed_at.saturating_add(1));
+    UNSTORED_RETENTION.saturating_sub(Duration::from_secs(u64::try_from(elapsed).unwrap_or(0)))
+}
+
 fn retire_observed(
     storage: &Arc<dyn ResponseStorage>,
     ctx: Option<StorageRequestContext>,
     id: &str,
     raw: &Value,
 ) {
-    retire_unstored(storage, ctx, id, raw, UNSTORED_RETENTION);
+    retire_unstored(storage, ctx, id, raw, window_left(raw));
 }
 
 /// If the gateway exits during the polling window, cleanup depends on the store's deadline
@@ -369,62 +413,134 @@ fn retire_unstored(
     {
         return;
     }
-    let key = (Arc::as_ptr(storage).addr(), id.to_string());
-    if !RETIRING.lock().insert(key.clone()) {
+    let retire_at = tokio::time::Instant::now() + after;
+    let Some((retiring, mut deadline_rx)) = Retiring::claim(storage, id, retire_at) else {
         return;
-    }
-    let retiring = Retiring {
-        storage: Arc::clone(storage),
-        key,
     };
+    let request_context = request_context.or_else(current_request_context);
     tokio::spawn(async move {
         let (storage, id) = (&retiring.storage, &retiring.key.1);
-        let retire_at = tokio::time::Instant::now() + after;
-        let (mut backoff, mut warned) = (STATUS_WATCH, false);
+        let mut retire_at = *deadline_rx.borrow_and_update();
+        let mut expiry_set_at: Option<tokio::time::Instant> = None;
         loop {
-            let left = retire_at.saturating_duration_since(tokio::time::Instant::now());
-            let expire = async {
-                storage
-                    .expire_response(&ResponseId::from(id.as_str()), left)
-                    .await
-            };
-            match under_context(request_context.clone(), expire).await {
-                Ok(()) => break,
-                Err(e)
-                    if e.is_unavailable() && tokio::time::Instant::now() + backoff < retire_at =>
-                {
-                    if !warned {
-                        warn!(response_id = %id, error = %e, "Failed to set the store's deadline on the unstored background response record; retrying");
-                        warned = true;
+            if expiry_set_at.is_none_or(|set_at| retire_at < set_at) {
+                retire_at =
+                    expire_with_retry(storage, request_context.as_ref(), id, &mut deadline_rx)
+                        .await;
+                expiry_set_at = Some(retire_at);
+            }
+            tokio::select! {
+                biased;
+                changed = deadline_rx.changed() => {
+                    if changed.is_ok() {
+                        retire_at = *deadline_rx.borrow_and_update();
+                        continue;
                     }
-                    tokio::time::sleep(backoff).await;
-                    backoff = backoff.saturating_mul(2).min(Duration::from_secs(60));
-                }
-                Err(e) => {
-                    warn!(response_id = %id, error = %e, "Failed to set the store's deadline on the unstored background response record; only this gateway's timer retires it");
                     break;
                 }
+                () = tokio::time::sleep_until(retire_at) => break,
             }
         }
-        tokio::time::sleep_until(retire_at).await;
-        let delete = async {
-            storage
-                .delete_response(&ResponseId::from(id.as_str()))
-                .await
-        };
-        let deleted = under_context(request_context, delete).await;
-        match deleted {
-            Ok(()) => debug!(
-                response_id = %id,
-                "Unstored background response record retired after its polling window"
-            ),
-            Err(e) => warn!(
-                response_id = %id,
-                error = %e,
-                "Failed to retire the unstored background response record"
-            ),
-        }
+        delete_with_retry(storage, request_context.as_ref(), id).await;
     });
+}
+
+async fn expire_with_retry(
+    storage: &Arc<dyn ResponseStorage>,
+    request_context: Option<&StorageRequestContext>,
+    id: &str,
+    deadline_rx: &mut watch::Receiver<tokio::time::Instant>,
+) -> tokio::time::Instant {
+    let (mut backoff, mut attempts) = (STATUS_WATCH, 0u32);
+    loop {
+        let retire_at = *deadline_rx.borrow_and_update();
+        let left = retire_at.saturating_duration_since(tokio::time::Instant::now());
+        let expire = async { storage.expire_response(&ResponseId::from(id), left).await };
+        let outcome = tokio::select! {
+            biased;
+            changed = deadline_rx.changed() => {
+                if changed.is_ok() {
+                    continue;
+                }
+                return retire_at;
+            }
+            outcome = tokio::time::timeout_at(
+                retire_at,
+                under_context(request_context.cloned(), expire),
+            ) => outcome,
+        };
+        match outcome {
+            Ok(Ok(())) => {
+                if attempts > 0 {
+                    debug!(response_id = %id, attempts, "Set the store's deadline on the unstored background response record after retry");
+                }
+                return retire_at;
+            }
+            Ok(Err(e))
+                if e.is_unavailable() && tokio::time::Instant::now() + backoff < retire_at =>
+            {
+                if attempts == 0 {
+                    warn!(response_id = %id, error = %e, "Failed to set the store's deadline on the unstored background response record; retrying");
+                } else {
+                    debug!(response_id = %id, attempts, error = %e, "Store deadline retry still failing");
+                }
+                attempts += 1;
+                tokio::select! {
+                    biased;
+                    changed = deadline_rx.changed() => {
+                        if changed.is_err() {
+                            return retire_at;
+                        }
+                    }
+                    () = tokio::time::sleep(backoff) => {
+                        backoff = backoff.saturating_mul(2).min(Duration::from_secs(60));
+                    }
+                }
+            }
+            Ok(Err(e)) => {
+                warn!(response_id = %id, error = %e, "Failed to set the store's deadline on the unstored background response record; only this gateway's timer retires it");
+                return retire_at;
+            }
+            Err(_) => {
+                warn!(response_id = %id, "Store deadline call reached retirement deadline; proceeding to delete");
+                return retire_at;
+            }
+        }
+    }
+}
+
+async fn delete_with_retry(
+    storage: &Arc<dyn ResponseStorage>,
+    request_context: Option<&StorageRequestContext>,
+    id: &str,
+) {
+    let delete_until = tokio::time::Instant::now() + terminal_write_window(STATUS_WATCH);
+    let (mut backoff, mut attempts) = (STATUS_WATCH, 0u32);
+    loop {
+        let delete = async { storage.delete_response(&ResponseId::from(id)).await };
+        match under_context(request_context.cloned(), delete).await {
+            Ok(()) => {
+                debug!(response_id = %id, attempts, "Unstored background response record retired after its polling window");
+                return;
+            }
+            Err(e)
+                if e.is_unavailable() && tokio::time::Instant::now() + backoff < delete_until =>
+            {
+                if attempts == 0 {
+                    warn!(response_id = %id, error = %e, "Failed to retire the unstored background response record; retrying");
+                } else {
+                    debug!(response_id = %id, attempts, error = %e, "Retire delete still failing");
+                }
+                attempts += 1;
+                tokio::time::sleep(backoff).await;
+                backoff = backoff.saturating_mul(2).min(Duration::from_secs(60));
+            }
+            Err(e) => {
+                warn!(response_id = %id, error = %e, "Failed to retire the unstored background response record");
+                return;
+            }
+        }
+    }
 }
 
 /// Remove expired `store: false` records a gateway may have left behind when it stopped.
@@ -527,15 +643,19 @@ async fn close(
     error: Option<Value>,
     request_context: Option<StorageRequestContext>,
 ) -> Result<Transition, ResponseStorageError> {
-    let outcome = set_stored_status(storage, id, status, error, request_context).await;
+    let ctx = request_context.clone();
+    let outcome = set_stored_status(storage, id, status, error, ctx).await;
     match &outcome {
         Ok(Transition::Moved(_)) => {}
-        Ok(Transition::Terminal(raw)) => debug!(
-            response_id = %id,
-            status,
-            stored = raw["status"].as_str().unwrap_or(""),
-            "Background response record had already been closed"
-        ),
+        Ok(Transition::Terminal(raw)) => {
+            retire_observed(storage, request_context, id, raw);
+            debug!(
+                response_id = %id,
+                status,
+                stored = raw["status"].as_str().unwrap_or(""),
+                "Background response record had already been closed"
+            );
+        }
         Ok(Transition::Missing) => {
             warn!(response_id = %id, status, "No record to close under the background response id");
         }
@@ -894,10 +1014,11 @@ pub(crate) async fn cancel(
     tenant: Option<&str>,
     response_id: &str,
 ) -> Response {
+    let request_context = ctx.request_context.clone().or_else(current_request_context);
     cancel_with(
         &ctx.background,
         &ctx.response_storage,
-        ctx.request_context.clone(),
+        request_context,
         tenant,
         response_id,
     )
@@ -913,7 +1034,14 @@ async fn cancel_with(
 ) -> Response {
     // Check visibility before touching the registry.
     match visible_record(storage, request_context.clone(), tenant, response_id).await {
-        Ok(Some(_)) => {}
+        Ok(Some(stored)) => {
+            retire_observed(
+                storage,
+                request_context.clone(),
+                response_id,
+                &stored.raw_response,
+            );
+        }
         Ok(None) => return response_not_found(response_id),
         Err(response) => return response,
     }
