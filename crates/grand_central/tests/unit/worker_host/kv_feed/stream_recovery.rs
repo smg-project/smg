@@ -50,6 +50,8 @@ struct PauseHandle {
 }
 
 impl PauseHandle {
+    /// Send the release before awaiting anything else: an idle paused clock lets the collector's
+    /// subscribe deadline, or its contact grace after a `Round::Again`, abandon the held call.
     async fn wait_arrived(self) -> Result<(u64, oneshot::Sender<()>), &'static str> {
         let start_seq = timeout(VIRTUAL_WAIT_LIMIT, self.arrived)
             .await
@@ -459,7 +461,7 @@ async fn data_loss_clears_stale_blocks_before_snapshot_and_rebuilds_live_state()
             Err(Status::data_loss("subscriber lagged")),
         ]),
         Script::StreamOpen(vec![
-            Ok(snapshot_batch(10, 0, 2, 0, vec![stored_event(None, &[B])])),
+            Ok(snapshot_batch(9, 0, 2, 0, vec![stored_event(None, &[B])])),
             Ok(snapshot_batch(10, 1, 2, 0, vec![stored_event(None, &[C])])),
             Ok(live_batch(11, vec![stored_event(None, &[D])])),
         ]),
@@ -530,13 +532,11 @@ async fn out_of_range_after_relay_restart_distinguishes_primed_and_late_joined_s
     let late_engine = PausedEngine::new(vec![
         relay_restart_stream_1(),
         Script::Refuse(Status::out_of_range("cursor expired after relay restart")),
-        Script::Stream(vec![Ok(snapshot_batch(
-            10,
-            0,
-            1,
-            4,
-            vec![stored_event(None, &[4])],
-        ))]),
+        Script::Stream(vec![
+            Ok(snapshot_batch(10, 0, 1, 4, vec![stored_event(None, &[4])])),
+            Ok(live_batch(11, vec![stored_event(None, &[6])])),
+        ]),
+        Script::Refuse(Status::out_of_range("cursor expired before clean snapshot")),
         Script::StreamOpen(vec![Ok(snapshot_batch(
             12,
             0,
@@ -547,6 +547,7 @@ async fn out_of_range_after_relay_restart_distinguishes_primed_and_late_joined_s
     ]);
     let before_late = late_engine.pause_call(2);
     let after_late = late_engine.pause_call(3);
+    let before_clean = late_engine.pause_call(4);
     let late = RecoveryBed::start(late_engine)
         .await
         .expect("start late-joined recovery bed");
@@ -563,61 +564,91 @@ async fn out_of_range_after_relay_restart_distinguishes_primed_and_late_joined_s
         .send(())
         .expect("collector awaiting late-joined snapshot");
 
-    let (reconnect_seq, release_clean) = after_late
+    let (reconnect_seq, release_out_of_range) = after_late
         .wait_arrived()
         .await
         .expect("collector reconnects after late-joined snapshot");
-    assert_eq!(reconnect_seq, 10);
-    late.assert_root_blocks(&[4], &[1, 2, 3, 9]);
-    late.assert_live_status(10, 1, true);
+    assert_eq!(reconnect_seq, 11);
+    late.assert_root_blocks(&[4, 6], &[1, 2, 3, 9]);
+    late.assert_live_status(11, 2, true);
+    release_out_of_range
+        .send(())
+        .expect("collector awaiting out-of-range retry");
+
+    let (clean_resubscribe_seq, release_clean) = before_clean
+        .wait_arrived()
+        .await
+        .expect("collector retries from 0 after out-of-range");
+    assert_eq!(clean_resubscribe_seq, 0);
+    assert_eq!(late.tables.resyncs(ResyncReason::OutOfRange), 2);
+    late.assert_root_blocks(&[], &[1, 2, 3, 4, 6, 9]);
     release_clean
         .send(())
         .expect("collector awaiting clean snapshot");
 
     late.wait_applied(12).await;
-    assert_eq!(late.engine.start_sequences(), vec![0, 5, 0, 10]);
-    late.assert_root_blocks(&[4, 5], &[1, 2, 3, 9]);
+    assert_eq!(late.engine.start_sequences(), vec![0, 5, 0, 11, 0]);
+    late.assert_root_blocks(&[4, 5], &[1, 2, 3, 6, 9]);
     late.assert_live_status(12, 2, false);
     late.stop().await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn abandoned_and_malformed_snapshots_replace_partial_blocks_on_next_full_snapshot() {
+    struct SnapshotCase {
+        label: &'static str,
+        partial_stream: Script,
+        kept_partial: &'static [u32],
+        absent_at_pause: &'static [u32],
+        stale_blocks: &'static [u32],
+    }
+
     let cases = [
-        (
-            "eof_mid_snapshot",
-            vec![Ok(snapshot_batch(
-                10,
+        SnapshotCase {
+            label: "eof_mid_snapshot",
+            partial_stream: Script::Stream(vec![Ok(snapshot_batch(
+                8,
                 0,
                 3,
                 0,
                 vec![stored_event(None, &[1]), stored_event(None, &[2])],
-            ))],
-            vec![1, 2],
-        ),
-        (
-            "malformed_repeated_chunk",
-            vec![
+            ))]),
+            kept_partial: &[1, 2],
+            absent_at_pause: &[],
+            stale_blocks: &[1, 2],
+        },
+        SnapshotCase {
+            label: "malformed_repeated_chunk",
+            partial_stream: Script::StreamOpen(vec![
                 Ok(snapshot_batch(
-                    10,
+                    8,
                     0,
                     3,
                     0,
                     vec![stored_event(None, &[1]), stored_event(None, &[2])],
                 )),
-                Ok(snapshot_batch(10, 1, 3, 0, vec![stored_event(None, &[3])])),
+                Ok(snapshot_batch(9, 1, 3, 0, vec![stored_event(None, &[3])])),
                 Ok(snapshot_batch(10, 1, 3, 0, vec![stored_event(None, &[4])])),
-            ],
-            vec![1, 2, 3, 4],
-        ),
+            ]),
+            kept_partial: &[1, 2, 3],
+            absent_at_pause: &[4],
+            stale_blocks: &[1, 2, 3, 4],
+        },
     ];
 
-    for (label, partial_stream, stale_blocks) in cases {
+    for SnapshotCase {
+        label,
+        partial_stream,
+        kept_partial,
+        absent_at_pause,
+        stale_blocks,
+    } in cases
+    {
         let engine = PausedEngine::new(vec![
-            Script::Stream(partial_stream),
+            partial_stream,
             Script::StreamOpen(vec![
                 Ok(snapshot_batch(
-                    20,
+                    19,
                     0,
                     2,
                     0,
@@ -647,13 +678,19 @@ async fn abandoned_and_malformed_snapshots_replace_partial_blocks_on_next_full_s
             1,
             "{label}: first snapshot opened once"
         );
+        bed.assert_root_blocks(kept_partial, absent_at_pause);
+        assert_eq!(
+            bed.tables.cursor(bed.row, 0),
+            Some(KvCursor::default()),
+            "{label}"
+        );
         release
             .send(())
             .expect("collector awaiting replacement snapshot");
 
         bed.wait_applied(21).await;
         assert_eq!(bed.engine.start_sequences(), vec![0, 0], "{label}");
-        bed.assert_root_blocks(&[7, 8, 9, 10], &stale_blocks);
+        bed.assert_root_blocks(&[7, 8, 9, 10], stale_blocks);
         bed.assert_live_status(21, 4, false);
         assert_eq!(
             bed.tables.resyncs(ResyncReason::SnapshotAbandoned),
