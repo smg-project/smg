@@ -2122,18 +2122,18 @@ mod status_tells {
     }
 
     /// A worker has one routing summary per model plus the fleet's; a state move allocates once
-    /// when any live summary sits past the four inline slots. A write attaches each new summary
-    /// before its old one drops, and overflow entries never move back. Behind writes that none of
-    /// its models sees, a 3-model worker alternates allocating and not (4+ models always allocate).
+    /// when more than four live summaries remain. A fleet write attaches its new summary before
+    /// the old one drops, and compaction moves the live overflow entry back into the freed inline
+    /// slot, so a 3-model worker allocates no overflow list behind fleet writes (4+ models do).
     #[cfg(feature = "in-process")]
     #[test]
     fn a_status_tell_lists_the_summaries_past_its_states_four_slots() {
         let tell = |models, joins| a_connect_signal_behind(false, models, joins);
         let (three, four) = (tell(3, 0), tell(4, 0));
         assert_eq!(four, three + 1, "four models and the fleet: five summaries");
-        assert_eq!(tell(3, 1), three + 1, "behind one write of the fleet");
+        assert_eq!(tell(3, 1), three, "behind one write of the fleet");
         assert_eq!(tell(3, 2), three, "behind the write after it");
-        assert_eq!(tell(3, 3), three + 1, "behind a third");
+        assert_eq!(tell(3, 3), three, "behind a third");
     }
 }
 
