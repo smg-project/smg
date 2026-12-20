@@ -51,6 +51,7 @@ enum Registered {
         own_contract: bool,
         /// Contract this name carries as a served model from its own aliases.
         contract: Option<ProviderProfile>,
+        contract_names: Vec<Arc<str>>,
     },
     /// A served model whose own name selects no vendor contract and which
     /// takes one from the vendor-named aliases it is served under: the
@@ -71,6 +72,13 @@ impl Registered {
         match self {
             Self::Alias { contract, .. } => *contract,
             Self::Contract { profile, .. } => Some(*profile),
+        }
+    }
+
+    fn served_contract_names(&self) -> &[Arc<str>] {
+        match self {
+            Self::Alias { contract_names, .. } => contract_names,
+            Self::Contract { vendor_names, .. } => vendor_names,
         }
     }
 }
@@ -101,10 +109,22 @@ fn served_under(model: &str, names: impl Fn(&str) -> bool) -> bool {
             own_contract: true, ..
         }) => names(model),
         Some(Registered::Alias { served, .. }) => match registry.get(served.as_ref()) {
-            Some(Registered::Contract { vendor_names, .. }) => agree(vendor_names),
+            Some(entry) if !entry.served_contract_names().is_empty() => {
+                agree(entry.served_contract_names())
+            }
             _ => names(served),
         },
         Some(Registered::Contract { vendor_names, .. }) => agree(vendor_names),
+    }
+}
+
+fn served_model_under(model: &str, names: impl Fn(&str) -> bool) -> bool {
+    let registry = registry().read().unwrap_or_else(|e| e.into_inner());
+    match registry.get(model) {
+        Some(entry) if !entry.served_contract_names().is_empty() => {
+            entry.served_contract_names().iter().all(|name| names(name))
+        }
+        _ => names(model),
     }
 }
 
@@ -212,11 +232,11 @@ impl ProviderProfile {
         registered.unwrap_or_else(|| Self::from_model_segments(model))
     }
 
-    /// Profile a route applies for `requested` given its alias resolution (`canonical`).
-    /// Keeps `for_model(requested)` when `canonical` is `None`, when `served` reads alike
-    /// (`for_model` or `for_served_model`), or when `requested` literally names a vendor
-    /// contract matching `for_model(requested)` while `for_served_model(served)` selects none.
-    /// Otherwise falls back to `for_model(served)`.
+    /// The profile a route applies to `requested`, resolved to the served model `canonical`
+    /// (`None`: no alias): `for_model(requested)` if `canonical` is `None`, reads alike by
+    /// name or as served (its vendor-named aliases' contract, else its name's), or has no
+    /// vendor contract as served while `requested` literally names that vendor. Otherwise
+    /// `for_model(canonical)`.
     pub fn for_resolved_model(requested: &str, canonical: Option<&str>) -> Self {
         let validated = Self::for_model(requested);
         let Some(served) = canonical else {
@@ -248,8 +268,10 @@ impl ProviderProfile {
         if self == Self::Zai {
             let is_glm53 = if Self::from_model_segments(requested) == Self::Zai {
                 zai::is_glm53_name(requested)
+            } else if let Some(served) = canonical {
+                served_model_under(served, zai::is_glm53_name)
             } else {
-                zai::is_glm53(canonical.unwrap_or(requested))
+                zai::is_glm53(requested)
             };
             if is_glm53 {
                 return zai::glm53_level(effort).unwrap_or(effort);
@@ -402,9 +424,30 @@ impl ProviderProfile {
                 }
                 // The name is a configured alias too: its contract is
                 // kept beside the alias, whichever was recorded first.
-                Some(Registered::Alias { contract, .. }) => {
-                    contract.get_or_insert(profile);
-                }
+                Some(Registered::Alias {
+                    contract,
+                    contract_names,
+                    ..
+                }) => match *contract {
+                    Some(existing) if existing != profile => {
+                        tracing::warn!(
+                            canonical,
+                            alias,
+                            kept = ?existing,
+                            ignored = ?profile,
+                            "model alias names a different vendor than an earlier alias of the same served model"
+                        );
+                    }
+                    Some(_) => {
+                        if !contract_names.iter().any(|name| name.as_ref() == *alias) {
+                            contract_names.push(Arc::from(*alias));
+                        }
+                    }
+                    None => {
+                        *contract = Some(profile);
+                        contract_names.push(Arc::from(*alias));
+                    }
+                },
                 None => {
                     map.insert(
                         (*canonical).to_string(),
@@ -423,7 +466,18 @@ impl ProviderProfile {
                 .get(*canonical)
                 .and_then(Registered::served_contract)
                 .unwrap_or_else(|| Self::from_model_segments(canonical));
-            let contract = map.get(*alias).and_then(Registered::served_contract);
+            let (contract, contract_names) = match map.remove(*alias) {
+                Some(Registered::Contract {
+                    profile,
+                    vendor_names,
+                }) => (Some(profile), vendor_names),
+                Some(Registered::Alias {
+                    contract,
+                    contract_names,
+                    ..
+                }) => (contract, contract_names),
+                None => (None, Vec::new()),
+            };
             // The alias's own name carries the contract only when it names
             // the vendor the alias resolves to.
             let own = Self::from_model_segments(alias);
@@ -434,6 +488,7 @@ impl ProviderProfile {
                     profile,
                     own_contract: own.is_vendor_contract() && own == profile,
                     contract,
+                    contract_names,
                 },
             );
         }
@@ -1359,6 +1414,15 @@ mod tests {
         ProviderProfile::register_model_aliases([
             ("resp-glm/prod", "resp-glm/MiniMax-M3"),
             ("resp-glm/shadow-53", "zai-org/GLM-5.3"),
+            ("resp-glm-52a/fast", "resp-glm-52a/prod"),
+            ("resp-glm-52a/glm-5.2", "resp-glm-52a/prod"),
+            ("resp-glm-52a/prod", "resp-glm-52a/glm-5.3"),
+            ("resp-glm-52b/prod", "resp-glm-52b/glm-5.3"),
+            ("resp-glm-52b/glm-5.2", "resp-glm-52b/prod"),
+            ("resp-glm-52b/fast", "resp-glm-52b/prod"),
+            ("resp-glm-53/fast", "resp-glm-53/prod"),
+            ("resp-glm-53/glm-5.3", "resp-glm-53/prod"),
+            ("resp-glm-53/prod", "resp-glm-53/glm-5.2"),
         ]);
         for (profile, requested, canonical, effort, expected) in [
             (
@@ -1395,6 +1459,27 @@ mod tests {
                 Some("resp-glm/shadow-53"),
                 "minimal",
                 "minimal",
+            ),
+            (
+                ProviderProfile::Zai,
+                "resp-glm-52a/fast",
+                Some("resp-glm-52a/prod"),
+                "minimal",
+                "minimal",
+            ),
+            (
+                ProviderProfile::Zai,
+                "resp-glm-52b/fast",
+                Some("resp-glm-52b/prod"),
+                "minimal",
+                "minimal",
+            ),
+            (
+                ProviderProfile::Zai,
+                "resp-glm-53/fast",
+                Some("resp-glm-53/prod"),
+                "minimal",
+                "low",
             ),
             (
                 ProviderProfile::Generic,

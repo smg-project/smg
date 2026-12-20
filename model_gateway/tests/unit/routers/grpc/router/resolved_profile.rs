@@ -4,7 +4,7 @@ use axum::extract::FromRequest;
 use openai_protocol::{profile::ProviderProfile, validated::ValidatedJson};
 
 use super::*;
-use crate::routers::grpc::testing::tool;
+use crate::routers::{common::lora, grpc::testing::tool};
 
 const EFFORT_ID: u32 = 200;
 const MINIMAL_ID: u32 = 201;
@@ -286,9 +286,122 @@ async fn an_inactive_kimi_mapping_rejects_unconstrainable_required_tool_choice()
     }))
     .await;
     let response = router.route_chat(None, &tenant, Arc::new(chat), FAST).await;
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let payload: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
     assert_eq!(
-        (response.status(), prompt_sent(&seen).is_some()),
-        (StatusCode::BAD_REQUEST, false)
+        (
+            status,
+            payload["error"]["code"].as_str(),
+            payload["error"]["param"].as_str(),
+            prompt_sent(&seen).is_some(),
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            Some("tool_choice_requires_tools"),
+            Some("tool_choice"),
+            false,
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_lora_normalized_kimi_alias_rejects_unconstrainable_required_tool_choice() {
+    const FAST_ADAPTER: &str = "lora-kimi/fast:adapter";
+    const FAST: &str = "lora-kimi/fast";
+    const PROD: &str = "lora-kimi/prod";
+    ProviderProfile::register_model_aliases([
+        (FAST_ADAPTER, "lora-kimi/kimi-k3"),
+        (PROD, "lora-kimi/kimi-k3"),
+    ]);
+
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let worker = BasicWorkerBuilder::new("grpc://127.0.0.1:1")
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::Sglang)
+        .model(ModelCard::new(PROD).with_alias(FAST))
+        .health_config(HealthCheckConfig {
+            disable_health_check: true,
+            ..Default::default()
+        })
+        .build();
+    ctx.worker_registry
+        .register(Arc::new(worker))
+        .expect("register sglang worker");
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+
+    let mut chat: ChatCompletionRequest = validated(json!({
+        "model": FAST_ADAPTER,
+        "messages": [
+            {"role": "system", "content": "", "tools": [tool("get_weather")]},
+            {"role": "user", "content": "weather?"}
+        ],
+        "tool_choice": "required",
+    }))
+    .await;
+    let normalized = lora::normalize_model(
+        &ctx.worker_registry,
+        false,
+        None,
+        &mut chat.model,
+        &mut chat.lora_path,
+    )
+    .expect("lora normalization")
+    .expect("normalized base model");
+    assert_eq!(normalized, FAST);
+
+    let response = router
+        .chat_request_for_pipeline(Arc::new(chat), &normalized)
+        .expect_err("unconstrainable forced tool choice must be rejected");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let payload: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
+    assert_eq!(
+        (
+            status,
+            payload["error"]["code"].as_str(),
+            payload["error"]["param"].as_str(),
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            Some("tool_choice_requires_tools"),
+            Some("tool_choice"),
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_glm52_worker_behind_a_shadowed_glm53_alias_keeps_minimal_effort_on_responses() {
+    const FAST: &str = "shadowed-glm52/fast";
+    const PROD: &str = "shadowed-glm52/prod";
+    ProviderProfile::register_model_aliases([
+        (FAST, PROD),
+        ("shadowed-glm52/glm-5.2", PROD),
+        (PROD, "shadowed-glm52/glm-5.3"),
+    ]);
+
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(&ctx, &seen, ModelCard::new(PROD).with_alias(FAST)).await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let body: ResponsesRequest = validated(json!({
+        "model": FAST,
+        "input": "hi",
+        "reasoning": {"effort": "minimal"},
+    }))
+    .await;
+    let response = router.route_responses(None, &tenant, body, FAST).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        prompt_sent(&seen).expect("the response reached the engine"),
+        vec![EFFORT_ID, MINIMAL_ID]
     );
 }
 

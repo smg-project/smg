@@ -269,15 +269,8 @@ impl GrpcRouter {
         // response metadata and parser selection to read.
         let canonical = self.worker_registry.resolve_model_alias(model_id);
         let provider = ProviderProfile::for_resolved_model(model_id, canonical.as_deref());
-        if canonical.is_some() && provider != ProviderProfile::for_model(model_id) {
-            if let Err(err) = body.validate_tool_choice_for(provider) {
-                return Err(error::bad_request(
-                    err.code.as_ref(),
-                    err.message
-                        .as_deref()
-                        .unwrap_or("Invalid value for 'tool_choice'"),
-                ));
-            }
+        if let Err(err) = body.validate_tool_choice_for(provider) {
+            return Err(openai_protocol::validated::validation_error_response(&err));
         }
         let model_id_cloned = canonical.as_deref().unwrap_or(model_id).to_string();
         if body.model != model_id_cloned {

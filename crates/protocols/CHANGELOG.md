@@ -46,12 +46,14 @@ All notable changes to `openai-protocol` are recorded here, newest first.
 
 ### Added
 
-- `ProviderProfile::for_resolved_model`, `ProviderProfile::responses_reasoning_effort` and
-  `ChatCompletionRequest::validate_tool_choice_for`. The first selects the profile a route applies
-  given a requested model name and its one alias resolution, keeping the vendor-contract binding
-  rule beside `ProviderProfile::register_model_aliases`. The second maps a Responses
+- `ProviderProfile::for_resolved_model`, `ProviderProfile::responses_reasoning_effort`,
+  `ChatCompletionRequest::validate_tool_choice_for`, and (under `axum`)
+  `validated::validation_error_response`. The first selects the profile a route applies given a
+  requested model name and its one alias resolution, keeping the vendor-contract binding rule
+  beside `ProviderProfile::register_model_aliases`. The second maps a Responses
   `reasoning.effort` for a converted Chat prompt under the resolved model (GLM-5.3 levels). The
-  third validates `tool_choice` against the tools visible under an already-resolved profile.
+  third validates `tool_choice` against the tools visible under an already-resolved profile, and
+  the fourth formats a validation error with the same 400 response shape as `ValidatedJson`.
 - Set `GenerateRequest.return_prompt_token_ids` to `true` to receive the full prompt sent to
   the worker in `GenerateResponse.prompt_token_ids` on each collected answer. The flag defaults
   to `false` and is serialized only when true. The response omits the ids unless requested.
