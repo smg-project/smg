@@ -39,7 +39,9 @@ use crate::{
     },
     load::signals::SignalCells,
     policies::{
-        consistent_hashing::LentRing, prefix_hash::HeadRule, random::Random,
+        consistent_hashing::{LentRing, Ring},
+        prefix_hash::HeadRule,
+        random::Random,
         round_robin::RoundRobin,
     },
     stages::{
@@ -317,18 +319,18 @@ pub trait Scorer: Lifecycle + Debug {
         self.own_by_place(facts, rows, place_of, keep)
     }
 
-    /// Walk by place for a host list numbered `pool` (`0` when absent); defaults to
+    /// Walk by place using an optional pre-indexed host `ring`; defaults to
     /// [`Self::own_by_place_most`], which walks a lent ring only.
     fn own_by_place_in(
         &self,
         facts: &RequestFacts<'_>,
-        pool: u32,
+        ring: Option<&Ring>,
         rows: usize,
         most: usize,
         place_of: &dyn Fn(WorkerId) -> Option<u32>,
         keep: &mut dyn FnMut(u32) -> bool,
     ) -> usize {
-        let _ = pool;
+        let _ = ring;
         if facts.ring.is_none() || facts.ring_positions.is_empty() {
             return 0;
         }
@@ -9275,10 +9277,8 @@ impl Engine {
         }
         let first = marks.first();
         if first != 0 {
-            if first & (Marks::ENGINES | Marks::OWNS) != 0
-                && (!pool.engines.is_empty() || pool.places.is_some())
-            {
-                if marks.engines() && !pool.engines.is_empty() {
+            if first & (Marks::ENGINES | Marks::OWNS) != 0 && !pool.engines.is_empty() {
+                if marks.engines() {
                     return run_engines(self, index, facts, pool, set, cx, buf);
                 }
                 if marks.owns() && facts.ring_key() != 0 {
@@ -9450,8 +9450,8 @@ impl Engine {
             return Some(self.shadow_session_affinity(index, facts, pool, set, cx, scratch));
         }
         let buf = &mut scratch.single;
-        if !pool.engines.is_empty() || pool.places.is_some() {
-            if marks.engines() && !pool.engines.is_empty() {
+        if !pool.engines.is_empty() {
+            if marks.engines() {
                 return Some(run_engines(self, index, facts, pool, set, cx, buf));
             }
             if marks.owns() && facts.ring_key() != 0 {

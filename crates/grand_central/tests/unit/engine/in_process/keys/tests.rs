@@ -951,11 +951,19 @@ fn creating_an_unrelated_pool_does_not_invalidate_an_unchanged_own_ring_pool() {
         .collect();
     let pool_b = PublishedList::new(other_workers);
     let _ = decided(&engine, &keyed(1, &pool_b));
-    let after = decided(&engine, &keyed(3, &pool_a)).decision;
-    assert!(
-        after.pick().expect("a pick").trace.drew_first(),
-        "creating unrelated pool_b must not force pool_a off its on-demand walk"
-    );
+    let all: Vec<u32> = (0..8).collect();
+    for key in 1..=16u64 {
+        let after = decided(&engine, &keyed(key, &pool_a)).decision;
+        assert!(
+            after.pick().expect("a pick").trace.drew_first(),
+            "key {key}: creating unrelated pool_b must not force pool_a off its on-demand walk"
+        );
+        let mut forced = keyed(key, &pool_a);
+        forced.request.constraints.places = Some(&all);
+        let reference = decided(&engine, &forced).decision;
+        assert!(!reference.pick().expect("a pick").trace.drew_first());
+        assert_eq!(targets(&after), targets(&reference), "key {key}");
+    }
 }
 
 #[test]
@@ -983,4 +991,87 @@ fn an_unlent_client_key_walks_on_demand_and_respects_overload_veto() {
     let steered = decided(&engine, &asks).decision;
     assert!(steered.pick().expect("a pick").trace.drew_first());
     assert_eq!(targets(&steered)[0], targets(&decision)[1]);
+}
+
+#[test]
+fn sixty_five_warmed_unlent_pools_keep_their_on_demand_walk_in_round_robin() {
+    let engine = preset("consistent_hashing");
+    let pools: Vec<PublishedList> = (0..65)
+        .map(|p| {
+            let workers: Arc<[Arc<dyn Worker>]> = (0..4)
+                .map(|w| ready_worker(&format!("http://pool-{p}-w-{w}:8000"), MODEL))
+                .collect();
+            PublishedList::new(workers)
+        })
+        .collect();
+    for list in &pools {
+        let _ = decided(&engine, &keyed(1, list));
+    }
+    let all: Vec<u32> = (0..4).collect();
+    for (p, list) in pools.iter().enumerate() {
+        let decision = decided(&engine, &keyed(7 + p as u64, list)).decision;
+        assert!(
+            decision.pick().expect("a pick").trace.drew_first(),
+            "pool {p} of 65 must stay on its on-demand walk without eviction"
+        );
+        let mut forced = keyed(7 + p as u64, list);
+        forced.request.constraints.places = Some(&all);
+        let reference = decided(&engine, &forced).decision;
+        assert!(!reference.pick().expect("a pick").trace.drew_first());
+        assert_eq!(targets(&decision), targets(&reference), "pool {p}");
+    }
+}
+
+#[test]
+fn overlapping_in_process_pools_keep_each_lists_own_ring_and_skip_retired_workers() {
+    let engine = preset("consistent_hashing");
+    let shared: Arc<[Arc<dyn Worker>]> = (1_000..=1_063)
+        .map(|at| ready_worker(&format!("http://shared-{at}:8000"), MODEL))
+        .collect();
+    let sole_worker = ready_worker("http://sole-2024:8000", MODEL);
+    let pool1 = PublishedList::new(Arc::clone(&shared));
+    let pool2 = PublishedList::new(Arc::clone(&shared));
+    let pool3 = PublishedList::new(Arc::from([Arc::clone(&sole_worker)]));
+    let pool4 = PublishedList::new(Arc::from([
+        Arc::clone(&shared[0]),
+        Arc::clone(&sole_worker),
+    ]));
+    for list in [&pool1, &pool2, &pool3, &pool4] {
+        let _ = decided(&engine, &keyed(1, list));
+    }
+    let pick3 = decided(&engine, &keyed(2, &pool3)).decision;
+    assert!(pick3.pick().expect("a pick").trace.drew_first());
+    assert_eq!(
+        targets(&pick3),
+        [(0, WorkerId::from_address(sole_worker.url()))]
+    );
+
+    let pick4 = decided(&engine, &keyed(2, &pool4)).decision;
+    assert!(pick4.pick().expect("a pick").trace.drew_first());
+    let all4 = [0u32, 1];
+    let mut forced4 = keyed(2, &pool4);
+    forced4.request.constraints.places = Some(&all4);
+    let ref4 = decided(&engine, &forced4).decision;
+    assert!(!ref4.pick().expect("a pick").trace.drew_first());
+    assert_eq!(targets(&pick4), targets(&ref4));
+
+    engine.forget(shared[0].url());
+    let after_forget = decided(&engine, &keyed(2, &pool4)).decision;
+    assert!(
+        !after_forget.pick().expect("a pick").trace.drew_first(),
+        "stale list holding a retired worker must fall back to the whole pass"
+    );
+    assert_eq!(
+        targets(&after_forget)[0],
+        (1, WorkerId::from_address(sole_worker.url()))
+    );
+    assert_eq!(
+        targets(&after_forget),
+        targets(&decided(&engine, &forced4).decision)
+    );
+    let clean_pool3 = decided(&engine, &keyed(2, &pool3)).decision;
+    assert!(
+        clean_pool3.pick().expect("a pick").trace.drew_first(),
+        "live list without the retired worker keeps its on-demand walk"
+    );
 }

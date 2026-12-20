@@ -22,6 +22,16 @@ impl RetiredWorkers {
         self.fenced.is_empty()
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.fenced.len()
+    }
+
+    pub(crate) fn any_retired(&self, now: Instant, has: impl Fn(WorkerId) -> bool) -> bool {
+        self.fenced
+            .iter()
+            .any(|(&id, &at)| now.saturating_duration_since(at) < RETIRED_WORKER_TTL && has(id))
+    }
+
     /// Whether `id` holds a fence the last [`RetiredWorkers::expire`] left standing.
     pub(crate) fn holds(&self, id: WorkerId) -> bool {
         self.fenced.contains_key(&id)

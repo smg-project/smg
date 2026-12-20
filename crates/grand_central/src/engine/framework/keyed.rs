@@ -14,6 +14,7 @@ use crate::{
         sticky_sessions::{SessionRule, SessionVerdict},
         view::{Candidate, Constraints, PoolFacts, RequestFacts, WorkerId},
     },
+    policies::consistent_hashing::Ring,
     stages::{filters::NotOverloaded, pickers::target_of},
 };
 
@@ -53,7 +54,7 @@ impl Engine {
         rows: &R,
         cx: &Constraints<'_>,
     ) -> Option<Decision> {
-        self.decide_keyed_among(facts, rows, cx, 0, true, || false)
+        self.decide_keyed_among(facts, rows, cx, (None, || {}), true, || false)
     }
 
     #[inline(never)]
@@ -62,7 +63,7 @@ impl Engine {
         facts: &RequestFacts<'_>,
         rows: &R,
         cx: &Constraints<'_>,
-        pool: u32,
+        (own_ring, prime): (Option<&Ring>, impl FnOnce()),
         regular: bool,
         first_alone: impl FnOnce() -> bool,
     ) -> Option<Decision> {
@@ -112,19 +113,34 @@ impl Engine {
         let drawn = Marks::DRAWS_FIRST | Marks::JOINED | Marks::EVERY_HOLDER | Marks::ENGINES;
         let draws = marks.first() & drawn != 0;
         let unplaced = facts.ring.is_none() || facts.ring_positions.is_empty();
-        if marks.by_assignment()
-            || !marks.owns()
-            || draws
-            || (unplaced && (pool == 0 || facts.ring_key() == 0))
-        {
+        if marks.by_assignment() || !marks.owns() || draws {
             return None;
         }
+        let ring = if unplaced {
+            if facts.ring_key() == 0
+                || !profile
+                    .scorers
+                    .first()
+                    .is_some_and(|w| w.scorer.places_by_key_text())
+            {
+                return None;
+            }
+            match own_ring {
+                Some(ring) => Some(ring),
+                None => {
+                    prime();
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
         let kept =
             marks.keyed() && regular && vetoed::keeps_its_key(binding, *placing, *vetoed, facts);
         if first_alone() {
-            self.walk_ring::<R, true>((index, profile), facts, rows, cx, pool, kept)
+            self.walk_ring::<R, true>((index, profile), facts, rows, cx, ring, kept)
         } else {
-            self.walk_ring::<R, false>((index, profile), facts, rows, cx, pool, kept)
+            self.walk_ring::<R, false>((index, profile), facts, rows, cx, ring, kept)
         }
     }
 
@@ -198,7 +214,7 @@ impl Engine {
         facts: &RequestFacts<'_>,
         rows: &R,
         cx: &Constraints<'_>,
-        pool: u32,
+        ring: Option<&Ring>,
         kept: bool,
     ) -> Option<Decision> {
         debug_assert!(self.may_key(facts), "a ring is walked from a stated place");
@@ -242,7 +258,7 @@ impl Engine {
         };
         let place_of = |id| rows.place_of(id);
         let most = if FIRST { 1 } else { MAX_TARGETS };
-        let handed = stage.own_by_place_in(facts, pool, rows.len(), most, &place_of, &mut keep);
+        let handed = stage.own_by_place_in(facts, ring, rows.len(), most, &place_of, &mut keep);
         if FIRST && kept && handed == 1 && !stands.get() {
             let (len, first) = (rows.len() as u32, first_place.get());
             for step in 1..len.min(BESIDE + 1) {

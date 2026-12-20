@@ -1653,24 +1653,34 @@ fn high_bit_pool_number_does_not_alias_an_indexed_pool() {
 
 #[test]
 fn overlapping_pools_skip_foreign_members_without_worker_lookups() {
-    let now = Instant::now();
-    let mut ring = Ring::new();
     let shared: Vec<(WorkerId, u32)> = (1_000..=2_023u64)
         .map(|id| (WorkerId(id), id as u32))
         .collect();
     let sole = [(WorkerId(2_024), 2_024u32)];
     let overlap = [(WorkerId(1_000), 1_000u32), (WorkerId(2_024), 2_024u32)];
-    ring.show_indexed(1, shared.iter().copied(), now);
-    ring.show_indexed(2, shared.iter().copied(), now);
-    ring.show_indexed(3, sole.iter().copied(), now);
-    ring.show_indexed(4, overlap.iter().copied(), now);
+    let mut ring_shared = Ring::new();
+    ring_shared.add_many(shared);
+    let mut ring_sole = Ring::new();
+    ring_sole.add_many(sole);
+    let mut ring_overlap = Ring::new();
+    ring_overlap.add_many(overlap);
+
+    let probes_sole = ring_sole
+        .around(2)
+        .take_while(|&m| ring_sole.member_id(m) != Some(WorkerId(2_024)))
+        .count()
+        + 1;
+    assert_eq!(
+        probes_sole, 1,
+        "total ring probes for pool 3 key 2 must stay O(1) (got {probes_sole})"
+    );
     let lookups = AtomicU32::new(0);
     let place_of = |id: WorkerId| {
         lookups.fetch_add(1, atomic::Ordering::Relaxed);
         (id == WorkerId(2_024)).then_some(0)
     };
     let mut picked = Vec::new();
-    let handed = ring.walk_places(3, 1, (1, MAX_TARGETS), &place_of, &mut |place| {
+    let handed = ring_sole.walk_places(2, (1, MAX_TARGETS), &place_of, &mut |place| {
         picked.push(place);
         true
     });
@@ -1690,7 +1700,7 @@ fn overlapping_pools_skip_foreign_members_without_worker_lookups() {
         }
     };
     picked.clear();
-    let handed = ring.walk_places(4, 1, (2, MAX_TARGETS), &place_of_overlap, &mut |place| {
+    let handed = ring_overlap.walk_places(2, (2, MAX_TARGETS), &place_of_overlap, &mut |place| {
         picked.push(place);
         true
     });
@@ -1701,4 +1711,78 @@ fn overlapping_pools_skip_foreign_members_without_worker_lookups() {
         overlap_count, 2,
         "overlapping pool must look up only its own members (got {overlap_count})"
     );
+}
+
+#[test]
+fn reusing_a_pool_number_across_epochs_relearns_its_members() {
+    let scorer = ConsistentHash::new(None);
+    let make = |ids: &[u32]| -> (Vec<Candidate>, FxHashMap<WorkerId, u32>) {
+        let rows: Vec<Candidate> = ids
+            .iter()
+            .enumerate()
+            .map(|(position, &id)| Candidate {
+                position: position as u32,
+                id: WorkerId(u64::from(id)),
+                key: id,
+                health: Health {
+                    healthy: true,
+                    ..Health::default()
+                },
+                ..Candidate::default()
+            })
+            .collect();
+        let map = rows
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.id, i as u32))
+            .collect();
+        (rows, map)
+    };
+    let (r5, e5): (Vec<u32>, Vec<u32>) = ((0..5).collect(), (1..=5).collect());
+    let (rows1, map1) = make(&[1, 2, 3, 4, 6]);
+    let pool1 = PoolFacts {
+        pool_size: 5,
+        membership_epoch: 1,
+        engines: view::Engines::new(1, &r5, &e5),
+        places: Some(&map1),
+        ..PoolFacts::default()
+    };
+    assert!(scorer.own(&keyed(5), &pool1, &rows1, &mut |_| true, &mut Vec::new()));
+
+    let (rows2, map2) = make(&[1, 2, 3, 4, 5]);
+    let pool2 = PoolFacts {
+        pool_size: 5,
+        membership_epoch: 2,
+        engines: view::Engines::new(1, &r5, &e5),
+        places: Some(&map2),
+        ..PoolFacts::default()
+    };
+    let mut kept = Vec::new();
+    assert!(scorer.own(&keyed(5), &pool2, &rows2, &mut |_| true, &mut kept));
+    let mut list_ring = Ring::new();
+    list_ring.add_many(rows2.iter().map(|c| (c.id, c.key)));
+    let mut picked = Vec::new();
+    let handed = scorer.own_by_place_in(
+        &keyed(5),
+        Some(&list_ring),
+        rows2.len(),
+        MAX_TARGETS,
+        &|id| map2.get(&id).copied(),
+        &mut |place| {
+            picked.push(rows2[place as usize].id);
+            true
+        },
+    );
+    assert_eq!(handed, MAX_TARGETS);
+    let expected = owner(&list_ring, 5);
+    assert_eq!(
+        rows2[kept[0] as usize].id, expected,
+        "own() for reused pool 1 at epoch 2 must route key 5 to its new owner {expected:?}"
+    );
+    assert_eq!(
+        picked[0], expected,
+        "reused pool 1 at epoch 2 must route key 5 to its new owner {expected:?}, got {picked:?}"
+    );
+    let own_ids: Vec<WorkerId> = kept.iter().map(|&i| rows2[i as usize].id).collect();
+    assert_eq!(picked, own_ids);
 }

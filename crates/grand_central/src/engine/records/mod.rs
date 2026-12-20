@@ -6,6 +6,8 @@ mod single;
 pub(crate) mod vetoes;
 pub(crate) mod with_shadow;
 
+#[cfg(feature = "in-process")]
+use std::sync::OnceLock;
 use std::{
     any::Any,
     cell::{Cell, RefCell},
@@ -50,6 +52,8 @@ use super::{
         PoolFacts, Role, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
     },
 };
+#[cfg(feature = "in-process")]
+use crate::policies::consistent_hashing::Ring;
 use crate::{
     document::spec::AppliedSpec,
     load::{load_report::sampled_row, signal_values, ReportSignals, SignalCells, SignalColumn},
@@ -622,7 +626,7 @@ pub struct PoolRecords {
     carrying: Box<[Cut]>,
     engine_rows: Box<[u32]>,
     engine_ends: Box<[u32]>,
-    pub(crate) number: u32,
+    number: u32,
     generation: u64,
     signals: Arc<[SignalColumn]>,
     reported: ArcSwapOption<Reported>,
@@ -638,6 +642,8 @@ pub struct PoolRecords {
     /// the build, because the word starts at one.
     #[cfg(feature = "in-process")]
     lost: AtomicU64,
+    #[cfg(feature = "in-process")]
+    ring: OnceLock<Ring>,
     no_draw_before: AtomicU64,
     whole_key: u64,
     /// A worker's state is not swapped once it can take a request, so this handle stays its own.
@@ -776,6 +782,8 @@ impl PoolRecords {
             summary: None,
             #[cfg(feature = "in-process")]
             lost: AtomicU64::new(0),
+            #[cfg(feature = "in-process")]
+            ring: OnceLock::new(),
             no_draw_before: AtomicU64::new(0),
         }
     }
@@ -902,6 +910,22 @@ impl PoolRecords {
 
     pub(crate) fn places_by_id(&self) -> Option<&FxHashMap<WorkerId, u32>> {
         self.places.by_id()
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn ring(&self) -> Option<&Ring> {
+        self.ring.get()
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn init_ring(&self) {
+        if self.places.by_id().is_some() {
+            self.ring.get_or_init(|| {
+                let mut ring = Ring::new();
+                ring.add_many(self.fixed.iter().map(|row| (row.id, row.key)));
+                ring
+            });
+        }
     }
 
     #[inline]
