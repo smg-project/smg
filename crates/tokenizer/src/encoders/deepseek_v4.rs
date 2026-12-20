@@ -428,7 +428,7 @@ fn opens_a_turn(turn: &Turn<'_>, next_role: Option<&str>, add_generation_prompt:
 ///
 /// The signature mirrors the Python `encode_messages` function;
 /// `context` is omitted because SMG always renders from scratch.
-/// Unlike it, the generation header follows a final assistant message too, as in DeepSeek's API.
+/// Unlike it, the header goes before every assistant message and at the end, as in DeepSeek's API.
 #[expect(
     clippy::trivially_copy_pass_by_ref,
     reason = "public API mirrors the documented Rust signature with a borrow"

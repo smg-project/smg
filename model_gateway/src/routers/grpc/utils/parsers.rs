@@ -420,8 +420,8 @@ pub fn chat_reasoning_starts_in_rendered_prefill(
 /// that copy): `generation_prompt` and `continued_final_message` are the
 /// rendered prompt's (`ProcessedMessages`), not the request's. A renderer
 /// with an encoder of its own writes the generation header whatever the
-/// request asked, as the engines' own encoders do (DeepSeek V4's only as asked after a final
-/// assistant message), and its prompt arms as before; a prompt rendered without the header
+/// request asked, as the engines' own encoders do (see `ChatTemplateOutput::generation_prompt` for
+/// DeepSeek V4's), and its prompt arms as before; a prompt rendered without the header
 /// (`add_generation_prompt: false`, honoured by the renderer, and no continued message) opens no
 /// `<think>`: the completion starts in content mode after the closed last message.
 pub fn chat_reasoning_starts_in_rendered_prefill_for(

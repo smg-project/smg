@@ -5862,8 +5862,8 @@ fn a_v4_request_that_ends_with_an_assistant_message_renders_and_reports_the_gene
     }
 }
 
-/// The gateway's V4 continuation writes no header before the text in thinking mode (the V4 table
-/// starts in the thought) and DeepSeek's API's prefix header with thinking off.
+/// After an assistant message or alone, the gateway's V4 continuation takes no header in thinking
+/// mode (the V4 table starts in the thought) and the API's prefix header with thinking off.
 #[test]
 fn a_v4_continuation_ends_as_the_engine_in_thinking_mode_and_as_the_api_with_thinking_off() {
     let dir = tempfile::tempdir().unwrap();
