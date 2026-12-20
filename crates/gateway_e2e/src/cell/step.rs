@@ -484,24 +484,26 @@ impl SendStep {
     }
 
     fn check_cancel(&self) -> Result<()> {
-        let c = match self.cancel {
+        let cancel = match self.cancel {
             None => return Ok(()),
             Some(None) => bail!(
                 "`send.cancel` is null: name `after_ms` or `after_events`, or leave the key out"
             ),
-            Some(Some(c)) => c,
+            Some(Some(cancel)) => cancel,
         };
         ensure!(
             self.open && self.to.is_none(),
             "a send with `cancel` is open and goes to the gateway"
         );
-        match (c.after_ms, c.after_events) {
+        match (cancel.after_ms, cancel.after_events) {
             (Some(0), None) => bail!("`send.cancel.after_ms` is 0: wait at least 1 ms"),
             (None, Some(0)) => bail!("`send.cancel.after_events` is 0: read at least 1 event"),
             (Some(_), None) => Ok(()),
             (None, Some(_)) => {
                 ensure!(
-                    self.body.as_ref().is_some_and(|b| b["stream"] == true),
+                    self.body
+                        .as_ref()
+                        .is_some_and(|body| body["stream"] == true),
                     "`send.cancel.after_events` asks for a stream (`body.stream: true`)"
                 );
                 Ok(())
@@ -521,18 +523,21 @@ impl SendStep {
         };
         ensure!(self.open, "a send with `ends` is open");
         ensure!(!ends.is_empty(), "`send.ends` names no outcome");
-        for e in ends {
-            let s = e.status;
+        for ending in ends {
+            let status = ending.status;
             ensure!(
-                (100..600).contains(&s),
-                "`send.ends` names status {s}, which is no HTTP status"
+                (100..600).contains(&status),
+                "`send.ends` names status {status}, which is no HTTP status"
             );
             ensure!(
-                !(200..300).contains(&s),
-                "`send.ends` names success status {s}: a whole 2xx answer already ends cleanly"
+                !(200..300).contains(&status),
+                "`send.ends` names success status {status}: a whole 2xx answer already ends cleanly"
             );
             ensure!(
-                e.code.as_deref().is_none_or(|c| !c.trim().is_empty()),
+                ending
+                    .code
+                    .as_deref()
+                    .is_none_or(|code| !code.trim().is_empty()),
                 "`send.ends` names an empty `code`"
             );
         }

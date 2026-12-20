@@ -848,7 +848,13 @@ async fn send_ends_matches_code_from_header_on_messages_envelope() {
     )
     .await
     .unwrap();
-    assert_eq!(outcome, Outcome::EndedNoWorker(false, None));
+    assert_eq!(
+        outcome,
+        Outcome::Listed(ListedEnding {
+            pre_admission: false,
+            echoed_id: None,
+        })
+    );
 }
 
 #[tokio::test]

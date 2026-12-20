@@ -12,9 +12,21 @@ use crate::{
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ListedEnding {
+    pub(super) pre_admission: bool,
+    pub(super) echoed_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Outcome {
     Completed,
-    EndedNoWorker(bool, Option<String>),
+    Listed(ListedEnding),
+}
+
+enum BodyCode {
+    Present(String),
+    Omitted,
+    Invalid,
 }
 
 /// Error codes the gateway emits ahead of `ConcurrencyLimitLayer`, so `smg_http_rate_limit_total`
@@ -35,15 +47,17 @@ fn is_pre_admission(code: &str) -> bool {
     )
 }
 
-/// `Some(Some(c))` when `error.code` is a string, `Some(None)` when a JSON `error` object omits
-/// `code` (as on `/v1/messages`), and `None` for non-JSON or malformed `error.code`.
-fn body_error_code(body: &[u8]) -> Option<Option<String>> {
-    let parsed: Value = serde_json::from_slice(body).ok()?;
-    let error = parsed.get("error")?.as_object()?;
-    match error.get("code") {
-        Some(Value::String(code)) => Some(Some(code.clone())),
-        Some(_) => None,
-        None => Some(None),
+fn body_error_code(body: &[u8]) -> BodyCode {
+    let Ok(parsed) = serde_json::from_slice::<Value>(body) else {
+        return BodyCode::Invalid;
+    };
+    match parsed.get("error").and_then(Value::as_object) {
+        Some(error) => match error.get("code") {
+            Some(Value::String(code)) => BodyCode::Present(code.clone()),
+            Some(_) => BodyCode::Invalid,
+            None => BodyCode::Omitted,
+        },
+        None => BodyCode::Invalid,
     }
 }
 
@@ -86,7 +100,8 @@ pub(super) async fn held_open(
         number,
         client,
         request,
-        (streamed, after_events),
+        streamed,
+        after_events,
         &ends,
     );
     match cancel.and_then(|c| c.after_ms) {
@@ -102,10 +117,10 @@ async fn read_open(
     number: usize,
     client: Client,
     request: Request,
-    stream: (bool, Option<u64>),
+    streamed: bool,
+    after_events: Option<u64>,
     ends: &[Ending],
 ) -> Result<Outcome> {
-    let (streamed, after_events) = stream;
     let ended = |how: &str| format!("`{name}`: open request {} ended with {how}", number + 1);
     let fail_short = |seen: u64| -> Result<()> {
         if let Some(want) = after_events {
@@ -133,20 +148,20 @@ async fn read_open(
             && !response.headers().contains_key("x-smg-preempted");
         let body = read_body(&mut response, &ended, &cut).await?;
         let body_code = body_error_code(&body);
-        let match_code = body_code
-            .as_ref()
-            .and_then(|c| c.as_deref().or(header_code.as_deref()));
+        let (present, match_code) = match &body_code {
+            BodyCode::Present(code) => (Some(code.as_str()), Some(code.as_str())),
+            BodyCode::Omitted => (None, header_code.as_deref()),
+            BodyCode::Invalid => (None, None),
+        };
         if candidates().any(|e| e.code.as_deref().is_none_or(|w| match_code == Some(w))) {
             if !no_worker {
                 return Ok(Outcome::Completed);
             }
-            let gw = header_code
-                .as_deref()
-                .or_else(|| body_code.as_ref().and_then(Option::as_deref));
-            return Ok(Outcome::EndedNoWorker(
-                gw.is_some_and(is_pre_admission),
+            let gw = header_code.as_deref().or(present);
+            return Ok(Outcome::Listed(ListedEnding {
+                pre_admission: gw.is_some_and(is_pre_admission),
                 echoed_id,
-            ));
+            }));
         }
         bail!(ended(&match match_code {
             Some(code) => format!("status {status} (code `{code}`)"),

@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use reqwest::{header::CONTENT_TYPE, Client, RequestBuilder};
 use serde_json::{json, Value};
 use tokio::{
@@ -14,7 +14,7 @@ use tokio::{
 
 use super::{
     beside_open, fill, held_so_far,
-    open::{held_open, Outcome},
+    open::{held_open, ListedEnding, Outcome},
     page_beside, Answer, OpenEnded, Seen, CHAT, POLL,
 };
 use crate::{
@@ -24,7 +24,11 @@ use crate::{
     receipts::{is_acceptable_inbound_id, Receipts, REQUEST_ID_HEADER},
 };
 
-type EndedNoWorker = (u32, bool, Option<String>);
+struct OpenCorrelation<'a> {
+    send_name: &'a str,
+    receipts: &'a mut Receipts,
+    listed: &'a Mutex<Vec<(u32, ListedEnding)>>,
+}
 
 pub(crate) const MODEL: &str = "mock-model";
 pub(crate) const ROUTED_WORKER: &str = "x-smg-routed-worker-id";
@@ -77,22 +81,22 @@ pub(super) async fn run<'a>(
         let started = state.started;
         let cancel = send.cancel.flatten();
         let ends = send.ends.as_ref().and_then(Option::as_deref).unwrap_or(&[]);
-        let ended_no_worker = Arc::new(Mutex::new(Vec::<EndedNoWorker>::new()));
+        let listed = Arc::new(Mutex::new(Vec::<(u32, ListedEnding)>::new()));
         let to_gateway = send.to.is_none();
         for (number, (_, request)) in requests.into_iter().enumerate() {
-            let (name, ended, ended_no_worker, ends) = (
+            let (name, ended, listed, ends) = (
                 send.name.clone(),
                 Arc::clone(state.open_ended),
-                Arc::clone(&ended_no_worker),
+                Arc::clone(&listed),
                 ends.to_vec(),
             );
             state.open.spawn(async move {
                 let outcome = held_open(name.clone(), number, request, cancel, ends).await?;
-                if let (true, Outcome::EndedNoWorker(pa, echoed)) = (to_gateway, outcome) {
-                    ended_no_worker
+                if let (true, Outcome::Listed(ending)) = (to_gateway, outcome) {
+                    listed
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push((number as u32, pa, echoed));
+                        .push((number as u32, ending));
                 }
                 let at = started.elapsed();
                 if let Some(slot) = ended
@@ -109,16 +113,20 @@ pub(super) async fn run<'a>(
         // Each request is counted when it arrives, and the step ends when all are; held requests
         // reach a worker when the gateway lets them, so no worker count is read behind them.
         if !send.held {
-            let corr = (&*send.name, &mut state.seen.receipts, &*ended_no_worker);
-            let snap = until_counted(bed, client, state.open, target, before, sent, corr).await?;
+            let mut corr = OpenCorrelation {
+                send_name: &send.name,
+                receipts: &mut state.seen.receipts,
+                listed: &listed,
+            };
+            let snap =
+                until_counted(bed, client, state.open, target, before, sent, &mut corr).await?;
             if to_gateway {
-                let receipts = &state.seen.receipts;
+                let r = &state.seen.receipts;
                 let pre = snap
                     .iter()
-                    .filter(|(n, pa, _)| {
-                        *pa && receipts
-                            .received_of(&send.name, *n)
-                            .is_some_and(<[_]>::is_empty)
+                    .filter(|(n, e)| {
+                        e.pre_admission
+                            && r.correlation_of(&send.name, *n).is_ok_and(<[_]>::is_empty)
                     })
                     .count() as u64;
                 state
@@ -218,19 +226,33 @@ async fn counted(bed: &Bed, client: &Client, target: CountTarget<'_>) -> Result<
     Ok((primary, secondary))
 }
 
+fn timeout_target(target: CountTarget<'_>, needed: (u64, u64)) -> String {
+    match target {
+        CountTarget::PairFleet => {
+            format!("{} prefill and {} decode open requests", needed.0, needed.1)
+        }
+        CountTarget::Worker(_) | CountTarget::SingleFleet => {
+            format!("the {} open requests", needed.0)
+        }
+    }
+}
+
 fn needed_after_ended(
     bed: &Bed,
     send_name: &str,
     target: CountTarget<'_>,
     sent: u64,
-    ended: &[EndedNoWorker],
+    ended: &[(u32, ListedEnding)],
     receipts: &Receipts,
-) -> (u64, u64) {
+) -> Result<(u64, u64)> {
     let (mut p_skip, mut s_skip) = (0_u64, 0_u64);
-    for (number, _, _) in ended {
-        let Some(got) = receipts.received_of(send_name, *number) else {
-            continue;
-        };
+    for (n, _) in ended {
+        let got = receipts.correlation_of(send_name, *n).map_err(|why| {
+            anyhow!(
+                "`{send_name}`: cannot match ended open request {} to worker receipts: {why}",
+                n + 1
+            )
+        })?;
         let on = |role| {
             got.iter().any(|r| {
                 bed.workers
@@ -247,7 +269,7 @@ fn needed_after_ended(
             CountTarget::Worker(_) | CountTarget::SingleFleet => {}
         }
     }
-    (sent.saturating_sub(p_skip), sent.saturating_sub(s_skip))
+    Ok((sent.saturating_sub(p_skip), sent.saturating_sub(s_skip)))
 }
 
 /// For a send to the gateway the count assumes each request reaches one worker per side, once, so
@@ -259,9 +281,8 @@ async fn until_counted(
     target: CountTarget<'_>,
     before: (u64, u64),
     sent: u64,
-    correlation: (&str, &mut Receipts, &Mutex<Vec<EndedNoWorker>>),
-) -> Result<Vec<EndedNoWorker>> {
-    let (send_name, receipts, ended_no_worker) = correlation;
+    corr: &mut OpenCorrelation<'_>,
+) -> Result<Vec<(u32, ListedEnding)>> {
     let deadline = Instant::now() + COUNT_TIMEOUT;
     let mut last_needed = (sent, sent);
     let arrived = async {
@@ -271,27 +292,30 @@ async fn until_counted(
             while let Some(ended) = open.try_join_next() {
                 ended??;
             }
-            let snap = ended_no_worker
+            let snap = corr
+                .listed
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
             let needed = if snap.is_empty() {
                 (sent, sent)
             } else {
-                for (n, _, echoed) in &snap {
-                    if let Some(id) = echoed.as_deref().filter(|id| is_acceptable_inbound_id(id)) {
-                        receipts.rebind(send_name, *n, id);
+                for (n, ending) in &snap {
+                    if let Some(id) = &ending.echoed_id {
+                        if is_acceptable_inbound_id(id) {
+                            corr.receipts.rebind(corr.send_name, *n, id);
+                        }
                     }
                 }
                 let (records, collected) = beside_open(open, bed.collect_receipts(client)).await?;
                 collected?;
-                receipts.ingest(records);
-                needed_after_ended(bed, send_name, target, sent, &snap, receipts)
+                corr.receipts.ingest(records);
+                needed_after_ended(bed, corr.send_name, target, sent, &snap, corr.receipts)?
             };
             last_needed = needed;
             // A count read after the step's time does not end the wait.
             if target.reached_sides(before, count, needed) && Instant::now() < deadline {
-                return Ok::<Vec<EndedNoWorker>, anyhow::Error>(snap);
+                return Ok::<Vec<(u32, ListedEnding)>, anyhow::Error>(snap);
             }
             bed.all_alive()?;
             beside_open(open, sleep(POLL)).await?;
@@ -300,11 +324,11 @@ async fn until_counted(
     match timeout(COUNT_TIMEOUT, arrived).await {
         Ok(arrived) => arrived,
         Err(_) => bail!(
-            "within {} s {} did not count the {} open requests of the step: a worker counts \
+            "within {} s {} did not count {} of the step: a worker counts \
              generation requests alone, and one that the gateway holds back reaches none",
             COUNT_TIMEOUT.as_secs(),
             target.describe(),
-            last_needed.0.max(last_needed.1)
+            timeout_target(target, last_needed)
         ),
     }
 }

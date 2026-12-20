@@ -172,6 +172,13 @@ async fn a_send_to_a_worker_itself_waits_until_that_worker_has_counted_it() {
     let mut bed = bed();
     with_admin(&mut bed, "busy", &admin, "http:7002");
     let client = http::client().unwrap();
+    let mut receipts = Receipts::default();
+    let listed = Mutex::new(Vec::new());
+    let mut corr = OpenCorrelation {
+        send_name: "backlog",
+        receipts: &mut receipts,
+        listed: &listed,
+    };
     until_counted(
         &mut bed,
         &client,
@@ -179,7 +186,7 @@ async fn a_send_to_a_worker_itself_waits_until_that_worker_has_counted_it() {
         CountTarget::Worker("busy"),
         (0, 0),
         3,
-        ("backlog", &mut Receipts::default(), &Mutex::new(Vec::new())),
+        &mut corr,
     )
     .await
     .unwrap();
@@ -198,6 +205,13 @@ async fn an_open_send_to_the_gateway_waits_until_the_workers_together_have_count
     with_admin(&mut bed, "idle", &counting("http:7001"), "http:7001");
     with_admin(&mut bed, "busy", &counting("http:7002"), "http:7002");
     let client = http::client().unwrap();
+    let mut receipts = Receipts::default();
+    let listed = Mutex::new(Vec::new());
+    let mut corr = OpenCorrelation {
+        send_name: "backlog",
+        receipts: &mut receipts,
+        listed: &listed,
+    };
     until_counted(
         &mut bed,
         &client,
@@ -205,7 +219,7 @@ async fn an_open_send_to_the_gateway_waits_until_the_workers_together_have_count
         CountTarget::SingleFleet,
         (0, 0),
         4,
-        ("backlog", &mut Receipts::default(), &Mutex::new(Vec::new())),
+        &mut corr,
     )
     .await
     .unwrap();
@@ -243,6 +257,13 @@ async fn an_open_request_that_was_refused_fails_its_step_at_once_and_by_its_name
         .map(drop)
     });
     let client = http::client().unwrap();
+    let mut receipts = Receipts::default();
+    let listed = Mutex::new(Vec::new());
+    let mut corr = OpenCorrelation {
+        send_name: "backlog",
+        receipts: &mut receipts,
+        listed: &listed,
+    };
     let refused = until_counted(
         &mut bed,
         &client,
@@ -250,7 +271,7 @@ async fn an_open_request_that_was_refused_fails_its_step_at_once_and_by_its_name
         CountTarget::Worker("busy"),
         (0, 0),
         1,
-        ("backlog", &mut Receipts::default(), &Mutex::new(Vec::new())),
+        &mut corr,
     )
     .await
     .unwrap_err();
@@ -304,6 +325,13 @@ async fn an_open_request_that_failed_fails_its_step_on_the_read_that_reaches_the
         }
     };
     timeout(COUNT_TIMEOUT, finished).await.unwrap();
+    let mut receipts = Receipts::default();
+    let listed = Mutex::new(Vec::new());
+    let mut corr = OpenCorrelation {
+        send_name: "backlog",
+        receipts: &mut receipts,
+        listed: &listed,
+    };
     let refused = until_counted(
         &mut bed,
         &client,
@@ -311,7 +339,7 @@ async fn an_open_request_that_failed_fails_its_step_on_the_read_that_reaches_the
         CountTarget::Worker("busy"),
         (0, 0),
         1,
-        ("backlog", &mut Receipts::default(), &Mutex::new(Vec::new())),
+        &mut corr,
     )
     .await
     .unwrap_err();
@@ -785,12 +813,21 @@ fn mock_worker_admin(
                     .iter()
                     .enumerate()
                     .map(|(i, id)| {
-                        json!({
-                            "seq": i + 1,
-                            "arrived_unix_ns": 1,
-                            "request_id": id,
-                            "x_request_id": id,
-                        })
+                        if let Some(base) = id.strip_prefix("grpc:") {
+                            json!({
+                                "seq": i + 1,
+                                "arrived_unix_ns": 1,
+                                "request_id": format!("{base}-00000000-0000-0000-0000-000000000001"),
+                                "x_request_id": Value::Null,
+                            })
+                        } else {
+                            json!({
+                                "seq": i + 1,
+                                "arrived_unix_ns": 1,
+                                "request_id": id,
+                                "x_request_id": id,
+                            })
+                        }
                     })
                     .collect();
                 let next = records.len();
@@ -1282,7 +1319,7 @@ async fn non_held_open_send_does_not_discount_grpc_invalid_multimodal_request() 
             let n = stream.read(&mut buf).unwrap_or(0);
             if index == 0 {
                 if let Some(id) = request_id_from_http(&buf[..n]) {
-                    record_ids.lock().unwrap().push(id);
+                    record_ids.lock().unwrap().push(format!("grpc:{id}"));
                 }
                 let body = r#"{"error":{"code":"invalid_multimodal_request"}}"#;
                 let reply = format!(
@@ -1531,4 +1568,203 @@ async fn non_held_open_send_correlates_ambiguous_invalid_multimodal_request_with
     run(&step, &mut pre_bed, &client, &mut state).await.unwrap();
     assert_eq!(seen.open_admitted.get("gw_mm"), Some(&2));
     open.abort_all();
+}
+
+#[tokio::test]
+async fn non_held_open_send_refuses_empty_body_rid_and_ambiguous_ids_at_runtime() {
+    use crate::bed::tests::{gateway_of, writing};
+
+    let client = http::client().unwrap();
+
+    let body_400 = r#"{"error":{"code":"invalid_multimodal_request"}}"#;
+    let reply_400 = format!(
+        "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\n\
+         x-smg-error-code: invalid_multimodal_request\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n{body_400}",
+        body_400.len()
+    );
+    let mut rid_bed = bed();
+    *gateway_of(&mut rid_bed) = writing(move |_| reply_400.clone());
+    with_admin(
+        &mut rid_bed,
+        "idle",
+        &idle_admin("http:7001", 0),
+        "http:7001",
+    );
+    with_admin(
+        &mut rid_bed,
+        "busy",
+        &idle_admin("http:7002", 0),
+        "http:7002",
+    );
+    let mut open = JoinSet::new();
+    let open_ended = OpenEnded::default();
+    let mut own = BTreeMap::new();
+    let mut held = None;
+    let mut seen = Seen::default();
+    let empty_rid: SendStep = serde_yaml::from_str(
+        "{ as: empty_rid, count: 1, open: true, body: { model: mock-model, rid: \"\" }, \
+         ends: [{ status: 400 }] }",
+    )
+    .unwrap();
+    let mut state = State {
+        started: Instant::now(),
+        open: &mut open,
+        open_ended: &open_ended,
+        own: &mut own,
+        held: &mut held,
+        seen: &mut seen,
+        id_headers: &[],
+    };
+    let err = timeout(
+        Duration::from_secs(2),
+        run(&empty_rid, &mut rid_bed, &client, &mut state),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("empty `body.rid`"), "{err:#}");
+    open.abort_all();
+
+    let body_413 = r#"{"error":{"code":"request_body_too_large"}}"#;
+    let reply_413 = format!(
+        "HTTP/1.1 413 Payload Too Large\r\ncontent-type: application/json\r\n\
+         x-smg-error-code: request_body_too_large\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n{body_413}",
+        body_413.len()
+    );
+    let mut amb_bed = bed();
+    *gateway_of(&mut amb_bed) = writing(move |_| reply_413.clone());
+    with_admin(
+        &mut amb_bed,
+        "idle",
+        &idle_admin("http:7001", 0),
+        "http:7001",
+    );
+    with_admin(
+        &mut amb_bed,
+        "busy",
+        &idle_admin("http:7002", 0),
+        "http:7002",
+    );
+    let mut open = JoinSet::new();
+    let open_ended = OpenEnded::default();
+    let mut own = BTreeMap::new();
+    let mut held = None;
+    let mut seen = Seen::default();
+    let shared_step: SendStep = serde_yaml::from_str(
+        "{ as: shared_413, count: 2, open: true, headers: { x-request-id: same }, \
+         ends: [{ status: 413 }] }",
+    )
+    .unwrap();
+    let mut state = State {
+        started: Instant::now(),
+        open: &mut open,
+        open_ended: &open_ended,
+        own: &mut own,
+        held: &mut held,
+        seen: &mut seen,
+        id_headers: &[],
+    };
+    let err = timeout(
+        Duration::from_secs(2),
+        run(&shared_step, &mut amb_bed, &client, &mut state),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("cannot match ended open request"),
+        "{err:#}"
+    );
+    open.abort_all();
+}
+
+#[test]
+fn needed_after_ended_handles_pair_sides_stale_index_and_timeout_targets() {
+    use crate::{
+        bed::tests::{bed_of, on_port},
+        cell::Worker,
+        receipts::Receipt,
+    };
+
+    let mut pd = bed_of(&[
+        ("p", "http://127.0.0.1:7001"),
+        ("d", "http://127.0.0.1:7002"),
+    ]);
+    let prefill: Worker = serde_yaml::from_str("{ name: p, role: prefill }").unwrap();
+    let decode: Worker = serde_yaml::from_str("{ name: d, role: decode }").unwrap();
+    on_port(&mut pd, "p", 7001, &prefill);
+    on_port(&mut pd, "d", 7002, &decode);
+
+    let mut receipts = Receipts::default();
+    let id0 = receipts.issue("pair", 0, None, true, None, None);
+    let _id1 = receipts.issue("pair", 1, None, true, None, None);
+    assert!(
+        receipts.correlation_of("pair", 0).is_err(),
+        "stale index before ingest must fail closed"
+    );
+    receipts.ingest([Receipt {
+        worker: "p".to_string(),
+        role: Some("prefill".to_string()),
+        seq: 1,
+        arrived_unix_ns: 1,
+        request_id: id0.clone(),
+        x_request_id: Some(id0),
+    }]);
+    let ending = |pre_admission| ListedEnding {
+        pre_admission,
+        echoed_id: None,
+    };
+    assert_eq!(
+        needed_after_ended(
+            &pd,
+            "pair",
+            CountTarget::PairFleet,
+            2,
+            &[(0, ending(false))],
+            &receipts,
+        )
+        .unwrap(),
+        (2, 1)
+    );
+    assert_eq!(
+        needed_after_ended(
+            &pd,
+            "pair",
+            CountTarget::PairFleet,
+            2,
+            &[(1, ending(false))],
+            &receipts,
+        )
+        .unwrap(),
+        (1, 1)
+    );
+
+    let mut shared = Receipts::default();
+    let _ = shared.issue("dup", 0, None, true, Some("same"), None);
+    let _ = shared.issue("dup", 1, None, true, Some("same"), None);
+    shared.ingest([]);
+    let err = needed_after_ended(
+        &pd,
+        "dup",
+        CountTarget::PairFleet,
+        2,
+        &[(0, ending(true))],
+        &shared,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("cannot match ended open request 1"),
+        "{err:#}"
+    );
+
+    assert_eq!(
+        timeout_target(CountTarget::SingleFleet, (1, 2)),
+        "the 1 open requests"
+    );
+    assert_eq!(
+        timeout_target(CountTarget::PairFleet, (2, 1)),
+        "2 prefill and 1 decode open requests"
+    );
 }

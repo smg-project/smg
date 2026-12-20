@@ -306,14 +306,30 @@ impl Receipts {
             .collect()
     }
 
-    pub(crate) fn received_of(&self, send: &str, number: u32) -> Option<&[Receipt]> {
+    /// A request's receipts, or an error when they cannot be correlated (stale index,
+    /// ambiguity, empty `body.rid`, or an ID the gateway replaces).
+    pub(crate) fn correlation_of(&self, send: &str, number: u32) -> Result<&[Receipt], String> {
+        let n = self.sent.len();
+        if self.by_sent.len() != n || self.ambiguous_by_sent.len() != n {
+            return Err("receipts are not indexed".into());
+        }
         let i = self
             .sent
             .iter()
-            .position(|e| e.send == send && e.number == number)?;
-        let ok = self.ambiguous_by_sent.get(i).copied().flatten().is_none()
-            && is_acceptable_inbound_id(self.sent[i].effective_id());
-        ok.then(|| self.by_sent.get(i).map_or(&[][..], Vec::as_slice))
+            .position(|e| e.send == send && e.number == number)
+            .ok_or_else(|| format!("request {} was not recorded", number + 1))?;
+        if let Some(note) = self.ambiguous_by_sent[i] {
+            return Err(self.ambiguous_notes[note].clone());
+        }
+        let entry = &self.sent[i];
+        let id = entry.effective_id();
+        if entry.rid.as_deref() == Some("") {
+            return Err("empty `body.rid`".into());
+        }
+        if !is_acceptable_inbound_id(id) {
+            return Err(format!("request id `{id}` is replaced by the gateway"));
+        }
+        Ok(self.by_sent[i].as_slice())
     }
 
     pub fn of_send<'a>(&'a self, send: &'a str) -> impl Iterator<Item = (&'a Sent, &'a [Receipt])> {

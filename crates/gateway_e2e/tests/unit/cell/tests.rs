@@ -3534,3 +3534,38 @@ fn an_open_send_on_generate_over_grpc_is_refused() {
         assert!(got.contains(want), "expected `{want}`, got `{got}`");
     }
 }
+
+#[test]
+fn send_ends_refuses_shared_request_ids_and_empty_grpc_rid() {
+    let shared = "\
+shows: A cell.
+workers: [{ name: a }]
+script:
+  - send: { as: s, open: true, count: 2, headers: { x-request-id: same }, ends: [{ status: 413 }] }
+expect:
+  - metric: { name: smg_http_responses_total, min: 1 }
+";
+    let got = refusal(shared);
+    assert!(
+        got.contains("step 1 of the script:")
+            && got.contains("one literal `x-request-id`")
+            && got.contains("`send.ends`"),
+        "unexpected refusal: {got}"
+    );
+
+    let empty_grpc_rid = "\
+shows: A cell.
+workers: [{ name: a, wire: grpc }]
+script:
+  - send: { as: s, open: true, count: 1, body: { model: mock-model, rid: \"\", messages: [{ role: user, content: hi }] }, ends: [{ status: 400 }] }
+expect:
+  - metric: { name: smg_http_responses_total, min: 1 }
+";
+    let got = refusal(empty_grpc_rid);
+    assert!(
+        got.contains("step 1 of the script:")
+            && got.contains("empty `body.rid`")
+            && got.contains("`send.ends`"),
+        "unexpected refusal: {got}"
+    );
+}
