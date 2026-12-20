@@ -185,7 +185,8 @@ request ──> route (HTTP or gRPC, any family)
   Under a controller that cap is the fleet's, so the gateway refuses no spec by it.
   It keeps fewer held requests than that bound instead: the next one that would wait is refused as at a full hold, and its ticket is given up.
 
-  A pair that had its turn takes its prefill slot like any pair.
+  Beside a supplied spec the start refuses the prefill admission's three flags, so a pair waits for no prefill slot there.
+  Under a controller with no supplied spec a pair that had its turn takes its prefill slot like any pair.
   Where the slot comes later than the turn's five seconds ([a ticket's life](admission.md#a-tickets-life)), the pair asks again as a new arrival, inside its first ticket's wait.
   With the prefill admission on, a pair that leaves that queue for a hold is counted there under `unavailable`.
 
@@ -308,7 +309,8 @@ request ──> route (HTTP or gRPC, any family)
   The engine's counts of sends take a send at its dispatch, and a pair's decode where its side is issued.
   So of a pair that a route refuses between its selection and its send, classic's count keeps both sides and the engine's keeps the decode alone.
   Decision 16 settles that the engine's count stays, and that a request that is never sent is not counted.
-  That decision was turned for a pair's decode alone.
+  That decision was turned for a pair's decode, and for a single a controller places, whose dispatch it hears a round trip late.
+  A single placed in the gateway's own process stays under it: its guard tells the dispatch with no round trip.
 
   The regular HTTP router's typed route and its streamed pass-through tell the engine that end's outcome, through the handle of section 8.2: the status the route records on the worker, and its class by the gateway's one mapping.
   An answer read whole is reported through the answer the route keeps, where the route records its status.

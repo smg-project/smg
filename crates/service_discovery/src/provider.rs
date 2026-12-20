@@ -1,9 +1,3 @@
-//! The contract between a worker-discovery provider and the shared reconciler.
-//!
-//! A provider turns its source (Kubernetes Pods, a JSON manifest, Slurm jobs or a Consul
-//! service) into these types and nothing else. The reconciler sees only these, so it learns
-//! which kind of source produced a worker only through the [`DiscoveryKind`] it is handed.
-
 use std::collections::BTreeMap;
 #[cfg(any(feature = "consul", feature = "slurm"))]
 use std::net::Ipv6Addr;
@@ -22,7 +16,6 @@ use smg_worker::identity::endpoint::EndpointError;
 ))]
 use super::series;
 
-/// Which provider produced a snapshot. A kind is present in a build that holds its provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum DiscoveryKind {
     #[cfg(any(test, feature = "kubernetes"))]
@@ -38,11 +31,7 @@ pub(super) enum DiscoveryKind {
 }
 
 impl DiscoveryKind {
-    /// The value written to the provider label on every worker this provider registers, and
-    /// matched to decide which workers it owns.
-    ///
-    /// Its own value, not the metric label (they already differ for `InferencePool`):
-    /// renaming a metric must not silently orphan registered workers.
+    /// Not the metric label: renaming a metric must not silently orphan registered workers.
     pub(super) fn as_label(self) -> &'static str {
         match self {
             #[cfg(any(test, feature = "kubernetes"))]
@@ -60,7 +49,6 @@ impl DiscoveryKind {
         }
     }
 
-    /// The `discovery` value on discovery metrics.
     pub(super) fn metric_label(self) -> &'static str {
         match self {
             #[cfg(any(test, feature = "kubernetes"))]
@@ -77,15 +65,11 @@ impl DiscoveryKind {
     }
 }
 
-/// The worker types a routing mode accepts, for a provider whose records name
-/// their own type.
+/// The worker types a routing mode accepts, for a provider whose records name their own type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Roles {
-    /// Regular workers alone.
     Regular,
-    /// Prefill and decode workers.
     PrefillDecode,
-    /// Encode, prefill and decode workers.
     EncodePrefillDecode,
 }
 
@@ -106,8 +90,6 @@ impl Roles {
         )
     }
 
-    /// The type of a record that names none. Regular routing has only one; a
-    /// disaggregated record must say which pool it joins.
     #[cfg(any(feature = "consul", feature = "file"))]
     pub(super) fn default_type(self) -> Option<WorkerType> {
         (self == Self::Regular).then_some(WorkerType::Regular)
@@ -123,9 +105,6 @@ impl Roles {
     }
 }
 
-/// The endpoint of a server on `host` (a name or an address, IPv6 bracketed
-/// or not) and `port`, with no scheme, so registration probes for HTTP and
-/// gRPC both.
 #[cfg(any(feature = "consul", feature = "slurm"))]
 pub(super) fn endpoint_at(host: &str, port: u16) -> Result<Endpoint, EndpointError> {
     let authority = if host.parse::<Ipv6Addr>().is_ok() {
@@ -136,27 +115,11 @@ pub(super) fn endpoint_at(host: &str, port: u16) -> Result<Endpoint, EndpointErr
     Endpoint::parse(&authority)
 }
 
-/// One worker exactly as a provider describes it: the whole contract between a
-/// provider and the reconciler.
-///
-/// Flat on purpose: [`Self::fingerprint`] names every field and decides which are
-/// configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct DiscoveredWorker {
-    /// The provider's stable identity for this worker instance, unique within a snapshot.
-    /// A different value at an endpoint means a different instance there, which the
-    /// reconciler removes and re-registers. The same instance republished with a different
-    /// [`Self::fingerprint`] is updated in place.
-    ///
-    /// Kubernetes uses `{pod_uid}:{port}` (one Pod can serve several ports), and an
-    /// `InferencePool` projection `{namespace}/{name}:{pod_uid}:{port}`, so a backend that
-    /// moves to another pool is a new instance. A Pod recreated at the same address gets a
-    /// new UID. A container restart inside one Pod keeps the UID and the IP, so it is the
-    /// same instance and is not replaced; recovering from it is the health checker's job.
+    /// Stable identity of the worker instance, unique within a snapshot; a different value at an
+    /// endpoint is a different instance, which the reconciler removes and re-registers.
     pub(super) discovery_id: String,
-    /// Parsed once by the provider, so a bad address is reported against the record that
-    /// published it; held parsed so a derived `Debug` goes through [`Endpoint`]'s credential
-    /// masking.
     pub(super) endpoint: Endpoint,
     pub(super) worker_type: WorkerType,
     pub(super) bootstrap_port: Option<u16>,
@@ -164,43 +127,17 @@ pub(super) struct DiscoveredWorker {
     pub(super) kv_connector: Option<String>,
     pub(super) kv_role: Option<String>,
     pub(super) kv_engine_id: Option<String>,
-    /// The worker's explicit prefill/decode pairing protocol, where the provider's source
-    /// states one (Kubernetes: a Pod label). On the worker spec it outranks the protocol an
-    /// engine reports about itself.
     pub(super) pairing_protocol: Option<String>,
-    /// Digest tag of out-of-band transport configuration (such as a Gateway API
-    /// `BackendTLSPolicy` for an `InferencePool`). Hashed into [`Self::fingerprint`] when
-    /// present, so CA or client-certificate rotation upserts the worker in place, with no
-    /// policy digest on worker labels.
     pub(super) transport_tag: Option<String>,
-    /// Full 32-byte `BackendTlsPolicyConfig` BLAKE3 digest, carried on the registration job
-    /// (outside `WorkerSpec` and labels) so registration verifies the live
-    /// `PoolBackendTlsRegistry` matches the policy stamped into [`Self::fingerprint`] before
-    /// probing and before committing.
     pub(super) expected_pool_tls_digest: Option<[u8; 32]>,
-    /// Labels written verbatim on the worker: Kubernetes' Pod name and UID, and an
-    /// `InferencePool` projection's `smg.ai/inference-pool` label, which request routing
-    /// scopes by. The reconciler never interprets them and they do not move the
-    /// fingerprint, so a label whose value can change for the same instance must derive
-    /// from [`Self::discovery_id`] (as the pool label does) or become a typed field.
+    /// They do not move the fingerprint, so a label whose value can change for the same instance
+    /// must derive from [`Self::discovery_id`] or become a typed field.
     pub(super) compat_labels: BTreeMap<String, String>,
 }
 
 impl DiscoveredWorker {
-    /// A deterministic BLAKE3 fingerprint of the worker's configuration.
-    ///
-    /// The encoding is explicit, not derived: versioned, each field framed by `hash_field`,
-    /// so a later change to the projection cannot silently collide with this one. The endpoint is
-    /// hashed as rendered, scheme included, because the spelling decides how the worker is
-    /// registered (`h:p` dual-probes HTTP and gRPC; `grpc://h:p` does not); spellings that
-    /// parse to the same endpoint hash identically.
-    ///
-    /// The reconciler stamps this on every worker it registers. When the stamp on the same
-    /// instance no longer matches the published record, it re-registers the record with an
-    /// Upsert, in place: no removal and no drain, unlike a new `discovery_id`.
-    ///
-    /// Never log this next to the endpoint: the rendered form can carry credentials, and
-    /// the pair would let a reader test guesses offline.
+    /// Never log this next to the endpoint: the rendered form can carry credentials, and the pair
+    /// would let a reader test guesses offline.
     pub(super) fn fingerprint(&self) -> String {
         // Exhaustive, no `..`: a new field is a compile error until hashed or set aside.
         let DiscoveredWorker {
@@ -229,15 +166,12 @@ impl DiscoveredWorker {
         hash_field(&mut hasher, kv_connector.as_deref());
         hash_field(&mut hasher, kv_role.as_deref());
         hash_field(&mut hasher, kv_engine_id.as_deref());
-        // Written only where stated, under a tag of its own: a worker that states none keeps
-        // the fingerprint it had before the field was read, so adding the field re-registers
-        // nobody.
+        // Written only where stated, under a tag of its own, so a worker that states none keeps
+        // its fingerprint and adding the field re-registers nobody.
         if let Some(protocol) = pairing_protocol {
             hasher.update(b"pairing_protocol");
             hash_field(&mut hasher, Some(protocol));
         }
-        // Same rule: written only when present, so a worker with none keeps its earlier
-        // fingerprint.
         if let Some(tag) = transport_tag {
             hasher.update(b"transport_tag");
             hash_field(&mut hasher, Some(tag));
@@ -246,10 +180,7 @@ impl DiscoveredWorker {
     }
 }
 
-/// Write one field of the fingerprint: a presence byte, then — when present —
-/// the value's length and bytes. The presence byte separates absent from
-/// empty; the length is what stops a value containing that byte from forging
-/// the boundary to the next field.
+/// The length prefix stops a value from forging the boundary to the next field.
 fn hash_field(hasher: &mut blake3::Hasher, value: Option<&str>) {
     match value {
         None => {

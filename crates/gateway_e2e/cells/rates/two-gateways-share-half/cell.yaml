@@ -1,0 +1,66 @@
+shows: With no controller, each of two gateways under one spec and a share of one half passes four of ten requests under a budget of eight, eight together, and refuses six with 429 policy_rate_limit_exceeded.
+
+not_under:
+  - file: not-under-auto-share.yaml
+    why: With the share written auto each gateway passes eight, sixteen together.
+
+gateways: [g1, g2]
+
+workers:
+  - name: a
+
+script:
+  # Ten at once to each gateway: more than the whole budget.
+  - mark: burst-g1-start
+  - send: { as: burst-g1, via: g1, count: 10, at_once: true }
+  - mark: burst-g2-start
+  - send: { as: burst-g2, via: g2, count: 10, at_once: true }
+
+expect:
+  - answers:
+      of: burst-g1
+      status: { 200: 4, 429: 6 }
+      worker: { a: 4 }
+  - answers:
+      of: burst-g1
+      only: 429
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        # Half of eight a minute frees one request each 15 seconds.
+        retry-after: { min: 15, max: 15, less_seconds_since: burst-g1-start }
+  - answers:
+      of: burst-g1
+      only: 429
+      status: 429
+      headers:
+        retry-after: { min: 1 }
+  - answers:
+      of: burst-g2
+      status: { 200: 4, 429: 6 }
+      worker: { a: 4 }
+  - answers:
+      of: burst-g2
+      only: 429
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 15, max: 15, less_seconds_since: burst-g2-start }
+  - answers:
+      of: burst-g2
+      only: 429
+      status: 429
+      headers:
+        retry-after: { min: 1 }
+  # The budget and no more: the two halves add up to it.
+  - received: { a: 8 }
+  - metric:
+      of: each
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: passed }
+      is: 4
+  - metric:
+      of: each
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: refused, amount: requests }
+      is: 6

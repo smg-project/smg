@@ -1,8 +1,3 @@
-//! Streaming processor for Anthropic Messages API
-//!
-//! Handles both passthrough (no MCP) and MCP tool loop streaming paths,
-//! composing worker, sse, and mcp primitives.
-
 use std::{io, time::Instant};
 
 use axum::{
@@ -28,11 +23,8 @@ use crate::{
     sse::SseEncoder,
 };
 
-/// Channel buffer size for SSE events sent to the client.
 const SSE_CHANNEL_SIZE: usize = 128;
 
-/// Execute a streaming Messages API request, handling both
-/// passthrough (no MCP) and MCP tool loop paths.
 pub(crate) async fn execute(router: &RouterContext, req_ctx: RequestContext) -> Response {
     if req_ctx.mcp_servers.is_some() {
         return execute_mcp_streaming(router, req_ctx);
@@ -40,11 +32,6 @@ pub(crate) async fn execute(router: &RouterContext, req_ctx: RequestContext) -> 
     execute_passthrough(router, &req_ctx).await
 }
 
-// ============================================================================
-// Passthrough streaming (no MCP)
-// ============================================================================
-
-/// Direct streaming: send request and wrap in SSE response.
 async fn execute_passthrough(router: &RouterContext, req_ctx: &RequestContext) -> Response {
     let model_id = &req_ctx.model_id;
     let start_time = Instant::now();
@@ -70,7 +57,6 @@ async fn execute_passthrough(router: &RouterContext, req_ctx: &RequestContext) -
     build_streaming_response(response, model_id, start_time).await
 }
 
-/// Build a streaming SSE response.
 async fn build_streaming_response(
     response: reqwest::Response,
     model_id: &str,
@@ -99,7 +85,6 @@ async fn build_streaming_response(
     sse::build_sse_response(status, headers, body)
 }
 
-/// Handle a non-success streaming response.
 async fn build_streaming_error_response(
     response: reqwest::Response,
     model_id: &str,
@@ -112,7 +97,6 @@ async fn build_streaming_error_response(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
 
-    // If it's an SSE error stream, pass it through
     if content_type
         .to_ascii_lowercase()
         .contains("text/event-stream")
@@ -132,15 +116,9 @@ async fn build_streaming_error_response(
         return sse::build_sse_response(status, headers, body);
     }
 
-    // Non-SSE error: read the body and return a proper error response
     worker::handle_error_response(response, model_id, start_time).await
 }
 
-// ============================================================================
-// MCP streaming (tool loop)
-// ============================================================================
-
-/// Spawn the MCP tool loop in a background task and return an SSE response.
 fn execute_mcp_streaming(router: &RouterContext, req_ctx: RequestContext) -> Response {
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(SSE_CHANNEL_SIZE);
 
@@ -177,7 +155,6 @@ fn execute_mcp_streaming(router: &RouterContext, req_ctx: RequestContext) -> Res
         })
 }
 
-/// Run the MCP tool loop, sending SSE events to the client via `tx`.
 async fn run_tool_loop(
     tx: mpsc::Sender<Result<Bytes, io::Error>>,
     router: RouterContext,
@@ -187,7 +164,6 @@ async fn run_tool_loop(
     let mcp_servers = req_ctx.mcp_servers.take().unwrap_or_default();
     let session = McpToolSession::new(&router.mcp_orchestrator, mcp_servers, session_id);
 
-    // Inject MCP tools into the request as regular tools
     mcp::inject_mcp_tools_into_request(&mut req_ctx.request, &session);
 
     let mut global_index: u32 = 0;
@@ -195,7 +171,6 @@ async fn run_tool_loop(
     let mut total_output_tokens: u32 = 0;
     let mut is_first_iteration = true;
     let mut calls_run = 0;
-    // Reusable SSE encoder shared across every event emitted for this stream.
     let mut encoder = SseEncoder::new();
 
     for _iteration in 0..DEFAULT_MAX_ITERATIONS {
@@ -205,7 +180,6 @@ async fn run_tool_loop(
         let response = send_streaming_request(&router, &req_ctx, start_time).await?;
         let response = upstream_answer(response, &req_ctx.model_id, start_time)?;
 
-        // Consume the upstream SSE stream
         let result = sse::consume_and_forward(
             &tx,
             &mut encoder,
@@ -219,7 +193,6 @@ async fn run_tool_loop(
         let consumed = result.map_err(|e| stream_failure(e, &req_ctx.model_id, start_time))?;
         is_first_iteration = false;
 
-        // Accumulate usage
         if let Some(ref usage) = consumed.usage {
             total_output_tokens += usage.output_tokens;
             if let Some(input) = usage.input_tokens {
@@ -227,7 +200,6 @@ async fn run_tool_loop(
             }
         }
 
-        // Check if we should continue the tool loop
         match mcp::process_iteration(
             &consumed.iteration,
             &session,
@@ -251,7 +223,6 @@ async fn run_tool_loop(
                 return Err(msg);
             }
             mcp::ToolLoopAction::Continue(cont) => {
-                // Emit mcp_tool_result events for each completed tool call
                 for call in &cont.mcp_calls {
                     if !sse::emit_mcp_tool_result(&tx, &mut encoder, call, &mut global_index).await
                     {
@@ -259,7 +230,6 @@ async fn run_tool_loop(
                     }
                 }
 
-                // Append assistant + tool_result messages for next iteration
                 req_ctx.request.messages.push(InputMessage {
                     role: Role::Assistant,
                     content: InputContent::Blocks(cont.assistant_blocks),
@@ -272,7 +242,6 @@ async fn run_tool_loop(
         }
     }
 
-    // Max iterations exceeded
     warn!(
         "Streaming MCP tool loop exceeded max iterations ({})",
         DEFAULT_MAX_ITERATIONS
@@ -282,8 +251,7 @@ async fn run_tool_loop(
     Ok(())
 }
 
-/// Send a streaming request to the pre-selected worker; `start_time` is the
-/// iteration's start, the duration a failed send is counted with.
+/// `start_time` is the iteration's start, the duration a failed send is counted with.
 async fn send_streaming_request(
     router: &RouterContext,
     req_ctx: &RequestContext,
@@ -313,10 +281,6 @@ async fn send_streaming_request(
     Ok(response)
 }
 
-/// The upstream's answer for one iteration of the tool loop: a success passes;
-/// an error status is counted against the model under `backend_error` and the
-/// status's reason, as the passthrough stream counts it, and ends the loop
-/// with the error the client is told.
 fn upstream_answer(
     response: reqwest::Response,
     model_id: &str,
@@ -335,12 +299,7 @@ fn upstream_answer(
     Err(format!("Worker returned error status: {status}"))
 }
 
-/// Count a stream that broke under the loop against the model, by what
-/// broke: a read past the time bound is a deadline, an unreadable upstream
-/// frame a bad response (as a body that does not parse is), a dropped
-/// connection a transport disconnect. A
-/// client that went away is not counted, since that is no failure of the
-/// upstream. The error's text passes through either way.
+/// A client that went away is not counted, since that is no failure of the upstream.
 fn stream_failure(error: sse::StreamFailure, model_id: &str, start_time: Instant) -> String {
     let labels = match &error {
         sse::StreamFailure::ClientGone => None,

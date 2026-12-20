@@ -1,6 +1,3 @@
-//! Redacted operator snapshots cannot seed replication. An empty slice list requests all slices
-//! with keys and skips sessions without keys. Explicit session requests require keys.
-
 use tokio::sync::OwnedMutexGuard;
 use tonic::{Response, Status};
 
@@ -23,8 +20,6 @@ fn snapshot(slices: &[proto::snapshot_request::Slice]) -> Request<proto::Snapsho
 
 const STANDBY: &str = "controller-2";
 
-/// The leader starts in term 1. The standby saw term 4 on the lease but has never led
-/// or applied a frame. Its snapshot term must come from the log it follows.
 struct Pair {
     leading: Elector,
     leader: Service,
@@ -35,7 +30,6 @@ struct Pair {
 }
 
 impl Pair {
-    /// With a source, each replica applies the same file independently at startup.
     fn new(sourced: bool) -> Self {
         let (leading, led, leader) = electing(true);
         let candidate = Elector::alone("controller-2@10.0.0.9:30100", outlasting())
@@ -115,7 +109,6 @@ impl Pair {
     }
 }
 
-/// The worker ID and revision identify a row for patches. Retained generations allow rollback.
 #[tokio::test]
 async fn the_leader_serves_the_snapshot_of_its_rows_and_its_spec() {
     use proto::snapshot_request::Slice;
@@ -149,7 +142,6 @@ async fn the_leader_serves_the_snapshot_of_its_rows_and_its_spec() {
     let Some(proto::worker_event::Event::Registered(stated)) = registered.event else {
         panic!("a registration's event: {registered:?}");
     };
-    // The registration's answer tells its caller the URL it stated.
     assert_eq!(stated.url, url);
 
     let answer = control
@@ -215,7 +207,123 @@ async fn the_leader_serves_the_snapshot_of_its_rows_and_its_spec() {
     assert!(status.workers.is_empty() && status.spec.is_some());
 }
 
-/// An unsynced nonleader returns the watch refusal before inspecting snapshot fields.
+#[tokio::test]
+async fn a_snapshot_keeps_data_parallel_engine_hosts_ports_and_ranks() {
+    use prost::Message as _;
+    use proto::snapshot_request::Slice;
+
+    let (_dir, _elector, _standing, control) = stored(true);
+    for url in [
+        "grpc://engine-0:50051",
+        "grpc://operator-name:s3cret-word@engine-1:50051",
+    ] {
+        let request = proto::RegisterWorkerRequest {
+            spec: Some(proto::WorkerSpec {
+                url: url.to_owned(),
+                wire: proto::WireMode::Grpc as i32,
+                role: proto::Role::Single as i32,
+                models: vec!["model-a".to_owned()],
+                dp_size: 4,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        control
+            .register_worker(from("operator-a", request))
+            .await
+            .expect("registered");
+    }
+
+    let answer = control
+        .get_snapshot(snapshot(&[Slice::Workers]))
+        .await
+        .expect("a snapshot")
+        .into_inner();
+    let shown: Vec<(&str, &str, &str, u32, u32)> = answer
+        .workers
+        .iter()
+        .map(|row| {
+            (
+                row.url.as_str(),
+                row.registration_key.as_str(),
+                row.engine.as_str(),
+                row.dp_rank,
+                row.dp_size,
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        vec![
+            (
+                "grpc://engine-0:50051@0",
+                "grpc://engine-0:50051@0",
+                "grpc://engine-0:50051",
+                0,
+                4,
+            ),
+            (
+                "grpc://engine-0:50051@1",
+                "grpc://engine-0:50051@1",
+                "grpc://engine-0:50051",
+                1,
+                4,
+            ),
+            (
+                "grpc://engine-0:50051@2",
+                "grpc://engine-0:50051@2",
+                "grpc://engine-0:50051",
+                2,
+                4,
+            ),
+            (
+                "grpc://engine-0:50051@3",
+                "grpc://engine-0:50051@3",
+                "grpc://engine-0:50051",
+                3,
+                4,
+            ),
+            (
+                "grpc://engine-1:50051@0",
+                "grpc://engine-1:50051@0",
+                "grpc://engine-1:50051",
+                0,
+                4,
+            ),
+            (
+                "grpc://engine-1:50051@1",
+                "grpc://engine-1:50051@1",
+                "grpc://engine-1:50051",
+                1,
+                4,
+            ),
+            (
+                "grpc://engine-1:50051@2",
+                "grpc://engine-1:50051@2",
+                "grpc://engine-1:50051",
+                2,
+                4,
+            ),
+            (
+                "grpc://engine-1:50051@3",
+                "grpc://engine-1:50051@3",
+                "grpc://engine-1:50051",
+                3,
+                4,
+            ),
+        ]
+    );
+    let bytes = answer.encode_to_vec();
+    for secret in ["s3cret-word", "operator-name"] {
+        assert!(
+            !bytes
+                .windows(secret.len())
+                .any(|window| window == secret.as_bytes()),
+            "the snapshot tells {secret}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_replica_that_is_not_synced_serves_no_snapshot() {
     use proto::snapshot_request::Slice;
@@ -243,7 +351,6 @@ async fn a_replica_that_is_not_synced_serves_no_snapshot() {
     refuses(&pair.standby).await;
 }
 
-/// A synced standby gets rows and spec status from the log but uses local plugins and KV tables.
 #[tokio::test]
 async fn a_synced_standby_serves_its_leaders_rows_and_status_and_its_own_summary() {
     use proto::snapshot_request::Slice;
@@ -256,7 +363,6 @@ async fn a_synced_standby_serves_its_leaders_rows_and_status_and_its_own_summary
 
     let pair = Pair::new(true);
     let leader = &pair.leader.shared;
-    // A second document, which the standby did not read itself.
     let changed = leader.generations.apply(RANDOM.into(), Format::Yaml);
     changed.expect("a changed document");
     let registered = |key: &str| {
@@ -281,7 +387,6 @@ async fn a_synced_standby_serves_its_leaders_rows_and_status_and_its_own_summary
     let heard = registered("grpc://10.0.0.5:8000");
     let _quiet = registered("grpc://10.0.0.6:8000");
     pair.follow();
-    // The standby's own streams wrote two blocks; its leader's wrote none.
     let tables = pair.standby.shared.objects.kv_tables();
     let tables = tables.expect("the replica's tables");
     assert_eq!(
@@ -298,7 +403,6 @@ async fn a_synced_standby_serves_its_leaders_rows_and_status_and_its_own_summary
         |answer: &proto::Snapshot| (answer.term, answer.generation, answer.controller_id.clone());
     assert_eq!(header(&led), (1, 2, ID.to_owned()));
     assert_eq!(header(&followed), (1, 2, STANDBY.to_owned()));
-    // Each replica measures row age on its own clock.
     let rows = |answer: &proto::Snapshot| {
         let mut rows = answer.workers.clone();
         for row in &mut rows {
@@ -332,7 +436,6 @@ async fn a_synced_standby_serves_its_leaders_rows_and_status_and_its_own_summary
     assert!(followed.plugins.is_empty() && led.plugins.is_empty());
 }
 
-/// Local data could hide the leader's health observations, load reports, leases and sessions.
 #[tokio::test]
 async fn a_synced_standby_refuses_its_leaders_own_state_by_the_slices_names() {
     use proto::snapshot_request::Slice;
@@ -346,13 +449,11 @@ async fn a_synced_standby_refuses_its_leaders_own_state_by_the_slices_names() {
         (&[Slice::Loads], "SLICE_LOADS"),
         (&[Slice::Leases], "SLICE_LEASES"),
         (&[Slice::Gateways], "SLICE_GATEWAYS"),
-        // A single leader-only slice rules out a partial answer.
         (&[Slice::Workers, Slice::Health], "SLICE_HEALTH"),
         (
             &[Slice::Gateways, Slice::Spec, Slice::KvIndex],
             "SLICE_GATEWAYS",
         ),
-        // Every one, in the contract's order whatever the request's.
         (
             &[
                 Slice::Gateways,
@@ -388,7 +489,6 @@ async fn a_synced_standby_refuses_its_leaders_own_state_by_the_slices_names() {
     assert_eq!((every.controller_id.as_str(), every.truncated), (ID, false));
 }
 
-/// The log carries no session pins, so a standby cannot report the leader's pins.
 #[tokio::test]
 async fn a_synced_standby_refuses_the_sessions_slice_by_its_name() {
     use proto::snapshot_request::Slice;
@@ -434,7 +534,6 @@ async fn a_synced_standby_refuses_the_sessions_slice_by_its_name() {
     served.await.expect("the leader tells the sessions asked");
 }
 
-/// Request errors take precedence even when a synced standby cannot serve another slice.
 #[tokio::test]
 async fn a_synced_standby_refuses_a_snapshot_by_its_requests_field_first() {
     use proto::snapshot_request::Slice;
@@ -550,7 +649,6 @@ async fn the_leader_refuses_a_snapshot_by_its_requests_field() {
     assert_eq!(rows.spec, None);
 }
 
-/// Only requested keys pinned in the store engine's session table produce session rows.
 #[tokio::test]
 async fn the_leader_tells_where_an_asked_session_is_pinned() {
     use proto::snapshot_request::Slice;
@@ -573,7 +671,6 @@ async fn the_leader_tells_where_an_asked_session_is_pinned() {
         rule_placed: RulePlaced::Told,
         sides: SessionSides::Any,
     };
-    // A decision reads key 7, and its request is served on worker 5.
     let store = &control.shared.store;
     let read_at = store.micros(Instant::now());
     store.deciding(|world| {
@@ -602,7 +699,6 @@ async fn the_leader_tells_where_an_asked_session_is_pinned() {
     assert!(answer.workers.is_empty() && !answer.truncated);
 }
 
-/// Before queuing for the single active snapshot, check leadership or sync and request fields.
 #[tokio::test]
 async fn a_snapshot_past_the_ones_that_wait_is_told_to_ask_again() {
     use proto::snapshot_request::Slice;
@@ -663,7 +759,6 @@ async fn a_snapshot_past_the_ones_that_wait_is_told_to_ask_again() {
     assert_eq!(refused.code(), Code::Unavailable);
 }
 
-/// An unlimited read of all models takes the feed's cut. Keep it only while readers can share it.
 #[tokio::test]
 async fn a_snapshot_shares_the_feeds_cut_and_keeps_none_with_no_watch_open() {
     use proto::snapshot_request::Slice;
@@ -717,7 +812,6 @@ async fn a_snapshot_shares_the_feeds_cut_and_keeps_none_with_no_watch_open() {
         "the snapshot shared the watch's cut"
     );
 
-    // Registration advances the log. The next full snapshot refreshes the shared cut.
     let request = proto::RegisterWorkerRequest {
         spec: Some(proto::WorkerSpec {
             url: "grpc://10.0.0.5:8000".to_owned(),
@@ -746,7 +840,6 @@ async fn a_snapshot_shares_the_feeds_cut_and_keeps_none_with_no_watch_open() {
     assert!(feed.kept().is_none(), "no watch can share the cut");
 }
 
-/// A lone limited or filtered read with no open watch avoids taking a cut of every row.
 #[tokio::test]
 async fn a_lone_snapshot_takes_a_cut_only_where_it_tells_every_row() {
     use proto::snapshot_request::Slice;
@@ -785,7 +878,6 @@ async fn a_lone_snapshot_takes_a_cut_only_where_it_tells_every_row() {
             .into_inner();
         (answer.workers.len(), answer.truncated)
     };
-    // Use the route's turn so the reader count includes this call.
     let shares = async |limit, models: &[&str]| {
         let query = asked(proto::SnapshotRequest {
             slices: vec![i32::from(Slice::Workers)],
@@ -823,7 +915,6 @@ async fn a_lone_snapshot_takes_a_cut_only_where_it_tells_every_row() {
         "a lone call for its models took the cut"
     );
 
-    // With two calls admitted, the first takes their shared cut regardless of its filters.
     let beside = control
         .shared
         .readers
@@ -839,7 +930,6 @@ async fn a_lone_snapshot_takes_a_cut_only_where_it_tells_every_row() {
     );
     drop(beside);
 
-    // An open watch can share a new cut even if it has none at the log head.
     assert_eq!(told(0).await, (4, false));
     assert!(feed.kept().is_none(), "the last call out let the cut go");
     let gateways = Service::new(vec![Scope::Gateway], Arc::clone(&control.shared));
@@ -856,7 +946,6 @@ async fn a_lone_snapshot_takes_a_cut_only_where_it_tells_every_row() {
     drop(watching);
 }
 
-/// Recheck leadership after waiting. The store may have passed the admission term.
 #[tokio::test]
 async fn a_snapshot_that_waited_through_a_later_take_is_told_to_retry() {
     use proto::snapshot_request::Slice;
@@ -891,7 +980,6 @@ async fn a_snapshot_that_waited_through_a_later_take_is_told_to_retry() {
     );
 }
 
-/// Even if the fence and store agree, compare their term with the admission term.
 #[tokio::test]
 async fn a_snapshot_that_waited_through_a_take_its_store_follows_is_told_to_retry() {
     use proto::snapshot_request::Slice;
@@ -933,7 +1021,6 @@ async fn a_snapshot_that_waited_through_a_take_its_store_follows_is_told_to_retr
     );
 }
 
-/// Drop the returned guard to release the admitted call for worker rows.
 async fn waiting(standby: &Arc<Service>) -> (OwnedMutexGuard<()>, JoinSet<Answered>) {
     use proto::snapshot_request::Slice;
 
@@ -954,7 +1041,6 @@ async fn waiting(standby: &Arc<Service>) -> (OwnedMutexGuard<()>, JoinSet<Answer
     (held, calls)
 }
 
-/// Recheck the followed term after waiting so a term 1 header cannot cover term 2 rows.
 #[tokio::test]
 async fn a_standbys_snapshot_that_waited_through_a_terms_start_is_told_to_retry() {
     let mut pair = Pair::new(false);
@@ -983,7 +1069,6 @@ async fn a_standbys_snapshot_that_waited_through_a_terms_start_is_told_to_retry(
     );
 }
 
-/// A synced standby that takes the lease and enters the new term during the wait reports takeover.
 #[tokio::test]
 async fn a_standbys_snapshot_that_waited_through_its_own_take_is_told_to_retry() {
     let mut pair = Pair::new(false);
@@ -1012,7 +1097,6 @@ async fn a_standbys_snapshot_that_waited_through_its_own_take_is_told_to_retry()
     );
 }
 
-/// The header must name the term at admission.
 #[tokio::test]
 async fn a_snapshot_under_a_second_take_names_the_second_term() {
     use proto::snapshot_request::Slice;
@@ -1082,7 +1166,6 @@ async fn a_snapshot_tells_a_rows_age_at_the_call() {
     );
 }
 
-/// Health bits must match the decision's worker object even here, with no report to sample.
 #[tokio::test]
 async fn the_leader_serves_the_health_and_the_loads_of_its_rows() {
     use proto::snapshot_request::Slice;
@@ -1145,7 +1228,6 @@ async fn the_leader_serves_the_health_and_the_loads_of_its_rows() {
     assert!(judged.workers.is_empty() && judged.loads.is_empty());
 }
 
-/// The presence table supplies the gateway name for a lease in flight.
 #[tokio::test]
 async fn the_leader_serves_the_leases_in_flight() {
     use proto::snapshot_request::Slice;
@@ -1200,7 +1282,6 @@ async fn the_leader_serves_the_leases_in_flight() {
     assert!(answer.workers.is_empty() && answer.health.is_empty() && !answer.truncated);
 }
 
-/// A `Hello` without locality leaves the zone empty.
 #[tokio::test]
 async fn the_leader_serves_the_gateways_it_holds() {
     use proto::snapshot_request::Slice;

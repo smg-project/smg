@@ -42,23 +42,18 @@ const C: &str = "grpc://c:9000";
 /// How often the replica's monitor polls a worker.
 const EVERY: Duration = Duration::from_secs(2);
 
-/// An engine that answers a load poll with its queue, as late as the
-/// case says, and counts the polls. The worker crate's scripted engine
-/// answers a load poll in its own tests alone.
 #[derive(Debug, Default)]
 struct Engine {
     polls: AtomicUsize,
+    answers: AtomicUsize,
     asked: Notify,
     fail: AtomicBool,
     waiting: AtomicI32,
     /// How long a poll's answer takes, in milliseconds.
     late: AtomicU64,
-    /// What a case does where a poll in flight is dropped unanswered,
-    /// as the monitor's stop drops it.
     at_cut: parking_lot::Mutex<Option<AtCut>>,
 }
 
-/// A case's step for a poll that is dropped unanswered.
 struct AtCut(Box<dyn Fn() + Send + Sync>);
 
 impl std::fmt::Debug for AtCut {
@@ -67,7 +62,6 @@ impl std::fmt::Debug for AtCut {
     }
 }
 
-/// A poll in flight: dropped unanswered, it runs the engine's step.
 struct InFlight<'a> {
     engine: &'a Engine,
     answered: bool,
@@ -113,6 +107,7 @@ impl EngineConnection for Engine {
         };
         time::sleep(Duration::from_millis(self.late.load(SeqCst))).await;
         poll.answered = true;
+        self.answers.fetch_add(1, SeqCst);
         if self.fail.load(SeqCst) {
             return Err(tonic::Status::unavailable("no load report"));
         }
@@ -203,20 +198,14 @@ fn serving(key: &str, model: &str) -> WorkerFacts {
     }
 }
 
-/// A replica: its store, its worker objects over one engine the case
-/// scripts, the monitor's one channel, the role's word and the
-/// monitor's task. No socket: the engine answers in process.
 struct Replica {
     store: Arc<MemoryStore>,
     log: Arc<Log>,
     writes: watch::Receiver<()>,
     workers: Arc<WorkerObjects>,
     engine: Arc<Engine>,
-    /// The monitor's channel, taken once ahead of the task's start.
     loads: LoadReceiver,
-    /// The reader of the monitor's counts, taken as the channel is.
     counts: Box<dyn Fn() -> LoadTotals>,
-    /// The sink of the streams' load records, taken as the channel is.
     pushed: Arc<PushedRecords>,
     role: watch::Sender<Option<u64>>,
     stop: watch::Sender<bool>,
@@ -232,7 +221,6 @@ impl Lead for Role {
 }
 
 impl Replica {
-    /// A replica that does not lead yet, its monitor's task started.
     fn new() -> Self {
         Self::stating(Config::DEFAULT_WORKER_OVERLOAD)
     }
@@ -274,8 +262,6 @@ impl Replica {
         }
     }
 
-    /// Writes the row of `facts` through the holder and readies its
-    /// object by the connect signal, as a registration call does.
     fn register(&self, facts: WorkerFacts) {
         let holder = self.workers.holder();
         let written = holder.upsert(&self.store, facts, Registrant::Control);
@@ -292,7 +278,6 @@ impl Replica {
             .expect("applied");
     }
 
-    /// How many load polls the engine answered.
     fn polls(&self) -> usize {
         self.engine.polls.load(SeqCst)
     }
@@ -311,8 +296,6 @@ impl Replica {
             .expect("the monitor is running");
     }
 
-    /// The queue the monitor's snapshot states for the worker at
-    /// `url`: none where it holds no report of that worker.
     fn waiting(&self, url: &str) -> Option<i64> {
         let snapshot = self.loads.borrow();
         snapshot
@@ -320,8 +303,6 @@ impl Replica {
             .map(WorkerLoadResponse::total_waiting_reqs)
     }
 
-    /// The ranks the monitor's snapshot states for the worker at `url`,
-    /// as its report lists them: none where it holds no report.
     fn ranks(&self, url: &str) -> Vec<i32> {
         let snapshot = self.loads.borrow();
         let ranks = snapshot.get(url).map(|report| &report.loads);
@@ -332,20 +313,16 @@ impl Replica {
             .collect()
     }
 
-    /// Whether an overload verdict stands on the object at `url`.
     fn overloaded(&self, url: &str) -> bool {
         let registry = self.workers.objects().registry();
         let object = registry.get_by_url(url).expect("the row's object");
         object.is_overloaded()
     }
 
-    /// Hands the sink a load record of the worker at `url`, as the task
-    /// of the worker's event stream does: `waiting` requests queue.
     fn push(&self, url: &str, waiting: u32) {
         self.push_rank(url, 0, waiting);
     }
 
-    /// The same record for `rank` of the worker's engine.
     fn push_rank(&self, url: &str, rank: i32, waiting: u32) {
         let registry = self.workers.objects().registry();
         let object = registry.get_by_url(url).expect("the row's object");
@@ -356,9 +333,6 @@ impl Replica {
         Arc::clone(&self.pushed).push_load(&object, rank, &record, Instant::now());
     }
 
-    /// Whether the object at `url` is marked as a worker whose stream
-    /// pushes its load: the monitor marks it at the first record it
-    /// takes.
     fn pushes(&self, url: &str) -> bool {
         let registry = self.workers.objects().registry();
         let object = registry.get_by_url(url).expect("the row's object");
@@ -366,7 +340,6 @@ impl Replica {
         state.is_some_and(|state| state.pushes_load_records())
     }
 
-    /// Tells the stop: whether the monitor's task ended clean.
     async fn stopped(&mut self) -> bool {
         self.stop.send_replace(true);
         matches!(self.task.join_next().await, Some(Ok(())))
@@ -439,18 +412,15 @@ async fn a_poll_counts_only_if_a_polled_rank_survives_the_push() {
         replica.push_rank(A, rank, 0);
         assert!(!replica.overloaded(A));
         let raised = replica.log.head();
-        let poll = replica
-            .loads
-            .wait_for(|_| (replica.counts)().polls.rows > 0);
-        time::timeout(EVERY, poll)
-            .await
-            .expect("the poll published its reconciled report")
-            .expect("the monitor is running");
+        // The paused clock moves on only once the poll's answer, due after 100 ms, is merged.
+        time::sleep(EVERY / 2).await;
+        let answers = replica.engine.answers.load(SeqCst);
+        let counted = (replica.counts)().polls.rows > 0;
         let holder = replica.workers.holder();
         let veto = holder.checkpoint(&replica.store).rows[0].overloaded;
         assert_eq!(
-            (replica.overloaded(A), veto),
-            (local, published),
+            (answers, counted, replica.overloaded(A), veto),
+            (1, rank == 1, local, published),
             "rank {rank} pushed during a poll reporting {waiting} waiting"
         );
         if rank == 0 {
@@ -607,13 +577,13 @@ async fn an_older_reading_cannot_erase_a_newer_push_of_the_same_rank() {
         };
         if poll {
             current();
-            let done = replica
-                .loads
-                .wait_for(|_| (replica.counts)().polls.rows > 0);
-            time::timeout(EVERY, done)
-                .await
-                .expect("the first poll finished")
-                .expect("the monitor is running");
+            time::sleep(EVERY / 2).await;
+            let (answers, rows) = (&replica.engine.answers, (replica.counts)().polls.rows);
+            assert_eq!(
+                (answers.load(SeqCst), rows),
+                (1, 0),
+                "the older reading came and published nothing"
+            );
         } else {
             push_during(&replica, 0, current);
         }
@@ -1050,7 +1020,6 @@ async fn a_leader_keeps_vetoes_only_for_workers_it_can_judge() {
             assert_eq!(leader.log.head(), cleared);
         }
 
-        // Take over between the relabel and any clear the old leader wrote.
         let mut tail = Vec::new();
         leader.log.read(start, 1, &mut tail).expect("the relabel");
         let entry = &tail[0];
@@ -1316,7 +1285,6 @@ async fn a_veto_pushed_ahead_of_a_policy_rebuild_ends_with_the_thresholds_that_r
     replica.role.send_replace(Some(1));
     replica.poll_queue(Some(0)).await;
     replica.apply_policy();
-    // Judged under the new generation by the old object's default.
     replica.push(A, 9);
     let holder = replica.workers.holder();
     assert!(holder.checkpoint(&replica.store).rows[0].overloaded);
@@ -1329,9 +1297,6 @@ async fn a_veto_pushed_ahead_of_a_policy_rebuild_ends_with_the_thresholds_that_r
     assert!(replica.stopped().await);
 }
 
-/// A leader whose monitor misses a short spell as a standby keeps its
-/// object's veto through no stop. Another leader cleared the row in that
-/// spell, so the new term drops the object's veto with it.
 #[tokio::test(start_paused = true)]
 async fn a_returning_leader_drops_a_veto_its_row_no_longer_holds() {
     let mut replica = Replica::new();
@@ -1344,7 +1309,6 @@ async fn a_returning_leader_drops_a_veto_its_row_no_longer_holds() {
     let row = holder.read_row_under(A).expect("the worker");
     assert!(row.overloaded);
 
-    // Both changes land before the monitor reads the role again.
     replica.role.send_replace(None);
     let none = || Arc::from(Vec::<String>::new());
     let word = LeadWord::FREE;
@@ -1365,9 +1329,6 @@ async fn a_returning_leader_drops_a_veto_its_row_no_longer_holds() {
     assert!(replica.stopped().await);
 }
 
-/// A report can reach the object a threshold change built before the
-/// change settles its row. Its veto is judged under the new thresholds,
-/// so the settle keeps it on the object and the row.
 #[tokio::test(start_paused = true)]
 async fn a_veto_the_rebuilt_object_took_before_its_settle_stands() {
     let mut replica = Replica::stating(OverloadThresholds {
@@ -1409,9 +1370,6 @@ async fn a_veto_the_rebuilt_object_took_before_its_settle_stands() {
     assert!(replica.stopped().await);
 }
 
-/// Lets the replica's tasks run until `holds`, a millisecond of the
-/// paused clock at a time and well inside one poll interval: whether it
-/// came to hold.
 async fn comes(mut holds: impl FnMut() -> bool) -> bool {
     for _ in 0..200 {
         if holds() {
@@ -1422,10 +1380,6 @@ async fn comes(mut holds: impl FnMut() -> bool) -> bool {
     holds()
 }
 
-/// The monitor judges a worker whose row names no threshold by the two
-/// its start states. Five wait: a replica started with a count of four
-/// vetoes the worker at its first poll, and one started with the
-/// default of eight does not.
 #[tokio::test(start_paused = true)]
 async fn a_worker_that_names_no_threshold_is_judged_by_its_starts() {
     let four = OverloadThresholds {
@@ -1438,19 +1392,12 @@ async fn a_worker_that_names_no_threshold_is_judged_by_its_starts() {
         replica.engine.waiting.store(5, SeqCst);
         replica.role.send_replace(Some(1));
         assert!(comes(|| replica.waiting(A) == Some(5)).await, "the report");
-        // The verdict is the first poll's own: the next is an interval
-        // away, and a moment more moves nothing.
         time::sleep(Duration::from_millis(5)).await;
         assert_eq!(replica.overloaded(A), vetoed, "{overload:?}");
         assert!(replica.stopped().await, "the task ends at the stop");
     }
 }
 
-/// The reader of the monitor's counts answers what the replica's polls
-/// did and how often an overload verdict of a worker changed: nothing
-/// before a lead, then the lead's poll, its row and the verdict it
-/// wrote. The lead's end takes the verdict off, a flip more, and the
-/// counts stand through it: they are the replica's, not one lead's.
 #[tokio::test(start_paused = true)]
 async fn the_counts_read_a_leads_polls_and_each_verdict_that_changed() {
     let mut replica = Replica::new();
@@ -1473,7 +1420,6 @@ async fn the_counts_read_a_leads_polls_and_each_verdict_that_changed() {
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
-/// A replica that does not lead polls no engine for its load.
 #[tokio::test(start_paused = true)]
 async fn a_standby_polls_nothing() {
     let mut replica = Replica::new();
@@ -1484,10 +1430,6 @@ async fn a_standby_polls_nothing() {
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
-/// A load record that comes while the replica leads none is dropped: no
-/// report of it is published, no verdict is written, and its worker is
-/// not marked as one whose stream pushes. The monitor is handed
-/// nothing, so it starts no task for the record.
 #[tokio::test(start_paused = true)]
 async fn a_standby_drops_a_pushed_load_record() {
     let mut replica = Replica::new();
@@ -1542,10 +1484,6 @@ async fn a_leader_takes_a_pushed_load_record_as_a_poll() {
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
-/// A load record that comes behind the lead's end lands behind no stop:
-/// the sink drops it once the word is turned, at whichever turn of the
-/// stopping task it comes, and a lead that ended keeps the streams shut
-/// out.
 #[tokio::test(start_paused = true)]
 async fn a_pushed_load_record_lands_behind_no_stop() {
     let mut replica = Replica::new();
@@ -1569,13 +1507,6 @@ async fn a_pushed_load_record_lands_behind_no_stop() {
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
-/// A load record that comes while the stop waits for the monitor's
-/// tasks is dropped: the streams are shut out ahead of the stop. The
-/// record comes where the stop drops a poll in flight. Handed on there,
-/// it would start a publishing task that the stop no longer ends and
-/// mark its worker as one whose stream pushes. The stop takes such a
-/// record's report and its mark, and not the task: the mark is read
-/// where the record came.
 #[tokio::test(start_paused = true)]
 async fn a_load_record_inside_the_stop_is_dropped() {
     let mut replica = Replica::new();
@@ -1599,7 +1530,6 @@ async fn a_load_record_inside_the_stop_is_dropped() {
     let pushed = Arc::clone(&replica.pushed);
     let registry = replica.workers.objects().registry();
     let object = registry.get_by_url(A).expect("the row's object");
-    // Whether the object was marked where the record came.
     let marked = Arc::new(parking_lot::Mutex::new(None));
     let at_record = Arc::clone(&marked);
     *replica.engine.at_cut.lock() = Some(AtCut(Box::new(move || {
@@ -1625,15 +1555,6 @@ async fn a_load_record_inside_the_stop_is_dropped() {
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
-/// Nothing that a stream filed under one lead is published under a later
-/// one. Under the first lead B's rank 1 pushed and was published, and
-/// A's record came inside the lead's last publish window: it is still
-/// queued where the lead ends. The monitor's stop evicts both files,
-/// and takes the mark of a stream that pushes off both objects.
-/// The next lead's first window, which B's rank 0 opens while no poll
-/// has answered yet, publishes that record alone: no rank of B's from
-/// the earlier lead, and no report of A. C never pushes: its poll goes
-/// out at each take, whatever the monitor keeps of the other two.
 #[tokio::test(start_paused = true)]
 async fn a_report_filed_under_one_lead_is_published_under_no_later_one() {
     let mut replica = Replica::new();
@@ -1646,15 +1567,12 @@ async fn a_report_filed_under_one_lead_is_published_under_no_later_one() {
         "the take's poll"
     );
 
-    // Five wait on B's rank 1, and its window publishes them under the
-    // rank the record named.
     replica.push_rank(B, 1, 5);
     assert!(
         comes(|| replica.waiting(B) == Some(5)).await,
         "the window publishes B's rank 1"
     );
     assert_eq!(replica.ranks(B), vec![1], "the record's rank");
-    // A's record, and the lead ends inside its publish window.
     replica.push(A, 9);
     replica.role.send_replace(None);
     assert!(
@@ -1666,8 +1584,6 @@ async fn a_report_filed_under_one_lead_is_published_under_no_later_one() {
         "an object is marked behind the lead's end"
     );
 
-    // The next lead's polls are answered late, so none lays over a
-    // report, and B's rank 0 opens that lead's first publish window.
     replica.engine.late.store(60_000, SeqCst);
     let polled = replica.polls();
     replica.role.send_replace(Some(2));
@@ -1693,10 +1609,6 @@ async fn a_report_filed_under_one_lead_is_published_under_no_later_one() {
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
-/// A leader polls each `Ready` worker and publishes their reports: one
-/// that stood before its term at once, and one that comes during it at
-/// once too, by one poll of its own. Its group's next poll still comes
-/// on its beat, an interval behind the term's first, and takes both.
 #[tokio::test(start_paused = true)]
 async fn a_leader_polls_its_workers_and_publishes_their_reports() {
     let mut replica = Replica::new();
@@ -1737,9 +1649,6 @@ async fn a_leader_polls_its_workers_and_publishes_their_reports() {
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
-/// A row that one gateway alone reaches is asked for no load: the
-/// replica cannot dial it. Its object is `Ready` and stands in the
-/// monitor's group, and no report of it is published.
 #[tokio::test(start_paused = true)]
 async fn a_row_one_gateway_alone_reaches_is_asked_for_no_load() {
     let mut replica = Replica::new();
@@ -1761,11 +1670,6 @@ async fn a_row_one_gateway_alone_reaches_is_asked_for_no_load() {
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
-/// The word that nobody leads here stops the monitor: no poll goes out,
-/// the overload verdict it wrote is off its worker, and its snapshot is
-/// empty. The next lead starts the same monitor again: it polls at
-/// once and publishes on the one channel. A word that goes from one
-/// term to the next leaves the monitor running.
 #[tokio::test(start_paused = true)]
 async fn a_leads_end_stops_the_monitor_and_the_next_lead_starts_it_again() {
     let mut replica = Replica::new();
@@ -1794,8 +1698,6 @@ async fn a_leads_end_stops_the_monitor_and_the_next_lead_starts_it_again() {
     );
     assert!(!replica.overloaded(A));
 
-    // From one term to the next with no word between: the monitor is
-    // not started again, so no poll goes out ahead of its interval.
     let polled = replica.polls();
     replica.role.send_replace(Some(3));
     assert!(
@@ -1805,12 +1707,6 @@ async fn a_leads_end_stops_the_monitor_and_the_next_lead_starts_it_again() {
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
-/// What a deciding thread reads across a lead, its loss, a follow and
-/// the next take ([`FrameLoads`]): the lead's report while the replica
-/// leads, none from the loss on, and none at the take until the take's
-/// own first poll lands. The engine's queue moves during the follow and
-/// the take's poll answers late: the report of the lead before is read
-/// at no instant of the take.
 #[tokio::test(start_paused = true)]
 async fn a_take_behind_a_follow_reads_no_report_of_the_lead_before() {
     let mut replica = Replica::new();
@@ -1832,12 +1728,10 @@ async fn a_take_behind_a_follow_reads_no_report_of_the_lead_before() {
     );
     assert_eq!(read(&mut thread), None, "a report was read behind the loss");
 
-    // The follow: the engine's queue moves, and nothing is read of it.
     replica.engine.waiting.store(7, SeqCst);
     time::sleep(EVERY * 3).await;
     assert_eq!(read(&mut thread), None, "a follower read a report");
 
-    // The take, whose first poll answers half a second late.
     let polled = replica.polls();
     replica.engine.late.store(500, SeqCst);
     replica.role.send_replace(Some(2));
@@ -1856,8 +1750,6 @@ async fn a_take_behind_a_follow_reads_no_report_of_the_lead_before() {
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
-/// The stop ends the monitor with its task: its verdicts are taken off,
-/// and nothing polls behind it.
 #[tokio::test(start_paused = true)]
 async fn the_stop_ends_the_monitor() {
     let mut replica = Replica::new();
@@ -1874,9 +1766,6 @@ async fn the_stop_ends_the_monitor() {
     assert_eq!(replica.polls(), polled, "a poll went out after the stop");
 }
 
-/// Once the word's teller is gone nothing leads here: the monitor is
-/// stopped and its verdicts are taken off, and its task still ends at
-/// the stop alone.
 #[tokio::test(start_paused = true)]
 async fn a_word_with_no_teller_stops_the_monitor() {
     let mut replica = Replica::new();
@@ -1897,9 +1786,6 @@ async fn a_word_with_no_teller_stops_the_monitor() {
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
-/// A poll in flight at the lead's end ends with its task: its answer
-/// never lands, so it publishes no report and writes no verdict behind
-/// the stop.
 #[tokio::test(start_paused = true)]
 async fn a_poll_in_flight_at_the_leads_end_lands_nothing() {
     let mut replica = Replica::new();
@@ -1925,16 +1811,11 @@ async fn a_poll_in_flight_at_the_leads_end_lands_nothing() {
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
-/// Two groups whose polls each outlast the period keep a dropped
-/// monitor: each group's loop takes it again while the other's poll
-/// holds it. The stop ends such a monitor at the lead's end: no poll
-/// goes out behind it, and the next lead starts it at once.
 #[tokio::test(start_paused = true)]
 async fn a_monitor_its_own_polls_would_keep_is_stopped_at_the_leads_end() {
     let mut replica = Replica::new();
     replica.register(facts(A));
     replica.register(serving(B, "n"));
-    // Each answer comes behind the period, inside the poll's deadline.
     replica.engine.late.store(2_500, SeqCst);
     replica.role.send_replace(Some(1));
     assert!(
@@ -1954,4 +1835,36 @@ async fn a_monitor_its_own_polls_would_keep_is_stopped_at_the_leads_end() {
         "the next lead polls each group at once"
     );
     assert!(replica.stopped().await, "the task ends at the stop");
+}
+
+#[tokio::test(start_paused = true)]
+async fn pushed_records_forwards_stream_connected_to_clear_verification() {
+    let mut replica = Replica::new();
+    replica.register(facts(A));
+    replica.role.send_replace(Some(1));
+    assert!(comes(|| replica.polls() == 1).await);
+
+    let worker = replica
+        .workers
+        .holder()
+        .registry()
+        .get_by_url(A)
+        .expect("worker");
+    let width2 = EngineLoad {
+        running_requests: 1,
+        dp_rank_count: Some(2),
+        ..Default::default()
+    };
+    let now = time::Instant::now().into_std();
+    Arc::clone(&replica.pushed).push_load(&worker, 2, &width2, now);
+    replica.pushed.stream_connected(&worker);
+    Arc::clone(&replica.pushed).push_load(&worker, 0, &width2, now);
+    replica.pushed.monitor.flush_pushed_for_test();
+
+    let loads = replica.loads.borrow().clone();
+    let (report, _) = loads.report(A).expect("pushed report");
+    assert_eq!(report.loads.len(), 2);
+    assert!(report.dp_rank_count_unverified);
+    assert_eq!(report.verified_dp_rank_count(), None);
+    assert!(replica.stopped().await);
 }

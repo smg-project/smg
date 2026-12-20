@@ -179,8 +179,8 @@ pub(super) fn find_last_user_index(messages: &[Value]) -> Option<usize> {
 /// Returns `true` when `index >= last_user_idx` in the Python sense, treating
 /// the "no user message" case (-1) as: every non-negative index satisfies it.
 ///
-/// Used by [`drop_thinking_messages`] here and by every DeepSeek renderer's
-/// `render_message` (V3.2, V4 and V4.1).
+/// Used by [`drop_thinking_messages`] here and by the V3.2, V4, and V4.1
+/// renderers.
 pub(super) fn at_or_after_last_user(index: usize, last_user_idx: Option<usize>) -> bool {
     match last_user_idx {
         Some(idx) => index >= idx,
@@ -224,17 +224,56 @@ pub(super) enum IncomingBlocks {
     Kept,
 }
 
+/// Whether [`merge_tool_messages`] could change the rendered prompt: a `tool` turn, a user
+/// turn after a user whose `task` is absent or null, or (under [`IncomingBlocks::Rebuilt`])
+/// a user turn with a key the rebuild drops. A lone user turn still gains `content_blocks`
+/// (and clears `content`) when merged, rendering identically only because `render_user` and
+/// `holds_tool_results_alone` treat missing or non-array `content_blocks` as that single block.
+pub(super) fn merge_tool_messages_would_change(
+    messages: &[Value],
+    incoming: IncomingBlocks,
+) -> bool {
+    let mut prev_user_mergeable = false;
+    for msg in messages {
+        let role = text(msg, "role");
+        if role == "tool" {
+            return true;
+        }
+        if role == "user" {
+            if prev_user_mergeable {
+                return true;
+            }
+            if incoming == IncomingBlocks::Rebuilt
+                && msg.as_object().is_some_and(|obj| {
+                    obj.keys().any(|k| {
+                        !matches!(k.as_str(), "role" | "content" | "task" | "wo_eos" | "mask")
+                    })
+                })
+            {
+                return true;
+            }
+            prev_user_mergeable = msg.get("task").is_none_or(Value::is_null);
+        } else {
+            prev_user_mergeable = false;
+        }
+    }
+    false
+}
+
 pub(super) fn merge_tool_messages(messages: Vec<Value>, incoming: IncomingBlocks) -> Vec<Value> {
     let mut merged: Vec<Value> = Vec::with_capacity(messages.len());
     for mut msg in messages {
         let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
         let (is_tool, is_user) = (role == "tool", role == "user");
         if is_tool {
-            let tool_block = json!({
-                "type": "tool_result",
-                "tool_use_id": taken_or_empty(&mut msg, "tool_call_id"),
-                "content": taken_or_empty(&mut msg, "content"),
-            });
+            let mut block = serde_json::Map::with_capacity(3);
+            block.insert("type".to_string(), Value::String("tool_result".to_string()));
+            block.insert(
+                "tool_use_id".to_string(),
+                taken_or_empty(&mut msg, "tool_call_id"),
+            );
+            block.insert("content".to_string(), taken_or_empty(&mut msg, "content"));
+            let tool_block = Value::Object(block);
             // Append to a previous user message that already has content_blocks.
             let prev_blocks = merged.last_mut().and_then(|prev| {
                 let prev_role = prev.get("role").and_then(|v| v.as_str()).unwrap_or("");
@@ -247,10 +286,12 @@ pub(super) fn merge_tool_messages(messages: Vec<Value>, incoming: IncomingBlocks
             });
             match prev_blocks {
                 Some(blocks) => blocks.push(tool_block),
-                None => merged.push(json!({
-                    "role": "user",
-                    "content_blocks": [tool_block],
-                })),
+                None => {
+                    let mut user = serde_json::Map::with_capacity(2);
+                    user.insert("role".to_string(), Value::String("user".to_string()));
+                    user.insert("content_blocks".to_string(), Value::Array(vec![tool_block]));
+                    merged.push(Value::Object(user));
+                }
             }
         } else if is_user {
             let own = match incoming {
@@ -261,10 +302,12 @@ pub(super) fn merge_tool_messages(messages: Vec<Value>, incoming: IncomingBlocks
                 IncomingBlocks::Rebuilt => None,
             }
             .unwrap_or_else(|| {
-                vec![json!({
-                    "type": "text",
-                    "text": msg.get("content").cloned().unwrap_or(Value::String(String::new())),
-                })]
+                // Move `content` into the single non-empty text block; `render_user` reads
+                // `content_blocks` when present and never reads `turn.content` again.
+                let mut block = serde_json::Map::with_capacity(2);
+                block.insert("type".to_string(), Value::String("text".to_string()));
+                block.insert("text".to_string(), taken_or_empty(&mut msg, "content"));
+                vec![Value::Object(block)]
             });
             let prev_blocks = merged.last_mut().and_then(|prev| {
                 let prev_role = prev.get("role").and_then(|v| v.as_str()).unwrap_or("");
@@ -289,20 +332,17 @@ pub(super) fn merge_tool_messages(messages: Vec<Value>, incoming: IncomingBlocks
                     msg
                 }
                 IncomingBlocks::Rebuilt => {
-                    let mut rebuilt = json!({
-                        "role": "user",
-                        "content": taken_or_empty(&mut msg, "content"),
-                    });
-                    if let Some(obj) = rebuilt.as_object_mut() {
-                        obj.insert("content_blocks".to_string(), Value::Array(own));
-                        // Preserve extra fields (task, wo_eos, mask, etc.).
-                        for key in ["task", "wo_eos", "mask"] {
-                            if let Some(v) = msg.get_mut(key) {
-                                obj.insert(key.to_string(), v.take());
-                            }
+                    let mut obj = serde_json::Map::with_capacity(6);
+                    obj.insert("role".to_string(), Value::String("user".to_string()));
+                    obj.insert("content".to_string(), Value::String(String::new()));
+                    obj.insert("content_blocks".to_string(), Value::Array(own));
+                    // Preserve extra fields (task, wo_eos, mask, etc.).
+                    for key in ["task", "wo_eos", "mask"] {
+                        if let Some(v) = msg.get_mut(key) {
+                            obj.insert(key.to_string(), v.take());
                         }
                     }
-                    rebuilt
+                    Value::Object(obj)
                 }
             };
             merged.push(new_msg);
@@ -321,9 +361,29 @@ fn taken_or_empty(msg: &mut Value, key: &str) -> Value {
         .unwrap_or_else(|| Value::String(String::new()))
 }
 
+/// Whether [`sort_tool_results_by_call_order`] has any user turn with multiple tool results.
+pub(super) fn tool_results_need_sorting(messages: &[Value]) -> bool {
+    messages.iter().any(|msg| {
+        text(msg, "role") == "user"
+            && msg
+                .get("content_blocks")
+                .and_then(Value::as_array)
+                .is_some_and(|blocks| {
+                    blocks
+                        .iter()
+                        .filter(|b| text(b, "type") == "tool_result")
+                        .count()
+                        > 1
+                })
+    })
+}
+
 /// Sort `tool_result` blocks within user messages by the tool-call order
 /// of the *preceding* assistant turn.
 pub(super) fn sort_tool_results_by_call_order(messages: Vec<Value>) -> Vec<Value> {
+    if !tool_results_need_sorting(&messages) {
+        return messages;
+    }
     let mut out = messages;
     let mut last_tool_call_order: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
@@ -391,6 +451,24 @@ pub(super) const KEPT_ROLES: &[&str] = &[
     "direct_search_results",
 ];
 
+/// Action [`drop_thinking_messages`] takes on one message.
+enum Dropped {
+    Kept,
+    Stripped,
+    Gone,
+}
+
+fn dropped(at: usize, msg: &Value, last_user_idx: Option<usize>, kept_roles: &[&str]) -> Dropped {
+    let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
+    if kept_roles.contains(&role) || at_or_after_last_user(at, last_user_idx) {
+        Dropped::Kept
+    } else if role == "assistant" {
+        Dropped::Stripped
+    } else {
+        Dropped::Gone
+    }
+}
+
 /// Drop reasoning_content from earlier assistant turns and remove non-essential
 /// developer messages before the last user.
 ///
@@ -408,36 +486,94 @@ pub(super) fn drop_thinking_messages(
     last_user_idx: Option<usize>,
     kept_roles: &[&str],
 ) -> Vec<Value> {
-    drop_thinking_messages_keeping(messages, last_user_idx, kept_roles, |_| false)
+    retain_thinking_messages(messages, last_user_idx, kept_roles, |_| false, None)
+}
+
+/// [`drop_thinking_messages`], returning each surviving message's index in the
+/// input slice alongside the filtered messages.
+pub(super) fn drop_thinking_messages_with_indices(
+    messages: Vec<Value>,
+    last_user_idx: Option<usize>,
+    kept_roles: &[&str],
+) -> (Vec<Value>, Vec<usize>) {
+    let mut indices = Vec::with_capacity(messages.len());
+    let dropped = retain_thinking_messages(
+        messages,
+        last_user_idx,
+        kept_roles,
+        |_| false,
+        Some(&mut indices),
+    );
+    (dropped, indices)
 }
 
 /// [`drop_thinking_messages`], keeping besides every message of another role
 /// that `keep` holds to.
 pub(super) fn drop_thinking_messages_keeping(
+    messages: Vec<Value>,
+    last_user_idx: Option<usize>,
+    kept_roles: &[&str],
+    keep: impl Fn(&Value) -> bool,
+) -> Vec<Value> {
+    retain_thinking_messages(messages, last_user_idx, kept_roles, keep, None)
+}
+
+fn retain_thinking_messages(
     mut messages: Vec<Value>,
     last_user_idx: Option<usize>,
     kept_roles: &[&str],
     keep: impl Fn(&Value) -> bool,
+    mut orig_indices: Option<&mut Vec<usize>>,
 ) -> Vec<Value> {
     let mut idx = 0;
     messages.retain_mut(|msg| {
         let at = idx;
         idx += 1;
-        let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
-        if kept_roles.contains(&role) || at_or_after_last_user(at, last_user_idx) {
-            return true;
-        }
-        if role == "assistant" {
-            if let Some(obj) = msg.as_object_mut() {
-                obj.remove("reasoning_content");
+        let retained = match dropped(at, msg, last_user_idx, kept_roles) {
+            Dropped::Kept => true,
+            Dropped::Stripped => {
+                if let Some(obj) = msg.as_object_mut() {
+                    obj.remove("reasoning_content");
+                }
+                true
             }
-            return true;
+            Dropped::Gone => keep(msg),
+        };
+        if retained {
+            if let Some(indices) = orig_indices.as_deref_mut() {
+                indices.push(at);
+            }
         }
-        // developer + other roles before last_user_idx are dropped, unless
-        // `keep` holds to them.
-        keep(msg)
+        retained
     });
     messages
+}
+
+/// Whether [`drop_thinking_messages`] would remove or edit any entry of `messages`.
+pub(super) fn drop_thinking_would_change(
+    messages: &[Value],
+    last_user_idx: Option<usize>,
+    kept_roles: &[&str],
+) -> bool {
+    drop_thinking_would_change_keeping(messages, last_user_idx, kept_roles, |_| false)
+}
+
+/// Whether [`drop_thinking_messages_keeping`] would remove or edit any entry of `messages`.
+pub(super) fn drop_thinking_would_change_keeping(
+    messages: &[Value],
+    last_user_idx: Option<usize>,
+    kept_roles: &[&str],
+    keep: impl Fn(&Value) -> bool,
+) -> bool {
+    messages.iter().enumerate().any(
+        |(at, msg)| match dropped(at, msg, last_user_idx, kept_roles) {
+            Dropped::Kept => false,
+            Dropped::Stripped => msg
+                .as_object()
+                .is_some_and(|obj| obj.contains_key("reasoning_content")),
+            Dropped::Gone => !keep(msg),
+        },
+    )
 }
 
 /// Encode a single tool call's `arguments` value into `<DSML_TOKEN><parameter>`
@@ -748,6 +884,72 @@ pub(super) fn object_arguments_render_one_parameter_per_key_through<F, E>(
     ] {
         assert!(out.contains(&line), "{line} is not in {out}");
     }
+}
+
+/// Max capacity a thread keeps in its DeepSeek prompt buffer (holds 100 KB turns after growth).
+const PROMPT_SCRATCH_KEPT: usize = 256 * 1024;
+
+thread_local! {
+    /// This thread's reusable prompt buffer between DeepSeek renders.
+    static PROMPT_SCRATCH: std::cell::Cell<String> = const {
+        std::cell::Cell::new(String::new())
+    };
+}
+
+/// A render's hold of its thread's prompt buffer, put back cleared on drop.
+/// `!Send` so a hold stays on the thread that took it.
+pub(crate) struct PromptScratchHold {
+    buf: String,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl PromptScratchHold {
+    /// Takes this thread's cleared buffer, or a fresh empty one on re-entry or teardown.
+    pub(super) fn take() -> Self {
+        let buf = PROMPT_SCRATCH
+            .try_with(std::cell::Cell::take)
+            .unwrap_or_default();
+        debug_assert!(buf.is_empty());
+        Self {
+            buf,
+            _not_send: std::marker::PhantomData,
+        }
+    }
+
+    /// Mutable access to the held prompt buffer for rendering or appending a prefix.
+    pub(crate) fn buf(&mut self) -> &mut String {
+        &mut self.buf
+    }
+}
+
+impl std::ops::Deref for PromptScratchHold {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.buf
+    }
+}
+
+impl Drop for PromptScratchHold {
+    fn drop(&mut self) {
+        if self.buf.capacity() > 0 && self.buf.capacity() <= PROMPT_SCRATCH_KEPT {
+            self.buf.clear();
+            let buf = std::mem::take(&mut self.buf);
+            // Fails only while the thread's locals are torn down, where the buffer drops.
+            let _ = PROMPT_SCRATCH.try_with(|kept| kept.set(buf));
+        }
+    }
+}
+
+/// Capacity currently kept in this thread's prompt buffer (for tests).
+#[cfg(test)]
+pub(super) fn kept_prompt_scratch_capacity() -> usize {
+    PROMPT_SCRATCH.with(|cell| {
+        let buf = cell.take();
+        let cap = buf.capacity();
+        cell.set(buf);
+        cap
+    })
 }
 
 #[cfg(test)]
@@ -1124,5 +1326,885 @@ mod tests {
         assert_eq!(kept.len(), 3);
         assert_eq!(kept[1]["content"].as_str().map(str::as_ptr), answer);
         assert_eq!(kept[1].get("reasoning_content"), None);
+    }
+
+    /// `merge_tool_messages_would_change` triggers on tools, mergeable consecutive users, and
+    /// `IncomingBlocks::Rebuilt` extra keys, and moves user content without copying on merge.
+    #[test]
+    fn merge_tool_messages_would_change_matches_all_shapes() {
+        let plain = vec![
+            json!({ "role": "system", "content": "sys" }),
+            json!({ "role": "user", "content": "hi" }),
+            json!({ "role": "assistant", "content": "ok" }),
+        ];
+        assert!(!merge_tool_messages_would_change(
+            &plain,
+            IncomingBlocks::Kept
+        ));
+        assert!(!merge_tool_messages_would_change(
+            &plain,
+            IncomingBlocks::Rebuilt
+        ));
+
+        // Tool message anywhere triggers merge.
+        for with_tool in [
+            vec![json!({ "role": "tool", "tool_call_id": "1", "content": "r" })],
+            vec![
+                json!({ "role": "user", "content": "u" }),
+                json!({ "role": "tool", "tool_call_id": "1", "content": "r" }),
+                json!({ "role": "assistant", "content": "a" }),
+            ],
+        ] {
+            assert!(merge_tool_messages_would_change(
+                &with_tool,
+                IncomingBlocks::Kept
+            ));
+            assert!(merge_tool_messages_would_change(
+                &with_tool,
+                IncomingBlocks::Rebuilt
+            ));
+        }
+
+        // Consecutive users merge unless `prev["task"]` is non-null.
+        let two_users = vec![
+            json!({ "role": "user", "content": "a" }),
+            json!({ "role": "user", "content": "b" }),
+        ];
+        assert!(merge_tool_messages_would_change(
+            &two_users,
+            IncomingBlocks::Kept
+        ));
+        let null_task = vec![
+            json!({ "role": "user", "content": "a", "task": null }),
+            json!({ "role": "user", "content": "b" }),
+        ];
+        assert!(merge_tool_messages_would_change(
+            &null_task,
+            IncomingBlocks::Kept
+        ));
+        let with_task = vec![
+            json!({ "role": "user", "content": "a", "task": "query" }),
+            json!({ "role": "user", "content": "b" }),
+        ];
+        assert!(!merge_tool_messages_would_change(
+            &with_task,
+            IncomingBlocks::Kept
+        ));
+        assert!(!merge_tool_messages_would_change(
+            &with_task,
+            IncomingBlocks::Rebuilt
+        ));
+
+        // Existing `content_blocks` triggers rebuild under `Rebuilt`, stays kept under `Kept`.
+        let with_blocks = vec![json!({
+            "role": "user",
+            "content": "ignored",
+            "content_blocks": [{ "type": "text", "text": "blk" }],
+        })];
+        assert!(!merge_tool_messages_would_change(
+            &with_blocks,
+            IncomingBlocks::Kept
+        ));
+        assert!(merge_tool_messages_would_change(
+            &with_blocks,
+            IncomingBlocks::Rebuilt
+        ));
+
+        // Merging moves user content's buffer into `content_blocks[0]["text"]` without cloning.
+        let big = "x".repeat(4096);
+        let conv = vec![
+            json!({ "role": "user", "content": big }),
+            json!({ "role": "tool", "tool_call_id": "1", "content": "res" }),
+        ];
+        let ptr_before = conv[0]["content"].as_str().map(str::as_ptr);
+        let merged = merge_tool_messages(conv, IncomingBlocks::Kept);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(
+            merged[0]["content_blocks"][0]["text"]
+                .as_str()
+                .map(str::as_ptr),
+            ptr_before
+        );
+    }
+    /// Pins `drop_thinking_would_change` against `drop_thinking_messages` over 1- and 2-message
+    /// exhaustive lists plus 300 generated multi-turn lists.
+    #[test]
+    fn drop_thinking_would_change_matches_drop_thinking_messages() {
+        let roles = [
+            "system",
+            "developer",
+            "user",
+            "assistant",
+            "tool",
+            "latest_reminder",
+            "direct_search_results",
+            "custom",
+        ];
+        let kept_sets: &[&[&str]] = &[KEPT_ROLES, &["user", "system", "tool"]];
+        let mut rng = 0x5EED_D209_1234_5678u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let mut lists: Vec<Vec<Value>> = Vec::new();
+        for &r in &roles {
+            for has_r in [false, true] {
+                let mut m = json!({ "role": r, "content": "x" });
+                if has_r {
+                    m["reasoning_content"] = json!("thought");
+                }
+                lists.push(vec![m]);
+            }
+        }
+        let singles: Vec<Value> = lists.iter().map(|list| list[0].clone()).collect();
+        for a in &singles {
+            for b in &singles {
+                lists.push(vec![a.clone(), b.clone()]);
+            }
+        }
+        for _ in 0..300 {
+            let len = (next() as usize % 6) + 1;
+            let mut list = Vec::with_capacity(len);
+            for _ in 0..len {
+                let r = roles[next() as usize % roles.len()];
+                let mut m = json!({ "role": r, "content": "x" });
+                if (next() & 1) == 1 {
+                    m["reasoning_content"] = json!("thought");
+                }
+                list.push(m);
+            }
+            lists.push(list);
+        }
+
+        for list in &lists {
+            for &kept in kept_sets {
+                for last in (0..list.len()).map(Some).chain(std::iter::once(None)) {
+                    let would = drop_thinking_would_change(list, last, kept);
+                    let dropped = drop_thinking_messages(list.clone(), last, kept);
+                    assert_eq!(
+                        would,
+                        dropped != *list,
+                        "mismatch for kept={kept:?} last={last:?} list={list:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Pins the kept-capacity bound (including a prefix that grows the buffer past it),
+    /// put-back after render and caller errors or panics, and re-entry.
+    #[test]
+    fn prompt_scratch_bound_error_panic_and_reentry() {
+        use super::super::{deepseek_v32, deepseek_v41};
+
+        // Run on a dedicated thread so TLS starts at 0 B.
+        std::thread::spawn(|| {
+            let p32 = deepseek_v32::EncodeParams::default();
+            let p41 = deepseek_v41::EncodeParams::default();
+            assert_eq!(kept_prompt_scratch_capacity(), 0);
+
+            // 100 KB prompt is kept within PROMPT_SCRATCH_KEPT once the hold drops.
+            let big = vec![json!({ "role": "user", "content": "x".repeat(102_400) })];
+            let big_len = {
+                let out_big =
+                    deepseek_v32::render_messages(&big, deepseek_v32::ThinkingMode::Chat, &p32)
+                        .unwrap();
+                out_big.len()
+            };
+            let cap_100k = kept_prompt_scratch_capacity();
+            assert!(cap_100k >= big_len && cap_100k <= PROMPT_SCRATCH_KEPT);
+
+            // Shorter render after 100 KB leaves no stale tail bytes.
+            let short = vec![json!({ "role": "user", "content": "hi" })];
+            let out_short =
+                deepseek_v32::render_messages(&short, deepseek_v32::ThinkingMode::Chat, &p32)
+                    .unwrap()
+                    .to_owned();
+            let fresh_short = std::thread::spawn(move || {
+                deepseek_v32::render_messages(&short, deepseek_v32::ThinkingMode::Chat, &p32)
+                    .unwrap()
+                    .to_owned()
+            })
+            .join()
+            .unwrap();
+            assert_eq!(out_short, fresh_short);
+
+            // Error after partial writes puts the buffer back cleared for the next render.
+            let bad = vec![
+                json!({ "role": "user", "content": "partial prefix before error" }),
+                json!({ "role": "unknown_role", "content": "boom" }),
+            ];
+            assert!(
+                deepseek_v32::render_messages(&bad, deepseek_v32::ThinkingMode::Chat, &p32)
+                    .is_err()
+            );
+            assert!(kept_prompt_scratch_capacity() > 0);
+            let after_err = deepseek_v32::render_messages(
+                &[json!({ "role": "user", "content": "hi" })],
+                deepseek_v32::ThinkingMode::Chat,
+                &p32,
+            )
+            .unwrap()
+            .to_owned();
+            assert_eq!(after_err, fresh_short);
+
+            // Panic mid-render leaves the next render on this thread clean.
+            let _ = std::panic::catch_unwind(|| {
+                let mut hold = PromptScratchHold::take();
+                hold.buf().push_str("stale-before-panic");
+                panic!("simulated panic");
+            });
+            let after_panic = deepseek_v41::render_messages(
+                Cow::Owned(vec![json!({ "role": "user", "content": "ok" })]),
+                None,
+                None,
+                deepseek_v41::ThinkingMode::Chat,
+                &p41,
+            )
+            .unwrap()
+            .to_owned();
+            assert!(!after_panic.contains("stale-before-panic"));
+
+            // V4.1 error after partial writes puts the buffer back cleared for the next render.
+            let bad_v41 = vec![
+                json!({ "role": "user", "content": "partial v41 prefix before error" }),
+                json!({ "role": "unknown_role", "content": "boom" }),
+            ];
+            assert!(deepseek_v41::render_messages(
+                Cow::Owned(bad_v41),
+                None,
+                None,
+                deepseek_v41::ThinkingMode::Chat,
+                &p41,
+            )
+            .is_err());
+            assert!(
+                kept_prompt_scratch_capacity() > 0,
+                "V4.1 error path must put prompt scratch back"
+            );
+            let fresh_v41 = std::thread::spawn(move || {
+                deepseek_v41::render_messages(
+                    Cow::Owned(vec![json!({ "role": "user", "content": "ok" })]),
+                    None,
+                    None,
+                    deepseek_v41::ThinkingMode::Chat,
+                    &p41,
+                )
+                .unwrap()
+                .to_owned()
+            })
+            .join()
+            .unwrap();
+            let after_v41_err = deepseek_v41::render_messages(
+                Cow::Owned(vec![json!({ "role": "user", "content": "ok" })]),
+                None,
+                None,
+                deepseek_v41::ThinkingMode::Chat,
+                &p41,
+            )
+            .unwrap()
+            .to_owned();
+            assert_eq!(after_v41_err, fresh_v41);
+
+            // Caller error after appending a continuation prefix still clears the buffer.
+            fn run_failing_caller(p32: deepseek_v32::EncodeParams) -> Result<(), &'static str> {
+                let mut hold = deepseek_v32::render_messages(
+                    &[json!({ "role": "user", "content": "hi" })],
+                    deepseek_v32::ThinkingMode::Chat,
+                    &p32,
+                )
+                .unwrap();
+                hold.buf().push_str("stale-continuation-prefix-err");
+                Err("caller failed")
+            }
+            assert!(run_failing_caller(p32).is_err());
+            assert!(kept_prompt_scratch_capacity() > 0);
+            let after_caller_err = deepseek_v32::render_messages(
+                &[json!({ "role": "user", "content": "hi" })],
+                deepseek_v32::ThinkingMode::Chat,
+                &p32,
+            )
+            .unwrap()
+            .to_owned();
+            assert_eq!(after_caller_err, fresh_short);
+            assert!(!after_caller_err.contains("stale-continuation-prefix-err"));
+
+            // Caller panic after appending a continuation prefix still clears the buffer.
+            let _ = std::panic::catch_unwind(|| {
+                let mut hold = deepseek_v32::render_messages(
+                    &[json!({ "role": "user", "content": "hi" })],
+                    deepseek_v32::ThinkingMode::Chat,
+                    &p32,
+                )
+                .unwrap();
+                hold.buf().push_str("stale-continuation-prefix-panic");
+                panic!("caller panicked");
+            });
+            let after_caller_panic = deepseek_v32::render_messages(
+                &[json!({ "role": "user", "content": "hi" })],
+                deepseek_v32::ThinkingMode::Chat,
+                &p32,
+            )
+            .unwrap()
+            .to_owned();
+            assert_eq!(after_caller_panic, fresh_short);
+            assert!(!after_caller_panic.contains("stale-continuation-prefix-panic"));
+
+            // Oversized 1 MiB prompt is not retained in TLS once its hold drops.
+            let mib = vec![json!({ "role": "user", "content": "m".repeat(1024 * 1024) })];
+            let out_mib =
+                deepseek_v32::render_messages(&mib, deepseek_v32::ThinkingMode::Chat, &p32)
+                    .unwrap();
+            assert!(out_mib.len() > 1024 * 1024);
+            drop(out_mib);
+            assert_eq!(kept_prompt_scratch_capacity(), 0);
+
+            // Re-entry: inner hold gets a fresh empty buffer and neither corrupts the other.
+            let mut outer = PromptScratchHold::take();
+            outer.buf().push_str("outer-text");
+            let mut inner = PromptScratchHold::take();
+            assert!(inner.buf().is_empty());
+            inner.buf().push_str("inner");
+            assert_eq!(&*inner, "inner");
+            drop(inner);
+            assert_eq!(&*outer, "outer-text");
+            drop(outer);
+        })
+        .join()
+        .unwrap();
+
+        // Bound checks buffer capacity, not prompt length: 200/255/257 KiB on fresh threads
+        // double past 256 KiB and keep 0 B afterwards.
+        for kib in [200usize, 255, 257] {
+            std::thread::spawn(move || {
+                let p32 = deepseek_v32::EncodeParams::default();
+                let msgs = vec![json!({ "role": "user", "content": "a".repeat(kib * 1024) })];
+                let out =
+                    deepseek_v32::render_messages(&msgs, deepseek_v32::ThinkingMode::Chat, &p32)
+                        .unwrap();
+                assert!(out.len() > kib * 1024);
+                drop(out);
+                assert_eq!(
+                    kept_prompt_scratch_capacity(),
+                    0,
+                    "{kib} KiB prompt doubled past kept bound and must not be retained"
+                );
+            })
+            .join()
+            .unwrap();
+        }
+
+        // Continuation prefix pushing capacity past 256 KiB drops the buffer on put-back.
+        std::thread::spawn(|| {
+            let p32 = deepseek_v32::EncodeParams::default();
+            let msgs = vec![json!({ "role": "user", "content": "x".repeat(102_400) })];
+            {
+                let mut hold =
+                    deepseek_v32::render_messages(&msgs, deepseek_v32::ThinkingMode::Chat, &p32)
+                        .unwrap();
+                assert!(hold.buf().capacity() <= PROMPT_SCRATCH_KEPT);
+                hold.buf().push_str(&"p".repeat(180 * 1024));
+                assert!(hold.buf().capacity() > PROMPT_SCRATCH_KEPT);
+            }
+            assert_eq!(
+                kept_prompt_scratch_capacity(),
+                0,
+                "prefix-grown buffer past 256 KiB must not be retained"
+            );
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Interleaves mixed-size, mixed-dialect renders on one thread against fresh renders.
+    #[test]
+    fn prompt_scratch_interleaved_requests_match_fresh_renders() {
+        use super::super::{deepseek_v32, deepseek_v41};
+
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+            fn u(&mut self, n: usize) -> usize {
+                (self.next() as usize) % n
+            }
+            fn bit(&mut self, num: usize, den: usize) -> bool {
+                self.u(den) < num
+            }
+        }
+
+        fn gen_text(rng: &mut Rng, allow_large: bool) -> String {
+            const SAMPLES: &[&str] = &[
+                "",
+                "hi",
+                "Quote \"a\" and \\slash\nline2\t日本語",
+                "url https://host:8080/a:b:c,d",
+                "regular text with a \"quote\" and\nnewline",
+            ];
+            if allow_large && rng.bit(1, 400) {
+                return "x".repeat(if rng.bit(1, 8) { 300_000 } else { 102_400 });
+            }
+            match rng.u(8) {
+                0..=4 => SAMPLES[rng.u(SAMPLES.len())].to_string(),
+                5 => "ab".repeat(rng.u(64)),
+                6 => "w ".repeat(rng.u(256)),
+                _ => "日本語".repeat(rng.u(40)),
+            }
+        }
+
+        fn gen_json(rng: &mut Rng, depth: usize) -> Value {
+            let pick = if depth >= 2 { rng.u(8) } else { rng.u(10) };
+            match pick {
+                0 => Value::Null,
+                1 => Value::Bool(rng.bit(1, 2)),
+                2 => json!(rng.u(2000) as i64 - 500),
+                3 => json!(i64::MIN / 2 + rng.next() as i64 / 4),
+                4 => json!((rng.u(100_000) as f64) * 0.125),
+                5..=7 => Value::String(gen_text(rng, depth == 0)),
+                8 => Value::Array((0..rng.u(4)).map(|_| gen_json(rng, depth + 1)).collect()),
+                _ => {
+                    let mut m = serde_json::Map::new();
+                    for i in 0..rng.u(4) {
+                        m.insert(format!("k{i}"), gen_json(rng, depth + 1));
+                    }
+                    Value::Object(m)
+                }
+            }
+        }
+
+        fn gen_tool(rng: &mut Rng) -> Value {
+            if rng.bit(1, 12) {
+                return json!({ "type": "function" });
+            }
+            let mut props = serde_json::Map::new();
+            for i in 0..rng.u(4) {
+                props.insert(
+                    format!("p{i}"),
+                    json!({ "type": "string", "description": gen_text(rng, true) }),
+                );
+            }
+            json!({
+                "type": "function",
+                "function": {
+                    "name": format!("fn_{}", rng.u(8)),
+                    "description": gen_text(rng, true),
+                    "parameters": { "type": "object", "properties": props }
+                }
+            })
+        }
+
+        fn gen_tool_call(rng: &mut Rng, v41: bool) -> Value {
+            if rng.bit(1, 12) {
+                return json!({ "type": "function" });
+            }
+            let n_params = match rng.u(6) {
+                0 => 0,
+                1 => 1,
+                2 => 2,
+                3 => 3,
+                4 => 6,
+                _ => 12,
+            };
+            let mut obj = serde_json::Map::new();
+            for i in 0..n_params {
+                obj.insert(format!("arg_{i}"), gen_json(rng, 1));
+            }
+            let args = match rng.u(8) {
+                0..=2 => Value::Object(obj),
+                3 => Value::String(serde_json::to_string(&Value::Object(obj)).unwrap()),
+                4 => Value::String("[1, 2, 3]".into()),
+                5 if v41 => Value::String(
+                    serde_json::to_string(&serde_json::to_string(&Value::Object(obj)).unwrap())
+                        .unwrap(),
+                ),
+                6 if v41 => Value::String(gen_text(rng, false)),
+                _ => gen_json(rng, 1),
+            };
+            json!({
+                "id": format!("call_{}", rng.u(5)),
+                "type": "function",
+                "function": { "name": format!("tool_{}", rng.u(8)), "arguments": args }
+            })
+        }
+
+        fn gen_blocks(rng: &mut Rng) -> Value {
+            let n = rng.u(5);
+            let mut out = Vec::with_capacity(n);
+            for _ in 0..n {
+                let blk = match rng.u(6) {
+                    0 | 1 => json!({ "type": "text", "text": gen_text(rng, true) }),
+                    2 => {
+                        let body = match rng.u(5) {
+                            0 => Value::String(gen_text(rng, true)),
+                            1 => Value::Array(
+                                (0..rng.u(4))
+                                    .map(|_| match rng.u(4) {
+                                        0 => {
+                                            json!({ "type": "text", "text": gen_text(rng, false) })
+                                        }
+                                        1 => json!({ "type": "image", "url": "https://img/t.png" }),
+                                        2 => json!({ "type": "audio" }),
+                                        _ => json!({}),
+                                    })
+                                    .collect(),
+                            ),
+                            2 => gen_json(rng, 1),
+                            3 => Value::Null,
+                            _ => json!("ok"),
+                        };
+                        json!({ "type": "tool_result", "tool_use_id": "call_0", "content": body })
+                    }
+                    3 => json!({ "type": "image", "url": "https://img/a.png" }),
+                    4 => {
+                        json!({ "type": "image_url", "image_url": { "url": "https://img/b.png" } })
+                    }
+                    _ => json!({ "type": "custom_kind", "data": 1 }),
+                };
+                out.push(blk);
+            }
+            Value::Array(out)
+        }
+
+        struct GenCase {
+            msgs: Vec<Value>,
+            req_tools: Option<Vec<Value>>,
+            req_rf: Option<Value>,
+            add_bos: bool,
+            thinking: bool,
+            drop_thinking: bool,
+            effort: Option<deepseek_v41::ReasoningEffort>,
+        }
+
+        fn gen_case(seed: u64, v41: bool) -> GenCase {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A_5A5A_5A5A);
+            let add_bos = rng.bit(3, 4);
+            let thinking = rng.bit(1, 2);
+            let drop_thinking = rng.bit(1, 2);
+            let effort = match rng.u(7) {
+                0 => None,
+                1 => Some(deepseek_v41::ReasoningEffort::Low),
+                2 => Some(deepseek_v41::ReasoningEffort::Medium),
+                3 => Some(deepseek_v41::ReasoningEffort::High),
+                4 => Some(deepseek_v41::ReasoningEffort::XHigh),
+                5 => Some(deepseek_v41::ReasoningEffort::Max),
+                _ => Some(deepseek_v41::ReasoningEffort::Budget(
+                    ((seed % 100) + 1) as u8,
+                )),
+            };
+            let req_tools = if v41 && rng.bit(1, 4) {
+                Some((0..rng.u(4)).map(|_| gen_tool(&mut rng)).collect())
+            } else {
+                None
+            };
+            let req_rf = if v41 && rng.bit(1, 4) {
+                Some(match rng.u(4) {
+                    0 => json!({}),
+                    1 => json!({ "type": "json_object" }),
+                    2 => json!({
+                        "type": "object",
+                        "properties": { "a": { "type": "string", "description": gen_text(&mut rng, true) } }
+                    }),
+                    _ => gen_json(&mut rng, 0),
+                })
+            } else {
+                None
+            };
+            let n_msgs = rng.u(7);
+            let mut msgs = Vec::with_capacity(n_msgs + 2);
+            for i in 0..n_msgs {
+                if rng.bit(1, 40) {
+                    msgs.push(Value::Null);
+                    continue;
+                }
+                let role = if i == 0 && rng.bit(1, 3) {
+                    if rng.bit(2, 3) {
+                        "system"
+                    } else {
+                        "developer"
+                    }
+                } else if v41 {
+                    match rng.u(6) {
+                        0 => "system",
+                        1 => "developer",
+                        2 | 3 => "user",
+                        4 => "assistant",
+                        _ => "latest_reminder",
+                    }
+                } else {
+                    match rng.u(5) {
+                        0 => "system",
+                        1 => "developer",
+                        2 | 3 => "user",
+                        _ => "assistant",
+                    }
+                };
+                let mut m = serde_json::Map::new();
+                m.insert("role".into(), json!(role));
+                if role == "developer" {
+                    if v41 && rng.bit(1, 4) {
+                        m.insert(
+                            "content".into(),
+                            json!([
+                                { "type": "text", "text": format!("d{}", gen_text(&mut rng, false)) },
+                                { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } }
+                            ]),
+                        );
+                    } else {
+                        m.insert(
+                            "content".into(),
+                            Value::String(format!("d{}", gen_text(&mut rng, true))),
+                        );
+                    }
+                } else {
+                    match rng.u(6) {
+                        0..=2 => {
+                            m.insert("content".into(), Value::String(gen_text(&mut rng, true)));
+                        }
+                        3 => {
+                            m.insert("content".into(), Value::Null);
+                        }
+                        4 => {}
+                        _ if v41 => {
+                            let parts = Value::Array(
+                                (0..rng.u(4))
+                                    .map(|_| match rng.u(6) {
+                                        0 => json!({ "type": "text", "text": gen_text(&mut rng, false) }),
+                                        1 => json!({ "type": "input_text", "text": gen_text(&mut rng, false) }),
+                                        2 => json!({ "type": "output_text", "text": gen_text(&mut rng, false) }),
+                                        3 => json!({ "type": "image" }),
+                                        4 => json!({ "type": "input_image" }),
+                                        _ => json!({ "type": "image_pil" }),
+                                    })
+                                    .collect(),
+                            );
+                            m.insert("content".into(), parts);
+                        }
+                        _ => {
+                            m.insert("content".into(), json!({ "ignored": 123 }));
+                        }
+                    }
+                }
+                if rng.bit(1, 4) {
+                    m.insert("content_blocks".into(), gen_blocks(&mut rng));
+                }
+                if rng.bit(1, 2) {
+                    m.insert(
+                        "reasoning_content".into(),
+                        Value::String(gen_text(&mut rng, true)),
+                    );
+                }
+                if matches!(role, "system" | "developer") || rng.bit(1, 8) {
+                    if rng.bit(1, 3) {
+                        let tools =
+                            Value::Array((0..rng.u(3)).map(|_| gen_tool(&mut rng)).collect());
+                        m.insert("tools".into(), tools);
+                    }
+                    if rng.bit(1, 4) {
+                        let rf = match rng.u(4) {
+                            0 => json!({}),
+                            1 => Value::Null,
+                            2 => json!({ "type": "json_object" }),
+                            _ => gen_json(&mut rng, 0),
+                        };
+                        m.insert("response_format".into(), rf);
+                    }
+                }
+                if v41 && rng.bit(1, 10) {
+                    const TASKS: &[&str] = &[
+                        "action",
+                        "query",
+                        "authority",
+                        "domain",
+                        "title",
+                        "read_url",
+                    ];
+                    m.insert("task".into(), json!(TASKS[rng.u(TASKS.len())]));
+                }
+                let mut follow_tools = 0usize;
+                if role == "assistant" {
+                    if v41 && rng.bit(1, 6) {
+                        m.insert("wo_eos".into(), Value::Bool(true));
+                    }
+                    if rng.bit(1, 3) {
+                        let n_tc = rng.u(4);
+                        let tcs: Vec<Value> =
+                            (0..n_tc).map(|_| gen_tool_call(&mut rng, v41)).collect();
+                        let valid_tcs = tcs.iter().filter(|t| t.get("function").is_some()).count();
+                        if valid_tcs > 0 && rng.bit(2, 3) {
+                            follow_tools = 1 + rng.u(valid_tcs);
+                        }
+                        m.insert("tool_calls".into(), Value::Array(tcs));
+                    }
+                    if !v41
+                        && thinking
+                        && m.get("tool_calls").is_none()
+                        && m.get("reasoning_content")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .is_empty()
+                    {
+                        m.insert("reasoning_content".into(), json!("r"));
+                    }
+                }
+                msgs.push(Value::Object(m));
+                for _ in 0..follow_tools {
+                    msgs.push(json!({
+                        "role": "tool",
+                        "tool_call_id": "call_0",
+                        "content": gen_text(&mut rng, true),
+                    }));
+                }
+            }
+            GenCase {
+                msgs,
+                req_tools,
+                req_rf,
+                add_bos,
+                thinking,
+                drop_thinking,
+                effort,
+            }
+        }
+
+        let total: usize = std::env::var("DEEPSEEK_INTERLEAVED_COUNT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(2_000);
+
+        // Interleave V3.2 (with continuations) and V4.1 requests of mixed sizes on ONE thread;
+        // compare each with a fresh empty-TLS render.
+        let mut ok_count = 0usize;
+        let mut rescaled_count = 0usize;
+        let mut original_count = 0usize;
+        let mut cont_count = 0usize;
+        for idx in 0..total {
+            let seed = (idx as u64) + 1;
+            let v41 = idx.is_multiple_of(2);
+            let GenCase {
+                msgs,
+                req_tools,
+                req_rf,
+                add_bos,
+                thinking,
+                drop_thinking,
+                effort,
+            } = gen_case(seed, v41);
+            let mode = if thinking {
+                deepseek_v32::ThinkingMode::Thinking
+            } else {
+                deepseek_v32::ThinkingMode::Chat
+            };
+            if v41 {
+                let effort_table = if (idx / 2).is_multiple_of(2) {
+                    rescaled_count += 1;
+                    deepseek_v41::EffortTable::Rescaled
+                } else {
+                    original_count += 1;
+                    deepseek_v41::EffortTable::Original
+                };
+                let params = deepseek_v41::EncodeParams {
+                    add_default_bos_token: add_bos,
+                    drop_thinking,
+                    reasoning_effort: effort,
+                    effort_table,
+                };
+                let warm = deepseek_v41::render_messages(
+                    Cow::Borrowed(&msgs),
+                    req_tools.as_deref(),
+                    req_rf.clone(),
+                    mode,
+                    &params,
+                )
+                .map(|h| h.to_owned());
+                // Save warm buffer, run on a fresh empty TLS cell, then restore warm buffer.
+                let saved = PROMPT_SCRATCH.with(std::cell::Cell::take);
+                let fresh = deepseek_v41::render_messages(
+                    Cow::Owned(msgs),
+                    req_tools.as_deref(),
+                    req_rf,
+                    mode,
+                    &params,
+                )
+                .map(|h| h.to_owned());
+                PROMPT_SCRATCH.with(|c| c.set(saved));
+                match (warm, fresh) {
+                    (Ok(w), Ok(f)) => {
+                        ok_count += 1;
+                        assert_eq!(w, f, "V4.1 warm vs fresh differed at seed={seed}");
+                    }
+                    (Err(we), Err(fe)) => assert_eq!(we.to_string(), fe.to_string()),
+                    (w, f) => panic!("V4.1 ok/err mismatch at seed={seed}: {w:?} vs {f:?}"),
+                }
+            } else {
+                let params = deepseek_v32::EncodeParams {
+                    add_default_bos_token: add_bos,
+                    drop_thinking,
+                };
+                let cont_prefix = if (idx / 2).is_multiple_of(2) {
+                    cont_count += 1;
+                    Some(if (idx / 4).is_multiple_of(2) {
+                        "x"
+                    } else {
+                        "prefill-continuation-marker-100B-payload"
+                    })
+                } else {
+                    None
+                };
+                let warm = deepseek_v32::render_messages(&msgs, mode, &params).map(|mut h| {
+                    if let Some(prefix) = cont_prefix {
+                        h.buf().push_str(prefix);
+                    }
+                    h.to_owned()
+                });
+                let saved = PROMPT_SCRATCH.with(std::cell::Cell::take);
+                let fresh = deepseek_v32::render_messages(&msgs, mode, &params).map(|mut h| {
+                    if let Some(prefix) = cont_prefix {
+                        h.buf().push_str(prefix);
+                    }
+                    h.to_owned()
+                });
+                PROMPT_SCRATCH.with(|c| c.set(saved));
+                match (warm, fresh) {
+                    (Ok(w), Ok(f)) => {
+                        ok_count += 1;
+                        assert_eq!(w, f, "V3.2 warm vs fresh differed at seed={seed}");
+                    }
+                    (Err(we), Err(fe)) => assert_eq!(we.to_string(), fe.to_string()),
+                    (w, f) => panic!("V3.2 ok/err mismatch at seed={seed}: {w:?} vs {f:?}"),
+                }
+            }
+            assert!(kept_prompt_scratch_capacity() <= PROMPT_SCRATCH_KEPT);
+        }
+        if total >= 1 {
+            assert!(rescaled_count > 0);
+        }
+        if total >= 2 {
+            assert!(cont_count > 0);
+        }
+        if total >= 3 {
+            assert!(original_count > 0);
+            assert!(ok_count > 0);
+        }
+    }
+
+    /// Compile-time pin that `PromptScratchHold` is `!Send` so a hold stays on its thread;
+    /// removing `PhantomData<*const ()>` makes this trait resolution ambiguous.
+    #[test]
+    fn prompt_scratch_hold_is_not_send() {
+        trait NotSend<Marker> {
+            fn check() {}
+        }
+        impl<T: ?Sized> NotSend<()> for T {}
+        impl<T: ?Sized + Send> NotSend<u8> for T {}
+        <PromptScratchHold as NotSend<_>>::check();
     }
 }

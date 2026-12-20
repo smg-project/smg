@@ -25,7 +25,6 @@ use smg_data_connector::{
 use smg_mcp::{McpConfig, McpOrchestrator};
 use smg_worker::identity::basic::{RuntimeType, Worker, WorkerType};
 
-/// A test Axum application built with the actual server's `build_app`.
 #[expect(
     clippy::unwrap_used,
     reason = "test helper - panicking on failure is intentional"
@@ -56,7 +55,6 @@ pub fn create_test_app(
     let conversation_storage = Arc::new(MemoryConversationStorage::new());
     let conversation_item_storage = Arc::new(MemoryConversationItemStorage::new());
 
-    // The production builder's polling interval, so tests exercise the real cadence.
     let worker_monitor = Some(Arc::new(WorkerMonitor::new(
         worker_registry.clone(),
         policy_registry.clone(),
@@ -86,8 +84,6 @@ pub fn create_test_app(
             .unwrap(),
     );
 
-    // Mirror production wiring: start the `WorkerMonitor` event loop so event-driven group
-    // reconciliation runs the real code path, not an inert monitor.
     if let Some(monitor) = &app_context.worker_monitor {
         monitor.start_event_loop();
     }
@@ -135,10 +131,8 @@ pub fn create_test_app(
     .expect("valid tenant resolution config")
 }
 
-/// Mirror production wiring: cached probe state plus its readiness maintainer, so `/readiness`
-/// reflects worker registry state. The initial snapshot is computed synchronously, so workers
-/// registered before app creation are visible at once; later changes arrive via the registry event
-/// subscription. Must be called from a tokio runtime.
+/// The initial snapshot is computed synchronously, so workers registered before app creation are
+/// visible at once. Must be called from a tokio runtime.
 fn start_probe_state(app_context: &Arc<AppContext>) -> Arc<health::ProbeState> {
     let probe_state = health::ProbeState::new(app_context.inflight_tracker.clone());
     let _maintainer = health::spawn_readiness_maintainer(
@@ -150,7 +144,6 @@ fn start_probe_state(app_context: &Arc<AppContext>) -> Arc<health::ProbeState> {
     probe_state
 }
 
-/// Create a test Axum application with an existing AppContext
 pub fn create_test_app_with_context(
     router: Arc<dyn RouterTrait>,
     app_context: Arc<AppContext>,
@@ -158,7 +151,6 @@ pub fn create_test_app_with_context(
     create_test_app_with_context_and_auth(router, app_context, None)
 }
 
-/// Exercise the production route wrapper with initialized control-plane auth.
 pub fn create_test_app_with_context_and_auth(
     router: Arc<dyn RouterTrait>,
     app_context: Arc<AppContext>,
@@ -167,8 +159,6 @@ pub fn create_test_app_with_context_and_auth(
     build_test_apps(router, app_context, control_plane_auth, false).data
 }
 
-/// The production routers with an existing AppContext: the data listener's
-/// and, with `admin_listener`, the admin listener's.
 pub fn create_test_apps_with_context(
     router: Arc<dyn RouterTrait>,
     app_context: Arc<AppContext>,
@@ -177,8 +167,6 @@ pub fn create_test_apps_with_context(
     build_test_apps(router, app_context, None, admin_listener)
 }
 
-/// The production routers with initialized control-plane auth: the data
-/// listener's and, with `admin_listener`, the admin listener's.
 pub fn create_test_apps_with_context_and_auth(
     router: Arc<dyn RouterTrait>,
     app_context: Arc<AppContext>,
@@ -240,19 +228,12 @@ fn build_test_apps(
     .expect("valid tenant resolution config")
 }
 
-/// Create a minimal test AppContext for unit tests
 pub async fn create_test_app_context() -> Arc<AppContext> {
     create_test_app_context_with_config(&RouterConfig::default()).await
 }
 
-/// [`create_test_app_context`] over the test's own `router_config` (its payload cap, policy or
-/// timeouts), no server bound. Borrowed: an async fn keeps a by-value argument twice in its
-/// future, and the callers' futures sit close to the size lint.
-///
-/// A run that turns Grand Central on for the harness's contexts ([`crate::GRAND_CENTRAL_ENV`])
-/// turns it on for this one too. Its configuration then says so, its policy registry is that
-/// configuration's, and the engine is started over the stock stages by the gateway's own start for
-/// a context with no load monitor, which this one is.
+/// Borrowed: an async fn keeps a by-value argument twice in its future, and the callers' futures
+/// sit close to the size lint.
 #[expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -283,8 +264,6 @@ pub async fn create_test_app_context_with_config(router_config: &RouterConfig) -
         .expect("Failed to create MCP orchestrator");
     mcp_orchestrator_lock.set(Arc::new(mcp_orchestrator)).ok();
 
-    // Under the harness's value the context runs Grand Central, as the harness's other builders
-    // make theirs. Made behind the await above: the future holds no second configuration.
     let forced = crate::grand_central_forced().then(|| RouterConfig {
         grand_central: true,
         ..router_config.clone()
@@ -331,8 +310,6 @@ pub async fn create_test_app_context_with_config(router_config: &RouterConfig) -
     )
 }
 
-/// Register an external worker (OpenAI-compatible API endpoint at `url`) in the test AppContext,
-/// as the OpenAI router expects before routing. `models` defaults to `gpt-3.5-turbo` where `None`.
 pub fn register_external_worker(ctx: &Arc<AppContext>, url: &str, models: Option<Vec<&str>>) {
     let model_list: Vec<ModelCard> = models
         .unwrap_or_else(|| vec!["gpt-3.5-turbo"])
@@ -355,8 +332,6 @@ pub fn register_external_worker(ctx: &Arc<AppContext>, url: &str, models: Option
     ctx.worker_registry.register(worker);
 }
 
-/// Register an external worker at `url` with `model_card`, a fully configured card (aliases,
-/// provider, etc.).
 pub fn register_external_worker_with_card(ctx: &Arc<AppContext>, url: &str, model_card: ModelCard) {
     let worker: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new(url)
@@ -373,7 +348,6 @@ pub fn register_external_worker_with_card(ctx: &Arc<AppContext>, url: &str, mode
     ctx.worker_registry.register(worker);
 }
 
-/// The text of the metrics endpoint at `addr`.
 #[expect(clippy::expect_used, reason = "test helper")]
 pub async fn scrape(addr: SocketAddr) -> String {
     smg::server::http_client()
@@ -386,7 +360,6 @@ pub async fn scrape(addr: SocketAddr) -> String {
         .expect("metrics body")
 }
 
-/// The body of `response` as text, up to one mebibyte.
 #[expect(clippy::expect_used, reason = "test helper")]
 pub async fn read_body(response: axum::response::Response) -> String {
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)

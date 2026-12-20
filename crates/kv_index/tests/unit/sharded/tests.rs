@@ -10,8 +10,6 @@ fn sorted(scores: OverlapScores) -> Vec<(u32, u32)> {
     v
 }
 
-/// A store a shard declines at its arena cap is counted in the sharded total, like every
-/// other counter: the gateway's gauge reads the total.
 #[test]
 fn a_shards_cap_refusal_is_in_the_total() {
     let mut index = ShardedChainIndex::new(2, 8);
@@ -37,8 +35,6 @@ fn a_shards_cap_refusal_is_in_the_total() {
     assert_eq!(per_shard, vec![0, 1]);
 }
 
-/// One shard is the chain index: the same ids, scores, blocks and counters for the same
-/// events.
 #[test]
 fn one_shard_is_the_chain_index() {
     let single = ChainIndex::with_max_workers(8);
@@ -90,9 +86,6 @@ fn one_shard_is_the_chain_index() {
     assert!(ShardedChainIndex::new(2, 4).is_empty());
 }
 
-/// Two shards, workers placed round robin and by hand: every lookup, with and without the
-/// early exit, and the final block set agree with the reference, through stores,
-/// extensions, a divergence, a hole, a clear and a worker's removal.
 #[test]
 fn two_shards_are_exact_against_the_reference() {
     let index = ShardedChainIndex::new(2, 8);
@@ -131,7 +124,6 @@ fn two_shards_are_exact_against_the_reference() {
             .apply_stored(workers[*slot], blocks, None)
             .expect("ref store");
     }
-    // A hole in b's chain, e extends after its last block, c is cleared, d leaves.
     let hole: Vec<SequenceHash> = blocks_of(&chain)[10..15]
         .iter()
         .map(|block| block.seq_hash)
@@ -177,7 +169,6 @@ fn two_shards_are_exact_against_the_reference() {
     assert_eq!(index.worker_block_count(workers[1]), 55);
     assert_eq!(index.worker_block_count(workers[2]), 0);
     assert!(!index.is_empty());
-    // The chain is held on both shards: once per shard in the distinct count and the arena.
     let per_shard = index.shard_stats();
     assert_eq!(per_shard.len(), 2);
     assert!(per_shard.iter().all(|stats| stats.blocks_live > 0));
@@ -188,10 +179,6 @@ fn two_shards_are_exact_against_the_reference() {
     assert!(index.entry_count() > 60 + 30);
 }
 
-/// A caller that interns into shards of its own choosing, including the same name from
-/// two places, gets one id per name and the shard it asked for first.
-/// A lookup fanned out one shard at a time reports, over the shards, exactly what the union
-/// lookup reports, and a shard reports only the workers it holds.
 #[test]
 fn a_lookup_fanned_out_per_shard_is_the_union_lookup() {
     let index = ShardedChainIndex::new(2, 8);
@@ -249,7 +236,6 @@ fn interning_is_idempotent_across_shards() {
     assert_eq!(index.intern_worker("a").expect("a once more"), a);
     assert_eq!(index.worker_id("a"), Some(a));
     assert_eq!(index.worker_id("zz"), None);
-    // Round robin fills the shards evenly for names without a placement.
     let placed: Vec<usize> = ["p", "q", "r", "s", "t", "u"]
         .iter()
         .map(|name| ShardedChainIndex::shard_of(index.intern_worker(name).expect("id")))
@@ -257,7 +243,6 @@ fn interning_is_idempotent_across_shards() {
     assert_eq!(placed.iter().filter(|&&s| s == 0).count(), 2);
     assert_eq!(placed.iter().filter(|&&s| s == 1).count(), 2);
     assert_eq!(placed.iter().filter(|&&s| s == 2).count(), 2);
-    // A shard's slots run out on their own.
     for name in ["v", "w", "x", "y"] {
         let _ = index.intern_worker_in(0, name);
     }

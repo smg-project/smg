@@ -1,6 +1,3 @@
-//! The running-window label: a width beyond the count's type saturates, a zero or a word reads as
-//! none, max_num_seqs still wins, and a label that names no window gives way to the next.
-
 use std::{collections::HashMap, sync::Arc};
 
 use crate::{identity::basic::Worker, test_support::BasicWorkerBuilder};
@@ -16,10 +13,6 @@ fn with_labels(pairs: &[(&str, &str)]) -> impl Worker {
         .build()
 }
 
-/// A window label wider than the count's type (an explicit flag above
-/// 65535 on a large engine) saturates, as the widest window the gate and
-/// the capacity sum can use, instead of reading as no window at all; a
-/// zero or a word still reads as none, and `max_num_seqs` still wins.
 #[test]
 fn a_window_label_wider_than_the_count_saturates_instead_of_reading_as_none() {
     for (value, expected) in [
@@ -36,7 +29,6 @@ fn a_window_label_wider_than_the_count_saturates_instead_of_reading_as_none() {
     assert_eq!(both.max_running_requests(), Some(16));
 }
 
-/// A label with no count gives way to the next, and each label skipped is logged once.
 #[tracing_test::traced_test]
 #[test]
 fn a_window_label_that_names_no_window_gives_way_to_the_next_label() {
@@ -59,7 +51,6 @@ fn a_window_label_that_names_no_window_gives_way_to_the_next_label() {
     });
 }
 
-/// A skipped label's warning names its worker, a 32-character preview and the value's bytes.
 #[tracing_test::traced_test]
 #[test]
 fn a_skipped_window_label_is_logged_with_its_worker_a_bounded_preview_and_its_length() {
@@ -77,10 +68,6 @@ fn a_skipped_window_label_is_logged_with_its_worker_a_bounded_preview_and_its_le
     assert!(!logs_contain(&"x".repeat(33)));
 }
 
-/// The window is read where a worker is built: its spec is set once there
-/// and not written afterwards. Labels written in place on a built worker
-/// leave the window it was built with, and a worker rebuilt from them, as a
-/// label update rebuilds one, reads the new window.
 #[test]
 fn a_rebuilt_worker_reads_a_new_window_and_a_label_written_in_place_moves_none() {
     let mut worker = BasicWorkerBuilder::new("http://w:1")

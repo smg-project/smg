@@ -1,7 +1,3 @@
-//! Hand-built pools cover cases missing from the recorded sheet, including mismatched
-//! columns, other plans and the affinity entries seen by stages. Both `pushing` and
-//! `prepared` default to encoders that do not accept references.
-
 use std::sync::{
     atomic::{AtomicU32, Ordering},
     Arc,
@@ -14,7 +10,7 @@ use crate::{
         ModeSettings, PolicySettings, RoutingSettings,
     },
     engine::{
-        framework::{self, PairTable},
+        framework::{self, PairTable, Profile, StagePlan},
         view::{Health, MediaCounts, Role, WorkerId},
         LiftedVeto, Pick, PlacedBy,
     },
@@ -50,6 +46,7 @@ fn refold(engine: &mut Engine) {
 
     let fold = |profile: &Arc<Profile>| RowTests::of(&profile.filters);
     engine.row_tests = engine.profiles.iter().map(fold).collect();
+    engine.plans = engine.profiles.iter().map(|p| StagePlan::of(p)).collect();
 }
 
 fn document() -> PolicySpec {
@@ -61,7 +58,6 @@ fn document() -> PolicySpec {
     spec
 }
 
-/// The `epd` plan with every side taking the row that holds fewer requests.
 fn engine() -> Engine {
     document().validate().expect("the form validates")
 }
@@ -113,7 +109,6 @@ struct Bed {
     prefill_affinity: Vec<AffinityFacts>,
     decode_affinity: Vec<AffinityFacts>,
     encode_affinity: Vec<AffinityFacts>,
-    /// One cell per row for a single signal in each pool. Empty means no cells supplied.
     prefill_cells: Vec<SignalCell>,
     decode_cells: Vec<SignalCell>,
     encode_cells: Vec<SignalCell>,
@@ -122,21 +117,15 @@ struct Bed {
     references: bool,
     decode_images: bool,
     images: u16,
-    /// Video count, zero by default.
     video: u16,
-    /// Wire modes supplied by the host, none by default.
     wires: WireModes,
-    /// The caller may lend a ring for items. By default it lends none.
     ring: Option<Box<dyn LentRing>>,
-    /// Hard encode demand and each encoder's response, both absent by default.
     demands: Demands,
     stated: Vec<DemandFacts>,
-    /// Running request limits by encoder position. The default empty list supplies no limit.
     limits: Vec<u32>,
 }
 
 impl Bed {
-    /// One prefill and decode in pair class 1, a push encoder in encode class 1 and one image item.
     fn new() -> Self {
         Self {
             prefills: vec![row(0, Role::Prefill, 1, 0)],
@@ -211,7 +200,6 @@ impl Bed {
         self.decide_asked_in(engine, facts, pool, &mut Scratch::new())
     }
 
-    /// Inspect `scratch.shed_over` for the list named by a shed, if any.
     fn decide_in(&self, engine: &Engine, scratch: &mut Scratch) -> Decision {
         let (facts, pool) = self.asked();
         self.decide_asked_in(engine, &facts, &pool, scratch).0
@@ -286,7 +274,6 @@ impl Bed {
         }
     }
 
-    /// Prefill and decode positions, encoder positions by placed key, and whether `one` was placed.
     fn placed(&self) -> ((u32, u32), Vec<u32>, bool) {
         let (decision, placed) = self.decide();
         let Decision::Pick(Pick { targets, .. }) = decision else {
@@ -353,7 +340,6 @@ fn decide_under(
     decide_under_in(bed, engine, facts, pools, sides, &mut Scratch::new())
 }
 
-/// Same side order as [`decide_under`]. The caller can inspect `scratch.shed_over`.
 fn decide_under_in(
     bed: &Bed,
     engine: &Engine,
@@ -401,7 +387,6 @@ fn shed_of(decision: &Decision) -> (ShedReason, &'static str) {
     }
 }
 
-/// The constraints of a host whose standing veto masks the rows `at`.
 fn masking(at: &[u32]) -> Constraints<'_> {
     Constraints {
         stalled: at,
@@ -409,7 +394,6 @@ fn masking(at: &[u32]) -> Constraints<'_> {
     }
 }
 
-/// The prefill's and the decode's rows of a pick.
 fn pair_of(decision: &Decision) -> (u32, u32) {
     let Decision::Pick(Pick { targets, .. }) = decision else {
         panic!("a pick, not {decision:?}");
@@ -431,7 +415,6 @@ struct Noted {
     mask: Vec<u32>,
 }
 
-/// What [`NotesItsRows`] noted, in the order it was asked.
 type Notes = Arc<parking_lot::Mutex<Vec<Noted>>>;
 
 #[derive(Debug)]

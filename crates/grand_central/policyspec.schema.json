@@ -82,7 +82,7 @@
       }
     },
     "tenants": {
-      "description": "What the document states of a tenant, by the tenant's id as\n`match.tenant` writes one: at least one character. At most 65,536\nids. The key `\"*\"` stands beside them, for every request that no id\nnames: one of no tenant too.",
+      "description": "What the document states of a tenant, by the tenant's id as\n`match.tenant` writes one: at least one character. Under an SMG\ngateway, an id has one of four forms: `auth:<id>`, `header:<value>`,\n`ip:<address>` or `anonymous`. At most 65,536 ids. The key `\"*\"`\nstands beside them, for every request that no id names: one of no\ntenant too.",
       "type": "object",
       "additionalProperties": {
         "$ref": "#/$defs/TenantSpec"
@@ -159,7 +159,7 @@
           "format": "uint32",
           "minimum": 1,
           "maximum": 8190,
-          "default": 256
+          "default": 4096
         },
         "max_report_age_ms": {
           "description": "With this limit in milliseconds set, `least-load`, `resident-work`,\n`least-cost` and the KV-pressure gates of `prefix-affinity` and\n`warmup-slice` treat older reports as missing. A report exactly at\nthe limit still counts. Registered stages can use their build context's\n`load_report_reader()` for the same bound or read rows at any age.\nLoad limits reject older `load.` readings. A standalone controller's\nworker thresholds can still use them. Plugins interpret report age\nthemselves. Omit this field to use reports of any age.",
@@ -1766,6 +1766,20 @@
           "description": "Whether the limit refuses a request over its budget, or judges and\ncounts alone (default `count-only`).",
           "$ref": "#/$defs/AdmissionMode"
         },
+        "tenants": {
+          "description": "Named tenants' own amounts, by tenant id: an entry's amount where it\nstates one, and the limit's own where it states none. An entry states\nonly amounts that the limit states. Each id is listed under the\ndocument's `tenants`. None under `shared: true`.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/TenantRateLimit"
+          },
+          "maxProperties": 65536,
+          "propertyNames": {
+            "minLength": 1,
+            "not": {
+              "const": "*"
+            }
+          }
+        },
         "refusal": {
           "description": "How a request over a budget of the limit is answered: the status,\n429 where none is written, and the headers added to the answer.\nThe limits in `enforce` of one admission that state one amount\nanswer alike: a refusal is answered by the amount it names.",
           "$ref": "#/$defs/RefusalSpec"
@@ -1821,6 +1835,32 @@
           "const": "enforce"
         }
       ]
+    },
+    "TenantRateLimit": {
+      "description": "One entry of a rate limit's `tenants`: a named tenant's own amounts for\na minute, each as the limit's amount of that name, from 1 to 4294967295.\nAn entry states only amounts that the limit states; the limit's amount\nstands where the entry states none.",
+      "type": "object",
+      "properties": {
+        "requests_per_minute": {
+          "$ref": "#/$defs/RateLimitAmount"
+        },
+        "tokens_per_minute": {
+          "$ref": "#/$defs/RateLimitAmount"
+        },
+        "uncached_tokens_per_minute": {
+          "$ref": "#/$defs/RateLimitAmount"
+        },
+        "cached_tokens_per_minute": {
+          "$ref": "#/$defs/RateLimitAmount"
+        },
+        "output_tokens_per_minute": {
+          "$ref": "#/$defs/RateLimitAmount"
+        },
+        "input_tokens_per_minute": {
+          "$ref": "#/$defs/RateLimitAmount"
+        }
+      },
+      "additionalProperties": false,
+      "minProperties": 1
     },
     "RefusalSpec": {
       "description": "The `refusal` block of a rate limit or of a scheduler: the status of\nthe answer to a request that the place refuses, and the headers added\nto that answer. The validator holds its shape.",
@@ -1950,14 +1990,7 @@
         },
         "retry_after_s": {
           "description": "The range a refusal's retry hint is drawn from, in seconds: `min`\nand `max`, each from 1 to 65535, `min` at or under `max`. A\nscheduler that leaves it out is refused.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Bounds_for_uint16"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "$ref": "#/$defs/Bounds_for_uint16"
         },
         "size": {
           "description": "The most tickets the admission holds in one host, over all its\nqueues: from 1 to 65535. Left out, it is the sum of the queues'\nsizes, which is then 65535 at the most. Written, it bounds each\nqueue's `size`, and the sizes may sum over it.",
@@ -1983,7 +2016,11 @@
           "$ref": "#/$defs/RefusalSpec"
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "retry_after_s",
+        "queues"
+      ]
     },
     "Bounds_for_uint16": {
       "description": "A closed range with one or both bounds.",
@@ -2015,7 +2052,7 @@
       "type": "object",
       "properties": {
         "priority": {
-          "description": "The queue's priority: one value, which no other queue of the\nscheduler states. The queue holds that priority and every number\nunder it, down to the next queue: a number that is no queue's own\ngoes to the queue above it, and a number over the highest queue is\nnever held. Left out, on one queue at most, the queue is the top one\nand holds every number above the others: alone, every priority.",
+          "description": "The queue's priority: one value, which no other queue of the\nscheduler states. The queue holds that priority and every number\nunder it, down to the next queue: a number that is no queue's own\ngoes to the queue above it, and a number over the highest queue is\nnever held. Left out, on one queue at most, the queue is the top one\nand holds every number above the others: alone, every priority. With\n`view.priority.header` and `view.priority.values` unwritten, the\nrequest header `x-smg-priority` maps `bulk` to -100, `default` to 0,\n`interactive` to 100 and `system` to 200.",
           "type": [
             "integer",
             "null"
@@ -2024,20 +2061,14 @@
         },
         "size": {
           "description": "The most tickets of the queue's bands in one host: from 1 to 65535,\nand at most the scheduler's `size` where that is written. A queue\nthat leaves it out is refused.",
-          "type": [
-            "integer",
-            "null"
-          ],
+          "type": "integer",
           "format": "uint16",
           "minimum": 1,
           "maximum": 65535
         },
         "timeout_ms": {
           "description": "The longest a ticket of the queue's bands waits, from its issue, in\nmilliseconds: from 1 to 3599999. A queue that leaves it out is\nrefused.",
-          "type": [
-            "integer",
-            "null"
-          ],
+          "type": "integer",
           "format": "uint32",
           "minimum": 1,
           "maximum": 3599999
@@ -2079,7 +2110,11 @@
           "$ref": "#/$defs/QueuePreemptible"
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "size",
+        "timeout_ms"
+      ]
     },
     "QueueOrder": {
       "description": "Higher queues go first unless a ticket has starved. Within a queue, `first-fit`\nand `best-fit` require a ticket to fit one worker in each required role.\nThat worker must have room under each limit that counts sends.",
@@ -2231,14 +2266,7 @@
         },
         "profile": {
           "description": "The profile that decides the binding's requests: one profile's name\nunder the `single` plan, and a map by side under a plan of several\nsides, which names every side of the plan (`prefill` and `decode`;\n`encode` too under `epd`).",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ProfileNames"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "$ref": "#/$defs/ProfileNames"
         },
         "plan": {
           "description": "`single` (the default), `pd-pair` or `epd`: the sides that one\ndecision fills. A request passes over a binding whose plan has no\nprofile for its phase.",
@@ -2311,7 +2339,10 @@
           ]
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "profile"
+      ]
     },
     "Match": {
       "description": "What a binding matches on. Bindings are ordered; the first match wins.",
@@ -2324,7 +2355,7 @@
           "pattern": "^(\\*[^*]*|[^*]+\\*?)$"
         },
         "tenant": {
-          "description": "The tenant the request resolved to: an id the document lists under\n`tenants`.",
+          "description": "The tenant the request resolved to: an id the document lists under\n`tenants`. Under an SMG gateway, an id has one of four forms:\n`auth:<id>`, `header:<value>`, `ip:<address>` or `anonymous`.",
           "type": [
             "string",
             "null"
@@ -2332,7 +2363,7 @@
           "minLength": 1
         },
         "priority": {
-          "description": "The priority band the request carries, as a closed range.",
+          "description": "The priority band the request carries, as a closed range, after its\ntenant cap. With `view.priority.header` and `view.priority.values`\nunwritten, the request header `x-smg-priority` maps `bulk` to -100,\n`default` to 0, `interactive` to 100 and `system` to 200.",
           "anyOf": [
             {
               "$ref": "#/$defs/Bounds_for_int32"

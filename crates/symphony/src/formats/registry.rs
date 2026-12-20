@@ -1,23 +1,6 @@
-//! Which table reads which checkpoint.
-//!
-//! [`for_model`] takes a model id, the Hugging Face id or the name a server gives the model, and
-//! gives the [`Format`] that reads its output: the table of the checkpoint group the model belongs
-//! to, with the group's own turn opener where its template writes one the table does not expect,
-//! and the text its template writes after the thought's close where that is not the table's.
-//! `None` means the registry does not know the model.
-//!
-//! The groups are bellwether's: the checkpoints that share a tokenizer and the wire the table
-//! reads (a template too, except for a checkpoint `docs/tables.md` notes as differing only
-//! outside the wire), recorded once by the group's primary. Every group whose table is on main is
-//! here, its primary and its other checkpoints under the primary's organisation, spelled in
-//! `groups.json` beside this module (one group per line; the crate's build script writes the file
-//! as the `GROUPS` constant); `tests/readme.rs` reads the README's models table and checks
-//! that it and these groups agree.
-//!
-//! A lookup matches the repository name, the text after the last path separator (either slash),
-//! exactly and without regard to case, under any organisation or path: `Qwen/Qwen3-8B`,
-//! `qwen3-8b` and a local path ending in `Qwen3-8B` all read with the same table. A quantized or
-//! renamed checkpoint such as `Qwen3-8B-FP8` matches only if its group lists that name.
+//! Maps a model id to the [`Format`] that reads its output; a lookup matches the repository name
+//! (the text after the last `/` or `\`, a trailing one ignored) exactly, in any case, under any
+//! organisation or path.
 
 use std::{
     collections::HashMap,
@@ -39,24 +22,15 @@ use crate::{
     tagged::{Placement, Spelling},
 };
 
-/// The tables, each spelled once: the variant with its doc, the name an operator spells it by
-/// and the function that builds it. [`Table`] and [`ROWS`] are written from this one list, so a
-/// table cannot be added without its row, wherever in the list it goes; the rows stand in the
-/// variants' order, at their discriminants, and their count is the list's.
 macro_rules! tables {
     ($( $(#[$doc:meta])* $variant:ident => $name:literal, $build:expr $(, marked $marks:expr)?; )*) => {
-        /// A table under [`formats`](super), by the function that builds it and, where the function
-        /// takes one, its call syntax. [`Table::name`] is how an operator names one: the gateway's
-        /// `--tool-call-parser` and `--reasoning-parser` flags, and a worker's labels, take a table's
-        /// name in place of a legacy parser's.
+        /// [`Table::name`] is how an operator names one: the gateway's `--tool-call-parser` and
+        /// `--reasoning-parser` flags, and a worker's labels, take a table's name.
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum Table {
             $( $(#[$doc])* $variant, )*
         }
 
-        /// Every table's row, in the enum's order: the one place a table is spelled after its
-        /// variant. [`Table::ALL`], [`Table::name`], [`Table::format`] and the lookups by name
-        /// read it; a table reads its own by `self as usize`.
         const ROWS: [Row; tables!(@count $($variant)*)] = [
             $( row(Table::$variant, $name, $build, tables!(@marks $($marks)?)), )*
         ];
@@ -68,130 +42,74 @@ macro_rules! tables {
 }
 
 tables! {
-    /// [`qwen3()`] with JSON calls.
     Qwen3 => "qwen3", || qwen3(CallSyntax::Json);
-    /// [`qwen3()`] with tagged calls, each value on its own line: Qwen 3.5 and later, Qwen3-Coder.
     Qwen3Tagged => "qwen3_tagged", || {
         qwen3(CallSyntax::Tagged(Spelling::Json, Placement::OwnLine))
     };
-    /// [`qwen3()`] with tagged calls and the value between the tags directly: MiMo.
     Qwen3TaggedDirect => "qwen3_tagged_direct", || {
         qwen3(CallSyntax::Tagged(Spelling::Json, Placement::Direct))
     };
-    /// [`qwen2_5()`].
     Qwen2_5 => "qwen2.5", qwen2_5;
-    /// [`deepseek_v4()`].
     DeepSeekV4 => "deepseek_v4", deepseek_v4;
-    /// [`deepseek_v4_1()`].
     DeepSeekV4_1 => "deepseek_v4.1", deepseek_v4_1;
-    /// [`seed_oss()`].
     SeedOss => "seed_oss", seed_oss;
-    /// [`hy4()`].
     Hy4 => "hy4", hy4;
-    /// [`hy_v3()`].
     HyV3 => "hy_v3", hy_v3;
-    /// [`ling()`].
     Ling => "ling", ling;
-    /// [`iquest()`].
     IQuest => "iquest", iquest;
-    /// [`olmo3()`].
     Olmo3 => "olmo3", olmo3;
-    /// [`lfm2_5()`].
     Lfm2_5 => "lfm2.5", lfm2_5;
-    /// [`lfm2_5_quoted()`].
     Lfm2_5Quoted => "lfm2.5_quoted", lfm2_5_quoted;
-    /// [`lfm2_5_single_quoted()`].
     Lfm2_5SingleQuoted => "lfm2.5_single_quoted", lfm2_5_single_quoted;
-    /// [`xlam()`].
     Xlam => "xlam", xlam;
-    /// [`json()`].
     Json => "json", json;
-    /// [`minimax_m2()`].
     MinimaxM2 => "minimax_m2", minimax_m2;
-    /// [`minimax_m3()`].
     MinimaxM3 => "minimax_m3", minimax_m3;
-    /// [`steptml()`].
     Steptml => "steptml", steptml;
-    /// [`mistral_v13()`].
     MistralV13 => "mistral_v13", mistral_v13;
-    /// [`llama_nemotron()`].
     LlamaNemotron => "llama_nemotron", llama_nemotron;
-    /// [`command()`].
     Command => "command", command;
-    /// [`kimi_k3()`].
     KimiK3 => "kimi_k3", kimi_k3;
-    /// [`inkling()`].
     Inkling => "inkling", inkling;
-    /// [`inkling2()`].
     Inkling2 => "inkling2", inkling2;
-    /// [`minicpm5()`].
     MiniCpm5 => "minicpm5", minicpm5;
-    /// [`dots3()`].
     Dots3 => "dots3", dots3;
-    /// [`gemma4()`].
     Gemma4 => "gemma4", gemma4;
-    /// [`function_gemma()`].
     FunctionGemma => "function_gemma", function_gemma;
-    /// [`glm()`].
     Glm => "glm", glm;
-    /// [`glm4()`].
     Glm4 => "glm4", glm4;
-    /// [`k2_horizon()`].
     K2Horizon => "k2_horizon", k2_horizon;
-    /// [`longcat()`].
     LongCat => "longcat", longcat;
-    /// [`muse_spark()`].
     MuseSpark => "muse_spark", muse_spark;
-    /// Sarashina's Python list of function-call dictionaries.
     Sarashina => "sarashina", super::sarashina;
-    /// [`plain()`].
     Plain => "plain", plain;
-    /// [`deepseek_v3()`].
     DeepSeekV3 => "deepseek_v3", deepseek_v3;
-    /// [`deepseek_v3_1()`].
     DeepSeekV3_1 => "deepseek_v3.1", deepseek_v3_1;
-    /// [`deepseek_v3_2()`].
     DeepSeekV3_2 => "deepseek_v3.2", deepseek_v3_2;
-    /// [`llama4()`].
     Llama4 => "llama4", llama4;
-    /// [`mistral()`].
     Mistral => "mistral", mistral;
-    /// [`kimi_k2()`].
     KimiK2 => "kimi_k2", kimi_k2;
-    /// [`kimi()`].
     Kimi => "kimi", kimi;
-    /// [`gpt_oss()`].
     GptOss => "gpt_oss", gpt_oss, marked Marks {
         architectures: &["GptOssForCausalLM"],
         model_types: &["gpt_oss"],
         id_part: Some("gpt-oss"),
     };
-    /// [`ergo()`].
     Ergo => "ergo", ergo;
-    /// [`ripple()`].
     Ripple => "ripple", ripple;
-    /// [`zaya()`].
     Zaya => "zaya", zaya;
-    /// [`step5()`].
     Step5 => "step5", step5;
-    /// [`beam()`].
     Beam => "beam", beam;
 }
 
-/// A table's row in the registry: the table, its name and the function that builds it. The rows
-/// stand at the tables' discriminants, so that a table reads its own by `self as usize`.
+/// The rows stand at the tables' discriminants, so a table reads its own by `self as usize`.
 struct Row {
     table: Table,
     name: &'static str,
     build: fn() -> Format,
-    /// What a model card says that marks its checkpoint as this table's family ([`Marks`]).
     marks: Marks,
 }
 
-/// What a model card says of a checkpoint that marks it as a table's family, whatever name it is
-/// served under: an architecture or a model type of its configuration, as written, or a part its
-/// id holds in any ASCII case. A row says the three that mark its family; most rows say none, and
-/// their checkpoints are found by repository name alone ([`table_for`]).
 struct Marks {
     architectures: &'static [&'static str],
     model_types: &'static [&'static str],
@@ -199,14 +117,12 @@ struct Marks {
 }
 
 impl Marks {
-    /// No mark: the row's checkpoints are found by name alone.
     const NONE: Self = Self {
         architectures: &[],
         model_types: &[],
         id_part: None,
     };
 
-    /// Whether one of `architectures`, the `model_type` or a part of `id` is a mark of the row.
     fn mark<A: AsRef<str>>(&self, architectures: &[A], model_type: Option<&str>, id: &str) -> bool {
         architectures.iter().any(|said| {
             self.architectures
@@ -227,7 +143,6 @@ fn holds(text: &str, part: &str) -> bool {
             .any(|window| window.eq_ignore_ascii_case(part.as_bytes()))
 }
 
-/// A row ([`ROWS`]).
 const fn row(table: Table, name: &'static str, build: fn() -> Format, marks: Marks) -> Row {
     Row {
         table,
@@ -249,8 +164,8 @@ impl Table {
         all
     };
 
-    /// The table's name, as an operator spells it: its format's name, with the call syntax after
-    /// it where the function takes one (`qwen3`, `qwen3_tagged`, `qwen3_tagged_direct`).
+    /// The table's name, as an operator spells it: its format's name, with the call syntax after it
+    /// where the function takes one (`qwen3`, `qwen3_tagged`, `qwen3_tagged_direct`).
     pub const fn name(self) -> &'static str {
         ROWS[self as usize].name
     }
@@ -264,8 +179,6 @@ impl Table {
             .map(|row| row.table)
     }
 
-    /// The table named `name` exactly, as [`Self::name`] spells it; `None` for any other text. A
-    /// constant function, so that a group can name its table where the groups are evaluated.
     const fn exactly_named(name: &str) -> Option<Self> {
         let mut i = 0;
         while i < ROWS.len() {
@@ -277,49 +190,38 @@ impl Table {
         None
     }
 
-    /// The table, built once and shared: the engines that run it, and whoever asks the table
-    /// for its tags, read the one copy. [`Self::format`] builds a copy of one's own to change.
-    /// The copies stand at the tables' positions in [`Self::ALL`], which is the enum's order;
-    /// every table a name or a group can select is in `ALL` (the tests say so).
+    /// The copies stand at the tables' positions in [`Self::ALL`]; every table a name or group can
+    /// select must be in `ALL`.
     pub fn shared(self) -> Arc<Format> {
         static SHARED: [OnceLock<Arc<Format>>; Table::ALL.len()] =
             [const { OnceLock::new() }; Table::ALL.len()];
         Arc::clone(SHARED[self as usize].get_or_init(|| Arc::new(self.format())))
     }
 
-    /// The table, built.
+    /// Builds a fresh copy of the table.
     pub fn format(self) -> Format {
         (ROWS[self as usize].build)()
     }
 }
 
-/// A checkpoint group of bellwether's: the checkpoints that share a tokenizer and a template.
 struct Group {
-    /// The primary's Hugging Face id, the organisation and the repository name.
     model: &'static str,
-    /// The group's other checkpoints: by repository name under the primary's organisation, by
-    /// full id under another.
+    /// By repository name under the primary's organisation, by full id under another.
     also: &'static [&'static str],
-    /// The table that reads the group's output.
     table: Table,
     /// What the group's own template opens the model's turn with, when it is not the table's
     /// own: the prompt's replay starts at its last occurrence.
     opener: Option<&'static str>,
-    /// What the group's own template writes after the thought's close before the first call,
-    /// when it is not the table's own (the NVIDIA Nemotron 3 and 3.5 groups and Step 3.5 Flash write one
-    /// newline where the Qwen 3.5 template writes two): the group's tags write it in the table's place
-    /// ([`Format::with_thought_after`]).
+    /// Text the group's template writes after the thought's close before the first call, when it is
+    /// not the table's own.
     after: Option<&'static str>,
 }
 
 impl Group {
-    /// The group's checkpoints, by repository name: the primary first.
     fn repositories(&self) -> impl Iterator<Item = &'static str> {
         std::iter::once(repository(self.model)).chain(self.also.iter().map(|also| repository(also)))
     }
 
-    /// The group's table, with the group's own turn opener where its template writes one, and
-    /// its own text after the thought's close where its template writes other than the table's.
     fn format(&self) -> Format {
         let format = self.table.format();
         let format = match self.opener {
@@ -333,14 +235,11 @@ impl Group {
     }
 }
 
-/// The repository name in `model`: the text after its last path separator, either slash, a
-/// trailing one ignored.
 fn repository(model: &str) -> &str {
     let model = model.trim_end_matches(['/', '\\']);
     model.rsplit(['/', '\\']).next().unwrap_or(model)
 }
 
-/// Whether `a` and `b` are the same text: `==` for a constant context.
 const fn same(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     if a.len() != b.len() {
@@ -356,8 +255,6 @@ const fn same(a: &str, b: &str) -> bool {
     true
 }
 
-/// The table named `name` ([`Table::name`]) where the groups are evaluated: a name the groups
-/// file spells that no table has fails the build, at the group that spells it.
 #[expect(
     clippy::panic,
     reason = "a group that names a table the registry does not have is a programming error, caught when the crate builds"
@@ -369,17 +266,10 @@ const fn table_named(name: &str) -> Table {
     }
 }
 
-// Every group whose table is on main, in bellwether's slug order, as `const GROUPS: &[Group]`:
-// `groups.json` beside this module is the one place a group is spelled (the primary's id, its
-// other checkpoints, its table by name, its own turn opener, its own text after the thought's
-// close where the template writes other than the table's), one group per line, and `build.rs`
-// writes it as this constant, so the compiled tables are the literals they were.
+// Groups are spelled in `groups.json` beside this module; `build.rs` writes it as this constant.
 include!(concat!(env!("OUT_DIR"), "/groups.rs"));
 
-/// Every group's checkpoints by repository name, each with its group's index, keyed without
-/// regard to ASCII case ([`Caseless`]): worked out once, since a request looks its model up more
-/// than once, and read in constant time whatever the registry's size; a name two groups spell
-/// keeps the first in the registry's order, as the scan it replaces did.
+/// A name two groups spell keeps the first group in the registry's order.
 static REPOSITORIES: LazyLock<HashMap<Caseless<'static>, usize, FxBuildHasher>> =
     LazyLock::new(|| {
         let mut map = HashMap::with_hasher(FxBuildHasher);
@@ -391,8 +281,6 @@ static REPOSITORIES: LazyLock<HashMap<Caseless<'static>, usize, FxBuildHasher>> 
         map
     });
 
-/// A repository name as a map key, equal to another spelled in any ASCII case: hashed over its
-/// ASCII-lowercased bytes, compared with `eq_ignore_ascii_case`.
 #[derive(Clone, Copy, Debug)]
 struct Caseless<'a>(&'a str);
 
@@ -406,8 +294,7 @@ impl Eq for Caseless<'_> {}
 
 impl Hash for Caseless<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        // Folded into a stack buffer and written once per piece: a hasher's per-byte writes
-        // cost more than the fold; the terminator is `str`'s own.
+        // A hasher's per-byte writes cost more than the fold; the terminator is `str`'s own.
         let mut buffer = [0u8; 64];
         for chunk in self.0.as_bytes().chunks(buffer.len()) {
             let folded = &mut buffer[..chunk.len()];
@@ -419,12 +306,9 @@ impl Hash for Caseless<'_> {
     }
 }
 
-/// Every group's table ([`Group::format`]), built once and shared, by the group's index.
 static GROUP_FORMATS: [OnceLock<Arc<Format>>; GROUPS.len()] =
     [const { OnceLock::new() }; GROUPS.len()];
 
-/// The group that holds `model`, by its repository name in any case: the first in the
-/// registry's order, with its index.
 fn group_for(model: &str) -> Option<(usize, &'static Group)> {
     let repository = repository(model);
     if repository.is_empty() {
@@ -457,12 +341,8 @@ pub fn table_for(model: &str) -> Option<Table> {
     group_for(model).map(|(_, group)| group.table)
 }
 
-/// The table a model card marks: the first, in the tables' order, whose row names one of the
-/// card's `architectures` or its `model_type` as written, or a part that `id` holds in any ASCII
-/// case; `None` where no row is marked by any of the three. It reads what a server reports of a
-/// checkpoint's configuration where [`table_for`] reads a repository name, so a checkpoint served
-/// under a name no group lists is still found by what its card says. An id alone is asked with
-/// no architecture and no model type.
+/// Reads a server's reported configuration, so a checkpoint served under a name no group lists is
+/// still found; architecture and model type match as written, the id part in any ASCII case.
 pub fn table_for_card<A: AsRef<str>>(
     architectures: &[A],
     model_type: Option<&str>,
@@ -473,8 +353,8 @@ pub fn table_for_card<A: AsRef<str>>(
         .map(|row| row.table)
 }
 
-/// Every group the registry knows: the primary's id, its other checkpoints by repository name,
-/// and the table, in the registry's order. The README test checks its groups against these.
+/// Every group the registry knows: the primary's id, its other checkpoints by repository name, and
+/// the table, in the registry's order.
 pub fn groups() -> impl Iterator<Item = (&'static str, &'static [&'static str], Table)> {
     GROUPS
         .iter()
@@ -486,8 +366,6 @@ mod tests {
     use super::*;
     use crate::format::Emits;
 
-    /// `groups.json` as the registry spells it: one group per line, in the registry's order,
-    /// every field written, so that a diff is a group and a tool records a group as one line.
     fn groups_json() -> String {
         fn text(text: &str) -> String {
             serde_json::to_string(text).expect("a JSON string")
@@ -569,8 +447,6 @@ mod tests {
             table_for("Qwen/Qwen2.5-VL-72B-Instruct"),
             Some(Table::Qwen2_5)
         );
-        // The v1 Nemotron checkpoints, whose own template renders no call, read with the table
-        // their vendor's tool parser reads for; the CPT checkpoint keeps Llama 3.1's syntax.
         assert_eq!(
             table_for("nvidia/Llama-3_3-Nemotron-Super-49B-v1"),
             Some(Table::LlamaNemotron)
@@ -583,9 +459,6 @@ mod tests {
             table_for("nvidia/Llama-3_1-Nemotron-Ultra-253B-CPT-v1"),
             Some(Table::Json)
         );
-        // The Llama 3.1 and 3.3 Instruct checkpoints write that syntax under their own ids, the 3.3
-        // template byte for byte the 3.1 one: the json table, replayed from the Llama 3 header as
-        // the 3.2 rows are. The 3.1 repositories' former names, still served, are listed too.
         for llama in [
             "meta-llama/Llama-3.1-8B-Instruct",
             "meta-llama/Llama-3.1-70B-Instruct",
@@ -622,21 +495,15 @@ mod tests {
         ] {
             assert_eq!(table_for(v4_1), Some(Table::DeepSeekV4_1), "{v4_1}");
         }
-        // DeepSeek-V4-Pro ships the V4-Flash group's encoder, tokenizer and configuration files:
-        // the V4 table, by the member's name alone as well.
         for v4 in ["deepseek-ai/DeepSeek-V4-Pro", "deepseek-v4-pro"] {
             assert_eq!(table_for(v4), Some(Table::DeepSeekV4), "{v4}");
         }
-        // DeepSeek-V4-Flash-0731 is a group of its own, its encoder's effort table differing from
-        // V4-Flash's, but it writes V4-Flash's output: the V4 table, by the bare name as well.
         for v4 in [
             "deepseek-ai/DeepSeek-V4-Flash-0731",
             "deepseek-v4-flash-0731",
         ] {
             assert_eq!(table_for(v4), Some(Table::DeepSeekV4), "{v4}");
         }
-        // DeepSeek-V3.2-Exp ships a chat template in V3.1's spelling, but the engine renders its
-        // architecture through the V3.2 encoder, as its recorded sets say: the family's table.
         for v3_2 in [
             "deepseek-ai/DeepSeek-V3.2",
             "deepseek-ai/DeepSeek-V3.2-Speciale",
@@ -655,7 +522,6 @@ mod tests {
         ] {
             assert_eq!(table_for(mimo), Some(Table::Qwen3TaggedDirect), "{mimo}");
         }
-        // The R1 line writes V3's call spelling from its history and a thought the V3 table reads.
         for r1 in [
             "deepseek-ai/DeepSeek-R1",
             "deepseek-ai/DeepSeek-R1-Zero",
@@ -669,10 +535,6 @@ mod tests {
         }
     }
 
-    /// A checkpoint published under another name or organisation than its group's primary reads
-    /// with the group's table once the group lists it under `also`: names whose template renders
-    /// the same text as the primary's and whose tokenizer files are the primary's or a re-save of
-    /// them.
     #[test]
     fn a_checkpoint_a_group_lists_under_also_resolves_to_the_groups_table() {
         for (model, table) in [
@@ -725,16 +587,16 @@ mod tests {
             ("XHToken/Spark-X2.6-1.7B", Table::Glm),
             ("stepfun-ai/Step-5-Preview-NVFP4", Table::Step5),
             ("stepfun-ai/Step-5-Preview-BF16", Table::Step5),
+            (
+                "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+                Table::MistralV13,
+            ),
         ] {
             assert_eq!(table_for(model), Some(table), "{model}");
             assert!(for_model(model).is_some(), "{model}");
         }
     }
 
-    /// A checkpoint that bellwether records with the parse cases or the chat template of a group
-    /// the registry already reads has a row of its own on that group's table, with the group's
-    /// turn opener and text after the thought's close, or stands under the group's `also`. One of
-    /// each, with the group it reads like; the README test holds every row to the registry.
     #[test]
     fn a_checkpoint_recorded_like_a_group_reads_like_that_group() {
         for (model, group) in [
@@ -784,6 +646,10 @@ mod tests {
             ("openbmb/MiniCPM5-1B", "openbmb/MiniCPM5-2B"),
             ("openbmb/MiniCPM5-1B-Base", "openbmb/MiniCPM5-2B-Base"),
             ("openbmb/MiniCPM5-1B-SFT", "openbmb/MiniCPM5-2B-SFT"),
+            (
+                "mistralai/NemoChonk-Flash-422B-A24B-Preview",
+                "mistralai/Ministral-3-14B-Reasoning-2512",
+            ),
         ] {
             let format = for_model(group);
             assert!(format.is_some(), "{group}: not in the registry");
@@ -796,7 +662,6 @@ mod tests {
         for model in [
             "Qwen/QwQ-32B",
             "Qwen/Qwen3-8B-FP8",
-            // A base checkpoint without the Instruct template: not a name a group lists.
             "meta-llama/Llama-3.1-8B",
             "Qwen",
             "Qwen/",
@@ -808,9 +673,6 @@ mod tests {
         }
     }
 
-    /// The index answers as the scan it replaced did: every checkpoint name of every group, as
-    /// the registry spells it and in upper and lower case, finds the first group in the
-    /// registry's order that spells it; a name no group spells finds nothing.
     #[test]
     fn every_checkpoint_name_is_found_by_the_index_as_the_scan_found_it_in_any_case() {
         fn scanned(repository: &str) -> Option<usize> {
@@ -844,7 +706,6 @@ mod tests {
         );
     }
 
-    /// Two spellings of one name are one key: equal, and hashed the same.
     #[test]
     fn a_caseless_key_is_equal_and_hashes_equal_across_ascii_case() {
         use std::hash::{BuildHasher, RandomState};
@@ -869,16 +730,6 @@ mod tests {
         );
     }
 
-    /// A checkpoint whose own template is not its family's. It opens every turn with an open
-    /// mark, the role, a separator, a two-character id it draws on each render and a close mark,
-    /// and it writes a call as tagged JSON. Its group names the table that reads what that
-    /// template writes, and the close mark as the turn opener: the last fixed text before the
-    /// model's own, so the id is the template's framing and no text the answer goes on with.
-    /// The first turn below is an assistant turn of that template's recorded render, fed as the
-    /// prompt up to its close mark; the second answer is one such a checkpoint gave a request
-    /// with tools.
-    /// The ends of two more recorded renders pin where the replay starts: a generation prompt
-    /// at its last close mark, a continued final message at the one before its prefill.
     #[test]
     fn a_checkpoint_with_its_own_template_reads_with_the_table_that_template_writes() {
         use crate::{
@@ -964,16 +815,12 @@ mod tests {
         assert_eq!(format.name(), "qwen2.5");
         assert_eq!(format.turn_opener(), Some("<|close|>"));
         assert_eq!(format.replayed(opened), Replay::default());
-        // The end of a recorded generation prompt: the frame that names the answer's id holds
-        // the close mark too, as every frame's header does. The replay starts at the last one.
         let generation = concat!(
             "<|open|>exec<|.|>output<|close|>assistant<|:|>¶³<|open_end|><|open_end|>",
             "<|open|>assistant<|:|>¶³<|close|>",
         );
         assert_eq!(format.replay(generation), "<|close|>");
         assert_eq!(format.replayed(generation), Replay::default());
-        // The end of a recorded continued final message: the prefill after the last close mark
-        // is the text the answer goes on with.
         let prefilled = concat!(
             "<|open|>exec<|.|>output<|close|>assistant<|:|>¡°<|open_end|><|open_end|>",
             "<|open|>assistant<|:|>¡°<|close|>The quick brown fox",
@@ -988,11 +835,6 @@ mod tests {
         );
     }
 
-    /// MiniMax-M3.1-Flash is a checkpoint of the MiniMax-M3 group (the
-    /// MiniMax M3 section of `docs/tables.md`: the same tokenizer and wire,
-    /// a template that differs only outside the wire), so the `minimax_m3`
-    /// table reads it by its repository name as it reads the primary's; the
-    /// near-miss `MiniMax-M3.1` stays unknown.
     #[test]
     fn the_minimax_m3_1_flash_checkpoint_reads_with_the_m3_table() {
         let primary = for_model("MiniMaxAI/MiniMax-M3").expect("MiniMax-M3");
@@ -1009,9 +851,6 @@ mod tests {
         assert!(for_model("MiniMax-M3.1").is_none());
     }
 
-    /// The XML syntax is the MiniMax M3 table's alone. It is the one syntax that names a stray
-    /// closing tag by a reason of its own (`MalformedReason::StrayClosingTag`), inside a call
-    /// and between a block's calls, so no other table counts a tag under that reason.
     #[test]
     fn only_the_minimax_m3_table_reads_its_calls_with_the_xml_syntax() {
         let xml: Vec<Table> = Table::ALL
@@ -1033,8 +872,6 @@ mod tests {
                 Table::named(&format!(" {} ", name.to_uppercase())),
                 Some(table)
             );
-            // A format built once per table: the name is the format's where the function takes
-            // no call syntax, and the format's with the syntax after it where it does.
             let format = table.format();
             if matches!(table, Table::Qwen3Tagged | Table::Qwen3TaggedDirect) {
                 assert!(name.starts_with(&format!("{}_", format.name())), "{name}");
@@ -1076,7 +913,6 @@ mod tests {
         }
     }
 
-    /// What a table writes after the thought's close, where it has a thought layout.
     fn after_the_close(format: &Format) -> Option<&str> {
         format
             .layout()
@@ -1092,8 +928,6 @@ mod tests {
             let own = group.table.format();
             let expected = group.opener.or_else(|| own.turn_opener());
             assert_eq!(format.turn_opener(), expected, "{}", group.model);
-            // A group's own `after` replaces the table's, the close kept; a group with none keeps
-            // the table's; a group that names one on a table with no thought layout is refused.
             let expected = group.after.or_else(|| after_the_close(&own));
             assert_eq!(
                 after_the_close(&format),
@@ -1117,12 +951,6 @@ mod tests {
         }
     }
 
-    /// The NVIDIA Nemotron 3 groups and Step 3.5 Flash read with the Qwen 3.5 table, whose template
-    /// writes two newlines after the thought's close before a call; theirs write one (bellwether's rendered
-    /// `tools-call-arguments-object` for the group: `</think>\n<tool_call>`), which their entries
-    /// carry. A forced call written after the close begins with the one newline, and their
-    /// thinking-off prompt ends with the bare `<think></think>`, so the newline stays the tag's,
-    /// as for the table.
     #[test]
     fn a_nemotron_3_group_writes_its_templates_one_newline_after_the_thoughts_close() {
         use openai_protocol::common::{Function, Tool};
@@ -1199,8 +1027,6 @@ mod tests {
                 "{}: a thought state remains",
                 table.name()
             );
-            // The frame of a message header's table (Inkling's ended message) stays a wrapper in
-            // the variant: the space between two messages is not a call's.
             let frame = format.message_frame();
             let unread = format.without_calls();
             unread
@@ -1244,7 +1070,6 @@ mod tests {
     #[test]
     fn a_card_no_row_is_marked_by_finds_no_table() {
         let none: [&str; 0] = [];
-        // An architecture and a model type are read as written; only the id part is read in any case.
         assert_eq!(
             table_for_card(&["gptossforcausallm"], Some("GPT_OSS"), "served-name"),
             None

@@ -1,11 +1,3 @@
-//! A gateway's decide stream: which worker a present gateway is answered, a
-//! worker added over the wire, a frame held to the workers that meet its
-//! stated demand, and a dispatch that feeds a registered scorer. A
-//! decision's lease in the operators' snapshot too.
-//!
-//! The cases of a frame held to what registrations state stand in
-//! `decisions/demands.rs`.
-
 use std::{
     io::Write,
     time::{Duration, Instant},
@@ -36,11 +28,6 @@ use crate::{config, net::http_get, ready, stating};
 #[path = "decisions/demands.rs"]
 mod demands;
 
-/// A gateway's whole way to "which worker": no decide stream before its
-/// `Hello`, the `Welcome`'s window and cap, then a window's burst of
-/// requests on one decide stream, each answered with a registered worker
-/// under the leader's term, and the credit the answers give back. A
-/// request the controller answers `Busy` is on its scrape, at its reason.
 #[tokio::test]
 async fn a_present_gateway_is_answered_which_worker_on_its_decide_stream() {
     const GATEWAY: &str = "gateway-a";
@@ -52,7 +39,6 @@ async fn a_present_gateway_is_answered_which_worker_on_its_decide_stream() {
     let addresses = controller.addresses();
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
-    // Three ready members serving the model, under a preset of this build.
     let mut workers = Vec::new();
     for name in ["w0", "w1", "w2"] {
         let key = format!("http://{name}.fleet:8000");
@@ -87,7 +73,6 @@ async fn a_present_gateway_is_answered_which_worker_on_its_decide_stream() {
             .await
             .expect("the listener accepts");
 
-        // Before its Hello the gateway is not present.
         let (_unsent, sent) = mpsc::channel::<DecideRequest>(1);
         let refused = client
             .decide(stating(Some(GATEWAY), ReceiverStream::new(sent)))
@@ -133,8 +118,6 @@ async fn a_present_gateway_is_answered_which_worker_on_its_decide_stream() {
         };
         assert_eq!(window, 128);
 
-        // The whole window at once: the controller's queues hold a
-        // stream's window, so none comes back for their depth.
         let (requests, sent) = mpsc::channel(256);
         let mut answers = client
             .decide(stating(Some(GATEWAY), ReceiverStream::new(sent)))
@@ -160,8 +143,6 @@ async fn a_present_gateway_is_answered_which_worker_on_its_decide_stream() {
                 .await
                 .expect("the stream takes the request");
         }
-        // The answers in the requests' order, a Credit frame of half the
-        // window behind each half of them.
         let (mut decided, mut credit) = (0u32, 0u32);
         let mut term = None;
         while credit < window {
@@ -192,8 +173,6 @@ async fn a_present_gateway_is_answered_which_worker_on_its_decide_stream() {
         }
         assert_eq!(decided, window);
 
-        // A request that brings no budget has none left: the gateway's to
-        // decide, and counted at its reason on the controller's scrape.
         requests
             .send({
                 let mut decide_request = DecideRequest::default();
@@ -237,9 +216,6 @@ async fn a_present_gateway_is_answered_which_worker_on_its_decide_stream() {
     served.expect("a clean stop");
 }
 
-/// A worker added through the control listener is decided for a present
-/// gateway with no ask for a build anywhere: its registration is in force
-/// when the call answers, and no loop of the served controller pays for it.
 #[tokio::test]
 async fn a_worker_added_over_the_wire_is_decided_for_a_present_gateway() {
     use smg_grand_central::service::proto::{
@@ -316,9 +292,6 @@ async fn a_worker_added_over_the_wire_is_decided_for_a_present_gateway() {
             .expect("a present gateway's stream opens")
             .into_inner();
 
-        // The add of a worker whose policy turns its probes off: the call's
-        // connect signal readies it. No call asks for a build: there is
-        // none.
         let mut request = RegisterWorkerRequest::default();
         request.spec = Some({
             let mut worker_spec = WorkerSpec::default();
@@ -346,7 +319,6 @@ async fn a_worker_added_over_the_wire_is_decided_for_a_present_gateway() {
         };
         let answered = Instant::now();
 
-        // One request at a time, until a pick names the worker.
         let mut asked = 0u32;
         loop {
             asked += 1;
@@ -382,8 +354,6 @@ async fn a_worker_added_over_the_wire_is_decided_for_a_present_gateway() {
                     _ => break None,
                 }
             };
-            // The bound holds for the pick too: one that comes late is no
-            // pass.
             assert!(
                 answered.elapsed() < Config::DEFAULT_LOAD_POLL_INTERVAL / 4,
                 "not decided {:?} after its answer, over {asked} requests",
@@ -400,12 +370,8 @@ async fn a_worker_added_over_the_wire_is_decided_for_a_present_gateway() {
     served.expect("a clean stop");
 }
 
-/// What a frame's answer names: every worker of its pick, or the stage
-/// that shed its request with no endpoint.
 type Named = Result<Vec<u64>, String>;
 
-/// What the stream's next answer names, past its credits, and where it
-/// says an encode request's items go.
 async fn named(
     answers: &mut tonic::Streaming<proto::DecideAnswer>,
 ) -> Result<(Named, Option<proto::EncodePlaced>), String> {
@@ -440,7 +406,7 @@ async fn named(
 }
 
 #[tokio::test]
-async fn a_served_dispatch_feeds_a_registered_scorer_without_lifecycle_hooks() {
+async fn a_served_dispatch_and_an_issue_feed_a_registered_scorer_without_lifecycle_hooks() {
     use std::sync::{Arc, Mutex};
 
     use smg_grand_central::{
@@ -491,7 +457,6 @@ async fn a_served_dispatch_feeds_a_registered_scorer_without_lifecycle_hooks() {
     /// The budget each request states, in microseconds: time on the
     /// controller's clock from the frame's receipt.
     const BUDGET_MICROS: u32 = 1_470_000;
-    /// How often one request is asked at most.
     const ASKS: u8 = 3;
 
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -524,7 +489,11 @@ async fn a_served_dispatch_feeds_a_registered_scorer_without_lifecycle_hooks() {
         .expect("the document validates");
 
     let (store, holder) = (controller.store(), controller.workers());
-    for key in ["http://first:8000", "http://second:8000"] {
+    for key in [
+        "http://first:8000",
+        "http://second:8000",
+        "http://third:8000",
+    ] {
         let stated = WorkerFacts {
             key: key.to_owned(),
             engine: key.to_owned(),
@@ -588,20 +557,14 @@ async fn a_served_dispatch_feeds_a_registered_scorer_without_lifecycle_hooks() {
                     .await
                     .expect("a decide stream")
                     .into_inner();
-                let mut first = None;
-                for id in [b"a", b"b"] {
-                    // A request's budget counts on the controller's clock
-                    // from the frame's receipt. A runner that holds the
-                    // request past it has it answered `Busy`, the budget gone
-                    // on arrival: the controller's rule, and no word on a
-                    // dispatch's credit. The case's own clock is the witness
-                    // of such a runner. An answer of that reason behind the
-                    // whole budget is asked again, under an id of its own;
-                    // one that comes back sooner fails the case, and so does
-                    // the last ask.
+                let mut decided = Vec::new();
+                for id in [b"a", b"b", b"c"] {
+                    // A runner that holds a request past its budget gets `Busy`; such an answer
+                    // behind the whole budget is asked again under a new id.
                     let (mut asks, mut request_id) = (0, id.to_vec());
                     let (answer, took) = loop {
                         asks += 1;
+                        seen.lock().expect("the scores").clear();
                         let asked = Instant::now();
                         requests
                             .send({
@@ -631,7 +594,9 @@ async fn a_served_dispatch_feeds_a_registered_scorer_without_lifecycle_hooks() {
                             Some(decide_answer::Answer::Busy(told))
                                 if told.reason() == busy::Reason::BudgetGoneOnArrival
                         );
+                        let scored = !seen.lock().expect("the scores").is_empty();
                         if gone
+                            && !scored
                             && took >= Duration::from_micros(u64::from(BUDGET_MICROS))
                             && asks < ASKS
                         {
@@ -649,17 +614,25 @@ async fn a_served_dispatch_feeds_a_registered_scorer_without_lifecycle_hooks() {
                         panic!("the decision picks a worker: {answer:?}");
                     };
                     let target = WorkerId(pick.targets[0].id);
-                    if let Some(dispatched) = first {
-                        assert_ne!(target, dispatched);
+                    {
                         let seen = seen.lock().expect("the scores");
-                        assert!(seen.iter().any(|&(id, sent)| {
-                            id == dispatched
-                                && (sent.requests, sent.tokens, sent.unsized_requests)
-                                    == (1, u64::from(TOKENS), 0)
-                        }));
-                        assert!(seen.contains(&(target, CreditedDispatches::default())));
-                    } else {
-                        first = Some(target);
+                        for &counted in &decided {
+                            assert!(
+                                seen.iter().any(|&(id, sent)| {
+                                    id == counted
+                                        && (sent.requests, sent.tokens, sent.unsized_requests)
+                                            == (1, u64::from(TOKENS), 0)
+                                }),
+                                "each request decided before reads in the count: {seen:?}"
+                            );
+                        }
+                        assert!(
+                            seen.contains(&(target, CreditedDispatches::default())),
+                            "the pick is a worker sent nothing: {seen:?}"
+                        );
+                    }
+                    decided.push(target);
+                    if decided.len() == 1 {
                         let lease_id = answer.leases[0].id;
                         frames
                             .send({
@@ -693,13 +666,6 @@ async fn a_served_dispatch_feeds_a_registered_scorer_without_lifecycle_hooks() {
     served.expect("a clean stop");
 }
 
-/// A controller of the stock build takes a document that matches by a
-/// tenant and by a priority band, and decides each frame under the first
-/// binding that takes it. A frame states its tenant by a plain key or by
-/// the key's fingerprint, and the controller checks no caller. A client
-/// that states none is of no tenant and in band zero: its frame passes to
-/// the next binding that takes it, and where none does it is declined
-/// under the name `binding`.
 #[tokio::test]
 async fn a_frames_tenant_and_band_find_its_binding_on_a_stock_controller() {
     use smg_grand_central::{
@@ -710,10 +676,7 @@ async fn a_frames_tenant_and_band_find_its_binding_on_a_stock_controller() {
 
     const GATEWAY: &str = "gateway-a";
     const MODEL: &str = "m";
-    // A model the last binding does not name: its requests are decided by
-    // a binding that takes them by their tenant or their band, or by none.
-    // The document caps every tenant at 200, so a frame keeps the band it
-    // states: one that writes no cap holds each at the table's default.
+    // The document caps every tenant at 200, so a frame keeps the band it states.
     const ANOTHER: &str = "another";
     const PATIENCE: Duration = Duration::from_secs(12);
 
@@ -826,25 +789,16 @@ bindings:
                     })
                 };
                 let acme = fingerprint(b"acme");
-                // Each frame: its model, its tenant, its band, and the
-                // profile that decides it, or none where no binding takes
-                // it.
                 let frames_asked = [
                     (MODEL, stated(Form::Plain("acme".to_owned())), 0, Some(0)),
                     (MODEL, stated(Form::Hash(acme)), 0, Some(0)),
                     (MODEL, stated(Form::Plain("other".to_owned())), 0, Some(2)),
                     (MODEL, stated(Form::Plain("other".to_owned())), 100, Some(1)),
-                    // A client that states no tenant: none, a fingerprint
-                    // of zero, an empty name.
                     (MODEL, None, 0, Some(2)),
                     (MODEL, stated(Form::Hash(0)), 0, Some(2)),
                     (MODEL, stated(Form::Plain(String::new())), 0, Some(2)),
                     (MODEL, None, 200, Some(1)),
                     (MODEL, None, -100, Some(2)),
-                    // A binding by a tenant names no model: it takes the
-                    // tenant's request for any. No binding takes a frame
-                    // of no tenant, in band zero, for a model the last
-                    // binding does not name.
                     (ANOTHER, stated(Form::Plain("acme".to_owned())), 0, Some(0)),
                     (ANOTHER, None, 0, None),
                 ];
@@ -897,11 +851,6 @@ bindings:
     served.expect("a clean stop");
 }
 
-/// A controller that runs a document naming the `bucket` scorer serves it,
-/// as the stage named in a profile and as the preset. A prefill is placed
-/// by its request's size, and the stage hears the lease its controller
-/// issued: the second request of one size goes to the other prefill
-/// worker, by the stage's balance rule over the first one's booking.
 #[tokio::test]
 async fn a_bucket_document_places_a_prefill_by_size_and_hears_its_issue() {
     use smg_grand_central::document::API_VERSION;
@@ -980,9 +929,6 @@ async fn a_bucket_document_places_a_prefill_by_size_and_hears_its_issue() {
                 .await
                 .expect("a decide stream")
                 .into_inner();
-            // Two prefills of 3,000 tokens. The first goes to the owner of
-            // that size. Its lease books 3,000 tokens there, and the
-            // second goes to the least booked worker, the other one.
             let mut placed = Vec::new();
             for n in 0..2_u32 {
                 let mut facts = RequestFacts::default();
@@ -1024,15 +970,6 @@ async fn a_bucket_document_places_a_prefill_by_size_and_hears_its_issue() {
     }
 }
 
-/// A served decision's lease is told by the operators' snapshot, over the
-/// wire, while it is in flight. The row is under its gateway's name, on
-/// the worker the pick named, by the fingerprint of its request's id. It
-/// waits for its dispatch at first, and reads dispatched once the gateway
-/// said so.
-///
-/// The gateway is told too, in the gateways slice: by its name, under the
-/// zone and the protocol its `Hello` said, with its one decide stream and
-/// its one lease in flight.
 #[tokio::test]
 async fn a_served_decisions_lease_is_told_in_a_snapshot() {
     use smg_grand_central::service::proto::{
@@ -1204,8 +1141,6 @@ async fn a_served_decisions_lease_is_told_in_a_snapshot() {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        // The gateway itself, while its session and its decide stream stand
-        // and its one lease is dispatched.
         let mut asked = SnapshotRequest::default();
         asked.slices = vec![Slice::Gateways.into()];
         let answer = operator

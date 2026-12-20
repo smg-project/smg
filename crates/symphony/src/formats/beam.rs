@@ -1,18 +1,5 @@
-//! Beam: the messages of the Harmony response format, each a header closed by `<|message|>`, a
-//! body, and `<|end|>` (another message follows), `<|call|>` (a call, the turn stops) or
-//! `<|return|>` (the answer, the turn stops). The thought is the `analysis` message and the answer
-//! the `final` message, as under `gpt_oss`; a call is a message to the tool by its bare name,
-//! ` to=NAME` before the channel, on the `analysis` channel under `<|constrain|>xml`, its body one
-//! `<rfl:parameter name="…">` element per argument, the value on a line of its own. Parallel
-//! calls are consecutive messages. As the checkpoint's template renders it:
-//!
-//! ```text
-//! <|channel|>analysis<|message|>The user asks about Paris.<|end|><|start|>assistant to=get_weather<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name="city">
-//! Paris
-//! </rfl:parameter><|call|>
-//! ```
-//!
-//! Everything between two messages is framing. Notes on this table: `docs/tables.md`.
+//! Beam: the messages of the Harmony response format; a call is a message to the tool by its bare
+//! name, ` to=NAME`, on the `analysis` channel under `<|constrain|>xml`.
 
 use crate::{
     format::{CallSyntax, Emits, Format},
@@ -25,7 +12,6 @@ use crate::{
 /// The most bytes a call's header holds undecided, the matcher's own default.
 const HOLD_CAP_BYTES: u32 = 8192;
 
-/// The Beam table.
 pub fn beam() -> Format {
     Format::new("beam")
         .terminal("analysis", "<|channel|>analysis<|message|>")
@@ -56,12 +42,8 @@ pub fn beam() -> Format {
         .close_ends_every_message()
 }
 
-/// How the chat template writes a turn: a call's message as `<|start|>assistant to=NAME`, the
-/// analysis channel under the xml constraint and `<|message|>`, each parameter's element with its
-/// value on a line of its own, a newline between two elements; `<|end|>` and the next message's
-/// `<|start|>assistant` between two calls, the turn's stop (`<|call|>`) after the last; the
-/// thought closed by `<|end|>` and followed by the next message's opener. That close ends every
-/// message of the conversation, so every generation prompt ends with it and the turn's opener.
+/// The thought's close, `<|end|>`, ends every message of the conversation, so every generation
+/// prompt ends with it and the turn's opener.
 fn layout() -> Layout {
     let written = |segments: &[Segment]| Written(segments.into());
     let piece = |text: &str| Segment::Lit(text.into());
@@ -98,13 +80,9 @@ fn layout() -> Layout {
     }
 }
 
-/// A call's header after ` to=`: the tool's name up to a space or the next marker, whatever else
-/// the header holds (the channel, `<|constrain|>xml`), and `<|message|>`; the parameters as
-/// `<rfl:parameter\b[^>]*?\bname="(?P<key>[^"]+)"[^>]*?>\n?(?P<value>.*?)` finds them, each value
-/// up to `\n</rfl:parameter>` or `</rfl:parameter>`, so the newline the template writes on either
-/// side of a value is not the value's. The table names no reader: values read as the tagged tables
-/// read theirs ([`Inferred`](crate::shape::Inferred)), not by the parser below, so a value read as
-/// text keeps the rest of its whitespace.
+/// The table names no reader, so values read as the tagged tables read theirs
+/// ([`Inferred`](crate::shape::Inferred)), not by the parser below: a value read as text keeps the
+/// rest of its whitespace.
 fn call_shape() -> CallShape {
     let name = Class::new([' ', '\t', '\n', '\x0C', '\r', '<'].map(|c| (c, c)), true);
     let not_gt = || none_of(">");
@@ -188,9 +166,6 @@ mod tests {
     use super::*;
     use crate::{adapt, engine::Engine, testing::drive, Declared};
 
-    /// A turn reads as the template writes it: the thought, then the calls, each a message to
-    /// the tool by its bare name with one element a parameter, the values typed where they are
-    /// JSON and a text value's blanks at both ends kept; or the answer.
     #[test]
     fn a_turn_reads_as_the_template_writes_it() {
         let call = |name: &str, key: &str, value: &str| {
@@ -279,7 +254,6 @@ mod tests {
         }
     }
 
-    /// A call header that names no tool reads no call: a tool name is one character or more.
     #[test]
     fn a_call_header_with_no_name_reads_no_call() {
         let output =

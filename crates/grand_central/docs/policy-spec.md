@@ -122,7 +122,7 @@ So a folded send can count for longer than it would alone.
 The far bound is 49,152 folded sends, counted for each rank of a worker by itself: a worker of one rank has one count.
 A rank that holds them folds no more: where it would fold, it lets go the oldest sends outside its folds, down to 8,192 of them.
 
-A profile that sets `sent_ttl_ms` or `sent_report_delay_ms` is refused unless one of its stages reads the tally.
+A profile that sets `sent_ttl_ms` or `sent_report_delay_ms` is refused unless one of its stages or a bound admission load limit reads the tally.
 Of the built-in stages, these read it:
 
 - `least-load`
@@ -141,7 +141,7 @@ The `view` block bounds what a decision reads of a request and of a worker.
 | `priority` | The header that states a request's priority, its values and its default. | A header name as for `headers`, with at most 64 values. | See [Tenants](#tenants) |
 | `block_size` | The fallback block size, in tokens. | Above zero. | Unset |
 | `boundaries` | Token positions that prefix keying uses. | Above zero, strictly ascending. | Empty |
-| `max_block_hashes` | How many prefix block hashes a request carries. | 1 to 8190. | 256 |
+| `max_block_hashes` | How many prefix block hashes a request carries. | 1 to 8190. | 4096 |
 | `max_report_age_ms` | A limit on a load report's age, in milliseconds. | 1 to 3599999. | Unset |
 | `labels` | The worker labels a stage may read and a binding may list. | Up to 64 unique names. | Empty |
 | `zones` | The zones a stage may tell apart. | Up to 256 unique names. | Empty |
@@ -507,10 +507,13 @@ It counts the Ready router pods under that selector that are not terminating, el
 Its `/readiness` then answers 503 until a first count is in force, where an admission that a binding names follows the count.
 Any other gateway states none, so it is one host alone under its own spec: one with neither a mesh nor a router selector, or one under a controller's address.
 
+The gateway cases [`rates/two-gateways-share-auto`](../../gateway_e2e/cells/rates/two-gateways-share-auto) and [`rates/two-gateways-share-half`](../../gateway_e2e/cells/rates/two-gateways-share-half) measure a rate limit across two such gateways under `auto` and a numbered share.
+
 Beneath a controller, `auto` in a spec that the controller pushes parts by the controller's count of its gateways.
 A gateway with no count yet reads not ready there, where an admission that a binding names follows the count.
 Its `/readiness` answers 503 until its controller's first count, 12 seconds behind a new leader's take while its session holds.
-No gateway case measures that part yet: [What works where](what-works-where.md) has the row.
+The gateway case [`controller/two-gateways-alone-share-auto`](../../gateway_e2e/cells/controller/two-gateways-alone-share-auto) measures the part, half a budget at each of two gateways, and not that wait: [What works where](what-works-where.md) has the row.
+No gateway case measures a load limit's part there yet.
 
 Under `enforce` the engine holds a request of a held band that finds no worker with capacity.
 A pool on its road has none, or a ticket of its model waits ahead.
@@ -578,6 +581,9 @@ admissions:                          # at most 16
         input_tokens_per_minute:
         burst_s: 60                  # 1 to 60; the seconds of each amount that a counter holds
         mode: count-only             # count-only | enforce
+        tenants:                     # amounts of their own for named tenants; at most 65536
+          team-a:                    # an example id, listed under the top-level tenants
+            requests_per_minute:     # any amount the limit states; left out = the limit's own
         refusal:                     # how the limit's refusal is answered
           status: 429                # 400 to 599
           headers: {}                # at most 64, each added to the answer as written
@@ -607,7 +613,7 @@ admissions:                          # at most 16
           can_preempt: false         # true only over a queue that writes preemptible: before_first_byte or always
           preemptible: never         # never | before_first_byte | always: how far a put-out reaches into the queue's own requests
       refusal:                       # how a full queue's refusal and a wait that ran out are answered
-        status: 503                  # 400 to 599
+        status: 429                  # 400 to 599
         headers: {}                  # at most 64, each added to the answer as written
 ```
 
@@ -644,6 +650,7 @@ A limit is a budget for a minute:
 | `input_tokens_per_minute` | The budget in input tokens, cached or not, from 1 to 4294967295. | No budget of its own |
 | `burst_s` | The seconds of each amount that a limit's counter holds, from 1 to 60. | `60` |
 | `mode` | `count-only` judges and counts. `enforce` also refuses. | `count-only` |
+| `tenants` | Amounts of their own for named tenants, by tenant id: [One tenant's own amounts](rate-limit-tenants.md#one-tenants-own-amounts). | None |
 | `refusal` | The answer to a request that the limit refuses: a `status`, and `headers` added as written. | Status 429, no header |
 
 A scheduler holds requests for the limits that count sends.
@@ -1287,7 +1294,7 @@ Every other `chat-` request uses `warm`: a short prompt, and a long one that a w
   Its call is decided by the depth that the pair's first call read, whatever the pair's own prefill stored since.
   A pair placed under a spec with no such match keeps the depth zero, as a ticket does.
 
-- The estimate reads no deeper than `view.max_block_hashes` blocks of a prompt: 256 by default.
+- The estimate reads no deeper than `view.max_block_hashes` blocks of a prompt: 4,096 by default.
   What a worker holds past that depth counts as uncached, so a longer warm prompt reads as nearly whole.
 
 - A spec that states the field at a depth of 256 blocks or fewer gets one warning at its start, and a gateway's [`--check-policy-spec`](run-in-the-gateway.md#check-the-file-before-a-start) prints it.
@@ -2010,6 +2017,7 @@ These rules hold where a store tells the session table of its workers, as a stan
 - A session table is full at 4,194,304 keys.
 
 - A full table records no new key: the rule places each request of such a key with no pin.
+  Each keyed decision turned away at lookup raises `smg_policy_session_table_full_total`, whether placed or shed.
   The keys the table holds keep their pins.
 
 - The table records keys again once keys leave it: at the sweep after their `ttl_s` ends, or with a worker the table forgets.
@@ -3194,7 +3202,8 @@ The validator checks each reserved field for shape and refuses its active use.
 | `admissions.NAME.rate_limits` | A limit of an admission that is on, in a build without the `in-process` feature. | See [Admissions](#admissions). |
 | `admissions.NAME.rate_limits[N].shared` | A per-tenant limit in an active admission on a host that cannot state tenants. | `true` for one budget across the admission. |
 | `admissions.NAME.scheduler.queues[N].order` | `tenant-fair` in an admission that is on, under a host that states no tenant. | `fifo`, `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`. |
-| `admissions.NAME.rate_limits[N].mode` | `enforce`, in an admission that is on, where an amount times a `share` written as a number is under 1. | A larger amount, or `count-only`. |
+| `admissions.NAME.rate_limits[N].mode` | `enforce`, in an admission that is on, where an amount of the limit or of an entry, times a `share` written as a number, is under 1. | A larger amount, or `count-only`. |
+| `admissions.NAME.rate_limits[N].tenants` | Any entry, in an admission that is on, under the standalone controller. | Tenant ids listed in `tenants`, each overriding one amount of the limit at least. |
 | `admissions.NAME.rate_limits[N].refusal` and `admissions.NAME.scheduler.refusal` | A block in an admission that is on, under a host that does not answer by it. | A `status`, `headers`, or both. |
 | `tenants` | A `priority` or a `max_priority`: under a named id where the host states no tenant, and under any id in a build without the `in-process` feature. | See [Tenants](#tenants). |
 | `sessions.<name>.issue_session_id` | `true` on a rule a binding names, in a host that issues no id. | See [A session id the engine issues](#a-session-id-the-engine-issues). |

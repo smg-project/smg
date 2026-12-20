@@ -1,7 +1,3 @@
-//! For single requests, `Told` (the default) lets subscribers hear issue and dispatch even when the
-//! sessions rule alone placed the request. Like the gateway's sticky map, `Untold` hides those
-//! events for such pins and assignments. Either way, dispatch pins the key to the worker used.
-
 use std::{
     sync::{
         atomic::{AtomicU32, Ordering},
@@ -12,7 +8,7 @@ use std::{
 
 use smg_worker::{identity::basic::Worker, test_support::ready_worker};
 
-use super::holding;
+use super::{holding, released_pools, DECODE_POOL, FIRST_POOL};
 use crate::{
     document::spec::{AppliedSpec, Assignment, PolicySpec, ProfileNames, RulePlaced},
     engine::{
@@ -82,7 +78,6 @@ impl Picker for Hears {
     }
 }
 
-/// The cap applies per key per worker.
 fn ruled(stock: PolicySpec, assignment: Assignment, kept: RulePlaced) -> PolicySpec {
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
     let name = stock.profiles.keys().next().expect("a profile").clone();
@@ -133,7 +128,6 @@ impl LendsLists for Asks<'_> {
 type Held<'e> = Vec<DecisionGuard<&'e InProcess>>;
 
 /// Even a constraint listing every place forces the full decision path.
-/// `held` keeps the request in flight. Only nonempty keys count toward the per-key cap.
 fn sent<'e>(
     engine: &'e InProcess,
     list: &[Arc<dyn Worker>],
@@ -222,7 +216,6 @@ fn a_stage_hears_no_issue_and_no_dispatch_of_a_request_its_rule_keeps_from_it() 
             assert_ne!(second, first, "{case}: at the cap");
             let next = send(("a-key", 0, false), PlacedBy::Rule, "the moved pin");
             assert_eq!(next, second, "{case}");
-            // The rule still owns the pick when the host takes its second target.
             let taken = send(("b-key", 1, false), PlacedBy::Rule, "a second target");
             let next = send(("b-key", 0, false), PlacedBy::Rule, "the pin it made");
             assert_eq!(next, taken, "{case}");
@@ -238,14 +231,12 @@ fn a_stage_hears_no_issue_and_no_dispatch_of_a_request_its_rule_keeps_from_it() 
     }
 }
 
-/// With `Untold`, stages can hear a request end without hearing its issue or dispatch.
 #[test]
 fn the_end_of_a_request_kept_from_the_profile_moves_no_count_of_a_stock_stage() {
     let resident = PowerOfTwoMetric::ResidentTokens {
         request_tokens: 256,
     };
-    // Stage placements affect the send tally and resident credit. Neither changes on completion
-    // or release. `bucket` books workers in pair partitions, which the single plan lacks.
+    // `bucket` books workers in pair partitions, which the single plan lacks.
     let stock = [
         ("least_load", PolicySpec::preset("least_load"), true),
         ("bucket", PolicySpec::preset("bucket"), false),
@@ -277,12 +268,12 @@ fn the_end_of_a_request_kept_from_the_profile_moves_no_count_of_a_stock_stage() 
         }
         let standing = counts();
         let now = Instant::now();
-        // The reverse order and four-step cycle cover both ways to end each kind of placement.
         for (nth, mut guard) in held.drain(..).rev().enumerate() {
             let served = {
                 let pick = guard.decision().pick().expect("a pick");
                 pick.targets.first().expect("a target").id
             };
+            // The kinds alternate, so the four-step cycle both completes and releases each kind.
             if matches!(nth % 4, 0 | 3) {
                 let outcome = Outcome {
                     served,
@@ -297,6 +288,23 @@ fn the_end_of_a_request_kept_from_the_profile_moves_no_count_of_a_stock_stage() 
             assert_eq!(counts(), standing, "{name}: end {nth}");
         }
     }
+}
+
+/// The prefill's release alone ends the prefills' part, and the decodes' leaves as at the
+/// prefill's end. A decode that stood chosen leaves with its prefill by name.
+#[test]
+fn a_pairs_release_ends_a_pool_for_each_side_it_ends() {
+    const BOTH: u8 = FIRST_POOL | DECODE_POOL;
+    for chosen in [false, true] {
+        assert_eq!(released_pools(None, chosen), (BOTH, false));
+        let named = |side| released_pools(Some(side), chosen);
+        assert_eq!(named(Side::Decode), (DECODE_POOL, false));
+        assert_eq!(named(Side::Single), (0, false));
+        assert_eq!(named(Side::Encode), (0, false));
+    }
+    let prefill = Some(Side::Prefill);
+    assert_eq!(released_pools(prefill, false), (FIRST_POOL, true));
+    assert_eq!(released_pools(prefill, true), (BOTH, false));
 }
 
 fn stating(blocks: u16, of: u16) -> Decision {
@@ -314,7 +322,6 @@ fn stating(blocks: u16, of: u16) -> Decision {
     })
 }
 
-/// Only the first target gets credit, up to the lease's prompt size. No share or size means zero.
 #[test]
 fn a_dispatchs_holding_is_its_decisions_share_of_the_tokens_its_lease_states() {
     let lease = |tokens: u32, target_index: u8| Lease {

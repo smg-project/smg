@@ -1,35 +1,14 @@
-//! The `sent.` metrics of a load limit: the tokens left to prefill, and what is in flight.
-
 use serde_json::json;
 
 use super::*;
 
-/// A load limit takes one name more than a stage's rule does,
-/// `sent.uncached_tokens`: the tokens of the role's sends that their
-/// workers still have to prefill. It is a `sent.` metric: a load limit that
-/// names it alone counts the engine's own sends, and its multiplier is
-/// held as theirs. The name is taken where the host's engine sizes a held
-/// request by its estimate, the engine over worker lists: on a load limit
-/// of the `single` role, in a host's own process and in a host that reads
-/// no `share`, as the standalone service is, and on one of either role of
-/// a pair where bindings of the plans `pd-pair` and `epd` alone name its
-/// admission and the host's requests are not made of frames: a request
-/// with an item to encode is sized as its pair is. Everywhere else it is
-/// refused as any name that a load limit does not know, at the same path
-/// and in the same kind: on a load limit of the encoders, on one of a
-/// pair's role in an admission that a binding of the plan `single` names
-/// or in a host whose requests are made of frames, as the standalone
-/// service's are, and in a build without that engine. The reason says
-/// which load limit takes the name.
 #[test]
 fn a_load_limit_of_the_single_role_or_of_a_pairs_names_the_tokens_left_to_prefill() {
-    // The least admission, its one load limit under `role` naming it alone at `multiplier`.
     let named = |role: &str, multiplier: f64| {
         let metrics = json!([{ "name": "sent.uncached_tokens", "multiplier": multiplier }]);
         under_role(role, load_limit(json!({ "metrics": metrics })))
     };
     let single = |role: &str, multiplier: f64| holding(named(role, multiplier));
-    // One binding of `plan` that names the admission `held`.
     let binding = |plan: &str| {
         let mut binding = json!({
             "plan": plan,
@@ -41,12 +20,9 @@ fn a_load_limit_of_the_single_role_or_of_a_pairs_names_the_tokens_left_to_prefil
         }
         binding
     };
-    // The bindings `bindings`, whose admission's one load limit stands under `role`.
     let bound =
         |role: &str, bindings: Value| document(json!({ "held": named(role, 1.0) }), bindings);
     let paired = |plan: &str, role: &str| bound(role, json!([binding(plan)]));
-    // The admission of a binding of `plan` that a binding of the plan
-    // `single` names too, for another model.
     let mixed = |plan: &str, role: &str| {
         let alone = json!({ "match": { "model": "solo" }, "profile": "p", "admission": "held" });
         bound(role, json!([alone, binding(plan)]))
@@ -63,7 +39,6 @@ fn a_load_limit_of_the_single_role_or_of_a_pairs_names_the_tokens_left_to_prefil
             let refused = refused_field(&mixed(plan, role));
             assert_eq!(refused, unknown(role), "{plan}, {role}, mixed");
         }
-        // No count takes an encoder's send.
         let refused = refused_field(&paired(plan, "encode"));
         assert_eq!(refused, unknown("encode"), "{plan}, encode");
     }
@@ -85,7 +60,6 @@ fn a_load_limit_of_the_single_role_or_of_a_pairs_names_the_tokens_left_to_prefil
     }
     #[cfg(feature = "in-process")]
     {
-        // The admission is on, since a binding names it.
         let host = StageRegistry::builtin();
         let taken = single("single", 1.0).validate_in(&host, &[]);
         assert!(taken.is_ok(), "{:?}", taken.err());
@@ -94,18 +68,12 @@ fn a_load_limit_of_the_single_role_or_of_a_pairs_names_the_tokens_left_to_prefil
                 let taken = paired(plan, role).validate_in(&host, &[]);
                 assert!(taken.is_ok(), "{plan}, {role}: {:?}", taken.err());
             }
-            // The admission of a `pd-pair` binding that an `epd` binding
-            // names too, for another model.
             let mut encode = binding("epd");
             encode["match"] = json!({ "model": "seen" });
             let both = bound(role, json!([encode, binding("pd-pair")]));
             let taken = both.validate_in(&host, &[]);
             assert!(taken.is_ok(), "{role}, both plans: {:?}", taken.err());
         }
-        // A load limit of the `single` role reads no role of a pair's plan
-        // or of an encode request's, and such a binding refuses its
-        // admission: the name reaches their requests by their own roles
-        // alone.
         for plan in ["pd-pair", "epd"] {
             let written = json!({ "held": named("single", 1.0) });
             let (path, _) = refused_field(&document(written, json!([binding(plan)])));
@@ -116,7 +84,6 @@ fn a_load_limit_of_the_single_role_or_of_a_pairs_names_the_tokens_left_to_prefil
             let document = single("single", multiplier);
             assert_eq!(refused_field(&document), bad(path, written));
         }
-        // A host that reads no `share` takes the name in the same role alone.
         let serves = StageRegistry::builtin().reading_no_share();
         let taken = single("single", 1.0).validate_in(&serves, &[]);
         assert!(taken.is_ok(), "under a host that reads no share");
@@ -135,10 +102,6 @@ fn a_load_limit_of_the_single_role_or_of_a_pairs_names_the_tokens_left_to_prefil
                 "{role} under a host that reads no share"
             );
         }
-        // A host whose requests are made of frames, as the standalone
-        // service's are, sizes no pair and no request with an item to
-        // encode: it refuses the name in a pair's roles too, where bindings
-        // of the plans `pd-pair` and `epd` alone name the admission.
         #[cfg(feature = "controller")]
         for (plan, role) in [
             ("pd-pair", "prefill"),
@@ -159,10 +122,6 @@ fn a_load_limit_of_the_single_role_or_of_a_pairs_names_the_tokens_left_to_prefil
     }
 }
 
-/// `sent.in_flight` is valid on the `single` role alone, and an admission
-/// that a binding names asks its host for `counting_worker_load`. An unused
-/// `single` admission passes shape validation on any catalog; non-`single`
-/// roles fail shape validation everywhere, even when unused.
 #[test]
 fn sent_in_flight_is_validated_by_role_and_host_capability() {
     let metric = |role: &str, multiplier: f64| {
@@ -204,10 +163,8 @@ fn sent_in_flight_is_validated_by_role_and_host_capability() {
         )
     };
 
-    // Unused `single` admission passes shape validation on the stock catalog.
     assert!(unused("single").validate().is_ok());
 
-    // Non-`single` roles fail shape validation even when unused.
     for role in ["prefill", "decode", "encode"] {
         let path = format!("admissions.held.load_limits.{role}[0].metrics[0].name");
         assert_eq!(
@@ -222,7 +179,6 @@ fn sent_in_flight_is_validated_by_role_and_host_capability() {
         );
     }
 
-    // Multiplier bounds still apply.
     let mult_path = "admissions.held.load_limits.single[0].metrics[0].multiplier";
     for (multiplier, written) in [(0.0, "0"), (-1.0, "-1")] {
         assert_eq!(
@@ -231,7 +187,6 @@ fn sent_in_flight_is_validated_by_role_and_host_capability() {
         );
     }
 
-    // Named `single` admission is refused on a catalog without `counting_worker_load`.
     let metric_path = "admissions.held.load_limits.single[0].metrics[0].name";
     let stock_refusal = SpecError::NotInBuild {
         path: metric_path.to_owned(),
@@ -255,14 +210,12 @@ fn sent_in_flight_is_validated_by_role_and_host_capability() {
             stock_refusal
         );
 
-        // Accepted once the host states `counting_worker_load`.
         let counting = StageRegistry::builtin().counting_worker_load();
         let applied = named_single("single", 1.0)
             .validate_in(&counting, &[])
             .expect("host counts worker load");
         assert!(applied.needs().loads, "load snapshots stay enabled");
 
-        // Works with `limit: load.max_running` too.
         let mut window_doc = named_single("single", 1.0);
         window_doc
             .admissions

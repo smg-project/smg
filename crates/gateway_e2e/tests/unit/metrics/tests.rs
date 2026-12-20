@@ -65,7 +65,6 @@ fn a_series_sums_the_samples_that_carry_every_label_named() {
         Some(1.0)
     );
     assert_eq!(sum("smg_policy_spec_generation", &[]), Some(1.0));
-    // No sample: a label no sample carries, a value no sample has, a name the page lacks.
     assert_eq!(sum("smg_worker_requests_total", &[("zone", "a")]), None);
     assert_eq!(
         sum("smg_worker_requests_total", &[("model", "other")]),
@@ -75,26 +74,143 @@ fn a_series_sums_the_samples_that_carry_every_label_named() {
 }
 
 #[test]
-fn a_matching_sample_cannot_satisfy_an_unsupported_metric() {
+fn null_or_mismatched_metric_keys_are_refused() {
     let page = parse("jobs 1\n");
-    for (word, value) in [("since", "start"), ("until", "end"), ("rose", "10")] {
-        for value in [value, "null"] {
-            let text = format!("{{ name: jobs, is: 1, {word}: {value} }}");
-            let want = serde_yaml::from_str(&text).unwrap();
-            assert_eq!(
-                series(&want, &page, &str::to_string),
-                Some(format!("`metric.{word}` is not supported yet")),
-                "{text}"
-            );
-        }
+    for (text, want) in [
+        ("{ name: jobs, is: 1, of: null }", null_of()),
+        (
+            "{ name: jobs, is: 1, since: null }",
+            "`metric.since` is null: name a mark, or leave the key out".to_string(),
+        ),
+        (
+            "{ name: jobs, is: 1, until: null }",
+            "`metric.until` is null: name a mark, or leave the key out".to_string(),
+        ),
+        (
+            "{ name: jobs, is: 1, rose: null }",
+            "`metric.rose` is null: name a value or range, or leave the key out".to_string(),
+        ),
+        (
+            "{ name: jobs, is: 1, since: start }",
+            "the metric `jobs` names `since` without `rose`".to_string(),
+        ),
+        (
+            "{ name: jobs, rose: 1 }",
+            "the metric `jobs` names `rose` without `since`".to_string(),
+        ),
+        (
+            "{ name: jobs, since: start, rose: {} }",
+            "the metric `jobs` has `rose` with neither `min` nor `max`".to_string(),
+        ),
+        (
+            "{ name: jobs, since: start, rose: 1 }",
+            "no metrics page was read at mark `start`".to_string(),
+        ),
+    ] {
+        let metric: Metric = serde_yaml::from_str(text).unwrap();
+        assert_eq!(
+            series(&metric, &page, &str::to_string),
+            Some(want),
+            "{text}"
+        );
     }
-    let missing: Metric = serde_yaml::from_str("{ name: jobs, is: 1, of: null }").unwrap();
-    assert_eq!(series(&missing, &page, &str::to_string), Some(null_of()));
     let named: Metric = serde_yaml::from_str("{ name: jobs, is: 1, of: g2 }").unwrap();
     assert_eq!(series(&named, &page, &str::to_string), None);
 }
 
-/// A label's value is the text the file holds, whatever a number it would read as.
+#[test]
+fn series_between_checks_deltas_missing_series_differences_and_nan() {
+    let before = parse("jobs{k=\"a\"} 2\nother{k=\"a\"} 1\ndropped 5\nnan_before NaN\n");
+    let after = parse(
+        "jobs{k=\"a\"} 5\nother{k=\"a\"} 2\ncreated{k=\"a\"} 3\nnan_before 5\nnan_after NaN\n",
+    );
+    let check = |yaml: &str| {
+        let want: Metric = serde_yaml::from_str(yaml).unwrap();
+        series_between(&want, Some(&before), &after, &str::to_string)
+    };
+    assert_eq!(
+        check("{ name: jobs, labels: { k: a }, since: m1, rose: 3 }"),
+        None
+    );
+    assert_eq!(
+        check("{ name: jobs, labels: { k: a }, since: m1, until: m2, rose: { min: 2, max: 4 }, is: 5 }"),
+        None
+    );
+    // Missing at `since` counts as 0; unused label set of an existing family rose by 0.
+    assert_eq!(
+        check("{ name: created, labels: { k: a }, since: m1, rose: 3 }"),
+        None
+    );
+    assert_eq!(
+        check("{ name: jobs, labels: { k: unused }, since: m1, rose: 0 }"),
+        None
+    );
+    assert_eq!(
+        check("{ name: jobs, labels: { k: unused }, since: m1, rose: 1 }"),
+        Some("jobs{k=\"unused\"} rose by 0 since `m1`, where the cell expects 1".to_string())
+    );
+    // Present at `since` but missing at later read fails as missing.
+    assert_eq!(
+        check("{ name: dropped, since: m1, until: m2, rose: 0 }"),
+        Some("the metrics page at `m2` has no sample of dropped{}".to_string())
+    );
+    // Asymmetric rises (jobs +3, other +1) pin subtraction order: (5-2) - (2-1) = 2.
+    assert_eq!(
+        check("{ name: 'jobs{k=\"a\"} - other', labels: { k: a }, since: m1, rose: 2 }"),
+        None
+    );
+    assert_eq!(
+        check("{ name: 'jobs{k=\"a\"} - other', labels: { k: a }, since: m1, rose: -2 }"),
+        Some(
+            "jobs{k=\"a\"} - other{k=\"a\"} rose by 2 since `m1`, where the cell expects -2"
+                .to_string()
+        )
+    );
+    assert_eq!(
+        check("{ name: 'jobs{k=\"a\"} - created', labels: { k: a }, since: m1, rose: 0 }"),
+        None
+    );
+    // Value and rise findings are both reported when both fail.
+    assert_eq!(
+        check("{ name: jobs, labels: { k: a }, since: m1, until: m2, is: 4, rose: { min: 4 } }"),
+        Some(
+            "jobs{k=\"a\"} at `m2` reads 5, where the cell expects 4; \
+             jobs{k=\"a\"} rose by 3 from `m1` to `m2`, where the cell expects at least 4"
+                .to_string()
+        )
+    );
+    assert_eq!(
+        check("{ name: nan_before, since: m1, rose: 0 }"),
+        Some("nan_before{} at `m1` reads NaN, which is no value".to_string())
+    );
+    assert_eq!(
+        check("{ name: nan_after, since: m1, until: m2, rose: 0 }"),
+        Some("nan_after{} at `m2` reads NaN, which is no value".to_string())
+    );
+}
+
+#[test]
+fn missing_at_both_reads_requires_metric_family_on_either_page() {
+    let before = parse("jobs{k=\"a\"} 2\n");
+    let after = parse("jobs{k=\"a\"} 2\n");
+    let check = |yaml: &str| {
+        let want: Metric = serde_yaml::from_str(yaml).unwrap();
+        series_between(&want, Some(&before), &after, &str::to_string)
+    };
+    assert_eq!(
+        check("{ name: jobs, labels: { k: unused }, since: m1, rose: 0 }"),
+        None
+    );
+    assert_eq!(
+        check("{ name: jobs, labels: { k: unused }, since: m1, rose: 1 }"),
+        Some("jobs{k=\"unused\"} rose by 0 since `m1`, where the cell expects 1".to_string())
+    );
+    assert_eq!(
+        check("{ name: typo_jobs, since: m1, rose: 0 }"),
+        Some("the metrics page has no sample of typo_jobs{}".to_string())
+    );
+}
+
 #[test]
 fn a_label_value_out_of_quotes_reads_as_the_text_written() {
     let labels = |written: &str| {
@@ -120,7 +236,6 @@ fn a_label_value_out_of_quotes_reads_as_the_text_written() {
     }
 }
 
-/// The text format lets a tab stand between a sample's name and its value.
 #[test]
 fn a_tab_after_a_samples_name_reads_as_a_space_does() {
     let samples = parse("jobs\t3\njobs{queue=\"a\"}\t4\n");

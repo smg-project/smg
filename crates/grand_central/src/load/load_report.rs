@@ -1,5 +1,3 @@
-//! A worker's load row from its report, for a worker list's records.
-
 use std::{
     iter,
     sync::Arc,
@@ -41,7 +39,6 @@ pub fn load_row(
     row
 }
 
-/// The summed row with age zero and the oldest sample in the sum.
 /// A decision sets the age later on its own clock.
 pub(crate) fn sampled_row(
     report: &WorkerLoadResponse,
@@ -62,7 +59,34 @@ pub(crate) fn sampled_row(
     let complete = report.lists_every_rank() && counted == report.loads.len();
     let mut prefill_rate: Option<f64> = complete.then_some(0.0);
     let mut resident: Option<i128> = complete.then_some(0);
+    let mut queue_complete = complete
+        && !report.dp_rank_count_unverified
+        && usize::try_from(report.dp_rank_count).ok() == Some(counted);
+    // Ordinary rows can be reordered. An ordered listing can prove uniqueness
+    // at any rank number; unordered listings outside the bitset stay unknown.
+    let (mut queue_ranks, mut last_rank) = (0u64, -1);
+    let (mut queue_ordered, mut queue_distinct) = (true, true);
     for rank in report.current_ranks() {
+        if queue_complete {
+            let id = rank.dp_rank;
+            queue_complete = id >= 0
+                && rank.worker.is_none()
+                && !rank.is_placeholder
+                && rank.num_running_reqs >= 0
+                && rank.num_waiting_reqs >= 0
+                && rank.num_waiting_uncached_tokens >= 0
+                // A missing count or token measurement can appear as zero.
+                && (rank.num_waiting_uncached_tokens > 0) == (rank.num_waiting_reqs > 0);
+            queue_ordered &= last_rank < id;
+            last_rank = id;
+            if (0..64).contains(&id) {
+                let bit = 1u64 << id;
+                queue_distinct &= queue_ranks & bit == 0;
+                queue_ranks |= bit;
+            } else {
+                queue_distinct = false;
+            }
+        }
         let own = rank.sampled_at.unwrap_or(sampled_at);
         oldest = Some(own.min(oldest.unwrap_or(own)));
         running += i64::from(rank.num_running_reqs);
@@ -94,6 +118,7 @@ pub(crate) fn sampled_row(
     let row = LoadRow {
         running: narrow(running),
         queued: narrow(queued),
+        queue_complete: queue_complete && (queue_ordered || queue_distinct),
         waiting_uncached_tokens: narrow(uncached),
         kv_usage_permille: permille(kv_usage / ranks),
         active_kv_permille: permille(active_kv / ranks),
@@ -114,13 +139,10 @@ pub(crate) fn sampled_row(
     (row, oldest.unwrap_or(sampled_at))
 }
 
-/// A summed engine count as the row's field: negative reads as none, and a
-/// sum past the field as the most it states.
 fn narrow(count: impl Into<i128>) -> u32 {
     u32::try_from(count.into().max(0)).unwrap_or(u32::MAX)
 }
 
-/// One sample of a report: its header first, then one per rank.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ReportSample {
     Report {
@@ -134,10 +156,8 @@ pub(crate) enum ReportSample {
     },
 }
 
-/// A poll can carry a push's time and update other ranks. Compare the
-/// report time, width and rank samples across gaps, ignoring rank order.
-/// Returns whether `report` at `at` differs from `previous` (always, when
-/// `previous` is empty), and leaves `previous` holding its samples.
+/// Returns whether `report` at `at` differs from `previous` (always, when `previous` is empty), and
+/// leaves `previous` holding its samples.
 pub(crate) fn report_samples(
     report: &WorkerLoadResponse,
     at: Instant,
@@ -173,37 +193,11 @@ pub(crate) fn report_samples(
     changed
 }
 
-/// One row's values of the declared signals from its report, each handed
-/// to `each` under its column, with the unit the report states, the value
-/// and its sample instant: the crate's one conversion of a report's named
-/// values, beside the report's row ([`load_row`]), so every reader makes
-/// the same values of the same report. The column is the one of `columns`
-/// the value was made under.
+/// `columns` must stand in name order, as [`AppliedSpec::signal_columns`] gives them: a name is
+/// found by binary search. A row has a value only where every rank states the name under one
+/// unit; a value is sampled at its entry's instant, less its own age where stated.
 ///
-/// `columns` are the declared signals in name order
-/// ([`AppliedSpec::signal_columns`](crate::document::AppliedSpec::signal_columns)):
-/// a name the document does not declare is not offered. A row has a value
-/// only where every rank of the report states the name, under one unit: a
-/// sum over some of the ranks would understate the row, as the resident
-/// tokens are counted. The ranks' values are made one as the signal
-/// declares ([`AcrossRanks`]), under the oldest sample among them. A rank
-/// that states a name twice is read at its first statement. A report of
-/// one rank, as a rank's own record and a scoped answer are, hands that
-/// rank's values as they are and allocates nothing.
-///
-/// Each rank's entry is read as one sample. An entry that states its own
-/// sample instant is read at it
-/// ([`SchedulerLoadSnapshot::sampled_at`](smg_worker::worker::SchedulerLoadSnapshot::sampled_at)):
-/// the report a worker over several ranks pushes lists each rank at its
-/// latest record, and its one instant is its last record's, of whatever
-/// rank. An entry that states none is as old as its report.
-///
-/// `sampled_at` is the sample instant of the report: a record's own, a
-/// polled answer's stamp, else the poll's start. A value is sampled at
-/// its entry's instant, less its own age where the report states one:
-/// the age is the engine's, as of the report it made. A polled value
-/// with no stamp is so never dated after its poll began, as its row is
-/// not. A stamped one is dated no later than its answer's receipt.
+/// [`AppliedSpec::signal_columns`]: crate::document::AppliedSpec::signal_columns
 pub fn signal_values(
     report: &WorkerLoadResponse,
     columns: &[SignalColumn],
@@ -216,8 +210,6 @@ pub fn signal_values(
     }
     let ranks = match report.loads.as_slice() {
         [] => return,
-        // One rank: nothing is kept. Each declared name has a bit, set at
-        // the name's first statement.
         [rank] if columns.len() <= u64::BITS as usize => {
             let own = rank.sampled_at.unwrap_or(sampled_at);
             let mut read = 0u64;
@@ -258,15 +250,11 @@ pub fn signal_values(
     hand(columns, made, ranks.len() as u32, each);
 }
 
-/// The place of the declared signal `name` among `columns`, which stand in
-/// name order.
 fn column_of(columns: &[SignalColumn], name: &str) -> Option<usize> {
     let found = columns.binary_search_by(|column| column.name().cmp(name));
     found.ok()
 }
 
-/// When `stated` was sampled, by an entry sampled at `sampled_at`: then,
-/// less the value's own age where the report states one.
 fn sampled(stated: &NamedValue, sampled_at: Instant) -> Instant {
     stated.age_ms.map_or(sampled_at, |age| {
         let age = Duration::from_millis(u64::from(age));
@@ -274,8 +262,6 @@ fn sampled(stated: &NamedValue, sampled_at: Instant) -> Instant {
     })
 }
 
-/// Hands `each` the value of every column that all `count` ranks joined
-/// ([`Made::join`]), made one as the column's signal declares.
 fn hand(
     columns: &[SignalColumn],
     made: impl IntoIterator<Item = Option<Made>>,
@@ -294,10 +280,8 @@ fn hand(
     }
 }
 
-/// One declared signal's value over the ranks read so far.
 #[derive(Clone, Debug)]
 struct Made {
-    /// How many ranks stated the name, each rank from the first.
     ranks: u32,
     unit: Arc<str>,
     value: f64,
@@ -305,9 +289,6 @@ struct Made {
 }
 
 impl Made {
-    /// Joins the `nth` rank's statement of a name to the name's `slot`:
-    /// its `value` under its `unit`, sampled at `sampled`. A rank's later
-    /// statement of the same name is passed over.
     fn join(
         slot: &mut Option<Self>,
         nth: u32,
@@ -325,11 +306,6 @@ impl Made {
                     oldest: sampled,
                 });
             }
-            // Every rank before this one stated the name, and this is
-            // the rank's first statement of it. Under another unit the
-            // row has no value: its slot is emptied, and a slot is
-            // filled at the first rank alone, so no later statement
-            // is read.
             Some(row) if row.ranks == nth => {
                 if row.unit == *unit {
                     row.ranks += 1;
@@ -346,9 +322,6 @@ impl Made {
     }
 }
 
-/// The value over one more rank. A rank's value that is no finite number
-/// makes the row's none, under every reduction: the write of its cell then
-/// refuses it, where a maximum would pass it over.
 fn joined(across: AcrossRanks, so_far: f64, next: f64) -> f64 {
     match across {
         AcrossRanks::Sum | AcrossRanks::Mean => so_far + next,

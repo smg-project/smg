@@ -1,6 +1,3 @@
-//! The measure of a turn of a band that says `best-fit`, and the sized look of `first-fit` and
-//! `best-fit`: a candidate must fit one worker in each pool.
-
 use super::*;
 use crate::{
     document::spec::QueueOrder,
@@ -22,7 +19,6 @@ pub(super) fn sizing(hold: Hold) -> Hold {
     }
 }
 
-/// A part of `tokens` tokens that states no tokens left to prefill.
 fn of(tokens: u32) -> Part {
     Part {
         tokens,
@@ -30,8 +26,6 @@ fn of(tokens: u32) -> Part {
     }
 }
 
-/// A room of `workers` workers under `hold`, with the load limits of `limits` in their order:
-/// each a metric and what a worker holds of it at the most. Each report states a queue of three.
 fn limited(hold: Hold, limits: &'static [(CostTerm, f64)], workers: usize) -> Room {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let rules = move |_: &mut Admitted| {
@@ -47,7 +41,6 @@ fn limited(hold: Hold, limits: &'static [(CostTerm, f64)], workers: usize) -> Ro
     room
 }
 
-/// Restate each worker with three queued requests.
 fn restated(room: &Room) {
     let now = Instant::now();
     let queues: Vec<_> = (0..room.workers.len()).map(|worker| (worker, 3)).collect();
@@ -81,7 +74,6 @@ fn the_measure_is_the_tightest_load_limit_that_sizes_a_request() {
         uncached: 0.0,
         pool: FIRST,
     };
-    // Nothing stands on the worker, and the two stand whole: the first listed.
     assert_eq!(load_limits.measure(0), requests);
 
     // 9 of 10 requests are left, and 600 of 1,000 tokens.
@@ -90,7 +82,6 @@ fn the_measure_is_the_tightest_load_limit_that_sizes_a_request() {
     assert!(load_limits.fits(of(600), FIRST), "a look judges");
     assert_eq!(load_limits.measure(0), tokens, "and no look wrote");
 
-    // 3 of 10 requests are left, and 540 of 1,000 tokens.
     for seed in 2..8 {
         assert!(room.pick(seed, 0, of(10)));
     }
@@ -211,7 +202,6 @@ fn a_closed_gate_is_a_full_measure_that_holds_no_part() {
     assert!(!load_limits.measure(0).full(), "one token is left");
     assert!(load_limits.fits(of(1), FIRST));
 
-    // The one worker's turn is out: nobody is left for a second.
     assert!(load_limits.book(of(1), FIRST));
     assert_eq!(load_limits.measure(0), Measure::FULL);
     assert!(!load_limits.fits(of(1), FIRST), "behind the turn out");
@@ -228,11 +218,6 @@ fn a_closed_gate_is_a_full_measure_that_holds_no_part() {
     assert!(!Measure::NONE.full());
 }
 
-/// A part leaves the measure's room less what it adds there, as its
-/// booking counts it. A part that books nothing on the measure's pool
-/// leaves the room whole. A part that asks more than the room cannot fit
-/// there, and leaves nothing to say: but one over the load limit's whole
-/// ceiling may book where the load limit stands low, and leaves none.
 #[test]
 fn a_part_leaves_the_measures_room_less_what_it_adds_there() {
     let tokens = Measure {
@@ -254,7 +239,6 @@ fn a_part_leaves_the_measures_room_less_what_it_adds_there() {
         "another pool"
     );
 
-    // A load limit of two metrics: two for the request, half a token.
     let both = Measure {
         room: 100.0,
         request: 2.0,
@@ -263,8 +247,6 @@ fn a_part_leaves_the_measures_room_less_what_it_adds_there() {
     };
     assert_eq!(both.left_by(of(100), FIRST), Some(48.0));
 
-    // The tokens left to prefill: a part that states them counts by
-    // them, and one that states none counts whole.
     let left = Measure {
         room: 1000.0,
         token: 0.0,
@@ -290,8 +272,6 @@ fn a_part_leaves_the_measures_room_less_what_it_adds_there() {
     assert!(tenths.room < 0.1, "a hair under");
     assert_eq!(tenths.left_by(of(800), FIRST), Some(0.0));
 
-    // A room over the whole ceiling: a part over that ceiling leaves none
-    // there too, whether the room would hold it or not.
     let lifted = Measure {
         room: 2000.0,
         ..tokens
@@ -303,8 +283,6 @@ fn a_part_leaves_the_measures_room_less_what_it_adds_there() {
     assert_eq!(Measure::NONE.left_by(of(800), FIRST), Some(0.0));
 }
 
-/// A room of one worker whose one load limit reads `term` by `weight` and holds `capacity` at
-/// the most, under `hold`, where a ticket waits.
 fn weighted(hold: Hold, term: CostTerm, weight: f64, capacity: f64) -> Room {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let rules = move |_: &mut Admitted| vec![load_limit(&[(term, weight)], capacity, Some(&tally))];

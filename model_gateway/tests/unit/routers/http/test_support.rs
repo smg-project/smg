@@ -1,9 +1,5 @@
-//! Stub upstreams the HTTP routers' tests share.
-
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// Whether `bytes` hold a whole HTTP/1 request: the head and as many
-/// body bytes as its `Content-Length` declares.
 pub(crate) fn request_complete(bytes: &[u8]) -> bool {
     let Some(head_end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
         return false;
@@ -21,10 +17,6 @@ pub(crate) fn request_complete(bytes: &[u8]) -> bool {
     bytes.len() >= head_end + 4 + length
 }
 
-/// A worker that answers one request with a sized SSE head (the
-/// `Content-Length` of the whole `body`) and closes the connection after
-/// the first `sent` bytes of it: an upstream that knew its length and
-/// went away mid-body.
 #[expect(
     clippy::disallowed_methods,
     reason = "test stub server lives for the duration of the test process"
@@ -53,7 +45,6 @@ pub(crate) async fn spawn_sized_sse_worker_cut_after(body: &'static str, sent: u
         let _ = sock.write_all(head.as_bytes()).await;
         let _ = sock.write_all(&body.as_bytes()[..sent]).await;
         let _ = sock.flush().await;
-        // The socket drops here, short of the declared length.
     });
     format!("http://{addr}")
 }

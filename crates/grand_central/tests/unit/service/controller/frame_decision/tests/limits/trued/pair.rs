@@ -1,11 +1,6 @@
-//! A token limit charges a pair once. For a pick, the deciding thread holds one charge record
-//! for both sides until filing puts it under the lease. Only a successful decode with token
-//! counts settles the charge. If the decode never runs, the pair keeps the original charge.
-
 use super::*;
 use crate::engine::framework::admission::booked::tests::chosen as chosen_words;
 
-/// Two prefills and two decodes for `PAIRED` under the controller's spec.
 fn pair_bed_of(spec: &PolicySpec) -> Bed {
     let store = store_serving(spec);
     let objects = holder(&store);
@@ -18,7 +13,6 @@ fn pair_bed_of(spec: &PolicySpec) -> Bed {
     (store, objects)
 }
 
-/// Generation 1 applies `limits` without queuing requests.
 pub(super) fn pair_bed(limits: &Value) -> Bed {
     pair_bed_of(&limiting(true, 1, 1.0, limits))
 }
@@ -30,13 +24,11 @@ pub(super) fn pair_asking(n: u8, size: u32, later: bool) -> proto::DecideRequest
     frame
 }
 
-/// Term 1 leases, with a decode lease only if issued alongside the prefill.
 fn filed_pair((store, objects): &Bed, frame: proto::DecideRequest) -> (Lease, Option<Lease>) {
     let (_, prefill, decode) = leased_pair(store, objects, frame, Instant::now());
     (prefill, decode)
 }
 
-/// Counts charge records for pairs whose decode is still chosen.
 fn chosen(store: &MemoryStore) -> usize {
     store.with_snapshot(|world| {
         let admitted = world.spec().engine().admitted();
@@ -49,7 +41,6 @@ pub(super) fn side_sent(store: &MemoryStore, hand: &Hand, lease: &Lease, side: p
     lifecycle::dispatched(store, hand, &frame, Instant::now()).expect("the frame reads");
 }
 
-/// Reports a successful completion with prompt and answer token counts, in that order.
 pub(super) fn side_ended(
     store: &MemoryStore,
     hand: &Hand,
@@ -103,8 +94,6 @@ fn a_pair_is_trued_up_at_its_decodes_end_and_never_at_its_prefills() {
     );
 }
 
-/// Prefill completion, prefill release or whole-pair release clears a chosen decode's record.
-/// A decode issued with prefill keeps it past prefill completion until its own release if unsent.
 #[test]
 fn a_pair_whose_decode_never_went_keeps_its_charge() {
     for road in ["its end", "its release", "a release of both sides"] {
@@ -143,8 +132,6 @@ fn a_pair_whose_decode_never_went_keeps_its_charge() {
     assert_eq!(kept, 0, "given up ahead of its send");
 }
 
-/// Taking back the issue before the next lease event restores the chosen decode's record.
-/// Prefill completion then drops it without adjusting the charge.
 #[test]
 fn a_decode_that_a_call_issues_settles_and_its_take_back_stands_chosen_again() {
     let bed = pair_bed(&sixty());
@@ -181,7 +168,6 @@ fn a_decode_that_a_call_issues_settles_and_its_take_back_stands_chosen_again() {
     assert_eq!(kept, 0, "the prefill's end takes it untrued");
 }
 
-/// Dispatch can send a chosen decode without a call. The record then survives prefill completion.
 #[test]
 fn a_later_decode_that_its_dispatch_sends_settles_at_its_own_end() {
     let bed = pair_bed(&sixty());
@@ -211,8 +197,6 @@ fn a_later_decode_that_its_dispatch_sends_settles_at_its_own_end() {
     );
 }
 
-/// Limits use the lease file's target check. An invalid index leaves the decode chosen for
-/// a call or valid dispatch. If still chosen at prefill completion, its charge stands.
 #[test]
 fn a_later_decodes_dispatch_that_names_no_target_moves_no_word() {
     let bed = pair_bed(&sixty());
@@ -233,7 +217,6 @@ fn a_later_decodes_dispatch_that_names_no_target_moves_no_word() {
     assert_eq!(kept, 0, "the prefill's end takes the word untrued");
 }
 
-/// A term ahead of the store prevents filing but consumes the thread's record without a refund.
 #[test]
 fn a_pairs_pick_that_is_filed_no_lease_keeps_no_word() {
     let bed = pair_bed(&sixty());
@@ -249,7 +232,7 @@ fn a_pairs_pick_that_is_filed_no_lease_keeps_no_word() {
         let ahead = kept(store);
         (
             ahead,
-            issue_pair(store, world, &taken, 9, &decision, booked),
+            issue_pair(store, world, objects, &taken, 9, &decision, booked),
         )
     });
     assert!(
@@ -263,7 +246,6 @@ fn a_pairs_pick_that_is_filed_no_lease_keeps_no_word() {
     assert!(!waits.any(), "the refused filing took the word: {waits:?}");
 }
 
-/// The queue covers negative priorities. The load limit allows one outstanding send per prefill.
 fn holding_pairs() -> PolicySpec {
     let admission = json!({
         "load_limits": { "prefill": [{ "limit": 1.0, "metrics": [{ "name": "sent.requests" }] }] },
@@ -285,8 +267,6 @@ fn held_pair(n: u8, size: u32, ticket: Option<u64>) -> proto::DecideRequest {
     frame
 }
 
-/// Decide and file under term 1 in one snapshot. A pick must issue both sides here.
-/// The result pairs the prefill lease with the decode worker.
 pub(super) fn asked_pair(
     (store, objects): &Bed,
     frame: proto::DecideRequest,
@@ -299,7 +279,7 @@ pub(super) fn asked_pair(
     store.deciding(|world| {
         let decided = decide_pair(store, world, objects, &taken, &mut frames, &loads, &own);
         let (decision, booked) = decided.expect("the engine decides");
-        let filed = issue_pair(store, world, &taken, 1, &decision, booked);
+        let filed = issue_pair(store, world, objects, &taken, 1, &decision, booked);
         let filed = filed.expect("the store's own term");
         let sides = filed.map(|(prefill, decode)| {
             let decode = decode.expect("issued with its prefill");
@@ -309,8 +289,6 @@ pub(super) fn asked_pair(
     })
 }
 
-/// The issuing spec charges once. No charge record waits in the queue. The turn rebuilds it
-/// from the resubmitted frame's size and files it under the same lease as the booking.
 #[test]
 fn a_held_pairs_turn_keeps_the_word_made_again_under_its_lease() {
     let bed = pair_bed_of(&holding_pairs());
@@ -367,7 +345,6 @@ pub(super) fn band_counts(store: &MemoryStore) -> [u64; 2] {
     counts
 }
 
-/// The default count-only scheduler still judges band 0 after the token charge.
 #[test]
 fn a_charged_pair_is_judged_behind_its_charge() {
     let admission = json!({
@@ -427,7 +404,7 @@ fn two_pairs_of_one_seed_filed_crossed_each_true_up_their_own_tenant() {
             let decided = decide_pair(store, world, objects, &taken, &mut frames, &loads, &own);
             let (decision, booked) = decided.expect("the engine decides");
             between();
-            let filed = issue_pair(store, world, &taken, 1, &decision, booked);
+            let filed = issue_pair(store, world, objects, &taken, 1, &decision, booked);
             let (prefill, decode) = filed.expect("the store's own term").expect("a pick");
             (prefill, decode.expect("issued with its prefill").booked)
         })

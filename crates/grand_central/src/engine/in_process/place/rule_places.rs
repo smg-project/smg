@@ -1,7 +1,5 @@
-//! Scan each stated worker once in list order, even if unready. That distinguishes a
-//! rule refusing everyone from a decision whose readiness filter leaves nobody.
-//! `stated` gives ascending, unique places or `None` for the whole list. Places beyond
-//! the end may come from an older list and name no worker.
+//! Scan each stated worker even if unready, to tell a rule refusing everyone from a readiness
+//! filter leaving nobody. Places past the end may come from an older list.
 
 use std::sync::Arc;
 
@@ -10,18 +8,7 @@ use smg_worker::identity::basic::Worker;
 use super::{admitted, shed_under_admits, taken_by_none, Call, PlaceRequest, Unplaced};
 use crate::engine::in_process::{lists::LentList, Loaded};
 
-/// Restrict later asks to accepted places, one list at a time. For encode requests
-/// with or without items, only the pair's lists participate. With a rule and no held
-/// places, scan once per list here. Hold no decision so a panic leaves no lease.
-/// A first decision with no sendable target or a single request's saturation shed
-/// can leave two asks. See [`super::pair::goes_to_the_rule`] for pair sheds and waits.
-/// Reuse places from [`hold_ahead`]. If it accepted everyone and a decision named a
-/// worker, this scan asks the rule again.
-///
-/// # Errors
-///
-/// An empty result sheds under `admits` with `NoEndpoints`, ending a single request.
-/// [`super::pair::again`] may keep the first shed or ask once more over the prefills.
+/// Hold no decision here, so a panic leaves no lease.
 #[cold]
 #[inline(never)]
 pub(super) fn hold_to_rule<P: From<Vec<u32>>>(
@@ -53,16 +40,6 @@ pub(super) fn hold_to_rule<P: From<Vec<u32>>>(
     Ok(())
 }
 
-/// Hold up to three asks to the rule for a turn-taking picker or a scorer ordering
-/// by its rows. Pass `rotation` from `Engine::turns_for` or `Engine::turns_by`. Only
-/// the crate's own rotation sets it. If all workers pass, the request takes the
-/// list's turn and the rule still checks the pick. An empty list goes to a decision.
-///
-/// # Errors
-///
-/// If the rule takes nobody on a nonempty list, [`super::taken_by_none`] can return
-/// the rule's shed or a fault reading records. If no worker meets the hard demand,
-/// the decision handles the refusal instead.
 #[inline(always)]
 pub(super) fn hold_ahead(
     engine: Loaded<'static, '_>,
@@ -82,10 +59,8 @@ pub(super) fn hold_ahead(
     Ok(())
 }
 
-/// For a single request or either side of a pair, `None` means no place was refused
-/// and no allocation was needed. This includes an empty selection of places to test.
-/// Otherwise reserve once for all but the first refusal. `Some` with no places means
-/// none passed. An out-of-range place counts as refused without asking the rule.
+/// `None` means no place was refused and nothing was allocated; `Some` with no places means none
+/// passed. An out-of-range place counts as refused without asking the rule.
 #[inline(always)]
 pub(super) fn taken_ahead(
     request: &PlaceRequest<'_>,

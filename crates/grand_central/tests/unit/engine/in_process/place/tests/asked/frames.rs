@@ -1,5 +1,3 @@
-//! Match the host's binding for each call. A frame can carry only one list of ring positions.
-
 use super::*;
 use crate::{document::PolicySettings, tracking::KeyRead};
 
@@ -11,8 +9,6 @@ impl PromptEntry for Unnamed {
     }
 }
 
-/// Try `request_id`, `explain_id`, the named header, then a generated ID. Hash IDs over 256 bytes.
-/// Send known row IDs for tried workers. Hash prompt blocks even with a lent tree entry.
 #[tokio::test(start_paused = true)]
 async fn the_frame_states_the_request_as_a_controller_reads_it() {
     let mut peer = Peer::new(9);
@@ -94,7 +90,6 @@ async fn the_frame_states_the_request_as_a_controller_reads_it() {
     assert_eq!(sent.facts.map(|facts| facts.budget_micros), Some(u32::MAX));
 }
 
-/// With a target source in view, even rotation forwards a supplied number for the controller.
 #[tokio::test(start_paused = true)]
 async fn the_frame_states_the_number_a_request_names_its_worker_by() {
     let mut peer = Peer::new(3);
@@ -125,8 +120,6 @@ async fn the_frame_states_the_number_a_request_names_its_worker_by() {
     assert_eq!(turns.frame(&mut peer, &carried).named_worker, Some(2));
 }
 
-/// The controller walks its own ring from the lent positions. Plain rings use the routing text.
-/// Prefix rings use its head or, without a routing value, the prompt heads deepest first.
 #[tokio::test(start_paused = true)]
 async fn the_frame_states_the_places_its_documents_word_reads_on_a_lent_ring() {
     let mut peer = Peer::new(7);
@@ -173,7 +166,6 @@ async fn the_frame_states_the_places_its_documents_word_reads_on_a_lent_ring() {
     );
 }
 
-/// Even protocol 1 carries body tokens separately from prompt tokens. Zero means no size given.
 #[tokio::test(start_paused = true)]
 async fn the_frame_states_the_size_a_request_states_of_its_body() {
     let tokens = (0..600).collect::<Vec<u32>>();
@@ -204,7 +196,6 @@ async fn the_frame_states_the_size_a_request_states_of_its_body() {
     }
 }
 
-/// A tenant limit leaves requests with no tenant uncounted.
 #[tokio::test(start_paused = true)]
 async fn the_frame_states_no_tenant_for_a_request_that_states_none() {
     let mut peer = Peer::new(2);
@@ -223,7 +214,6 @@ async fn the_frame_states_no_tenant_for_a_request_that_states_none() {
     assert!(tenant.is_some(), "the tenant the request states");
 }
 
-/// When the sides need different position lists, send neither. The controller uses its own rings.
 #[tokio::test(start_paused = true)]
 async fn a_pairs_frame_states_the_one_list_its_two_sides_read() {
     let mut peer = Peer::new(3);
@@ -274,7 +264,6 @@ async fn a_pairs_frame_states_the_one_list_its_two_sides_read() {
     assert!(sent.is_empty(), "two lists cross in no frame");
 }
 
-/// Swapping profiles catches accidental use of the model's first ring rule for both prompts.
 #[tokio::test(start_paused = true)]
 async fn the_frame_states_a_place_by_the_rule_of_its_requests_own_binding() {
     let mut peer = Peer::new(8);
@@ -296,8 +285,6 @@ async fn the_frame_states_a_place_by_the_rule_of_its_requests_own_binding() {
                   {{"match":{{"model":"*"}},"profile":"{short}"}}]}}"#
         );
         let document: PolicySpec = serde_json::from_str(&document).expect("a well-formed document");
-        // A gateway's catalog: it lends its ring and asks by the placing
-        // calls.
         let catalog = StageRegistry::builtin()
             .lending_rings()
             .asking_by_placing_calls();
@@ -344,7 +331,6 @@ async fn the_frame_states_a_place_by_the_rule_of_its_requests_own_binding() {
     }
 }
 
-/// Both prompts share a prefix longer than either depth. Each rule alone gives the reference list.
 #[tokio::test(start_paused = true)]
 async fn each_frame_states_the_heads_its_own_bindings_rule_cuts() {
     let mut peer = Peer::new(4);
@@ -434,7 +420,6 @@ async fn each_frame_states_the_heads_its_own_bindings_rule_cuts() {
     }
 }
 
-/// Skip first-half header reads for no session, a sub-microsecond wait or unsupported demand.
 #[tokio::test(start_paused = true)]
 async fn nothing_of_a_request_that_is_not_asked_is_made() {
     fn asked_with<'a>(host: &'a Host, headers: &'a dyn HeaderRead) -> PlaceRequest<'a> {
@@ -565,7 +550,6 @@ async fn a_lost_decode_counts_only_if_its_frame_left() {
     }
 }
 
-/// The frame carries a fingerprint. The host derives the value again from the restated request.
 #[tokio::test(start_paused = true)]
 async fn a_controllers_placement_names_its_requests_routing_value() {
     let mut peer = Peer::new(1);
@@ -582,7 +566,6 @@ async fn a_controllers_placement_names_its_requests_routing_value() {
     assert!(Arc::ptr_eq(&placement.worker, &host.workers[1]));
 }
 
-/// The answer omits the key source even when the host's session rule reads the key as an override.
 #[tokio::test(start_paused = true)]
 async fn a_controllers_placement_states_no_source_of_its_requests_key() {
     let mut peer = Peer::new(1);
@@ -604,7 +587,6 @@ async fn a_controllers_placement_states_no_source_of_its_requests_key() {
     assert_eq!(own.key_read(), [KeyRead::REQUEST_ID, KeyRead::NONE]);
 }
 
-/// With these `keying_by_binding` rules, only the matching binding's header supplies a key.
 #[tokio::test(start_paused = true)]
 async fn the_frame_states_the_key_of_the_binding_that_takes_its_request() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -656,8 +638,6 @@ async fn the_frame_states_the_key_of_the_binding_that_takes_its_request() {
     assert_eq!(key_of(4, &[("x-talk", "t-1")]), None);
 }
 
-/// At eight tokens or more the session key comes from `x-talk`, otherwise from `x-chat`.
-/// Decode follows prefill. The host asks only through placement calls.
 fn keyed_by_size(mut document: PolicySpec) -> InProcess {
     document.generation = 1;
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
@@ -680,8 +660,6 @@ fn key_of(sent: proto::DecideRequest) -> Option<impl PartialEq + fmt::Debug> {
     key.and_then(|key| key.form)
 }
 
-/// Compare first and decode frames for long, short and long-then-short prompts.
-/// A decode call must key the request it receives, even if the first call matched another binding.
 fn each_frame_states_its_own_bindings_key<K: PartialEq + fmt::Debug>(keys: &[[Option<K>; 2]]) {
     let [long, short, cut] = keys else {
         panic!("three requests");
@@ -809,8 +787,6 @@ async fn an_encode_requests_two_frames_state_the_key_of_the_binding_that_takes_e
     assert!(silent(&mut peer));
 }
 
-/// With issuance enabled, the controller pins by the issued ID and the placement names it.
-/// Without an `IssuedSession`, no new ID is requested.
 #[tokio::test(start_paused = true)]
 async fn an_asked_request_is_issued_one_session_id_at_both_halves() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -844,7 +820,6 @@ async fn an_asked_request_is_issued_one_session_id_at_both_halves() {
     assert!(key.is_some(), "the issued id is the frame's key");
     let id = first.id().expect("an issued id").to_owned();
 
-    // The second half: a new value over the same own id, the same id.
     let second = IssuedSession::over(&own, "x-request-id");
     let stated = PlaceRequest {
         headers: &own,
