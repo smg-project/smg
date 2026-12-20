@@ -3,7 +3,7 @@ use std::{any::Any, sync::Arc};
 use crate::{
     document::spec::Needs,
     engine::{
-        framework::Filter,
+        framework::{retain_healthy_rows, Filter},
         id_set::IdSets,
         masks::AscendingMask,
         view::{Candidate, Constraints, LoadReportCutoff, LoadRow, Phase, RequestFacts},
@@ -399,6 +399,39 @@ impl HasRoomRule {
             rows(facts, candidates, kept, load, |_, used| used <= self.bound)
         );
     }
+
+    #[inline(always)]
+    fn rows_healthy<const RESIDENT: bool, const WAITING: bool, const KV_OR_RUNNING: bool>(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        cx: &Constraints<'_>,
+        bufs: (&mut Vec<u32>, &mut Vec<u32>),
+        cut: Option<LoadReportCutoff>,
+        within: impl Fn(&Candidate, f64) -> bool,
+    ) -> bool {
+        let sends = self
+            .sent
+            .as_ref()
+            .map(|sent| sent.pass(facts))
+            .filter(|sends| sends.holds_any());
+        let asked = self.asked(facts);
+        let fits = |row: &Candidate| {
+            let load = match cut {
+                Some(c) => c.load(row),
+                None => row.load.as_ref(),
+            };
+            self.fits_with::<RESIDENT, WAITING, KV_OR_RUNNING>(
+                asked,
+                facts,
+                row,
+                load,
+                || sends.as_ref().map(|s| s.counts(row)),
+                |used| within(row, used),
+            )
+        };
+        retain_healthy_rows(bufs.0, Some(bufs.1), candidates, cx, fits)
+    }
 }
 
 impl Filter for HasRoomRule {
@@ -616,6 +649,41 @@ impl Filter for HasRoomSignals {
             None => self.retain_with(facts, candidates, kept, |row| row.load.as_ref()),
         }
     }
+}
+
+pub(crate) fn retain_has_room_with_healthy(
+    filter: &dyn Filter,
+    facts: &RequestFacts<'_>,
+    candidates: &[Candidate],
+    cx: &Constraints<'_>,
+    bufs: (&mut Vec<u32>, &mut Vec<u32>),
+) -> Option<bool> {
+    let any = filter as &dyn Any;
+    let (rule, max_age, sig) = if let Some(r) = any.downcast_ref::<HasRoomRule>() {
+        (r, None, None)
+    } else if let Some(w) = any.downcast_ref::<HasRoomWithin>() {
+        (&w.rule, Some(w.max_age_ms), None)
+    } else {
+        let s = any.downcast_ref::<HasRoomSignals>()?;
+        (&s.rule, s.max_age_ms, Some(s))
+    };
+    let cut = max_age.map(|ms| LoadReportCutoff::new(facts.now_micros, ms));
+    let sums = sig.map(|s| SignalSums::new(facts, &s.signals));
+    let oldest = sig
+        .and_then(|s| s.capacity.as_ref())
+        .map_or(0, |c| c.oldest(facts));
+    let within = |row: &Candidate, used: f64| match (sig, &sums) {
+        (Some(s), Some(sums)) => {
+            let cells = sums.row(row);
+            let (used, whole) = sums.add(used, cells);
+            whole && s.within(used, |c| c.among(cells?, oldest))
+        }
+        _ => used <= rule.bound,
+    };
+    Some(by_names!(
+        rule,
+        rows_healthy(facts, candidates, cx, bufs, cut, within)
+    ))
 }
 
 /// Not tried by an earlier attempt and not excluded by the host.

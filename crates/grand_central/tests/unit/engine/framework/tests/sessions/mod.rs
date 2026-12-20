@@ -1591,12 +1591,24 @@ fn staged_pass_without_healthy_filter_fuses_health_into_first_row_wise_filter() 
         fn name(&self) -> &'static str {
             "sees-healthy"
         }
+        fn row_wise(&self) -> bool {
+            true
+        }
         fn soft(&self) -> bool {
             self.soft
         }
         fn keep(&self, _: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
             self.seen.lock().unwrap().push(c.position);
             c.in_flight < 5
+        }
+        fn retain(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &Constraints<'_>,
+            _: &mut Vec<u32>,
+        ) {
+            panic!("fused path must not call bulk retain");
         }
     }
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -1619,12 +1631,14 @@ fn staged_pass_without_healthy_filter_fuses_health_into_first_row_wise_filter() 
     let pick = next.pick().expect("a live worker");
     assert_eq!(pick.targets.first().map(|t| t.position), Some(live));
     assert_eq!(*seen.lock().unwrap(), vec![live, 2]);
-    // Soft-filter fallback restores only healthy rows when every healthy row fails the soft filter.
+    // Soft-filter fallback restores both healthy rows when every healthy row fails the soft filter.
     pool[live as usize].in_flight = 9;
     seen.lock().unwrap().clear();
     let stepped = decide_keyed(&engine, &pool, 8, 25);
     let pick = stepped.pick().expect("soft fallback keeps healthy rows");
-    assert!(pick.targets.iter().all(|t| t.position != pinned));
+    let mut kept: Vec<u32> = pick.targets.iter().map(|t| t.position).collect();
+    kept.sort_unstable();
+    assert_eq!(kept, vec![live, 2]);
     assert_eq!(*seen.lock().unwrap(), vec![live, 2]);
     // All unhealthy sheds `healthy` without calling the fused filter.
     for row in &mut pool {
@@ -1657,4 +1671,139 @@ fn staged_pass_without_healthy_filter_fuses_health_into_first_row_wise_filter() 
         Decision::Shed(ref s) if s.emptied_by == "sees-healthy"
     ));
     assert_eq!(*hard_seen.lock().unwrap(), vec![1]);
+}
+
+#[test]
+fn indexed_not_tried_followed_by_has_room_rule_fuses_health_with_exclusion_index() {
+    use crate::{
+        engine::id_set::id_set_fill_count,
+        stages::{
+            cost_terms::CostTerm,
+            filters::{HasRoomRule, NotTried},
+        },
+    };
+    let room = HasRoomRule::new(&[(CostTerm::InFlight, 1.0)], 0.0, 0.0, 5.0, 0.0, None);
+    let profile = Profile {
+        name: "not-tried-room".into(),
+        filters: vec![Box::new(NotTried), Box::new(room)],
+        scorers: Vec::new(),
+        picker: Box::new(RoundRobin::new()),
+    };
+    let engine = session_engine_of(profile, SESSIONS);
+    let mut pool: Vec<Candidate> = (0..10).map(|i| candidate(i, 0)).collect();
+    pool[0].health.healthy = false;
+    let tried: Vec<WorkerId> = (1..=5).map(|i| pool[i].id).collect();
+    let facts = RequestFacts {
+        model: "m",
+        session_key: Identity::hashed(21),
+        now_micros: 100,
+        tried: &tried,
+        ..RequestFacts::default()
+    };
+    let fills_before = id_set_fill_count();
+    let decision = engine.decide(
+        &facts,
+        &PoolFacts::default(),
+        &pool,
+        &Constraints::default(),
+        &mut Scratch::new(),
+    );
+    assert!(
+        id_set_fill_count() > fills_before,
+        "indexed NotTried must prepare the exclusion set inside fused health pass"
+    );
+    let pick = decision.pick().expect("healthy untried workers stand");
+    assert!(pick.targets.iter().all(|t| t.position >= 6));
+    // Soft fallback when all healthy rows are tried restores only healthy rows, never dead 0.
+    let all_healthy: Vec<WorkerId> = (1..10).map(|i| pool[i].id).collect();
+    let facts_all = RequestFacts {
+        tried: &all_healthy,
+        session_key: Identity::hashed(22),
+        ..facts
+    };
+    let stepped = engine.decide(
+        &facts_all,
+        &PoolFacts::default(),
+        &pool,
+        &Constraints::default(),
+        &mut Scratch::new(),
+    );
+    let pick = stepped.pick().expect("soft fallback restores healthy rows");
+    assert!(pick.targets.iter().all(|t| t.position != 0));
+    for row in &mut pool {
+        row.health.healthy = false;
+    }
+    let shed = engine.decide(
+        &facts,
+        &PoolFacts::default(),
+        &pool,
+        &Constraints::default(),
+        &mut Scratch::new(),
+    );
+    assert!(matches!(
+        shed,
+        Decision::Shed(ref s) if s.reason == ShedReason::NoEndpoints && s.emptied_by == "healthy"
+    ));
+}
+
+#[test]
+fn has_room_rule_with_sent_credit_and_no_healthy_filter_skips_unhealthy_pins_and_preserves_soft_fallback(
+) {
+    use crate::{
+        stages::{cost_terms::CostTerm, filters::HasRoomRule},
+        tracking::dispatch_credit::{DispatchCredit, SentSettings},
+    };
+    let credit = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let room = HasRoomRule::new(
+        &[(CostTerm::SentRequests, 1.0)],
+        0.0,
+        0.0,
+        0.5,
+        0.0,
+        Some(Arc::clone(&credit)),
+    );
+    let profile = Profile {
+        name: "room-sent".into(),
+        filters: vec![Box::new(room)],
+        scorers: Vec::new(),
+        picker: Box::new(RoundRobin::new()),
+    };
+    let engine = session_engine_of(profile, SESSIONS);
+    let mut pool = [candidate(0, 0), candidate(1, 0), candidate(2, 0)];
+    let pinned = place_keyed(&engine, &pool, 7, 100).position;
+    let others: Vec<u32> = (0..3).filter(|&p| p != pinned).collect();
+    let (busy, free) = (others[0], others[1]);
+    pool[pinned as usize].health.healthy = false;
+    let record_send = |pos: u32| {
+        let lease = Lease {
+            issued_micros: 150,
+            ..Lease::default()
+        };
+        let target = Target {
+            position: pos,
+            id: pool[pos as usize].id,
+            dp_rank: 0,
+            pair: None,
+        };
+        credit.dispatched(&lease, &target, Side::Single, 0, || true);
+    };
+    record_send(busy);
+    let moved = decide_keyed(&engine, &pool, 7, 200);
+    let pick = moved.pick().expect("live worker with room is picked");
+    assert_eq!(pick.targets.first().map(|t| t.position), Some(free));
+    // Once every healthy worker has a send, soft fallback keeps both healthy workers and skips dead.
+    record_send(free);
+    let stepped = decide_keyed(&engine, &pool, 8, 250);
+    let pick = stepped.pick().expect("soft fallback restores healthy rows");
+    let mut kept: Vec<u32> = pick.targets.iter().map(|t| t.position).collect();
+    kept.sort_unstable();
+    assert_eq!(kept, others);
+    for row in &mut pool {
+        row.health.healthy = false;
+    }
+    let shed = decide_keyed(&engine, &pool, 9, 300);
+    assert!(matches!(
+        shed,
+        Decision::Shed(ref s) if s.reason == ShedReason::NoEndpoints && s.emptied_by == "healthy"
+    ));
 }
