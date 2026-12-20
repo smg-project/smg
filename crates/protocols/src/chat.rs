@@ -399,6 +399,7 @@ pub struct ChatCompletionRequest {
     pub model: String,
 
     /// Number between -2.0 and 2.0. Positive values penalize new tokens based on their existing frequency in the text so far
+    #[schemars(range(min = -2.0, max = 2.0))]
     pub frequency_penalty: Option<f32>,
 
     /// Deprecated: Replaced by tool_choice
@@ -420,9 +421,11 @@ pub struct ChatCompletionRequest {
 
     /// Deprecated: Replaced by max_completion_tokens
     #[deprecated(note = "Use max_completion_tokens instead")]
+    #[schemars(range(min = 1))]
     pub max_tokens: Option<u32>,
 
     /// An upper bound for the number of tokens that can be generated for a completion
+    #[schemars(range(min = 1))]
     pub max_completion_tokens: Option<u32>,
 
     /// Developer-defined tags and values used for filtering completions in the dashboard
@@ -436,12 +439,14 @@ pub struct ChatCompletionRequest {
     pub return_audio: Option<bool>,
 
     /// How many chat completion choices to generate for each input message (1 to 128)
+    #[schemars(range(min = 1, max = 128))]
     pub n: Option<u32>,
 
     /// Whether to enable parallel function calling during tool use
     pub parallel_tool_calls: Option<bool>,
 
     /// Number between -2.0 and 2.0. Positive values penalize new tokens based on whether they appear in the text so far
+    #[schemars(range(min = -2.0, max = 2.0))]
     pub presence_penalty: Option<f32>,
 
     /// Cache key for prompts (beta feature)
@@ -483,6 +488,7 @@ pub struct ChatCompletionRequest {
     pub stream_options: Option<StreamOptions>,
 
     /// What sampling temperature to use, between 0 and 2
+    #[schemars(range(min = 0.0, max = 2.0))]
     pub temperature: Option<f32>,
 
     /// Controls which (if any) tool is called by the model
@@ -495,6 +501,7 @@ pub struct ChatCompletionRequest {
     pub tools: Option<Arc<[Tool]>>,
 
     /// An integer between 0 and 20 specifying the number of most likely tokens to return
+    #[schemars(range(min = 0, max = 20))]
     pub top_logprobs: Option<u32>,
 
     /// An alternative to sampling with temperature
@@ -513,12 +520,14 @@ pub struct ChatCompletionRequest {
     pub top_k: Option<i32>,
 
     /// Min-p nucleus sampling parameter
+    #[schemars(range(min = 0.0, max = 1.0))]
     pub min_p: Option<f32>,
 
     /// Minimum number of tokens to generate
     pub min_tokens: Option<u32>,
 
     /// Repetition penalty for reducing repetitive text
+    #[schemars(range(min = 0.0, max = 2.0))]
     pub repetition_penalty: Option<f32>,
 
     /// Regex constraint for output generation
@@ -1331,9 +1340,7 @@ fn check_custom_copy<T: Copy + Serialize>(
 impl ChatCompletionRequest {
     #[inline]
     fn validate_fields(&self, e: &mut Option<ValidationErrors>) {
-        if self.messages.is_empty() {
-            check_custom(e, "messages", self.messages.as_slice(), validate_messages);
-        }
+        check_custom(e, "messages", self.messages.as_slice(), validate_messages);
         check_range(
             e,
             "frequency_penalty",
@@ -1382,15 +1389,17 @@ impl ChatCompletionRequest {
         );
     }
 
-    #[cfg(feature = "axum")]
     #[inline]
-    fn validate_with_profile(&self, provider: ProviderProfile) -> Result<(), ValidationErrors> {
+    fn validate_with(
+        &self,
+        provider: impl FnOnce() -> ProviderProfile,
+    ) -> Result<(), ValidationErrors> {
         let mut errors = None;
         self.validate_fields(&mut errors);
         if let Some(errors) = errors {
             return Err(errors);
         }
-        validate_chat_cross_parameters(self, provider).map_err(schema_error)
+        validate_chat_cross_parameters(self, provider()).map_err(schema_error)
     }
 
     /// Normalize and validate using one [`ProviderProfile::for_model`] lookup:
@@ -1400,7 +1409,7 @@ impl ChatCompletionRequest {
     pub(crate) fn normalize_and_validate(&mut self) -> Result<(), ValidationErrors> {
         let provider = ProviderProfile::for_model(&self.model);
         self.normalize_with_profile(provider);
-        self.validate_with_profile(provider)
+        self.validate_with(|| provider)
     }
 }
 
@@ -1484,13 +1493,7 @@ impl ChatCompletionRequest {
 
 impl Validate for ChatCompletionRequest {
     fn validate(&self) -> Result<(), ValidationErrors> {
-        let mut errors = None;
-        self.validate_fields(&mut errors);
-        if let Some(errors) = errors {
-            return Err(errors);
-        }
-        let provider = ProviderProfile::for_model(&self.model);
-        validate_chat_cross_parameters(self, provider).map_err(schema_error)
+        self.validate_with(|| ProviderProfile::for_model(&self.model))
     }
 }
 

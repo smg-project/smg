@@ -1879,6 +1879,8 @@ mod tests {
             standalone_refused: Arc::clone(&standalone_refused),
         };
         let _guard = tracing::subscriber::set_default(subscriber);
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        tracing::callsite::rebuild_interest_cache();
 
         // Outer Generic request triggers `warn_dropped_extensions` during
         // `normalize_chat` and carries both token caps (allowed for Generic,
@@ -1922,6 +1924,62 @@ mod tests {
 
     #[test]
     fn normalize_chat_drops_foreign_extensions_with_exact_role_mask() {
+        use std::sync::Mutex;
+
+        type CapturedEvents = Arc<Mutex<Vec<(Option<u64>, Option<String>)>>>;
+
+        struct EventCapture(CapturedEvents);
+
+        struct FieldRecorder {
+            dropped: Option<u64>,
+            roles: Option<String>,
+        }
+
+        impl tracing::field::Visit for FieldRecorder {
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                if field.name() == "dropped" {
+                    self.dropped = Some(value);
+                }
+            }
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "roles" {
+                    self.roles = Some(format!("{value:?}"));
+                }
+            }
+        }
+
+        impl tracing::Subscriber for EventCapture {
+            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut rec = FieldRecorder {
+                    dropped: None,
+                    roles: None,
+                };
+                event.record(&mut rec);
+                if rec.dropped.is_some() || rec.roles.is_some() {
+                    self.0
+                        .lock()
+                        .expect("events lock")
+                        .push((rec.dropped, rec.roles));
+                }
+            }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let _guard = tracing::subscriber::set_default(EventCapture(Arc::clone(&events)));
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        tracing::callsite::rebuild_interest_cache();
+
         let tool = serde_json::json!([{"type": "function", "function": {"name": "f"}}]);
         let mut generic: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
             "model": "qwen3-8b",
@@ -1943,15 +2001,160 @@ mod tests {
                 _ => {}
             }
         }
+
+        let mut user_only: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "qwen3-8b",
+            "messages": [
+                {"role": "system", "content": "s"},
+                {"role": "user", "content": "u", "tools": tool}
+            ]
+        }))
+        .expect("deserializes");
+        ProviderProfile::Generic.normalize_chat(&mut user_only);
+
+        let recorded = events.lock().expect("events lock");
         assert_eq!(
-            format_dropped_roles(DROPPED_USER | DROPPED_SYSTEM | DROPPED_ASSISTANT),
-            "assistant,system,user"
+            recorded.as_slice(),
+            &[
+                (Some(4), Some("assistant,developer,system,user".to_string())),
+                (Some(1), Some("user".to_string())),
+            ]
         );
-        assert_eq!(
-            format_dropped_roles(
-                DROPPED_USER | DROPPED_DEVELOPER | DROPPED_SYSTEM | DROPPED_ASSISTANT
+    }
+
+    #[test]
+    fn chat_completion_request_json_schema_preserves_numeric_range_bounds() {
+        let schema = serde_json::to_value(schemars::schema_for!(ChatCompletionRequest))
+            .expect("schema serializes");
+        let props = &schema["properties"];
+        for (field, min, max) in [
+            ("frequency_penalty", Some(-2.0), Some(2.0)),
+            ("presence_penalty", Some(-2.0), Some(2.0)),
+            ("temperature", Some(0.0), Some(2.0)),
+            ("repetition_penalty", Some(0.0), Some(2.0)),
+            ("min_p", Some(0.0), Some(1.0)),
+            ("n", Some(1.0), Some(128.0)),
+            ("max_tokens", Some(1.0), None),
+            ("max_completion_tokens", Some(1.0), None),
+            ("top_logprobs", Some(0.0), Some(20.0)),
+            ("min_tokens", Some(0.0), None),
+        ] {
+            let prop = &props[field];
+            assert_eq!(
+                prop["minimum"].as_f64(),
+                min,
+                "{field} minimum mismatch: {prop}"
+            );
+            assert_eq!(
+                prop["maximum"].as_f64(),
+                max,
+                "{field} maximum mismatch: {prop}"
+            );
+        }
+    }
+
+    #[cfg(feature = "axum")]
+    #[tokio::test]
+    async fn validated_json_rejects_every_chat_field_validation_rule() {
+        use axum::{
+            body::Body,
+            extract::FromRequest,
+            http::{Request, StatusCode},
+        };
+
+        use crate::validated::ValidatedJson;
+
+        for (body, expected_param, expected_code) in [
+            (r#"{"model":"m","messages":[]}"#, "messages", "empty_array"),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"frequency_penalty":2.5}"#,
+                "frequency_penalty",
+                "decimal_above_max_value",
             ),
-            "assistant,developer,system,user"
-        );
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"logit_bias":{"1":101.0}}"#,
+                "logit_bias",
+                "integer_above_max_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":0}"#,
+                "max_tokens",
+                "integer_below_min_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"max_completion_tokens":0}"#,
+                "max_completion_tokens",
+                "integer_below_min_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"n":129}"#,
+                "n",
+                "integer_above_max_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"presence_penalty":-2.5}"#,
+                "presence_penalty",
+                "decimal_below_min_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"stop":""}"#,
+                "stop",
+                "invalid_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":2.5}"#,
+                "temperature",
+                "decimal_above_max_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"top_logprobs":21}"#,
+                "top_logprobs",
+                "integer_above_max_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"top_p":0.0}"#,
+                "top_p",
+                "decimal_below_min_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"verbosity":"loud"}"#,
+                "verbosity",
+                "unsupported_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"top_k":0}"#,
+                "top_k",
+                "invalid_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"min_p":1.5}"#,
+                "min_p",
+                "decimal_above_max_value",
+            ),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"repetition_penalty":2.5}"#,
+                "repetition_penalty",
+                "decimal_above_max_value",
+            ),
+        ] {
+            let req = Request::builder()
+                .method("POST")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .expect("request builds");
+            let Err(response) =
+                ValidatedJson::<ChatCompletionRequest>::from_request(req, &()).await
+            else {
+                panic!("expected 400 for {expected_param}: {body}");
+            };
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body reads");
+            let envelope: serde_json::Value =
+                serde_json::from_slice(&bytes).expect("json envelope");
+            assert_eq!(envelope["error"]["param"], expected_param, "{envelope}");
+            assert_eq!(envelope["error"]["code"], expected_code, "{envelope}");
+        }
     }
 }
