@@ -889,7 +889,7 @@ mod lent {
         assert!(facts.is_none());
     }
 
-    /// `PairLists::of` opens both sides. `EncodeLists::of` opens the encoders. Neither adds masks.
+    /// `PairLists::of` opens both sides and adds no masks.
     #[test]
     fn a_pairs_lists_are_made_by_their_call_and_read_by_a_pattern_that_ends_open() {
         let (prefills, decodes) = (PublishedList::new(nobody()), PublishedList::new(nobody()));
@@ -914,6 +914,7 @@ mod lent {
         assert!(masked.iter().all(|places| places.is_empty()));
     }
 
+    /// `EncodeLists::of` opens the encoders and adds no masks.
     #[test]
     fn an_encode_requests_lists_are_made_by_their_call_and_read_by_a_pattern_that_ends_open() {
         let (prefills, decodes) = (PublishedList::new(nobody()), PublishedList::new(nobody()));

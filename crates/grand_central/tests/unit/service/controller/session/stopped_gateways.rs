@@ -50,7 +50,8 @@ async fn crashed_and_started_again(bed: &mut Bed, worker: WorkerId) -> Opened {
     started
 }
 
-/// what-breaks:222: the old process's request stops counting at the new one's first connection.
+/// what-breaks, "A gateway stops": the old process's request stops counting at the new one's
+/// first connection.
 #[tokio::test]
 async fn a_process_started_again_under_the_name_ends_the_old_ones_requests_at_its_welcome() {
     let mut bed = bed(PATIENT).await;
@@ -59,7 +60,7 @@ async fn a_process_started_again_under_the_name_ends_the_old_ones_requests_at_it
     assert_eq!(bed.store.live(told(GATEWAY).gateway()), 0);
 }
 
-/// what-breaks:222 and 226: the old process's breakers go with its requests.
+/// what-breaks, "A gateway stops": the old process's breakers go with its requests.
 #[tokio::test]
 async fn a_process_started_again_under_the_name_keeps_no_veto_of_the_old_one() {
     let mut bed = bed(PATIENT).await;

@@ -1104,7 +1104,7 @@ jobs:
               - 'crates/grand_central/policyspec.schema.json'
               # The perf harness's preset test holds its cell table to Grand
               # Central's list of presets, which it reads from this file.
-              - 'crates/grand_central/src/document/spec/presets.rs'
+              - 'crates/grand_central/src/names.rs'
               - 'crates/protocols/**'
               - 'crates/worker/**'
               - 'crates/workflow/**'

@@ -40,7 +40,8 @@ impl Scorer for FirstRowScores {
     }
 }
 
-/// No filter drops a row; the guest names the first one whatever it is shown.
+/// No filter drops a row; the guest names the first one whatever it is shown: `COUNT_MEMBERS`
+/// answers its member count, and no membership is told here.
 fn picking_the_first_row(plugin: &Arc<Plugin>, first_row: f32) -> Profile {
     let mut profile = Profile::of(
         "plugin".into(),
@@ -72,6 +73,7 @@ fn a_kept_row_the_guest_names_leads_over_finite_scores() {
     assert_eq!((stats.invalid, stats.traps), (0, 0));
 }
 
+/// A NaN score on a kept row reaches the guest as zero, not as the `-1.0` of a dropped row.
 #[test]
 fn a_kept_row_scored_not_a_number_is_still_a_permitted_pick() {
     let plugin = load(
