@@ -323,8 +323,8 @@ pub(crate) fn indexed_under(row: &WorkerRow) -> Option<&String> {
 pub struct KvTables {
     table: Mutex<Table>,
     resyncs: [AtomicU64; REASONS],
-    /// Bumped whenever `block_sizes` changes so [`super::kv::KvAdapter`] can skip its `learn()`
-    /// lock path without missing updates.
+    /// Bumped inside `table` lock on every `block_sizes` change so [`super::kv::KvAdapter`] skips
+    /// `learn()` and [`Self::block_sizes`] reads `(epoch, sizes)` atomically.
     block_sizes_epoch: AtomicU32,
 }
 
@@ -570,6 +570,8 @@ impl KvTables {
         self.table.lock().block_sizes.get(model).copied()
     }
 
+    /// Returns `(block_sizes_epoch, sizes)` under one `table` lock for `Welcome`, `HashingPush`
+    /// and `unlike_block_sizes`; writers must bump `block_sizes_epoch` inside that lock.
     #[cfg(feature = "controller")]
     pub(crate) fn block_sizes(&self) -> (u32, Vec<(String, u32)>) {
         let table = self.table.lock();

@@ -1,3 +1,5 @@
+//! Block-size wire cases: `Welcome.hashing` and `HashingPush` on moved sweeps.
+
 use super::{counts::reading, *};
 use crate::worker_host::{tests::block_size_of_record, KvTables};
 
@@ -50,6 +52,8 @@ async fn a_welcome_lists_each_models_block_size_of_record() {
     assert_eq!(welcome.hashing, listed(&sorted));
 }
 
+/// Learned, corrected and dropped sizes push whole on the next pass; unchanged passes and
+/// non-`reads_counts` sessions send nothing.
 #[tokio::test]
 async fn a_block_size_that_moves_behind_a_welcome_is_told_at_the_sweeps_next_pass() {
     let (mut bed, tables) = leading().await;
@@ -63,6 +67,7 @@ async fn a_block_size_that_moves_behind_a_welcome_is_told_at_the_sweeps_next_pas
 
     block_size_of_record(&tables, "model-b", Some(64));
     block_size_of_record(&tables, "model-a", Some(256));
+    // Welcomed behind the move and ahead of the pass: its Welcome already states the sizes.
     let mut late = open_as(bed.addr, "gateway-c").await;
     let welcome = welcomed_reading(&mut late, "gateway-c").await;
     pass();
@@ -89,6 +94,7 @@ async fn a_block_size_that_moves_behind_a_welcome_is_told_at_the_sweeps_next_pas
     assert_eq!(unread.frame().await, not_leader(2, 1, ""));
 }
 
+/// Forgetting a model with no size of record moves no epoch and wakes no session.
 #[tokio::test]
 async fn a_model_that_leaves_with_no_block_size_of_record_tells_no_gateway() {
     let (mut bed, tables) = leading().await;
@@ -122,9 +128,11 @@ async fn a_pass_under_a_later_term_ends_the_session_and_tells_it_no_size() {
     assert_eq!(session.status().await, (Code::Aborted, ended.to_owned()));
 }
 
+/// Over-4 MiB lists are cut, warning once per `Welcome` and once per sweep pass.
 #[tokio::test]
 async fn a_welcome_and_a_push_bound_hashing_within_the_session_frame_limit() {
     const LIMIT: usize = 4 * 1024 * 1024;
+    // More than a frame's envelope and one model of the list take.
     const ROOM: usize = 512;
     let logs = CapturedLogs::start();
     let (bed, tables) = leading().await;
@@ -133,10 +141,6 @@ async fn a_welcome_and_a_push_bound_hashing_within_the_session_frame_limit() {
     for model in 0..total {
         block_size_of_record(&tables, &format!("m-{model:06}-{pad}"), Some(256));
     }
-    let left_out = |total: usize, told: usize| {
-        let line = format!("told={told} left_out={}", total - told);
-        logs.text().matches(&line).count()
-    };
 
     let mut session = open(bed.addr).await;
     session.send(reading(GATEWAY)).await;
@@ -148,7 +152,15 @@ async fn a_welcome_and_a_push_bound_hashing_within_the_session_frame_limit() {
     assert!(told < total, "{told}");
     let size = welcome.encoded_len();
     assert!(size <= LIMIT && size > LIMIT - ROOM, "{size}");
-    assert_eq!(left_out(total, told), 1);
+    let text = logs.text();
+    let welcome_warn = format!("gateway=gateway-a told={told} left_out={}", total - told);
+    assert_eq!(text.matches(&welcome_warn).count(), 1, "{text}");
+    assert_eq!(
+        text.matches("the gateway is told no size for the models left out")
+            .count(),
+        1,
+        "{text}"
+    );
 
     let mut second = open_as(bed.addr, "gateway-b").await;
     welcomed_reading(&mut second, "gateway-b").await;
@@ -165,7 +177,16 @@ async fn a_welcome_and_a_push_bound_hashing_within_the_session_frame_limit() {
     let told = pushed.models.len();
     let size = push.encoded_len();
     assert!(size <= LIMIT && size > LIMIT - ROOM, "{size}");
-    assert_eq!(left_out(total + 1, told), 1);
+    let text = logs.text();
+    let push_counts = format!("told={told} left_out={}", total + 1 - told);
+    assert_eq!(text.matches(&push_counts).count(), 1, "{text}");
+    assert_eq!(
+        text.matches("no reading gateway is told a size for the models left out")
+            .count(),
+        1,
+        "{text}"
+    );
+    assert!(!text.contains("gateway=\"\""), "{text}");
 }
 
 #[tokio::test]
@@ -206,4 +227,51 @@ async fn a_complete_list_near_the_frame_limit_is_not_cut() {
     let size = welcome.encoded_len();
     assert!(size <= LIMIT && size > LIMIT - 64, "{size}");
     assert_eq!(logs.text().matches("left_out=").count(), 0);
+}
+
+#[test]
+fn a_frame_whose_envelope_grew_drops_the_models_that_no_longer_fit() {
+    use prost::encoding::message;
+
+    use super::super::{max_member, trim_hashing};
+
+    assert_eq!(max_member(128, 1, 0), max_member(1, 1, 0) - 1);
+    assert_eq!(max_member(1, 1, 128), max_member(1, 1, 127) - 1);
+    let mut models = listed(&[("a", 16), ("b", 16), ("c", 16)]);
+    let one = message::encoded_len(1, &models[0]);
+    trim_hashing(&mut models, 3 * one, 3 * one - 1);
+    assert_eq!(models, listed(&[("a", 16), ("b", 16)]));
+    trim_hashing(&mut models, 2 * one, 2 * one);
+    assert_eq!(models.len(), 2);
+}
+
+#[test]
+fn a_snapshot_keeps_models_that_fit_when_gateway_count_drops_from_128_to_127() {
+    use super::super::{hashing_snapshot, max_member, trim_hashing};
+
+    let tables = KvTables::default();
+    let pad = "a".repeat(230);
+    for model in 0..16_776 {
+        block_size_of_record(&tables, &format!("m-{model:06}-{pad}"), Some(256));
+    }
+    let last = format!("z-{}", "a".repeat(280));
+    block_size_of_record(&tables, &last, Some(256));
+
+    let snap = hashing_snapshot(&tables, 1);
+    let mut at_127 = snap.models.to_vec();
+    trim_hashing(&mut at_127, snap.bytes, max_member(2, 1, 127));
+    assert_eq!(at_127.len(), 16_777);
+    let frame = proto::ControllerFrame {
+        seq: 2,
+        term: 1,
+        gateways: Some(127),
+        frame: Some(controller_frame::Frame::Hashing(proto::HashingPush {
+            models: at_127,
+        })),
+    };
+    assert_eq!(frame.encoded_len(), 4 * 1024 * 1024);
+
+    let mut at_128 = snap.models.to_vec();
+    trim_hashing(&mut at_128, snap.bytes, max_member(2, 1, 128));
+    assert_eq!(at_128.len(), 16_776);
 }

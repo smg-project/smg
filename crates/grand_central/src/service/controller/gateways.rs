@@ -589,13 +589,16 @@ impl Gateways {
         }
         // The block sizes are read and said with the table's lock let go:
         // no `Hello` waits for the read or for a line.
-        let (term, stated) = (table.led.unwrap_or(0), self.stated());
+        let term = table.led.unwrap_or(0);
         drop(table);
         if let Some(sizes) = self.sizes.as_ref() {
-            if sizes.block_sizes_epoch() != self.resized.borrow().0 {
-                let snap = session::hashing_snapshot(sizes, term, stated);
-                self.resized
-                    .send_if_modified(|w| session::newer(snap.0, w.0).then(|| *w = snap).is_some());
+            if sizes.block_sizes_epoch() != self.resized.borrow().epoch {
+                let snap = session::hashing_snapshot(sizes, term);
+                self.resized.send_if_modified(|w| {
+                    session::newer(snap.epoch, w.epoch)
+                        .then(|| *w = snap)
+                        .is_some()
+                });
             }
         }
         for (model, spec, recorded) in self.unlike_block_sizes() {

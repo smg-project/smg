@@ -223,10 +223,17 @@ async fn push(shared: &Shared, term: u64, pushed: u64, answers: &mut Answers) ->
 
 type Hashing = Vec<proto::ModelHashing>;
 
-/// A sweep pass's shared `HashingPush`: `(epoch, total, encoded_bytes, models)`.
+/// Shared `HashingPush` built once per sweep against the minimum envelope (`seq = 1`, `gw = 0`)
+/// so each session can only trim, never grow, the list.
 #[derive(Clone, Default)]
-pub(crate) struct HashingSnapshot(pub(crate) u32, usize, usize, Arc<[proto::ModelHashing]>);
+pub(crate) struct HashingSnapshot {
+    pub(crate) epoch: u32,
+    total: usize,
+    bytes: usize,
+    models: Arc<[proto::ModelHashing]>,
+}
 
+/// True when `epoch` is ahead of `told` in wrapping `u32` order.
 pub(crate) fn newer(epoch: u32, told: u32) -> bool {
     epoch.wrapping_sub(told).cast_signed() > 0
 }
@@ -239,7 +246,12 @@ fn max_member(seq: u64, term: u64, gw: u32) -> usize {
 
 fn warn_cut(gateway: &str, told: usize, total: usize) {
     if let Some(left_out) = total.checked_sub(told).filter(|&n| n > 0) {
-        warn!(gateway, told, left_out, "Session frame hit 4 MiB");
+        warn!(
+            %gateway,
+            told,
+            left_out,
+            "the block sizes of record pass a Session frame's 4 MiB: the gateway is told no size for the models left out"
+        );
     }
 }
 
@@ -271,12 +283,23 @@ fn trim_hashing(models: &mut Hashing, mut used: usize, cap: usize) {
     }
 }
 
-pub(crate) fn hashing_snapshot(tables: &KvTables, term: u64, gw: u32) -> HashingSnapshot {
+pub(crate) fn hashing_snapshot(tables: &KvTables, term: u64) -> HashingSnapshot {
     let (epoch, sizes) = tables.block_sizes();
     let total = sizes.len();
-    let (models, bytes) = hashing_of(sizes, 0, max_member(1, term, gw));
-    warn_cut("", models.len(), total);
-    HashingSnapshot(epoch, total, bytes, Arc::from(models))
+    let (models, bytes) = hashing_of(sizes, 0, max_member(1, term, 0));
+    if let Some(left_out) = total.checked_sub(models.len()).filter(|&n| n > 0) {
+        warn!(
+            told = models.len(),
+            left_out,
+            "the block sizes of record pass a HashingPush's 4 MiB: no reading gateway is told a size for the models left out"
+        );
+    }
+    HashingSnapshot {
+        epoch,
+        total,
+        bytes,
+        models: Arc::from(models),
+    }
 }
 
 /// The `SpecAck` arm: keeps the answer with the seat ([`SessionPlace::answered`]), its reason cut
@@ -554,9 +577,8 @@ async fn session(
     let (mut sizes_told, mut total, mut bytes) = (0, 0, welcome.encoded_len());
     if let Some(tables) = shared.objects.kv_tables() {
         let (moves, sizes) = tables.block_sizes();
-        let cap = max_member(1, term, shared.gateways.stated());
         (sizes_told, total) = (moves, sizes.len());
-        (welcome.hashing, bytes) = hashing_of(sizes, bytes, cap);
+        (welcome.hashing, bytes) = hashing_of(sizes, bytes, max_member(1, term, 0));
     }
     let mut kept = 0;
     if let Err(why) = seat.send_welcome(term, |gateways| {
@@ -633,18 +655,18 @@ async fn session(
                 }
             }
             moved = resized.changed(), if counting => {
-                let HashingSnapshot(epoch, total, bytes, shared_models) = resized.borrow().clone();
+                let snap = resized.borrow().clone();
                 if moved.is_err() {
                     counting = false;
-                } else if newer(epoch, sizes_told) {
+                } else if newer(snap.epoch, sizes_told) {
                     if let Some(status) = fenced(shared, term, Instant::now(), answers).await {
                         break Some(status);
                     }
-                    sizes_told = epoch;
-                    let (gw, mut models) = (answers.gateways.stated(), shared_models.to_vec());
-                    trim_hashing(&mut models, bytes, max_member(answers.seq + 1, term, gw));
-                    if models.len() < shared_models.len() {
-                        warn_cut(&principal.subject, models.len(), total);
+                    sizes_told = snap.epoch;
+                    let (gw, mut models) = (answers.gateways.stated(), snap.models.to_vec());
+                    trim_hashing(&mut models, snap.bytes, max_member(answers.seq + 1, term, gw));
+                    if models.len() < snap.models.len() {
+                        warn_cut(&principal.subject, models.len(), snap.total);
                     }
                     let push = controller_frame::Frame::Hashing(proto::HashingPush { models });
                     answers.envelope(term, gw, Some(push)).await;

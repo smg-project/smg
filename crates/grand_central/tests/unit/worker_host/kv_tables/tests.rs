@@ -1112,19 +1112,25 @@ fn the_count_of_block_size_changes_moves_only_where_a_size_is_set_or_dropped() {
 #[cfg(feature = "controller")]
 #[test]
 fn block_sizes_and_its_epoch_are_read_under_one_lock() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Barrier,
+    };
 
     let tables = KvTables::default();
+    let start = Barrier::new(2);
     let done = AtomicBool::new(false);
     std::thread::scope(|scope| {
         scope.spawn(|| {
+            start.wait();
             for _ in 0..5_000 {
                 tables.set_block_size("m", 64);
                 tables.forget_block_size("m");
             }
             done.store(true, Ordering::Release);
         });
-        while !done.load(Ordering::Acquire) {
+        start.wait();
+        for read in 0..50_000 {
             let (epoch, sizes) = tables.block_sizes();
             let expected = if epoch % 2 == 1 {
                 vec![("m".to_owned(), 64)]
@@ -1132,6 +1138,9 @@ fn block_sizes_and_its_epoch_are_read_under_one_lock() {
                 Vec::new()
             };
             assert_eq!(sizes, expected, "epoch {epoch} disagreed with sizes");
+            if done.load(Ordering::Acquire) && read >= 100 {
+                break;
+            }
         }
     });
 }
