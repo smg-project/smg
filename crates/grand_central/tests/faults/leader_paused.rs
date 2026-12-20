@@ -1790,10 +1790,9 @@ async fn a_synced_standby_takes_over_a_paused_leader_and_resumed_leader_fences_u
         let usage = workers
             .usage(routes, paused_start, paused_wall, outage, &mut recovery)
             .expect("every request matched one receipt and valid placement");
-        assert!(
-            usage.busy_through(signal),
-            "at least one worker request spanned SIGSTOP"
-        );
+        usage
+            .busy_through(signal)
+            .expect("at least one worker request spanned SIGSTOP");
         let (peak_total, fleet_peak) = usage
             .peaks(started..ended, LIMIT)
             .expect("no worker exceeded controller concurrency limit across pause and resume");
