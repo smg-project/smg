@@ -875,12 +875,21 @@ impl ZmqEngineClient {
     }
 
     /// The handshake `READY` response of the engine serving `dp_rank`, resolving TokenSpeed's
-    /// handshake rank table when running on TokenSpeed and matching by engine index otherwise.
+    /// handshake rank table when running on TokenSpeed and matching by engine index (or declared
+    /// handshake rank for opaque identities) otherwise.
     pub fn ready_response_for_rank(&self, dp_rank: u32) -> Option<&EngineCoreReadyResponse> {
         let index = self.engine_index_of_rank(dp_rank)?;
         self.engines()
             .iter()
             .find(|engine| engine.engine_id.engine_index() == Some(index))
+            .or_else(|| {
+                (!matches!(self.backend, ZmqBackend::TokenSpeed(_))).then(|| {
+                    self.engines().iter().find(|engine| {
+                        engine.engine_id.engine_index().is_none()
+                            && engine.ready_response.data_parallel_rank == dp_rank
+                    })
+                })?
+            })
             .map(|engine| &engine.ready_response)
     }
 

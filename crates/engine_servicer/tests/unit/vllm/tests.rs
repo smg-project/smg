@@ -7302,6 +7302,7 @@ async fn lone_opaque_vllm_rank_keeps_queued_tokens_on_pending_unpinned_request()
         EngineId::from(b"opaque-r1"),
         EngineCoreReadyResponse {
             data_parallel_rank: 1,
+            kv_cache_size_tokens: Some(64_000),
             ..ready_response()
         },
     )
@@ -7327,6 +7328,26 @@ async fn lone_opaque_vllm_rank_keeps_queued_tokens_on_pending_unpinned_request()
     assert_eq!(loads.loads.len(), 1);
     assert_eq!(loads.loads[0].dp_rank, 1);
     assert_eq!(loads.loads[0].num_waiting_uncached_tokens, 3);
+    assert_eq!(loads.loads[0].max_total_num_tokens, 64_000);
+
+    let mut load_stream = client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest {
+            loads_only: true,
+            ..Default::default()
+        })
+        .await
+        .expect("loads_only subscribes")
+        .into_inner();
+    let pushed = tokio::time::timeout(Duration::from_secs(5), load_stream.message())
+        .await
+        .expect("placeholder in time")
+        .expect("stream ok")
+        .expect("placeholder batch");
+    assert_eq!(pushed.dp_rank, Some(1));
+    let pushed_load = pushed.load.expect("EngineLoad");
+    assert_eq!(pushed_load.max_total_num_tokens, Some(64_000));
+    assert_eq!(pushed_load.dp_rank_mask, Some(0b10));
+    drop(load_stream);
     drop(stream);
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
@@ -7346,6 +7367,7 @@ async fn mixed_indexed_and_opaque_vllm_ranks_credit_each_peers_queued_tokens() {
             EngineCoreReadyResponse {
                 data_parallel_size: 2,
                 data_parallel_rank: 1,
+                kv_cache_size_tokens: Some(32_000),
                 ..ready_response()
             },
         ),
@@ -7355,6 +7377,7 @@ async fn mixed_indexed_and_opaque_vllm_ranks_credit_each_peers_queued_tokens() {
             EngineCoreReadyResponse {
                 data_parallel_size: 2,
                 data_parallel_rank: 2,
+                kv_cache_size_tokens: Some(64_000),
                 ..ready_response()
             },
         ),
@@ -7436,6 +7459,8 @@ async fn mixed_indexed_and_opaque_vllm_ranks_credit_each_peers_queued_tokens() {
         .into_inner();
     let r1 = after.loads.iter().find(|l| l.dp_rank == 1).unwrap();
     let r2 = after.loads.iter().find(|l| l.dp_rank == 2).unwrap();
+    assert_eq!(r1.max_total_num_tokens, 32_000);
+    assert_eq!(r2.max_total_num_tokens, 64_000);
     assert_eq!(r1.cache_hit_rate, 0.0);
     assert_eq!(r1.gen_throughput, 0.0);
     assert!((r2.cache_hit_rate - 0.5).abs() < 1e-9, "{r2:?}");
