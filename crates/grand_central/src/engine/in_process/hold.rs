@@ -91,7 +91,8 @@ pub(super) struct Booking<'m> {
     load_limits: &'m Arc<LoadLimits>,
     part: Part,
     pools: u8,
-    turn: bool,
+    /// The order's model while this booking holds a turn on `pools`.
+    turn: Option<Arc<str>>,
     /// Whether the ticket's turn booked starved on `load_limits`.
     aged: bool,
 }
@@ -99,31 +100,30 @@ pub(super) struct Booking<'m> {
 impl Booking<'_> {
     #[inline(always)]
     pub(super) fn loaded<'e, 'd>(&self, own: Loaded<'e, 'd>) -> Loaded<'e, 'd> {
-        if self.turn && self.aged {
+        if self.turn.is_some() && self.aged {
             own.with_reserved(self.load_limits.number())
         } else {
             own
         }
     }
 
-    fn release_turn(&mut self) {
-        if self.turn {
-            self.turn = false;
-            self.load_limits.unbook(self.pools);
+    #[cold]
+    #[inline(never)]
+    fn drop_turn(&self) {
+        let held = self.load_limits.begin_unbook_hold();
+        self.load_limits.unbook(self.pools);
+        if held {
+            self.load_limits.mark_unobservable_stale();
+            self.load_limits.end_unbook_hold();
         }
     }
 }
 
 impl Drop for Booking<'_> {
+    #[inline(always)]
     fn drop(&mut self) {
-        if self.turn {
-            self.turn = false;
-            let held = self.load_limits.begin_unbook_hold();
-            self.load_limits.unbook(self.pools);
-            if held {
-                self.load_limits.mark_unobservable_stale();
-                self.load_limits.end_unbook_hold();
-            }
+        if self.turn.take().is_some() {
+            self.drop_turn();
         }
     }
 }
@@ -136,11 +136,12 @@ struct UnbookHoldGuard<'a> {
 }
 
 impl UnbookHoldGuard<'_> {
-    fn finish(mut self) {
+    fn finish(mut self) -> bool {
         if self.held {
             self.held = false;
-            self.load_limits.end_unbook_hold();
+            return self.load_limits.end_unbook_hold_quiet();
         }
+        false
     }
 }
 
@@ -183,11 +184,20 @@ impl Drop for RollbackBooking<'_> {
 impl Booking<'_> {
     /// Return the turn before waking the next ticket.
     #[inline(always)]
-    fn end(mut self, own: Loaded<'_, '_>) {
-        let turn = self.turn;
+    fn end(self, own: Loaded<'_, '_>) {
+        if self.turn.is_some() {
+            return self.end_turn(own);
+        }
+        if self.load_limits.reads_in_flight() {
+            own.wake_owed(own.document);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn end_turn(mut self, own: Loaded<'_, '_>) {
         let load_limits = self.load_limits;
-        let reads_in_flight = load_limits.reads_in_flight();
-        let unobservable = turn && load_limits.needs_unobservable_recheck();
+        let unobservable = load_limits.needs_unobservable_recheck();
         let admitted = unobservable
             .then(|| own.document.spec.engine().admitted())
             .flatten();
@@ -199,13 +209,16 @@ impl Booking<'_> {
             let _ = admitted.recheck_unobservable_in_flight(load_limits);
         }
         hold.held = unobservable && load_limits.begin_unbook_hold();
-        self.release_turn();
+        let Some(model) = self.turn.take() else {
+            return;
+        };
+        let released = load_limits.unbook_quiet(self.pools);
         if let Some(admitted) = admitted {
             let _ = admitted.recheck_unobservable_in_flight(load_limits);
         }
-        hold.finish();
-        if turn || reads_in_flight {
-            own.wake_owed(own.document);
+        let lifted = hold.finish();
+        if (released || lifted || load_limits.reads_in_flight()) && load_limits.has_waiters() {
+            own.wake_one(own.document, load_limits, &model);
         }
     }
 
@@ -554,13 +567,13 @@ fn step_as<'m>(
     let booked_on = road & (FIRST | DECODES);
     if ticket.is_none() && load_limits.open() {
         let booked = keeps.then_some((part, booked_on));
-        return passed(load_limits, facts, true, booked, false);
+        return passed(load_limits, facts, true, booked, None);
     }
     if ticket.is_none() && load_limits.hold().entries.banded() {
         let (booked, fits) = under_reserve(load_limits, part, booked_on, keeps, facts);
         if fits {
             let booked = booked.then_some((part, booked_on));
-            return passed(load_limits, facts, true, booked, false);
+            return passed(load_limits, facts, true, booked, None);
         }
     }
     if unjudged(late) && load_limits.needs_reports_to_hold() {
@@ -571,13 +584,13 @@ fn step_as<'m>(
     }
     if !enforce {
         if load_limits.unstaffed_on(road) {
-            return passed(load_limits, facts, true, None, false);
+            return passed(load_limits, facts, true, None, None);
         }
         load_limits.count(facts.priority, Judged::WouldHold);
         return Step::Go;
     }
     if ticket.is_none() && road & ENCODERS != 0 && load_limits.unstaffed_on(ENCODERS) {
-        return passed(load_limits, facts, true, None, false);
+        return passed(load_limits, facts, true, None, None);
     }
     filed(own, load_limits, facts, (part, booked_on), late, asker, now)
 }
@@ -638,7 +651,7 @@ fn passed<'m>(
     facts: &RequestFacts<'_>,
     counted: bool,
     booked: Option<(Part, u8)>,
-    turn: bool,
+    turn: Option<Arc<str>>,
 ) -> Step<'m> {
     if counted {
         load_limits.count(facts.priority, Judged::Passed);
@@ -646,7 +659,7 @@ fn passed<'m>(
     let Some((part, pools)) = booked else {
         return Step::Go;
     };
-    if turn {
+    if turn.is_some() {
         load_limits.took_first_turn();
     }
     let booking = Booking {
@@ -751,7 +764,7 @@ fn filed<'m>(
     // Under an entry that says an order other than `fifo` the order may
     // choose a ticket at its filing: the ask's own pass, out of line.
     let room = &**load_limits;
-    let (admitted, aged) = own.tickets.admit_with_aged(&asked, room, own.document, now);
+    let (admitted, turned) = own.tickets.admit_with_aged(&asked, room, own.document, now);
     match admitted {
         // A new arrival's pass is counted, whatever ticket it stated but
         // one its host minted itself.
@@ -768,11 +781,12 @@ fn filed<'m>(
                 facts,
                 first_answer(&asked, asker.ticket, returned),
                 booked,
-                false,
+                None,
             )
         }
         tickets::Admitted::Passed { booked } => {
-            match passed(load_limits, facts, asker.ticket.is_none(), booked, true) {
+            let (model, aged) = turned.map_or((None, false), |(model, aged)| (Some(model), aged));
+            match passed(load_limits, facts, asker.ticket.is_none(), booked, model) {
                 Step::Booked(mut b) => {
                     b.aged = aged;
                     Step::Booked(b)
@@ -1482,11 +1496,11 @@ pub(super) fn decode_kept(own: Loaded<'_, '_>, first: &Decision, lease: &Lease) 
 /// stood before the call, its decode chosen again. So its part stands on
 /// the decodes' load limits again, under the booking's `key`: a decode that
 /// stands chosen books on to its send, and the load limit reads the pair
-/// until then ([`Admitted::books_again`]). The pair's own document is
+/// until then ([`Bookings::books_again`]). The pair's own document is
 /// asked: behind a later document the part stands again there, while
-/// that document lives.
+/// that document lives or its table still holds the booking.
 ///
-/// [`Admitted::books_again`]: crate::engine::framework::admission::Admitted::books_again
+/// [`Bookings::books_again`]: crate::engine::framework::admission::booked::Bookings::books_again
 pub(super) fn decode_stands_again(own: Loaded<'_, '_>, (generation, key): BookingKey) {
     own.booked_under(generation, |on| on.books_again(key));
 }

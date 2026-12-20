@@ -1540,6 +1540,179 @@ mod tests {
     }
 
     #[test]
+    fn pinned_dp_decode_ranks_price_active_kv_and_fallback_with_grouped_peer() {
+        use smg_grpc_client::sglang_proto::{GetLoadsResponse, SchedulerLoad};
+
+        let policy = LeastLoadPolicy::with_params(0.0, 1024, 2000.0);
+        let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+        let dp_workers: Vec<Arc<dyn Worker>> = (0..4)
+            .map(|rank| -> Arc<dyn Worker> {
+                Arc::new(
+                    BasicWorkerBuilder::new("grpc://decode:50051")
+                        .worker_type(WorkerType::Decode)
+                        .health_config(no_health_check())
+                        .dp_config(rank, 4)
+                        .build(),
+                )
+            })
+            .collect();
+        let whole = WorkerLoadResponse::from(GetLoadsResponse {
+            dp_rank_count: 4,
+            dp_rank_count_verified: true,
+            loads: vec![
+                SchedulerLoad {
+                    dp_rank: 0,
+                    num_running_reqs: 3,
+                    max_total_num_tokens: 128_000,
+                    token_usage: 0.70,
+                    active_token_usage: Some(0.65),
+                    ..Default::default()
+                },
+                SchedulerLoad {
+                    dp_rank: 1,
+                    num_running_reqs: 8,
+                    max_total_num_tokens: 128_000,
+                    token_usage: 0.10,
+                    active_token_usage: Some(0.03),
+                    ..Default::default()
+                },
+                SchedulerLoad {
+                    dp_rank: 2,
+                    num_running_reqs: 8,
+                    max_total_num_tokens: 128_000,
+                    token_usage: 0.10,
+                    active_token_usage: Some(0.03),
+                    ..Default::default()
+                },
+                SchedulerLoad {
+                    dp_rank: 3,
+                    num_running_reqs: 8,
+                    max_total_num_tokens: 128_000,
+                    token_usage: 0.10,
+                    active_token_usage: Some(0.03),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        let mut loads: HashMap<String, WorkerLoadResponse> = dp_workers
+            .iter()
+            .enumerate()
+            .map(|(rank, worker)| {
+                (
+                    worker.url().to_owned(),
+                    whole.clone().for_dp_rank(Some(rank)).unwrap(),
+                )
+            })
+            .collect();
+        feed.publish(&loads);
+
+        let rows = policy.resolve_for_test(&dp_workers, &[0, 1, 2, 3]);
+        let inputs = policy.score_inputs(&dp_workers, &rows);
+        assert!(inputs.use_kv);
+        assert_eq!(
+            policy.score(&dp_workers[0], &rows[0], &inputs),
+            83_200.0 / 2000.0
+        );
+        assert_eq!(
+            policy.score(&dp_workers[1], &rows[1], &inputs),
+            8_192.0 / 2000.0
+        );
+        let picked = policy
+            .select_worker(&dp_workers, &SelectWorkerInfo::default())
+            .expect("a pinned decode rank");
+        assert_ne!(picked, 0, "must steer away from the heavy-KV rank 0");
+
+        // Mixing in a grouped DP decode peer disables active KV pricing for the pool.
+        let mut grouped_spec = openai_protocol::worker::WorkerSpec::new("grpc://grouped:50051");
+        grouped_spec.worker_type = WorkerType::Decode;
+        grouped_spec.dp_size = Some(4);
+        let grouped: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::from_spec(grouped_spec)
+                .health_config(no_health_check())
+                .build(),
+        );
+        loads.insert(grouped.url().to_owned(), whole);
+        feed.publish(&loads);
+        let mut mixed = dp_workers;
+        mixed.push(grouped);
+        let mixed_rows = policy.resolve_for_test(&mixed, &[0, 1, 2, 3, 4]);
+        let mixed_inputs = policy.score_inputs(&mixed, &mixed_rows);
+        assert!(!mixed_inputs.use_kv);
+        assert_eq!(
+            policy.score(&mixed[0], &mixed_rows[0], &mixed_inputs),
+            3_072.0 / 2000.0
+        );
+    }
+
+    #[test]
+    fn pinned_dp_decode_ranks_preserve_order_with_unequal_capacities() {
+        use smg_grpc_client::sglang_proto::{GetLoadsResponse, SchedulerLoad};
+
+        let policy = LeastLoadPolicy::with_params(0.0, 1024, 2000.0);
+        let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+        let workers: Vec<Arc<dyn Worker>> = (0..2)
+            .map(|rank| -> Arc<dyn Worker> {
+                Arc::new(
+                    BasicWorkerBuilder::new("grpc://decode-unequal:50051")
+                        .worker_type(WorkerType::Decode)
+                        .health_config(no_health_check())
+                        .dp_config(rank, 2)
+                        .build(),
+                )
+            })
+            .collect();
+        let whole = WorkerLoadResponse::from(GetLoadsResponse {
+            dp_rank_count: 2,
+            dp_rank_count_verified: true,
+            loads: vec![
+                SchedulerLoad {
+                    dp_rank: 0,
+                    num_running_reqs: 1,
+                    max_total_num_tokens: 64_000,
+                    token_usage: 0.50,
+                    ..Default::default()
+                },
+                SchedulerLoad {
+                    dp_rank: 1,
+                    num_running_reqs: 1,
+                    max_total_num_tokens: 128_000,
+                    token_usage: 0.40,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        let loads: HashMap<String, WorkerLoadResponse> = workers
+            .iter()
+            .enumerate()
+            .map(|(rank, w)| {
+                (
+                    w.url().to_owned(),
+                    whole.clone().for_dp_rank(Some(rank)).unwrap(),
+                )
+            })
+            .collect();
+        feed.publish(&loads);
+
+        let rows = policy.resolve_for_test(&workers, &[0, 1]);
+        let inputs = policy.score_inputs(&workers, &rows);
+        assert!(inputs.use_kv);
+        assert_eq!(
+            policy.score(&workers[0], &rows[0], &inputs),
+            32_000.0 / 2000.0
+        );
+        assert_eq!(
+            policy.score(&workers[1], &rows[1], &inputs),
+            51_200.0 / 2000.0
+        );
+        assert_eq!(
+            policy.select_worker(&workers, &SelectWorkerInfo::default()),
+            Some(0)
+        );
+    }
+
+    #[test]
     fn running_work_survives_the_poll_credit_reset() {
         let (policy, feed, workers) = fed_pair(LeastLoadPolicy::new());
         let mut busy = one_rank_load(0, 0.0, 0.0);

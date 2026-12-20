@@ -73,11 +73,16 @@ fn a_counted_window_reads_its_own_thread_alone() {
     std::thread::scope(|scope| {
         scope.spawn(|| {
             start.wait();
+            done.wait();
+            start.wait();
             for _ in 0..1000 {
                 drop(std::hint::black_box(Vec::<u8>::with_capacity(64)));
             }
             done.wait();
         });
+        // A barrier may allocate its lock on first use: one round before the window.
+        start.wait();
+        done.wait();
         let ((), count) = counted(|| {
             start.wait();
             done.wait();
@@ -2884,6 +2889,346 @@ fn a_refused_glm53_flash_band_scratch_is_reserve_refused() {
     }
 }
 
+/// Malformed borrowed GLM-5.3-Flash video frames are refused before any shared resize kernel
+/// is built, allocating zero large buffers on oversized empty or overflowing frame shapes.
+#[test]
+fn a_glm53_flash_malformed_video_frame_builds_no_resize_kernels() {
+    use llm_multimodal::{types::RgbFrameRef, vision::processor::VideoClipOptions};
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let config = serde_json::json!({ "model_type": "glm53_flash" });
+    let metadata = ModelMetadata {
+        model_id: "glm-5.3-flash",
+        tokenizer: &NoTokenizer,
+        config: &config,
+    };
+    let registry = ModelRegistry::new();
+    let spec = registry.lookup(&metadata).expect("the glm53_flash spec");
+    let budget =
+        PreProcessorConfig::from_json(r#"{"do_resize":true,"min_pixels":1,"max_pixels":1568}"#)
+            .unwrap();
+    let processor = spec
+        .vision_processor(&config, &budget, Modality::Video)
+        .expect("the glm53_flash video processor");
+    let clip = VideoClipOptions::sampled_at(2.0);
+    let short = vec![17_u8; 64 * 64 * 3 - 3];
+    let long = vec![17_u8; 64 * 64 * 3 + 3];
+
+    // 20,000 x 20,000 x 3 = 1.2e9 fits in 32-bit usize so both 32- and 64-bit hit
+    // InvalidShape while a premature kernel build would still exceed LARGE (256 KiB).
+    let oversized = [RgbFrameRef {
+        width: 20_000,
+        height: 20_000,
+        data: &[],
+    }; 2];
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let (result, count) = counted(|| processor.preprocess_video_rgb(&oversized, &clip).map(drop));
+    assert!(
+        matches!(result, Err(TransformError::InvalidShape { .. })),
+        "oversized empty frame must return InvalidShape: {result:?}"
+    );
+    assert_eq!(
+        count.large, 0,
+        "no kernel may be built before rgb(): {count:?}"
+    );
+
+    let overflow = [RgbFrameRef {
+        width: u32::MAX,
+        height: u32::MAX,
+        data: &[],
+    }; 2];
+    let (ov_res, ov_count) = counted(|| processor.preprocess_video_rgb(&overflow, &clip).map(drop));
+    assert!(
+        matches!(ov_res, Err(TransformError::ShapeError(ref msg)) if msg.contains("overflow")),
+        "overflowing frame dimensions must return ShapeError: {ov_res:?}"
+    );
+    assert_eq!(ov_count.large, 0, "{ov_count:?}");
+
+    for (label, frames, expect_invalid_shape) in [
+        (
+            "short",
+            [RgbFrameRef {
+                width: 64,
+                height: 64,
+                data: &short,
+            }; 2],
+            true,
+        ),
+        (
+            "long",
+            [RgbFrameRef {
+                width: 64,
+                height: 64,
+                data: &long,
+            }; 2],
+            true,
+        ),
+        (
+            "zero_w",
+            [RgbFrameRef {
+                width: 0,
+                height: 64,
+                data: &[],
+            }; 2],
+            false,
+        ),
+        (
+            "zero_h",
+            [RgbFrameRef {
+                width: 64,
+                height: 0,
+                data: &[],
+            }; 2],
+            false,
+        ),
+    ] {
+        let (res, cnt) = counted(|| processor.preprocess_video_rgb(&frames, &clip).map(drop));
+        assert_eq!(
+            matches!(res, Err(TransformError::InvalidShape { .. })),
+            expect_invalid_shape,
+            "{label}: {res:?}"
+        );
+        assert!(res.is_err(), "{label}");
+        assert_eq!(cnt.large, 0, "{label}: {cnt:?}");
+    }
+
+    // On the one-off road the first call builds frame 0's kernel set without keeping it
+    // (`Found::Not`) and the second builds it again (`Found::Again`); a `ClipResize` built before
+    // frame 1 is refused would keep the set on the first call, so the second would allocate less.
+    let budget_video = PreProcessorConfig::from_json(
+        r#"{"do_resize":true,"video_processor_type":"glm","max_image_tokens":200}"#,
+    )
+    .unwrap();
+    let vproc = spec
+        .vision_processor(&config, &budget_video, Modality::Video)
+        .expect("resized glm53_flash video processor");
+    let valid_frame = vec![19_u8; 647 * 473 * 3];
+    let good0_bad1 = [
+        RgbFrameRef {
+            width: 647,
+            height: 473,
+            data: &valid_frame,
+        },
+        RgbFrameRef {
+            width: 647,
+            height: 473,
+            data: &[],
+        },
+    ];
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let (r1, c1) = counted(|| vproc.preprocess_video_rgb(&good0_bad1, &clip).map(drop));
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let (r2, c2) = counted(|| vproc.preprocess_video_rgb(&good0_bad1, &clip).map(drop));
+    assert!(matches!(r1, Err(TransformError::InvalidShape { .. })));
+    assert!(matches!(r2, Err(TransformError::InvalidShape { .. })));
+    assert!(
+        c2.bytes >= c1.bytes,
+        "good0_bad1 first refusal must not admit into KEPT_KERNELS: first={c1:?} second={c2:?}"
+    );
+}
+
+/// Refused uniform-size GLM-5.3-Flash clips (all-bad and overflowing dimensions) allocate
+/// exactly what the one-off road allocates before returning their error.
+#[test]
+fn a_glm53_flash_refused_clip_allocates_no_more_than_the_one_off_road() {
+    use llm_multimodal::{types::RgbFrameRef, vision::processor::VideoClipOptions};
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let config = serde_json::json!({ "model_type": "glm53_flash" });
+    let metadata = ModelMetadata {
+        model_id: "glm-5.3-flash",
+        tokenizer: &NoTokenizer,
+        config: &config,
+    };
+    let registry = ModelRegistry::new();
+    let spec = registry.lookup(&metadata).expect("the glm53_flash spec");
+    let budget =
+        PreProcessorConfig::from_json(r#"{"do_resize":true,"min_pixels":1,"max_pixels":1568}"#)
+            .unwrap();
+    let processor = spec
+        .vision_processor(&config, &budget, Modality::Video)
+        .expect("the glm53_flash video processor");
+    let clip = VideoClipOptions::sampled_at(2.0);
+    let short = vec![17_u8; 64 * 64 * 3 - 3];
+
+    for (label, frame) in [
+        (
+            "all_bad",
+            RgbFrameRef {
+                width: 64,
+                height: 64,
+                data: &short,
+            },
+        ),
+        (
+            "overflow",
+            RgbFrameRef {
+                width: u32::MAX,
+                height: u32::MAX,
+                data: &[],
+            },
+        ),
+    ] {
+        let one = [frame];
+        let two = [frame, frame];
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let (r1, c1) = counted(|| processor.preprocess_video_rgb(&one, &clip).map(drop));
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let (r2, c2) = counted(|| processor.preprocess_video_rgb(&two, &clip).map(drop));
+        assert!(r1.is_err(), "{label} one-frame must fail: {r1:?}");
+        assert!(r2.is_err(), "{label} two-frame must fail: {r2:?}");
+        assert_eq!(
+            c2, c1,
+            "{label} pre-refusal check must not allocate beyond one-off road: two={c2:?} one={c1:?}"
+        );
+    }
+}
+
+/// Valid resized GLM-5.3-Flash clips build one shared bicubic kernel set instead of rebuilding
+/// per frame, while unresized clips build none.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn a_glm53_flash_resized_video_clip_builds_shared_kernels_once() {
+    use common::counting_alloc::{record, recorded};
+    use llm_multimodal::{
+        types::RgbFrameRef,
+        vision::processor::{ModelSpecificValue, VideoClipOptions},
+    };
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let config = serde_json::json!({ "model_type": "glm53_flash" });
+    let metadata = ModelMetadata {
+        model_id: "glm-5.3-flash",
+        tokenizer: &NoTokenizer,
+        config: &config,
+    };
+    let registry = ModelRegistry::new();
+    let spec = registry.lookup(&metadata).expect("the glm53_flash spec");
+    // Budgets of 6,272 px per temporal group give all three clips one target. Widths near 300,000
+    // put every kernel buffer over 1 MiB and each set over KEPT_BYTES (none is kept) on all three
+    // width arms, while per-frame scratch stays under 1 MiB (AVX2 241,081 B, AVX-512 514,880 B).
+    const KERNEL_MIN_BYTES: usize = 1 << 20;
+    let budget_1g =
+        PreProcessorConfig::from_json(r#"{"do_resize":true,"min_pixels":1,"max_pixels":6272}"#)
+            .unwrap();
+    let budget_2g =
+        PreProcessorConfig::from_json(r#"{"do_resize":true,"min_pixels":1,"max_pixels":12544}"#)
+            .unwrap();
+    let proc_1g = spec
+        .vision_processor(&config, &budget_1g, Modality::Video)
+        .expect("the glm53_flash 1-group video processor");
+    let proc_2g = spec
+        .vision_processor(&config, &budget_2g, Modality::Video)
+        .expect("the glm53_flash 2-group video processor");
+    let clip = VideoClipOptions::sampled_at(2.0);
+
+    let grid_of = |inputs: &PreprocessedEncoderInputs| -> [i64; 3] {
+        match inputs.model_specific.get("video_grid_thw") {
+            Some(ModelSpecificValue::IntTensor { data, .. }) if data.len() == 3 => {
+                [data[0], data[1], data[2]]
+            }
+            other => panic!("unexpected video_grid_thw: {other:?}"),
+        }
+    };
+    let measure = |processor: &dyn VisionPreProcessor, frames: &[RgbFrameRef<'_>]| {
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let rec = record();
+        let (res, count) = counted(|| processor.preprocess_video_rgb(frames, &clip));
+        drop(rec);
+        let (sizes, seen) = recorded();
+        assert!(
+            seen <= sizes.len(),
+            "recording overflowed: {seen} > {}",
+            sizes.len()
+        );
+        let kernel_buffers = sizes
+            .iter()
+            .filter(|&&size| size >= KERNEL_MIN_BYTES)
+            .count();
+        let inputs = res.expect("valid resized clip must succeed");
+        (grid_of(&inputs), count, kernel_buffers)
+    };
+
+    let f1_raw = vec![11_u8; 299_993 * 3];
+    let f2_raw = vec![23_u8; 299_983 * 3];
+    let f3_raw = vec![37_u8; 299_977 * 3];
+    let one = [RgbFrameRef {
+        width: 299_993,
+        height: 1,
+        data: &f1_raw,
+    }];
+    let two = [RgbFrameRef {
+        width: 299_983,
+        height: 1,
+        data: &f2_raw,
+    }; 2];
+    let three = [RgbFrameRef {
+        width: 299_977,
+        height: 1,
+        data: &f3_raw,
+    }; 3];
+
+    let (g1, c1, k1) = measure(proc_1g.as_ref(), &one);
+    assert!(
+        k1 >= 2,
+        "1-frame baseline must record >= 2 kernel buffers of >= 1 MiB: k1={k1} count={c1:?}"
+    );
+
+    let (g2, c2, k2) = measure(proc_1g.as_ref(), &two);
+    assert_eq!(
+        (g2[1], g2[2]),
+        (g1[1], g1[2]),
+        "2-frame target must match 1-frame baseline: g2={g2:?} g1={g1:?}"
+    );
+    assert_eq!(
+        k2, k1,
+        "2-frame clip must build exactly 1 shared kernel set: k2={k2} k1={k1} two={c2:?} one={c1:?}"
+    );
+
+    let (g3, c3, k3) = measure(proc_2g.as_ref(), &three);
+    assert_eq!(
+        (g3[0], g3[1], g3[2]),
+        (2, g1[1], g1[2]),
+        "3-frame target must match 1-frame baseline across 2 groups: g3={g3:?} g1={g1:?}"
+    );
+    assert_eq!(
+        k3, k1,
+        "3-frame clip must build exactly 1 shared kernel set: k3={k3} k1={k1} three={c3:?} one={c1:?}"
+    );
+
+    let unresized_raw = vec![5_u8; 28 * 28 * 3];
+    let unresized = [RgbFrameRef {
+        width: 28,
+        height: 28,
+        data: &unresized_raw,
+    }; 2];
+    let (_, cu, ku) = measure(proc_1g.as_ref(), &unresized);
+    let unresized_out_bytes = 2 * 28 * 28 * 3;
+    assert_eq!(
+        ku, 0,
+        "unresized clip recorded kernel buffers of >= 1 MiB: ku={ku} count={cu:?}"
+    );
+    assert!(
+        cu.large == 0 && cu.bytes <= unresized_out_bytes + 8_192,
+        "unresized clip allocated beyond output buffer: unresized={cu:?} out={unresized_out_bytes}"
+    );
+}
+
 /// LLaVA-NeXT's one-pass wire of a 1080 x 720 image (five samples of 336 by 336) takes
 /// the same large buffers in each float dtype, counted with nothing idle in the pool
 /// ahead of each call, each call on a thread of its own so that no scratch an earlier
@@ -3944,4 +4289,156 @@ fn muse_spark_reuses_resized_frame_buffers_for_clips_and_batches() {
         matches!(batch_err, TransformError::ReserveRefused(ref m) if m.contains("resized frame")),
         "batch frame OOM must name resized frame, got {batch_err:?}"
     );
+}
+
+/// Invalid Muse Spark clips refuse before allocating strip or output buffers.
+#[test]
+fn muse_spark_invalid_clips_refuse_without_large_allocations() {
+    use std::process::Command;
+
+    use llm_multimodal::audio::{DecodedAudio, MuseSparkAudioProcessor};
+
+    const CHILD: &str = "SMG_MUSE_SPARK_ALLOC_PIN_CHILD";
+    const PINNED_CAP_BYTES: usize = 1024 * 1024;
+    let Some(completed) = std::env::var_os(CHILD) else {
+        // Pin SMG_AUDIO_MAX_DECODED_BYTES in a child process so host env values
+        // neither allow the over-cap clip nor preempt the kernel-size refusals.
+        let dir = tempfile::tempdir().expect("completion directory");
+        let completed = dir.path().join("completed");
+        let output = Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "muse_spark_invalid_clips_refuse_without_large_allocations",
+                "--nocapture",
+            ])
+            .env(CHILD, &completed)
+            .env("SMG_AUDIO_MAX_DECODED_BYTES", PINNED_CAP_BYTES.to_string())
+            .output()
+            .expect("run muse_spark refusal pin child");
+        assert!(
+            output.status.success(),
+            "muse_spark refusal child failed ({}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(
+            completed.is_file(),
+            "muse_spark refusal child did not run the pinned test"
+        );
+        return;
+    };
+
+    let processor = MuseSparkAudioProcessor::default();
+    // 1,610 samples at 161 Hz resample to 240,000 f32s (960,000 B: >= LARGE, < 1 MiB cap)
+    // and reach resample_kernel_size (kernel_len 175, 4,200,000 table values).
+    let impractical_161 = DecodedAudio {
+        samples: vec![0.0_f32; 1_610],
+        sample_rate: 161,
+    };
+    // 48,000 samples at 23,999 Hz resample to 48,003 f32s (192,012 B < 1 MiB cap) and reach
+    // resample_kernel_size with 3 blocks (72,011-i64 strip = 576,088 B >= LARGE).
+    let impractical_23999 = DecodedAudio {
+        samples: vec![0.0_f32; 48_000],
+        sample_rate: 23_999,
+    };
+    // 40,000 samples at 1 kHz (1:24, 15 taps) reach ensure_resampled_within_cap with a
+    // 32,782-i64 strip (262,256 B >= LARGE) and 960,000 outputs (3,840,000 B > 1 MiB cap).
+    let over_cap = DecodedAudio {
+        samples: vec![0.0_f32; 40_000],
+        sample_rate: 1_000,
+    };
+    // 65,536 samples at 16 kHz (rejected by preprocess_decoded before resampling;
+    // would also require a 32,782-i64 = 262,256 B strip and 393,216 B output).
+    let mut nan_samples = vec![0.0_f32; 65_536];
+    nan_samples[65_535] = f32::NAN;
+    let nan_clip = DecodedAudio {
+        samples: nan_samples,
+        sample_rate: 16_000,
+    };
+    let zero_rate = DecodedAudio {
+        samples: vec![0.1_f32; 16],
+        sample_rate: 0,
+    };
+    let empty = DecodedAudio {
+        samples: Vec::new(),
+        sample_rate: 16_000,
+    };
+    // Exact minimum premature buffer sizes (from transforms.rs formulas) so each case's
+    // byte allowance sits above clean refusal bookkeeping (31..256 B) and below the
+    // smallest kernel, strip, or output buffer that premature work would allocate.
+    const PHASE_SPAN_BYTES: usize = 8;
+    // 1 kHz -> 24 kHz (1:24, width 7): 2,728 B taps + 192 B phases = 2,920 B.
+    const OVER_CAP_KERNEL_BYTES: usize =
+        (24 * (2 * 7) + 5) * size_of::<i64>() + 24 * PHASE_SPAN_BYTES;
+    // 16 kHz -> 24 kHz (2:3, width 7): 376 B taps + 24 B phases = 400 B.
+    const NAN_KERNEL_BYTES: usize = (3 * (2 * 7) + 5) * size_of::<i64>() + 3 * PHASE_SPAN_BYTES;
+    // 161 Hz -> 24 kHz: 1,624-i64 strip = 12,992 B; 23,999 Hz -> 24 kHz: 48,003 f32 = 192,012 B.
+    const IMPRACTICAL_161_STRIP_BYTES: usize = ((10 - 1) * 161 + (2 * 7 + 161)) * size_of::<i64>();
+    const IMPRACTICAL_23999_OUT_BYTES: usize = 48_003 * size_of::<f32>();
+    const REFUSAL_SIMPLE_LIMIT: usize = 512;
+    const REFUSAL_IMPRACTICAL_LIMIT: usize = 1_024;
+    const NAN_LIMIT: usize = NAN_KERNEL_BYTES - 1;
+    const OVER_CAP_LIMIT: usize = OVER_CAP_KERNEL_BYTES / 2;
+    const _: () = assert!(REFUSAL_IMPRACTICAL_LIMIT < IMPRACTICAL_161_STRIP_BYTES);
+    const _: () = assert!(REFUSAL_IMPRACTICAL_LIMIT < IMPRACTICAL_23999_OUT_BYTES);
+    const _: () = assert!(NAN_LIMIT < NAN_KERNEL_BYTES);
+    const _: () = assert!(OVER_CAP_LIMIT < OVER_CAP_KERNEL_BYTES);
+
+    let cases: [(&str, Vec<DecodedAudio>, &str, usize); 6] = [
+        (
+            "zero_rate",
+            vec![zero_rate],
+            "no sample rate",
+            REFUSAL_SIMPLE_LIMIT,
+        ),
+        ("empty", vec![empty], "no samples", REFUSAL_SIMPLE_LIMIT),
+        ("nan", vec![nan_clip], "non-finite", NAN_LIMIT),
+        ("over_cap", vec![over_cap], "decoded", OVER_CAP_LIMIT),
+        (
+            "impractical_161hz",
+            vec![impractical_161],
+            "practical size",
+            REFUSAL_IMPRACTICAL_LIMIT,
+        ),
+        (
+            "impractical_23999hz",
+            vec![impractical_23999],
+            "practical size",
+            REFUSAL_IMPRACTICAL_LIMIT,
+        ),
+    ];
+
+    for (label, batch, want_needle, max_bytes) in cases {
+        let (result, count) = std::thread::scope(|scope| {
+            scope
+                .spawn(|| counted(|| processor.preprocess_decoded(&batch)))
+                .join()
+                .expect("muse_spark refusal thread")
+        });
+        let err = result.expect_err("invalid clip must refuse");
+        match want_needle {
+            "decoded" => assert!(
+                matches!(
+                    err,
+                    TransformError::DecodedTooLarge { limit, .. } if limit == PINNED_CAP_BYTES
+                ),
+                "{label}: expected DecodedTooLarge with limit {PINNED_CAP_BYTES}, got {err}"
+            ),
+            needle => assert!(
+                matches!(&err, TransformError::ShapeError(msg) if msg.contains(needle)),
+                "{label}: expected ShapeError containing {needle:?}, got {err}"
+            ),
+        }
+        assert_eq!(
+            count.large, 0,
+            "{label}: expected 0 large allocations before refusal, got {count:?}"
+        );
+        assert!(
+            count.bytes <= max_bytes,
+            "{label}: expected <= {max_bytes} B allocated before refusal, got {count:?}"
+        );
+    }
+
+    std::fs::write(&completed, b"ok").expect("record child completion");
 }

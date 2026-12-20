@@ -72,6 +72,17 @@ fn fingerprint(mixed: u64) -> u8 {
     ((mixed >> 25) as u8) | 0x80
 }
 
+struct LenGuard<'a> {
+    map: &'a mut ChainBlockMap,
+    len: usize,
+}
+
+impl Drop for LenGuard<'_> {
+    fn drop(&mut self) {
+        self.map.len = self.len;
+    }
+}
+
 impl ChainBlockMap {
     pub fn new() -> Self {
         Self::default()
@@ -211,30 +222,40 @@ impl ChainBlockMap {
         self.remove_one(self.mixed(key.0))
     }
 
-    /// Keeps `remove_mixed` out of line for `remove` without exporting a non-inlined `remove`.
+    /// Keeps removal out of line for `remove` without exporting a non-inlined `remove`.
     #[inline(never)]
     fn remove_one(&mut self, mixed: u64) -> Option<BlockRef> {
-        self.remove_mixed(mixed)
-    }
-
-    /// [`Self::remove`] given the mixed key, which a batch keeps from the key's touch.
-    #[inline(always)]
-    fn remove_mixed(&mut self, mixed: u64) -> Option<BlockRef> {
         if self.len == 0 {
             return None;
         }
-        let mut hole = self.probe_mixed(mixed).ok()?;
+        let hole = self.probe_mixed(mixed).ok()?;
+        self.len -= 1;
+        Some(self.remove_at(hole))
+    }
+
+    /// Vacate `hole` with backward-shift deletion; the caller updates `self.len`.
+    #[inline(always)]
+    fn remove_at(&mut self, mut hole: usize) -> BlockRef {
         let removed = BlockRef {
             run: self.slots[hole].run,
             offset: self.slots[hole].offset,
         };
-        self.slots[hole] = EMPTY_SLOT;
-        self.tags[hole] = VACANT;
-        self.len -= 1;
         // Backward-shift deletion: pull later entries of the probe run into the hole whenever
         // the hole lies between their home slot and their current slot.
         let mask = self.mask();
-        let mut next = hole;
+        let first = (hole + 1) & mask;
+        if self.tags[first] == VACANT {
+            self.slots[hole].run = EMPTY;
+            self.tags[hole] = VACANT;
+            return removed;
+        }
+        let slot = self.slots[first];
+        if self.home(slot.mixed) != first {
+            self.slots[hole] = slot;
+            self.tags[hole] = self.tags[first];
+            hole = first;
+        }
+        let mut next = first;
         loop {
             next = (next + 1) & mask;
             if self.tags[next] == VACANT {
@@ -245,12 +266,12 @@ impl ChainBlockMap {
             if (next.wrapping_sub(home) & mask) >= (next.wrapping_sub(hole) & mask) {
                 self.slots[hole] = slot;
                 self.tags[hole] = self.tags[next];
-                self.slots[next] = EMPTY_SLOT;
-                self.tags[next] = VACANT;
                 hole = next;
             }
         }
-        Some(removed)
+        self.slots[hole].run = EMPTY;
+        self.tags[hole] = VACANT;
+        removed
     }
 
     #[inline]
@@ -275,14 +296,25 @@ impl ChainBlockMap {
             ring[index] = self.mixed(key.0);
             self.touch(ring[index]);
         }
+        let mut guard = LenGuard {
+            len: self.len,
+            map: self,
+        };
         for index in 0..keys.len() {
-            let mixed = ring[index % AHEAD];
+            let pos = index % AHEAD;
+            let mixed = ring[pos];
             if let Some(next) = keys.get(index + AHEAD) {
-                ring[index % AHEAD] = self.mixed(next.0);
-                self.touch(ring[index % AHEAD]);
+                let prefetched = guard.map.mixed(next.0);
+                ring[pos] = prefetched;
+                guard.map.touch(prefetched);
             }
-            if let Some(at) = self.remove_mixed(mixed) {
+            if let Ok(hole) = guard.map.probe_mixed(mixed) {
+                guard.len -= 1;
+                let at = guard.map.remove_at(hole);
                 on_removed(at);
+                if guard.len == 0 {
+                    break;
+                }
             }
         }
     }
@@ -303,36 +335,42 @@ impl ChainBlockMap {
             ring[index] = self.mixed(key.0);
             self.touch(ring[index]);
         }
+        let mut guard = LenGuard {
+            len: self.len,
+            map: self,
+        };
         for index in 0..count {
-            let mixed = ring[index % AHEAD];
+            let pos = index % AHEAD;
+            let mixed = ring[pos];
             if let Some(next) = ahead.next() {
-                ring[index % AHEAD] = self.mixed(next.0);
-                self.touch(ring[index % AHEAD]);
+                let prefetched = guard.map.mixed(next.0);
+                ring[pos] = prefetched;
+                guard.map.touch(prefetched);
             }
             let at = BlockRef {
                 run: first.run,
                 offset: first.offset + index as u32,
             };
-            match self.probe_mixed(mixed) {
+            match guard.map.probe_mixed(mixed) {
                 Ok(slot) => {
                     let old = BlockRef {
-                        run: self.slots[slot].run,
-                        offset: self.slots[slot].offset,
+                        run: guard.map.slots[slot].run,
+                        offset: guard.map.slots[slot].offset,
                     };
                     if old != at {
                         on_moved(old, at);
                     }
-                    self.slots[slot].run = at.run;
-                    self.slots[slot].offset = at.offset;
+                    guard.map.slots[slot].run = at.run;
+                    guard.map.slots[slot].offset = at.offset;
                 }
                 Err(empty) => {
-                    self.slots[empty] = Slot {
+                    guard.map.slots[empty] = Slot {
                         mixed,
                         run: at.run,
                         offset: at.offset,
                     };
-                    self.tags[empty] = fingerprint(mixed);
-                    self.len += 1;
+                    guard.map.tags[empty] = fingerprint(mixed);
+                    guard.len += 1;
                 }
             }
         }

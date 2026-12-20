@@ -9,8 +9,6 @@ use crate::engine::decision_engine::HeldDecision;
 use crate::engine::view::Session;
 #[cfg(feature = "in-process")]
 use crate::tracking::rank_credit::RankSend;
-#[cfg(all(doc, feature = "in-process"))]
-use crate::{document::spec::Needs, engine::sticky_sessions::SessionTable};
 use crate::{
     engine::{
         decision::{Decision, Target},
@@ -385,6 +383,9 @@ impl Engine {
         for credit in &self.sent_credits {
             credit.send_ended(self.generation, went, lease, side, held);
         }
+        if let Some(admitted) = &self.admitted {
+            admitted.ended_on(went);
+        }
     }
 
     #[cfg(feature = "in-process")]
@@ -398,6 +399,9 @@ impl Engine {
         };
         for credit in &self.sent_credits {
             credit.sent_ended(self.generation, sent, held);
+        }
+        if let Some(admitted) = &self.admitted {
+            admitted.ended_on(sent.counted().0);
         }
     }
 
@@ -621,14 +625,14 @@ impl Issuing for &Engine {
     #[inline(always)]
     fn unbooked(self, held: &HeldDecision<'_>, pools: u8) {
         if let Some(admitted) = self.admitted().filter(|admitted| admitted.holds()) {
-            admitted.ended(held, pools);
+            admitted.bookings().ended(held, pools);
         }
     }
 
     #[inline(always)]
     fn left(self, held: &HeldDecision<'_>) {
         if let Some(admitted) = self.admitted().filter(|admitted| admitted.holds()) {
-            admitted.left(held);
+            admitted.bookings().left(held);
         }
     }
 
