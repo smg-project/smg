@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use tokio::sync::Notify;
 
-use super::{unanswered, Terms, Wait, Waiter, UNANSWERED};
+use super::{unanswered, Terms, Wait, Waiter, LATE, UNANSWERED};
 use crate::{
     engine::{
         decision::{Queue, ShedReason, ADMISSION, ADMISSION_CLOSED},
@@ -215,8 +215,10 @@ impl InProcess {
                 held.follows_own |= follows_own;
                 if queue.max_wait_micros == 0 {
                     held.until = held.until.min(Instant::now());
-                }
-                if held.waiter.read().is_some() || held.waiter.deadline != held.until {
+                    held.waiter = waiter_until(held.until, seed, terms);
+                    held.waiter.end(LATE);
+                    held.link.file_waiter(id, &held.waiter);
+                } else if held.waiter.read().is_some() || held.waiter.deadline < held.until {
                     held.waiter = waiter_until(held.until, seed, terms);
                     held.link.file_waiter(id, &held.waiter);
                 }
