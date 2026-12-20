@@ -26,7 +26,7 @@ use crate::{
         Constraints, InProcess, LendsLists, LentList, Request, RequestFacts, RequestMaker,
         WorkerId, WorkerLists,
     },
-    store::{MemoryStore, Registrant, WorkerFacts},
+    store::{MemoryStore, Reachability, Registrant, WorkerFacts},
     worker_host::Objects,
 };
 
@@ -486,8 +486,7 @@ fn a_generations_debug_form_prints_no_credential() {
 }
 
 /// A membership change publishes a generation with its summaries built already. Its first lend,
-/// the fill of the list's cell and the first decision's question ask no worker and attach no
-/// summary, and wait for no lock of a worker's state: every such lock is held across the three.
+/// cell fill and first question attach no summary, ask no worker, and wait for no runtime lock.
 #[test]
 fn the_first_lend_after_a_membership_change_asks_no_worker_and_takes_no_runtime_lock() {
     let replica = Replica::new();
@@ -539,6 +538,42 @@ fn the_first_lend_after_a_membership_change_asks_no_worker_and_takes_no_runtime_
     assert!(stands, "every worker is available");
     assert_eq!(summed, Some((64, true)), "the list's summary, whole ahead");
     assert_eq!(attached(), before, "the lend attached no summary");
+}
+
+/// The first lend, cell fill and `records` read no worker's published state or load. Wrappers
+/// count reads from before `lent`; `Members::of` builds the summary from the concrete workers,
+/// since `PoolRoutingSummary` and `PoolRecords::states` require concrete `BasicWorker`s.
+#[test]
+fn the_first_lend_and_fill_read_no_published_state() {
+    let url = |at: usize| format!("http://single-{at}:8000");
+    let workers: Arc<[Arc<dyn Worker>]> = (0..64).map(|at| ready_worker(&url(at), MODEL)).collect();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = |worker| count_worker_reads(Arc::clone(worker), Arc::clone(&reads));
+    let generation = Members {
+        members: workers.iter().map(counted).collect(),
+        ..Members::of(Arc::clone(&workers))
+    };
+    let stated = Stated {
+        facts: FixedFacts::default(),
+        reach: Reach {
+            wires: Default::default(),
+            from: Reachability::Any,
+        },
+    };
+    let engine = engine();
+
+    let lent = generation.lent(Role::Single, |members| {
+        vec![Some(stated); members.len()].into()
+    });
+    let summed = lent.summary().map(|summary| summary.len());
+    assert_eq!(summed, Some(64), "the list's summary, in its cell");
+    let _ = engine
+        .members_of(lent)
+        .records(engine.standing_spec(), engine.clock());
+    let read = || reads.load(Ordering::Relaxed);
+    assert_eq!(read(), 0, "reads of a worker's published state or load");
+    assert!(lent.workers[0].published_available());
+    assert_eq!(read(), 1, "the list's workers count their reads");
 }
 
 /// A generation is built with one summary a role, at the registry's write. Every lend hands
@@ -609,24 +644,34 @@ fn a_generations_summaries_are_built_once_and_shared_by_a_republish() {
 }
 
 /// A role's summary is of every member of the role. A list the cut leaves a member out of is
-/// lent with none: the engine asks that list's workers, as it did.
+/// lent with none: the engine asks that list's workers, as it did. So is that list of a
+/// generation published again, which shares the cut.
 #[test]
 fn a_list_that_leaves_a_member_out_is_lent_with_no_summary() {
     let replica = Replica::new();
     replica.register_stray();
     replica.write(SINGLE_0, Role::Single, false);
     replica.write(PREFILL, Role::Prefill, false);
-    for generation in [replica.generation(), {
-        replica.objects.registry().publish_again();
-        replica.generation()
-    }] {
-        let single = replica.objects.lent(&generation, Role::Single);
+    let check = |generation: &Members| {
+        let single = replica.objects.lent(generation, Role::Single);
         assert_eq!(single.workers.len(), 1, "the stray is left out");
         assert!(single.summary().is_none(), "the summary of two members");
-        let prefill = replica.objects.lent(&generation, Role::Prefill);
-        let whole = prefill.summary().map(|summary| summary.len());
-        assert_eq!(whole, Some(1), "a list left whole");
-    }
+        let prefill = replica.objects.lent(generation, Role::Prefill);
+        let summary = prefill.summary().cloned().expect("a list left whole");
+        assert_eq!(summary.len(), 1, "a list left whole");
+        (Arc::clone(single.workers), summary)
+    };
+    let first = replica.generation();
+    let (cut, prefill_summary) = check(&first);
+    replica.objects.registry().publish_again();
+    let again = replica.generation();
+    assert!(!Arc::ptr_eq(&first, &again), "published again");
+    let (shared_cut, again_summary) = check(&again);
+    assert!(Arc::ptr_eq(&cut, &shared_cut), "the cut shared");
+    assert!(
+        Arc::ptr_eq(&prefill_summary, &again_summary),
+        "the prefill summary kept"
+    );
 }
 
 /// A summary is of its own generation's members and follows their published states. Behind

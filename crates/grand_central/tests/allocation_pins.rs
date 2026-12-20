@@ -2168,24 +2168,37 @@ mod status_tells {
     /// No table growth is expected during a signal. The log, when enabled, reserves its ring
     /// up front and the registry creates the worker lock at registration.
     fn a_connect_signal(journaled: bool, models: usize) -> usize {
+        a_connect_signal_behind(journaled, models, 0)
+    }
+
+    /// [`a_connect_signal`] of a worker laid ahead of `joins` workers, each of a model of its
+    /// own: a membership write that none of the worker's models sees, and the fleet does.
+    fn a_connect_signal_behind(journaled: bool, models: usize, joins: usize) -> usize {
         let store = if journaled {
             MemoryStore::journaled(Arc::new(Log::new(64)))
         } else {
             MemoryStore::new()
         };
         let objects: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
-        let one = |turn: usize| {
-            let key = format!("http://w{turn}:8000");
+        let lay = |key: String, models: Vec<String>| {
             let facts = WorkerFacts {
                 key: key.clone(),
                 engine: key,
                 incarnation: 1,
-                models: (0..models).map(|at| format!("m{at}")).collect(),
+                models,
                 dp_size: 1,
                 ..WorkerFacts::default()
             };
             let laid = objects.upsert(&store, facts, Registrant::Control);
-            let id = laid.expect("a registration").id();
+            laid.expect("a registration").id()
+        };
+        let one = |turn: usize| {
+            let named = (0..models).map(|at| format!("m{at}")).collect();
+            let id = lay(format!("http://w{turn}:8000"), named);
+            for join in 0..joins {
+                let alone = format!("http://w{turn}-{join}:8000");
+                lay(alone.clone(), vec![alone]);
+            }
             let row = objects.read_row(id).expect("the row");
             let signal = || objects.connect_row(&store, id, row.revision);
             let ((), allocations) = allocations_during(signal);
@@ -2219,14 +2232,19 @@ mod status_tells {
         }
     }
 
-    /// A worker is in one generation a model and in the fleet's, each with a routing summary of
-    /// its role. A move of its published state lists the summaries past its state's four inline
-    /// slots: one allocation, from the fifth summary on.
+    /// A worker has one routing summary per model plus the fleet's; a state move allocates once
+    /// when any live summary sits past the four inline slots. Because a fleet write attaches its
+    /// new summary before dropping the old one and overflow entries never move back, a 3-model
+    /// worker alternates allocating and not on every fleet write (4+ models always allocate).
     #[cfg(feature = "in-process")]
     #[test]
     fn a_status_tell_lists_the_summaries_past_its_states_four_slots() {
-        let (three, four) = (a_connect_signal(false, 3), a_connect_signal(false, 4));
+        let tell = |models, joins| a_connect_signal_behind(false, models, joins);
+        let (three, four) = (tell(3, 0), tell(4, 0));
         assert_eq!(four, three + 1, "four models and the fleet: five summaries");
+        assert_eq!(tell(3, 1), three + 1, "behind one write of the fleet");
+        assert_eq!(tell(3, 2), three, "behind the write after it");
+        assert_eq!(tell(3, 3), three + 1, "behind a third");
     }
 }
 
