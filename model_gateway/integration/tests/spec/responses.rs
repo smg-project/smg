@@ -173,6 +173,7 @@ fn test_validate_conversation_id_none() {
     );
 }
 
+/// The message is OpenAI's own text for an invalid conversation id: follow OpenAI's wording.
 #[test]
 fn test_validate_conversation_id_error_message_format() {
     let invalid_id = "conv_.test-conv-streaming";

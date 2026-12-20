@@ -142,6 +142,7 @@ async fn streaming_request(
     entered: Option<RequestStarted>,
 ) -> String {
     let handler = route_streaming(router, route);
+    // As at the edge, the stamp covers the handler only; the body is read outside it.
     let response = match entered {
         Some(entered) => entered.scope(handler).await,
         None => handler.await,

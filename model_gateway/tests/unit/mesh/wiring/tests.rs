@@ -302,8 +302,8 @@ async fn bridge_dispatches_through_default_policy() {
     use crate::mesh::adapters::tree_sync::{RepairEntry, TreeRepairPage};
 
     let policy_registry = Arc::new(PolicyRegistry::new(cache_aware_policy_config()));
-    // Do NOT touch `get_policy_or_default("m")`: the test needs the default policy path, not a
-    // per-model entry.
+    // Do NOT call `get_policy_or_default(UNKNOWN_MODEL_ID)`: the test needs the default policy
+    // path, not a per-model entry.
     let default_policy = policy_registry.get_default_policy();
     let cache_aware =
         as_cache_aware(default_policy.as_ref()).expect("default policy is cache-aware");

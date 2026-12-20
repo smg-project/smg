@@ -548,8 +548,8 @@ fn json_lines(capture: &Capture) -> Vec<Value> {
 #[tokio::test]
 async fn a_streamed_outputs_reading_is_on_the_streams_end_line() {
     // Install the process's default subscriber: tracing caches a callsite's interest at its first
-    // hit, so a line another test's thread hit first was cached as never interesting and the
-    // capture missed it.
+    // hit, and without it a line another test's thread hit first is cached as never interesting,
+    // so the capture misses it.
     let _ = tracing_subscriber::registry().try_init();
     for (output, outcome) in [(OUTPUT, None), (UNDECLARED_CALL, Some("unknown_tool"))] {
         let gateway = serve(Setup {

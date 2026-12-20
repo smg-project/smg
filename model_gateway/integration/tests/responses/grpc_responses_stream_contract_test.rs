@@ -632,6 +632,7 @@ async fn openai_mode_two_call_events(
     openai_mode_tool_turn_events("ask for two tools in one turn", max_tool_calls).await
 }
 
+/// `instructions` choose the mock worker's turn by a trigger text of `mock_worker.rs`.
 async fn openai_mode_tool_turn_events(
     instructions: &str,
     max_tool_calls: Option<u32>,
@@ -785,6 +786,7 @@ async fn the_openai_mode_loop_stops_a_turn_of_two_calls_at_an_allowance_of_one()
 
 #[tokio::test]
 async fn a_call_closed_with_no_argument_delta_runs_with_its_closing_items_arguments() {
+    // Not a trigger text: the mock's default turn, which streams the arguments.
     let streamed = openai_mode_tool_turn_events("stream the arguments of the call", None)
         .await
         .unwrap();

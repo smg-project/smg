@@ -64,6 +64,7 @@ fn allocations_during<T>(work: impl FnOnce() -> T) -> (T, usize) {
     (out, CALLS.with(Cell::get) - before)
 }
 
+/// Boxed as the server boxes routes, so a clone of the route shows as an allocation.
 fn route(calls: Arc<AtomicUsize>) -> BoxCloneSyncService<Request, Response, Infallible> {
     BoxCloneSyncService::new(service_fn(move |_request: Request| {
         calls.fetch_add(1, Ordering::Relaxed);

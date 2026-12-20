@@ -51,8 +51,8 @@ async fn grpc_ctx(mode: RoutingMode) -> Arc<AppContext> {
         .queue_timeout_secs(60)
         .build_unchecked();
 
-    // The harness's mock tokenizer needs no file or network, where a hub download made hosts
-    // without egress fail the test.
+    // The harness's mock tokenizer needs no file or network; a hub download fails on hosts
+    // without egress.
     create_test_context_with_mock_tokenizer(config, MODEL).await
 }
 

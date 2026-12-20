@@ -409,7 +409,7 @@ async fn settle_refills_before_charging_so_idle_time_cannot_erase_the_charge() {
         .await;
 
     // Assert well above 5500, not the exact boundary, so a few tokens of scheduling-jitter refill
-    // cannot flip the outcome.
+    // cannot flip the outcome; stay under the ~5558 left if the idle refill came after the charge.
     assert!(matches!(
         backend
             .reserve(reserve_request("auth:team-red", 5530))

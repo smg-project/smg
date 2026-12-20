@@ -175,9 +175,8 @@ fn the_admin_listener_refuses_connections_beyond_its_bound_at_accept() {
     }
     assert_eq!(status_of(admin, "/health"), Some(200), "under the bound");
 
-    // Its answer proves it holds the permit before the probe: a bare connect returns before the
-    // acceptor has admitted it, and the `/health` connection above may still hold the permit for a
-    // moment.
+    // The held connection's answer proves it holds the permit before the probe: a bare connect
+    // returns before the acceptor admits it, and the `/health` connection above may still hold it.
     let held = served_connection(admin, EXIT_TIMEOUT, &gateway.log);
     assert_eq!(
         status_of(admin, "/health"),

@@ -100,6 +100,7 @@ async fn the_engine_hears_an_answer_read_whole_by_its_status() {
 
     assert_eq!(response.status(), http::StatusCode::OK);
     assert_eq!(said(&heard), lease("completed Ok 200 in 2 out 1"));
+    // A stream dropped unmarked sends its abort off the reader's task: wait before checking.
     tokio::time::sleep(Duration::from_millis(200)).await;
     let aborted = aborted.lock().unwrap_or_else(PoisonError::into_inner);
     assert!(

@@ -34,6 +34,7 @@ const TOOL_CALL: &str = r#"<tool_call>{"name":"brave_web_search","arguments":{"q
 
 const CHAT_TEMPLATE: &str = "{% for message in messages %}{% if message['content'] is string %}{{ message['content'] }}{% elif message['content'] %}{% for part in message['content'] %}{% if part['type'] == 'text' %}{{ part['text'] }}{% else %}<image>{% endif %}{% endfor %}{% endif %}\n{% endfor %}";
 
+/// Its margin stays under a third of `IMAGE_TEXT`, so one extra copy of an image per turn fails.
 const PIN: u64 = 5_898_240;
 
 const TEXT_PIN: u64 = 458_752;

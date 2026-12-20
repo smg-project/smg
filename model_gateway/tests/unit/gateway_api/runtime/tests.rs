@@ -1317,7 +1317,7 @@ async fn e2e_runtime_snapshot_drives_mtls_inference_pool_projection_registration
         .await
         .expect("mTLS health check over projected https:// worker must succeed");
 
-    // A queued stale-digest registration (ABA race) must fail before probing.
+    // Rotate to an untrusted client certificate on the same AppContext.
     publisher.publish(build_state(Some(bad_client_compiled), None));
     timeout(Duration::from_secs(3), targets_rx.changed())
         .await

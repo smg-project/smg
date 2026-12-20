@@ -1033,8 +1033,8 @@ fn worker_url_accepts_allowed_schemes() {
 
 #[test]
 fn worker_url_rejects_non_lowercase_scheme() {
-    // `normalize_url` in the AddWorker workflow matches schemes case-sensitively, so `HTTP://…`
-    // would be mangled into `http://HTTP://…`.
+    // `normalize_url` in the `create_worker` workflow matches schemes case-sensitively, so
+    // `HTTP://…` would be mangled into `http://HTTP://…`.
     assert!(validate_worker_url("HTTP://10.0.0.5:8000").is_err());
     assert!(validate_worker_url("Grpc://10.0.0.5:50051").is_err());
 }

@@ -14,8 +14,8 @@ pub mod defaults {
     pub const QUEUE_TIMEOUT_SECS: u64 = 60;
 }
 
-/// Test mock workers don't expose real health endpoints, so health checks are disabled by default;
-/// tests exercising Pending/NotReady/Failed set `disable_health_check = false` afterwards.
+/// Tests exercising Pending/NotReady/Failed set `disable_health_check = false` on the config a
+/// `TestRouterConfig` builder returns.
 fn apply_test_defaults(mut config: RouterConfig) -> RouterConfig {
     config.health_check.disable_health_check = true;
     config

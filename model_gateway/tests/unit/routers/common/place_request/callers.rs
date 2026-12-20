@@ -196,6 +196,7 @@ fn limiting(callers: &Callers) {
     callers.asked.fetch_or(Callers::SIZES, Ordering::Release);
 }
 
+/// Call after the case's engine is in place: setting an engine or a spec resets the flags.
 pub(crate) fn limiting_tokens_on(policies: &PolicyRegistry) {
     limiting(policies.callers());
 }

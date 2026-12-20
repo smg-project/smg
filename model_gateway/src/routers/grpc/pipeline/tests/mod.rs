@@ -356,6 +356,7 @@ impl TokenSpeedScheduler for GatedScheduler {
                     return;
                 }
                 if hold_after_first && index == 0 {
+                    // Longer than any wait of a test: the stream's end brings no abort in time.
                     tokio::time::sleep(Duration::from_secs(30)).await;
                     return;
                 }
@@ -2166,6 +2167,7 @@ impl CompletionSpy {
     }
 
     async fn wait_for(&self, expected: usize) -> Vec<String> {
+        // Under the stub's 5 s gate: a completion that comes with the engine's tokens fails.
         let deadline = Instant::now() + Duration::from_secs(2);
         while self.urls().len() < expected {
             assert!(

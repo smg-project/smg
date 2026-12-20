@@ -1242,7 +1242,7 @@ async fn tls_service_presents_wire_sni_for_ip_endpoint_and_never_follows_redirec
     assert_eq!(body.as_ref(), b"tls-ok");
     assert_eq!(observed_sni.lock().as_deref(), Some("backend.internal"));
 
-    // 2. Upstream 302 with an http:// Location is returned verbatim, never followed.
+    // Upstream 302 with an http:// Location is returned verbatim, never followed.
     let req = Request::builder()
         .uri("/redirect")
         .header(HOST, "api.example.com")

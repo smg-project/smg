@@ -1393,6 +1393,8 @@ fn the_string_tree_prices_a_held_prefix_at_four_characters_a_token() {
     }
 }
 
+/// Each size is chosen so that counting chars instead of UTF-8 bytes, or sizing the text
+/// before its leading `\u{1}` markers are stripped, picks the other worker.
 #[test]
 fn the_string_tree_prices_multibyte_utf8_prefixes_in_bytes() {
     let cfg = CacheAwareConfig {
@@ -3290,6 +3292,7 @@ fn a_thin_worker_keeps_its_share_past_the_warm_up_blocks_until_the_ratio() {
         }
     }
     let thin = indexer.worker_id("http://w7:8000").unwrap();
+    // Built before the regrowth, so the growth baselines date from the empty worker.
     policy.pool_table(&workers, None, &indexer, liveness::now_ms());
     let regrown: Vec<u32> = (0..4_400).map(|i| 80_000_000 + i).collect();
     store_blocks(&indexer, thin, &regrown, 4, 8_000_000);

@@ -467,6 +467,7 @@ enum Fate {
 struct Row {
     flag: &'static str,
     context: &'static [&'static str],
+    /// Off the flag's default: a kept row given the default checks nothing.
     values: &'static [&'static str],
     fate: Fate,
 }

@@ -483,7 +483,8 @@ fn cache_tree_setters_emit_per_model_gauges() {
     }
 }
 
-/// Without registered buckets the recorder falls back to a summary.
+/// The buckets are registered as `start_prometheus` registers them; without them the recorder
+/// falls back to a summary.
 #[test]
 fn cache_aware_decision_metrics_render_counter_and_bucketed_histogram() {
     let recorder = PrometheusBuilder::new()

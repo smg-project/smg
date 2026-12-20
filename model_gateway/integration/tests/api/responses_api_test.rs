@@ -3321,6 +3321,8 @@ async fn a_turn_larger_than_the_read_ahead_is_cut_at_the_deadline_and_asked_agai
         time::Duration,
     };
 
+    // 9 MiB of SSE comments, past the relay's 8 MiB `READ_AHEAD_BOUND`: the wire looks the same
+    // whether or not the turn is cut.
     let padding = format!(": {}\n\n", "x".repeat(1020)).repeat(9 * 1024);
     let turns = Arc::new(AtomicUsize::new(0));
     let padded_first_turn = axum::routing::post(move || {

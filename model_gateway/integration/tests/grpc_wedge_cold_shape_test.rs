@@ -23,6 +23,7 @@ use smg_worker::{
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
 
 const MODEL: &str = "cold-shape-test-model";
+/// The default `worker_wedge_secs`, which this test leaves; `BUILD` must stay well past it.
 const WEDGE: Duration = Duration::from_secs(3);
 const BUILD: Duration = Duration::from_secs(8);
 const VERDICT_BOUND: Duration = Duration::from_secs(5);

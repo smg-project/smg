@@ -288,8 +288,8 @@ fn a_pairs_key_is_counted_once_a_side_the_rule_places() {
         max_idle_secs: 0,
         assignment_mode: ManualAssignmentMode::MinLoad,
     };
-    // The settings refuse a pair with a `manual` side beside the override, so those cells run with
-    // the override off.
+    // The settings refuse a pair of a `manual` side and a rotation beside the override, so those
+    // cells run with the override off.
     let cells = [
         ([round_robin(), round_robin()], true, counted(4, 2)),
         (

@@ -163,7 +163,8 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
     }
 }
 
-/// `traced_test` only buffers targets starting with this crate's name.
+/// Captures every crate's lines, where `traced_test` only buffers targets starting with this
+/// crate's name; only on this thread and threads started with [`EveryLine::on_thread_start`].
 #[must_use = "dropping the value uninstalls the subscriber"]
 pub(crate) struct EveryLine {
     capture: Capture,

@@ -335,6 +335,7 @@ async fn custom_autotokenizer_renders_chat_requests_and_is_reused() {
         "{answer}"
     );
     assert_eq!(forwarded_ids(&requests), expected);
+    // While `app` holds the trusted renderer, an untrusted gateway must not reuse it.
     assert_no_chat_template(&source).await;
 
     let mut request = chat(json!([

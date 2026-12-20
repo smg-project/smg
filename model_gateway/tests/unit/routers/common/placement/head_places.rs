@@ -64,6 +64,7 @@ async fn a_prompt_under_prefix_hash_keeps_its_gateways_worker_under_a_controller
     let mut document = PolicySpec::preset("prefix_hash").expect("a stock preset");
     let profile = document.profiles.get_mut("prefix_hash");
     let ring = &mut profile.expect("the preset's profile").score[0];
+    // No load bound on the ring, so a lease left by a late controller answer moves no pick.
     let unbounded = r#"{"consistent-hash":{"weight":8,"prefix_tokens":256}}"#;
     *ring = serde_json::from_str(unbounded).expect("a scorer");
     // The file's reader takes JSON as it takes YAML.

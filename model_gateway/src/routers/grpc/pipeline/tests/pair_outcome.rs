@@ -873,6 +873,7 @@ async fn a_failed_child_of_a_fan_out_or_a_batch_ends_its_side_once() {
 /// The stub refuses the last child by its index, in whatever order the children's calls arrive.
 #[tokio::test]
 async fn a_wide_fan_outs_early_failure_stands_against_late_good_answers() {
+    // Over thirty children `try_join_all` joins in order: the last child's failure waits.
     const SAMPLES: u32 = 31;
     let prefill = GatedScheduler {
         fail_sample: Some(SAMPLES - 1),

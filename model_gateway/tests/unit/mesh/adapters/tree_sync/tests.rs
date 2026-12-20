@@ -365,6 +365,7 @@ async fn a_remote_deltas_lines_name_its_worker_masked() {
     let bytes = Bytes::from(bincode::serialize(&batch).unwrap());
     adapter.handle_incoming_batch("model-1", &[bytes]);
 
+    // The tree gets the address whole, as the key its tenants are held under; only logs mask it.
     assert_eq!(
         tree.applied_calls(),
         vec![(
@@ -1003,6 +1004,7 @@ async fn responder_drops_request_with_mismatched_target() {
     );
     let bytes = bincode::serialize(&request).unwrap();
     adapter.handle_incoming_repair_request(&[Bytes::from(bytes)]);
+    // Gives a responder spawned by mistake a chance to publish before the empty drain below.
     tokio::task::yield_now().await;
 
     let publishes = drain_page_publishes(&mesh);

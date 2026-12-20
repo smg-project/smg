@@ -26,6 +26,7 @@ use tower::ServiceExt;
 use crate::common;
 
 const MODEL: &str = "responses-departure-model";
+/// A label no other test of the binary uses: the shared recorder's count is read as a delta.
 const METRICS_MODEL: &str = "responses-departure-metrics-model";
 const TOOL_CALL: &str =
     "<tool_call>\n{\"name\":\"brave_web_search\",\"arguments\":{\"query\":\"test\"}}\n</tool_call>";

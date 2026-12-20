@@ -1666,7 +1666,7 @@ async fn malformed_client_host_returns_400_and_empty_host_falls_back() {
         "invalid_host_header"
     );
 
-    // 3. RFC 9112 §3.2 empty `Host:` header falls back to physical target authority -> 200.
+    // RFC 9112 §3.2 empty `Host:` header falls back to physical target authority -> 200.
     let empty_host_req = Request::builder()
         .uri("/host")
         .header(HOST, HeaderValue::from_static(""))

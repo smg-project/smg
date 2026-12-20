@@ -510,8 +510,8 @@ fn the_idle_eviction_takes_the_count_and_the_gauge_down_by_what_it_removed() {
             "every new key moved the gauge up by one"
         );
 
-        // A pass at that instant removes the other two, not everything; a reset to zero would read
-        // the same as a full pass.
+        // Two entries used an hour later: a pass then removes the other two, not everything; a
+        // reset to zero would read the same as a full pass.
         let later = Instant::now() + Duration::from_secs(3600);
         for key in ["conv-3", "conv-4"] {
             policy

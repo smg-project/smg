@@ -335,9 +335,9 @@ async fn a_quiet_poll_on_another_task_arms_the_timer_there() {
     );
 }
 
-/// A fired timer's waker is the one the runtime wakes on a spent budget, so the quiet poll behind
-/// the burst must ask the timer again; the body is read in a spawned task so its waker is one
-/// `will_wake` recognizes.
+/// The burst ends in a poll turned away on a spent budget, the timer's first poll with it, so the
+/// quiet poll behind the burst must ask the timer again; the body is read in a spawned task so its
+/// waker is one `will_wake` recognizes.
 #[tokio::test(start_paused = true)]
 async fn a_timer_turned_away_on_a_spent_budget_is_asked_again() {
     #[expect(

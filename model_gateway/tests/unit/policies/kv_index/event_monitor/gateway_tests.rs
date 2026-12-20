@@ -365,6 +365,7 @@ async fn removal_ends_a_subscribe_call_that_never_answers() {
     monitor
         .on_worker_added(&worker, SubscriptionKind::Events)
         .await;
+    // Let the task park in the subscribe call; the pinger then restarts it inside its 2 s deadline.
     tokio::time::sleep(Duration::from_millis(500)).await;
     let pinger = {
         let worker = Arc::clone(&worker);

@@ -381,6 +381,7 @@ fn moriio_handoff_must_name_the_side_channel_the_decode_was_told() {
 
 #[test]
 fn moriio_handoff_must_carry_the_minted_id_and_the_prefill_peer() {
+    // The handoff a vLLM 0.30.1rc1 MoRIIOConnector producer returns.
     let valid = serde_json::json!({
         "do_remote_prefill": true, "do_remote_decode": false,
         "remote_block_ids": [[484, 485]], "remote_engine_id": "10.24.112.125:6301",

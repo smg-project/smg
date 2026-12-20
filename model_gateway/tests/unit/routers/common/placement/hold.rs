@@ -1070,6 +1070,7 @@ async fn a_decode_call_that_takes_no_decode_keeps_the_pairs_part_on_its_line() {
     );
     assert!(hold.waits(), "the next pair takes a ticket");
     let mut wait = turn(hold, &policies).expect("the next pair waits");
+    // Let the engine's upkeep (each second) read the load limit again with the call's send ended.
     tokio::time::sleep(Duration::from_secs(5)).await;
     let waits = futures::poll!(&mut wait).is_pending();
     assert!(waits, "the pair's part holds the load limit");

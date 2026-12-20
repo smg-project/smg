@@ -58,6 +58,7 @@ async fn generate_status(app: axum::Router) -> StatusCode {
 
 #[tokio::test]
 async fn scheduler_enabled_serves_generate() {
+    // The default class reservations fit no capacity below 178; there legacy admission serves.
     let ctx = AppTestContext::new_with_config(scheduler_config(true, 512), vec![mock(19090)]).await;
     assert_eq!(generate_status(ctx.create_app()).await, StatusCode::OK);
     assert!(

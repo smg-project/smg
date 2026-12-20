@@ -13,8 +13,8 @@ use crate::middleware::{
 
 fn scheduler() -> Arc<PriorityScheduler> {
     let settings = SchedulerSettings::from_cli_and_yaml(true, Class::Default, 32, None).unwrap();
-    // Default reservations sum to 160 (Interactive 128 + System 32),
-    // so capacity must be >= 160 for new() to accept them.
+    // Default reservations (Interactive 128, System 32, Default a tenth of capacity)
+    // need a capacity of at least 178 for new() to accept them.
     PriorityScheduler::new(&settings, 256).unwrap()
 }
 

@@ -45,8 +45,8 @@ async fn test_components() -> Arc<SharedComponents> {
     })
 }
 
-/// `RateLimitManager::new` is private to the `rate_limit` module, so `from_config` with a temp YAML
-/// is the only way to build one here.
+/// `LocalRateLimitBackend` is private to the `rate_limit` module, so `from_config` with a temp YAML
+/// is the only way to build a manager over it here.
 fn manager_with_tokens_per_minute(tpm: u32) -> Arc<RateLimitManager> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rate_limit.yaml");
@@ -89,6 +89,7 @@ async fn reserve_is_admitted_once_and_cached_on_the_cell() {
     let stage = RateLimitReserveStage::new(Some(manager));
 
     assert!(stage.execute(&mut ctx).await.is_ok());
+    // A budget of 6 takes one 5-token reservation, so this pass needs the cell's cached outcome.
     assert!(stage.execute(&mut ctx).await.is_ok());
 
     assert!(matches!(

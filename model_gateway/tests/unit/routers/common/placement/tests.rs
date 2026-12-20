@@ -1877,6 +1877,7 @@ fn a_pair_veto_that_lifts_between_the_two_reads_is_no_refusal() {
     let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
     let mut refused = Vec::new();
     for vetoed in [WorkerType::Prefill, WorkerType::Decode] {
+        // A fresh pair for each selection: a `VetoLiftsAfterARead` lifts its veto once.
         let pair = || {
             let side = |role: WorkerType, url: &str| -> Arc<[Arc<dyn Worker>]> {
                 let worker = pd_worker(url, role, Some("NixlConnector"));
@@ -4650,6 +4651,7 @@ fn pinned_to(runtime: RuntimeType, connection: ConnectionMode) -> WireConstraint
 
 #[test]
 fn the_engine_decides_a_pinned_request_once_among_the_workers_on_its_wire() {
+    // Fifteen ahead of the wire's worker put it past one decision's `MAX_TARGETS` picks.
     let others: Vec<String> = (1..=15).map(|at| format!("http://s:{at}")).collect();
     let mut workers: Vec<_> = others
         .iter()

@@ -124,6 +124,7 @@ fn a_reservation_with_a_model_rule_allocates_this_much() {
             ))
             .expect("admitted under an ample budget");
     }
+    // Each measured id goes through once first: an active map shard allocates on first insert.
     for (charge_id, model) in [(ruled_id, "ruled-model"), (plain_id, "other-model")] {
         runtime
             .block_on(reserve_and_settle(&manager, charge_id, &tenant, model))

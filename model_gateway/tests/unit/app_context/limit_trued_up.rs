@@ -13,6 +13,7 @@ use crate::routers::{
 mod kinds;
 
 const BUDGET: u32 = 60;
+/// The most the budget refills in `WITHIN` (20 s), a third of its minute.
 const REFILL: u32 = BUDGET / 3;
 
 #[derive(Clone, Copy)]

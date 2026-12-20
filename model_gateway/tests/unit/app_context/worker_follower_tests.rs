@@ -140,6 +140,7 @@ pub(crate) async fn until(what: &str, reached: impl FnMut() -> bool) {
 
 const HELD: Duration = Duration::from_millis(300);
 
+/// Keep the returned answers while the last request must wait: each placement holds its send.
 pub(crate) async fn until_one_waits<F>(mut start: impl FnMut() -> F) -> (Vec<F::Output>, F)
 where
     F: std::future::Future + Unpin,
@@ -2141,6 +2142,7 @@ async fn a_gateway_reads_a_restarted_controllers_list_at_once_behind_its_word() 
     use crate::observability::logging::test_support::test_subscriber;
 
     const CASE: &str = "a gateway reads a restarted controller's list at once behind its word";
+    // Under the keeper's 5 s retry cap (`MAX_RETRY`), so a gateway that sleeps its wait fails.
     const AT_ONCE: Duration = Duration::from_millis(2500);
     let lines = Stamped::default();
     let _subscriber = test_subscriber(
@@ -2921,6 +2923,7 @@ async fn a_controller_fills_a_lines_whole_room_at_a_share_under_one() {
         let router = Router::new(&app).await.expect("the HTTP router");
         let first = kept_by_the_controller(&app).await;
         let second = kept_by_the_controller(&app).await;
+        // A kept lease ends at its dispatch deadline, so both must stand at once.
         let both = |rows: &[LeaseRow]| (rows.len() >= 2).then_some(());
         leases_the_controller_holds(control, "two leases at once", both).await;
         let through = || Box::pin(generate(&router));
@@ -3050,6 +3053,7 @@ async fn a_fleets_queue_over_each_gateways_bound_holds_no_request_of_a_higher_ba
         let mut fleet = Vec::new();
         for _ in 0..4 {
             let settings = RouterConfig {
+                // Port 0 gives each its own name; two under one name end each other's session.
                 port: 0,
                 max_concurrent_requests: 256,
                 ..RouterConfig::default()
@@ -3190,6 +3194,7 @@ async fn a_gateway_that_starts_again_gives_a_load_limit_back_the_send_it_left() 
         let left = leases_the_controller_holds(control, "the running lease", &dispatched).await;
 
         let settings = RouterConfig {
+            // Port 0 gives this gateway a name of its own, apart from the first one's.
             port: 0,
             ..RouterConfig::default()
         };
@@ -4210,6 +4215,7 @@ async fn a_followed_worker_whose_row_states_http2_is_dialed_so_under_the_switch_
         for (switch, read) in [(false, Version::HTTP_11), (true, Version::HTTP_2)] {
             let settings = RouterConfig {
                 upstream_http2: switch,
+                // A port of its own gives each gateway its own name at the controller.
                 port: RouterConfig::default().port + u16::from(switch),
                 ..RouterConfig::default()
             };
@@ -4582,6 +4588,7 @@ async fn a_gateway_says_its_breakers_veto_and_is_answered_that_worker_no_more() 
         let config = RouterConfig {
             grand_central: true,
             grand_central_address: Some(address.to_string()),
+            // Another port, so another name at the controller than the first gateway's.
             port: RouterConfig::default().port + 1,
             ..RouterConfig::default()
         };
@@ -4709,6 +4716,7 @@ async fn a_gateway_says_no_veto_of_the_one_worker_of_its_model() {
         let id = registry.get_id_by_url(&alone).expect("the worker's id");
         let away = registry.transition_status(&id, WorkerStatus::NotReady);
         away.expect("the worker stands, and its status turns away");
+        // The follower's copy of the row may have made it Ready first: the result goes unchecked.
         let _ = registry.transition_status(&id, WorkerStatus::Ready);
         let on_trial = || object.circuit_breaker_state() == CircuitState::HalfOpen;
         until("the breaker on trial", on_trial).await;
@@ -4786,6 +4794,7 @@ async fn a_gateway_holds_no_object_of_another_gateways_worker_and_says_no_veto_o
         let id = registry.get_id_by_url(&dialed).expect("the worker's id");
         let away = registry.transition_status(&id, WorkerStatus::NotReady);
         away.expect("the worker stands, and its status turns away");
+        // The follower's copy of the row may have made it Ready first: the result goes unchecked.
         let _ = registry.transition_status(&id, WorkerStatus::Ready);
         let on_trial = || object.circuit_breaker_state() == CircuitState::HalfOpen;
         until("the breaker on trial", on_trial).await;

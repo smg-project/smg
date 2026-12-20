@@ -334,7 +334,7 @@ async fn final_frame_releases_without_trailing_poll() {
 
     assert_eq!(tracker.len(), 1);
 
-    // ...but after the final successful frame the http_body contract lets
+    // After the final successful frame the http_body contract lets
     // the consumer stop polling: release must not wait for the None.
     let frame = body.frame().await.expect("one frame").expect("frame ok");
     assert!(frame.is_data());

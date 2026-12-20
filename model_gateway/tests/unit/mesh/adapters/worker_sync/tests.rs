@@ -414,6 +414,7 @@ async fn outbound_never_publishes_https_inference_pool_worker() {
     );
     let http_pool_id = registry.register(http_pool_worker).unwrap();
 
+    // The ordering fence: once this worker's key is published, the pool workers' events are past.
     let http_id = registry
         .register(local_worker("http://local:8080"))
         .unwrap();
@@ -1079,6 +1080,7 @@ async fn a_live_owners_key_refills_a_url_the_dead_key_vacated_in_the_same_pass()
     set_status(&cluster, "node-c", NodeStatus::Down);
     adapter.reconcile_once();
     tokio::time::advance(DEAD_OWNER_GRACE).await;
+    // The live key first: one loop over the keys in this order would leave the URL out.
     adapter.backfill_keys(["worker:b-w1".to_string(), "worker:c-w1".to_string()]);
     assert_eq!(
         registry

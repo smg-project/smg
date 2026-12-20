@@ -269,6 +269,7 @@ async fn get_worker_reads_a_registered_data_parallel_group_by_the_id_of_its_post
     assert_eq!(group.id, id.as_str());
     assert!(group.is_healthy, "every rank is ready");
 
+    // The second rank: a read of only the first rank found would still say healthy.
     let not_ready = find_workers_by_url(&registry, url)[1].clone();
     not_ready.set_status(WorkerStatus::NotReady);
     let GetWorkerResponse(group) = service
@@ -939,6 +940,7 @@ async fn create_worker_refuses_labels_and_fields_the_routers_cannot_read() {
         "url": url, "cost": 2.5, "kv_block_size": 16, "dp_rank": 1, "dp_size": 2,
         "resilience": {"cb_failure_threshold": 1, "cb_success_threshold": 1, "cb_timeout_secs": 1, "cb_window_secs": 1},
         "labels": {
+            // `max_num_seqs` over 65535 on purpose: it passes, and the routers saturate it.
             "max_running_requests": "256", "max_num_seqs": "70000",
             "supports_vision": "true", "served_model_name": "m"
         }

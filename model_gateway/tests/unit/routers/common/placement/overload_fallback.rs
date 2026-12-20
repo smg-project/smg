@@ -385,8 +385,6 @@ fn classic_overload_shed_keeps_shed_verdict_when_veto_clears_before_classificati
 
 #[test]
 fn classic_overload_shed_retries_on_pass_1_recovery_and_keeps_pass_2_shed() {
-    // Reads per pass on an overloaded 1-worker pool / a healthy one: cache_aware 1/1, power_of_two
-    // 17/2, round_robin 2/1, consistent_hashing 1/3.
     for (config, overloaded_reads, healthy_reads) in [
         (cache_aware_policy(), 1usize, 1usize),
         (

@@ -865,6 +865,7 @@ async fn an_opted_out_endpoint_never_reserves() {
 async fn the_app_does_not_stream_a_request_past_the_tenant_budget() {
     let worker = mock_worker().await;
     worker.answer(Endpoint::Chat.usage_body(1, 1));
+    // Retries off and a content length leave the tenant limit the one reason to buffer the body.
     let (ctx, _dir) = context(Limiter::Tokens(1), &worker, false).await;
     let router = Arc::new(HttpRouter::new(&ctx).await.unwrap());
     let app = create_test_app_with_context(router, ctx);

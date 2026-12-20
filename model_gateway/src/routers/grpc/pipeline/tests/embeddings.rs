@@ -392,6 +392,7 @@ async fn a_batch_past_the_window_keeps_the_window_of_calls_in_flight() {
         tokio::time::timeout(Duration::from_secs(10), full)
             .await
             .expect("the window fills");
+        // The window is full and no call ends: a call past it would arrive now.
         tokio::time::sleep(Duration::from_millis(50)).await;
         open.send(true).expect("the stub holds the gate");
         let others_end = async {

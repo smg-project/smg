@@ -11,8 +11,9 @@ fn counting_by(by: &str) -> PolicySpec {
     placement::hold::limited_spec(document, limits)
 }
 
-/// The gateway uses the same spec locally if the controller answers late, so `limit_counted`
-/// includes late decisions and the controller's count ranges from `wanted` to the number sent.
+/// The gateway uses the same spec locally if the controller answers late. The loop counts
+/// controller placements, but `limit_counted` includes late decisions too, so it ranges from
+/// `wanted` to the number sent.
 async fn generated_until_answered(
     router: &Router,
     series: &metrics_exporter_prometheus::PrometheusHandle,

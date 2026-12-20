@@ -105,6 +105,7 @@ fn optional_counts_refuse_values_under_their_floor_and_take_unset_or_the_floor()
 #[test]
 fn a_refused_float_prints_as_written() {
     let config = RouterConfig {
+        // Inexact in binary: widened to f64 it would print 1.100000023841858.
         worker_warmup_share: 1.1,
         ..RouterConfig::default()
     };

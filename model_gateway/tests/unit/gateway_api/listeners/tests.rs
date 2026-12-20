@@ -629,6 +629,7 @@ async fn reconcile_applies_sni_swap_and_healthy_binds_despite_occupied_port() {
         .unwrap();
     let https_addr = manager.active_addr(https_port).await.unwrap();
 
+    // The occupied port first: its failed bind must not stop the bindings listed after it.
     let err = manager
         .reconcile(vec![
             ListenerBinding {

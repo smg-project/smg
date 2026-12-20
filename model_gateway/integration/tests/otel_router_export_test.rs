@@ -72,6 +72,7 @@ async fn a_router_request_under_tracing_reaches_the_collector_as_two_spans() {
     };
     let _log_guard = logging::init_logging(
         logging::LoggingConfig {
+            // Warn with the default targets: spans must export with no log directive for them.
             level: tracing::Level::WARN,
             json_format: false,
             log_dir: None,

@@ -250,6 +250,7 @@ fn shutdown_writes_the_lines_still_in_the_window() {
             .expect("a lossy writer reports every line as written");
     }
     drop(guard);
+    // Read at once, not through `writes_of`: the guard's drop must have waited for the flush.
     assert_whole_lines_in_order(&sink.writes(), &lines);
 }
 
@@ -325,6 +326,7 @@ fn the_close_waits_for_a_writer_held_past_the_guards_moment() {
     let (mut writer, sink) = start_sink(
         Batched::with(
             SlowFirstWrite {
+                // Over the guard's own wait (`SHUTDOWN_WAIT`, 1 s): only the close waits it out.
                 delay: Some(Duration::from_millis(1_500)),
                 sink: recording.clone(),
             },

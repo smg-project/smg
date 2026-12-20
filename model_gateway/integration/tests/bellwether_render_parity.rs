@@ -2529,6 +2529,7 @@ fn an_error_in_the_fan_out_leaves_the_other_threads_their_item_in_flight_and_no_
                 assert!(Instant::now() < deadline, "item 0 never failed");
                 std::thread::yield_now();
             }
+            // Item 0 sets `stop` only after it returns: give it time before this thread asks again.
             std::thread::sleep(Duration::from_millis(200));
             Ok(item)
         },

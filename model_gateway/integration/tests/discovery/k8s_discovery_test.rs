@@ -431,7 +431,7 @@ async fn zombie_worker_removed_and_manual_worker_kept() {
     let app_context = test_context().await;
 
     // The Kubernetes provider label is what makes the reconciler remove the worker; the Pod UID
-    // label is only the compatibility label it also wrote.
+    // label is only a compatibility label.
     let zombie = Arc::new(
         BasicWorkerBuilder::new("http://127.0.0.1:19")
             .label(DISCOVERY_PROVIDER_LABEL, "kubernetes")

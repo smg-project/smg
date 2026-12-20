@@ -122,8 +122,8 @@ async fn eight_workers_loads_reach_the_gateway_through_the_event_streams() {
                 })
             })
             .count();
-        // A worker's first load may reach the gateway by its poll before its stream's heartbeat, so
-        // the batch count is waited for as well.
+        // A worker's load gauge may fill before its stream's first `load_only` heartbeat, so the
+        // batch count is waited for as well.
         let load_only: f64 = body
             .lines()
             .filter(|line| {

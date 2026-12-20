@@ -27,6 +27,7 @@ fn the_shutdown_wait_is_bounded_when_the_collector_never_answers() {
         .expect("the tracer initialises against a bound listener");
 
     let layer = otel_trace::get_otel_layer().expect("the layer follows the tracer");
+    // One span queued, so the shutdown has an export to wait for.
     tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
         info_span!(target: "smg::otel-trace", "unanswered").in_scope(|| {});
     });

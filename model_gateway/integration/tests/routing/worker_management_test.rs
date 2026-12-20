@@ -1085,6 +1085,7 @@ mod under_a_controller_tests {
             ),
             ("PATCH", one.as_str(), Some(json!({"priority": 7}))),
             ("DELETE", one.as_str(), None),
+            // A body no handler takes: the refusal comes ahead of it.
             ("POST", "/workers", Some(json!("no worker"))),
         ] {
             let (status, answer) = send(&app, method, uri, body).await;

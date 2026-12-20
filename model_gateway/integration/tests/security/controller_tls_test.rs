@@ -24,6 +24,7 @@ const WORKER: &str = "http://127.0.0.1:9";
 
 const WITHIN: Duration = Duration::from_secs(20);
 
+/// One follower retry after a gateway took the list; those that must take none start first.
 const SETTLE: Duration = Duration::from_secs(1);
 
 const NO_CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";

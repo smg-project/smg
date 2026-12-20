@@ -65,6 +65,7 @@ impl SchedulerYaml {
     }
 }
 
+/// Keep the file until the app is built: without it the scheduler falls back to legacy admission.
 #[expect(
     clippy::expect_used,
     reason = "test helper - panicking on failure is intentional"

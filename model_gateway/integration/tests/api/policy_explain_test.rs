@@ -60,6 +60,7 @@ async fn gateway_with(
     gateway_over(2, sample, turned).await
 }
 
+/// A `sample` replaces the policy spec after `turned` runs, so `turned` must not set one.
 async fn gateway_over(
     mock_workers: usize,
     sample: Option<u32>,

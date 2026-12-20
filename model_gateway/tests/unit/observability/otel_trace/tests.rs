@@ -12,6 +12,7 @@ use crate::observability::logging::test_support::test_subscriber;
 
 #[test]
 fn the_callers_headers_are_lent_while_tracing_is_off() {
+    // No test of this binary may turn tracing on: the flag is process-wide.
     assert!(!is_otel_enabled());
     let mut headers = HeaderMap::new();
     headers.insert("x-request-id", HeaderValue::from_static("r-1"));

@@ -388,6 +388,7 @@ fn test_absolute_margin_absorbs_small_count_noise() {
         ..Default::default()
     });
 
+    // Average 10.25: the relative bound (12.8) refuses 13, the absolute one (20.25) takes it.
     assert!(policy.load_ok(13, 40, 4));
     assert!(!policy.load_ok(21, 40, 4));
 }
@@ -400,6 +401,7 @@ fn test_relative_margin_still_binds_at_high_load() {
         ..Default::default()
     });
 
+    // Average 200.25: the absolute bound (210.25) refuses 240, the relative one (250.3) takes it.
     assert!(policy.load_ok(240, 800, 4));
     assert!(!policy.load_ok(260, 800, 4));
 }

@@ -113,7 +113,7 @@ fn spec_counted(app: &AppContext) -> (u64, u64, u64) {
     )
 }
 
-/// The count alone orders no read behind it, so the wait also reads the number off the spec in
+/// The count alone orders no read behind it, so the wait also reads the generation of the spec in
 /// force, on the same page.
 async fn until_applied(app: &AppContext, what: &str, applied: u64) {
     until(what, || {
@@ -340,6 +340,7 @@ async fn a_file_a_mounted_volume_swaps_is_read_at_the_swap() {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+/// More than the two looks an edit takes: a shorter wait sees no change even with the watch on.
 const NO_LOOK: Duration = Duration::from_millis(2500);
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

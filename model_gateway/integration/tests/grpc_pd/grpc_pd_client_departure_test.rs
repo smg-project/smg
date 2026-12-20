@@ -29,9 +29,11 @@ use crate::common;
 
 const MODEL: &str = "pd-client-departure-test-model";
 const OUTPUT_TOKENS: u32 = 3;
+/// The default wedge bound (`worker_wedge_secs`) for a short prompt; no config here sets it.
 const BOUND: Duration = Duration::from_secs(3);
 const SLACK: Duration = Duration::from_secs(1);
 const LEAVE_AFTER: Duration = Duration::from_millis(500);
+/// Past `BOUND + SLACK`, so an abort that waits for the answer falls outside the window.
 const ANSWER_AFTER: Duration = Duration::from_secs(6);
 const FIRST_TOKEN_AFTER: Duration = Duration::from_secs(1);
 const CASE_CAP: Duration = Duration::from_secs(20);

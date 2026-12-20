@@ -61,6 +61,7 @@ impl Gateway {
             || (log.contains("Mesh server failed") && connect(self.mesh_port).is_ok())
     }
 
+    /// `None` is not success: callers check `lost_a_port` and the mesh, whose wait may fail.
     fn start_up(
         &mut self,
         certs: &TestCertificates,
@@ -286,7 +287,8 @@ struct MockHttpWorker {
 }
 
 impl MockHttpWorker {
-    /// Hold `serial` here and release it before `spawn_pair` because the lock is not reentrant.
+    /// Binding picks a port, so callers hold `serial` around this and release it before
+    /// `spawn_pair`, which takes it again: the lock is not reentrant.
     fn start() -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
