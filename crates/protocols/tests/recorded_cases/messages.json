@@ -787,8 +787,7 @@
         "error_type": "invalid_request_error",
         "code": "missing_required_parameter",
         "param": "model"
-      },
-      "note": "POST /v1/messages/count_tokens requires model (https://platform.claude.com/docs/en/api/messages/count_tokens); CountMessageTokensRequest.model is non-optional."
+      }
     },
     {
       "id": "count_tokens_missing_messages_refused",
@@ -805,8 +804,7 @@
         "error_type": "invalid_request_error",
         "code": "missing_required_parameter",
         "param": "messages"
-      },
-      "note": "POST /v1/messages/count_tokens requires messages (https://platform.claude.com/docs/en/api/messages/count_tokens); CountMessageTokensRequest.messages is non-optional."
+      }
     }
   ],
   "response_cases": [
