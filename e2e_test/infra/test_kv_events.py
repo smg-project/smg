@@ -314,7 +314,7 @@ def test_load_only_batch_carrying_events_is_rejected() -> None:
 
         with VllmKvEventStream(target, connect_timeout=2.0, stream_timeout=10.0) as sub:
             ctrl.push(_load_only_batch(common_pb2, seq=0))
-            sub.drain_until_heartbeat(timeout=2.0)
+            sub.drain_initial(timeout=2.0, idle_timeout=0.05)
 
             rejection = r"^load_only batch unexpectedly carried KV events"
             ctrl.push(bad_clear)
@@ -327,7 +327,7 @@ def test_load_only_batch_carrying_events_is_rejected() -> None:
 
             ctrl.push(bad_clear)
             with pytest.raises(AssertionError, match=rejection):
-                sub.drain_until_heartbeat(timeout=2.0)
+                sub.drain_initial(timeout=2.0, idle_timeout=0.05)
 
 
 def test_multi_rank_snapshot_completes_with_global_chunk_progress_and_per_rank_watermarks() -> None:
@@ -759,7 +759,7 @@ def test_pre_post_boundary_excludes_already_queued_clear(
             assert len(prompts) == 1
 
 
-def test_drain_until_heartbeat_flushes_clear_buffered_behind_heartbeat() -> None:
+def test_drain_initial_flushes_clear_buffered_behind_heartbeat() -> None:
     """Batches already buffered behind a heartbeat in the client queue are drained too."""
     with _fake_vllm_server() as (target, ctrl, common_pb2):
         with VllmKvEventStream(target, connect_timeout=2.0, stream_timeout=10.0) as sub:
@@ -770,7 +770,7 @@ def test_drain_until_heartbeat_flushes_clear_buffered_behind_heartbeat() -> None
                 time.sleep(0.005)
             assert sub._queue.qsize() >= 2
 
-            assert sub.drain_until_heartbeat(timeout=2.0) == 1
+            assert sub.drain_initial(timeout=2.0, idle_timeout=0.05) == 1
             with pytest.raises(AssertionError, match="no standalone AllBlocksCleared batch"):
                 sub.wait_for_all_blocks_cleared(timeout=0.2)
 
@@ -900,7 +900,7 @@ def test_in_transit_pre_post_clear_cannot_satisfy_noop_flush(
             assert len(prompts) == 1
 
 
-def test_drain_until_heartbeat_enforces_deadline_under_continuous_queue_replenishment() -> None:
+def test_drain_initial_enforces_deadline_under_continuous_queue_replenishment() -> None:
     """Continuous replenishment behind a heartbeat must fail at hard_deadline, not return OK."""
 
     class _ReplenishingQueue(queue.Queue[tuple[str, Any]]):
@@ -926,7 +926,7 @@ def test_drain_until_heartbeat_enforces_deadline_under_continuous_queue_replenis
             )
             start = time.monotonic()
             with pytest.raises(AssertionError, match="did not settle"):
-                sub.drain_until_heartbeat(timeout=0.05)
+                sub.drain_initial(timeout=0.05, idle_timeout=0.05)
             assert time.monotonic() - start < 0.2
 
         with VllmKvEventStream(target, connect_timeout=2.0, stream_timeout=10.0) as sub:
@@ -938,3 +938,104 @@ def test_drain_until_heartbeat_enforces_deadline_under_continuous_queue_replenis
             with pytest.raises(AssertionError, match="did not settle"):
                 sub.drain_buffered(timeout=0.05)
             assert time.monotonic() - start < 0.2
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnknownMarkWarning:router.test_admin_ops")
+def test_vllm_flush_cache_skips_for_non_loopback_worker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-loopback external workers have no shared wall clock and must skip, not weaken checks."""
+    from router import test_admin_ops as admin_ops
+
+    _set_runtime(monkeypatch, "vllm")
+    called = False
+
+    def fail_if_called(*args: Any, **kwargs: Any) -> Any:
+        nonlocal called
+        called = True
+        raise AssertionError("should have skipped before opening stream or calling client")
+
+    monkeypatch.setattr(admin_ops, "VllmKvEventStream", fail_if_called)
+    gateway = SimpleNamespace(
+        base_url="http://127.0.0.1:1",
+        list_workers=lambda strict=False: [SimpleNamespace(url="grpc://10.0.0.5:30000")],
+    )
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=fail_if_called))
+    )
+    with pytest.raises(pytest.skip.Exception, match="loopback"):
+        admin_ops.TestFlushCacheVllm().test_flush_cache_full_cycle(
+            ("grpc", "fake-model", client, gateway)
+        )
+    assert not called
+
+
+def test_wait_for_blocks_stored_validates_snapshot_sequence_and_completion() -> None:
+    """wait_for_blocks_stored must reject malformed snapshot chunks and incomplete snapshots."""
+    marker = tuple(range(500, 508))
+    matching_tokens = list(range(500, 516))
+
+    # Malformed snapshot starting at chunk 1/2 must fail immediately even if a matching store follows.
+    with _fake_vllm_server() as (target, ctrl, common_pb2):
+        with VllmKvEventStream(target, connect_timeout=2.0, stream_timeout=10.0) as sub:
+            ctrl.push(_snapshot_chunk(common_pb2, seq=1, index=1, count=2, dp_rank=0))
+            ctrl.push(_stored_batch(common_pb2, seq=2, block_hash=200, token_ids=matching_tokens))
+            with pytest.raises(AssertionError, match="malformed snapshot chunk sequence"):
+                sub.wait_for_blocks_stored(timeout=2.0, expected_tokens=marker)
+
+    # Incomplete snapshot (chunk 0/2 without 1/2) must not accept a following store.
+    with _fake_vllm_server() as (target, ctrl, common_pb2):
+        with VllmKvEventStream(target, connect_timeout=2.0, stream_timeout=10.0) as sub:
+            ctrl.push(
+                _snapshot_chunk(common_pb2, seq=1, index=0, count=2, dp_rank=0, include_clear=True)
+            )
+            ctrl.push(_stored_batch(common_pb2, seq=2, block_hash=201, token_ids=matching_tokens))
+            with pytest.raises(AssertionError, match="pending_snapshot=\\(1, 2\\)"):
+                sub.wait_for_blocks_stored(timeout=0.2, expected_tokens=marker)
+
+    # Valid complete multi-chunk snapshot followed by a matching live store passes.
+    with _fake_vllm_server() as (target, ctrl, common_pb2):
+        with VllmKvEventStream(target, connect_timeout=2.0, stream_timeout=10.0) as sub:
+            ctrl.push(
+                _snapshot_chunk(common_pb2, seq=1, index=0, count=2, dp_rank=0, include_clear=True)
+            )
+            ctrl.push(_snapshot_chunk(common_pb2, seq=2, index=1, count=2, dp_rank=1))
+            ctrl.push(_stored_batch(common_pb2, seq=3, block_hash=202, token_ids=matching_tokens))
+            stored = sub.wait_for_blocks_stored(timeout=2.0, expected_tokens=marker)
+            assert stored.sequence_number == 3
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnknownMarkWarning:router.test_admin_ops")
+def test_vllm_flush_cache_fails_before_flush_when_only_unrelated_tokens_are_stored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unrelated historical stores must not unlock POST /flush_cache when marker tokens are absent."""
+    from router import test_admin_ops as admin_ops
+
+    _set_runtime(monkeypatch, "vllm")
+    monkeypatch.setattr(admin_ops, "KV_EVENT_TIMEOUT", 0.3)
+
+    with _fake_vllm_server() as (target, ctrl, common_pb2):
+        ctrl.push(_stored_batch(common_pb2, seq=10, block_hash=10, token_ids=list(range(16))))
+        flush_calls = 0
+
+        def on_chat_create(**kwargs: Any) -> Any:
+            # Emit only unrelated tokens, never the populate prompt's marker tokens.
+            ctrl.push(
+                _stored_batch(common_pb2, seq=11, block_hash=11, token_ids=list(range(16, 32)))
+            )
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))])
+
+        def on_flush() -> None:
+            nonlocal flush_calls
+            flush_calls += 1
+
+        client = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=on_chat_create))
+        )
+        with _fake_flush_gateway(f"grpc://{target}", on_flush) as gateway:
+            with pytest.raises(AssertionError, match="no fresh KvBlocksStored batch"):
+                admin_ops.TestFlushCacheVllm().test_flush_cache_full_cycle(
+                    ("grpc", "fake-model", client, gateway)
+                )
+        assert flush_calls == 0

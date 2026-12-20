@@ -208,6 +208,11 @@ class TestFlushCacheVllm(FlushCacheBehavior):
         workers = gateway.list_workers(strict=True)
         assert len(workers) == 1, f"expected 1 registered worker, got {workers}"
         target = grpc_target_from_worker_url(workers[0].url)
+        if not is_loopback_target(target):
+            pytest.skip(
+                f"vLLM KV-event flush check requires a colocated loopback worker "
+                f"with a shared clock, got {target!r}"
+            )
 
         with VllmKvEventStream(target) as kv_stream:
             populate_prompt, marker_tokens = _tokenize_populate_prompt(gateway, model)
@@ -230,10 +235,9 @@ class TestFlushCacheVllm(FlushCacheBehavior):
             self._assert_flush_cache(gateway, backend)
 
             # Standalone AllBlocksCleared must arrive before the next generation starts (#13121).
-            min_clear_ts = flush_started_at if is_loopback_target(target) else None
             cleared_batch = kv_stream.wait_for_all_blocks_cleared(
                 timeout=KV_EVENT_TIMEOUT,
-                min_timestamp=min_clear_ts,
+                min_timestamp=flush_started_at,
             )
             logger.info(
                 "post-flush standalone AllBlocksCleared batch: seq=%d",
