@@ -149,6 +149,7 @@ impl GossipController {
         let mut round: u64 = 0;
         let mut retry_managers = HashMap::new();
         let mut unprobed: HashSet<usize> = (0..self.init_peers.len()).collect();
+        let mut join_cursor: usize = 0;
 
         loop {
             log::trace!("Round {} Status:{:?}", round, self.state.read());
@@ -168,7 +169,9 @@ impl GossipController {
                     // Pick the peer after the round wait so a member marked
                     // Down or Leaving during the sleep is not treated as live.
                     let targets = self.round_targets(&mut unprobed);
-                    let Some(target) = self.peer_to_dial(&targets, probe_round, &unprobed) else {
+                    let Some(target) =
+                        self.peer_to_dial(&targets, probe_round, &unprobed, &mut join_cursor)
+                    else {
                         log::debug!("No peer address available to connect");
                         continue;
                     };
@@ -298,6 +301,7 @@ impl GossipController {
         targets: &BTreeMap<String, NodeState>,
         round: u64,
         unprobed: &HashSet<usize>,
+        join_cursor: &mut usize,
     ) -> Option<DialTarget> {
         let alternate = !targets.is_empty()
             && !self.init_peers.is_empty()
@@ -307,11 +311,12 @@ impl GossipController {
         let join_turn = targets.is_empty() || (alternate && round.is_multiple_of(2));
         let undialed = unprobed.iter().min().filter(|_| join_turn || !alternate);
         if undialed.is_some() || join_turn {
-            let round = if alternate { round / 2 } else { round };
-            let count = u64::try_from(self.init_peers.len()).ok()?;
-            let index = usize::try_from(round.checked_rem(count)?).ok()?;
-            let index = undialed.copied().unwrap_or(index);
-            return self.init_peers.get(index).map(|init_peer| DialTarget {
+            let count = self.init_peers.len();
+            if count == 0 {
+                return None;
+            }
+            let index = undialed.copied().unwrap_or(*join_cursor % count);
+            let target = self.init_peers.get(index).map(|init_peer| DialTarget {
                 key: PeerKey::Join(index),
                 node: NodeState {
                     name: join_peer_name(index),
@@ -320,7 +325,9 @@ impl GossipController {
                     version: 1,
                     metadata: HashMap::new(),
                 },
-            });
+            })?;
+            *join_cursor = (index + 1) % count;
+            return Some(target);
         }
         let random_nodes = get_random_values_refs(targets, 1);
         random_nodes

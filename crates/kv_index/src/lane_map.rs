@@ -208,10 +208,17 @@ impl ChainBlockMap {
 
     /// Remove `key`; its location when it was present.
     pub fn remove(&mut self, key: SequenceHash) -> Option<BlockRef> {
-        self.remove_mixed(self.mixed(key.0))
+        self.remove_one(self.mixed(key.0))
+    }
+
+    /// Keeps `remove_mixed` out of line for `remove` without exporting a non-inlined `remove`.
+    #[inline(never)]
+    fn remove_one(&mut self, mixed: u64) -> Option<BlockRef> {
+        self.remove_mixed(mixed)
     }
 
     /// [`Self::remove`] given the mixed key, which a batch keeps from the key's touch.
+    #[inline(always)]
     fn remove_mixed(&mut self, mixed: u64) -> Option<BlockRef> {
         if self.len == 0 {
             return None;
