@@ -143,13 +143,22 @@ def uninstall_post_exec_finder(finder: PostExecFinder) -> bool:
                 if entry is not finder:
                     continue
                 try:
+                    if sys.meta_path[index] is not finder:
+                        break
                     popped = sys.meta_path.pop(index)
                 except IndexError:
                     break
                 if popped is finder:
                     removed = True
                 else:
-                    sys.meta_path.insert(index, popped)
+                    restore_at = index
+                    for current_index, current in enumerate(list(sys.meta_path)):
+                        if current is finder:
+                            restore_at = (
+                                current_index + 1 if current_index < index else current_index
+                            )
+                            break
+                    sys.meta_path.insert(restore_at, popped)
                 break
             else:
                 return removed

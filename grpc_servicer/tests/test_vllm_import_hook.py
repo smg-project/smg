@@ -466,18 +466,12 @@ def test_uninstall_preserves_concurrent_meta_path_insertions(
 
     # Deterministic interleaving 2: third-party insert right before delete/pop.
     third_party = _StaticSpecFinder("vllm._third_party_shift", None)
+    before = _StaticSpecFinder("vllm._before", None)
+    after = _StaticSpecFinder("vllm._after", None)
     target_finder = import_hook.PostExecFinder(_LAUNCHER_TARGET, noop)
     shifted = False
 
     class _ShiftBeforeDeleteMetaPath(list[Any]):
-        def __getitem__(self, index: Any) -> Any:
-            nonlocal shifted
-            item = super().__getitem__(index)
-            if not shifted and item is target_finder:
-                shifted = True
-                self.insert(0, third_party)
-            return item
-
         def pop(self, index: Any = -1) -> Any:
             nonlocal shifted
             if not shifted:
@@ -485,13 +479,39 @@ def test_uninstall_preserves_concurrent_meta_path_insertions(
                 self.insert(0, third_party)
             return super().pop(index)
 
-    monkeypatch.setattr(sys, "meta_path", _ShiftBeforeDeleteMetaPath([target_finder]))
+    monkeypatch.setattr(
+        sys, "meta_path", _ShiftBeforeDeleteMetaPath([before, target_finder, after])
+    )
     assert import_hook.uninstall_post_exec_finder(target_finder) is True
     assert shifted is True
-    assert third_party in sys.meta_path
-    assert target_finder not in sys.meta_path
+    assert sys.meta_path == [third_party, before, after]
 
-    # Deterministic interleaving 3: list shrinks before pop(index) runs.
+    # Deterministic interleaving 3: prepend A before pop and B between pop and restore.
+    for initial_entries, expected_tail in (
+        ([target_finder], []),
+        ([before, target_finder, after], [before, after]),
+    ):
+        prepend_a = _StaticSpecFinder("vllm._prepend_a", None)
+        prepend_b = _StaticSpecFinder("vllm._prepend_b", None)
+        stage = 0
+
+        class _DoublePrependMetaPath(list[Any]):
+            def pop(self, index: Any = -1) -> Any:
+                nonlocal stage
+                if stage == 0:
+                    stage = 1
+                    self.insert(0, prepend_a)
+                    popped = super().pop(index)
+                    self.insert(0, prepend_b)
+                    return popped
+                return super().pop(index)
+
+        monkeypatch.setattr(sys, "meta_path", _DoublePrependMetaPath(initial_entries))
+        assert import_hook.uninstall_post_exec_finder(target_finder) is True
+        assert stage == 1
+        assert sys.meta_path == [prepend_b, prepend_a, *expected_tail]
+
+    # Deterministic interleaving 4: list shrinks before pop(index) runs.
     shrunk = False
 
     class _ShrinkingMetaPath(list[Any]):
