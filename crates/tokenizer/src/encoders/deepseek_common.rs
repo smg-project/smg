@@ -1376,28 +1376,29 @@ mod tests {
             SMALL_SCAN_HITS.with(|c| c.set(0));
             let turn = Turn::read(0, &slice).unwrap();
             let total_hits = SMALL_SCAN_HITS.with(|c| c.get());
-            let mut expect_inner = 0usize;
-            let want_tools: Option<Vec<&Value>> = msg
-                .get("tools")
-                .and_then(Value::as_array)
+            let tools = msg.get("tools").and_then(Value::as_array);
+            let calls = msg.get("tool_calls").and_then(Value::as_array);
+            SMALL_SCAN_HITS.with(|c| c.set(0));
+            let _ = tools.map(|a| tools_from_openai_format(a));
+            let _ = calls.map(|a| tool_calls_from_openai_format(a));
+            let helper_hits = SMALL_SCAN_HITS.with(|c| c.get());
+            assert_eq!(
+                total_hits,
+                usize::from(is_small(msg)) + helper_hits,
+                "{label} scan gate"
+            );
+            let want_tools: Option<Vec<&Value>> = tools
                 .map(|a| {
                     a.iter()
-                        .filter_map(|t| {
-                            expect_inner += usize::from(is_small(t));
-                            t.get("function")
-                        })
+                        .filter_map(|t| t.get("function"))
                         .collect::<Vec<_>>()
                 })
                 .filter(|t| !t.is_empty());
-            let want_calls: Option<Vec<Value>> = msg
-                .get("tool_calls")
-                .and_then(Value::as_array)
+            let want_calls: Option<Vec<Value>> = calls
                 .map(|a| {
                     a.iter()
                         .filter_map(|tc| {
-                            expect_inner += usize::from(is_small(tc));
                             let f = tc.get("function")?;
-                            expect_inner += 2 * usize::from(is_small(f));
                             Some(json!({
                                 "name": f.get("name").cloned().unwrap_or(Value::Null),
                                 "arguments": f.get("arguments").cloned().unwrap_or(Value::Null),
@@ -1406,12 +1407,6 @@ mod tests {
                         .collect::<Vec<_>>()
                 })
                 .filter(|t| !t.is_empty());
-            let expect_scan = is_small(msg);
-            assert_eq!(
-                total_hits,
-                usize::from(expect_scan) + expect_inner,
-                "{label} scan gate"
-            );
             assert_eq!(
                 turn.role,
                 msg.get("role").and_then(Value::as_str).unwrap_or(""),

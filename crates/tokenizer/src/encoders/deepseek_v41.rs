@@ -2023,6 +2023,19 @@ mod tests {
                 "image_messages_need_rewrite len={len} scan gate"
             );
         }
+
+        let rewrite_then_reasoning_placeholder = [
+            json!({ "role": "user", "content": [{ "type": "text", "text": "q" }] }),
+            json!({ "role": "assistant", "content": "ok", "reasoning_content": IMAGE_PLACEHOLDER }),
+        ];
+        assert!(image_messages_need_rewrite(&rewrite_then_reasoning_placeholder).unwrap());
+        let err = encode_messages(
+            &rewrite_then_reasoning_placeholder,
+            ThinkingMode::Chat,
+            &params(None),
+        )
+        .unwrap_err();
+        assert!(matches!(err, DsEncodingError::PlaceholderInText), "{err}");
     }
 
     /// The image step edits the conversation it consumes in place: a message
