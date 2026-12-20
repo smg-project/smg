@@ -1,19 +1,3 @@
-//! Compare pair class derivation for one model on one wire, with each worker listed once.
-//! The size report counts four bytes per table entry and per list end, versus four bytes
-//! per pair for a separate list per prefill.
-//!
-//! - `bare` models workers before a handshake supplies descriptors. One runtime gives
-//!   one class per side in lenient mode and none in strict mode.
-//! - `uniform` gives one class per side on one runtime and transport.
-//! - `mixed` gives four prefill and six decode classes in lenient mode. Two runtimes
-//!   share two transports, and a quarter of decodes omit the transport.
-//! - `apart` gives each prefill a distinct transport shared with three decodes.
-//!   Lenient and strict pairing yield 128 classes per side and one entry per list.
-//! - `overlap` gives 128 two-entry lists in lenient mode. Each names its own decode
-//!   class and the shared class of 256 decodes without a transport.
-//! - In lenient mode `widest` gives each worker its own class and approaches the
-//!   table bound of one entry per class pair. See `widest_decodes`.
-
 use std::{hint::black_box, sync::Arc};
 
 use criterion::{criterion_group, criterion_main, Criterion};
@@ -46,15 +30,10 @@ fn on(transport: String) -> PairingDescriptor {
     descriptor
 }
 
-/// A `widest` atom indexes one of seven KV handoff facts compared in lenient mode
-/// and a value of that fact.
 type Atom = (usize, usize);
 
-/// Only two prefills name this fact.
 const NARROW: usize = 6;
-/// How many prefills name each of the six other facts.
 const WIDE: usize = 21;
-/// A value no prefill names.
 const FRESH: usize = WIDE;
 
 fn naming(atoms: &[Atom]) -> Offer {
@@ -72,7 +51,6 @@ fn naming(atoms: &[Atom]) -> Offer {
     (runtime, Some(descriptor))
 }
 
-/// Each prefill names one fact with a distinct value for that fact.
 fn widest_prefill(index: usize) -> Atom {
     match index.checked_sub(2) {
         None => (NARROW, index),
@@ -80,9 +58,6 @@ fn widest_prefill(index: usize) -> Atom {
     }
 }
 
-/// In lenient mode a decode excludes just the prefills that disagree on a shared fact.
-/// Naming zero, one or two facts this way gives each decode a distinct set of partners
-/// covering nearly all prefills, hence a class of its own.
 fn widest_decodes() -> Vec<Offer> {
     let wide = || (0..NARROW).flat_map(|fact| (0..WIDE).map(move |value| (fact, value)));
     let narrow = [0, 1, FRESH].map(|value| (NARROW, value));
@@ -158,7 +133,6 @@ fn fleet(fleet: &str) -> Vec<WorkerFacts> {
         .collect()
 }
 
-/// Match the worker holder's ID order for each pool.
 fn members(fleet: &[WorkerFacts], role: Role) -> Vec<Member<'_>> {
     let mut members: Vec<Member<'_>> = fleet
         .iter()
@@ -172,6 +146,7 @@ fn members(fleet: &[WorkerFacts], role: Role) -> Vec<Member<'_>> {
             )
         })
         .collect();
+    // The worker holder lists each pool in ID order.
     members.sort_unstable_by_key(|member| member.id);
     members
 }

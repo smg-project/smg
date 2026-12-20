@@ -1,5 +1,3 @@
-//! Shadow outcomes, budget limits and counts alongside live decisions.
-
 #![cfg_attr(
     not(feature = "in-process"),
     expect(dead_code, reason = "Only the engine over worker lists asks a shadow.")
@@ -12,10 +10,9 @@ use super::super::{
     view::{RequestFacts, WorkerId},
 };
 
-/// Number of binding rows per generation. See [`ShadowCount::binding`] for overflow.
+/// Binding rows of shadow counts per generation; the last row holds every binding from there on.
 pub const SHADOW_ROWS: usize = 16;
 
-/// Each decider's table occupies its own cache lines, with counts by side, row and kind.
 #[derive(Debug, Default)]
 #[repr(align(128))]
 pub(crate) struct ShadowCounts([[[AtomicU64; ShadowKind::COUNT]; SHADOW_ROWS]; ShadowSide::COUNT]);
@@ -54,8 +51,6 @@ impl ShadowsRead {
         }
     }
 
-    /// Growth since the last read for the document selected by [`Self::under`].
-    /// A lower count contributes zero and becomes the next baseline.
     pub(crate) fn grew(&mut self, count: ShadowCount) -> u64 {
         let row = (count.binding as usize).min(SHADOW_ROWS - 1);
         let last = &mut self.counts[count.side.index()][row][count.kind.index()];
@@ -65,25 +60,19 @@ impl ShadowsRead {
     }
 }
 
-/// The shadow's position in the live decision determines its table and metric label.
+/// The side of the live decision a shadow decides, which picks its count table and metric label.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ShadowSide {
     Single,
-    /// Beside the prefill side of a pair, at the pair's first decision.
     Prefill,
-    /// Beside the decode side of a pair, at the pair's first decision.
     Decode,
-    /// Decode decided again after prefill. Count separately even if the first decision
-    /// also asked the decode shadow.
     DecodeAgain,
 }
 
 impl ShadowSide {
-    /// Each row reserves one position per side.
     pub(crate) const COUNT: usize = 4;
 
-    /// Report a binding's counts in index order.
     pub(crate) const ALL: [Self; Self::COUNT] =
         [Self::Single, Self::Prefill, Self::Decode, Self::DecodeAgain];
 
@@ -118,20 +107,17 @@ impl ShadowSide {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ShadowCount {
-    /// Zero-based binding position in the document, capped at [`SHADOW_ROWS`] minus one.
-    /// The last row combines all bindings from that position onward.
+    /// Capped at [`SHADOW_ROWS`] minus one: the last row combines all bindings from there.
     pub binding: u32,
     pub side: ShadowSide,
     pub kind: ShadowKind,
-    /// How many shadow decisions the engine counted so, under its document.
     pub count: u64,
 }
 
-/// Minimum remaining budget to ask a shadow after a live decision with a stated budget.
-/// With less, a shadow could make the controller refuse a late answer at its final check.
+/// With less budget left, a shadow could make the controller refuse a late answer at its final
+/// check.
 pub(crate) const SHADOW_FLOOR: Duration = Duration::from_millis(1);
 
-/// A request with no stated budget is exempt from [`SHADOW_FLOOR`].
 pub(crate) fn budget_left(facts: &RequestFacts<'_>) -> Duration {
     match facts.budget_micros {
         0 => Duration::MAX,
@@ -141,21 +127,14 @@ pub(crate) fn budget_left(facts: &RequestFacts<'_>) -> Duration {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Shadowed {
-    /// The position of the request's binding in its generation.
     pub(crate) binding: u32,
-    /// Use [`ShadowKind::Skipped`] when a shadow was due but was not asked.
     pub(crate) kind: ShadowKind,
-    /// The first target of the shadow's pick.
     pub(crate) first: Option<WorkerId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Shadow {
-    /// None was due: the request's binding asks none, or the door made
-    /// the decision itself over a view its gateway left no row.
     NotDue,
-    /// One was due: what it said, or that it was not asked.
     Said(Shadowed),
-    /// The shadow panicked, and the panic was held where it was asked.
     Faulted,
 }

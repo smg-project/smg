@@ -3,9 +3,6 @@ use std::cell::RefCell;
 use super::*;
 use crate::schema::TableConfig;
 
-/// The start-up steps on a database that records `recorded` (`None`: no
-/// versions table) and whose migrate step applies `applies`; `ran` is
-/// the order the steps ran in.
 struct RecordedSteps {
     recorded: Option<u32>,
     applies: Vec<u32>,
@@ -57,9 +54,6 @@ fn three_migrations() -> Vec<Migration> {
         .collect()
 }
 
-/// A database whose recorded version is ahead of the migrations this
-/// build knows is refused before any history table is created or
-/// indexed: the version is the only thing the start-up read.
 #[test]
 fn an_oracle_database_ahead_of_this_build_is_refused_before_its_tables_are_touched() {
     let steps = RecordedSteps::on(Some(99), vec![]);
@@ -76,9 +70,6 @@ fn an_oracle_database_ahead_of_this_build_is_refused_before_its_tables_are_touch
     );
 }
 
-/// The schema config's `version` at the database's version is the
-/// operator's word that this build may run against it: the start-up goes
-/// on, in its order.
 #[test]
 fn the_version_setting_lets_this_build_start_on_a_newer_oracle_database() {
     let steps = RecordedSteps::on(Some(99), vec![]);
@@ -90,10 +81,6 @@ fn the_version_setting_lets_this_build_start_on_a_newer_oracle_database() {
     );
 }
 
-/// A database without a versions table (nothing is ahead of it) or at a
-/// version this build knows gets its tables, then its migrations, then
-/// its tables once more only when a migration was applied (the indexes
-/// on the columns it added).
 #[test]
 fn an_oracle_database_this_build_knows_gets_its_tables_then_its_migrations() {
     let settled = ["read the version", "create the tables", "migrate"];
@@ -116,9 +103,6 @@ fn an_oracle_database_this_build_knows_gets_its_tables_then_its_migrations() {
     }
 }
 
-/// The version is read from the catalog's lowercase, quoted name: under
-/// the configured owner (upper-cased, as the catalog holds it) or in the
-/// current user's schema.
 #[test]
 fn the_versions_table_lookup_follows_the_owner() {
     let no_owner = SchemaConfig::default();
@@ -136,9 +120,6 @@ fn the_versions_table_lookup_follows_the_owner() {
     );
 }
 
-/// The re-check in `run_oracle_migrations` is the ahead check's verdict
-/// without its log: not ahead, ahead under the config's `version`, or
-/// the same refusal.
 #[test]
 fn the_ahead_verdict_is_the_same_with_and_without_the_log() {
     let migrations = three_migrations();
@@ -198,9 +179,6 @@ fn oracle_versions_table_ddl_with_owner() {
     assert!(ddl.contains("ADMIN.\"_schema_versions\""), "got: {ddl}");
 }
 
-/// A fresh database is stamped with every migration; a stamp that meets a
-/// record (another gateway, a table re-created under a stamped database)
-/// leaves it as it is.
 #[test]
 fn fresh_database_stamp_leaves_an_existing_record_as_it_is() {
     let sql = postgres_stamp_version_sql();
@@ -285,8 +263,6 @@ fn pending_migrations_error_includes_sql_and_hints() {
     );
 }
 
-/// The refusal names every way to opt in: the YAML key with the flag
-/// that loads its file, and the environment variable.
 #[test]
 fn pending_migrations_error_names_every_way_to_opt_in() {
     let schema = SchemaConfig::default();
@@ -309,9 +285,6 @@ fn pending_migrations_error_names_every_way_to_opt_in() {
     }
 }
 
-/// A store at or below this build's latest migration passes; one ahead
-/// of it is refused with the versions and the override named, unless the
-/// schema config's `version` reaches the store's.
 #[test]
 fn a_schema_ahead_of_this_build_is_refused_unless_the_version_setting_reaches_it() {
     let migrations: Vec<Migration> = (1..=3)
@@ -341,10 +314,6 @@ fn a_schema_ahead_of_this_build_is_refused_unless_the_version_setting_reaches_it
     assert!(schema_ahead_check("oracle", 99, &migrations, Some(100)).is_ok());
 }
 
-/// The prelude the two runners share: the migrations above the recorded
-/// version are pending, the schema config's `version` is a floor under
-/// it, nothing pending is `None`, and pending migrations without
-/// automatic migration are the refusal that names them.
 #[test]
 fn pending_migrations_follow_the_recorded_version_the_floor_and_the_automatic_setting() {
     let schema = SchemaConfig::default();
@@ -353,20 +322,15 @@ fn pending_migrations_follow_the_recorded_version_the_floor_and_the_automatic_se
         pending.map(|pending| pending.iter().map(|m| m.version).collect())
     };
 
-    // Nothing pending: the store is at the last version this build knows.
     let none = pending_migrations("postgres", 3, &migrations, None, false, &schema);
     assert_eq!(versions(none.unwrap()), None);
 
-    // Pending with automatic migration: the ones above the recorded version.
     let above = pending_migrations("postgres", 1, &migrations, None, true, &schema);
     assert_eq!(versions(above.unwrap()), Some(vec![2, 3]));
 
-    // The floor above the recorded version takes the version's place.
     let floored = pending_migrations("oracle", 1, &migrations, Some(2), true, &schema);
     assert_eq!(versions(floored.unwrap()), Some(vec![3]));
 
-    // Pending without automatic migration: the refusal, counted from the
-    // floor and naming only the migrations above it.
     let refused = pending_migrations("oracle", 1, &migrations, Some(2), false, &schema);
     let Err(err) = refused else {
         panic!("pending migrations without automatic migration are a refusal");

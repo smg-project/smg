@@ -1,5 +1,3 @@
-//! TLS certificate generation for unit and integration tests.
-
 use std::path::PathBuf;
 
 use openssl::{
@@ -15,9 +13,8 @@ use openssl::{
 };
 use tempfile::TempDir;
 
-/// The `*_str` accessors expose paths for `RouterConfig` builders.
+/// A test CA, server and client certificates and keys, written to a temporary directory.
 pub struct TestCertificates {
-    /// Temporary directory containing the certificate files.
     pub temp_dir: TempDir,
     pub ca_cert_path: PathBuf,
     pub ca_key_path: PathBuf,
@@ -28,8 +25,8 @@ pub struct TestCertificates {
 }
 
 impl TestCertificates {
-    /// Generate mTLS keys and a self-signed root CA that signs the localhost server certificate
-    /// and the client authentication certificate.
+    /// Generate mTLS keys and a self-signed root CA that signs the localhost server certificate and
+    /// the client authentication certificate.
     pub fn generate() -> Result<Self, Box<dyn std::error::Error>> {
         let temp_dir = TempDir::new()?;
         let base_path = temp_dir.path();
@@ -68,8 +65,7 @@ impl TestCertificates {
         })
     }
 
-    /// Write a CA-signed mesh certificate with loopback DNS and IP SANs for both listening and
-    /// dialing peers. Return the certificate and PKCS#8 key paths in `temp_dir`, in that order.
+    /// Return the certificate and PKCS#8 key paths in `temp_dir`, in that order.
     pub fn node_identity(
         &self,
         name: &str,

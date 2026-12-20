@@ -1,12 +1,8 @@
-//! The count of spans by size that a bench reads its percentiles from
-//! (`tests/common/spans.rs`): what it reads back of the spans it counted.
-
 #[path = "common/spans.rs"]
 mod spans;
 
 use spans::Spans;
 
-/// The size one counted span of `nanos` reads back as.
 fn read_back(nanos: u64) -> u64 {
     let mut spans = Spans::new();
     spans.count(nanos);
@@ -22,8 +18,6 @@ fn a_span_under_32_nanoseconds_reads_back_as_itself() {
 
 #[test]
 fn a_longer_span_reads_back_within_a_thirty_second_of_itself() {
-    // The first span of each power of two, one inside it and its last, up
-    // to the largest span.
     for power in 5..u64::BITS {
         let first = 1_u64 << power;
         for nanos in [first, first + first / 3, first + (first - 1)] {
@@ -38,8 +32,6 @@ fn a_longer_span_reads_back_within_a_thirty_second_of_itself() {
 
 #[test]
 fn the_middle_and_the_99th_percentile_stand_at_their_ranks() {
-    // A thousand spans, of 1 to 1,000 nanoseconds: half of them pass no
-    // more than 500, and 99 in a hundred no more than 990.
     let mut spans = Spans::new();
     for nanos in 1..=1_000 {
         spans.count(nanos);

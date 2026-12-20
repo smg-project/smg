@@ -34,11 +34,17 @@ use minijinja::{
 };
 use rustc_hash::FxHashSet;
 use serde::Serialize;
-use serde_json::{self, ser::Formatter, Value as JsonValue};
+use serde_json::{
+    self,
+    ser::{CharEscape, CompactFormatter, Formatter},
+    Value as JsonValue,
+};
 
 use crate::{
     encoders::marks, native::AddedTokens, python_chat::PythonChatRenderer, traits::SpecialTokens,
 };
+
+mod emit_split;
 
 /// Chat template content format
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -309,6 +315,10 @@ struct Nodes<'a> {
     /// `extends`, `import`, `from`), as the expression that names it (see
     /// `spells_its_templates`).
     templates: Vec<&'a Expr<'a>>,
+    /// Single-statement `~` concatenation `EmitExpr` nodes collected during the AST walk.
+    concat_emits: Vec<(usize, &'a Expr<'a>)>,
+    /// Whether any disallowed block or dynamic filter/test lookup blocks emit-split lowering.
+    emit_split_blocked: bool,
 }
 
 impl<'a> Nodes<'a> {
@@ -327,9 +337,24 @@ impl<'a> Nodes<'a> {
     fn stmt(&mut self, stmt: &'a Stmt<'a>, macros: &mut Vec<&'a Macro<'a>>) {
         match stmt {
             Stmt::Template(t) => self.stmts(&t.children, macros),
-            Stmt::EmitExpr(e) => self.expr(&e.expr),
+            Stmt::EmitExpr(e) => {
+                let calls_before = self.calls.len();
+                self.expr(&e.expr);
+                if self.calls.len() == calls_before
+                    && matches!(
+                        &e.expr,
+                        Expr::BinOp(binop) if matches!(binop.op, BinOpKind::Concat)
+                    )
+                {
+                    self.concat_emits
+                        .push((e.span().start_offset as usize, &e.expr));
+                }
+            }
             Stmt::EmitRaw(_) | Stmt::Continue(_) | Stmt::Break(_) => {}
             Stmt::ForLoop(fl) => {
+                if fl.recursive {
+                    self.emit_split_blocked = true;
+                }
                 self.loops.push((fl, macros.clone()));
                 self.expr(&fl.target);
                 self.expr(&fl.iter);
@@ -345,6 +370,7 @@ impl<'a> Nodes<'a> {
                 self.stmts(&ic.false_body, macros);
             }
             Stmt::WithBlock(w) => {
+                self.emit_split_blocked = true;
                 for (target, value) in &w.assignments {
                     self.expr(target);
                     self.expr(value);
@@ -364,6 +390,7 @@ impl<'a> Nodes<'a> {
                 self.stmts(&s.body, macros);
             }
             Stmt::AutoEscape(a) => {
+                self.emit_split_blocked = true;
                 self.expr(&a.enabled);
                 self.stmts(&a.body, macros);
             }
@@ -371,12 +398,17 @@ impl<'a> Nodes<'a> {
                 self.expr(&f.filter);
                 self.stmts(&f.body, macros);
             }
-            Stmt::Block(b) => self.stmts(&b.body, macros),
+            Stmt::Block(b) => {
+                self.emit_split_blocked = true;
+                self.stmts(&b.body, macros);
+            }
             Stmt::Import(i) => {
+                self.emit_split_blocked = true;
                 self.template(&i.expr);
                 self.expr(&i.name);
             }
             Stmt::FromImport(f) => {
+                self.emit_split_blocked = true;
                 self.template(&f.expr);
                 for (name, alias) in &f.names {
                     self.expr(name);
@@ -385,8 +417,14 @@ impl<'a> Nodes<'a> {
                     }
                 }
             }
-            Stmt::Extends(e) => self.template(&e.name),
-            Stmt::Include(i) => self.template(&i.name),
+            Stmt::Extends(e) => {
+                self.emit_split_blocked = true;
+                self.template(&e.name);
+            }
+            Stmt::Include(i) => {
+                self.emit_split_blocked = true;
+                self.template(&i.name);
+            }
             Stmt::Macro(m) => {
                 self.macros.push(m);
                 for default in &m.defaults {
@@ -400,13 +438,17 @@ impl<'a> Nodes<'a> {
             // template (jinja2 keeps the two apart); its parameter defaults
             // are expressions of the template, as a macro's are.
             Stmt::CallBlock(cb) => {
+                self.emit_split_blocked = true;
                 self.call(&cb.call);
                 for default in &cb.macro_decl.defaults {
                     self.expr(default);
                 }
                 self.stmts(&cb.macro_decl.body, macros);
             }
-            Stmt::Do(d) => self.call(&d.call),
+            Stmt::Do(d) => {
+                self.emit_split_blocked = true;
+                self.call(&d.call);
+            }
         }
     }
 
@@ -465,12 +507,23 @@ impl<'a> Nodes<'a> {
                 }
             }
             Expr::Filter(f) => {
+                // Intentionally wider than dynamic `get_filter` lookups (`map(attribute=...)` and
+                // static non-`filter` `select*`/`reject*` tests also fail closed to stay simple).
+                if matches!(
+                    f.name,
+                    "map" | "select" | "reject" | "selectattr" | "rejectattr"
+                ) {
+                    self.emit_split_blocked = true;
+                }
                 if let Some(e) = &f.expr {
                     self.expr(e);
                 }
                 self.args(&f.args);
             }
             Expr::Test(t) => {
+                if t.name == "filter" {
+                    self.emit_split_blocked = true;
+                }
                 self.expr(&t.expr);
                 self.args(&t.args);
             }
@@ -919,6 +972,8 @@ struct Detected {
     /// Whether the root `set` statements build values and the template only
     /// writes them ([`built_values_read_plainly`]).
     writes_built_constants: bool,
+    /// Pre-lowered template source from the single detection AST parse, when rewritten.
+    lowered: Option<String>,
 }
 
 /// Single-pass detection of content format, think-in-prefill, thinking toggle,
@@ -936,6 +991,7 @@ fn detect_all(template: &str) -> Detected {
         prefill_opens_think_block,
         names_read,
         writes_built_constants,
+        lowered,
     ) = detect_all_with_ast(template);
     Detected {
         content_format,
@@ -946,6 +1002,7 @@ fn detect_all(template: &str) -> Detected {
         prefill_opens_think_block,
         names_read,
         writes_built_constants,
+        lowered,
     }
 }
 
@@ -961,6 +1018,7 @@ fn detect_all_with_ast(
     bool,
     Option<HashSet<String>>,
     bool,
+    Option<String>,
 ) {
     let template = plain_generation_blocks(template);
     let ast = match parse(
@@ -970,7 +1028,7 @@ fn detect_all_with_ast(
         WhitespaceConfig::default(),
     ) {
         Ok(ast) => ast,
-        Err(_) => return (ChatTemplateContentFormat::String, false, false, None, false),
+        Err(_) => return Default::default(),
     };
 
     let nodes = Nodes::of(&ast);
@@ -985,12 +1043,14 @@ fn detect_all_with_ast(
     let namespaces = namespaces(&sets);
     let writes_built_constants =
         built_values_read_plainly(&ast, &computed_statements(sets).0, &namespaces);
+    let lowered = emit_split::split_emit_concats_from_nodes(&template, &nodes).0;
     (
         content_format,
         think_in_prefill,
         prefill_opens_think_block,
         names_read,
         writes_built_constants,
+        lowered,
     )
 }
 
@@ -1622,6 +1682,8 @@ struct PythonJsonFormatter<'a> {
     indent: Option<&'a [u8]>,
     separators: JsonSeparators,
     ensure_ascii: bool,
+    preserve_marks: bool,
+    in_mark: bool,
 }
 
 impl<'a> PythonJsonFormatter<'a> {
@@ -1636,6 +1698,8 @@ impl<'a> PythonJsonFormatter<'a> {
             indent,
             separators,
             ensure_ascii,
+            preserve_marks: PRESERVE_MARKS.with(std::cell::Cell::get),
+            in_mark: false,
         }
     }
 
@@ -1682,20 +1746,65 @@ where
     ])
 }
 
+thread_local! {
+    static PRESERVE_MARKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct PreserveMarks(bool);
+
+impl Drop for PreserveMarks {
+    fn drop(&mut self) {
+        PRESERVE_MARKS.with(|f| f.set(self.0));
+    }
+}
+
 impl Formatter for PythonJsonFormatter<'_> {
+    fn write_char_escape<W>(&mut self, writer: &mut W, char_escape: CharEscape) -> io::Result<()>
+    where
+        W: ?Sized + io::Write,
+    {
+        if self.in_mark {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "tojson cannot escape characters inside a control token",
+            ));
+        }
+        CompactFormatter.write_char_escape(writer, char_escape)
+    }
+
     fn write_string_fragment<W>(&mut self, writer: &mut W, fragment: &str) -> io::Result<()>
     where
         W: ?Sized + io::Write,
     {
         if !self.ensure_ascii {
+            if self.preserve_marks && marks::has_marks(fragment) {
+                for ch in fragment.chars() {
+                    if ch == marks::START {
+                        self.in_mark = true;
+                    } else if ch == marks::END {
+                        self.in_mark = false;
+                    }
+                }
+            }
             return writer.write_all(fragment.as_bytes());
         }
 
         for ch in fragment.chars() {
-            if ch.is_ascii() {
+            if self.preserve_marks && matches!(ch, marks::START | marks::END) {
+                self.in_mark = ch == marks::START;
                 let mut buf = [0; 4];
                 writer.write_all(ch.encode_utf8(&mut buf).as_bytes())?;
                 continue;
+            }
+            if ch.is_ascii() {
+                writer.write_all(&[ch as u8])?;
+                continue;
+            }
+            if self.in_mark {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "tojson(ensure_ascii=true) cannot escape non-ASCII control token",
+                ));
             }
 
             let code = ch as u32;
@@ -2101,6 +2210,38 @@ impl std::fmt::Display for TemplateFailure {
 
 impl std::error::Error for TemplateFailure {}
 
+/// Render error naming an offending index in the `messages` slice passed to the renderer.
+#[derive(Debug)]
+pub struct IndexedMessageError {
+    pub(crate) prefix: &'static str,
+    pub(crate) index: usize,
+    pub(crate) context: String,
+}
+
+impl IndexedMessageError {
+    pub fn find(error: &anyhow::Error) -> Option<&Self> {
+        error.chain().find_map(|cause| cause.downcast_ref::<Self>())
+    }
+
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
+    pub fn format_with_index(&self, index: Option<usize>) -> String {
+        let detail = crate::encoders::InvalidToolMessagesDisplay(index, &self.context);
+        format!("{}: {detail}", self.prefix)
+    }
+}
+
+impl std::fmt::Display for IndexedMessageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let detail = crate::encoders::InvalidToolMessagesDisplay(Some(self.index), &self.context);
+        write!(f, "{}: {detail}", self.prefix)
+    }
+}
+
+impl std::error::Error for IndexedMessageError {}
+
 /// Whether an error of rendering `template` is the template's own, whatever
 /// its caller handed it ([`TemplateFailure`]).
 ///
@@ -2153,10 +2294,9 @@ fn is_the_templates_own(error: &MinijinjaError, template: &Template<'_, '_>) -> 
         // value may be the caller's.
         ErrorKind::UnknownFilter | ErrorKind::UnknownTest => error.detail().is_some(),
         // A write failed, to the output or of a value as text: the engine
-        // makes this kind of every `fmt::Error`, the ones `python_formatter`
-        // passes up among them. A render writes into memory, where a write
-        // does not fail, and the values of its context format without fail,
-        // so no value brings it about.
+        // makes this kind of every `fmt::Error`. A render writes into memory,
+        // where a write does not fail, and the values of its context format
+        // without fail, so no value brings it about.
         ErrorKind::WriteFailure => true,
         // An operation on values the engine or a function could not run: an
         // operator over the wrong kinds, a value that is not callable or not
@@ -3371,6 +3511,16 @@ fn probes(raw_tool_call_arguments: bool) -> [Probe; 5] {
 /// The template is stored under the name `"chat"` using owned storage so the
 /// environment carries no borrows.
 fn build_environment(template: String) -> Result<Environment<'static>> {
+    let lowered = emit_split::split_emit_concats(&plain_generation_blocks(&template));
+    build_environment_with_lowered(template, lowered)
+}
+
+/// Builds an `Environment<'static>` using a pre-lowered template when available, falling back to
+/// the original template if compiling the rewritten source fails.
+fn build_environment_with_lowered(
+    template: String,
+    lowered: Option<String>,
+) -> Result<Environment<'static>> {
     let template = match plain_generation_blocks(&template) {
         Cow::Borrowed(_) => template,
         Cow::Owned(rewritten) => rewritten,
@@ -3389,16 +3539,36 @@ fn build_environment(template: String) -> Result<Environment<'static>> {
     env.set_formatter(python_formatter);
 
     // Register the template with owned storage (no lifetime dependency on caller)
-    env.add_template_owned("chat".to_owned(), template)
-        .map_err(|e| ChatTemplateLoadError::new(format!("Failed to add template: {e}")))?;
+    let (compiled, was_lowered) = match lowered {
+        Some(rewritten) => match env.add_template_owned("chat".to_owned(), rewritten) {
+            Ok(()) => (Ok(()), true),
+            Err(error) => {
+                tracing::debug!(
+                    error = %error,
+                    "emit_split rewrite did not compile; using the template as written"
+                );
+                (env.add_template_owned("chat".to_owned(), template), false)
+            }
+        },
+        None => (env.add_template_owned("chat".to_owned(), template), false),
+    };
+    compiled.map_err(|e| ChatTemplateLoadError::new(format!("Failed to add template: {e}")))?;
 
     // Enable Python method compatibility (e.g., str.startswith, str.endswith)
-    env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+    env.set_unknown_method_callback(python_method_callback);
 
     // Register custom tojson filter compatible with HuggingFace transformers
     // This overrides minijinja's built-in tojson to support additional kwargs
     // like ensure_ascii, separators, and sort_keys that HuggingFace templates use
     env.add_filter("tojson", tojson_filter);
+    if was_lowered {
+        use minijinja::{AutoEscape, UndefinedBehavior};
+        debug_assert_eq!(env.undefined_behavior(), UndefinedBehavior::Lenient);
+        debug_assert!(env
+            .get_template("chat")
+            .is_ok_and(|t| get_compiled_template(&t).initial_auto_escape == AutoEscape::None));
+        emit_split::register_filters(&mut env);
+    }
     // Jinja2's `string` and `trim` filters start with `str(value)` too: a
     // value `spelled_by_python` (a sequence, a map, a float) is written as
     // Python spells it.
@@ -3447,17 +3617,23 @@ fn python_random_filter(state: &State, value: &Value) -> Result<Value, Minijinja
 /// value `spelled_by_python` (a sequence, a map, a float) is written as
 /// Python spells it (see `python_formatter`), anything else keeps
 /// minijinja's spelling.
-fn python_str(value: &Value) -> Cow<'_, str> {
+fn python_str(value: &Value) -> std::result::Result<Cow<'_, str>, MinijinjaError> {
     match value.kind() {
-        ValueKind::String => Cow::Borrowed(value.as_str().unwrap_or_default()),
+        ValueKind::String => Ok(Cow::Borrowed(value.as_str().unwrap_or_default())),
         _ if spelled_by_python(value) => {
             let mut text = String::new();
-            // Writing into a String cannot fail.
-            let _ = write_python_repr(&mut text, value);
-            Cow::Owned(text)
+            write_python_repr(&mut text, value).map_err(|_| repr_control_escape_error())?;
+            Ok(Cow::Owned(text))
         }
-        _ => Cow::Owned(value.to_string()),
+        _ => Ok(Cow::Owned(value.to_string())),
     }
+}
+
+fn repr_control_escape_error() -> MinijinjaError {
+    MinijinjaError::new(
+        ErrorKind::InvalidOperation,
+        "repr cannot escape characters inside a control token",
+    )
 }
 
 /// Whether `str(value)` differs from the template engine's own spelling: a
@@ -3474,10 +3650,10 @@ fn spelled_by_python(value: &Value) -> bool {
 
 /// Jinja2's `string` filter, `str(value)`: a value `spelled_by_python` comes
 /// out as Python spells it, as it does from `{{ x }}`.
-fn python_string_filter(value: Value) -> Value {
+fn python_string_filter(value: Value) -> std::result::Result<Value, MinijinjaError> {
     match value.kind() {
-        ValueKind::String => value,
-        _ => Value::from(python_str(&value).into_owned()),
+        ValueKind::String => Ok(value),
+        _ => Ok(Value::from(python_str(&value)?.into_owned())),
     }
 }
 
@@ -3504,25 +3680,28 @@ fn trim_with_chars<'a>(text: &'a str, chars: &str) -> &'a str {
 
 /// Jinja2's `trim` filter, `str(value).strip(chars)`: the same `str` as the
 /// `string` filter, then minijinja's trim.
-fn python_trim_filter(value: Value, chars: Option<Cow<'_, str>>) -> Value {
+fn python_trim_filter(
+    value: Value,
+    chars: Option<Cow<'_, str>>,
+) -> std::result::Result<Value, MinijinjaError> {
     if is_plain_string(&value) {
         let text = value.as_str().unwrap_or_default();
         let trimmed = match chars.as_deref() {
             Some(chars) => trim_with_chars(text, chars),
             None => text.trim(),
         };
-        return if trimmed.len() == text.len() {
+        return Ok(if trimmed.len() == text.len() {
             value
         } else {
             Value::from(trimmed)
-        };
+        });
     }
-    let text = python_str(&value);
+    let text = python_str(&value)?;
     let trimmed = match chars.as_deref() {
         Some(chars) => trim_with_chars(&text, chars),
         None => text.trim(),
     };
-    Value::from(trimmed)
+    Ok(Value::from(trimmed))
 }
 
 fn resolve_join_attr(
@@ -3570,12 +3749,12 @@ fn python_join_filter(
         return if is_plain_string(&first) {
             Ok(first)
         } else {
-            Ok(Value::from(python_str(&first).into_owned()))
+            Ok(Value::from(python_str(&first)?.into_owned()))
         };
     };
     let second = resolve_join_attr(second, attr)?;
-    let first_str = python_str(&first);
-    let second_str = python_str(&second);
+    let first_str = python_str(&first)?;
+    let second_str = python_str(&second)?;
     let mut text = String::with_capacity(first_str.len() + joiner.len() + second_str.len());
     text.push_str(&first_str);
     text.push_str(joiner);
@@ -3583,9 +3762,292 @@ fn python_join_filter(
     for item in iter {
         text.push_str(joiner);
         let item = resolve_join_attr(item, attr)?;
-        text.push_str(&python_str(&item));
+        text.push_str(&python_str(&item)?);
     }
     Ok(Value::from(text))
+}
+
+fn python_method_callback(
+    state: &State,
+    value: &Value,
+    method: &str,
+    args: &[Value],
+) -> std::result::Result<Value, MinijinjaError> {
+    if method == "replace"
+        && value.kind() == ValueKind::String
+        && PRESERVE_MARKS.with(std::cell::Cell::get)
+        && marks::has_marks(value.as_str().unwrap_or_default())
+        && matches!(args.len(), 2 | 3)
+    {
+        if let (Some(old), Some(new)) = (args[0].as_str(), args[1].as_str()) {
+            let count = match args.get(2) {
+                Some(v) => Some(i64::try_from(v.clone())?),
+                None => None,
+            };
+            return python_replace_filter(
+                value.clone(),
+                Cow::Borrowed(old),
+                Cow::Borrowed(new),
+                count,
+            );
+        }
+    }
+    minijinja_contrib::pycompat::unknown_method_callback(state, value, method, args)
+}
+
+fn replace_with_limit(
+    piece: &str,
+    old: &str,
+    new: &str,
+    rem: &mut Option<usize>,
+    skip_leading_empty: bool,
+) -> String {
+    if *rem == Some(0) {
+        return piece.to_owned();
+    }
+    if old.is_empty() {
+        let mut out = String::with_capacity(piece.len());
+        let mut take = || match rem {
+            None => true,
+            Some(0) => false,
+            Some(r) => {
+                *r -= 1;
+                true
+            }
+        };
+        if !skip_leading_empty && take() {
+            out.push_str(new);
+        }
+        for ch in piece.chars() {
+            out.push(ch);
+            if take() {
+                out.push_str(new);
+            }
+        }
+        return out;
+    }
+    match rem {
+        None => piece.replace(old, new),
+        Some(r) => {
+            let hits = piece.match_indices(old).take(*r).count();
+            *r -= hits;
+            if hits == 0 {
+                piece.to_owned()
+            } else {
+                piece.replacen(old, new, hits)
+            }
+        }
+    }
+}
+
+fn replace_control_piece(
+    piece: &str,
+    old: &str,
+    new: &str,
+    rem: &mut Option<usize>,
+    started: bool,
+    out: &mut String,
+) -> (bool, bool, bool) {
+    if *rem == Some(0) {
+        out.push(marks::START);
+        out.push_str(piece);
+        out.push(marks::END);
+        return (true, false, false);
+    }
+    if old.is_empty() {
+        let mut take = || match rem {
+            None => true,
+            Some(0) => false,
+            Some(r) => {
+                *r -= 1;
+                true
+            }
+        };
+        if piece.chars().count() == 1 {
+            let pre = !started && take();
+            if pre {
+                out.push_str(new);
+            }
+            out.push(marks::START);
+            out.push_str(piece);
+            out.push(marks::END);
+            let suf = take();
+            if suf {
+                out.push_str(new);
+            }
+            return (true, pre && !new.is_empty(), suf && !new.is_empty());
+        }
+        if *rem == Some(1) && !started {
+            *rem = Some(0);
+            out.push_str(new);
+            out.push(marks::START);
+            out.push_str(piece);
+            out.push(marks::END);
+            return (true, !new.is_empty(), false);
+        }
+        out.push_str(&replace_with_limit(piece, old, new, rem, started));
+        return (false, false, false);
+    }
+    let limit = rem.unwrap_or(usize::MAX);
+    let mut matches = piece.match_indices(old).take(limit);
+    let first = matches.next();
+    let second = matches.next();
+    match (first, second) {
+        (None, _) => {
+            out.push(marks::START);
+            out.push_str(piece);
+            out.push(marks::END);
+            (true, false, false)
+        }
+        (Some((start, _)), None) => {
+            if let Some(r) = rem {
+                *r -= 1;
+            }
+            let end = start + old.len();
+            let prefix_insert = (start == 0 && end < piece.len())
+                .then(|| new.strip_suffix(old))
+                .flatten();
+            let suffix_insert = (end == piece.len() && start > 0)
+                .then(|| new.strip_prefix(old))
+                .flatten();
+            let whole_insert = (start == 0 && end == piece.len())
+                .then(|| match (new.strip_prefix(old), new.strip_suffix(old)) {
+                    (Some(s), None) => Some(("", s)),
+                    (None, Some(p)) => Some((p, "")),
+                    _ => None,
+                })
+                .flatten();
+            if let Some(prefix) = prefix_insert {
+                out.push_str(prefix);
+                out.push(marks::START);
+                out.push_str(piece);
+                out.push(marks::END);
+                (true, !prefix.is_empty(), false)
+            } else if let Some(suffix) = suffix_insert {
+                out.push(marks::START);
+                out.push_str(piece);
+                out.push(marks::END);
+                out.push_str(suffix);
+                (true, false, !suffix.is_empty())
+            } else if let Some((prefix, suffix)) = whole_insert {
+                out.push_str(prefix);
+                out.push(marks::START);
+                out.push_str(piece);
+                out.push(marks::END);
+                out.push_str(suffix);
+                (true, !prefix.is_empty(), !suffix.is_empty())
+            } else {
+                out.push_str(&piece[..start]);
+                out.push_str(new);
+                out.push_str(&piece[end..]);
+                (false, false, false)
+            }
+        }
+        (Some(_), Some(_)) => {
+            out.push_str(&replace_with_limit(piece, old, new, rem, started));
+            (false, false, false)
+        }
+    }
+}
+
+/// Preserves marks only on unchanged controls; rejects changed output adjacent to an unpaired mark.
+fn replace_preserving_marks(
+    text: &str,
+    old: &str,
+    new: &str,
+    limit: Option<usize>,
+) -> std::result::Result<String, MinijinjaError> {
+    let mut out = String::with_capacity(text.len());
+    let mut rem = limit;
+    let mut started = false;
+    let mut dirty_since_mark = false;
+    let mut open_unpaired_start = false;
+    let mut rest = text;
+    let unmatched_edit = || {
+        MinijinjaError::new(
+            ErrorKind::InvalidOperation,
+            "replace cannot edit an unmatched control fragment",
+        )
+    };
+    while let Some(pos) = rest.find([marks::START, marks::END]) {
+        let before = &rest[..pos];
+        if !before.is_empty() {
+            let replaced = replace_with_limit(before, old, new, &mut rem, started);
+            if replaced != before {
+                if open_unpaired_start {
+                    return Err(unmatched_edit());
+                }
+                dirty_since_mark = true;
+            }
+            out.push_str(&replaced);
+            started = true;
+        }
+        let Some(mark) = rest[pos..].chars().next() else {
+            break;
+        };
+        let after = &rest[pos + mark.len_utf8()..];
+        if mark == marks::START {
+            if let Some(next_pos) = after.find([marks::START, marks::END]) {
+                if let Some(next_mark) = after[next_pos..].chars().next() {
+                    if next_mark == marks::END && next_pos > 0 {
+                        let (kept_marks, wrote_prefix, wrote_suffix) = replace_control_piece(
+                            &after[..next_pos],
+                            old,
+                            new,
+                            &mut rem,
+                            started,
+                            &mut out,
+                        );
+                        if kept_marks {
+                            if open_unpaired_start && wrote_prefix {
+                                return Err(unmatched_edit());
+                            }
+                            open_unpaired_start = false;
+                            dirty_since_mark = wrote_suffix;
+                        } else {
+                            if open_unpaired_start {
+                                return Err(unmatched_edit());
+                            }
+                            dirty_since_mark = true;
+                        }
+                        started = true;
+                        rest = &after[next_pos + next_mark.len_utf8()..];
+                        continue;
+                    }
+                }
+            }
+            let tail_end = after
+                .find([marks::START, marks::END])
+                .unwrap_or(after.len());
+            let tail = &after[..tail_end];
+            let replaced = replace_with_limit(tail, old, new, &mut rem, started);
+            if replaced != tail {
+                return Err(unmatched_edit());
+            }
+            out.push(marks::START);
+            out.push_str(&replaced);
+            open_unpaired_start = true;
+            dirty_since_mark = false;
+            started |= !tail.is_empty();
+            rest = &after[tail_end..];
+            continue;
+        }
+        if dirty_since_mark {
+            return Err(unmatched_edit());
+        }
+        out.push(mark);
+        open_unpaired_start = false;
+        dirty_since_mark = false;
+        rest = after;
+    }
+    if !rest.is_empty() {
+        let replaced = replace_with_limit(rest, old, new, &mut rem, started);
+        if open_unpaired_start && replaced != rest {
+            return Err(unmatched_edit());
+        }
+        out.push_str(&replaced);
+    }
+    Ok(out)
 }
 
 /// Jinja2's `replace` filter, `str(value).replace(old, new, count)`: a
@@ -3595,53 +4057,72 @@ fn python_replace_filter(
     old: Cow<'_, str>,
     new: Cow<'_, str>,
     count: Option<i64>,
-) -> Value {
+) -> std::result::Result<Value, MinijinjaError> {
     let limit = count.and_then(|count| usize::try_from(count).ok());
     if is_plain_string(&value) {
         let text = value.as_str().unwrap_or_default();
         if limit == Some(0) || old == new || (!old.is_empty() && !text.contains(&*old)) {
-            return value;
+            return Ok(value);
         }
-        return match limit {
+        if PRESERVE_MARKS.with(std::cell::Cell::get)
+            && marks::has_marks(text)
+            && !marks::has_marks(&old)
+        {
+            return Ok(Value::from(replace_preserving_marks(
+                text, &old, &new, limit,
+            )?));
+        }
+        return Ok(match limit {
             Some(count) => Value::from(text.replacen(&*old, &new, count)),
             None => Value::from(text.replace(&*old, &new)),
-        };
+        });
     }
-    let text = python_str(&value);
-    match limit {
+    let text = python_str(&value)?;
+    if limit == Some(0) || old == new || (!old.is_empty() && !text.contains(&*old)) {
+        return Ok(Value::from(text.into_owned()));
+    }
+    if PRESERVE_MARKS.with(std::cell::Cell::get)
+        && marks::has_marks(&text)
+        && !marks::has_marks(&old)
+    {
+        return Ok(Value::from(replace_preserving_marks(
+            &text, &old, &new, limit,
+        )?));
+    }
+    Ok(match limit {
         Some(count) => Value::from(text.replacen(&*old, &new, count)),
         None => Value::from(text.replace(&*old, &new)),
-    }
+    })
 }
 
 /// Jinja2's `upper` filter, `str(value).upper()`.
-fn python_upper_filter(value: Value) -> Value {
+fn python_upper_filter(value: Value) -> std::result::Result<Value, MinijinjaError> {
     if is_plain_string(&value) {
         let text = value.as_str().unwrap_or_default();
         if text
             .bytes()
             .all(|b| b.is_ascii() && !b.is_ascii_lowercase())
         {
-            return value;
+            return Ok(value);
         }
-        return Value::from(text.to_uppercase());
+        return Ok(Value::from(text.to_uppercase()));
     }
-    Value::from(python_str(&value).to_uppercase())
+    Ok(Value::from(python_str(&value)?.to_uppercase()))
 }
 
 /// Jinja2's `lower` filter, `str(value).lower()`.
-fn python_lower_filter(value: Value) -> Value {
+fn python_lower_filter(value: Value) -> std::result::Result<Value, MinijinjaError> {
     if is_plain_string(&value) {
         let text = value.as_str().unwrap_or_default();
         if text
             .bytes()
             .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
         {
-            return value;
+            return Ok(value);
         }
-        return Value::from(text.to_lowercase());
+        return Ok(Value::from(text.to_lowercase()));
     }
-    Value::from(python_str(&value).to_lowercase())
+    Ok(Value::from(python_str(&value)?.to_lowercase()))
 }
 
 /// Jinja2's `capitalize` filter, `str(value).capitalize()`: the first
@@ -3651,10 +4132,10 @@ fn python_lower_filter(value: Value) -> Value {
 /// word first). Python 3.8+ title-cases the first character: the same as
 /// upper-casing it but for `ß`, the digraphs, the ligatures, Georgian and
 /// the Greek letters with an iota subscript.
-fn python_capitalize_filter(value: Value) -> String {
-    let text = python_str(&value);
+fn python_capitalize_filter(value: Value) -> std::result::Result<String, MinijinjaError> {
+    let text = python_str(&value)?;
     let Some(first) = text.chars().next() else {
-        return String::new();
+        return Ok(String::new());
     };
     // The whole string lower-cased keeps the first character in the sigma
     // rule's context, as CPython's `capitalize` reads it; the first
@@ -3664,7 +4145,7 @@ fn python_capitalize_filter(value: Value) -> String {
     let mut out = String::with_capacity(lowered.len());
     out.extend(first.to_uppercase());
     out.push_str(&lowered[first_lowered..]);
-    out
+    Ok(out)
 }
 
 /// Jinja2's `title` filter (not Python's `str.title()`): each word's first
@@ -3673,9 +4154,9 @@ fn python_capitalize_filter(value: Value) -> String {
 /// after a run of `-`, `(`, `{`, `[`, `<` or Python's `\s` (Jinja2's
 /// `_word_beginning_split_re`, `([-\s({\[<]+)`; see `python_isspace`), on
 /// the Python `str`.
-fn python_title_filter(value: Value) -> String {
+fn python_title_filter(value: Value) -> std::result::Result<String, MinijinjaError> {
     let is_separator = |c: char| python_isspace(c) || matches!(c, '-' | '(' | '{' | '[' | '<');
-    let text = python_str(&value);
+    let text = python_str(&value)?;
     let mut out = String::with_capacity(text.len());
     let mut rest: &str = &text;
     while let Some(start) = rest.find(|c: char| !is_separator(c)) {
@@ -3690,7 +4171,7 @@ fn python_title_filter(value: Value) -> String {
         rest = &word[end..];
     }
     out.push_str(rest);
-    out
+    Ok(out)
 }
 
 /// The output formatter of `{{ }}`: a sequence, a map or a float is written
@@ -3709,7 +4190,7 @@ fn python_formatter(
     value: &Value,
 ) -> std::result::Result<(), MinijinjaError> {
     if spelled_by_python(value) {
-        write_python_repr(out, value).map_err(Into::into)
+        write_python_repr(out, value).map_err(|_| repr_control_escape_error())
     } else {
         minijinja::escape_formatter(out, state, value)
     }
@@ -3721,7 +4202,7 @@ fn python_formatter(
 /// checkpoint's template would.
 pub(crate) fn python_repr(value: &JsonValue) -> String {
     let mut text = String::new();
-    // Writing into a String cannot fail.
+    // Called only outside marked renders (`PRESERVE_MARKS == false`), so formatting into String cannot fail.
     let _ = write_python_repr(&mut text, &Value::from_serialize(value));
     text
 }
@@ -3846,13 +4327,22 @@ fn write_python_str(out: &mut dyn std::fmt::Write, text: &str) -> std::fmt::Resu
     // The text is written in runs between the characters that need an
     // escape; printable ASCII, the common case, is one run.
     let mut plain = 0;
+    let preserve_marks = PRESERVE_MARKS.with(std::cell::Cell::get);
+    let mut in_mark = false;
     for (at, c) in text.char_indices() {
+        if preserve_marks && matches!(c, marks::START | marks::END) {
+            in_mark = c == marks::START;
+            continue;
+        }
         let code = c as u32;
         if (0x20..0x7f).contains(&code) && c != '\\' && c != quote {
             continue;
         }
         if code >= 0x80 && python_printable(c) {
             continue;
+        }
+        if in_mark {
+            return Err(std::fmt::Error);
         }
         out.write_str(&text[plain..at])?;
         match c {
@@ -5251,6 +5741,9 @@ pub struct ChatTemplateState {
     /// control spellings marked, and the load reads no other for one (see
     /// [`Self::control_bindings`]).
     writes_built_constants: bool,
+    /// Unlowered source kept when `emit_split` rewrote `env`; all post-load analyses read this so
+    /// every observable of a loaded template other than render speed equals the unlowered build.
+    original_source: Option<String>,
 }
 
 impl std::fmt::Debug for ChatTemplateState {
@@ -5277,12 +5770,19 @@ impl ChatTemplateState {
             prefill_opens_think_block,
             names_read,
             writes_built_constants,
+            lowered,
         } = template.as_ref().map(|t| detect_all(t)).unwrap_or_default();
         let developer_role_supported = template
             .as_deref()
             .is_none_or(detect_developer_role_support);
         let root_role_supported = template.as_deref().is_none_or(detect_root_role_support);
-        let env = template.map(build_environment).transpose()?;
+        let original_source = template
+            .as_deref()
+            .filter(|_| lowered.is_some())
+            .map(|t| plain_generation_blocks(t).into_owned());
+        let env = template
+            .map(|t| build_environment_with_lowered(t, lowered))
+            .transpose()?;
         let mut state = Self {
             env,
             python_fallback: OnceLock::new(),
@@ -5302,6 +5802,7 @@ impl ChatTemplateState {
             marked: false,
             names_read,
             writes_built_constants,
+            original_source,
         };
         state.settle_by_behaviour(boolean_toggle);
         Ok(state)
@@ -5519,6 +6020,7 @@ impl ChatTemplateState {
             marked: false,
             names_read: None,
             writes_built_constants: false,
+            original_source: None,
         }
     }
 
@@ -5656,6 +6158,10 @@ impl ChatTemplateState {
             )
         })?;
 
+        let _preserve_marks = self
+            .marked
+            .then(|| PreserveMarks(PRESERVE_MARKS.with(|f| f.replace(true))));
+
         // The serving engine hands an "openai"-format template every message's string content
         // as a one-item text part list (`_parse_chat_message_content`: a `str`
         // becomes `[{"type": "text", "text": ...}]`, and in that format the
@@ -5723,6 +6229,14 @@ impl ChatTemplateState {
         render_chat_template(env, messages, params, &self.output_len)
     }
 
+    /// Returns the unlowered source when `emit_split` rewrote `env`, so every post-load analysis
+    /// sees the original template and all observables other than render speed stay unchanged.
+    fn source_of<'a>(&'a self, tmpl: &'a Template<'_, '_>) -> &'a str {
+        self.original_source
+            .as_deref()
+            .unwrap_or_else(|| tmpl.source())
+    }
+
     /// Compiles the templates (this one, the `tool_use` one, the processor's)
     /// with every control spelling `controls` knows between the marks of
     /// `encoders::marks`, so a render tells the control tokens the template
@@ -5734,9 +6248,11 @@ impl ChatTemplateState {
     /// templates of such a family write their spellings only.
     pub(crate) fn mark_controls(&mut self, controls: &AddedTokens) -> Result<()> {
         if let Some(env) = &self.env {
-            let source = env.get_template("chat")?.source().to_owned();
+            let tmpl = env.get_template("chat")?;
+            let source = self.source_of(&tmpl).to_owned();
             if let Cow::Owned(marked) = marks::mark_controls(&source, controls) {
                 self.env = Some(build_environment(marked)?);
+                self.original_source = None;
             }
         }
         self.marked = true;
@@ -5877,6 +6393,7 @@ impl ChatTemplateState {
             envs.push(state.built_controls_marked(bindings, controls, &added, special_tokens)?);
         }
         self.env = Some(own);
+        self.original_source = None;
         self.marked = true;
         for (state, env) in [&mut self.tool_use, &mut self.processor]
             .into_iter()
@@ -5884,6 +6401,7 @@ impl ChatTemplateState {
             .zip(envs)
         {
             state.env = Some(env);
+            state.original_source = None;
             state.marked = true;
         }
         tracing::info!(
@@ -5918,6 +6436,7 @@ impl ChatTemplateState {
             marked: false,
             names_read: None,
             writes_built_constants: false,
+            original_source: None,
         }
     }
 
@@ -5972,7 +6491,7 @@ impl ChatTemplateState {
         let Ok(template) = plain.get_template("chat") else {
             return Vec::new();
         };
-        let source = template.source();
+        let source = self.source_of(&template);
         let sets = root_sets(source);
         let namespaces = namespaces(&sets);
         let (mut computed, unsettled) = computed_statements(sets);
@@ -6119,7 +6638,7 @@ impl ChatTemplateState {
     ) -> Option<Environment<'static>> {
         let plain = self.env.as_ref()?;
         let template = plain.get_template("chat").ok()?;
-        let source = template.source();
+        let source = self.source_of(&template);
         if bindings.is_empty() {
             return None;
         }
@@ -6272,10 +6791,14 @@ impl ChatTemplateState {
             prefill_opens_think_block,
             names_read,
             writes_built_constants,
+            lowered,
         } = detect_all(&template);
         let developer_role_supported = detect_developer_role_support(&template);
         let root_role_supported = detect_root_role_support(&template);
-        let env = build_environment(template)?;
+        let original_source = lowered
+            .as_ref()
+            .map(|_| plain_generation_blocks(&template).into_owned());
+        let env = build_environment_with_lowered(template, lowered)?;
         self.developer_role_supported = developer_role_supported;
         self.root_role_supported = root_role_supported;
         self.content_format = content_format;
@@ -6286,6 +6809,7 @@ impl ChatTemplateState {
         self.names_read = names_read;
         self.writes_built_constants = writes_built_constants;
         self.env = Some(env);
+        self.original_source = original_source;
         self.python_fallback = OnceLock::new();
         // A replacement template stands alone, as a template file does.
         self.tool_use = None;

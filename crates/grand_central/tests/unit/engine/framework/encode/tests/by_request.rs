@@ -1,11 +1,6 @@
-//! The first `epd` binding matching the model and all request fields supplies the pair
-//! and encode profiles. The same rule selects the pair for a request without items.
-
 use super::*;
 use crate::{document::spec::ProfileNames, engine::view::Header, stages::StageRegistry};
 
-/// The long prompt match takes precedence over gold. All three bindings share
-/// the encode and decode profiles and the same overload rule.
 fn by_request(sheds: bool) -> PolicySpec {
     let mut text = serde_json::to_value(document()).expect("the spec serializes");
     let prefill = text["profiles"]["prefill"].clone();
@@ -36,7 +31,6 @@ fn by_request(sheds: bool) -> PolicySpec {
     serde_json::from_value(text).expect("a well-formed document")
 }
 
-/// A trace identifies a profile by its index in profile name order.
 pub(super) fn place_of(spec: &PolicySpec, name: &str) -> u16 {
     let at = spec.profiles.keys().position(|profile| profile == name);
     at.expect("a profile of the document") as u16
@@ -80,7 +74,6 @@ fn an_encode_requests_pass_runs_under_the_binding_its_request_takes() {
     }
 }
 
-/// When the overload veto leaves no encoder, a shedding binding reports saturation before pairing.
 #[test]
 fn encoders_the_veto_left_none_of_follow_the_word_of_the_requests_binding() {
     let mut bed = Bed::new();
@@ -111,7 +104,6 @@ fn encoders_the_veto_left_none_of_follow_the_word_of_the_requests_binding() {
     }
 }
 
-/// This hard filter declares a text requirement even though it checks only the decode ID.
 #[derive(Debug)]
 pub(super) struct RefusesFirstDecode;
 
@@ -132,7 +124,6 @@ impl framework::Filter for RefusesFirstDecode {
     }
 }
 
-/// Only the decode profile varies. Below 4,096 tokens it includes `RefusesFirstDecode`.
 fn decodes_by_size() -> PolicySpec {
     let mut stated = document();
     let mut rest = stated.profiles["decode"].clone();
@@ -151,7 +142,6 @@ fn decodes_by_size() -> PolicySpec {
     stated
 }
 
-/// The model's decode needs include both profiles' requirements, even if only one needs text.
 #[test]
 fn a_fact_of_the_request_chooses_the_decode_profile_of_an_encode_requests_pair() {
     let spec = decodes_by_size();
@@ -179,7 +169,6 @@ fn a_fact_of_the_request_chooses_the_decode_profile_of_an_encode_requests_pair()
             assert_eq!(placed.encoders().len(), encoders, "{tokens} token ids");
         }
     }
-    // A decode decided after its prefill, by its call's own request.
     let (facts, pool) = carries.asked();
     let sized = |tokens| RequestFacts {
         prompt_tokens: tokens,
@@ -210,7 +199,6 @@ fn a_fact_of_the_request_chooses_the_decode_profile_of_an_encode_requests_pair()
     }
 }
 
-/// Only the encode profile varies. Below 4,096 tokens it includes `RefusesOne`.
 fn encodes_by_size() -> PolicySpec {
     let mut stated = document();
     let mut rest = stated.profiles["encode"].clone();
@@ -229,7 +217,6 @@ fn encodes_by_size() -> PolicySpec {
     stated
 }
 
-/// With no ready encoder, the shed trace must still name the selected encode profile.
 #[test]
 fn a_fact_of_the_request_chooses_an_encode_requests_encode_profile() {
     let spec = encodes_by_size();

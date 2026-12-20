@@ -2,9 +2,6 @@
 // (vllm-project/vllm): protocol/logprobs.rs + protocol/logprobs/wire.rs.
 // The numpy-array decoders live in `crate::codec::tensor`.
 
-//! Log probabilities on the engine's wire: the per-token and per-position records a request's
-//! output carries, decoded from the engine's packed arrays.
-
 use std::borrow::Cow;
 
 use bytes::Bytes;
@@ -18,10 +15,8 @@ use crate::{
     error::{Error, Result},
 };
 
-/// One token candidate and its logprob metadata for a single sequence position.
-///
-/// The first entry in a [`PositionLogprobs`] is always the sampled/selected token; the rest
-/// follow the engine's returned top-k candidate order.
+/// The first entry is always the sampled/selected token; the rest follow the engine's top-k
+/// candidate order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TokenLogprob {
     pub token_id: u32,
@@ -38,8 +33,6 @@ pub struct PositionLogprobs {
 }
 
 impl PositionLogprobs {
-    /// Group one decoded logprobs row into per-position form, attaching the
-    /// sampled/selected token's actual vocab rank to entry 0.
     fn from_decoded_row(token_ids: &[u32], logprobs: &[f32], sampled_rank: u32) -> Result<Self> {
         if token_ids.len() != logprobs.len() {
             return Err(Error::ExtValueDecode {
@@ -73,8 +66,8 @@ impl PositionLogprobs {
     }
 }
 
-/// Decoded per-request logprobs payload for one engine-core output: one
-/// [`PositionLogprobs`] per scored position.
+/// Decoded per-request logprobs payload for one engine-core output: one [`PositionLogprobs`] per
+/// scored position.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Logprobs {
     pub positions: Vec<PositionLogprobs>,
@@ -90,26 +83,19 @@ impl Logprobs {
     }
 }
 
-/// Python wire representation of `LogprobsLists`/`LogprobsTensors` before
-/// aux-frame references and raw-view payloads are resolved. Mirrors Python
-/// `vllm/v1/outputs.py`.
+/// Mirrors Python `vllm/v1/outputs.py`.
 #[derive(Debug, Clone, PartialEq, Serialize_tuple, Deserialize_tuple)]
 pub(crate) struct WireLogprobs {
     /// Wire array with shape `[num_positions, max_num_logprobs + 1]`.
     pub(crate) logprob_token_ids: WireNdArray,
     /// Wire array with shape `[num_positions, max_num_logprobs + 1]`.
     pub(crate) logprobs: WireNdArray,
-    /// Wire array with shape `[num_positions]`. Python names it `sampled_token_ranks` (sample
-    /// logprobs) / `selected_token_ranks` (prompt logprobs); both share the wire shape.
     pub(crate) token_ranks: WireNdArray,
-    /// Preserved only for wire compatibility with batch-level Python tensors. Scheduler-sliced
-    /// per-request outputs emit `None`; the semantic decoder rejects any other value.
+    /// Scheduler-sliced per-request outputs emit `None`; the decoder rejects any other value.
     #[serde(default)]
     pub(crate) cu_num_generated_tokens: Option<Vec<usize>>,
 }
 
-/// The names a payload's decode errors carry: its own and its three arrays', spelled once per
-/// payload so a decode that succeeds formats nothing.
 #[derive(Debug)]
 pub(crate) struct LogprobsFields {
     pub(crate) payload: &'static str,
@@ -119,14 +105,12 @@ pub(crate) struct LogprobsFields {
 }
 
 impl LogprobsFields {
-    /// The sampled tokens' payload of an output.
     pub(crate) const NEW_LOGPROBS: Self = Self {
         payload: "new_logprobs",
         token_ids: "new_logprobs.logprob_token_ids",
         logprobs: "new_logprobs.logprobs",
         token_ranks: "new_logprobs.token_ranks",
     };
-    /// The prompt's payload of an output.
     pub(crate) const NEW_PROMPT_LOGPROBS_TENSORS: Self = Self {
         payload: "new_prompt_logprobs_tensors",
         token_ids: "new_prompt_logprobs_tensors.logprob_token_ids",
@@ -136,8 +120,6 @@ impl LogprobsFields {
 }
 
 impl WireLogprobs {
-    /// Convert semantic per-position logprobs into the Python wire tuple shape. Exists mainly so
-    /// tests can inject them without hand-building ndarray raw-view tuples.
     pub(crate) fn from_direct(value: &Logprobs) -> std::result::Result<Self, String> {
         let rows = value.positions.len();
         let cols = value
@@ -188,9 +170,6 @@ impl WireLogprobs {
         })
     }
 
-    /// Resolve wire-format logprobs into semantic [`Logprobs`] by decoding the
-    /// three arrays (via aux frames as needed) and grouping each row; `fields`
-    /// names the payload and its arrays in the errors.
     pub(crate) fn resolve(self, frames: &[Bytes], fields: &LogprobsFields) -> Result<Logprobs> {
         let field_prefix = fields.payload;
         if let Some(indices) = self.cu_num_generated_tokens {
@@ -288,14 +267,11 @@ mod tests {
 
     #[test]
     fn logprobs_roundtrip_from_direct_through_wire_resolve() {
-        // Two positions, top-2 each: entry 0 is the sampled token with its true
-        // vocab rank; entry 1 is a top-k alternative (synthetic rank 1).
         let original = direct(vec![
             vec![(10, -0.1, 5), (11, -1.2, 1)],
             vec![(20, -0.3, 2), (21, -2.5, 1)],
         ]);
         let wire = WireLogprobs::from_direct(&original).unwrap();
-        // Inline raw views, so no aux frames are needed to resolve.
         let resolved = wire.resolve(&[Bytes::new()], &LP).unwrap();
         assert_eq!(resolved, original);
         assert_eq!(resolved.len(), 2);

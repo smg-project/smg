@@ -17,7 +17,6 @@ fn the_items_of_one_request_spread_over_a_tie_of_encoders() {
     );
 }
 
-/// A request's ring position belongs to its routing value. Item placement must ignore it.
 #[test]
 fn an_item_keeps_its_encoder_wherever_its_request_stands_on_a_lent_ring() {
     let document = PolicySpec::epd_presets("consistent_hashing", "power_of_two", "power_of_two");
@@ -87,7 +86,6 @@ pub(super) fn encoders_of(bed: &Bed, engine: &Engine) -> Vec<u32> {
     placed.encoders().iter().map(|t| t.position).collect()
 }
 
-/// For per-item placement the classic gateway passes the item's hex content hash as a routing key.
 #[test]
 fn an_item_goes_where_the_ring_lent_for_the_items_reaches_from_its_own_text() {
     let engine = encoding_by("consistent_hashing");
@@ -113,7 +111,6 @@ fn an_item_goes_where_the_ring_lent_for_the_items_reaches_from_its_own_text() {
     let lent = encoders_of(&bed, &engine);
     assert_eq!(lent, walked(&[0, 1, 2, 3, 4, 5]));
     assert_ne!(lent, own, "the two rings agree on every key");
-    // The walk must skip both the unready owner and its successor from another class.
     let at = order.iter().position(|&at| at == lent[0]);
     let at = at.expect("an encoder of the ring");
     let (down, other) = (order[at], order[(at + 1) % 6]);
@@ -123,7 +120,6 @@ fn an_item_goes_where_the_ring_lent_for_the_items_reaches_from_its_own_text() {
     let past = encoders_of(&bed, &engine);
     assert_eq!(past, walked(&offered));
     assert_eq!(past[0], order[(at + 2) % 6], "the first key passes both");
-    // Without text the same hashes stay on the stage's own ring.
     let mut bare = Bed::new();
     bare.encoders = addressed(6);
     bare.facts = vec![pushing(1); 6];
@@ -134,7 +130,6 @@ fn an_item_goes_where_the_ring_lent_for_the_items_reaches_from_its_own_text() {
     assert_eq!(encoders_of(&bare, &engine), own);
 }
 
-/// If the plain ring misses, index the offered list by position modulo length, as the gateway does.
 #[test]
 fn a_ring_that_reaches_no_offered_encoder_places_an_item_by_its_texts_place_over_them() {
     let engine = encoding_by("consistent_hashing");
@@ -154,12 +149,10 @@ fn a_ring_that_reaches_no_offered_encoder_places_an_item_by_its_texts_place_over
     );
     bed.ring = Some(Box::new(elsewhere()));
     assert_eq!(encoders_of(&bed, &engine), by_place);
-    // A ring that holds no worker answers a key's place too.
     bed.ring = Some(Box::new(InOrder(Vec::new())));
     assert_eq!(encoders_of(&bed, &engine), by_place);
 }
 
-/// For push without image fan-out, the gateway uses one hex digest over all items.
 #[test]
 fn the_one_key_goes_where_the_lent_ring_reaches_from_its_own_text() {
     let engine = encoding_by("consistent_hashing");
@@ -187,7 +180,6 @@ fn the_one_key_goes_where_the_lent_ring_reaches_from_its_own_text() {
     );
 }
 
-/// With the trait's default head lookup, prefix placement falls back to the stage's own ring.
 #[derive(Debug)]
 struct PlacesNoHead(InOrder);
 
@@ -201,7 +193,6 @@ impl LentRing for PlacesNoHead {
     }
 }
 
-/// The gateway's prefix policy looks up an explicit routing key as a head, as it does for a prompt.
 #[test]
 fn under_the_prefix_form_an_item_goes_where_its_text_stands_as_a_head() {
     let engine = encoding_by("prefix_hash");
@@ -228,7 +219,6 @@ fn under_the_prefix_form_an_item_goes_where_its_text_stands_as_a_head() {
     assert_eq!(encoders_of(&bed, &engine), own);
 }
 
-/// Counts in order of key positions, head positions and walks.
 #[derive(Debug)]
 struct Counted(InOrder, Arc<[AtomicU32; 3]>);
 
@@ -249,7 +239,6 @@ impl LentRing for Counted {
     }
 }
 
-/// The gateway can share a model ring across item picks. Only keys with text ask the lender here.
 #[test]
 fn the_lent_ring_is_asked_once_a_key_and_only_under_a_profile_that_reads_one() {
     let order = [1, 3, 0, 2];
@@ -275,10 +264,8 @@ fn the_lent_ring_is_asked_once_a_key_and_only_under_a_profile_that_reads_one() {
     assert_eq!(asked("consistent_hashing", &[]), [0, 0, 0]);
 }
 
-/// Key fingerprint, run seed, presence of a lent ring and number of stated positions.
 type KeyNote = (u64, u64, bool, usize);
 
-/// Making this filter soft keeps the opening pass out of the per-key notes.
 #[derive(Debug)]
 struct NotesItsKeys(Arc<parking_lot::Mutex<Vec<KeyNote>>>);
 
@@ -306,7 +293,6 @@ impl framework::Filter for NotesItsKeys {
     }
 }
 
-/// A textless key between two placed keys must inherit neither ring nor position.
 #[test]
 fn a_key_states_its_own_key_seed_and_place_whatever_the_key_before_stated() {
     let mut engine = encoding_by("consistent_hashing");
