@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use engine_zmq_client::ConnectedEngine;
 use openai_protocol::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
 
@@ -41,27 +43,30 @@ impl Capacity {
     }
 }
 
-/// Indexed by engine index (the `dp_rank` `get_loads` numbers by); 0 states none. The handshake's
-/// `max_num_seqs` is in the launcher flag's units (the SGLang plugin multiplies it by the width),
-/// so either splits across `width` ranks as SGLang's `warmup_inputs` does: rounded down, min one.
-pub(crate) fn rank_windows(engines: &[ConnectedEngine], launcher: i32, width: u64) -> Vec<i32> {
+/// Keyed by managed rank ID; missing states none. The handshake's `max_num_seqs` is in the
+/// launcher flag's units (the SGLang plugin multiplies it by the width), so either splits across
+/// `width` ranks as SGLang's `warmup_inputs` does: rounded down, min one.
+pub(crate) fn rank_windows(
+    engines: &[ConnectedEngine],
+    launcher: i32,
+    width: u64,
+) -> BTreeMap<i32, i32> {
     let share = |total: u64| match total {
         0 => 0,
         _ => i32::try_from((total / width).max(1)).unwrap_or(i32::MAX),
     };
-    if launcher > 0 {
-        return vec![share(launcher as u64); engines.len()];
-    }
-    let mut windows = vec![0; engines.len()];
+    let mut windows = BTreeMap::new();
     for engine in engines {
         let ready = &engine.ready_response;
         let rank = engine
             .engine_id
             .engine_index()
             .unwrap_or(ready.data_parallel_rank);
-        if let Some(window) = windows.get_mut(rank as usize) {
-            *window = share(ready.max_num_seqs);
-        }
+        let total = u64::try_from(launcher)
+            .ok()
+            .filter(|&n| n > 0)
+            .unwrap_or(ready.max_num_seqs);
+        windows.insert(i32::try_from(rank).unwrap_or(i32::MAX), share(total));
     }
     windows
 }
@@ -72,8 +77,14 @@ pub(crate) fn rank_ids(count: usize) -> impl Iterator<Item = i32> {
 
 /// A report zero-fills these, as the Python servicer reports an idle scheduler, so a records-only
 /// stream reads an idle rank as idle, never as gone.
-pub(crate) fn unreported_ranks(count: usize, reported: &[i32]) -> impl Iterator<Item = i32> + '_ {
-    rank_ids(count).filter(move |rank| !reported.contains(rank))
+pub(crate) fn unreported_ranks<'a>(
+    ranks: &'a [i32],
+    reported: &'a [i32],
+) -> impl Iterator<Item = i32> + 'a {
+    ranks
+        .iter()
+        .copied()
+        .filter(move |rank| !reported.contains(rank))
 }
 
 pub(crate) struct RankLoad {
@@ -124,14 +135,14 @@ pub(crate) fn mean(values: impl ExactSizeIterator<Item = f64>) -> f64 {
 pub(crate) fn rank_entries<L>(
     snapshot: Vec<SchedulerLoadSnapshot>,
     kv_capacity_tokens: i32,
-    ranks: usize,
+    ranks: &[i32],
     dp_rank: Option<i32>,
     mut reported: impl FnMut(&SchedulerLoadSnapshot, &RankFigures) -> L,
     mut unreported: impl FnMut(i32) -> L,
 ) -> (Vec<L>, Aggregate) {
     let asked = |rank: i32| dp_rank.is_none_or(|wanted| wanted == rank);
-    let mut entries: Vec<(i32, L)> = Vec::with_capacity(ranks);
-    let mut shares = Vec::with_capacity(ranks);
+    let mut entries: Vec<(i32, L)> = Vec::with_capacity(ranks.len());
+    let mut shares = Vec::with_capacity(ranks.len());
     for load in snapshot.into_iter().filter(|load| asked(load.dp_rank)) {
         let figures = RankFigures::of(&load, kv_capacity_tokens);
         shares.push(RankLoad {
@@ -162,13 +173,14 @@ pub(crate) fn rank_entries<L>(
 pub(crate) fn rank_entries_verified<L>(
     reported: WorkerLoadResponse,
     kv_capacity_tokens: i32,
-    ranks: usize,
+    ranks: &[i32],
     dp_rank: Option<i32>,
     reported_fn: impl FnMut(&SchedulerLoadSnapshot, &RankFigures) -> L,
     mut unreported_fn: impl FnMut(i32) -> L,
 ) -> (Vec<L>, Aggregate, bool) {
     let reported_unverified = reported.dp_rank_count_unverified;
     let reported_count = reported.loads.len();
+    let n = ranks.len();
     let mut any_placeholder = false;
     let (loads, aggregate) = rank_entries(
         reported.loads,
@@ -184,16 +196,14 @@ pub(crate) fn rank_entries_verified<L>(
     let verified = !loads.is_empty()
         && !any_placeholder
         && match dp_rank {
-            None => {
-                ranks > 0 && !reported_unverified && reported_count == ranks && loads.len() == ranks
-            }
+            None => n > 0 && !reported_unverified && reported_count == n && loads.len() == n,
             Some(_) => loads.len() == 1,
         };
     (loads, aggregate, verified)
 }
 
 /// `Some((entry, true))` when the rank's snapshot came from the engine, `Some((entry, false))` for
-/// a zero-filled managed rank, `None` for any unmanaged rank.
+/// a zero-filled connected rank below `ranks`, `None` for a rank past them.
 pub(crate) fn rank_entry_with_status<L>(
     load: impl FnOnce(u32) -> Option<SchedulerLoadSnapshot>,
     kv_capacity_tokens: i32,

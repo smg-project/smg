@@ -42,24 +42,17 @@ impl Default for Cadence {
     }
 }
 
-/// A rank count of 0 means the servicer is gone, which ends the stream.
+/// Leaving `ranks` empty means the servicer is gone, which ends the stream.
 pub(crate) trait RankedLoads: Send + Sync {
-    fn rank_count(&self) -> usize;
-    fn rank_ids(&self) -> Vec<i32> {
-        crate::load_report::rank_ids(self.rank_count()).collect()
-    }
+    fn rank_ids(&self, ranks: &mut Vec<i32>);
     fn rank_record(&self, rank: i32) -> Option<common::EngineLoad>;
 }
 
 impl<S: RankLoads> RankedLoads for LoadFromState<S> {
-    fn rank_count(&self) -> usize {
-        self.0.upgrade().map_or(0, |state| state.rank_count())
-    }
-
-    fn rank_ids(&self) -> Vec<i32> {
-        self.0
-            .upgrade()
-            .map_or_else(Vec::new, |state| state.managed_ranks().into_owned())
+    fn rank_ids(&self, ranks: &mut Vec<i32>) {
+        if let Some(state) = self.0.upgrade() {
+            ranks.extend_from_slice(&state.managed_ranks());
+        }
     }
 
     fn rank_record(&self, rank: i32) -> Option<common::EngineLoad> {
@@ -81,6 +74,7 @@ struct LoadRecordStream {
     /// Bumped at every write that may move a record; `None`: read every `load_tick`.
     signal: Option<LoadSignal>,
     cadence: Cadence,
+    rank_ids: Vec<i32>,
     ranks: BTreeMap<i32, RankClock>,
     pending: VecDeque<common::KvEventBatch>,
     last_read: Option<(Instant, u64)>,
@@ -94,6 +88,7 @@ impl LoadRecordStream {
             source,
             signal,
             cadence,
+            rank_ids: Vec::new(),
             ranks: BTreeMap::new(),
             pending: VecDeque::new(),
             last_read: None,
@@ -104,10 +99,12 @@ impl LoadRecordStream {
 
     /// Returns `false` once the servicer is gone.
     fn collect_due(&mut self, now: Instant) -> bool {
-        let rank_ids = self.source.rank_ids();
-        if rank_ids.is_empty() {
+        self.rank_ids.clear();
+        self.source.rank_ids(&mut self.rank_ids);
+        if self.rank_ids.is_empty() {
             return false;
         }
+        let rank_ids = &self.rank_ids;
         self.ranks.retain(|rank, _| rank_ids.contains(rank));
         let Cadence {
             load_tick,
@@ -123,7 +120,7 @@ impl LoadRecordStream {
             } else {
                 load_tick
             };
-        for rank in rank_ids {
+        for &rank in rank_ids {
             let clock = self.ranks.entry(rank).or_insert_with(RankClock::new);
             let Some(mut record) = self.source.rank_record(rank) else {
                 continue;

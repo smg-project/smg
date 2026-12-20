@@ -45,9 +45,15 @@ fn rank_ids_count_from_zero() {
 
 #[test]
 fn the_unreported_ranks_are_the_connected_ones_without_an_entry() {
-    assert_eq!(unreported_ranks(3, &[]).collect::<Vec<_>>(), vec![0, 1, 2]);
-    assert_eq!(unreported_ranks(3, &[1]).collect::<Vec<_>>(), vec![0, 2]);
-    assert_eq!(unreported_ranks(1, &[0, 7]).count(), 0);
+    assert_eq!(
+        unreported_ranks(&[0, 1, 2], &[]).collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+    assert_eq!(
+        unreported_ranks(&[0, 1, 2], &[1]).collect::<Vec<_>>(),
+        vec![0, 2]
+    );
+    assert_eq!(unreported_ranks(&[0], &[0, 7]).count(), 0);
 }
 
 #[test]
@@ -56,7 +62,7 @@ fn the_entries_list_the_asked_ranks_zero_fill_the_rest_in_order_and_aggregate_al
     let (entries, aggregate) = rank_entries(
         snapshot.clone(),
         1000,
-        3,
+        &[0, 1, 2],
         None,
         |load, figures| {
             (
@@ -81,9 +87,23 @@ fn the_entries_list_the_asked_ranks_zero_fill_the_rest_in_order_and_aggregate_al
         "{}",
         aggregate.avg_usage
     );
-    let (one, _) = rank_entries(snapshot.clone(), 1000, 3, Some(2), |_, f| f.dp_rank, |r| -r);
+    let (one, _) = rank_entries(
+        snapshot.clone(),
+        1000,
+        &[0, 1, 2],
+        Some(2),
+        |_, f| f.dp_rank,
+        |r| -r,
+    );
     assert_eq!(one, vec![2]);
-    let (silent, _) = rank_entries(snapshot, 1000, 3, Some(1), |_, f| f.dp_rank, |r| -r);
+    let (silent, _) = rank_entries(
+        snapshot,
+        1000,
+        &[0, 1, 2],
+        Some(1),
+        |_, f| f.dp_rank,
+        |r| -r,
+    );
     assert_eq!(silent, vec![-1]);
 }
 
@@ -157,7 +177,14 @@ fn a_rank_read_alone_is_its_entry_of_the_full_answer() {
             reported,
             unreported,
         );
-        let (entries, _) = rank_entries(snapshot.clone(), 1_000, 3, dp_rank, reported, unreported);
+        let (entries, _) = rank_entries(
+            snapshot.clone(),
+            1_000,
+            &[0, 1, 2],
+            dp_rank,
+            reported,
+            unreported,
+        );
         assert_eq!(
             alone.map(|(entry, _)| entry),
             entries.first().copied(),
@@ -182,7 +209,7 @@ fn rank_entries_verified_rejects_placeholders_including_nonzero_lone_engine() {
         ..Default::default()
     };
     let (entries, _, verified) =
-        rank_entries_verified(lone_nonzero, 1_000, 1, None, |_, f| f.dp_rank, |r| -r);
+        rank_entries_verified(lone_nonzero, 1_000, &[0], None, |_, f| f.dp_rank, |r| -r);
     assert_eq!(entries, vec![0, 1]);
     assert!(
         !verified,
@@ -220,4 +247,23 @@ fn rank_entries_verified_rejects_placeholders_including_nonzero_lone_engine() {
         rank_entry_with_status(|_| None, 1_000, &[1], Some(0), |_, f| f.dp_rank, |r| r),
         None
     );
+}
+
+#[test]
+fn rank_windows_keys_configured_and_handshake_limits_by_managed_rank_id() {
+    use engine_zmq_client::{
+        mock_engine::default_ready_response, protocol::handshake::EngineCoreReadyResponse, EngineId,
+    };
+
+    let lone = [ConnectedEngine {
+        engine_id: EngineId::from_engine_index(1),
+        ready_response: EngineCoreReadyResponse {
+            data_parallel_rank: 1,
+            max_num_seqs: 48,
+            ..default_ready_response()
+        },
+    }];
+    assert_eq!(rank_windows(&lone, 64, 1).get(&1), Some(&64));
+    assert_eq!(rank_windows(&lone, 0, 1).get(&1), Some(&48));
+    assert_eq!(rank_windows(&lone, 64, 1).get(&0), None);
 }

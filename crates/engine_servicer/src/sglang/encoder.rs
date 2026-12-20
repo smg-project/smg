@@ -1562,8 +1562,8 @@ impl ep::sglang_encoder_server::SglangEncoder for EncoderService {
 }
 
 impl crate::load_stream::RankedLoads for EncoderService {
-    fn rank_count(&self) -> usize {
-        1
+    fn rank_ids(&self, ranks: &mut Vec<i32>) {
+        ranks.push(0);
     }
 
     fn rank_record(&self, rank: i32) -> Option<common::EngineLoad> {

@@ -445,9 +445,37 @@ pub(crate) fn install_handshake_relay(
     boot_replay_endpoint: &str,
     boot_topic: &str,
 ) {
-    if locality == EndpointLocality::SameHost {
+    let (managed, _) = crate::engine_link::client_managed_ranks(client);
+    let same_host = locality == EndpointLocality::SameHost;
+    let covers = |r: Arc<KvEventRelay>| {
+        managed
+            .iter()
+            .all(|&rank| r.sources().iter().any(|s| s.rank == rank))
+    };
+    if same_host && shared.kv_relay().is_none_or(covers) {
         return;
     }
+    let install_offset = || {
+        let replay = (!boot_replay_endpoint.is_empty()).then_some(boot_replay_endpoint);
+        let mut sources = Vec::with_capacity(managed.len());
+        for &rank in &managed {
+            if let Ok(off) = u32::try_from(rank) {
+                sources.push(RankSource {
+                    rank,
+                    endpoint: endpoint_for_rank(boot_endpoint, off),
+                    replay_endpoint: replay.map(|ep| endpoint_for_rank(ep, off)),
+                    topic: None,
+                });
+            }
+        }
+        if !boot_endpoint.is_empty() && !sources.is_empty() && sources.len() == managed.len() {
+            shared.install_kv_relay(KvEventRelay::new(RelayConfig::from_sources(
+                sources, boot_topic,
+            )));
+        } else {
+            shared.disable_kv_relay();
+        }
+    };
     match sources_from_engines(client.engines(), locality) {
         HandshakeKvSources::Ready { sources } => {
             let relay = KvEventRelay::new(RelayConfig::from_sources(sources, ""));
@@ -456,6 +484,7 @@ pub(crate) fn install_handshake_relay(
         HandshakeKvSources::Unroutable => {
             shared.disable_kv_relay();
         }
+        HandshakeKvSources::NoneReported if same_host => install_offset(),
         HandshakeKvSources::NoneReported => {
             if shared.kv_relay().is_none() && !boot_endpoint.is_empty() {
                 if let Some(reason) = fallback_refusal_reason(
@@ -481,16 +510,7 @@ pub(crate) fn install_handshake_relay(
                          falling back to port-offsetting kv_events_endpoint on a \
                          single host"
                     );
-                    if let Some(relay) = KvEventRelay::for_publisher(
-                        boot_endpoint,
-                        Some(boot_replay_endpoint),
-                        boot_topic,
-                        u32::try_from(client.engine_count()).unwrap_or(1),
-                    ) {
-                        shared.install_kv_relay(relay);
-                    } else {
-                        shared.disable_kv_relay();
-                    }
+                    install_offset();
                 }
             } else if shared.kv_relay().is_none() {
                 shared.disable_kv_relay();
@@ -565,9 +585,8 @@ impl<S: RankLoads> LoadSource for LoadFromState<S> {
         record.engine_silence_ms = engine.output_silence_ms();
         record.engine_reports_steps = engine.reports_steps();
         record.prefill_pending_tokens = engine.prefill_pending_tokens();
-        let count = state.rank_count();
         record.dp_rank_count = if reported {
-            u32::try_from(count).ok()
+            u32::try_from(state.rank_count()).ok()
         } else {
             // 0 marks a zero-filled placeholder for an unreported rank so the
             // gateway never certifies it as verified active KV.
@@ -1193,7 +1212,6 @@ impl KvEventRelay {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn sources(&self) -> &[RankSource] {
         &self.config.sources
     }

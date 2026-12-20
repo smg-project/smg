@@ -213,11 +213,11 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<vllm::GetLoad
     let client = state.shared.loads_engine()?;
     let ready = client.ready_response();
     let capacity = Capacity::of(&state.shared, state.model.max_num_seqs);
-    let ranks = state.shared.rank_count(state.model.data_parallel_size);
+    let ranks = crate::kv_events::RankLoads::managed_ranks(state);
     let (loads, _, dp_rank_count_verified) = rank_entries_verified(
         client.get_loads(),
         capacity.max_total_num_tokens,
-        ranks,
+        &ranks,
         dp_rank,
         |load, figures| reported_entry(state, load, figures, &capacity),
         |dp_rank| unreported_entry(state, dp_rank, &capacity),

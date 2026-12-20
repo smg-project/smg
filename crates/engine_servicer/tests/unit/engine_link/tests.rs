@@ -23,3 +23,73 @@ async fn a_slot_already_set_is_left_alone() {
     load_tokenizer_once(&slot, Some(dir.path().to_str().unwrap())).await;
     assert!(matches!(slot.get(), Some(None)));
 }
+
+#[tokio::test]
+async fn connected_ranks_preserves_opaque_identity_handshake_ranks() {
+    use engine_zmq_client::{
+        mock_engine::{connect_to_frontend, default_ready_response},
+        protocol::handshake::EngineCoreReadyResponse,
+        EngineId,
+    };
+    use openai_protocol::worker::RuntimeType;
+
+    let connect_pair = |ids: [(EngineId, u32); 2]| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let ranks = ids.into_iter().map(|(id, rank)| {
+            connect_to_frontend(
+                &hs,
+                id,
+                EngineCoreReadyResponse {
+                    data_parallel_size: 2,
+                    data_parallel_rank: rank,
+                    ..default_ready_response()
+                },
+            )
+        });
+        let (client, engines) = tokio::join!(
+            ZmqEngineClient::connect(
+                &hs,
+                &inp,
+                &out,
+                2,
+                "test-model".into(),
+                EosTokenIds::default(),
+                RuntimeType::Vllm,
+                Duration::from_secs(10),
+            ),
+            futures::future::join_all(ranks),
+        );
+        let link = EngineLink::default();
+        let _ = link.client.set(client.expect("connect"));
+        let _engines: Vec<_> = engines.into_iter().map(Result::unwrap).collect();
+        link.connected_ranks()
+            .map(|(ranks, mask)| (ranks.to_vec(), mask))
+    };
+
+    assert_eq!(
+        connect_pair([
+            (EngineId::from_engine_index(0), 0),
+            (EngineId::from(b"opaque-r1"), 1),
+        ])
+        .await,
+        Some((vec![0, 1], Some(0b11)))
+    );
+    assert_eq!(
+        connect_pair([
+            (EngineId::from(b"opaque-a"), 0),
+            (EngineId::from(b"opaque-b"), 0),
+        ])
+        .await,
+        Some((vec![0], None))
+    );
+    assert_eq!(
+        connect_pair([
+            (EngineId::from_engine_index(0), 0),
+            (EngineId::from_engine_index(64), 64),
+        ])
+        .await,
+        Some((vec![0, 64], None))
+    );
+}

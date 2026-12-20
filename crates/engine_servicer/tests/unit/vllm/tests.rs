@@ -7035,6 +7035,16 @@ async fn loads_only_subscription_for_lone_nonzero_rank_streams_and_masks_that_ra
     wait_until(|| server.engine_ready()).await;
 
     let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
+    let polled_before = client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .expect("polled before snapshot")
+        .into_inner();
+    let polled_ranks_before: Vec<i32> = polled_before.loads.iter().map(|l| l.dp_rank).collect();
+    assert_eq!(polled_ranks_before, [1]);
+    assert_eq!(polled_before.dp_rank_count, 1);
+    assert!(!polled_before.dp_rank_count_verified);
+
     let mut stream = client
         .subscribe_kv_events(common::SubscribeKvEventsRequest {
             loads_only: true,
@@ -7079,5 +7089,56 @@ async fn loads_only_subscription_for_lone_nonzero_rank_streams_and_masks_that_ra
             break;
         }
     }
+    let polled_after = client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .expect("polled after snapshot")
+        .into_inner();
+    let polled_ranks_after: Vec<i32> = polled_after.loads.iter().map(|l| l.dp_rank).collect();
+    assert_eq!(polled_ranks_after, [1]);
+    assert_eq!(polled_after.dp_rank_count, 1);
+    assert!(polled_after.dp_rank_count_verified);
+    server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn same_host_kv_subscription_emits_heartbeats_for_lone_nonzero_rank() {
+    let dir = tempfile::tempdir().unwrap();
+    let handshake = handshake_address(dir.path());
+    let mut model = model_info();
+    model.data_parallel_size = 1;
+    model.kv_events_endpoint = format!("ipc://{}/kv.sock", dir.path().display());
+    let mut cfg = config(dir.path(), &handshake, model);
+    cfg.servicer.engine_count = 1;
+    let server = VllmServicerServer::start(cfg).expect("servicer starts");
+    let _engine = connect_to_frontend(
+        &handshake,
+        EngineId::from_engine_index(1),
+        EngineCoreReadyResponse {
+            data_parallel_rank: 1,
+            ..ready_response()
+        },
+    )
+    .await
+    .expect("rank 1 handshake");
+    wait_until(|| server.engine_ready()).await;
+
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
+    let mut stream = client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest {
+            load_records_before_first_batch: true,
+            ..Default::default()
+        })
+        .await
+        .expect("kv stream subscribes")
+        .into_inner();
+    let batch = tokio::time::timeout(Duration::from_secs(3), stream.message())
+        .await
+        .expect("heartbeat arrives for lone nonzero rank")
+        .expect("stream ok")
+        .expect("batch item");
+    assert_eq!(batch.dp_rank, Some(1));
+    let load = batch.load.expect("EngineLoad");
+    assert_eq!(load.dp_rank_mask, Some(0b10));
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
