@@ -1,7 +1,7 @@
 //! The collector's cases of the stream that several workers share: the rank
 //! workers of one engine that ask for its load records.
 
-use std::{collections::HashMap, sync::atomic::AtomicUsize, time::Instant};
+use std::{any::Any, collections::HashMap, sync::atomic::AtomicUsize, time::Instant};
 
 use async_trait::async_trait;
 use tokio::sync::mpsc;
@@ -13,24 +13,28 @@ use crate::{
     connection::engine::{
         AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadRecordStream, ZmqLink,
     },
+    health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+    identity::{
+        basic::{StallReason, WorkerMetadata},
+        error::WorkerResult,
+    },
     kv_events::stats::KvBatchDisposition,
     test_support::{no_health_check, Script, ScriptedEngine},
-    worker::{ProfileOptions, WorkerLoadResponse},
+    worker::{ProfileOptions, WorkerLoadResponse, WorkerStatus},
 };
 
-/// An engine whose streams of load records a case feeds. An open stream
-/// takes each record sent, or those of the one rank its call named.
 #[derive(Clone, Debug, Default)]
 struct FedEngine(Arc<Fed>);
 
 #[derive(Debug, Default)]
 struct Fed {
     streams: parking_lot::Mutex<Vec<(Option<usize>, mpsc::UnboundedSender<KvEventBatch>)>>,
+    filters: parking_lot::Mutex<Vec<Option<usize>>>,
+    cached: parking_lot::Mutex<Vec<(i32, u32)>>,
     calls: AtomicUsize,
 }
 
 impl FedEngine {
-    /// The worker of `rank` of the four of this engine, at `base`.
     fn rank(&self, base: &str, rank: usize) -> Arc<dyn Worker> {
         Arc::new(
             BasicWorkerBuilder::new(base)
@@ -43,18 +47,36 @@ impl FedEngine {
         )
     }
 
+    fn zmq_rank(&self, base: &str, rank: usize) -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(base)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Zmq)
+                .health_config(no_health_check())
+                .engine_connector(Arc::new(self.clone()))
+                .dp_config(rank, 2)
+                .build(),
+        )
+    }
+
+    fn set_cached(&self, entries: &[(i32, u32)]) {
+        *self.0.cached.lock() = entries.to_vec();
+    }
+
+    fn filters(&self) -> Vec<Option<usize>> {
+        self.0.filters.lock().clone()
+    }
+
     fn calls(&self) -> usize {
         self.0.calls.load(Ordering::Relaxed)
     }
 
-    /// The streams still open: one whose reader is gone is closed.
     fn open(&self) -> usize {
         let mut streams = self.0.streams.lock();
         streams.retain(|(_, stream)| !stream.is_closed());
         streams.len()
     }
 
-    /// `rank`'s load record on every open stream that carries the rank.
     fn send(&self, rank: i32, running: u32) {
         let batch = load_of(rank, running);
         for (only, stream) in self.0.streams.lock().iter() {
@@ -65,7 +87,6 @@ impl FedEngine {
     }
 }
 
-/// A batch of a load record alone: `rank`'s, of `running` requests.
 fn load_of(rank: i32, running: u32) -> KvEventBatch {
     KvEventBatch {
         dp_rank: Some(rank),
@@ -135,7 +156,13 @@ impl EngineConnection for FedEngine {
         only: Option<usize>,
     ) -> Result<LoadRecordStream, Status> {
         let (stream, records) = mpsc::unbounded_channel();
+        for &(rank, running) in self.0.cached.lock().iter() {
+            if only.is_none_or(|pin| i32::try_from(pin) == Ok(rank)) {
+                let _ = stream.send(load_of(rank, running));
+            }
+        }
         self.0.streams.lock().push((only, stream));
+        self.0.filters.lock().push(only);
         self.0.calls.fetch_add(1, Ordering::Relaxed);
         Ok(Box::pin(futures::stream::unfold(
             records,
@@ -155,7 +182,7 @@ impl EngineConnector for FedEngine {
     }
 
     async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
-        Err("the fed engine speaks gRPC".into())
+        Ok(Arc::new(self.clone()))
     }
 
     async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
@@ -163,13 +190,10 @@ impl EngineConnector for FedEngine {
     }
 }
 
-/// A worker object's address: what tells it from another under its URL.
 fn object(worker: &Arc<dyn Worker>) -> usize {
     Arc::as_ptr(worker).addr()
 }
 
-/// A load sink that notes each record: the worker object it reaches, the
-/// rank and the running requests.
 #[derive(Default)]
 struct Reached(parking_lot::Mutex<Vec<(usize, i32, u32)>>);
 
@@ -194,7 +218,6 @@ impl PushedLoadSink for Reached {
     fn stream_connected(&self, _worker: &Arc<dyn Worker>) {}
 }
 
-/// Wait for `count` records to have reached the sink, and return them.
 async fn records(reached: &Reached, count: usize) -> Vec<(usize, i32, u32)> {
     wait_until("the records reach the sink", || {
         reached.records().len() >= count
@@ -203,7 +226,6 @@ async fn records(reached: &Reached, count: usize) -> Vec<(usize, i32, u32)> {
     reached.records()
 }
 
-/// The worker objects that the stream of `url`'s slot reaches, in order.
 async fn reach(collector: &KvEventCollector<RecordingHost>, url: &str) -> Vec<usize> {
     let handles = collector.worker_handles.lock().await;
     let Some(Slot::Active(sub)) = handles.get(handles.key_of(url).unwrap_or(url)) else {
@@ -215,15 +237,12 @@ async fn reach(collector: &KvEventCollector<RecordingHost>, url: &str) -> Vec<us
     reached
 }
 
-/// The objects of `workers`, in the order of [`reach`].
 fn objects<'a>(workers: impl IntoIterator<Item = &'a Arc<dyn Worker>>) -> Vec<usize> {
     let mut objects: Vec<_> = workers.into_iter().map(object).collect();
     objects.sort_unstable();
     objects
 }
 
-/// A collector, the engine its workers connect to, the workers added for
-/// the engine's load records, and a load sink that notes what reaches them.
 struct Bed {
     collector: KvEventCollector<RecordingHost>,
     engine: FedEngine,
@@ -232,8 +251,6 @@ struct Bed {
 }
 
 impl Bed {
-    /// The bed with the first `ranks` of the engine at `base` added, once a
-    /// stream of the engine is open.
     async fn of(base: &str, ranks: usize) -> Self {
         let engine = FedEngine::default();
         let collector = new_collector();
@@ -246,7 +263,6 @@ impl Bed {
                 .await;
         }
         wait_until("a stream of the engine opens", || engine.open() >= 1).await;
-        // Every task that was to subscribe has had its turn.
         tokio::time::sleep(Duration::from_millis(20)).await;
         Self {
             collector,
@@ -264,16 +280,12 @@ impl Bed {
         records(&self.reached, count).await
     }
 
-    /// Whether `worker` carries a stream: a stream's counters are its own.
     fn carries(worker: &Arc<dyn Worker>) -> bool {
         let state = worker.runtime_state();
         state.is_some_and(|state| state.kv_event_totals().is_some())
     }
 }
 
-/// The four rank workers of an engine share one stream of its load records:
-/// one subscribe call, each record received once, and each rank's record at
-/// its own worker.
 #[tokio::test]
 async fn the_rank_workers_of_an_engine_share_one_stream_of_load_records() {
     let bed = Bed::of("grpc://shared-one:9000", 4).await;
@@ -302,9 +314,6 @@ async fn the_rank_workers_of_an_engine_share_one_stream_of_load_records() {
     bed.collector.stop().await;
 }
 
-/// A rank that registers while its engine's stream runs is reached by it
-/// with no second stream, though the stream began with one rank: its call
-/// named no rank.
 #[tokio::test]
 async fn a_rank_joins_a_running_stream_with_no_second_stream() {
     let base = "grpc://shared-joins:9000";
@@ -339,9 +348,6 @@ async fn a_rank_joins_a_running_stream_with_no_second_stream() {
     bed.collector.stop().await;
 }
 
-/// A rank's removal returns only once the stream that reaches the rank has
-/// ended, whoever told it to stop: here the carrier's removal, still
-/// waiting. No record reaches the rank after that.
 #[tokio::test]
 async fn a_ranks_removal_returns_after_the_end_of_the_stream_that_reaches_it() {
     let bed = Bed::of("grpc://shared-waits:9000", 3).await;
@@ -375,9 +381,6 @@ async fn a_ranks_removal_returns_after_the_end_of_the_stream_that_reaches_it() {
     bed.collector.stop().await;
 }
 
-/// The worker that carries the stream leaves: the stream starts again,
-/// carried by the lowest rank left, and reaches the ranks that are left.
-/// The old stream's end releases the worker.
 #[tokio::test]
 async fn the_stream_starts_again_under_another_rank_when_its_carrier_leaves() {
     let mut bed = Bed::of("grpc://shared-handoff:9000", 4).await;
@@ -411,8 +414,6 @@ async fn the_stream_starts_again_under_another_rank_when_its_carrier_leaves() {
         "the ranks left, and nobody for the rank that left"
     );
 
-    // The ranks left leave together, as a host removes an engine's workers:
-    // the engine's slot stands empty, and no stream started for the last.
     let removals = bed.ranks.iter().map(|worker| worker.url());
     futures::future::join_all(removals.map(|url| bed.collector.on_worker_removed(url))).await;
     let tasks = bed.collector.worker_handles.lock().await.values().count();
@@ -420,9 +421,6 @@ async fn the_stream_starts_again_under_another_rank_when_its_carrier_leaves() {
     assert_eq!((bed.engine.calls(), bed.engine.open()), (2, 0));
 }
 
-/// The end of a stream starts the next with nobody waiting for it: a
-/// removal dropped in its wait (a registry's removal step runs under a
-/// timeout) leaves the start to the old task's own exit.
 #[tokio::test]
 async fn the_end_of_a_stream_starts_the_next_with_no_caller_left() {
     let bed = Bed::of("grpc://shared-exit:9000", 4).await;
@@ -456,9 +454,6 @@ async fn the_end_of_a_stream_starts_the_next_with_no_caller_left() {
     bed.collector.stop().await;
 }
 
-/// An add dropped while it waits for the stream it replaces to end (a host
-/// may run it under a timeout) files nothing: the old task's exit starts
-/// the stream of the ranks left, which the object joins at its next add.
 #[tokio::test]
 async fn an_add_dropped_in_its_wait_files_nothing() {
     let base = "grpc://shared-dropped:9000";
@@ -501,9 +496,6 @@ async fn an_add_dropped_in_its_wait_files_nothing() {
     bed.collector.stop().await;
 }
 
-/// A rank registered again ends the stream that reaches the object it
-/// replaces. The add returns once that task has ended, and the next stream
-/// reaches the new object.
 #[traced_test]
 #[tokio::test]
 async fn a_re_registered_rank_restarts_the_stream_for_its_new_object() {
@@ -535,8 +527,6 @@ async fn a_re_registered_rank_restarts_the_stream_for_its_new_object() {
     bed.collector.stop().await;
 }
 
-/// A replacement that streams nothing takes its rank out of the engine's
-/// stream as a removal does: the stream ends, and one opens for the others.
 #[traced_test]
 #[tokio::test]
 async fn a_replacement_that_streams_nothing_ends_the_stream_that_reached_its_rank() {
@@ -562,9 +552,6 @@ async fn a_replacement_that_streams_nothing_ends_the_stream_that_reached_its_ran
     bed.collector.stop().await;
 }
 
-/// A worker that asks for its engine's events keeps a stream of its own
-/// beside the one that the other ranks share: rank 0, or a worker at the
-/// engine's address, which stands for the whole engine.
 #[tokio::test]
 async fn an_events_subscription_stays_its_workers_own() {
     for (base, whole) in [
@@ -628,9 +615,6 @@ async fn an_events_subscription_stays_its_workers_own() {
     }
 }
 
-/// A rank registered again for the other kind of stream moves to that
-/// kind's slot once the stream of the slot it leaves has ended. The end of
-/// a shared stream clears no flag of its carrier, whose own may run by then.
 #[tokio::test]
 async fn a_rank_registered_again_for_another_kind_moves_to_that_kinds_slot() {
     let base = "grpc://shared-moves:9000";
@@ -649,7 +633,6 @@ async fn a_rank_registered_again_for_another_kind_moves_to_that_kinds_slot() {
     let calls = |count| tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(count));
     calls(1).await.expect("the engine's stream subscribes");
 
-    // Rank 1, for its events: its own stream, and a new one for the others.
     let events = engine.rank_worker(base, 1, 4);
     collector
         .on_worker_added(&events, SubscriptionKind::Events)
@@ -664,7 +647,6 @@ async fn a_rank_registered_again_for_another_kind_moves_to_that_kinds_slot() {
         objects([&ranks[0], &ranks[2], &ranks[3]])
     );
 
-    // And for its load records again: it joins the stream that runs.
     let back = engine.rank_worker(base, 1, 4);
     collector
         .on_worker_added(&back, SubscriptionKind::Loads)
@@ -704,9 +686,6 @@ async fn a_rank_registered_again_for_another_kind_moves_to_that_kinds_slot() {
     collector.stop().await;
 }
 
-/// A stream reaches, and is carried by, only workers that the registry
-/// holds: at a join, and at its start behind a carrier that left. A host
-/// keeps the handle of a worker that it removes alive through the removal.
 #[tokio::test]
 async fn a_stream_reaches_no_rank_that_the_registry_let_go() {
     let base = "grpc://shared-held:9000";
@@ -724,7 +703,6 @@ async fn a_stream_reaches_no_rank_that_the_registry_let_go() {
     }
     wait_until("the engine's stream opens", || engine.open() == 1).await;
 
-    // Rank 1 leaves the registry, and its removal is still to come.
     assert!(registry.remove(&ids[1]).is_some());
     registry
         .register(Arc::clone(&ranks[3]))
@@ -749,9 +727,6 @@ async fn a_stream_reaches_no_rank_that_the_registry_let_go() {
     collector.stop().await;
 }
 
-/// A stream that ended by itself, refused by its engine as unimplemented,
-/// starts again when a rank joins its slot, and then alone: neither a
-/// rank's removal nor a second add of a member subscribes again.
 #[tokio::test]
 async fn a_rank_that_joins_starts_an_ended_stream_again() {
     let base = "grpc://shared-ended:9000";
@@ -768,15 +743,23 @@ async fn a_rank_that_joins_starts_an_ended_stream_again() {
         .map(|rank| engine.rank_worker(base, rank, 4))
         .collect();
     let calls = |count| tokio::time::timeout(Duration::from_secs(2), engine.wait_calls(count));
-    let ended = || async {
-        while !collector.task_ended(ranks[0].url()).await {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+    let ended = |what: &'static str| {
+        let collector = &collector;
+        let url = ranks[0].url();
+        async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !collector.task_ended(url).await {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting until {what}"));
         }
     };
     collector
         .on_worker_added(&ranks[0], SubscriptionKind::Loads)
         .await;
-    ended().await;
+    ended("rank 0's stream ends on UNIMPLEMENTED").await;
 
     collector
         .on_worker_added(&ranks[1], SubscriptionKind::Loads)
@@ -784,7 +767,7 @@ async fn a_rank_that_joins_starts_an_ended_stream_again() {
     calls(2)
         .await
         .expect("the rank that joins gets a subscribe call");
-    ended().await;
+    ended("the restarted stream ends on UNIMPLEMENTED").await;
     collector.on_worker_removed(ranks[1].url()).await;
     collector
         .on_worker_added(&ranks[0], SubscriptionKind::Loads)
@@ -800,9 +783,6 @@ async fn a_rank_that_joins_starts_an_ended_stream_again() {
     collector.stop().await;
 }
 
-/// A rank that moves from its own events stream to its engine's stream of
-/// load records joins that one once its own has ended. An add dropped in
-/// that wait, while the sink's cleanup waits for a permit, files nothing.
 #[tokio::test]
 async fn an_add_dropped_between_two_slots_files_nothing() {
     let base = "grpc://shared-between:9000";
@@ -849,5 +829,257 @@ async fn an_add_dropped_between_two_slots_files_nothing() {
         objects([&moved, &ranks[1], &ranks[2]])
     );
     assert_eq!(engine.calls().len(), 2, "it joined the stream that runs");
+    collector.stop().await;
+}
+
+#[tokio::test]
+async fn a_zmq_ranks_removal_neither_restarts_its_sibling_nor_lifts_an_unreachable_veto() {
+    let base = "tcp://shared-zmq:9000";
+    let engine = FedEngine::default();
+    engine.set_cached(&[(0, 10), (1, 11)]);
+    let collector = new_collector();
+    let reached = Arc::new(Reached::default());
+    collector.set_load_sink(&reached);
+    let ranks = [engine.zmq_rank(base, 0), engine.zmq_rank(base, 1)];
+    for worker in &ranks {
+        collector
+            .on_worker_added(worker, SubscriptionKind::Loads)
+            .await;
+    }
+    records(&reached, 2).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let mut filters = engine.filters();
+    filters.sort_unstable();
+    assert_eq!(filters, [Some(0), Some(1)], "each ZMQ rank is rank-pinned");
+    let slot0 = collector.slot_ids(ranks[0].url()).await;
+    let slot1 = collector.slot_ids(ranks[1].url()).await;
+    assert_ne!(slot0, slot1, "each ZMQ rank has its own slot");
+
+    ranks[0].set_stall(Some(StallReason::Unreachable));
+    collector.on_worker_removed(ranks[1].url()).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(engine.calls(), 2, "rank 0's stream did not restart");
+    assert_eq!(collector.slot_ids(ranks[0].url()).await, slot0);
+    assert_eq!(
+        ranks[0].stall_reason(),
+        Some(StallReason::Unreachable),
+        "no cached observation replayed to clear rank 0's veto"
+    );
+
+    collector
+        .on_worker_added(&ranks[1], SubscriptionKind::Loads)
+        .await;
+    records(&reached, 3).await;
+    let slot1_new = collector.slot_ids(ranks[1].url()).await;
+    ranks[1].set_stall(Some(StallReason::Unreachable));
+    collector.on_worker_removed(ranks[0].url()).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(engine.calls(), 3, "rank 1's stream did not restart");
+    assert_eq!(collector.slot_ids(ranks[1].url()).await, slot1_new);
+    assert_eq!(
+        ranks[1].stall_reason(),
+        Some(StallReason::Unreachable),
+        "no cached observation replayed to clear rank 1's veto"
+    );
+    collector.stop().await;
+}
+
+struct DropRosterOnTimeline {
+    inner: Arc<dyn Worker>,
+    roster: Arc<parking_lot::Mutex<Option<Arc<ArcSwap<EngineRoster>>>>>,
+}
+
+impl std::fmt::Debug for DropRosterOnTimeline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DropRosterOnTimeline")
+            .field("url", &self.inner.url())
+            .finish()
+    }
+}
+
+#[async_trait]
+impl Worker for DropRosterOnTimeline {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn url(&self) -> &str {
+        self.inner.url()
+    }
+    fn api_key(&self) -> Option<&String> {
+        self.inner.api_key()
+    }
+    fn worker_type(&self) -> &WorkerType {
+        self.inner.worker_type()
+    }
+    fn connection_mode(&self) -> &ConnectionMode {
+        self.inner.connection_mode()
+    }
+    fn status(&self) -> WorkerStatus {
+        self.inner.status()
+    }
+    fn set_status(&self, status: WorkerStatus) {
+        self.inner.set_status(status);
+    }
+    fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
+        self.inner.runtime_state()
+    }
+    fn load(&self) -> usize {
+        self.inner.load()
+    }
+    fn increment_load(&self) {
+        self.inner.increment_load();
+    }
+    fn decrement_load(&self) {
+        self.inner.decrement_load();
+    }
+    fn enable_load_timeline(&self) {
+        self.roster.lock().take();
+        self.inner.enable_load_timeline();
+    }
+    fn routing_key_load(&self) -> usize {
+        self.inner.routing_key_load()
+    }
+    fn routing_key_inflight(&self, routing_key: &str) -> usize {
+        self.inner.routing_key_inflight(routing_key)
+    }
+    fn increment_routing_key_load(&self, routing_key: &str) {
+        self.inner.increment_routing_key_load(routing_key);
+    }
+    fn decrement_routing_key_load(&self, routing_key: &str) {
+        self.inner.decrement_routing_key_load(routing_key);
+    }
+    fn processed_requests(&self) -> usize {
+        self.inner.processed_requests()
+    }
+    fn increment_processed(&self) {
+        self.inner.increment_processed();
+    }
+    fn metadata(&self) -> &WorkerMetadata {
+        self.inner.metadata()
+    }
+    fn circuit_breaker_state(&self) -> CircuitState {
+        self.inner.circuit_breaker_state()
+    }
+    fn circuit_breaker_can_execute(&self) -> bool {
+        self.inner.circuit_breaker_can_execute()
+    }
+    fn record_circuit_breaker_outcome(&self, success: bool) {
+        self.inner.record_circuit_breaker_outcome(success);
+    }
+    fn resilience(&self) -> &ResolvedResilience {
+        self.inner.resilience()
+    }
+    fn http_client(&self) -> Arc<reqwest::Client> {
+        self.inner.http_client()
+    }
+    fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+        self.inner.http_client_handle_if_initialized()
+    }
+    async fn check_health_async(&self) -> WorkerResult<()> {
+        self.inner.check_health_async().await
+    }
+    async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+        self.inner.engine_connection().await
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_same_slot_add_behind_an_exiting_task_files_nothing() {
+    let base = "grpc://shared-exiting:9000";
+    let engine = FedEngine::default();
+    let collector = new_collector();
+    let reached = Arc::new(Reached::default());
+    collector.set_load_sink(&reached);
+    let rank0 = engine.rank(base, 0);
+    let key = KvEventCollector::<RecordingHost>::slot_key(&rank0, SubscriptionKind::Loads);
+    let held_roster = Arc::new(parking_lot::Mutex::new(Some(Arc::new(
+        ArcSwap::from_pointee(EngineRoster::from_workers(&[Arc::clone(&rank0)])),
+    ))));
+    let weak_roster = Arc::downgrade(held_roster.lock().as_ref().unwrap());
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let (done_tx, done) = watch::channel(());
+    let id = NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
+    let (slots, host, sinks, registry) = (
+        Arc::clone(&collector.worker_handles),
+        Arc::clone(&collector.host),
+        Arc::clone(&collector.load_sink),
+        Arc::clone(&collector.worker_registry),
+    );
+    let task_key = key.clone();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case drives the stand-in task's lift_turn on shutdown"
+    )]
+    let handle = tokio::spawn(async move {
+        let _ = shutdown_rx.await;
+        let start = Start {
+            slots: &slots,
+            host: &host,
+            load_sink: &sinks,
+            registry: &registry,
+        };
+        KvEventCollector::<RecordingHost>::lift_turn(&start, &task_key, id).await;
+        drop(done_tx);
+    });
+    {
+        let mut handles = collector.worker_handles.lock().await;
+        handles.join(&key, &rank0, "m".to_string(), SubscriptionKind::Loads);
+        handles.insert(
+            key.clone(),
+            Slot::Active(WorkerSubscription {
+                id,
+                handle,
+                model_id: "m".to_string(),
+                kind: SubscriptionKind::Loads,
+                worker_url: rank0.url().to_string(),
+                roster: weak_roster,
+                runtime: None,
+                shutdown_tx,
+                done,
+                ended: false,
+            }),
+        );
+    }
+
+    let rank1: Arc<dyn Worker> = Arc::new(DropRosterOnTimeline {
+        inner: engine.rank(base, 1),
+        roster: Arc::clone(&held_roster),
+    });
+    let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+    {
+        let add = collector.on_worker_added(&rank1, SubscriptionKind::Loads);
+        let mut add = std::pin::pin!(add);
+        assert!(
+            std::future::Future::poll(add.as_mut(), &mut cx).is_ready(),
+            "a live-roster join finishes inline without waiting after join"
+        );
+    }
+    assert!(
+        matches!(
+            collector.worker_handles.lock().await.get(&key),
+            Some(Slot::Active(_))
+        ),
+        "the slot was not moved to Removing behind a live join"
+    );
+
+    for ended in [false, true] {
+        if let Some(Slot::Active(sub)) = collector.worker_handles.lock().await.get_mut(&key) {
+            sub.ended = ended;
+        }
+        let rank2 = engine.rank(base, 2);
+        {
+            let add = collector.on_worker_added(&rank2, SubscriptionKind::Loads);
+            let mut add = std::pin::pin!(add);
+            assert!(
+                std::future::Future::poll(add.as_mut(), &mut cx).is_pending(),
+                "ended={ended}: add waits for done before filing"
+            );
+        }
+        assert_eq!(
+            collector.slot_ids(rank2.url()).await,
+            (None, None),
+            "ended={ended}: cancelled add filed nothing"
+        );
+    }
     collector.stop().await;
 }

@@ -28,6 +28,7 @@ use crate::{
     metrics::writers::Metrics,
     registry::Generation,
     runtime::WorkerRuntime,
+    worker::ConnectionMode,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -542,12 +543,14 @@ impl Rounds {
         // The streams are the connection's own calls: one whose wire carries
         // none refuses them as unimplemented, and is read as an engine that
         // serves none.
-        // No rank is named: the roster's members come and go while it runs.
+        let zmq = *sub.worker.connection_mode() == ConnectionMode::Zmq;
+        // ZMQ stays rank-pinned; shared gRPC streams name no rank.
+        let dp_rank = zmq.then(|| sub.worker.dp_rank()).flatten();
         let subscribed = subscribe_with_deadline(
             backend_client.as_ref(),
             start_seq,
             sub.role.kind(),
-            None,
+            dp_rank,
             sub.wake,
             shutdown_rx,
             SUBSCRIBE_DEADLINE,
