@@ -1,5 +1,5 @@
-//! WASM Guest Rate Limit Example for Shepherd Model Gateway This example demonstrates rate limiting
-//! middleware for Shepherd Model Gateway using the WebAssembly Component Model.
+//! WASM Guest Rate Limit Example for Shepherd Model Gateway. This example demonstrates rate
+//! limiting middleware for Shepherd Model Gateway using the WebAssembly Component Model.
 
 wit_bindgen::generate!({
     path: "../../../crates/wasm/src/interface",

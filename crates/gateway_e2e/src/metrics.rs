@@ -214,6 +214,7 @@ pub fn series(want: &Metric, page: &[Sample], fill: &dyn Fn(&str) -> String) -> 
     let Some(value) = difference(page, &terms) else {
         return Some(format!("the metrics page has no sample of {series}"));
     };
+    // No comparison below would catch it: NaN compares false with every number.
     if value.is_nan() {
         return Some(format!("{series} reads NaN, which is no value"));
     }

@@ -5,6 +5,7 @@ use openai_protocol::parser::{
 
 use crate::{transport::Transport, SmgError};
 
+/// Parser API (`/parse/*`).
 pub struct Parser {
     transport: Transport,
 }
@@ -14,6 +15,7 @@ impl Parser {
         Self { transport }
     }
 
+    /// Parse function/tool calls from model output text.
     pub async fn parse_function_call(
         &self,
         request: &ParseFunctionCallRequest,
@@ -23,6 +25,7 @@ impl Parser {
         serde_json::from_str(&body).map_err(SmgError::from)
     }
 
+    /// Separate reasoning content from normal text in model output.
     pub async fn separate_reasoning(
         &self,
         request: &SeparateReasoningRequest,

@@ -48,10 +48,13 @@ impl StreamingResponseAccumulator {
         }
     }
 
+    /// Record an event whose data the relay has already parsed.
     pub fn ingest_parsed(&mut self, event_name: Option<&str>, parsed: &Value) {
         self.record_event(event_name, Cow::Borrowed(parsed));
     }
 
+    /// The final response: the upstream's completed one, else one built from the events seen;
+    /// `None` when no response was created.
     pub fn into_final_response(mut self) -> Option<Value> {
         if let Some(mut response) = self.completed_response.take() {
             if !self.taken_item_ids.is_empty()
@@ -109,6 +112,7 @@ impl StreamingResponseAccumulator {
         }
     }
 
+    /// Drop the kept unfinished outcome, so a response built from the events reads `completed`.
     pub fn without_unfinished_outcome(mut self) -> Self {
         self.unfinished_outcome.clear();
         self
@@ -118,8 +122,9 @@ impl StreamingResponseAccumulator {
         self.completed_response.is_some()
     }
 
-    /// Function calls may lack an `id`, so items match by `id`, then type and `call_id`, then type
-    /// and position; the upstream output index must agree with the final list position.
+    /// A taken item is left out of the final response, matched by `id`, else type and `call_id`
+    /// (function calls may lack an `id`), else type and position: the upstream output index must
+    /// agree with the final list position.
     pub fn take_output_item(&mut self, index: usize) -> Option<Value> {
         let mut taken = None;
         self.output_items.retain_mut(|(closed_at, item)| {

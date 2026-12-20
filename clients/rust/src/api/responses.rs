@@ -2,6 +2,7 @@ use openai_protocol::responses::{ResponsesRequest, ResponsesResponse};
 
 use crate::{transport::Transport, SmgError};
 
+/// Responses API (`/v1/responses`).
 pub struct Responses {
     transport: Transport,
 }
@@ -17,6 +18,7 @@ impl Responses {
         serde_json::from_str(&body).map_err(SmgError::from)
     }
 
+    /// Retrieve an existing response by ID.
     pub async fn get(&self, response_id: &str) -> Result<ResponsesResponse, SmgError> {
         let resp = self
             .transport
@@ -26,7 +28,7 @@ impl Responses {
         serde_json::from_str(&body).map_err(SmgError::from)
     }
 
-    /// This endpoint is not yet implemented on the server (returns 501).
+    /// Delete a response by ID.
     pub async fn delete(&self, response_id: &str) -> Result<(), SmgError> {
         self.transport
             .delete(&format!("/v1/responses/{response_id}"))
@@ -34,6 +36,7 @@ impl Responses {
         Ok(())
     }
 
+    /// Cancel an in-progress response.
     pub async fn cancel(&self, response_id: &str) -> Result<ResponsesResponse, SmgError> {
         let resp = self
             .transport
@@ -46,6 +49,8 @@ impl Responses {
         serde_json::from_str(&body).map_err(SmgError::from)
     }
 
+    /// List input items for a response: the first page with the route's defaults (a page of 20, the
+    /// newest item first).
     pub async fn list_input_items(&self, response_id: &str) -> Result<serde_json::Value, SmgError> {
         self.list_input_items_page(response_id, &InputItemsQuery::default())
             .await

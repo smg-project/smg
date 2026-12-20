@@ -18,6 +18,7 @@ use crate::{
 
 const MAX_TARGET_PORTS: usize = 8;
 
+/// A pool the gateway serves by picking among its endpoints itself.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompiledInferencePool {
     pub key: ObjectKey,
