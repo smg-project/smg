@@ -130,6 +130,16 @@ fn each_record_contributes_its_own_label_set() {
         (r#"counter!("requests", "rank" => value(a, b),)"#, "rank"),
         (r#"counter!("requests", "rank" => ",[]")"#, "rank"),
         (
+            r#"const PAGE: Family = Family { name: "requests", kind: "counter", help: "h" };
+               counter!("requests")"#,
+            "-|?",
+        ),
+        (
+            r#"const PAGE: Family = Family { name: "requests", kind: "counter", help: "h" };
+               counter!("requests", "result" => result)"#,
+            "?|result",
+        ),
+        (
             r#"counter!("requests", "worker" => w);
                let publish = |name, labels| {
                    recorder.register_counter(&Key::from_parts(name, labels), &meta)
@@ -384,6 +394,7 @@ fn families_in_sources(sources: &[(PathBuf, String)]) -> BTreeMap<String, Family
             let (_, [name, kind]) = found.extract();
             let family = families.entry(name.to_owned()).or_default();
             family.types.insert(kind.to_owned());
+            family.record(Some(kind), "?".to_owned());
         }
     }
     assert!(
