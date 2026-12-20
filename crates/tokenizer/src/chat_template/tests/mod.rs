@@ -891,14 +891,14 @@ impl PreparedTools {
     }
 
     fn remaining_tojson_budget(&self) -> usize {
-        let limit = self.budget.limit.get().copied().unwrap_or_else(|| {
+        let limit = self.budget.exact_limit_opt().unwrap_or_else(|| {
             compact_json_len(&self.budget.tools).saturating_mul(KEPT_TOJSON_TEXTS_PER_TOOL)
         });
         limit.saturating_sub(self.budget.used.load(Ordering::Relaxed))
     }
 
     fn budget_sized(&self) -> bool {
-        self.budget.limit.get().is_some()
+        self.budget.exact_once.is_completed()
     }
 }
 
@@ -1221,8 +1221,8 @@ fn prepared_tools_shared_byte_budget_caps_list_and_tool_keys_under_race() {
     assert!(prepared.budget_sized());
     assert_eq!(
         BUDGET_SIZE_CALLS.with(std::cell::Cell::get) - size_before,
-        1,
-        "compact_json_len must run once across all stores on a set"
+        0,
+        "float-free set sizes via lazy min_json_len and compact list without compact_json_len"
     );
     assert!(
         added > 0 && added <= budget.saturating_sub(reserve),
@@ -2186,7 +2186,7 @@ fn prepared_tools_keeps_main_tool_hits_and_bounds_list_cache() {
     assert_eq!(size_calls() - sz0, 0);
     assert!(prep_nf.budget_sized());
     assert_eq!(
-        prep_nf.budget.limit.get().copied(),
+        prep_nf.budget.exact_limit_opt(),
         Some(compact_json_len(&no_float) * KEPT_TOJSON_TEXTS_PER_TOOL)
     );
     assert_eq!(prep_nf.kept_tojson_bytes(), out_nf.len() + 2);
@@ -2206,7 +2206,7 @@ fn prepared_tools_keeps_main_tool_hits_and_bounds_list_cache() {
         .unwrap();
     assert_eq!(size_calls() - sz1, 1);
     assert_eq!(
-        prep_fl.budget.limit.get().copied(),
+        prep_fl.budget.exact_limit_opt(),
         Some(compact_json_len(&with_float) * KEPT_TOJSON_TEXTS_PER_TOOL)
     );
 
@@ -2485,6 +2485,7 @@ fn prepared_tools_nested_cache_pins_stale_depth_budget_ensure_ascii_and_bounds()
     assert!(raw_utf8.contains("resum\u{00E9}_\u{65E5}\u{672C}"));
     assert!(raw_ascii.contains("\\u00e9_\\u65e5\\u672c"));
     assert_eq!(size_of::<TojsonCache>(), 48);
+    assert_eq!(size_of::<TojsonBudget>(), 48);
 
     // First nested use only marks `seen` (0 stores, 0 bytes, unsized).
     let s_mark = store_calls();
@@ -2820,6 +2821,9 @@ fn prepared_tools_nested_cache_pins_stale_depth_budget_ensure_ascii_and_bounds()
         big_prep.kept_charged_tojson_bytes(),
         big_prep.used_tojson_bytes()
     );
+    // All four formats fit under `4 * min_json_len - reserve` without exact sizing.
+    assert_eq!(BUDGET_SIZE_CALLS.with(std::cell::Cell::get) - sz_big0, 0);
+    assert!(!big_prep.budget_sized());
     let list_st = ChatTemplateState::new(Some("{{ tools | tojson }}".into())).unwrap();
     let list_raw = list_st
         .apply(
@@ -2846,11 +2850,132 @@ fn prepared_tools_nested_cache_pins_stale_depth_budget_ensure_ascii_and_bounds()
         0,
         "list render must be refused once nested texts fill the shared budget"
     );
+    assert_eq!(BUDGET_SIZE_CALLS.with(std::cell::Cell::get) - sz_big0, 1);
+    assert!(big_prep.budget_sized());
     assert!(big_prep.used_tojson_bytes() <= big_nested_cap);
     assert_eq!(
         big_prep.kept_charged_tojson_bytes(),
         big_prep.used_tojson_bytes()
     );
+}
+
+/// Property check: `min_json_len` never exceeds exact compact JSON length
+/// (both UTF-8 and `ensure_ascii=true`) across 10,000 generated JSON values.
+#[test]
+fn min_json_len_never_exceeds_compact_json_len_across_generated_values() {
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+        fn pick(&mut self, n: usize) -> usize {
+            (self.next() as usize) % n
+        }
+    }
+    const STRS: &[&str] = &[
+        "",
+        "a",
+        "\"\\",
+        "\n\r\t\x08\x0c",
+        "\x00\x01\x1f",
+        "resum\u{00E9}",
+        "\u{65E5}\u{672C}\u{8A9E}",
+        "\u{1F600}\u{2028}\u{2029}",
+        "plain_ascii_key_with_quotes\"and\\slash",
+    ];
+    let nums: Vec<JsonValue> = vec![
+        serde_json::json!(0),
+        serde_json::json!(-1),
+        serde_json::json!(i64::MIN),
+        serde_json::json!(i64::MAX),
+        serde_json::json!(u64::MAX),
+        serde_json::json!(0.0),
+        serde_json::json!(-0.0),
+        serde_json::json!(1e-10),
+        serde_json::json!(1e-6),
+        serde_json::json!(1e-4),
+        serde_json::json!(1e20),
+        serde_json::json!(12.345_678_901_234_567),
+    ];
+    fn gen_val(rng: &mut Rng, nums: &[JsonValue], depth: usize) -> JsonValue {
+        if depth == 0 {
+            return match rng.pick(5) {
+                0 => JsonValue::Null,
+                1 => JsonValue::Bool(rng.pick(2) == 0),
+                2 => nums[rng.pick(nums.len())].clone(),
+                3 => JsonValue::String(STRS[rng.pick(STRS.len())].to_string()),
+                _ => serde_json::json!({}),
+            };
+        }
+        match rng.pick(7) {
+            0 => JsonValue::Null,
+            1 => JsonValue::Bool(rng.pick(2) == 0),
+            2 => nums[rng.pick(nums.len())].clone(),
+            3 => JsonValue::String(STRS[rng.pick(STRS.len())].to_string()),
+            4 => {
+                let len = rng.pick(5);
+                JsonValue::Array((0..len).map(|_| gen_val(rng, nums, depth - 1)).collect())
+            }
+            5 => {
+                let len = rng.pick(5);
+                let mut m = serde_json::Map::new();
+                for i in 0..len {
+                    let k = format!("{}_{i}", STRS[rng.pick(STRS.len())]);
+                    m.insert(k, gen_val(rng, nums, depth - 1));
+                }
+                JsonValue::Object(m)
+            }
+            _ => serde_json::json!([]),
+        }
+    }
+
+    // Fixed edge cases: empty containers, all 32 control bytes, deep nesting, wide 100-key map.
+    let all_ctrl: String = (0u8..=0x1f).map(char::from).collect();
+    let mut deep = serde_json::json!(1);
+    for _ in 0..20 {
+        deep = serde_json::json!({"d": [deep]});
+    }
+    let mut wide = serde_json::Map::new();
+    for i in 0..100 {
+        wide.insert(format!("k_{i}"), serde_json::json!(i));
+    }
+    let mut fixed_sets: Vec<Vec<JsonValue>> = vec![
+        vec![],
+        vec![serde_json::json!({})],
+        vec![serde_json::json!([])],
+        vec![serde_json::json!({"": ""})],
+        vec![serde_json::json!({"ctrl": all_ctrl})],
+        vec![deep],
+        vec![JsonValue::Object(wide)],
+    ];
+    for n in &nums {
+        fixed_sets.push(vec![n.clone()]);
+    }
+    for s in STRS {
+        fixed_sets.push(vec![JsonValue::String((*s).to_string())]);
+    }
+    for set in &fixed_sets {
+        let min_l = min_json_len(set);
+        let exact_utf8 = compact_json_len(set);
+        let exact_ascii = serialize_with_python_json(set, None, JsonSeparators::compact(), true)
+            .unwrap()
+            .len();
+        assert!(min_l <= exact_utf8, "min={min_l} > utf8={exact_utf8}");
+        assert!(min_l <= exact_ascii, "min={min_l} > ascii={exact_ascii}");
+    }
+
+    let mut rng = Rng(0x0132_222b_2026_1220);
+    for _ in 0..10_000 {
+        let n = rng.pick(4);
+        let set: Vec<JsonValue> = (0..n).map(|_| gen_val(&mut rng, &nums, 3)).collect();
+        let min_l = min_json_len(&set);
+        let exact_utf8 = compact_json_len(&set);
+        assert!(min_l <= exact_utf8, "min={min_l} > utf8={exact_utf8}");
+    }
 }
 
 /// Prepared tools match raw serialization across owned/borrowed messages,
