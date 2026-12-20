@@ -1,8 +1,6 @@
 mod common;
 
-use std::sync::atomic::Ordering;
-
-use common::counting_alloc::{Counting, ALLOCATED};
+use common::counting_alloc::{bytes, Counting};
 use llm_tokenizer::{
     chat_template::ChatTemplateParams,
     encoders::kimi_k3_xtml::{apply_kimi_k3_xtml_with_effort_default, KimiXtml},
@@ -31,15 +29,15 @@ fn kimi_k3_xtml_100kb_turn_stays_on_no_clone_road() {
     let _ =
         apply_kimi_k3_xtml_with_effort_default(KimiXtml::K3, &plain, &params).expect("warm render");
 
-    let before = ALLOCATED.load(Ordering::Relaxed);
+    let before = bytes();
     let out_plain = apply_kimi_k3_xtml_with_effort_default(KimiXtml::K3, &plain, &params)
         .expect("plain render");
-    let plain_bytes = ALLOCATED.load(Ordering::Relaxed) - before;
+    let plain_bytes = bytes() - before;
 
-    let before = ALLOCATED.load(Ordering::Relaxed);
+    let before = bytes();
     let out_unused = apply_kimi_k3_xtml_with_effort_default(KimiXtml::K3, &with_unused, &params)
         .expect("unused-payload render");
-    let unused_bytes = ALLOCATED.load(Ordering::Relaxed) - before;
+    let unused_bytes = bytes() - before;
 
     assert_eq!(out_plain, out_unused);
     // One segment copy plus flattened output growth and tag overhead; any
