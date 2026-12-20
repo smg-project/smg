@@ -39,9 +39,9 @@ script:
   - send: { as: after, count: 4 }
 
 expect:
-  - answers: { of: before, status: 200, worker: { a: 2, b: 2 }, in_turn: true }
-  - answers: { of: while-dead, status: 200, worker: { a: 4 } }
-  - answers: { of: after, status: 200, worker: { a: 2, b: 2 }, in_turn: true }
+  - answers: { of: before, status: 200, worker: { a: 2, b: 2 }, in_turn: true, attempts: 1 }
+  - answers: { of: while-dead, status: 200, worker: { a: 4 }, attempts: 1 }
+  - answers: { of: after, status: 200, worker: { a: 2, b: 2 }, in_turn: true, attempts: 1 }
   # `b` alone: under the neighbouring spec the count of `a` would fail beside `while-dead`.
   - received: { b: 4 }
   - metric:
