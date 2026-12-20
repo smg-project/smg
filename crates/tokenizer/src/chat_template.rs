@@ -10,7 +10,7 @@ use std::{
     ops::Range,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Mutex, Once, OnceLock, PoisonError,
+        Arc, Mutex, OnceLock, PoisonError,
     },
 };
 
@@ -1120,7 +1120,7 @@ impl PreparedTools {
             tools,
             limit: AtomicUsize::new(0),
             used: AtomicUsize::new(0),
-            exact_once: Once::new(),
+            sizing: Mutex::new(()),
         });
         let items = budget
             .tools
@@ -1200,19 +1200,23 @@ impl PreparedTools {
 /// option keys so added list/nested texts cannot starve standard tool indents.
 const RESERVED_TOOL_KEY_BYTES: usize = 8;
 
+/// High bit of [`TojsonBudget::limit`] marking exact `compact_json_len` sizing.
+const EXACT_LIMIT_BIT: usize = 1usize << (usize::BITS - 1);
+const LIMIT_VALUE_MASK: usize = !EXACT_LIMIT_BIT;
+
 /// Shared byte budget for one [`PreparedTools`] set, sized lazily on the first
 /// charge via an O(nodes) lower bound (`min_json_len`) and upgraded to exact
-/// `compact_json_len` only on overflow (`size_of == 48 B`, `+0 B` vs `OnceLock`).
+/// `compact_json_len` only on overflow (`+0 B` vs `OnceLock`).
 struct TojsonBudget {
     tools: Vec<JsonValue>,
     /// Monotone lazy cap: `0` unsized, else `4 * min_json_len` upgraded once to
-    /// `4 * compact_json_len` inside `exact_once`.
+    /// `4 * compact_json_len | EXACT_LIMIT_BIT` under `sizing`.
     limit: AtomicUsize,
     /// Capped bytes reserved by list/nested texts and every entry's owned option
     /// keys (never exceeds `limit`); top-level tool texts sit outside this cap.
     used: AtomicUsize,
-    /// Ensures exact `compact_json_len` runs at most once across racing threads.
-    exact_once: Once,
+    /// Serializes one-time lower-bound and exact sizing in separate critical sections.
+    sizing: Mutex<()>,
 }
 
 /// Which cache node owns a [`TojsonCache`], deciding what bytes reserve budget.
@@ -1228,19 +1232,44 @@ enum CacheKind {
 }
 
 impl TojsonBudget {
+    #[cold]
+    #[inline(never)]
+    fn ensure_min_limit(&self) -> usize {
+        let _guard = self.sizing.lock().unwrap_or_else(PoisonError::into_inner);
+        let cur = self.limit.load(Ordering::Acquire);
+        if cur != 0 {
+            return cur;
+        }
+        #[cfg(test)]
+        MIN_SIZE_CALLS.with(|c| c.set(c.get() + 1));
+        let min_lim = min_json_len(&self.tools)
+            .saturating_mul(KEPT_TOJSON_TEXTS_PER_TOOL)
+            .min(LIMIT_VALUE_MASK);
+        self.limit.store(min_lim, Ordering::Release);
+        min_lim
+    }
+
+    #[cold]
+    #[inline(never)]
     fn ensure_exact_limit(&self, compact_list_len: Option<usize>) -> usize {
-        self.exact_once.call_once(|| {
-            let len = compact_list_len
-                .filter(|_| !self.tools.iter().any(has_float))
-                .unwrap_or_else(|| {
-                    #[cfg(test)]
-                    BUDGET_SIZE_CALLS.with(|c| c.set(c.get() + 1));
-                    compact_json_len(&self.tools)
-                });
-            let exact = len.saturating_mul(KEPT_TOJSON_TEXTS_PER_TOOL);
-            self.limit.fetch_max(exact, Ordering::Release);
-        });
-        self.limit.load(Ordering::Acquire)
+        let _guard = self.sizing.lock().unwrap_or_else(PoisonError::into_inner);
+        let cur = self.limit.load(Ordering::Acquire);
+        if (cur & EXACT_LIMIT_BIT) != 0 {
+            return cur & LIMIT_VALUE_MASK;
+        }
+        let len = compact_list_len
+            .filter(|_| !self.tools.iter().any(has_float))
+            .unwrap_or_else(|| {
+                #[cfg(test)]
+                BUDGET_SIZE_CALLS.with(|c| c.set(c.get() + 1));
+                compact_json_len(&self.tools)
+            });
+        let exact = len
+            .saturating_mul(KEPT_TOJSON_TEXTS_PER_TOOL)
+            .min(LIMIT_VALUE_MASK)
+            .max(cur & LIMIT_VALUE_MASK);
+        self.limit.store(exact | EXACT_LIMIT_BIT, Ordering::Release);
+        exact
     }
 
     fn try_charge(
@@ -1266,19 +1295,17 @@ impl TojsonBudget {
                 .len()
                 .saturating_mul(KEPT_TOJSON_TEXTS_PER_TOOL * RESERVED_TOOL_KEY_BYTES),
         };
-        let mut exact_checked = self.exact_once.is_completed();
+        let raw = self.limit.load(Ordering::Acquire);
+        let mut exact_checked = (raw & EXACT_LIMIT_BIT) != 0;
         let mut limit = if compact_list_len.is_some() && !exact_checked {
             exact_checked = true;
             self.ensure_exact_limit(compact_list_len)
+        } else if raw != 0 {
+            raw & LIMIT_VALUE_MASK
         } else {
-            let cur_lim = self.limit.load(Ordering::Acquire);
-            if cur_lim != 0 {
-                cur_lim
-            } else {
-                let min_lim = min_json_len(&self.tools).saturating_mul(KEPT_TOJSON_TEXTS_PER_TOOL);
-                self.limit.fetch_max(min_lim, Ordering::AcqRel);
-                self.limit.load(Ordering::Acquire)
-            }
+            let initialized = self.ensure_min_limit();
+            exact_checked = (initialized & EXACT_LIMIT_BIT) != 0;
+            initialized & LIMIT_VALUE_MASK
         };
         let mut cap = limit.saturating_sub(reserve);
         let mut cur = self.used.load(Ordering::Relaxed);
@@ -1308,9 +1335,8 @@ impl TojsonBudget {
 
     #[cfg(test)]
     fn exact_limit_opt(&self) -> Option<usize> {
-        self.exact_once
-            .is_completed()
-            .then(|| self.limit.load(Ordering::Acquire))
+        let raw = self.limit.load(Ordering::Acquire);
+        ((raw & EXACT_LIMIT_BIT) != 0).then_some(raw & LIMIT_VALUE_MASK)
     }
 }
 
@@ -1397,6 +1423,7 @@ fn compact_json_len(tools: &[JsonValue]) -> usize {
 thread_local! {
     static TOJSON_STORE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static BUDGET_SIZE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MIN_SIZE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Whole prepared tool sequence, caching `tojson` texts for `tools | tojson`.
@@ -1557,8 +1584,13 @@ impl TojsonCache {
         separators: JsonSeparators,
         ensure_ascii: bool,
     ) -> std::result::Result<Value, MinijinjaError> {
-        if self.kind == CacheKind::Nested && !self.seen.load(Ordering::Relaxed) {
-            self.seen.store(true, Ordering::Relaxed);
+        if self.kind == CacheKind::Nested
+            && !self.seen.load(Ordering::Relaxed)
+            && self
+                .seen
+                .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
             return serialize_with_python_json(value, indent, separators, ensure_ascii)
                 .map(Value::from_safe_string);
         }
