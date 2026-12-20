@@ -1174,8 +1174,8 @@ impl RequestContext {
         Self::new(RequestType::Chat(request), headers, model_id, components)
     }
 
-    /// Create context for a chat request whose `model_id` was already resolved
-    /// once by the caller.
+    /// Keep the alias's wire, then put the resolved `model_id` in the body for parser
+    /// selection and response metadata. Matching names avoid copying a shared request.
     pub(crate) fn for_resolved_chat(
         mut request: Arc<ChatCompletionRequest>,
         headers: Option<HeaderMap>,

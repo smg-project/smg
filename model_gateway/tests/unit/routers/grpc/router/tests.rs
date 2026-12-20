@@ -2898,30 +2898,29 @@ async fn m31_flash_batching_follows_the_requested_alias() {
     use openai_protocol::profile::ProviderProfile;
 
     use crate::routers::grpc::{
-        context::RequestContext, regular::symphony::Assignment, spec::ChatResponseSpec, wire::Wire,
+        context::{ClientSelection, ExecutionPlanKind, PlanSettings, RequestContext},
+        regular::stages::{
+            chat::{ChatPreparationStage, ChatRequestBuildingStage},
+            testing::mock_backend_client,
+        },
+        spec::ResponseSpec,
+        wire::Wire,
     };
 
     let aliases = [
-        (
-            "MiniMax-M3-strict",
-            "MiniMax-M3.1-Flash-worker",
-            Wire::Minimax,
-        ),
-        (
-            "MiniMax-M3.1-Flash-fast",
-            "MiniMax-M3-worker",
-            Wire::MinimaxM31Flash,
-        ),
-        (
-            "MiniMax-M3.1-Flash-public",
-            "shared-chat-worker",
-            Wire::MinimaxM31Flash,
-        ),
-        ("MiniMax-M3-public", "shared-chat-worker", Wire::Minimax),
+        ("MiniMax-M3-strict", "MiniMax-M3.1-Flash-worker"),
+        ("MiniMax-M3.1-Flash-fast", "MiniMax-M3-worker"),
+        ("MiniMax-M3.1-Flash-public", "shared-chat-worker"),
+        ("MiniMax-M3-public", "shared-chat-worker"),
     ];
-    ProviderProfile::register_model_aliases(aliases.map(|(alias, id, _)| (alias, id)));
-    for (alias, canonical, expected) in aliases {
+    ProviderProfile::register_model_aliases(aliases);
+    let stage = ChatRequestBuildingStage::new(PlanSettings {
+        inject_pd_metadata: false,
+        plan_kind: ExecutionPlanKind::Single,
+    });
+    for (alias, canonical) in aliases {
         let app = grpc_ctx(regular_routing_mode()).await;
+        register_tokenizer_for(&app, canonical, CHAT_TEMPLATE, ("Hello", 100)).await;
         register_worker(
             &app,
             "grpc://127.0.0.1:30001",
@@ -2932,22 +2931,20 @@ async fn m31_flash_batching_follows_the_requested_alias() {
         let (body, id) = router
             .chat_request_for_pipeline(Arc::new(chat_request(alias, true)), alias)
             .expect("valid chat request");
-        let ctx = RequestContext::for_resolved_chat(
-            body,
-            None,
-            id,
-            Arc::clone(&router.shared_components),
-        );
-        let request = ctx.chat_request_arc();
-        assert_eq!(request.model, canonical);
-        let spec = ChatResponseSpec::for_dispatch(
-            &request,
-            ProviderProfile::for_model(&request.model),
-            Assignment::plain(),
-            ctx.state.alias_wire,
-        );
-        assert_eq!(spec.wire, expected, "{alias}");
-        assert_eq!(spec.wire, Wire::for_model(alias));
+        let mut ctx = RequestContext::for_resolved_chat(body, None, id, router.shared_components);
+        assert_eq!(ctx.chat_request_arc().model, canonical);
+        ChatPreparationStage::new(&[])
+            .prepare(&mut ctx)
+            .await
+            .expect("prepared");
+        let (client, engine) = mock_backend_client(canonical).await;
+        ctx.state.clients = Some(ClientSelection::Single { client });
+        let built = stage.build_plan(&mut ctx).await.expect("built");
+        engine.abort();
+        let ResponseSpec::Chat(spec) = built.spec else {
+            panic!("a chat spec");
+        };
+        assert_eq!(spec.wire, Wire::for_model(alias), "{alias}");
     }
 }
 
