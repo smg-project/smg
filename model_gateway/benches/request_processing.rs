@@ -20,11 +20,8 @@ use smg::routers::{
 };
 use smg_worker::identity::basic::{BasicWorker, Worker, WorkerType};
 
-// The gateway binary runs on jemalloc (see `src/main.rs`). The benchmark links
-// the same allocator so that its numbers describe the binary that ships rather
-// than the system allocator: the request path allocates on every JSON
-// (de)serialization and bootstrap injection, so the allocator shows up
-// directly in these timings.
+// The gateway binary runs on jemalloc; the benchmark links the same allocator so its numbers
+// describe the shipped binary.
 #[cfg(all(not(target_env = "msvc"), not(target_env = "musl")))]
 #[global_allocator]
 static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
@@ -36,14 +33,12 @@ fn create_test_worker() -> BasicWorker {
         .build()
 }
 
-// Helper function to get bootstrap info from worker
 fn get_bootstrap_info(worker: &BasicWorker) -> (String, Option<u16>) {
     let hostname = worker.bootstrap_host().to_string();
     let bootstrap_port = worker.bootstrap_port();
     (hostname, bootstrap_port)
 }
 
-/// Create a default GenerateRequest for benchmarks with minimal fields set
 fn default_generate_request() -> GenerateRequest {
     GenerateRequest {
         text: None,
@@ -86,20 +81,16 @@ fn default_generate_request() -> GenerateRequest {
     }
 }
 
-/// Create a default ChatCompletionRequest for benchmarks with minimal fields set
 #[allow(deprecated)]
 fn default_chat_completion_request() -> ChatCompletionRequest {
     ChatCompletionRequest {
-        // Required fields in OpenAI order
         messages: vec![],
         model: String::new(),
 
-        // Use default for all other fields
         ..Default::default()
     }
 }
 
-/// Create a default CompletionRequest for benchmarks with minimal fields set
 fn default_completion_request() -> CompletionRequest {
     CompletionRequest {
         model: String::new(),
@@ -120,7 +111,6 @@ fn default_completion_request() -> CompletionRequest {
         logit_bias: None,
         user: None,
         seed: None,
-        // SGLang Extensions
         top_k: None,
         min_p: None,
         min_tokens: None,
@@ -132,7 +122,6 @@ fn default_completion_request() -> CompletionRequest {
         no_stop_trim: false,
         ignore_eos: false,
         skip_special_tokens: true,
-        // SGLang Extensions
         lora_path: None,
         session_params: None,
         return_hidden_states: false,
@@ -142,7 +131,6 @@ fn default_completion_request() -> CompletionRequest {
     }
 }
 
-// Sample request data for benchmarks
 fn create_sample_generate_request() -> GenerateRequest {
     GenerateRequest {
         text: Some("Write a story about artificial intelligence".to_string()),
@@ -251,7 +239,6 @@ fn create_large_chat_completion_request() -> ChatCompletionRequest {
     }
 }
 
-// Benchmark JSON serialization
 fn bench_json_serialization(c: &mut Criterion) {
     let mut group = c.benchmark_group("json_serialization");
 
@@ -298,7 +285,6 @@ fn bench_json_serialization(c: &mut Criterion) {
     group.finish();
 }
 
-// Benchmark JSON deserialization
 fn bench_json_deserialization(c: &mut Criterion) {
     let mut group = c.benchmark_group("json_deserialization");
 
@@ -338,7 +324,6 @@ fn bench_json_deserialization(c: &mut Criterion) {
     group.finish();
 }
 
-// Benchmark bootstrap injection (replaces request adaptation)
 fn bench_bootstrap_injection(c: &mut Criterion) {
     let mut group = c.benchmark_group("bootstrap_injection");
 
@@ -404,7 +389,6 @@ fn bench_bootstrap_injection(c: &mut Criterion) {
     group.finish();
 }
 
-// Benchmark direct JSON routing (replaces regular routing)
 fn bench_direct_json_routing(c: &mut Criterion) {
     let mut group = c.benchmark_group("direct_json_routing");
 
@@ -457,11 +441,9 @@ fn bench_direct_json_routing(c: &mut Criterion) {
     group.finish();
 }
 
-// Benchmark throughput with different request sizes
 fn bench_throughput_by_size(c: &mut Criterion) {
     let mut group = c.benchmark_group("throughput_by_size");
 
-    // Create requests of different sizes
     let small_generate = GenerateRequest {
         text: Some("Hi".to_string()),
         ..default_generate_request()
@@ -530,7 +512,6 @@ fn bench_throughput_by_size(c: &mut Criterion) {
     group.finish();
 }
 
-// Benchmark full round-trip: deserialize -> inject bootstrap -> serialize
 fn bench_full_round_trip(c: &mut Criterion) {
     let mut group = c.benchmark_group("full_round_trip");
 
@@ -542,16 +523,13 @@ fn bench_full_round_trip(c: &mut Criterion) {
 
     group.bench_function("generate_openai_to_pd_pipeline", |b| {
         b.iter(|| {
-            // Deserialize OpenAI request
             let req: GenerateRequest = from_str(black_box(&generate_json)).unwrap();
-            // Create wrapper with bootstrap fields
             let request_with_bootstrap = RequestWithBootstrap {
                 original: &req,
                 bootstrap_host: hostname.clone(),
                 bootstrap_port,
                 bootstrap_room: generate_room_id(),
             };
-            // Serialize final request
             let pd_json = to_string(&request_with_bootstrap).unwrap();
             black_box(pd_json);
         });
@@ -587,9 +565,7 @@ fn bench_full_round_trip(c: &mut Criterion) {
 
     group.bench_function("generate_direct_json_pipeline", |b| {
         b.iter(|| {
-            // Deserialize OpenAI request
             let req: GenerateRequest = from_str(black_box(&generate_json)).unwrap();
-            // Convert to JSON for direct routing (no bootstrap injection)
             let routing_json = to_value(&req).unwrap();
             let json_string = to_string(&routing_json).unwrap();
             black_box(json_string);
@@ -605,13 +581,11 @@ fn benchmark_summary(c: &mut Criterion) {
     println!("\nShepherd Model Gateway Performance Benchmark Suite");
     println!("=================================================");
 
-    // Quick performance overview
     let generate_req = create_sample_generate_request();
     let worker = create_test_worker();
 
     println!("\nQuick Performance Overview:");
 
-    // Measure serialization
     let start = Instant::now();
     for _ in 0..1000 {
         let _ = black_box(to_string(&generate_req).unwrap());
@@ -619,7 +593,6 @@ fn benchmark_summary(c: &mut Criterion) {
     let serialize_time = start.elapsed().as_nanos() / 1000;
     println!("  * Serialization (avg):     {:>8} ns/req", serialize_time);
 
-    // Measure deserialization
     let json = to_string(&generate_req).unwrap();
     let start = Instant::now();
     for _ in 0..1000 {
@@ -631,7 +604,6 @@ fn benchmark_summary(c: &mut Criterion) {
         deserialize_time
     );
 
-    // Measure bootstrap injection (replaces adaptation)
     let (hostname, bootstrap_port) = get_bootstrap_info(&worker);
     let start = Instant::now();
     for _ in 0..1000 {
@@ -646,7 +618,6 @@ fn benchmark_summary(c: &mut Criterion) {
     let inject_time = start.elapsed().as_nanos() / 1000;
     println!("  * Bootstrap Injection (avg): {:>6} ns/req", inject_time);
 
-    // Calculate ratios
     let total_pipeline = serialize_time + deserialize_time + inject_time;
     println!("  * Total Pipeline (avg):    {:>8} ns/req", total_pipeline);
 

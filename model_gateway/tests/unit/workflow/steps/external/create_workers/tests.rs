@@ -23,8 +23,6 @@ fn parts<'a>(
     }
 }
 
-/// The wildcard worker and the worker with discovered models are the same
-/// worker but for the models: one build, one set of settings.
 #[test]
 fn the_worker_is_built_the_same_way_with_and_without_model_cards() {
     let client = Arc::new(http_client());

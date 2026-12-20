@@ -1,5 +1,3 @@
-// src/tokenizer/stream.rs
-
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -8,16 +6,12 @@ use crate::traits::{self, TokenIdType};
 
 const INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET: usize = 5;
 
-/// DecodeStream will keep the state necessary to produce individual chunks of
-/// strings given an input stream of token_ids
+/// Turns a stream of generated token ids into text chunks, one token at a time.
 pub struct DecodeStream {
-    /// The tokenizer used to decode token_ids
     tokenizer: Arc<dyn traits::Tokenizer>,
 
     skip_special_tokens: bool,
 
-    /// A temporary buffer of the necessary token_ids needed
-    /// to produce valid string chunks
     all_token_ids: Vec<TokenIdType>,
 
     prefix_offset: usize,
@@ -42,7 +36,6 @@ impl DecodeStream {
         }
     }
 
-    /// Step appends a token_id to the internal state and tries to produce a text chunk.
     /// Returning `None` means the given id is not enough to produce a chunk.
     #[inline]
     pub fn step(&mut self, id: TokenIdType) -> Result<Option<String>> {
@@ -77,9 +70,8 @@ impl DecodeStream {
         }
     }
 
-    /// Process multiple tokens at once
+    /// Steps through `token_ids` in order and returns the chunks they complete.
     pub fn step_batch(&mut self, token_ids: &[u32]) -> Result<Vec<String>> {
-        // Pre-allocate with capacity - most tokens produce output
         let mut chunks = Vec::with_capacity(token_ids.len());
 
         for &token_id in token_ids {
@@ -117,7 +109,7 @@ impl DecodeStream {
         Ok(None)
     }
 
-    /// Get all tokens processed so far
+    /// The prompt tokens followed by every token stepped so far.
     pub fn tokens(&self) -> &[u32] {
         &self.all_token_ids
     }

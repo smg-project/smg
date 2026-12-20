@@ -1,15 +1,5 @@
-//! Per-request cost of the cache-aware trees: the fused match-and-insert the
-//! gateway runs once per routed request, plus the event-driven path's request
-//! hashing and size check.
-//!
-//! Workload: 64 tenants (worker URLs) sharing a 512-token (2 KiB) system
-//! prompt, each with its own 64-token (256-char) user turn. "hit" replays a
-//! known prompt and routes it to its matched tenant, the steady state of a
-//! warm tree; "hit_other" routes it to another tenant, the path on which
-//! the insert replay attaches a tenant; "miss" appends a never-seen turn
-//! each time; "hit_8_threads"
-//! runs the hit path on eight threads against one tree and reports wall time
-//! divided by operations.
+//! Workload: 64 tenants (worker URLs) sharing a 512-token (2 KiB) system prompt, each with its own
+//! 64-token (256-char) user turn.
 #![expect(clippy::expect_used)]
 
 use std::{
@@ -26,8 +16,8 @@ use std::{
 use criterion::{criterion_group, criterion_main, BatchSize, Criterion, Throughput};
 use kv_index::{
     compute_content_hash, compute_request_content_hashes, request_prefix_hashes, ChainBlockMap,
-    ChainIndex, ContentHash, GroupKind, SequenceHash, ShardedChainIndex, StoredBlock, TokenTree,
-    Tree, WorkerGroups,
+    ChainIndex, ChainIndexStats, ContentHash, GroupKind, SequenceHash, ShardedChainIndex,
+    StoredBlock, TokenTree, Tree, WorkerGroups,
 };
 
 const TENANTS: usize = 64;
@@ -42,7 +32,6 @@ fn tenant(i: usize) -> String {
 }
 
 fn mix(seed: u64) -> u64 {
-    // splitmix64 step: cheap, deterministic, well spread.
     let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -99,14 +88,10 @@ fn warm_string_tree() -> (Arc<Tree>, Vec<String>, Vec<String>) {
     (tree, tenants, prompts)
 }
 
-/// Bench-owned tenant names by name, so the select closure can hand back the
-/// matched tenant (the common hit outcome) with one lookup.
 fn by_name(tenants: &[String]) -> HashMap<&str, &str> {
     tenants.iter().map(|t| (t.as_str(), t.as_str())).collect()
 }
 
-/// Rebuilt from scratch every `MISS_BATCH` misses (in the untimed setup), so
-/// the miss path measures a tree of bounded, repeatable size.
 const MISS_BATCH: u64 = 256;
 
 fn bench_token_tree(c: &mut Criterion) {
@@ -127,10 +112,6 @@ fn bench_token_tree(c: &mut Criterion) {
         });
     });
 
-    // The request routes to a tenant other than the one it matched: the insert
-    // replay attaches the routed tenant on every path node (confirming each
-    // edge first) instead of taking the skip branch that "hit" measures. Its
-    // own warm tree, so the rows after it see the tree "hit" left.
     let (other_tree, other_tenants, other_prompts) = warm_token_tree();
     let next_names: HashMap<&str, &str> = other_tenants
         .iter()
@@ -191,7 +172,6 @@ fn bench_token_tree(c: &mut Criterion) {
                 }
             });
             let elapsed = start.elapsed();
-            // Normalise to the requested iteration count.
             Duration::from_secs_f64(
                 elapsed.as_secs_f64() * iters as f64 / (per_thread * THREADS as u64) as f64,
             )
@@ -218,15 +198,9 @@ fn bench_string_tree(c: &mut Criterion) {
         });
     });
 
-    // The request routes to a tenant other than the one it matched: the insert
-    // replay attaches the routed tenant on every path node (confirming each
-    // edge first) instead of taking the skip branch that "hit" measures. The
-    // attachment happens once per tenant per tree, and criterion runs a whole
-    // batch of setups before the first timed call, so each input carries its
-    // own tree, rebuilt every TENANTS setups: every group of TENANTS
-    // consecutive calls replays onto a tree no earlier call has touched. The
-    // routine returns the tree, so its last drop falls outside the timed
-    // region. Its own trees, so the rows after it see the tree "hit" left.
+    // The request routes to a tenant other than the one it matched: the insert replay attaches the
+    // routed tenant on every path node instead of taking the skip branch that "hit" measures. It
+    // attaches once per tenant per tree, so the tree is rebuilt every TENANTS setups.
     let mut other_tree = warm_string_tree().0;
     let next_names: HashMap<&str, &str> = tenants
         .iter()
@@ -319,8 +293,6 @@ fn bench_event_path(c: &mut Criterion) {
         b.iter(|| compute_request_content_hashes(&prompt_2048, 16).len());
     });
 
-    // An indexer with 64 workers each holding 32 blocks: the size check the
-    // policy runs per request before taking the event-driven path.
     let indexer = ChainIndex::new();
     for w in 0..TENANTS {
         let worker_id = indexer.intern_worker(&tenant(w)).expect("worker id");
@@ -340,11 +312,6 @@ fn bench_event_path(c: &mut Criterion) {
         b.iter(|| indexer.current_size());
     });
 
-    // A hybrid worker's view over a 128-block request (block 16): the
-    // prefix hashes the rule reads, then the rule itself with the window's
-    // tail at the depth (a handful of lookups) and with nothing retained on
-    // the path (the whole path scanned): what a decision pays per hybrid
-    // holder beyond the index's lookup.
     let hashes = compute_request_content_hashes(&prompt_2048, 16);
     let prefixes = request_prefix_hashes(&hashes);
     let named: Vec<(SequenceHash, ContentHash)> = hashes
@@ -376,7 +343,6 @@ fn bench_event_path(c: &mut Criterion) {
     group.finish();
 }
 
-/// Blocks of a content chain as an engine hashes them (the engine hash is the chain hash).
 fn chain_blocks(stream: u64, len: usize) -> Vec<StoredBlock> {
     let contents: Vec<ContentHash> = (0..len)
         .map(|p| compute_content_hash(&[stream as u32, (stream >> 32) as u32, p as u32]))
@@ -391,8 +357,6 @@ fn chain_blocks(stream: u64, len: usize) -> Vec<StoredBlock> {
         .collect()
 }
 
-/// A chain index in which `holders` workers hold one 88-block chain: the shape of the Mooncake
-/// replay, where nineteen of twenty stores land on a run another worker built.
 fn shared_run(holders: usize) -> (ChainIndex, Vec<StoredBlock>) {
     let index = ChainIndex::with_max_workers(64);
     let blocks = chain_blocks(1, 88);
@@ -406,10 +370,66 @@ fn shared_run(holders: usize) -> (ChainIndex, Vec<StoredBlock>) {
     (index, blocks)
 }
 
+/// One store of `blocks` for `worker` and the removal of the same blocks, on a lane map that
+/// holds nothing else: the two calls the gateway's apply step makes for an engine's batch. Out
+/// of line so a count reads it by name.
+#[inline(never)]
+fn store_and_remove(
+    index: &ChainIndex,
+    worker: u32,
+    blocks: &[StoredBlock],
+    hashes: &[SequenceHash],
+    map: &mut ChainBlockMap,
+) {
+    index
+        .apply_stored(worker, blocks, None, map)
+        .expect("store");
+    index.apply_removed(worker, hashes, map);
+}
+
+const LANE_MAPS: usize = 1024;
+
+fn assert_pairs_leave_the_index_as_found(index: &ChainIndex, runs: usize, mut pair: impl FnMut()) {
+    let held = index.debug_blocks();
+    for _ in 0..LANE_MAPS {
+        pair();
+    }
+    let before = index.stats();
+    for _ in 0..LANE_MAPS {
+        pair();
+    }
+    let after = index.stats();
+    assert_eq!(
+        after.runs_died,
+        before.runs_died + LANE_MAPS * runs,
+        "a store and its removal unlinked other runs than its own"
+    );
+    let after = ChainIndexStats {
+        runs_died: before.runs_died,
+        ..after
+    };
+    assert_eq!(
+        format!("{after:?}"),
+        format!("{before:?}"),
+        "a store and its removal changed the index's counters"
+    );
+    assert_eq!(
+        index.debug_blocks(),
+        held,
+        "a store and its removal changed the index's content"
+    );
+}
+
 /// The store walk of the chain index per event block: a worker storing a chain other workers
 /// already hold (the walk matches the run and writes the lane map), a store that diverges from
-/// the shared chain halfway (the walk finds the divergence and splits the run), and a fresh
+/// the shared chain halfway (the walk finds the divergence and hangs a new run there), and a fresh
 /// chain under the root (a new run, allocation included) as the control.
+///
+/// Then `chain_index_store_and_remove`, the index's part of an engine's batch on a warm index:
+/// the shared and the divergent store, each with the removal of the same blocks in the same
+/// timed call. A pair leaves the index's blocks as it found them, so nothing is set up between
+/// iterations and a count of a row reads the two calls and no set-up; the rows above keep theirs
+/// inside the count. A divergent row's `split_at_44` names where its chain diverges: no run splits.
 fn bench_chain_index_store(c: &mut Criterion) {
     let mut group = c.benchmark_group("chain_index_store");
     group.throughput(Throughput::Elements(88));
@@ -440,7 +460,6 @@ fn bench_chain_index_store(c: &mut Criterion) {
     let mut forked = blocks[..44].to_vec();
     forked.extend(chain_blocks(2, 88).into_iter().skip(44));
     let forked = {
-        // Re-chain the fork's engine hashes from the shared prefix.
         let contents: Vec<ContentHash> = forked.iter().map(|block| block.content_hash).collect();
         contents
             .iter()
@@ -487,10 +506,29 @@ fn bench_chain_index_store(c: &mut Criterion) {
         );
     });
     group.finish();
+
+    let mut group = c.benchmark_group("chain_index_store_and_remove");
+    group.throughput(Throughput::Elements(88));
+    for (row, chain, runs) in [
+        ("shared_chain/88_blocks/19_holders", &blocks[..], 0),
+        ("divergent_chain/88_blocks/split_at_44", &forked[..], 1),
+    ] {
+        let (index, _) = shared_run(19);
+        let worker = index.intern_worker("newcomer").expect("worker id");
+        let hashes: Vec<SequenceHash> = chain.iter().map(|block| block.seq_hash).collect();
+        let mut maps: Vec<ChainBlockMap> = Vec::new();
+        maps.resize_with(LANE_MAPS, ChainBlockMap::default);
+        let mut turn = 0usize;
+        let mut pair = || {
+            store_and_remove(&index, worker, chain, &hashes, &mut maps[turn % LANE_MAPS]);
+            turn += 1;
+        };
+        assert_pairs_leave_the_index_as_found(&index, runs, &mut pair);
+        group.bench_function(row, |b| b.iter(&mut pair));
+    }
+    group.finish();
 }
 
-/// A chain index in which `holders` workers hold one 8-block head and the first `deep` of them
-/// the 64-block chain it starts: a prompt head the whole fleet holds, a few workers deeper.
 fn fleet_head(holders: usize, deep: usize) -> (ChainIndex, Vec<ContentHash>) {
     let index = ChainIndex::with_max_workers(1024);
     let blocks = chain_blocks(2, 64);
@@ -506,7 +544,6 @@ fn fleet_head(holders: usize, deep: usize) -> (ChainIndex, Vec<ContentHash>) {
     (index, request)
 }
 
-/// One lookup with every holder listed, out of line so a count reads it by name.
 #[inline(never)]
 fn lookup_listed(index: &ChainIndex, request: &[ContentHash]) -> usize {
     let mut scored = 0usize;
@@ -514,8 +551,6 @@ fn lookup_listed(index: &ChainIndex, request: &[ContentHash]) -> usize {
     scored
 }
 
-/// One lookup that keeps the sixteen deepest holders, out of line as the listed one is. The
-/// draw is a caller's: one step of a stream and a multiply.
 #[inline(never)]
 fn lookup_deepest(
     index: &ChainIndex,
@@ -538,10 +573,6 @@ fn lookup_deepest(
     kept.len()
 }
 
-/// The lookup of the chain index: a request of 88 blocks that twenty workers hold whole (the
-/// Mooncake shape, one run walked), the same request against two shards holding it on both, and a request
-/// whose 8-block head 64 and 512 workers hold, three of them all of it: every holder listed,
-/// and the sixteen deepest read under a cap.
 fn bench_chain_index_lookup(c: &mut Criterion) {
     let mut group = c.benchmark_group("chain_index_lookup");
     group.throughput(Throughput::Elements(1));
@@ -571,8 +602,6 @@ fn bench_chain_index_lookup(c: &mut Criterion) {
             scored
         });
     });
-    // A head the whole fleet holds: what a caller that keeps sixteen holders pays to have every
-    // holder listed, and what the read under a cap costs it.
     for holders in [64usize, 512] {
         let (fleet, request) = fleet_head(holders, 3);
         group.bench_function(format!("64_blocks/{holders}_hold_the_head/listed"), |b| {

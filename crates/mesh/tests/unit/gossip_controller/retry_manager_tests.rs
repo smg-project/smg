@@ -17,7 +17,6 @@ fn subsequent_retries_double_until_capped() {
     assert_eq!(mgr.next_delay(), Duration::from_secs(2));
     mgr.record_attempt();
     assert_eq!(mgr.next_delay(), Duration::from_secs(4));
-    // Cap is 60s with the default config: 1 * 2^6 = 64 -> clamped.
     for _ in 0..10 {
         mgr.record_attempt();
     }

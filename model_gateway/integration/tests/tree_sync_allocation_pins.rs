@@ -1,9 +1,4 @@
-//! What a local tree insert allocates while the mesh adapter is attached,
-//! pinned by shape: an insert for a model whose buffer exists allocates
-//! nothing, because the lookup borrows the model id and the owned key is
-//! built only for the model's first insert of a round. The counts are
-//! printed for the Numbers table. A separate executable, so it can declare
-//! the counting allocator.
+//! A separate executable, so it can declare the counting allocator.
 
 #![expect(
     unsafe_code,
@@ -30,7 +25,6 @@ use smg::{
 use smg_mesh::{MeshKV, StreamConfig, StreamRouting};
 
 thread_local! {
-    /// Allocation and reallocation calls this thread made.
     static CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -58,14 +52,12 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-/// What `work` returns, and the allocation calls this thread made during it.
 fn allocations_during<T>(work: impl FnOnce() -> T) -> (T, usize) {
     let before = CALLS.with(Cell::get);
     let out = work();
     (out, CALLS.with(Cell::get) - before)
 }
 
-/// A tree that holds no path: the adapter's inbound side is not this pin's.
 #[derive(Debug)]
 struct NoTree;
 
@@ -93,7 +85,6 @@ impl TreeHandle for NoTree {
     }
 }
 
-/// No peer in reach: the adapter's repair side is not this pin's.
 #[derive(Debug)]
 struct NoPeers;
 
@@ -103,9 +94,6 @@ impl PeerList for NoPeers {
     }
 }
 
-/// The adapter as the mesh wiring builds it, over an in-process mesh: the
-/// tenant-delta broadcast namespace and the two targeted repair namespaces,
-/// the tree and the peer list behind it empty.
 fn adapter() -> Arc<TreeSyncAdapter> {
     let mesh = MeshKV::new("node-a".to_string());
     let stream = |prefix: &str, routing: StreamRouting| {
@@ -127,7 +115,6 @@ fn adapter() -> Arc<TreeSyncAdapter> {
     )
 }
 
-/// One delta as the cache-aware policy builds it after a routed request.
 fn delta(node_hash: u64) -> TreeDelta {
     TreeDelta {
         tree_kind: TreeKind::String,
@@ -137,10 +124,6 @@ fn delta(node_hash: u64) -> TreeDelta {
     }
 }
 
-/// A model's inserts after its first find the buffer by a borrowed lookup
-/// and allocate nothing (the delta is built before the measured call; the
-/// buffer has room from its first growth). The first insert builds the key
-/// and the buffer; its count is printed beside the pinned one.
 #[test]
 fn an_insert_into_an_existing_buffer_allocates_nothing() {
     let adapter = adapter();
