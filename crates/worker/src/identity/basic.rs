@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use arc_swap::{ArcSwap, ArcSwapOption};
+use arc_swap::{ArcSwap, ArcSwapOption, Guard};
 use async_trait::async_trait;
 use tokio::{
     sync::{mpsc, watch, Notify, OnceCell},
@@ -1169,12 +1169,44 @@ impl BasicWorker {
         }
     }
 
-    fn breaker_allows(&self, rt: &WorkerRuntime) -> bool {
-        let allows = self.circuit_breaker.load().can_execute();
-        if allows && rt.published_state() & BREAKER_OPEN_BIT != 0 {
+    #[inline]
+    fn breaker_state(&self, rt: &WorkerRuntime) -> CircuitState {
+        let breaker = self.circuit_breaker.load();
+        let state = breaker.peek_state();
+        if state == CircuitState::Open {
+            return self.breaker_state_when_open(rt, breaker);
+        }
+        drop(breaker);
+        if rt.published_state() & BREAKER_OPEN_BIT != 0 {
             self.publish_state_under(rt, false);
         }
-        allows
+        state
+    }
+
+    /// A read that moves the breaker publishes even with `BREAKER_OPEN_BIT` clear: a publish in
+    /// flight may have read `Open` before the move and set the bit only after this check.
+    #[cold]
+    #[inline(never)]
+    fn breaker_state_when_open(
+        &self,
+        rt: &WorkerRuntime,
+        breaker: Guard<Arc<CircuitBreaker>>,
+    ) -> CircuitState {
+        let (state, transitioned) = breaker.state_with_transition();
+        drop(breaker);
+        if transitioned
+            || (state != CircuitState::Open && rt.published_state() & BREAKER_OPEN_BIT != 0)
+        {
+            self.publish_state_under(rt, false);
+        }
+        state
+    }
+
+    // Kept out of line so `routing_state` and `is_available` do not spill registers on the
+    // `AVAILABLE_CODE` fast path.
+    #[inline(never)]
+    fn breaker_allows(&self, rt: &WorkerRuntime) -> bool {
+        self.breaker_state(rt) != CircuitState::Open
     }
 
     /// Every fact is stored before its publish is called, so the last publish in lock order reads
@@ -1677,7 +1709,7 @@ impl Worker for BasicWorker {
     }
 
     fn circuit_breaker_state(&self) -> CircuitState {
-        self.circuit_breaker.load().state()
+        self.breaker_state(&self.runtime.load())
     }
 
     fn circuit_breaker_can_execute(&self) -> bool {
@@ -1734,6 +1766,10 @@ impl Worker for BasicWorker {
             return true;
         }
         breaker.clear_failure_streak();
+        let rt = self.runtime.load();
+        if rt.published_state() & BREAKER_OPEN_BIT != 0 {
+            self.publish_state_under(&rt, false);
+        }
         false
     }
 

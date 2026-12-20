@@ -4692,13 +4692,15 @@ fn apply_deepseek_v32(
         add_default_bos_token: true,
         drop_thinking: resolve_drop_thinking(msgs),
     };
-    deepseek_v32::render_messages(msgs, thinking_mode, &encode_params).map_err(|mut e| {
-        if prepended > 0 {
-            if let deepseek_v32::DsEncodingError::InvalidToolMessages { index, .. } = &mut e {
-                *index = index.saturating_sub(prepended);
-            }
+    deepseek_v32::render_messages(msgs, thinking_mode, &encode_params).map_err(|e| match e {
+        deepseek_v32::DsEncodingError::InvalidToolMessages { index, context } => {
+            Error::new(crate::chat_template::IndexedMessageError {
+                prefix: "DeepSeek V3.2 encode failed",
+                index: index.saturating_sub(prepended),
+                context,
+            })
         }
-        Error::msg(format!("DeepSeek V3.2 encode failed: {e}"))
+        other => Error::msg(format!("DeepSeek V3.2 encode failed: {other}")),
     })
 }
 /// The V3.2 and V4 shims' explicit thinking toggle: `template_kwargs["thinking"]`,

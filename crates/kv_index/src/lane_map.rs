@@ -24,42 +24,59 @@ enum Vals {
     Wide(Box<[BlockRef]>),
 }
 
-#[inline]
+trait Val: Copy + Eq {
+    fn unpack(self) -> BlockRef;
+    fn step(self, i: u32) -> Self;
+}
+
+impl Val for u32 {
+    fn unpack(self) -> BlockRef {
+        let (run, offset) = (self >> OFFSET_BITS, self & OFFSET_MASK);
+        BlockRef { run, offset }
+    }
+    fn step(self, i: u32) -> Self {
+        self + i
+    }
+}
+
+impl Val for BlockRef {
+    fn unpack(self) -> BlockRef {
+        self
+    }
+    fn step(self, i: u32) -> Self {
+        let (run, offset) = (self.run, self.offset + i);
+        BlockRef { run, offset }
+    }
+}
+
+type Slots<'a, V> = (&'a mut [u64], &'a mut [V]);
+type State<'a> = (&'a mut Option<BlockRef>, &'a mut usize, u32, u64);
+
+#[cold]
+#[inline(never)]
+fn cold<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
+
 fn fits_compact(run: u32, offset: u64) -> bool {
     ((u64::from(run) >> (32 - OFFSET_BITS)) | (offset >> OFFSET_BITS)) == 0
 }
 
-#[inline]
 const fn pack_ref(at: BlockRef) -> u32 {
     (at.run << OFFSET_BITS) + at.offset
 }
 
-#[inline]
-const fn unpack_ref(p: u32) -> BlockRef {
-    let (run, offset) = (p >> OFFSET_BITS, p & OFFSET_MASK);
-    BlockRef { run, offset }
-}
-
-#[cold]
-#[inline(never)]
-fn wide_put(
-    k: &mut [u64],
-    v: &mut [BlockRef],
-    s: u32,
-    m: u64,
-    a: BlockRef,
-    n: &mut usize,
-) -> Option<BlockRef> {
-    ChainBlockMap::put(k, &mut v[..k.len()], s, m, a, n)
-}
-
 /// One worker's blocks by engine hash: where each lives in the chain index.
 pub struct ChainBlockMap {
+    /// Mixed words ([`Self::mixed`]), `0` when vacant; the mix is a bijection, so [`Self::key`]
+    /// recovers keys and only the key in `zero` mixes to `0`.
     keys: Box<[u64]>,
     vals: Vals,
     zero: Option<BlockRef>,
     len: usize,
     shift: u32,
+    /// Drawn once for each map and mixed into every key ([`Self::mixed`]), so the home slot of a
+    /// key does not follow from the key alone.
     key_xor: u64,
 }
 
@@ -73,6 +90,17 @@ impl Default for ChainBlockMap {
             shift: 64,
             key_xor: keyed::drawn_word(),
         }
+    }
+}
+
+struct LenGuard<'a> {
+    slot: &'a mut usize,
+    len: usize,
+}
+
+impl Drop for LenGuard<'_> {
+    fn drop(&mut self) {
+        *self.slot = self.len;
     }
 }
 
@@ -90,6 +118,7 @@ impl ChainBlockMap {
         self.len == 0
     }
 
+    /// Slots allocated (12 bytes compact, 16 bytes wide).
     pub fn capacity(&self) -> usize {
         self.keys.len()
     }
@@ -122,8 +151,10 @@ impl ChainBlockMap {
         Self::probe_keys(&self.keys, self.shift, self.mixed(key))
     }
 
+    /// Requires `mixed != 0`: `0` marks a vacant slot (that key lives in `zero`).
     #[inline]
     fn probe_keys(keys: &[u64], shift: u32, mixed: u64) -> Result<usize, usize> {
+        debug_assert_ne!(mixed, 0, "the key that mixes to 0 lives in `zero`");
         let mask = keys.len() - 1;
         let mut index = (mixed >> shift) as usize & mask;
         loop {
@@ -144,7 +175,7 @@ impl ChainBlockMap {
 
     #[inline]
     pub fn get(&self, key: SequenceHash) -> Option<BlockRef> {
-        if self.keys.is_empty() {
+        if self.len == 0 {
             return None;
         }
         match self.mixed(key.0) {
@@ -153,10 +184,9 @@ impl ChainBlockMap {
         }
     }
 
-    #[inline]
     fn val_at(&self, index: usize) -> BlockRef {
         match &self.vals {
-            Vals::Compact(vals) => unpack_ref(vals[index]),
+            Vals::Compact(vals) => vals[index].unpack(),
             Vals::Wide(vals) => vals[index],
         }
     }
@@ -165,11 +195,10 @@ impl ChainBlockMap {
     #[inline(never)]
     fn widen(&mut self) {
         if let Vals::Compact(old) = &self.vals {
-            self.vals = Vals::Wide(old.iter().map(|&p| unpack_ref(p)).collect());
+            self.vals = Vals::Wide(old.iter().map(|&p| p.unpack()).collect());
         }
     }
 
-    #[inline]
     fn reserve(&mut self, additional: usize) {
         let needed = self.len + additional;
         if needed * 4 <= self.keys.len() * 3 {
@@ -189,7 +218,7 @@ impl ChainBlockMap {
         self.shift = 64 - capacity.trailing_zeros();
         match &mut self.vals {
             Vals::Compact(v) => Self::rehash(&old_k, v, 0, &mut self.keys, self.shift),
-            Vals::Wide(v) => Self::rehash(&old_k, v, unpack_ref(0), &mut self.keys, self.shift),
+            Vals::Wide(v) => Self::rehash(&old_k, v, 0u32.unpack(), &mut self.keys, self.shift),
         }
     }
 
@@ -213,24 +242,24 @@ impl ChainBlockMap {
             self.widen();
         }
         self.reserve(1);
-        let m = self.keys.len().checked_sub(1)?;
         let mixed = self.mixed(key.0);
         if mixed == 0 {
-            let prev = self.zero.replace(at);
-            self.len += usize::from(prev.is_none());
-            return prev;
+            self.len += usize::from(self.zero.is_none());
+            return self.zero.replace(at);
         }
         let (k, s, n) = (&mut self.keys, self.shift, &mut self.len);
         match &mut self.vals {
             Vals::Compact(v) => {
-                Self::put(k, &mut v[..=m], s, mixed, pack_ref(at), n).map(unpack_ref)
+                Self::put(k, &mut v[..k.len()], s, mixed, pack_ref(at), n).map(Val::unpack)
             }
-            Vals::Wide(v) => wide_put(k, v, s, mixed, at, n),
+            Vals::Wide(v) => cold(|| Self::put(k, &mut v[..k.len()], s, mixed, at, n)),
         }
     }
 
+    /// Requires `m != 0`: `0` marks a vacant slot (that key lives in `zero`).
     #[inline(always)]
     fn put<V: Copy>(k: &mut [u64], v: &mut [V], s: u32, m: u64, x: V, n: &mut usize) -> Option<V> {
+        debug_assert_ne!(m, 0, "the key that mixes to 0 lives in `zero`");
         match Self::probe_keys(k, s, m) {
             Ok(i) => Some(std::mem::replace(&mut v[i], x)),
             Err(empty) => {
@@ -245,36 +274,41 @@ impl ChainBlockMap {
     /// Remove `key`; its location when it was present.
     #[inline]
     pub fn remove(&mut self, key: SequenceHash) -> Option<BlockRef> {
-        let mask = self.keys.len().checked_sub(1)?;
+        if self.len == 0 {
+            return None;
+        }
         let mixed = self.mixed(key.0);
         if mixed == 0 {
-            let removed = self.zero.take();
-            self.len -= usize::from(removed.is_some());
-            return removed;
+            return self.zero.take().inspect(|_| self.len -= 1);
         }
         let hole = Self::probe_keys(&self.keys, self.shift, mixed).ok()?;
         self.len -= 1;
         let (k, s) = (&mut self.keys, self.shift);
         match &mut self.vals {
-            Vals::Compact(v) => Some(unpack_ref(Self::shift_remove(k, &mut v[..=mask], s, hole))),
-            Vals::Wide(v) => Some(Self::remove_wide(k, v, s, hole)),
+            Vals::Compact(v) => Some(Self::remove_at(k, &mut v[..k.len()], s, hole).unpack()),
+            Vals::Wide(v) => Some(cold(|| Self::remove_at(k, &mut v[..k.len()], s, hole))),
         }
     }
 
-    #[cold]
-    #[inline(never)]
-    fn remove_wide(k: &mut [u64], v: &mut [BlockRef], s: u32, hole: usize) -> BlockRef {
-        Self::shift_remove(k, &mut v[..k.len()], s, hole)
-    }
-
+    /// Vacate `hole` with backward-shift deletion; the caller updates `len`.
     #[inline(always)]
-    fn shift_remove<V: Copy>(keys: &mut [u64], vals: &mut [V], shift: u32, mut hole: usize) -> V {
+    fn remove_at<V: Copy>(keys: &mut [u64], vals: &mut [V], shift: u32, mut hole: usize) -> V {
         let removed = vals[hole];
-        keys[hole] = 0;
         // Backward-shift deletion: pull later entries of the probe run into the hole whenever
         // the hole lies between their home slot and their current slot.
         let mask = keys.len() - 1;
-        let mut next = hole;
+        let first = (hole + 1) & mask;
+        let first_key = keys[first];
+        if first_key == 0 {
+            keys[hole] = 0;
+            return removed;
+        }
+        if (first_key >> shift) as usize != first {
+            keys[hole] = first_key;
+            vals[hole] = vals[first];
+            hole = first;
+        }
+        let mut next = first;
         loop {
             next = (next + 1) & mask;
             let key = keys[next];
@@ -285,15 +319,15 @@ impl ChainBlockMap {
             if (next.wrapping_sub(home) & mask) >= (next.wrapping_sub(hole) & mask) {
                 keys[hole] = key;
                 vals[hole] = vals[next];
-                keys[next] = 0;
                 hole = next;
             }
         }
+        keys[hole] = 0;
         removed
     }
 
     #[inline(always)]
-    fn mix_prefetch(k: &[u64], v: &[u32], shift: u32, xor: u64, key: u64) -> u64 {
+    fn mix_prefetch<V>(k: &[u64], v: &[V], shift: u32, xor: u64, key: u64) -> u64 {
         let mixed = keyed::finalize(key ^ xor);
         let home = (mixed >> shift) as usize;
         prefetch_read(&k[home]);
@@ -301,65 +335,52 @@ impl ChainBlockMap {
         mixed
     }
 
-    #[cold]
-    #[inline(never)]
-    fn remove_all_wide(&mut self, keys: &[SequenceHash], mut on_removed: impl FnMut(BlockRef)) {
-        for &key in keys {
-            if let Some(at) = self.remove(key) {
-                on_removed(at);
-            }
-        }
-    }
-
-    pub(crate) fn remove_all(
-        &mut self,
-        keys: &[SequenceHash],
-        mut on_removed: impl FnMut(BlockRef),
-    ) {
+    pub(crate) fn remove_all(&mut self, keys: &[SequenceHash], on_removed: impl FnMut(BlockRef)) {
         if self.len == 0 {
             return;
         }
-        let Some(m) = self.keys.len().checked_sub(1) else {
-            return;
-        };
-        let Vals::Compact(vals) = &mut self.vals else {
-            return self.remove_all_wide(keys, on_removed);
-        };
-        let (k, v, shift, xor) = (&mut self.keys, &mut vals[..=m], self.shift, self.key_xor);
-        let mut ring = [0u64; AHEAD];
-        for (index, key) in keys.iter().take(AHEAD).enumerate() {
-            ring[index] = Self::mix_prefetch(k, v, shift, xor, key.0);
-        }
-        for index in 0..keys.len() {
-            let mixed = ring[index % AHEAD];
-            if let Some(next) = keys.get(index + AHEAD) {
-                ring[index % AHEAD] = Self::mix_prefetch(k, v, shift, xor, next.0);
-            }
-            if mixed == 0 {
-                if let Some(at) = self.zero.take() {
-                    self.len -= 1;
-                    on_removed(at);
-                }
-            } else if let Ok(hole) = Self::probe_keys(k, shift, mixed) {
-                self.len -= 1;
-                on_removed(unpack_ref(Self::shift_remove(k, v, shift, hole)));
-            }
+        let k = &mut self.keys;
+        let st = (&mut self.zero, &mut self.len, self.shift, self.key_xor);
+        match &mut self.vals {
+            Vals::Compact(v) => Self::remove_all_in((k, v), st, keys, on_removed),
+            Vals::Wide(v) => cold(|| Self::remove_all_in((k, v), st, keys, on_removed)),
         }
     }
 
-    #[cold]
-    #[inline(never)]
-    fn insert_run_wide(
-        &mut self,
-        keys: impl Iterator<Item = SequenceHash>,
-        first: BlockRef,
-        mut on_moved: impl FnMut(BlockRef, BlockRef),
+    #[inline(always)]
+    fn remove_all_in<V: Val>(
+        (k, vals): Slots<'_, V>,
+        (zero, len, s, xor): State<'_>,
+        keys: &[SequenceHash],
+        mut on_removed: impl FnMut(BlockRef),
     ) {
-        let run = first.run;
-        for (offset, key) in (first.offset..).zip(keys) {
-            let at = BlockRef { run, offset };
-            if let Some(old) = self.insert(key, at).filter(|&old| old != at) {
-                on_moved(old, at);
+        let v = &mut vals[..k.len()];
+        let mut ring = [0u64; AHEAD];
+        for (index, key) in keys.iter().take(AHEAD).enumerate() {
+            ring[index] = Self::mix_prefetch(k, v, s, xor, key.0);
+        }
+        let mut guard = LenGuard {
+            len: *len,
+            slot: len,
+        };
+        for index in 0..keys.len() {
+            let pos = index % AHEAD;
+            let mixed = ring[pos];
+            if let Some(next) = keys.get(index + AHEAD) {
+                ring[pos] = Self::mix_prefetch(k, v, s, xor, next.0);
+            }
+            if let Some(at) = if mixed == 0 {
+                zero.take()
+            } else {
+                Self::probe_keys(k, s, mixed)
+                    .ok()
+                    .map(|h| Self::remove_at(k, v, s, h).unpack())
+            } {
+                guard.len -= 1;
+                on_removed(at);
+                if guard.len == 0 {
+                    break;
+                }
             }
         }
     }
@@ -370,7 +391,7 @@ impl ChainBlockMap {
         &mut self,
         keys: impl ExactSizeIterator<Item = SequenceHash>,
         first: BlockRef,
-        mut on_moved: impl FnMut(BlockRef, BlockRef),
+        on_moved: impl FnMut(BlockRef, BlockRef),
     ) {
         let count = keys.len();
         if count == 0 {
@@ -380,36 +401,49 @@ impl ChainBlockMap {
             self.widen();
         }
         self.reserve(count);
-        let Some(m) = self.keys.len().checked_sub(1) else {
-            return;
-        };
-        let Vals::Compact(vals) = &mut self.vals else {
-            return self.insert_run_wide(keys, first, on_moved);
-        };
-        let (k, v, shift, xor) = (&mut self.keys, &mut vals[..=m], self.shift, self.key_xor);
-        let mut ring = [0u64; AHEAD];
-        let mut ahead = keys;
-        for (index, key) in ahead.by_ref().take(AHEAD).enumerate() {
-            ring[index] = Self::mix_prefetch(k, v, shift, xor, key.0);
+        let k = &mut self.keys;
+        let st = (&mut self.zero, &mut self.len, self.shift, self.key_xor);
+        match &mut self.vals {
+            Vals::Compact(v) => Self::insert_run_in((k, v), st, keys, pack_ref(first), on_moved),
+            Vals::Wide(v) => cold(|| Self::insert_run_in((k, v), st, keys, first, on_moved)),
         }
-        let base = pack_ref(first);
+    }
+
+    #[inline(always)]
+    fn insert_run_in<V: Val>(
+        (k, vals): Slots<'_, V>,
+        (zero, len, s, xor): State<'_>,
+        mut ahead: impl ExactSizeIterator<Item = SequenceHash>,
+        base: V,
+        mut on_moved: impl FnMut(BlockRef, BlockRef),
+    ) {
+        let count = ahead.len();
+        let v = &mut vals[..k.len()];
+        let mut ring = [0u64; AHEAD];
+        for (index, key) in ahead.by_ref().take(AHEAD).enumerate() {
+            ring[index] = Self::mix_prefetch(k, v, s, xor, key.0);
+        }
+        let mut guard = LenGuard {
+            len: *len,
+            slot: len,
+        };
         for index in 0..count {
-            let mixed = ring[index % AHEAD];
+            let pos = index % AHEAD;
+            let mixed = ring[pos];
             if let Some(next) = ahead.next() {
-                ring[index % AHEAD] = Self::mix_prefetch(k, v, shift, xor, next.0);
+                ring[pos] = Self::mix_prefetch(k, v, s, xor, next.0);
             }
-            let packed = base + index as u32;
+            let val = base.step(index as u32);
             if mixed == 0 {
-                let at = unpack_ref(packed);
-                match self.zero.replace(at) {
-                    Some(old) if old != at => on_moved(old, at),
-                    Some(_) => {}
-                    None => self.len += 1,
+                let at = val.unpack();
+                guard.len += usize::from(zero.is_none());
+                if let Some(old) = zero.replace(at).filter(|&o| o != at) {
+                    on_moved(old, at);
                 }
-            } else if let Some(old) = Self::put(k, v, shift, mixed, packed, &mut self.len) {
-                if old != packed {
-                    on_moved(unpack_ref(old), unpack_ref(packed));
-                }
+            } else if let Some(old) =
+                Self::put(k, v, s, mixed, val, &mut guard.len).filter(|&o| o != val)
+            {
+                on_moved(old.unpack(), val.unpack());
             }
         }
     }

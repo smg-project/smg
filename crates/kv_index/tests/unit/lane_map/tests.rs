@@ -213,6 +213,242 @@ fn iter_gives_back_the_keys_and_places_their_places() {
     }
 }
 
+fn assert_table_invariants(map: &ChainBlockMap) {
+    let val_len = match &map.vals {
+        Vals::Compact(v) => v.len(),
+        Vals::Wide(v) => v.len(),
+    };
+    assert_eq!(map.keys.len(), val_len);
+    let occupied = map.keys.iter().filter(|&&k| k != 0).count() + usize::from(map.zero.is_some());
+    assert_eq!(map.len(), occupied);
+    assert_eq!(map.is_empty(), occupied == 0);
+    assert_eq!(map.iter().count(), occupied);
+    assert_eq!(map.places().count(), occupied);
+}
+
+fn keys_at_home(map: &ChainBlockMap, target_home: usize, count: usize) -> Vec<SequenceHash> {
+    let mut found = Vec::with_capacity(count);
+    let mut raw = 1u64;
+    while found.len() < count {
+        let mixed = map.mixed(raw);
+        if mixed != 0 && map.home(mixed) == target_home {
+            found.push(SequenceHash(raw));
+        }
+        raw += 1;
+    }
+    found
+}
+
+#[test]
+fn backward_shift_wraparound_preserves_probe_chains_and_len() {
+    for via_batch in [false, true] {
+        let mut map = ChainBlockMap {
+            key_xor: 0x1234_5678_9ABC_DEF0,
+            ..ChainBlockMap::default()
+        };
+        map.reserve(1);
+        assert_eq!(map.capacity(), MIN_SLOTS);
+        let h14 = keys_at_home(&map, MIN_SLOTS - 2, 2);
+        let h15 = keys_at_home(&map, MIN_SLOTS - 1, 3);
+        let h0 = keys_at_home(&map, 0, 3);
+        let h1 = keys_at_home(&map, 1, 1);
+
+        let entries = [
+            (h14[0], at(10)),
+            (h15[0], at(11)),
+            (h15[1], at(12)),
+            (h14[1], at(13)),
+            (h0[0], at(14)),
+            (h1[0], at(15)),
+            (h0[1], at(16)),
+        ];
+        for &(k, v) in &entries {
+            assert_eq!(map.insert(k, v), None);
+        }
+        assert_eq!(map.capacity(), MIN_SLOTS);
+        assert_table_invariants(&map);
+
+        let mut model: FxHashMap<SequenceHash, BlockRef> = entries.into_iter().collect();
+        let remove_order = [h15[0], h14[0], h0[0], h15[2], h0[2]];
+        if via_batch {
+            let mut removed = Vec::new();
+            map.remove_all(&remove_order, |r| removed.push(r));
+            let expected: Vec<BlockRef> = remove_order
+                .iter()
+                .filter_map(|k| model.remove(k))
+                .collect();
+            assert_eq!(removed, expected);
+            assert_table_invariants(&map);
+        } else {
+            for &k in &remove_order {
+                assert_eq!(map.remove(k), model.remove(&k));
+                assert_table_invariants(&map);
+            }
+        }
+        for (&k, &v) in &model {
+            assert_eq!(map.get(k), Some(v));
+        }
+        assert_eq!(map.get(h15[0]), None);
+        assert_eq!(map.get(h14[0]), None);
+
+        let mut leapfrog = ChainBlockMap {
+            key_xor: 0x1234_5678_9ABC_DEF0,
+            ..ChainBlockMap::default()
+        };
+        leapfrog.reserve(1);
+        assert_eq!(leapfrog.insert(h14[0], at(1)), None);
+        assert_eq!(leapfrog.insert(h15[0], at(2)), None);
+        assert_eq!(leapfrog.insert(h14[1], at(3)), None);
+        assert_eq!(leapfrog.probe(h14[0].0), Ok(MIN_SLOTS - 2));
+        assert_eq!(leapfrog.probe(h15[0].0), Ok(MIN_SLOTS - 1));
+        assert_eq!(leapfrog.probe(h14[1].0), Ok(0));
+        if via_batch {
+            let mut removed = Vec::new();
+            leapfrog.remove_all(&[h14[0]], |r| removed.push(r));
+            assert_eq!(removed, vec![at(1)]);
+        } else {
+            assert_eq!(leapfrog.remove(h14[0]), Some(at(1)));
+        }
+        assert_eq!(leapfrog.probe(h14[1].0), Ok(MIN_SLOTS - 2));
+        assert_eq!(leapfrog.probe(h15[0].0), Ok(MIN_SLOTS - 1));
+        assert_eq!(leapfrog.keys[0], 0);
+        assert_table_invariants(&leapfrog);
+        leapfrog.reserve(32);
+        assert_eq!(leapfrog.get(h14[1]), Some(at(3)));
+        assert_eq!(leapfrog.get(h15[0]), Some(at(2)));
+        assert_eq!(leapfrog.get(h14[0]), None);
+        assert_table_invariants(&leapfrog);
+    }
+}
+
+#[test]
+fn remove_and_remove_all_keep_len_exact_across_absent_present_and_drain() {
+    let mut map = ChainBlockMap::default();
+    let keys: Vec<SequenceHash> = (1..=96u64).map(SequenceHash).collect();
+    let absent: Vec<SequenceHash> = (1001..=1096u64).map(SequenceHash).collect();
+
+    let mut moved = Vec::new();
+    map.insert_run(
+        keys.iter().copied(),
+        BlockRef { run: 7, offset: 0 },
+        |o, n| {
+            moved.push((o, n));
+        },
+    );
+    assert!(moved.is_empty());
+    assert_eq!(map.len(), 96);
+    assert_table_invariants(&map);
+
+    map.insert_run(
+        keys.iter().copied(),
+        BlockRef { run: 7, offset: 0 },
+        |o, n| {
+            moved.push((o, n));
+        },
+    );
+    assert!(moved.is_empty());
+    assert_eq!(map.len(), 96);
+
+    map.insert_run(
+        keys[..12].iter().copied(),
+        BlockRef { run: 9, offset: 10 },
+        |o, n| moved.push((o, n)),
+    );
+    assert_eq!(moved.len(), 12);
+    assert_eq!(map.len(), 96);
+    assert_table_invariants(&map);
+
+    map.remove_all(&absent, |_| panic!("absent key must not fire"));
+    assert_eq!(map.len(), 96);
+    assert_eq!(map.remove(absent[0]), None);
+    assert_eq!(map.len(), 96);
+
+    assert_eq!(map.remove(keys[0]), Some(BlockRef { run: 9, offset: 10 }));
+    assert_eq!(map.len(), 95);
+    assert_eq!(map.remove(keys[1]), Some(BlockRef { run: 9, offset: 11 }));
+    assert_eq!(map.len(), 94);
+    assert_table_invariants(&map);
+
+    let mut mixed_batch = Vec::new();
+    mixed_batch.extend_from_slice(&keys[2..80]);
+    mixed_batch.extend_from_slice(&absent[..20]);
+    mixed_batch.push(keys[2]);
+    let mut removed = 0usize;
+    map.remove_all(&mixed_batch, |_| removed += 1);
+    assert_eq!(removed, 78);
+    assert_eq!(map.len(), 16);
+    assert_table_invariants(&map);
+
+    let mut drain_batch = Vec::new();
+    drain_batch.extend_from_slice(&keys[80..]);
+    drain_batch.extend_from_slice(&absent[..30]);
+    let mut drained = 0usize;
+    map.remove_all(&drain_batch, |_| drained += 1);
+    assert_eq!(drained, 16);
+    assert_eq!(map.len(), 0);
+    assert!(map.is_empty());
+    assert_table_invariants(&map);
+
+    assert_eq!(map.remove(keys[80]), None);
+    map.remove_all(&keys, |_| panic!("drained map must not fire"));
+    assert_eq!(map.len(), 0);
+}
+
+#[test]
+fn remove_all_and_insert_run_keep_len_exact_on_callback_unwind() {
+    for wide in [false, true] {
+        let mut map = ChainBlockMap::default();
+        let base_run = if wide { MAX_COMPACT_RUN + 1 } else { 42 };
+        let keys: Vec<SequenceHash> = (1..=16u64).map(SequenceHash).collect();
+        for (i, &k) in keys.iter().enumerate() {
+            map.insert(
+                k,
+                BlockRef {
+                    run: base_run,
+                    offset: i as u32,
+                },
+            );
+        }
+        assert_eq!(matches!(map.vals, Vals::Wide(_)), wide);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut seen = 0usize;
+            map.remove_all(&keys, |_| {
+                seen += 1;
+                assert!(seen != 5, "stop remove_all");
+            });
+        }));
+        assert!(result.is_err());
+        assert_eq!(map.len(), 11);
+        assert_table_invariants(&map);
+        for (i, &k) in keys[5..].iter().enumerate() {
+            assert_eq!(
+                map.get(k),
+                Some(BlockRef {
+                    run: base_run,
+                    offset: (i + 5) as u32,
+                })
+            );
+        }
+
+        let mut insert_keys: Vec<SequenceHash> = (100..105u64).map(SequenceHash).collect();
+        insert_keys.push(keys[5]);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            map.insert_run(
+                insert_keys.iter().copied(),
+                BlockRef {
+                    run: base_run + 1,
+                    offset: 0,
+                },
+                |_, _| panic!("stop insert_run"),
+            );
+        }));
+        assert!(result.is_err());
+        assert_eq!(map.len(), 16);
+        assert_table_invariants(&map);
+    }
+}
+
 const MAX_COMPACT_RUN: u32 = u32::MAX >> OFFSET_BITS;
 
 fn key_for_home(map: &ChainBlockMap, home: usize, salt: u64) -> SequenceHash {
@@ -587,6 +823,75 @@ fn compact_to_wide_exact_boundaries_with_zero_and_wraparound() {
     assert_eq!(empty_wide.insert(ke, both_wide), None);
     assert!(matches!(empty_wide.vals, Vals::Wide(_)));
     assert_eq!(empty_wide.get(ke), Some(both_wide));
+}
+
+#[test]
+fn wide_mode_batches_cover_prefetch_zero_moves_and_drain() {
+    let mut map = ChainBlockMap::default();
+    let k0 = SequenceHash(map.key(0));
+    let mut keys: Vec<SequenceHash> = (1..=31u64).map(|i| SequenceHash(map.key(i))).collect();
+    keys.insert(10, k0);
+    let first = BlockRef {
+        run: MAX_COMPACT_RUN + 5,
+        offset: 4_090,
+    };
+    let mut moved = Vec::new();
+    map.insert_run(keys.iter().copied(), first, |o, n| moved.push((o, n)));
+    assert!(matches!(map.vals, Vals::Wide(_)));
+    assert!(moved.is_empty());
+    assert_eq!(map.len(), 32);
+    assert_table_invariants(&map);
+
+    map.insert_run(keys.iter().copied(), first, |o, n| moved.push((o, n)));
+    assert!(moved.is_empty());
+
+    let next_first = BlockRef {
+        run: MAX_COMPACT_RUN + 6,
+        offset: 5_000,
+    };
+    map.insert_run(keys[..16].iter().copied(), next_first, |o, n| {
+        moved.push((o, n));
+    });
+    assert_eq!(moved.len(), 16);
+    assert_eq!(
+        moved[10],
+        (
+            BlockRef {
+                run: first.run,
+                offset: first.offset + 10
+            },
+            BlockRef {
+                run: next_first.run,
+                offset: next_first.offset + 10
+            }
+        )
+    );
+    assert_table_invariants(&map);
+
+    let absent: Vec<SequenceHash> = (1000..1020u64).map(|i| SequenceHash(map.key(i))).collect();
+    let mut batch = Vec::new();
+    batch.extend_from_slice(&keys);
+    batch.extend_from_slice(&absent);
+    batch.push(k0);
+    let mut removed = Vec::new();
+    map.remove_all(&batch, |at| removed.push(at));
+    assert_eq!(removed.len(), 32);
+    assert_eq!(
+        removed[10],
+        BlockRef {
+            run: next_first.run,
+            offset: next_first.offset + 10
+        }
+    );
+    assert_eq!(
+        removed[31],
+        BlockRef {
+            run: first.run,
+            offset: first.offset + 31
+        }
+    );
+    assert!(map.is_empty());
+    assert_table_invariants(&map);
 }
 
 #[test]

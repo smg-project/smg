@@ -473,10 +473,19 @@ fn policy_only_controller_reload_does_not_rescan_fixed_facts() {
     assert_eq!(holder.unstated(), 4, "idle model cut only on first ask");
 
     yaml(&door, switched_by("random", Some(false), Some(false))).expect("switch off");
+    assert_eq!(
+        holder.unstated(),
+        6,
+        "overload-switch replacement precomputes model generations while leaving fleet lazy"
+    );
     let gen3 = holder.registry().model_generation("m").expect("model m");
     let lent3 = holder.lent(&gen3, Role::Single);
     assert!(!Arc::ptr_eq(lent2.workers, lent3.workers));
-    assert_eq!(holder.unstated(), 5, "overload-switch replacement re-cuts");
+    assert_eq!(
+        holder.unstated(),
+        6,
+        "first lent after switch does not rescan"
+    );
 }
 
 #[test]
