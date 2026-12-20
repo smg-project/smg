@@ -1380,7 +1380,7 @@ fn the_deepseek_renderers_name_the_order_their_prompts_hold_tool_results_in() {
     assert!(err.contains("Invalid messages at 4:"), "{err}");
 
     let gap_with_injected_system = [ask.clone(), calls(&["a", "b"]), result("b", note(2))];
-    let err = v32
+    let raw_err = v32
         .apply_chat_template_with_encoding(
             &gap_with_injected_system,
             ChatTemplateParams {
@@ -1391,8 +1391,25 @@ fn the_deepseek_renderers_name_the_order_their_prompts_hold_tool_results_in() {
             },
             None,
         )
-        .unwrap_err()
-        .to_string();
+        .unwrap_err();
+    let indexed =
+        crate::chat_template::IndexedMessageError::find(&raw_err).expect("structured index error");
+    assert_eq!(indexed.index(), 2);
+    assert!(
+        indexed
+            .format_with_index(Some(5))
+            .starts_with("DeepSeek V3.2 encode failed: Invalid messages at 5:"),
+        "{}",
+        indexed.format_with_index(Some(5))
+    );
+    assert!(
+        indexed
+            .format_with_index(None)
+            .starts_with("DeepSeek V3.2 encode failed: Invalid messages: "),
+        "{}",
+        indexed.format_with_index(None)
+    );
+    let err = raw_err.to_string();
     assert!(err.contains("Invalid messages at 2:"), "{err}");
 
     let gap_with_existing_system = [

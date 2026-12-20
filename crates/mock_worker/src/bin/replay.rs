@@ -205,6 +205,7 @@ struct TraceRow {
 #[derive(Serialize, Debug, Clone, Default)]
 struct ReqResult {
     row: usize,
+    trace_row: usize,
     trace_ts_ms: u64,
     trace_input_length: u32,
     sent_at_ms: f64,
@@ -576,6 +577,7 @@ struct Job {
     url: String,
     model: String,
     row_index: usize,
+    trace_row: usize,
     row: TraceRow,
     body_prompt: String,
     max_output: u32,
@@ -589,6 +591,7 @@ async fn run_one(job: Job) -> ReqResult {
         url,
         model,
         row_index,
+        trace_row,
         row,
         body_prompt,
         max_output,
@@ -604,6 +607,7 @@ async fn run_one(job: Job) -> ReqResult {
     );
     let mut result = ReqResult {
         row: row_index,
+        trace_row,
         trace_ts_ms: row.timestamp,
         trace_input_length: row.input_length,
         sent_at_ms,
@@ -1094,6 +1098,40 @@ async fn sample_fleet(
     Ok(rows)
 }
 
+fn requests_csv(results: &[ReqResult]) -> String {
+    let mut csv = String::from("row,trace_ts_ms,trace_input_length,sent_at_ms,status,request_id,worker,prompt_tokens,completion_tokens,cached_tokens,oracle_tokens,queued_ms,ttft_ms,latency_ms,itl_mean_ms,itl_p99_ms,tokens_seen,reasoning_tokens,invisible_tokens,gateway_request_id,branch,credit_tokens,agree,trace_row\n");
+    for r in results {
+        csv.push_str(&format!(
+            "{},{},{},{:.1},{},{},{},{},{},{},{},{},{},{:.1},{},{},{},{},{},{},{},{},{},{}\n",
+            r.row,
+            r.trace_ts_ms,
+            r.trace_input_length,
+            r.sent_at_ms,
+            r.status.replace(',', ";"),
+            r.request_id,
+            r.worker,
+            r.prompt_tokens,
+            r.completion_tokens,
+            r.cached_tokens,
+            r.oracle_tokens.map(|v| v.to_string()).unwrap_or_default(),
+            r.queued_ms.map(|v| format!("{v:.1}")).unwrap_or_default(),
+            r.ttft_ms.map(|v| format!("{v:.1}")).unwrap_or_default(),
+            r.latency_ms,
+            r.itl_mean_ms.map(|v| format!("{v:.2}")).unwrap_or_default(),
+            r.itl_p99_ms.map(|v| format!("{v:.2}")).unwrap_or_default(),
+            r.tokens_seen,
+            r.reasoning_tokens,
+            r.invisible_tokens,
+            r.gateway_request_id,
+            r.branch,
+            r.credit_tokens.map(|v| v.to_string()).unwrap_or_default(),
+            r.agree.map(|v| v.to_string()).unwrap_or_default(),
+            r.trace_row,
+        ));
+    }
+    csv
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     mock_worker::tls::install_crypto_provider();
@@ -1158,6 +1196,7 @@ async fn main() -> Result<()> {
             url: url.clone(),
             model: args.model.clone(),
             row_index: i,
+            trace_row: args.skip + i,
             row: row.clone(),
             body_prompt: prompt,
             max_output: args.max_output,
@@ -1341,36 +1380,7 @@ async fn main() -> Result<()> {
         args.out.join("summary.json"),
         serde_json::to_string_pretty(&summary)?,
     )?;
-    let mut csv = String::from("row,trace_ts_ms,trace_input_length,sent_at_ms,status,request_id,worker,prompt_tokens,completion_tokens,cached_tokens,oracle_tokens,queued_ms,ttft_ms,latency_ms,itl_mean_ms,itl_p99_ms,tokens_seen,reasoning_tokens,invisible_tokens,gateway_request_id,branch,credit_tokens,agree\n");
-    for r in &results {
-        csv.push_str(&format!(
-            "{},{},{},{:.1},{},{},{},{},{},{},{},{},{},{:.1},{},{},{},{},{},{},{},{},{}\n",
-            r.row,
-            r.trace_ts_ms,
-            r.trace_input_length,
-            r.sent_at_ms,
-            r.status.replace(',', ";"),
-            r.request_id,
-            r.worker,
-            r.prompt_tokens,
-            r.completion_tokens,
-            r.cached_tokens,
-            r.oracle_tokens.map(|v| v.to_string()).unwrap_or_default(),
-            r.queued_ms.map(|v| format!("{v:.1}")).unwrap_or_default(),
-            r.ttft_ms.map(|v| format!("{v:.1}")).unwrap_or_default(),
-            r.latency_ms,
-            r.itl_mean_ms.map(|v| format!("{v:.2}")).unwrap_or_default(),
-            r.itl_p99_ms.map(|v| format!("{v:.2}")).unwrap_or_default(),
-            r.tokens_seen,
-            r.reasoning_tokens,
-            r.invisible_tokens,
-            r.gateway_request_id,
-            r.branch,
-            r.credit_tokens.map(|v| v.to_string()).unwrap_or_default(),
-            r.agree.map(|v| v.to_string()).unwrap_or_default()
-        ));
-    }
-    fs::write(args.out.join("requests.csv"), csv)?;
+    fs::write(args.out.join("requests.csv"), requests_csv(&results))?;
     fs::write(
         args.out.join("t4.md"),
         decision_table(&results, args.t4_rows),
@@ -1862,5 +1872,27 @@ mod tests {
     fn sse_event_boundary() {
         assert_eq!(find_double_newline(b"data: x\n\ndata: y"), Some(7));
         assert_eq!(find_double_newline(b"data: x\n"), None);
+    }
+
+    #[test]
+    fn requests_csv_appends_trace_row_as_last_column() {
+        let row = ReqResult {
+            row: 0,
+            trace_row: 1724,
+            trace_ts_ms: 61_285,
+            trace_input_length: 3_584,
+            status: "ok".to_string(),
+            prompt_tokens: 3_584,
+            completion_tokens: 32,
+            ..Default::default()
+        };
+        let csv = requests_csv(&[row]);
+        let mut lines = csv.lines();
+        let header = lines.next().expect("header");
+        let data = lines.next().expect("data");
+        assert!(header.ends_with(",agree,trace_row"), "{header}");
+        assert!(data.starts_with("0,61285,3584,"), "{data}");
+        assert!(data.ends_with(",,1724"), "{data}");
+        assert_eq!(header.split(',').count(), data.split(',').count());
     }
 }
