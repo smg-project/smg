@@ -226,10 +226,9 @@ fn v41_continues_the_final_message_only_when_asked() {
 
 /// The native path reports a continuation only where the renderer
 /// continued, and the header only where it wrote one: V4 closes a
-/// trailing assistant message with EOS and, under `add_generation_prompt:
-/// false`, writes no header after it (no continuation, no header), and
-/// V4.1 continues a trailing assistant message only, so a trailing user
-/// message takes the header.
+/// trailing assistant message with EOS, under `add_generation_prompt: false` with nothing after (no
+/// continuation, no header), and V4.1 continues a trailing assistant
+/// message only, so a trailing user message takes the header.
 #[test]
 fn the_native_renderers_report_a_continuation_only_where_they_continue() {
     let params = || ChatTemplateParams {
@@ -265,11 +264,7 @@ fn the_native_renderers_report_a_continuation_only_where_they_continue() {
     assert!(rendered.generation_prompt);
 }
 
-/// V4 writes the generation header after a final assistant message, as
-/// DeepSeek's API does, and the report follows the text: the header and
-/// the open thinking it ends with are reported, so the gateway starts its
-/// reasoning parser inside them. Under `add_generation_prompt: false` the
-/// message stays closed, with no header and none reported.
+/// After a final assistant message V4 reports the header exactly where it writes one.
 #[test]
 fn v4_reports_the_generation_header_it_writes_after_a_final_assistant_message() {
     let messages = [
@@ -294,11 +289,8 @@ fn v4_reports_the_generation_header_it_writes_after_a_final_assistant_message() 
     }
 }
 
-/// With no message V4 writes the generation header only when the request
-/// asks for it, but the tools the prompt lists or a non-empty JSON schema
-/// still make one: the empty system message they go on, which the header
-/// follows whatever the request asked, as it follows any system message
-/// that ends the conversation. The report follows the text.
+/// With no message V4 writes the header only when asked, but tools or a non-empty schema make an
+/// empty system message, which takes the header whatever the request asked.
 #[test]
 fn v4_writes_the_header_after_the_system_message_that_tools_or_a_schema_make() {
     let tools = [

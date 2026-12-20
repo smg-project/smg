@@ -4088,10 +4088,8 @@ impl HuggingFaceTokenizer {
         self.render_marked_before(messages, params, None)
     }
 
-    /// [`Self::render_marked`] for a caller that appends `assistant_prefix`,
-    /// the final assistant message's text, after the render: a continuation
-    /// the renderer does not take itself. DeepSeek V4 reads whether one
-    /// follows (see `apply_deepseek_v4`).
+    /// [`Self::render_marked`] for a caller that appends `assistant_prefix` after the render;
+    /// DeepSeek V4 reads whether one follows (see `apply_deepseek_v4`).
     fn render_marked_before(
         &self,
         messages: Cow<'_, [serde_json::Value]>,
@@ -4126,11 +4124,8 @@ impl HuggingFaceTokenizer {
         params: ChatTemplateParams,
         assistant_prefix: Option<&str>,
     ) -> Result<ChatTemplateOutput> {
-        // The engines' own encoders read neither flag, and neither do the
-        // native encoders here but V4's: it reads `add_generation_prompt`,
-        // and whether the final message's text is appended after the render,
-        // for the header after a final assistant message that DeepSeek's API
-        // writes. The flags report what the renderer wrote: a continuation by
+        // The native encoders but V4 (`apply_deepseek_v4`) read neither flag, as the engines' own
+        // encoders do, and the flags report what the renderer wrote: a continuation by
         // the V4.1 encoder alone, on a trailing assistant message, when the
         // request asks (`wo_eos`; V4 closes it with EOS); the header read from
         // the marked render for V4 and V4.1 (their encoders' final transition,
@@ -4737,23 +4732,11 @@ fn explicit_thinking_kwarg(params: &ChatTemplateParams) -> Option<bool> {
 }
 
 /// DeepSeek V4 chat-template shim, rendering the prompt of the engine's own
-/// server (its `tokenizers/deepseek_v4.py`) with three of DeepSeek's API's
-/// rules over it. The effort is read as the API reads it: thinking is on
-/// unless the request says otherwise, and a thinking prompt carries the
-/// `high` effort unless `reasoning_effort` names another level. A request's
-/// JSON schema (`response_format`) is written after the tools, as the API
-/// writes it. The assistant headers stand where the API writes them
-/// (`deepseek_v4`'s module header).
-///
-/// `add_generation_prompt: false` keeps the engine's ending: no header after a
-/// final assistant message, and none alone with no message; the headers inside
-/// the conversation stay. So does a continuation the gateway makes itself in
-/// thinking mode (`appends_prefix`: the final assistant message's text goes
-/// after this render). The header there would open the thought and put the
-/// text inside it, where DeepSeek's API writes an empty thought before a
-/// prefix (`<think></think>`) and the text after it; rendering that prefix is
-/// a change of its own. With thinking off the header and the text are the
-/// API's prefix render.
+/// server (its `tokenizers/deepseek_v4.py`) with the effort read as DeepSeek's
+/// API reads it: thinking is on unless the request says otherwise, and a
+/// thinking prompt carries the `high` effort unless `reasoning_effort` names
+/// another level. A request's JSON schema (`response_format`) is written after the tools, and the
+/// assistant headers where `deepseek_v4::opens_a_turn` puts them, as DeepSeek's API writes both.
 ///
 /// The thinking mode mirrors the gateway's parser-arming precedence
 /// (`resolve_thinking_pref` in `model_gateway/src/routers/grpc/utils/parsers.rs`),
@@ -4845,9 +4828,9 @@ fn apply_deepseek_v4(
         drop_thinking,
         reasoning_effort,
     };
-    // The generation header after a final assistant message, and alone with
-    // no message: DeepSeek's API writes it, the engine's encoder does not
-    // (see the function's doc for when the engine's ending stays).
+    // The engine's ending (no header after a final assistant message, none alone) stays under
+    // `add_generation_prompt: false` and before a prefix the gateway appends in thinking mode,
+    // where the header would open the thought around it (the API writes `<think></think>` first).
     let add_generation_prompt = params.add_generation_prompt
         && !(appends_prefix && thinking_mode == deepseek_v32::ThinkingMode::Thinking);
     let msgs = owned.map_or(Cow::Borrowed(messages), Cow::Owned);
@@ -4894,8 +4877,7 @@ fn explicit_thinking_v41(params: &ChatTemplateParams) -> Result<Option<bool>> {
 
 /// Whether the conversation ends on an assistant message: the one shape the
 /// native encoders write no generation header for (closed with EOS, or
-/// continued), as the engines' encoders do, except V4's, which writes one
-/// there as DeepSeek's API does when the request asks for it.
+/// continued); V4 writes one there when the request asks for it.
 fn final_message_is_assistant(messages: &[serde_json::Value]) -> bool {
     messages
         .last()
