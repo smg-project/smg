@@ -89,34 +89,56 @@ where
         return Ok(Vec::new());
     };
     let mut before: Option<Before<'de>> = None;
-    let mut read = Vec::new();
+    let mut first_slot = FirstSlot(None);
     Item {
-        items: &mut read,
+        items: &mut first_slot,
         before: &mut before,
+        of: PhantomData,
     }
     .deserialize(first)?;
-    let target = cautious_capacity::<T>(Some(items.len()));
-    if target > read.capacity() {
-        read.reserve_exact(target - read.len());
+    let mut read = Vec::with_capacity(cautious_capacity::<T>(Some(items.len())));
+    if let Some(first_item) = first_slot.0 {
+        read.push(first_item);
     }
     for item in rest {
         Item {
             items: &mut read,
             before: &mut before,
+            of: PhantomData,
         }
         .deserialize(item)?;
     }
     Ok(read)
 }
 
+pub(crate) trait Sink<T> {
+    fn push(&mut self, value: T);
+}
+
+impl<T> Sink<T> for Vec<T> {
+    #[inline]
+    fn push(&mut self, value: T) {
+        Vec::push(self, value);
+    }
+}
+
+struct FirstSlot<T>(Option<T>);
+
+impl<T> Sink<T> for FirstSlot<T> {
+    #[inline]
+    fn push(&mut self, value: T) {
+        self.0 = Some(value);
+    }
+}
+
 pub(crate) trait ByKind: Sized {
     const KEY: &'static str;
     const EXPECTING: &'static str;
     type Kind: for<'de> Deserialize<'de>;
-    fn push_of_kind<'de, D: Deserializer<'de>>(
+    fn push_of_kind<'de, D: Deserializer<'de>, S: Sink<Self>>(
         kind: Self::Kind,
         rest: D,
-        out: &mut Vec<Self>,
+        out: &mut S,
     ) -> Result<(), D::Error>;
 }
 
@@ -150,6 +172,7 @@ impl<'de, T: ByKind + Deserialize<'de>> Visitor<'de> for List<T> {
             .next_element_seed(Item {
                 items: &mut items,
                 before: &mut before,
+                of: PhantomData,
             })?
             .is_some()
         {}
@@ -157,12 +180,13 @@ impl<'de, T: ByKind + Deserialize<'de>> Visitor<'de> for List<T> {
     }
 }
 
-struct Item<'a, 'de, T> {
-    items: &'a mut Vec<T>,
+struct Item<'a, 'de, T, S = Vec<T>> {
+    items: &'a mut S,
     before: &'a mut Option<Before<'de>>,
+    of: PhantomData<T>,
 }
 
-impl<'de, T: ByKind + Deserialize<'de>> DeserializeSeed<'de> for Item<'_, 'de, T> {
+impl<'de, T: ByKind + Deserialize<'de>, S: Sink<T>> DeserializeSeed<'de> for Item<'_, 'de, T, S> {
     type Value = ();
 
     #[inline]
@@ -197,7 +221,7 @@ fn collect_before<'a, 'de, A: MapAccess<'de>, T: ByKind>(
     if let Some(hint) = map.size_hint() {
         let want = cautious_capacity::<(Cow<'de, str>, Held<'de>)>(Some(hint.max(1)));
         if before.capacity() < want {
-            before.reserve_exact(want);
+            before.reserve_exact(want.saturating_sub(before.len()));
         }
     }
     // `FirstKey` kept the first key with a temporary `Held::Null` placeholder;
@@ -214,7 +238,7 @@ fn collect_before<'a, 'de, A: MapAccess<'de>, T: ByKind>(
     }
 }
 
-impl<'de, T: ByKind + Deserialize<'de>> Visitor<'de> for Item<'_, 'de, T> {
+impl<'de, T: ByKind + Deserialize<'de>, S: Sink<T>> Visitor<'de> for Item<'_, 'de, T, S> {
     type Value = ();
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -1389,7 +1413,7 @@ macro_rules! by_kind {
             $($done)*
         }
         let fields = <__ByKindFields as serde::Deserialize>::deserialize($rest)?;
-        $out.push($name::$variant { $($names: $crate::kind_read::UnwrapField::unwrap_field(fields.$names)),* });
+        $crate::kind_read::Sink::push($out, $name::$variant { $($names: $crate::kind_read::UnwrapField::unwrap_field(fields.$names)),* });
         Ok(())
     }};
     (
@@ -1417,10 +1441,10 @@ macro_rules! by_kind {
                 const EXPECTING: &'static str = concat!("internally tagged enum ", stringify!($name));
                 type Kind = __ByKindKind;
 
-                fn push_of_kind<'de, __D: serde::Deserializer<'de>>(
+                fn push_of_kind<'de, __D: serde::Deserializer<'de>, __S: $crate::kind_read::Sink<Self>>(
                     kind: __ByKindKind,
                     rest: __D,
-                    out: &mut ::std::vec::Vec<Self>,
+                    out: &mut __S,
                 ) -> ::std::result::Result<(), __D::Error> {
                     match kind {
                         $( __ByKindKind::$variant => $crate::kind_read::by_kind!(@f ($name $variant rest out) [] [] [] $($body)*), )*
@@ -1592,6 +1616,7 @@ mod tests {
         let read = super::Item {
             items: &mut items,
             before: &mut before,
+            of: std::marker::PhantomData,
         }
         .deserialize(&mut serde_json::Deserializer::from_str(body));
         assert!(read.is_ok());
@@ -1602,6 +1627,7 @@ mod tests {
         let read = super::Item {
             items: &mut snake_items,
             before: &mut before,
+            of: std::marker::PhantomData,
         }
         .deserialize(&mut serde_json::Deserializer::from_str(snake));
         assert!(read.is_ok());
@@ -1852,5 +1878,131 @@ mod tests {
             assert_eq!(via_direct, via_stock, "entry-check refusal differs: {body}");
         }
         assert!(misplaced.is_empty(), "in the wrong list: {misplaced:#?}");
+    }
+
+    #[tokio::test]
+    async fn slice_preallocates_exact_capacity_for_short_and_multi_part_inputs() {
+        use axum::{body::Body, extract::FromRequest, http::Request};
+
+        use crate::{
+            responses::{
+                ResponseContentPart, ResponseInput, ResponseInputOutputItem, ResponsesRequest,
+                StringOrContentParts,
+            },
+            validated::ValidatedJson,
+        };
+
+        for count in [1usize, 2, 3, 5, 16, 128] {
+            let values: Vec<serde_json::Value> = (0..count)
+                .map(|i| serde_json::json!({"type": "input_text", "text": format!("p{i}")}))
+                .collect();
+            let direct_parts: Vec<ResponseContentPart> =
+                super::slice(&values).expect("slice parses");
+            assert_eq!(direct_parts.len(), count);
+            assert_eq!(
+                direct_parts.capacity(),
+                count,
+                "slice capacity should be exact for {count} parts"
+            );
+
+            let parts_json = serde_json::to_string(&values).expect("parts serialize");
+            let body = format!(
+                r#"{{"model":"m","input":[{{"type":"message","role":"user","content":{parts_json}}}]}}"#
+            );
+            let request = Request::builder()
+                .method("POST")
+                .uri("/")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .expect("request builds");
+            let ValidatedJson(req) = ValidatedJson::<ResponsesRequest>::from_request(request, &())
+                .await
+                .expect("validated request parses");
+            let ResponseInput::Items(items) = req.input else {
+                panic!("expected items");
+            };
+            let [ResponseInputOutputItem::SimpleInputMessage {
+                content: StringOrContentParts::Array(parts),
+                ..
+            }] = items.as_slice()
+            else {
+                panic!("expected SimpleInputMessage::Array");
+            };
+            assert_eq!(parts.len(), count);
+            assert_eq!(
+                parts.capacity(),
+                count,
+                "ValidatedJson SimpleInputMessage capacity should be exact for {count} parts"
+            );
+        }
+    }
+
+    #[test]
+    fn collect_before_caps_preallocation_at_cautious_capacity() {
+        use std::borrow::Cow;
+
+        use serde::de::{
+            value::{Error as ValError, StrDeserializer},
+            DeserializeSeed, MapAccess, Visitor,
+        };
+
+        struct OversizedHintMap {
+            step: u8,
+        }
+
+        impl<'de> MapAccess<'de> for OversizedHintMap {
+            type Error = ValError;
+
+            fn size_hint(&self) -> Option<usize> {
+                Some(usize::MAX)
+            }
+
+            fn next_key_seed<K: DeserializeSeed<'de>>(
+                &mut self,
+                seed: K,
+            ) -> Result<Option<K::Value>, Self::Error> {
+                let key = match self.step {
+                    0 => "value",
+                    1 => "kind",
+                    _ => return Ok(None),
+                };
+                self.step += 1;
+                seed.deserialize(StrDeserializer::new(key)).map(Some)
+            }
+
+            fn next_value_seed<V: DeserializeSeed<'de>>(
+                &mut self,
+                seed: V,
+            ) -> Result<V::Value, Self::Error> {
+                let value = match self.step {
+                    1 => "ok",
+                    2 => "snake_case",
+                    _ => return Err(serde::de::Error::custom("unexpected value step")),
+                };
+                seed.deserialize(StrDeserializer::new(value))
+            }
+        }
+
+        let mut items: Vec<Wrapped> = Vec::new();
+        let mut before = None;
+        super::Item {
+            items: &mut items,
+            before: &mut before,
+            of: std::marker::PhantomData,
+        }
+        .visit_map(OversizedHintMap { step: 0 })
+        .expect("map parses");
+        assert_eq!(
+            items,
+            vec![Wrapped::SnakeCase {
+                value: "ok".to_string()
+            }]
+        );
+        let cap = before.expect("before buffer allocated").capacity();
+        let max_cap = super::cautious_capacity::<(Cow<'_, str>, super::Held<'_>)>(Some(usize::MAX));
+        assert_eq!(
+            cap, max_cap,
+            "collect_before must cap preallocation at cautious_capacity, not want + 1"
+        );
     }
 }

@@ -734,10 +734,18 @@ fn reading_a_128_part_responses_message_preallocates_lazily_without_doubling() {
                 let ResponseInput::Items(items) = &req.input else {
                     panic!("expected ResponseInput::Items");
                 };
-                assert!(matches!(
-                    items.as_slice(),
-                    [ResponseInputOutputItem::Message { content, .. }] if content.len() == 128
-                ));
+                assert!(
+                    matches!(
+                        items.as_slice(),
+                        [ResponseInputOutputItem::Message { content, .. }] if content.len() == 128
+                    ) || matches!(
+                        items.as_slice(),
+                        [ResponseInputOutputItem::SimpleInputMessage {
+                            content: openai_protocol::responses::StringOrContentParts::Array(parts),
+                            ..
+                        }] if parts.len() == 128 && parts.capacity() == 128
+                    )
+                );
             }
             Err(resp) => {
                 assert!(!expect_ok, "{family} should accept");
@@ -755,6 +763,13 @@ fn reading_a_128_part_responses_message_preallocates_lazily_without_doubling() {
     let seq_body = Bytes::from(format!(
         r#"{{"model":"m","input":[{{"type":"message","id":"msg_1","role":"assistant","content":[{seq_parts}]}}]}}"#
     ));
+    let slice_parts: String = (0..128)
+        .map(|i| format!(r#"{{"type":"input_text","text":"part {i} payload text"}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    let slice_body = Bytes::from(format!(
+        r#"{{"model":"m","input":[{{"type":"message","role":"user","content":[{slice_parts}]}}]}}"#
+    ));
     let refusal_tail: String = (0..127)
         .map(|i| format!(r#"{{"type":"input_text","text":"t{i}"}}"#))
         .collect::<Vec<_>>()
@@ -764,8 +779,10 @@ fn reading_a_128_part_responses_message_preallocates_lazily_without_doubling() {
     ));
 
     let (seq_calls, seq_bytes) = run("responses-parts-seq-128", seq_body, true);
+    let (slice_calls, slice_bytes) = run("responses-parts-slice-128", slice_body, true);
     let (refusal_calls, refusal_bytes) = run("responses-parts-refusal-128", refusal_body, false);
     assert_entry_check_pin("responses-parts-seq-128", seq_calls, seq_bytes, 532);
+    assert_entry_check_pin("responses-parts-slice-128", slice_calls, slice_bytes, 912);
     assert_entry_check_pin(
         "responses-parts-refusal-128",
         refusal_calls,
