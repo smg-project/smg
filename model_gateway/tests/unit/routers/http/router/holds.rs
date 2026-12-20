@@ -778,8 +778,8 @@ async fn http_dead_worker_case(max_retries: u32) {
     let (backend_a, a_seen, _release_a) = park_http_worker(usize::MAX).await;
     let (backend_b, b_seen, release_b) = park_http_worker(2).await;
 
-    let address = RefusedAddress::reserve_shared();
-    let listener = address.listen_shared();
+    let address = RefusedAddress::reserve();
+    let listener = address.listen();
     let (kill_tx, mut kill_rx) = watch::channel(false);
     let active_conns = Arc::new(AtomicUsize::new(0));
     let active = Arc::clone(&active_conns);

@@ -1,7 +1,7 @@
 use std::{
     any::{Any, TypeId},
     collections::HashMap,
-    fmt,
+    fmt, hint,
     sync::{
         atomic::{fence, AtomicBool, Ordering},
         Arc, OnceLock,
@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use arc_swap::{ArcSwap, ArcSwapOption};
+use arc_swap::{ArcSwap, ArcSwapOption, Guard};
 use async_trait::async_trait;
 use tokio::{
     sync::{mpsc, watch, Notify, OnceCell},
@@ -64,6 +64,8 @@ pub use crate::{
     runtime::{PdTry, RoutingState, StallReason, WorkerRuntime},
     worker::{ProfileOptions, RuntimeType, WorkerType},
 };
+
+pub(crate) const GRPC_CONNECT_FAILED: &str = "Failed to connect to gRPC server: ";
 
 async fn connect_zmq_backend(
     connector: Arc<dyn EngineConnector>,
@@ -1000,6 +1002,10 @@ pub struct BasicWorker {
     pub(crate) status_tables: StatusTables,
     pub completion_sink: Arc<std::sync::RwLock<Option<Arc<dyn RequestCompletionSink>>>>,
     pub metric_handles: Arc<WorkerHandles>,
+    /// Operator's raw card from registration (before labels completed it);
+    /// `card_for_worker_labels` keeps its overrides. Rebuilds must carry it
+    /// (`BasicWorkerBuilder::carrying`); registrations replace it.
+    pub(crate) operator_card: Option<Arc<ModelCard>>,
 }
 
 impl Clone for BasicWorker {
@@ -1032,6 +1038,7 @@ impl Clone for BasicWorker {
             http_request_base_url: self.http_request_base_url.clone(),
             resilience: self.resilience.clone(),
             status_tables: self.status_tables.clone(),
+            operator_card: self.operator_card.clone(),
         }
     }
 }
@@ -1163,12 +1170,44 @@ impl BasicWorker {
         }
     }
 
-    fn breaker_allows(&self, rt: &WorkerRuntime) -> bool {
-        let allows = self.circuit_breaker.load().can_execute();
-        if allows && rt.published_state() & BREAKER_OPEN_BIT != 0 {
+    #[inline]
+    fn breaker_state(&self, rt: &WorkerRuntime) -> CircuitState {
+        let breaker = self.circuit_breaker.load();
+        let state = breaker.peek_state();
+        if state == CircuitState::Open {
+            return self.breaker_state_when_open(rt, breaker);
+        }
+        drop(breaker);
+        if rt.published_state() & BREAKER_OPEN_BIT != 0 {
             self.publish_state_under(rt, false);
         }
-        allows
+        state
+    }
+
+    /// A read that moves the breaker publishes even with `BREAKER_OPEN_BIT` clear: a publish in
+    /// flight may have read `Open` before the move and set the bit only after this check.
+    #[cold]
+    #[inline(never)]
+    fn breaker_state_when_open(
+        &self,
+        rt: &WorkerRuntime,
+        breaker: Guard<Arc<CircuitBreaker>>,
+    ) -> CircuitState {
+        let (state, transitioned) = breaker.state_with_transition();
+        drop(breaker);
+        if transitioned
+            || (state != CircuitState::Open && rt.published_state() & BREAKER_OPEN_BIT != 0)
+        {
+            self.publish_state_under(rt, false);
+        }
+        state
+    }
+
+    // Kept out of line so `routing_state` and `is_available` do not spill registers on the
+    // `AVAILABLE_CODE` fast path.
+    #[inline(never)]
+    fn breaker_allows(&self, rt: &WorkerRuntime) -> bool {
+        self.breaker_state(rt) != CircuitState::Open
     }
 
     /// Every fact is stored before its publish is called, so the last publish in lock order reads
@@ -1288,7 +1327,11 @@ impl BasicWorker {
     }
 
     pub(crate) fn expire_unreachable(&self, rt: &WorkerRuntime, bound: Duration) -> bool {
-        if !self.metadata.health_config.disable_health_check
+        let s = &self.metadata.spec;
+        let allow = s.connection_mode == ConnectionMode::Http
+            || (s.connection_mode == ConnectionMode::Grpc && s.runtime_type == RuntimeType::Mlx);
+        if !allow
+            || !self.metadata.health_config.disable_health_check
             || rt.pushes_load_records()
             || !rt.try_expire_request_veto(bound)
         {
@@ -1302,23 +1345,32 @@ impl BasicWorker {
     #[inline]
     fn is_stalled_under(&self, rt: &WorkerRuntime) -> bool {
         let bits = rt.liveness_stall_bits();
-        if bits == 0 {
-            return false;
-        }
-        self.is_stalled_slow(rt, bits)
+        bits != 0 && self.is_stalled_slow(rt, bits)
     }
 
     #[cold]
     #[inline(never)]
-    fn routing_state_stalled(&self, rt: &WorkerRuntime, bits: u64) -> RoutingState {
-        let stalled = self.is_stalled_slow(rt, bits);
-        RoutingState {
-            healthy: rt.status() == WorkerStatus::Ready,
-            can_execute: self.breaker_allows(rt),
-            load: rt.load(),
-            processed: rt.processed_requests(),
-            overloaded: rt.is_overloaded(),
-            stalled,
+    fn routing_state_slow(&self, rt: &WorkerRuntime) -> RoutingState {
+        use crate::runtime::published_word;
+
+        loop {
+            let word = published_word();
+            let healthy = rt.status() == WorkerStatus::Ready;
+            let can_execute = self.breaker_allows(rt);
+            let overloaded = rt.is_overloaded();
+            let bits = rt.liveness_stall_bits();
+            let stalled = bits != 0 && self.is_stalled_slow(rt, bits);
+            if !healthy || !can_execute || stalled || overloaded || published_word() == word {
+                return RoutingState {
+                    healthy,
+                    can_execute,
+                    load: rt.load(),
+                    processed: rt.processed_requests(),
+                    overloaded,
+                    stalled,
+                };
+            }
+            hint::spin_loop();
         }
     }
 
@@ -1720,7 +1772,7 @@ impl Worker for BasicWorker {
     }
 
     fn circuit_breaker_state(&self) -> CircuitState {
-        self.circuit_breaker.load().state()
+        self.breaker_state(&self.runtime.load())
     }
 
     fn circuit_breaker_can_execute(&self) -> bool {
@@ -1777,6 +1829,10 @@ impl Worker for BasicWorker {
             return true;
         }
         breaker.clear_failure_streak();
+        let rt = self.runtime.load();
+        if rt.published_state() & BREAKER_OPEN_BIT != 0 {
+            self.publish_state_under(&rt, false);
+        }
         false
     }
 
@@ -1864,16 +1920,15 @@ impl Worker for BasicWorker {
         if code & STALE_BIT != 0 {
             self.publish_state_under(&rt, false);
         }
-        let bits = rt.liveness_stall_bits();
-        if bits != 0 {
-            return self.routing_state_stalled(&rt, bits);
+        if !rt.is_overloaded() || rt.liveness_stall_bits() != 0 {
+            return self.routing_state_slow(&rt);
         }
         RoutingState {
             healthy: rt.status() == WorkerStatus::Ready,
             can_execute: self.breaker_allows(&rt),
             load: rt.load(),
             processed: rt.processed_requests(),
-            overloaded: rt.is_overloaded(),
+            overloaded: true,
             stalled: false,
         }
     }
@@ -2032,7 +2087,7 @@ impl Worker for BasicWorker {
                             }
                             let failure = |e: &str| WorkerError::ConnectionFailed {
                                 url: self.metadata.spec.url.clone(),
-                                reason: format!("Failed to connect to gRPC server: {e}"),
+                                reason: format!("{GRPC_CONNECT_FAILED}{e}"),
                             };
                             if let Some(e) = self.engine_connection.failed.since(failed_before) {
                                 return Err(failure(&e));

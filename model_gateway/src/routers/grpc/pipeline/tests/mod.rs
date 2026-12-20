@@ -770,6 +770,7 @@ async fn chat_response(
         pipeline.execute_chat(
             request,
             None,
+            None,
             MODEL.to_string(),
             components,
             None,
@@ -2766,6 +2767,7 @@ async fn v41_run_chat_on(
         .execute_chat(
             request,
             None,
+            None,
             MODEL.to_string(),
             components,
             None,
@@ -3573,7 +3575,6 @@ async fn a_responses_stream_to_a_silent_worker_names_the_request_timeout() {
     );
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_refused_dial_is_answered_without_the_workers_address() {
     use smg_worker::test_support::RefusedAddress;
@@ -3583,11 +3584,11 @@ async fn a_refused_dial_is_answered_without_the_workers_address() {
 
     // The worker comes up on a port that stays taken after it: the port
     // refuses again once the worker's listener is gone.
-    let address = RefusedAddress::reserve_shared();
+    let address = RefusedAddress::reserve();
     let router =
         Server::builder().add_service(TokenSpeedSchedulerServer::new(GatedScheduler::default()));
     let (stop, stopped) = oneshot::channel();
-    let server = serve_until(router, address.listen_shared(), stopped);
+    let server = serve_until(router, address.listen(), stopped);
     let worker_registry = Arc::new(WorkerRegistry::new());
     register_worker(&worker_registry, address.port(), WorkerType::Regular);
     let deps = PipelineDeps::new(
@@ -3654,8 +3655,8 @@ async fn a_stopped_test_worker_ends_once_its_port_refuses() {
 
     use crate::routers::grpc::test_engine::serve_until;
 
-    let address = RefusedAddress::reserve_shared();
-    let listener = address.listen_shared();
+    let address = RefusedAddress::reserve();
+    let listener = address.listen();
     let copy = listener
         .as_fd()
         .try_clone_to_owned()

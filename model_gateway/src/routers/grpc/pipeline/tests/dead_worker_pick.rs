@@ -30,8 +30,8 @@ impl KillableProxy {
         reason = "bounded test proxy; terminated by KillableProxy::kill"
     )]
     fn start(backend: SocketAddr) -> Self {
-        let address = RefusedAddress::reserve_shared();
-        let listener = address.listen_shared();
+        let address = RefusedAddress::reserve();
+        let listener = address.listen();
         let (kill, mut kill_rx) = watch::channel(false);
         let active_conns = Arc::new(AtomicUsize::new(0));
         let active = Arc::clone(&active_conns);
@@ -386,7 +386,7 @@ async fn held_request_released_by_dead_worker_is_sent_to_survivor_under_default_
         let p = Arc::clone(&pipeline);
         let c = Arc::clone(&comps);
         standing.push(tokio::spawn(async move {
-            p.execute_chat_for_responses(chat_request(), None, MODEL.to_string(), c, None)
+            p.execute_chat_for_responses(chat_request(), None, None, MODEL.to_string(), c, None)
                 .await
         }));
         until("standing request at worker", || {
@@ -404,6 +404,7 @@ async fn held_request_released_by_dead_worker_is_sent_to_survivor_under_default_
         tokio::spawn(async move {
             p.execute_chat_for_responses(
                 chat_request(),
+                None,
                 Some(bulk_headers()),
                 MODEL.to_string(),
                 c,
@@ -483,6 +484,7 @@ async fn application_errors_do_not_veto_worker_under_default_breaker() {
             .execute_chat_for_responses(
                 chat_request(),
                 None,
+                None,
                 MODEL.to_string(),
                 Arc::clone(&comps),
                 None,
@@ -542,7 +544,7 @@ async fn collected_stream_breaker_charge_runs_before_load_guard_release() {
     let comps = components(Arc::clone(&registry)).await;
 
     let Err(err) = pipeline
-        .execute_chat_for_responses(chat_request(), None, MODEL.to_string(), comps, None)
+        .execute_chat_for_responses(chat_request(), None, None, MODEL.to_string(), comps, None)
         .await
     else {
         panic!("application error must fail the request");

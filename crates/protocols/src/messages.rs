@@ -2519,6 +2519,12 @@ impl ListModelsQuery {
         }
         query.finish()
     }
+
+    fn is_active(&self) -> bool {
+        self.lifecycle
+            .as_deref()
+            .is_none_or(|stage| stage == "active")
+    }
 }
 
 /// List of models response
@@ -2532,40 +2538,59 @@ pub struct ListModelsResponse {
 
 impl ListModelsResponse {
     /// The page `query` asks of the inventory, deduplicated by model id (the
-    /// first card of an id wins) in the order given: the first `limit`
-    /// entries, the ones after the `after_id` entry or the ones just before
-    /// the `before_id` entry, with the page markers the public list carries;
-    /// `has_more` says whether the inventory goes on past the page in the
-    /// direction read. Every served model is `active`, so another
-    /// `lifecycle` keeps nothing. A cursor that names no entry is the
-    /// refusal's message.
+    /// first card of an id wins) in the order given: [`Self::page_of`] over
+    /// the entries of `cards`.
     pub fn from_model_cards(
         cards: impl IntoIterator<Item = ModelCard>,
         query: &ListModelsQuery,
     ) -> Result<Self, String> {
+        if !query.is_active() {
+            return Self::page_of_with(&[], query, |_| None);
+        }
+        let cursor = query.after_id.as_deref().or(query.before_id.as_deref());
+        let mut cursor_pos = None;
         let mut seen = HashSet::new();
-        let entries: Vec<ModelInfo> = cards
-            .into_iter()
-            .filter(|card| seen.insert(card.id.clone()))
-            .filter(|_| {
-                query
-                    .lifecycle
-                    .as_deref()
-                    .is_none_or(|stage| stage == "active")
-            })
-            .map(|card| ModelInfo::from_model_card(&card))
-            .collect();
+        let mut entries = Vec::new();
+        for card in cards {
+            if seen.insert(card.id.clone()) {
+                if cursor == Some(card.id.as_str()) {
+                    cursor_pos = Some(entries.len());
+                }
+                entries.push(ModelInfo::from_model_card(&card));
+            }
+        }
+        Self::page_of_with(&entries, query, |_| cursor_pos)
+    }
+
+    /// Pages deduplicated `entries` by `query` (`limit`, `after_id`, `before_id`, `lifecycle`).
+    /// Served models are `active`, so other lifecycles yield an empty page; an unknown cursor
+    /// returns the refusal message. Only the requested slice is copied.
+    pub fn page_of(entries: &[ModelInfo], query: &ListModelsQuery) -> Result<Self, String> {
+        Self::page_of_with(entries, query, |id| {
+            entries.iter().position(|entry| entry.id == id)
+        })
+    }
+
+    /// Like [`Self::page_of`], resolving a cursor id to its row index through `position_of`.
+    /// Returns an unknown-cursor error when `position_of` misses or points past or away from `id`.
+    pub fn page_of_with(
+        entries: &[ModelInfo],
+        query: &ListModelsQuery,
+        position_of: impl FnOnce(&str) -> Option<usize>,
+    ) -> Result<Self, String> {
+        let entries = if query.is_active() { entries } else { &[] };
         let position = |field: &str, id: &str| {
-            entries
-                .iter()
-                .position(|entry| entry.id == id)
+            (!entries.is_empty())
+                .then_some(id)
+                .and_then(position_of)
+                .filter(|&index| entries.get(index).is_some_and(|entry| entry.id == id))
                 .ok_or_else(|| format!("{field}: no model {id:?} in the list"))
         };
         let limit = query.limit();
         let (start, end, has_more) = match (&query.after_id, &query.before_id) {
             (Some(after), _) => {
                 let start = position("after_id", after)? + 1;
-                let end = entries.len().min(start + limit);
+                let end = entries.len().min(start.saturating_add(limit));
                 (start, end, end < entries.len())
             }
             (None, Some(before)) => {
@@ -2578,7 +2603,7 @@ impl ListModelsResponse {
                 (0, end, end < entries.len())
             }
         };
-        let data: Vec<ModelInfo> = entries.into_iter().skip(start).take(end - start).collect();
+        let data = entries[start..end].to_vec();
         Ok(Self {
             first_id: data.first().map(|m| m.id.clone()),
             last_id: data.last().map(|m| m.id.clone()),
@@ -5330,6 +5355,180 @@ mod tests {
                 .expect_err("no such entry")
                 .as_str(),
             "after_id: no model \"nope\" in the list"
+        );
+    }
+
+    #[test]
+    fn page_of_with_resolves_cursors_through_index_without_scanning() {
+        let make = |ids: &[String]| -> (Vec<ModelInfo>, HashMap<String, usize>) {
+            let entries: Vec<ModelInfo> = ids
+                .iter()
+                .map(|id| ModelInfo::from_model_card(&ModelCard::new(id)))
+                .collect();
+            let index: HashMap<String, usize> = entries
+                .iter()
+                .enumerate()
+                .map(|(row, entry)| (entry.id.clone(), row))
+                .collect();
+            (entries, index)
+        };
+        let ids_of = |res: Result<ListModelsResponse, String>| {
+            res.map(|page| {
+                (
+                    page.data.into_iter().map(|m| m.id).collect::<Vec<_>>(),
+                    page.has_more,
+                    page.first_id,
+                    page.last_id,
+                )
+            })
+        };
+
+        let listed: Vec<String> = ["m-a", "m-b", "m-c", "alias-a", "alias-z"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let (entries, index) = make(&listed);
+        let queries = [
+            ("", 0usize),
+            ("limit=2", 0),
+            ("limit=5", 0),
+            ("after_id=m-a&limit=2", 1),
+            ("after_id=m-c&limit=2", 1),
+            ("after_id=alias-a&limit=2", 1),
+            ("after_id=alias-z&limit=2", 1),
+            ("before_id=m-a&limit=2", 1),
+            ("before_id=alias-a&limit=2", 1),
+            ("before_id=alias-z&limit=2", 1),
+            ("before_id=alias-z&limit=10", 1),
+            ("after_id=missing&limit=1", 1),
+            ("before_id=missing&limit=1", 1),
+            ("lifecycle=retired", 0),
+            ("lifecycle=retired&after_id=m-a", 0),
+            ("lifecycle=deprecated&before_id=alias-a", 0),
+        ];
+        for (raw, expected_probes) in queries {
+            let query = ListModelsQuery::parse(Some(raw)).expect("valid query");
+            let mut probes = 0usize;
+            let indexed = ListModelsResponse::page_of_with(&entries, &query, |id| {
+                probes += 1;
+                index.get(id).copied()
+            });
+            assert_eq!(probes, expected_probes, "query={raw}");
+            assert_eq!(
+                ids_of(indexed),
+                ids_of(ListModelsResponse::page_of(&entries, &query)),
+                "query={raw}"
+            );
+        }
+
+        let both = ListModelsQuery {
+            limit: Some(2),
+            after_id: Some("m-b".to_owned()),
+            before_id: Some("alias-z".to_owned()),
+            lifecycle: None,
+        };
+        let mut probes = 0usize;
+        let indexed = ListModelsResponse::page_of_with(&entries, &both, |id| {
+            probes += 1;
+            index.get(id).copied()
+        });
+        assert_eq!(probes, 1);
+        assert_eq!(
+            ids_of(indexed),
+            ids_of(ListModelsResponse::page_of(&entries, &both))
+        );
+
+        let after_mb = ListModelsQuery::parse(Some("after_id=m-b&limit=1")).expect("parses");
+        let empty_probes = &mut 0usize;
+        assert_eq!(
+            ListModelsResponse::page_of_with(&[], &after_mb, |_| {
+                *empty_probes += 1;
+                Some(0)
+            })
+            .expect_err("empty list rejects cursor"),
+            "after_id: no model \"m-b\" in the list"
+        );
+        assert_eq!(*empty_probes, 0);
+
+        for bad_pos in [None, Some(0), Some(entries.len() + 3)] {
+            assert_eq!(
+                ListModelsResponse::page_of_with(&entries, &after_mb, |_| bad_pos)
+                    .expect_err("unindexed or mismatched row must fail"),
+                "after_id: no model \"m-b\" in the list"
+            );
+        }
+
+        let large: Vec<String> = (0..2048).map(|i| format!("model-{i:04}")).collect();
+        let (large_entries, large_index) = make(&large);
+        for raw in [
+            "after_id=missing&limit=1",
+            "before_id=missing&limit=1",
+            "after_id=model-2046&limit=2",
+            "before_id=model-2047&limit=2",
+        ] {
+            let query = ListModelsQuery::parse(Some(raw)).expect("parses");
+            let mut map_probes = 0usize;
+            let by_map = ListModelsResponse::page_of_with(&large_entries, &query, |id| {
+                map_probes += 1;
+                large_index.get(id).copied()
+            });
+            assert_eq!(map_probes, 1, "query={raw}");
+            let by_bsearch = ListModelsResponse::page_of_with(&large_entries, &query, |id| {
+                large_entries
+                    .binary_search_by(|entry| entry.id.as_str().cmp(id))
+                    .ok()
+            });
+            assert_eq!(
+                ids_of(by_map),
+                ids_of(by_bsearch),
+                "map and binary search match for {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_model_cards_deduplicates_unsorted_cards_and_honors_cursors() {
+        let cards = || {
+            vec![
+                ModelCard::new("m-b").with_display_name("First B"),
+                ModelCard::new("m-a").with_display_name("Only A"),
+                ModelCard::new("m-b").with_display_name("Second B"),
+                ModelCard::new("alias-a").with_display_name("Alias A"),
+            ]
+        };
+        let after_b = ListModelsQuery::parse(Some("after_id=m-b&limit=2")).expect("parses");
+        let page = ListModelsResponse::from_model_cards(cards(), &after_b).expect("page");
+        let ids: Vec<&str> = page.data.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["m-a", "alias-a"]);
+        assert!(!page.has_more);
+        assert_eq!(page.first_id.as_deref(), Some("m-a"));
+        assert_eq!(page.last_id.as_deref(), Some("alias-a"));
+
+        let before_b = ListModelsQuery::parse(Some("before_id=m-b&limit=2")).expect("parses");
+        let empty = ListModelsResponse::from_model_cards(cards(), &before_b).expect("empty");
+        assert!(empty.data.is_empty());
+        assert!(!empty.has_more);
+        assert!(empty.first_id.is_none() && empty.last_id.is_none());
+
+        let before_alias =
+            ListModelsQuery::parse(Some("before_id=alias-a&limit=2")).expect("parses");
+        let shifted = ListModelsResponse::from_model_cards(cards(), &before_alias).expect("page");
+        let shifted_ids: Vec<&str> = shifted.data.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(shifted_ids, ["m-b", "m-a"]);
+        assert!(!shifted.has_more);
+        assert_eq!(shifted.first_id.as_deref(), Some("m-b"));
+        assert_eq!(shifted.last_id.as_deref(), Some("m-a"));
+
+        let retired = ListModelsQuery::parse(Some("lifecycle=retired")).expect("parses");
+        let none = ListModelsResponse::from_model_cards(cards(), &retired).expect("empty");
+        assert!(none.data.is_empty() && !none.has_more);
+
+        let retired_cursor =
+            ListModelsQuery::parse(Some("lifecycle=retired&after_id=m-b")).expect("parses");
+        assert_eq!(
+            ListModelsResponse::from_model_cards(cards(), &retired_cursor)
+                .expect_err("retired rejects cursor"),
+            "after_id: no model \"m-b\" in the list"
         );
     }
 

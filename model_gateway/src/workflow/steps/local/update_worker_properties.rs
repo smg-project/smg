@@ -5,9 +5,9 @@ use openai_protocol::worker::{GrammarStart, WorkerModels, WorkerSpec, WorkerStat
 use smg_service_discovery::DISCOVERY_PROVIDER_LABEL;
 use smg_worker::{
     connection::http_client::STALE_POOL_TLS_POLICY,
-    identity::basic::{merge_labels, BasicWorker, RuntimeType, Worker},
+    identity::basic::{merge_labels, BasicWorker, ConnectionMode, RuntimeType, Worker},
     workflow::{
-        kv_transfer_value, model_card_for_labels, report_for_rank, unnamed_grammar_start_warning,
+        card_for_worker_labels, kv_transfer_value, report_for_rank, unnamed_grammar_start_warning,
         validate_bootstrap_port_label, validate_constrained_decoding_label, DP_WIDTH_LABELS,
     },
 };
@@ -212,10 +212,19 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
             let updated_cost = request.cost.unwrap_or_else(|| worker.cost());
 
             let existing_health = &worker.metadata().health_config;
-            let updated_health_config = match &request.health {
+            let mut updated_health_config = match &request.health {
                 Some(update) => update.apply_to(existing_health),
                 None => existing_health.clone(),
             };
+            if *worker.connection_mode() == ConnectionMode::Zmq
+                && updated_health_config.disable_health_check
+            {
+                warn!(
+                    "Ignoring disabled health checks for ZMQ worker {}",
+                    worker.redacted_url()
+                );
+                updated_health_config.disable_health_check = false;
+            }
 
             let updated_api_key = request
                 .api_key
@@ -367,7 +376,7 @@ fn models_for_labels(
     let spec = &worker.metadata().spec;
     match &spec.models {
         WorkerModels::Single(card) if spec.runtime_type != RuntimeType::External => {
-            let (card, changed) = model_card_for_labels(card, labels_before, labels_now);
+            let (card, changed) = card_for_worker_labels(worker, card, labels_before, labels_now);
             (WorkerModels::Single(Box::new(card)), changed)
         }
         models => (models.clone(), Vec::new()),

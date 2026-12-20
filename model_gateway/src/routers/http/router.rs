@@ -106,7 +106,6 @@ use crate::{
                 request_timeout_response, RetryExecutor,
             },
             snapshot::{BodyFacts, RoutingPool, WorkerRegistry, WorkerRegistryExt},
-            sse_rechunk::{NoopObserver, RechunkPolicy, SseRechunker},
             stream::GuardedStream,
             worker_selection::{SelectWorkerRequest, WorkerSelector},
         },
@@ -153,7 +152,7 @@ const ROUTED_DP_RANK_OVERRIDE_HEADER: &str = "x-override-routed-dp-rank";
 #[derive(Clone)]
 struct StreamRelayMode {
     is_stream: bool,
-    rechunk: Option<RechunkPolicy>,
+    chat_wire: Option<Wire>,
     usage: Option<TenantUsageTarget>,
     samples: Option<u32>,
     /// Whether the route asked the stream's worker for its usage frame: the relay then keeps that
@@ -1199,26 +1198,21 @@ impl Router {
         }
     }
 
-    /// How the attempt's answer is relayed: streamed or buffered, and
-    /// re-chunked when the wire of the model the client asked for re-slices
-    /// its stream ([`Wire::rechunk_policy`]; the wire follows the requested
-    /// model, as request validation selects it, not the alias-resolved id).
+    /// Choose the chat wire while the lease still holds the requested model name.
     fn relay_mode_for_attempt<T: GenerationRequest>(
         attempt: &TypedAttempt<'_, T>,
     ) -> StreamRelayMode {
         let is_stream = attempt.is_stream;
-        let rechunk = (is_stream && attempt.route == "/v1/chat/completions")
+        let chat_wire = (is_stream && attempt.route == "/v1/chat/completions")
             .then(|| {
-                attempt.lease.with_view(|view| {
-                    view.request
-                        .get_model()
-                        .and_then(|model| Wire::for_model(model).rechunk_policy())
-                })
+                attempt
+                    .lease
+                    .with_view(|view| view.request.get_model().map(Wire::for_model))
             })
             .flatten();
         StreamRelayMode {
             is_stream,
-            rechunk,
+            chat_wire,
             usage: attempt.usage_target.cloned(),
             samples: Some(attempt.samples),
             keeps_frame: false,
@@ -2056,14 +2050,9 @@ impl Router {
             .await
     }
 
-    /// Relay a worker response to the client. A streaming response flows
-    /// through a bounded channel with the load guard attached to the body; a
-    /// buffered response is read capped at the ingress payload limit. With
-    /// `rechunk`, SSE delta payloads are re-sliced to the bounds of the wire
-    /// of the model the client asked for ([`Wire::rechunk_policy`]). A streamed
-    /// body the worker ends with an error after a successful head is
-    /// accounted to `source` and, when it is SSE, ended with the typed error
-    /// event.
+    /// Cap buffered responses and keep the load guard on streamed bodies. Only SSE
+    /// uses the requested model's rechunker. Record errors after a successful head
+    /// against the source and end a failed SSE stream with a typed error event.
     async fn forward_worker_response(
         &self,
         res: reqwest::Response,
@@ -2073,7 +2062,7 @@ impl Router {
     ) -> Response {
         let StreamRelayMode {
             is_stream,
-            rechunk,
+            chat_wire,
             usage,
             samples,
             keeps_frame,
@@ -2100,9 +2089,7 @@ impl Router {
                 Some(ct) => names_event_stream(ct),
                 None => status.is_success(),
             };
-            let rechunker = rechunk
-                .filter(|_| upstream_sse)
-                .map(|policy| SseRechunker::with_observer(policy, NoopObserver));
+            let rechunker = chat_wire.filter(|_| upstream_sse).and_then(Wire::rechunker);
             let end = placement::RequestEnd::of(&load_guard);
             let callers = self.policy_registry.callers();
             let read = status.is_success()
@@ -2288,7 +2275,7 @@ impl Router {
             res,
             StreamRelayMode {
                 is_stream,
-                rechunk: None,
+                chat_wire: None,
                 usage,
                 samples: None,
                 keeps_frame: false,
@@ -7922,7 +7909,7 @@ mod tests {
                 reqwest::Response::from(upstream),
                 StreamRelayMode {
                     is_stream: true,
-                    rechunk: None,
+                    chat_wire: None,
                     usage: None,
                     samples: None,
                     keeps_frame: false,
@@ -8798,6 +8785,14 @@ mod tests {
         );
         assert_relay_keeps_one_delta_per_event("served-relay-guard").await;
         assert_relay_keeps_one_delta_per_event("kimi-k3-relay-guard").await;
+    }
+
+    /// The relay uses the requested model even when the worker names a different one.
+    #[tokio::test]
+    async fn the_relay_sends_the_first_m31_flash_batch_early() {
+        let (parked, resumed) = relayed_content_deltas_around_the_park("MiniMax-M3.1-Flash").await;
+        assert_eq!(parked, ["000102", "030405"]);
+        assert_eq!(resumed.concat(), "060708091011");
     }
 
     #[tokio::test]

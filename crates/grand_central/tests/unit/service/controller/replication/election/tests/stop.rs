@@ -1,5 +1,7 @@
 //! Queue the words before startup to keep the test independent of thread scheduling.
 
+use std::io;
+
 use super::*;
 
 #[test]
@@ -259,6 +261,155 @@ fn a_channel_closed_behind_a_hand_over_ends_the_loop_with_no_further_take() {
     );
     assert_eq!(left_under(&text), [None], "{text}");
     assert_eq!(lines_with(&text, ": leading"), 1, "{text}");
+}
+
+#[test]
+fn a_stop_queued_behind_a_named_successor_ends_the_loop_with_no_take() {
+    let leader = "x@127.0.0.1:9";
+    let held = LeaseRecord {
+        holder: leader.to_owned(),
+        term: 1,
+        acquired_at_micros: 1,
+        renewed_at_micros: 1,
+        duration_ms: 60_000,
+        ..LeaseRecord::default()
+    };
+    let released = LeaseRecord {
+        holder: String::new(),
+        term: 1,
+        acquired_at_micros: 1,
+        renewed_at_micros: 2,
+        duration_ms: 30_000,
+        released_by: Some((leader.to_owned(), 1)),
+    };
+    let take = held.take();
+    for closed in [false, true] {
+        let lease = Losable::default();
+        lease.put(&held);
+        lease.ahead([Ahead::Read(None), Ahead::Read(Some(released.clone()))]);
+        let store = Arc::new(MemoryStore::new());
+        let elector = Elector::new(Box::new(lease.clone()), "a@127.0.0.1:1", unhurried())
+            .expect("the settings are in order");
+        let (standing, stood) = watch::channel(ElectionObservation::default());
+        let mut ahead = vec![Word::Named(true, 1, take.clone())];
+        if !closed {
+            ahead.push(Word::Stop);
+        }
+        let looping = looping_on(elector, Arc::clone(&store), standing, ahead, closed);
+        let text = looping.ended();
+        assert_eq!(store.term(), 0, "closed={closed}: {text}");
+        assert_eq!(lease.landed(), 0, "closed={closed}: {text}");
+        assert_eq!(
+            *stood.borrow(),
+            ElectionObservation {
+                holder: String::new(),
+                term: 1,
+                looked: true,
+                takeovers: [0; 2],
+            },
+            "closed={closed}: {text}"
+        );
+    }
+}
+
+struct LandsAcquireThenErrors {
+    lease: MemoryLease,
+    errored: bool,
+}
+
+impl LeaseBackend for LandsAcquireThenErrors {
+    fn read(&mut self) -> Result<Option<LeaseRecord>, ElectError> {
+        self.lease.read()
+    }
+
+    fn write(
+        &mut self,
+        expected: Option<&LeaseRecord>,
+        record: &LeaseRecord,
+    ) -> Result<ConditionalWriteOutcome, ElectError> {
+        let outcome = self.lease.write(expected, record)?;
+        if !self.errored && outcome == ConditionalWriteOutcome::Done && !record.is_released() {
+            self.errored = true;
+            return Err(ElectError::Io {
+                place: self.place(),
+                source: io::Error::other("reply lost after commit"),
+            });
+        }
+        Ok(outcome)
+    }
+
+    fn place(&self) -> String {
+        self.lease.place()
+    }
+}
+
+#[test]
+fn a_stop_behind_a_delayed_nomination_releases_a_landed_pending_take() {
+    let leader = "x@127.0.0.1:9";
+    let take = Take {
+        holder: leader.to_owned(),
+        stamp: 1,
+    };
+    for (waits_required, expected_term, expected_wait_ms) in
+        [(false, 2_u64, 0_u64), (true, 1, 120_000)]
+    {
+        let mut lease = MemoryLease::new();
+        if !waits_required {
+            let released = LeaseRecord {
+                holder: String::new(),
+                term: 1,
+                acquired_at_micros: 1,
+                renewed_at_micros: 2,
+                duration_ms: 0,
+                released_by: Some((leader.to_owned(), 1)),
+            };
+            assert_eq!(
+                lease.write(None, &released).expect("seed"),
+                ConditionalWriteOutcome::Done
+            );
+        }
+        let store = Arc::new(MemoryStore::new());
+        let elector = Elector::new(
+            Box::new(LandsAcquireThenErrors {
+                lease: lease.clone(),
+                errored: false,
+            }),
+            "a@127.0.0.1:1",
+            unhurried(),
+        )
+        .expect("the settings are in order");
+        let fence = elector.fence();
+        let (standing, _stood) = watch::channel(ElectionObservation::default());
+        let ahead = vec![Word::Named(true, 1, take.clone()), Word::Stop];
+        let looping = looping_behind(elector, Arc::clone(&store), standing, ahead);
+        let text = looping.ended();
+        assert_eq!(store.term(), 0, "waits={waits_required}: {text}");
+        assert_eq!(
+            fence.leader_term(Instant::now()),
+            None,
+            "waits={waits_required}: {text}"
+        );
+        let record = lease.read().expect("read").expect("record");
+        assert!(record.is_released(), "waits={waits_required}: {record:?}");
+        assert_eq!(
+            record.term, expected_term,
+            "waits={waits_required}: {record:?}"
+        );
+        assert_eq!(
+            record.released_by,
+            Some(("a@127.0.0.1:1".to_owned(), expected_term)),
+            "waits={waits_required}: {record:?}"
+        );
+        if waits_required {
+            assert!(
+                (expected_wait_ms.saturating_sub(1_000)..=expected_wait_ms)
+                    .contains(&record.duration_ms),
+                "waits={waits_required}: {record:?}"
+            );
+        } else {
+            assert_eq!(record.duration_ms, 0, "waits={waits_required}: {record:?}");
+        }
+    }
 }
 
 #[test]
