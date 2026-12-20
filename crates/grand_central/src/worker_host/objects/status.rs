@@ -11,7 +11,7 @@ use smg_worker::{
 
 use super::{
     super::object::{row_status, status},
-    host_count, Laid, Objects, RowRevision, Since,
+    host_count, place_of, Laid, Objects, RowRevision, Since,
 };
 #[cfg(feature = "controller")]
 use crate::worker_host::Lead;
@@ -400,7 +400,8 @@ impl<G: Generation> Objects<G> {
             stated,
             ..standing
         };
-        self.held.write().replace(row, Some((id.clone(), laid)));
+        let displaced = self.held.write().replace(row, Some((id.clone(), laid)));
+        self.unstage(displaced.as_ref().map(|old| place_of(&old.object)));
     }
 
     pub(super) fn date_status(&self, id: &ObjectId, revision: u64, dating: Dating) {

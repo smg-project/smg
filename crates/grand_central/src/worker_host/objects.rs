@@ -238,7 +238,7 @@ impl Held {
     }
 }
 
-fn place_of(object: &Arc<dyn Worker>) -> usize {
+pub(super) fn place_of(object: &Arc<dyn Worker>) -> usize {
     Arc::as_ptr(object).cast::<()>().addr()
 }
 
@@ -274,8 +274,8 @@ pub struct Objects<G> {
     leaving: AtomicU32,
     #[cfg(feature = "in-process")]
     unstated: AtomicU64,
-    /// Held across the registry's write (`StagedGuard`): take it with no `held` guard, never in a
-    /// registry closure, and never again on a thread whose guard is alive.
+    /// Held across the registry's write (`StagedGuard`): take it with no `held` or registry lock
+    /// held, and never again on a thread whose guard is alive.
     #[cfg(feature = "in-process")]
     staged: Mutex<Staged>,
     /// Behind a lock that is a leaf of the holder's order: held for a read or a write of this list
@@ -809,34 +809,19 @@ impl<G: Generation> Objects<G> {
 
     fn restate(&self, row: &WorkerRow) {
         let dialed = self.dials_row(row.facts.reachable_from);
-        let mut held = self.held.write();
+        let held = &mut *self.held.write();
         let standing = held.objects.get(&row.id);
         let Some((id, standing)) = standing.map(|(id, laid)| (id.clone(), laid.clone())) else {
             return;
         };
-        let remainder = Arc::new(RowRemainder::of(row));
-        #[cfg(feature = "in-process")]
-        let stated = self.stated_of(&remainder, standing.object.as_ref());
+        // Only a row that stands is restated: `..standing` keeps the `stated` its facts gave.
         let laid = Laid {
-            remainder,
-            #[cfg(feature = "in-process")]
-            stated,
+            remainder: Arc::new(RowRemainder::of(row)),
             ..standing
         };
-        #[cfg(feature = "in-process")]
-        let object = Arc::clone(&laid.object);
         held.replace(row.id, Some((id, laid)));
         if dialed {
             held.state(row);
-        }
-        drop(held);
-        #[cfg(feature = "in-process")]
-        if dialed && TypeId::of::<G>() == TypeId::of::<Members>() {
-            let key = place_of(&object);
-            self.staged
-                .lock()
-                .by_object
-                .insert(key, (Arc::downgrade(&object), stated));
         }
     }
 
@@ -1259,7 +1244,7 @@ impl<G: Generation> Objects<G> {
         not(feature = "in-process"),
         expect(clippy::unused_self, reason = "staged map requires in-process")
     )]
-    fn unstage(&self, ptr: Option<usize>) {
+    pub(super) fn unstage(&self, ptr: Option<usize>) {
         #[cfg(feature = "in-process")]
         if let Some(ptr) = ptr.filter(|_| TypeId::of::<G>() == TypeId::of::<Members>()) {
             self.staged.lock().by_object.remove(&ptr);

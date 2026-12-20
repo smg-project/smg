@@ -1026,6 +1026,32 @@ fn restating_an_undialed_row_leaves_no_entry_in_staged() {
     assert_eq!(replica.objects.staged_len(), 0, "no orphaned staged entry");
 }
 
+#[test]
+fn direct_registry_removal_and_status_restore_leaves_no_staged_entry() {
+    use crate::store::WorkerStatus;
+
+    let replica = Replica::new();
+    let row = replica.write(SINGLE_0, Role::Single, false);
+    assert_eq!(replica.objects.staged_len(), 1, "dialed worker staged");
+
+    let object_id = replica.objects.object(row).expect("object id");
+    assert!(replica.objects.registry().remove(&object_id).is_some());
+
+    let mut cut = replica.objects.checkpoint(&replica.store);
+    let revision = cut.rows[0].revision;
+    cut.rows[0].status = WorkerStatus::Ready;
+    assert!(replica.objects.restore_from(&replica.store, cut));
+    assert!(replica
+        .objects
+        .remove(&replica.store, row, revision)
+        .is_some());
+    assert_eq!(
+        replica.objects.staged_len(),
+        0,
+        "status-only restore after direct registry remove must unstage displaced object"
+    );
+}
+
 mod encode;
 mod gateway_pairing;
 mod pairs;
