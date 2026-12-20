@@ -596,6 +596,7 @@ pub(super) async fn execute_tool_loop_streaming(
     let ctx_clone = ctx.clone();
     let original_request_clone = Arc::clone(original_request);
     let is_background = background.is_some();
+    debug_assert_eq!(original_request.background.unwrap_or(false), is_background);
     let tx = match &background {
         Some(_) => BackgroundStream::detach(tx),
         None => tx,
