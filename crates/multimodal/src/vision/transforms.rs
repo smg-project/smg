@@ -6265,7 +6265,6 @@ fn band_fill_checked_rows(
     (src_len >= needed).then_some((rows, row_bytes))
 }
 
-#[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "avx2"))))]
 fn fill_band_u8_f32_scalar_rows(
     src: &[u8],
     in_w: usize,
@@ -6498,119 +6497,9 @@ fn fill_band_u8_f32_checked(src: &[u8], in_w: usize, band_rows: usize, band: &mu
     }
 }
 
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-#[inline]
-fn fill_band_u8_f32_static_avx2(
-    src: &[u8],
-    in_w: usize,
-    rows: usize,
-    row_bytes: usize,
-    band: &mut [[[f32; 4]; 8]],
-) {
-    const BAND: usize = 8;
-    #[cfg(test)]
-    let (mut full_quads, mut vec_quads, mut scalar_px) = (0_usize, 0_usize, 0_usize);
-    macro_rules! fill_rem {
-        ($row:expr, $rem_bytes:expr, $rem_dst:expr) => {{
-            let mut rb = $rem_bytes;
-            let mut off = 0_usize;
-            while rb.len() >= 16 && off + 4 <= $rem_dst.len() {
-                for k in 0..4 {
-                    $rem_dst[off + k][$row] = [
-                        f32::from(rb[3 * k]),
-                        f32::from(rb[3 * k + 1]),
-                        f32::from(rb[3 * k + 2]),
-                        0.0,
-                    ];
-                }
-                rb = &rb[12..];
-                off += 4;
-                #[cfg(test)]
-                {
-                    vec_quads += 1;
-                }
-            }
-            for (dst, &[r, g, b]) in $rem_dst[off..].iter_mut().zip(rb.as_chunks::<3>().0) {
-                dst[$row] = [f32::from(r), f32::from(g), f32::from(b), 0.0];
-                #[cfg(test)]
-                {
-                    scalar_px += 1;
-                }
-            }
-        }};
-    }
-    if rows == BAND {
-        let lines: [&[u8]; BAND] =
-            std::array::from_fn(|r| &src[r * row_bytes..(r + 1) * row_bytes]);
-        let blocks = in_w / 16;
-        let b: [&[[u8; 48]]; BAND] =
-            std::array::from_fn(|r| &lines[r].as_chunks::<48>().0[..blocks]);
-        let (dst16s, rem_dst) = band[..in_w].as_chunks_mut::<16>();
-        for (bi, dst16) in dst16s[..blocks].iter_mut().enumerate() {
-            for (c, col_dst) in dst16.iter_mut().enumerate() {
-                let p = c * 3;
-                let slot = bytemuck::must_cast_mut::<_, [[f32; 8]; 4]>(col_dst);
-                for (pair, dst_pair) in slot.iter_mut().enumerate() {
-                    let (ra, rb) = (&b[2 * pair][bi], &b[2 * pair + 1][bi]);
-                    *dst_pair = [
-                        f32::from(ra[p]),
-                        f32::from(ra[p + 1]),
-                        f32::from(ra[p + 2]),
-                        0.0,
-                        f32::from(rb[p]),
-                        f32::from(rb[p + 1]),
-                        f32::from(rb[p + 2]),
-                        0.0,
-                    ];
-                }
-            }
-        }
-        #[cfg(test)]
-        {
-            full_quads += blocks * 4 * BAND;
-            vec_quads += blocks * 4 * BAND;
-        }
-        if !rem_dst.is_empty() {
-            for (row, &line) in lines.iter().enumerate() {
-                fill_rem!(row, &line[blocks * 48..], rem_dst);
-            }
-        }
-    } else {
-        let (dst16s, rem_dst) = band[..in_w].as_chunks_mut::<16>();
-        for row in 0..rows {
-            let (blocks48, rem_bytes) =
-                src[row * row_bytes..(row + 1) * row_bytes].as_chunks::<48>();
-            for (dst16, b48) in dst16s.iter_mut().zip(blocks48) {
-                for (col_dst, &[r, g, b]) in dst16.iter_mut().zip(b48.as_chunks::<3>().0) {
-                    col_dst[row] = [f32::from(r), f32::from(g), f32::from(b), 0.0];
-                }
-            }
-            #[cfg(test)]
-            {
-                vec_quads += blocks48.len() * 4;
-            }
-            fill_rem!(row, rem_bytes, rem_dst);
-        }
-    }
-    #[cfg(test)]
-    torch_aa_test::record_band_fill(full_quads, vec_quads, scalar_px);
-}
-
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-fn fill_band_u8_f32_checked(src: &[u8], in_w: usize, band_rows: usize, band: &mut [[[f32; 4]; 8]]) {
-    let Some((rows, row_bytes)) = band_fill_checked_rows(src.len(), in_w, band_rows, band.len())
-    else {
-        return;
-    };
-    #[cfg(test)]
-    if torch_aa_test::band_avx2_hidden() {
-        fill_band_u8_f32_scalar_rows(src, in_w, rows, row_bytes, band);
-        return;
-    }
-    fill_band_u8_f32_static_avx2(src, in_w, rows, row_bytes, band);
-}
-
-#[cfg(not(target_arch = "x86_64"))]
+// Static-AVX2 builds keep scalar rows: safe `std::arch` intrinsics require runtime dispatch,
+// and a safe pure-Rust rewrite compiles to 128-bit code slower than scalar rows.
+#[cfg(any(not(target_arch = "x86_64"), target_feature = "avx2"))]
 fn fill_band_u8_f32_checked(src: &[u8], in_w: usize, band_rows: usize, band: &mut [[[f32; 4]; 8]]) {
     let Some((rows, row_bytes)) = band_fill_checked_rows(src.len(), in_w, band_rows, band.len())
     else {
@@ -8044,7 +7933,7 @@ mod torch_aa_test {
         static SLOTS: RefCell<Vec<(Range<usize>, usize)>> = const { RefCell::new(Vec::new()) };
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
     pub(super) fn band_avx2_hidden() -> bool {
         BAND_AVX2_HIDDEN.get()
     }
@@ -12776,10 +12665,18 @@ mod tests {
 
     #[test]
     fn torch_aa_band_fill_four_pixels_matches_scalar_across_widths_short_bands_and_nan_scratch() {
-        #[cfg(target_arch = "x86_64")]
-        let expect_avx2 = std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        let (expect_avx2, road_note) = (
+            std::arch::is_x86_feature_detected!("avx2"),
+            "runtime AVX2 dispatch",
+        );
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        let (expect_avx2, road_note) = (
+            false,
+            "static-AVX2 build keeps scalar rows (runtime dispatch only)",
+        );
         #[cfg(not(target_arch = "x86_64"))]
-        let expect_avx2 = false;
+        let (expect_avx2, road_note) = (false, "non-x86_64 build uses scalar rows");
 
         let mut shapes: Vec<(u32, u32, u32, u32)> = vec![(1919, 13, 64, 6)];
         shapes.extend((1_u32..=40).map(|w| (w, 1 + (w % 15), if w == 7 { 5 } else { 7 }, 5)));
@@ -12876,12 +12773,15 @@ mod tests {
             };
             assert_eq!(
                 full_q, exp_full_q,
-                "{w}x{h}->{ow}x{oh} full-band AVX2 quad count"
+                "{w}x{h}->{ow}x{oh} full-band AVX2 quad count ({road_note})"
             );
-            assert_eq!(vec_q, exp_q, "{w}x{h}->{ow}x{oh} AVX2 quad count");
+            assert_eq!(
+                vec_q, exp_q,
+                "{w}x{h}->{ow}x{oh} AVX2 quad count ({road_note})"
+            );
             assert_eq!(
                 tail_px, exp_px,
-                "{w}x{h}->{ow}x{oh} scalar tail pixel count"
+                "{w}x{h}->{ow}x{oh} scalar tail pixel count ({road_note})"
             );
             assert_eq!(got.len(), want.len(), "{w}x{h}->{ow}x{oh}");
             for (idx, (&g, &e)) in got.iter().zip(&want).enumerate() {
