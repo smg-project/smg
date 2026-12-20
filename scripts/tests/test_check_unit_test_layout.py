@@ -2455,6 +2455,98 @@ def test_non_tautological_parallel_edges_preserve_per_edge_dag_encoding(tmp_path
     assert faults(tmp_path, files) == [f"tests/suite/g1/g2/d/h.rs: {UNBUILT}"]
 
 
+def test_solver_is_deterministic_across_python_hash_seeds():
+    p_coupled = (
+        "any(all(x, a0), "
+        + ", ".join(f"all(a{i}, b{i}), all(a{i}, c{i})" for i in range(1, 9))
+        + ")"
+    )
+    pred = (
+        "all("
+        "any(all(p, q), all(not(p), not(q))), "
+        "any(a, y), any(a, not(y)), any(not(a), z), any(not(a), not(z)), "
+        "any(all(any(all(y, z), x), t), a0), "
+        "any(all(any(not(a), b1), b2), a1), "
+        f"any({p_coupled}, t), any(not({p_coupled}), not(t))"
+        ")"
+    )
+    probe = (
+        "import sys; sys.path.insert(0, sys.argv[1]); "
+        "import check_unit_test_layout as m; "
+        "txt = sys.argv[2]; "
+        "print(m.is_sat(m.parse_cfg(txt, m.blanked(txt))))"
+    )
+    script_dir = str(Path(layout.__file__).resolve().parent)
+    for seed in ("0", "1", "4"):
+        env = {**os.environ, "PYTHONHASHSEED": seed}
+        run = subprocess.run(
+            [sys.executable, "-c", probe, script_dir, pred],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
+        )
+        assert run.stdout.strip() == "False", (seed, run.stdout)
+
+
+def test_hard_satisfiable_component_does_not_starve_easy_contradiction(tmp_path):
+    def four_clauses(u, v):
+        return [
+            f"any({u}, {v})",
+            f"any({u}, not({v}))",
+            f"any(not({u}), {v})",
+            f"any(not({u}), not({v}))",
+        ]
+
+    p_pred = f"any({', '.join(f'all(a{i}, b{i})' for i in range(8))})"
+    f_pred = f"all({', '.join(f'f{i}' for i in range(17))})"
+    guarded = [
+        f"any({p_pred}, t, not(k))",
+        f"any({p_pred}, not(t), not(k))",
+        f"any(not({p_pred}), t, not(k))",
+        f"any(not({p_pred}), not(t), not(k))",
+    ]
+    gate = ", ".join(
+        [
+            *four_clauses("s", "v"),
+            f"any(s, {f_pred})",
+            f"any(s, not({f_pred}))",
+            "any(k, t)",
+            *guarded,
+        ]
+    )
+    files = {
+        "tests/suite/main.rs": f"#[cfg(all({gate}))]\nmod cases;\n",
+        "tests/suite/cases.rs": "",
+    }
+    assert faults(tmp_path, files) == [
+        f"tests/suite/main.rs:1: {DISABLED_LOAD} tests/suite/cases.rs"
+    ]
+
+
+def test_single_predecessor_parallel_edges_factor_mandatory_predecessor_and_common_guard(tmp_path):
+    p_coupled = (
+        "any(all(x, a0), "
+        + ", ".join(f"all(a{i}, b{i}), all(a{i}, c{i})" for i in range(1, 9))
+        + ")"
+    )
+    files = {
+        "tests/suite/main.rs": (
+            '#[cfg_attr(any(y, z), path = "g")]\n'
+            "mod m0 {\n"
+            f'    #[cfg_attr(all(not(z), {p_coupled}), path = "s")]\n'
+            f'    #[cfg_attr(all(not(z), not({p_coupled})), path = "s")]\n'
+            "    mod m1 {\n"
+            '        #[cfg_attr(not(y), path = "h.rs")]\n'
+            "        mod cases;\n"
+            "    }\n"
+            "}\n"
+        ),
+        "tests/suite/g/s/h.rs": "",
+    }
+    assert faults(tmp_path, files) == [f"tests/suite/g/s/h.rs: {UNBUILT}"]
+
+
 def test_solver_budget_exhaustion_falls_back_conservatively(tmp_path, monkeypatch):
     # Unsatisfiable 2-variable 4-clause CNF requires branching; SAT_STEP_LIMIT = 0 accepts safely.
     four_clause = {

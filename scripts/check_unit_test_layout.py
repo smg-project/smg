@@ -383,15 +383,15 @@ def _polarities(expr, counts):
 
 def _conjunction_components(items):
     """Partition `items` into variable-disjoint connected components, smallest
-    variable count first."""
+    variable count first, preserving each component's original clause order."""
     item_vars = []
     owners = {}
     for idx, item in enumerate(items):
         counts = {}
         _polarities(item, counts)
-        vset = set(counts)
-        item_vars.append(vset)
-        for var in vset:
+        vlist = list(counts)
+        item_vars.append(vlist)
+        for var in vlist:
             owners.setdefault(var, []).append(idx)
     seen = set()
     components = []
@@ -400,11 +400,11 @@ def _conjunction_components(items):
             continue
         stack = [start]
         seen.add(start)
-        comp = []
+        indices = []
         comp_vars = set()
         while stack:
             cur = stack.pop()
-            comp.append(items[cur])
+            indices.append(cur)
             for var in item_vars[cur]:
                 if var in comp_vars:
                     continue
@@ -413,9 +413,38 @@ def _conjunction_components(items):
                     if nxt not in seen:
                         seen.add(nxt)
                         stack.append(nxt)
+        indices.sort()
+        comp = [items[idx] for idx in indices]
         components.append((len(comp_vars), len(comp), comp))
     components.sort(key=lambda entry: (entry[0], entry[1]))
     return [comp[0] if len(comp) == 1 else ("all", tuple(comp)) for _, _, comp in components]
+
+
+def _solve_components(components, budget):
+    """Solve variable-disjoint `components` under `budget` using progressive
+    split caps so a hard satisfiable component cannot starve an easy UNSAT one."""
+    pending = list(components)
+    cap = 1
+    while pending:
+        if len(pending) == 1:
+            return _dpll(pending[0], budget)
+        next_pending = []
+        for sub in pending:
+            slice_cap = min(cap, max(budget[0], 0))
+            sub_budget = [slice_cap, False]
+            if not _dpll(sub, sub_budget):
+                budget[0] -= slice_cap - sub_budget[0]
+                return False
+            budget[0] -= slice_cap - sub_budget[0]
+            if sub_budget[1]:
+                next_pending.append(sub)
+        pending = next_pending
+        if pending and budget[0] <= 0:
+            if len(budget) > 1:
+                budget[1] = True
+            return True
+        cap *= 4
+    return True
 
 
 def _dpll(expr, budget):
@@ -450,8 +479,10 @@ def _dpll(expr, budget):
         if len(payload) > 1:
             components = _conjunction_components(payload)
             if len(components) > 1:
-                return all(_dpll(sub, budget) for sub in components)
+                return _solve_components(components, budget)
         if budget[0] <= 0:
+            if len(budget) > 1:
+                budget[1] = True
             return True
         budget[0] -= 1
         pick = max(counts, key=lambda key: counts[key][0] + counts[key][1])
@@ -946,6 +977,29 @@ def _merge_inv(terms, edge_guards, env):
     return simplify(("all", tuple(sorted(out, key=repr))), env)
 
 
+def _factor_disj(terms, env):
+    """Exact disjunction of `terms`, factoring out shared top-level conjuncts first."""
+    if len(terms) == 1:
+        return terms[0]
+    conj_sets = [set(term[1]) if term[0] == "all" else {term} for term in terms]
+    common = set.intersection(*conj_sets)
+    rems = []
+    for parts in conj_sets:
+        diff = parts - common
+        if not diff:
+            rems = []
+            break
+        rems.append(next(iter(diff)) if len(diff) == 1 else ("all", tuple(sorted(diff, key=repr))))
+    out = sorted(common, key=repr)
+    if rems:
+        rem_any = simplify(("any", tuple(rems)), env)
+        if rem_any != CONST_TRUE:
+            out.append(rem_any)
+    if not out:
+        return CONST_TRUE
+    return simplify(("all", tuple(out)), env)
+
+
 def _dag_reaches(layers, target_idx, start_guard, child_guard, env):
     """Whether a cfg assignment satisfying `start_guard`, `child_guard`, and
     `env` activates a path through `layers` to `target_idx` at the final layer."""
@@ -957,7 +1011,7 @@ def _dag_reaches(layers, target_idx, start_guard, child_guard, env):
     filtered = {}
     for k in range(depth, 0, -1):
         prev_active = set()
-        for node_idx in active[k]:
+        for node_idx in sorted(active[k]):
             edges = []
             for prev_idx, edge_guard in layers[k][node_idx][1]:
                 if edge_guard == CONST_TRUE or is_sat(simplify(("all", (query, edge_guard)), env)):
@@ -972,7 +1026,7 @@ def _dag_reaches(layers, target_idx, start_guard, child_guard, env):
     live_edges = {}
     for k in range(1, depth + 1):
         next_live = set()
-        for node_idx in active[k]:
+        for node_idx in sorted(active[k]):
             edges = [(p, g) for p, g in filtered.get((k, node_idx), ()) if p in live[k - 1]]
             if edges:
                 live_edges[(k, node_idx)] = edges
@@ -990,18 +1044,27 @@ def _dag_reaches(layers, target_idx, start_guard, child_guard, env):
         by_prev = {}
         for p, g in edges:
             by_prev.setdefault(p, []).append(g)
-        disj = []
-        for p, gs in by_prev.items():
-            if len(gs) > 1 and simplify(("any", tuple(gs)), env) == CONST_TRUE:
-                disj.append(CONST_TRUE if k == 1 else ("var", ("$", (k - 1, p))))
+        if len(by_prev) == 1:
+            p, gs = next(iter(by_prev.items()))
+            g = _factor_disj(gs, env)
+            if k == 1:
+                rhs = g
             else:
-                for g in gs:
-                    if k == 1:
-                        disj.append(g)
-                    else:
-                        prev_var = ("var", ("$", (k - 1, p)))
-                        disj.append(prev_var if g == CONST_TRUE else ("all", (prev_var, g)))
-        rhs = disj[0] if len(disj) == 1 else ("any", tuple(disj))
+                prev_var = ("var", ("$", (k - 1, p)))
+                rhs = prev_var if g == CONST_TRUE else ("all", (prev_var, g))
+        else:
+            disj = []
+            for p, gs in by_prev.items():
+                if len(gs) > 1 and simplify(("any", tuple(gs)), env) == CONST_TRUE:
+                    disj.append(CONST_TRUE if k == 1 else ("var", ("$", (k - 1, p))))
+                else:
+                    for g in gs:
+                        if k == 1:
+                            disj.append(g)
+                        else:
+                            prev_var = ("var", ("$", (k - 1, p)))
+                            disj.append(prev_var if g == CONST_TRUE else ("all", (prev_var, g)))
+            rhs = disj[0] if len(disj) == 1 else ("any", tuple(disj))
         if k == depth:
             clauses.append(rhs)
         else:
