@@ -1,0 +1,202 @@
+use std::{
+    sync::{atomic::AtomicU64, mpsc, Arc},
+    thread,
+    time::Duration,
+};
+
+use super::*;
+
+fn read(row: &RankCredit, through: u64, publication: u64) -> (u32, u32) {
+    let ended = row.release_counting(through, publication);
+    (ended, row.sent_now().requests)
+}
+
+#[test]
+fn an_end_counts_where_the_report_reflects_its_send_and_was_told_ahead_of_it() {
+    let row = RankCredit::default();
+    row.completed(500, 1_500);
+    assert!(!row.reaches(10_000));
+
+    row.count_behind(7, || 1_000, 1_100);
+    row.completed(1_001, 1_500);
+    row.completed(1_000, 1_100);
+    row.completed(500, 500);
+    assert!(!row.reaches(10_000));
+    assert_eq!(read(&row, 1_000, 7), (0, 0));
+
+    row.completed(1_000, 1_101);
+    row.completed(500, 1_500);
+    assert!(row.reaches(1));
+    assert!(!row.reaches(0));
+    assert_eq!(read(&row, 1_000, 7), (2, 0));
+}
+
+#[test]
+fn count_behind_evaluates_through_before_locking_lanes() {
+    let row = RankCredit::default();
+    let mut called = 0u32;
+    row.count_behind(
+        7,
+        || {
+            called += 1;
+            assert!(
+                row.lanes[0].dispatches.try_lock().is_some(),
+                "lane locks must not be held while computing through"
+            );
+            1_000
+        },
+        1_100,
+    );
+    assert_eq!(called, 1);
+
+    row.count_behind(
+        7,
+        || {
+            called += 1;
+            2_000
+        },
+        2_100,
+    );
+    assert_eq!(called, 1);
+}
+
+#[test]
+fn a_report_told_again_keeps_the_count_and_a_later_one_starts_it_anew() {
+    let row = RankCredit::default();
+    row.count_behind(7, || 1_000, 1_100);
+    row.completed(500, 1_200);
+    row.count_behind(7, || 9_000, 9_100);
+    row.count_behind(6, || 9_000, 9_100);
+    assert_eq!(read(&row, 1_000, 7), (1, 0));
+    row.completed(500, 1_200);
+    assert_eq!(read(&row, 1_000, 7), (2, 0));
+
+    row.count_behind(8, || 2_000, 2_100);
+    assert!(!row.reaches(10_000));
+    assert_eq!(read(&row, 2_000, 7), (0, 0));
+    assert_eq!(read(&row, 2_000, 8), (0, 0));
+}
+
+#[test]
+fn each_through_does_not_reset_ended_sends_when_no_dispatch_is_due() {
+    static UNMARKED: AtomicU64 = AtomicU64::new(0);
+    let row = RankCredit::default();
+    row.record(1_500, SendSize::stated(10));
+    row.count_behind(7, || 1_000, 1_100);
+    row.completed(900, 1_200);
+    assert!(row.reaches(1_000));
+
+    row.send_ended(10, 1_500, || true, &UNMARKED);
+    assert_eq!(row.ended_so_far(), (1, 10));
+
+    let mut seen = Vec::new();
+    row.each_through(1_000, |at, tokens| seen.push((at, tokens)));
+    assert_eq!(seen, [(1_500, 10)]);
+    assert_eq!(row.ended().since.load(Ordering::SeqCst), 0);
+    assert_eq!(row.ended_so_far(), (1, 10));
+    let (counts, ended) = row.flying_through(0);
+    assert_eq!(
+        (
+            i64::from(counts.requests) - ended.0,
+            i64::try_from(counts.tokens).expect("tokens") - ended.1
+        ),
+        (0, 0)
+    );
+}
+
+#[test]
+fn a_read_takes_the_count_by_its_reports_number_whatever_it_releases_through() {
+    let row = RankCredit::default();
+    row.count_behind(7, || 1_000, 1_100);
+    row.completed(800, 1_200);
+    for through in [1, 400, 1_000, 2_000] {
+        assert_eq!(read(&row, through, 7).0, 1, "through {through}");
+    }
+    assert_eq!(read(&row, 1_000, 6).0, 0);
+    assert_eq!(read(&row, 1_000, 8).0, 0);
+    assert_eq!(read(&row, 1_000, 7).0, 1);
+}
+
+#[test]
+fn a_send_at_the_reports_own_instant_goes_at_the_read_that_takes_its_end() {
+    let row = RankCredit::default();
+    row.record(1_000, SendSize::stated(10));
+    row.count_behind(7, || 1_000, 1_000);
+    row.completed(1_000, 1_001);
+    assert_eq!(read(&row, 1_000, 7), (1, 0));
+
+    row.record(1_000, SendSize::stated(10));
+    assert_eq!(read(&row, 1_000, 7), (1, 0));
+
+    row.record(1_001, SendSize::stated(10));
+    assert_eq!(read(&row, 1_000, 7), (1, 1));
+}
+
+#[test]
+fn a_read_of_a_row_that_counts_takes_no_lock_where_no_send_is_to_let_go() {
+    let row = Arc::new(RankCredit::default());
+    row.record(1_500, SendSize::stated(10));
+    row.count_behind(7, || 1_000, 1_100);
+    row.completed(500, 1_200);
+    let _held = row.lanes[5].dispatches.lock();
+    let (tx, rx) = mpsc::channel();
+    let read_row = Arc::clone(&row);
+    let reader = thread::spawn(move || {
+        tx.send(read(&read_row, 1_000, 7)).expect("channel open");
+    });
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(2)),
+        Ok((1, 1)),
+        "no lane lock taken"
+    );
+    drop(_held);
+    reader.join().expect("reader finished");
+}
+
+#[test]
+fn a_request_sent_ahead_of_its_rows_note_counts_nothing() {
+    let row = RankCredit::behind(500);
+    row.count_behind(7, || 1_000, 1_100);
+    row.completed(500, 1_200);
+    assert_eq!(read(&row, 1_000, 7).0, 0);
+    row.completed(501, 1_200);
+    assert_eq!(read(&row, 1_000, 7).0, 1);
+}
+
+#[test]
+fn a_copy_of_a_row_takes_no_count_and_a_note_no_earlier_than_the_rows() {
+    let row = RankCredit::behind(500);
+    row.record(600, SendSize::stated(7));
+    row.count_behind(7, || 700, 800);
+    row.completed(600, 900);
+    assert_eq!(read(&row, 700, 7), (1, 0));
+
+    let copy = RankCredit::default();
+    copy.hold(&row.held_sends());
+    assert_eq!(read(&copy, 700, 7).0, 0);
+    copy.count_behind(8, || 1_000, 1_100);
+    copy.completed(700, 1_200);
+    assert_eq!(read(&copy, 1_000, 8).0, 0);
+    copy.completed(701, 1_200);
+    assert_eq!(read(&copy, 1_000, 8).0, 1);
+}
+
+#[test]
+fn the_count_stays_at_its_most() {
+    let row = RankCredit::default();
+    row.count_behind(7, || 1_000, 1_100);
+    for _ in 0..=DONE_MASK + 2 {
+        row.completed(500, 1_200);
+    }
+    assert_eq!(read(&row, 1_000, 7).0, DONE_MASK as u32);
+    assert_eq!(read(&row, 1_000, 8).0, 0);
+}
+
+#[test]
+fn the_counts_words_stand_on_the_reads_line() {
+    assert_eq!(size_of::<RankCredit>(), 640);
+    let line = |offset| offset / 64;
+    let oldest = line(std::mem::offset_of!(RankCredit, oldest_micros));
+    assert_eq!(line(std::mem::offset_of!(RankCredit, release_from)), oldest);
+    assert_eq!(line(std::mem::offset_of!(RankCredit, done)), oldest);
+}
