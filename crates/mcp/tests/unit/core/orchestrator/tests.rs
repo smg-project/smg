@@ -3009,27 +3009,28 @@ async fn request_context_add_dynamic_server_holds_tools_lock_across_client_inser
     );
     let config = streamable("dyn-lock", &server.url);
 
-    let mut held_across_client_lock = false;
-    let clients_guard = ctx.dynamic_clients.write();
     let handle = tokio::runtime::Handle::current();
-    let result = std::thread::scope(|scope| {
+    let (writer_queued, held_across_client_lock, result) = std::thread::scope(|scope| {
+        let clients_guard = ctx.dynamic_clients.read();
         let waiter = scope.spawn(|| handle.block_on(ctx.add_dynamic_server(&config)));
         let deadline = Instant::now() + Duration::from_secs(5);
+        let mut writer_queued = false;
         while Instant::now() < deadline {
-            if let Some(tools) = ctx.dynamic_tools.try_read() {
-                if !tools.is_empty() {
-                    break;
-                }
-            } else {
-                std::thread::sleep(Duration::from_millis(10));
-                held_across_client_lock = ctx.dynamic_tools.try_read().is_none();
+            if ctx.dynamic_clients.try_read().is_none() {
+                writer_queued = true;
                 break;
             }
             std::thread::yield_now();
         }
+        let held_across_client_lock = writer_queued && ctx.dynamic_tools.try_read().is_none();
         drop(clients_guard);
-        waiter.join().unwrap()
+        (
+            writer_queued,
+            held_across_client_lock,
+            waiter.join().unwrap(),
+        )
     });
+    assert!(writer_queued, "timed out waiting for dynamic_clients write");
     result.expect("adding dynamic server succeeds");
     assert!(
         held_across_client_lock,
