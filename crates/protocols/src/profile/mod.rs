@@ -109,15 +109,14 @@ fn served_under(model: &str, names: impl Fn(&str) -> bool) -> bool {
             own_contract: true, ..
         }) => names(model),
         Some(Registered::Alias { served, .. }) => match registry.get(served.as_ref()) {
-            Some(entry) if !entry.served_contract_names().is_empty() => {
-                agree(entry.served_contract_names())
-            }
+            Some(Registered::Contract { vendor_names, .. }) => agree(vendor_names),
             _ => names(served),
         },
         Some(Registered::Contract { vendor_names, .. }) => agree(vendor_names),
     }
 }
 
+/// Read a resolved served model's own contract names without following its outbound alias.
 fn served_model_under(model: &str, names: impl Fn(&str) -> bool) -> bool {
     let registry = registry().read().unwrap_or_else(|e| e.into_inner());
     match registry.get(model) {
@@ -1495,6 +1494,33 @@ mod tests {
                 "{requested} -> {canonical:?} ({effort})"
             );
         }
+    }
+
+    #[test]
+    fn served_under_does_not_inherit_contract_names_from_an_aliased_target() {
+        use validator::Validate;
+        ProviderProfile::register_model_aliases([
+            ("chat-glm52/fast", "chat-glm52/prod"),
+            ("chat-glm52/glm-5.3", "chat-glm52/prod"),
+            ("chat-glm52/prod", "chat-glm52/backup"),
+            ("flash-leak/prod", "flash-leak/backup"),
+            ("flash-leak/glm-5.3-flash", "flash-leak/backup"),
+            ("flash-leak/backup", "flash-leak/spare"),
+            ("active-53/fast", "active-53/prod"),
+            ("active-53/glm-5.3", "active-53/prod"),
+            ("active-flash/fast", "active-flash/prod"),
+            ("active-flash/glm-5.3-flash", "active-flash/prod"),
+        ]);
+        let inactive_chat: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "chat-glm52/fast",
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"type": "disabled"}
+        }))
+        .expect("chat request");
+        assert!(inactive_chat.validate().is_ok());
+        assert!(!ProviderProfile::Zai.supports_chat_tool_references("flash-leak/prod"));
+        assert!(served_under("active-53/fast", zai::is_glm53_name));
+        assert!(ProviderProfile::Zai.supports_chat_tool_references("active-flash/fast"));
     }
 
     #[test]

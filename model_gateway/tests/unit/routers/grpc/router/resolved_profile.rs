@@ -458,3 +458,89 @@ async fn a_glm53_card_alias_over_a_shadowed_alias_maps_responses_minimal_effort_
         ]
     );
 }
+
+#[tokio::test]
+async fn an_inactive_glm53_alias_chain_does_not_reject_glm52_chat_with_thinking_disabled() {
+    const FAST: &str = "inactive-glm52/fast";
+    const PROD: &str = "inactive-glm52/prod";
+    const SERVED: &str = "inactive-glm52/glm-5.2";
+    ProviderProfile::register_model_aliases([
+        (FAST, PROD),
+        ("inactive-glm52/glm-5.3", PROD),
+        (PROD, "inactive-glm52/backup"),
+    ]);
+
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(&ctx, &seen, ModelCard::new(SERVED).with_alias(FAST)).await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let chat: ChatCompletionRequest = validated(json!({
+        "model": FAST,
+        "messages": [{"role": "user", "content": "hi"}],
+        "thinking": {"type": "disabled"},
+    }))
+    .await;
+    let response = router.route_chat(None, &tenant, Arc::new(chat), FAST).await;
+    assert_eq!(
+        (response.status(), prompt_sent(&seen).is_some()),
+        (StatusCode::OK, true)
+    );
+}
+
+#[tokio::test]
+async fn a_shadowed_flash_alias_chain_does_not_allow_tool_reference_on_glm52() {
+    const CARD_GLM52: &str = "shadowed-flash/glm-5.2";
+    const PROD: &str = "shadowed-flash/prod";
+    const BACKUP: &str = "shadowed-flash/backup";
+    ProviderProfile::register_model_aliases([
+        (PROD, BACKUP),
+        ("shadowed-flash/glm-5.3-flash", BACKUP),
+        (BACKUP, "shadowed-flash/spare"),
+    ]);
+
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(&ctx, &seen, ModelCard::new(PROD).with_alias(CARD_GLM52)).await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let chat: ChatCompletionRequest = validated(json!({
+        "model": CARD_GLM52,
+        "messages": [
+            {"role": "user", "content": "Find a weather tool"},
+            {"role": "assistant", "tool_calls": [
+                {"id": "call_search", "type": "function", "function": {"name": "search", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "call_search", "content": [
+                {"type": "tool_reference", "name": "weather"}
+            ]}
+        ],
+        "tools": [
+            {"type": "function", "function": {"name": "search", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "weather", "parameters": {"type": "object"}}}
+        ]
+    }))
+    .await;
+    let response = router
+        .route_chat(None, &tenant, Arc::new(chat), CARD_GLM52)
+        .await;
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let payload: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
+    assert_eq!(
+        (
+            status,
+            payload["error"]["code"].as_str(),
+            prompt_sent(&seen).is_some(),
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            Some("unsupported_content_part"),
+            false,
+        )
+    );
+}
