@@ -4,6 +4,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{hash_map::Entry, BTreeSet},
     fmt, hint,
+    panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     sync::{
         atomic::{
             fence, AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize,
@@ -25,6 +26,7 @@ use smg_worker::{
 };
 
 use super::{
+    contained,
     limits::{self, Limit, SLACK},
     Engine, ADMISSIONS, PUTS_OUT,
 };
@@ -1638,7 +1640,7 @@ impl Held {
         object(&self.worker)
     }
 
-    /// Keep pool memberships but discard the previous registration's report.
+    /// Replaces the registration, returning the old one to drop after the pass publishes.
     fn stand_as(&mut self, new: Self, key: Key, wake: Option<&InFlightWake>) -> Arc<dyn Worker> {
         let old = std::mem::replace(self, new);
         for member in old.of {
@@ -1839,6 +1841,25 @@ fn unindex_url(by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>, url: &str, key:
     debug_assert!(removed, "{key:?} was not filed under {url}");
 }
 
+struct DeferredDrops(Vec<Arc<dyn Worker>>);
+
+impl Drop for DeferredDrops {
+    fn drop(&mut self) {
+        let mut first = None;
+        for w in self.0.drain(..) {
+            if thread::panicking() || first.is_some() {
+                contained(|| drop(w));
+            } else {
+                first = catch_unwind(AssertUnwindSafe(|| drop(w))).err();
+            }
+        }
+        if let Some(panic) = first {
+            resume_unwind(panic);
+        }
+    }
+}
+
+/// Rebinds `held` and returns the old worker to drop after the pass publishes.
 fn rebind_held(
     held: &mut Held,
     worker: &Arc<dyn Worker>,
@@ -2305,6 +2326,7 @@ impl Admitted {
         clock: &DecisionClock,
         now: Instant,
     ) -> bool {
+        let mut deferred = DeferredDrops(Vec::new());
         let mut kept = self.kept.lock();
         let Kept {
             known,
@@ -2336,8 +2358,8 @@ impl Admitted {
                         // The last list asked wins, even an older registration; unready, it does
                         // not count. After its list drops, a whole pass can restore the current
                         // object. A sweep reads no report: a later snapshot must supply it.
-                        let _outgoing = rebind_held(held, worker, key, wake, by_url, expiries);
-                        self.valid_through.store(0, Release);
+                        let old = rebind_held(held, worker, key, wake, by_url, expiries);
+                        deferred.0.push(old);
                     }
                     held
                 }
@@ -2356,7 +2378,7 @@ impl Admitted {
         if !keys.is_empty() || !standing.iter().any(|(list, _)| list.ptr_eq(&listed)) {
             standing.push((listed, keys));
         }
-        self.restated(&mut kept, Update::Join(loads), clock, now)
+        self.restated(&mut kept, Update::Join(loads), &mut deferred.0, clock, now)
     }
 
     /// Call when [`LoadLimits::needs_unobservable_recheck`] is true; holds `kept` through count and
@@ -2388,16 +2410,17 @@ impl Admitted {
     pub(crate) fn reported(&self, loads: &Arc<LoadSnapshot>, clock: &DecisionClock, now: Instant) {
         let mut kept = self.kept.lock();
         kept.latest = self.has_load_limits().then(|| Arc::clone(loads));
-        let _ = self.restated(&mut kept, Update::Publication, clock, now);
+        let _ = self.restated(&mut kept, Update::Publication, &mut Vec::new(), clock, now);
     }
 
     /// Once a second, refresh health, report age and list membership. Sweep ended eviction
     /// entries after restating, even for lists nobody visits. Outside the restate lock,
     /// drop refilled rate counters and report once why a request passed uncounted.
     pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) {
+        let mut deferred = DeferredDrops(Vec::new());
         {
             let mut kept = self.kept.lock();
-            let _ = self.restated(&mut kept, Update::Sweep, clock, now);
+            let _ = self.restated(&mut kept, Update::Sweep, &mut deferred.0, clock, now);
             for known in &kept.known {
                 known.load_limits.sweep_put_out();
             }
@@ -2505,6 +2528,7 @@ impl Admitted {
         &self,
         kept: &mut Kept,
         update: Update<'_>,
+        deferred: &mut Vec<Arc<dyn Worker>>,
         clock: &DecisionClock,
         now: Instant,
     ) -> bool {
@@ -2568,32 +2592,27 @@ impl Admitted {
                         list.get(*at as usize)
                     });
                     if let Some(stands) = stands {
-                        let _outgoing = rebind_held(
+                        deferred.push(rebind_held(
                             held,
                             stands,
                             *key,
                             self.in_flight_wake.get(),
                             by_url,
                             expiries,
-                        );
+                        ));
                         if published.is_none() {
                             *last_cursor = LoadCursor::default();
                         }
-                        self.valid_through.store(0, Release);
                     }
                 }
                 for member in leave {
                     member.since.gone();
                 }
             }
-            workers.retain(|&key, held| {
-                if held.in_a_pool() {
-                    return true;
-                }
-                // Unlink before the map drops the binding so a panicking drop keeps both in step.
+            for (key, held) in workers.extract_if(|_, held| !held.in_a_pool()) {
                 unindex_url(by_url, &held.filed, key);
-                false
-            });
+                deferred.push(held.worker);
+            }
             if is_sweep {
                 expiries
                     .retain(|&(at, key)| workers.get(&key).is_some_and(|h| h.valid_through == at));

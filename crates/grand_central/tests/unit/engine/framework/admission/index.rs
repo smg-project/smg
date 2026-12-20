@@ -2,8 +2,10 @@
 //! filed address, without asking held or outgoing workers their URL.
 
 use std::{
+    cell::Cell,
     io::Write as _,
     panic::{catch_unwind, AssertUnwindSafe},
+    rc::Rc,
     sync::{
         atomic::{
             AtomicBool, AtomicUsize,
@@ -18,13 +20,18 @@ use smg_worker::{
     identity::basic::{RequestCompletionSink, Worker},
     load::state::{LoadCursor, LoadSnapshot},
     test_support::{counting_url_reads, ready_worker, WorkerMonitor, WorkerRegistry},
+    worker::WorkerStatus,
 };
 
 use super::{
-    load_limit, worker_id, Admitted, DecisionClock, IncrementalSink, LoadLimits, QueuedSample,
-    Role, WorkerId, WorkerVerdict, COUNT_ONLY, MAX_AGE, MODEL, QUEUED,
+    load_limit, look, worker_id, Admitted, DecisionClock, DispatchCredit, IncrementalSink,
+    LoadLimits, Part, QueuedSample, Role, SentSettings, WorkerId, WorkerVerdict, COUNT_ONLY,
+    MAX_AGE, MODEL, QUEUED,
 };
-use crate::engine::framework::admission::{over_bit, UNCOUNTED, UNREPORTED};
+use crate::{
+    engine::framework::admission::{over_bit, UNCOUNTED, UNREPORTED},
+    stages::cost_terms::CostTerm,
+};
 
 /// Every bound key is filed once under its registration's address, no other key is filed, and no
 /// bucket is empty.
@@ -616,13 +623,15 @@ async fn a_drop_panic_in_a_rebind_still_resets_cursor_and_deadline() {
             LoadCursor::default(),
             "sweep rebind must reset the cursor before dropping the outgoing worker"
         );
-        assert_eq!(
-            kept.workers.get(&key).expect("held survives").valid_through,
-            0,
-            "rebind must mark the replacement due before dropping the outgoing worker"
+        let restates = kept.workers.get(&key).expect("held survives").of[0]
+            .since
+            .load
+            .restating
+            .load(Relaxed);
+        assert!(
+            restates > 0,
+            "sweep must restate the replacement before dropping the outgoing worker"
         );
-        assert!(kept.expiries.contains(&(0, key)));
-        assert_eq!(f.admitted.valid_through.load(Relaxed), 0);
     }
 
     // An unrelated incremental publication must scan and recover incoming's existing report.
@@ -649,16 +658,15 @@ async fn a_drop_panic_in_a_rebind_still_resets_cursor_and_deadline() {
             "recovered report must mark the worker overloaded"
         );
     }
-    f.admitted.swept(&f.clock, t1 + Duration::from_secs(1));
     assert_eq!(
         f.admitted
             .verdicts(&f.plain, Some(-100))
             .overloaded(Role::Single, key),
         Some(true),
-        "after senders republish, verdict reflects the recovered report"
+        "senders were published before the drop panic, so verdict reflects the recovered report immediately"
     );
 
-    // Join-rebind drop panic: refresh must restate the rebound binding from its due deadline.
+    // Join-rebind drop panic: the join pass commits restates and senders before dropping outgoing.
     let f2 = Fixture::new();
     let incoming2 = ready_worker("http://drop-refresh-b:8000", MODEL);
     let outgoing2 = ready_worker("http://drop-refresh-a:8000", MODEL);
@@ -674,20 +682,6 @@ async fn a_drop_panic_in_a_rebind_still_resets_cursor_and_deadline() {
     armed2.store(false, SeqCst);
     assert!(fired2.load(SeqCst) && result2.is_err());
 
-    {
-        let kept = f2.admitted.kept.lock();
-        assert_eq!(
-            kept.workers
-                .get(&key2)
-                .expect("held survives")
-                .valid_through,
-            0
-        );
-        assert!(kept.expiries.contains(&(0, key2)));
-        assert_eq!(f2.admitted.valid_through.load(Relaxed), 0);
-    }
-    f2.admitted
-        .refresh(&f2.clock, f2.now + Duration::from_millis(10));
     let restates = f2
         .admitted
         .kept
@@ -702,8 +696,115 @@ async fn a_drop_panic_in_a_rebind_still_resets_cursor_and_deadline() {
         .load(Relaxed);
     assert!(
         restates > 0,
-        "refresh must restate the rebound binding after an outgoing drop panic"
+        "join pass must restate the rebound binding before dropping the outgoing worker"
     );
+    assert_eq!(
+        f2.admitted
+            .verdicts(&f2.plain, Some(-100))
+            .overloaded(Role::Single, key2),
+        Some(false),
+        "join pass must publish senders before dropping the outgoing worker"
+    );
+}
+
+#[test]
+fn a_drop_panic_in_a_rebind_publishes_senders_before_dropping_outgoing() {
+    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
+    let mut admitted = Admitted::new(1, max_age);
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+    admitted.admit("limited", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
+    let limits = admitted.load_limits(0, MODEL).expect("limited admission");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+
+    let incoming = ready_worker("http://drop-senders-b:8000", MODEL);
+    let outgoing = ready_worker("http://drop-senders-a:8000", MODEL);
+    outgoing.set_status(WorkerStatus::NotReady);
+    let id = worker_id(&*outgoing);
+    let (armed, fired) = arm_drop_panic(&outgoing);
+
+    let _standing: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&incoming)]);
+    admitted.staffed(&limits, 0, (&_standing, &[id], None), None, &clock, now);
+    assert!(limits.open(), "ready incoming worker opens the gate");
+
+    let outgoing_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&outgoing)]);
+    admitted.staffed(&limits, 0, (&outgoing_list, &[id], None), None, &clock, now);
+    assert!(!limits.open(), "not-ready outgoing worker closes the gate");
+
+    drop(outgoing_list);
+    assert_eq!(Arc::strong_count(&outgoing), 2);
+    drop(outgoing);
+    armed.store(true, SeqCst);
+    let t_sweep = now + Duration::from_secs(1);
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        admitted.swept(&clock, t_sweep);
+    }));
+    armed.store(false, SeqCst);
+    assert!(fired.load(SeqCst) && result.is_err());
+
+    admitted.refresh(&clock, t_sweep + Duration::from_millis(10));
+    assert!(limits.open(), "restored ready replacement reopens the gate");
+
+    admitted.sent(id, 0, Part::default());
+    assert!(
+        !limits.open(),
+        "first send must charge the live replacement in senders and close the gate"
+    );
+}
+
+#[test]
+fn a_normal_rebind_does_not_zero_valid_through_mid_pass() {
+    let f: &'static Fixture = Box::leak(Box::new(Fixture::new()));
+    let old = ready_worker("http://midpass-a:8000", MODEL);
+    let new = ready_worker("http://midpass-b:8000", MODEL);
+    let id = worker_id(&*old);
+    let _old_list = f.staffed(&f.plain, id, &old);
+    assert_ne!(f.admitted.valid_through.load(Relaxed), 0);
+
+    let seen = Rc::new(Cell::new(None));
+    let capture = Rc::clone(&seen);
+    look::at_the_look(move || capture.set(Some(f.admitted.valid_through.load(Relaxed))));
+    let _new_list = f.staffed(&f.plain, id, &new);
+    assert!(
+        seen.get().is_some_and(|v| v != 0),
+        "rebind must not store 0 into valid_through mid-pass: saw {:?}",
+        seen.get()
+    );
+}
+
+#[test]
+fn two_drop_panics_in_one_pass_commit_and_unwind_without_aborting() {
+    let f = Fixture::new();
+    let w1 = ready_worker("http://two-drops-1:8000", MODEL);
+    let w2 = ready_worker("http://two-drops-2:8000", MODEL);
+    let (id1, id2) = (worker_id(&*w1), worker_id(&*w2));
+    let (armed1, fired1) = arm_drop_panic(&w1);
+    let (armed2, fired2) = arm_drop_panic(&w2);
+
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w1), Arc::clone(&w2)]);
+    f.admitted.staffed(
+        &f.plain,
+        0,
+        (&list, &[id1, id2], None),
+        None,
+        &f.clock,
+        f.now,
+    );
+    drop(list);
+    drop((w1, w2));
+    armed1.store(true, SeqCst);
+    armed2.store(true, SeqCst);
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
+    }));
+    armed1.store(false, SeqCst);
+    armed2.store(false, SeqCst);
+
+    assert!(result.is_err(), "the first drop panic reaches the caller");
+    assert!(fired1.load(SeqCst) && fired2.load(SeqCst), "both drops ran");
+    assert!(index_matches_bindings(&f.admitted));
+    assert!(f.admitted.kept.lock().workers.is_empty());
 }
 
 #[test]
