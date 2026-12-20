@@ -79,7 +79,7 @@ impl LoadLimits {
         }
     }
 
-    fn before_count(&self) -> bool {
+    pub(crate) fn before_count(&self) -> bool {
         self.hold.follows() && self.latch.load(Relaxed) & BEFORE_COUNT != 0
     }
 

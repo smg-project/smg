@@ -693,3 +693,28 @@ fn sent_load_limits_without_scheduler_keep_one_tally_and_honor_share() {
         ("bindings[1].admission".to_owned(), SECOND_TALLY)
     );
 }
+
+#[test]
+fn scheduled_in_flight_alone_allows_distinct_profile_sent_timings() {
+    let in_flight =
+        json!({ "single": [{ "limit": 4, "metrics": [{ "name": "sent.in_flight" }] }] });
+    let presets = PolicySpec::preset("least_load").expect("a built-in preset");
+    let mut cross_model = admitting(presets, in_flight);
+    let mut slow = cross_model.profiles["least_load"].clone();
+    slow.sent_ttl_ms = Some(9_000);
+    slow.sent_report_delay_ms = Some(50);
+    cross_model.profiles.insert("slow".to_owned(), slow);
+    let mut second = cross_model.bindings[0].clone();
+    second.matcher.model = "slow-*".to_owned();
+    second.profile = Some("slow".into());
+    cross_model.bindings.insert(0, second);
+
+    let counting = StageRegistry::builtin().counting_worker_load();
+    assert!(AppliedSpec::validate_in(&cross_model, &counting, &[]).is_ok());
+
+    let mut same_model = cross_model;
+    same_model.bindings[0].matcher.model = "*".to_owned();
+    same_model.bindings[0].matcher.prompt_tokens =
+        serde_json::from_value(json!({ "max": 100 })).expect("bounds");
+    assert!(AppliedSpec::validate_in(&same_model, &counting, &[]).is_ok());
+}

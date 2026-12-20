@@ -200,6 +200,134 @@ fn sent_load_limits_without_scheduler_honor_fixed_and_auto_share() {
 }
 
 #[test]
+fn unscheduled_auto_share_passes_one_request_before_first_host_count() {
+    let in_flight_doc = cap_spec(json!({
+        "load_limits": {
+            "single": [{ "limit": 4, "metrics": [{ "name": "sent.in_flight" }] }]
+        }
+    }));
+    let counted_catalog = StageRegistry::builtin()
+        .counting_worker_load()
+        .stating_hosts();
+    let engine = hosted_with(&in_flight_doc, &counted_catalog);
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let take = |engine: &'static InProcess, members: &PublishedList| {
+        let req = request(0, 0, WorkerLists::Single(members.lent()));
+        let placed = Placed::try_from(engine.place(&req)?).expect("single");
+        Ok::<_, Unplaced>(placed.guard(None))
+    };
+
+    assert!(engine.awaits_hosts());
+    let g1 = take(engine, &members).expect("one first pass before host count");
+    let second = take(engine, &members).err();
+    assert!(
+        matches!(
+            second,
+            Some(Unplaced::Shed {
+                reason: ShedReason::Saturated,
+                ..
+            })
+        ),
+        "second worker must not accept a request before first host count: {second:?}"
+    );
+    assert_eq!(counted(engine, Some(0)), (0, 0));
+
+    drop(g1);
+    assert!(matches!(
+        take(engine, &members).err(),
+        Some(Unplaced::Shed {
+            reason: ShedReason::Saturated,
+            ..
+        })
+    ));
+
+    let mut next_doc = in_flight_doc;
+    next_doc.generation = 2;
+    let next = AppliedSpec::validate_in(&next_doc, &counted_catalog, &[]).expect("gen 2 validates");
+    engine.apply(next).expect("reload before host count");
+    assert!(engine.awaits_hosts());
+    assert!(matches!(
+        take(engine, &members).err(),
+        Some(Unplaced::Shed {
+            reason: ShedReason::Saturated,
+            ..
+        })
+    ));
+
+    engine.set_hosts(NonZeroU32::new(2).expect("non-zero"));
+    assert!(engine.awaits_hosts());
+    assert!(matches!(
+        take(engine, &members).err(),
+        Some(Unplaced::Shed {
+            reason: ShedReason::Saturated,
+            ..
+        })
+    ));
+
+    engine.sweep(Instant::now());
+    assert!(!engine.awaits_hosts());
+    let guards: Vec<_> = (0..4)
+        .map(|i| take(engine, &members).unwrap_or_else(|e| panic!("slot {i} after sweep: {e:?}")))
+        .collect();
+    assert!(matches!(
+        take(engine, &members).err(),
+        Some(Unplaced::Shed {
+            reason: ShedReason::Saturated,
+            ..
+        })
+    ));
+    drop(guards);
+
+    let sent_doc = cap_spec(json!({
+        "load_limits": {
+            "single": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }]
+        }
+    }));
+    let sent_engine = hosted_with(&sent_doc, &StageRegistry::builtin().stating_hosts());
+    let sent_list = pool(2);
+    let sent_members = PublishedList::new(Arc::clone(&sent_list));
+    let req1 = request(0, 0, WorkerLists::Single(sent_members.lent()));
+    let p1 = sent_engine
+        .place(&req1)
+        .expect("one first pass before send");
+    let req2 = request(0, 0, WorkerLists::Single(sent_members.lent()));
+    let p2 = sent_engine.place(&req2);
+    assert!(
+        matches!(
+            p2,
+            Err(Unplaced::Shed {
+                reason: ShedReason::Saturated,
+                ..
+            })
+        ),
+        "second pick before first send must still shed before host count: {p2:?}"
+    );
+    drop(p1);
+    sent_engine.set_hosts(NonZeroU32::new(2).expect("non-zero"));
+    sent_engine.sweep(Instant::now());
+    let placed: Vec<_> = (0..4)
+        .map(|i| {
+            let req = request(0, 0, WorkerLists::Single(sent_members.lent()));
+            let mut p = sent_engine
+                .place(&req)
+                .unwrap_or_else(|e| panic!("sent slot {i} after sweep: {e:?}"));
+            p.sent(Side::Single);
+            p
+        })
+        .collect();
+    let fifth = sent_engine.place(&request(0, 0, WorkerLists::Single(sent_members.lent())));
+    assert!(matches!(
+        fifth,
+        Err(Unplaced::Shed {
+            reason: ShedReason::Saturated,
+            ..
+        })
+    ));
+    drop(placed);
+}
+
+#[test]
 fn pair_load_limits_without_scheduler_enforce_prefill_sends_and_report_only_decode() {
     let doc: PolicySpec = serde_json::from_value(json!({
         "apiVersion": "smg.policy/v1",

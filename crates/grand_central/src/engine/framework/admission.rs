@@ -760,6 +760,10 @@ impl LoadLimits {
         left(tokens, held, self.floor)
     }
 
+    pub(crate) const fn scheduled(&self) -> bool {
+        self.bands.0 <= self.bands.1
+    }
+
     pub(crate) const fn holds(&self, priority: i32) -> bool {
         self.bands.0 <= priority && priority <= self.bands.1
     }

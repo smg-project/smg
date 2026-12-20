@@ -452,10 +452,12 @@ The same holds under `auto` in a host that states no count of hosts.
 So requests that are picked and not yet sent stand on no worker's load, and `would-hold` reads low under a burst.
 [What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog) lists what holds in a host that links the library.
 
-At a `share` under 1, and under `auto` in a host that states its count, a request that passes keeps its booking until its send, as under `enforce`.
+Under a scheduler, a `share` under 1 or `auto` with a host count keeps each passing request's booking until its send, as under `enforce`.
 An arrival sees earlier picks, but requests that arrive before any pick can pass together.
 Such a spec pays what one that holds requests pays for each word of a lease and for a pair: [Cost](admission.md#cost) has the counts.
 The standalone service judges at the whole `share`, whatever the spec states: a controller judges each worker once for every gateway.
+
+An admission with no scheduler keeps no booking at any `share`: its sends count at the send, not at the pick.
 
 With `share` under 1 a gateway keeps to its part of each worker.
 A worker's load then reads what its report holds of others, and the gateway's own sends and picks divided by the share.
@@ -475,6 +477,7 @@ The host may pass one request across all its auto load limits if the required wo
 
 A missing running window leaves that worker unbounded under `load.max_running`.
 The host still waits for the count before passing a second request.
+Without a scheduler, `has-capacity` reads every worker of those send-reading roles as overloaded once that pass is spent.
 The gauge `smg_policy_hosts_wait_seconds` tells how long a spec waited for that count.
 
 A program that links the library states its count: [What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog) has the call.
@@ -576,7 +579,7 @@ admissions:                          # at most 16
               multiplier: 1
           headroom_percent: 0        # a whole number, 0 to 99
           reopen_at_percent: 90      # a whole number, 1 to 100
-    scheduler:                       # required when a limit counts sends
+    scheduler:                       # optional; when written, each non-encode role under load_limits needs a sent. metric
       mode: count-only               # count-only | enforce
       retry_after_s:                 # required; the range of a refusal's retry hint, in seconds
         min:

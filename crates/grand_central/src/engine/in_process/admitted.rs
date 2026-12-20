@@ -286,7 +286,8 @@ impl<'d> Loaded<'_, 'd> {
         let (admitted, limits) = self.worker_limits(facts, pools, loads, now)?;
         let reserved = facts.attempt == 0 && self.reserved(limits.number());
         let band = (!reserved).then_some(facts.priority);
-        Some(admitted.verdicts(limits, band))
+        let shut = !limits.scheduled() && limits.before_count() && !limits.open();
+        Some(admitted.verdicts(limits, band).shut(shut))
     }
 
     fn worker_limits<'m>(

@@ -465,7 +465,7 @@ fn check_hold(
         return Err(at.sub("load_limits").bad(
             role,
             "no `sent.` metric",
-            "a scheduler needs a load limit with a `sent.` metric for each role",
+            "valid with a scheduler: each listed non-`encode` role needs a `sent.` metric",
         ));
     }
     if !any_counts_sends {

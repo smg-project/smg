@@ -95,7 +95,7 @@ An admission adds three words of that kind, over the bindings that can take one 
 
 - The bindings of one admission that take one model's requests state the same `labels`: they read the same workers.
 
-- With a scheduler, profiles on the same side use the same `sent_ttl_ms` and `sent_report_delay_ms`.
+- Where a non-`encode` load limit reads `sent.requests`, `sent.tokens` or `sent.uncached_tokens`, profiles on the same side use the same `sent_ttl_ms` and `sent_report_delay_ms`.
 
 More notes:
 
@@ -172,6 +172,8 @@ admissions:
         - limit: 750
           metrics:
             - name: load.active_kv_permille
+            - name: sent.requests
+              multiplier: 10
           reopen_at_percent: 95
     scheduler:
       mode: enforce
@@ -187,9 +189,8 @@ bindings:
     admission: low_band
 ```
 
-Below band 0, a request waits when every prefill worker reaches 200,000 prompt tokens, waiting or on their way.
-At every priority the decode filter steers away from a worker at 750 per thousand active KV usage.
-That limit never holds a ticket.
+Below band 0, a request waits when every prefill worker reaches 200,000 prompt tokens, waiting or on their way, or when every decode worker reaches 750 per thousand active KV usage, counting each newly sent request as 10.
+Higher bands skip the queue and still use both worker verdicts.
 
 ## Sends across a push
 

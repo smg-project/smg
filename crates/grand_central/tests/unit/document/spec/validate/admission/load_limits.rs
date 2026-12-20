@@ -322,7 +322,7 @@ fn an_admission_states_load_limits_rate_limits_or_both() {
 }
 
 #[test]
-fn a_limit_on_sends_and_a_scheduler_come_together() {
+fn a_scheduler_needs_a_load_limit_and_a_sends_limit_stands_alone() {
     let alone = |scheduler: Value| {
         listing(json!({
             "rate_limits": [{ "by": "admission", "requests_per_minute": 600 }],
@@ -539,6 +539,13 @@ fn a_scheduler_requires_a_send_metric_for_each_non_encode_role() {
     assert_eq!(
         refused_field(&decode_missing_send),
         bad("admissions.held.load_limits.decode", "no `sent.` metric")
+    );
+    let words = refusal(&decode_missing_send).to_string();
+    assert!(
+        words.contains(
+            "is not valid with a scheduler: each listed non-`encode` role needs a `sent.` metric"
+        ),
+        "{words}"
     );
 
     let prefill_missing_send = document(
