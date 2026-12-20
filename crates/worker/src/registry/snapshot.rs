@@ -1,6 +1,7 @@
 use std::{fmt, sync::Arc};
 
 use rustc_hash::FxHashMap;
+use tokio::{runtime::Handle, sync::watch, task::AbortHandle};
 
 use super::{ConnectionMode, Generation, RuntimeType, Worker, WorkerType};
 use crate::{
@@ -23,7 +24,16 @@ const PAIRED_PINNED: u8 = 2;
 #[derive(Debug)]
 struct ModeBucket {
     tracked: Arc<DecodeWindowBucket>,
-    untracked: Box<[Arc<dyn Worker>]>,
+    watchers: Box<[AbortHandle]>,
+    sync_moves: Box<[watch::Receiver<u16>]>,
+}
+
+impl Drop for ModeBucket {
+    fn drop(&mut self) {
+        for handle in &*self.watchers {
+            handle.abort();
+        }
+    }
 }
 
 impl ModeBucket {
@@ -32,10 +42,11 @@ impl ModeBucket {
             DecodeWindowBound::Unbounded => return DecodeWindowBound::Unbounded,
             DecodeWindowBound::Bounded(w) => w,
         };
-        for worker in &*self.untracked {
-            let Some(w) = worker.max_running_requests() else {
+        for rx in &*self.sync_moves {
+            let w = *rx.borrow();
+            if w == 0 {
                 return DecodeWindowBound::Unbounded;
-            };
+            }
             widest = widest.max(w);
         }
         DecodeWindowBound::Bounded(widest)
@@ -48,6 +59,11 @@ struct GrpcDecodeWindows {
     by_wire: Box<[(Wire, Arc<ModeBucket>)]>,
 }
 
+enum DecodeSource {
+    Fixed(Option<u16>),
+    Moves(watch::Receiver<u16>),
+}
+
 fn push_member<K: Copy + Eq>(groups: &mut Vec<(K, Vec<usize>)>, key: K, idx: usize) {
     match groups.iter_mut().find(|(k, _)| *k == key) {
         Some((_, indices)) => indices.push(idx),
@@ -57,29 +73,70 @@ fn push_member<K: Copy + Eq>(groups: &mut Vec<(K, Vec<usize>)>, key: K, idx: usi
 
 fn build_mode_bucket(
     decodes: &[Arc<dyn Worker>],
-    facts: &[(Wire, &PdPairing, Option<Option<u16>>)],
+    facts: &[(Wire, &PdPairing, DecodeSource)],
     indices: &[usize],
 ) -> Arc<ModeBucket> {
-    if indices.iter().any(|&i| facts[i].2 == Some(None)) {
+    if indices
+        .iter()
+        .any(|&i| matches!(facts[i].2, DecodeSource::Fixed(None)))
+    {
         return Arc::new(ModeBucket {
             tracked: DecodeWindowBucket::new(None),
-            untracked: Box::from([]),
+            watchers: Box::from([]),
+            sync_moves: Box::from([]),
         });
     }
     let fixed_max = indices
         .iter()
-        .filter_map(|&i| facts[i].2.flatten())
+        .filter_map(|&i| match facts[i].2 {
+            DecodeSource::Fixed(Some(w)) => Some(w),
+            _ => None,
+        })
         .max()
         .unwrap_or(0);
     let tracked = DecodeWindowBucket::new(Some(fixed_max));
     let observer = RunningWindowObserver(Arc::clone(&tracked));
-    let untracked = indices
-        .iter()
-        .copied()
-        .filter(|&i| facts[i].2.is_none() && !decodes[i].subscribe_running_window(&observer))
-        .map(|i| Arc::clone(&decodes[i]))
-        .collect();
-    Arc::new(ModeBucket { tracked, untracked })
+    let mut watchers = Vec::new();
+    let mut sync_moves = Vec::new();
+    let runtime = Handle::try_current().ok();
+    for &i in indices {
+        let DecodeSource::Moves(ref moves) = facts[i].2 else {
+            continue;
+        };
+        if decodes[i].subscribe_running_window(&observer) {
+            continue;
+        }
+        let mut rx = moves.clone();
+        if let Some(handle) = &runtime {
+            let initial = *rx.borrow_and_update();
+            tracked.record_initial_nonblocking(initial);
+            let weak = Arc::downgrade(&tracked);
+            watchers.push(
+                handle
+                    .spawn(async move {
+                        let mut prev = initial;
+                        while rx.changed().await.is_ok() {
+                            let Some(bucket) = weak.upgrade() else {
+                                break;
+                            };
+                            let next = *rx.borrow_and_update();
+                            if next != prev {
+                                bucket.record_move(prev, next);
+                                prev = next;
+                            }
+                        }
+                    })
+                    .abort_handle(),
+            );
+        } else {
+            sync_moves.push(rx);
+        }
+    }
+    Arc::new(ModeBucket {
+        tracked,
+        watchers: watchers.into_boxed_slice(),
+        sync_moves: sync_moves.into_boxed_slice(),
+    })
 }
 
 fn build_grpc_decode_windows(
@@ -103,14 +160,14 @@ fn build_grpc_decode_windows(
             None => prefill_groups.push((desc, bit)),
         }
     }
-    let facts: Vec<(Wire, &PdPairing, Option<Option<u16>>)> = decodes
+    let facts: Vec<(Wire, &PdPairing, DecodeSource)> = decodes
         .iter()
         .map(|d| {
-            let fixed = d
-                .running_window_moves()
-                .is_none()
-                .then(|| d.max_running_requests());
-            (RoutingSnapshot::wire_of(d.as_ref()), d.pd_pairing(), fixed)
+            let source = match d.running_window_moves() {
+                Some(rx) => DecodeSource::Moves(rx),
+                None => DecodeSource::Fixed(d.max_running_requests()),
+            };
+            (RoutingSnapshot::wire_of(d.as_ref()), d.pd_pairing(), source)
         })
         .collect();
     let mut out = std::array::from_fn(|_| Arc::clone(&empty));
@@ -121,11 +178,11 @@ fn build_grpc_decode_windows(
         PdPairingMode::Strict,
     ] {
         let mut flags = vec![0u8; decodes.len()];
-        for (i, &((d_rt, d_conn), d_desc, _)) in facts.iter().enumerate() {
-            let d_bit = conn_bit(d_conn);
+        for (i, ((d_rt, d_conn), d_desc, _)) in facts.iter().enumerate() {
+            let d_bit = conn_bit(*d_conn);
             let mut flag = 0u8;
             for &(p_desc, p_conns) in &prefill_groups {
-                if p_desc.runtime() != d_rt || p_desc.mismatch(d_desc, mode).is_some() {
+                if p_desc.runtime() != *d_rt || p_desc.mismatch(d_desc, mode).is_some() {
                     continue;
                 }
                 flag |= PAIRED_UNPINNED;

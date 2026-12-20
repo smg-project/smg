@@ -317,7 +317,6 @@ impl WorkerSelectionStage {
         let routing = snapshot.routing();
         match pin {
             Some(wire) => {
-                PdProtocol::for_runtime(wire.runtime)?;
                 let window = usize::from(
                     routing
                         .grpc_decode_window_on(mode, wire.runtime, wire.connection)?
@@ -327,24 +326,41 @@ impl WorkerSelectionStage {
                 (rooms > window).then_some((rooms, window))
             }
             None => {
-                let mut widest: Option<(usize, usize)> = None;
+                let (mut any_supported, mut unsupported_fits) = (false, false);
+                let (mut supported, mut unsupported) = (None, None);
                 for (runtime, bound) in routing.grpc_decode_windows(mode) {
-                    if PdProtocol::for_runtime(runtime).is_none() {
+                    let is_supported = PdProtocol::for_runtime(runtime).is_some();
+                    any_supported |= is_supported;
+                    if (any_supported && !is_supported) || (!is_supported && unsupported_fits) {
                         continue;
                     }
-                    let window = usize::from(bound.bounded()?);
-                    let rooms = rooms_on(runtime);
-                    if rooms <= window {
-                        return None;
-                    }
-                    let wider = widest.is_none_or(|(needed, widest)| {
-                        window > widest || (window == widest && rooms < needed)
+                    let narrow = bound.bounded().map(usize::from).and_then(|w| {
+                        let r = rooms_on(runtime);
+                        (r > w).then_some((r, w))
                     });
-                    if wider {
-                        widest = Some((rooms, window));
+                    let Some((rooms, window)) = narrow else {
+                        if is_supported {
+                            return None;
+                        }
+                        unsupported_fits = true;
+                        continue;
+                    };
+                    let widest = if is_supported {
+                        &mut supported
+                    } else {
+                        &mut unsupported
+                    };
+                    if widest.is_none_or(|(n, w)| window > w || (window == w && rooms < n)) {
+                        *widest = Some((rooms, window));
                     }
                 }
-                widest
+                if any_supported {
+                    supported
+                } else if unsupported_fits {
+                    None
+                } else {
+                    unsupported
+                }
             }
         }
     }

@@ -836,8 +836,36 @@ fn widest_decode_short_of_handles_wire_constraints_mixed_partners_and_tie_breaki
             Some(pin(RuntimeType::Trtllm, ConnectionMode::Grpc)),
             |_| 64,
         ),
-        None
+        Some((64, 32))
     );
+
+    let trtllm_only = Arc::new(WorkerRegistry::new());
+    for worker in [
+        build_worker(
+            "grpc://127.0.0.1:11421",
+            WorkerType::Prefill,
+            RuntimeType::Trtllm,
+            ConnectionMode::Grpc,
+            None,
+            &[],
+        ),
+        build_worker(
+            "grpc://127.0.0.1:11422",
+            WorkerType::Decode,
+            RuntimeType::Trtllm,
+            ConnectionMode::Grpc,
+            None,
+            &[("max_running_requests", "1")],
+        ),
+    ] {
+        trtllm_only.register(Arc::new(worker)).expect("register");
+    }
+    let stage = pd_stage(trtllm_only, PdPairingMode::Lenient);
+    assert_eq!(
+        stage.widest_decode_short_of(MODEL, None, |_| 2),
+        Some((2, 1))
+    );
+    assert_eq!(stage.widest_decode_short_of(MODEL, None, |_| 1), None);
 
     let mismatched = Arc::new(WorkerRegistry::new());
     mismatched
@@ -1118,5 +1146,198 @@ fn widest_decode_short_of_tracks_generation_refreshes_and_reported_window_moves(
     assert_eq!(
         stage.widest_decode_short_of(MODEL, None, |_| 6),
         Some((6, 2))
+    );
+}
+
+#[derive(Debug)]
+struct DefaultHookCountedWorker {
+    inner: BasicWorker,
+    reads: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Worker for DefaultHookCountedWorker {
+    fn metadata(&self) -> &WorkerMetadata {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.inner.metadata()
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn url(&self) -> &str {
+        self.inner.url()
+    }
+    fn api_key(&self) -> Option<&String> {
+        self.inner.api_key()
+    }
+    fn worker_type(&self) -> &WorkerType {
+        &self.metadata().spec.worker_type
+    }
+    fn connection_mode(&self) -> &ConnectionMode {
+        &self.metadata().spec.connection_mode
+    }
+    fn status(&self) -> WorkerStatus {
+        self.inner.status()
+    }
+    fn set_status(&self, status: WorkerStatus) {
+        self.inner.set_status(status);
+    }
+    fn load(&self) -> usize {
+        self.inner.load()
+    }
+    fn increment_load(&self) {
+        self.inner.increment_load();
+    }
+    fn decrement_load(&self) {
+        self.inner.decrement_load();
+    }
+    fn routing_key_load(&self) -> usize {
+        self.inner.routing_key_load()
+    }
+    fn routing_key_inflight(&self, key: &str) -> usize {
+        self.inner.routing_key_inflight(key)
+    }
+    fn increment_routing_key_load(&self, key: &str) {
+        self.inner.increment_routing_key_load(key);
+    }
+    fn decrement_routing_key_load(&self, key: &str) {
+        self.inner.decrement_routing_key_load(key);
+    }
+    fn processed_requests(&self) -> usize {
+        self.inner.processed_requests()
+    }
+    fn increment_processed(&self) {
+        self.inner.increment_processed();
+    }
+    fn max_running_requests(&self) -> Option<u16> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.inner.max_running_requests()
+    }
+    fn record_running_window(&self, load: &WorkerLoadResponse) {
+        self.inner.record_running_window(load);
+    }
+    fn running_window_moves(&self) -> Option<watch::Receiver<u16>> {
+        self.inner.running_window_moves()
+    }
+    fn circuit_breaker_state(&self) -> CircuitState {
+        self.inner.circuit_breaker_state()
+    }
+    fn circuit_breaker_can_execute(&self) -> bool {
+        self.inner.circuit_breaker_can_execute()
+    }
+    fn record_circuit_breaker_outcome(&self, success: bool) {
+        self.inner.record_circuit_breaker_outcome(success);
+    }
+    fn resilience(&self) -> &ResolvedResilience {
+        self.inner.resilience()
+    }
+    fn http_client(&self) -> Arc<reqwest::Client> {
+        self.inner.http_client()
+    }
+    fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+        self.inner.http_client_handle_if_initialized()
+    }
+    async fn check_health_async(&self) -> WorkerResult<()> {
+        self.inner.check_health_async().await
+    }
+    async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+        self.inner.engine_connection().await
+    }
+}
+
+#[tokio::test]
+async fn widest_decode_short_of_reads_no_worker_for_default_subscription_hook() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut decodes = Vec::new();
+    for idx in 0..8usize {
+        let prefill: Arc<dyn Worker> = Arc::new(DefaultHookCountedWorker {
+            inner: build_worker(
+                &format!("grpc://127.0.0.1:{}", 54_000 + idx),
+                WorkerType::Prefill,
+                RuntimeType::Vllm,
+                ConnectionMode::Grpc,
+                Some("NixlConnector"),
+                &[],
+            ),
+            reads: Arc::clone(&reads),
+        });
+        registry.register(prefill).expect("register prefill");
+        let decode: Arc<dyn Worker> = Arc::new(DefaultHookCountedWorker {
+            inner: build_worker(
+                &format!("grpc://127.0.0.1:{}", 55_000 + idx),
+                WorkerType::Decode,
+                RuntimeType::Vllm,
+                ConnectionMode::Grpc,
+                Some("NixlConnector"),
+                &[],
+            ),
+            reads: Arc::clone(&reads),
+        });
+        registry
+            .register(Arc::clone(&decode))
+            .expect("register decode");
+        decodes.push(decode);
+    }
+
+    let stage = pd_stage(Arc::clone(&registry), PdPairingMode::Lenient);
+    for decode in &decodes {
+        decode.record_running_window(&stating(4));
+    }
+    for _ in 0..64 {
+        if stage.widest_decode_short_of(MODEL, None, |_| 5) == Some((5, 4)) {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    reads.store(0, Ordering::Relaxed);
+    assert_eq!(
+        stage.widest_decode_short_of(MODEL, None, |_| 5),
+        Some((5, 4))
+    );
+    assert_eq!(
+        reads.load(Ordering::Relaxed),
+        0,
+        "default subscription hook must not scan decodes on the request path"
+    );
+
+    decodes[0].record_running_window(&stating(12));
+    for _ in 0..64 {
+        if stage.widest_decode_short_of(MODEL, None, |_| 5).is_none() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    reads.store(0, Ordering::Relaxed);
+    assert_eq!(stage.widest_decode_short_of(MODEL, None, |_| 5), None);
+    assert_eq!(
+        stage.widest_decode_short_of(MODEL, None, |_| 13),
+        Some((13, 12))
+    );
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
+
+    registry
+        .register(Arc::new(build_worker(
+            "grpc://127.0.0.1:55999",
+            WorkerType::Decode,
+            RuntimeType::Vllm,
+            ConnectionMode::Grpc,
+            Some("NixlConnector"),
+            &[("max_running_requests", "8")],
+        )))
+        .expect("register fixed wide decode");
+    decodes[0].record_running_window(&stating(4));
+    for _ in 0..64 {
+        if stage.widest_decode_short_of(MODEL, None, |_| 9) == Some((9, 8)) {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    reads.store(0, Ordering::Relaxed);
+    assert_eq!(stage.widest_decode_short_of(MODEL, None, |_| 5), None);
+    assert_eq!(
+        reads.load(Ordering::Relaxed),
+        0,
+        "fixed wide decode must not scan default-hook decodes on the request path"
     );
 }

@@ -3,12 +3,13 @@ use std::{
     num::NonZeroU16,
     str::FromStr,
     sync::{
-        atomic::{AtomicU16, AtomicU32, Ordering},
+        atomic::{fence, AtomicBool, AtomicU16, AtomicU32, AtomicUsize, Ordering},
         Arc, Weak,
     },
 };
 
-use parking_lot::Mutex;
+use arc_swap::ArcSwapOption;
+use parking_lot::{Mutex, MutexGuard};
 use tokio::sync::watch;
 
 use crate::worker::WorkerLoadResponse;
@@ -70,59 +71,193 @@ pub struct RunningWindowObserver(pub(crate) Arc<DecodeWindowBucket>);
 
 const UNBOUNDED_PACKED: u32 = u32::MAX;
 
+#[derive(Debug)]
+struct StackNode<T> {
+    item: T,
+    next: Option<Arc<Self>>,
+}
+
+#[derive(Debug)]
+struct PendingStack<T> {
+    has_items: AtomicBool,
+    head: ArcSwapOption<StackNode<T>>,
+}
+
+impl<T> Default for PendingStack<T> {
+    fn default() -> Self {
+        Self {
+            has_items: AtomicBool::new(false),
+            head: ArcSwapOption::empty(),
+        }
+    }
+}
+
+impl<T: Clone> PendingStack<T> {
+    fn push(&self, item: T) {
+        self.head.rcu(|head| {
+            Some(Arc::new(StackNode {
+                item: item.clone(),
+                next: head.as_ref().cloned(),
+            }))
+        });
+        self.has_items.swap(true, Ordering::Release);
+        fence(Ordering::SeqCst);
+    }
+
+    fn unlock_and_drain<'a, G>(
+        &self,
+        mutex: &'a Mutex<G>,
+        mut guard: MutexGuard<'a, G>,
+        mut step: impl FnMut(&mut G, &T) -> usize,
+        mut after: impl FnMut(&mut G, usize),
+    ) {
+        loop {
+            let mut count = 0usize;
+            if self.has_items.load(Ordering::Relaxed) {
+                self.has_items.swap(false, Ordering::Acquire);
+                let mut current = self.head.swap(None);
+                while let Some(node) = current {
+                    count += step(&mut guard, &node.item);
+                    current = node.next.as_ref().cloned();
+                }
+            }
+            after(&mut guard, count);
+            drop(guard);
+            fence(Ordering::SeqCst);
+            if !self.has_items.load(Ordering::Relaxed) {
+                return;
+            }
+            let Some(next) = mutex.try_lock() else {
+                return;
+            };
+            guard = next;
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct WindowCounts {
-    fixed_max: u16,
-    unreported: usize,
-    dynamic: BTreeMap<u16, usize>,
+    fixed_max: Option<u16>,
+    unreported: isize,
+    dynamic: BTreeMap<u16, isize>,
+}
+
+impl WindowCounts {
+    fn adjust(&mut self, window: u16, delta: isize) {
+        if window == 0 {
+            self.unreported += delta;
+        } else if let Entry::Occupied(mut e) = self.dynamic.entry(window) {
+            *e.get_mut() += delta;
+            if *e.get() == 0 {
+                e.remove();
+            }
+        } else {
+            self.dynamic.insert(window, delta);
+        }
+    }
+
+    fn apply(&mut self, prev: Option<u16>, next: u16) {
+        if let Some(prev) = prev {
+            self.adjust(prev, -1);
+        }
+        self.adjust(next, 1);
+    }
+
+    fn packed(&self) -> u32 {
+        let Some(fixed_max) = self.fixed_max.filter(|_| self.unreported <= 0) else {
+            return UNBOUNDED_PACKED;
+        };
+        let dyn_max = self
+            .dynamic
+            .iter()
+            .rev()
+            .find_map(|(&w, &c)| (c > 0).then_some(w))
+            .unwrap_or(0);
+        u32::from(fixed_max.max(dyn_max))
+    }
 }
 
 #[derive(Debug)]
 pub(crate) struct DecodeWindowBucket {
     packed: AtomicU32,
+    pending_init: AtomicUsize,
+    in_flight: AtomicUsize,
     state: Mutex<WindowCounts>,
+    pending_deltas: PendingStack<(Option<u16>, u16, bool)>,
 }
 
 impl DecodeWindowBucket {
     pub(crate) fn new(fixed_max: Option<u16>) -> Arc<Self> {
-        let packed = fixed_max.map_or(UNBOUNDED_PACKED, u32::from);
         Arc::new(Self {
-            packed: AtomicU32::new(packed),
+            packed: AtomicU32::new(fixed_max.map_or(UNBOUNDED_PACKED, u32::from)),
+            pending_init: AtomicUsize::new(0),
+            in_flight: AtomicUsize::new(0),
             state: Mutex::new(WindowCounts {
-                fixed_max: fixed_max.unwrap_or(0),
+                fixed_max,
                 ..Default::default()
             }),
+            pending_deltas: PendingStack::default(),
         })
     }
 
-    pub(crate) fn record_move(&self, prev: Option<u16>, next: u16) {
-        let mut state = self.state.lock();
-        if let Some(prev) = prev {
-            if prev == 0 {
-                state.unreported = state.unreported.saturating_sub(1);
-            } else if let Entry::Occupied(mut entry) = state.dynamic.entry(prev) {
-                *entry.get_mut() -= 1;
-                if *entry.get() == 0 {
-                    entry.remove();
+    fn unlock_and_drain<'a>(&'a self, guard: MutexGuard<'a, WindowCounts>) {
+        self.pending_deltas.unlock_and_drain(
+            &self.state,
+            guard,
+            |state, &(prev, next, finish_init)| {
+                state.apply(prev, next);
+                usize::from(finish_init)
+            },
+            |state, finished| {
+                self.packed.store(state.packed(), Ordering::Release);
+                if finished > 0 {
+                    self.pending_init.fetch_sub(finished, Ordering::Release);
                 }
+            },
+        );
+    }
+
+    pub(crate) fn record_initial_nonblocking(&self, initial: u16) {
+        self.pending_init.fetch_add(1, Ordering::Relaxed);
+        self.apply_delta_nonblocking(None, initial, true);
+    }
+
+    pub(crate) fn apply_delta_nonblocking(&self, prev: Option<u16>, next: u16, finish_init: bool) {
+        if let Some(mut guard) = self.state.try_lock() {
+            guard.apply(prev, next);
+            self.packed.store(guard.packed(), Ordering::Release);
+            if finish_init {
+                self.pending_init.fetch_sub(1, Ordering::Release);
             }
+            self.unlock_and_drain(guard);
+            return;
         }
-        if next == 0 {
-            state.unreported += 1;
-        } else {
-            *state.dynamic.entry(next).or_insert(0) += 1;
+        self.pending_deltas.push((prev, next, finish_init));
+        if let Some(guard) = self.state.try_lock() {
+            self.unlock_and_drain(guard);
         }
-        let packed = if state.unreported > 0 {
-            UNBOUNDED_PACKED
-        } else {
-            let dyn_max = state.dynamic.last_key_value().map_or(0, |(&w, _)| w);
-            u32::from(state.fixed_max.max(dyn_max))
-        };
-        self.packed.store(packed, Ordering::Release);
+    }
+
+    pub(crate) fn record_move(&self, prev: u16, next: u16) {
+        let mut guard = self.state.lock();
+        guard.apply(Some(prev), next);
+        self.unlock_and_drain(guard);
     }
 
     pub(crate) fn bound(&self) -> DecodeWindowBound {
-        match self.packed.load(Ordering::Acquire) {
+        let busy = || {
+            self.pending_init.load(Ordering::Acquire) != 0
+                || self.in_flight.load(Ordering::Acquire) != 0
+        };
+        if busy() {
+            return DecodeWindowBound::Unbounded;
+        }
+        let packed = self.packed.load(Ordering::Acquire);
+        fence(Ordering::SeqCst);
+        if busy() {
+            return DecodeWindowBound::Unbounded;
+        }
+        match packed {
             UNBOUNDED_PACKED => DecodeWindowBound::Unbounded,
             window => DecodeWindowBound::Bounded(window as u16),
         }
@@ -141,6 +276,7 @@ pub(crate) struct ReportedWindow {
     moves: watch::Sender<u16>,
     // Lock order: `observers` before any `DecodeWindowBucket::state`.
     observers: Mutex<Vec<Weak<DecodeWindowBucket>>>,
+    pending_observers: PendingStack<Weak<DecodeWindowBucket>>,
 }
 
 impl ReportedWindow {
@@ -149,6 +285,7 @@ impl ReportedWindow {
             window: AtomicU16::new(window),
             moves: watch::Sender::new(window),
             observers: Mutex::new(Vec::new()),
+            pending_observers: PendingStack::default(),
         }
     }
 
@@ -156,11 +293,36 @@ impl ReportedWindow {
         NonZeroU16::new(self.window.load(Ordering::Relaxed)).map(NonZeroU16::get)
     }
 
+    fn unlock_and_drain<'a>(&'a self, guard: MutexGuard<'a, Vec<Weak<DecodeWindowBucket>>>) {
+        self.pending_observers.unlock_and_drain(
+            &self.observers,
+            guard,
+            |observers, weak| {
+                if let Some(bucket) = weak.upgrade() {
+                    observers.push(weak.clone());
+                    let current = self.window.load(Ordering::Relaxed);
+                    bucket.apply_delta_nonblocking(None, current, true);
+                }
+                0
+            },
+            |_, _| {},
+        );
+    }
+
     pub(crate) fn attach(&self, bucket: &Arc<DecodeWindowBucket>) {
-        let mut observers = self.observers.lock();
-        bucket.record_move(None, self.window.load(Ordering::Relaxed));
-        observers.retain(|weak| weak.strong_count() > 0);
-        observers.push(Arc::downgrade(bucket));
+        bucket.pending_init.fetch_add(1, Ordering::Relaxed);
+        if let Some(mut guard) = self.observers.try_lock() {
+            let current = self.window.load(Ordering::Relaxed);
+            guard.retain(|weak| weak.strong_count() > 0);
+            guard.push(Arc::downgrade(bucket));
+            self.unlock_and_drain(guard);
+            bucket.apply_delta_nonblocking(None, current, true);
+            return;
+        }
+        self.pending_observers.push(Arc::downgrade(bucket));
+        if let Some(guard) = self.observers.try_lock() {
+            self.unlock_and_drain(guard);
+        }
     }
 
     /// Keep the window `load` states; a record that states none leaves the
@@ -173,18 +335,27 @@ impl ReportedWindow {
             return;
         }
         let mut observers = self.observers.lock();
-        let prev = self.window.swap(window, Ordering::AcqRel);
+        let prev = self.window.load(Ordering::Relaxed);
         if prev == window {
+            self.unlock_and_drain(observers);
             return;
         }
-        self.moves.send_replace(window);
-        observers.retain(|weak| {
-            let Some(bucket) = weak.upgrade() else {
-                return false;
-            };
-            bucket.record_move(Some(prev), window);
-            true
+        let mut live = Vec::new();
+        observers.retain(|weak| match weak.upgrade() {
+            Some(bucket) => {
+                bucket.in_flight.fetch_add(1, Ordering::SeqCst);
+                live.push(bucket);
+                true
+            }
+            None => false,
         });
+        self.window.store(window, Ordering::SeqCst);
+        for bucket in &live {
+            bucket.record_move(prev, window);
+            bucket.in_flight.fetch_sub(1, Ordering::Release);
+        }
+        self.moves.send_replace(window);
+        self.unlock_and_drain(observers);
     }
 
     /// A receiver told of each later move, with the window it moved to.
@@ -320,5 +491,83 @@ mod tests {
         drop(bucket);
         a.record(&record(&[12], 1));
         assert!(a.observers.lock().is_empty());
+    }
+
+    #[test]
+    fn fixed_unbounded_bucket_stays_unbounded_after_reported_move() {
+        let w = ReportedWindow::default();
+        let bucket = DecodeWindowBucket::new(None);
+        w.attach(&bucket);
+        w.record(&record(&[8], 1));
+        assert_eq!(bucket.bound(), DecodeWindowBound::Unbounded);
+    }
+
+    #[test]
+    fn attach_does_not_block_while_observers_lock_is_held() {
+        use std::{sync::mpsc, time::Duration};
+
+        struct UnlockGuard<'a>(
+            &'a ReportedWindow,
+            Option<MutexGuard<'a, Vec<Weak<DecodeWindowBucket>>>>,
+        );
+        impl Drop for UnlockGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(guard) = self.1.take() {
+                    self.0.unlock_and_drain(guard);
+                }
+            }
+        }
+
+        let w = Arc::new(ReportedWindow::default());
+        w.record(&record(&[8], 1));
+        let bucket = DecodeWindowBucket::new(Some(4));
+        let guard = UnlockGuard(&w, Some(w.observers.lock()));
+        let (tx, rx) = mpsc::channel();
+        let w_bg = Arc::clone(&w);
+        let b_bg = Arc::clone(&bucket);
+        let handle = std::thread::spawn(move || {
+            w_bg.attach(&b_bg);
+            let _ = tx.send(());
+        });
+        let finished = rx.recv_timeout(Duration::from_millis(150)).is_ok();
+        let bound_while_locked = bucket.bound();
+        drop(guard);
+        handle.join().expect("attach thread");
+        assert!(finished, "attach blocked while observers lock was held");
+        assert_eq!(bound_while_locked, DecodeWindowBound::Unbounded);
+        assert_eq!(bucket.bound(), DecodeWindowBound::Bounded(8));
+    }
+
+    #[test]
+    fn widening_report_does_not_expose_stale_narrow_bound_while_watch_borrow_blocks() {
+        use std::time::{Duration, Instant};
+
+        let w = Arc::new(ReportedWindow::default());
+        w.record(&record(&[4], 1));
+        let bucket = DecodeWindowBucket::new(Some(2));
+        w.attach(&bucket);
+        assert_eq!(bucket.bound(), DecodeWindowBound::Bounded(4));
+
+        let rx = w.moves();
+        let held = rx.borrow();
+        let w_bg = Arc::clone(&w);
+        let handle = std::thread::spawn(move || {
+            w_bg.record(&record(&[8], 1));
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while w.get() != Some(8) && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        let observed_window = w.get();
+        let observed_bound = bucket.bound();
+        drop(held);
+        handle.join().expect("record thread");
+        assert_eq!(observed_window, Some(8));
+        assert_ne!(
+            observed_bound,
+            DecodeWindowBound::Bounded(4),
+            "widening report exposed worker window 8 while bucket still read stale 4"
+        );
+        assert_eq!(bucket.bound(), DecodeWindowBound::Bounded(8));
     }
 }
