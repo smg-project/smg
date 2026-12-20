@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::{
     audio::{
         decode::audio_max_decoded_bytes,
-        reserve_refused,
+        finite, reserve_refused,
         transforms::{
             bandlimited_resample, ensure_resampled_within_cap, hann_window, mel_bands, mel_basis,
         },
@@ -222,7 +222,7 @@ impl Qwen3AudioProcessor {
                     "decoded audio contains no samples".to_string(),
                 ));
             }
-            if !all_samples_finite(&clip.samples) {
+            if !finite::all_finite_f32(&clip.samples) {
                 return Err(TransformError::ShapeError(
                     "decoded audio contains a non-finite sample".to_string(),
                 ));
@@ -452,16 +452,6 @@ impl AudioPreProcessor for Qwen3AudioProcessor {
 const MAX_N_FFT: usize = 1 << 16;
 const MAX_N_MELS: usize = 1 << 12;
 const MAX_MIN_LENGTH: usize = 1 << 24;
-
-#[cfg_attr(
-    target_arch = "x86_64",
-    multiversion::multiversion(targets("x86_64+avx2"))
-)]
-fn all_samples_finite(samples: &[f32]) -> bool {
-    samples
-        .chunks(256)
-        .all(|chunk| chunk.iter().fold(true, |ok, s| ok & s.is_finite()))
-}
 
 fn pad_with_zeros(samples: Cow<'_, [f32]>, len: usize) -> Result<Cow<'_, [f32]>, TransformError> {
     if samples.len() >= len {
@@ -1612,6 +1602,77 @@ mod tests {
                 other => panic!("expected a shape error, got {other}"),
             }
         }
+    }
+
+    #[test]
+    fn refuses_non_finite_samples_across_positions_and_preserves_refusal_order() {
+        let processor = Qwen3AudioProcessor::new();
+        let make = |samples: Vec<f32>, sample_rate: usize| DecodedAudio {
+            samples,
+            sample_rate,
+        };
+        let expect_non_finite = |clips: &[&DecodedAudio], label: &str| {
+            let err = processor.preprocess_decoded_clips(clips).expect_err(label);
+            match err {
+                TransformError::ShapeError(msg) => {
+                    assert_eq!(msg, "decoded audio contains a non-finite sample", "{label}");
+                }
+                other => panic!("{label}: expected ShapeError, got {other}"),
+            }
+        };
+
+        // First, last, partial vector tail (len 255 & 259), and every 257th position.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for (len, pos) in [
+                (160usize, 0usize),
+                (160, 159),
+                (255, 252),
+                (259, 257),
+                (1025, 0),
+                (1025, 257),
+                (1025, 514),
+                (1025, 771),
+                (1025, 1024),
+            ] {
+                let mut s = vec![0.25_f32; len];
+                s[pos] = bad;
+                let clip = make(s, 16_000);
+                expect_non_finite(&[&clip], &format!("bad={bad} len={len} pos={pos}"));
+            }
+        }
+
+        let finite_edge = make([f32::MIN_POSITIVE * 0.5, -0.0_f32].repeat(128), 16_000);
+        assert!(processor.preprocess_decoded_clips(&[&finite_edge]).is_ok());
+
+        let good = make(vec![0.1_f32; 256], 16_000);
+        let mut bad_tail = vec![0.1_f32; 255];
+        bad_tail[253] = f32::NAN;
+        let bad_clip = make(bad_tail, 16_000);
+        expect_non_finite(&[&good, &bad_clip], "second clip tail NaN");
+
+        let bad_rate = make(vec![f32::NAN; 160], 0);
+        assert_eq!(
+            processor
+                .preprocess_decoded_clips(&[&bad_rate])
+                .unwrap_err()
+                .to_string(),
+            "Shape error: decoded audio sample rate must be positive"
+        );
+        let empty = make(Vec::new(), 16_000);
+        assert_eq!(
+            processor
+                .preprocess_decoded_clips(&[&empty, &bad_clip])
+                .unwrap_err()
+                .to_string(),
+            "Shape error: decoded audio contains no samples"
+        );
+        let err = processor
+            .preprocess_decoded_clips_within(&[&bad_clip], 1)
+            .expect_err("finiteness must run ahead of feature byte cap");
+        assert_eq!(
+            err.to_string(),
+            "Shape error: decoded audio contains a non-finite sample"
+        );
     }
 
     #[test]
