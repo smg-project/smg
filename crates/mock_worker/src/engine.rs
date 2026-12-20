@@ -6238,6 +6238,29 @@ mod tests {
     }
 
     #[test]
+    fn self_preemption_skips_waiting_admission_without_prefill_first() {
+        let p = EngineParams {
+            block_size: 4,
+            kv_capacity_tokens: 16,
+            max_batched_tokens: 4,
+            max_running: 2,
+            reserve_full_isl: false,
+            prefix_cache: false,
+            ..Default::default()
+        };
+        let mut st = SchedulerState::new();
+        let (r0, _rx0) = req("r0", (1..=8).collect(), 4);
+        let (r1, _rx1) = req("r1", (100..108).collect(), 4);
+        st.enqueue(r0, &p);
+        st.enqueue(r1, &p);
+        for _ in 0..4 {
+            st.step(&p);
+        }
+        assert_eq!(st.preemptions, 1);
+        assert_eq!((st.running.len(), st.waiting.len()), (1, 1));
+    }
+
+    #[test]
     fn prefill_first_without_full_isl_seeded_sweep_drains() {
         struct Rng(u64);
         impl Rng {
