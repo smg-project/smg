@@ -247,6 +247,15 @@ impl Memory {
         self.hwm_kb = self.hwm_kb.max(of("VmHWM"));
         self.samples += 1;
     }
+
+    fn sample(&mut self, ready: &mut bool, status: &str, ahead: &[Option<&str>]) -> bool {
+        if *ready {
+            self.take(status);
+            return false;
+        }
+        *ready = !ahead.contains(&Some(name_of(status)));
+        *ready
+    }
 }
 
 /// A `/proc/<pid>/status` as text, its bytes that are not UTF-8 replaced: the kernel cuts
@@ -256,10 +265,15 @@ fn read_status(path: &Path) -> io::Result<String> {
         .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
 }
 
-/// The process's name in a `/proc/<pid>/status`, its first line.
 fn name_of(status: &str) -> &str {
     let first = status.lines().next().unwrap_or_default();
     first.strip_prefix("Name:\t").unwrap_or(first)
+}
+
+fn starter_id(status: &str, exe: &str) -> Result<(String, PathBuf)> {
+    let text = read_status(Path::new(status)).with_context(|| format!("reading {status}"))?;
+    let link = fs::read_link(exe).with_context(|| format!("reading {exe}"))?;
+    Ok((name_of(&text).into(), link))
 }
 
 /// Whether a run's memory can be read here, by a read of `status` (this process's
@@ -390,8 +404,12 @@ fn spawn_past_busy_file_with(
 pub fn plain(program: &Path, line: &[String], cores: Option<&str>, scratch: &Path) -> Result<Ran> {
     let words = argv(&[], cores, program, line);
     let (out, err) = streams(scratch)?;
-    let starter = read_status(Path::new("/proc/thread-self/status")).unwrap_or_default();
-    let ahead = [Some(name_of(&starter)), cores.map(|_| words[0].as_str())];
+    let (starter, own) = cfg!(target_os = "linux")
+        .then(|| starter_id("/proc/thread-self/status", "/proc/self/exe"))
+        .transpose()?
+        .unzip();
+    let ahead = [starter.as_deref(), cores.map(|_| words[0].as_str())];
+    let target = own.and_then(|own| fs::canonicalize(program).ok().filter(|p| *p != own));
     let mut command = Command::new(&words[0]);
     command
         .args(&words[1..])
@@ -401,17 +419,16 @@ pub fn plain(program: &Path, line: &[String], cores: Option<&str>, scratch: &Pat
     let (mut child, started) =
         spawn_past_busy_file(&mut command).with_context(|| format!("starting {}", words[0]))?;
     // A child has its starter's memory and name until it becomes another program, then the
-    // pinning tool's. The kernel changes the memory first and the name last, so a read counts
-    // once an earlier read gave neither name.
+    // pinning tool's. The kernel changes the memory before the name, and a read takes the
+    // memory before the name, so a read counts once an earlier read gave another name or exe.
     let status_file = PathBuf::from(format!("/proc/{}/status", child.id()));
+    let exe_file = status_file.with_file_name("exe");
     let mut memory = Memory::default();
     let mut is_program = false;
     let status = loop {
         if let Ok(text) = read_status(&status_file) {
-            if is_program {
-                memory.take(&text);
-            } else if !ahead.contains(&Some(name_of(&text))) {
-                is_program = true;
+            let seen = !is_program && target.is_some() && fs::read_link(&exe_file).ok() == target;
+            if memory.sample(&mut is_program, &text, if seen { &[] } else { &ahead }) {
                 continue;
             }
         }

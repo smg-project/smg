@@ -203,18 +203,150 @@ fn a_plain_run_reads_no_memory_of_a_child_that_bears_its_starters_name() {
     reads_no_memory_of_a_held_image("starter", None);
 }
 
+fn first_allowed_cpu() -> String {
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let allowed = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"));
+    allowed
+        .unwrap()
+        .trim()
+        .split([',', '-'])
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+fn has_taskset() -> bool {
+    match Command::new("taskset")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        Ok(_) => true,
+        Err(error) if error.kind() == ErrorKind::NotFound => false,
+        Err(error) => panic!("checking for taskset: {error}"),
+    }
+}
+
 #[test]
 #[cfg_attr(
     not(target_os = "linux"),
     ignore = "reads memory from /proc, which only Linux has"
 )]
 fn a_pinned_run_reads_no_memory_of_a_child_that_bears_the_pinning_tools_name() {
-    let status = fs::read_to_string("/proc/self/status").unwrap();
-    let allowed = status
-        .lines()
-        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"));
-    let cpu = allowed.unwrap().trim().split([',', '-']).next().unwrap();
-    reads_no_memory_of_a_held_image("taskset", Some(cpu));
+    if !has_taskset() {
+        return;
+    }
+    reads_no_memory_of_a_held_image("taskset", Some(&first_allowed_cpu()));
+}
+
+#[test]
+fn starter_identity_fails_with_context_when_status_or_exe_is_unreadable() {
+    let scratch = tempfile::tempdir().unwrap();
+    let missing = scratch.path().join("missing");
+    let missing_text = missing.display().to_string();
+    let error = format!(
+        "{:#}",
+        starter_id(&missing_text, &missing_text).unwrap_err()
+    );
+    assert!(error.contains(&missing_text), "{error}");
+
+    let status = scratch.path().join("status");
+    fs::write(&status, STATUS).unwrap();
+    let status_text = status.display().to_string();
+    let error = format!("{:#}", starter_id(&status_text, &missing_text).unwrap_err());
+    assert!(error.contains(&missing_text), "{error}");
+}
+
+#[test]
+fn sampling_skips_the_first_read_that_shows_the_program() {
+    let with_hwm = |name: &str, kb: &str| {
+        STATUS
+            .replace("in_process", name)
+            .replace("9200", kb)
+            .replace("9100", kb)
+            .replace("5300", kb)
+    };
+    let starter_64mb = with_hwm("grand-central-p", "65536");
+    let program_64mb = with_hwm("in_process", "65536");
+    let program_2mb = with_hwm("in_process", "2048");
+    let ahead = [Some("grand-central-p"), Some("taskset")];
+
+    let mut memory = Memory::default();
+    let mut ready = false;
+    assert!(!memory.sample(&mut ready, &starter_64mb, &ahead));
+    assert!(!ready && memory.samples == 0);
+    // First read carrying the new name can pair the old mm with the new name: skip and reread.
+    assert!(memory.sample(&mut ready, &program_64mb, &ahead));
+    assert!(ready && memory.samples == 0);
+    assert!(!memory.sample(&mut ready, &program_2mb, &ahead));
+    assert_eq!((memory.samples, memory.hwm_kb), (1, 2048));
+
+    // Matching `/proc/<pid>/exe` opens the gate for a colliding name, still skipping that read.
+    let mut memory = Memory::default();
+    let mut ready = false;
+    assert!(memory.sample(&mut ready, &starter_64mb, &[]));
+    assert!(ready && memory.samples == 0);
+    let colliding_2mb = with_hwm("grand-central-p", "2048");
+    assert!(!memory.sample(&mut ready, &colliding_2mb, &ahead));
+    assert_eq!((memory.samples, memory.hwm_kb), (1, 2048));
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "reads memory from /proc, which only Linux has"
+)]
+fn a_plain_run_reads_a_program_whose_name_collides_with_the_starters() {
+    let scratch = tempfile::tempdir().unwrap();
+    // Both names truncate at 15 bytes to `grand-central-p`.
+    let program = scratch.path().join("grand-central-probe");
+    let copied = Command::new("cp")
+        .arg("/bin/sh")
+        .arg(&program)
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    let line = shell("sleep 0.2; echo cell=shell");
+    let starter = thread::Builder::new().name("grand-central-perf".to_string());
+    let ran = thread::scope(|scope| {
+        starter
+            .spawn_scoped(scope, || {
+                plain(&program, &line, None, &scratch.path().join("unpinned"))
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    })
+    .unwrap();
+    assert!(
+        ran.memory.samples > 0 && ran.memory.rss_kb > 0,
+        "{:?}",
+        ran.memory
+    );
+
+    if !has_taskset() {
+        return;
+    }
+    let cpu = first_allowed_cpu();
+    let starter = thread::Builder::new().name("grand-central-perf".to_string());
+    let ran = thread::scope(|scope| {
+        starter
+            .spawn_scoped(scope, || {
+                plain(&program, &line, Some(&cpu), &scratch.path().join("pinned"))
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    })
+    .unwrap();
+    assert!(
+        ran.memory.samples > 0 && ran.memory.rss_kb > 0,
+        "{:?}",
+        ran.memory
+    );
 }
 
 #[test]
