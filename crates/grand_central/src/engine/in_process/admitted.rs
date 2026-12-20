@@ -111,6 +111,24 @@ impl PoolMembers {
         loads: Option<&LoadSnapshot>,
         now: Instant,
     ) -> Option<(&Arc<LoadLimits>, bool)> {
+        let (named, word) = match self.load_limits.get(pool)?.get() {
+            Some(found) => found,
+            None => self.load_limits_first(own, (model, phase), pool, loads, now)?,
+        };
+        let (load_limits, every) = word.as_ref().filter(|_| **named == *model)?;
+        Some((load_limits, *every))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn load_limits_first(
+        &self,
+        own: Loaded<'_, '_>,
+        (model, phase): (&str, Phase),
+        pool: usize,
+        loads: Option<&LoadSnapshot>,
+        now: Instant,
+    ) -> Option<&(Box<str>, LoadLimitsWord)> {
         let mut drops = admission::DeferredDrops::default();
         let mut reopened = false;
         let mut find = || {
@@ -123,7 +141,7 @@ impl PoolMembers {
             }
             found
         };
-        let (named, word) = self
+        let entry = self
             .load_limits
             .get(pool)?
             .get_or_init(|| (model.into(), find()));
@@ -131,8 +149,7 @@ impl PoolMembers {
             own.object.tickets.reported(own.document, now);
         }
         drop(drops);
-        let (load_limits, every) = word.as_ref().filter(|_| **named == *model)?;
-        Some((load_limits, *every))
+        Some(entry)
     }
 
     fn load_limits_found(

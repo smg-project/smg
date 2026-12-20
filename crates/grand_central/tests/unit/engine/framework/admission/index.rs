@@ -18,7 +18,7 @@ use std::{
 
 use smg_worker::{
     identity::basic::{RequestCompletionSink, Worker},
-    load::state::{LoadCursor, LoadSnapshot},
+    load::state::{one_rank_load_reqs_only, LoadCursor, LoadSnapshot},
     test_support::{counting_url_reads, ready_worker, WorkerMonitor, WorkerRegistry},
     worker::WorkerStatus,
 };
@@ -808,7 +808,7 @@ fn two_drop_panics_in_one_pass_commit_and_unwind_without_aborting() {
 }
 
 #[test]
-fn a_restate_panic_on_one_model_does_not_fault_refresh_for_unrelated_models() {
+fn a_restate_panic_leaves_the_published_deadline_in_place() {
     let f = Fixture::new();
     let incoming = ready_worker("http://restate-iso-b:8000", MODEL);
     let outgoing = ready_worker("http://restate-iso-a:8000", MODEL);
@@ -816,9 +816,27 @@ fn a_restate_panic_on_one_model_does_not_fault_refresh_for_unrelated_models() {
     let healthy = ready_worker("http://restate-iso-other:8000", "model-b");
     let id = worker_id(&*outgoing);
 
-    let _healthy = f.staffed(&f.other, worker_id(&*healthy), &healthy);
+    let loads = LoadSnapshot::from_loads_for_test(vec![(
+        healthy.url().to_owned(),
+        one_rank_load_reqs_only(1, 0.0, 0.0),
+    )]);
+    let healthy_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&healthy)]);
+    f.admitted.staffed(
+        &f.other,
+        0,
+        (&healthy_list, &[worker_id(&*healthy)], None),
+        Some(&loads),
+        &f.clock,
+        f.now,
+    );
     let _standing = f.staffed(&f.plain, id, &incoming);
     drop(f.staffed(&f.plain, id, &outgoing));
+
+    let before = f.admitted.valid_through.load(Relaxed);
+    assert!(
+        before > 0 && before < u64::MAX,
+        "healthy worker report establishes a finite published deadline"
+    );
 
     let t_sweep = f.now + Duration::from_secs(1);
     look::at_the_look(|| panic!("restate read"));
@@ -827,8 +845,14 @@ fn a_restate_panic_on_one_model_does_not_fault_refresh_for_unrelated_models() {
     }));
     assert!(swept.is_err());
 
-    // A cached unrelated model calls `refresh()` on every decision; it must not retry the
-    // panicking model's worker and fault.
+    // The rebound binding stays due, but the shared deadline stays at the value the last pass
+    // published so `refresh()` does not retry before that deadline (`#13473` tracks post-expiry
+    // restate isolation).
+    assert_eq!(
+        f.admitted.valid_through.load(Relaxed),
+        before,
+        "a restate panic must leave the previously published deadline in place"
+    );
     look::at_the_look(|| panic!("repeated restate read"));
     let refreshed = catch_unwind(AssertUnwindSafe(|| {
         f.admitted
@@ -838,7 +862,7 @@ fn a_restate_panic_on_one_model_does_not_fault_refresh_for_unrelated_models() {
     assert_eq!(
         refreshed.ok(),
         Some(false),
-        "a restate panic on one model must not zero valid_through and fault refresh for unrelated models"
+        "refresh must not retry before the published deadline"
     );
 }
 

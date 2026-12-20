@@ -1984,8 +1984,10 @@ fn unindex_url(by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>, url: &str, key:
 #[derive(Default)]
 pub(crate) struct DeferredDrops(Vec<Arc<dyn Worker>>);
 
-impl Drop for DeferredDrops {
-    fn drop(&mut self) {
+impl DeferredDrops {
+    #[cold]
+    #[inline(never)]
+    fn drain_drop(&mut self) {
         let mut first = None;
         for w in self.0.drain(..) {
             if thread::panicking() || first.is_some() {
@@ -1996,6 +1998,15 @@ impl Drop for DeferredDrops {
         }
         if let Some(panic) = first {
             resume_unwind(panic);
+        }
+    }
+}
+
+impl Drop for DeferredDrops {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            self.drain_drop();
         }
     }
 }
