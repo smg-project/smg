@@ -59,6 +59,105 @@ fn an_endpoint_without_a_plain_http_origin_is_refused_before_any_dial() {
         !refused.contains("secret"),
         "the refusal carries the userinfo: {refused}"
     );
+    let default_port = Channel::unconnected("grpcs://worker", DEFAULT_CONNECT_TIMEOUT)
+        .err()
+        .expect("default https port")
+        .to_string();
+    assert!(default_port.starts_with("worker:443: "), "{default_port}");
+}
+
+#[test]
+fn grpc_tls_config_validates_pem_and_sni_without_leaking_key_material() {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+
+    use super::GrpcTlsConfig;
+
+    assert!(GrpcTlsConfig::from_pem(&[], None).is_err());
+    assert!(GrpcTlsConfig::from_pem(&[Vec::new()], None).is_err());
+    assert!(GrpcTlsConfig::from_pem(&[b"not a pem".to_vec()], None).is_err());
+
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate().expect("ca key");
+    let ca_cert = ca_params.self_signed(&ca_key).expect("ca cert");
+    let ca_pem = ca_cert.pem().into_bytes();
+    let issuer = Issuer::new(ca_params, ca_key);
+
+    let cfg = GrpcTlsConfig::from_pem(std::slice::from_ref(&ca_pem), None).expect("ca only");
+    assert_eq!(format!("{cfg:?}"), "GrpcTlsConfig");
+    assert!(cfg.clone().with_sni_hostname("engine.internal").is_ok());
+    assert!(cfg.clone().with_sni_hostname("127.0.0.1").is_err());
+    assert!(cfg.with_sni_hostname("bad host!").is_err());
+
+    let marker = "TOP_SECRET_KEY_BYTES_12345";
+    let begin_key = concat!("-----BEGIN ", "PRIVATE KEY-----");
+    let end_key = concat!("-----END ", "PRIVATE KEY-----");
+    let bad_key = format!("{}\n{begin_key}\n{marker}\n{end_key}\n", ca_cert.pem());
+    let err = GrpcTlsConfig::from_pem(std::slice::from_ref(&ca_pem), Some(bad_key.as_bytes()))
+        .expect_err("malformed private key")
+        .to_string();
+    assert!(!err.contains(marker), "error leaked key bytes: {err}");
+
+    let leaf_key = KeyPair::generate().expect("leaf key");
+    let other_key = KeyPair::generate().expect("other key");
+    let leaf_cert = CertificateParams::default()
+        .signed_by(&leaf_key, &issuer)
+        .expect("leaf cert");
+
+    // Cert without private key.
+    assert!(GrpcTlsConfig::from_pem(
+        std::slice::from_ref(&ca_pem),
+        Some(leaf_cert.pem().as_bytes())
+    )
+    .is_err());
+    // Private key without cert.
+    assert!(GrpcTlsConfig::from_pem(
+        std::slice::from_ref(&ca_pem),
+        Some(leaf_key.serialize_pem().as_bytes()),
+    )
+    .is_err());
+    // Mismatched cert and key.
+    let mismatch = format!("{}{}", leaf_cert.pem(), other_key.serialize_pem());
+    assert!(
+        GrpcTlsConfig::from_pem(std::slice::from_ref(&ca_pem), Some(mismatch.as_bytes())).is_err()
+    );
+    // Multiple private keys.
+    let two_keys = format!(
+        "{}{}{}",
+        leaf_cert.pem(),
+        leaf_key.serialize_pem(),
+        other_key.serialize_pem()
+    );
+    assert!(
+        GrpcTlsConfig::from_pem(std::slice::from_ref(&ca_pem), Some(two_keys.as_bytes())).is_err()
+    );
+    // Matching cert + key succeeds and accepts grpcs:// origin with userinfo stripped.
+    let valid_id = format!("{}{}", leaf_cert.pem(), leaf_key.serialize_pem());
+    let mtls = GrpcTlsConfig::from_pem(&[ca_pem.clone(), ca_pem], Some(valid_id.as_bytes()))
+        .expect("valid mTLS config with repeated CA bundle");
+    let shared = super::Shared::unconnected_tls(
+        "grpcs://user:secret@worker:8443",
+        DEFAULT_CONNECT_TIMEOUT,
+        None,
+        Some(mtls.clone()),
+    )
+    .expect("grpcs origin with tls");
+    assert_eq!(shared.origin.scheme_str(), Some("https"));
+    assert_eq!(
+        shared.origin.authority().map(|a| a.as_str()),
+        Some("worker:8443")
+    );
+    let ipv6 = super::Shared::unconnected_tls(
+        "grpcs://[::1]:8443",
+        DEFAULT_CONNECT_TIMEOUT,
+        None,
+        Some(mtls),
+    )
+    .expect("grpcs IPv6 origin with tls");
+    assert_eq!(
+        ipv6.origin.authority().map(|a| a.as_str()),
+        Some("[::1]:8443")
+    );
 }
 
 /// The origin's authority, the `:authority` of every call, is the host and

@@ -44,7 +44,14 @@ use std::{
 
 use h2::{client, Reason, RecvStream, SendStream};
 use http_body::Frame;
+use rustls::{
+    crypto::{ring, CryptoProvider},
+    pki_types::{pem::PemObject, CertificateDer, DnsName, PrivateKeyDer, ServerName},
+    version::{TLS12, TLS13},
+    ClientConfig, RootCertStore,
+};
 use smg_worker::worker::{EngineDial, GrpcPolicyRefusal, GrpcSendPolicy};
+use tokio_rustls::TlsConnector;
 use tonic::{
     codegen::{
         http::{
@@ -58,7 +65,7 @@ use tonic::{
 };
 use tracing::{debug, info};
 
-use self::connection::{Connection, DialFailure, End, KeepAliveTimeout};
+use self::connection::{Connection, DialFailure, End, KeepAliveTimeout, TlsDial, ALPN_H2};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -160,13 +167,101 @@ pub async fn connect_channel_with_timeout(
     connect_channel_with(endpoint, connect_timeout, &EngineDial::default()).await
 }
 
+/// TLS and optional mTLS settings for `grpcs://` (`https://`) channels.
+#[derive(Clone)]
+pub struct GrpcTlsConfig {
+    connector: TlsConnector,
+    sni_override: Option<ServerName<'static>>,
+}
+
+impl fmt::Debug for GrpcTlsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("GrpcTlsConfig")
+    }
+}
+
+impl GrpcTlsConfig {
+    /// Build from CA PEM bundles and an optional combined client certificate + private key PEM.
+    pub fn from_pem(ca_pems: &[Vec<u8>], client_identity: Option<&[u8]>) -> Result<Self, BoxError> {
+        let mut roots = RootCertStore::empty();
+        for (i, pem) in ca_pems.iter().enumerate() {
+            let mut empty = true;
+            for cert in CertificateDer::pem_slice_iter(pem) {
+                roots.add(cert.map_err(|_| format!("malformed CA cert #{i}"))?)?;
+                empty = false;
+            }
+            if empty {
+                return Err(format!("CA bundle #{i} has no certificates").into());
+            }
+        }
+        if roots.is_empty() {
+            return Err("TLS config has no trusted CA certificates".into());
+        }
+        let provider = CryptoProvider::get_default()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(ring::default_provider()));
+        let builder = ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&TLS13, &TLS12])?
+            .with_root_certificates(roots);
+        let config = match client_identity {
+            Some(pem) => {
+                // Never echo PEM parser errors: they can quote private-key bytes.
+                let certs: Vec<_> = CertificateDer::pem_slice_iter(pem)
+                    .collect::<Result<_, _>>()
+                    .map_err(|_| "malformed client certificate PEM")?;
+                let mut keys = PrivateKeyDer::pem_slice_iter(pem);
+                let key = keys
+                    .next()
+                    .ok_or("client identity has no private key")?
+                    .map_err(|_| "malformed client private key PEM")?;
+                if certs.is_empty() || keys.next().is_some() {
+                    return Err("client identity must hold cert(s) and one private key".into());
+                }
+                builder.with_client_auth_cert(certs, key)?
+            }
+            None => builder.with_no_client_auth(),
+        };
+        Ok(Self::from_client_config(config))
+    }
+
+    /// Wrap a prebuilt `rustls::ClientConfig`, enforcing HTTP/2 ALPN (`h2`).
+    pub fn from_client_config(mut config: ClientConfig) -> Self {
+        config.enable_sni = true;
+        config.alpn_protocols = vec![ALPN_H2.to_vec()];
+        Self {
+            connector: TlsConnector::from(Arc::new(config)),
+            sni_override: None,
+        }
+    }
+
+    /// Override wire SNI and certificate hostname verification for IP-addressed engines.
+    pub fn with_sni_hostname(mut self, hostname: &str) -> Result<Self, BoxError> {
+        let dns = DnsName::try_from(hostname.to_owned())
+            .map_err(|_| format!("invalid TLS SNI hostname {hostname:?}"))?;
+        self.sni_override = Some(ServerName::DnsName(dns));
+        Ok(self)
+    }
+}
+
 /// An empty key clears the header; an invalid key fails before dialing without exposing the key.
 pub async fn connect_channel_with(
     endpoint: &str,
     connect_timeout: Duration,
     dial: &EngineDial,
 ) -> Result<Channel, Box<dyn std::error::Error + Send + Sync>> {
-    let channel = Channel::unconnected_with(endpoint, connect_timeout, dial)?;
+    connect_channel_with_tls(endpoint, connect_timeout, dial, None).await
+}
+
+/// Connect a [`Channel`] with optional TLS/mTLS configuration for `grpcs://` (`https://`) endpoints.
+pub async fn connect_channel_with_tls(
+    endpoint: &str,
+    connect_timeout: Duration,
+    dial: &EngineDial,
+    tls: Option<GrpcTlsConfig>,
+) -> Result<Channel, Box<dyn std::error::Error + Send + Sync>> {
+    let key = checked_key(dial)?.map(Arc::as_ref);
+    let shared = Shared::unconnected_tls(endpoint, connect_timeout, key, tls)?;
+    let channel = Channel::from_shared(shared, dial);
     channel.shared.dial().await?;
     Ok(channel)
 }
@@ -271,6 +366,7 @@ pub(crate) struct Shared {
     /// worker's key is the channel's.
     authorization: Option<HeaderValue>,
     connect_timeout: Duration,
+    tls: Option<TlsDial>,
     /// The connection the clones share: the latest dial's, `None` before
     /// the first.
     live: Mutex<Option<Connection>>,
@@ -292,6 +388,7 @@ impl Channel {
 
     /// A channel to `endpoint` that dials on its first call, every call
     /// carrying the API key of `dial`.
+    #[cfg(test)]
     pub(crate) fn unconnected_with(
         endpoint: &str,
         connect_timeout: Duration,
@@ -325,21 +422,15 @@ impl Channel {
 /// origin is built. The host and port stay as the endpoint wrote them (an
 /// IPv6 literal's brackets, a port left to the default).
 ///
-/// `https://` (`grpcs://`) is refused: the channel speaks plain HTTP/2 over
-/// TCP. tonic's channel carried its TLS code into the gateway binary (a
-/// feature another crate of the workspace enables) but no root store to
-/// validate an engine's certificate against, so no TLS endpoint ever
-/// completed a validated handshake; the config validator refuses the scheme
-/// at start-up now, and a TLS connector, when one is wanted, slots in under
-/// `connection::connect_io`, which takes any socket.
-fn origin_of(endpoint: &str) -> Result<Uri, BoxError> {
+/// `https://` (`grpcs://`) requires TLS configuration (`has_tls`).
+fn origin_of(endpoint: &str, has_tls: bool) -> Result<Uri, BoxError> {
     let origin: Uri = normalize_grpc_endpoint(endpoint).parse()?;
-    if origin.scheme_str() != Some("http") {
-        return Err(format!(
-            "{}: only plain http (grpc) endpoints are supported",
-            peer_of(&origin)
-        )
-        .into());
+    match (origin.scheme_str(), has_tls) {
+        (Some("http"), _) | (Some("https"), true) => {}
+        (Some("https"), false) => {
+            return Err(format!("{}: TLS config required", peer_of(&origin)).into())
+        }
+        _ => return Err(format!("{}: unsupported scheme", peer_of(&origin)).into()),
     }
     let host_port = match origin.authority().map(|a| a.as_str().rsplit_once('@')) {
         None => return Err("the endpoint names no host".into()),
@@ -370,15 +461,20 @@ fn bearer(key: &str) -> Result<HeaderValue, BoxError> {
     Ok(value)
 }
 
+pub(super) fn port_of(origin: &Uri) -> u16 {
+    origin
+        .port_u16()
+        .unwrap_or_else(|| match origin.scheme_str() {
+            Some("https") => 443,
+            _ => 80,
+        })
+}
+
 /// What the diagnostics call `origin`'s peer: host and port, never the
 /// origin whole (a worker URL may carry userinfo, which no log line or
 /// error gets).
 fn peer_of(origin: &Uri) -> String {
-    format!(
-        "{}:{}",
-        origin.host().unwrap_or_default(),
-        origin.port_u16().unwrap_or(80)
-    )
+    format!("{}:{}", origin.host().unwrap_or_default(), port_of(origin))
 }
 
 impl Shared {
@@ -387,10 +483,33 @@ impl Shared {
         connect_timeout: Duration,
         key: Option<&str>,
     ) -> Result<Arc<Self>, BoxError> {
+        Self::unconnected_tls(endpoint, connect_timeout, key, None)
+    }
+
+    fn unconnected_tls(
+        endpoint: &str,
+        connect_timeout: Duration,
+        key: Option<&str>,
+        tls: Option<GrpcTlsConfig>,
+    ) -> Result<Arc<Self>, BoxError> {
+        let origin = origin_of(endpoint, tls.is_some())?;
+        let tls = match (origin.scheme_str(), tls) {
+            (Some("https"), Some(cfg)) => {
+                let host = origin.host().unwrap_or_default().trim_matches(['[', ']']);
+                let sni = match cfg.sni_override {
+                    Some(sni) => sni,
+                    None => ServerName::try_from(host.to_owned())
+                        .map_err(|_| format!("{}: invalid TLS server name", peer_of(&origin)))?,
+                };
+                Some(TlsDial(cfg.connector, sni))
+            }
+            _ => None,
+        };
         Ok(Arc::new(Self {
-            origin: origin_of(endpoint)?,
+            origin,
             authorization: key.map(bearer).transpose()?,
             connect_timeout,
+            tls,
             live: Mutex::new(None),
             dial: tokio::sync::Mutex::new(None),
             dials: AtomicU64::new(0),
@@ -449,7 +568,8 @@ impl Shared {
 
     /// Dials the origin and publishes the connection to the clones.
     async fn dial(&self) -> Result<Connection, BoxError> {
-        let connection = connection::connect(&self.origin, self.connect_timeout).await?;
+        let connection =
+            connection::connect(&self.origin, self.connect_timeout, self.tls.as_ref()).await?;
         let previous = self
             .live
             .lock()
