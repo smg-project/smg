@@ -244,7 +244,8 @@ fn millis(duration: Duration) -> u32 {
     u32::try_from(duration.as_millis()).unwrap_or(u32::MAX)
 }
 
-/// The controller rounds both up to whole seconds, so its probe interval is one second.
+/// The controller rounds the check interval and timeout up to whole seconds, so its probe interval
+/// is one second.
 fn health_policy() -> HealthPolicy {
     HealthPolicy {
         failure_threshold: 1,

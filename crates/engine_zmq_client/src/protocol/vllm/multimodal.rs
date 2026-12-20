@@ -8,9 +8,10 @@ use serde_tuple::{Deserialize_tuple, Serialize_tuple};
 
 use crate::codec::tensor::{TensorFields, WireArrayData, WireTensor};
 
+/// Multimodal feature payload carried at `EngineCoreRequest.mm_features`.
 pub type MmFeatures = Vec<MmFeatureSpec>;
 
-/// A msgspec dataclass in Python, so it encodes as a string-keyed msgpack map.
+/// A dataclass in Python, so msgspec encodes it as a string-keyed map.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MmFeatureSpec {
     /// `None` only when the engine's receiver cache already holds `identifier`; a frontend that
@@ -42,6 +43,7 @@ impl TensorFields for MmFeatureSpec {
     }
 }
 
+/// Placeholder location information for one multimodal item.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlaceholderRange {
     pub offset: usize,
@@ -54,8 +56,11 @@ pub struct PlaceholderRange {
     pub is_embed: Option<WireTensor>,
 }
 
+/// Processed keyword arguments for a single multimodal item, keyed by model kwarg name (e.g.
+/// `pixel_values`).
 pub type MmKwargsItem = BTreeMap<String, MmFieldElem>;
 
+/// One processed keyword argument of a `MmKwargsItem`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MmFieldElem {
     pub data: Option<MmKwargValue>,
@@ -63,6 +68,7 @@ pub struct MmFieldElem {
     pub field: MmField,
 }
 
+/// Processed multimodal keyword argument value (Python `NestedTensors`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum MmKwargValue {
@@ -110,12 +116,14 @@ pub enum MmField {
     Shared(MmSharedField),
 }
 
+/// Python `MultiModalFieldConfig.batched`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MmBatchedField {
     pub keep_on_cpu: bool,
 }
 
+/// Python `MultiModalFieldConfig.flat` / `flat_from_sizes`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MmFlatField {
@@ -126,6 +134,7 @@ pub struct MmFlatField {
     pub keep_on_cpu: bool,
 }
 
+/// Python `MultiModalFieldConfig.shared`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MmSharedField {
@@ -142,6 +151,7 @@ pub struct SliceSpec {
     pub step: Option<isize>,
 }
 
+/// A single slice or a tuple of slices used by [`MmFlatField`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum MmSlice {

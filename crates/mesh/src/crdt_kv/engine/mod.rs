@@ -22,6 +22,7 @@ pub(super) trait NamespaceCrdtEngine: Send + Sync {
 
     fn generation(&self) -> u64;
 
+    /// Key log snapshots by this, not `generation`: some remote ops change only the log.
     fn op_generation(&self) -> u64;
 
     fn export_ops(&self) -> Vec<Operation>;

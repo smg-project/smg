@@ -24,6 +24,7 @@ pub(crate) fn profile() -> ProfileSpec {
     }
 }
 
+/// The `power_of_two` preset's load metric.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PowerOfTwoMetric {
@@ -34,6 +35,8 @@ pub enum PowerOfTwoMetric {
 }
 
 impl PolicySpec {
+    /// Bind the [`PowerOfTwoMetric`] form of `power_of_two` to every model and phase under the
+    /// `single` plan.
     pub fn power_of_two(metric: PowerOfTwoMetric) -> Result<Self, SpecError> {
         const NAME: &str = "power_of_two";
         let mut spec = Self::preset(NAME)?;
@@ -61,7 +64,8 @@ const SMALL_POOL_BOUND: u32 = 1;
 
 const _: () = assert!(SMALL_POOL_BOUND <= DRAW_BOUND);
 
-/// Return retries including lost ranks, or `None` for a full pass.
+/// Return retries including lost ranks, or `None` for a full pass. Below [`DRAW_FROM`] it draws
+/// from a copy, so the tie stream stays as it was unless a rank was lost.
 fn draw_two_kept(
     draw: &mut Draw,
     candidates: &[Candidate],
@@ -195,7 +199,7 @@ fn draw_two(seed: u64, kept: &mut [u32]) -> usize {
     2
 }
 
-/// Comparing against a running best can chain ties in traversal order.
+/// For a pair only: comparing against a running best can chain ties in traversal order.
 fn score_order(scores: &[f32], band: TieBand, a: usize, b: usize) -> std::cmp::Ordering {
     let order = scores[b].total_cmp(&scores[a]);
     let (high, low) = if order.is_gt() {
@@ -255,6 +259,8 @@ fn push_two(
     out.push(target_of(&candidates[kept[second] as usize]));
 }
 
+/// A picker that draws two distinct surviving engines uniformly, picks the higher score and keeps
+/// the other as the alternate.
 #[derive(Debug)]
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
 pub struct PowerOfTwo;
@@ -328,6 +334,7 @@ impl Picker for PowerOfTwo {
     }
 }
 
+/// [`PowerOfTwo`] with rows, not engines, as the draw unit.
 #[derive(Debug)]
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
 pub struct PowerOfTwoCountFirst;

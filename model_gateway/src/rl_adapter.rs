@@ -231,6 +231,7 @@ impl RlWorkerView for RegistryRlView {
     }
 }
 
+/// The RL state over the workers of `registry`, or `None` when `config.rl.enabled` is false.
 pub fn build_rl_state(
     registry: &Arc<WorkerRegistry>,
     client_cache: &Arc<WorkerHttpClientCache>,

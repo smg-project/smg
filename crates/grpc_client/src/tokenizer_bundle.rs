@@ -19,7 +19,8 @@ pub const MAX_UNCOMPRESSED_SIZE: u64 = 500 * 1024 * 1024;
 pub const MAX_STREAM_BUNDLE_SIZE: usize = 200 * 1024 * 1024;
 /// Bundles larger than this spill from memory to an anonymous temporary file.
 pub const SPOOL_MEMORY_THRESHOLD: usize = 64 * 1024;
-/// A servicer first zips its tokenizer directory, taking 8 to 20 s at the caps above.
+/// It also bounds the wait for the response, while a servicer zips its tokenizer directory: 8 to
+/// 20 s at the caps above.
 pub const MAX_STREAM_SILENCE: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
@@ -81,6 +82,7 @@ impl StreamBundle {
         Ok(LockedSpool(guard))
     }
 
+    /// Reads the whole bundle into memory.
     pub fn read_bytes(&self) -> io::Result<Vec<u8>> {
         let mut reader = self.open_reader()?;
         let mut bytes = Vec::with_capacity(self.len);
@@ -132,6 +134,7 @@ impl BundleWriter {
     }
 }
 
+/// Temporary extracted bundle directory with explicit cleanup support.
 pub struct ExtractedArchiveDir {
     temp_dir: TempDir,
 }

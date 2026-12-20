@@ -3,6 +3,7 @@
 
 use crate::format::{CallSyntax, Emits, Format};
 
+/// The marker between a call's name and its object.
 pub const INVOKE_JSON: &str = "<|content_invoke_tool_json|>";
 
 pub fn inkling() -> Format {

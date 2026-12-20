@@ -98,6 +98,7 @@ fn groups_of<'a>(root: &'a Value, schema: &'a Value) -> Vec<&'a [Value]> {
         return groups;
     }
     if let Some(reference) = schema.get("$ref") {
+        // Drafts up to 7 ignore keywords beside `$ref`: reading them could refuse a servable tool.
         let pointer = reference.as_str().filter(|r| !r.contains('%'));
         let target = pointer
             .and_then(|r| r.strip_prefix('#'))

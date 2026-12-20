@@ -13,6 +13,7 @@ use std::{
 
 use anyhow::{bail, ensure, Context, Result};
 
+/// The gateway's own bound on a spec: `MAX_DOCUMENT_BYTES` of Grand Central's operator reader.
 pub(crate) const DOCUMENT_BYTES: usize = 128 * 1024;
 const LOG_PART: u64 = 64 * 1024;
 static NEXT_PARTIAL: AtomicU64 = AtomicU64::new(0);

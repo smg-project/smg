@@ -115,6 +115,7 @@ pub(super) fn check_loaded(
     Ok(())
 }
 
+/// The sections whose empty map Grand Central's canonical digest omits, as it omits a missing one.
 const EMPTY_DEFAULT_SECTIONS: &[&str] = &[
     "view",
     "index",

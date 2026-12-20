@@ -27,6 +27,7 @@ pub(crate) struct FanoutQuery {
     selector: Option<String>,
 }
 
+/// DP-collapsed workers matching `selector`, sorted by base URL.
 pub fn resolve_targets(view: &dyn RlWorkerView, selector: &Selector) -> Vec<RlWorkerInfo> {
     collapse(view.list())
         .into_iter()
@@ -35,6 +36,7 @@ pub fn resolve_targets(view: &dyn RlWorkerView, selector: &Selector) -> Vec<RlWo
         .collect()
 }
 
+/// 200 when no target of the fan-out failed, else 207 Multi-Status.
 pub fn fanout_status(report: &RlFanoutResponse) -> StatusCode {
     if report.failed.is_empty() {
         StatusCode::OK

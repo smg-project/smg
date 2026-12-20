@@ -73,6 +73,8 @@ async fn main() -> ExitCode {
         cfg.model_id,
     );
 
+    // Before any port is bound: as PID 1 of a container the process would drop a SIGTERM that
+    // arrives once it is reachable.
     let mut signals = Signals::install();
     let (stop, stopped) = watch::channel(false);
 
@@ -136,6 +138,8 @@ async fn main() -> ExitCode {
                         tracing::error!("mock worker task panicked: {e}");
                     }
                     if workers.is_empty() {
+                        // A warning: a launcher quotes the last ERROR line, the worker's own
+                        // reason.
                         tracing::warn!(
                             "the last mock worker stopped; nothing left to serve, exiting with a failure status"
                         );

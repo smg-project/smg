@@ -81,6 +81,8 @@ impl Default for LoggingConfig {
     }
 }
 
+/// Whether stdout gets color: yes when `FORCE_COLOR` or `CLICOLOR_FORCE` is true, else on a
+/// terminal unless `NO_COLOR` is set.
 pub fn color_for_stdout() -> bool {
     color_for(
         io::stdout().is_terminal(),
@@ -268,6 +270,7 @@ fn install<W: Write + Send + 'static>(sink: W, name: &'static str) -> LossyWrite
     writer
 }
 
+/// Lines each writer's queue has dropped since the process started, by sink.
 pub fn dropped_lines() -> Vec<(&'static str, usize)> {
     SINKS
         .lock()
@@ -414,8 +417,9 @@ fn build_workspace_filter(level_filter: &str) -> String {
 
 type FilterLayer = Box<dyn Layer<Registry> + Send + Sync + 'static>;
 
-/// Callers must validate with `EnvFilter` first. Fall back for empty items, span or field syntax
-/// and empty levels, where `Targets` parses differently from `EnvFilter`.
+/// Callers must validate with `EnvFilter` first. Strip empty items, which `Targets` reads as
+/// match-all TRACE; fall back for span or field syntax and empty levels, where `Targets` parses
+/// differently from `EnvFilter`.
 fn targets_for(directives: &str) -> Option<Targets> {
     let items: Vec<&str> = directives
         .split(',')

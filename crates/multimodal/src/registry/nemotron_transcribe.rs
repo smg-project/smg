@@ -1,6 +1,3 @@
-//! Native vLLM Nemotron-3.5-Transcribe: one `<|audio|>` anchor expands to
-//! one position per audio-tower embedding; the tower receives waveforms.
-
 use std::collections::HashMap;
 
 use serde_json::Value;
@@ -24,15 +21,12 @@ const ARCHITECTURE: &str = "Nemotron3_5TranscribeForConditionalGeneration";
 pub(crate) mod transcription {
     use crate::registry::transcription::{PromptTooLong, TranscriptionFamily, UnsupportedLanguage};
 
-    /// The instruction of the checkpoint's processor config. It asks for the
-    /// language as spoken, so the model reads neither a caller prompt nor a
-    /// requested language.
+    /// The instruction of the checkpoint's processor config; it asks for the language as spoken, so
+    /// the model reads neither a caller prompt nor a requested language.
     const INSTRUCTION: &str = "Audio transcription. Language: as spoken. \
         Wording: verbatim, including fillers and repetitions. \
         Formatting: punctuation and capitalization. Output: transcript only.";
 
-    /// Nemotron-3.5-Transcribe: the audio and the instruction in the user
-    /// turn, with thinking off; no system prompt and no continuation.
     pub(crate) struct NemotronTranscribe;
 
     impl TranscriptionFamily for NemotronTranscribe {

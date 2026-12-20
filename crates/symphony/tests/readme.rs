@@ -141,8 +141,8 @@ fn every_tables_structural_tag_is_written_when_asked() {
     };
     let directory = PathBuf::from(directory);
     fs::create_dir_all(&directory).expect("the directory");
-    // Only files named as this test names them are removed, so a directory holding anything else
-    // keeps it.
+    // `tools/compile_structural_tags.py` compiles every file with these endings, so old ones go
+    // first; files named otherwise stay.
     for entry in fs::read_dir(&directory).expect("the directory's entries") {
         let path = entry.expect("an entry").path();
         let name = path

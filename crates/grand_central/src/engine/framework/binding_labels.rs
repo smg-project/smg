@@ -21,6 +21,7 @@ impl Engine {
         self.seat_flags |= LABELS;
         #[cfg(feature = "in-process")]
         {
+            // A pair draw can reach any row, so a labelled binding takes none.
             entry.pair_drawn = DrawnPair::No;
             let drawn = |kind| self.bindings.iter().any(|entry| entry.pair_drawn == kind);
             self.pairs_drawn_in = [drawn(DrawnPair::Two), drawn(DrawnPair::ItsPass)];
@@ -107,7 +108,6 @@ impl Engine {
         Some(self.lend_binding(to, at))
     }
 
-    /// Forward it only if [`Self::pair_lent`] found a loan.
     #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn lend_prefill_on(

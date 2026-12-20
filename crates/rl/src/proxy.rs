@@ -35,6 +35,7 @@ pub(crate) const BODY_CAP: usize = 1 << 20;
 /// deliberately absent: it authenticates the caller to SMG, not to the engine.
 const FORWARDED_HEADERS: &[&str] = &["x-request-id", "traceparent", "tracestate"];
 
+/// Everything needed to replay a caller's request against one engine.
 #[derive(Debug, Clone)]
 pub struct ProxyRequest {
     pub method: Method,

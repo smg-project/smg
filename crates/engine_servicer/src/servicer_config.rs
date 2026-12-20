@@ -13,6 +13,8 @@ use crate::{
     DEFAULT_ENGINE_STARTUP_CEILING, DEFAULT_ENGINE_STARTUP_TIMEOUT,
 };
 
+/// The settings of a servicer that do not depend on its engine: where it binds, where its engines
+/// dial in, and how long their start and their silence may last.
 #[derive(Debug, Clone)]
 pub struct ServicerConfig {
     pub bind_address: String,
@@ -42,6 +44,8 @@ pub struct ServicerConfig {
 }
 
 impl ServicerConfig {
+    /// A servicer on `bind_address` for one engine dialing `handshake_address`, data plane under
+    /// `ipc_base_url`, with the crate's default bounds and no tokenizer, metrics or warm-up mark.
     pub fn new(
         bind_address: impl Into<String>,
         ipc_base_url: impl Into<String>,

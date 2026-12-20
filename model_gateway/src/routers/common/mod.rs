@@ -135,6 +135,8 @@ pub(crate) fn attach_sized_body(
     }
 }
 
+/// Benchmark entry points to the routers' selection: regular and pair placement over one model's
+/// registered workers, each run as a router runs it for a request.
 #[cfg(any(test, feature = "test-util"))]
 pub mod bench_support {
     use std::{hint::black_box, sync::Arc};
@@ -169,6 +171,7 @@ pub mod bench_support {
         },
     };
 
+    /// The router a bench request is placed by, HTTP or gRPC, which picks the regular pool it uses.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Route {
         Http,
@@ -233,10 +236,13 @@ pub mod bench_support {
         }
     }
 
+    /// The wire a retry's retained plan was built for, as the gRPC stage keeps it with a request it
+    /// may send again: a runtime and a transport, with no media reference.
     #[derive(Clone, Copy, Debug)]
     pub struct RetainedWire(WireConstraint);
 
     impl RetainedWire {
+        /// The wire of a plan built for `worker`.
         pub fn of(worker: &dyn Worker) -> Self {
             Self(WireConstraint {
                 runtime: worker.metadata().spec.runtime_type,
@@ -249,6 +255,8 @@ pub mod bench_support {
         }
     }
 
+    /// The form of a request's end that [`route_classic_ended`] and [`route_pair_ended`] run after
+    /// they place the request.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Ended {
         Passed,
@@ -343,16 +351,21 @@ pub mod bench_support {
         Arc::as_ptr(worker).addr()
     }
 
+    /// Hands the classic policies the load feed the monitor would publish.
     pub fn attach_loads(policies: &PolicyRegistry, loads: Option<LoadReceiver>) {
         policies.set_load_receiver(loads);
     }
 
+    /// Sets a pair gateway's side policies on `policies` as the router factory sets them at the
+    /// start: each side's own policy of `config`, or its main policy.
     pub fn set_pair_sides(policies: &PolicyRegistry, config: &RouterConfig) {
         let main = &config.policy;
         policies.set_side_policy(Side::Prefill, config.mode.get_prefill_policy(main));
         policies.set_side_policy(Side::Decode, config.mode.get_decode_policy(main));
     }
 
+    /// One request's routing under the classic policies on `route`: placement, the chosen worker's
+    /// overload check and its load guard; `None` when nothing is placed or the worker sheds.
     pub fn route_classic(
         registry: &WorkerRegistry,
         policies: &PolicyRegistry,
@@ -378,6 +391,8 @@ pub mod bench_support {
         Some(went)
     }
 
+    /// [`route_classic`] on the regular HTTP router, which asks the controller and places by its
+    /// answer when a controller decides the request.
     pub async fn route_asked(
         registry: &WorkerRegistry,
         policies: &PolicyRegistry,
@@ -417,6 +432,8 @@ pub mod bench_support {
         Some(went)
     }
 
+    /// [`route_classic`] under a candidate filter that refuses the worker whose URL ends in
+    /// `-0000:9000` and takes every other.
     pub fn route_ruled(
         registry: &WorkerRegistry,
         policies: &PolicyRegistry,
@@ -454,6 +471,8 @@ pub mod bench_support {
         Some(went)
     }
 
+    /// [`route_classic`] for a request's retry, as the gRPC stage selects again for one
+    /// (`WorkerSelectionStage::reselect_workers`).
     pub fn route_retried(
         registry: &WorkerRegistry,
         policies: &PolicyRegistry,
@@ -482,6 +501,8 @@ pub mod bench_support {
         Some(went)
     }
 
+    /// [`route_retried`] under a candidate filter that refuses the worker whose URL ends in
+    /// `-0001:9000`.
     pub fn route_retried_refused(
         registry: &WorkerRegistry,
         policies: &PolicyRegistry,
@@ -510,6 +531,8 @@ pub mod bench_support {
         Some(went)
     }
 
+    /// [`route_classic`] for a request that holds its prompt as text and no token ids, as a request
+    /// the HTTP router did not tokenize does.
     pub fn route_text(
         registry: &WorkerRegistry,
         policies: &PolicyRegistry,
@@ -535,6 +558,8 @@ pub mod bench_support {
         Some(went)
     }
 
+    /// One request's routing through a pair gateway's classic placement on the gRPC wire: a pair
+    /// placed over the model's pair index and each side's load taken and released.
     pub fn route_pair(
         registry: &WorkerRegistry,
         policies: &PolicyRegistry,
@@ -593,6 +618,7 @@ pub mod bench_support {
         Some(went)
     }
 
+    /// [`route_pair`] as the HTTP pair router places a pair.
     pub fn route_pair_asked(
         registry: &WorkerRegistry,
         policies: &PolicyRegistry,
@@ -607,6 +633,8 @@ pub mod bench_support {
         route_pair_by(registry, policies, model, tokens, answer)
     }
 
+    /// [`route_classic`] followed by `end`'s form of the request's end, where [`route_classic`]
+    /// drops its load guard at once.
     pub fn route_classic_ended(
         registry: &WorkerRegistry,
         policies: &PolicyRegistry,
@@ -700,6 +728,7 @@ pub mod bench_support {
         Some(went)
     }
 
+    /// [`route_pair`] followed by `end`'s form of each side's end.
     pub fn route_pair_ended(
         registry: &WorkerRegistry,
         policies: &PolicyRegistry,
@@ -770,6 +799,7 @@ pub mod bench_support {
         cache_trace::configured()
     }
 
+    /// One model's regular pool over the gRPC pipeline and its policies.
     pub struct RegularPath {
         registry: Arc<WorkerRegistry>,
         policies: Arc<PolicyRegistry>,
@@ -777,6 +807,7 @@ pub mod bench_support {
     }
 
     impl RegularPath {
+        /// The regular pool of `model` as `registry` holds it at each placement.
         pub fn new(
             registry: Arc<WorkerRegistry>,
             policies: Arc<PolicyRegistry>,
@@ -789,6 +820,8 @@ pub mod bench_support {
             }
         }
 
+        /// One placement of a request carrying `tokens`, with no filter, no wire pin and no tried
+        /// engine: the pool drawn from the registry and one policy pick over it.
         pub fn place(&self, tokens: Option<&[u32]>) -> Option<Arc<dyn Worker>> {
             self.select(PlacementInputs {
                 tokens,
@@ -796,6 +829,8 @@ pub mod bench_support {
             })
         }
 
+        /// [`Self::place`] under a candidate filter that refuses nobody, as the gRPC pipeline hands
+        /// one on a request's first attempt.
         pub fn place_filtered(&self, tokens: Option<&[u32]>) -> Option<Arc<dyn Worker>> {
             let everyone = |_: &dyn Worker| true;
             self.select(PlacementInputs {
@@ -805,6 +840,8 @@ pub mod bench_support {
             })
         }
 
+        /// [`Self::place`] as the HTTP router runs a request's first attempt: under the candidate
+        /// filter a new request's attempt ledger hands.
         pub fn place_first_attempt(&self, tokens: Option<&[u32]>) -> Option<Arc<dyn Worker>> {
             AttemptLedger::default().with_candidate_filter(|candidate_filter| {
                 self.select(PlacementInputs {
@@ -830,6 +867,7 @@ pub mod bench_support {
         }
     }
 
+    /// One model's fleet, its policies and its pair index over the gRPC wire.
     pub struct PairPath {
         registry: Arc<WorkerRegistry>,
         policies: Arc<PolicyRegistry>,
@@ -838,6 +876,7 @@ pub mod bench_support {
     }
 
     impl PairPath {
+        /// The pair index of `model` over the workers `registry` holds now.
         pub fn new(
             registry: Arc<WorkerRegistry>,
             policies: Arc<PolicyRegistry>,
@@ -854,6 +893,8 @@ pub mod bench_support {
             }
         }
 
+        /// One placement of a request carrying `tokens`, with no admission window: the prefill and
+        /// the decode paired with it.
         pub async fn place(
             &self,
             tokens: Option<&[u32]>,

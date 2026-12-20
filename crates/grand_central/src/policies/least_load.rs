@@ -29,6 +29,8 @@ pub(crate) fn profile() -> ProfileSpec {
     }
 }
 
+/// Scores a worker by its expected wait: owed token work over its drain rate plus a KV-pressure
+/// term, counting the dispatches made since its last report.
 #[derive(Debug)]
 pub struct LeastLoad {
     pub kv_pressure_weight: f32,
@@ -54,8 +56,9 @@ pub(crate) fn reserve_decode_waits(rows: usize) {
 
 const LISTED: usize = 32;
 
-/// Share of mean_prefill_tokens charged on Role::Single per running request: aggregated workers
-/// mostly decode while running, whereas newly credited sends are full prefills.
+/// Share of mean_prefill_tokens charged on Role::Single per reported running request and, where a
+/// peer reports, per unreported request in flight: aggregated workers mostly decode while running,
+/// whereas newly credited sends are full prefills.
 const SINGLE_RUNNING_SHARE: f32 = 0.25;
 
 /// Flat cap on active KV share (~32.3x weight, 4.85 s at default 0.15) so owed
@@ -122,14 +125,17 @@ impl LeastLoad {
         }
     }
 
+    /// The dispatches to `worker`, over all its ranks, that no report reflects yet.
     pub fn held(&self, worker: WorkerId) -> usize {
         self.sent.credits().held(worker)
     }
 
+    /// The dispatches to rank `dp_rank` of `worker` that no report reflects yet.
     pub fn held_at(&self, worker: WorkerId, dp_rank: u16) -> usize {
         self.sent.credits().held_at(worker, dp_rank)
     }
 
+    /// Decode stays at 1.0 so reported running decodes and unsized decode bookings stay symmetric.
     #[inline(always)]
     fn running_work_share(role: Role) -> f32 {
         if role == Role::Single {

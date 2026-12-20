@@ -14,7 +14,8 @@ const DEFAULT_TOP_P: f32 = 0.95;
 
 const DEFAULTS_MARKERS: [&str; 5] = ["glm-5", "glm5", "glm_5", "glm-4.6", "glm-4.7"];
 
-/// Spellings must match the multimodal registry (`registry/glm53_flash.rs`).
+/// The GLM-5.3 series, which cannot switch thinking off; GLM-5-Next is left out, as its contract
+/// is not recorded.
 const GLM53_MARKERS: [&str; 5] = ["glm-5.3", "glm5.3", "glm_5.3", "glm-5-3", "glm5-3"];
 
 const GLM53_FLASH_MARKERS: [&str; 5] = [

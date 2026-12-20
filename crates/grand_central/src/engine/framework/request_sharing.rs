@@ -4,8 +4,6 @@
 
 use std::cell::Cell;
 
-#[cfg(doc)]
-use super::Engine;
 use super::{
     profile_index, slot, Binding, HeadPlaces, NamedBy, Plan, Profile, RequestMatch, RowTests,
     PHASES,

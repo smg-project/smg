@@ -24,10 +24,14 @@ use crate::{
     policies::consistent_hashing::LentRing,
 };
 
+/// A request's headers as the engine reads them: only the spec's routing, client, target, priority
+/// and view headers, plus host-named headers for decision lookup and profile selection.
 pub trait HeaderRead {
     /// Return the value if present. The caller supplies a lowercase name.
     fn header(&self, name: &str) -> Option<&[u8]>;
 
+    /// The value of the header `name`, parsed once at spec application; the default asks
+    /// [`Self::header`] with its lowercase text.
     fn header_by(&self, name: &http::HeaderName) -> Option<&[u8]> {
         self.header(name.as_str())
     }
@@ -194,14 +198,19 @@ impl<'a> FromIterator<Header<'a>> for ShownList<'a> {
     }
 }
 
+/// The caller's lookup keys for a borrowed tree or placement map.
 pub trait PromptEntry {
+    /// The lookup key of the prompt's token ids in pages of `page` tokens; `None` without token
+    /// ids.
     fn token_key(&self, page: usize) -> Option<TokenKey<'_>>;
 
+    /// The lookup key of the prompt's text in a borrowed string tree; `None` by default.
     fn text_key(&self) -> Option<TextKey<'_>> {
         None
     }
 }
 
+/// A request's prompt for the engine; build it between awaits, as it is neither `Send` nor `Sync`.
 #[derive(Clone, Copy)]
 #[non_exhaustive]
 pub struct Prompt<'a> {
@@ -213,6 +222,8 @@ pub struct Prompt<'a> {
 }
 
 impl Prompt<'_> {
+    /// A prompt with no field set: code outside the crate starts here and assigns the fields it
+    /// has.
     pub const NONE: Self = Self {
         tokens: None,
         text: None,
@@ -284,6 +295,8 @@ pub struct PlaceRequest<'a> {
 }
 
 impl<'a> PlaceRequest<'a> {
+    /// A first attempt with only the resolved model and lists: everything else starts absent, false
+    /// or zero.
     #[must_use]
     pub fn of(model: &'a str, lists: WorkerLists<'a>) -> Self {
         Self {
@@ -346,6 +359,7 @@ impl<'a> PlaceRequest<'a> {
         self.refusal_amount_kept.and_then(Cell::get)
     }
 
+    /// The accepted placement's fallback, if the host lent a cell for it.
     #[must_use]
     pub fn lifted_veto(&self) -> LiftedVeto {
         self.lifted_veto_kept.map_or(LiftedVeto::None, Cell::get)
@@ -464,6 +478,8 @@ impl PlaceRequest<'_> {
     }
 }
 
+/// `priority` is the host's number until the call makes a band: a binding lookup before that
+/// takes [`PlaceRequest::stated_band`].
 #[inline]
 pub(super) fn matched_of<'a>(request: &PlaceRequest<'a>) -> RequestFacts<'a> {
     let prompt = request.prompt;

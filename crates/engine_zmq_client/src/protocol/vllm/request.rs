@@ -36,6 +36,7 @@ pub enum EngineCoreRequestType {
 }
 
 impl EngineCoreRequestType {
+    /// Decode the single-byte request-type frame; `None` when the frame names no known type.
     pub fn from_frame(frame: &[u8]) -> Option<Self> {
         let [value] = frame else {
             return None;
@@ -49,6 +50,7 @@ impl EngineCoreRequestType {
         }
     }
 
+    /// Encode as the single-byte frame used on the engine input socket.
     pub fn to_frame(self) -> Bytes {
         Bytes::from_static(match self {
             Self::Add => b"\x00",
@@ -59,11 +61,14 @@ impl EngineCoreRequestType {
     }
 }
 
+/// Extra kwargs consumed by engine-side reasoning parsers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReasoningParserKwargs {
     pub chat_template_kwargs: HashMap<String, serde_json::Value>,
 }
 
+/// A request's `mm_features`: built by this client from preprocessed tensors (`Typed`), or the
+/// msgpack vLLM's own input processor wrote, relayed as it is (`Raw`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum MmFeaturesPayload {
@@ -78,6 +83,7 @@ impl From<MmFeatures> for MmFeaturesPayload {
 }
 
 impl MmFeaturesPayload {
+    /// The features when this client built them.
     pub fn typed(&self) -> Option<&MmFeatures> {
         match self {
             Self::Typed(features) => Some(features),
@@ -136,6 +142,7 @@ pub struct EngineCoreRequest {
 }
 
 impl EngineCoreRequest {
+    /// An error when the request sets `prompt_embeds`, which this client does not support.
     pub fn validate(&self) -> Result<()> {
         if self.prompt_embeds.is_some() {
             return Err(Error::UnsupportedField {
@@ -280,6 +287,8 @@ impl TensorFields for EngineCoreRequest {
     }
 }
 
+/// A utility RPC to one engine (`EngineCoreRequestType::Utility`): the positional tuple vLLM's
+/// client sends, `(client_index, call_id, method, args)`.
 #[derive(Debug, Clone, PartialEq, Serialize_tuple, Deserialize_tuple)]
 pub struct UtilityCall {
     pub client_index: u32,

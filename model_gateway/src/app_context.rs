@@ -76,6 +76,7 @@ fn left_out_line(left: &[LeftOut]) -> String {
     )
 }
 
+/// Why an `AppContext` could not be built: a required field unset or an invalid configuration.
 #[derive(Debug)]
 pub enum AppContextBuildError {
     MissingField(&'static str),
@@ -265,8 +266,6 @@ fn default_max_concurrent_requests() -> usize {
     (cores * DEFAULT_INFLIGHT_PER_CORE).max(DEFAULT_INFLIGHT_FLOOR)
 }
 
-/// `max_concurrent_requests` 0 disables admission control (`None`) and -1 takes the host-derived
-/// default.
 pub(crate) fn effective_max_concurrent_requests(configured: i32) -> Option<usize> {
     match configured {
         0 => None,
@@ -350,6 +349,7 @@ impl AppContext {
         self.worker_follower.is_some()
     }
 
+    /// Create AppContext from config with all components initialized.
     pub fn from_config(
         router_config: RouterConfig,
         request_timeout_secs: u64,
@@ -427,7 +427,7 @@ fn shed_retry_after_secs(interval: Duration) -> u64 {
 }
 
 /// A controller keeps one session under a name, so two gateways stating one name end each other's
-/// session; port 0 gets a random name.
+/// session; port 0 gets a random name. 253 bytes is the controller's bound on a stated name.
 fn gateway_name(hostname: Option<String>, port: u16) -> String {
     hostname
         .filter(|host| !host.is_empty() && port != 0)
@@ -508,6 +508,8 @@ impl AppContextBuilder {
         self
     }
 
+    /// Sets the tenant rate limiter to one the caller built, instead of one built from the
+    /// configuration.
     pub fn rate_limit_manager(mut self, rate_limit_manager: Option<Arc<RateLimitManager>>) -> Self {
         self.rate_limit_manager = rate_limit_manager;
         self
@@ -777,6 +779,7 @@ impl AppContextBuilder {
         })
     }
 
+    /// A builder with every component made from `router_config`, ready for [`Self::build`].
     pub async fn from_config(
         router_config: RouterConfig,
         request_timeout_secs: u64,
@@ -1297,6 +1300,8 @@ impl AppContextBuilder {
         self
     }
 
+    /// Starts Grand Central's engine for a context a test builds by hand, with the start's own two
+    /// steps and nothing added: `policy_in_force`, then `start_engine`.
     #[cfg(any(test, feature = "test-util"))]
     pub fn start_engine_by_hand(
         config: &RouterConfig,
@@ -1319,6 +1324,8 @@ impl AppContextBuilder {
         Ok(())
     }
 
+    /// Starts Grand Central's engine for a bench, which has no context or load monitor:
+    /// `policy_in_force` over the stock stages, then `start_engine`.
     #[cfg(any(test, feature = "test-util"))]
     pub fn start_engine_for_bench(
         config: &RouterConfig,
@@ -1363,7 +1370,6 @@ impl AppContextBuilder {
             .await
             .map_err(|e| format!("Failed to initialize MCP orchestrator: {e}"))?;
 
-        // Store the initialized orchestrator in the OnceLock
         mcp_orchestrator_lock
             .set(Arc::new(orchestrator))
             .map_err(|_| "Failed to set MCP orchestrator in OnceLock".to_string())?;

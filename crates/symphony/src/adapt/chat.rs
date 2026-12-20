@@ -11,10 +11,12 @@ use openai_protocol::{
 use super::fold::fold;
 use crate::event::{Event, FinishReason};
 
+/// The stream choice one event produces for the choice at `choice`, if it produces one.
 pub fn delta(choice: u32, event: &Event<'_>) -> Option<ChatStreamChoice> {
     delta_without_role(choice, event).map(with_role)
 }
 
+/// [`delta`] without the assistant role on the delta (see [`into_delta_without_role`]).
 pub fn delta_without_role(choice: u32, event: &Event<'_>) -> Option<ChatStreamChoice> {
     match event {
         Event::Content(text) | Event::Malformed { text, .. } => {
@@ -35,6 +37,8 @@ pub fn delta_without_role(choice: u32, event: &Event<'_>) -> Option<ChatStreamCh
     }
 }
 
+/// [`delta`] over an event the caller gives up, so the choice takes the event's text without
+/// copying it.
 pub fn into_delta(choice: u32, event: Event<'_>) -> Option<ChatStreamChoice> {
     into_delta_without_role(choice, event).map(with_role)
 }
@@ -61,8 +65,8 @@ pub fn into_delta_without_role(choice: u32, event: Event<'_>) -> Option<ChatStre
     }
 }
 
-/// A tool call's start, its arguments and the finish are owned either way and come through
-/// [`into_delta_without_role`].
+/// The choice takes the event's text without a copy; a tool call's start, its arguments and the
+/// finish are owned either way and come through [`into_delta_without_role`].
 pub fn into_delta_ref(choice: u32, event: Event<'_>) -> Option<ChatStreamChoiceRef<'_>> {
     match event {
         Event::Content(text) | Event::Malformed { text, .. } => {
@@ -182,6 +186,7 @@ fn unfinished(choice: u32, delta: ChatMessageDelta) -> ChatStreamChoice {
     }
 }
 
+/// The stream choices a sequence of events produces, in order.
 pub fn deltas<'a, 'd: 'a>(
     choice: u32,
     events: impl IntoIterator<Item = &'a Event<'d>>,

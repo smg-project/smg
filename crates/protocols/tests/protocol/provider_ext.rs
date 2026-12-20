@@ -399,7 +399,7 @@ fn vendor_model_ids_in_paths_and_aggregator_prefixes_keep_kimi_extensions() {
 #[test]
 fn stripping_runs_before_validation_so_tool_choice_required_needs_request_tools() {
     // A tool-choice `required` check runs after the system-message tools are stripped for non-Kimi
-    // models, so nothing can satisfy it and the result is a 400.
+    // models, so without request tools nothing can satisfy it and the result is a 400.
     let mut req: ChatCompletionRequest = serde_json::from_value(json!({
         "model": "gpt-4o",
         "messages": [

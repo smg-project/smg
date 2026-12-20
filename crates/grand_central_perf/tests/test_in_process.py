@@ -141,6 +141,21 @@ class Workloads(unittest.TestCase):
         self.assertNotIn("plant()", parse)
         self.assertIn("plant();", main[main.index("threads::fits(&run)") : first_dispatch])
 
+    def test_session_affinity_pinned_republishes_after_apply_and_pins_forever(self):
+        source = BENCH.with_suffix(".rs").read_text()
+        main = source.split("fn main() {", 1)[1]
+        self.assertNotIn('"session_affinity_pinned"', main)
+        self.assertIn("run.cell.seeds", main)
+        seed_fn = source.split("fn seed_pinned_sessions(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("mut host: Host", seed_fn)
+        after_apply = seed_fn.split(".apply(", 1)[1]
+        republish = "published_with(workers, host.list.summary().cloned())"
+        self.assertIn(republish, after_apply)
+        self.assertIn("SessionExpiry::Never", after_apply)
+        self.assertLess(after_apply.index(republish), after_apply.index(".place("))
+        seed_spec = source.split("fn session_affinity_seed(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("ttl_s = u32::MAX", seed_spec)
+
 
 @unittest.skipUnless("IN_PROCESS" in os.environ, "requires the in_process benchmark")
 class InProcess(unittest.TestCase):
@@ -561,6 +576,15 @@ class InProcess(unittest.TestCase):
                     else:
                         self.assertNotEqual(run.returncode, 0, run.stdout)
                         self.assertNotIn("decisions=", run.stdout)
+
+    def test_session_affinity_pinned_scores_seeded_pins_and_refuses_new_keys(self):
+        run = self.bench("--cell", "session_affinity_pinned", "--entry", "place_keyed")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("decisions=2", run.stdout.split())
+        self.assertIn("entry=place_keyed", run.stdout.split())
+        self.refuses(
+            "--new-keys", "1", "--cell", "session_affinity_pinned", "--entry", "place_keyed"
+        )
 
 
 if __name__ == "__main__":

@@ -10,20 +10,24 @@ pub struct MediaItemHints {
 }
 
 impl MediaItemHints {
+    /// Whether any sizing or sampling hint (`max_long_side_pixel`, `fps`) is set.
     pub fn has_sizing_hints(&self) -> bool {
         self.max_long_side_pixel.is_some() || self.fps.is_some()
     }
 
+    /// Whether a per-item `detail` hint is set.
     pub fn has_detail(&self) -> bool {
         self.detail.is_some()
     }
 
+    /// Whether any hint (`max_long_side_pixel`, `fps`, or `detail`) is set.
     pub fn is_set(&self) -> bool {
         self.has_sizing_hints() || self.has_detail()
     }
 }
 
 impl MediaRef {
+    /// The per-item hints this reference carries.
     pub fn item_hints(&self) -> MediaItemHints {
         MediaItemHints {
             max_long_side_pixel: self.max_long_side_pixel,
@@ -32,14 +36,15 @@ impl MediaRef {
         }
     }
 
+    /// Put `hints` on this reference, replacing any it carried.
     pub fn set_item_hints(&mut self, hints: MediaItemHints) {
         self.max_long_side_pixel = hints.max_long_side_pixel;
         self.fps = hints.fps;
         self.detail = hints.detail;
     }
 
-    /// Only a worker that advertises `GetServerInfoResponse.mm_item_hints` may take a sizing or
-    /// sampling hint.
+    /// Whether this reference carries a sizing or sampling hint, which only a worker that
+    /// advertises `GetServerInfoResponse.mm_item_hints` may take.
     pub fn has_sizing_hints(&self) -> bool {
         self.max_long_side_pixel.is_some() || self.fps.is_some()
     }
@@ -50,6 +55,8 @@ impl MediaRef {
         self.detail.is_some()
     }
 
+    /// Whether this reference carries any per-item hint (`max_long_side_pixel`, `fps`, or
+    /// `detail`).
     pub fn has_item_hints(&self) -> bool {
         self.has_sizing_hints() || self.has_item_detail()
     }

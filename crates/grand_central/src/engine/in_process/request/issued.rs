@@ -3,6 +3,8 @@ use std::cell::OnceCell;
 use super::HeaderRead;
 use crate::document::spec::routing_key::ISSUED_BYTES;
 
+/// The session id the engine may issue a request: enable `StageRegistry::issuing_session_ids` and
+/// lend each request one via `PlaceRequest::issued_session`.
 pub struct IssuedSession<'h> {
     headers: &'h dyn HeaderRead,
     own: &'h str,
@@ -27,6 +29,7 @@ impl<'h> IssuedSession<'h> {
         }
     }
 
+    /// The issued id in 32 lowercase hex digits, or `None` where none was issued.
     #[must_use]
     pub fn id(&self) -> Option<&str> {
         let (id, _) = self.issued()?;

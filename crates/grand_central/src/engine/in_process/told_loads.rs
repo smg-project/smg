@@ -1,6 +1,5 @@
-//! Tells the stages that keep load reports each joined worker's new report before the task keeps
-//! the snapshot, so a report is told before a decision can read it. Of two reports with no snapshot
-//! taken between, the earlier is told to no stage.
+//! Tells the stages that keep load reports each joined worker's new report. Of two reports with no
+//! snapshot taken between, the earlier is told to no stage.
 
 use std::{mem, sync::Arc};
 

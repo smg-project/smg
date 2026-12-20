@@ -344,8 +344,6 @@ impl Replication {
         let Some(room) = self.cuts.reserve(now, Held::Room) else {
             return self.serves(term).map(|()| None);
         };
-        // The generation number is read before the document, as an apply holds the door's lock
-        // across the store's entry and the swap.
         if !copies {
             let cut = self.cut(term)?;
             between();
@@ -365,6 +363,8 @@ impl Replication {
                 let published = self.samples.lock();
                 let cut = self.cut(term)?;
                 between();
+                // The number is read before the document, as an apply holds the door's lock
+                // across the store's entry and the swap.
                 let number = self.store.snapshot().spec().generation();
                 let document = self
                     .documents
@@ -1065,6 +1065,7 @@ impl Feed {
         })
     }
 
+    /// Read after the frame's events: a frame never states a head behind them.
     fn head(&self) -> u64 {
         self.source.log.head().seq
     }

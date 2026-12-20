@@ -17,6 +17,8 @@ use openai_protocol::{
 use serde_json::{json, Value};
 use smg_mcp::{ApprovalMode, BuiltinToolType, McpToolSession};
 
+/// The `BuiltinToolType` of a hosted `ResponseTool` (web search, code interpreter, file search,
+/// image generation); `None` for any other tool.
 pub fn builtin_type_for_response_tool(tool: &ResponseTool) -> Option<BuiltinToolType> {
     match tool {
         ResponseTool::WebSearchPreview(_) => Some(BuiltinToolType::WebSearchPreview),
@@ -46,6 +48,7 @@ fn exposed_tool_fields<'a>(
     })
 }
 
+/// Function-tool JSON payloads (`{"type": "function", ...}`) for upstream model calls.
 pub fn function_tools_json(session: &McpToolSession<'_>) -> Vec<Value> {
     exposed_tool_fields(session)
         .map(|(name, description, parameters)| {
@@ -77,6 +80,7 @@ pub fn chat_function_tools(session: &McpToolSession<'_>) -> Vec<Tool> {
         .collect()
 }
 
+/// The session's exposed MCP tools as Responses API function tools.
 pub fn response_tools(session: &McpToolSession<'_>) -> Vec<ResponseTool> {
     exposed_tool_fields(session)
         .map(|(name, description, parameters)| {
@@ -139,6 +143,7 @@ fn mcp_tool_info_json(entry: &smg_mcp::ToolEntry) -> Value {
     Value::Object(info)
 }
 
+/// Typed `mcp_list_tools` output item for one server's exposed tools.
 pub fn mcp_list_tools_item(
     session: &McpToolSession<'_>,
     server_label: &str,
@@ -153,6 +158,7 @@ pub fn mcp_list_tools_item(
     }
 }
 
+/// The JSON form of [`mcp_list_tools_item`], built directly so each tool's schema is copied once.
 pub fn mcp_list_tools_json(
     session: &McpToolSession<'_>,
     server_label: &str,
@@ -179,6 +185,7 @@ pub fn mcp_list_tools_json(
     Value::Object(item)
 }
 
+/// Inject only client-visible MCP metadata and call items into a response output array.
 pub fn inject_client_visible_mcp_output_items(
     session: &McpToolSession<'_>,
     output: &mut Vec<ResponseOutputItem>,
@@ -212,8 +219,8 @@ pub fn inject_client_visible_mcp_output_items(
     }
 }
 
-/// A `readOnlyHint`-based allowed-tools filter is unimplemented and maps to `None`, so the
-/// requested approval mode applies to every binding (over-gate).
+/// A `read_only` filter is unimplemented and ignored, so the approval over-gates: it covers every
+/// tool the entry allows.
 pub fn configure_response_tools_approval(session: &mut McpToolSession<'_>, tools: &[ResponseTool]) {
     for tool in tools {
         let ResponseTool::Mcp(mcp_tool) = tool else {
@@ -246,6 +253,7 @@ pub fn configure_response_tools_approval(session: &mut McpToolSession<'_>, tools
     }
 }
 
+/// True when a JSON tool entry should be hidden from client-facing responses.
 pub fn should_hide_tool_json(
     session: &McpToolSession<'_>,
     tool: &Value,
@@ -262,6 +270,7 @@ pub fn should_hide_tool_json(
     }
 }
 
+/// True when a JSON output item should be hidden from client-facing responses.
 pub fn should_hide_output_item_json(
     session: &McpToolSession<'_>,
     item: &Value,

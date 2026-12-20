@@ -1,5 +1,6 @@
-//! The controller's process series, kept on a recorder of its own rather than the process global,
-//! so an embedding gateway and two controllers in one test keep theirs.
+//! The controller's process series, on a recorder of its own (the histograms written beside its
+//! render) rather than the process global, so an embedding gateway and two controllers in one test
+//! keep theirs.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -52,7 +53,8 @@ pub(crate) const START_TIME_SECONDS: &str = "smg_grand_central_start_time_second
 pub(crate) const REPLICATION_SYNCED: &str = "smg_grand_central_replication_synced";
 pub(crate) const REPLICATION_OFF: &str = "smg_grand_central_replication_off";
 const SETTINGS_MISMATCHES: &str = "smg_grand_central_settings_mismatches";
-/// `0` while it leads and before any such frame, where [`REPLICATION_SYNCED`] is `0` too.
+/// `0` while this replica leads and before any frame left it at its leader's head, where
+/// [`REPLICATION_SYNCED`] is `0` too.
 pub(crate) const REPLICATION_LAG_SECONDS: &str = "smg_grand_central_replication_lag_seconds";
 pub(crate) const REPLICATION_RESTORES_ASKED_TOTAL: &str =
     "smg_grand_central_replication_restores_asked_total";
@@ -90,7 +92,8 @@ pub(crate) const LIFECYCLE_FAULTS_TOTAL: &str = "smg_grand_central_lifecycle_fau
 /// The name stays a literal here, as every series this module declares, because the metrics page's
 /// guard reads them; a case holds it to the engine's.
 pub(crate) const POLICY_FAULTS_TOTAL: &str = "smg_policy_faults_total";
-/// A count read under another policy document is added whole: a document starts its counts at zero.
+/// A scrape adds what each count grew by; one read under another policy document is added whole, as
+/// a document starts its counts at zero.
 pub(crate) const POLICY_SHADOW_DECISIONS_TOTAL: &str = "smg_policy_shadow_decisions_total";
 pub(crate) const WORKER_HEALTH_CHECKS_TOTAL: &str = "smg_worker_health_checks_total";
 pub(crate) const ENGINE_RUNNING_REQUESTS: &str = "smg_engine_running_requests";
@@ -121,7 +124,7 @@ pub(crate) struct Metrics {
     mismatches: Mismatches,
     mismatch_gauge: Gauge,
     restores: Counter,
-    /// The lease's takeovers, `synced="false"` first, from that sample too.
+    /// The lease's takeovers, `synced="false"` first, from the state's sample.
     takeovers: [Counter; 2],
     step_failures: [Counter; FailedStep::KINDS.len()],
     election: OnceLock<Arc<StepFailures>>,
@@ -136,8 +139,8 @@ pub(crate) struct Metrics {
     lifecycle_faults: Counter,
     policy_faults: [Counter; 3],
     render_queue: SerialTurn,
-    /// Held from a scrape's sample of the state to the end of its render, so one scrape reads a
-    /// shadow count and adds its growth in one turn.
+    /// Held from a scrape's sample of the state to the end of its render, so no other scrape writes
+    /// the gauges between, and one scrape reads a shadow count and adds its growth in one turn.
     scrape: Mutex<ShadowsRead>,
     recorder: PrometheusRecorder,
     spec: OnceLock<SpecSeries>,

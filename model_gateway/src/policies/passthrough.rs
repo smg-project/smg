@@ -8,6 +8,7 @@ use tracing::warn;
 
 use super::{LoadBalancingPolicy, SelectWorkerInfo};
 
+/// A policy for single-backend deployments that sends every request to the first worker it admits.
 #[derive(Debug, Default)]
 pub struct PassthroughPolicy {
     warned_multi_worker: AtomicBool,

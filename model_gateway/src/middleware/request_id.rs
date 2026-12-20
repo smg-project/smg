@@ -113,6 +113,8 @@ pub struct RequestIdLayer {
 }
 
 impl RequestIdLayer {
+    /// Takes a request's ID from the first of `headers` it carries, in order; names that are not
+    /// valid header names are skipped.
     pub fn new(headers: Vec<String>) -> Self {
         Self {
             headers: Arc::new(
@@ -174,6 +176,7 @@ where
                 let (id, value) = match header_value.to_str() {
                     Ok(id) if is_acceptable_inbound_id(id) => (id.to_owned(), header_value.clone()),
                     _ => {
+                        // Never echo or log a rejected ID, only its length.
                         tracing::debug!(
                             target: "smg::request",
                             header = %header_name,

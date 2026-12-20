@@ -2,6 +2,7 @@ use std::{collections::HashMap, path::PathBuf};
 
 use serde::{de, Deserialize, Deserializer, Serialize};
 
+/// Why a provider refuses its settings.
 #[derive(Debug, thiserror::Error)]
 pub enum DiscoveryConfigError {
     #[error("Validation failed: {reason}")]
@@ -83,6 +84,7 @@ where
         .map_err(de::Error::custom)
 }
 
+/// Kubernetes worker discovery: Pods matching a selector become workers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KubernetesDiscoveryConfig {
     /// None = all namespaces
@@ -165,6 +167,7 @@ fn default_discovery_check_interval_secs() -> u64 {
     DEFAULT_DISCOVERY_CHECK_INTERVAL_SECS
 }
 
+/// File worker discovery: the workers listed in a JSON manifest on disk.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FileDiscoveryConfig {
     pub path: PathBuf,
@@ -172,6 +175,7 @@ pub struct FileDiscoveryConfig {
     pub check_interval_secs: u64,
 }
 
+/// Slurm worker discovery: one worker on every node of each running job whose name maps to a type.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SlurmDiscoveryConfig {
     #[serde(default)]
@@ -196,6 +200,8 @@ pub struct SlurmDiscoveryConfig {
     pub check_interval_secs: u64,
 }
 
+/// Consul worker discovery: the instances of one Consul service whose health checks all pass, each
+/// configured by its `smg_*` service metadata.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConsulDiscoveryConfig {
     pub service: String,

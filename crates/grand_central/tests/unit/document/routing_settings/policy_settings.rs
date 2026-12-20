@@ -23,7 +23,8 @@ fn each_policy_name_at_its_flags_defaults_is_its_preset() {
 }
 
 /// The converter replaces a preset's stage at the preset's weight and carries no other parameter,
-/// so a preset scorer with parameters must have a weight alone.
+/// so a preset scorer with parameters must have a weight alone, save `consistent-hash`, which the
+/// converter writes whole.
 #[test]
 fn every_presets_scorer_with_parameters_has_a_weight_alone() {
     for name in PRESETS {

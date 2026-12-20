@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-/// `Eq`/`Hash` are omitted because `load: f64` can be NaN.
+/// Gossiped as positional bincode: keep the field order, and give a new field a legacy layout in
+/// the gateway's `worker_sync` adapter. `Eq`/`Hash` are omitted because `load: f64` can be NaN.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct WorkerState {
     pub worker_id: String,

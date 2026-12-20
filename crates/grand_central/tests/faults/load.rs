@@ -299,7 +299,7 @@ fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
-/// With neither, the connection's close ends the body.
+/// With neither `Content-Length` nor chunks, the connection's close ends the body.
 fn framed_body(head: &str, rest: &[u8]) -> Result<Vec<u8>, String> {
     if let Some(length) = header(head, "content-length") {
         let length: usize = length

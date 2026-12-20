@@ -59,6 +59,8 @@ fn folded(facts: &RequestFacts<'_>, blocks: usize) -> u64 {
 /// Match the gateway's `prefix_hash` when cutting text heads.
 const CHARS_PER_TOKEN: usize = 4;
 
+/// A prompt prefix or routing value borrowed for
+/// [`LentRing::head_position`](crate::policies::consistent_hashing::LentRing::head_position).
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[expect(clippy::exhaustive_enums, reason = "a caller answers every case")]
 pub enum Head<'a> {

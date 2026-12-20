@@ -1,5 +1,8 @@
 //! Refuses the shapes the public Messages API refuses with `invalid_request_error`, before
-//! rendering; `top_p` 0 and `top_k` outside 1 to `i32::MAX` are refused because engines require it.
+//! rendering. Tighter on purpose: `top_p` 0 and `top_k` outside 1 to `i32::MAX` are refused, as the
+//! engines' wires cannot tell a zero from a field left out and carry `top_k` as an `i32`.
+//! Thinking beside `temperature` or a forced `tool_choice`, and the per-model output-token cap, are
+//! not refused: a served model may take them.
 
 use std::collections::{HashMap, HashSet};
 
@@ -867,6 +870,7 @@ mod tests {
         accepted(
             json!({"max_tokens": 1024, "thinking": {"type": "enabled", "budget_tokens": 1024}}),
         );
+        // Thinking beside `temperature` is accepted: a served model may take both.
         accepted(
             json!({"max_tokens": 4096, "temperature": 0.6, "thinking": {"type": "enabled", "budget_tokens": 1024}}),
         );

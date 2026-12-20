@@ -703,6 +703,7 @@ fn the_session_table_hears_the_dispatch_of_a_side_kept_from_the_profile() {
 fn a_guards_decode_call_claims_under_its_pairs_lease() {
     let mut document = kept_document("round_robin", Assignment::Delegate, RulePlaced::Told);
     let rule = document.rule_mut(0);
+    // Under `Latest` a claim the release left behind would lead the pins and move the next call.
     rule.expect("the pair's rule").recovery = Recovery::Latest;
     let host = host_of(document, 2, 2);
     let classes = every(2, 2);

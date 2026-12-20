@@ -21,11 +21,16 @@ use tonic::Status;
 use super::State;
 use crate::metrics::{MediaOutcome, MediaStage};
 
+/// A `Send` boxed future, the shape a processor's calls take.
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
+/// The reference modalities a processor of pixels takes, as `media_refs` names them.
 pub const PIXEL_MODALITIES: &[&str] = &["image", "video"];
+/// Every modality a `media_refs` item can name, for a processor that takes all of them.
 pub const ALL_MODALITIES: &[&str] = &["image", "video", "audio"];
 
+/// One `media_refs` item: its modality (`image`, `video`, `audio`), the reference to fetch and its
+/// per-item hints.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MediaRefItem {
     pub modality: String,
@@ -33,6 +38,8 @@ pub struct MediaRefItem {
     pub hints: MediaItemHints,
 }
 
+/// What a processor gets: the request's unexpanded prompt (one placeholder per item), its text when
+/// known, and the references in prompt order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MediaRequest {
     pub request_id: String,
@@ -43,6 +50,8 @@ pub struct MediaRequest {
     pub want_identity: bool,
 }
 
+/// What a processor produced: the prompt with its placeholders expanded, the features the engine
+/// takes, and, when `want_identity` asked for it, the media identity a prefill side returns.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ProcessedMedia {
     pub prompt_token_ids: Vec<u32>,
@@ -50,6 +59,7 @@ pub struct ProcessedMedia {
     pub media_identity: Option<vllm::MediaIdentity>,
 }
 
+/// Why a processor refused or failed a request; each variant maps to one gRPC status.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MediaError {
     Invalid(String),
@@ -89,17 +99,28 @@ impl MediaError {
     }
 }
 
+/// A worker-side media processor.
 pub trait MediaProcessor: Send + Sync + 'static {
+    /// The backend's advertised name (`mm_processor`), e.g. `inprocess`.
     fn name(&self) -> &str;
     /// Comma-separated; read after [`probe`](Self::probe), since a sidecar announces its own.
     fn schemes(&self) -> String;
+    /// Where the mode came from (`mm_processor_source`): `flag`, `env`, `default`.
     fn source(&self) -> &str;
+    /// How many requests it processes at once; as many again may wait.
     fn max_inflight(&self) -> usize;
+    /// No default: one would let the next bridge refuse audio without a word.
     fn modalities(&self) -> &'static [&'static str];
+    /// Whether it applies a reference's `max_long_side_pixel` and `fps` hints itself
+    /// (`mm_item_hints`); if not, a reference with either hint is refused before any work.
     fn applies_item_hints(&self) -> bool;
+    /// Whether it applies a reference's `detail` hint itself (`mm_item_detail`); if not, a
+    /// reference carrying `detail` is refused before any work.
     fn applies_item_detail(&self) -> bool {
         false
     }
+    /// Whether it can take requests now (a sidecar's liveness); the backend is advertised only
+    /// while this holds.
     fn probe(&self) -> BoxFuture<bool>;
     fn process(&self, request: MediaRequest) -> BoxFuture<Result<ProcessedMedia, MediaError>>;
 }

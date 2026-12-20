@@ -1,3 +1,5 @@
+/// How to read the rows [`WarmUpRule::list_warming_rows`] named: whether they are the thin ones,
+/// and the instant from which they are named.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct WarmUpState {
@@ -5,6 +7,7 @@ pub struct WarmUpState {
     pub from: u64,
 }
 
+/// The warm-up stage's ruling of who warms, as three numbers.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WarmUpRule {
     /// How long after its admission a worker is young, in microseconds; `0` keeps nobody young.

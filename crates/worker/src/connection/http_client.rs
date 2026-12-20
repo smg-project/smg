@@ -23,14 +23,19 @@ use crate::{
     worker::HttpPoolConfig,
 };
 
+/// Error returned when an `https://` `InferencePool` worker's `BackendTLSPolicy` has rotated or
+/// been removed since the worker's TLS client was built.
 pub const STALE_POOL_TLS_POLICY: &str =
     "InferencePool BackendTLSPolicy rotated or removed; stale worker TLS client invalidated";
 
 const DEFAULT_POOL_MAX_IDLE_PER_HOST: usize = 500;
+/// The connect timeout every gateway HTTP client starts from (worker clients and the shared
+/// external-provider client), clamped below the request timeout by [`connect_timeout_secs_below`].
 pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
 
-/// Clamped to one second below the request timeout: a total timeout during connect reads as
-/// terminal for the retry layer, so a dead host must fail as a connect timeout first.
+/// Clamped to one second below the request timeout but not under one second: a total timeout
+/// during connect reads as terminal for the retry layer, so a dead host must fail as a connect
+/// timeout first.
 pub const fn connect_timeout_secs_below(
     connect_timeout_secs: u64,
     request_timeout_secs: u64,
@@ -48,6 +53,8 @@ pub const fn connect_timeout_secs_below(
 /// the sweeper's task.
 const MAX_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
 
+/// The idle timeout a pool is built with for `secs`: zero keeps idle connections indefinitely, and
+/// a timeout longer than thirty years is thirty years.
 pub fn pool_idle_timeout(secs: u64) -> Option<Duration> {
     (secs != 0).then(|| Duration::from_secs(secs).min(MAX_POOL_IDLE_TIMEOUT))
 }
@@ -166,6 +173,7 @@ fn parse_ca_certificates(ca_certificates: &[Vec<u8>]) -> Result<Vec<reqwest::Cer
     Ok(parsed)
 }
 
+/// The settings the host sets once for every worker-directed HTTP client.
 pub struct WorkerHttpClientSettings {
     pub client_identity: Option<Vec<u8>>,
     pub ca_certificates: Vec<Vec<u8>>,
@@ -352,6 +360,8 @@ struct DefaultSlotState {
     pinned: bool,
 }
 
+/// Cache of worker-directed HTTP clients, keyed by effective client-level config (including the
+/// active TLS digest).
 #[derive(Clone)]
 pub struct WorkerHttpClientCache {
     inner: Arc<WorkerHttpClientCacheInner>,
@@ -377,10 +387,14 @@ impl WorkerHttpClientCache {
         }
     }
 
+    /// Whether the host built this cache for HTTP/2 upstreams
+    /// ([`WorkerHttpClientSettings::upstream_http2`]).
     pub fn upstream_http2(&self) -> bool {
         self.inner.upstream_http2
     }
 
+    /// Current host-level TLS generation, incremented on each accepted [`Self::reload_tls`] that
+    /// changes the active identity or CA bundles.
     pub fn tls_generation(&self) -> u64 {
         self.inner.tls_generation.load(Ordering::Acquire)
     }
@@ -431,6 +445,8 @@ impl WorkerHttpClientCache {
         Ok(true)
     }
 
+    /// The shared client for a worker's effective pool config and HTTP version under the active
+    /// host TLS; a new one is built when no live holder keeps the previous one.
     pub fn get(
         &self,
         pool_config: &HttpPoolConfig,
@@ -441,6 +457,8 @@ impl WorkerHttpClientCache {
             .map(|(_, client)| client)
     }
 
+    /// A hot-reloadable [`LazyHttpClient`] bound to this cache for a worker's effective pool config
+    /// and HTTP version.
     pub fn slot(
         &self,
         pool_config: &HttpPoolConfig,
@@ -456,6 +474,8 @@ impl WorkerHttpClientCache {
         ))
     }
 
+    /// Lazily cached default hot-reloadable slot (HTTP/1.1) for non-worker-bound gateway probes
+    /// (`/v1/models`, worker classification).
     pub fn default_slot(&self) -> Result<Arc<LazyHttpClient>, String> {
         let mut guard = self
             .default_slot
@@ -469,6 +489,8 @@ impl WorkerHttpClientCache {
         Ok(slot)
     }
 
+    /// Override the request timeout used by [`Self::default_slot`], without altering worker-client
+    /// defaults or pinned custom clients.
     pub fn set_default_request_timeout_secs(&self, timeout_secs: u64) {
         let mut guard = self
             .default_slot
@@ -480,6 +502,8 @@ impl WorkerHttpClientCache {
         }
     }
 
+    /// Pin an explicitly supplied `reqwest::Client` as the default probe slot, bypassing
+    /// config-driven TLS hot reloads on [`Self::default_slot`].
     pub fn pin_default_client(&self, client: Arc<reqwest::Client>) {
         let mut guard = self
             .default_slot
@@ -557,6 +581,8 @@ impl WorkerHttpClientCache {
     }
 }
 
+/// Build a `reqwest` client, tolerating a host without a native CA root store when the gateway has
+/// no TLS configuration of its own.
 pub fn build_client(
     make_builder: impl Fn() -> reqwest::ClientBuilder,
     tls_configured: bool,
@@ -570,6 +596,8 @@ pub fn build_client(
     )
 }
 
+/// Finish a client with `build` from `make_builder()`, retrying once without the platform root
+/// store when the first try fails and `tls_configured` is false.
 pub fn build_with<T, E: std::error::Error + 'static>(
     make_builder: impl Fn() -> reqwest::ClientBuilder,
     tls_configured: bool,
@@ -772,6 +800,8 @@ enum LazyHttpClientInner {
     Static(StaticSlot),
 }
 
+/// A worker's HTTP client handle, materialized on first use or backed by a hot-reloadable
+/// [`WorkerHttpClientCache`] slot.
 pub struct LazyHttpClient {
     inner: LazyHttpClientInner,
     policy_guard: Option<PoolTlsPolicyGuard>,
@@ -815,6 +845,7 @@ impl LazyHttpClient {
         }
     }
 
+    /// Wrap an already-built fixed client.
     pub fn ready(client: Arc<reqwest::Client>) -> Self {
         let cell = OnceLock::new();
         let _ = cell.set(client);
@@ -827,6 +858,8 @@ impl LazyHttpClient {
         }
     }
 
+    /// Wrap an already-built `InferencePool` TLS client with a live [`PoolTlsPolicyGuard`] that
+    /// invalidates `Self::try_client` as soon as the pool's policy rotates or is removed.
     pub fn ready_with_policy_guard(
         client: Arc<reqwest::Client>,
         guard: PoolTlsPolicyGuard,
@@ -836,6 +869,7 @@ impl LazyHttpClient {
         slot
     }
 
+    /// Defer construction until a caller first asks for the client.
     pub fn deferred() -> Self {
         Self {
             inner: LazyHttpClientInner::Static(StaticSlot {
@@ -846,6 +880,8 @@ impl LazyHttpClient {
         }
     }
 
+    /// Defer HTTP client construction while carrying a live [`PoolTlsPolicyGuard`] (for example on
+    /// a gRPC `InferencePool` worker whose policy freshness still gates engine connections).
     pub fn deferred_with_policy_guard(guard: PoolTlsPolicyGuard) -> Self {
         Self {
             inner: LazyHttpClientInner::Static(StaticSlot {
@@ -890,10 +926,13 @@ impl LazyHttpClient {
         }
     }
 
+    /// Live `InferencePool` TLS policy guard attached to this slot, if any.
     pub fn policy_guard(&self) -> Option<&PoolTlsPolicyGuard> {
         self.policy_guard.as_ref()
     }
 
+    /// Whether this slot's attached `InferencePool` TLS policy (if any) still matches the active
+    /// policy in [`PoolBackendTlsRegistry`](super::backend_tls::PoolBackendTlsRegistry).
     pub fn is_policy_current(&self) -> bool {
         self.policy_guard
             .as_ref()
@@ -913,6 +952,7 @@ impl LazyHttpClient {
         }
     }
 
+    /// Whether a client has been materialized in this slot (cache-backed or already built).
     pub fn is_initialized(&self) -> bool {
         match &self.inner {
             LazyHttpClientInner::Cached(_) => true,
@@ -920,6 +960,7 @@ impl LazyHttpClient {
         }
     }
 
+    /// Whether the client is still unbuilt (test-only observation of laziness).
     #[cfg(any(test, feature = "test-util"))]
     pub fn cell_is_empty(&self) -> bool {
         !self.is_initialized()
@@ -940,6 +981,8 @@ impl LazyHttpClient {
         self.try_init(fallback_client)
     }
 
+    /// A strong handle to the client if one was materialized, for a replacement worker or caller to
+    /// adopt.
     pub fn handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
         match &self.inner {
             LazyHttpClientInner::Cached(slot) => Some(slot.client()),
@@ -984,18 +1027,24 @@ impl LazyHttpClient {
 }
 
 /// Only removes native roots on platforms using the file-based verifier; Apple, Windows and Android
-/// ignore these variables.
+/// ignore `SSL_CERT_FILE` and `SSL_CERT_DIR`.
 #[cfg(any(test, feature = "test-util"))]
 pub mod no_root_store {
     use std::process::Command;
 
+    /// Names the case a child-body test runs; unset in the parent process, where the child-body
+    /// tests return at once.
     pub const CASE: &str = "SMG_TEST_NO_ROOT_STORE_CASE";
 
+    /// The libtest name of `test` in `module` (a `module_path!()`, which carries the crate name
+    /// libtest leaves out).
     pub fn test_name(module: &str, test: &str) -> String {
         let module = module.split_once("::").map_or(module, |(_, rest)| rest);
         format!("{module}::{test}")
     }
 
+    /// Run `test` in a child process whose platform verifier finds no root certificate, and assert
+    /// that it ran and passed.
     #[expect(
         clippy::expect_used,
         reason = "test support: a setup that fails must fail the test that called it"
