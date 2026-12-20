@@ -543,6 +543,17 @@ fn a_plugins_scorer_says_no_gate_of_its_own() {
     let behind = PluginScorer::new(Arc::new(Quiet::default()), Some(fallback));
     assert!(behind.needs().affinity);
     assert!(!behind.balances_load_against_affinity());
+    assert!(!behind.reads_session_pins());
+
+    let affinity = PluginScorer::new(
+        Arc::new(Quiet::default()),
+        Some(Box::new(crate::stages::SessionAffinity)),
+    );
+    assert!(affinity.reads_session_pins());
+    assert!(affinity.orders_by_its_rows());
+    for phase in [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode] {
+        assert!(affinity.orders_by_its_rows_at(phase), "{phase:?}");
+    }
 }
 
 #[test]

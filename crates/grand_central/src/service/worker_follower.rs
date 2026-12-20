@@ -16,6 +16,8 @@
 //! - The watch and a decision travel apart: a decision can name a row whose
 //!   event the watch has not told yet, and the owner passes that target over
 //!   and asks again.
+//! - Where its settings name an engine, the engine hears of each session's
+//!   start and end and of each write of the list, for its page.
 //! - The owner's requests ask through the keeper's link and that holder, in a
 //!   cell ([`UnderControllerCell`]) the keeper empties where it stops: a
 //!   request behind the stop asks no controller, and one in flight keeps its own.
@@ -165,10 +167,6 @@ pub struct WorkerFollowerSettings {
     pub gateway_id: String,
     engine: Option<&'static InProcess>,
 }
-
-/// [`WorkerFollowerSettings`] under its keeper's name. The older name stays
-/// readable for one release.
-pub use self::WorkerFollowerSettings as LinkKeeperSettings;
 
 /// The TLS files of a keeper's dial. Built outside this crate by [`Tls::of`].
 #[derive(Clone, Debug)]
@@ -405,6 +403,8 @@ impl LinkKeeper {
         link.state_breaker_settings(objects.breaker_settings());
         if let Some(engine) = settings.engine {
             link.read_spec_from(engine.digest_in_force());
+            // The engine's page counts the host's time with no session from here.
+            engine.link_keeper_started();
         }
         let (progress, first_snapshot) = watch::channel(false);
         let kept = link.clone();
@@ -514,41 +514,6 @@ impl LinkKeeper {
         if let Err(error) = self.task.await {
             warn!(%error, "Link keeper task ended");
         }
-    }
-}
-
-/// A [`LinkKeeper`] under the name a host started before the keeper stood.
-/// It is the same task, and it keeps the link to itself: a host that asks
-/// its controller for decisions starts the keeper and takes its link
-/// ([`LinkKeeper::link`]). A session the host holds beside the follower
-/// under the same name does not last: the controller holds one session
-/// under a name, and the follower dials again where its own ends, so the
-/// two end each other in turn.
-pub struct WorkerFollower(LinkKeeper);
-
-impl WorkerFollower {
-    /// Starts a keeper's task with the same arguments
-    /// ([`LinkKeeper::start`]). It spawns the task, so it is called inside
-    /// a Tokio runtime. Dropping the follower ends the task too, without
-    /// the wait [`Self::stop`] makes.
-    pub fn start<G: Generation>(
-        settings: WorkerFollowerSettings,
-        store: Arc<MemoryStore>,
-        objects: Arc<Objects<G>>,
-        after_event: impl Fn() + Send + Sync + 'static,
-    ) -> Self {
-        Self(LinkKeeper::start(settings, store, objects, after_event))
-    }
-
-    /// Whether a first snapshot was taken
-    /// ([`LinkKeeper::has_first_snapshot`]).
-    pub fn has_first_snapshot(&self) -> bool {
-        self.0.has_first_snapshot()
-    }
-
-    /// Ends the task and waits for it ([`LinkKeeper::stop`]).
-    pub async fn stop(self) {
-        self.0.stop().await;
     }
 }
 
@@ -701,6 +666,20 @@ fn lead_lost(error: &Error) -> bool {
     status.code() == Code::Aborted && status.message() == WATCH_LEAD_LOST
 }
 
+/// Tells `engine` that the link holds a session, and that it holds none at that session's own
+/// end: a request in flight can put that end behind the keeper's stop. The task holds no link.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the task ends with its session, and a shutdown waits for no gauge"
+)]
+fn standing(engine: &'static InProcess, mut ended: watch::Receiver<()>) -> JoinHandle<()> {
+    let session = engine.controller_session_started();
+    tokio::spawn(async move {
+        let _ = ended.changed().await;
+        engine.controller_session_ended(session);
+    })
+}
+
 /// The keeper's loop. Each turn dials `link`'s next session and follows the
 /// watch on it until that session ends. Between two turns it waits
 /// ([`Waits`]), but ahead of a leader that a replica named: the next turn
@@ -719,13 +698,25 @@ async fn run<G: Generation>(
     let mut redirect: Option<String> = None;
     // The leaders followed at once since the watch last held a place.
     let mut followed = 0;
+    let engine = settings.engine;
+    let after_event = || {
+        if let Some(engine) = engine {
+            engine.list_written();
+        }
+        after_event();
+    };
     while let Some(address) = redirect.as_deref().or_else(|| addresses.next()) {
         let error = match settings.redial(&link, address).await {
             Ok(()) => {
                 let welcomed = Instant::now();
+                let standing = engine.map(|engine| standing(engine, link.session_end()));
                 let (after, told) = (&after_event, &progress);
                 let ended = kept(&link, &mut watcher, after, told, &mut waits, &mut followed).await;
                 waits.ended(welcomed, Instant::now());
+                // The session is over: the engine hears that ahead of the next one's start.
+                if let Some(standing) = standing {
+                    let _ = standing.await;
+                }
                 ended
             }
             Err(error) => error,

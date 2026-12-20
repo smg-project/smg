@@ -1,16 +1,11 @@
 //! A single pair of hooks dispatches on [`StorageOperation`] for auditing, validation,
 //! tenancy and field population. This keeps the trait small and maps to WASM guest exports.
 
-use std::collections::HashMap;
-
 use async_trait::async_trait;
 use serde_json::Value;
 
+pub use crate::context::ExtraColumns;
 use crate::context::RequestContext;
-
-/// Hooks can supply values for schema-defined extra columns on writes.
-/// On reads, `after` receives the values from `before`.
-pub type ExtraColumns = HashMap<String, Value>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StorageOperation {

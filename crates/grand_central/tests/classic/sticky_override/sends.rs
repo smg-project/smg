@@ -27,6 +27,7 @@ use super::{Outcome, Row};
 
 const MODEL: &str = "m";
 
+/// An engine for `policy` under the sticky override (`delegate`) when `overridden`, else alone.
 /// The twin without the override gets no decision or dispatch for a pin hit.
 /// Both engines must agree on policy picks over shared workers, even after requests end.
 fn engine(policy: &str, overridden: bool) -> InProcess {

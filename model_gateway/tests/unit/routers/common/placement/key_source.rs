@@ -410,12 +410,13 @@ fn a_pair_that_waits_at_the_prefills_limit_counts_once_it_is_placed() {
 #[test]
 fn an_encode_request_counts_its_pairs_two_sides_once() {
     let settings = encode_settings();
+    // The gateway's own stage asks the pair's placement for the pair, and its encode policy for
+    // each item with no key of the request's.
     let own = one_keyed(&encode_fleet(), &gateway(&settings, false), true);
     assert_eq!(own, (by_header(2), true), "the gateway's own pair");
     // With an encoder the engine places the item, and with none it misses. A miss counts nothing
     // at that ask: the stage names a fleet gap or asks for the pair alone, and that ask counts
-    // the pair's two sides once. The gateway's own stage asks the pair's placement for the pair,
-    // and its encode policy for each item with no key of the request's.
+    // the pair's two sides once.
     for encoder in [true, false] {
         let cell = format!("an encoder stands: {encoder}");
         let registry = if encoder {
@@ -600,8 +601,9 @@ fn beside_a_supplied_spec_the_key_is_counted_as_the_specs_rule_reads_it() {
     assert_eq!(engine, (by_header(1), true), "the supplied spec's rule");
 }
 
-/// Where the two differ: a keyed single request answered ahead of the override's read, under a
-/// policy that filters availability itself, counts only in the gateway's own pass.
+/// Where the two differ, held as it stands: a keyed single request answered ahead of the
+/// override's read, under a policy that filters availability itself, counts only in the
+/// gateway's own pass.
 #[test]
 fn a_single_request_answered_ahead_of_the_rules_read_counts_by_the_gateways_own_pass_alone() {
     let round_robin = || PolicyConfig::RoundRobin;

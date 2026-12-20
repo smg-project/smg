@@ -223,8 +223,9 @@ fn writes_beside_vetoes(c: &mut Criterion, fixtures: &mut [Fixture]) {
     filled::filled(&fixture.ids, MODEL);
 }
 
-/// Each of twelve gateways vetoes all 512 members across 64 pools (6,144 vetoes).
-/// Only eight entries per gateway belong to the first pool, where the worker joins and leaves.
+/// Each of twelve gateways vetoes all 512 members, spread over 64 pools (6,144 vetoes).
+/// A worker joins and leaves the first pool. Each leave checks all 6,144 entries for the
+/// leaver's vetoes and for expired ones (`Vetoes::without`).
 fn member_write_beside_spread_vetoes(c: &mut Criterion) {
     const MEMBERS: usize = 512;
     const POOLS: usize = 64;
@@ -265,12 +266,14 @@ fn member_write_beside_spread_vetoes(c: &mut Criterion) {
     landed(&store, turn.epoch);
 }
 
-/// The gate times joins and leaves with engine families, zones and label selectors.
+/// A join or leave under a generation that declares engine families, zones and label
+/// selectors. The store's membership write reads none of the lists.
 fn member_write_under_lists(c: &mut Criterion) {
     member_write_under(c, "policy_store", "member_write_listed", true);
 }
 
-/// Label selectors alone cannot leave a member outside the lists. The gate skips this case.
+/// The same write under label selectors alone, which cannot leave a member outside the lists.
+/// The gate skips this case.
 fn member_write_under_labels_alone(c: &mut Criterion) {
     member_write_under(c, "policy_store_labels", "member_write", false);
 }

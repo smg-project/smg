@@ -400,7 +400,6 @@ The last column names the crate's own features that a feature turns on directly.
 | `fs-watch` | The file system's change notices wake the watch of a spec file. It brings the discovery crate's watch on a directory, with no provider. | `operator`, `in-process` |
 | `controller` | The service, its command line and the gRPC plugin host. | `operator`, `worker-host`, `in-process`, `fs-watch`, `protocol` |
 | `follower` | The reference client, the link, the watcher and the worker follower. It builds no part of the service. | `operator`, `worker-host`, `in-process`, `fs-watch`, `protocol` |
-| `client` | `follower` and `controller` together: what it built before `follower` stood. | `follower`, `controller` |
 | `discovery` | A worker discovery provider that the controller runs. See [Worker discovery](service.md#worker-discovery). | `controller` |
 | `kubernetes` | The namespaced Lease backend. | |
 | `test-util` | Support for the crate's tests and benches. | |

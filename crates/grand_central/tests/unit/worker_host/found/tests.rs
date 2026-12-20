@@ -413,7 +413,7 @@ fn a_worker_offers_the_pairing_facts_it_derived() {
         pairing: Some(stated),
         ..WorkerFacts::default()
     };
-    // Like `facts`, all three writes keep the standing row's pairing descriptor, if any.
+    // `facts` keeps the standing row's pairing descriptor and derives none of its own.
     assert_eq!(facts(&worker, None).pairing, None);
     assert_eq!(facts(&silent, Some(&standing)).pairing, standing.pairing);
 }
@@ -627,7 +627,7 @@ fn two_rows_read_with_their_workers_contracts_pair_as_their_workers_do() {
     rows_pair_as_their_workers(&fleet, |worker| super::left_to_object(None, worker));
 }
 
-/// `facts` inherits unset thresholds from the row. Replacement by id clears omitted thresholds.
+/// `facts` reads the models served now and takes unset thresholds from the standing row.
 #[test]
 fn an_object_states_the_models_it_serves_now_and_its_own_thresholds() {
     let spec = WorkerSpec {

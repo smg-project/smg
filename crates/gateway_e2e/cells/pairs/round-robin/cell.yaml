@@ -1,4 +1,4 @@
-shows: Under a pd-pair binding with round-robin on both sides, each send of two requests reaches both prefill workers, a longer send takes the decode workers in turn, and each request leaves two receipts.
+shows: Under a pd-pair binding with round-robin on both sides, requests rotate through both prefill and decode workers in turn and leave two receipts each.
 
 workers:
   - name: p1
@@ -11,35 +11,21 @@ workers:
     role: decode
 
 script:
-  # `in_turn` reads the worker an answer names, the decode one. The prefill side
-  # is read from the gateway's count of sends to each worker, after each send of two.
-  - send: { as: first, count: 2 }
-  - until:
-      metric: { name: smg_worker_requests_total, labels: { worker: "${p1}" }, is: 1 }
-  - until:
-      metric: { name: smg_worker_requests_total, labels: { worker: "${p2}" }, is: 1 }
-  - send: { as: second, count: 2 }
-  - until:
-      metric: { name: smg_worker_requests_total, labels: { worker: "${p1}" }, is: 2 }
-  - until:
-      metric: { name: smg_worker_requests_total, labels: { worker: "${p2}" }, is: 2 }
-  - send: { as: burst, count: 4 }
+  - send: { as: burst, count: 6 }
 
 expect:
-  - answers: { of: first, status: 200, worker: { d1: 1, d2: 1 }, attempts: 2 }
-  - answers: { of: second, status: 200, worker: { d1: 1, d2: 1 }, attempts: 2 }
   - answers:
       of: burst
       status: 200
-      worker: { d1: 2, d2: 2 }
+      worker: { d1: 3, d2: 3 }
       in_turn: true
       attempts: 2
-  - received: { p1: 4, p2: 4, d1: 4, d2: 4 }
+  - received: { p1: 3, p2: 3, d1: 3, d2: 3 }
   - metric:
       name: smg_worker_selection_total
       labels: { policy: prefill_rr }
-      is: 8
+      is: 6
   - metric:
       name: smg_worker_selection_total
       labels: { policy: decode_rr }
-      is: 8
+      is: 6

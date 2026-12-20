@@ -137,11 +137,11 @@ impl FunctionCallInProgress {
 }
 
 pub(crate) struct StreamingToolHandler {
-    pub accumulator: StreamingResponseAccumulator,
-    pub pending_calls: Vec<FunctionCallInProgress>,
+    accumulator: StreamingResponseAccumulator,
+    pending_calls: Vec<FunctionCallInProgress>,
     output_index_mapper: OutputIndexMapper,
     /// The id of the first `response.created` event; the accessor falls back to the accumulator's.
-    pub original_response_id: Option<String>,
+    original_response_id: Option<String>,
     /// Upstream indices of native hosted calls announced outside `pending_calls`.
     native_passthrough_tool_call_indices: HashSet<usize>,
     /// Upstream indices taken by `take_pending_calls` or `take_half_open_calls`. The loop writes
@@ -294,6 +294,11 @@ impl StreamingToolHandler {
         self
     }
 
+    pub fn with_original_response_id(mut self, id: Option<String>) -> Self {
+        self.original_response_id = id;
+        self
+    }
+
     /// Whether this turn announced a call for a function the client runs: the turn is then the
     /// loop's last.
     pub fn holds_client_call(&self) -> bool {
@@ -333,6 +338,24 @@ impl StreamingToolHandler {
         self.original_response_id
             .as_deref()
             .or_else(|| self.accumulator.original_response_id())
+    }
+
+    pub fn keep_unfinished_outcome(&mut self, event: &Value) {
+        self.accumulator.keep_unfinished_outcome(event);
+    }
+
+    /// Whether the upstream's `response.completed` arrived.
+    pub fn turn_completed(&self) -> bool {
+        self.accumulator.is_completed()
+    }
+
+    pub fn into_final_response(self, keep_unfinished_outcome: bool) -> Option<Value> {
+        let accumulator = if keep_unfinished_outcome {
+            self.accumulator
+        } else {
+            self.accumulator.without_unfinished_outcome()
+        };
+        accumulator.into_final_response()
     }
 
     /// Parse the payload once for [`Self::process_parsed`]. An unparsable payload reaches the
@@ -676,6 +699,12 @@ impl StreamingToolHandler {
         } else {
             StreamAction::Forward
         }
+    }
+
+    pub fn pending_call_at(&self, output_index: usize) -> Option<&FunctionCallInProgress> {
+        self.pending_calls
+            .iter()
+            .find(|c| c.output_index == output_index)
     }
 
     fn find_call_mut(&mut self, output_index: usize) -> Option<&mut FunctionCallInProgress> {

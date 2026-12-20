@@ -94,10 +94,11 @@ pub(super) fn fits(run: &Run) {
         && run.labels == 0
         && run.lists == 1
         && run.unready == 0
-        && !run.overloaded;
+        && !run.overloaded
+        && super::PLANTED.load(Ordering::Relaxed) == 0;
     assert!(
         plain,
-        "--seconds: a single request's cell whose callers ask the run's turn, with none of --cold-kb, --publish-ms, --new-keys, --key-body, --other-models, --labels, --lists, --unready and --overloaded"
+        "--seconds: a single request's cell whose callers ask the run's turn, with none of --cold-kb, --publish-ms, --new-keys, --key-body, --other-models, --labels, --lists, --unready, --overloaded and --planted"
     );
     assert!(
         run.engines == 1 || !run.ticketed.by_many(),
@@ -399,6 +400,7 @@ fn one<const EACH: bool, O: Own>(
     mut own: O,
     turn: &impl Fn(&mut O, u64) -> Option<u32>,
 ) -> Told {
+    smg_grand_central::same_seeds_each_run(caller + 1);
     let seed = |at: u64| mix(caller << 40 | at);
     for at in 0..CALLER_WARM {
         black_box(turn(&mut own, seed(at)));

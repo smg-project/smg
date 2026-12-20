@@ -1,15 +1,7 @@
-//! Record classic pair index outcomes for Grand Central to replay through its pair classes.
-//! Each row covers one fleet on both wires in all three modes. Read the gateway's derived
-//! `PdPairing` fields directly so the recorder never reinterprets registration labels.
-//! Rows use no random draws. Two builds from fresh workers must agree.
-//!
-//! Set `CLASSIC_ROWS_COMMIT` to the recorded checkout's commit and `CLASSIC_ROWS_OUT` to the
-//! output directory. Grand Central replays sheets in `crates/grand_central/tests/classic/sheets`.
-//!
-//! ```text
-//! CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> \
-//!   cargo test -p smg --lib routers::common::pair_index::classic_pair_rows -- --ignored --nocapture
-//! ```
+//! Records classic pair index outcomes for Grand Central to replay; rows use no random draws, so
+//! two builds from fresh workers must agree. Run: `CLASSIC_ROWS_OUT=<dir>
+//! CLASSIC_ROWS_COMMIT=<commit> cargo test -p smg --lib
+//! routers::common::pair_index::classic_pair_rows -- --ignored --nocapture`.
 
 use std::{fs, path::PathBuf, sync::Arc};
 
@@ -28,17 +20,13 @@ use crate::routers::{
 
 const BACKEND: &str = "disaggregation_transfer_backend";
 
-/// The label a worker states its prepared-input contract under.
 const PREPARED: &str = "sglang_prepared_key";
 
-/// In these rows vLLM names its transport by KV connector and SGLang by the `BACKEND` label.
 #[derive(Clone, Copy)]
 struct Reported {
     runtime: RuntimeType,
-    /// The operator's pairing protocol on the worker's spec.
     protocol: Option<&'static str>,
     connector: Option<&'static str>,
-    /// The labels discovery read from the engine.
     labels: &'static [(&'static str, &'static str)],
 }
 
@@ -84,9 +72,7 @@ const NIXL: &str = "NixlConnector";
 const MOONCAKE: &str = "MooncakeConnector";
 const MOONCAKE_STORE: &str = "MooncakeStoreConnector";
 
-/// An undetected runtime is `None`. Omit `prepared` when absent to keep rows without a
-/// prepared-input contract byte-compatible. `kv_layout` uses canonical labels in comparison
-/// order. `key` groups workers in refusals.
+/// Omit `prepared` when absent to keep rows without a prepared-input contract byte-compatible.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 struct Descriptor {
     runtime: Option<&'static str>,
@@ -128,13 +114,8 @@ struct Refusal {
 
 #[derive(Clone, PartialEq, Eq, Serialize)]
 struct Outcome {
-    /// Indexed by prefill then decode in row order. Each entry gives the first mismatch,
-    /// or `None` if the pair is compatible.
     verdicts: Vec<Vec<Option<String>>>,
-    /// Decode positions in the row for each prefill in row order. An omitted prefill gets
-    /// an empty list.
     partners: Vec<Vec<usize>>,
-    /// Follows `PdPairIndex::refusal` for the whole fleet.
     refusal: Option<Refusal>,
 }
 
@@ -320,13 +301,11 @@ fn rows() -> Vec<Row> {
             &[first(NIXL), first(MOONCAKE)],
             &[first(NIXL), first(MOONCAKE), first(NIXL)],
         ),
-        // A missing transport on either or both sides passes `Lenient` and fails `Strict` here.
         row(
             "pair-a-prefill-that-names-no-transport",
             &[first(NIXL), first(MOONCAKE), first_silent()],
             &[first(NIXL), first(MOONCAKE)],
         ),
-        // Under `Lenient` the lists overlap without either containing the other.
         row(
             "pair-a-decode-that-names-no-transport-is-on-two-lists",
             &[first(NIXL), first(MOONCAKE)],
@@ -352,7 +331,6 @@ fn rows() -> Vec<Row> {
             &[first(NIXL), second(&[(BACKEND, "nixl")])],
             &[first(NIXL), second(&[(BACKEND, "nixl")])],
         ),
-        // Only HTTP with pairing `Off` can cross these known runtimes.
         row(
             "pair-two-runtimes-and-no-pair-on-one-runtime",
             &[first(NIXL)],
@@ -368,7 +346,6 @@ fn rows() -> Vec<Row> {
             &[undetected],
             &[undetected],
         ),
-        // If checked, two explicit protocols decide the pair after runtime, before transport.
         row(
             "pair-equal-protocols-settle-the-pair-over-the-transport",
             &[first(NIXL).protocol("blue")],
@@ -377,7 +354,6 @@ fn rows() -> Vec<Row> {
                 first(NIXL).protocol("red"),
             ],
         ),
-        // A one-sided protocol defers to derived facts in `Lenient` and fails in `Strict`.
         row(
             "pair-a-protocol-on-one-side-alone",
             &[first(NIXL).protocol("blue")],
@@ -388,7 +364,6 @@ fn rows() -> Vec<Row> {
             &[first_silent().protocol("blue")],
             &[second(&[]).protocol("blue")],
         ),
-        // `Strict` and `Lenient` reject conflicting layout values.
         row(
             "pair-one-layout-fact",
             &[second(&[(BACKEND, "nixl"), ("kv_cache_dtype", "auto")])],
@@ -398,7 +373,6 @@ fn rows() -> Vec<Row> {
                 second(&[(BACKEND, "nixl")]),
             ],
         ),
-        // Only `Strict` rejects a one-sided layout fact as unknown. Both sides may omit it.
         row(
             "pair-a-layout-fact-one-side-reports",
             &[second(&[
@@ -465,7 +439,6 @@ fn rows() -> Vec<Row> {
         ),
         row("pair-prefills-and-no-decode", &[first(NIXL)], &[]),
         row("pair-decodes-and-no-prefill", &[], &[first(NIXL)]),
-        // The index omits unpaired prefills without leaving gaps.
         row(
             "pair-the-lists-keep-the-pools-order",
             &[
@@ -483,7 +456,6 @@ fn rows() -> Vec<Row> {
                 first(MOONCAKE),
             ],
         ),
-        // In every mode a stated contract excludes both a different contract and no contract.
         row(
             "pair-a-prepared-contract-pairs-with-its-own-alone",
             &[
@@ -536,8 +508,7 @@ fn rows() -> Vec<Row> {
                 second(&[(BACKEND, "nixl"), (PREPARED, "one")]),
             ],
         ),
-        // Keys show at most 12 bytes of the contract, ending at a character boundary.
-        // The first decode prints like the prefill but cannot pair with it. A cut after
+        // Keys show at most 12 bytes of the contract, ending at a character boundary; a cut after
         // byte 12 would split a two-byte character in the last decode.
         row(
             "pair-a-key-names-a-prepared-contract-by-twelve-bytes",
