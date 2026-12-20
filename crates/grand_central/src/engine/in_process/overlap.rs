@@ -2160,9 +2160,14 @@ impl WaitingWrite {
 
 enum Leading {
     None,
-    Taken(usize),
-    Older(usize),
-    Covered,
+    /// Resume from `done`; when `older` is true a newer kept write leads it, so write as `Kept`
+    /// and move no newer stamp back.
+    Use {
+        done: usize,
+        older: bool,
+    },
+    /// A live newer kept write of the same keys at slot `at` writes them in its place.
+    Covered(usize),
 }
 
 /// The calling thread's writes of a record that met a held lock, so no decision waits for that
@@ -2205,42 +2210,52 @@ impl Waiting {
         epochs: (u64, u64),
         stamp: Option<u32>,
     ) -> Leading {
-        let mut found: Option<(usize, usize, bool)> = None;
-        let mut newer = false;
-        for (at, write) in self.writes.iter().enumerate() {
+        let matches = |write: &WaitingWrite| {
             let last = write.keys.last();
             let leads = last.is_some_and(|key| keys.get(write.keys.len() - 1) == Some(key));
-            if !leads || write.target != target || !std::ptr::eq(&*write.record, record) {
+            leads && write.target == target && std::ptr::eq(&*write.record, record)
+        };
+        let mut idx = 0;
+        while idx < self.writes.len() {
+            let write = &self.writes[idx];
+            if matches(write) && !record.stands(write.target, (write.left, write.flush)) {
+                let stale = self.writes.remove(idx);
+                self.spare.push(stale.keys);
+            } else {
+                idx += 1;
+            }
+        }
+        let mut consume: Option<(usize, usize)> = None;
+        let mut max_done = 0usize;
+        let mut any_live = false;
+        let mut older = false;
+        for (at, write) in self.writes.iter().enumerate() {
+            if !matches(write) {
                 continue;
             }
-            let live = record.stands(write.target, (write.left, write.flush));
-            if live && write.newer_than(stamp) {
-                newer = true;
-                if write.keys.len() == keys.len() {
-                    return Leading::Covered;
-                }
+            any_live = true;
+            max_done = max_done.max(write.done);
+            let is_newer = write.newer_than(stamp);
+            older |= is_newer;
+            let exact = write.keys.len() == keys.len();
+            if is_newer && exact {
+                return Leading::Covered(at);
             }
-            if found.is_none_or(|(_, len, _)| write.keys.len() > len) {
-                found = Some((at, write.keys.len(), live));
+            let consumable = write.stamp.is_none() || (exact && !is_newer);
+            if consumable && consume.is_none_or(|(_, len)| write.keys.len() > len) {
+                consume = Some((at, write.keys.len()));
             }
         }
-        let Some((at, _, kept_live)) = found else {
+        if !any_live || !record.stands(target, epochs) {
             return Leading::None;
-        };
-        if kept_live {
-            if !record.stands(target, epochs) {
-                return Leading::None;
-            }
-            if self.writes[at].newer_than(stamp) {
-                return Leading::Older(self.writes[at].done);
-            }
         }
-        let write = self.writes.remove(at);
-        self.spare.push(write.keys);
-        match (kept_live, newer) {
-            (false, _) => Leading::None,
-            (true, true) => Leading::Older(write.done),
-            (true, false) => Leading::Taken(write.done),
+        if let Some((at, _)) = consume {
+            let write = self.writes.remove(at);
+            self.spare.push(write.keys);
+        }
+        Leading::Use {
+            done: max_done,
+            older,
         }
     }
 
@@ -2254,7 +2269,12 @@ impl Waiting {
         stamp: Option<u32>,
     ) {
         if self.writes.len() >= Self::MOST {
-            let oldest = self.writes.remove(0);
+            let evict = self
+                .writes
+                .iter()
+                .position(|w| !w.record.stands(w.target, (w.left, w.flush)))
+                .unwrap_or(0);
+            let oldest = self.writes.remove(evict);
             oldest.leave_out();
             self.spare.push(oldest.keys);
         }
@@ -2271,21 +2291,27 @@ impl Waiting {
         });
     }
 
-    fn write_on(&mut self, tick: u16) {
-        while let Some(write) = self.writes.first_mut() {
-            let (record, keys) = (&write.record, &write.keys);
-            let (from, target, epochs) = (write.done, write.target, (write.left, write.flush));
-            let done = match write.stamp {
-                Some(stamp) => record.write(keys, from, target, tick, epochs, Kept(stamp)),
-                None => record.write(keys, from, target, tick, epochs, ()),
-            };
-            if let Some(done) = done {
-                write.done = done;
-                return;
-            }
-            let write = self.writes.remove(0);
-            self.spare.push(write.keys);
+    fn write_at(&mut self, at: usize, tick: u16) -> bool {
+        let Some(write) = self.writes.get_mut(at) else {
+            return false;
+        };
+        let (record, keys) = (&write.record, &write.keys);
+        let (from, target, epochs) = (write.done, write.target, (write.left, write.flush));
+        let done = match write.stamp {
+            Some(stamp) => record.write(keys, from, target, tick, epochs, Kept(stamp)),
+            None => record.write(keys, from, target, tick, epochs, ()),
+        };
+        if let Some(done) = done {
+            write.done = done;
+            return false;
         }
+        let write = self.writes.remove(at);
+        self.spare.push(write.keys);
+        true
+    }
+
+    fn write_on(&mut self, tick: u16) {
+        while !self.writes.is_empty() && self.write_at(0, tick) {}
     }
 }
 
@@ -2340,12 +2366,12 @@ fn write_behind<S: Stamp>(
     };
     let (known, older) = match waiting.take_leading(record, keys, target, epochs, stamp.stated()) {
         Leading::None => (named, false),
-        Leading::Taken(done) => (named.max(done), false),
-        Leading::Covered => {
+        Leading::Use { done, older } => (named.max(done), older),
+        Leading::Covered(at) => {
+            waiting.write_at(at, read.tick);
             waiting.write_on(read.tick);
             return;
         }
-        Leading::Older(done) => (named.max(done), true),
     };
     let done = match (older, stamp.stated()) {
         (true, Some(at)) => record.write(keys, known, target, read.tick, epochs, Kept(at)),

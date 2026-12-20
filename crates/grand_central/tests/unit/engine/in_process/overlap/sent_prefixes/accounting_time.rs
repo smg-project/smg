@@ -484,7 +484,270 @@ fn older_longer_timed_write_preserves_committed_stamps_behind_newer_queued_prefi
     );
     assert_eq!(side(&p16, NOW + 250 * MS), [(0, 0), (0, 16), (0, 0)]);
     assert_eq!(side(&p16, NOW + 251 * MS), nobody);
+    assert_eq!(
+        side(&p17, NOW + 250 * MS),
+        [(0, 0), (0, 17), (0, 0)],
+        "the block the older write starts behind keeps its 50 ms stamp"
+    );
+    assert_eq!(side(&p17, NOW + 251 * MS), nobody);
     assert_eq!(side(&p18, NOW + 300 * MS), [(0, 0), (0, 18), (0, 0)]);
     assert_eq!(side(&p18, NOW + 301 * MS), nobody);
     assert_eq!(bed.affinity.left_out(), 0);
+}
+
+fn accounting_pair_bed(time: Option<u64>, workers: usize) -> Bed {
+    use crate::document::spec::ScoreSpec;
+
+    let spec = paired_as(|mut document| {
+        for profile in document.profiles.values_mut() {
+            for stage in &mut profile.score {
+                if let ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) = stage {
+                    prefix.accounting_ttl_ms = time;
+                }
+            }
+        }
+        document
+    });
+    let (affinity, _, index) = hosted(true);
+    let index = index.expect("the index");
+    let other = hashes_of(&prompt(900_000, 1));
+    for slot in 0..workers.min(2) {
+        store(&index, slot, &other);
+    }
+    Bed::new(affinity, spec, workers)
+}
+
+#[test]
+fn longer_timed_write_preserves_shorter_queued_endpoint_stamp() {
+    let bed = accounting_pair_bed(Some(200), 3);
+    let p1 = prompt(1_000, 1);
+    let p2 = prompt(1_000, 2);
+    let p3 = prompt(1_000, 3);
+    let p4 = prompt(1_000, 4);
+
+    let write_at = |asked: &PromptHashes, at: u64| {
+        let facts = request(asked, 7, at);
+        let (filled, read) = bed.column(&facts, Phase::Prefill);
+        record_by_column(
+            &bed.pool,
+            Phase::Prefill,
+            &facts,
+            read.expect("record speaks"),
+            &filled,
+            bed.ids[1],
+        );
+    };
+
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                write_at(&p3, NOW);
+                let record = {
+                    let records = bed.affinity.records.lock();
+                    Arc::clone(records.get(MODEL).expect("the model's record"))
+                };
+                {
+                    let _reader = record.predictor.read();
+                    write_at(&p2, NOW + 210 * MS);
+                    write_at(&p1, NOW + 220 * MS);
+                    write_at(&p2, NOW + 450 * MS);
+                }
+                write_at(&p4, NOW + 460 * MS);
+            })
+            .join()
+            .expect("worker thread");
+    });
+
+    let side = |asked: &PromptHashes, now: u64| {
+        held(&bed.column(&request(asked, 7, now), Phase::Prefill).0)
+    };
+    let nobody = [(0, 0); 3];
+    assert_eq!(
+        side(&p2, NOW + 461 * MS),
+        [(0, 0), (0, 2), (0, 0)],
+        "shorter queued timed prefix at 450 ms must survive longer 460 ms write"
+    );
+    assert_eq!(side(&p2, NOW + 650 * MS), [(0, 0), (0, 2), (0, 0)]);
+    assert_eq!(side(&p2, NOW + 651 * MS), nobody);
+    assert_eq!(side(&p4, NOW + 660 * MS), [(0, 0), (0, 4), (0, 0)]);
+    assert_eq!(side(&p4, NOW + 661 * MS), nobody);
+    assert_eq!(bed.affinity.left_out(), 0);
+}
+
+#[test]
+fn older_extension_reclaims_stale_flushed_prefix_without_evicting_other_worker() {
+    let bed = accounting_pair_bed(Some(200), 3);
+    let b_prompts: Vec<PromptHashes> = (1..=6_u32).map(|n| prompt(n * 10_000, 4)).collect();
+    let a2 = prompt(100_000, 2);
+    let a3 = prompt(100_000, 3);
+    let a4 = prompt(100_000, 4);
+    let a5 = prompt(100_000, 5);
+
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let init = request(&b_prompts[0], 7, NOW);
+                let _ = bed.column(&init, Phase::Prefill);
+                let record = {
+                    let records = bed.affinity.records.lock();
+                    Arc::clone(records.get(MODEL).expect("the model's record"))
+                };
+                {
+                    let _reader = record.predictor.read();
+                    for asked in &b_prompts {
+                        let facts = request(asked, 7, NOW + 10 * MS);
+                        let (filled, read) = bed.column(&facts, Phase::Prefill);
+                        record_by_column(
+                            &bed.pool,
+                            Phase::Prefill,
+                            &facts,
+                            read.expect("record speaks"),
+                            &filled,
+                            bed.ids[0],
+                        );
+                    }
+                    for asked in [&a3, &a2] {
+                        let facts = request(asked, 7, NOW + 20 * MS);
+                        let (filled, read) = bed.column(&facts, Phase::Prefill);
+                        record_by_column(
+                            &bed.pool,
+                            Phase::Prefill,
+                            &facts,
+                            read.expect("record speaks"),
+                            &filled,
+                            bed.ids[1],
+                        );
+                    }
+                    bed.affinity.forget_prefixes(&[bed.ids[1]]);
+                    let f5 = request(&a5, 7, NOW + 30 * MS);
+                    let (c5, r5) = bed.column(&f5, Phase::Prefill);
+                    let r5 = r5.expect("record speaks");
+
+                    let f4 = request(&a4, 7, NOW + 100 * MS);
+                    let (c4, r4) = bed.column(&f4, Phase::Prefill);
+                    record_by_column(
+                        &bed.pool,
+                        Phase::Prefill,
+                        &f4,
+                        r4.expect("record speaks"),
+                        &c4,
+                        bed.ids[1],
+                    );
+
+                    record_by_column(&bed.pool, Phase::Prefill, &f5, r5, &c5, bed.ids[1]);
+                }
+                assert_eq!(
+                    bed.affinity.left_out(),
+                    0,
+                    "stale flushed prefix must be reclaimed before evicting B's queued write"
+                );
+                let trigger_prompt = prompt(800_000, 4);
+                let trigger = request(&trigger_prompt, 7, NOW + 110 * MS);
+                let (filled, read) = bed.column(&trigger, Phase::Prefill);
+                record_by_column(
+                    &bed.pool,
+                    Phase::Prefill,
+                    &trigger,
+                    read.expect("record speaks"),
+                    &filled,
+                    bed.ids[2],
+                );
+            })
+            .join()
+            .expect("worker thread");
+    });
+
+    let side = |asked: &PromptHashes, now: u64| {
+        held(&bed.column(&request(asked, 7, now), Phase::Prefill).0)
+    };
+    assert_eq!(
+        side(&b_prompts[0], NOW + 150 * MS),
+        [(0, 4), (0, 0), (0, 0)],
+        "B's oldest queued write must survive and commit"
+    );
+    assert_eq!(bed.affinity.left_out(), 0);
+}
+
+#[test]
+fn covered_timed_write_commits_unlocked_model_when_other_model_blocks_queue() {
+    let bed_a = accounting_pair_bed(Some(200), 3);
+    let bed_b = accounting_pair_bed(Some(200), 3);
+    let pa = prompt(10_000, 4);
+    let pb = prompt(20_000, 4);
+
+    let init_a = request(&pa, 7, NOW);
+    let _ = bed_a.column(&init_a, Phase::Prefill);
+    let init_b = request(&pb, 7, NOW);
+    let _ = bed_b.column(&init_b, Phase::Prefill);
+    let rec_a = {
+        let records = bed_a.affinity.records.lock();
+        Arc::clone(records.get(MODEL).expect("model A record"))
+    };
+    let rec_b = {
+        let records = bed_b.affinity.records.lock();
+        Arc::clone(records.get(MODEL).expect("model B record"))
+    };
+
+    let observed_elsewhere = thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            let fb_old = request(&pb, 7, NOW);
+            let (cb_old, rb_old) = bed_b.column(&fb_old, Phase::Prefill);
+            let rb_old = rb_old.expect("record speaks");
+
+            let guard_a = rec_a.predictor.read();
+            {
+                let _guard_b = rec_b.predictor.read();
+                let fa = request(&pa, 7, NOW + 100 * MS);
+                let (ca, ra) = bed_a.column(&fa, Phase::Prefill);
+                record_by_column(
+                    &bed_a.pool,
+                    Phase::Prefill,
+                    &fa,
+                    ra.expect("record speaks"),
+                    &ca,
+                    bed_a.ids[1],
+                );
+                let fb_new = request(&pb, 7, NOW + 100 * MS);
+                let (cb_new, rb_new) = bed_b.column(&fb_new, Phase::Prefill);
+                record_by_column(
+                    &bed_b.pool,
+                    Phase::Prefill,
+                    &fb_new,
+                    rb_new.expect("record speaks"),
+                    &cb_new,
+                    bed_b.ids[1],
+                );
+            }
+            record_by_column(
+                &bed_b.pool,
+                Phase::Prefill,
+                &fb_old,
+                rb_old,
+                &cb_old,
+                bed_b.ids[1],
+            );
+            let seen_b = thread::scope(|inner| {
+                inner
+                    .spawn(|| {
+                        held(
+                            &bed_b
+                                .column(&request(&pb, 7, NOW + 250 * MS), Phase::Prefill)
+                                .0,
+                        )
+                    })
+                    .join()
+                    .expect("reader")
+            });
+            drop(guard_a);
+            seen_b
+        });
+        worker.join().expect("worker thread")
+    });
+
+    assert_eq!(
+        observed_elsewhere,
+        [(0, 0), (0, 4), (0, 0)],
+        "covered unlocked model B entry must commit directly even when model A blocks queue head"
+    );
+    assert_eq!(bed_b.affinity.left_out(), 0);
 }
