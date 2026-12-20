@@ -1354,4 +1354,61 @@ mod tests {
         )
         .is_err());
     }
+
+    #[test]
+    fn template_inputs_reports_message_rewrites() {
+        use crate::native::Added;
+
+        let plain = SpecialTokens::default();
+        let marked = SpecialTokens::default();
+        let params = ChatTemplateParams::default();
+        let clean = vec![serde_json::json!({"role": "user", "content": "hi"})];
+        let dirty = vec![serde_json::json!({"role": "user", "content": format!("a{START}b")})];
+        // Untrusted mark on a non-content field beside a trusted span must still be stripped.
+        let spanned = vec![serde_json::json!({
+            "role": "user",
+            "content": "[IMG] ok",
+            "extra": format!("x{START}y"),
+        })];
+        let controls = AddedTokens::build(&[Added::plain("[IMG]".to_string(), 10)])
+            .unwrap()
+            .unwrap();
+
+        let (_, i_unmarked) =
+            TemplateInputs::new(Cow::Borrowed(&dirty), &params, None, &plain, &[], None).unwrap();
+        assert!(!i_unmarked.messages_rewritten());
+
+        let (_, i_clean) = TemplateInputs::new(
+            Cow::Borrowed(&clean),
+            &params,
+            Some(&marked),
+            &plain,
+            &[],
+            None,
+        )
+        .unwrap();
+        assert!(!i_clean.messages_rewritten());
+
+        let (out, i_dirty) =
+            TemplateInputs::new(Cow::Owned(dirty), &params, Some(&marked), &plain, &[], None)
+                .unwrap();
+        assert!(i_dirty.messages_rewritten());
+        assert_eq!(out[0]["content"], "ab");
+
+        let (out_span, i_span) = TemplateInputs::new(
+            Cow::Owned(spanned),
+            &params,
+            Some(&marked),
+            &plain,
+            &[ControlSpan {
+                message: 0,
+                range: 0..5,
+            }],
+            Some(&controls),
+        )
+        .unwrap();
+        assert!(i_span.messages_rewritten());
+        assert_eq!(out_span[0]["content"], format!("{} ok", mark("[IMG]")));
+        assert_eq!(out_span[0]["extra"], "xy");
+    }
 }
