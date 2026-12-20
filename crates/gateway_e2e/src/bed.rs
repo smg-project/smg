@@ -1,7 +1,7 @@
 mod controller;
 mod gateway;
 mod membership;
-mod ports;
+pub(crate) mod ports;
 mod run_folder;
 mod tokenizer;
 mod topology;
