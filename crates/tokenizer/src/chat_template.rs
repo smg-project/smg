@@ -1682,6 +1682,18 @@ where
     ])
 }
 
+thread_local! {
+    static PRESERVE_MARKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct PreserveMarks(bool);
+
+impl Drop for PreserveMarks {
+    fn drop(&mut self) {
+        PRESERVE_MARKS.with(|f| f.set(self.0));
+    }
+}
+
 impl Formatter for PythonJsonFormatter<'_> {
     fn write_string_fragment<W>(&mut self, writer: &mut W, fragment: &str) -> io::Result<()>
     where
@@ -1691,8 +1703,9 @@ impl Formatter for PythonJsonFormatter<'_> {
             return writer.write_all(fragment.as_bytes());
         }
 
+        let preserve_marks = PRESERVE_MARKS.with(std::cell::Cell::get);
         for ch in fragment.chars() {
-            if ch.is_ascii() {
+            if ch.is_ascii() || (preserve_marks && matches!(ch, marks::START | marks::END)) {
                 let mut buf = [0; 4];
                 writer.write_all(ch.encode_utf8(&mut buf).as_bytes())?;
                 continue;
@@ -3846,12 +3859,15 @@ fn write_python_str(out: &mut dyn std::fmt::Write, text: &str) -> std::fmt::Resu
     // The text is written in runs between the characters that need an
     // escape; printable ASCII, the common case, is one run.
     let mut plain = 0;
+    let preserve_marks = PRESERVE_MARKS.with(std::cell::Cell::get);
     for (at, c) in text.char_indices() {
         let code = c as u32;
         if (0x20..0x7f).contains(&code) && c != '\\' && c != quote {
             continue;
         }
-        if code >= 0x80 && python_printable(c) {
+        if code >= 0x80
+            && (python_printable(c) || (preserve_marks && matches!(c, marks::START | marks::END)))
+        {
             continue;
         }
         out.write_str(&text[plain..at])?;
@@ -5655,6 +5671,10 @@ impl ChatTemplateState {
                  a request cannot supply it.",
             )
         })?;
+
+        let _preserve_marks = self
+            .marked
+            .then(|| PreserveMarks(PRESERVE_MARKS.with(|f| f.replace(true))));
 
         // The serving engine hands an "openai"-format template every message's string content
         // as a one-item text part list (`_parse_chat_message_content`: a `str`

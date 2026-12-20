@@ -65,7 +65,9 @@ pub enum ToolTurn<'a> {
 /// Byte range of a trusted control token inside a message's string `content`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlSpan {
+    /// Index into the `messages` slice passed to the render call.
     pub message: usize,
+    /// Byte range in raw `messages[message]["content"]` before marks are stripped.
     pub range: Range<usize>,
 }
 
@@ -870,8 +872,11 @@ pub trait Tokenizer: Encoder + Decoder {
         self.apply_chat_template_with_encoding(&messages, params, assistant_prefix)
     }
 
-    /// [`Self::apply_chat_template_with_encoding_owned`] with trusted control
-    /// byte ranges in message string contents (e.g. gateway-inserted anchors).
+    /// [`Self::apply_chat_template_with_encoding_owned`] with trusted control spans.
+    /// Applied and validated (bounds, UTF-8 boundaries, non-overlapping, solely
+    /// control tokens) only on marked Jinja templates; unmarked templates, native
+    /// renderers, and this default ignore `control_spans` without checking them.
+    /// Offsets index raw string `content` before control marks are stripped.
     fn apply_chat_template_with_encoding_and_controls(
         &self,
         messages: Vec<serde_json::Value>,

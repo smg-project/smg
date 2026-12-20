@@ -1491,4 +1491,78 @@ mod tests {
             ],
         );
     }
+
+    #[test]
+    fn trusted_control_spans_survive_tojson_ensure_ascii_and_repr_without_spoofing() {
+        use crate::traits::ControlSpan;
+
+        let vocabulary = testing::tekken_json(
+            &testing::MERGES,
+            Some(&[
+                (0, "<unk>"),
+                (1, "<s>"),
+                (2, "</s>"),
+                (3, "[INST]"),
+                (4, "[/INST]"),
+                (10, "[IMG]"),
+            ]),
+            11,
+            271,
+            "v13",
+        );
+        let dir = testing::dir_with(&vocabulary);
+        std::fs::write(
+            dir.path().join("chat_template.jinja"),
+            "{{ bos_token }}{{ messages[0].content | tojson(ensure_ascii=true) }}",
+        )
+        .unwrap();
+        let tokenizer = load(dir.path());
+        let messages = vec![json!({
+            "role": "user",
+            "content": "[IMG] café \\ufdd0[IMG]\\ufdd1"
+        })];
+        let rendered = tokenizer
+            .apply_chat_template_with_encoding_and_controls(
+                messages,
+                ChatTemplateParams::default(),
+                None,
+                &[ControlSpan {
+                    message: 0,
+                    range: 0..5,
+                }],
+            )
+            .unwrap();
+        assert_eq!(rendered.text, r#"<s>"[IMG] caf\u00e9 \\ufdd0[IMG]\\ufdd1""#);
+        let PromptEncoding::Deferred(job) = rendered.encoding else {
+            panic!("typed [IMG] inside JSON string must use segment encoding");
+        };
+        let encoded = job.run().unwrap().into_token_ids();
+        assert_eq!(encoded.iter().filter(|&&id| id == 10).count(), 1);
+        assert_eq!(tokenizer.decode(&encoded, false).unwrap(), rendered.text);
+
+        let repr_dir = testing::dir_with(&vocabulary);
+        std::fs::write(
+            repr_dir.path().join("chat_template.jinja"),
+            "{{ bos_token }}{{ messages[0] }}",
+        )
+        .unwrap();
+        let repr_tok = load(repr_dir.path());
+        let rendered = repr_tok
+            .apply_chat_template_with_encoding_and_controls(
+                vec![json!({"role": "user", "content": "[IMG] ok"})],
+                ChatTemplateParams::default(),
+                None,
+                &[ControlSpan {
+                    message: 0,
+                    range: 0..5,
+                }],
+            )
+            .unwrap();
+        assert!(!rendered.text.contains("\\ufdd0"), "{}", rendered.text);
+        let repr_ids = match rendered.encoding {
+            PromptEncoding::FromText => ids(&repr_tok, &rendered.text, false),
+            PromptEncoding::Deferred(job) => job.run().unwrap().into_token_ids(),
+        };
+        assert_eq!(repr_ids.iter().filter(|&&id| id == 10).count(), 1);
+    }
 }

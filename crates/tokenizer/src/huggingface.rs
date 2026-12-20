@@ -923,6 +923,18 @@ impl EncoderCore {
         }
     }
 
+    fn has_flagged_control(&self, text: &str, controls: &[Range<usize>]) -> bool {
+        let decoder = self
+            .tokenizer
+            .get_added_vocabulary()
+            .get_added_tokens_decoder();
+        controls.iter().any(|range| {
+            self.token_to_id(&text[range.clone()])
+                .and_then(|id| decoder.get(&id))
+                .is_some_and(|t| t.lstrip || t.rstrip || t.single_word)
+        })
+    }
+
     /// The ids of a prompt rendered by segments: each control segment as
     /// the id of its spelling, the plain text between two controls through
     /// the pre-tokenizer and the model as one text with no added token cut
@@ -2755,6 +2767,7 @@ impl HuggingFaceTokenizer {
         self.apply_jinja_with_controls(messages, params, &[])
     }
 
+    /// Marks only validated `control_spans` on a marked Jinja template; strips every other string.
     fn apply_jinja_with_controls(
         &self,
         messages: Cow<'_, [serde_json::Value]>,
@@ -4167,6 +4180,7 @@ impl HuggingFaceTokenizer {
         // The matchers read the raw text: under a pipeline that matches an
         // added token after normalization the prompt is encoded by segments.
         let flat_encode_is_segment_encode = !self.core.matches_after_normalization()
+            && !self.core.has_flagged_control(&text, &controls)
             && match kept {
                 Some(kept) => self
                     .core

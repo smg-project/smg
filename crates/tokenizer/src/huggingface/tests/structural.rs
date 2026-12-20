@@ -214,3 +214,34 @@ fn trusted_control_spans_render_as_controls_while_typed_spellings_stay_text() {
         [1, 3, 3, 12, 5, 7, 8, 9, 10, 11, 13, 5, 7, 8, 9, 10, 11, 4]
     );
 }
+
+#[test]
+fn flagged_trusted_control_forces_deferred_encoding_and_emits_control_id() {
+    use crate::traits::ControlSpan;
+
+    let conversion = TOKENIZER_JSON
+        .replace(
+            r#""special": true}],"#,
+            r#""special": true},
+        {"id": 18, "content": "ab", "single_word": true, "lstrip": false, "rstrip": false, "normalized": false, "special": true}],"#,
+        )
+        .replace(r#"">": 17}"#, r#"">": 17, "ab": 18}"#);
+    let temp = TempDir::new().unwrap();
+    let tok = checkpoint_of(temp.path(), &conversion, true);
+    let rendered = tok
+        .apply_chat_template_with_encoding_and_controls(
+            vec![json!({"role": "user", "content": "aabb"})],
+            ChatTemplateParams::default(),
+            None,
+            &[ControlSpan {
+                message: 0,
+                range: 1..3,
+            }],
+        )
+        .unwrap();
+    assert_eq!(rendered.text, "<s>[INST]aabb[/INST]");
+    let PromptEncoding::Deferred(job) = rendered.encoding else {
+        panic!("single_word trusted control inside word must force deferred encoding");
+    };
+    assert_eq!(job.run().unwrap().into_token_ids(), [1, 3, 12, 18, 13, 4]);
+}
