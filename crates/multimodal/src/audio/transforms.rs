@@ -1262,7 +1262,7 @@ fn i128_to_f64_exact(x: i128) -> f64 {
 
 #[cfg(all(test, target_arch = "x86_64"))]
 thread_local! {
-    /// Entries of `convolve_exact_strip_limbs_avx2` on this thread.
+    /// Entries of the active AVX2 limb road (`_avx2` default, `_portable` under static `+avx2`).
     static EXACT_LIMBS_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -1379,7 +1379,7 @@ fn convolve_exact_strip_limbs_portable(
     output_scale: f64,
     out: &mut [f32],
 ) {
-    #[cfg(test)]
+    #[cfg(all(test, target_feature = "avx2"))]
     EXACT_LIMBS_ENTRIES.with(|count| count.set(count.get() + 1));
 
     let (phases, taps, out_len) = (&kernel.phases, &kernel.taps, out.len());
