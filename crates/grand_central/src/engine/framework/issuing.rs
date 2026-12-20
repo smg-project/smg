@@ -2,17 +2,11 @@
 
 #[cfg(feature = "in-process")]
 use super::admission::booked::pool_of;
-// `Takers` is named only by doc links of this module.
-#[cfg(doc)]
-use super::Takers;
 use super::{Engine, StagePlace, Tells};
 #[cfg(feature = "in-process")]
 use crate::engine::decision_engine::HeldDecision;
 #[cfg(feature = "in-process")]
 use crate::engine::view::Session;
-// `DispatchCredit` is named only by doc links of this module.
-#[cfg(doc)]
-use crate::tracking::dispatch_credit::DispatchCredit;
 #[cfg(feature = "in-process")]
 use crate::tracking::rank_credit::RankSend;
 #[cfg(all(doc, feature = "in-process"))]

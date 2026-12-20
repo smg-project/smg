@@ -216,12 +216,16 @@ async fn the_engine_id_read_asks_nothing_once_the_pool_revokes_plaintext() {
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use http::{header::AUTHORIZATION, HeaderMap};
+use tokio::sync::watch;
 
 use super::*;
 use crate::{
     connection::{
         backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
-        engine::{EngineConnection, EngineConnector, HealthAnswer, ZmqLink},
+        engine::{
+            AdminAnswer, EngineConnection, EngineConnectionCache, EngineConnector, HealthAnswer,
+            LoadRecordStream, ZmqLink,
+        },
         http_client::LazyHttpClient,
     },
     health::{
@@ -3966,6 +3970,1152 @@ async fn test_flush_cache_all_redacts_credentialed_urls() {
     assert_eq!(result.failed.len(), 1);
     assert_eq!(result.failed[0].0, format!("http://***@{fail_addr}"));
     assert_eq!(raw_keys, vec![ok_url]);
+}
+
+#[derive(Debug)]
+struct FlushGate {
+    in_flight: AtomicUsize,
+    peak: AtomicUsize,
+    entered: watch::Sender<usize>,
+    release: watch::Receiver<bool>,
+}
+
+/// An engine connection that carries the admin calls and counts the cache flushes it is
+/// asked for. Each flush fails with `status` when it is set; otherwise the first
+/// `timed_out` of them time out, and each later one passes.
+#[derive(Clone, Debug, Default)]
+struct FlushedEngine {
+    flushes: Arc<AtomicUsize>,
+    timed_out: usize,
+    status: Option<tonic::Status>,
+    gate: Option<Arc<FlushGate>>,
+}
+
+impl FlushedEngine {
+    fn failing(status: tonic::Status) -> Self {
+        Self {
+            status: Some(status),
+            ..Default::default()
+        }
+    }
+
+    fn flushes(&self) -> usize {
+        self.flushes.load(Ordering::SeqCst)
+    }
+}
+
+fn unasked<T>() -> Result<T, tonic::Status> {
+    Err(tonic::Status::unimplemented("a flush asks no such call"))
+}
+
+#[async_trait]
+impl EngineConnection for FlushedEngine {
+    fn carries_admin_calls(&self) -> bool {
+        true
+    }
+
+    fn is_alive(&self) -> bool {
+        true
+    }
+
+    async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
+        unasked()
+    }
+
+    async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
+        unasked()
+    }
+
+    async fn flush_cache(&self, _timeout_s: f32) -> Result<AdminAnswer, tonic::Status> {
+        if let Some(gate) = &self.gate {
+            let now = gate.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            gate.peak.fetch_max(now, Ordering::SeqCst);
+            gate.entered.send_modify(|n| *n += 1);
+            let mut release = gate.release.clone();
+            let _ = release.wait_for(|&go| go).await;
+            gate.in_flight.fetch_sub(1, Ordering::SeqCst);
+        }
+        let n = self.flushes.fetch_add(1, Ordering::SeqCst);
+        if let Some(status) = &self.status {
+            return Err(status.clone());
+        }
+        if n < self.timed_out {
+            return Err(tonic::Status::deadline_exceeded("the flush timed out"));
+        }
+        Ok(AdminAnswer {
+            success: true,
+            message: String::new(),
+        })
+    }
+
+    async fn start_profile(&self, _options: &ProfileOptions) -> Result<AdminAnswer, tonic::Status> {
+        unasked()
+    }
+
+    async fn stop_profile(&self) -> Result<AdminAnswer, tonic::Status> {
+        unasked()
+    }
+
+    async fn model_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+        unasked()
+    }
+
+    async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+        unasked()
+    }
+
+    async fn subscribe_kv_events(
+        &self,
+        _start_seq: u64,
+    ) -> Result<tonic::Streaming<crate::common_proto::KvEventBatch>, tonic::Status> {
+        unasked()
+    }
+
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
+        unasked()
+    }
+}
+
+fn shared_zmq_slot(engine: &FlushedEngine) -> Arc<EngineConnectionCache> {
+    let connection: Arc<dyn EngineConnection> = Arc::new(engine.clone());
+    Arc::new(EngineConnectionCache::new(tokio::sync::OnceCell::from(
+        connection,
+    )))
+}
+
+fn zmq_rank_workers_on(base: &str, shared: &Arc<EngineConnectionCache>) -> [Arc<dyn Worker>; 2] {
+    [0, 1].map(|rank| {
+        Arc::new(
+            BasicWorkerBuilder::new(base)
+                .connection_mode(ConnectionMode::Zmq)
+                .dp_config(rank, 2)
+                .shared_engine_connection(Arc::clone(shared))
+                .build(),
+        ) as Arc<dyn Worker>
+    })
+}
+
+/// The two rank workers of the ZMQ engine at `base`, with the one connection `engine`
+/// between them, as a registration builds them.
+fn zmq_rank_workers(base: &str, engine: &FlushedEngine) -> [Arc<dyn Worker>; 2] {
+    zmq_rank_workers_on(base, &shared_zmq_slot(engine))
+}
+
+/// A flush on a DP engine reaches every rank: each ZMQ and gRPC DP engine is asked once,
+/// and each rank worker is named as flushed.
+#[tokio::test]
+async fn a_fleet_flush_asks_a_shared_connection_once_and_names_each_rank_worker() {
+    let shared = [FlushedEngine::default(), FlushedEngine::default()];
+    let own = [FlushedEngine::default(), FlushedEngine::default()];
+    let registry = WorkerRegistry::new();
+    for (engine, base) in shared.iter().zip(["ipc:///tmp/a", "ipc:///tmp/b"]) {
+        for worker in zmq_rank_workers(base, engine) {
+            registry.register(worker).unwrap();
+        }
+    }
+    for (rank, engine) in own.iter().enumerate() {
+        let worker = BasicWorkerBuilder::new("grpc://engine:9000")
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(rank, 2)
+            .engine_connection(engine.clone())
+            .build();
+        registry.register(Arc::new(worker)).unwrap();
+    }
+
+    let (result, mut flushed) = WorkerManager::flush_cache_all_with_keys(&registry).await;
+
+    let asked = |engines: &[FlushedEngine; 2]| [engines[0].flushes(), engines[1].flushes()];
+    assert_eq!(
+        (asked(&shared), asked(&own)),
+        ([1, 1], [1, 0]),
+        "one flush per ZMQ engine and one flush across the two gRPC ranks of one engine"
+    );
+    flushed.sort();
+    let all = [
+        "grpc://engine:9000@0",
+        "grpc://engine:9000@1",
+        "ipc:///tmp/a@0",
+        "ipc:///tmp/a@1",
+        "ipc:///tmp/b@0",
+        "ipc:///tmp/b@1",
+    ];
+    assert_eq!(flushed, all);
+    let mut named = result.successful;
+    named.sort();
+    assert_eq!(named, all);
+    assert!(result.failed.is_empty(), "{:?}", result.failed);
+}
+
+/// The one flush of a shared connection times out: each rank worker is named as failed,
+/// once, with that flush's error, and none as flushed, though a second flush would pass.
+#[tokio::test]
+async fn a_failed_flush_of_a_shared_connection_fails_each_rank_worker_once() {
+    let shared = FlushedEngine {
+        timed_out: 1,
+        ..Default::default()
+    };
+    let registry = WorkerRegistry::new();
+    for worker in zmq_rank_workers("ipc:///tmp/engine", &shared) {
+        registry.register(worker).unwrap();
+    }
+
+    let (result, flushed) = WorkerManager::flush_cache_all_with_keys(&registry).await;
+
+    assert_eq!(
+        (result.successful.len(), result.failed.len(), flushed.len()),
+        (0, 2, 0),
+        "the rank workers named as flushed, those named as failed, and the flushed URLs"
+    );
+    let mut failed = result.failed;
+    failed.sort();
+    assert_eq!(failed[0].0, "ipc:///tmp/engine@0");
+    assert_eq!(failed[1].0, "ipc:///tmp/engine@1");
+    for (worker, err) in &failed {
+        assert!(
+            err.starts_with(&format!("flush_cache failed for worker {worker}: ")),
+            "error for {worker} must name its own URL: {err}"
+        );
+        assert!(err.contains("the flush timed out"), "{err}");
+    }
+    assert_eq!(shared.flushes(), 1);
+}
+
+#[tokio::test]
+async fn a_fleet_flush_during_zmq_rank_expansion_flushes_the_shared_connection_once() {
+    let engine = FlushedEngine::default();
+    let shared = shared_zmq_slot(&engine);
+    let source = Arc::new(
+        BasicWorkerBuilder::new("ipc:///tmp/engine")
+            .connection_mode(ConnectionMode::Zmq)
+            .shared_engine_connection(Arc::clone(&shared))
+            .build(),
+    );
+    let registry = WorkerRegistry::new();
+    registry.register(source).unwrap();
+    for worker in zmq_rank_workers_on("ipc:///tmp/engine", &shared) {
+        registry.register(worker).unwrap();
+    }
+
+    let (result, mut flushed) = WorkerManager::flush_cache_all_with_keys(&registry).await;
+
+    assert_eq!(
+        engine.flushes(),
+        1,
+        "source and expanded ranks share one connection"
+    );
+    assert_eq!(
+        (
+            result.total_workers,
+            result.grpc_workers,
+            result.zmq_workers
+        ),
+        (3, 3, 0)
+    );
+    let all = [
+        "ipc:///tmp/engine",
+        "ipc:///tmp/engine@0",
+        "ipc:///tmp/engine@1",
+    ];
+    flushed.sort();
+    assert_eq!(flushed, all);
+    let mut named = result.successful;
+    named.sort();
+    assert_eq!(named, all);
+    assert!(result.failed.is_empty(), "{:?}", result.failed);
+}
+
+#[tokio::test]
+async fn a_mixed_fleet_flush_holds_one_concurrency_cap_across_grpc_and_zmq() {
+    let (entered_tx, mut entered_rx) = watch::channel(0usize);
+    let (release_tx, release_rx) = watch::channel(false);
+    let gate = Arc::new(FlushGate {
+        in_flight: AtomicUsize::new(0),
+        peak: AtomicUsize::new(0),
+        entered: entered_tx,
+        release: release_rx,
+    });
+    let registry = WorkerRegistry::new();
+    for i in 0..MAX_CONCURRENT {
+        let engine = FlushedEngine {
+            gate: Some(Arc::clone(&gate)),
+            ..Default::default()
+        };
+        let grpc = BasicWorkerBuilder::new(format!("grpc://engine-{i}:9000"))
+            .connection_mode(ConnectionMode::Grpc)
+            .engine_connection(engine.clone())
+            .build();
+        registry.register(Arc::new(grpc)).unwrap();
+        let zmq = BasicWorkerBuilder::new(format!("ipc:///tmp/engine-{i}"))
+            .connection_mode(ConnectionMode::Zmq)
+            .shared_engine_connection(shared_zmq_slot(&engine))
+            .build();
+        registry.register(Arc::new(zmq)).unwrap();
+    }
+
+    let flush = WorkerManager::flush_cache_all_with_keys(&registry);
+    let driver = async {
+        let reached = matches!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                entered_rx.wait_for(|&n| n >= MAX_CONCURRENT),
+            )
+            .await,
+            Ok(Ok(_))
+        );
+        if reached {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let held = gate.in_flight.load(Ordering::SeqCst);
+        let _ = release_tx.send(true);
+        (reached, held)
+    };
+    let ((result, flushed), (reached, held)) = tokio::join!(flush, driver);
+
+    assert!(
+        reached,
+        "timed out waiting for {MAX_CONCURRENT} concurrent flushes; observed peak {}",
+        gate.peak.load(Ordering::SeqCst)
+    );
+    assert_eq!(
+        held, MAX_CONCURRENT,
+        "in-flight flushes while held across mixed gRPC and ZMQ fleet"
+    );
+    assert!(
+        gate.peak.load(Ordering::SeqCst) <= MAX_CONCURRENT,
+        "peak concurrent flushes {} exceeded MAX_CONCURRENT ({MAX_CONCURRENT})",
+        gate.peak.load(Ordering::SeqCst)
+    );
+    assert_eq!(result.successful.len(), 2 * MAX_CONCURRENT);
+    assert_eq!(flushed.len(), 2 * MAX_CONCURRENT);
+    assert!(result.failed.is_empty(), "{:?}", result.failed);
+}
+
+#[tokio::test]
+async fn a_zmq_connection_error_fails_flush_instead_of_being_skipped() {
+    let unready = Arc::new(
+        BasicWorkerBuilder::new("ipc:///tmp/unready")
+            .connection_mode(ConnectionMode::Zmq)
+            .engine_connector(Arc::new(EchoingConnector) as Arc<dyn EngineConnector>)
+            .build(),
+    );
+    let no_connector = Arc::new(
+        <builder::BasicWorkerBuilder>::new("ipc:///tmp/no-connector")
+            .connection_mode(ConnectionMode::Zmq)
+            .build(),
+    );
+
+    let only_failing = WorkerRegistry::new();
+    only_failing
+        .register(Arc::clone(&unready) as Arc<dyn Worker>)
+        .unwrap();
+    only_failing
+        .register(Arc::clone(&no_connector) as Arc<dyn Worker>)
+        .unwrap();
+
+    let (result, flushed) = WorkerManager::flush_cache_all_with_keys(&only_failing).await;
+    assert_eq!(
+        (
+            result.total_workers,
+            result.http_workers,
+            result.grpc_workers,
+            result.zmq_workers,
+        ),
+        (2, 0, 2, 0),
+        "ZMQ connection errors must not be counted as zmq_skipped"
+    );
+    assert!(result.successful.is_empty());
+    assert!(flushed.is_empty());
+    let mut failed = result.failed.clone();
+    failed.sort();
+    assert_eq!(failed.len(), 2);
+    assert_eq!(failed[0].0, "ipc:///tmp/no-connector");
+    assert!(failed[0].1.contains(NO_ENGINE_CONNECTOR), "{}", failed[0].1);
+    assert_eq!(failed[1].0, "ipc:///tmp/unready");
+    assert!(
+        failed[1].1.contains("handshake has not completed"),
+        "{}",
+        failed[1].1
+    );
+    #[cfg(feature = "axum")]
+    assert_eq!(result.into_response().status(), StatusCode::PARTIAL_CONTENT);
+
+    let mixed = WorkerRegistry::new();
+    mixed.register(unready as Arc<dyn Worker>).unwrap();
+    mixed
+        .register(Arc::new(
+            BasicWorkerBuilder::new("ipc:///tmp/unsupported")
+                .connection_mode(ConnectionMode::Zmq)
+                .engine_connection(NoEngine)
+                .build(),
+        ))
+        .unwrap();
+    let ready_engine = FlushedEngine::default();
+    mixed
+        .register(Arc::new(
+            BasicWorkerBuilder::new("ipc:///tmp/ready")
+                .connection_mode(ConnectionMode::Zmq)
+                .engine_connection(ready_engine.clone())
+                .build(),
+        ))
+        .unwrap();
+
+    let (result, flushed) = WorkerManager::flush_cache_all_with_keys(&mixed).await;
+    assert_eq!(
+        (
+            result.total_workers,
+            result.http_workers,
+            result.grpc_workers,
+            result.zmq_workers,
+        ),
+        (3, 0, 2, 1)
+    );
+    assert_eq!(ready_engine.flushes(), 1);
+    assert_eq!(result.successful, vec!["ipc:///tmp/ready"]);
+    assert_eq!(flushed, vec!["ipc:///tmp/ready"]);
+    assert_eq!(result.failed.len(), 1);
+    assert_eq!(result.failed[0].0, "ipc:///tmp/unready");
+    assert!(
+        result.message.contains("1 succeeded, 1 failed"),
+        "{}",
+        result.message
+    );
+    assert!(
+        result
+            .message
+            .contains("1 ZMQ workers skipped: no cache-flush RPC"),
+        "{}",
+        result.message
+    );
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test stub server lives for the duration of the test process"
+)]
+async fn spawn_counted_flush_stub(
+    status: StatusCode,
+    required_bearer: Option<&'static str>,
+) -> (String, Arc<AtomicUsize>) {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_for_app = Arc::clone(&hits);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = axum::Router::new().route(
+        "/flush_cache",
+        axum::routing::post(move |headers: HeaderMap| {
+            let hits = Arc::clone(&hits_for_app);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                if let Some(expected) = required_bearer {
+                    let got = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok());
+                    if got != Some(expected) {
+                        return StatusCode::UNAUTHORIZED;
+                    }
+                }
+                status
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{addr}"), hits)
+}
+
+#[tokio::test]
+async fn an_http_dp_engine_flushes_once_across_ranks_and_falls_back_on_client_or_auth_error() {
+    let (ok_base, ok_hits) = spawn_counted_flush_stub(StatusCode::OK, None).await;
+    let ok_reg = WorkerRegistry::new();
+    for rank in 0..2 {
+        let worker = BasicWorkerBuilder::new(&ok_base)
+            .connection_mode(ConnectionMode::Http)
+            .dp_config(rank, 2)
+            .build();
+        ok_reg.register(Arc::new(worker)).unwrap();
+    }
+    let (result, mut flushed) = WorkerManager::flush_cache_all_with_keys(&ok_reg).await;
+    assert_eq!(
+        ok_hits.load(Ordering::SeqCst),
+        1,
+        "HTTP DP engine must be flushed once"
+    );
+    assert_eq!(
+        (
+            result.total_workers,
+            result.http_workers,
+            result.grpc_workers,
+            result.zmq_workers
+        ),
+        (2, 2, 0, 0)
+    );
+    let expected = [format!("{ok_base}@0"), format!("{ok_base}@1")];
+    flushed.sort();
+    assert_eq!(flushed, expected);
+    let mut named = result.successful;
+    named.sort();
+    assert_eq!(named, expected);
+    assert!(result.failed.is_empty(), "{:?}", result.failed);
+
+    let (fail_base, fail_hits) =
+        spawn_counted_flush_stub(StatusCode::INTERNAL_SERVER_ERROR, None).await;
+    let fail_reg = WorkerRegistry::new();
+    for rank in 0..2 {
+        let worker = BasicWorkerBuilder::new(&fail_base)
+            .connection_mode(ConnectionMode::Http)
+            .dp_config(rank, 2)
+            .build();
+        fail_reg.register(Arc::new(worker)).unwrap();
+    }
+    let (result, flushed) = WorkerManager::flush_cache_all_with_keys(&fail_reg).await;
+    assert_eq!(
+        fail_hits.load(Ordering::SeqCst),
+        1,
+        "HTTP 500 must not retry every rank"
+    );
+    assert!(result.successful.is_empty() && flushed.is_empty());
+    let mut failed = result.failed;
+    failed.sort();
+    assert_eq!(failed.len(), 2);
+    assert_eq!(failed[0].0, format!("{fail_base}@0"));
+    assert_eq!(failed[1].0, format!("{fail_base}@1"));
+    for (_, err) in &failed {
+        assert!(err.contains("500"), "{err}");
+        assert!(!err.contains("@0") && !err.contains("@1"), "{err}");
+    }
+
+    let (tls_base, tls_hits) = spawn_counted_flush_stub(StatusCode::OK, None).await;
+    let tls_pool_reg = Arc::new(PoolBackendTlsRegistry::new());
+    let pool = InferencePoolKey::new("ml", "http-pool").unwrap();
+    let stale_guard = PoolTlsPolicyGuard::plaintext(Arc::clone(&tls_pool_reg), pool);
+    tls_pool_reg.replace_snapshot(HashMap::new(), HashSet::new());
+    let tls_reg = WorkerRegistry::new();
+    let rank0 = BasicWorkerBuilder::new(&tls_base)
+        .connection_mode(ConnectionMode::Http)
+        .dp_config(0, 2)
+        .http_client_policy_guard(stale_guard)
+        .build();
+    let rank1 = BasicWorkerBuilder::new(&tls_base)
+        .connection_mode(ConnectionMode::Http)
+        .dp_config(1, 2)
+        .build();
+    tls_reg.register(Arc::new(rank0)).unwrap();
+    tls_reg.register(Arc::new(rank1)).unwrap();
+    let (result, mut flushed) = WorkerManager::flush_cache_all_with_keys(&tls_reg).await;
+    assert_eq!(tls_hits.load(Ordering::SeqCst), 1);
+    flushed.sort();
+    assert_eq!(flushed, [format!("{tls_base}@0"), format!("{tls_base}@1")]);
+    assert!(result.failed.is_empty(), "{:?}", result.failed);
+
+    let (auth_base, auth_hits) =
+        spawn_counted_flush_stub(StatusCode::OK, Some("Bearer new-key")).await;
+    let auth_reg = WorkerRegistry::new();
+    for (rank, key) in [(0, "old-key"), (1, "new-key")] {
+        let worker = BasicWorkerBuilder::new(&auth_base)
+            .connection_mode(ConnectionMode::Http)
+            .dp_config(rank, 2)
+            .api_key(key)
+            .build();
+        auth_reg.register(Arc::new(worker)).unwrap();
+    }
+    let (result, mut flushed) = WorkerManager::flush_cache_all_with_keys(&auth_reg).await;
+    assert_eq!(auth_hits.load(Ordering::SeqCst), 2);
+    flushed.sort();
+    assert_eq!(
+        flushed,
+        [format!("{auth_base}@0"), format!("{auth_base}@1")]
+    );
+    assert!(result.failed.is_empty(), "{:?}", result.failed);
+
+    let (bad_auth_base, bad_auth_hits) =
+        spawn_counted_flush_stub(StatusCode::OK, Some("Bearer expected")).await;
+    let shared_http = Arc::new(LazyHttpClient::deferred());
+    let bad_auth_reg = WorkerRegistry::new();
+    for rank in 0..2 {
+        let worker = BasicWorkerBuilder::new(&bad_auth_base)
+            .connection_mode(ConnectionMode::Http)
+            .dp_config(rank, 2)
+            .api_key("wrong")
+            .http_client_slot(Arc::clone(&shared_http))
+            .build();
+        bad_auth_reg.register(Arc::new(worker)).unwrap();
+    }
+    let (result, flushed) = WorkerManager::flush_cache_all_with_keys(&bad_auth_reg).await;
+    assert_eq!(
+        bad_auth_hits.load(Ordering::SeqCst),
+        1,
+        "identical HTTP client and api_key must not resend 401 per rank"
+    );
+    assert!(result.successful.is_empty() && flushed.is_empty());
+    assert_eq!(result.failed.len(), 2);
+    for (_, err) in &result.failed {
+        assert!(err.contains("401"), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn a_grpc_dp_engine_deduplicates_timeouts_and_falls_back_past_a_broken_rank_channel() {
+    let timed_out = FlushedEngine {
+        timed_out: 1,
+        ..Default::default()
+    };
+    let backup = FlushedEngine::default();
+    let timeout_reg = WorkerRegistry::new();
+    for (rank, engine) in [(0, &timed_out), (1, &backup)] {
+        let worker = BasicWorkerBuilder::new("grpc://timeout:9000")
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(rank, 2)
+            .engine_connection(engine.clone())
+            .build();
+        timeout_reg.register(Arc::new(worker)).unwrap();
+    }
+    let (result, flushed) = WorkerManager::flush_cache_all_with_keys(&timeout_reg).await;
+    assert_eq!(
+        (timed_out.flushes(), backup.flushes()),
+        (1, 0),
+        "gRPC timeout must not retry remaining ranks"
+    );
+    assert!(result.successful.is_empty() && flushed.is_empty());
+    let mut failed = result.failed;
+    failed.sort();
+    assert_eq!(failed.len(), 2);
+    assert_eq!(failed[0].0, "grpc://timeout:9000@0");
+    assert_eq!(failed[1].0, "grpc://timeout:9000@1");
+    for (worker, err) in &failed {
+        assert!(
+            err.starts_with(&format!("flush_cache failed for worker {worker}: ")),
+            "error for {worker} must name its own URL: {err}"
+        );
+        assert!(err.contains("the flush timed out"), "{err}");
+    }
+
+    let conn_ok = FlushedEngine::default();
+    let conn_reg = WorkerRegistry::new();
+    let broken_conn = <builder::BasicWorkerBuilder>::new("grpc://fallback-conn:9000")
+        .connection_mode(ConnectionMode::Grpc)
+        .dp_config(0, 2)
+        .build();
+    let good_conn = BasicWorkerBuilder::new("grpc://fallback-conn:9000")
+        .connection_mode(ConnectionMode::Grpc)
+        .dp_config(1, 2)
+        .engine_connection(conn_ok.clone())
+        .build();
+    conn_reg.register(Arc::new(broken_conn)).unwrap();
+    conn_reg.register(Arc::new(good_conn)).unwrap();
+    let (result, mut flushed) = WorkerManager::flush_cache_all_with_keys(&conn_reg).await;
+    assert_eq!(conn_ok.flushes(), 1);
+    flushed.sort();
+    assert_eq!(
+        flushed,
+        ["grpc://fallback-conn:9000@0", "grpc://fallback-conn:9000@1"]
+    );
+    assert!(result.failed.is_empty(), "{:?}", result.failed);
+
+    let unavail = FlushedEngine::failing(tonic::Status::unavailable("keep-alive timed out"));
+    let healthy = FlushedEngine::default();
+    let unavail_reg = WorkerRegistry::new();
+    for (rank, engine, key) in [(0, &unavail, "key-0"), (1, &healthy, "key-1")] {
+        let worker = BasicWorkerBuilder::new("grpc://terminal-unavail:9000")
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(rank, 2)
+            .api_key(key)
+            .engine_connection(engine.clone())
+            .build();
+        unavail_reg.register(Arc::new(worker)).unwrap();
+    }
+    let (result, flushed) = WorkerManager::flush_cache_all_with_keys(&unavail_reg).await;
+    assert_eq!(
+        (unavail.flushes(), healthy.flushes()),
+        (1, 0),
+        "Unavailable (dial or keep-alive timeout) must not walk remaining ranks"
+    );
+    assert!(result.successful.is_empty() && flushed.is_empty());
+    let mut failed = result.failed;
+    failed.sort();
+    assert_eq!(failed.len(), 2);
+    assert_eq!(failed[0].0, "grpc://terminal-unavail:9000@0");
+    assert_eq!(failed[1].0, "grpc://terminal-unavail:9000@1");
+    for (worker, err) in &failed {
+        assert!(
+            err.starts_with(&format!("flush_cache failed for worker {worker}: ")),
+            "error for {worker} must name its own URL: {err}"
+        );
+    }
+
+    let unauth = FlushedEngine::failing(tonic::Status::unauthenticated("stale key"));
+    let auth_ok = FlushedEngine::default();
+    let auth_reg = WorkerRegistry::new();
+    for (rank, engine, key) in [(0, &unauth, "old-key"), (1, &auth_ok, "new-key")] {
+        let worker = BasicWorkerBuilder::new("grpc://fallback-auth:9000")
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(rank, 2)
+            .api_key(key)
+            .engine_connection(engine.clone())
+            .build();
+        auth_reg.register(Arc::new(worker)).unwrap();
+    }
+    let (result, mut flushed) = WorkerManager::flush_cache_all_with_keys(&auth_reg).await;
+    assert_eq!((unauth.flushes(), auth_ok.flushes()), (1, 1));
+    flushed.sort();
+    assert_eq!(
+        flushed,
+        ["grpc://fallback-auth:9000@0", "grpc://fallback-auth:9000@1"]
+    );
+    assert!(result.failed.is_empty(), "{:?}", result.failed);
+
+    #[derive(Debug, Default)]
+    struct FailingDialConnector(AtomicUsize);
+    #[async_trait]
+    impl EngineConnector for FailingDialConnector {
+        async fn connect_grpc(
+            &self,
+            _base_url: &str,
+            _runtime: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err("connect timed out".to_string())
+        }
+        async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Err(link.base_url)
+        }
+        async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
+            Err("connect timed out".to_string())
+        }
+    }
+    let dialer = Arc::new(FailingDialConnector::default());
+    let dial_reg = WorkerRegistry::new();
+    for rank in 0..2 {
+        let worker = BasicWorkerBuilder::new("grpc://dead-dial:9000")
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(rank, 2)
+            .engine_connector(Arc::clone(&dialer) as Arc<dyn EngineConnector>)
+            .build();
+        dial_reg.register(Arc::new(worker)).unwrap();
+    }
+    let (result, flushed) = WorkerManager::flush_cache_all_with_keys(&dial_reg).await;
+    assert_eq!(
+        dialer.0.load(Ordering::SeqCst),
+        1,
+        "dead gRPC engine dial failure must not walk every rank sequentially"
+    );
+    assert!(result.successful.is_empty() && flushed.is_empty());
+    let mut failed = result.failed;
+    failed.sort();
+    assert_eq!(failed.len(), 2);
+    assert_eq!(failed[0].0, "grpc://dead-dial:9000@0");
+    assert_eq!(failed[1].0, "grpc://dead-dial:9000@1");
+    for (worker, err) in &failed {
+        assert!(
+            err.starts_with(&format!("Connection failed for worker {worker}: ")),
+            "error for {worker} must name its own URL: {err}"
+        );
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test stub server lives for the duration of the test process"
+)]
+async fn two_http_dp_engines_sharing_an_sni_override_each_flush_once() {
+    let pod_a_hits = Arc::new(AtomicUsize::new(0));
+    let pod_b_hits = Arc::new(AtomicUsize::new(0));
+    let (a, b) = (Arc::clone(&pod_a_hits), Arc::clone(&pod_b_hits));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = axum::Router::new().route(
+        "/flush_cache",
+        axum::routing::post(move |headers: HeaderMap| {
+            let (a, b) = (Arc::clone(&a), Arc::clone(&b));
+            async move {
+                match headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+                    Some("Bearer pod-a") => {
+                        a.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Some("Bearer pod-b") => {
+                        b.fetch_add(1, Ordering::SeqCst);
+                    }
+                    _ => return StatusCode::BAD_REQUEST,
+                }
+                StatusCode::OK
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let shared_sni_origin = format!("http://{addr}");
+
+    let registry = WorkerRegistry::new();
+    for (pod_base, key) in [
+        ("http://10.0.0.1:8000", "pod-a"),
+        ("http://10.0.0.2:8000", "pod-b"),
+    ] {
+        for rank in 0..2 {
+            let worker = BasicWorkerBuilder::new(pod_base)
+                .connection_mode(ConnectionMode::Http)
+                .dp_config(rank, 2)
+                .api_key(key)
+                .http_request_base_url(&shared_sni_origin)
+                .build();
+            registry.register(Arc::new(worker)).unwrap();
+        }
+    }
+
+    let (result, mut flushed) = WorkerManager::flush_cache_all_with_keys(&registry).await;
+    assert_eq!(
+        (
+            pod_a_hits.load(Ordering::SeqCst),
+            pod_b_hits.load(Ordering::SeqCst)
+        ),
+        (1, 1),
+        "distinct pods sharing an SNI override must each flush once"
+    );
+    flushed.sort();
+    assert_eq!(
+        flushed,
+        [
+            "http://10.0.0.1:8000@0",
+            "http://10.0.0.1:8000@1",
+            "http://10.0.0.2:8000@0",
+            "http://10.0.0.2:8000@1",
+        ]
+    );
+    assert!(result.failed.is_empty(), "{:?}", result.failed);
+}
+
+#[tokio::test]
+async fn an_http_dp_engine_falls_back_past_a_rank_builder_error() {
+    let (base, hits) = spawn_counted_flush_stub(StatusCode::OK, Some("Bearer good-key")).await;
+    let registry = WorkerRegistry::new();
+    for (rank, key) in [(0, "bad\nkey"), (1, "good-key")] {
+        let worker = BasicWorkerBuilder::new(&base)
+            .connection_mode(ConnectionMode::Http)
+            .dp_config(rank, 2)
+            .api_key(key)
+            .build();
+        registry.register(Arc::new(worker)).unwrap();
+    }
+
+    let (result, mut flushed) = WorkerManager::flush_cache_all_with_keys(&registry).await;
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "pre-send builder error on rank 0 must fall back to rank 1"
+    );
+    flushed.sort();
+    assert_eq!(flushed, [format!("{base}@0"), format!("{base}@1")]);
+    assert!(result.failed.is_empty(), "{:?}", result.failed);
+}
+
+#[tokio::test]
+async fn a_grpc_dp_engine_falls_back_past_a_rank_with_unsupported_runtime() {
+    #[derive(Debug)]
+    struct RuntimeCheckingConnector(FlushedEngine);
+    #[async_trait]
+    impl EngineConnector for RuntimeCheckingConnector {
+        async fn connect_grpc(
+            &self,
+            _base_url: &str,
+            runtime: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            match runtime {
+                RuntimeType::Sglang => Ok(Arc::new(self.0.clone())),
+                other => Err(format!("Unknown runtime type: {other}")),
+            }
+        }
+        async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Err(link.base_url)
+        }
+        async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let engine = FlushedEngine::default();
+    let connector = Arc::new(RuntimeCheckingConnector(engine.clone())) as Arc<dyn EngineConnector>;
+    let registry = WorkerRegistry::new();
+    for (rank, runtime) in [(0, RuntimeType::Unspecified), (1, RuntimeType::Sglang)] {
+        let worker = BasicWorkerBuilder::new("grpc://rt-mismatch:9000")
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(runtime)
+            .dp_config(rank, 2)
+            .engine_connector(Arc::clone(&connector))
+            .build();
+        registry.register(Arc::new(worker)).unwrap();
+    }
+
+    let (result, mut flushed) = WorkerManager::flush_cache_all_with_keys(&registry).await;
+    assert_eq!(
+        engine.flushes(),
+        1,
+        "unsupported runtime on rank 0 must fall back to rank 1"
+    );
+    flushed.sort();
+    assert_eq!(
+        flushed,
+        ["grpc://rt-mismatch:9000@0", "grpc://rt-mismatch:9000@1"]
+    );
+    assert!(result.failed.is_empty(), "{:?}", result.failed);
+}
+
+#[tokio::test]
+async fn a_grpc_dp_engine_falls_back_past_a_local_policy_refusal() {
+    let mut policy_status = tonic::Status::unavailable(STALE_POOL_TLS_POLICY);
+    policy_status.set_source(Arc::new(GrpcPolicyRefusal(STALE_POOL_TLS_POLICY)));
+    let refused = FlushedEngine::failing(policy_status);
+    let permitted = FlushedEngine::default();
+    let registry = WorkerRegistry::new();
+    for (rank, engine, key) in [(0, &refused, "key-0"), (1, &permitted, "key-1")] {
+        let worker = BasicWorkerBuilder::new("grpc://policy-refused:9000")
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(rank, 2)
+            .api_key(key)
+            .engine_connection(engine.clone())
+            .build();
+        registry.register(Arc::new(worker)).unwrap();
+    }
+
+    let (result, mut flushed) = WorkerManager::flush_cache_all_with_keys(&registry).await;
+    assert_eq!(
+        (refused.flushes(), permitted.flushes()),
+        (1, 1),
+        "local GrpcPolicyRefusal on rank 0 must fall back to permitted rank 1"
+    );
+    flushed.sort();
+    assert_eq!(
+        flushed,
+        [
+            "grpc://policy-refused:9000@0",
+            "grpc://policy-refused:9000@1"
+        ]
+    );
+    assert!(result.failed.is_empty(), "{:?}", result.failed);
+
+    let mut unrelated_source = tonic::Status::unavailable(STALE_POOL_TLS_POLICY);
+    unrelated_source.set_source(Arc::new(std::io::Error::other("keep-alive timed out")));
+    for (case, status) in [
+        (
+            "same text without marker",
+            tonic::Status::unavailable(STALE_POOL_TLS_POLICY),
+        ),
+        ("same text with unrelated source", unrelated_source),
+    ] {
+        let rank0 = FlushedEngine {
+            status: Some(status),
+            ..Default::default()
+        };
+        let rank1 = FlushedEngine::default();
+        let neg_reg = WorkerRegistry::new();
+        for (rank, engine, key) in [(0, &rank0, "key-0"), (1, &rank1, "key-1")] {
+            let worker = BasicWorkerBuilder::new("grpc://policy-spoof:9000")
+                .connection_mode(ConnectionMode::Grpc)
+                .dp_config(rank, 2)
+                .api_key(key)
+                .engine_connection(engine.clone())
+                .build();
+            neg_reg.register(Arc::new(worker)).unwrap();
+        }
+        let (result, flushed) = WorkerManager::flush_cache_all_with_keys(&neg_reg).await;
+        assert_eq!(
+            (rank0.flushes(), rank1.flushes()),
+            (1, 0),
+            "{case}: must stay terminal and never retry sibling"
+        );
+        assert!(result.successful.is_empty() && flushed.is_empty());
+        assert_eq!(result.failed.len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn an_uninitialized_grpc_dp_engine_deduplicates_auth_failures_by_connector_and_key() {
+    #[derive(Debug)]
+    struct KeyedAuthConnector {
+        stale_connects: AtomicUsize,
+        fresh_connects: AtomicUsize,
+        stale_engine: FlushedEngine,
+        fresh_engine: FlushedEngine,
+    }
+
+    #[async_trait]
+    impl EngineConnector for KeyedAuthConnector {
+        async fn connect_grpc(
+            &self,
+            _base_url: &str,
+            _runtime: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("connect_grpc_with expected".to_string())
+        }
+
+        async fn connect_grpc_with(
+            &self,
+            _base_url: &str,
+            _runtime: RuntimeType,
+            dial: &EngineDial,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            match dial.api_key() {
+                Some("fresh-key") => {
+                    self.fresh_connects.fetch_add(1, Ordering::SeqCst);
+                    Ok(Arc::new(self.fresh_engine.clone()))
+                }
+                _ => {
+                    self.stale_connects.fetch_add(1, Ordering::SeqCst);
+                    Ok(Arc::new(self.stale_engine.clone()))
+                }
+            }
+        }
+
+        async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Err(link.base_url)
+        }
+
+        async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let stale_only = Arc::new(KeyedAuthConnector {
+        stale_connects: AtomicUsize::new(0),
+        fresh_connects: AtomicUsize::new(0),
+        stale_engine: FlushedEngine::failing(tonic::Status::unauthenticated("stale key")),
+        fresh_engine: FlushedEngine::default(),
+    });
+    let stale_reg = WorkerRegistry::new();
+    for rank in 0..2 {
+        let worker = BasicWorkerBuilder::new("grpc://stale-dial-auth:9000")
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(rank, 2)
+            .api_key("stale-key")
+            .engine_connector(Arc::clone(&stale_only) as Arc<dyn EngineConnector>)
+            .build();
+        stale_reg.register(Arc::new(worker)).unwrap();
+    }
+    let (result, flushed) = WorkerManager::flush_cache_all_with_keys(&stale_reg).await;
+    assert_eq!(
+        (
+            stale_only.stale_connects.load(Ordering::SeqCst),
+            stale_only.stale_engine.flushes()
+        ),
+        (1, 1),
+        "identical uninitialized connector and key must not dial or resend auth failure per rank"
+    );
+    assert!(result.successful.is_empty() && flushed.is_empty());
+    let mut failed = result.failed;
+    failed.sort();
+    assert_eq!(failed.len(), 2);
+    assert_eq!(failed[0].0, "grpc://stale-dial-auth:9000@0");
+    assert_eq!(failed[1].0, "grpc://stale-dial-auth:9000@1");
+
+    let mixed_keys = Arc::new(KeyedAuthConnector {
+        stale_connects: AtomicUsize::new(0),
+        fresh_connects: AtomicUsize::new(0),
+        stale_engine: FlushedEngine::failing(tonic::Status::unauthenticated("stale key")),
+        fresh_engine: FlushedEngine::default(),
+    });
+    let mixed_reg = WorkerRegistry::new();
+    for (rank, key) in [(0, "stale-key"), (1, "stale-key"), (2, "fresh-key")] {
+        let worker = BasicWorkerBuilder::new("grpc://mixed-dial-auth:9000")
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(rank, 3)
+            .api_key(key)
+            .engine_connector(Arc::clone(&mixed_keys) as Arc<dyn EngineConnector>)
+            .build();
+        mixed_reg.register(Arc::new(worker)).unwrap();
+    }
+    let (result, mut flushed) = WorkerManager::flush_cache_all_with_keys(&mixed_reg).await;
+    assert_eq!(
+        (
+            mixed_keys.stale_connects.load(Ordering::SeqCst),
+            mixed_keys.stale_engine.flushes(),
+            mixed_keys.fresh_connects.load(Ordering::SeqCst),
+            mixed_keys.fresh_engine.flushes(),
+        ),
+        (1, 1, 1, 1),
+        "rank 1 with same stale key skips dial while rank 2 with fresh key dials and succeeds"
+    );
+    flushed.sort();
+    assert_eq!(
+        flushed,
+        [
+            "grpc://mixed-dial-auth:9000@0",
+            "grpc://mixed-dial-auth:9000@1",
+            "grpc://mixed-dial-auth:9000@2",
+        ]
+    );
+    assert!(result.failed.is_empty(), "{:?}", result.failed);
+
+    let rejecting_connector = Arc::new(KeyedAuthConnector {
+        stale_connects: AtomicUsize::new(0),
+        fresh_connects: AtomicUsize::new(0),
+        stale_engine: FlushedEngine::failing(tonic::Status::unauthenticated("stale key")),
+        fresh_engine: FlushedEngine::default(),
+    });
+    let working_connector = Arc::new(KeyedAuthConnector {
+        stale_connects: AtomicUsize::new(0),
+        fresh_connects: AtomicUsize::new(0),
+        stale_engine: FlushedEngine::default(),
+        fresh_engine: FlushedEngine::default(),
+    });
+    let distinct_conn_reg = WorkerRegistry::new();
+    for (rank, connector) in [
+        (0, Arc::clone(&rejecting_connector)),
+        (1, Arc::clone(&working_connector)),
+    ] {
+        let worker = BasicWorkerBuilder::new("grpc://distinct-conn-auth:9000")
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(rank, 2)
+            .api_key("same-key")
+            .engine_connector(connector as Arc<dyn EngineConnector>)
+            .build();
+        distinct_conn_reg.register(Arc::new(worker)).unwrap();
+    }
+    let (result, mut flushed) = WorkerManager::flush_cache_all_with_keys(&distinct_conn_reg).await;
+    assert_eq!(
+        (
+            rejecting_connector.stale_connects.load(Ordering::SeqCst),
+            rejecting_connector.stale_engine.flushes(),
+            working_connector.stale_connects.load(Ordering::SeqCst),
+            working_connector.stale_engine.flushes(),
+        ),
+        (1, 1, 1, 1),
+        "distinct connectors sharing the same key must both be tried"
+    );
+    flushed.sort();
+    assert_eq!(
+        flushed,
+        [
+            "grpc://distinct-conn-auth:9000@0",
+            "grpc://distinct-conn-auth:9000@1",
+        ]
+    );
+    assert!(result.failed.is_empty(), "{:?}", result.failed);
+}
+
+#[tokio::test]
+async fn a_grpc_dp_engine_falls_back_across_independently_authenticated_prebuilt_channels() {
+    let unauth = FlushedEngine::failing(tonic::Status::unauthenticated("stale key"));
+    let valid = FlushedEngine::default();
+    let registry = WorkerRegistry::new();
+    for (rank, engine) in [(0, &unauth), (1, &valid)] {
+        let worker = BasicWorkerBuilder::new("grpc://prebuilt-auth:9000")
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(rank, 2)
+            .engine_connection(engine.clone())
+            .build();
+        registry.register(Arc::new(worker)).unwrap();
+    }
+
+    let (result, mut flushed) = WorkerManager::flush_cache_all_with_keys(&registry).await;
+    assert_eq!(
+        (unauth.flushes(), valid.flushes()),
+        (1, 1),
+        "prebuilt channels with api_key == None must not suppress a valid sibling channel"
+    );
+    flushed.sort();
+    assert_eq!(
+        flushed,
+        ["grpc://prebuilt-auth:9000@0", "grpc://prebuilt-auth:9000@1"]
+    );
+    assert!(result.failed.is_empty(), "{:?}", result.failed);
 }
 
 #[tokio::test]

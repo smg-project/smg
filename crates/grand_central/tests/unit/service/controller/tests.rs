@@ -52,6 +52,17 @@ use crate::{
 #[cfg(feature = "follower")]
 mod silent_gateways;
 
+impl Controller {
+    async fn serve_until(
+        self,
+        shutdown: impl std::future::Future<Output = ()>,
+        fault: impl std::future::Future<Output = Error>,
+    ) -> Result<(), Error> {
+        let warm = super::warm_up::executable(self.config.controller_id.clone());
+        Box::pin(self.serve_with(shutdown, fault, warm)).await
+    }
+}
+
 struct GivesWay {
     lease: MemoryLease,
     writes: u32,
@@ -535,7 +546,14 @@ async fn a_serve_whose_deciding_thread_unwound_ends_with_an_error() {
             }
         };
         let (served, ()) = timeout(Duration::from_secs(20), async {
-            tokio::join!(controller.serve(pending()), unwinds)
+            if told == Told::BeforeReady {
+                tokio::join!(
+                    Box::pin(controller.serve_with(pending(), pending(), std::future::ready(()))),
+                    unwinds
+                )
+            } else {
+                tokio::join!(controller.serve(pending()), unwinds)
+            }
         })
         .await
         .expect("the serve ends within twenty seconds");

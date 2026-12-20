@@ -101,8 +101,6 @@ use super::{
 };
 #[cfg(feature = "follower")]
 use crate::document::spec::Digest;
-#[cfg(doc)]
-use crate::stages::Lifecycle;
 use crate::{
     document::spec::{AppliedSpec, Pairing},
     fresh_seed,

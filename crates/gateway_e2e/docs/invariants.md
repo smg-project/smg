@@ -50,6 +50,9 @@ Where every gateway reports zero, the answers sent under each process are held o
 Those of an earlier process are not held by tenant: no page is left to say that it counted every request.
 Where a gateway passed a request of its own, the pages do not say which of the answers sent under a controller were whose, and those answers are held on neither.
 Token-only limits are not checked by a universal window cap: output tokens settle at response end, and HTTP input estimates true up at response end, so concurrent requests can legitimately overshoot and leave debt.
+A tenant that the limit's `tenants` gives a `requests_per_minute` of its own is held to that number in its window, and the counter's cap takes the largest such number for each tenant.
+A caller that states no trusted tenant is grouped under the gateway's key for its address, `ip:127.0.0.1`, so an entry under that key holds it.
+The unit tests `a_named_tenant_is_held_to_its_own_requests_a_minute` and `a_caller_with_no_trusted_tenant_is_held_by_the_gateways_key_for_its_address` trip that.
 Across accepted live `spec` edits, the harness captures gateway metrics before and after each edit (taking a fresh post-apply scrape at the same generation so admission counters match the new spec) and checks policy counter deltas and routed windows per interval against the spec in force for that interval. Retained limits (same admission, index, scope and plain/by-kind slot) must not decrease counters across an edit, and unchanged retained limits also keep cumulative counter and sliding-window checks across contiguous edits, while standalone request-ID restatement follows the startup spec and `--rate-limit-tokens-per-second` stays checked over the full run.
 The unit tests `policy_rate_limit_metric_over_window_and_missing_series_are_findings`, `policy_rate_limit_burst_inside_long_run_trips_sliding_window`, `per_tenant_rate_limit_sliding_window_isolates_tenants_and_respects_uncounted`, `gateway_token_rate_limit_metric_and_sliding_window_catch_excess`, `live_spec_edit_checks_rate_limits_per_interval`, `unchanged_retained_rate_limit_across_spec_edit_preserves_cumulative_checks`, `a_restarted_controllers_page_does_not_put_earlier_admissions_on_a_gateway`, `a_controllers_answers_are_held_on_the_process_that_ran_when_they_were_sent` and `a_gateways_answers_under_a_frozen_controller_are_held_on_the_gateway` trip it.
 
@@ -74,13 +77,16 @@ A cell that declares `controller` expects its controller, not a gateway's own en
 A cell states a count with a `metric` entry of `expect` that reads the series on that gateway: the first gateway when `of` is omitted, every gateway under `of: each`, or the named gateway.
 The entry states the rows that carry its labels, and an entry of no label states every row of the series.
 The entry holds the value of the rows it states, and the rule holds every other row, so a gateway that decides alone for a reason the cell did not name still fails the cell.
+An entry that names `until` states what its rows reached by that mark, or only what they gained from `since` when it expects `rose` alone.
+An entry with `since` and `rose` alone, and no `until`, states what its rows gained from `since` on.
+The rule holds whatever the rows gained outside those spans.
 After the gateways come to rest, the harness checks three signals on every gateway of the bed:
 
 - `smg_policy_placed_without_controller_total` must be zero under every `reason` that the cell states no count of.
 - `smg_policy_sheds_total` on each gateway's own page must be zero in every row that the cell states no count of (refusals decided by the controller count on the controller's page alone).
-- When `spec.yaml` sets `explain.sample`, `GET /policy/explain/{id}` on each gateway must not hold a local decision for any request sent to that gateway, unless the cell expects a positive `smg_policy_placed_without_controller_total` there.
+- When `spec.yaml` sets `explain.sample`, `GET /policy/explain/{id}` on each gateway must not hold a local decision for any request sent to that gateway, unless that request's send falls inside a positive `smg_policy_placed_without_controller_total` expectation there (positive `is`, `min`, or `rose` exact/`min`).
   The records are read either way, and an error reading them still fails the cell.
-  A hit on an ID that several requests to that gateway share fails too, since one record cannot be pinned to one request.
+  A hit on an ID that several requests to that gateway share always fails, since one record cannot be pinned to one request.
   `DECISION_NOT_KEPT` leaves a request unclassified, and any other refusal, such as `EXPLAIN_SAMPLE_OFF`, fails the cell.
 
 The summary is written into `trace` in `seen.json`: `explained_locally` names the requests with a local decision, and `explained_ambiguous` names the shared IDs (prefixed with `<gateway>:` when the bed has more than one gateway).
