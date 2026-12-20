@@ -2863,6 +2863,42 @@ fn prepared_tools_nested_cache_pins_stale_depth_budget_ensure_ascii_and_bounds()
         big_prep.kept_charged_tojson_bytes(),
         big_prep.used_tojson_bytes()
     );
+    // All four formats fit under `4 * min_json_len - reserve` without exact sizing.
+    assert_eq!(BUDGET_SIZE_CALLS.with(std::cell::Cell::get) - sz_big0, 0);
+    assert!(!big_prep.budget_sized());
+    let list_st = ChatTemplateState::new(Some("{{ tools | tojson }}".into())).unwrap();
+    let list_raw = list_st
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(&big_param),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let list_got = list_st
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                tools: Some(big_prep.tools()),
+                prepared_tools: Some(&big_prep),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(list_got, list_raw);
+    assert_eq!(
+        big_prep.kept_list_tojson_texts(),
+        0,
+        "list render must be refused once nested texts fill the shared budget"
+    );
+    assert_eq!(BUDGET_SIZE_CALLS.with(std::cell::Cell::get) - sz_big0, 1);
+    assert!(big_prep.budget_sized());
+    assert!(big_prep.used_tojson_bytes() <= big_nested_cap);
+    assert_eq!(
+        big_prep.kept_charged_tojson_bytes(),
+        big_prep.used_tojson_bytes()
+    );
 
     // 5. Shallow nested width threshold (24 linear cached vs 25 unwrapped) at depths 1 and 2,
     //    plus `sort_keys=true` on a 25-key hashed top-level tool and a cached nested map.
@@ -2881,6 +2917,7 @@ fn prepared_tools_nested_cache_pins_stale_depth_budget_ensure_ascii_and_bounds()
         make_obj(LINEAR_MAP_MAX + 1),
     ];
     let width_prep = PreparedTools::new(width_tools.clone());
+    let sz_w0 = BUDGET_SIZE_CALLS.with(std::cell::Cell::get);
     let list_val = &width_prep.value;
     let d1_24 = list_val
         .get_item_by_index(0)
@@ -2980,41 +3017,14 @@ fn prepared_tools_nested_cache_pins_stale_depth_budget_ensure_ascii_and_bounds()
             "cached nested sort_keys pass={pass}"
         );
     }
-    // All four formats fit under `4 * min_json_len - reserve` without exact sizing.
-    assert_eq!(BUDGET_SIZE_CALLS.with(std::cell::Cell::get) - sz_big0, 0);
-    assert!(!big_prep.budget_sized());
-    let list_st = ChatTemplateState::new(Some("{{ tools | tojson }}".into())).unwrap();
-    let list_raw = list_st
-        .apply(
-            &messages,
-            ChatTemplateParams {
-                tools: Some(&big_param),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    let list_got = list_st
-        .apply(
-            &messages,
-            ChatTemplateParams {
-                tools: Some(big_prep.tools()),
-                prepared_tools: Some(&big_prep),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert_eq!(list_got, list_raw);
     assert_eq!(
-        big_prep.kept_list_tojson_texts(),
+        BUDGET_SIZE_CALLS.with(std::cell::Cell::get) - sz_w0,
         0,
-        "list render must be refused once nested texts fill the shared budget"
+        "width_prep nested store must fit under min_json_len without exact sizing"
     );
-    assert_eq!(BUDGET_SIZE_CALLS.with(std::cell::Cell::get) - sz_big0, 1);
-    assert!(big_prep.budget_sized());
-    assert!(big_prep.used_tojson_bytes() <= big_nested_cap);
-    assert_eq!(
-        big_prep.kept_charged_tojson_bytes(),
-        big_prep.used_tojson_bytes()
+    assert!(
+        !width_prep.budget_sized(),
+        "width_prep must stay lazily sized"
     );
 }
 
@@ -3041,6 +3051,21 @@ fn assert_tojson_cache_separates(
                     st.marked()
                 );
             }
+            let func0 = prep
+                .value
+                .get_item(&Value::from(0))
+                .unwrap()
+                .get_attr("function")
+                .unwrap();
+            assert_eq!(
+                func0
+                    .downcast_object_ref::<PreparedMap>()
+                    .unwrap()
+                    .kept_texts(),
+                slot + 1,
+                "rev={rev} slot={slot} marked={} must retain kept text",
+                st.marked()
+            );
             let s0 = TOJSON_STORE_CALLS.with(std::cell::Cell::get);
             assert_eq!(
                 st.apply(&messages, p()).unwrap(),
