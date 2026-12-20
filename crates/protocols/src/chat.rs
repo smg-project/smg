@@ -1024,27 +1024,37 @@ const SEARCHED_ALLOWED_ENTRIES: usize = 36;
 /// `provider`, the request's profile the caller derived. Only `none` and
 /// `auto` are allowed without tools; a named function must be declared; an
 /// allowed-tools choice names a mode and function tools only, each declared.
+#[inline]
 fn validate_tool_choice(
+    req: &ChatCompletionRequest,
+    provider: ProviderProfile,
+    tool_choice: &ToolChoice,
+) -> Result<(), validator::ValidationError> {
+    if matches!(
+        tool_choice,
+        ToolChoice::Value(ToolChoiceValue::None | ToolChoiceValue::Auto)
+    ) {
+        return Ok(());
+    }
+    validate_non_trivial_tool_choice(req, provider, tool_choice)
+}
+
+#[inline(never)]
+fn validate_non_trivial_tool_choice(
     req: &ChatCompletionRequest,
     provider: ProviderProfile,
     tool_choice: &ToolChoice,
 ) -> Result<(), validator::ValidationError> {
     // Lazy on purpose: most tool traffic only needs the emptiness check.
     let effective_tools = || req.effective_tools_for(provider);
-    let has_tools = effective_tools().next().is_some();
-    let requires_tools = !matches!(
-        tool_choice,
-        ToolChoice::Value(ToolChoiceValue::None | ToolChoiceValue::Auto)
-    );
-    if requires_tools && !has_tools {
+    let has_tools =
+        req.tools.as_deref().is_some_and(|t| !t.is_empty()) || effective_tools().next().is_some();
+    if !has_tools {
         return Err(invalid_at(
             "tool_choice",
             "tool_choice_requires_tools",
             "Invalid value for 'tool_choice': 'tool_choice' is only allowed when 'tools' are specified.",
         ));
-    }
-    if !has_tools {
-        return Ok(());
     }
     // The names of the function tools the model will see, in their order.
     let function_names = || {
