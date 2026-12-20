@@ -300,11 +300,11 @@ fn flush_cache_schema(status: &str, description: &str, extra: &[(&str, Value)]) 
         ),
         (
             "total_grpc_workers".to_string(),
-            serde_json::json!({"type": "integer", "minimum": 0, "description": "Number of registered gRPC workers and direct-ZMQ workers that support cache flush"}),
+            serde_json::json!({"type": "integer", "minimum": 0, "description": "Number of registered gRPC workers and direct-ZMQ workers with an available flush-capable connection"}),
         ),
         (
             "total_zmq_workers_skipped".to_string(),
-            serde_json::json!({"type": "integer", "minimum": 0, "description": "Number of registered direct-ZMQ workers skipped because their transport has no cache-flush operation"}),
+            serde_json::json!({"type": "integer", "minimum": 0, "description": "Number of registered direct-ZMQ workers skipped because no flush-capable connection was available (including transports without cache flush or pending handshakes)"}),
         ),
         (
             "total_workers".to_string(),
@@ -362,10 +362,10 @@ fn flush_cache_responses() -> BTreeMap<String, Response> {
         (
             "200".to_string(),
             inline_status_response(
-                "Every flush-capable worker's cache was flushed, or no flush-capable workers were registered",
+                "No attempted worker cache flush failed (every attempted worker flushed, or no flush-capable worker connection was available)",
                 flush_cache_schema(
                     "success",
-                    "Cache flush succeeded on every flush-capable worker",
+                    "Cache flush completed with no failed worker attempts",
                     &[],
                 ),
             ),
@@ -970,9 +970,12 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
                 "Start a profiling run on every worker, or on the one `url` names",
                 None,
                 Some(optional_json_body(&start_profile_name)),
-                profile_responses(
-                    "Profiling started on every targeted worker",
-                    "Profiling failed to start on at least one targeted worker; per-worker outcomes are in successful and failed",
+                refused_with(
+                    profile_responses(
+                        "Profiling started on every targeted worker",
+                        "Profiling failed to start on at least one targeted worker; per-worker outcomes are in successful and failed",
+                    ),
+                    &worker_error_name,
                 ),
             )),
             ..PathItem::default()
@@ -986,9 +989,12 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
                 "Stop the profiling run on every worker, or on the one `url` names",
                 None,
                 Some(optional_json_body(&stop_profile_name)),
-                profile_responses(
-                    "Profiling stopped on every targeted worker",
-                    "Profiling failed to stop on at least one targeted worker; per-worker outcomes are in successful and failed",
+                refused_with(
+                    profile_responses(
+                        "Profiling stopped on every targeted worker",
+                        "Profiling failed to stop on at least one targeted worker; per-worker outcomes are in successful and failed",
+                    ),
+                    &worker_error_name,
                 ),
             )),
             ..PathItem::default()

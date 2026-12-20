@@ -2755,9 +2755,33 @@ mod validated_body_tests {
 
 #[cfg(test)]
 mod openapi_admin_schema_tests {
-    use axum::{http::StatusCode, response::IntoResponse};
+    use axum::{
+        body::Body,
+        extract::Request,
+        http::{header::CONTENT_TYPE, StatusCode},
+        response::IntoResponse,
+    };
     use serde_json::Value;
     use smg_worker::worker::{FlushCacheResult, ProfileResult};
+    use tower::ServiceExt;
+
+    use crate::common::AppTestContext;
+
+    const SUPPORTED_SCHEMA_KEYS: &[&str] = &[
+        "$ref",
+        "type",
+        "enum",
+        "minimum",
+        "required",
+        "properties",
+        "additionalProperties",
+        "items",
+        "prefixItems",
+        "minItems",
+        "maxItems",
+        "description",
+        "title",
+    ];
 
     fn validate_against_schema(
         doc: &Value,
@@ -2765,7 +2789,24 @@ mod openapi_admin_schema_tests {
         instance: &Value,
         at: &str,
     ) -> Result<(), String> {
-        if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+        let schema_obj = schema
+            .as_object()
+            .ok_or_else(|| format!("{at}: expected schema object, got {schema}"))?;
+        for key in schema_obj.keys() {
+            if !SUPPORTED_SCHEMA_KEYS.contains(&key.as_str()) {
+                return Err(format!("{at}: unsupported schema keyword `{key}`"));
+            }
+        }
+
+        if let Some(reference) = schema_obj.get("$ref") {
+            for key in schema_obj.keys() {
+                if !matches!(key.as_str(), "$ref" | "description" | "title") {
+                    return Err(format!("{at}: unsupported $ref sibling keyword `{key}`"));
+                }
+            }
+            let reference = reference
+                .as_str()
+                .ok_or_else(|| format!("{at}: non-string $ref {reference}"))?;
             let name = reference
                 .strip_prefix("#/components/schemas/")
                 .ok_or_else(|| format!("{at}: unsupported $ref {reference}"))?;
@@ -2775,7 +2816,15 @@ mod openapi_admin_schema_tests {
             return validate_against_schema(doc, target, instance, at);
         }
 
-        if let Some(expected_type) = schema.get("type") {
+        if let Some(additional) = schema_obj.get("additionalProperties") {
+            if !additional.is_boolean() {
+                return Err(format!(
+                    "{at}: unsupported non-boolean additionalProperties {additional}"
+                ));
+            }
+        }
+
+        if let Some(expected_type) = schema_obj.get("type") {
             let allowed: Vec<&str> = match expected_type {
                 Value::String(kind) => vec![kind.as_str()],
                 Value::Array(kinds) => kinds.iter().filter_map(Value::as_str).collect(),
@@ -2894,14 +2943,23 @@ mod openapi_admin_schema_tests {
         case: &str,
     ) -> Result<(), String> {
         let status_key = status.as_u16().to_string();
-        let schema = doc["paths"][path]["post"]["responses"][&status_key]["content"]
-            ["application/json"]
+        let responses = &doc["paths"][path]["post"]["responses"];
+        let key = if responses.get(&status_key).is_some() {
+            status_key.as_str()
+        } else if status.is_client_error() && responses.get("4XX").is_some() {
+            "4XX"
+        } else {
+            return Err(format!(
+                "{case}: POST {path} missing OpenAPI response for {status_key}"
+            ));
+        };
+        let schema = responses[key]["content"]["application/json"]
             .get("schema")
             .filter(|schema| schema.is_object())
             .ok_or_else(|| {
-                format!("{case}: POST {path} missing OpenAPI response schema for {status_key}")
+                format!("{case}: POST {path} missing application/json schema for {key}")
             })?;
-        validate_against_schema(doc, schema, body, &format!("{case} ({path} {status_key})"))
+        validate_against_schema(doc, schema, body, &format!("{case} ({path} {key})"))
     }
 
     #[tokio::test]
@@ -2973,6 +3031,44 @@ mod openapi_admin_schema_tests {
                 .unwrap_or_else(|err| panic!("{err}; body={body}"));
         }
 
+        let flush_500_cases = [
+            (
+                "flush 500 cleanup panic all ok",
+                FlushCacheResult {
+                    successful: vec!["http://***@w1:8000".to_string()],
+                    failed: vec![],
+                    total_workers: 1,
+                    http_workers: 1,
+                    grpc_workers: 0,
+                    zmq_workers: 0,
+                    message: "Successfully flushed cache on all 1 workers".to_string(),
+                },
+            ),
+            (
+                "flush 500 cleanup panic partial",
+                FlushCacheResult {
+                    successful: vec!["http://***@w1:8000".to_string()],
+                    failed: vec![("http://***@w2:8000".to_string(), "timeout".to_string())],
+                    total_workers: 2,
+                    http_workers: 2,
+                    grpc_workers: 0,
+                    zmq_workers: 0,
+                    message: "Cache flush: 1 succeeded, 1 failed".to_string(),
+                },
+            ),
+        ];
+
+        for (case, result) in flush_500_cases {
+            let panicked = tokio::task::spawn_blocking(|| panic!("simulated cleanup panic"));
+            let response = smg::server::finish_flush_cache_for_test(result, Some(panicked)).await;
+            let (status, body) = read_wire_response(response)
+                .await
+                .expect("flush 500 wire response");
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{case}: {body}");
+            check_route_response(&doc, "/flush_cache", status, &body, case)
+                .unwrap_or_else(|err| panic!("{err}; body={body}"));
+        }
+
         let profile_cases = [
             (
                 "profile 200 all ok",
@@ -3026,5 +3122,24 @@ mod openapi_admin_schema_tests {
                     .unwrap_or_else(|err| panic!("{err}; body={body}"));
             }
         }
+
+        let ctx = AppTestContext::new(vec![]).await;
+        let app = ctx.create_app();
+        for path in ["/start_profile", "/stop_profile"] {
+            let req = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from("{not json"))
+                .expect("malformed profile request");
+            let resp = app.clone().oneshot(req).await.expect("profile refusal");
+            let (status, body) = read_wire_response(resp)
+                .await
+                .expect("profile refusal body");
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+            check_route_response(&doc, path, status, &body, "profile 400 refusal")
+                .unwrap_or_else(|err| panic!("{err}; body={body}"));
+        }
+        ctx.shutdown().await;
     }
 }

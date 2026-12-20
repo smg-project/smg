@@ -206,13 +206,46 @@ fn the_loads_routes_refuse_in_the_worker_envelope() {
     }
 }
 
+const SUPPORTED_SCHEMA_KEYS: &[&str] = &[
+    "$ref",
+    "type",
+    "enum",
+    "minimum",
+    "required",
+    "properties",
+    "additionalProperties",
+    "items",
+    "prefixItems",
+    "minItems",
+    "maxItems",
+    "description",
+    "title",
+];
+
 fn validate_against_schema(
     doc: &Value,
     schema: &Value,
     instance: &Value,
     at: &str,
 ) -> Result<(), String> {
-    if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+    let schema_obj = schema
+        .as_object()
+        .ok_or_else(|| format!("{at}: expected schema object, got {schema}"))?;
+    for key in schema_obj.keys() {
+        if !SUPPORTED_SCHEMA_KEYS.contains(&key.as_str()) {
+            return Err(format!("{at}: unsupported schema keyword `{key}`"));
+        }
+    }
+
+    if let Some(reference) = schema_obj.get("$ref") {
+        for key in schema_obj.keys() {
+            if !matches!(key.as_str(), "$ref" | "description" | "title") {
+                return Err(format!("{at}: unsupported $ref sibling keyword `{key}`"));
+            }
+        }
+        let reference = reference
+            .as_str()
+            .ok_or_else(|| format!("{at}: non-string $ref {reference}"))?;
         let name = reference
             .strip_prefix("#/components/schemas/")
             .ok_or_else(|| format!("{at}: unsupported $ref {reference}"))?;
@@ -222,7 +255,15 @@ fn validate_against_schema(
         return validate_against_schema(doc, target, instance, at);
     }
 
-    if let Some(expected_type) = schema.get("type") {
+    if let Some(additional) = schema_obj.get("additionalProperties") {
+        if !additional.is_boolean() {
+            return Err(format!(
+                "{at}: unsupported non-boolean additionalProperties {additional}"
+            ));
+        }
+    }
+
+    if let Some(expected_type) = schema_obj.get("type") {
         let allowed: Vec<&str> = match expected_type {
             Value::String(kind) => vec![kind.as_str()],
             Value::Array(kinds) => kinds.iter().filter_map(Value::as_str).collect(),
@@ -518,6 +559,28 @@ fn flush_cache_responses_match_wire_shapes_for_200_206_and_500() {
             );
         }
     }
+
+    let ok_desc = responses["200"]["description"]
+        .as_str()
+        .expect("200 response description");
+    assert!(
+        ok_desc.contains("attempted"),
+        "/flush_cache 200 description should clarify attempted flushes: {ok_desc}"
+    );
+    let grpc_desc = ok_schema["properties"]["total_grpc_workers"]["description"]
+        .as_str()
+        .expect("total_grpc_workers description");
+    assert!(
+        grpc_desc.contains("connection"),
+        "total_grpc_workers description should mention available connection: {grpc_desc}"
+    );
+    let zmq_skipped_desc = ok_schema["properties"]["total_zmq_workers_skipped"]["description"]
+        .as_str()
+        .expect("total_zmq_workers_skipped description");
+    assert!(
+        zmq_skipped_desc.contains("connection") && zmq_skipped_desc.contains("handshake"),
+        "total_zmq_workers_skipped description should cover unavailable connections and pending handshakes: {zmq_skipped_desc}"
+    );
 }
 
 #[test]
@@ -557,7 +620,30 @@ fn profile_routes_responses_match_wire_shapes_for_200_206_and_404() {
         );
         let responses = op["responses"].as_object().expect("profile responses");
         let statuses: BTreeSet<&str> = responses.keys().map(String::as_str).collect();
-        assert_eq!(statuses, BTreeSet::from(["200", "206", "404"]), "{path}");
+        for status in ["200", "206", "404"] {
+            assert!(
+                statuses.contains(status),
+                "{path} missing profiling status {status}: {statuses:?}"
+            );
+        }
+        assert_eq!(
+            statuses,
+            BTreeSet::from(["200", "206", "404", "4XX"]),
+            "{path}"
+        );
+        let refused_schema = response_schema(&doc, path, "post", "4XX").expect("4XX schema");
+        assert_eq!(
+            refused_schema["$ref"],
+            json!("#/components/schemas/WorkerErrorResponse"),
+            "{path} 4XX should reference WorkerErrorResponse"
+        );
+        validate_against_schema(
+            &doc,
+            refused_schema,
+            &json!({"error": "Invalid JSON data", "code": "BAD_REQUEST"}),
+            &format!("{path} 4XX"),
+        )
+        .unwrap_or_else(|err| panic!("valid {path} 4XX refusal rejected: {err}"));
 
         let ok_schema = response_schema(&doc, path, "post", "200").expect("200 schema");
         let partial_schema = response_schema(&doc, path, "post", "206").expect("206 schema");
@@ -669,4 +755,42 @@ fn flush_cache_and_profile_do_not_expose_internal_rust_struct_schemas_or_wording
         !rendered.contains("registry key"),
         "OpenAPI document leaked internal wording `registry key`"
     );
+}
+
+#[test]
+fn schema_validator_fails_closed_on_unsupported_keywords() {
+    let doc = document_value();
+    for (label, schema, instance, expected) in [
+        (
+            "oneOf",
+            json!({"oneOf": [{"type": "string"}]}),
+            json!("ok"),
+            "unsupported schema keyword `oneOf`",
+        ),
+        (
+            "const",
+            json!({"type": "string", "const": "success"}),
+            json!("success"),
+            "unsupported schema keyword `const`",
+        ),
+        (
+            "maximum",
+            json!({"type": "integer", "maximum": 1}),
+            json!(0),
+            "unsupported schema keyword `maximum`",
+        ),
+        (
+            "schema additionalProperties",
+            json!({"type": "object", "additionalProperties": {"type": "string"}}),
+            json!({"extra": "ok"}),
+            "unsupported non-boolean additionalProperties",
+        ),
+    ] {
+        let err = validate_against_schema(&doc, &schema, &instance, label)
+            .expect_err(&format!("{label} should fail closed"));
+        assert!(
+            err.contains(expected),
+            "{label}: expected `{expected}`, got `{err}`"
+        );
+    }
 }
