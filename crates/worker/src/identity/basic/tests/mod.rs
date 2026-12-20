@@ -2282,6 +2282,44 @@ fn readmit_circuit_breaker_clears_stale_open_bit_when_already_half_open() {
 }
 
 #[test]
+fn circuit_breaker_state_clears_stale_open_bit_when_already_half_open() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        let worker = Arc::new(
+            BasicWorkerBuilder::new("http://worker:8000")
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    timeout_duration: Duration::ZERO,
+                    ..CircuitBreakerConfig::default()
+                })
+                .build(),
+        );
+        worker.set_status(WorkerStatus::Ready);
+        worker.record_circuit_breaker_outcome(false);
+        assert_eq!(worker.runtime.load().published_state(), CIRCUIT_OPEN_CODE);
+        assert_eq!(current_state(&handle.render()), "excluded/circuit_open");
+
+        assert_eq!(
+            worker.circuit_breaker.load().state(),
+            CircuitState::HalfOpen
+        );
+        assert_eq!(worker.runtime.load().published_state(), CIRCUIT_OPEN_CODE);
+        assert!(!worker.published_available());
+
+        assert_eq!(worker.circuit_breaker_state(), CircuitState::HalfOpen);
+        assert!(worker.published_available());
+        assert_eq!(worker.runtime.load().published_state(), AVAILABLE_CODE);
+        assert_eq!(current_state(&handle.render()), "available/none");
+        assert_eq!(
+            assert_no_publish_on(&worker, |w| w.circuit_breaker_state()),
+            CircuitState::HalfOpen
+        );
+    });
+}
+
+#[test]
 fn a_retired_worker_circuit_breaker_state_does_not_publish_over_its_replacement() {
     let retired = BasicWorkerBuilder::new("http://worker:8000")
         .health_config(no_health_check())
