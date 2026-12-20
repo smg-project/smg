@@ -341,9 +341,15 @@ class Repo:
         )
 
     def show(self, ref: str, path: str) -> str | None:
-        """A file's text at a ref; None when it is not there."""
+        """Return None only when the revision's tree confirms the file is absent."""
         result = self._run("show", f"{ref}:{path}")
-        return result.stdout if result.returncode == 0 else None
+        if result.returncode == 0:
+            return result.stdout
+        listing = self._run("ls-tree", ref, "--", path)
+        if listing.returncode == 0 and not listing.stdout:
+            return None
+        reason = result.stderr.strip() or f"git show exited {result.returncode}"
+        raise Fatal(f"Cannot read {ref}:{path}: {reason}")
 
     def release_tags(self) -> list[str]:
         """Every release tag (``v<x.y.z>`` or ``v<x.y.z>-rc.<n>``), whichever line made it; a tag
@@ -470,7 +476,7 @@ class Repo:
         self, tag: str, paths: Sequence[str], *, changed_lines: str | None = None
     ) -> list[tuple[str, str]]:
         """(subject, body) of every non-merge commit since the tag touching the paths."""
-        filters = [f"-G{changed_lines}"] if changed_lines else []
+        filters = [*TEXT_DIFF_OPTIONS, f"-G{changed_lines}"] if changed_lines else []
         log = self.git(
             "log", f"{tag}..HEAD", "--no-merges", "--format=%s%x00%b%x1e", *filters, "--", *paths
         )

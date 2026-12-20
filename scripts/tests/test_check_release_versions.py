@@ -1243,6 +1243,25 @@ def test_a_workspace_license_must_resolve_to_a_regular_file_at_head(mod, license
         mod.component_paths(mod.Repo(repo), mod.crate("beta", "crates/beta"))
 
 
+def test_a_failed_manifest_read_cannot_change_the_workspace_license(mod, licensed_repo, tmp_path):
+    tree = mod.Repo(licensed_repo)
+    beta = mod.crate("beta", "crates/beta")
+    shim = tmp_path / "git"
+    shim.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = show ] && [ "$2" = v1.2.0:Cargo.toml ]; then exit 128; fi\n'
+        'exec /usr/bin/git "$@"\n'
+    )
+    shim.chmod(0o755)
+    tree.env["PATH"] = f"{tmp_path}:{tree.env['PATH']}"
+    with pytest.raises(mod.Fatal, match="v1.2.0:Cargo.toml"):
+        mod.files_changed(tree, "v1.2.0", beta)
+    shim.unlink()
+    assert mod.files_changed(tree, "v1.2.0", beta) == 0
+    assert tree.workspace_license_file("v1.0.0") is None
+    assert tree.show("v1.2.0", "missing.toml") is None
+
+
 @pytest.mark.parametrize("change,level", [("contents", "patch"), ("path", "minor")])
 def test_a_license_only_change_moves_the_crates_that_inherit_it(mod, licensed_repo, change, level):
     repo = licensed_repo
@@ -1254,6 +1273,7 @@ def test_a_license_only_change_moves_the_crates_that_inherit_it(mod, licensed_re
         root = root.replace("COPYING", "legal/other.txt")
         put(repo, "Cargo.toml", root)
         git(repo, "commit", "-qam", "feat(license): switch to another license file")
+        git(repo, "config", "core.bigFileThreshold", "64")
     put(repo, "Cargo.toml", root + "# unrelated workspace edit\n")
     git(repo, "commit", "-qam", "feat(other)!: change another component")
     tree = mod.Repo(repo)
