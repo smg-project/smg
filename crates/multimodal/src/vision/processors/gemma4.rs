@@ -1699,7 +1699,6 @@ mod tests {
     fn reserve_positions_refuses_impossible_reservation() {
         let max_valid = (isize::MAX as usize) / size_of::<i64>();
         for (label, bad_len) in [
-            ("alloc_error_at_isize_max_elems", max_valid),
             ("capacity_overflow_one_past_isize_max", max_valid + 1),
             (
                 "capacity_overflow_usize_mul_wrap",

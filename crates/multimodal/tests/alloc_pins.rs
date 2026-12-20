@@ -1149,6 +1149,14 @@ fn gemma4_refused_positions_returns_warm_f32_and_wire_buffers() {
                         "positions refusal in preprocess_into_wire: {res:?}"
                     );
                 }
+                let bad = DynamicImage::ImageRgb8(
+                    RgbImage::from_raw(47, 48, vec![7_u8; 47 * 48 * 3]).unwrap(),
+                );
+                let bad_res = img_proc.preprocess_wire(&[&bad], EncoderDtype::BFloat16);
+                assert!(
+                    matches!(bad_res, Some(Err(TransformError::ShapeError(_)))),
+                    "encode_wire refusal must return ShapeError: {bad_res:?}"
+                );
                 let (next_wire, wire_count) = counted(|| {
                     img_proc
                         .preprocess_wire(&[&img], EncoderDtype::BFloat16)
