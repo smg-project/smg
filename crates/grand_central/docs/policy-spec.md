@@ -507,10 +507,13 @@ It counts the Ready router pods under that selector that are not terminating, el
 Its `/readiness` then answers 503 until a first count is in force, where an admission that a binding names follows the count.
 Any other gateway states none, so it is one host alone under its own spec: one with neither a mesh nor a router selector, or one under a controller's address.
 
+The gateway cases [`rates/two-gateways-share-auto`](../../gateway_e2e/cells/rates/two-gateways-share-auto) and [`rates/two-gateways-share-half`](../../gateway_e2e/cells/rates/two-gateways-share-half) measure a rate limit across two such gateways under `auto` and a numbered share.
+
 Beneath a controller, `auto` in a spec that the controller pushes parts by the controller's count of its gateways.
 A gateway with no count yet reads not ready there, where an admission that a binding names follows the count.
 Its `/readiness` answers 503 until its controller's first count, 12 seconds behind a new leader's take while its session holds.
-No gateway case measures that part yet: [What works where](what-works-where.md) has the row.
+The gateway case [`controller/two-gateways-alone-share-auto`](../../gateway_e2e/cells/controller/two-gateways-alone-share-auto) measures the part, half a budget at each of two gateways, and not that wait: [What works where](what-works-where.md) has the row.
+No gateway case measures a load limit's part there yet.
 
 Under `enforce` the engine holds a request of a held band that finds no worker with capacity.
 A pool on its road has none, or a ticket of its model waits ahead.

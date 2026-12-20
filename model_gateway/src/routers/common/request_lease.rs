@@ -1,5 +1,3 @@
-//! Dispatch-phase ownership of request memory, shared by every router.
-
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use bytes::Bytes;
@@ -11,7 +9,6 @@ use crate::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReleasePoint {
-    /// Retries disabled: release at dispatch, once the upstream bytes exist.
     AfterDispatch,
     /// With retries, keep for replay until lease drop at the first non-retryable response.
     AtRetryClose,
@@ -45,8 +42,6 @@ pub(crate) struct LeaseView<'a, T> {
     pub cache_namespace: Option<CacheNamespace>,
 }
 
-/// Sole owner of the parsed request and routing derivatives until [`ReleasePoint`].
-/// The lease also caches the serialized upstream body.
 pub(crate) struct RequestLease<T> {
     inner: Mutex<Inner<T>>,
     release: ReleasePoint,
@@ -114,8 +109,6 @@ impl<T> RequestLease<T> {
         Ok(body)
     }
 
-    /// PD variant of [`Self::serialize_with`]. Produce both bodies in one pass so
-    /// intermediate trees can drop with the closure.
     pub(crate) fn serialize_sides_with<E>(
         &self,
         f: impl FnOnce(LeaseView<'_, T>) -> Result<(Vec<u8>, Vec<u8>), E>,
@@ -129,7 +122,6 @@ impl<T> RequestLease<T> {
         Ok(sides)
     }
 
-    /// A cheap handle for redispatch if the cached body is a single rendering.
     #[cfg_attr(
         not(test),
         expect(
@@ -144,8 +136,7 @@ impl<T> RequestLease<T> {
         }
     }
 
-    /// Call once upstream bytes exist. [`ReleasePoint::AfterDispatch`] releases the request
-    /// and records its serialized size as freed early. `AtRetryClose` does nothing here.
+    /// Call once upstream bytes exist; only [`ReleasePoint::AfterDispatch`] releases here.
     pub(crate) fn release_dispatch(&self) {
         if self.release != ReleasePoint::AfterDispatch {
             return;
@@ -181,7 +172,6 @@ impl<T> RequestLease<T> {
     }
 }
 
-/// Release tests gate loopback stubs on the request probe's weak count.
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/common/request_lease/test_probe.rs"]
 pub(crate) mod test_probe;

@@ -307,7 +307,6 @@ fn strided_held_pass_avoids_suffix_binary_search_per_row() {
         "stride-4 held pass must stay linear rather than binary-searching the full suffix per row (took {steps} steps)"
     );
 
-    // Also verify stride-5 queries that miss the exact gallop probe stay O(n).
     let mut mask = AscendingMask::new(&stalled);
     let _ = take_cursor_steps();
     for p in (0..4097u32).step_by(5) {
@@ -333,9 +332,9 @@ fn ascending_mask_long_jump_uses_logarithmic_steps() {
     );
     assert!(!mask.contains(4095));
 
-    // Also test a long jump that does not land on the final gallop probe.
     let mut mask = AscendingMask::new(&stalled);
     let _ = take_cursor_steps();
+    // 3000 is no gallop probe, so this jump runs the windowed search that 4094 skips.
     assert!(mask.contains(3000));
     let steps = take_cursor_steps();
     assert!(

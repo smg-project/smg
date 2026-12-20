@@ -81,7 +81,6 @@ fn a_spread_is_said_of_two_figures_or_more() {
 
 #[test]
 fn a_repeat_with_a_count_of_zero_or_less_or_not_finite_gives_no_ratio() {
-    // A cell each: its 64 and its 512 figure, and its ratio if the pair counts.
     let cases: &[(&str, [f64; 2], Option<&str>)] = &[
         ("counted", [1000.0, 8000.0], Some("1.0000")),
         ("zero-at-64", [0.0, 8000.0], None),

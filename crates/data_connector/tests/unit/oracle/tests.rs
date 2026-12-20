@@ -1,11 +1,8 @@
 use std::{sync::mpsc, time::Instant};
 
 use super::*;
+use crate::StorageFailure;
 
-/// A pooled connect a bound gave up on runs on a thread of its own, not
-/// in the runtime's blocking pool: a runtime that shuts down after the
-/// verdict does not wait for it, so a drain ends in the process's exit
-/// while the connect's thread still sleeps.
 #[test]
 fn a_pooled_connect_the_bound_gave_up_on_does_not_hold_the_runtime_s_shutdown() {
     let (done_tx, done_rx) = mpsc::channel();
@@ -37,12 +34,6 @@ fn a_pooled_connect_the_bound_gave_up_on_does_not_hold_the_runtime_s_shutdown() 
     assert!(took < Duration::from_secs(5), "the drop took {took:?}");
 }
 
-/// The connect permit rides on the connect's thread, not on the waiting
-/// future: once a bound has dropped the wait, the limiter stays one permit
-/// short until the stalled connect's thread returns, so the next connect
-/// waits for it; then the permit comes back with the thread. (A permit
-/// held on the async side would come back with the dropped future and
-/// let the next connect start while the stalled one still ran.)
 #[tokio::test]
 async fn a_stalled_connect_keeps_its_permit_after_the_bound_dropped_the_wait() {
     let limiter = Arc::new(Semaphore::new(1));
@@ -60,7 +51,6 @@ async fn a_stalled_connect_keeps_its_permit_after_the_bound_dropped_the_wait() {
         gave_up.is_err(),
         "the bound gives up on the stalled connect: {gave_up:?}"
     );
-    // The waiting future is gone; the thread runs on and holds the permit.
     assert!(
         limiter.try_acquire().is_err(),
         "the stalled connect's thread holds the only permit after the bound dropped the wait"
@@ -68,16 +58,81 @@ async fn a_stalled_connect_keeps_its_permit_after_the_bound_dropped_the_wait() {
     release_tx
         .send(())
         .expect("the connect's thread waits for the release");
-    // The permit comes back when the thread returns; its answer goes to a
-    // receiver that is gone.
     let next = tokio::time::timeout(Duration::from_secs(10), limiter.acquire())
         .await
         .expect("the permit came back with the thread");
     assert!(next.is_ok(), "the limiter is open again: {next:?}");
 }
 
-/// The identifier filter binds the identifier first and the tenant scope
-/// second, and leaves the scope out when the table keeps no tenant.
+#[expect(
+    deprecated,
+    reason = "the driver's two variants are its only public way to build a coded error"
+)]
+fn driver_error(code: i32, text: &str) -> oracle::Error {
+    let error = oracle::DbError::new(code, 0, text, "dpiStmt_execute", "execute");
+    if text.starts_with("DPI") {
+        oracle::Error::DpiError(error)
+    } else {
+        oracle::Error::OciError(error)
+    }
+}
+
+fn reads_as_unavailable(code: i32, text: &str) -> bool {
+    ResponseStorageError::from_failure(map_oracle_error(driver_error(code, text))).is_unavailable()
+}
+
+#[test]
+fn a_statement_on_a_connection_that_is_gone_reads_as_unavailable() {
+    let lost = [
+        (3113, "end-of-file on communication channel"),
+        (3114, "not connected to ORACLE"),
+        (3135, "connection lost contact"),
+    ];
+    let mut gone = vec![(0, "DPI-1010: not connected".to_string())];
+    for (code, text) in lost {
+        // On a statement the client library wraps the ORA code: its own error carries code 0.
+        let wrapped = format!("DPI-1080: connection was closed by ORA-{code:05}");
+        gone.push((0, format!("{wrapped}\nORA-{code:05}: {text}")));
+        gone.push((code, format!("ORA-{code:05}: {text}")));
+    }
+    gone.push((
+        0,
+        "DPI-1080: connection was closed by ORA-00028\nORA-00028: your session has been killed"
+            .to_string(),
+    ));
+    let storage_errors: Vec<&str> = gone
+        .iter()
+        .filter(|(code, text)| !reads_as_unavailable(*code, text))
+        .filter_map(|(_, text)| text.lines().next())
+        .collect();
+    assert!(
+        storage_errors.is_empty(),
+        "read as storage errors: {storage_errors:?}"
+    );
+    let (code, text) = &gone[1];
+    assert_eq!(
+        map_oracle_error(driver_error(*code, text)),
+        Failure::Unavailable(format!("Oracle error (code 0): {text}")),
+        "the failure keeps the store's text"
+    );
+}
+
+#[test]
+fn a_statement_the_store_answered_stays_a_storage_error() {
+    for (code, text) in [
+        (1, "ORA-00001: unique constraint (APP.ITEMS_PK) violated"),
+        (942, "ORA-00942: table or view does not exist"),
+        (0, "DPI-1039: statement was already closed"),
+    ] {
+        assert!(!reads_as_unavailable(code, text), "{text}");
+    }
+    let uncoded = oracle::Error::new(ErrorKind::NullValue, "NULL value found");
+    assert_eq!(
+        map_oracle_error(uncoded),
+        Failure::Storage("NULL value found".to_string())
+    );
+}
+
 #[test]
 fn the_identifier_filter_scopes_by_tenant_only_when_the_table_keeps_one() {
     let mut s = SchemaConfig::default().responses;
@@ -106,9 +161,6 @@ fn the_identifier_filter_scopes_by_tenant_only_when_the_table_keeps_one() {
     assert!(std::ptr::addr_eq(binds[0], &identifier));
 }
 
-/// The responses row binds the id whatever the table skips, the other
-/// logical fields unless skipped, then the extra columns, one bind per
-/// column.
 #[test]
 fn the_responses_row_keeps_the_id_skips_the_skipped_and_appends_the_extras() {
     let mut s = SchemaConfig::default().responses;
@@ -188,11 +240,8 @@ fn link_sql_merges_on_the_conversation_and_item_key() {
              VALUES (s.conversation_id, s.item_id, s.added_at, :v4)"
     );
     assert_eq!(binds, ["v1", "v2", "v3", "v4"]);
-    // An extra column may be a CLOB: its value is never bound inside the
-    // source (ORA-01461 above 4,000 bytes there), as in `store_response_sql`.
     let source = &sql[sql.find("USING (").unwrap()..sql.find(") s ON").unwrap()];
     assert!(!source.contains(":v4"), "{source}");
-    // The key alone leaves nothing to move.
     let (sql, _) = link_sql("l", &["conversation_id", "item_id"]);
     assert!(!sql.contains("WHEN MATCHED"), "{sql}");
     assert!(
@@ -268,8 +317,6 @@ fn create_item_sql_inserts_under_a_free_id_and_leaves_a_stored_row_as_it_is() {
              WHEN NOT MATCHED THEN INSERT (id, item_type, content) VALUES (:v1, :v2, :v3)"
     );
     assert_eq!(binds, ["v1", "v2", "v3"]);
-    // The content may be a CLOB: bound in INSERT VALUES, never inside the
-    // source (ORA-01461 above 4,000 bytes there), as `store_response_sql` binds.
     let source = &sql[sql.find("USING (").unwrap()..sql.find(") s ON").unwrap()];
     assert!(!source.contains(":v3"), "{source}");
 }
@@ -283,9 +330,6 @@ fn store_response_sql_merges_on_the_id_and_binds_the_values_outside_the_source()
              WHEN MATCHED THEN UPDATE SET t.input = :v2, t.raw_response = :v3 \
              WHEN NOT MATCHED THEN INSERT (id, input, raw_response) VALUES (:v1, :v2, :v3)"
     );
-    // A row under the id moves only while its tenant is the tenant of the
-    // write (no tenant equal to no tenant): for an id another tenant holds,
-    // the merge moves no row and the store refuses the write.
     let (guarded, _) = store_response_sql("responses", &["id", "input", "tenant"], Some("tenant"));
     assert_eq!(
         guarded,
@@ -299,8 +343,6 @@ fn store_response_sql_merges_on_the_id_and_binds_the_values_outside_the_source()
         ["v1", "v2", "v3"],
         "one bind per column, in the columns' order"
     );
-    // The CLOB-sized values never sit in the USING source (ORA-01461 above
-    // 4,000 bytes there); they are bound where an INSERT binds them.
     let source = &sql[sql.find("USING (").unwrap()..sql.find(") s ON").unwrap()];
     assert!(
         !source.contains(":v2") && !source.contains(":v3"),
@@ -315,8 +357,6 @@ fn store_response_sql_merges_on_the_id_and_binds_the_values_outside_the_source()
     assert_eq!(binds, ["v1"]);
 }
 
-/// A schema with every part the store statement reads: an owner, a renamed
-/// column, a skipped field and two extra columns, one with a default.
 fn shaped_schema() -> SchemaConfig {
     let mut schema = SchemaConfig {
         owner: Some("app".to_string()),
@@ -341,10 +381,6 @@ fn shaped_schema() -> SchemaConfig {
     schema
 }
 
-/// The statement a storage builds once is the statement of every store: under
-/// each schema its text and its bind names are those a row lays with no hook,
-/// with a hook's value, with a hook's null and with a hook's column the table
-/// does not configure, and each of those rows brings one value a bind.
 #[test]
 fn the_store_statement_built_once_is_the_statement_of_every_row() {
     let row = ResponseRow::new(StoredResponse {
@@ -389,10 +425,6 @@ fn the_store_statement_built_once_is_the_statement_of_every_row() {
     );
 }
 
-/// A store formats no statement text: the storage builds its statement once
-/// in `new`, and every read `store_response` makes of it, on the storage or
-/// on a clone, shares that one text. Counted by the texts `merge_on_id_sql`
-/// built on this thread; the store is made without a contact.
 #[test]
 fn a_store_reads_the_statement_the_storage_built_once() {
     let store = OracleStore::new(&OracleConfig {

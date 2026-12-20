@@ -1,31 +1,5 @@
-//! A native encode path for byte-level BPE tokenizers.
-//!
-//! For the common shape (Qwen, GPT-2, GLM, DeepSeek, MiniMax) this makes the ids `tokenizers` does:
-//!
-//! 1. Added tokens are cut out as `AddedVocabulary` does (leftmost-longest; the non-normalized set
-//!    on the raw text first, the normalized set after normalization).
-//! 2. Normalization is NFC, NFKC or nothing, with the tables `tokenizers` normalizes with (crate
-//!    `unicode-normalization-alignments`; a newer crate's tables compose other text). A text
-//!    already in the normalizer's form is used as it is; any other is normalized gap by gap between
-//!    its raw added tokens.
-//! 3. Each `Split` pre-tokenizer runs as a [`pattern::Pattern`] over `&str` with the leftmost-first
-//!    semantics and Unicode tables of the regex engine `tokenizers` uses, producing byte ranges (a
-//!    chain of three stages of one known shape runs as one scan, see [`chain`]).
-//! 4. A piece is looked up in a per-thread cache (filled on first sight from the vocabulary's own
-//!    pieces) and a table shared by every thread (`short_pieces`); else it is merged by
-//!    [`merge::MergeTable`], or by the model itself for a vocabulary the table declines.
-//! 5. A request for special tokens gets the post-processor's frame (none, or a
-//!    `TemplateProcessing`'s single template, read once at load) written around the ids.
-//!
-//! A byte-fallback vocabulary (sentencepiece-style: Gemma, Llama 2 and kin) runs no step 3: the
-//! text between two added tokens is one word, which [`sentencepiece`] cuts into pieces no merge
-//! crosses; its pieces take step 4's cache, seed and merge table, from character symbols.
-//!
-//! The shape is checked once at load; a tokenizer that does not fit (another normalizer, a
-//! pre-tokenizer or regex construct outside the supported subset, a post-processor other than
-//! `ByteLevel` or a template of that shape, truncation or padding, added tokens with `single_word`)
-//! has no native path. [`NativeEncoder::from_ranks`] reads a tiktoken vocabulary the same way; a
-//! file that does not fit keeps its own encoder.
+//! A native encode path for byte-level BPE tokenizers, giving the same ids as `tokenizers` for the
+//! shapes it accepts at load.
 
 #[cfg(test)]
 use std::cell::Cell;
@@ -91,9 +65,6 @@ use crate::{
 const BYTE_LEVEL_PATTERN: &str =
     r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
 
-/// A class of the code points of `ranges` as a pattern: one character a piece, or one run of them
-/// under `runs`. ASCII members other than letters and digits are escaped; the rest stand as the
-/// ranges they are.
 fn class_pattern(ranges: &[(char, char)], runs: bool) -> String {
     let mut pattern = String::with_capacity(4 * ranges.len() + 4);
     pattern.push('[');
@@ -120,66 +91,18 @@ fn class_pattern(ranges: &[(char, char)], runs: bool) -> String {
     pattern
 }
 
-/// Pieces up to this many bytes are cached per thread by count (`PIECE_CACHE_CAPACITY`, which lists
-/// the tiers); longer ones, up to `LONG_PIECE_MAX_BYTES`, by bytes (`LONG_PIECE_BYTES_CAPACITY`).
 const CACHED_PIECE_MAX_BYTES: usize = 64;
-/// Longest piece cached at all, 16 KiB; a longer piece is tokenized every time. A lower cap made
-/// every encode of text with such pieces (no word spaces, or word markers the vocabulary bridges)
-/// merge them again.
 const LONG_PIECE_MAX_BYTES: usize = 16 << 10;
 
-/// Bytes of an input from which the scanners walk a letter or white-space run eight bytes at a time
-/// (`Roles::run_end_as`, and `run_end_as_in` for the chain scanner's runs, which also end at a
-/// stage class). The scanner loop is compiled with the word scans and without, and the choice is
-/// made once per encode call on the input's length: the scans remove the run loop's mispredicted
-/// exits on a long text but add instructions on a short one, whether or not a run takes them. The
-/// threshold is the pool path's unit size, so a long input keeps the scans on every unit it is cut
-/// into; the chain scanner also takes them on a shorter unit that opens as ASCII text
-/// (`NativeEncoder::opens_as_ascii`).
 const WORD_SCAN_MIN_BYTES: usize = PARALLEL_CHUNK_BYTES;
-/// Bytes at the head of a unit that `NativeEncoder::opens_as_ascii` reads.
 const ASCII_HEAD_BYTES: usize = 256;
-/// A thread's share of one encoder's piece cache, at most (see `PIECE_CACHE_TOTAL_CAPACITY`): a
-/// count of entries over the three tiers when it is cut for more than sixteen threads or to a
-/// part. At this full share the wide table and the map hold a share between them and the packed
-/// table is counted apart, by the fill bound of the slots the share takes (one and a half shares),
-/// because one count over all three cleared them while those slots were at most half full. A clear
-/// at a bound drops the entries and keeps the tiers' arrays (unless the share fell below what they
-/// were grown for).
-/// The bound is the cliff of a repeated document: one with fewer distinct pieces is encoded again
-/// at the cost of its lookups, one with more at first-sight cost on every pass, since the clear
-/// takes the pieces that recur with the rest. It holds the distinct pieces of a document of several
-/// hundred thousand tokens.
-/// Memory per thread, by tier:
-/// - packed (`short_pieces`): grows with use, so a few KB for a thread that encodes little; at the
-///   full bound 524,288 slots of 33 bytes, 16.5 MiB (it keys pieces of up to
-///   `SHORT_PIECE_MAX_BYTES` bytes with up to fifteen ids each, four in the slot and the rest in a
-///   spill: 22.5 MiB more at most, emptied with the table, its capacity kept);
-/// - map (`PieceCache::short`), pieces of 16 to 64 bytes: about 140 bytes for a typical entry (a
-///   20-byte piece with four ids), about 430 at most (a 64-byte piece whose ids are its bytes);
-/// - wide (`PieceCache::wide`), instead of the map for a piece of 16 to 32 bytes with up to seven
-///   ids: 65 bytes a slot, the table between three eighths and three quarters full past 4,096
-///   slots, so 87 to 173 bytes an entry and 32.5 MiB at the full bound, inside the map's figures;
-///   no allocation per entry.
-/// A thread can hold a full packed table and a full map: about 51 MiB with typical map entries,
-/// 147 MiB at the worst case the bounds allow; one that filled its wide table before the map keeps
-/// those slots as well, 32.5 MiB more (about 84 MiB and 180 MiB).
 const PIECE_CACHE_CAPACITY: usize = 262_144;
-/// Packed entries a thread at the full share holds before its tiers are
-/// cleared: the fill bound of the slots that share takes.
 const FULL_SHARE_PACKED: usize = ShortPieceTable::slots_for(PIECE_CACHE_CAPACITY) / 4 * 3;
-/// The most slots a probe of the packed or wide table reads. A probe ends on its key or on the
-/// empty slot after a run of taken slots, so an insert that would make a run of this many taken
-/// slots refuses the piece, as at the fill bound ([`run_fits`]); both tables are caches, so a
-/// refused piece is merged again to the same ids. A grow places every entry again inside the run it
-/// stood in, so no run grows there. Ordinary pieces make runs well under it at the fill bound.
+/// An insert that would make a run of this many taken slots refuses the piece; both tables are
+/// caches, so a refused piece is merged again to the same ids.
 const PROBE_SLOTS: usize = 1_024;
 
-/// Whether a store at the empty `slot` of a table of these `tags` (zero is an empty slot's tag in
-/// both tables) and `mask`, which holds `len` entries, leaves the run of taken slots it makes
-/// shorter than [`PROBE_SLOTS`]. Every taken slot holds an entry, so fewer than `PROBE_SLOTS - 1`
-/// entries fit with no walk, as does an empty slot within eight slots on both sides of `slot` (the
-/// merged run is at most 15 slots); else the full walk runs out of line.
+/// Zero is an empty slot's tag in both tables.
 #[inline(always)]
 fn run_fits(tags: &[u8], mask: usize, slot: usize, len: usize) -> bool {
     if len + 1 < PROBE_SLOTS {
@@ -206,14 +129,11 @@ fn run_fits_slow(tags: &[u8], mask: usize, slot: usize) -> bool {
         && behind + 1 + taken_ahead(tags, mask, slot, PROBE_SLOTS - 1 - behind) < PROBE_SLOTS
 }
 
-/// The high bit of each zero byte of `word`, and no other bit.
 const fn zero_bytes(word: u64) -> u64 {
     const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
     !(((word & LOW) + LOW) | word | LOW)
 }
 
-/// The taken slots in a row before `slot` of a table of these `tags` and
-/// `mask`, up to the first empty one, or a count of at least `most`.
 fn taken_behind(tags: &[u8], mask: usize, slot: usize, most: usize) -> usize {
     let mut taken = 0;
     let mut at = slot.wrapping_sub(1) & mask;
@@ -235,8 +155,6 @@ fn taken_behind(tags: &[u8], mask: usize, slot: usize, most: usize) -> usize {
     taken
 }
 
-/// The taken slots in a row after `slot` of a table of these `tags` and
-/// `mask`, up to the first empty one, or a count of at least `most`.
 fn taken_ahead(tags: &[u8], mask: usize, slot: usize, most: usize) -> usize {
     let mut taken = 0;
     let mut at = (slot + 1) & mask;
@@ -257,157 +175,32 @@ fn taken_ahead(tags: &[u8], mask: usize, slot: usize, most: usize) -> usize {
     }
     taken
 }
-/// Entries all threads together hold for one encoder once more than sixteen have encoded with it: a
-/// thread's own cap is this divided by the number of threads that have encoded with the encoder
-/// (never more than `PIECE_CACHE_CAPACITY`). Up to sixteen threads that do not share what they
-/// merge are each at the full cap, where the packed table is counted apart and a thread holds up to
-/// two and a half caps of entries: their total is the bytes below, not this count.
-/// Where the threads share what they merge (see `LEARNED_FROM_THREADS`), a thread keeps a quarter
-/// of that cap and the encoder keeps what the threads merge in one table for all of them, half of
-/// the entries (see `GROWN_SHARE_PART`): the figures below are then ceilings the threads stay
-/// under, three quarters of them in packed slots, the table's included, and a quarter in the maps
-/// and the wide tables.
-/// Memory:
-/// - A thread's packed table starts at 64 slots (2 KiB) and grows as the thread meets pieces (to
-///   1,024 slots in its first step, then by four up to 4,096 slots, by two above), up to the slots
-///   for its cap, and is cut back to the slots of a smaller cap when it is cleared (made anew only
-///   past its reservation). The packed tables of one tokenizer stay under 352 MiB up to some 680
-///   threads (sixteen threads at the full bound hold 264 MiB; more threads share the total, each
-///   table rounded up to a power of two slots, at most eight thirds of the total in slots) and
-///   under twice that however many more encode with it (a table cut back inside its reservation
-///   keeps the pages it touched, 528 KiB at most, while the later threads hold their share's slots:
-///   about 440 MiB in all at 1,024 threads).
-/// - The maps of the pieces of 16 to 64 bytes share the count at about 140 bytes a typical entry
-///   (430 at most, a wide table's entry within that; see `PIECE_CACHE_CAPACITY`). A clear keeps the
-///   packed slots and the map's buckets (the map made anew, the packed table cut back, for a
-///   smaller share), so the count-bounded tiers of one tokenizer hold at most the sum of the two:
-///   about 820 MiB at sixteen threads with typical map entries (about 2.3 GiB were every map entry
-///   the worst case), plus the slots of wide tables that grew to the bound, kept through a clear
-///   like the packed slots (65 bytes a slot: 520 MiB more at sixteen threads, 693 MiB at the most
-///   however many threads share the total). The long pieces add `LONG_PIECE_BYTES_TOTAL` at most
-///   once every thread has added one under its present share, and can add more until then; see that
-///   constant.
-/// - A thread reads its share at the start of every encode call and keeps it for that call's misses
-///   (a call that was running when threads joined keeps its earlier share until it ends; the long
-///   tier reads the live share at every miss). So after threads join it is within the smaller share
-///   from its next call on, entries, packed slots, wide slots and map buckets alike (the packed
-///   table's pages already touched inside its reservation stay resident, `THREAD_BACKING_SLOTS`
-///   slots at most, 33 bytes each, about 528 KiB per thread: more than the share's slots only once
-///   those fall under the reservation, a share under 6,144 entries, some 680 threads on this
-///   total), and holds at most its earlier share until then, or while the encoder lives if it never
-///   encodes again (its exit frees nothing, the encoder owns the caches). Right after a join the
-///   total is the earlier share times the threads that had it plus the new share times the rest,
-///   and settles as they encode. All of it is freed with the encoder.
+/// A thread's own cap is this divided by the number of threads that have encoded with the encoder,
+/// never more than `PIECE_CACHE_CAPACITY`.
 const PIECE_CACHE_TOTAL_CAPACITY: usize = 16 * PIECE_CACHE_CAPACITY;
-/// The part of its share a thread keeps where the threads share what they merge (see
-/// `LEARNED_FROM_THREADS`): a quarter, from a thread's first call (a share cut only at a thread's
-/// first clear left the memory of sixteen threads where it was). What such threads merge is kept
-/// for all of them in the encoder's learned table ([`LearnedPieces`]), made at the first ask for
-/// twice the entries the threads that have encoded by then keep themselves: half of what they held
-/// before the table (`PIECE_CACHE_TOTAL_CAPACITY` at the most, so 2,097,152 entries: its 64 parts
-/// of 65,536 slots are 132 MiB of packed slots, and the ids past four an entry in their spills).
-/// The quarter of every thread and that half are three quarters of the packed slots the threads
-/// held before the table, and three tenths of the entries a full share lets a thread hold with its
-/// packed table counted apart; the maps and the wide tables, bounded by the same share, hold a
-/// quarter. An encoder that fewer threads call, or whose `misses_wait` flag is off, keeps the whole
-/// share and has no learned table.
 const GROWN_SHARE_PART: usize = 4;
-/// The threads that must call an encoder before its threads share what they merge: eight, and only
-/// on an encoder whose misses wait (`NativeEncoder::misses_wait`: no other miss asks the learned
-/// table, so no other encoder's threads give up a part of their share for it). The flag is off for
-/// the sentencepiece path (it waits by its own rule on a far seed, but its threads do not share)
-/// and for a byte-level table that does not merge every short piece. The threads of any other
-/// encoder keep their whole share and share nothing, however many call.
-/// A thread is counted at its first encode with the encoder, where it takes its piece cache
-/// (`NativeEncoder::thread_piece_cache`), unless it is a thread of a pool: the pool's threads
-/// encode the cuts of a caller's long text, and a wide pool behind few callers is no reason to
-/// share. A caller whose every text is long enough to be cut for the pool (`PARALLEL_MIN_BYTES`)
-/// takes no piece cache of its own, so it is not counted either. A thread of any pool is left out
-/// too, so the workers of a batch encode, each of which encodes whole inputs, are not counted. An
-/// encoder that only such callers and threads use shares nothing.
-/// The count never falls: it is of the threads that have called, not of those that call at one
-/// time, so a process whose eight threads have each encoded once shares from then on, however
-/// little it encodes, until the encoder is dropped. Once eight threads are counted, a thread, a
-/// pool's too, keeps a part of its share (`GROWN_SHARE_PART`), and one that has cleared asks the
-/// learned table before it merges a piece and tells it after (`PieceCache::shares`). The learned
-/// table of fewer threads is small (131,072 entries a thread), and on a stream a fifth of whose
-/// text is new it answered under four misses in ten, which cost more than the merges it saved; from
-/// eight threads on it answers enough.
+/// A pool thread is not counted, and the count never falls: it is of threads that have called, not
+/// of those calling now.
 const LEARNED_FROM_THREADS: usize = 8;
-/// The asks of the learned table a thread judges together (`PieceCache::judge_asks`). An ask is of
-/// use only when the table answers it: a miss it does not answer has waited and asked for nothing,
-/// whether or not the table takes what the thread then merges and tells.
 const ASKS_JUDGED: u32 = 256;
-/// A thread rests when the table answers fewer than one in this many of the asks it judges (under
-/// one ask in two): it shares no more (`PieceCache::shares`), so its misses neither wait for the
-/// learned table nor ask it nor tell it. An ask the table does not answer pays the wait and the ask
-/// and saves no merge.
 const ASKS_OF_USE_PART: u32 = 2;
-/// The entries the count-bounded tiers of a resting thread take before the thread asks again and
-/// judges the next asks as it judged the last: of the misses the table never answers, one in
-/// seventeen still asks. A clear ends the rest, since the thread has lost its own words: the thread
-/// shares again from its next call, because sharing is turned on only at the start of a call
-/// (`PieceCache::shares`).
 const ASKS_RESTED: usize = 4_096;
-/// Bytes of long pieces (each piece, its ids and their slot) a thread holds for one encoder before
-/// its long entries are cleared, at most; see `LONG_PIECE_BYTES_TOTAL`. The bound is the cliff of a
-/// repeated document for the long pieces, as `PIECE_CACHE_CAPACITY` is for the others. The README
-/// benchmark's documents hold up to 6 MiB of long pieces by this count. The count leaves out what
-/// the allocator rounds each box up by and the empty slots of the map.
 const LONG_PIECE_BYTES_CAPACITY: usize = 8 << 20;
-/// Bytes of long pieces the threads of one encoder share, the way they share
-/// `PIECE_CACHE_TOTAL_CAPACITY`: a thread's share is this total divided by the threads that have
-/// encoded with the encoder, `LONG_PIECE_BYTES_CAPACITY` at most, so sixteen threads have the full
-/// bound each and more threads a smaller share. A thread is held to its share in two places: where
-/// it adds a long piece, its long entries are cleared first when the piece would take them past the
-/// share read at that miss, and the start of a call makes anew a long tier that holds more than
-/// four times the share (a clear of the tier keeps its map's slots when they fit four times the
-/// share).
-/// Nothing reaches into another thread's cache, so the threads together are within this total only
-/// once each has added a long piece under the present share. A thread that filled a larger share
-/// and has added none since keeps what it holds, up to four times its share while it encodes and
-/// all of it while it does not, for as long as the encoder lives (a thread's exit frees nothing),
-/// and the threads together can stand above this total for that time: sixteen threads that filled 8
-/// MiB each and a seventeenth that fills its share hold 135.5 MiB; at the worst, every thread
-/// filling its share as it joins and adding nothing after, the n-th keeps the total divided by n
-/// and the sum is 215 MiB at 32 threads, 302 MiB at 64.
 const LONG_PIECE_BYTES_TOTAL: usize = 128 << 20;
-/// What an entry of the long tier takes beyond its piece and ids.
 const LONG_PIECE_ENTRY_BYTES: usize = size_of::<(Box<[u8]>, Box<[u32]>)>();
 
-/// Inputs at least this long are encoded unit by unit on the thread pool when it has more than
-/// one thread (see `worth_the_pool`); shorter ones would spend more on hand-offs than they save.
 const PARALLEL_MIN_BYTES: usize = 64 << 10;
-/// A thread's first text at least this long has the merge table read before it
-/// (`NativeEncoder::piece_cache_for_text`). Equals `PARALLEL_MIN_BYTES`, so a pool thread reads
-/// before its first unit. A segment of a prefix cache miss run on the pool is no unit but a call
-/// of its own, of any length, and reads by the rule of a call.
 const READ_AT_ONCE_BYTES: usize = PARALLEL_MIN_BYTES;
-/// How long the read of the merge table that ends a load stands in for the loading thread's own
-/// (`NativeEncoder::load_read_holds`): the span of a process that loads and encodes at once. A
-/// thread that did anything of weight in between (the load of another tokenizer, say) reads the
-/// table itself.
 const LOAD_READ_HOLDS: Duration = Duration::from_millis(10);
-/// A text at least this long may have the thread's packed table read back
-/// before it (`PieceCache::reads_back`).
 const READ_BACK_MIN_BYTES: usize = 4096;
-/// The time a long text is given to encode: this plus `READ_BACK_PER_BYTE` per byte. A thread
-/// whose next long text starts later than that is taken to have lost its processor.
 const READ_BACK_BASE: Duration = Duration::from_micros(20);
 const READ_BACK_PER_BYTE: Duration = Duration::from_nanos(32);
-/// The longest gap the read answers: a wait for a processor lasts a few
-/// slices of the scheduler, a longer one is a thread at rest.
 const READ_BACK_WITHIN: Duration = Duration::from_millis(20);
 
-/// The processors this process may run on, or `usize::MAX` where the
-/// system does not say, so that no encoder has more threads inside a long
-/// text than that.
 fn processors() -> usize {
     std::thread::available_parallelism().map_or(usize::MAX, usize::from)
 }
 
-/// A thread inside a long text (`NativeEncoder::inside`). The count gives
-/// it up on drop, so an encode that unwinds leaves the count right.
 struct Inside<'a>(&'a AtomicUsize);
 
 impl Drop for Inside<'_> {
@@ -415,64 +208,22 @@ impl Drop for Inside<'_> {
         self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
-/// The size a long text unit is cut into for the pool, at the first stable
-/// boundary past each multiple of it.
 const PARALLEL_CHUNK_BYTES: usize = 32 << 10;
-/// The fewest bytes the units of a text may average for the pool's threads to take their own
-/// units of it. A text cut finer (a chat transcript, by its added tokens) is read as the iterator
-/// splits it, a run of neighbours a thread: threads taking every n-th of many small units write
-/// the same cache lines.
 const OWN_UNIT_MIN_BYTES: usize = 1 << 10;
-/// Threads of the pool the vocabulary seed is read on at load. The pool is built for that read and
-/// joined before the load returns: rayon's global pool would be built at the machine's
-/// parallelism and keep its threads, idle, for the life of the process. Four read a 151k-entry
-/// vocabulary in about 70 ms against about 250 on one thread (see `vocabulary_seed`); more gain
-/// little. A load that runs on a worker of a rayon pool already reads on that pool instead.
+/// The pool is built for the seed read and joined before the load returns: rayon's global pool
+/// would keep its threads idle for the life of the process.
 const SEED_THREADS: usize = 4;
-/// Ids the vocabulary seed's pass reads at a time: one list of this many slots (three quarters of
-/// a megabyte) is all the pass holds of its reads beside the tables, the long spellings and the
-/// model's own answers of more than four ids (see `vocabulary_seed`).
 const SEED_WINDOW: usize = 1 << 14;
-/// Text on each side of a candidate cut that every stage's pattern is run over to confirm a piece
-/// starts there (widened to the spaces around it whatever the margin, see `window_start` and
-/// `window_end`). The check walks the window three times (`piece_starts_at`), serially in the cut
-/// search before the units encode, so the margin is its cost: at 512 bytes it took a fifth of a
-/// long text's pooled encode (2.3 MB, four threads: 9.4 ms); at 128 the same cuts and ids, 8.0 ms.
 const CUT_CHECK_WINDOW: usize = 128;
-/// How far the cut search moves past a candidate without a window: at least the margin
-/// (`CUT_CHECK_WINDOW`), so the next candidate's walk back can stop at this one's space and a blob
-/// followed by prose keeps the prose's cuts. Each skipped candidate costs the walks back and
-/// forward over the reach: on a text whose candidates all lack a window (letters joined by single
-/// spaces under a pattern that reads the join inside a match) a skip of a quarter of this would
-/// read every byte of it four times over.
 const CUT_SEARCH_SKIP: usize = 512;
-/// How far before and after a candidate cut the window's start and end may be looked for when a
-/// stage can read a space after a non-whitespace character inside one match (a letter run joined
-/// by spaces, a class read before a space), so that spaces lie inside pieces. A candidate without
-/// a start or an end within this reach has no window and the cut search skips it (a stretch
-/// without one is one piece under such a stage, so no cut is lost). Without such a stage the
-/// start and the end are looked for within a chunk instead (see `cut_check_reach`), since such a
-/// stretch is many pieces there. Independent of `CUT_CHECK_WINDOW`, which sets the check's cost.
 const CUT_CHECK_REACH: usize = 2 << 10;
-/// Candidates one cut search may reject before it gives up: the byte scan for a candidate is
-/// cheap, the window check is not, so a text whose candidates keep failing costs at most this many.
 const MAX_REJECTED_CUT_CANDIDATES: usize = 64;
-/// Spans a thread's cut-check lists may keep between searches (64 KiB a list). A window over prose
-/// holds tens; one over a long blob under a digit or punctuation split (up to a chunk each side of
-/// the candidate, one span per piece) can grow a list to tens of thousands, so the search gives
-/// such a list back once it is done (`stable_cut`).
 const CUT_SPANS_KEPT: usize = 4 << 10;
 
-/// Piece bytes to the ids they tokenize to.
 type PieceIds = FxHashMap<Box<[u8]>, Box<[u32]>>;
 
-/// The cut check's three span lists (the window's pieces, those of the text before the candidate,
-/// those of the text from it on), one set per thread that cuts (`NativeEncoder::cut_spans`).
 type CutSpans = [Vec<(usize, usize)>; 3];
 
-/// The ids of one vocabulary entry as a seed thread hands them to the loading thread: their count
-/// and the first four, all the seed's table keeps in an entry (a slot of the window is 48 bytes);
-/// the loading thread reads an entry of more ids again.
 #[derive(Clone, Copy)]
 struct SeededIds {
     count: u8,
@@ -491,60 +242,34 @@ impl SeededIds {
         }
     }
 
-    /// The ids, when the slot holds them all.
     fn inline(&self) -> Option<&[u32]> {
         self.ids.get(..usize::from(self.count))
     }
 }
 
-/// A seed job's scratch: the ids an entry merges to and, on the sentencepiece path, its initial
-/// symbols. One per rayon job (a split of 2048 entries or more), reused across its entries, so the
-/// pass allocates nothing per entry.
 #[derive(Default)]
 struct SeedScratch {
     ids: Vec<u32>,
     symbols: Vec<u32>,
 }
 
-/// One vocabulary entry as the pass over the vocabulary reads it: a short piece with its ids, for
-/// the seed, or the bytes of a long one, for the filter the whole-piece lookup consults (see
-/// `long_entries`).
 enum Seeded {
     Short(ShortPieceKey, SeededIds),
-    /// A short piece with more ids than a slot holds, all of them: the loading thread asks the
-    /// model for no entry, since a call leaves a record of the model in the calling thread's word
-    /// cache.
+    /// The loading thread asks the model for no entry, since a call leaves a record of the model in
+    /// the calling thread's word cache.
     Asked(ShortPieceKey, Box<[u32]>),
     Long(Box<[u8]>),
 }
 
 const _: () = assert!(size_of::<Option<Option<Seeded>>>() == 48);
 
-/// Most short pieces that wait for the seed's answer together (see `Native::waits`): the far
-/// lines of that many are read at once, and more buy nothing (measured on first sights of word
-/// lists: 4 buy a fifth of what 16 do, 64 what 32 do).
 const WAITING_PIECES: usize = 32;
-/// Ids between two misses of a thread's packed table up to which the second waits: misses that
-/// close together are text the thread has not met. A miss further behind the last one stands
-/// alone and is answered where it is met (measured: without the bound a thread that knows its
-/// text kept a few pieces waiting over hundreds of tokens, 3 to 7 % of the time of a text of 2k
-/// tokens).
 const WAITING_GAP: usize = 32;
-/// Slots of a seed up to which its lines are near a thread (4 MiB of entries and tags): a first
-/// sight of the sentencepiece path waits only on a larger seed (measured: with the wait, new text
-/// of 256 and of 2k tokens was 11 to 13 % slower on a vocabulary of 32k entries and 5 to 15 %
-/// faster by its median text on one of 262k).
 const NEAR_SEED_SLOTS: usize = 131_072;
 
-/// Pieces a unit cut by blocks holds and answers together
-/// (`Native::answer_asked`).
 const ASK_AHEAD: usize = 32;
-/// Slots of a thread's packed table past which a unit cut by blocks holds its pieces. A choice by
-/// workload: holding costs 25 to 30 instructions a token, and under a bound of 16,384 slots a text
-/// of 32 thousand tokens read 3 % slower, new and read again (measured).
 const ASK_AHEAD_SLOTS: usize = 8 * THREAD_BACKING_SLOTS;
 
-/// A piece held for `Native::answer_asked`.
 #[derive(Clone, Copy)]
 struct Asked {
     start: usize,
@@ -553,82 +278,35 @@ struct Asked {
     hash: u64,
 }
 
-/// A short piece the thread's packed table missed, waiting for its answer
-/// (see `Native::waits`): where the probe ended, with the piece's key, and
-/// where its hole of one id stands in the output.
 struct Waiting {
     vacancy: Vacancy,
     at: usize,
 }
 
-/// One thread's cache of the pieces it met with one encoder, each with the
-/// ids the encoder's seed or the model gave it.
 struct PieceCache {
-    /// Pieces of up to `SHORT_PIECE_MAX_BYTES`, packed: grown with the pieces the thread meets, up
-    /// to its share, and held plain (not in an `Option`) so the hit path tests no presence per
-    /// piece. Bounded by count together with `wide` and `short`.
     packed: ShortPieceTable,
-    /// Pieces of 16 to 32 bytes whose ids fit an entry, packed, a line a piece (`wide_pieces`):
-    /// nothing is allocated per entry. Bounded by count together with `packed` and `short`.
     wide: WidePieceTable,
-    /// The other pieces of more than `SHORT_PIECE_MAX_BYTES`, up to `CACHED_PIECE_MAX_BYTES`,
-    /// bounded by count together with `packed` and `wide`.
     short: PieceIds,
-    /// Longer pieces, up to `LONG_PIECE_MAX_BYTES`, bounded by their bytes.
     long: PieceIds,
-    /// What `long` holds: each entry's piece, ids and slot.
     long_bytes: usize,
-    /// The initial symbols of a piece being merged on the sentencepiece
-    /// path: a scratch list of the thread.
     symbols: Vec<u32>,
-    /// Whether the unit being encoded is ASCII throughout, read once per unit (see
-    /// `Native::encode_unit`): its cold pieces take the byte merge without a test of their own.
     unit_ascii: bool,
-    /// The thread's share of the count-bounded tiers, read at the start of every encode call
-    /// (`piece_cache_for_call`); the misses of the call read it here.
     share: usize,
-    /// The short pieces the packed table missed that wait for their answer (see `Native::waits`),
-    /// in the order of their holes; empty between encode calls.
     waiting: Vec<Waiting>,
-    /// The ids of the waiting pieces whose answer is not one id, from their answer until one pass
-    /// places them in the output: a scratch list.
     answer: Vec<u32>,
-    /// The length of the output at the packed table's last miss: a miss
-    /// close behind it waits.
     last_miss: usize,
-    /// How often the count-bounded tiers were cleared (`Self::clear_short`): a waiting piece's
-    /// vacancy is of the table as it was before the next clear.
     clears: usize,
     /// `clears` when the waiting pieces were last answered: after a clear since then a vacancy may
     /// name no slot of the table as it is, and every waiting piece asks the table again.
     answered_clears: usize,
-    /// Whether the thread's misses ask the encoder's learned table before they are merged and tell
-    /// it after (`NativeEncoder::learned_pieces`): the thread has cleared, the encoder's threads
-    /// share what they merge (`NativeEncoder::enough_callers`), and the thread does not rest
-    /// (`Self::judge_asks`). Set at the start of a call, cleared where the thread starts to rest.
     shares: bool,
-    /// The calls up to the one that reads the merge table through
-    /// (`NativeEncoder::piece_cache_for_text`): two in a new cache, zero once the table is read or
-    /// the load's read stood in for it (`NativeEncoder::load_read_holds`).
     calls_to_read: u8,
-    /// The asks of the learned table since the thread last judged them
-    /// (`Self::judge_asks`), and those of them the table answered.
     asked: u32,
     of_use: u32,
-    /// The entries the count-bounded tiers must hold before a thread that
-    /// rests asks again; zero for a thread that does not rest.
     asks_from: usize,
-    /// When the thread's last long text started, and its bytes
-    /// (`Self::reads_back`); none when it ran with a processor to spare.
     last_long: Option<(Instant, usize)>,
 }
 
-/// In test builds, which walk asks by the folded key read and compare: the walk running on this
-/// thread (tagged by [`Walks::enter`]) and, by walk, the units it took, the keys read by
-/// `ShortPieceKey::at_folded`, `ShortPieceKey::in_window`, or `ShortPieceKey::in_window_split`,
-/// the arm classifications (`Hit`, `Long`, `Edge`) of `ShortPieceKey::in_window_split`, the four
-/// `chain::Scanner` loop entries (`pieces_by_blocks` and `pieces_as`, per `WORDS`), and the
-/// compares `Entry::holds` made (in `ShortPieceTable::probe_folded`).
 #[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 struct Walks {
@@ -653,10 +331,7 @@ thread_local! {
 
 #[cfg(test)]
 impl Walks {
-    /// No walk tagged.
     const NONE: usize = 0;
-    /// The block walks, the cased one next to the uncased one, and so the
-    /// walks that ask ahead.
     const UNCASED_BLOCKS: usize = 1;
     const CASED_BLOCKS: usize = 2;
     const CHAIN: usize = 3;
@@ -687,18 +362,14 @@ impl Walks {
         });
     }
 
-    /// This thread's counts.
     fn counted() -> Self {
         WALKS.get()
     }
 
-    /// Clears this thread's counts.
     fn reset() {
         WALKS.set(Self::NONE_YET);
     }
 
-    /// Tags `walk` as running on this thread until the tag drops, when the
-    /// walk that ran before is tagged again, and counts its unit.
     fn enter(walk: usize) -> WalkTag {
         let mut before = Self::NONE;
         Self::update(|walks| {
@@ -709,14 +380,10 @@ impl Walks {
         WalkTag(before)
     }
 
-    /// Counts a key read by `ShortPieceKey::at_folded`, `ShortPieceKey::in_window` or
-    /// `ShortPieceKey::in_window_split`, for the walk running.
     fn count_folded_read() {
         Self::update(|walks| walks.folded_reads[walks.walk] += 1);
     }
 
-    /// Counts a key classification by `ShortPieceKey::in_window_split`, by the [`WindowKey`] arm it
-    /// returned, for the walk running.
     fn count_split_arm(arm: WindowKey) {
         Self::update(|walks| {
             walks.split_reads[walks.walk] += 1;
@@ -728,7 +395,6 @@ impl Walks {
         });
     }
 
-    /// Counts a `chain::Scanner::pieces_by_blocks::<WORDS>` entry on this thread.
     fn count_chain_by_blocks(words: bool) {
         Self::update(|walks| {
             if words {
@@ -739,7 +405,6 @@ impl Walks {
         });
     }
 
-    /// Counts a `chain::Scanner::pieces_as::<WORDS>` entry on this thread.
     fn count_chain_as(words: bool) {
         Self::update(|walks| {
             if words {
@@ -750,13 +415,11 @@ impl Walks {
         });
     }
 
-    /// Counts a compare by `Entry::holds` for the walk running.
     fn count_folded_compare() {
         Self::update(|walks| walks.folded_compares[walks.walk] += 1);
     }
 }
 
-/// The walk [`Walks::enter`] tagged, until it drops; holds the walk before.
 #[cfg(test)]
 struct WalkTag(usize);
 
@@ -769,7 +432,6 @@ impl Drop for WalkTag {
 }
 
 impl PieceCache {
-    /// The empty cache of a thread whose share of the count-bounded tiers is `share`.
     fn with_share(share: usize) -> Self {
         Self {
             packed: ShortPieceTable::new(),
@@ -794,12 +456,6 @@ impl PieceCache {
         }
     }
 
-    /// Whether a long text of `bytes` bytes that starts at `now` has the packed table read back
-    /// before it, and notes the text. It has when the previous long text started longer ago than it
-    /// was given to encode and within [`READ_BACK_WITHIN`]: the thread is taken to have lost its
-    /// processor to another caller and the table's lines to have left the near caches; read as a
-    /// stream they cost less than fetched one probe at a time. A thread that did other work in
-    /// between, a text the pool encoded for one, reads as well.
     fn reads_back(&mut self, now: Instant, bytes: usize) -> bool {
         let last = self.last_long.replace((now, bytes));
         last.is_some_and(|(then, last_bytes)| {
@@ -810,15 +466,10 @@ impl PieceCache {
         })
     }
 
-    /// Bytes the long tier holds, used or not: its entries' pieces, ids and slots
-    /// (`long_bytes`) and the empty slots of its map, which a clear in place keeps.
     fn long_held_bytes(&self) -> usize {
         self.long_bytes + (self.long.capacity() - self.long.len()) * LONG_PIECE_ENTRY_BYTES
     }
 
-    /// Empties the long tier at an eviction for a share of `share` bytes: in place when
-    /// its map's slots fit four times the share (the next misses refill them without a
-    /// growth), anew otherwise (a map grown under a wider share gives its slots back).
     fn clear_long_within(&mut self, share: usize) {
         if self.long.capacity() * LONG_PIECE_ENTRY_BYTES > 4 * share {
             self.remake_long();
@@ -828,24 +479,17 @@ impl PieceCache {
         }
     }
 
-    /// Makes the long tier anew, its map's slots given back. The check at a call's start
-    /// takes this, not a clear in place: what the tier holds is never under its slots
-    /// alone, so a map grown under a wider share to just under the bound would be over it
-    /// again with its first entries back, and the check would empty the tier at every
-    /// call.
+    /// A clear in place would not do: a map grown under a wider share would be over the bound again
+    /// with its first entries back, emptying the tier at every call.
     fn remake_long(&mut self) {
         self.long = PieceIds::default();
         self.long_bytes = 0;
     }
 
-    /// Entries of the tiers bounded by count: `packed`, `wide` and `short`.
     fn short_entries(&self) -> usize {
         self.packed.len() + self.wide.len() + self.short.len()
     }
 
-    /// The entries counted against `share`: all three tiers under a share
-    /// that was cut, the wide table and the map alone at the full share,
-    /// where the packed table is bounded by its slots.
     fn counted_entries(&self, share: usize) -> usize {
         if share < PIECE_CACHE_CAPACITY {
             self.short_entries()
@@ -854,18 +498,13 @@ impl PieceCache {
         }
     }
 
-    /// Whether the tiers bounded by count are full under `share`. At the full share the
-    /// packed table is counted by its slots, apart from the other two (one count over the
-    /// three would clear them all while those slots were at most half full); a share that
-    /// was cut keeps the one count.
+    /// At the full share the packed table is counted by its slots, apart from the other two; one
+    /// count over the three would clear them all while those slots were at most half full.
     fn short_full(&self, share: usize) -> bool {
         self.counted_entries(share) >= share
             || (share >= PIECE_CACHE_CAPACITY && self.packed.len() >= FULL_SHARE_PACKED)
     }
 
-    /// Whether inserting up to `extra` packed entries cannot reach
-    /// [`Self::short_full`] under `share` (so a batch of `extra` waiting
-    /// pieces need not re-check `short_full` on every entry).
     #[inline(always)]
     fn batch_fits(&self, share: usize, extra: usize) -> bool {
         if share < PIECE_CACHE_CAPACITY {
@@ -876,11 +515,6 @@ impl PieceCache {
         }
     }
 
-    /// Counts `asked` asks of the learned table, `of_use` of them answered by it, and
-    /// judges every `ASKS_JUDGED` of them: if the table answered fewer than one in
-    /// `ASKS_OF_USE_PART`, the thread rests, sharing no more until its count-bounded
-    /// tiers hold `ASKS_RESTED` more entries (`NativeEncoder::piece_cache_for_call` reads
-    /// it) or are cleared (`Self::clear_short`). The counts are the thread's own.
     fn judge_asks(&mut self, asked: u32, of_use: u32) {
         self.asked += asked;
         self.of_use += of_use;
@@ -898,28 +532,16 @@ impl PieceCache {
         self.wide.slots()
     }
 
-    /// Slots of the packed tier.
     fn packed_slots(&self) -> usize {
         self.packed.slots()
     }
 
-    /// Entries the map tier has room for without growing: its buckets, a
-    /// power of two, at seven eighths.
     fn map_capacity(&self) -> usize {
         self.short.capacity()
     }
 
-    /// Forgets the tiers bounded by count. Each keeps its room unless `share` fell below what
-    /// it was grown for: the packed table is cut back to the share's slots when it has more
-    /// (within its reservation the room stays, `THREAD_BACKING_SLOTS` slots at most; a table
-    /// past the reservation is made anew), the map is made anew when its capacity is above
-    /// twice the share (a map grown under the share stays under that), the wide table gives
-    /// back all its slots when it has more than the share takes.
     fn clear_short(&mut self, share: usize) {
         self.clears += 1;
-        // The thread has lost its own words: a rest ends and later asks are judged by
-        // themselves. `shares` is turned on only at the start of a call, so a thread that
-        // rested shares again from its next call.
         self.asked = 0;
         self.of_use = 0;
         self.asks_from = 0;
@@ -932,7 +554,6 @@ impl PieceCache {
         }
     }
 
-    /// The ids cached for a piece longer than the packed tier keys, if any.
     fn get(&self, piece: &[u8]) -> Option<&[u32]> {
         let tier = if piece.len() <= CACHED_PIECE_MAX_BYTES {
             &self.short
@@ -956,8 +577,6 @@ fn escape_literal(literal: &str) -> String {
     out
 }
 
-/// The offset of the first byte of `bytes` outside ASCII, read eight bytes
-/// at a time.
 fn first_non_ascii(bytes: &[u8]) -> Option<usize> {
     const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
     let (words, _) = bytes.as_chunks::<8>();
@@ -971,12 +590,8 @@ fn first_non_ascii(bytes: &[u8]) -> Option<usize> {
         .map(|i| at + i)
 }
 
-/// The length of the run of CJK ideographs at the start of `bytes`: the characters
-/// U+4000..=U+9FFF, each a lead byte E4..=E9 and two continuation bytes (the kana under E3 and
-/// the Hangul syllables under EA..=ED are not in it). Each has combining class 0, no canonical
-/// or compatibility decomposition and no part in any canonical composition (checked by
-/// `the_ideograph_range_is_settled_by_the_crates_own_tables`), so a run of them is in NFC and
-/// NFKC and either side of it is a cut.
+/// Each ideograph has combining class 0, no decomposition and no part in any canonical composition,
+/// so a run of them is in NFC and NFKC and either side of it is a cut.
 fn ideograph_run(bytes: &[u8]) -> usize {
     let mut at = 0;
     while at + 3 <= bytes.len() && matches!(bytes[at], 0xE4..=0xE9) {
@@ -985,10 +600,6 @@ fn ideograph_run(bytes: &[u8]) -> usize {
     at
 }
 
-/// The length of the run of non-ASCII bytes at the start of `bytes`, short of its first
-/// ideograph: one pass to the first ASCII or E4..=E9 lead byte (a continuation byte never
-/// reads as a lead byte), so a line of ideographs and full-width punctuation is read once
-/// however many pieces it splits into.
 fn checked_run(bytes: &[u8]) -> usize {
     bytes
         .iter()
@@ -996,13 +607,6 @@ fn checked_run(bytes: &[u8]) -> usize {
         .unwrap_or(bytes.len())
 }
 
-/// The stretches of `text` that normalization reads on their own, each with its byte offset and
-/// whether it is settled: ASCII, or CJK ideographs (see [`ideograph_run`]); no normalization
-/// changes either, in any version of Unicode. A run of other non-ASCII characters goes with the
-/// ASCII character before it, the letter an accent at its start composes with. Nothing else
-/// crosses a cut: no composition has an ASCII character or an ideograph as its second element, no
-/// decomposition (canonical or compatibility) reaches across one, and both are starters, so the
-/// canonical order of marks never spans one.
 fn stretches(text: &str) -> impl Iterator<Item = (usize, &str, bool)> {
     let bytes = text.as_bytes();
     let mut at = 0;
@@ -1013,17 +617,12 @@ fn stretches(text: &str) -> impl Iterator<Item = (usize, &str, bool)> {
             None => return None,
             Some(first) if first.is_ascii() => match first_non_ascii(rest) {
                 None => (rest.len(), true),
-                // The whole ASCII stretch: the run after it starts with
-                // ideographs, which compose with nothing before them.
                 Some(run) if ideograph_run(&rest[run..]) > 0 => (run, true),
-                // The ASCII stretch, short of the character before the run.
+                // Short of the ASCII character before the run: a mark at its start composes with
+                // that character.
                 Some(run) if run > 1 => (run - 1, true),
-                // That character and the run after it, up to its first
-                // ideograph.
                 Some(run) => (run + checked_run(&rest[run..]), false),
             },
-            // A run at the start of the text: ideographs on their own, the
-            // other characters up to the first ideograph.
             Some(_) => match ideograph_run(rest) {
                 0 => (checked_run(rest), false),
                 run => (run, true),
@@ -1034,20 +633,12 @@ fn stretches(text: &str) -> impl Iterator<Item = (usize, &str, bool)> {
     })
 }
 
-/// Whether `text` is in `form` by the tables `tokenizers` normalizes with:
-/// the crate's check on each stretch that is not settled (the quick check
-/// answers for most text; where it cannot, marks that might compose or
-/// reorder, the stretch is normalized and compared), none on the ASCII and
-/// ideograph ones.
 fn is_normalized(text: &str, form: Normalizer) -> bool {
     stretches(text).all(|(_, stretch, settled)| settled || form.holds(stretch))
 }
 
-/// `text` in `form` by the tables `tokenizers` normalizes with, borrowed when it is in that
-/// form already: only a stretch that is not settled and not in the form goes through the
-/// crate's normalizer (whose per-character byte-offset shifts this path ignores). Where the form
-/// is NFC and the caller has the quick check, [`NfcQuick::normalize`] does this instead; NFKC
-/// keeps this path, since NFKC's check answers No for every compatibility character NFC calls Yes.
+/// NFKC keeps this path, since NFKC's check answers No for every compatibility character NFC calls
+/// Yes.
 fn normalize<'a>(text: &'a str, form: Normalizer, quick: Option<&NfcQuick>) -> Cow<'a, str> {
     if let (Normalizer::Nfc, Some(quick)) = (form, quick) {
         return quick.normalize(text);
@@ -1093,10 +684,6 @@ fn bytes_char() -> [char; 256] {
     table
 }
 
-/// The normalizer the path applies before the cut after normalization:
-/// none, or one of the two composed Unicode forms `tokenizers` has
-/// (compatibility characters, fullwidth forms and ligatures among them,
-/// spell out under NFKC and stay as they are under NFC).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Normalizer {
     None,
@@ -1105,8 +692,6 @@ enum Normalizer {
 }
 
 impl Normalizer {
-    /// Whether `stretch` is in this form by the library's tables (every
-    /// text is, under no normalizer).
     fn holds(self, stretch: &str) -> bool {
         match self {
             Self::None => true,
@@ -1115,7 +700,6 @@ impl Normalizer {
         }
     }
 
-    /// `stretch` in this form, appended to `out`.
     fn normalize_into(self, stretch: &str, out: &mut String) {
         match self {
             Self::None => out.push_str(stretch),
@@ -1125,36 +709,21 @@ impl Normalizer {
     }
 }
 
-/// One `Split` of the pre-tokenizer chain.
 struct Stage {
     pattern: Pattern,
     pieces: Pieces,
-    /// A `Digits` split: from it on, every piece that holds a decimal digit lies inside a run of
-    /// numeric characters, which holds no whitespace (`NativeEncoder::check_anchors` reads it).
     digits: bool,
 }
 
-/// The spans of a stage's text that go on as its pieces: the reference's
-/// split behaviors the path reproduces.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pieces {
-    /// `Isolated`: the matches and the text between them.
     MatchesAndGaps,
-    /// `Removed` inverted: the matches alone.
     Matches,
-    /// `Removed`: the text between the matches alone; a match is dropped
-    /// and the pieces on either side of it stay apart.
     Gaps,
-    /// `MergedWithNext`: each match with the text after it up to the next match or the
-    /// end, as one piece; the text before the first match stands alone.
     MatchesWithNextGap,
 }
 
 impl Pieces {
-    /// How a walk cuts a text under this kind: the cursor loop over the
-    /// matches with its two switches, or the merged loop. Every walker asks
-    /// this first, so a kind the cursor loop does not know never falls
-    /// through its switches silently.
     fn walk(self) -> Walk {
         match self {
             Self::MatchesAndGaps => Walk::Apart {
@@ -1174,20 +743,12 @@ impl Pieces {
     }
 }
 
-/// The loop a walk runs under a [`Pieces`] kind (see [`Pieces::walk`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Walk {
-    /// Each match and each gap on its own: `gaps` says the text between and
-    /// around the matches goes on as pieces, `matches` says the matches do.
     Apart { gaps: bool, matches: bool },
-    /// Each match with the text after it up to the next match or the end.
     Merged,
 }
 
-/// An added token the path cuts out: its content and id, and whether the
-/// whitespace before or after a match is the token's (`lstrip`, `rstrip`,
-/// as `AddedVocabulary` reads them). Ordered by content, so a list sorts
-/// into a stable order.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Added {
     content: String,
@@ -1197,7 +758,6 @@ pub(crate) struct Added {
 }
 
 impl Added {
-    /// A token that takes no whitespace: its content and id.
     pub(crate) fn plain(content: String, id: u32) -> Self {
         Self {
             content,
@@ -1210,33 +770,13 @@ impl Added {
 
 type AddedTokenList = Vec<Added>;
 
-/// One set of added tokens, matched leftmost-longest as `AddedVocabulary` matches them. The
-/// automaton's own search scans for the tokens' first bytes when there are at most three, all
-/// ASCII, each `<`, `[` or `]`; a set of two or three with another first byte takes a byte
-/// search ([`Search::FirstBytes`]), unless a token holds more than one place of that search past
-/// its start. A set the scan cannot take (a first byte beyond ASCII, or more than three) the
-/// automaton would search by the tokens' rarest bytes: for a thousand `<` tokens and one fenced in
-/// fullwidth bars, the bars' continuation bytes, frequent in CJK text (a third of a 2 KB encode,
-/// measured). Such a set takes candidates from the library's packed searcher over the tokens'
-/// distinct prefixes ([`Prefixes`]) and asks the automaton anchored at each.
 pub(crate) struct AddedTokens {
     automaton: AhoCorasick,
     ids: Vec<u32>,
-    /// Per token, whether the whitespace before / after a match is the
-    /// token's; none when no token of the set takes any.
     strips: Option<Vec<(bool, bool)>>,
     prefixes: Option<Prefixes>,
 }
 
-/// The distinct prefixes of a set's tokens as a packed searcher: the longest length up to
-/// [`Self::MAX_LEN`] bytes at which there are at most [`Self::MAX_COUNT`] of them (a shorter token
-/// stands whole), so a hit is as close to a token as the set allows ([`Self::chosen`] picks the
-/// length). When the library declines the prefixes that fit (its SIMD searcher takes a one-byte
-/// pattern among at most sixteen, and a set with newline or tab runs among its tokens has such
-/// prefixes), the tokens' distinct first bytes stand in when there are at most
-/// [`Self::MAX_FIRST_BYTES`]: a hit is a byte that starts some token and the automaton anchored
-/// there decides. A set of two or three ASCII first bytes takes a byte search instead
-/// ([`Search::FirstBytes`]).
 struct Prefixes {
     searcher: Search,
 }
@@ -1248,19 +788,10 @@ impl Prefixes {
     /// The most patterns the library's packed searcher takes in its narrow form (as of
     /// its version 1.1), which reads up to twice the bytes per step of its wide form.
     const NARROW_COUNT: usize = 32;
-    /// The shortest prefix the narrow form is preferred with: this many bytes is nearly as rare in
-    /// text as its token, where a shorter one would stop the pass at places no token stands.
     const NARROW_MIN_LEN: usize = 8;
     const MAX_FIRST_BYTES: usize = 16;
-    /// The most places of the byte search a token may hold past its own
-    /// start: one, the slash of `</think>` in a set with `/think`.
     const MAX_INNER: usize = 1;
 
-    /// Whether a search of our own beats the automaton's on `tokens`: a first byte beyond
-    /// ASCII or more than three distinct ones, which its first-byte scan declines; and
-    /// two or three unless each is `<`, `[` or `]`: beside a first byte more common in
-    /// text (a slash) the automaton scans for the tokens' rarest bytes instead, letters
-    /// among them, and text is full of those.
     fn wanted(tokens: &[Added]) -> bool {
         let mut firsts: Vec<u8> = tokens
             .iter()
@@ -1273,7 +804,6 @@ impl Prefixes {
             || (firsts.len() > 1 && firsts.iter().any(|first| !b"<[]".contains(first)))
     }
 
-    /// The distinct prefixes of `tokens` of up to `len` bytes.
     fn distinct(tokens: &[Added], len: usize) -> Vec<&[u8]> {
         let mut prefixes: Vec<&[u8]> = tokens
             .iter()
@@ -1284,16 +814,7 @@ impl Prefixes {
         prefixes
     }
 
-    /// The prefixes of `tokens` a searcher is made of: the longest of at most
-    /// [`Self::NARROW_COUNT`] when they are [`Self::NARROW_MIN_LEN`] bytes or more (the library
-    /// then takes its narrow form); else the longest of at most [`Self::MAX_COUNT`]. None when
-    /// the prefixes that fit are shorter than [`Self::MIN_LEN`] bytes for a token longer than
-    /// them (the pass would stop at nearly every byte of ordinary text), or when even the
-    /// one-byte prefixes exceed [`Self::MAX_COUNT`].
     fn chosen(tokens: &[Added]) -> Option<Vec<&[u8]>> {
-        // The longest length from `shortest` up with at most `most` distinct prefixes.
-        // Their count never grows as the length shrinks, so the first length that fits,
-        // read from the longest down, is the one.
         let longest = |shortest: usize, most: usize| {
             (shortest..=Self::MAX_LEN)
                 .rev()
@@ -1306,11 +827,6 @@ impl Prefixes {
         (!cut_short || len >= Self::MIN_LEN).then_some(prefixes)
     }
 
-    /// What searches for `tokens`: the byte search for two or three first
-    /// bytes, all ASCII; else the searcher over the prefixes
-    /// ([`Self::chosen`]), none when there are none to take or the library
-    /// declines the set, and none where the byte search would have a text
-    /// walked over and over.
     fn of(tokens: &[Added]) -> Option<Self> {
         let firsts = Self::distinct(tokens, 1);
         let bytes: Vec<u8> = firsts
@@ -1332,11 +848,6 @@ impl Prefixes {
                         None => seconds[which] = [true; 256],
                     }
                 }
-                // A token that holds places of this search past its own start has the
-                // anchored automaton walk them again from each. With at most `MAX_INNER`
-                // in a token, no byte of a text is walked more than that plus three
-                // times; a set beyond it (`aaaab`: a text of `a` walked from every byte)
-                // keeps the automaton's own search.
                 let inner = |token: &Added| {
                     let content = token.content.as_bytes();
                     let pairs = content.iter().zip(content.iter().skip(1));
@@ -1370,8 +881,6 @@ impl Prefixes {
         })
     }
 
-    /// The library's packed searcher over `patterns`, none when it declines
-    /// them.
     fn searcher(patterns: &[&[u8]]) -> Option<packed::Searcher> {
         packed::Config::new()
             .match_kind(packed::MatchKind::LeftmostFirst)
@@ -1380,10 +889,8 @@ impl Prefixes {
             .build()
     }
 
-    /// The first position at or after `from` where a token may start.
-    /// `sought` is this text's: through it the byte search counts the places
-    /// of a common first byte that start nothing and hands the text to the
-    /// split search ([`Pair`]).
+    /// `sought` is this text's: through it the byte search counts the places of a common first byte
+    /// that start nothing and hands the text to the split search.
     fn next(&self, text: &str, from: usize, sought: &mut Sought) -> Option<usize> {
         match &self.searcher {
             Search::Packed(searcher) => searcher
@@ -1399,8 +906,6 @@ impl Prefixes {
                         }
                     }
                     let mut at = from + memchr::memchr3(*a, *b, *c, bytes.get(from..)?)?;
-                    // A first byte right behind one that starts no token (a doubled slash) is
-                    // tested in place: a new search call would only find it again.
                     loop {
                         let which = match bytes.get(at)? {
                             byte if byte == a => 0,
@@ -1432,14 +937,8 @@ impl Prefixes {
     }
 }
 
-/// What finds the next place a token may start: the packed prefixes, or, for two or three
-/// ASCII first bytes, a byte search for them (the last stands twice for two) that passes
-/// a place only when the byte after it follows that first byte in some token, so that the
-/// automaton is not asked at every slash or bracket of a text. Where one of the first
-/// bytes is common in text, a text dense in it goes on by the split search ([`Pair`]).
-// Expected on x86-64, where the finder of the split search keeps its widest vector state
-// and the variants differ by more than the lint allows; on aarch64 they do not, and an
-// expectation that is not met fails a lint with warnings denied.
+// Expected on x86-64 only: on aarch64 the variants do not differ enough, and an unmet expectation
+// fails the lint with warnings denied.
 #[cfg_attr(
     target_arch = "x86_64",
     expect(
@@ -1452,12 +951,6 @@ enum Search {
     FirstBytes([u8; 3], Box<[[bool; 256]; 3]>, Option<Pair>),
 }
 
-/// The split search of a set with one first byte common in text (a slash)
-/// that every token of it follows with the same second byte: that pair is
-/// searched as two bytes and the other first bytes by the byte search, so the
-/// common byte alone stops nothing. A text takes it after [`Self::MISSES`]
-/// places of the common byte that start no token; until then it pays what
-/// the search for all three bytes pays.
 struct Pair {
     common: usize,
     rare: [u8; 2],
@@ -1465,12 +958,8 @@ struct Pair {
 }
 
 impl Pair {
-    /// Two: a text with one such place keeps the one search, and the two
-    /// searches of the split start where the common byte has stopped it twice.
     const MISSES: u8 = 2;
 
-    /// The split of `firsts` (sorted, the last standing twice for two), none
-    /// unless one of them alone is common and one byte follows it.
     fn of(firsts: [u8; 3], seconds: &[[bool; 256]; 3]) -> Option<Self> {
         let mut distinct = firsts.to_vec();
         distinct.dedup();
@@ -1493,10 +982,6 @@ impl Pair {
         })
     }
 
-    /// The first place at or after `from`: the earlier of the next rare first
-    /// byte a token can go on from and the next pair, each kept in `sought`
-    /// until the search has passed it. `from` is past the start of the text
-    /// here (a place was missed), so the zeros of a new `sought` are stale.
     fn next(
         &self,
         bytes: &[u8],
@@ -1518,8 +1003,6 @@ impl Pair {
         (at != usize::MAX).then_some(at)
     }
 
-    /// The first rare first byte at or after `from` that a token can go on
-    /// from, `usize::MAX` for none.
     fn rare_from(
         &self,
         bytes: &[u8],
@@ -1546,7 +1029,6 @@ impl Pair {
     }
 }
 
-/// What the search of one text remembers between its calls.
 #[derive(Default)]
 struct Sought {
     misses: u8,
@@ -1555,7 +1037,6 @@ struct Sought {
 }
 
 impl AddedTokens {
-    /// The matcher over `tokens`, none for no tokens.
     pub(crate) fn build(tokens: &[Added]) -> Result<Option<Self>, Declined> {
         if tokens.is_empty() {
             return Ok(None);
@@ -1588,14 +1069,9 @@ impl AddedTokens {
         }))
     }
 
-    /// The added tokens in `text`, in order, each as its byte range and its index in the list: the
-    /// leftmost-longest matches, each continuing after the last one's own end (a range widened over
-    /// whitespace by [`Self::stripped`] does not move the search, as in the reference's loop). With
-    /// prefixes, a token starts only where a prefix stands: the first prefix at or after the last
-    /// match that begins a token begins the next one, and the longest token there is the match. A
-    /// match the widening before it leaves empty is no match, as the reference drops that empty
-    /// split; the end of the last match stays where it was, so no later widening reaches into an
-    /// earlier range.
+    /// A match the widening before it leaves empty is no match, as the reference drops that empty
+    /// split. The search goes on from a match's own end, not its widened one, as the reference's
+    /// loop does.
     fn matches<'a>(&'a self, text: &'a str) -> impl Iterator<Item = (Range<usize>, usize)> + 'a {
         let mut at = 0;
         let mut taken = 0;
@@ -1629,11 +1105,7 @@ impl AddedTokens {
         })
     }
 
-    /// The match `found` of the token at `index`, widened over the whitespace
-    /// the token takes: with `rstrip` the whitespace characters after it, with
-    /// `lstrip` those before it, not past `taken`, the end of the previous
-    /// match (`AddedVocabulary::find_matches`; its whitespace is Unicode
-    /// `White_Space`, which is `char::is_whitespace`).
+    /// The reference's whitespace is Unicode `White_Space`, which is `char::is_whitespace`.
     fn stripped(
         &self,
         text: &str,
@@ -1669,8 +1141,6 @@ impl AddedTokens {
         self.matches(text).map(|(range, _)| range)
     }
 
-    /// The added tokens in `text`, in order, each as its byte range and its
-    /// id.
     pub(crate) fn tokens<'a>(
         &'a self,
         text: &'a str,
@@ -1679,8 +1149,6 @@ impl AddedTokens {
             .map(|(range, index)| (range, self.ids[index]))
     }
 
-    /// Calls `f` with each segment in order: an added token's id, or a text
-    /// span between added tokens.
     fn split<'t>(&self, text: &'t str, mut f: impl FnMut(Segment<'t>)) {
         let mut cursor = 0;
         for (range, index) in self.matches(text) {
@@ -1702,12 +1170,8 @@ enum Segment<'t> {
     Added(u32),
 }
 
-/// Units an encode call keeps inline: one for a prompt without added tokens, a handful for a chat
-/// turn; a longer list (a long text cut for the pool, many added tokens) spills to the heap.
 const INLINE_UNITS: usize = 8;
 
-/// The units of one encode: up to [`INLINE_UNITS`] in place, the rest in a Vec made at
-/// the first spill, so the short-text path makes no allocation for its units.
 struct Units<'t> {
     inline: [Segment<'t>; INLINE_UNITS],
     len: usize,
@@ -1745,128 +1209,55 @@ impl<'t> Units<'t> {
     }
 }
 
-/// A raw added token, or a text between raw added tokens in the
-/// normalizer's form: borrowed where it was in that form already, owned
-/// where normalizing changed it (see [`NativeEncoder::normalized_gaps`]).
 enum Gap<'t> {
     Text(Cow<'t, str>),
     Added(u32),
 }
 
-/// The special-token ids the post-processor puts around the one sequence
-/// of an encode when special tokens are requested: a `TemplateProcessing`'s
-/// single template, read at load (see [`NativeEncoder::frame_from`]); empty
-/// for a post-processor that adds none.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Frame {
     before: Vec<u32>,
     after: Vec<u32>,
 }
 
-/// A `TemplateProcessing` read for its frame: the ids, and whether its
-/// single template has special-token pieces at all (a piece whose id list
-/// is empty adds no id, but the library still makes an encoding of it, see
-/// [`NativeEncoder::frame_from`]).
 struct Template {
     frame: Frame,
     special_pieces: bool,
 }
 
-/// The native encode path of one tokenizer; see the module documentation.
 pub(crate) struct NativeEncoder {
     normalizer: Normalizer,
-    /// The NFC quick check's tables, read when the normalizer is NFC (see [`Self::in_form`]); the
-    /// NFKC form has no quick check and reads the library's.
     nfc_quick: Option<NfcQuick>,
-    /// Whether a stage holds the end anchor `$`: such a text is never cut
-    /// into units for the thread pool (see [`Self::stable_cut`]).
     end_anchored: bool,
-    /// Stages from this index on run over each piece's byte-level image, not the raw text, because
-    /// a pattern after the `ByteLevel` that can read beyond printable ASCII cuts the image where
-    /// the reference does ([`Self::pieces_in_alphabet`]). `None` when all run over the raw text.
-    /// Such a text is never cut for the thread pool ([`Self::stable_cut`]).
     mapped_from: Option<usize>,
-    /// For the stages over the image: whether the image of each byte can begin one of their
-    /// matches; a piece with no such byte is final as it stands ([`Self::pieces_mapping`]). `None`
-    /// when no stage runs over the image, or one names no opening class or drops the text outside
-    /// its matches.
     image_opens: Option<Box<[bool; 256]>>,
-    /// Added tokens matched on the raw text (`normalized: false`).
     raw_added: Option<AddedTokens>,
-    /// Added tokens matched after normalization (`normalized: true`).
     normalized_added: Option<AddedTokens>,
     stages: Vec<Stage>,
-    /// Whether a stage can read a space after a non-whitespace character inside one match
-    /// ([`Pattern::reads_space_inside`]): the thread pool's cut check then chooses its window's
-    /// start with care ([`Self::window_start`]).
     space_inside: bool,
-    /// Whether a stage is the byte-level split, which its scanner matches in the walk: the walk
-    /// then runs in the copy that carries the scanner ([`Self::staged_pieces`]).
     byte_split: bool,
-    /// The one-pass matcher of the stages, when they are a chain it covers
-    /// (the stages stay for the cut checks and as the matcher of record).
     chain: Option<chain::Scanner>,
-    /// What a request for special tokens adds around the ids.
     frame: Frame,
     alphabet: [char; 256],
-    /// The vocabulary's own pieces with their ids, read once the model's word cache is bounded; a
-    /// thread consults it for a piece its own cache has not met, before the piece is merged (see
-    /// [`Self::seed_vocabulary`]).
     seed: ShortPieceTable,
-    /// What the threads have merged, kept for all of them: asked by a thread that shares
-    /// (`PieceCache::shares`), for a piece its own table and the seed do not hold, before the merge
-    /// ([`Self::learned_pieces`]).
     learned: OnceLock<LearnedPieces>,
-    /// Whether the seed holds every vocabulary entry of up to `SHORT_PIECE_MAX_BYTES` raw bytes
-    /// (ids `0..vocab_size` were all entries when it was read): a short piece it misses is then no
-    /// entry, so the `ignore_merges` whole-piece lookup is spared ([`Self::tokenize_piece`]). A
-    /// vocabulary with gaps in its ids (entries past the range went unread), or with a short entry
-    /// the seed refused ([`PROBE_SLOTS`]), keeps the lookup.
+    /// Whether the seed holds every vocabulary entry of up to `SHORT_PIECE_MAX_BYTES` raw bytes: a
+    /// short piece it misses is then no entry.
     seed_covers_short_entries: bool,
-    /// Whether a young thread's misses wait for their answers ([`Self::waits`]): only on an encoder
-    /// whose table merges every short piece ([`Self::merges_every_short_piece`]), since waiting
-    /// pieces are answered with no model at hand. Only a miss that waits asks the learned table, so
-    /// only such an encoder's threads share what they merge ([`Self::enough_callers`]); off on the
-    /// sentencepiece path, which waits by [`Self::seeded_raw`] and does not share.
     misses_wait: bool,
-    /// A filter over the vocabulary's entries longer than the seed's keys, read with the seed when
-    /// the pass read every entry: when it refuses a long piece, the `ignore_merges` whole-piece
-    /// lookup is spared ([`Self::tokenize_piece`]). `None` without the pass, on the sentencepiece
-    /// path (its pass reads no long entry), and for a vocabulary with gaps (entries past the range
-    /// unread).
     long_entries: Option<LongEntryFilter>,
-    /// The model's merges as a table that a piece neither the thread's cache nor the seed holds is
-    /// merged over; `None` for a model the table cannot stand in for, whose such pieces the model
-    /// itself tokenizes.
     merges: Option<MergeTable>,
-    /// The tables of the sentencepiece path, for a vocabulary with byte fallback (see
-    /// [`sentencepiece`]): `stages` is empty and `merges` is `None` then. Boxed, so the byte-level
-    /// encoder keeps the layout it had.
     chars: Option<Box<CharSymbols>>,
-    /// Each thread's cache from piece bytes to ids. The encoder owns them, so they go when it does:
-    /// tokenizers are added and removed at runtime, and a thread never has to notice that an
+    /// The encoder owns the caches so they go when it does; a thread never has to notice that an
     /// encoder it encoded with is gone.
     piece_cache: ThreadLocal<RefCell<PieceCache>>,
-    /// The cut check's span lists of each thread that cuts a text for the pool: cleared per check
-    /// and grown once per thread ([`Self::piece_starts_at`]), given back after a search that grew
-    /// one past [`CUT_SPANS_KEPT`] ([`Self::stable_cut`]). Apart from the piece cache, so a thread
-    /// that only cuts gets no piece cache and is not counted among the threads that encode.
+    /// Kept apart from the piece cache, so a thread that only cuts gets no piece cache and is not
+    /// counted among the threads that encode.
     cut_spans: ThreadLocal<RefCell<CutSpans>>,
-    /// Threads that hold a piece cache of this encoder.
     threads: AtomicUsize,
-    /// Those of them that call: the threads that were no thread of a pool at their first encode
-    /// with this encoder ([`Self::thread_piece_cache`] counts them, `LEARNED_FROM_THREADS` asks for
-    /// them).
     callers: AtomicUsize,
-    /// The thread that loaded this encoder, and when its rehearsal had read
-    /// the merge table through ([`Self::rehearse`]).
     load_read: OnceLock<(ThreadId, Instant)>,
-    /// [`processors`] when the encoder was made: while more threads than this are inside a long
-    /// text, a thread reads its table back (`PieceCache::reads_back`).
     processors: usize,
-    /// The threads that encode the units of a long text of their own now (`READ_BACK_MIN_BYTES` or
-    /// more): no unit on the pool, and no thread that still normalizes or cuts its text or waits
-    /// for the pool.
     inside: AtomicUsize,
 }
 
@@ -1885,14 +1276,11 @@ impl std::fmt::Debug for NativeEncoder {
     }
 }
 
-/// A component of the tokenizer (`what` names it in a decline) in its
-/// serialized form, `Null` when there is none: the shape the checks read.
 fn serialized<T: Serialize>(what: &str, component: T) -> Result<Value, Declined> {
     serde_json::to_value(component)
         .map_err(|e| Declined::from(format!("the {what} does not serialize: {e}")))
 }
 
-/// The `type` a serialized component (`what` names it) declares.
 fn type_of<'v>(what: &str, component: &'v Value) -> Result<&'v str, Declined> {
     component
         .get("type")
@@ -1901,9 +1289,6 @@ fn type_of<'v>(what: &str, component: &'v Value) -> Result<&'v str, Declined> {
 }
 
 impl NativeEncoder {
-    /// This path's encoder for `tokenizer`, or why it declines: a shape
-    /// outside what the module documentation lists. Its seed is empty until
-    /// [`Self::seed_vocabulary`] reads the vocabulary.
     pub(crate) fn from_tokenizer<M: Model + ModelView>(
         tokenizer: &TokenizerOf<M>,
     ) -> Result<Self, Declined> {
@@ -1917,9 +1302,8 @@ impl NativeEncoder {
             return Err(Declined::from("the model is not BPE"));
         };
         let pre_tokenizer = serialized("pre-tokenizer", tokenizer.get_pre_tokenizer())?;
-        // A vocabulary with byte fallback and no `ByteLevel` stage is a sentencepiece-style one; a
-        // byte-level vocabulary whose file sets the flag keeps the byte-level path, wherever its
-        // `ByteLevel` sits.
+        // A byte-level vocabulary whose file sets `byte_fallback` keeps the byte-level path,
+        // wherever its `ByteLevel` sits.
         if bpe.byte_fallback && !Self::has_byte_level(&pre_tokenizer) {
             return Self::sentencepiece_from(tokenizer, &pre_tokenizer);
         }
@@ -1954,13 +1338,10 @@ impl NativeEncoder {
                 None
             }
         };
-        // The one-pass chain scanner reads the raw text: not for stages
-        // over the image.
         let chain = match mapped_from {
             None => chain::Scanner::recognize(&stages),
             Some(_) => None,
         };
-        // One alphabet for the walk's map and for the table read through it.
         let alphabet = bytes_char();
         Ok(Self {
             end_anchored: stages.iter().any(|stage| stage.pattern.end_anchored()),
@@ -1995,16 +1376,6 @@ impl NativeEncoder {
         })
     }
 
-    /// This path's encoder for a vocabulary with byte fallback (see [`sentencepiece`]), or why it
-    /// declines. The spaces must become the word marker by a `Replace` normalizer alone (a `Split`
-    /// on the space behind it cuts nothing then and is accepted), by the Llama-class `Metaspace`
-    /// pre-tokenizer with no normalizer (its prepend scheme places the marker), or by a `Prepend`
-    /// of the marker before the `Replace` (the legacy conversion's shape: the marker goes before
-    /// every text). Anything else declines, as does an added token matched after the `Replace` with
-    /// a space or marker in it or with `lstrip` / `rstrip` (matched on the raw text here, its
-    /// spelling and the whitespace it takes would differ from what `tokenizers` sees after the
-    /// normalizer), and any added token matched after the `Prepend` (a text after it gets no marker
-    /// there; one after a raw added token does).
     fn sentencepiece_from<M: Model + ModelView>(
         tokenizer: &TokenizerOf<M>,
         pre_tokenizer: &Value,
@@ -2022,10 +1393,8 @@ impl NativeEncoder {
                  normalizer",
             ));
         }
-        // The tokens matched after the Replace are matched on the raw text
-        // here; one whose strip takes whitespace would take a raw space,
-        // which the reference, matching the normalized piece, sees as the
-        // word marker and leaves to the text.
+        // A token whose strip takes whitespace would take a raw space, which the reference,
+        // matching the normalized piece, sees as the word marker and leaves to the text.
         if replaces
             && normalized.iter().any(|token| {
                 token.content.contains([' ', WORD_MARKER]) || token.lstrip || token.rstrip
@@ -2077,9 +1446,6 @@ impl NativeEncoder {
         })
     }
 
-    /// Whether a pre-tokenizer (serialized) holds a `ByteLevel` stage, the
-    /// shape of the byte-level path ([`Self::stages_from`], which finds the
-    /// stage by position and takes stages after it).
     fn has_byte_level(pre_tokenizer: &Value) -> bool {
         let is_byte_level =
             |item: &Value| item.get("type").and_then(Value::as_str) == Some("ByteLevel");
@@ -2089,18 +1455,11 @@ impl NativeEncoder {
         }
     }
 
-    /// Where the word marker comes from on a byte-fallback vocabulary, and
-    /// whether a `Replace` normalizer puts it for the spaces (true in the
-    /// answer; the `Metaspace` pre-tokenizer does so itself): `Never` under
-    /// the normalizer, `Every` under a `Prepend` of the marker before it, the
-    /// scheme of the pre-tokenizer without one; or why the pipeline declines.
     fn marker_from(normalizer: &Value, pre_tokenizer: &Value) -> Result<(Marker, bool), Declined> {
         let replace = serde_json::json!(
             {"type": "Replace", "pattern": {"String": " "}, "content": WORD_MARKER.to_string()}
         );
         let prepend = serde_json::json!({"type": "Prepend", "prepend": WORD_MARKER.to_string()});
-        // Alone, as the one step of a `Sequence` (as some conversions write it), or after a
-        // `Prepend` of the marker.
         let steps = match normalizer.get("type").and_then(Value::as_str) {
             Some("Sequence") => normalizer
                 .get("normalizers")
@@ -2132,7 +1491,6 @@ impl NativeEncoder {
         }
         let field = |name: &str| pre_tokenizer.get(name);
         match type_of("pre-tokenizer", pre_tokenizer)? {
-            // No space is left after the normalizer: the split cuts nothing.
             "Split"
                 if replaces
                     && !prepends
@@ -2167,7 +1525,6 @@ impl NativeEncoder {
         }
     }
 
-    /// The normalizer this path applies: none, or NFC or NFKC alone.
     fn normalizer_from(normalizer: &Value) -> Result<Normalizer, Declined> {
         if normalizer.is_null() {
             return Ok(Normalizer::None);
@@ -2194,14 +1551,8 @@ impl NativeEncoder {
         }
     }
 
-    /// What the post-processor adds around the ids on request: nothing for none or `ByteLevel`
-    /// (which reshapes offsets), a `TemplateProcessing`'s single template
-    /// ([`Self::template_frame`]), and for a `Sequence` of those the one template among its members
-    /// with special-token pieces. `ByteLevel` members add nothing in any position, and a template
-    /// of the `$A` sequence alone passes the one encoding through. Any template after one with
-    /// pieces declines: `Sequence::process_encodings` hands that one's pieces on unmerged (an
-    /// empty id list included), so two take the next template's pair form, more hit a `todo!()`
-    /// in the library. A sequence inside a sequence and any other kind decline.
+    /// Any template after one with pieces declines: `Sequence::process_encodings` hands its pieces
+    /// on unmerged, so two take the pair form and more hit a `todo!()` in the library.
     fn frame_from(post_processor: &Value) -> Result<Frame, Declined> {
         if post_processor.is_null() {
             return Ok(Frame::default());
@@ -2253,10 +1604,6 @@ impl NativeEncoder {
         }
     }
 
-    /// The frame of a `TemplateProcessing`'s single template (the pair template is never applied
-    /// to one sequence): the ids of its special-token pieces before and after `$A`, from
-    /// `special_tokens`, and whether it has any. A template the library's builder would refuse but
-    /// its file reader takes (no `$A`, two, a `$B`, a token missing from the map) declines.
     fn template_frame(post_processor: &Value) -> Result<Template, Declined> {
         let single = post_processor
             .get("single")
@@ -2323,9 +1670,6 @@ impl NativeEncoder {
         })
     }
 
-    /// The added tokens matched on the raw text and those matched after normalization (normalized
-    /// here, once), each sorted so leftmost-longest ties are deterministic. `lstrip` / `rstrip`
-    /// ride along; `single_word` declines.
     fn added_tokens_of<M: Model>(
         tokenizer: &TokenizerOf<M>,
         normalizer: Normalizer,
@@ -2363,18 +1707,9 @@ impl NativeEncoder {
         Ok((raw, normalized))
     }
 
-    /// Whether the seed walks the merges for the entries they prove whole (see
-    /// `MergeTable::tokens_merged_whole`). Asked before the model is built, for a file whose read
-    /// resolved the merges to ids (a model with merge dropout has no merge table here, so no walk).
-    /// Only a dense vocabulary walks (one spelling an id, every id below its length,
-    /// `ReadBpe::dense`): the spelling read back for an id is then the one its merge formed; with
-    /// two, the alias could take the product's id instead of the merge of its own bytes.
-    /// Byte-level path: only with `ignore_merges` off (under it each entry takes its own id) and
-    /// the first merges in learned order (`MergeTable::merges_build_up`). Sentencepiece path: an
-    /// entry with a character that has no token is never proven (see `sentencepiece`); the first
-    /// merges are not sampled, since a converted list may start with merges of long runs of one
-    /// character (Gemma's) that build on nothing, and the walk's stop after a window that proves
-    /// little bounds what a list in no order costs.
+    /// Only a dense vocabulary walks: with two spellings of an id, an alias could take the
+    /// product's id instead of the merge of its own bytes. Under `ignore_merges` each entry takes
+    /// its own id, so the byte-level path does not walk.
     pub(crate) fn walks_merges(&self, read: Option<&ReadBpe>) -> bool {
         let Some(read) = read.filter(|read| read.dense) else {
             return false;
@@ -2390,19 +1725,8 @@ impl NativeEncoder {
         }
     }
 
-    /// The vocabulary's own pieces with their ids, the table every thread reads before its own
-    /// cache. Each entry that maps back from the byte-level alphabet to 1..=15 raw bytes gets the
-    /// ids a miss on it computes: its own id under `ignore_merges`, else the merge of its symbols
-    /// over the table the misses merge over (several ids for an entry the merges do not reach), or
-    /// the model's own on a path without a table. An entry outside the alphabet, one the model
-    /// declines or whose ids the table cannot hold, or with a byte the table has no token for, is
-    /// left to the miss path. A model with merge dropout tokenizes at random and gets no seed.
-    /// Read by id on the caller's rayon pool, else on `SEED_THREADS` threads that end with the
-    /// read; the vocabulary is not copied. Called once the model's word cache is bounded (see
-    /// `word_cache`), or a seed read through the model's merges would fill that cache on every
-    /// pool thread, which the crate never clears for a dropped model. `walk`: the file's merges in
-    /// rank order where [`Self::walks_merges`] holds, for the walk that proves which entries merge
-    /// whole; freed once walked, before the seed's own tables.
+    /// Call only once the model's word cache is bounded, or a seed read through the model's merges
+    /// fills that cache on every pool thread, which the crate never clears.
     pub(crate) fn seed_vocabulary(
         &mut self,
         model: &ModelWrapper,
@@ -2411,11 +1735,8 @@ impl NativeEncoder {
     ) {
         let (alphabet, merges, chars) =
             (&self.alphabet, self.merges.as_ref(), self.chars.as_deref());
-        // A listing is the whole vocabulary. The logged seed time starts before the walk.
         let table = chars.map_or(merges, |chars| Some(chars.table()));
         let whole = table.zip(walk).map(|(table, walk)| {
-            // The proof holds only over the table's own merges, without
-            // `ignore_merges` (`walks_merges`).
             debug_assert!(!table.ignore_merges);
             debug_assert_eq!(walk.len(), table.merges());
             let started = Instant::now();
@@ -2438,9 +1759,6 @@ impl NativeEncoder {
             Self::merges_every_short_piece(self.merges.as_ref(), self.seed_covers_short_entries);
     }
 
-    /// The entries of `0..tokens` that `walk` (the merges `table` was made of) proves to merge
-    /// whole; the leaves are the characters' tokens on the sentencepiece path (`chars`), the bytes'
-    /// tokens on the byte-level one.
     fn proven_entries(
         table: &MergeTable,
         chars: Option<&CharSymbols>,
@@ -2453,21 +1771,14 @@ impl NativeEncoder {
         }
     }
 
-    /// On the sentencepiece path, whose encode reads no model, the merges'
-    /// operands in rank order.
     pub(crate) fn sentencepiece_pairs_by_rank(&self) -> Option<Vec<[u32; 2]>> {
         self.chars.as_deref().map(CharSymbols::pairs_by_rank)
     }
 
-    /// Whether this is the sentencepiece path.
     pub(crate) fn is_sentencepiece(&self) -> bool {
         self.chars.is_some()
     }
 
-    /// Whether the merge table answers, with no model, every short piece that neither a thread's
-    /// table nor the seed holds: it has a token for every byte, and the whole-piece lookup
-    /// `ignore_merges` asks for is spared for a short piece. The slow call asks the model in those
-    /// two cases alone (see [`Self::tokenize_piece_slow`]).
     fn merges_every_short_piece(
         merges: Option<&MergeTable>,
         seed_covers_short_entries: bool,
@@ -2477,11 +1788,6 @@ impl NativeEncoder {
         })
     }
 
-    /// The table [`Self::seed_vocabulary`] reads, and whether every id of
-    /// `0..vocab_size` was an entry (so the table holds every short entry).
-    /// On the sentencepiece path (`chars`) an entry's spelling is its own
-    /// text: its key is its raw form (`CharSymbols::entry_key`). `merges` is
-    /// the byte-level path's own table, when it has one.
     fn vocabulary_seed(
         model: &ModelWrapper,
         listing: Option<&Listing>,
@@ -2500,9 +1806,6 @@ impl NativeEncoder {
         for (byte, &c) in alphabet.iter().enumerate() {
             byte_of[c as usize] = Some(byte as u8);
         }
-        // The ids of one entry (`piece` its raw bytes on the byte-level path), as a miss on it
-        // computes them. The model is asked only where the path has no table: it allocates a word
-        // and a token list per call.
         let ids_of = |id: u32, entry: &str, piece: &[u8], scratch: &mut SeedScratch| {
             if bpe.ignore_merges {
                 return Some(SeededIds::of(&[id]));
@@ -2525,9 +1828,6 @@ impl NativeEncoder {
             }
             (scratch.ids.len() <= SHORT_PIECE_MAX_BYTES).then(|| SeededIds::of(&scratch.ids))
         };
-        // One id's read: `None` for an id that is no entry, else the seeded
-        // piece, the bytes of a long byte-level piece, or `None` inside for
-        // an entry that is no byte-level piece.
         let read = |id: u32, scratch: &mut SeedScratch| -> Option<Option<Seeded>> {
             let owned;
             let entry: &str = match listing {
@@ -2544,8 +1844,6 @@ impl NativeEncoder {
                 }
                 let mut piece = [0u8; SHORT_PIECE_MAX_BYTES];
                 let mut len = 0;
-                // The bytes of an entry past the key's length, with the
-                // key's bytes in front: a long entry for the filter.
                 let mut long = Vec::new();
                 for c in entry.chars() {
                     let byte = byte_of.get(c as usize).copied().flatten()?;
@@ -2572,21 +1870,10 @@ impl NativeEncoder {
             })();
             Some(seeded)
         };
-        // A listing is the whole vocabulary, and a model that was not built
-        // has no size.
         let vocab_size =
             listing.map_or_else(|| bpe.get_vocab_size(), |listing| listing.len() as usize);
-        // The pass reads a window of ids at a time into one slot list the calling thread reuses and
-        // puts each window's short pieces straight into the table, so no list of them as long as
-        // the vocabulary exists (long spellings wait for the filter). The table is made first, with
-        // a slot count the listing gives without a merge (a short piece has no more characters than
-        // its key has bytes). What the pass holds for a time stays behind after the load as free
-        // memory: the system allocator gives back no free top below the threshold that a freed
-        // block as large as the vocabulary file has raised.
         let mut table = match listing {
             Some(listing) => ShortPieceTable::for_entries(if chars.is_some() {
-                // A longer entry is short by its key's length: its bytes,
-                // each marker's three as one. One with a space has no key.
                 let extra = WORD_MARKER.len_utf8() - 1;
                 listing.count(SHORT_PIECE_MAX_BYTES, |entry| {
                     !entry.contains(' ')
@@ -2598,25 +1885,14 @@ impl NativeEncoder {
                     entry.chars().nth(SHORT_PIECE_MAX_BYTES).is_none()
                 })
             }),
-            // No count before the pass: the table starts small and grows in place, in a
-            // reservation for the whole vocabulary, its only bound (33 bytes a slot of address
-            // space, written only as far as pieces are stored). Below 4,096 slots a growth step is
-            // more than a doubling (64 to 1,024 at the 49th piece), so `fitted` may make a smaller
-            // table of what this one holds.
             None => ShortPieceTable::with_slots(MIN_SLOTS, ShortPieceTable::slots_for(vocab_size)),
         };
         let mut slots: Vec<Option<Option<Seeded>>> =
             Vec::with_capacity(SEED_WINDOW.min(vocab_size));
         let mut entries = 0usize;
-        // Whether the table took every short entry: an insert refuses one
-        // that would make a run of `PROBE_SLOTS` taken slots.
         let mut took_every_short = true;
         let mut long_entries: Vec<Box<[u8]>> = Vec::new();
         let mut again = SeedScratch::default();
-        // An id that was an entry has a slot that is `Some`; the seeded
-        // pieces are the inner `Some`s. A read leaves a short entry's ids
-        // in its scratch: one of more ids than a slot holds is read again
-        // (the model's come whole, see `Seeded::Asked`).
         let mut keep = |first: u32, slots: &mut Vec<Option<Option<Seeded>>>| {
             for (id, slot) in (first..).zip(slots.drain(..)) {
                 let Some(seeded) = slot else { continue };
@@ -2642,13 +1918,6 @@ impl NativeEncoder {
                 .step_by(SEED_WINDOW)
                 .map(|start| start as u32..(start + SEED_WINDOW).min(vocab_size) as u32)
         };
-        // One slot per id of the window, written in place (the read keeps its index, so the collect
-        // is one list and no concatenation); one scratch per rayon job. Rayon halves a window into
-        // jobs of at least `job` entries: the window's share of a thread of the pool, held between
-        // 256 and 2048. On the seed's own pool a full window is eight jobs of 2048 for its four
-        // threads; on a caller's pool of eight threads or more, as many jobs as the largest power
-        // of two not above its threads, sixty-four at most. A thread reads a job, so no more
-        // threads than jobs read a window, however wide the pool.
         let read_window = |window: Range<u32>, slots: &mut Vec<Option<Option<Seeded>>>| {
             let job = (SEED_WINDOW / rayon::current_num_threads().max(1)).clamp(256, 2048);
             window
@@ -2657,11 +1926,7 @@ impl NativeEncoder {
                 .map_init(SeedScratch::default, |scratch, id| read(id, scratch))
                 .collect_into_vec(slots);
         };
-        // A caller already in a rayon pool (the Python binding loads on its own, sized by its host)
-        // reads on that pool, which never builds the global one. Any other caller reads on this
-        // load's own pool, joined before the entries are returned; if its threads cannot spawn, the
-        // read runs on the calling thread and says so. (The thread name fits the fifteen bytes a
-        // thread's name keeps.)
+        // A caller already in a rayon pool reads on that pool, which never builds the global one.
         let threads = if rayon::current_thread_index().is_some() {
             for window in windows() {
                 let first = window.start;
@@ -2704,8 +1969,6 @@ impl NativeEncoder {
         let long = long_entries.len();
         let held = table.len();
         let table = table.fitted();
-        // A short piece the seed misses is no entry only where the seed
-        // holds every short entry the pass read.
         let covers_short = covers && took_every_short && table.len() == held;
         let mut filter = LongEntryFilter::for_entries(long);
         for bytes in &long_entries {
@@ -2725,11 +1988,7 @@ impl NativeEncoder {
         (table, covers_short, filter)
     }
 
-    /// [`Self::vocabulary_seed`] over `merges`, the table of the path (the sentencepiece path's own
-    /// where `chars` is set, which `SENTENCEPIECE` says), where the walk proved `whole` of the
-    /// file's merges: a proven entry is seeded with its own id, any other merged as there; same
-    /// entries, ids and order as that seed. Two plain functions, not one body (slower on load); a
-    /// fix to one belongs in the other. `started`: the walk's start (logged time).
+    /// Two plain functions, not one body: a fix to one belongs in the other.
     fn vocabulary_seed_proven<const SENTENCEPIECE: bool>(
         model: &ModelWrapper,
         listing: Option<&Listing>,
@@ -2739,7 +1998,6 @@ impl NativeEncoder {
         whole: &WholeTokens,
         started: Instant,
     ) -> (ShortPieceTable, bool, Option<LongEntryFilter>) {
-        // One body per path: the byte-level one holds none of the sentencepiece path's code.
         debug_assert_eq!(SENTENCEPIECE, chars.is_some());
         let chars = if SENTENCEPIECE { chars } else { None };
         let ModelWrapper::BPE(bpe) = model else {
@@ -2748,17 +2006,12 @@ impl NativeEncoder {
         if bpe.dropout.is_some_and(|dropout| dropout > 0.0) {
             return (ShortPieceTable::for_entries(0), false, None);
         }
-        // The byte each alphabet character stands for, by character.
         let mut byte_of = vec![None; alphabet.iter().map(|&c| c as usize).max().unwrap_or(0) + 1];
         for (byte, &c) in alphabet.iter().enumerate() {
             byte_of[c as usize] = Some(byte as u8);
         }
-        // A listing is the whole vocabulary; a model that was not built has no size.
         let vocab_size =
             listing.map_or_else(|| bpe.get_vocab_size(), |listing| listing.len() as usize);
-        // The ids of one entry (`piece` its raw bytes on the byte-level path): its own id where the
-        // walk proved it, else the merge of its bytes over the table, or of its characters on the
-        // sentencepiece path.
         let ids_of = |id: u32, entry: &str, piece: &[u8], scratch: &mut SeedScratch| {
             let merge_entry = |scratch: &mut SeedScratch| {
                 if let (true, Some(chars)) = (SENTENCEPIECE, chars) {
@@ -2785,8 +2038,6 @@ impl NativeEncoder {
             merge_entry(scratch);
             (scratch.ids.len() <= SHORT_PIECE_MAX_BYTES).then(|| SeededIds::of(&scratch.ids))
         };
-        // One id's read: `None` for an id that is no entry, else the seeded piece, the bytes of a
-        // long byte-level piece, or `None` inside for an entry that is no byte-level piece.
         let read = |id: u32, scratch: &mut SeedScratch| -> Option<Option<Seeded>> {
             let owned;
             let entry: &str = match listing {
@@ -2803,8 +2054,6 @@ impl NativeEncoder {
                 }
                 let mut piece = [0u8; SHORT_PIECE_MAX_BYTES];
                 let mut len = 0;
-                // The bytes of an entry past the key's length, with the key's bytes in front: a
-                // long entry for the filter.
                 let mut long = Vec::new();
                 for c in entry.chars() {
                     let byte = byte_of.get(c as usize).copied().flatten()?;
@@ -2827,11 +2076,8 @@ impl NativeEncoder {
             })();
             Some(seeded)
         };
-        // As in `vocabulary_seed`: windows of ids read into one slot list the calling thread
-        // reuses, short pieces put straight into the table, which a listing sizes before the pass.
         let mut table = match listing {
             Some(listing) => ShortPieceTable::for_entries(if chars.is_some() {
-                // As `vocabulary_seed` counts them.
                 let extra = WORD_MARKER.len_utf8() - 1;
                 listing.count(SHORT_PIECE_MAX_BYTES, |entry| {
                     !entry.contains(' ')
@@ -2844,21 +2090,14 @@ impl NativeEncoder {
                 })
             }),
 
-            // No count before the pass: the table grows in place in a reservation for the whole
-            // vocabulary, as in `vocabulary_seed`; `fitted` may make a smaller table of it.
             None => ShortPieceTable::with_slots(MIN_SLOTS, ShortPieceTable::slots_for(vocab_size)),
         };
         let mut slots: Vec<Option<Option<Seeded>>> =
             Vec::with_capacity(SEED_WINDOW.min(vocab_size));
         let mut entries = 0usize;
-        // Whether the table took every short entry: an insert refuses one that would make a run of
-        // `PROBE_SLOTS` taken slots.
         let mut took_every_short = true;
         let mut long_entries: Vec<Box<[u8]>> = Vec::new();
         let mut again = SeedScratch::default();
-        // An id that was an entry has a slot that is `Some`; the seeded pieces are the inner
-        // `Some`s. A read leaves a short entry's ids in its scratch: one of more ids than a slot
-        // holds is read again.
         let mut keep = |first: u32, slots: &mut Vec<Option<Option<Seeded>>>| {
             for (id, slot) in (first..).zip(slots.drain(..)) {
                 let Some(seeded) = slot else { continue };
@@ -2882,7 +2121,6 @@ impl NativeEncoder {
                 .step_by(SEED_WINDOW)
                 .map(|start| start as u32..(start + SEED_WINDOW).min(vocab_size) as u32)
         };
-        // The windows, jobs and pool are `vocabulary_seed`'s (see there).
         let read_window = |window: Range<u32>, slots: &mut Vec<Option<Option<Seeded>>>| {
             let job = (SEED_WINDOW / rayon::current_num_threads().max(1)).clamp(256, 2048);
             window
@@ -2933,7 +2171,6 @@ impl NativeEncoder {
         let long = long_entries.len();
         let held = table.len();
         let table = table.fitted();
-        // `covers_short` as in `vocabulary_seed`.
         let covers_short = covers && took_every_short && table.len() == held;
         let mut filter = LongEntryFilter::for_entries(long);
         for bytes in &long_entries {
@@ -2953,13 +2190,6 @@ impl NativeEncoder {
         (table, covers_short, filter)
     }
 
-    /// This path's encoder for a tiktoken vocabulary, `ranks` as the file lists them, `pattern` the
-    /// file's regex and `specials` its special tokens, or why it declines: a pattern outside the
-    /// engine's subset, a rank set that gives no complete merge table (see
-    /// [`MergeTable::from_ranks`]), a special token that is a prefix of another. Like the file's
-    /// encoder, it cuts the specials out of the raw text, runs the pattern over the text between
-    /// them and encodes each match: no normalizer, one stage whose matches alone are pieces, no
-    /// frame. The seed is ready at once: every token of a complete table is its own id.
     pub(crate) fn from_ranks<K: Borrow<[u8]> + Eq + Hash>(
         ranks: &FxHashMap<K, u32>,
         pattern: &str,
@@ -2971,35 +2201,30 @@ impl NativeEncoder {
             ))
         })?;
         // The file's own encoder reads `$` as the end of the text only, where the subset reads it
-        // as the Hugging Face engine does (before a newline too): a pattern with the anchor is
-        // declined on this path.
+        // as the Hugging Face engine does (before a newline too).
         if parsed.end_anchored() {
             return Err(Declined::from(format!(
                 "a split pattern with the end anchor, which the file's own encoder reads as the \
                  end of the text only: {pattern}"
             )));
         }
-        // The file's own encoder reads the word boundary with another word class (the UTS#18 set,
-        // without the other numbers such as `²`), where the subset reads it as the Hugging Face
-        // engine does: a pattern with the digit-grouping lookahead is declined on this path.
+        // The file's own encoder reads the word boundary with another word class (UTS#18, without
+        // numbers such as `²`).
         if parsed.reads_word_boundary() {
             return Err(Declined::from(format!(
                 "a split pattern with the digit-grouping lookahead, whose word boundary the file's \
                  own encoder reads with another word class: {pattern}"
             )));
         }
-        // The one stage of this path runs over a unit of the thread pool as over the text between
-        // two specials, and would read the unit's bounds as the text's: a pattern anchored to its
-        // text is declined on this path (see `Self::check_anchors`).
+        // The one stage runs over a pool unit as over the text between two specials and would read
+        // the unit's bounds as the text's.
         if parsed.anchored() {
             return Err(Declined::from(format!(
                 "a split pattern anchored to its text (\\A, \\z or \\G): {pattern}"
             )));
         }
-        // The file's own encoder reads a `+` after a bare interval as a possessive mark (one
-        // interval, nothing given back), where the subset reads it as the Hugging Face engine does
-        // (a repeat of the interval): a pattern with one inside the lookahead is declined on this
-        // path.
+        // The file's own encoder reads a `+` after a bare interval as a possessive mark, where the
+        // subset reads it as a repeat.
         if parsed.repeats_bare_interval() {
             return Err(Declined::from(format!(
                 "a split pattern with a `+` after a bare interval, which the file's own encoder \
@@ -3011,9 +2236,8 @@ impl NativeEncoder {
                 "special token {content:?} without content"
             )));
         }
-        // The file's own encoder matches its special tokens through an alternation in no fixed
-        // order, leftmost-first; this path matches leftmost-longest. The two agree unless one
-        // special is a prefix of another (in sorted order, right after it).
+        // The file's own encoder matches specials leftmost-first in no fixed order; this path
+        // matches leftmost-longest, which agrees unless one special is a prefix of another.
         let mut contents: Vec<&str> = specials
             .iter()
             .map(|(content, _)| content.as_str())
@@ -3079,8 +2303,6 @@ impl NativeEncoder {
         })
     }
 
-    /// The seed of a tiktoken vocabulary: every token the key holds, with
-    /// its own id (what a miss on it merges to, the table being complete).
     fn ranks_seed<K: Borrow<[u8]>>(ranks: &FxHashMap<K, u32>) -> ShortPieceTable {
         let mut table = ShortPieceTable::for_entries(ranks.len());
         for (token, &rank) in ranks {
@@ -3091,9 +2313,6 @@ impl NativeEncoder {
         table
     }
 
-    /// The stages of a pre-tokenizer that is zero or more `Split`s (or `Digits`, a split on numeric
-    /// characters, or `Punctuation`s) around one `ByteLevel` without prefix space, and the index of
-    /// the first stage that runs over the byte-level image, if any (see `mapped_from`).
     fn stages_from(pre_tokenizer: &Value) -> Result<(Vec<Stage>, Option<usize>), Declined> {
         if pre_tokenizer.is_null() {
             return Err(Declined::from(
@@ -3130,11 +2349,6 @@ impl NativeEncoder {
                 digits: false,
             });
         }
-        // A stage after the `ByteLevel` cuts the mapped text. When every such stage's pattern can
-        // only ever match or reject printable ASCII characters, it cuts the raw text at the same
-        // places (the map leaves those in place and takes every other byte beyond ASCII), so those
-        // stages run over the raw text like the ones before the map. Otherwise they run over each
-        // piece's byte-level image, from the first of them on.
         let after = stages.len();
         for split in &items[at + 1..] {
             let stage = Self::split_stage(split)?;
@@ -3145,10 +2359,8 @@ impl NativeEncoder {
             .iter()
             .any(|stage| !stage.pattern.within_printable_ascii())
             .then_some(after);
-        // Over the image an ordinary text is one run of letters (a space maps to one), and the
-        // search passes over a failed run only when the program opens with it (see
-        // `Matches::next`): a stage whose program holds an unbounded run anywhere else would rescan
-        // that run from every start, so it is declined.
+        // Over the image a stage whose program holds an unbounded run other than at its opening
+        // would rescan that run from every start.
         if let Some(from) = mapped_from {
             if stages[from..]
                 .iter()
@@ -3159,11 +2371,8 @@ impl NativeEncoder {
                 ));
             }
         }
-        // A merged-with-next stage joins each match with the text after it (see `Pieces::walk`);
-        // the walk over the image takes matches and gaps apart, so such a stage over the image is
-        // declined (no covered vocabulary has one there). One after the `ByteLevel` still loads
-        // when every stage after the map stays within printable ASCII: those run over the raw
-        // text, where `pieces` glues it.
+        // The walk over the image takes matches and gaps apart, so a merged-with-next stage over
+        // the image is declined.
         if let Some(from) = mapped_from {
             if stages[from..]
                 .iter()
@@ -3177,10 +2386,6 @@ impl NativeEncoder {
         Ok((stages, mapped_from))
     }
 
-    /// The bytes whose image a match of a stage over the image can begin with (the `image_opens`
-    /// field), read through `alphabet`, the map the walk builds each image with. Every stage from
-    /// `mapped_from` on must name the class its matches begin with and keep the text outside its
-    /// matches, or there is no table.
     fn image_opening_bytes(
         stages: &[Stage],
         mapped_from: Option<usize>,
@@ -3199,21 +2404,8 @@ impl NativeEncoder {
         Some(opens)
     }
 
-    /// A stage anchored to its text (`\A`, `\z` or `\G`) reads the bounds of the piece the stage
-    /// before it cut, and where its search in that piece began, as the reference runs it
-    /// ([`Self::pieces`]). In a thread-pool unit that holds only if:
-    /// - the stage is not the first (it would read the unit's bounds as the text's);
-    /// - its matches are runs of decimal digits, so in the pool's cut check
-    ///   ([`Self::piece_starts_at`], over a window from a start an earlier gap can span
-    ///   ([`Self::window_start`]) to an end that can sit inside a whitespace run
-    ///   ([`Self::window_end`])) they begin at neither window bound nor at a cut candidate (all
-    ///   spaces) and span none;
-    /// - a `Digits` split comes before it, so every piece that holds a decimal digit lies inside a
-    ///   run of numeric characters (no whitespace, so no cut candidate) and later stages only cut
-    ///   finer; else an earlier gap that holds digits and spans a cut would end at the unit's end
-    ///   while the text goes on.
-    ///
-    /// Any other anchored stage declines.
+    /// An anchored stage reads its piece's bounds, which a pool unit moves; past the first stage,
+    /// over decimal digits behind a Digits split, its pieces hold no space, so no cut falls in one.
     fn check_anchors(stage: &Stage, earlier: &[Stage]) -> Result<(), Declined> {
         if !stage.pattern.anchored() {
             return Ok(());
@@ -3238,14 +2430,8 @@ impl NativeEncoder {
         Ok(())
     }
 
-    /// One `Split` as a stage: a regex or a literal the pattern engine takes, with behavior
-    /// `Isolated`, `Removed`, `Removed` inverted, or `MergedWithNext`. A `Digits` is the `Isolated`
-    /// split on numeric characters (one piece each under `individual_digits`, else each run); a
-    /// `Punctuation` is the `Isolated` split on punctuation (one character a piece, or one run
-    /// under `Contiguous`). Both use the reference's own sets, not the engine's `\p{N}` or `\p{P}`
-    /// (its Unicode version differs): [`unicode::STD_NUMERIC`] (`char::is_numeric`, the
-    /// toolchain's) and [`unicode::REFERENCE_PUNCTUATION`] (ASCII punctuation, or the punctuation
-    /// category of the Unicode tables the reference carries).
+    /// Digits and Punctuation use the reference's own sets, not the engine's `\p{N}` or `\p{P}`,
+    /// whose Unicode version differs.
     fn split_stage(split: &Value) -> Result<Stage, Declined> {
         match type_of("pre-tokenizer stage", split)? {
             "Split" => {}
@@ -3331,15 +2517,6 @@ impl NativeEncoder {
         })
     }
 
-    /// The ids of `text`, framed by the post-processor's special tokens when `add_special_tokens`
-    /// is set, or why this text goes through `tokenizers` instead, for the caller to count: a piece
-    /// the model declines, found after the pieces before it were tokenized, so that the error
-    /// surfaces from the `tokenizers` encode. A long input is encoded unit by unit on the thread
-    /// pool (see [`Self::units`]), with the same code per unit, when the pool has more than one
-    /// thread (see [`Self::worth_the_pool`]). `model` is the model behind the vocabulary, read for
-    /// the whole-piece lookup of `ignore_merges` and for the pieces of a model whose merge table
-    /// declined; `None` for a vocabulary read from ranks ([`Self::from_ranks`]), whose table is
-    /// complete.
     pub(crate) fn encode(
         &self,
         model: Option<&ModelWrapper>,
@@ -3349,20 +2526,10 @@ impl NativeEncoder {
         self.encode_with(model, text, Self::worth_the_pool(text), add_special_tokens)
     }
 
-    /// Whether `text` is encoded through the thread pool: long enough (`PARALLEL_MIN_BYTES`) and a
-    /// pool with more than one thread to cut it for. On a pool of one thread (a process pinned to
-    /// one core, a container with one CPU) the units are encoded one after the other and the cut,
-    /// the Vec per unit and the join are paid for nothing: 5 % of the cycles and 140 allocations
-    /// per encode of 2 MB on one core, measured.
     pub(crate) fn worth_the_pool(text: &str) -> bool {
         text.len() >= PARALLEL_MIN_BYTES && rayon::current_num_threads() > 1
     }
 
-    /// The ids of `text` with no added token cut out of it and no frame: every spelling in it, a
-    /// special token's included, goes through the stages and the model as text. Used for the plain
-    /// segments of a prompt rendered by segments (see `encoders::marks`), `at_start` for the one
-    /// that starts the prompt (a segment after a control is not, which the sentencepiece path's
-    /// `First` marker scheme reads); otherwise as [`Self::encode`].
     pub(crate) fn encode_plain(
         &self,
         model: Option<&ModelWrapper>,
@@ -3379,8 +2546,6 @@ impl NativeEncoder {
         )
     }
 
-    /// [`Self::encode`] with the thread pool used or not; the ids are the same either way (same
-    /// code per unit, ids joined in input order).
     pub(crate) fn encode_with(
         &self,
         model: Option<&ModelWrapper>,
@@ -3391,11 +2556,6 @@ impl NativeEncoder {
         self.encode_units(model, text, parallel, true, add_special_tokens, true)
     }
 
-    /// The encode behind [`Self::encode_with`] and [`Self::encode_plain`]:
-    /// `added` says whether the added tokens are cut out of the text first,
-    /// `framed` whether the post-processor's frame goes around the ids,
-    /// `at_start` whether the text starts the input (see
-    /// [`Self::marker_before`]).
     fn encode_units(
         &self,
         model: Option<&ModelWrapper>,
@@ -3405,14 +2565,7 @@ impl NativeEncoder {
         framed: bool,
         at_start: bool,
     ) -> Result<Vec<u32>, Fallback> {
-        // The scanners' word scans, chosen once per call on the input's length
-        // (`WORD_SCAN_MIN_BYTES`): every unit of a long input takes them; a short input walks its
-        // runs byte by byte, the chain scanner's units that open as ASCII text apart
-        // (`encode_unit`).
         let words = text.len() >= WORD_SCAN_MIN_BYTES;
-        // Text not in the normalizer's form (by the library's tables, as
-        // every normalization read here) is normalized gap by gap first;
-        // the units then borrow from those gaps.
         let gaps = (self.normalizer != Normalizer::None && !self.in_form(text))
             .then(|| self.normalized_gaps(text, added));
         let units = match &gaps {
@@ -3426,11 +2579,6 @@ impl NativeEncoder {
             (&[], &[])
         };
         if parallel && units.len() >= 2 {
-            // One Vec per unit, reserved for its text's estimate up front (see `ids_capacity`: a
-            // denser unit grows past it by doubling) and filled in place, then joined; the pool's
-            // collection makes no list of its own. What remains is per unit: the byte-level path's
-            // mapping buffer below growing to its first piece, and the ids growing past their
-            // estimate on denser text. The join copies each id once.
             let mut parts: Vec<Vec<u32>> = units
                 .iter()
                 .map(|unit| Vec::with_capacity(Self::ids_capacity(unit)))
@@ -3444,9 +2592,8 @@ impl NativeEncoder {
                         let marker = self.marker_before(units, index, at_start);
                         let mut mapped = String::new();
                         let mut cache = self.piece_cache_for_text(text.len());
-                        // Filled through a Vec in this thread's frame: the
-                        // slots of `parts` share a cache line or two, and
-                        // every piece appended writes its Vec's length.
+                        // Filled through a Vec in this thread's frame: the slots of `parts` share a
+                        // cache line or two, and every piece appended writes its Vec's length.
                         let mut filled = std::mem::take(ids);
                         self.encode_unit(
                             model,
@@ -3462,27 +2609,14 @@ impl NativeEncoder {
                         Ok(())
                     })?;
             } else {
-                // One callback a unit, but the thread that runs a callback chooses its unit: unit k
-                // is the own unit of pool thread k (modulo the pool's size); a thread takes its own
-                // units first, then any still free. A text read again so finds a unit's pieces in
-                // the cache of the thread that learned them, when that thread comes for it (none
-                // is sent for; a thread beyond the unit count owns none). The choice costs two
-                // allocations a call more than the branch above (the units' claims and locks, the
-                // threads' counts); a unit costs one winning swap and one lock no other thread
-                // asks for, each probe on the way a count, and a load where it names a taken unit.
                 let slots: Vec<(AtomicBool, Mutex<&mut Vec<u32>>)> = parts
                     .iter_mut()
                     .map(|ids| (AtomicBool::new(false), Mutex::new(ids)))
                     .collect();
                 let threads = rayon::current_num_threads();
-                // How many of its own units each thread has come for (a
-                // scan for the next one grows with the square of a thread's
-                // units).
                 let came: Vec<AtomicUsize> = (0..threads.min(units.len()))
                     .map(|_| AtomicUsize::new(0))
                     .collect();
-                // The units any thread may take are offered once each, in
-                // order.
                 let offered = AtomicUsize::new(0);
                 let take = || {
                     let me = rayon::current_thread_index().unwrap_or(0);
@@ -3499,12 +2633,10 @@ impl NativeEncoder {
                         !taken.load(Ordering::Relaxed) && !taken.swap(true, Ordering::Relaxed)
                     };
                     let Some(index) = own.chain(rest).find(|&index| claim(index)) else {
-                        // Every offer is out: a unit still free is held by
-                        // the callback that fetched its offer, and that one
-                        // takes it. No unit is left unread.
+                        // A unit still free is held by the callback that fetched its offer, and
+                        // that one takes it.
                         return Ok(());
                     };
-                    // Only the thread that took the unit asks for its lock.
                     let (_, ids) = &slots[index];
                     let mut ids = ids.lock().unwrap_or_else(PoisonError::into_inner);
                     let marker = self.marker_before(units, index, at_start);
@@ -3524,7 +2656,6 @@ impl NativeEncoder {
                     **ids = filled;
                     Ok(())
                 };
-                // The range splits, and a decline stops it, as the iterator over the units does.
                 (0..units.len()).into_par_iter().try_for_each(|_| take())?;
                 debug_assert!(
                     slots.iter().all(|(taken, _)| taken.load(Ordering::Relaxed)),
@@ -3543,10 +2674,6 @@ impl NativeEncoder {
         let mut ids = Vec::with_capacity(before.len() + text.len() / 3 + 8 + after.len());
         ids.extend_from_slice(before);
         let mut cache = self.piece_cache_for_text(text.len());
-        // Only while more threads are inside a long text than the process has processors, and the
-        // clock is read only then. Not for a unit on the pool: it is no text of its thread. A
-        // segment of a prefix cache miss that runs on the pool is the text of its thread, and
-        // counts.
         let inside = (text.len() >= READ_BACK_MIN_BYTES).then(|| {
             let others = self.inside.fetch_add(1, Ordering::Relaxed);
             (Inside(&self.inside), others)
@@ -3557,8 +2684,7 @@ impl NativeEncoder {
                     cache.packed.read_through();
                 }
             }
-            // A long text run with a processor to spare: the next gap is
-            // not measured across it.
+            // A long text run with a processor to spare: the next gap is not measured across it.
             Some(_) => cache.last_long = None,
             None => {}
         }
@@ -3567,8 +2693,6 @@ impl NativeEncoder {
         Ok(ids)
     }
 
-    /// The units of one call encoded in order onto `ids`, on `cache`: the
-    /// calling thread's for a request, one of its own for [`Self::rehearse`].
     fn encode_serial(
         &self,
         model: Option<&ModelWrapper>,
@@ -3587,15 +2711,8 @@ impl NativeEncoder {
         Ok(())
     }
 
-    /// Last step of a load: encodes two short built-in texts on a throwaway piece cache, then reads
-    /// the merge table through once (`MergeTable::read_through`), so the first request finds the
-    /// encode path mapped and the table's lines in the caches. The loading thread does not read the
-    /// table again while this read is fresh ([`Self::load_read_holds`]); every other thread's
-    /// second call still reads it itself ([`Self::piece_cache_for_text`]), since a thread may start
-    /// long after the load. No thread's cache is made, so the loading thread counts toward no share
-    /// ([`Self::piece_cache_share`]).
+    /// No thread's cache is made, so the loading thread counts toward no share.
     pub(crate) fn rehearse(&self, model: Option<&ModelWrapper>) {
-        // Prose, digits, punctuation and JSON, then letters past ASCII.
         const TEXTS: [&str; 2] = [
             "The quick brown fox jumps over 12 lazy dogs. It's 3:45 pm, isn't it?\n\nHello, World! Please summarize the following text in one sentence: {\"key\": [1, 2.5, true]}",
             "Caf\u{e9} na\u{ef}ve \u{4f60}\u{597d} \u{2014} the user's question: what is 2 + 2?\n",
@@ -3619,9 +2736,6 @@ impl NativeEncoder {
             .set((std::thread::current().id(), Instant::now()));
     }
 
-    /// Room for the ids of one unit: about a token per three bytes of prose, with a floor for a
-    /// short unit. A denser script grows the Vec past it (by doubling: one id per byte grows it
-    /// twice).
     fn ids_capacity(unit: &Segment<'_>) -> usize {
         match unit {
             Segment::Added(_) => 1,
@@ -3629,9 +2743,6 @@ impl NativeEncoder {
         }
     }
 
-    /// Whether `text` is in the normalizer's form: the NFC quick check's own tables first, the
-    /// library's stretch-wise check where they cannot tell and under NFKC (an encoder without a
-    /// normalizer never asks).
     fn in_form(&self, text: &str) -> bool {
         match &self.nfc_quick {
             Some(quick) => quick.is_nfc(text),
@@ -3639,10 +2750,6 @@ impl NativeEncoder {
         }
     }
 
-    /// Whether the sentencepiece path's word marker goes before the unit at `index` of `units`: a
-    /// text that starts a text between added tokens (the first unit, or one after an added token;
-    /// not the further chunks of a text cut for the thread pool), and under the `First` scheme only
-    /// the one that starts the input (`at_start`). Never on the byte-level path.
     fn marker_before(&self, units: &[Segment<'_>], index: usize, at_start: bool) -> bool {
         self.chars.as_ref().is_some_and(|chars| {
             let starts_text = index == 0 || matches!(units[index - 1], Segment::Added(_));
@@ -3650,11 +2757,6 @@ impl NativeEncoder {
         })
     }
 
-    /// The input as encode units: the added tokens matched on the raw text, those matched after
-    /// normalization on the texts between them (the text is in its normal form here, see
-    /// [`Self::encode_units`]), and the texts between all of them; for the thread pool a long text
-    /// is cut further ([`Self::stable_cut`]), after both kinds of token (a cut inside one would
-    /// turn it into pieces). With `added` off no token is cut out: the whole text is text.
     fn units<'t>(&self, text: &'t str, chunked: bool, added: bool) -> Units<'t> {
         let mut units = Units::new();
         if !added {
@@ -3671,9 +2773,6 @@ impl NativeEncoder {
         units
     }
 
-    /// [`Self::units`] over the gaps of a text that was not in the normalizer's form
-    /// ([`Self::normalized_gaps`]): the raw cut is done and every text is in that form, so what
-    /// remains is the cut after normalization and the chunking.
     fn units_of<'g>(&self, gaps: &'g [Gap<'_>], chunked: bool, added: bool) -> Units<'g> {
         let mut units = Units::new();
         for gap in gaps {
@@ -3686,11 +2785,8 @@ impl NativeEncoder {
         units
     }
 
-    /// The text cut at its raw added tokens (not at all with `added` off), each text between them
-    /// in the normalizer's form: as it is where it was, normalized into an owned buffer where it
-    /// was not. Each such text is normalized on its own, as `tokenizers` does, after the raw cut
-    /// and before the cut after normalization: a mark right after a raw token has nothing to
-    /// compose with, and a token's spelling is never matched across what normalization changed.
+    /// Each text between raw added tokens is normalized on its own, as `tokenizers` does: a mark
+    /// right after a raw token has nothing to compose with.
     fn normalized_gaps<'t>(&self, text: &'t str, added: bool) -> Vec<Gap<'t>> {
         let mut gaps = Vec::new();
         let (form, quick) = (self.normalizer, self.nfc_quick.as_ref());
@@ -3707,8 +2803,6 @@ impl NativeEncoder {
         gaps
     }
 
-    /// Appends the units of a text between raw added tokens: the added
-    /// tokens matched after normalization and the texts between them.
     fn push_normalized<'t>(&self, text: &'t str, chunked: bool, units: &mut Units<'t>) {
         match &self.normalized_added {
             Some(added) => added.split(text, |segment| match segment {
@@ -3719,8 +2813,6 @@ impl NativeEncoder {
         }
     }
 
-    /// Appends a text as one unit, or for the thread pool (`chunked`) as
-    /// several, cut at stable boundaries ([`Self::stable_cut`]).
     fn push_text<'t>(&self, text: &'t str, chunked: bool, units: &mut Units<'t>) {
         let mut rest = text;
         while chunked && rest.len() > 2 * PARALLEL_CHUNK_BYTES {
@@ -3733,32 +2825,16 @@ impl NativeEncoder {
         units.push(Segment::Text(rest));
     }
 
-    /// A byte offset at or past `from` where the stages' pieces can be cut without changing them: a
-    /// space followed by a letter after a non-whitespace character, where the patterns, run over
-    /// the text around it, cut cleanly ([`Self::piece_starts_at`]). The patterns read nothing
-    /// before a match's start (the digit-grouping lookahead's word boundary reads the character
-    /// before it, one its match consumed: the parser declines a lookahead that could lead a
-    /// match), so the pieces of the two halves are the pieces of the whole. A candidate without a
-    /// window within reach ([`Self::window_start`], [`Self::window_end`]) is skipped, with the
-    /// bytes after it up to [`CUT_SEARCH_SKIP`], and not counted as rejected. `None` when the text
-    /// has no such point past `from`, or when [`MAX_REJECTED_CUT_CANDIDATES`] candidates past
-    /// `from` failed the check (a text whose candidates keep failing stays one unit).
     fn stable_cut(&self, text: &str, from: usize) -> Option<usize> {
-        // The sentencepiece path: any point between two characters that no
-        // vocabulary token joins, read on the raw text.
         if let Some(chars) = &self.chars {
             let bytes = text.as_bytes();
             return (from.max(1)..text.len()).find(|&p| chars.cuts_at(bytes, p));
         }
-        // No cut, the text stays one unit: a stage that reads the end of the text (`$`) would read
-        // the window's end as one, and a stage over the byte-level image cuts elsewhere than the
-        // raw-text window the check reads.
+        // A stage that reads `$` would read the window's end as the text's, and a stage over the
+        // byte-level image cuts elsewhere than the raw-text window the check reads.
         if self.stages.is_empty() || self.end_anchored || self.mapped_from.is_some() {
             return None;
         }
-        // The check's span lists: this thread's scratch, grown at its first check and kept (the
-        // search runs on the calling thread, before the pool); a list a window over a long blob
-        // grew past the cap is given back after the search.
         let scratch = self.cut_spans.get_or_default();
         let mut spans = scratch.borrow_mut();
         let found = self.search_cut(text, from, &mut spans);
@@ -3770,8 +2846,6 @@ impl NativeEncoder {
         found
     }
 
-    /// The search of [`Self::stable_cut`] over the stage path, with the
-    /// check's three span lists lent by the caller.
     fn search_cut(&self, text: &str, from: usize, spans: &mut CutSpans) -> Option<usize> {
         let bytes = text.as_bytes();
         let mut rejected = 0;
@@ -3791,18 +2865,10 @@ impl NativeEncoder {
                     .is_some_and(|c| !c.is_whitespace())
             {
                 let Some(start) = self.window_start(text, p) else {
-                    // No window within the check's reach before the candidate: a stretch without a
-                    // space there. Skipping bounds the walks' cost and only moves the cut on. A
-                    // skip, not a rejection: the rejections count the candidates the check read.
-                    // Without a stage that reads a space inside a match, the candidate's own space
-                    // begins a whitespace run, where the next walk back can stop, so a blob
-                    // followed by prose keeps its cuts past the blob.
                     p += CUT_SEARCH_SKIP;
                     continue;
                 };
                 let Some(end) = self.window_end(text, p) else {
-                    // The same after the candidate; the walk forward runs only after the walk
-                    // back has found a start.
                     p += CUT_SEARCH_SKIP;
                     continue;
                 };
@@ -3819,22 +2885,6 @@ impl NativeEncoder {
         None
     }
 
-    /// Whether the stages, run over the cut check's `window` of a candidate at `at` inside it, cut
-    /// cleanly there. The window's bounds come from [`Self::window_start`] and
-    /// [`Self::window_end`]. The stages run as the walk runs them over a piece ([`Self::pieces`]),
-    /// each over the piece of the stage before it, never over the whole window (two isolated
-    /// stages, `aa` then a space with 999 of the space-or-a class, over a run of ` a` with `aa`
-    /// inside it: the second stage's match begins where `aa` ends, while a run from the window's
-    /// start would end one match on the candidate and begin the next there). It is no cut when a
-    /// piece holds `at` inside it, or when the text before `at` on its own (the unit before the
-    /// cut) or the text from `at` on its own (the unit after it) cuts into other pieces than inside
-    /// the window: a lookahead at `at` reads the unit's end where the text reads on
-    /// (` a{1000}(?!\s)` holds at the one and fails at the other); an earlier stage's match that a
-    /// later stage splits at `at`, or that a dropped stage drops, leaves no final piece over `at`,
-    /// while the next unit's first stage begins inside that match and may match otherwise
-    /// (`[ a]{999}` then ` a` over a run of ` a`). `spans` is the thread's scratch (see
-    /// [`Self::stable_cut`]): cleared here, so a check over prose allocates nothing after the
-    /// first.
     fn piece_starts_at(&self, window: &str, at: usize, spans: &mut CutSpans) -> bool {
         let [whole, left, right] = spans;
         whole.clear();
@@ -3858,8 +2908,6 @@ impl NativeEncoder {
             .eq(whole.iter().skip_while(|&&(_, to)| to <= at).copied())
     }
 
-    /// The final pieces of `text` under the stages, as the walk cuts them
-    /// ([`Self::pieces`]), as spans of byte offsets into `text`.
     fn piece_spans(&self, text: &str, out: &mut Vec<(usize, usize)>) {
         let base = text.as_ptr() as usize;
         self.staged_pieces(text, |piece| {
@@ -3868,12 +2916,6 @@ impl NativeEncoder {
         });
     }
 
-    /// How far before and after a candidate the cut check's window may start and end
-    /// ([`Self::window_start`], [`Self::window_end`]): [`CUT_CHECK_REACH`] when a stage reads a
-    /// space after a non-whitespace character inside one match, where a stretch without a
-    /// piece-beginning space is one piece and the refusal loses no cut; a chunk
-    /// ([`PARALLEL_CHUNK_BYTES`]) otherwise, where such a stretch is many pieces whose candidates
-    /// are cuts the pool wants, and the window and the check's spans stay within two chunks.
     fn cut_check_reach(&self) -> usize {
         if self.space_inside {
             CUT_CHECK_REACH
@@ -3882,26 +2924,6 @@ impl NativeEncoder {
         }
     }
 
-    /// Where the cut check's window for a candidate at `p` starts: the first space at or before
-    /// `p.saturating_sub(CUT_CHECK_WINDOW)` where the whole text's match loop begins a piece, or
-    /// the text's start, so that the window's pieces up to `p` are the text's. A space begins no
-    /// piece when a whitespace run took it from a whitespace character before it (the text lands on
-    /// the character after the run, where a letter run joined by spaces can begin, which a window
-    /// begun on the space would read by another alternative, a step behind the text), when it is
-    /// the join of such a run ([`Pattern::spans_space_between`]), or when some alternative of a
-    /// stage reads a space after a character like the one before it inside one match
-    /// ([`Pattern::reads_space_after`]: `\p{N}+ ?` takes `1 `); a space after any other character
-    /// begins a piece, since no alternative of the subset reads a space inside its match but as
-    /// the join, in a whitespace run or after a character of such a class. When no stage reads a
-    /// space after a non-whitespace character inside one match ([`Pattern::reads_space_inside`]),
-    /// a piece holds a space only at its start or in a whitespace run, so the start is the nearest
-    /// space back that begins a whitespace run ([`Self::whitespace_run_begins_at`]): a window begun
-    /// inside the run would take a fixed-count alternative (`\s{2}`) from another offset than the
-    /// text, and read ` a{100}(?!\s)` one way inside the text and another at a unit's end. `None`
-    /// when no such space lies within [`Self::cut_check_reach`] of `p`: the candidate has no
-    /// window and the search skips it ([`Self::stable_cut`]), which keeps the window and its spans
-    /// (one per piece) bounded. Under a pattern that reads a space inside a match such a stretch
-    /// is one piece, so no cut is lost.
     fn window_start(&self, text: &str, p: usize) -> Option<usize> {
         let mut start = p.saturating_sub(CUT_CHECK_WINDOW);
         let floor = p.saturating_sub(self.cut_check_reach());
@@ -3922,23 +2944,6 @@ impl NativeEncoder {
         Some(0)
     }
 
-    /// Where the cut check's window for a candidate at `p` ends: just after the first space at or
-    /// after `p + CUT_CHECK_WINDOW` where the whole text's match loop begins a piece, by the rule
-    /// of the start ([`Self::window_start`]), or at the text's end, so that the window's pieces
-    /// around `p` are the text's. A window ended at a space inside a piece cuts that piece short,
-    /// and an alternative the end no longer holds gives way to a shorter one that fits:
-    /// ` [ a]{1999}| [ a]{999}| a` over a run of ` a` ends its shorter alternative on a candidate
-    /// the text's longer one spans, which would approve a cut inside a piece. The space itself lies
-    /// inside the window, so that a lookahead at it reads the space as the text does, not the window
-    /// end (` a{1000}(?!\s)` holds at the one and fails at the other); nothing from before `p`
-    /// reads past that space (no piece spans it, and `p`'s own left neighbour is no whitespace, so
-    /// no whitespace run spans `p`). When no stage reads a space inside a match the first space on
-    /// is the end: no piece spans `p` then, so an end inside a later piece changes nothing up to
-    /// `p`.
-    /// `None` when no space lies within [`Self::cut_check_reach`] of `p` and the text runs on: the
-    /// search skips the candidate ([`Self::stable_cut`]), which keeps the window and its spans
-    /// bounded; under a pattern that reads a space inside a match such a stretch is one piece, so
-    /// no cut is lost.
     fn window_end(&self, text: &str, p: usize) -> Option<usize> {
         let bytes = text.as_bytes();
         let mut end = (p + CUT_CHECK_WINDOW).min(text.len());
@@ -3960,11 +2965,6 @@ impl NativeEncoder {
         Some(text.len())
     }
 
-    /// Whether the whole text's match loop begins a piece at `at` under a pattern that reads a
-    /// space inside a match: `at` holds a space that no piece before it took, not in a whitespace
-    /// run from a whitespace character before it, not as the join of a letter run
-    /// ([`Pattern::spans_space_between`]) and not read after a character like the one before it
-    /// inside one match ([`Pattern::reads_space_after`]).
     fn piece_begins_at_space(&self, text: &str, at: usize) -> bool {
         if !(text.is_char_boundary(at) && text.as_bytes()[at] == b' ') {
             return false;
@@ -3979,10 +2979,6 @@ impl NativeEncoder {
         })
     }
 
-    /// Whether a whitespace run begins at `at` with a space: `at` holds a space and no whitespace
-    /// precedes it. Under a pattern that reads no space inside a match the whole text's match loop
-    /// attempts a match there, so the cut check's window begins at such a space
-    /// ([`Self::window_start`] says why).
     fn whitespace_run_begins_at(text: &str, at: usize) -> bool {
         text.is_char_boundary(at)
             && text.as_bytes()[at] == b' '
@@ -3992,33 +2988,18 @@ impl NativeEncoder {
                 .is_some_and(char::is_whitespace)
     }
 
-    /// Whether `text` opens as ASCII text: at most one byte in eight of its first
-    /// `ASCII_HEAD_BYTES` is beyond ASCII. The chain scanner takes the word scans on such a unit
-    /// whatever its length: on a text the branch predictor has not seen the byte loops' exits
-    /// mispredict about once per run, and on one it has seen the scanned walk costs no more (the
-    /// single-stage scanners' scanned loops do, so they keep `WORD_SCAN_MIN_BYTES`). A unit in
-    /// another script has few runs the scans can pass over and keeps the byte loops.
     fn opens_as_ascii(text: &str) -> bool {
-        /// The low bit of every byte of a word.
         const EACH_BYTE: u64 = 0x0101_0101_0101_0101;
         let head = &text.as_bytes()[..text.len().min(ASCII_HEAD_BYTES)];
         let (words, tail) = head.as_chunks::<8>();
         let mut beyond = tail.iter().filter(|byte| !byte.is_ascii()).count() as u64;
         for word in words {
-            // Each byte's top bit, moved to its low bit; the multiply sums
-            // the eight into the word's top byte.
             let tops = (u64::from_le_bytes(*word) >> 7) & EACH_BYTE;
             beyond += tops.wrapping_mul(EACH_BYTE) >> 56;
         }
         beyond <= (head.len() / 8) as u64
     }
 
-    /// Appends the ids of one unit: an added token's id, or a text's pieces through the stages and
-    /// the model (the text has no added token left in it, see [`Self::units`]); the reason when the
-    /// model declines a piece (the pieces after it are tokenized all the same, as in the whole-text
-    /// encode). `marker` puts the sentencepiece path's word marker before the text
-    /// ([`Self::marker_before`]). `cache` is the encoding thread's piece cache
-    /// ([`Self::thread_piece_cache`]).
     #[expect(clippy::too_many_arguments)]
     fn encode_unit(
         &self,
@@ -4039,27 +3020,16 @@ impl NativeEncoder {
             Segment::Text(text) => text,
         };
         if let Some(chars) = &self.chars {
-            // The sentencepiece path cuts the raw text itself, out of line.
-            // An empty text gets no marker: `tokenizers` drops an empty
-            // split before the pre-tokenizer runs.
+            // An empty text gets no marker: `tokenizers` drops an empty split before the
+            // pre-tokenizer runs.
             if !text.is_empty() {
                 self.encode_sentencepiece(chars, text, marker, ids, cache);
             }
             return Ok(());
         }
-        // One pass over the unit (word at a time in the standard library) on the byte-level path,
-        // the one that reads it: the cold pieces of an ASCII unit skip the pre-formed path and its
-        // per-piece test (see `tokenize_piece_slow`).
         cache.unit_ascii = text.is_ascii();
-        // One walk per unit. A single-stage encoder hands the unit to `encode_single_stage`, where
-        // the scanner's own loop probes each piece in place; the chain's walk probes its own
-        // pieces (offsets into the unit); any other shape walks, a lone `Removed` stage among them
-        // (its matches are no pieces: the scanner loop stays the loop of a stage whose matches
-        // are).
         match (&self.chain, self.stages.as_slice(), self.mapped_from) {
             (_, _, Some(from)) => {
-                // The stages from `mapped_from` on run over each piece's byte-level image; a final
-                // piece is a byte range of the unit, not always a `str`.
                 let mut image = String::new();
                 let per_piece = |piece: &[u8]| {
                     if let Err(declined) = self.tokenize_piece(model, piece, mapped, ids, cache) {
@@ -4069,19 +3039,9 @@ impl NativeEncoder {
                 self.staged_pieces_mapping(from, text, &mut image, per_piece);
             }
             (Some(chain), _, None) => {
-                // The chain's scanned walk costs a repeated text no more than its byte loops, so a
-                // short unit that opens as ASCII text takes it too. An all-ASCII unit does by
-                // definition: the head is counted only for a unit with a byte beyond ASCII.
                 let words = words || cache.unit_ascii || Self::opens_as_ascii(text);
-                // The probe compiles into the walk where nearly every piece ends (the template's
-                // match, the block pass's cut): out of line it costs 16.5 to 18.2 of a token's 155
-                // to 177 instructions. Only its hit is compiled in; a miss is a call
-                // (`tokenize_piece_in_place` on the block-words walk,
-                // `tokenize_piece_in_place_split` on the other chain walks): with the whole probe
-                // there the walk kept less of its state in registers around a hit. The closure is
-                // `move` so it holds `model` (an `Option<&ModelWrapper>`) by value, not a pointer
-                // to it. `fallback` goes in as a `&mut` to the local: the option is `Copy`, and a
-                // moved copy would lose the result read behind the match.
+                // `fallback` goes in as a `&mut` to the local: the option is `Copy`, and a moved
+                // copy would lose the result read behind the match.
                 #[cfg(test)]
                 let _walk = Walks::enter(Walks::CHAIN);
                 let (mapped, ids, cache) = (&mut *mapped, &mut *ids, &mut *cache);
@@ -4126,13 +3086,6 @@ impl NativeEncoder {
             (None, [stage], None)
                 if matches!(stage.pieces.walk(), Walk::Apart { matches: true, .. }) =>
             {
-                // An all-ASCII unit has a copy of the stage's loop compiled for it (see
-                // `encode_single_stage`). Any other unit goes by blocks where its pattern gives
-                // that reader. The all-ASCII unit begins on its lean scan, which reads long words
-                // in fewer instructions than the block pass (the pass costs a sixth more on a text
-                // of 18-byte words), and the scan hands a unit that opens as short pieces to the
-                // block pass (`block::is_broken`). The cased-letter template has no lean scan: its
-                // unit goes by blocks either way, the all-ASCII one from `encode_single_stage`.
                 let encoded = if cache.unit_ascii {
                     self.encode_single_stage::<true>(model, stage, text, words, mapped, ids, cache)
                 } else if let Some(blocks) = stage.pattern.by_blocks(text) {
@@ -4147,9 +3100,6 @@ impl NativeEncoder {
                 }
             }
             (None, _, None) => {
-                // The probe compiles into the walk, and the attribute holds it there in both copies
-                // of the walk (`staged_pieces`): left to the optimiser, a probe with two callers
-                // stays a call a piece (counted: 8 to 14 instructions a token).
                 self.staged_pieces(
                     text,
                     #[inline(always)]
@@ -4166,9 +3116,6 @@ impl NativeEncoder {
         fallback.map_or(Ok(()), Err)
     }
 
-    /// [`Self::pieces`] from the first stage on, in the copy these stages
-    /// take: with the byte-level split's scanner when one of them is that
-    /// split, else without it.
     #[inline(always)]
     fn staged_pieces<F: FnMut(&str)>(&self, text: &str, mut f: F) {
         if self.byte_split {
@@ -4178,8 +3125,6 @@ impl NativeEncoder {
         }
     }
 
-    /// [`Self::pieces_mapping`] from the first stage on, in the copy these
-    /// stages take ([`Self::staged_pieces`]).
     #[inline(always)]
     fn staged_pieces_mapping<F: FnMut(&[u8])>(
         &self,
@@ -4195,12 +3140,6 @@ impl NativeEncoder {
         }
     }
 
-    /// Applies the stages from `depth` on to `text`, calling `f` with each final piece. `f` is
-    /// taken by static dispatch so that the per-piece work compiles into the walk. `SPLIT` says
-    /// this copy of the walk carries the byte-level split's scanner: a stage that is that split
-    /// then takes its matches from the scanner. It is a constant, not a test in the walk: one more
-    /// test a piece in the patterns' iterator costs a pattern the program runs 0.6 % of a warm
-    /// encode's instructions (counted).
     fn pieces<const SPLIT: bool, F: FnMut(&str)>(&self, depth: usize, text: &str, f: &mut F) {
         if text.is_empty() {
             return;
@@ -4211,9 +3150,6 @@ impl NativeEncoder {
         };
         let (gaps, matches) = match stage.pieces.walk() {
             Walk::Merged => {
-                // Each match takes the text after it up to the next match or
-                // the end; the text before the first match stands alone, and
-                // a text without a match is one piece.
                 let mut merged = None;
                 for (start, _) in stage.pattern.find_iter(text) {
                     match merged {
@@ -4231,8 +3167,6 @@ impl NativeEncoder {
         let mut cursor = 0;
         if SPLIT {
             if let Some(found) = stage.pattern.split_matches(text) {
-                // The byte-level split: the same walk over its scanner's matches, in a loop of its
-                // own so that the loop below holds no test for it.
                 for (start, end) in found {
                     if gaps && cursor < start {
                         self.pieces::<SPLIT, F>(depth + 1, &text[cursor..start], f);
@@ -4262,11 +3196,6 @@ impl NativeEncoder {
         }
     }
 
-    /// [`Self::pieces`] for a chain with stages over the byte-level image from the stage `from` on
-    /// ([`Self::mapped_from`]): earlier stages run over the raw text; at `from` each piece is
-    /// mapped into `image` once and the rest run over the image ([`Self::pieces_in_alphabet`]). `f`
-    /// takes each final piece's raw bytes: a cut inside a multi-byte character is one the reference
-    /// makes too, so a piece is not always a `str`.
     fn pieces_mapping<const SPLIT: bool, F: FnMut(&[u8])>(
         &self,
         depth: usize,
@@ -4279,8 +3208,6 @@ impl NativeEncoder {
             return;
         }
         if depth >= from {
-            // No match of a stage over the image begins in a piece that
-            // holds none of their opening bytes: the piece is final.
             if let Some(opens) = &self.image_opens {
                 if !text.bytes().any(|byte| opens[usize::from(byte)]) {
                     f(text.as_bytes());
@@ -4295,7 +3222,6 @@ impl NativeEncoder {
         let stage = &self.stages[depth];
         let (gaps, matches) = match stage.pieces.walk() {
             Walk::Merged => {
-                // As in `pieces`.
                 let mut merged = None;
                 for (start, _) in stage.pattern.find_iter(text) {
                     match merged {
@@ -4335,7 +3261,6 @@ impl NativeEncoder {
         let mut cursor = 0;
         if SPLIT {
             if let Some(found) = stage.pattern.split_matches(text) {
-                // The byte-level split, as in `pieces`.
                 for (start, end) in found {
                     if gaps && cursor < start {
                         self.pieces_mapping::<SPLIT, F>(
@@ -4377,10 +3302,6 @@ impl NativeEncoder {
         }
     }
 
-    /// Applies the stages from `depth` on to `image`, the byte-level image
-    /// of `raw` (one alphabet character per byte, in order), calling `f`
-    /// with each final piece's raw bytes: a match's bounds in characters of
-    /// the image are its bounds in bytes of the raw text.
     fn pieces_in_alphabet<F: FnMut(&[u8])>(
         &self,
         depth: usize,
@@ -4396,8 +3317,6 @@ impl NativeEncoder {
             f(raw);
             return;
         };
-        // `stages_from` declines a merged-with-next stage among those over
-        // the image, so the walk over the image takes the pieces apart.
         let Walk::Apart { gaps, matches } = stage.pieces.walk() else {
             debug_assert!(false, "a merged-with-next stage over the byte-level image");
             f(raw);
@@ -4427,16 +3346,6 @@ impl NativeEncoder {
         }
     }
 
-    /// Appends the ids of one piece: from the thread's cache, else the encoder's seed, else merged
-    /// over the model's merges (the whole piece looked up first under `ignore_merges`), else, for a
-    /// model the merge table declined or a piece holding a byte the table has no token for, from
-    /// the model over the piece's byte-level alphabet form. Remembered in the cache whichever
-    /// answered. [`Fallback::PieceDeclined`] when the model declines the piece, or there is none to
-    /// ask. A raw piece of the sentencepiece path takes [`Self::tokenize_raw_piece_slow`] instead.
-    /// The cache comes first as it is small and hot, the seed being several MB read at random.
-    /// `cache` is the thread's own ([`Self::thread_piece_cache`]), borrowed once by the encode, not
-    /// looked up per piece (measured: 4 % of the instructions per token of a warm encode on a 151k
-    /// byte-level vocabulary).
     #[inline(always)]
     fn tokenize_piece(
         &self,
@@ -4446,8 +3355,6 @@ impl NativeEncoder {
         ids: &mut Vec<u32>,
         cache: &mut PieceCache,
     ) -> Result<(), Fallback> {
-        // The hot path of a warm encode, and nothing else in this function:
-        // the key of a short piece and the packed table's probe.
         let vacancy = match ShortPieceKey::of(piece) {
             Some(key) => match cache.packed.lookup(key, ids) {
                 None => return Ok(()),
@@ -4459,20 +3366,6 @@ impl NativeEncoder {
         self.tokenize_piece_slow(model, piece, vacancy, mapped, ids, cache)
     }
 
-    /// A unit of a single-stage encoder: the stage's matches through the scanner's own loop with
-    /// the probe compiled into it; a gap between matches is a piece through the same probe. Out of
-    /// line so that [`Self::encode_unit`] keeps the frame the other shapes pay per unit: inlined,
-    /// the loop cost the sentencepiece path (a call per word) 3 % of its instructions per token
-    /// (measured).
-    ///
-    /// Compiled twice: `ASCII` is the copy an all-ASCII unit takes. There the template scanner
-    /// ends its runs by the lean scan
-    /// (`Roles::run_end_ascii`) until it hands a unit that opens as short pieces
-    /// (`block::is_broken`) to [`Self::encode_single_stage_by_blocks`]. A copy, not a third loop:
-    /// compiled in, the lean loop moved the other loops' code and cost the byte loops and the cased
-    /// scanner 1 to 2 % more operations per token (counted). A pattern with no lean scan leaves
-    /// this copy at once, to [`Self::encode_single_stage_by_blocks`] when it gives a block reader
-    /// (`Pattern::by_cased_blocks`), else to the other copy.
     #[inline(never)]
     #[expect(clippy::too_many_arguments)]
     fn encode_single_stage<const ASCII: bool>(
@@ -4488,8 +3381,6 @@ impl NativeEncoder {
         #[cfg(test)]
         let _walk = Walks::enter(Walks::SINGLE_STAGE);
         if ASCII && !stage.pattern.has_lean_scan() {
-            // No lean scan: the block pass where the pattern gives that reader (the cased-letter
-            // template), else the other copy.
             if let Some(blocks) = stage.pattern.by_cased_blocks(text) {
                 return self.encode_unit_by_blocks(model, blocks, text, words, mapped, ids, cache);
             }
@@ -4499,10 +3390,6 @@ impl NativeEncoder {
         let gaps = matches!(stage.pieces.walk(), Walk::Apart { gaps: true, .. });
         let mut cursor = 0;
         let mut fallback = None;
-        // The probe compiles into the scanner's loop: as a closure of its own it was a call per
-        // piece (135 instructions for a hit of which the probe is about 50: a six-register frame,
-        // reloads, slow-path spills; counted on the long warm cells). The gap piece stays out of
-        // line: a scanner's alternatives tile the text, so a gap is rare.
         let stopped = stage.pattern.for_each_match::<ASCII, _>(
             text,
             words,
@@ -4524,9 +3411,6 @@ impl NativeEncoder {
             },
         );
         if stopped < text.len() {
-            // The lean scan left at a piece's end: the unit opens as short pieces of more than one
-            // kind, which the block pass reads in fewer missed branches (see
-            // `for_each_match_to_marks`).
             if let Some(declined) = fallback {
                 return Err(declined);
             }
@@ -4550,11 +3434,6 @@ impl NativeEncoder {
         fallback.map_or(Ok(()), Err)
     }
 
-    /// [`Self::encode_single_stage`] for a unit its pattern reads by blocks, a routine of its own
-    /// so that the block pass and the walk between its stretches compile with a probe of their own.
-    /// A pattern that gives a block reader leaves no gap in any text (`Pattern::by_blocks`), so no
-    /// gap is tokenized and no cursor kept. Compiled once per template (`CASED`): with both loops
-    /// in one copy, the GPT-4 family's template loop cost one instruction a token more (counted).
     #[inline(never)]
     #[expect(clippy::too_many_arguments)]
     fn encode_single_stage_by_blocks<const CASED: bool>(
@@ -4585,8 +3464,6 @@ impl NativeEncoder {
         fallback.map_or(Ok(()), Err)
     }
 
-    /// The table's size is asked here, at the call: asked inside the routine
-    /// by blocks, its loop ran one instruction a token more (counted).
     #[inline(always)]
     #[expect(clippy::too_many_arguments)]
     fn encode_unit_by_blocks<const CASED: bool>(
@@ -4606,8 +3483,6 @@ impl NativeEncoder {
         }
     }
 
-    /// [`Self::encode_single_stage_by_blocks`] for a table past
-    /// [`ASK_AHEAD_SLOTS`].
     #[inline(never)]
     #[expect(clippy::too_many_arguments)]
     fn encode_single_stage_asked_ahead<const CASED: bool>(
@@ -4667,9 +3542,8 @@ impl NativeEncoder {
         fallback.map_or(Ok(()), Err)
     }
 
-    /// Answers `pieces` of `text`, in order. The touches go before the
-    /// probes, with nothing between them, so that the far lines of all the
-    /// pieces are in flight together.
+    /// The touches go before the probes, with nothing between them, so that the far lines of all
+    /// the pieces are in flight together.
     #[inline(never)]
     fn answer_asked(
         &self,
@@ -4706,10 +3580,6 @@ impl NativeEncoder {
         fallback.map_or(Ok(()), Err)
     }
 
-    /// [`Self::tokenize_piece`] for the piece `text[piece]` of a unit: the key is read from the
-    /// text around the piece (`ShortPieceKey::at`); the piece is cut out only off the hot path.
-    /// [`Self::encode_single_stage`] and the uncased block walk use
-    /// [`Self::tokenize_piece_at_folded`].
     #[inline(always)]
     fn tokenize_piece_at(
         &self,
@@ -4731,8 +3601,6 @@ impl NativeEncoder {
         self.tokenize_piece_slow(model, &text.as_bytes()[piece], vacancy, mapped, ids, cache)
     }
 
-    /// [`Self::tokenize_piece_at_folded`] for the uncased block walk, [`Self::tokenize_piece_at`]
-    /// for the cased one, so that its loop keeps its code.
     #[inline(always)]
     fn tokenize_piece_at_by<const CASED: bool>(
         &self,
@@ -4750,10 +3618,6 @@ impl NativeEncoder {
         }
     }
 
-    /// [`Self::tokenize_piece_at`] by the folded key read and probe ([`ShortPieceKey::at_folded`],
-    /// [`ShortPieceTable::lookup_folded`]): one range test, and the count shifted out of the stored
-    /// key instead of a mask. Two bodies, not one generic over the key forms: written as one, the
-    /// uncased block walk ran more instructions a token on short warm texts (counted).
     #[inline(always)]
     fn tokenize_piece_at_folded(
         &self,
@@ -4775,12 +3639,6 @@ impl NativeEncoder {
         self.tokenize_piece_slow(model, &text.as_bytes()[piece], vacancy, mapped, ids, cache)
     }
 
-    /// [`Self::tokenize_piece_at`] with only the packed table's answer (key by one read of the
-    /// text, probe, inline ids) compiled into the walk's loop. Every other piece leaves it by a
-    /// call, so the loop keeps its registers for the hit: a miss asks the seed (it holds nearly
-    /// every piece a new text misses); a piece longer than a key takes the slow path (common on a
-    /// warm encode, where the wide table or map answers it); the rest take
-    /// [`Self::tokenize_missed_piece`].
     #[inline(always)]
     fn tokenize_piece_in_place(
         &self,
@@ -4808,10 +3666,6 @@ impl NativeEncoder {
         }
     }
 
-    /// [`Self::tokenize_piece_in_place`] via [`ShortPieceKey::in_window_split`] for the chain's
-    /// template and non-word loops: the slow-path call stays out of the window check's
-    /// fall-through, so non-ASCII template prose and short units avoid spilling loop registers. The
-    /// block-words loop keeps [`Self::tokenize_piece_in_place`].
     #[inline(always)]
     fn tokenize_piece_in_place_split(
         &self,
@@ -4841,12 +3695,6 @@ impl NativeEncoder {
         }
     }
 
-    /// The rest of [`Self::tokenize_piece_in_place`] and [`Self::tokenize_piece_in_place_split`]
-    /// for a short piece their loop did not answer. `unseeded`: the seed did not answer it either,
-    /// so it goes to the slow path from a vacancy found by a second probe (a loop keeping the
-    /// vacancy across the seed's call ran more instructions on a hit). A piece the loop did not
-    /// probe to the end (no key by the one read, near the text's end, ids in the spill) takes
-    /// `tokenize_piece_at` whole.
     #[cold]
     #[inline(never)]
     #[expect(clippy::too_many_arguments)]
@@ -4869,9 +3717,6 @@ impl NativeEncoder {
         self.tokenize_piece_slow(model, &bytes[piece], vacancy, mapped, ids, cache)
     }
 
-    /// [`Self::tokenize_piece_at`] for a gap between two matches of a single-stage encoder, out of
-    /// line: the scanners' alternatives tile the text, so a gap is rare and its code stays out of
-    /// the per-piece loop.
     #[cold]
     #[inline(never)]
     fn tokenize_gap(
@@ -4886,16 +3731,6 @@ impl NativeEncoder {
         self.tokenize_piece_at(model, text, piece, mapped, ids, cache)
     }
 
-    /// The wait of a miss of a young thread or of one that shares (`PieceCache::shares`), asked by
-    /// [`Self::seeded`] and [`Self::seeded_raw`]. A miss within [`WAITING_GAP`] ids of the last
-    /// one, or any miss of a thread that shares, takes a one-id hole in the output and waits; up to
-    /// [`WAITING_PIECES`] are answered together ([`Self::answer_waiting`]), their far seed and
-    /// learned-table lines read at once (measured: a first sight of a word list 15 to 17 %
-    /// faster, new text of 16 tokens 5 to 10 %, of 256 tokens 8 to 12 %).
-    /// [`Self::seeded`] queues a close miss itself while both lists have room and no answer is due;
-    /// this is the rest. False for a miss that stands alone: the seed answers it where it is met.
-    /// True for a piece that waits; the waiting pieces are answered here, this one last, when there
-    /// are as many as are answered together or the miss is not close behind the last one.
     #[cold]
     #[inline(never)]
     fn waits(
@@ -4918,29 +3753,8 @@ impl NativeEncoder {
         true
     }
 
-    /// Answers the waiting pieces ([`Self::waits`]). First one byte of the tag and of the entry
-    /// each piece's seed walk begins on is read, piece after piece, so the far lines of all pieces
-    /// are in flight together; `std::hint::black_box` keeps the loop (a request: if not honoured,
-    /// the pieces are answered one by one, with the same ids). A first loop doing more per piece
-    /// keeps less of the gain (measured: one answer bit kept keeps half to seven tenths of it on a
-    /// first sight; a whole walk keeps seven tenths to all of it there and half or less on new text
-    /// of 16 tokens).
-    ///
-    /// Then the pieces are answered, last hole first, each learned as [`Self::seeded`] and the slow
-    /// call learn it: at its vacancy, unless the cache was cleared since the waiting pieces were
-    /// last answered (`PieceCache::answered_clears`), when the piece asks the table again. A one-id
-    /// answer is written into its hole; any other waits in the thread's scratch list, and one pass
-    /// from the last hole down places them all, so each id behind a hole moves once. A piece first
-    /// reads the thread's table at its recorded vacancy slot: one met twice while it waited is
-    /// answered from that hit, with no second seed probe, merge, `keep` or insert.
-    ///
-    /// A thread that shares (`PieceCache::shares`) then asks what the threads have merged
-    /// ([`Self::learned_pieces`], lines read early behind the seed's): a piece it holds is kept the
-    /// way a seeded piece is; one it does not hold is merged and told to it. The thread counts
-    /// these asks and those answered, and rests where it answers under one in two
-    /// (`PieceCache::judge_asks`). The merge asks no model (the table's, or the character symbols'
-    /// on the sentencepiece path), so a piece waits only where every short piece is merged so
-    /// ([`Self::seeded`], [`Self::seeded_raw`]).
+    /// `std::hint::black_box` keeps the touch loop; if not honoured, the pieces are answered one by
+    /// one with the same ids.
     #[cold]
     #[inline(never)]
     fn answer_waiting(&self, ids: &mut Vec<u32>, cache: &mut PieceCache) {
@@ -4959,11 +3773,8 @@ impl NativeEncoder {
             }
             std::hint::black_box(touched);
         }
-        // The answers that are not one id: the hole of each and where its ids
-        // begin in the scratch list, the last hole first.
         let mut late = [(0usize, 0usize); WAITING_PIECES];
         let mut late_len = 0;
-        // The asks of the learned table here, and those it answers.
         let (mut asked, mut of_use) = (0u32, 0u32);
         let batch_fits = cache.batch_fits(cache.share, waiting.len());
         answer.clear();
@@ -4975,10 +3786,6 @@ impl NativeEncoder {
             let key = piece.vacancy.key();
             let mut one = None;
             let from = answer.len();
-            // No clear since these pieces queued: inspect the recorded vacancy slot once. An empty
-            // slot with an unchanged mask proves the key is not yet in `cache.packed` (no
-            // re-probe); a key match answers an in-batch duplicate without probing `self.seed`,
-            // merging or `remember_seeded`.
             let mut fresh_vacancy = None;
             let mut need_reprobe = cache.answered_clears != cache.clears;
             if !need_reprobe {
@@ -5028,14 +3835,12 @@ impl NativeEncoder {
                 }
             }
             if let Some(fresh) = fresh_vacancy {
-                // Neither `cache.packed` nor `self.seed` holds the piece:
-                // check `learned` (when sharing) or merge it once.
                 std::hint::cold_path();
                 let mut answered_from_learned = false;
                 if let Some(learned) = learned {
-                    // This read ends with the block, before `learned.learn` below takes the write
-                    // lock: a writer needs the part to itself, and its `try_write` would skip the
-                    // piece silently otherwise.
+                    // This read ends with the block, before `learned.learn` takes the write lock: a
+                    // writer needs the part to itself, and its `try_write` would skip the piece
+                    // silently otherwise.
                     let part = learned.read(key);
                     let held = part
                         .as_deref()
@@ -5055,8 +3860,6 @@ impl NativeEncoder {
                         "every short piece is merged"
                     );
                     if let Some(chars) = &self.chars {
-                        // A piece is cut between characters:
-                        // nothing of it is replaced here.
                         chars.merge_raw_bytes(piece, &mut cache.symbols, &mut answer);
                     } else if let Some(table) = &self.merges {
                         if piece.is_ascii() || !table.merge_preformed(piece, &mut answer) {
@@ -5076,8 +3879,6 @@ impl NativeEncoder {
             match one {
                 Some(id) => ids[piece.at] = id,
                 None if answer.len() == from => {
-                    // No id (a table that merges every short piece gives no such answer): the hole
-                    // closes, and the holes behind it move with the ids.
                     ids.remove(piece.at);
                     for (at, _) in &mut late[..late_len] {
                         *at -= 1;
@@ -5089,7 +3890,6 @@ impl NativeEncoder {
                 }
             }
         }
-        // Each answer goes in front of the ids behind its hole.
         let mut rest = ids.len();
         let mut to = rest + answer.len() - late_len;
         ids.resize(to, 0);
@@ -5117,10 +3917,6 @@ impl NativeEncoder {
         }
     }
 
-    /// The answer of a waiting piece that `table` (the seed, or a part of the learned table) holds
-    /// as `entry`: its one id returned, or its ids appended to `answer`. The entry is kept in the
-    /// thread's table at `vacancy` as a copy ([`ShortPieceTable::keep`]) or, where that table takes
-    /// no copy, remembered from its ids.
     #[inline(always)]
     fn keep_answer(
         &self,
@@ -5142,9 +3938,6 @@ impl NativeEncoder {
         one
     }
 
-    /// Answers the pieces that still wait when the units of an encode call are done (one unit on
-    /// the pool) ([`Self::answer_waiting`]). Done here, not at each unit's end, so `encode_unit`,
-    /// which holds the loops over the pieces, keeps the text and the frame it had.
     #[inline(always)]
     fn answer_rest(&self, ids: &mut Vec<u32>, cache: &mut PieceCache) {
         if !cache.waiting.is_empty() {
@@ -5152,32 +3945,13 @@ impl NativeEncoder {
         }
     }
 
-    /// A short piece the thread's table missed (`vacancy`), answered when the encoder's seed holds
-    /// it: the ids appended, and the seed's entry kept at the vacancy as a copy
-    /// ([`ShortPieceTable::keep`]), which saves a first-sight word the slow path's frame and an
-    /// insert from its ids (70 to 75 instructions a word, counted). False when the seed does not
-    /// hold it: the slow path merges it. Out of line and cold: inlined at the probe's miss it cost
-    /// every hit up to ten instructions, a plain call up to twenty-three; cold, a hit costs what it
-    /// did or less (counted).
     #[cold]
     #[inline(never)]
     fn seeded(&self, vacancy: Vacancy, ids: &mut Vec<u32>, cache: &mut PieceCache) -> bool {
-        // A young thread's miss close behind another waits (`Self::waits`). A thread whose table
-        // has outgrown its reservation merges most of what it misses, and waiting gains nothing
-        // then (counted: waiting cost 15 instructions a token on new text of 32k tokens, 2 to 5 on
-        // 500k), until it shares (`PieceCache::shares`): a miss then asks the learned table before
-        // its merge, whose lines are far, and waits for the others. A miss does not wait where a
-        // short piece may need the model (`Self::misses_wait`). Three compares before the seed's
-        // read, not a call: two first sights in a row read their far lines together only while both
-        // fit the processor's window, and a few dozen instructions more before the read made a
-        // first sight 4 to 25 % slower (measured on word lists).
         if (cache.packed.slots() <= THREAD_BACKING_SLOTS || cache.shares) && self.misses_wait {
             let at = ids.len();
             let near = at.wrapping_sub(cache.last_miss) <= WAITING_GAP;
             cache.last_miss = at;
-            // A miss close behind the last one is listed here while both lists have room and no
-            // answer is due: one call a piece, not two (counted: 54 instructions a piece to its
-            // place on the list, 82 through `Self::waits`).
             if near
                 && cache.waiting.len() < cache.waiting.capacity()
                 && cache.waiting.len() + 1 < WAITING_PIECES
@@ -5194,9 +3968,6 @@ impl NativeEncoder {
         self.seeded_alone(vacancy, ids, cache)
     }
 
-    /// [`Self::seeded`] for a piece of the sentencepiece path, whose character symbols merge every
-    /// piece with no model: a young thread's miss waits as well ([`Self::waits`]) where the seed is
-    /// far (`NEAR_SEED_SLOTS`); else the seed answers where the piece is met.
     #[cold]
     #[inline(never)]
     fn seeded_raw(&self, vacancy: Vacancy, ids: &mut Vec<u32>, cache: &mut PieceCache) -> bool {
@@ -5211,8 +3982,6 @@ impl NativeEncoder {
         self.seeded_alone(vacancy, ids, cache)
     }
 
-    /// The seed's answer where the piece is met: the body of
-    /// [`Self::seeded`] and of [`Self::seeded_raw`], compiled into both.
     #[inline(always)]
     fn seeded_alone(&self, vacancy: Vacancy, ids: &mut Vec<u32>, cache: &mut PieceCache) -> bool {
         let Ok(entry) = self.seed.probe(vacancy.key()) else {
@@ -5227,18 +3996,12 @@ impl NativeEncoder {
         true
     }
 
-    /// [`Self::remember_piece`] for a seeded piece the thread's table did not keep as a copy: its
-    /// ids are in the seed's spill, or the table is at its fill bound or the thread at its share.
-    /// The rare case, out of line so that [`Self::seeded`] keeps no frame for it.
     #[cold]
     #[inline(never)]
     fn remember_seeded(&self, vacancy: Vacancy, start: usize, ids: &[u32], cache: &mut PieceCache) {
         self.remember_piece(&[], Some(vacancy), start, ids, cache);
     }
 
-    /// The rest of [`Self::tokenize_piece`], out of line, for a piece the thread's packed table and
-    /// the seed do not hold: the longer pieces' cache, the merge or the model, and the cache
-    /// insert.
     #[inline(never)]
     fn tokenize_piece_slow(
         &self,
@@ -5250,8 +4013,6 @@ impl NativeEncoder {
         cache: &mut PieceCache,
     ) -> Result<(), Fallback> {
         let cacheable = bytes.len() <= LONG_PIECE_MAX_BYTES;
-        // A piece of 16 to 32 bytes is the wide table's when its ids fit an
-        // entry; one the table does not hold may still be the map's.
         let wide = match vacancy {
             None => WideKey::of(bytes),
             Some(_) => None,
@@ -5266,23 +4027,17 @@ impl NativeEncoder {
             }
         }
         let start = ids.len();
-        // A piece this thread has not met and the seed does not hold (see `Self::seeded`): merged,
-        // by the table or by the model for a table that declined.
         debug_assert!(
             self.chars.is_none(),
             "a sentencepiece piece takes tokenize_raw_piece_slow"
         );
-        // A piece holding a byte the table has no token for is the
-        // model's (see `MergeTable::lacks_a_token_for`).
         if let Some(table) = self
             .merges
             .as_ref()
             .filter(|table| !table.lacks_a_token_for(bytes))
         {
             // Under `ignore_merges` a piece that is an entry is that entry: the model's map is
-            // asked when the piece can be one (the lookup maps the piece to the alphabet as a
-            // string, hashes it and probes the map: a memory latency and more on a cold piece,
-            // measured).
+            // asked when the piece can be one.
             let whole = if table.ignore_merges
                 && self.may_be_entry(vacancy.map(|vacancy| vacancy.key()), bytes)
             {
@@ -5292,9 +4047,6 @@ impl NativeEncoder {
             };
             match whole {
                 Some(id) => ids.push(id),
-                // A cold piece of a unit with a non-ASCII byte merges from its pre-formed
-                // characters when it has them (that path reads the piece's bytes itself); a piece
-                // of an ASCII unit never reads that analysis.
                 None => {
                     if cache.unit_ascii || !table.merge_preformed(bytes, ids) {
                         table.merge(bytes, ids);
@@ -5311,12 +4063,6 @@ impl NativeEncoder {
         Ok(())
     }
 
-    /// Remembers `ids[start..]` as the encoding of `piece` in the thread's cache, each tier within
-    /// the thread's share: the packed table for a piece with a key; else the wide table (at most 32
-    /// bytes and seven ids) or the map up to `CACHED_PIECE_MAX_BYTES`; else the long tier, by
-    /// bytes, up to `LONG_PIECE_MAX_BYTES`. Inlined into both slow paths: out of line it costs a
-    /// call frame per cache miss, four to eight instructions a token on a cold byte-level text
-    /// (counted).
     #[inline(always)]
     fn remember_piece(
         &self,
@@ -5359,12 +4105,6 @@ impl NativeEncoder {
         }
     }
 
-    /// A unit of the sentencepiece path (see [`sentencepiece`]): the raw text cut into pieces by
-    /// the character tables, each probed in the thread's cache by its raw bytes (key read as in
-    /// [`Self::tokenize_piece_at`]), a miss merged from its raw text with a space read as the
-    /// marker. The word marker before the text (`marker`) joins the first piece as a space, or
-    /// stands alone when no token bridges it to the first byte. Nothing on this path declines a
-    /// piece.
     #[inline(never)]
     fn encode_sentencepiece(
         &self,
@@ -5374,10 +4114,6 @@ impl NativeEncoder {
         ids: &mut Vec<u32>,
         cache: &mut PieceCache,
     ) {
-        // A unit under this length keeps the walk below, which asks each piece whether it is the
-        // first and reads a key near the end of the text inside the loop: the other walk's scan to
-        // the first cut and its call for each piece near the end cost a short unit more than its
-        // few pieces gain (counted on units between added tokens).
         const LONG_UNIT_BYTES: usize = 256;
         if text.len() >= LONG_UNIT_BYTES
             && self.encode_long_sentencepiece_unit(chars, text, marker, ids, cache)
@@ -5409,11 +4145,6 @@ impl NativeEncoder {
         );
     }
 
-    /// [`Self::encode_sentencepiece`] for a long unit: the marker's piece is encoded before the
-    /// walk, which then asks no piece whether it is the first and reads a piece's key by one read
-    /// of the text where sixteen bytes stand from its start on. False, with nothing encoded, when a
-    /// prepended marker joins the text and no cut ends its piece near the start: the caller's walk
-    /// takes that unit. Out of line, so that each walk keeps its own loop.
     #[inline(never)]
     fn encode_long_sentencepiece_unit(
         &self,
@@ -5423,18 +4154,13 @@ impl NativeEncoder {
         ids: &mut Vec<u32>,
         cache: &mut PieceCache,
     ) -> bool {
-        // The marker piece's end is searched a byte at a time, so only this
-        // near the start: the caller's walk finds a later one by the block.
         const FIRST_CUT_BYTES: usize = 32;
         let bytes = text.as_bytes();
         let mut rest = text;
-        // Same marker test as in `Self::encode_sentencepiece`.
         if marker
             && (chars.prepends_to_a_marked_text()
                 || !(text.starts_with(' ') || text.starts_with(WORD_MARKER)))
         {
-            // The marker alone when no token bridges it to the first byte, else the marker and the
-            // text up to its first cut.
             let first = if chars.cuts_at(&[b' ', bytes[0]], 1) {
                 0
             } else {
@@ -5455,10 +4181,6 @@ impl NativeEncoder {
         true
     }
 
-    /// The piece `text[piece]` of a long sentencepiece unit, compiled into its walk's loop: the key
-    /// by its one read of the text, as in [`Self::tokenize_piece_in_place`], the packed table's
-    /// probe and a hit's ids, a spilled entry's too. A miss, a piece longer than a key and a short
-    /// piece the one read does not cover leave the loop by a call.
     #[inline(always)]
     fn tokenize_raw_piece(
         &self,
@@ -5477,8 +4199,6 @@ impl NativeEncoder {
         self.tokenize_keyed_raw_piece(chars, key, text, piece, ids, cache);
     }
 
-    /// [`Self::tokenize_raw_piece`] for a short piece its loop's one read does not cover: one with
-    /// fewer than sixteen bytes of the text from its start on, whose key is read on its own.
     #[cold]
     #[inline(never)]
     fn tokenize_raw_piece_off_loop(
@@ -5493,9 +4213,6 @@ impl NativeEncoder {
         self.tokenize_keyed_raw_piece(chars, key, text, piece, ids, cache);
     }
 
-    /// The piece `text[piece]` of a sentencepiece unit by its key, when it is short enough to have
-    /// one: the packed table's probe and the seed. The rest goes out of line, and the piece is cut
-    /// out of the text only there: a hit of the packed table or of the seed never pays for it.
     #[inline(always)]
     fn tokenize_keyed_raw_piece(
         &self,
@@ -5517,8 +4234,6 @@ impl NativeEncoder {
         self.tokenize_raw_piece_slow(chars, &text[piece], vacancy, ids, cache);
     }
 
-    /// The first piece of a unit the word marker goes before: the marker,
-    /// a space in the raw form, followed by the piece. Once per unit.
     #[inline(never)]
     fn tokenize_leading_piece(
         &self,
@@ -5541,10 +4256,6 @@ impl NativeEncoder {
         self.tokenize_raw_piece_slow(chars, &spaced, vacancy, ids, cache);
     }
 
-    /// The rest of [`Self::tokenize_raw_piece`], out of line, for a piece the thread's packed table
-    /// and the seed do not hold: the longer pieces' cache (by the raw bytes), the merge from its
-    /// character symbols (`CharSymbols::merge_raw`, a space read as the marker), and the cache
-    /// insert.
     #[inline(never)]
     fn tokenize_raw_piece_slow(
         &self,
@@ -5570,10 +4281,6 @@ impl NativeEncoder {
         self.remember_piece(bytes, vacancy, start, ids, cache);
     }
 
-    /// The calling thread's piece cache for this encoder, made at the thread's first encode with
-    /// it. From then on the thread counts toward every thread's share ([`Self::piece_cache_share`])
-    /// and, unless it is then a thread of a pool, among the threads that call
-    /// (`LEARNED_FROM_THREADS`).
     fn thread_piece_cache(&self) -> &RefCell<PieceCache> {
         self.piece_cache.get_or(|| {
             self.threads.fetch_add(1, Ordering::Relaxed);
@@ -5584,20 +4291,8 @@ impl NativeEncoder {
         })
     }
 
-    /// The calling thread's piece cache, borrowed for one encode call and within the thread's share
-    /// at its start. A thread whose share fell since it last read it (threads joined) clears its
-    /// count-bounded tiers (entries, packed or wide slots, map capacity; the map is made anew, the
-    /// packed table cut back inside its reservation, see `ShortPieceTable::clear`) and remakes its
-    /// long tier when it holds, empty slots too, more than four times the long share
-    /// (`PieceCache::remake_long`): the long tier then stays within four times the long share until
-    /// it next adds a long piece. The share is read once and kept for the call's misses, so a call
-    /// running when threads joined keeps its starting share. A thread that never encodes again
-    /// keeps what it had while the encoder lives (`LONG_PIECE_BYTES_TOTAL`). `PieceCache::shares`
-    /// is set here, before the clear, and turned on nowhere else: it holds for the call unless the
-    /// thread starts to rest (`PieceCache::judge_asks`); a thread whose rest a clear ends, or whose
-    /// tiers hold the entries its rest lasts, shares again from its next call. Waiting pieces left
-    /// by a call that ended on a declined piece or unwound (`Self::waits`) are dropped: their holes
-    /// stood in ids that are gone.
+    /// Waiting pieces left by a call that ended on a declined piece or unwound are dropped: their
+    /// holes stood in ids that are gone.
     fn piece_cache_for_call(&self) -> RefMut<'_, PieceCache> {
         let mut cache = self.thread_piece_cache().borrow_mut();
         let share = self.piece_cache_share();
@@ -5620,14 +4315,6 @@ impl NativeEncoder {
         cache
     }
 
-    /// [`Self::piece_cache_for_call`] for a call that encodes a text of `bytes` bytes, or a unit of
-    /// one. The thread's second call reads the merge table through once
-    /// (`MergeTable::read_through`), so first-sight pieces of later calls find its lines in the
-    /// caches; its first call does not, as the read is most of the time of a short first encode and
-    /// only later encodes pay it back. A first text of [`READ_AT_ONCE_BYTES`] or more has the read
-    /// before it. A call is one encoder call, not one prompt: a prompt encoded by segments is
-    /// several. The thread that loaded skips its read while the load's own is fresh
-    /// ([`Self::load_read_holds`]).
     fn piece_cache_for_text(&self, bytes: usize) -> RefMut<'_, PieceCache> {
         let mut cache = self.piece_cache_for_call();
         if cache.calls_to_read > 0 {
@@ -5645,19 +4332,12 @@ impl NativeEncoder {
         cache
     }
 
-    /// Whether the read that ended the load ([`Self::rehearse`]) stands in for the calling thread's
-    /// own at `now`: the thread is the one that loaded, and the read is less than
-    /// [`LOAD_READ_HOLDS`] old.
     fn load_read_holds(&self, now: Instant) -> bool {
         self.load_read.get().is_some_and(|&(loader, read_at)| {
             loader == std::thread::current().id() && now.duration_since(read_at) < LOAD_READ_HOLDS
         })
     }
 
-    /// Whether a piece the thread's cache and the seed missed can still be an entry of the
-    /// vocabulary: a short piece (`key`) only when the seed does not hold every short entry; a long
-    /// piece only when the filter over the long entries, when the seed's pass read them all, may
-    /// hold it (see `long_entries`).
     fn may_be_entry(&self, key: Option<ShortPieceKey>, bytes: &[u8]) -> bool {
         match key {
             Some(_) => !self.seed_covers_short_entries,
@@ -5668,19 +4348,12 @@ impl NativeEncoder {
         }
     }
 
-    /// The piece in the byte-level alphabet, the form the model's vocabulary is keyed by, written
-    /// into `mapped`.
     fn mapped<'m>(&self, bytes: &[u8], mapped: &'m mut String) -> &'m str {
         mapped.clear();
         mapped.extend(bytes.iter().map(|&b| self.alphabet[usize::from(b)]));
         mapped
     }
 
-    /// One thread's share of the piece cache (`PIECE_CACHE_CAPACITY` says what a share bounds): the
-    /// total shared among the threads that have encoded with this encoder, `PIECE_CACHE_CAPACITY`
-    /// at most, and where the threads share what they merge ([`Self::enough_callers`]) a part of
-    /// that (`GROWN_SHARE_PART`), beside the table that keeps it for all of them
-    /// ([`Self::learned_pieces`]).
     fn piece_cache_share(&self) -> usize {
         let threads = self.threads.load(Ordering::Relaxed).max(1);
         let share = (PIECE_CACHE_TOTAL_CAPACITY / threads).clamp(1, PIECE_CACHE_CAPACITY);
@@ -5691,19 +4364,10 @@ impl NativeEncoder {
         }
     }
 
-    /// Whether the threads of this encoder share what they merge: a miss of theirs can ask the
-    /// learned table, which only a miss that waits does (`Self::misses_wait`), and enough threads
-    /// call (`LEARNED_FROM_THREADS`). The cut of a thread's share ([`Self::piece_cache_share`]) and
-    /// `PieceCache::shares` both follow it, so an encoder whose misses never reach the table keeps
-    /// every thread's whole share.
     fn enough_callers(&self) -> bool {
         self.misses_wait && self.callers.load(Ordering::Relaxed) >= LEARNED_FROM_THREADS
     }
 
-    /// What the threads have merged ([`LearnedPieces`]), made at the first ask, which is the first
-    /// miss of a thread that shares (`PieceCache::shares`): for twice the entries the threads that
-    /// have encoded with this encoder by then keep themselves, half of what they held before the
-    /// table (see `GROWN_SHARE_PART`). Threads that join later share the table as it was made.
     fn learned_pieces(&self) -> &LearnedPieces {
         self.learned.get_or_init(|| {
             let threads = self.threads.load(Ordering::Relaxed).max(1);
@@ -5711,8 +4375,6 @@ impl NativeEncoder {
         })
     }
 
-    /// Bytes of long pieces one thread may hold: the total shared among the threads that have
-    /// encoded with this encoder, `LONG_PIECE_BYTES_CAPACITY` at most.
     fn long_piece_bytes_share(&self) -> usize {
         (LONG_PIECE_BYTES_TOTAL / self.threads.load(Ordering::Relaxed).max(1))
             .min(LONG_PIECE_BYTES_CAPACITY)

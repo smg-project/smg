@@ -81,10 +81,8 @@ fn test_find_api_key() {
 fn test_api_key_hashing() {
     let entry = ApiKeyEntry::new("test", "Test Key", "my-secret-key", Role::Admin);
 
-    // Verify the correct key works
     assert!(entry.verify("my-secret-key"));
 
-    // Verify wrong keys don't work
     assert!(!entry.verify("wrong-key"));
     assert!(!entry.verify("my-secret-ke")); // prefix
     assert!(!entry.verify("my-secret-keyy")); // suffix
@@ -96,9 +94,7 @@ fn test_api_key_debug_redacts_hash() {
     let entry = ApiKeyEntry::new("test", "Test Key", "secret", Role::Admin);
     let debug_str = format!("{entry:?}");
 
-    // Should contain REDACTED, not the actual hash
     assert!(debug_str.contains("[REDACTED]"));
-    // Should not contain the key or hash bytes
     assert!(!debug_str.contains("secret"));
 }
 

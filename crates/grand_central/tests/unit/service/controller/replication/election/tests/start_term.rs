@@ -1,5 +1,3 @@
-//! The clock, stored terms and accepted gateway floors bound each new take.
-
 use std::{
     fs,
     sync::atomic::AtomicU64,
@@ -196,7 +194,6 @@ async fn a_lone_retake_retries_at_the_next_second_even_with_a_minute_between_ren
     assert!(lines.contains("next_term=41"), "{lines}");
 }
 
-/// A standby's start term bounds only its own takes.
 #[test]
 fn a_standby_that_starts_later_follows_the_holder_under_its_lower_term() -> Result<(), ElectError> {
     let now = Instant::now();
@@ -251,8 +248,6 @@ fn a_shared_take_reaches_the_clock_and_exceeds_the_record_and_floor() -> Result<
     Ok(())
 }
 
-/// Only an elector alone waits for its clock. A shared take leads as its
-/// record allows, also above its clock's second.
 #[test]
 fn only_an_elector_alone_waits_for_its_clock() -> Result<(), ElectError> {
     let settings = ElectionSettings::default();
@@ -447,7 +442,8 @@ fn one_step(candidate: &mut Elector, store: &Arc<MemoryStore>) -> ElectionObserv
     let (standing, _) = watch::channel(ElectionObservation::default());
     let (stop, words) = mpsc::channel();
     stop.send(Word::Stop).expect("stop after the first look");
-    run_loop(candidate, store, &standing, &words)
+    let failed = StepFailures::default();
+    run_loop(candidate, store, &standing, &words, &failed)
 }
 
 #[test]
@@ -849,8 +845,9 @@ fn a_release_that_reads_a_term_past_the_ceiling_still_answers_the_word() -> Resu
         ..held.clone().expect("the held record")
     };
     lease.write(held.as_ref(), &corrupt)?;
-    assert_eq!(step_down(&mut leader, Some(TERM_CEILING - 1)), None);
-    assert_eq!(step_down(&mut leader, None), Some(true));
+    let count = StepFailures::default();
+    assert_eq!(step_down(&mut leader, Some(TERM_CEILING - 1), &count), None);
+    assert_eq!(step_down(&mut leader, None, &count), Some(true));
     assert!(leader.is_holder(), "the release is tried again");
     Ok(())
 }

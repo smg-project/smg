@@ -1,18 +1,5 @@
-//! Session ownership for regular TokenSpeed direct-ZMQ generation.
-//!
-//! `SMG_TOKENSPEED_SESSION_CACHE` defaults to `off`. With `tag`, the gateway
-//! forwards `X-SMG-Session-ID` as the worker's negotiated `cache_session_id`.
-//! With `demote`, it also uses `X-SMG-Parent-Session-ID` to send a
-//! `demote_sessions` hint for idle children when their parent returns.
-//! Override the two names with `SMG_TOKENSPEED_SESSION_ID_HEADER` and
-//! `SMG_TOKENSPEED_PARENT_SESSION_ID_HEADER`.
-//! A trusted ingress must supply IDs unique across the worker's traffic and
-//! route each family through the same gateway and worker for idle tracking.
-//! A tagged request requires every rank on the connection to support the
-//! session field. Untagged requests can also use older or mixed-version workers.
-//! A child becomes eligible for demotion on a successful engine finish. If
-//! the gateway matches a stop string and aborts the remaining stream first,
-//! that request contributes no completed child for its parent to demote.
+//! `SMG_TOKENSPEED_SESSION_CACHE` (off, tag or demote) defaults to off. A trusted ingress must
+//! supply unique IDs and route each family through the same gateway and worker.
 
 use std::{env::VarError, ffi::OsString, sync::LazyLock};
 
@@ -126,7 +113,6 @@ fn header_id<'a>(
     Ok(Some(value))
 }
 
-/// Only these two HTTP header entries reach a regular generation's submit.
 /// Keeping all values lets the TokenSpeed arm reject duplicate IDs.
 pub(crate) struct CacheSessionHeaders<'a> {
     names: Result<&'a (HeaderName, HeaderName), &'static str>,

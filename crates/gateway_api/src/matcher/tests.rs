@@ -9,7 +9,6 @@ use crate::{
     crds::HTTPRouteSpec,
 };
 
-/// A route for the tests: its name, creation second and spec.
 struct TestRoute {
     name: &'static str,
     created: i64,
@@ -28,8 +27,6 @@ fn backend(name: &str) -> WeightedBackends {
     }])
 }
 
-/// The entries the routes put on a listener with `listener_host`. Each
-/// rule's backend is a Service named `<route>-<rule index>`.
 fn entries(listener_host: Option<&str>, routes: &[TestRoute]) -> Vec<RouteEntry> {
     let mut out = Vec::new();
     for route in routes {
@@ -78,7 +75,6 @@ fn table(listener_host: Option<&str>, routes: &[TestRoute]) -> RouteTable {
     )])
 }
 
-/// The Service the request lands on, or `None` for 404.
 fn route_to(
     table: &RouteTable,
     host: &str,
@@ -139,7 +135,6 @@ fn exact_beats_prefix_and_longest_prefix_wins() {
 
 #[test]
 fn prefix_matches_whole_path_elements_and_trailing_slash() {
-    // Without trailing slash: matches `/abc`, `/abc/`, `/abc/def`, not `/abcdef`.
     let no_slash = table(
         None,
         &[TestRoute {
@@ -174,8 +169,7 @@ fn prefix_matches_whole_path_elements_and_trailing_slash() {
     }
     assert!(route_to(&with_slash, "a", "GET", "/v2foo", &[]).is_none());
 
-    // A trailing slash does not lengthen the prefix: `/v2/` loses to the
-    // longer `/v2/chat`.
+    // A trailing slash does not lengthen the prefix: `/v2/` loses to the longer `/v2/chat`.
     let longer = table(
         None,
         &[TestRoute {
@@ -376,8 +370,6 @@ fn route_hostname_specificity_beats_path_on_an_exact_listener() {
             },
         ],
     );
-    // The exact-host route wins with `/` over the wildcard route's `/v1`
-    // and the hostname-less route's `/v1/chat`.
     assert_eq!(
         route_to(&t, "api.example.com", "GET", "/v1/chat", &[]).as_deref(),
         Some("exact-0")
@@ -435,7 +427,6 @@ fn exact_hostname_beats_wildcard_beats_catch_all() {
         route_to(&t, "LLM.example.com:8080", "GET", "/v1/x", &[]).as_deref(),
         Some("exact-0")
     );
-    // A rule that does not match falls through to less specific hostnames.
     assert_eq!(
         route_to(&t, "llm.example.com", "GET", "/v2", &[]).as_deref(),
         Some("wild-0")
@@ -486,7 +477,6 @@ fn route_hostnames_intersect_the_listener_hostname() {
         Some("inherit-0")
     );
     assert_eq!(route_to(&t, "bar.example.com", "GET", "/b", &[]), None);
-    // The listener admits no host outside its own hostname.
     assert_eq!(route_to(&t, "foo.other.com", "GET", "/", &[]), None);
 }
 
@@ -514,7 +504,6 @@ fn hostname_intersection() {
     assert_eq!(intersect("a.com", "b.com"), None);
     assert_eq!(effective_hostnames(None, &[]), Some(vec![]));
     assert_eq!(effective_hostnames(Some("a.com"), &[]), Some(vec![]));
-    // A route keeps its own hostnames, however the listener narrows them.
     assert_eq!(
         effective_hostnames(
             Some("API.example.com"),
@@ -704,7 +693,6 @@ fn redirect_location() {
         port.location("http", "a.com", 80, "/x", None, None),
         "https://a.com:8443/x"
     );
-    // IPv6 literals must be bracketed with and without an explicit port.
     assert_eq!(
         redirect.location("http", "2001:db8::1", 8080, "/x", None, None),
         "https://[2001:db8::1]/x"

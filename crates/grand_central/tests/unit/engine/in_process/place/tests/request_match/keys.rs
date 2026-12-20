@@ -1,7 +1,3 @@
-//! A routing key defined in the view applies across bindings. Without it, the matched
-//! binding's sessions rule supplies the key, if any. Debug builds check that the binding
-//! found before key extraction agrees with the decision's binding.
-
 use super::{
     sessions::{by_size, keyed_by_binding, moved, Host},
     *,
@@ -80,7 +76,6 @@ fn a_key_of_the_matched_header_leaves_its_lineage() {
     assert_eq!(host.sent(1, &[("x-talk", "conv_t3")]), first);
 }
 
-/// The plain ring honors a target even with binding-based keys. See `targets` for request matches.
 #[test]
 fn a_target_source_under_a_match_by_the_model_alone_places_as_before() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,

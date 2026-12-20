@@ -1,5 +1,3 @@
-//! `prefix_hash` shares the `ConsistentHash` scorer with `consistent_hashing`.
-
 use std::fmt;
 
 use crate::{
@@ -38,13 +36,11 @@ pub(crate) fn profile() -> ProfileSpec {
     }
 }
 
-/// Routing headers in priority order. `header` takes a name and whether it distinguishes clients.
 pub(crate) fn key_sources(header: impl Fn(&str, bool) -> KeySourceSpec) -> Vec<KeySourceSpec> {
     vec![header(MANUAL_SESSION_HEADER, false)]
 }
 
 /// Fold through the last whole block available within `tokens`, or return `0` for none.
-/// A short prompt or a host cap on hashes can limit the depth.
 pub(crate) fn prefix_key(tokens: u32, gates: Gates, facts: &RequestFacts<'_>) -> u64 {
     let depth = gates.whole_blocks(tokens, facts) as usize;
     match depth.min(facts.block_hashes.len()) {
@@ -53,8 +49,7 @@ pub(crate) fn prefix_key(tokens: u32, gates: Gates, facts: &RequestFacts<'_>) ->
     }
 }
 
-/// `blocks` must be positive and available. Fold under the request's cache namespace.
-/// Keep the loop out of line for requests with nothing to hash.
+/// `blocks` must be positive and available.
 #[inline(never)]
 fn folded(facts: &RequestFacts<'_>, blocks: usize) -> u64 {
     let hashes = facts.block_hashes[..blocks].iter();
@@ -71,8 +66,6 @@ const CHARS_PER_TOKEN: usize = 4;
 pub enum Head<'a> {
     /// Leading token IDs. Read each as four native-endian bytes in sequence, as the gateway does.
     Tokens(&'a [u32]),
-    /// Read all bytes of a routing value that takes precedence over the prompt.
-    /// For prompts without token IDs, read prefix bytes up to a character boundary.
     Text(&'a str),
 }
 
@@ -102,9 +95,7 @@ impl fmt::Debug for Head<'_> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct HeadRule<'a> {
-    /// Fallback depth in tokens when no boundary is reached.
     pub depth: u32,
-    /// The view's boundaries in tokens.
     pub boundaries: &'a [u32],
 }
 
@@ -117,12 +108,8 @@ impl<'a> HeadRule<'a> {
 }
 
 impl HeadRule<'_> {
-    /// Emit one head per reached boundary, shallowest first for ascending boundaries.
-    /// Prefer nonempty token IDs to text. Count four characters per token for text.
-    /// An empty prompt yields no heads. A nonempty prompt reaching no boundary yields
-    /// one head of `depth` tokens or the whole prompt if shorter.
-    /// Hosts building request facts must use this cut and reverse the positions to match
-    /// the gateway's deepest-first lookup.
+    /// Hosts building request facts must use this cut and reverse the positions to match the
+    /// gateway's deepest-first lookup.
     pub fn heads<'a>(
         self,
         tokens: Option<&'a [u32]>,
@@ -169,20 +156,14 @@ impl HeadRule<'_> {
     }
 }
 
-/// Block-hash rules for prompts without a leading key.
 #[derive(Debug)]
 pub(crate) struct Prefix {
-    /// Depth in tokens for [`prefix_key`] when no boundary is reached.
     pub(crate) tokens: u32,
-    /// The gates that hold the view's block size.
     pub(crate) gates: Gates,
-    /// The view's boundaries in tokens, ascending.
     pub(crate) boundaries: Box<[u32]>,
 }
 
 impl Prefix {
-    /// Fold on demand through the last whole block at `boundary`. The request must carry
-    /// that block to reach the boundary.
     pub(crate) fn at(&self, boundary: u32, facts: &RequestFacts<'_>) -> Option<u64> {
         let blocks = self.gates.whole_blocks(boundary, facts) as usize;
         let reached = blocks != 0 && blocks <= facts.block_hashes.len();

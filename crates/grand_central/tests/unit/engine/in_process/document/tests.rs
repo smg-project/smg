@@ -1,8 +1,3 @@
-//! The cases of a new document put in force on a running engine
-//! ([`InProcess::apply`]): each asks the engine's own entries, over a
-//! list of worker objects and the worker crate's registry, and none polls
-//! the engine's task.
-
 use std::{
     cell::{Cell, RefCell},
     panic::{catch_unwind, AssertUnwindSafe},
@@ -52,24 +47,16 @@ mod said_two_specs_on;
 mod start_warning;
 
 impl InProcess {
-    /// The engine with the document in force, for a case that asks a
-    /// function of a decision by itself. The document it shows is never
-    /// freed.
     pub(crate) fn loaded(&self) -> Loaded<'_, 'static> {
         self.under(Box::leak(Box::new(self.document.load_full())))
     }
 
-    /// The document in force, for a case that reads it past one statement.
-    /// It is never freed.
     pub(crate) fn standing_spec(&self) -> &'static AppliedSpec {
         &self.loaded().document.spec
     }
 
-    /// The engine whose document the process had no number left to name when it took it: no
-    /// profile a request may name bears one. The process numbers 65,535 names across all cases,
-    /// and a spec cannot spend them (each such profile holds a document of its own), so the
-    /// numbers are taken from the engine's own document. The caller holds the engine alone, so
-    /// the engine holds its document alone.
+    /// Each such profile holds a document of its own, so the 65,535 profile numbers of the process
+    /// cannot be spent by a spec; the numbers are taken from the engine's own document.
     pub(crate) fn with_no_number(self) -> Self {
         let mut document = Arc::into_inner(self.document)
             .expect("an engine no thread shares holds its document alone")
@@ -85,8 +72,6 @@ impl InProcess {
         }
     }
 
-    /// [`Loaded::decide_without_lease`] under the document in force, for a
-    /// case of an engine by itself: no world hands it a document.
     pub(crate) fn decide_without_lease(
         &self,
         maker: &impl LendsLists,
@@ -96,8 +81,6 @@ impl InProcess {
         self.under(&document).decide_without_lease(maker, now)
     }
 
-    /// [`Loaded::decide_decode_without_lease`] under the document in force, for a case of an
-    /// engine by itself. The case states no date of the pair's lease.
     pub(crate) fn decide_decode_without_lease(
         &self,
         maker: &impl LendsLists,
@@ -109,8 +92,6 @@ impl InProcess {
             .decide_decode_without_lease(maker, held, Default::default(), 0, now)
     }
 
-    /// [`Loaded::decide_encode_without_lease`] under the document in force, for a case of an
-    /// engine by itself: lent no room for its pair's sides' shadows.
     pub(crate) fn decide_encode_without_lease(
         &self,
         maker: &impl LendsLists,
@@ -121,8 +102,6 @@ impl InProcess {
         self.decide_encode_without_lease_beside(maker, items, placed, now, None)
     }
 
-    /// [`Loaded::decide_encode_without_lease`] under the document in
-    /// force, lent `sides` as its caller lends them.
     pub(crate) fn decide_encode_without_lease_beside(
         &self,
         maker: &impl LendsLists,
@@ -136,15 +115,11 @@ impl InProcess {
             .decide_encode_without_lease(maker, items, placed, None, now, sides)
     }
 
-    /// [`Loaded::count_shadow`] under the document in force, for a case of
-    /// an engine by itself.
     pub(crate) fn count_shadow(&self, said: Option<Shadowed>) {
         let document = self.in_force();
         self.under(&document).count_shadow(said);
     }
 
-    /// [`Loaded::decide_without_lease_beside`] under the document in force,
-    /// for a case of an engine by itself.
     pub(crate) fn decide_without_lease_beside(
         &self,
         maker: &impl LendsLists,
@@ -156,15 +131,11 @@ impl InProcess {
             .decide_without_lease_beside(maker, None, now, sides)
     }
 
-    /// [`Loaded::count_sides`] under the document in force, for a case of
-    /// an engine by itself.
     pub(crate) fn count_sides(&self, said: [Option<Shadowed>; 2], again: bool) {
         let document = self.in_force();
         self.under(&document).count_sides(said, again);
     }
 
-    /// [`Loaded::decide_decode_without_lease_beside`] under the document in force, for a case of
-    /// an engine by itself. The case states no date of the pair's lease.
     pub(crate) fn decide_decode_without_lease_beside(
         &self,
         maker: &impl LendsLists,
@@ -185,15 +156,11 @@ impl InProcess {
 }
 
 impl InForce {
-    /// The tables of the shadow decisions counted so far, for a case that
-    /// reads whether they were allocated or writes a count of its own.
     pub(in crate::engine::in_process) fn shadow_tables(&self) -> &OnceLock<Box<ShadowCounts>> {
         &self.shadow_tables
     }
 }
 
-/// A picker of a host's own build that picks among the workers it heard
-/// join, and names nobody while it heard none.
 #[derive(Debug, Default)]
 struct AmongJoined(Mutex<Vec<WorkerId>>);
 
@@ -226,8 +193,6 @@ impl Picker for AmongJoined {
     }
 }
 
-/// The `random` preset under the generation `number`, with [`AmongJoined`]
-/// in its pick's place.
 fn among_joined(number: u64) -> AppliedSpec {
     let mut stages = StageRegistry::builtin();
     let make = || -> Box<dyn Picker> { Box::new(AmongJoined::default()) };
@@ -240,8 +205,6 @@ fn among_joined(number: u64) -> AppliedSpec {
     spec.expect("the stages hold the picker")
 }
 
-/// A new document's stages hear the workers that stand, told by the call that puts it in
-/// force on its caller's thread: its first decision names one, where the first stage heard none.
 #[test]
 fn a_new_documents_stages_hear_the_standing_workers_before_its_first_decision() {
     let engine = InProcess::new(among_joined(1));
@@ -258,8 +221,6 @@ fn a_new_documents_stages_hear_the_standing_workers_before_its_first_decision() 
     assert_eq!(pick.trace.generation, 2, "under the new document");
 }
 
-/// The call tells the new document's stages each worker that stands as joined, then the ids
-/// that stand, as the task's whole read of the registry does. The replaced document hears none.
 #[test]
 fn a_new_document_is_told_each_join_and_then_the_ids_that_stand() {
     let (first, before) = hearing_spec_at(1);
@@ -282,7 +243,6 @@ fn a_new_document_is_told_each_join_and_then_the_ids_that_stand() {
     assert!(before.lock().is_empty(), "the document replaced hears none");
 }
 
-/// The sends the document in force counts for the worker `to` names.
 fn sends_to(engine: &InProcess, to: &Target) -> u32 {
     let row = Candidate {
         id: to.id,
@@ -293,9 +253,6 @@ fn sends_to(engine: &InProcess, to: &Target) -> u32 {
     credit.read(&RequestFacts::default(), &row).requests
 }
 
-/// The stock document `name` under the generation `number`, its profile's
-/// filters in the other order: they keep the same rows, and the profile has
-/// another text, so a running engine builds its stages new.
 fn stock_anew(name: &str, number: u64) -> AppliedSpec {
     let mut document = PolicySpec::preset(name).expect("a built-in preset");
     document.generation = number;
@@ -304,9 +261,6 @@ fn stock_anew(name: &str, number: u64) -> AppliedSpec {
     AppliedSpec::validate(&document).expect("the document validates")
 }
 
-/// The stock document `name` under the generation `number`, whose profile writes a report
-/// delay on its count of sends: no count of a stock document stands under those settings, so
-/// a running engine builds the count new, and it takes a copy.
 fn stock_delayed(name: &str, number: u64) -> AppliedSpec {
     let mut document = PolicySpec::preset(name).expect("a built-in preset");
     document.generation = number;
@@ -315,8 +269,6 @@ fn stock_delayed(name: &str, number: u64) -> AppliedSpec {
     AppliedSpec::validate(&document).expect("the document validates")
 }
 
-/// A count taken over at the call keeps what the standing count held for a worker that stands,
-/// after the call's joins and the task's whole read, which re-tells no joined worker.
 #[test]
 fn a_count_of_sends_taken_over_stands_behind_the_joins_told_at_an_apply() {
     let engine = InProcess::new(stock("least_load", 1));
@@ -341,8 +293,6 @@ fn a_count_of_sends_taken_over_stands_behind_the_joins_told_at_an_apply() {
     assert_eq!(sends_to(&engine, &sent_to), 1, "behind the read owed");
 }
 
-/// A count of sends built new drops a send to a worker that stands no more when the call returns.
-/// A count under the standing settings is kept, and lets it go at the task's next upkeep.
 #[test]
 fn a_send_to_a_worker_that_stands_no_more_is_not_taken_over_at_an_apply() {
     for (later, at_the_call) in [
@@ -373,9 +323,6 @@ fn a_send_to_a_worker_that_stands_no_more_is_not_taken_over_at_an_apply() {
     }
 }
 
-/// The `cache_aware` preset under the generation `number`, with its tree
-/// index. Where `credits`, its `prefix-affinity` writes the uncached
-/// credit.
 fn cache_aware_under(number: u64, credits: bool) -> AppliedSpec {
     use crate::document::spec::{ScoreSpec, ScoreStage};
     let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
@@ -390,8 +337,6 @@ fn cache_aware_under(number: u64, credits: bool) -> AppliedSpec {
     AppliedSpec::validate(&document).expect("the document validates")
 }
 
-/// The tokens the document in force counts as sent to the worker `to`
-/// names.
 fn tokens_sent_to(engine: &InProcess, to: &Target) -> u64 {
     let row = Candidate {
         id: to.id,
@@ -402,8 +347,6 @@ fn tokens_sent_to(engine: &InProcess, to: &Target) -> u64 {
     credit.read(&RequestFacts::default(), &row).tokens
 }
 
-/// From the call on, a document that writes the uncached credit counts a send to a holder at what
-/// is left to prefill, never under the mean `least-load` prefill; the standing count took it whole.
 #[test]
 fn a_later_document_that_writes_the_uncached_credit_counts_a_send_by_what_its_worker_holds() {
     const PROMPT: u32 = 4_096;
@@ -428,8 +371,6 @@ fn a_later_document_that_writes_the_uncached_credit_counts_a_send_by_what_its_wo
         guard.dispatched(now);
         sent_to
     };
-    // The prompt's first send is a miss and its second names the holder:
-    // both count whole under the standing document.
     let holder = send(0);
     assert_eq!(tokens_sent_to(&engine, &holder), u64::from(PROMPT));
     assert_eq!(send(1).id, holder.id, "the prompt goes back to its worker");
@@ -439,6 +380,8 @@ fn a_later_document_that_writes_the_uncached_credit_counts_a_send_by_what_its_wo
     applied.expect("a number above the standing one");
     let stood = tokens_sent_to(&engine, &holder);
     assert_eq!(send(2).id, holder.id, "the prompt goes back to its worker");
+    // The holder holds the whole prompt: nothing is left to prefill, so the send counts at the
+    // floor, the mean `least-load` prefill.
     assert_eq!(
         tokens_sent_to(&engine, &holder) - stood,
         u64::from(DEFAULT_MEAN_PREFILL_TOKENS),
@@ -446,9 +389,6 @@ fn a_later_document_that_writes_the_uncached_credit_counts_a_send_by_what_its_wo
     );
 }
 
-/// The stock document `least_load` under the generation `number`, with a second profile `late` of
-/// the same stages bound to a model no case asks for. `limits` are the milliseconds a send counts
-/// for under the stock profile and under `late`: two limits, so each reads a count of its own.
 fn two_limits(number: u64, limits: [u32; 2]) -> AppliedSpec {
     let mut document = PolicySpec::preset("least_load").expect("a built-in preset");
     document.generation = number;
@@ -469,8 +409,6 @@ fn two_limits(number: u64, limits: [u32; 2]) -> AppliedSpec {
     AppliedSpec::validate(&document).expect("the document validates")
 }
 
-/// The sends the document in force counts for the worker `to` names under
-/// the time limit `limit_ms`, as a decision at `now_micros` reads them.
 fn sends_under(engine: &InProcess, limit_ms: u32, to: &Target, now_micros: u64) -> u32 {
     let row = Candidate {
         id: to.id,
@@ -487,8 +425,6 @@ fn sends_under(engine: &InProcess, limit_ms: u32, to: &Target, now_micros: u64) 
     count.read(&facts, &row).requests
 }
 
-/// A count of sends built new holds each send its own time limit still counts, whichever
-/// standing count let it go: a send the one-ms count dropped is held once a document writes nine.
 #[test]
 fn a_count_under_another_limit_keeps_the_sends_that_limit_counts_at_an_apply() {
     let engine = InProcess::new(two_limits(1, [1, 9]));
@@ -510,8 +446,6 @@ fn a_count_under_another_limit_keeps_the_sends_that_limit_counts_at_an_apply() {
     assert_eq!(held, [1, 1], "under the limit that stood and a longer one");
 }
 
-/// A document whose number is not above the standing one is refused, and
-/// the standing document decides on.
 #[test]
 fn a_document_whose_number_is_not_above_the_standing_one_is_refused() {
     let engine = InProcess::new(stock("random", 2));
@@ -527,8 +461,6 @@ fn a_document_whose_number_is_not_above_the_standing_one_is_refused() {
     assert!(!standing.needs().loads, "the document that stood");
 }
 
-/// A handle keeps showing the document it was asked under, and a copy of
-/// it does: the engine decides under the next one meanwhile.
 #[test]
 fn a_handle_shows_the_document_it_was_asked_under() {
     let engine = InProcess::new(stock("random", 1));
@@ -540,8 +472,6 @@ fn a_handle_shows_the_document_it_was_asked_under() {
     assert_eq!(engine.spec().generation(), 2);
 }
 
-/// The `random` preset under the generation `number`, pairing by
-/// `pairing` and keeping every `sample`th decision.
 fn worded(number: u64, pairing: Pairing, sample: u32) -> AppliedSpec {
     let mut document = PolicySpec::preset("random").expect("a built-in preset");
     document.generation = number;
@@ -550,8 +480,6 @@ fn worded(number: u64, pairing: Pairing, sample: u32) -> AppliedSpec {
     AppliedSpec::validate(&document).expect("the document validates")
 }
 
-/// The two words a host reads by one load turn with each document an apply puts in force, as
-/// that document's own handle says them. A refused apply turns neither.
 #[test]
 fn the_two_words_a_host_reads_by_one_load_turn_where_a_document_is_put_in_force() {
     let said = |engine: &InProcess| (engine.pairing(), engine.keeps_sample());
@@ -575,8 +503,6 @@ fn the_two_words_a_host_reads_by_one_load_turn_where_a_document_is_put_in_force(
     assert_eq!(said(&engine), (Pairing::Strict, true), "what stood");
 }
 
-/// The fourth word of that load ([`InProcess::takes_profile_names`]), whether a binding lets a
-/// request name its profile, turns with each document put in force. A refused apply leaves it.
 #[test]
 fn the_word_on_profile_names_turns_where_a_document_is_put_in_force() {
     use crate::{document::spec::Override, stages::registry::StageRegistry};
@@ -605,8 +531,6 @@ fn the_word_on_profile_names_turns_where_a_document_is_put_in_force() {
     assert!(made.takes_profile_names(), "made under the word");
 }
 
-/// [`InProcess::named_profile`] answers the header's bytes whole (non-text too) where a binding
-/// says the word, an over-long name as the one byte no profile name holds; else no header is read.
 #[test]
 fn a_requests_profile_is_read_by_the_header_its_host_names() {
     use crate::{
@@ -615,7 +539,6 @@ fn a_requests_profile_is_read_by_the_header_its_host_names() {
         stages::registry::StageRegistry,
     };
 
-    /// A request whose headers must not be read.
     struct Unread;
     impl HeaderRead for Unread {
         fn header(&self, name: &str) -> Option<&[u8]> {
@@ -655,8 +578,6 @@ fn a_requests_profile_is_read_by_the_header_its_host_names() {
     );
 }
 
-/// [`InProcess::needs_ring`]: a request needs a ring if any of its phases places by one under the
-/// document in force. An apply turns the word each way; a refused apply leaves it.
 #[test]
 fn a_request_needs_a_ring_where_a_decision_of_its_phases_places_by_one() {
     use crate::engine::view::Phase;
@@ -687,8 +608,6 @@ fn a_request_needs_a_ring_where_a_decision_of_its_phases_places_by_one() {
     assert!(engine.needs_ring(&[Phase::Prefill, Phase::Single]));
     assert!(!engine.needs_ring(&[]), "no phase");
 
-    // The word turns back where a document with no ring picker is put in
-    // force, and a refused apply leaves it.
     let applied = engine.apply(checked(plain(), 3));
     applied.expect("a number above the standing one");
     assert!(!engine.needs_ring(&single), "no ring picker again");
@@ -700,8 +619,6 @@ fn a_request_needs_a_ring_where_a_decision_of_its_phases_places_by_one() {
     assert!(!made.needs_ring(&pair), "another phase's ring");
 }
 
-/// A word of a lease issued under a document replaced since is told to nobody: the stages that
-/// issued it decide no more, and the stages in force never heard of the lease.
 #[test]
 fn a_word_of_a_lease_of_a_replaced_document_is_told_to_nobody() {
     let (first, heard) = hearing_spec_at(1);
@@ -724,8 +641,6 @@ fn a_word_of_a_lease_of_a_replaced_document_is_told_to_nobody() {
     assert!(later.lock().is_empty(), "the stages in force hear none");
 }
 
-/// A maker that puts a new document in force on its engine while it makes
-/// its request, as a program's apply that lands inside a decision does.
 struct AppliesInside<'a> {
     asks: Asks<'a>,
     engine: &'a InProcess,
@@ -752,8 +667,6 @@ impl LendsLists for AppliesInside<'_> {
     }
 }
 
-/// A decision ends under the document it began under: one put in force while the decision makes its
-/// request changes nothing of it (trace, lease, issue). The next decision runs under the new one.
 #[test]
 fn a_document_put_in_force_inside_a_decision_decides_the_next_one() {
     let (first, heard) = hearing_spec_at(1);
@@ -778,8 +691,6 @@ fn a_document_put_in_force_inside_a_decision_decides_the_next_one() {
     assert_eq!(after.trace().generation, 2, "the next decision");
 }
 
-/// A decision kept as a sample is kept by the document it began under: one put in force meanwhile
-/// takes no record, which stands in the first document's ring and not the one in force.
 #[test]
 fn a_decision_is_kept_by_the_document_it_began_under() {
     let keeping_each = |number: u64| {
@@ -806,8 +717,6 @@ fn a_decision_is_kept_by_the_document_it_began_under() {
     assert_eq!(engine.explained(b"request"), None, "the ring in force");
 }
 
-/// The record of sent prompts is the engine's and stands across a new document: a prompt sent under
-/// one goes back to its worker under the next, at every seed, though its stages are built new.
 #[test]
 fn a_prompt_goes_back_to_its_worker_under_the_next_document() {
     let engine = InProcess::new(keyed_cache_aware(1));
@@ -841,9 +750,6 @@ fn a_prompt_goes_back_to_its_worker_under_the_next_document() {
     }
 }
 
-/// The `random` preset as `edit` leaves it. Ahead of `edit` it bears the
-/// generation `number`, and its profile is picked by the `hears` of
-/// `stages` ([`hearing_stages`]): an `edit` may turn either.
 fn hearing_over(
     stages: &StageRegistry,
     number: u64,
@@ -858,15 +764,12 @@ fn hearing_over(
     spec.expect("the stages hold the picker")
 }
 
-/// The words the picker a table built at the place `at` heard, in order.
 fn words(built: &Mutex<Vec<Heard>>, at: usize) -> Vec<&'static str> {
     let heard = Arc::clone(&built.lock()[at]);
     let words = heard.lock().iter().map(|word| word.0).collect();
     words
 }
 
-/// A later document keeps the stages of a profile whose name and text did not change: its
-/// picker is told no worker again, and the whole read the call owes names it the ids and no join.
 #[test]
 fn a_later_document_keeps_the_stages_of_a_profile_whose_text_did_not_change() {
     let (stages, built) = hearing_stages();
@@ -896,8 +799,6 @@ fn a_later_document_keeps_the_stages_of_a_profile_whose_text_did_not_change() {
     assert!(words(&built, 1).is_empty());
 }
 
-/// A stage a later document builds new is told the workers that stand by the call, beside a stage
-/// the document kept, which is told none. The document changes the text of one of its two profiles.
 #[test]
 fn a_stage_built_new_is_told_the_workers_that_stand_beside_a_stage_kept() {
     let (stages, built) = hearing_stages();
@@ -917,8 +818,6 @@ fn a_stage_built_new_is_told_the_workers_that_stand_beside_a_stage_kept() {
     assert!(words(&built, 2).is_empty(), "the one let go for the kept");
 }
 
-/// [`hearing_over`]'s edit that adds the profile `second`, picked by
-/// `hears` too and bound to a model no case asks for.
 fn second_profile(document: &mut PolicySpec) {
     let profile = document.profiles["random"].clone();
     document.profiles.insert("second".into(), profile);
@@ -933,16 +832,12 @@ fn second_profile(document: &mut PolicySpec) {
     document.bindings.insert(0, elsewhere);
 }
 
-/// [`second_profile`] with the filters of `second` in the other order: the
-/// profile has another text, and `random` the same.
 fn second_anew(document: &mut PolicySpec) {
     second_profile(document);
     let second = document.profiles.get_mut("second");
     second.expect("the profile added").filter.reverse();
 }
 
-/// A word of a lease an earlier document issued reaches the stages that stood under that document
-/// and the document in force kept, and no stage built since, which never heard the lease's issue.
 #[test]
 fn an_older_requests_words_reach_the_stages_that_stood_under_its_document() {
     let (stages, built) = hearing_stages();
@@ -965,8 +860,6 @@ fn an_older_requests_words_reach_the_stages_that_stood_under_its_document() {
 
     first.dispatched(now);
     second.dispatched(now);
-    // Pickers by build place: `random` (first document, kept by both later ones), `second`
-    // (replaced by the second document's), and that one (kept by the third).
     let kept_from_the_first = ["issued", "issued", "dispatched", "dispatched"];
     assert_eq!(words(&built, 0), kept_from_the_first);
     assert_eq!(words(&built, 1), ["issued"], "replaced: it hears no more");
@@ -980,8 +873,6 @@ fn an_older_requests_words_reach_the_stages_that_stood_under_its_document() {
     }
 }
 
-/// What a store reads for a lease on its file is the stages that stood under the lease's
-/// generation ([`Loaded::hearing`]), none built since, though a later document kept that one too.
 #[cfg(feature = "controller")]
 #[test]
 fn a_stage_built_since_a_leases_generation_and_kept_later_did_not_stand_at_it() {
@@ -1002,12 +893,8 @@ fn a_stage_built_since_a_leases_generation_and_kept_later_did_not_stand_at_it() 
         let side = Side::Single;
         stood.dispatched_stages(&lease, &Target::default(), side, 0);
     }
-    // Pickers by build place: `random` (first document, kept by both later ones) and the second
-    // document's `second`, kept by the third.
     assert_eq!(words(&built, 0), ["dispatched", "dispatched"]);
     assert_eq!(words(&built, 3), ["dispatched"], "born under the second");
-    // A lease of the document's own generation is heard by the document's
-    // whole engine, and one of a generation above it by nobody.
     let held = engine.spec();
     let own = held.under(&engine).hearing(3);
     let own = own.expect("the standing generation");
@@ -1022,9 +909,6 @@ fn a_stage_built_since_a_leases_generation_and_kept_later_did_not_stand_at_it() 
         held.under(&engine).hearing(4).is_none(),
         "no stage booked it"
     );
-    // A fourth document builds `second` anew: a lease of its generation reaches the picker it
-    // built, which stood by no earlier generation (the engine whole hears it, not what the
-    // engine kept alone).
     let applied = engine.apply(hearing_over(&stages, 4, second_profile));
     applied.expect("a number above the standing one");
     let held = engine.spec();
@@ -1040,8 +924,6 @@ fn a_stage_built_since_a_leases_generation_and_kept_later_did_not_stand_at_it() 
     assert_eq!(words(&built, 3).len(), 2, "replaced: it hears no more");
 }
 
-/// On a host with a file of leases, a lease of the last generation a document can bear reaches
-/// every profile of the document, `u64::MAX`'s too; a first document's lease, the kept one alone.
 #[cfg(feature = "controller")]
 #[test]
 fn a_lease_of_the_last_generation_reaches_the_profile_its_document_built() {
@@ -1058,8 +940,6 @@ fn a_lease_of_the_last_generation_reaches_the_profile_its_document_built() {
     let own = held.under(&engine).hearing(u64::MAX);
     let own = own.expect("the standing generation");
     own.dispatched_stages(&lease(u64::MAX), &Target::default(), side, 0);
-    // Pickers by build place: `random` of the first document (kept), the one let go for it, and
-    // the `second` the last document built.
     assert_eq!(words(&built, 0), ["dispatched"]);
     assert_eq!(words(&built, 2), ["dispatched"], "built under the last");
     let older = held.under(&engine).hearing(1);
@@ -1070,14 +950,10 @@ fn a_lease_of_the_last_generation_reaches_the_profile_its_document_built() {
     assert!(words(&built, 1).is_empty(), "let go untold");
 }
 
-/// A document holds each profile once, whatever generations made them, and nothing for an
-/// earlier generation: [`InForce::stood_at`] tells a lease's word by the profiles' own generations.
 #[test]
 fn a_document_holds_each_profile_once_whatever_generations_made_them() {
     const DOCUMENTS: u64 = 12;
     let (stages, built) = hearing_stages();
-    // `random` and a profile `more-<n>` for each generation from the
-    // second to `count`, each bound to a model no case asks for.
     let grown = |count: u64| {
         move |document: &mut PolicySpec| {
             for at in 2..=count {
@@ -1101,8 +977,6 @@ fn a_document_holds_each_profile_once_whatever_generations_made_them() {
         let applied = engine.apply(hearing_over(&stages, number, grown(number)));
         applied.expect("a number above the standing one");
     }
-    // The dispatches each picker the table built has heard so far, by the
-    // place the table built it at.
     let dispatches = || -> Vec<usize> {
         let heard = |picker: &Heard| {
             let words = picker.lock();
@@ -1113,9 +987,6 @@ fn a_document_holds_each_profile_once_whatever_generations_made_them() {
     let held = engine.spec();
     let document = &held.0;
     let side = Side::Single;
-    // The pickers the lease before reached, by their places, and the count
-    // of pickers the documents before this lease's built: a document
-    // builds one for each profile it holds.
     let mut reached_before: Vec<usize> = Vec::new();
     let mut built_before = 0;
     let above = [DOCUMENTS, DOCUMENTS + 5, u64::MAX];
@@ -1134,8 +1005,6 @@ fn a_document_holds_each_profile_once_whatever_generations_made_them() {
             assert_eq!(after[at], before[at] + 1, "a lease of {generation}");
         }
         if generation < DOCUMENTS {
-            // The ones the lease before reached, and one more: a picker
-            // that this generation's document built.
             let own = built_before..built_before + holds;
             let joined = |at: &&usize| !reached_before.contains(at);
             let joined: Vec<usize> = reached.iter().filter(joined).copied().collect();
@@ -1157,9 +1026,6 @@ fn a_document_holds_each_profile_once_whatever_generations_made_them() {
     }
 }
 
-/// A scorer that keeps the words it hears and names the dispatch alone.
-/// It implements a release too: an engine that told it one would show
-/// here.
 #[derive(Debug)]
 struct Sends(Heard);
 
@@ -1190,12 +1056,9 @@ impl Scorer for Sends {
     }
 }
 
-/// An older lease's word reaches the stages that name it among those that stood under its
-/// generation ([`InForce::stood_at`]): a dispatch three, a release two, not the profile made since.
 #[test]
 fn an_older_leases_word_is_told_to_the_stages_that_stood_and_name_it() {
     let (mut stages, built) = hearing_stages();
-    // The scorers' lists, in the order the table built the scorers.
     let scored = Arc::new(Mutex::new(Vec::new()));
     let lists = Arc::clone(&scored);
     let added = stages.scorer("sends", move || {
@@ -1204,7 +1067,6 @@ fn an_older_leases_word_is_told_to_the_stages_that_stood_and_name_it() {
         Box::new(Sends(heard))
     });
     added.expect("a free name");
-    // The registration built one scorer, to ask its name.
     scored.lock().clear();
     let scoring = |document: &mut PolicySpec| {
         second_profile(document);
@@ -1235,8 +1097,6 @@ fn an_older_leases_word_is_told_to_the_stages_that_stood_and_name_it() {
     };
     stood.dispatched_stages(&lease, &Target::default(), Side::Single, 0);
     stood.released(&lease, ReleaseReason::ClientGone);
-    // Pickers by build place: the first document's `random` and `second` (kept by the second), the
-    // second's own two (let go) and its `third` (made since). The scorers likewise.
     for kept in [0, 1] {
         assert_eq!(words(&built, kept), ["dispatched", "released"]);
     }
@@ -1249,27 +1109,14 @@ fn an_older_leases_word_is_told_to_the_stages_that_stood_and_name_it() {
     }
 }
 
-/// What the two [`Switched`] scorers of a profile say of themselves while
-/// their case's switch stands so.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Says {
-    /// The first names the release and the second the dispatch, and
-    /// neither keeps a report.
     First,
-    /// The first names the dispatch and the second the release: each word's list holds one of the
-    /// two, as under [`Self::First`], and the other one.
     Second,
-    /// As [`Self::First`], and the first keeps reports.
     Reports,
-    /// As [`Self::First`], and each names this word of a lease too: the word's list holds both.
-    /// Every other list is as under [`Self::First`].
     Also(EventKind),
 }
 
-/// A scorer that answers of itself by a switch its case turns and by its
-/// place in its profile, the first or the second. It implements the
-/// dispatch and the release, and keeps each of the two it hears: an issue
-/// or an end it names beside them is told to it and kept nowhere.
 #[derive(Debug)]
 struct Switched {
     heard: Heard,
@@ -1320,25 +1167,16 @@ impl Scorer for Switched {
     }
 }
 
-/// A later document keeps a profile only where its build listed the scorers and picker as the
-/// standing engine's did: under the same words of a lease, among stages that keep reports or not.
 #[test]
 fn a_later_document_keeps_a_profile_its_build_listed_as_the_standing_one() {
-    // Every word of a lease, read off the crate's own list of them: a word
-    // added there is asked of the keep with no line changed here.
     let kinds = EventKind::ALL.iter().copied();
     let kinds = kinds.filter(|&kind| EventSet::LEASE.contains(kind));
     let answers = [Says::First, Says::Second, Says::Reports];
     let answers: Vec<Says> = answers.into_iter().chain(kinds.map(Says::Also)).collect();
-    // Each answer is asked under two pickers: `hears` names every word of a lease, so a list that
-    // differs is filled by it in either engine; the preset's `random` names none, so a word no
-    // scorer names has an empty list in both, and the compare goes on behind it.
     let picks = ["hears", "random"].into_iter();
     let passes = picks.flat_map(|pick| answers.iter().map(move |&later| (pick, later)));
     for (pick, later) in passes {
         let (mut stages, picked) = hearing_stages();
-        // The scorers' lists, in the order the table built the scorers:
-        // a document's first and its second, by turns.
         let scored = Arc::new(Mutex::new(Vec::new()));
         let says = Arc::new(Mutex::new(Says::First));
         let (lists, switch) = (Arc::clone(&scored), Arc::clone(&says));
@@ -1359,15 +1197,11 @@ fn a_later_document_keeps_a_profile_its_build_listed_as_the_standing_one() {
         let scoring = |document: &mut PolicySpec| {
             let profile = document.profiles.get_mut("random");
             let profile = profile.expect("the preset's profile");
-            // The pass's picker in the place of the helper's `hears`:
-            // neither keeps a report.
             profile.pick = pick.into();
             profile.score.extend(["switched".into(), "switched".into()]);
         };
         let engine = InProcess::new(hearing_over(&stages, 1, scoring));
         let stood = engine.spec();
-        // The later document's build asks its scorers under `later`. The
-        // apply asks all four under the first answer.
         *says.lock() = later;
         let next = hearing_over(&stages, 2, scoring);
         *says.lock() = Says::First;
@@ -1384,11 +1218,6 @@ fn a_later_document_keeps_a_profile_its_build_listed_as_the_standing_one() {
         let mut held = decided.expect("a decision");
         assert!(held.take(0).is_some(), "the first target");
         held.dispatched(now);
-        // The scorers that named the dispatch at the build that made them, by build place: the
-        // standing second where the profile is kept; of the later document's two, the first under
-        // `Second`, both where each named it too, and the second under every other answer. Where
-        // the two named each other's word, a standing scorer kept would be told a dispatch it never
-        // named.
         let named: &[usize] = match later {
             Says::First => &[1],
             Says::Second => &[2],
@@ -1407,10 +1236,6 @@ fn a_later_document_keeps_a_profile_its_build_listed_as_the_standing_one() {
                 "{pick}, {later:?}: the scorer at {at}"
             );
         }
-        // The pass's picker is each document's own. Under `hears` each
-        // document's validation built one, and the one of the profile in
-        // force heard the issue and the dispatch: it stands in every
-        // word's list. Under `random` no validation built a `hears`.
         if pick == "hears" {
             let in_force = usize::from(!kept);
             assert_eq!(picked.lock().len(), 2, "{later:?}: a picker a document");
@@ -1424,8 +1249,6 @@ fn a_later_document_keeps_a_profile_its_build_listed_as_the_standing_one() {
     }
 }
 
-/// A send said behind a later document for a decision the document before made is counted once
-/// by the count of sends in force, built new or kept: a send is a fact of its worker.
 #[test]
 fn an_older_requests_send_is_counted_once_by_the_count_in_force() {
     for later in [
@@ -1449,8 +1272,6 @@ fn an_older_requests_send_is_counted_once_by_the_count_in_force() {
     }
 }
 
-/// A later document that changes only its `index` block keeps every profile's stages: none reads
-/// it at build. The record of sent prompts takes the new bound where a list's first value is made.
 #[test]
 fn a_later_document_that_changes_its_index_alone_keeps_its_stages() {
     let engine = InProcess::new(stock("cache_aware", 1));
@@ -1483,15 +1304,10 @@ fn a_later_document_that_changes_its_index_alone_keeps_its_stages() {
 }
 
 thread_local! {
-    /// What a thread holds from ahead of its first read of an engine and from behind it
-    /// ([`AsksAtItsEnd`]): whichever is torn down first, one drops behind its kept document.
     static AHEAD: Cell<Option<AsksAtItsEnd>> = const { Cell::new(None) };
     static BEHIND: Cell<Option<AsksAtItsEnd>> = const { Cell::new(None) };
 }
 
-/// Asks its engine for the generation in force where it is dropped, as a
-/// host's value that says a word of a lease from a destructor does, and
-/// writes down what the entry answered: `None` where it panicked.
 struct AsksAtItsEnd(&'static InProcess, Arc<Mutex<Vec<Option<u64>>>>);
 
 impl Drop for AsksAtItsEnd {
@@ -1502,8 +1318,6 @@ impl Drop for AsksAtItsEnd {
     }
 }
 
-/// An entry that finds the kept document at the engine's number takes no reference. The first entry
-/// behind a new document reads the engine's cell and lets the replaced one go there.
 #[test]
 fn an_entry_behind_a_new_document_reads_it_and_lets_the_replaced_one_go() {
     let engine = InProcess::new(stock("random", 1));
@@ -1523,8 +1337,6 @@ fn an_entry_behind_a_new_document_reads_it_and_lets_the_replaced_one_go() {
     assert_eq!(held(), 1, "the handle alone");
 }
 
-/// An entry made inside another on one thread counts on the reference the
-/// thread keeps: it reads no cell and takes no reference of the document.
 #[test]
 fn an_entry_inside_another_counts_on_the_threads_reference() {
     let engine = InProcess::new(stock("random", 1));
@@ -1541,8 +1353,6 @@ fn an_entry_inside_another_counts_on_the_threads_reference() {
     );
 }
 
-/// A thread keeps one document, of the engine it asked last: asking two engines by turns reads each
-/// engine's cell at each turn and is answered its own document, as no two documents share a number.
 #[test]
 fn a_thread_that_asks_two_engines_by_turns_reads_each_ones_own_document() {
     let one = InProcess::new(stock("random", 7));
@@ -1557,8 +1367,6 @@ fn a_thread_that_asks_two_engines_by_turns_reads_each_ones_own_document() {
     }
 }
 
-/// A panic that unwinds through an entry lets the entry's count go and
-/// leaves the thread its reference: the next entry counts on it.
 #[test]
 fn a_panic_through_an_entry_leaves_the_thread_its_reference() {
     let engine = InProcess::new(stock("random", 1));
@@ -1574,7 +1382,6 @@ fn a_panic_through_an_entry_leaves_the_thread_its_reference() {
     assert_eq!(counts, 3, "the thread's and the two held here");
 }
 
-/// A picker of a host's own build whose drop panics while its flag is set.
 #[derive(Debug)]
 struct PanicsAtItsDrop(Arc<AtomicBool>);
 
@@ -1604,8 +1411,6 @@ impl Drop for PanicsAtItsDrop {
     }
 }
 
-/// The stages a new document did not keep drop where the replaced document's last reference goes,
-/// as a rule at the last reader's next entry: a panicking drop unwinds out of it, no document left.
 #[test]
 fn a_stages_drop_that_panics_at_an_entry_unwinds_out_of_it() {
     let armed = Arc::new(AtomicBool::new(false));
@@ -1627,8 +1432,6 @@ fn a_stages_drop_that_panics_at_an_entry_unwinds_out_of_it() {
         "the thread keeps it"
     );
 
-    // The next document is the stock table's: it keeps no stage of the
-    // first, and this thread holds the first's last reference.
     let applied = engine.apply(stock("random", 2));
     applied.expect("a number above the standing one");
     armed.store(true, Ordering::Relaxed);
@@ -1642,7 +1445,6 @@ fn a_stages_drop_that_panics_at_an_entry_unwinds_out_of_it() {
     );
 }
 
-/// A thread lets the document it read last go at its end.
 #[test]
 fn a_thread_lets_the_document_it_read_last_go_at_its_end() {
     let engine = InProcess::new(stock("random", 1));
@@ -1661,8 +1463,6 @@ fn a_thread_lets_the_document_it_read_last_go_at_its_end() {
     assert_eq!(held(), 2, "and let it go at its end");
 }
 
-/// An entry between an apply's two stores reads a document the engine held: a thread that kept the
-/// standing one decides under it once more, one that kept none reads the new one of the cell.
 #[test]
 fn an_entry_between_an_applys_two_stores_reads_a_document_the_engine_held() {
     let engine = InProcess::new(stock("random", 1));
@@ -1683,8 +1483,6 @@ fn an_entry_between_an_applys_two_stores_reads_a_document_the_engine_held() {
     assert_eq!(engine.in_force().spec.generation(), 2, "the number stands");
 }
 
-/// The call that puts a document in force holds the digest a hello reads from ahead of its store
-/// to behind it, so a hello between states the new document's digest and never the standing one's.
 #[cfg(feature = "follower")]
 #[test]
 fn a_hello_between_an_applys_store_and_its_digest_waits_for_the_digest() {
@@ -1703,8 +1501,6 @@ fn a_hello_between_an_applys_store_and_its_digest_waits_for_the_digest() {
     assert_eq!(digest.get(), engine.in_force().spec.digest());
 }
 
-/// An entry made while a thread's storage is torn down answers and does not panic: where the kept
-/// document is gone, it reads the engine's cell. Each of the thread's two values asks at its drop.
 #[test]
 fn an_entry_made_while_a_threads_storage_is_torn_down_reads_the_cell() {
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(stock("random", 4))));
@@ -1719,8 +1515,6 @@ fn an_entry_made_while_a_threads_storage_is_torn_down_reads_the_cell() {
     assert_eq!(*answers.lock(), [Some(4), Some(4)]);
 }
 
-/// Each public value that holds or hands a reference of a document is `Send` and `Sync`: the
-/// read stays on its thread, and no public value holds one.
 #[test]
 fn a_public_value_that_holds_a_document_is_send_and_sync() {
     fn sent<T: Send + Sync>() {}
@@ -1737,19 +1531,14 @@ thread_local! {
     static BEHIND_THE_STORE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
-/// Runs the case's step, where one is set, and takes it away.
-///
-/// [`InProcess::apply`] calls it under the test gate, behind the store of
-/// its document. A case reaches that instant by this call alone. A hook
-/// that every build kept would cost each apply a load and a branch.
+/// Called by `InProcess::apply` under the test gate, behind the store of its document; a hook kept
+/// in every build would cost each apply a load and a branch.
 pub(super) fn run_behind_the_store() {
     if let Some(step) = BEHIND_THE_STORE.with(RefCell::take) {
         step();
     }
 }
 
-/// Runs `step` behind the store of the next document that this thread
-/// puts in force, once.
 pub(in crate::engine::in_process) fn behind_the_store(step: impl FnOnce() + 'static) {
     BEHIND_THE_STORE.with(|behind| *behind.borrow_mut() = Some(Box::new(step)));
 }

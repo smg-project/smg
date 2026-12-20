@@ -26,7 +26,6 @@ use crate::{
 const SECS: u64 = 15;
 type Chunk = Result<Bytes, std::io::Error>;
 
-/// What a read of the body gave within its time budget.
 #[derive(Debug, PartialEq)]
 enum Read {
     Frame(Bytes),
@@ -34,7 +33,6 @@ enum Read {
     Silence,
 }
 
-/// The next data frame within `secs` of (virtual) time.
 async fn next_within(body: &mut Body, secs: u64) -> Read {
     match tokio::time::timeout(Duration::from_secs(secs), body.frame()).await {
         Ok(Some(Ok(frame))) => frame.into_data().map_or(Read::End, Read::Frame),
@@ -50,8 +48,6 @@ fn sse(rx: mpsc::Receiver<Chunk>) -> Response {
         .unwrap()
 }
 
-/// An SSE body under the keep-alive, at the edge, fed through the
-/// returned sender.
 fn wrapped(secs: u64, messages: bool) -> (mpsc::Sender<Chunk>, Body) {
     let (tx, rx) = mpsc::channel(16);
     let response = SseKeepAlive::every_secs(secs).apply(sse(rx), messages);
@@ -70,7 +66,6 @@ async fn a_quiet_stream_gets_a_comment_every_interval_from_the_headers() {
         next_within(&mut body, 2).await,
         Read::Frame(Bytes::from_static(COMMENT))
     );
-    // The next one an interval after the keep-alive, not sooner.
     assert_eq!(next_within(&mut body, SECS - 1).await, Read::Silence);
     assert_eq!(
         next_within(&mut body, 2).await,
@@ -89,7 +84,6 @@ async fn a_flowing_stream_carries_no_keep_alive() {
             Read::Frame(Bytes::from_static(b"data: {\"delta\":\"x\"}\n\n"))
         );
     }
-    // The interval counts from the last frame.
     assert_eq!(next_within(&mut body, SECS - 1).await, Read::Silence);
     assert_eq!(
         next_within(&mut body, 2).await,
@@ -105,14 +99,12 @@ async fn a_keep_alive_never_splits_a_frame() {
         next_within(&mut body, 0).await,
         Read::Frame(Bytes::from_static(b"data: {\"delta\":"))
     );
-    // Two intervals inside the frame: nothing is written.
     assert_eq!(next_within(&mut body, 3 * SECS - 1).await, Read::Silence);
     send(&tx, b"\"x\"}\n\n").await;
     assert_eq!(
         next_within(&mut body, 0).await,
         Read::Frame(Bytes::from_static(b"\"x\"}\n\n"))
     );
-    // Back on a boundary: the keep-alive an interval after the frame.
     assert_eq!(next_within(&mut body, SECS - 1).await, Read::Silence);
     assert_eq!(
         next_within(&mut body, 2).await,
@@ -134,7 +126,6 @@ async fn a_messages_stream_gets_the_api_s_ping_event() {
         next_within(&mut body, 2).await,
         Read::Frame(Bytes::from_static(MESSAGES_PING))
     );
-    // The frame is the protocol's own ping event.
     let ping = serde_json::to_string(&MessageStreamEvent::Ping).unwrap();
     assert_eq!(
         format!("event: ping\ndata: {ping}\n\n").as_bytes(),
@@ -175,7 +166,6 @@ async fn call(app: Router, path: &str) -> Response {
     .unwrap()
 }
 
-/// An SSE response whose upstream never speaks.
 fn silent_sse() -> Response {
     Response::builder()
         .header(CONTENT_TYPE, "text/event-stream")
@@ -213,10 +203,8 @@ async fn a_response_that_is_not_an_event_stream_passes_untouched() {
     assert_eq!(next_within(&mut body, 10 * SECS).await, Read::Silence);
 }
 
-/// A streamed body under an upstream's `Content-Length` (a non-SSE
-/// upstream body relabelled as SSE keeps the header; the relay drops it
-/// from a streamed SSE body) is left alone: a keep-alive would push it
-/// past the length.
+/// A non-SSE upstream body relabelled as SSE keeps its Content-Length; a keep-alive would push it
+/// past the length, so it is left alone.
 #[tokio::test(start_paused = true)]
 async fn an_sse_answer_under_a_content_length_header_passes_untouched() {
     let declared = || {
@@ -250,10 +238,6 @@ async fn a_complete_sse_answer_passes_untouched() {
     assert_eq!(&bytes[..], b"data: [DONE]\n\n");
 }
 
-/// The timer of a flowing stream is asked once: a quiet poll behind a frame,
-/// before the timer's deadline and on the task it was armed for, leaves it
-/// alone, and the keep-alive frame still leaves one interval behind the last
-/// frame.
 #[tokio::test(start_paused = true)]
 async fn a_flowing_stream_polls_its_timer_once_an_interval() {
     let waker = futures::task::noop_waker();
@@ -275,9 +259,6 @@ async fn a_flowing_stream_polls_its_timer_once_an_interval() {
     );
 }
 
-/// A fired timer owes its old waker nothing: the quiet poll behind a
-/// keep-alive frame asks the timer again, once, and a silent stream gets a
-/// frame every interval.
 #[tokio::test(start_paused = true)]
 async fn a_quiet_poll_behind_a_keep_alive_frame_arms_the_timer_again() {
     let waker = futures::task::noop_waker();
@@ -300,7 +281,6 @@ async fn a_quiet_poll_behind_a_keep_alive_frame_arms_the_timer_again() {
     }
 }
 
-/// Counts its wakes.
 struct Wakes(AtomicUsize);
 
 impl Wake for Wakes {
@@ -309,8 +289,6 @@ impl Wake for Wakes {
     }
 }
 
-/// A quiet poll behind a frame, past the timer's deadline, asks the fired
-/// timer and arms it again: the task is woken one interval behind that frame.
 #[tokio::test(start_paused = true)]
 async fn a_quiet_poll_past_the_deadline_arms_the_timer_again() {
     let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
@@ -333,9 +311,6 @@ async fn a_quiet_poll_past_the_deadline_arms_the_timer_again() {
     );
 }
 
-/// A stream polled on another task is woken there: a quiet poll under
-/// another task's waker asks the timer again, under a waker that wakes that
-/// task.
 #[tokio::test(start_paused = true)]
 async fn a_quiet_poll_on_another_task_arms_the_timer_there() {
     let first = Arc::new(Wakes(AtomicUsize::new(0)));
@@ -351,7 +326,6 @@ async fn a_quiet_poll_on_another_task_arms_the_timer_there() {
         .poll_silence(&mut Context::from_waker(&waker))
         .is_pending());
     tokio::time::advance(Duration::from_secs(SECS)).await;
-    // The deadline wakes the task that polled the stream last, alone.
     assert_eq!(
         (
             first.0.load(Ordering::Relaxed),
@@ -361,12 +335,9 @@ async fn a_quiet_poll_on_another_task_arms_the_timer_there() {
     );
 }
 
-/// A burst longer than a task's budget ends in a poll the runtime turns away,
-/// the first poll of the timer with it: the runtime wakes the waker the timer
-/// was asked under, so the quiet poll behind the rest of the burst asks it
-/// again and the silent stream gets its keep-alive on time. The body is read
-/// in a task of its own, as a served one is: a task's waker and the copy the
-/// keep-alive holds are one waker to `will_wake`.
+/// The burst ends in a poll turned away on a spent budget, the timer's first poll with it, so the
+/// quiet poll behind the burst must ask the timer again; the body is read in a spawned task so its
+/// waker is one `will_wake` recognizes.
 #[tokio::test(start_paused = true)]
 async fn a_timer_turned_away_on_a_spent_budget_is_asked_again() {
     #[expect(
@@ -385,7 +356,6 @@ async fn a_burst_past_the_budget_then_silence() {
     for _ in 0..BURST {
         tx.try_send(Ok(Bytes::from_static(b"data: x\n\n"))).unwrap();
     }
-    // One poll of the task takes frames until the runtime turns it away.
     let mut taken = 0;
     std::future::poll_fn(|cx| {
         while let Poll::Ready(Some(Ok(_))) = Pin::new(&mut body).poll_frame(cx) {
@@ -398,7 +368,6 @@ async fn a_burst_past_the_budget_then_silence() {
     for _ in taken..BURST {
         assert!(matches!(next_within(&mut body, 1).await, Read::Frame(_)));
     }
-    // One more frame on a fresh budget, then silence.
     tokio::task::yield_now().await;
     send(&tx, b"data: y\n\n").await;
     assert!(matches!(next_within(&mut body, 1).await, Read::Frame(_)));

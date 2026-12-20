@@ -1,12 +1,5 @@
-//! The JSON body extractor of the control-plane management endpoints (the
-//! worker, WASM module, tokenizer, parse and profile routes; the profile
-//! routes take it through `OptionalFromRequest`, a request without a
-//! `Content-Type` header reading as no body): a body the type does not take
-//! is refused in the control plane's own error envelope (`{"error": ...,
-//! "code": ...}`, the shape its 400s already use), not with the framework's
-//! plain-text 422, so an extractor refusal reads in one shape with the
-//! handlers' own refusals that [`refusal`] renders (the parse handlers'
-//! own errors keep their older `{"error", "success"}` body).
+//! The JSON body extractor of the control-plane management endpoints: a body the type does not take
+//! is refused in the `{"error", "code"}` envelope, not the framework's plain-text 422.
 
 use axum::{
     extract::{
@@ -23,7 +16,6 @@ use openai_protocol::{
 };
 use serde::de::DeserializeOwned;
 
-/// A JSON body of the control-plane management endpoints.
 pub(crate) struct AdminJson<T>(pub T);
 
 impl<S, T> FromRequest<S> for AdminJson<T>
@@ -42,10 +34,7 @@ where
     }
 }
 
-/// The optional form, for a route whose body may be absent (the profile
-/// routes take their defaults then): no `Content-Type` header is no body,
-/// as the framework reads it; a body that is present is read as above and
-/// refused in the envelope when the type does not take it.
+/// No `Content-Type` header is read as no body, as the framework reads it.
 impl<S, T> OptionalFromRequest<S> for AdminJson<T>
 where
     T: DeserializeOwned,
@@ -63,10 +52,6 @@ where
     }
 }
 
-/// The control plane's 415 for a body under a `Content-Encoding` the
-/// gateway does not decode (any but `gzip` alone, which [`gunzipped`]
-/// decodes as the body is read), answered before the body is read, with
-/// `Accept-Encoding: identity` and the message [`gunzipped`] words.
 fn unsupported_encoding(message: String) -> Response {
     with_accept_encoding_identity(refusal(
         StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -75,9 +60,8 @@ fn unsupported_encoding(message: String) -> Response {
     ))
 }
 
-/// The envelope for a body the extractor refused: the status the condition
-/// has on the data plane (413 past the payload limit, 400 for everything the
-/// client can fix) and the control plane's codes.
+/// The status matches the data plane: 413 past the payload limit, 400 for everything the client can
+/// fix.
 fn refuse(rejection: JsonRejection) -> Response {
     if let Some(message) = broken_gzip_message(&rejection) {
         return refusal(StatusCode::BAD_REQUEST, "BAD_REQUEST", message);
@@ -114,8 +98,6 @@ fn refuse(rejection: JsonRejection) -> Response {
     refusal(status, code, error)
 }
 
-/// The control plane's refusal envelope: `status` with `{"error", "code"}`,
-/// the shape the worker routes answer, for a handler's own refusal.
 pub(crate) fn refusal(status: StatusCode, code: &str, error: String) -> Response {
     (
         status,

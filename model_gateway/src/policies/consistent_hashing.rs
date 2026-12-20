@@ -1,13 +1,6 @@
-//! `X-SMG-Target-Worker` is a zero-based index into the supplied workers. Placement's index
-//! counts only the workers available on arrival, so an index past them misses.
-//! Placement's all-vetoed fallback serves the pool without reading the header.
-//!
-//! `X-SMG-Routing-Key` provides session affinity. Implicit keys must identify a client
-//! or session. `authorization` can identify a whole tenant or service account, so hashing
-//! a shared credential would send all its clients to one worker.
-//!
-//! Placement may supply a ring from another membership while the next one warms, or no
-//! ring for a model's first requests. See `kept_rings`.
+//! `X-SMG-Target-Worker` indexes only the workers available on arrival, so an index past them
+//! misses. Implicit routing keys must identify a client or session, not a shared credential like
+//! `authorization`.
 
 use std::{cell::Cell, sync::Arc};
 
@@ -71,10 +64,8 @@ impl ConsistentHashingPolicy {
             .map_or(global_cap, |limit| global_cap.min(usize::from(limit)))
     }
 
-    /// Ring indices can differ from a filtered pool's. At each probed URL, look for the
-    /// last eligible worker in one scan without allocating a map. A lifted overload veto
-    /// can keep an overloaded owner. With no ring or no eligible match, use the ring hash
-    /// modulo the eligible worker count. Return `None` if none qualify.
+    /// Ring indices can differ from a filtered pool's; with no ring or no eligible match, use the
+    /// ring hash modulo the eligible worker count.
     fn find_by_consistent_hash(
         workers: &[Arc<dyn Worker>],
         info: &SelectWorkerInfo,
@@ -91,6 +82,8 @@ impl ConsistentHashingPolicy {
         };
 
         if let Some(ref ring) = info.hash_ring {
+            // At a URL listed twice the last eligible worker wins, as Grand Central's replay
+            // expects.
             let eligible_at = |url: &str| {
                 workers
                     .iter()
@@ -121,10 +114,8 @@ impl ConsistentHashingPolicy {
         Some(healthy_indices[idx])
     }
 
-    /// Follow `find_by_consistent_hash` order, spilling clockwise at `cap` or the worker's
-    /// advertised `max_running_requests` (`max_num_seqs`) if lower. With no ring match, try
-    /// eligible workers in rotation from the same hash. If none meet both bounds, prefer
-    /// workers below their advertised limit or without one, then lower load.
+    /// Spills clockwise at `cap` or the worker's advertised `max_running_requests` if lower; if
+    /// none meet both bounds, prefer workers below their limit or without one, then lower load.
     fn find_by_bounded_hash(
         workers: &[Arc<dyn Worker>],
         info: &SelectWorkerInfo,
@@ -873,7 +864,6 @@ mod tests {
         assert_eq!(result, Some(header_idx), "the explicit header key must win");
         assert_eq!(branch, Branch::RoutingKeyHit);
 
-        // Policies also support callers that supply headers without a resolved hint.
         let raw_headers = SelectWorkerInfo {
             routing_key: None,
             ..info
@@ -934,7 +924,6 @@ mod tests {
         assert_eq!(policy.name(), "consistent_hashing");
     }
 
-    /// URL translation must preserve the ring's owners, including clockwise failover.
     #[test]
     fn the_recorded_key_set_lands_where_the_ring_placed_it() {
         const RECORDED_ALL_ELIGIBLE: [usize; 48] = [
@@ -1089,7 +1078,6 @@ mod tests {
         assert_eq!(workers[1].load(), 64);
     }
 
-    /// The plain pick ignores load and advertised capacity even at a full owner.
     #[test]
     fn the_plain_pick_keeps_the_owner_where_the_bounded_pick_spills() {
         let policy = ConsistentHashingPolicy::new();

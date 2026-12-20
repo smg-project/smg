@@ -1,13 +1,3 @@
-//! Foreground `POST /v1/responses` returns a full response by default or SSE for `stream: true`.
-//!
-//! ```text
-//! route_responses()
-//!   ├─► route_responses_sync()  → non_streaming::route_responses_internal()
-//!   └─► route_responses_streaming()
-//!       ├─► streaming::execute_tool_loop_streaming() (MCP tools)
-//!       └─► streaming::convert_chat_stream_to_responses_stream() (no MCP)
-//! ```
-
 use std::sync::Arc;
 
 use axum::{http, response::Response};
@@ -32,7 +22,6 @@ use crate::{
     tenant::storage_tenant,
 };
 
-/// Scope history to the caller's tenant. Preserve the HTTP status of errors from `load_history`.
 pub(crate) async fn route_responses(
     ctx: &ResponsesContext,
     request: Arc<ResponsesRequest>,
@@ -86,8 +75,7 @@ pub(crate) async fn route_responses_background(
         .map(|(responses_response, _issued)| responses_response)
 }
 
-/// Stream under the queued ID, with `response.queued` between `response.created` and
-/// `response.in_progress`. The stream can return an issued session ID once the first turn starts.
+/// Emits `response.queued` between `response.created` and `response.in_progress`.
 pub(crate) async fn route_responses_background_stream(
     ctx: &ResponsesContext,
     request: Arc<ResponsesRequest>,
