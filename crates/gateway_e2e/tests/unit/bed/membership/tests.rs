@@ -17,7 +17,9 @@ use super::*;
 use crate::bed::{
     controller::Controller,
     gateway::Gateway,
-    tests::{bed_of, gateway_of, idle_admin, serving, with_admin, writing},
+    tests::{
+        bed_of, gateway_of, idle_admin, serving, timed_out_behind_an_answer, with_admin, writing,
+    },
     topology::WorkerPlace,
     HOST,
 };
@@ -183,6 +185,7 @@ async fn join_starts_posts_and_waits_for_healthy_and_leave_deletes_until_absent(
     bed.later = vec![WorkerPlace {
         spec: serde_yaml::from_str("{ name: c, joins: later }").unwrap(),
         ports: (worker_port, admin_port),
+        bootstrap_port: None,
     }];
 
     bed.join_worker("c").await.unwrap();
@@ -193,7 +196,6 @@ async fn join_starts_posts_and_waits_for_healthy_and_leave_deletes_until_absent(
     bed.leave_worker("c").await.unwrap();
     assert_eq!(removed.load(Ordering::SeqCst), 3);
     assert!(!bed.worker("c").unwrap().is_listed());
-    // The worker process stays tracked and running after `leave`.
     assert_eq!(bed.programs.len(), 1);
     bed.all_alive().unwrap();
     bed.stop().await;
@@ -309,7 +311,6 @@ async fn restart_keeps_ports_and_accumulates_prior_received() {
     .await
     .unwrap();
 
-    // Wait for the first stand-in to append its start line before restarting.
     let worker = bed.workers[0].clone();
     bed.wait_worker(&worker, Instant::now() + START_TIMEOUT)
         .await
@@ -333,7 +334,6 @@ async fn restart_keeps_ports_and_accumulates_prior_received() {
         ]
     );
 
-    // Simulate 2 more requests, then restart a second time to catch double-counting.
     count.store(2, Ordering::SeqCst);
     receipts_now
         .lock()
@@ -480,6 +480,7 @@ async fn multi_gateway_join_and_leave_submit_to_every_gateway_before_polling() {
     bed.later = vec![WorkerPlace {
         spec: serde_yaml::from_str("{ name: c, joins: later }").unwrap(),
         ports: (worker_port, admin_port),
+        bootstrap_port: None,
     }];
 
     bed.join_worker("c").await.unwrap();
@@ -548,36 +549,21 @@ async fn until_listed_reports_last_row_and_error_on_timeout() {
 
     let mut bed = bed_of(&[]);
     let client = http::client().unwrap();
+    let (unanswered, expired) = ("it last listed: no answer", "timed out waiting for b");
 
-    let err = format!(
-        "{:#}",
-        bed.until_listed(
-            &client,
-            &unhealthy_gw,
-            url,
-            Instant::now() + Duration::from_millis(200),
-            "timed out waiting for b",
-            |_| false,
-        )
-        .await
-        .unwrap_err()
-    );
+    let err = timed_out_behind_an_answer(unanswered, async |deadline| {
+        bed.until_listed(&client, &unhealthy_gw, url, deadline, expired, |_| false)
+            .await
+    })
+    .await;
     assert!(err.contains("\"is_healthy\":false"), "{err}");
     assert!(err.contains("\"status\":\"pending\""), "{err}");
 
-    let err = format!(
-        "{:#}",
-        bed.until_listed(
-            &client,
-            &failing_gw,
-            url,
-            Instant::now() + Duration::from_millis(200),
-            "timed out waiting for b",
-            |_| false,
-        )
-        .await
-        .unwrap_err()
-    );
+    let err = timed_out_behind_an_answer(unanswered, async |deadline| {
+        bed.until_listed(&client, &failing_gw, url, deadline, expired, |_| false)
+            .await
+    })
+    .await;
     assert!(err.contains("HTTP 503"), "{err}");
 
     assert_eq!(last_row(r#"{"workers":[]}"#, url), "absent");
@@ -720,7 +706,6 @@ async fn kill_preserves_received_count_and_restart_revives_stopped_worker() {
     assert!(bed.programs.is_empty());
     bed.all_alive().unwrap();
 
-    // Dead worker returns its saved count and receipts without touching the admin API.
     count.store(99, Ordering::SeqCst);
     let client = http::client().unwrap();
     assert_eq!(bed.received(&client, &bed.workers[0]).await.unwrap(), 4);
@@ -849,7 +834,6 @@ async fn replace_deregisters_restarts_and_requires_new_worker_id() {
                 })
                 .to_string()),
                 1 => ok(&json!({ "workers": [] }).to_string()),
-                // First post-replace poll still shows the old id; replace must keep waiting.
                 2 => {
                     gw_phase.store(3, Ordering::SeqCst);
                     ok(&json!({
@@ -981,6 +965,7 @@ async fn controller_join_leave_and_replace_publish_manifest_and_grpc_waits_for_r
     bed.later = vec![WorkerPlace {
         spec: serde_yaml::from_str("{ name: b, wire: grpc, joins: later }").unwrap(),
         ports: (worker_port, admin_port),
+        bootstrap_port: None,
     }];
 
     bed.join_worker("b").await.unwrap();
@@ -1006,7 +991,6 @@ async fn controller_join_leave_and_replace_publish_manifest_and_grpc_waits_for_r
     assert_eq!(after_leave["workers"], json!([{ "url": url_a }]));
     bed.stop().await;
 
-    // Under a controller, the harness never POSTs or DELETEs on the gateway.
     let seen = requests.lock().unwrap();
     assert!(seen
         .iter()
@@ -1053,7 +1037,6 @@ async fn cancelled_stop_during_reap_keeps_collected_receipts() {
     .await
     .unwrap();
 
-    // Pause `kill_worker` deterministically on entry to the reap await and drop it there.
     let reap_entered = Arc::new(Notify::new());
     bed.before_reap = Some(Arc::clone(&reap_entered));
     timeout(Duration::from_secs(5), async {
@@ -1066,7 +1049,6 @@ async fn cancelled_stop_during_reap_keeps_collected_receipts() {
     .unwrap();
     assert_eq!(bed.programs.len(), 1, "cancelled stop left program to reap");
 
-    // Simulate the killed worker's dead admin port when run teardown collects receipts.
     admin_dead.store(true, Ordering::SeqCst);
     let client = http::client().unwrap();
     let (records, status) = bed.collect_receipts(&client).await;
@@ -1104,4 +1086,71 @@ async fn stop_failure_before_kill_leaves_worker_state_unchanged() {
     assert!(bed.workers[0].alive);
     assert_eq!(bed.workers[0].prior_received, 0);
     assert!(bed.workers[0].prior_receipts.is_empty());
+}
+
+#[tokio::test]
+async fn join_worker_posts_role_and_bootstrap_port_for_disaggregated_workers() {
+    let root = tempfile::tempdir().unwrap();
+    let (worker_addr, _) = mock_server(|_, _| ok("OK"));
+    let worker_port = port_of(&worker_addr);
+    let listener = format!("http:{worker_port}");
+    let listener_copy = listener.clone();
+    let (admin_addr, _) = mock_server(move |_, _| {
+        ok(&json!({ "workers": [{ "worker": listener_copy, "requests": 0 }] }).to_string())
+    });
+    let admin_port = port_of(&admin_addr);
+    let url = format!("http://{HOST}:{worker_port}");
+    let url_copy = url.clone();
+    let posted = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let posted_copy = Arc::clone(&posted);
+    let (gateway_addr, _) = mock_server(move |first, body| {
+        if first.starts_with("POST /workers ") {
+            posted_copy
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(body).unwrap());
+            return ok(&json!({ "status": "accepted" }).to_string());
+        }
+        ok(
+            &json!({ "workers": [{ "id": "wid-p2", "url": url_copy, "is_healthy": true }] })
+                .to_string(),
+        )
+    });
+
+    let mut bed = bed_of(&[]);
+    *gateway_of(&mut bed) = gateway_addr;
+    bed.dir = root.path().to_path_buf();
+    bed.paths.mock_worker = stand_in(root.path(), "mock", "exec sleep 60");
+    bed.later = vec![
+        WorkerPlace {
+            spec: serde_yaml::from_str("{ name: p2, role: prefill, joins: later }").unwrap(),
+            ports: (worker_port, admin_port),
+            bootstrap_port: Some(8999),
+        },
+        WorkerPlace {
+            spec: serde_yaml::from_str("{ name: d2, role: decode, joins: later }").unwrap(),
+            ports: (worker_port, admin_port),
+            bootstrap_port: None,
+        },
+    ];
+
+    bed.join_worker("p2").await.unwrap();
+    bed.join_worker("d2").await.unwrap();
+    bed.stop().await;
+
+    let bodies = posted.lock().unwrap();
+    assert_eq!(
+        *bodies,
+        vec![
+            json!({
+                "url": url,
+                "worker_type": "prefill",
+                "bootstrap_port": 8999,
+            }),
+            json!({
+                "url": url,
+                "worker_type": "decode",
+            }),
+        ]
+    );
 }

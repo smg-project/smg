@@ -1,11 +1,5 @@
-//! A watcher resuming from a previous run holds a proven list. A fresh leader with an
-//! unproven list holds the stream open and silent if the position indicates another history.
-//! From the first held step until settlement or the time bound, the leader makes no decisions,
-//! even across reconnects. Losing leadership ends the stream.
-
 use super::*;
 
-/// This position falls below the fresh log's first write, which comes after 9,000.
 fn place_of_the_run_before() -> Position {
     let before = leading(journaled_from(&LeasePlace::Process, 1_000));
     before.register(0, 1, "model-a");
@@ -47,7 +41,6 @@ async fn a_fresh_leader_holds_a_watch_of_the_run_before_until_its_rows_are_prove
     assert!(!run.store.decides_nothing(clock()));
 }
 
-/// The bound applies even with no rows or a pending verdict.
 #[tokio::test(start_paused = true)]
 async fn a_held_watch_is_told_to_start_again_at_the_bound_whatever_the_rows_read() {
     for registers in [true, false] {
@@ -74,8 +67,6 @@ async fn a_held_watch_is_told_to_start_again_at_the_bound_whatever_the_rows_read
     }
 }
 
-/// Poll inside the wake as another runtime thread might. If `leap` is set, advance once
-/// after the first pending poll at or past its target, before the feed task resumes.
 struct PollsAgain {
     stream: Mutex<Watching>,
     leap: Mutex<Option<(time::Instant, Duration)>>,
@@ -104,7 +95,6 @@ impl Wake for PollsAgain {
     }
 }
 
-/// Even if the bound passes mid-wake, the task owes a final look and wake without a write.
 #[tokio::test(start_paused = true)]
 async fn a_stream_that_parks_behind_the_last_wake_ahead_of_the_bound_is_woken_behind_it() {
     let held = place_of_the_run_before();
@@ -135,7 +125,6 @@ async fn a_stream_that_parks_behind_the_last_wake_ahead_of_the_bound_is_woken_be
     );
 }
 
-/// Writes can defer every timer tick, so the task must check the bound on every turn.
 #[tokio::test(start_paused = true)]
 async fn a_list_written_more_often_than_a_look_is_proven_at_the_first_write_behind_its_bound() {
     let held = place_of_the_run_before();
@@ -148,7 +137,6 @@ async fn a_list_written_more_often_than_a_look_is_proven_at_the_first_write_behi
         heard: Notify::new(),
     });
     parks(&mut polls.stream.lock(), &Waker::from(Arc::clone(&polls)));
-    // A verdict lands twice a look, at quarters: none at the bound itself.
     time::sleep(QUARTER).await;
     let id = run.register(1, 1, "model-a");
     let mut ready = false;
@@ -213,7 +201,6 @@ async fn a_snapshots_start_and_a_resume_this_log_holds_are_not_held_under_an_unp
     assert!(run.store.list_unproven(now) && !run.store.decides_nothing(now));
 }
 
-/// An evicted sequence with a nonzero term counts as this run even during another hold.
 #[tokio::test(start_paused = true)]
 async fn a_watcher_of_this_run_that_the_ring_let_go_is_not_held_under_an_unproven_list() {
     async fn told_at_once(run: &Leader, held: Position) {
@@ -267,7 +254,6 @@ async fn a_watcher_of_this_run_that_the_ring_let_go_is_not_held_under_an_unprove
     told_at_once(&run, held).await;
 }
 
-/// The first watch starts settlement checks even if no watch is held.
 #[tokio::test(start_paused = true)]
 async fn a_list_proven_before_a_watcher_resumes_holds_no_watch() {
     let held = place_of_the_run_before();
@@ -287,7 +273,6 @@ async fn a_list_proven_before_a_watcher_resumes_holds_no_watch() {
     assert!(!run.store.decides_nothing(clock()));
 }
 
-/// The role change must wake even a held stream.
 #[tokio::test(start_paused = true)]
 async fn a_lead_that_ends_under_the_hold_ends_the_held_stream() {
     let held = place_of_the_run_before();
@@ -308,7 +293,6 @@ async fn a_lead_that_ends_under_the_hold_ends_the_held_stream() {
     );
 }
 
-/// On the standby's first take, inherited rows count as proven even with a pending verdict.
 #[tokio::test]
 async fn a_standby_that_takes_the_lead_over_its_leaders_rows_holds_no_watch() {
     let leader = leader();
@@ -319,7 +303,6 @@ async fn a_standby_that_takes_the_lead_over_its_leaders_rows_holds_no_watch() {
         standby.elector.tick(Instant::now()).expect("a tick"),
         TickOutcome::Acquired { term: 2 }
     );
-    // The election's report tells the store a take ahead of its term.
     let taken = clock();
     standby.store.lead_taken(2, true);
     standby.store.set_term(2);
@@ -480,7 +463,6 @@ fn a_delayed_look_starts_settling_only_after_the_lead_opens() {
     assert!(!run.store.list_unproven(at_settle));
 }
 
-/// A membership or status change resets the settle time, as does a look without proof.
 #[test]
 fn the_rows_are_settled_once_they_read_proven_at_one_epoch_for_the_settle_time() {
     let start = Instant::now();

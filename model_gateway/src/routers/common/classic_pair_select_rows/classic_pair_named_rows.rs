@@ -1,23 +1,7 @@
-//! Only `consistent_hashing` uses `x-smg-target-worker` to pick a worker. Each time
-//! `pair_pass` calls it, `target_among` indexes that side's candidates from zero.
-//! These are eligible prefills with an open partner or, for decode, the chosen
-//! prefill's open partners. An invalid index makes that side refuse the request
-//! without trying another worker or switching prefills.
-//!
-//! A strict target skips admission prefilters and retry exclusions on that side.
-//! A named prefill at its admission bound makes the route wait. A named decode with
-//! no free room still takes the request in these rows.
-//! On a side without a strict target, admission and retry filters still apply.
-//!
-//! With every decode overloaded, placement sheds the pool if configured to shed,
-//! or picks the chosen prefill's least-loaded partner otherwise. With all prefills
-//! overloaded and shedding off, the policies here give way to the least-loaded default
-//! for both sides. Neither fallback uses the target for the choice it makes by load.
-//!
-//! ```text
-//! CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> \
-//!   cargo test -p smg --lib classic_pair_select_rows::classic_pair_named_rows -- --ignored --nocapture
-//! ```
+//! `target_among` indexes each side's eligible candidates from zero; an invalid index makes that
+//! side refuse without trying another worker. Run: `CLASSIC_ROWS_OUT=<dir>
+//! CLASSIC_ROWS_COMMIT=<commit> cargo test -p smg --lib
+//! classic_pair_select_rows::classic_pair_named_rows -- --ignored --nocapture`.
 
 use axum::http::HeaderMap;
 
@@ -76,7 +60,6 @@ impl Named {
     }
 }
 
-/// With no KV transports on HTTP, every prefill pairs with every decode.
 fn named(
     name: &'static str,
     policies: (&'static str, &'static str),
@@ -279,7 +262,6 @@ fn rows() -> Vec<Row> {
             &held,
         )
         .sequence(2),
-        // The least-loaded decode is full, so the next lightest takes this request.
         roomy.sequence(2),
         named(
             "named-prefill-a-retry-keeps-the-prefill-and-leaves-the-decode",
@@ -323,8 +305,6 @@ fn rows() -> Vec<Row> {
         )
         .retried(0, 0)
         .sequence(2),
-        // The only free decode pairs with a down prefill. The default takes the overloaded
-        // prefill and its overloaded partner without consulting the decode target.
         Named {
             cell: Cell {
                 name: "named-decode-no-open-prefill-pairs-by-load",

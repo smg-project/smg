@@ -1,18 +1,7 @@
-//! Record gateway single-worker placement under overload, liveness and breaker vetoes for
-//! Grand Central replay (`crates/grand_central/tests/classic_rows.rs`). Each run starts
-//! with a fresh pool and policy. Sequence rows must agree across 20 runs.
-//!
-//! Rings can assign the same key to different workers. With `ring_key`, loads, states,
-//! tried lists and answers use the key's failover order (`ring_order`) so index 0 always
-//! means the key's owner and 1 its successor. Other rows use pool order.
-//!
-//! Set `CLASSIC_ROWS_COMMIT` to the checkout being recorded. Replay sheets live in
-//! `crates/grand_central/tests/classic/sheets`.
-//!
-//! ```text
-//! CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> \
-//!   cargo test -p smg --lib policies::classic_all_vetoed_rows -- --ignored --nocapture
-//! ```
+//! With `ring_key`, loads, states, tried lists and answers use the key's failover order, so index 0
+//! is the key's owner and 1 its successor; other rows use pool order. Run: `CLASSIC_ROWS_OUT=<dir>
+//! CLASSIC_ROWS_COMMIT=<commit> cargo test -p smg --lib policies::classic_all_vetoed_rows --
+//! --ignored --nocapture`.
 
 use std::{fs, path::PathBuf, sync::Arc};
 
@@ -35,15 +24,10 @@ const MODEL: &str = "m";
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum State {
-    /// Ready and under its overload thresholds.
     Free,
-    /// Ready and over its overload thresholds.
     Over,
-    /// Ready, under its thresholds, doubted by the liveness tracker.
     Stalled,
-    /// Ready, over its thresholds and doubted by the liveness tracker.
     StalledOver,
-    /// Ready and under its thresholds, behind an open circuit breaker.
     Breaker,
     Down,
 }
@@ -57,14 +41,11 @@ struct WorkerState {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Step {
-    /// `tried` lists workers tried by earlier attempts of this request.
     Pick {
         key: Option<&'static str>,
         tried: Vec<usize>,
     },
-    /// The requests the router holds on each worker, from here on.
     Loads(Vec<u32>),
-    /// Each worker's state, from here on.
     States(Vec<State>),
 }
 
@@ -80,9 +61,7 @@ enum Outcome {
 #[derive(Serialize)]
 struct Row {
     name: &'static str,
-    /// The policy, in its configuration spelling.
     policy: &'static str,
-    /// Whether an all-overloaded pool is shed (`--worker-overload-shed`).
     shed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     ring_key: Option<&'static str>,
@@ -121,7 +100,6 @@ struct Bed {
     registry: WorkerRegistry,
     policies: PolicyRegistry,
     workers: Vec<Arc<dyn Worker>>,
-    /// Map row indices to registered pool indices.
     places: Vec<usize>,
 }
 
@@ -265,7 +243,6 @@ fn in_order(workers: usize) -> Vec<usize> {
     (0..workers).collect()
 }
 
-/// Discover failover order on an idle pool by taking each successive owner down.
 fn ring_order(policy: &str, workers: usize, key: &str) -> Vec<usize> {
     let mut order: Vec<usize> = Vec::with_capacity(workers);
     while order.len() < workers {
@@ -425,7 +402,6 @@ fn keyed_retry(key: &'static str, tried: &[usize]) -> Step {
     }
 }
 
-/// Covers both policies that handle an all-vetoed pool and those that rely on placement filtering.
 const POLICIES: [&str; 10] = [
     "random",
     "round_robin",
@@ -495,7 +471,6 @@ fn rows() -> Vec<Row> {
             vec![pick()],
         ));
     }
-    // Equal loads are drawn, over the tied workers alone.
     for (name, policy) in [
         (
             "round-robin-equal-loads-over-on-every-worker-are-drawn",
@@ -723,7 +698,6 @@ fn row_name(policy: &str, shows: &str) -> &'static str {
 
 fn liveness_rows(rows: &mut Vec<Row>) {
     use State::Stalled;
-    // If all workers are `Stalled`, fewest in flight wins these keyless picks even under shedding.
     for policy in POLICIES {
         rows.push(sequence_row(
             row_name(
@@ -765,10 +739,8 @@ fn liveness_rows(rows: &mut Vec<Row>) {
     liveness_keys(rows);
 }
 
-/// Case name, shedding flag, worker states with in-flight counts, and steps.
 type PolicyCell = (&'static str, bool, Vec<(State, u32)>, Vec<Step>);
 
-/// Case name, shedding flag and ring-ordered states with in-flight counts.
 type RingCell = (&'static str, bool, [(State, u32); 4]);
 
 fn liveness_cells(rows: &mut Vec<Row>) {

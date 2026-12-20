@@ -1,20 +1,5 @@
-//! A request with no stated budget shows stages `u32::MAX`. A plugin with no stated
-//! budget uses `FrameBudget::DEFAULT_MICROS`.
-//!
-//! A miss counts as a plugin failure only under its own bound, with the I/O thread seen
-//! running during a flight longer than its 4 ms promise. The bound is the plugin's if it
-//! got its whole frame or its own prior spend plus this grant reaches the decision budget.
-//! Other misses count as decision budget spent. Under the plugin's own bound, a grant of
-//! 4 ms or less leaves a miss unread unless the witness saw an I/O stall.
-//!
-//! I/O stalls belong to the host and exclude both answers and misses from latency samples.
-//! Otherwise a miss contributes its grant and an answer its full flight, even if it arrived
-//! past the deadline but before the deciding thread looked. Each sample measures this time
-//! against the plugin's full frames, capped together at the decision budget.
-//!
-//! The first check is at 64 samples. A median above 50% or a second-slowest sample above
-//! 100% marks the window slow. Setting `failures` to `u32::MAX` keeps the default threshold
-//! of five failures from opening the breaker first.
+//! A request with no stated budget shows stages `u32::MAX`. A plugin with no stated budget uses
+//! `FrameBudget::DEFAULT_MICROS`.
 
 use std::{
     sync::{
@@ -97,7 +82,6 @@ fn a_missed_deadline_under_the_plugins_own_bound_is_one_failure_of_its_decision(
     );
 }
 
-/// The engine asks a shadow profile's plugin only if the request has its frame left.
 #[test]
 fn a_bound_plugin_states_the_frame_its_row_states_or_the_default_one() {
     let runtime = runtime();
@@ -176,7 +160,6 @@ fn a_plugin_that_misses_every_deadline_opens_its_breaker_through_the_latency_sam
     let candidates = pool(4);
     let mut quick = facts(1);
     quick.budget_micros = 2_000;
-    // Each sampled miss uses the full 2 ms, too short to count as a plugin failure.
     decide_until_judged(&engine, &plugin, &quick, &candidates, 64);
     let stats = plugin.stats();
     assert_eq!(
@@ -205,7 +188,6 @@ fn a_plugin_that_misses_every_deadline_opens_its_breaker_through_the_latency_sam
     );
 }
 
-/// Even with the widest request budget, latency is measured against the plugin's own frames.
 #[test]
 fn a_plugin_that_misses_every_deadline_of_its_own_is_judged_under_a_request_with_no_budget() {
     let served = TestPlugin::serve();
@@ -249,7 +231,6 @@ fn a_plugin_that_misses_every_deadline_of_its_own_is_judged_under_a_request_with
 #[test]
 fn a_plugin_that_answers_past_half_the_budget_opens_its_breaker_through_the_latency_sample() {
     let served = TestPlugin::serve();
-    // Host load can turn a slow answer into a miss. Either exceeds half a frame if sampled.
     served.script(|s| s.delay = Duration::from_millis(6));
     let runtime = runtime();
     let mut spec = spec(&served, "slow-answers");
@@ -273,7 +254,6 @@ fn a_plugin_that_answers_past_half_the_budget_opens_its_breaker_through_the_late
     );
 }
 
-/// Without the stall witness, each hold spanning send to deadline would add a full-frame sample.
 #[test]
 fn frames_missed_across_a_hold_of_the_io_thread_are_the_hosts_and_open_nothing() {
     const HOLD: Duration = Duration::from_millis(25);
@@ -296,7 +276,6 @@ fn frames_missed_across_a_hold_of_the_io_thread_are_the_hosts_and_open_nothing()
             decide_with(&engine, &tight, &candidates),
             Decision::Pick(_)
         ));
-        // Drain the answer before the next hold. A delayed send can still get a timely answer.
         assert!(
             eventually(|| {
                 let stats = plugin.stats();
@@ -319,12 +298,10 @@ fn frames_missed_across_a_hold_of_the_io_thread_are_the_hosts_and_open_nothing()
     );
 }
 
-/// Counting the hold would put the median above half the budget.
 #[test]
 fn answers_that_cross_a_hold_of_the_io_thread_are_used_and_are_no_sample() {
     const HOLD: Duration = Duration::from_millis(20);
     let served = TestPlugin::serve();
-    // Row 0, which no built-in stage would leave: the answer is seen used.
     served.behave(Behaviour::KeepFirst);
     let runtime = runtime();
     let plugin = load(&runtime, &served, "held-answers");
@@ -336,7 +313,6 @@ fn answers_that_cross_a_hold_of_the_io_thread_are_used_and_are_no_sample() {
     for round in 1..=64_u64 {
         runtime.hold_io(HOLD);
         let decision = decide_with(&engine, &snug, &candidates);
-        // A miss across the hold still counts as a stall when the fallback picks.
         used += u64::from(lead(&decision) == Some(100));
         assert!(
             eventually(|| {
@@ -360,12 +336,10 @@ fn answers_that_cross_a_hold_of_the_io_thread_are_used_and_are_no_sample() {
     );
 }
 
-/// One slow answer without an I/O stall suffices. Only `Wakes` can excuse 50 stalled rounds.
 #[test]
 fn a_slow_answer_on_a_thread_seen_running_is_the_plugins_time() {
     const CASE: &str = "a slow answer on a thread seen running";
     let served = TestPlugin::serve();
-    // Three times the I/O thread's promise before each answer.
     served.script(|s| s.delay = Duration::from_millis(12));
     let runtime = runtime();
     let plugin = load(&runtime, &served, "slow-not-stalled");
@@ -396,7 +370,6 @@ fn a_slow_answer_on_a_thread_seen_running_is_the_plugins_time() {
     }
 }
 
-/// Sampling the wait would add the deciding thread's wake delay to each miss's grant.
 #[test]
 fn two_missed_frames_in_a_window_of_fast_answers_do_not_open_by_the_tail() {
     let served = TestPlugin::serve();
@@ -422,7 +395,6 @@ fn two_missed_frames_in_a_window_of_fast_answers_do_not_open_by_the_tail() {
     );
 }
 
-/// Holds the deciding thread once, in milliseconds, while a frame sent at open is in flight.
 #[derive(Debug)]
 struct HoldsTheThread(Arc<AtomicU64>);
 
@@ -440,7 +412,6 @@ impl Filter for HoldsTheThread {
     }
 }
 
-/// A miss means the thread timed out without a reply. A late reply found at first read is usable.
 #[test]
 fn late_answers_the_thread_finds_without_waiting_are_used_and_sampled_at_their_flight() {
     said();
@@ -452,7 +423,6 @@ fn late_answers_the_thread_finds_without_waiting_are_used_and_sampled_at_their_f
     spec.breaker.failures = u32::MAX;
     let plugin = Plugin::load(&runtime, spec).expect("the plugin loads");
     let hold = Arc::new(AtomicU64::new(0));
-    // Run the hold before the plugin's filter so the answer can arrive before the read.
     let mut held = profile(&plugin, ALL);
     held.filters
         .insert(0, Box::new(HoldsTheThread(Arc::clone(&hold))));
@@ -460,7 +430,6 @@ fn late_answers_the_thread_finds_without_waiting_are_used_and_sampled_at_their_f
     let candidates = pool(4);
     let mut short = facts(1);
     short.budget_micros = SHORT_MICROS;
-    // Delay the answer by three budgets and the read by ten.
     served.script(|s| s.delay = Duration::from_millis(60));
     let mut late = 0;
     for _ in 0..16 {
@@ -497,7 +466,6 @@ fn late_answers_the_thread_finds_without_waiting_are_used_and_sampled_at_their_f
     );
 }
 
-/// When the filter draws its quarter, the picker cannot have spent the budget alone.
 #[test]
 fn a_miss_under_the_remainders_clamp_is_the_decisions_budget_spent_and_no_failure() {
     let silent = TestPlugin::serve();
@@ -517,7 +485,6 @@ fn a_miss_under_the_remainders_clamp_is_the_decisions_budget_spent_and_no_failur
     let engine = single_engine(filter_then_picker(&filter, &picker));
     let mut short = facts(1);
     short.budget_micros = SHORT_MICROS;
-    // The remaining three quarters still exceed the I/O thread's promise.
     decide_until_judged(&engine, &picker, &short, &pool(4), 1);
     let stats = picker.stats();
     assert_eq!(
@@ -533,7 +500,6 @@ fn a_miss_under_the_remainders_clamp_is_the_decisions_budget_spent_and_no_failur
     assert_eq!(stats.budget_spent, stats.missed, "{stats:?}");
 }
 
-/// Each filter tries to send at open, before the first wait.
 fn filters_of(plugins: &[&Arc<Plugin>]) -> Profile {
     let mut profile = Profile::of("filters".into(), Box::new(Best));
     profile.filters = plugins
@@ -547,8 +513,6 @@ fn filters_of(plugins: &[&Arc<Plugin>]) -> Profile {
     profile
 }
 
-/// Six overlapping 10.5 ms misses spend 60 ms in about 10.5 ms, cutting the last wait short.
-/// The window reads slow above a median of 30 ms, so a busy runner can wake the thread 19 ms late.
 #[test]
 fn a_wait_the_remainder_ended_first_is_the_decisions_spend_at_what_the_frame_was_given() {
     const DECISION_MICROS: u32 = 60_000;
@@ -563,7 +527,6 @@ fn a_wait_the_remainder_ended_first_is_the_decisions_spend_at_what_the_frame_was
         .enumerate()
         .map(|(i, served)| {
             served.behave(Behaviour::Silent);
-            // Full-frame misses can open on latency. Zero cooldown keeps the filters in play.
             let mut spec = spec(served, &format!("front-{i}"));
             spec.budget_micros = FRONT_MICROS;
             spec.breaker = BreakerSpec::default();
@@ -580,8 +543,6 @@ fn a_wait_the_remainder_ended_first_is_the_decisions_spend_at_what_the_frame_was
     let candidates = pool(4);
     let mut short = facts(1);
     short.budget_micros = DECISION_MICROS;
-    // A held I/O thread can fill the window. Refusals cost microseconds and add no
-    // sample, so a round limit could expire before the thread runs again.
     let started = Instant::now();
     let mut rounds = 0_u32;
     let mut quickest = Duration::MAX;
@@ -607,8 +568,6 @@ fn a_wait_the_remainder_ended_first_is_the_decisions_spend_at_what_the_frame_was
             quickest = quickest.min(took);
         }
     }
-    // When the remainder ends the wait, only about 10.5 ms of the 60 ms sent should
-    // enter the sample. Charging all 60 ms would make the window read slow.
     assert!(
         quickest < Duration::from_micros(u64::from(DECISION_MICROS) / 4 * 3),
         "a wait outlasts what its decision had left: the quickest of {rounds} rounds took {quickest:?}"
@@ -630,7 +589,6 @@ fn a_wait_the_remainder_ended_first_is_the_decisions_spend_at_what_the_frame_was
     );
 }
 
-/// The picker's last quarter would look like a full frame if measured against the clamped send.
 #[test]
 fn a_frame_sent_under_the_rest_is_read_against_its_plugins_whole_frame() {
     let silent = TestPlugin::serve();
@@ -638,15 +596,12 @@ fn a_frame_sent_under_the_rest_is_read_against_its_plugins_whole_frame() {
     let mute = TestPlugin::serve();
     mute.behave(Behaviour::Silent);
     let runtime = runtime();
-    // Keep the filter active even if its full-frame misses open the breaker on latency.
     let mut front = spec(&silent, "silent-front");
     front.budget_micros = SHORT_MICROS / 4 * 3;
     front.breaker = BreakerSpec::default();
     front.breaker.failures = u32::MAX;
     front.breaker.cooldown_micros = 0;
     let filter = Plugin::load(&runtime, front).expect("the plugin loads");
-    // If the filter frame never leaves, the picker gets the full budget and can miss
-    // under its own bound.
     let mut rest = spec(&mute, "under-the-rest");
     rest.breaker = BreakerSpec::default();
     rest.breaker.failures = u32::MAX;
@@ -672,7 +627,6 @@ fn a_frame_sent_under_the_rest_is_read_against_its_plugins_whole_frame() {
     );
 }
 
-/// A 12 ms filter reply leaves about 8 ms for the same plugin's pick, over the I/O promise.
 #[test]
 fn a_miss_under_a_remainder_the_plugin_alone_spent_is_its_own() {
     const CASE: &str = "a miss under a remainder the plugin alone spent";
@@ -680,13 +634,11 @@ fn a_miss_under_a_remainder_the_plugin_alone_spent_is_its_own() {
     served.script(|s| s.delay = Duration::from_millis(12));
     let runtime = runtime();
     let mut spec = spec(&served, "spends-alone");
-    // A loaded host can take several decisions to show both frames in one round.
     spec.breaker = BreakerSpec::default();
     spec.breaker.failures = u32::MAX;
     let plugin = Plugin::load(&runtime, spec).expect("the plugin loads");
     let engine = single_engine(filter_then_picker(&plugin, &plugin));
     let candidates = pool(4);
-    // A late first reply, an I/O stall or too little time for the witness can mask the rule.
     let (mut rounds, mut held) = (0_u32, 0_u32);
     let mut wakes = Wakes::default();
     loop {
@@ -729,19 +681,15 @@ fn a_miss_under_a_remainder_the_plugin_alone_spent_is_its_own() {
             rounds - held < 20 && rounds < 400,
             "no decision answered its first frame and missed its second as its own in {rounds} rounds, {held} of them held (this thread's ticks between them: {wakes:?}): {after:?}"
         );
-        // Let the missed frame's late answer drain before the next round.
         std::thread::sleep(Duration::from_millis(15));
         wakes.tick();
     }
 }
 
-/// A hold shorter than the I/O promise can span the deadline without revealing who was late.
 #[test]
 fn a_miss_too_short_for_the_witness_is_unread_and_the_decisions_budget_spent() {
-    // Longer than the plugin's budget, shorter than the promise.
     const HOLD: Duration = Duration::from_millis(3);
     let served = TestPlugin::serve();
-    // Even a timely answer exceeds half the frame if sampled.
     served.script(|s| s.delay = Duration::from_micros(1_200));
     let runtime = runtime();
     let mut spec = spec(&served, "short-frames");
@@ -801,11 +749,8 @@ fn an_answered_wait_draws_the_time_the_thread_blocked() {
     let filter = load(&runtime, &slow, "slow-filter");
     let picker = load(&runtime, &quick, "picker");
     let engine = single_engine(filter_then_picker(&filter, &picker));
-    // The scripted picker, asked alone, takes the most loaded row.
     assert_eq!(lead(&decide(&engine, &pool(4), 1)), Some(100));
     assert_eq!((filter.stats().answered, picker.stats().answered), (1, 1));
-    // Both answered and broken waits leave the picker the remainder. Allow half the
-    // 200 ms delay for a deciding thread stalled between send and wait.
     let named = quick.seen().frames[0].budget_micros;
     assert!(
         named <= BUDGET_MICROS - 100_000,
@@ -825,7 +770,6 @@ fn a_wait_its_stream_broke_draws_the_time_the_thread_blocked() {
     let filter = load(&runtime, &leaving, "leaving-filter");
     let picker = load(&runtime, &quick, "picker");
     let engine = single_engine(filter_then_picker(&filter, &picker));
-    // The filter falls back when its stream breaks.
     assert_eq!(lead(&decide(&engine, &pool(4), 1)), Some(100));
     assert!(
         eventually(|| filter.stats().failed_streams == 1),
@@ -860,14 +804,11 @@ fn a_missed_frame_draws_its_grant_and_the_next_plugin_is_asked_under_the_rest() 
         (1, 1),
         "its own miss, or the host's on a stalled thread: {stats:?}"
     );
-    // A miss draws its grant regardless of host load, so the remainder is exact.
     assert!(eventually(|| quick.frames() == 1));
     assert_eq!(
         quick.seen().frames[0].budget_micros,
         SHORT_MICROS - SHORT_MICROS / 4
     );
-    // The server records the frame on its own thread. Its request carries the decision's
-    // remainder while the frame carries the filter's shorter deadline.
     assert!(eventually(|| silent.frames() == 1));
     let sent = silent.seen();
     assert_eq!(
@@ -885,7 +826,6 @@ fn a_pick_only_ask_after_the_budget_is_spent_sends_no_frame() {
     silent.behave(Behaviour::Silent);
     let quick = TestPlugin::serve();
     let runtime = runtime();
-    // The silent filter's grant is the whole budget: its miss leaves none.
     let filter = load(&runtime, &silent, "silent-filter");
     let picker = load(&runtime, &quick, "picker");
     let engine = single_engine(filter_then_picker(&filter, &picker));
@@ -905,7 +845,6 @@ fn a_pick_only_ask_after_the_budget_is_spent_sends_no_frame() {
     assert_eq!(quick.frames(), 0);
 }
 
-/// Cold WebAssembly `init` spends the budget, so the remote open skips the view size check.
 #[cfg(feature = "wasm")]
 #[test]
 fn a_plugin_opened_under_a_spent_budget_is_not_asked() {
@@ -987,7 +926,6 @@ fn a_frame_its_decision_never_read_is_forgotten_at_the_close() {
     served.script(|s| s.delay = Duration::from_millis(1_000));
     let runtime = runtime();
     let plugin = load(&runtime, &served, "unread");
-    // Binding a scorer sends the frame at open, before the filter can empty the pool.
     let engine = single_engine(profile(&plugin, SCORE | PICK));
     let mut candidates = pool(3);
     for c in &mut candidates {
@@ -1013,7 +951,6 @@ fn a_frame_past_the_window_is_refused_without_a_fault() {
     spec.breaker = BreakerSpec::default();
     spec.breaker.failures = 1;
     let plugin = Plugin::load(&runtime, spec).expect("the plugin loads");
-    // All nine bindings try to send on one thread's stream before any reads an answer.
     let binder = plugin.binder();
     let scorers = (0..9)
         .map(|_| {
@@ -1045,7 +982,6 @@ fn a_frame_past_the_window_is_refused_without_a_fault() {
         "a full window is not the plugin's fault"
     );
     assert_eq!(served.frames(), 8, "the refused frame never left");
-    // All eight slots must be free by the close.
     assert_eq!(lead(&decide(&engine, &pool(4), 2)), Some(103));
     let stats = plugin.stats();
     assert_eq!((stats.answered, stats.refused), (16, 2));
@@ -1100,7 +1036,6 @@ fn a_pool_past_max_candidates_sends_no_frame() {
     assert_eq!((plugin.stats().too_many, plugin.stats().answered), (1, 1));
 }
 
-/// The engine does not close a scope whose open never returned.
 #[test]
 fn a_plugins_open_that_stops_half_way_undoes_itself() {
     let served = TestPlugin::serve();
@@ -1140,7 +1075,6 @@ fn a_plugins_open_that_stops_half_way_undoes_itself() {
     assert_eq!(lead(&next), Some(102), "the plugin's pick leads");
 }
 
-/// After an armed pick, only close reads the clock on the deciding thread in this test.
 #[derive(Debug, Default)]
 struct PastThePick {
     armed: AtomicBool,
@@ -1173,7 +1107,6 @@ impl Picker for TellsThePick {
     }
 }
 
-/// Close must clear the phase and leave the thread's decision before calling the host clock.
 #[test]
 fn a_plugins_close_that_stops_half_way_leaves_its_scope_closed() {
     let served = TestPlugin::serve();
@@ -1192,13 +1125,10 @@ fn a_plugins_close_that_stops_half_way_leaves_its_scope_closed() {
     spec.breaker = BreakerSpec::default();
     spec.breaker.failures = u32::MAX;
     let plugin = Plugin::load(&runtime, spec).expect("the plugin loads");
-    // Binding the set at two stages would close it twice and could mask a leaked phase.
     let mut bound = profile(&plugin, FILTER);
     bound.picker = Box::new(TellsThePick(Arc::clone(&shared)));
     let engine = single_engine(bound);
-    // Settle the stream and record the lead for this pool.
     let want = lead(&decide(&engine, &pool(3), 1));
-    // A slow window calls the host clock inside the close that fills it.
     served.script(|s| s.delay = Duration::from_millis(6));
     let mut tight = facts(2);
     tight.budget_micros = 10_000;
@@ -1222,7 +1152,6 @@ fn a_plugins_close_that_stops_half_way_leaves_its_scope_closed() {
         "a close read the clock and stopped there: {:?}",
         plugin.stats()
     );
-    // A leaked decision budget would expire before this answer.
     served.script(|s| s.delay = Duration::from_millis(20));
     let before = plugin.stats();
     let next = decide(&engine, &pool(3), 1);
@@ -1277,7 +1206,6 @@ fn without_a_fallback_the_failure_policy_decides() {
     let served = TestPlugin::serve();
     served.behave(Behaviour::Silent);
     let runtime = runtime();
-    // Open, the default: every stage steps aside.
     let plugin = load(&runtime, &served, "lenient");
     let engine = single_engine(profile_of(&plugin, ALL, false));
     assert!(matches!(

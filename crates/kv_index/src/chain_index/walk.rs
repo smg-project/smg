@@ -210,10 +210,10 @@ impl ChainIndex {
                     return walked;
                 }
                 // Prefix holders, in one pass: at the first run every entry is a holder, later
-                // only those still alive. One that holds the whole matched stretch of a run the
-                // request leaves inside goes on (a child hanging off the divergence may continue
-                // it); the rest end here with what they hold. A whole holder is never in the
-                // table, and a worker gaining its bit while its entry lingers counts as whole.
+                // only those still alive. One that holds the whole matched stretch goes on (a
+                // child may continue it); the rest end here with what they hold. The stretch may
+                // be the whole run: a split cuts a run before it makes the holders that reach the
+                // cut whole. A worker gaining its bit while its entry lingers counts as whole.
                 let mut through = [0u64; MAX_WORDS];
                 for &entry in &partial[..partials] {
                     let worker = entry as u32;
@@ -222,10 +222,10 @@ impl ChainIndex {
                         continue;
                     }
                     let cutoff = (entry >> 32) as usize;
-                    if matched < len && cutoff >= matched {
+                    if cutoff >= matched {
                         through[index] |= bit;
                     } else {
-                        holders.one(worker, (position + cutoff.min(matched)) as u32);
+                        holders.one(worker, (position + cutoff) as u32);
                         // Reported here: not among the holders dropped below.
                         alive[index] &= !bit;
                     }

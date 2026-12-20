@@ -31,7 +31,6 @@ use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
 };
 
-// The crate's own paths through this module still name the type here.
 pub(crate) use crate::document::applied::AppliedSpec;
 use crate::{
     document::spec::routing_key::BindingSources,
@@ -353,8 +352,7 @@ macro_rules! declares {
             )+
         }
 
-        // Never run: the pattern names every field, so a flag the list
-        // lacks stops the build and no flag comes without its call.
+        // Never run: the pattern names every field, so a flag the list lacks stops the build.
         const _: () = {
             let Needs { $($flag: _,)+ sample: _ } = Needs::NONE;
         };
@@ -485,7 +483,7 @@ pub struct ViewSpec {
     pub headers: Vec<String>,
     /// How a request states its priority: a header, and the table of the
     /// header's values.
-    #[serde(skip_serializing_if = "is_default")]
+    #[serde(skip_serializing_if = "PrioritySpec::is_default")]
     pub priority: PrioritySpec,
     /// The token block size the host hashes prefixes by when no engine has
     /// published one; absent, the host's own default. The block size of
@@ -582,7 +580,7 @@ impl Default for ViewSpec {
             priority: PrioritySpec::default(),
             block_size: None,
             boundaries: Vec::new(),
-            max_block_hashes: 256,
+            max_block_hashes: 4_096,
             max_report_age_ms: None,
             labels: Vec::new(),
             zones: Vec::new(),
@@ -612,9 +610,8 @@ impl ViewSpec {
     /// stage reads what was made of them. Two equal views are such a pair.
     #[cfg(feature = "in-process")]
     pub(crate) fn same_for_stages(&self, other: &Self) -> bool {
-        // Every field stands here by its name, with no `..`. So a field
-        // added to the view does not build until this function compares it
-        // or names it as left out.
+        // Every field is named with no `..`, so a field added to the view does not build until this
+        // function compares it or names it as left out.
         let Self {
             headers: _,
             priority: _,
@@ -679,6 +676,23 @@ impl Default for PrioritySpec {
                 .collect(),
             default: 0,
         }
+    }
+}
+
+impl PrioritySpec {
+    /// Equal to `Self::default()`, read in place: building one allocates its header and values.
+    fn is_default(&self) -> bool {
+        let Self {
+            header,
+            values,
+            default,
+        } = self;
+        header == PRIORITY_HEADER
+            && *default == 0
+            && values.len() == PRIORITY_VALUES.len()
+            && values
+                .iter()
+                .all(|(value, priority)| PRIORITY_VALUES.contains(&(value.as_str(), *priority)))
     }
 }
 
@@ -1742,7 +1756,6 @@ impl LoadLimitMetric {
         1.0
     }
 
-    // serde hands the field by reference.
     #[expect(
         clippy::trivially_copy_pass_by_ref,
         reason = "the signature serde's `skip_serializing_if` calls"
@@ -1936,7 +1949,6 @@ impl AdmissionLoadLimit {
         Vec::new()
     }
 
-    // serde hands the field by reference.
     #[expect(
         clippy::trivially_copy_pass_by_ref,
         reason = "the signature serde's `skip_serializing_if` calls"
@@ -2038,7 +2050,6 @@ impl AdmissionRateLimit {
         Self::BURST_SECONDS_UNSTATED
     }
 
-    // serde hands the field by reference.
     #[expect(
         clippy::trivially_copy_pass_by_ref,
         reason = "the signature serde's `skip_serializing_if` calls"
@@ -2238,7 +2249,6 @@ fn one_priority<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i32
             written.deserialize_any(self)
         }
 
-        // A range of the old layout: the refusal names the form that replaces it.
         fn visit_map<A: MapAccess<'de>>(self, range: A) -> Result<Self::Value, A::Error> {
             let range = Bounds::<i32>::deserialize(de::value::MapAccessDeserializer::new(range))?;
             let form = match range.max {
@@ -2318,12 +2328,8 @@ pub struct Admission {
     /// Until the first count, a host that reports counts may pass one request under its
     /// load limits. Rate limits stay shut. `smg_policy_hosts_wait_seconds` records the wait.
     /// A host without `stating_hosts` takes the whole share.
-    //
-    // The schema's text of the key ends above: it is this doc comment.
-    // In Rust the field reads 0 under `auto`, written or left out
-    // (`Admission::share_is_auto`): no number that a document can write.
-    // A program that writes a number above 0 here states that number,
-    // and 1 is the whole.
+    // The doc comment above is the schema's text; in Rust the field reads 0 under `auto`, a number
+    // no document can write.
     #[serde(
         default,
         deserialize_with = "share_read",
@@ -3335,7 +3341,6 @@ impl SpecError {
             | Self::UnknownProfileAt { path, .. }
             | Self::CanaryForm { path, .. }
             | Self::Reserved { path, .. } => path.clone(),
-            // The field the binding's own refusal names, under the canary.
             Self::CanaryProfiles { path, fault } => {
                 let own = fault.field_path();
                 let field = own.split_once(']').map_or("", |(_, field)| field);
@@ -3638,9 +3643,6 @@ impl PolicySpec {
     pub fn issued_session_headers(&self) -> impl Iterator<Item = (&str, String)> + '_ {
         let mut sources = BindingSources::of(self);
         self.bindings.iter().filter_map(move |binding| {
-            // The sources of a rule that says the word alone are built, a
-            // rule's own list once: no other binding's names are kept of a
-            // document not checked yet.
             if !self.sessions_of(binding)?.issue_session_id {
                 return None;
             }

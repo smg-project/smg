@@ -43,7 +43,7 @@ Then use the service:
 
 - A registration's `spec.health_policy` sets its probes, and one left unset takes the controller's defaults: see [Probes](worker-rows.md#probes).
 
-- Under the default policy a registered worker is ready about a minute after it registers: its first probe runs at once and its second 60 s later.
+- A registered worker whose checks are on is probed at once and is ready as soon as that first check passes, whatever its `success_threshold`.
   One whose checks are off (`disabled`) is ready at its registration.
 
 - Use `Session` and `Decide` on the gateway listener to ask for a worker.
@@ -575,7 +575,6 @@ A gateway you host can call the standalone service.
 Use the generated client or the crate's `service::client::Client` or `service::client::blocking::Client`.
 The crate's clients need the `follower` feature.
 It builds the protocol and the clients, and no part of the controller.
-The `client` feature turns on `follower` and `controller` together.
 
 **The stock gateway.**
 
@@ -1207,8 +1206,9 @@ The controller also records it on the served worker's circuit breaker, under a l
 
 - An open breaker holds a worker back only under a filter that reads it, such as `healthy`.
 
-- A standby's breakers start closed when it takes the lead.
+- A standby that has not led before takes the lead with its breakers closed.
   A worker the old leader held back is tried again, and ten failed ends in a row hold it back again.
+  A standby that led before keeps its own breakers.
 
 - A leader doubts a worker by the worker crate's liveness check, on the worker's own object, and every decision reads it.
   A replica runs that check while it leads, so a new leader doubts a worker again once its own check sees it.

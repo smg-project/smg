@@ -1,10 +1,5 @@
 //! The command line of `gateway-e2e` on Unix.
 
-#![expect(
-    clippy::print_stdout,
-    reason = "a command-line tool reports on its standard streams"
-)]
-
 use std::{
     env,
     io::{self, Write},
@@ -163,15 +158,10 @@ pub(crate) fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
-        Cmd::List(args) => {
-            for cell in load(&args.cells, &[])? {
-                println!("{}: {}", cell.name, cell.cell.shows.trim());
-            }
-            Ok(ExitCode::SUCCESS)
-        }
+        Cmd::List(args) => list(args, &mut io::stdout()),
         Cmd::Run(args) => run_cells(args),
         Cmd::Mutants(args) => run_mutants(args),
-        Cmd::Coverage(args) => coverage(args),
+        Cmd::Coverage(args) => coverage(args, &mut io::stdout()),
         Cmd::Documents {
             gateway_bin,
             controller_bin,
@@ -204,18 +194,26 @@ fn run(cli: Cli) -> Result<ExitCode> {
     }
 }
 
-fn coverage(args: CoverageCmd) -> Result<ExitCode> {
+fn list(args: CellsArgs, out: &mut impl Write) -> Result<ExitCode> {
+    let cells = load(&args.cells, &[])?;
+    let lines = cells
+        .iter()
+        .try_for_each(|cell| writeln!(out, "{}: {}", cell.name, cell.cell.shows.trim()));
+    ignore_broken_pipe(lines.and_then(|()| out.flush())).context("writing list")?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn coverage(args: CoverageCmd, out: &mut impl Write) -> Result<ExitCode> {
     let coverage = Coverage::read(&load(&args.cells.cells, &[])?)?;
-    if !args.check {
-        print!("{}", coverage.tables());
-        println!("{}", coverage.totals());
-        return Ok(ExitCode::SUCCESS);
-    }
-    let findings = coverage.findings();
-    for finding in &findings {
-        println!("{finding}");
-    }
-    println!("{}", coverage.totals());
+    let (findings, body) = if args.check {
+        let findings = coverage.findings();
+        let body = findings.iter().try_for_each(|line| writeln!(out, "{line}"));
+        (findings, body)
+    } else {
+        (Vec::new(), write!(out, "{}", coverage.tables()))
+    };
+    let report = body.and_then(|()| writeln!(out, "{}", coverage.totals()));
+    ignore_broken_pipe(report.and_then(|()| out.flush())).context("writing coverage")?;
     Ok(if findings.is_empty() {
         ExitCode::SUCCESS
     } else {
@@ -273,7 +271,8 @@ fn run_cells(args: RunCmd) -> Result<ExitCode> {
                 FinishOutcome::Keep(NO_RUN)
             }
         },
-        |outcome| close_after_report(outcome, &out, made, &mut io::stdout(), &mut io::stderr()),
+        |outcome| close_after_report(outcome, &out, made),
+        io::stderr(),
     ))
 }
 
@@ -326,7 +325,8 @@ fn run_mutants(args: MutantsCmd) -> Result<ExitCode> {
                 FinishOutcome::Keep(NO_RUN)
             }
         },
-        |outcome| close_after_report(outcome, &out, made, &mut io::stdout(), &mut io::stderr()),
+        |outcome| close_after_report(outcome, &out, made),
+        io::stderr(),
     ))
 }
 
@@ -338,7 +338,6 @@ fn open_run(out: Option<PathBuf>, cells: &Path) -> Result<(PathBuf, Option<RunFo
             (out, Some(folder))
         }
     };
-    // The run folder as the run writes to it: follow links before printing.
     let out = suite::whole(&out)?;
     suite::apart(&out, cells)?;
     Ok((out, made))
@@ -382,7 +381,6 @@ fn finish_documents(
     code
 }
 
-// A folder that could not be removed leaves the run's verdict as it is.
 fn close_folder(
     closed: Result<Option<String>>,
     stdout: &mut impl Write,
@@ -416,15 +414,13 @@ fn close_after_report(
     outcome: FinishOutcome,
     out: &Path,
     made: Option<RunFolder>,
-    stdout: &mut impl Write,
-    stderr: &mut impl Write,
-) -> u8 {
+) -> (u8, Option<String>) {
     match outcome {
         FinishOutcome::RemoveIfMade => {
-            let _ = close_folder(suite::close_run_folder(out, made, &[]), stdout, stderr);
-            suite::ALL_PASSED
+            let error = suite::close_run_folder(out, made, &[]).err();
+            (suite::ALL_PASSED, error.map(|error| format!("{error:#}")))
         }
-        FinishOutcome::Keep(code) => code,
+        FinishOutcome::Keep(code) => (code, None),
     }
 }
 
@@ -432,35 +428,31 @@ fn finish_interruptibly<T: Send + 'static>(
     runtime: Runtime,
     mut signals: Signals,
     report: impl FnOnce() -> T + Send + 'static,
-    after_report: impl FnOnce(T) -> u8,
+    after_report: impl FnOnce(T) -> (u8, Option<String>),
+    mut stderr: impl Write + Send + 'static,
 ) -> ExitCode {
     let outcome = runtime.block_on(async {
-        let mut task = tokio::task::spawn_blocking(report);
-        tokio::select! {
-            result = &mut task => match result {
-                Ok(value) => Ok(value),
-                Err(error) => {
-                    let _ = writeln!(io::stderr(), "gateway-e2e: reporting failed: {error}");
-                    Err((NO_RUN, false))
-                }
-            },
-            signal = signals.next() => Err((signal.exit_code(), true)),
+        let (code, error) = match signals.race(report).await? {
+            Ok(value) => after_report(value),
+            Err(error) => (NO_RUN, Some(format!("reporting failed: {error}"))),
+        };
+        if let Some(error) = error {
+            let write = move || writeln!(stderr, "gateway-e2e: {error}");
+            let _ = signals.race(write).await?;
         }
+        Ok::<_, StopSignal>(code)
     });
     match outcome {
-        Ok(value) => {
-            let code = after_report(value);
+        Ok(code) => {
             drop(signals);
             ExitCode::from(code)
         }
-        Err((code, stopped)) => {
+        Err(signal) => {
             drop(signals);
-            // Reporting may still be blocked on an undrained pipe after a signal; exit
-            // without waiting for that blocking thread to return.
-            if stopped {
-                runtime.shutdown_background();
-            }
-            ExitCode::from(code)
+            // The report or the error line may still be blocked on an undrained pipe after a
+            // signal; exit without waiting for that blocking thread to return.
+            runtime.shutdown_background();
+            ExitCode::from(signal.exit_code())
         }
     }
 }
@@ -623,6 +615,18 @@ impl Signals {
             biased;
             _ = self.terminate.recv() => {}
             () = std::future::ready(()) => {}
+        }
+    }
+
+    /// Runs `work` on a blocking thread until it returns or a stop signal comes. A signal
+    /// leaves `work` running: end the runtime with `shutdown_background`, not a drop.
+    async fn race<T: Send + 'static>(
+        &mut self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<Result<T, tokio::task::JoinError>, StopSignal> {
+        tokio::select! {
+            result = tokio::task::spawn_blocking(work) => Ok(result),
+            signal = self.next() => Err(signal),
         }
     }
 }

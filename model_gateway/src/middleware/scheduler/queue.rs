@@ -8,8 +8,6 @@ use tokio_util::sync::CancellationToken;
 use super::{engine::SchedulerPermit, Class};
 use crate::middleware::fifo::Fifo;
 
-/// `admit` returns rejections directly. Only a permit crosses the oneshot, and `request_id`
-/// identifies the inflight handle after dequeue.
 #[derive(Debug)]
 pub struct Waiter {
     pub class: Class,
@@ -39,32 +37,24 @@ impl Waiter {
 /// The trait hides queue discipline from the scheduler. Admission and dispatch on slot release
 /// contend for the queue, so methods are synchronous and the FIFO uses `parking_lot::Mutex`.
 pub trait ClassQueue: Send + Sync {
-    /// Append and return a ticket for [`ClassQueue::leave`], or `Err(waiter)` at the limit
-    /// so the caller can return HTTP 429.
     fn try_enqueue(&self, waiter: Waiter) -> Result<u64, Waiter>;
 
-    /// Pop the next waiter, or `None` when empty.
     fn pop_eligible(&self) -> Option<Waiter>;
 
-    /// Elapsed wait of the head for starvation checks, or `None` if empty.
     fn head_age(&self) -> Option<Duration>;
 
-    /// Count each waiter until it leaves or is popped.
     fn depth(&self) -> usize;
 
-    /// Configured maximum depth (the queue-size limit), for metrics.
     fn capacity(&self) -> usize;
 
     /// If admission ends unsuccessfully, remove the waiter wherever it still sits so depth
     /// falls immediately. Ignore tickets already popped.
     fn leave(&self, ticket: u64);
 
-    /// Discard the entire cancelled prefix under one lock, stopping at the first live waiter
-    /// or an empty queue. This covers the gap between cancellation and [`ClassQueue::leave`].
+    /// This covers the gap between cancellation and [`ClassQueue::leave`].
     fn drop_cancelled_head(&self);
 }
 
-/// First-in, first-out per-class queue with a fixed maximum depth.
 pub struct FifoClassQueue {
     fifo: Mutex<Fifo<Waiter>>,
     max: usize,
@@ -78,7 +68,6 @@ impl FifoClassQueue {
         }
     }
 
-    /// The places the queue holds, the empty ones among them.
     #[cfg(test)]
     fn places(&self) -> usize {
         self.fifo.lock().places().len()

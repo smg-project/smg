@@ -60,7 +60,6 @@ mod leases_slice;
 mod plugins_slice;
 mod sessions;
 
-/// The rows slice alone: every model, no limit.
 const ROWS: SnapshotQuery = SnapshotQuery {
     workers: true,
     health: false,
@@ -86,8 +85,6 @@ fn rows(cut: &[WorkerRow], asked: &SnapshotQuery, now: Instant) -> (Vec<proto::W
     paged(&asked.rows, Rows::Shared(cut), now)
 }
 
-/// The worker rows `asked` selects out of `read`, the rows slice alone,
-/// beside a holder with no object and a monitor with no report.
 fn paged(asked: &WorkerRowsQuery, read: Rows, now: Instant) -> (Vec<proto::WorkerRow>, bool) {
     let asked = SnapshotQuery {
         rows: WorkerRowsQuery {
@@ -102,7 +99,6 @@ fn paged(asked: &WorkerRowsQuery, read: Rows, now: Instant) -> (Vec<proto::Worke
     (workers, truncated)
 }
 
-/// A request for `slices`.
 fn naming(slices: &[Slice]) -> proto::SnapshotRequest {
     proto::SnapshotRequest {
         slices: slices.iter().map(|slice| i32::from(*slice)).collect(),
@@ -110,7 +106,6 @@ fn naming(slices: &[Slice]) -> proto::SnapshotRequest {
     }
 }
 
-/// What a row under `key` that serves `model` states.
 fn stated(key: &str, model: &str) -> WorkerFacts {
     WorkerFacts {
         key: key.to_owned(),
@@ -122,47 +117,34 @@ fn stated(key: &str, model: &str) -> WorkerFacts {
     }
 }
 
-/// A row under `key` that serves `model`, in a store no holder of
-/// worker objects stands over: its id.
 fn register(store: &MemoryStore, key: &str, model: &str) -> u64 {
     store.upsert(stated(key, model)).id().0
 }
 
-/// A holder of worker objects with none yet, as a lone call reads its
-/// rows off one.
 fn holder() -> Objects<Members> {
     Objects::new(Arc::default())
 }
 
-/// A row under `key` that serves `model`, written through `objects`.
 fn laid(objects: &Objects<Members>, store: &MemoryStore, key: &str, model: &str) {
     let written = objects.upsert(store, stated(key, model), Registrant::Control);
     written.expect("the store takes the write");
 }
 
-/// The readers of a feed of its own, with the snapshots' bound and a
-/// table of eight principals that no case of this module seats.
 fn readers() -> Arc<Readers> {
     let (_, _, feed) = journaled_from(&LeasePlace::Process, 0);
     Arc::new(Readers::of(feed, 8, SNAPSHOTS_WAITING))
 }
 
-/// The load monitor's reports where it holds none.
 fn no_report() -> Arc<LoadSnapshot> {
     LoadSnapshot::from_loads_for_test(Vec::new())
 }
 
-/// A presence table no gateway is welcomed at, over a store of its own:
-/// what a take that tells no lease holds of the gateways.
 static NO_GATEWAY: LazyLock<Arc<Gateways>> = LazyLock::new(|| leading(GRACE).2);
 
-/// The open decide streams' counts of a controller no stream is open at.
 static NO_STREAM: LazyLock<Arc<Streams>> = LazyLock::new(|| Arc::new(Streams::new(MAX_STREAMS)));
 
-/// How long a gateway of these cases stays present behind its session.
 const GRACE: Duration = Duration::from_secs(30);
 
-/// What a take reads beside the rows.
 fn held<'a>(
     objects: &'a Objects<Members>,
     store: &'a MemoryStore,
@@ -177,14 +159,10 @@ fn held<'a>(
     }
 }
 
-/// The address of row `n`.
 fn url(n: usize) -> String {
     format!("grpc://10.0.0.{n}:8000")
 }
 
-/// The slices of the contract, by the contract's own text: a slice
-/// added there fails this until the table holds it, and the query does
-/// not build until a step says how a request asks it.
 #[test]
 fn the_table_holds_every_slice_of_the_contract_in_its_order() {
     const CONTRACT: &str = include_str!(concat!(
@@ -202,12 +180,6 @@ fn the_table_holds_every_slice_of_the_contract_in_its_order() {
     assert_eq!(table.len(), 9);
 }
 
-/// Every slice of the contract is served: a request that names one asks
-/// it and no other, the plugins' among them, alone or beside another and
-/// however often it is named. A request that names no slice asks for
-/// every one, and the sessions' by the keys it states: with none stated
-/// it asks the other eight. Named, the sessions slice keeps its rule, and
-/// a key its rules refuse is refused under no name too.
 #[test]
 fn a_request_that_names_no_slice_asks_every_one_and_the_sessions_by_its_keys() {
     for slice in SLICES {
@@ -245,9 +217,6 @@ fn a_request_that_names_no_slice_asks_every_one_and_the_sessions_by_its_keys() {
     assert_eq!(zero.message(), "session_keys: 0 is no session's value");
 }
 
-/// A number that names no slice is the caller's error, by the field:
-/// the slice of no kind, the reserved number of the pair rows' slice, a
-/// number past the contract's, a negative one.
 #[test]
 fn a_number_that_names_no_slice_is_refused_by_the_field() {
     for number in [0, 6, 11, -1, i32::MAX] {
@@ -266,8 +235,6 @@ fn a_number_that_names_no_slice_is_refused_by_the_field() {
     }
 }
 
-/// The five served slices are asked alone or together, in any order, a
-/// slice named twice as once. A limit of 0 is no limit.
 #[test]
 fn the_served_slices_are_asked_alone_or_together() {
     let both = asked(naming(&[Slice::Spec, Slice::Workers, Slice::Spec])).expect("served");
@@ -299,8 +266,6 @@ fn the_served_slices_are_asked_alone_or_together() {
     assert!(loads.health && loads.loads && !loads.workers && !loads.spec);
 }
 
-/// Identifiers in clear are refused by name: this build holds no role,
-/// and the request is never answered redacted in silence.
 #[test]
 fn identifiers_in_clear_are_refused_by_name() {
     let request = proto::SnapshotRequest {
@@ -317,8 +282,6 @@ fn identifiers_in_clear_are_refused_by_name() {
     );
 }
 
-/// The models of a snapshot hold a watch's bounds: the count, then each
-/// id's own rules.
 #[test]
 fn a_snapshots_models_are_held_to_a_watchs_bounds() {
     let of = |models: Vec<String>| proto::SnapshotRequest {
@@ -350,8 +313,6 @@ fn a_snapshots_models_are_held_to_a_watchs_bounds() {
     assert!(asked(most).is_ok(), "the bound itself is served");
 }
 
-/// A request's fields are read in the contract's order: the slices, the
-/// models, the identifiers, then the session keys.
 #[test]
 fn a_requests_fields_are_read_in_the_contracts_order() {
     let mut request = proto::SnapshotRequest {
@@ -382,10 +343,6 @@ fn a_requests_fields_are_read_in_the_contracts_order() {
     assert!(asked(request).is_ok());
 }
 
-/// A row tells its address in three fields, each without the userinfo,
-/// and no byte of the row an operator reads holds the userinfo: a field
-/// that carries the key later fails this until it is redacted too. The
-/// store's own row keeps its key. The row tells its age at the read.
 #[test]
 fn a_row_tells_its_address_without_userinfo_in_every_field() {
     let store = MemoryStore::new();
@@ -416,7 +373,6 @@ fn a_row_tells_its_address_without_userinfo_in_every_field() {
             "the row tells {secret}"
         );
     }
-    // What a patch and a removal name the row by, and the row's age.
     assert_eq!((row.id, row.revision), (id, cut.rows[0].revision));
     assert_eq!(row.admitted_age_ms, 1_500);
     assert_eq!(row.models, ["model-a"]);
@@ -530,11 +486,6 @@ fn a_data_parallel_row_keeps_its_engine_host_port_and_rank() {
         .any(|row| row.facts.key == "grpc://operator-name:s3cret-word@engine-2:50051@3"));
 }
 
-/// A provider's key for a worker is its own text and may hold an
-/// address with a credential: a redacted row tells a key that is a URL
-/// without its userinfo, and any other key that holds an `@` as the
-/// marker. A key with no `@` is told as it stands, and a control
-/// call's row names no maker.
 #[test]
 fn a_makers_key_is_told_without_its_userinfo() {
     use crate::store::Registrant;
@@ -567,9 +518,6 @@ fn a_makers_key_is_told_without_its_userinfo() {
             "the row tells {secret}"
         );
     }
-    // A key with no `@` is told whole. One with an `@` and no scheme
-    // is no URL to clean: it reads as the marker, never as a part of
-    // itself.
     for (key, reads) in [
         ("pods/a", "pods/a"),
         ("model-a@pool/pods/a", UNPARSABLE),
@@ -582,9 +530,6 @@ fn a_makers_key_is_told_without_its_userinfo() {
     }
 }
 
-/// The caller's limit leaves rows out, and the mark says so: the rows
-/// told are the first by their keys. A limit the rows are within sets
-/// no mark.
 #[test]
 fn a_limit_that_leaves_a_row_out_is_said() {
     let store = MemoryStore::new();
@@ -612,13 +557,10 @@ fn a_limit_that_leaves_a_row_out_is_said() {
     assert_eq!(told(1), (all[..1].to_vec(), true));
 }
 
-/// Rows past a page's bytes are left out whatever the limit, and the
-/// mark says so. The first row is told whatever it weighs.
 #[test]
 fn rows_past_a_pages_bytes_are_left_out_and_said() {
     let (store, objects) = (MemoryStore::new(), holder());
-    // A row tells its address three times: each of these passes a
-    // page's bytes alone.
+    // A row tells its address three times, so each of these alone passes a page's bytes.
     for n in 0..3 {
         let wide = format!("grpc://{n}.{}:8000", "u".repeat(PAGE_BYTES / 2));
         laid(&objects, &store, &wide, "model-a");
@@ -627,7 +569,6 @@ fn rows_past_a_pages_bytes_are_left_out_and_said() {
     let (page, truncated) = rows(&cut.rows, &ROWS, Instant::now());
     assert_eq!((page.len(), truncated), (1, true));
     assert!(page[0].url.starts_with("grpc://0."));
-    // A lone call's own read is held to the same bytes.
     let asked = WorkerRowsQuery {
         models: Vec::new(),
         limit: 3,
@@ -638,8 +579,6 @@ fn rows_past_a_pages_bytes_are_left_out_and_said() {
     assert!(page[0].url.starts_with("grpc://0."));
 }
 
-/// The count of a watch's page is no bound of a snapshot. A watch pages
-/// at 128 rows: a snapshot tells more while a page's bytes hold them.
 #[test]
 fn a_snapshot_tells_more_rows_than_a_watchs_page_counts() {
     let store = MemoryStore::new();
@@ -652,8 +591,6 @@ fn a_snapshot_tells_more_rows_than_a_watchs_page_counts() {
     assert_eq!((page.len(), truncated), (200, false));
 }
 
-/// A snapshot of some models tells the rows that serve one of them, and
-/// its mark counts those rows alone.
 #[test]
 fn a_snapshot_of_some_models_tells_the_rows_that_serve_them() {
     let store = MemoryStore::new();
@@ -680,11 +617,6 @@ fn a_snapshot_of_some_models_tells_the_rows_that_serve_them() {
     assert_eq!(told(1), (serving[..1].to_vec(), true));
 }
 
-/// The rows a lone call reads for itself are the rows a shared cut
-/// tells, with the same word on what was left out: limit by limit, a
-/// limit of zero among them, with a models filter and with none, and
-/// with a list of models out of order. No more rows are copied than
-/// the limit tells.
 #[test]
 fn the_rows_read_for_one_call_are_the_cuts_rows() {
     let (store, objects) = (MemoryStore::new(), holder());
@@ -725,9 +657,6 @@ fn the_rows_read_for_one_call_are_the_cuts_rows() {
     }
 }
 
-/// A controller with no spec source serves its rows under the header
-/// and refuses the spec slice by its name, in the spec calls' words.
-/// The answer names no place of the log: no standby starts from it.
 #[test]
 fn a_controller_with_no_spec_source_serves_its_rows_and_refuses_the_spec_slice() {
     let store = Arc::new(MemoryStore::new());
@@ -755,8 +684,6 @@ fn a_controller_with_no_spec_source_serves_its_rows_and_refuses_the_spec_slice()
         )
     );
 
-    // The handler reads the source ahead of the turn, in the same
-    // words, and asks nothing of a request for the rows alone.
     let ahead = SnapshotQuery { spec: true, ..ROWS }
         .sourced(false)
         .expect_err("refused");
@@ -791,8 +718,6 @@ fn a_controller_with_no_spec_source_serves_its_rows_and_refuses_the_spec_slice()
     assert!(answer.ids.is_none() && answer.documents.is_empty());
 }
 
-/// The header names the generation the spec slice tells, and a slice
-/// that was not asked for is absent.
 #[test]
 fn the_header_names_the_generation_the_spec_slice_tells() {
     let store = Arc::new(MemoryStore::new());
@@ -827,10 +752,6 @@ fn the_header_names_the_generation_the_spec_slice_tells() {
     assert!(answer.workers.is_empty() && !answer.truncated);
 }
 
-/// One snapshot is taken at a time, off the runtime's workers: a second
-/// call waits its turn, and a call past the ones let in is told to ask
-/// again at once. The case's runtime has one thread, and each take
-/// waits for the case's word: a take on that thread could not be told.
 #[tokio::test]
 async fn one_snapshot_is_taken_at_a_time_and_a_call_past_the_wait_is_told_to_ask_again() {
     let readers = readers();
@@ -849,7 +770,6 @@ async fn one_snapshot_is_taken_at_a_time_and_a_call_past_the_wait_is_told_to_ask
         calls.spawn(async move {
             let take = move || {
                 if thread::current().id() == runtime {
-                    // No word can come: the case's thread is this one.
                     on_runtime.store(true, Ordering::SeqCst);
                     return n;
                 }
@@ -866,7 +786,6 @@ async fn one_snapshot_is_taken_at_a_time_and_a_call_past_the_wait_is_told_to_ask
             in_turn(&readers, take).await
         });
     }
-    // Every call is let in: one is taken, the others wait their turn.
     let began = Instant::now();
     while turn.let_in() <= SNAPSHOTS_WAITING && began.elapsed() < Duration::from_secs(20) {
         tokio::task::yield_now().await;
@@ -900,11 +819,6 @@ async fn one_snapshot_is_taken_at_a_time_and_a_call_past_the_wait_is_told_to_ask
     assert_eq!(turn.let_in(), 0, "each place went back");
 }
 
-/// A caller that leaves frees the turn no earlier than its take ends:
-/// the take holds the turn and the place, not the caller's future. The
-/// first call's task is ended while its take waits for the case's word.
-/// Its place stays taken, and a second call's take does not begin until
-/// the word comes.
 #[tokio::test]
 async fn a_caller_that_leaves_frees_the_turn_no_earlier_than_its_take_ends() {
     let readers = readers();
@@ -922,13 +836,11 @@ async fn a_caller_that_leaves_frees_the_turn_no_earlier_than_its_take_ends() {
             in_turn(&readers, take).await.map(|_told| ())
         }
     });
-    // The first take is at work on the blocking pool.
     let since = Instant::now();
     while at_work.try_recv().is_err() {
         assert!(since.elapsed() < Duration::from_secs(20), "the take began");
         tokio::task::yield_now().await;
     }
-    // Its caller leaves.
     first.abort();
     let left = calls.join_next().await.expect("the first call");
     assert!(
@@ -937,7 +849,6 @@ async fn a_caller_that_leaves_frees_the_turn_no_earlier_than_its_take_ends() {
     );
     assert_eq!(turn.let_in(), 1, "the place is the take's until it ends");
 
-    // A second call is let in and waits: its take does not begin.
     let ran = Arc::new(AtomicBool::new(false));
     calls.spawn({
         let (readers, ran) = (Arc::clone(&readers), Arc::clone(&ran));
@@ -957,7 +868,6 @@ async fn a_caller_that_leaves_frees_the_turn_no_earlier_than_its_take_ends() {
         "a second take ran beside the first"
     );
 
-    // The word comes: the first take ends, and the second has its turn.
     release.send(()).expect("the take waits for the word");
     calls
         .join_next()
@@ -976,31 +886,21 @@ async fn a_caller_that_leaves_frees_the_turn_no_earlier_than_its_take_ends() {
     }
 }
 
-/// The last call out is the one whose place goes back while no other
-/// call is let in, whether its take ended or its caller left while it
-/// waited: the readers let their feed's kept cut go there, with no
-/// watch open to share it. A call that leaves another let in is not the
-/// last: the cut stays for that one.
 #[tokio::test]
 async fn the_last_call_out_is_the_one_that_leaves_no_call_let_in() {
     let (store, _, feed) = journaled_from(&LeasePlace::Process, 0);
     let objects = holder();
     let readers = Arc::new(Readers::of(feed.clone(), 8, SNAPSHOTS_WAITING));
     let turn = readers.snapshots();
-    // A cut kept for the calls let in, as a take of every row keeps it.
     let keep = || {
         let kept = readers.cut(true, &objects, &store);
         assert!(kept.is_some() && feed.kept().is_some(), "a cut is kept");
     };
 
-    // A call alone is the last out.
     keep();
     in_turn(&readers, || ()).await.expect("its turn");
     assert!(feed.kept().is_none(), "the last call out let the cut go");
 
-    // Two calls are let in: the first out leaves the second let in. The
-    // second take waits until the first call's place went back, and
-    // finds the cut still kept.
     keep();
     let held = turn.hold().await;
     let taken = Arc::new(AtomicUsize::new(0));
@@ -1040,7 +940,6 @@ async fn the_last_call_out_is_the_one_that_leaves_no_call_let_in() {
     }
     assert!(feed.kept().is_none(), "one last call of the two");
 
-    // A caller that leaves while it waits is the last out too.
     keep();
     let held = turn.hold().await;
     let waiting = calls.spawn({
@@ -1095,7 +994,6 @@ fn a_snapshots_rows_are_the_previous_wire_rows() {
     }
 }
 
-// The wire page as a snapshot filled it before the rows' shared paging.
 fn legacy_rows(
     cut: &[WorkerRow],
     models: &[String],
@@ -1125,8 +1023,6 @@ fn legacy_rows(
     (rows, truncated)
 }
 
-/// A row under `key` that serves `model`, written through `objects` and
-/// ready: its id and its worker object.
 fn ready(
     objects: &Objects<Members>,
     store: &MemoryStore,
@@ -1140,9 +1036,6 @@ fn ready(
     (id, object.expect("an object"))
 }
 
-/// The load monitor's report of the worker at `url`, sampled at
-/// `sampled_at`: the queue, the running requests and the window of each of
-/// its ranks.
 fn report(
     url: &str,
     ranks: &[(i32, i32, i32)],
@@ -1163,8 +1056,6 @@ fn report(
     (url.to_owned(), report)
 }
 
-/// The slices of the workers that serve `model-a`, `limit` rows a slice:
-/// the rows, their health and their loads.
 fn three(limit: usize) -> SnapshotQuery {
     SnapshotQuery {
         workers: true,
@@ -1183,7 +1074,6 @@ fn three(limit: usize) -> SnapshotQuery {
     }
 }
 
-/// The ids an answer's three slices of rows name, a slice each.
 fn named(answer: &proto::Snapshot) -> [Vec<u64>; 3] {
     [
         answer.workers.iter().map(|row| row.id).collect(),
@@ -1194,8 +1084,6 @@ fn named(answer: &proto::Snapshot) -> [Vec<u64>; 3] {
 
 const SECOND: Duration = Duration::from_secs(1);
 
-/// A single's lease of `gateway` under `id` on `worker`, issued at `at`
-/// with five seconds to its dispatch.
 fn lease_on(gateway: GatewayId, id: u64, worker: WorkerId, at: Instant) -> LeaseRecord {
     LeaseRecord {
         lease: Lease {
@@ -1215,8 +1103,6 @@ fn lease_on(gateway: GatewayId, id: u64, worker: WorkerId, at: Instant) -> Lease
     }
 }
 
-/// The leases slice alone: `limit` sides at most, on the workers that
-/// serve `models`.
 fn leases(models: &[&str], limit: usize) -> SnapshotQuery {
     SnapshotQuery {
         workers: false,
@@ -1229,17 +1115,11 @@ fn leases(models: &[&str], limit: usize) -> SnapshotQuery {
     }
 }
 
-/// The lease ids an answer's rows name, in the rows' order.
 fn lease_ids(answer: &proto::Snapshot) -> Vec<u64> {
     let ids = answer.leases.iter().filter_map(|row| row.lease.as_ref());
     ids.map(|lease| lease.id).collect()
 }
 
-/// With models named, the leases told are the sides on the workers that
-/// serve one, by either road of the read. A worker of two models tells its
-/// leases under either. The set of those workers is not cut by the limit.
-/// One row a slice still tells the longest on file of the model, on a
-/// worker the worker rows left out.
 #[test]
 fn the_leases_of_named_models_are_the_sides_on_their_workers() {
     let (_elector, store, gateways, t0) = leading(GRACE);
@@ -1308,11 +1188,6 @@ fn the_leases_of_named_models_are_the_sides_on_their_workers() {
     }
 }
 
-/// A file of leases past the bound of one pass is read that far, and the
-/// answer says `truncated`: the call did not see the rest. The leases are
-/// on a worker of another model than the one asked, so no other bound
-/// bites and no row is told. 4,096 sides on file are read whole. One more
-/// is a record the pass does not read, on whatever worker it stands.
 #[test]
 fn a_file_past_the_bound_of_a_pass_is_said_truncated() {
     let (_elector, store, gateways, t0) = leading(GRACE);
@@ -1356,7 +1231,6 @@ fn a_file_past_the_bound_of_a_pass_is_said_truncated() {
     assert!(cut.leases.is_empty() && cut.truncated, "a record not read");
 }
 
-/// The gateways slice alone: `limit` rows at most, with `models` named.
 fn gateways_alone(models: &[&str], limit: usize) -> SnapshotQuery {
     SnapshotQuery {
         workers: false,
@@ -1370,8 +1244,6 @@ fn gateways_alone(models: &[&str], limit: usize) -> SnapshotQuery {
     }
 }
 
-/// The gateways slice as `gateways` and `streams` hold it at `now`: no
-/// worker row is read for it.
 fn gateways_at(
     asked: &SnapshotQuery,
     (store, gateways): (&Arc<MemoryStore>, &Gateways),
@@ -1391,7 +1263,6 @@ fn gateways_at(
     taken(asked, 3, "controller-0", read, &held, &generations, now).expect("the gateways")
 }
 
-/// A session's answer to a pushed policy spec of `generation`.
 fn spec_answer(generation: u64, accepted: bool) -> SpecAnswer {
     SpecAnswer {
         generation,
@@ -1400,19 +1271,9 @@ fn spec_answer(generation: u64, accepted: bool) -> SpecAnswer {
     }
 }
 
-/// The gateways slice tells each gateway the presence table holds, by
-/// name. A gateway whose session stands reads no idle time, the decide
-/// streams it holds open, and what its `Hello` said. Its generation is the
-/// last its session accepted: 0 before the first, and a refusal moves
-/// nothing.
-///
-/// A gateway whose session ended tells its idle time since that end and no
-/// stream, until its grace period is over. A zone over 256 bytes reads
-/// empty, and `leases` reads 0: neither gateway holds a lease.
 #[test]
 fn the_gateways_slice_tells_each_gateway_the_table_holds() {
     let (_elector, store, gateways, t0) = leading(GRACE);
-    // The table's keys stand in the other order than the names.
     let (stands, leaves) = (GatewayId(0xb), GatewayId(0xa));
     let seat = gateways.welcome(stands, "gateway-a", 1, t0);
     let seat = seat.expect("the table takes the Hello");
@@ -1452,7 +1313,6 @@ fn the_gateways_slice_tells_each_gateway_the_table_holds() {
     let refused = take(t0 + SECOND);
     assert_eq!(refused.gateways[0], standing(6), "a refusal moves nothing");
 
-    // The session's end is dated by the clock, between these two reads.
     let before = Instant::now();
     drop(left);
     let after = Instant::now();
@@ -1466,9 +1326,6 @@ fn the_gateways_slice_tells_each_gateway_the_table_holds() {
     assert_eq!(over.gateways, [standing(6)], "a period that is over");
 }
 
-/// The gateways come by name, bytewise, whatever order their keys have. A
-/// limit keeps the first of that order and says what it left out. Models
-/// name no gateway: every gateway is told whatever models are asked.
 #[test]
 fn the_gateways_come_by_name_and_a_limit_keeps_the_first() {
     let (_elector, store, gateways, t0) = leading(GRACE);
@@ -1504,7 +1361,6 @@ fn the_gateways_come_by_name_and_a_limit_keeps_the_first() {
     );
 }
 
-/// A pair's decode side on `worker`, issued.
 fn decode_on(worker: WorkerId) -> DecodeSide {
     DecodeSide {
         target: worker,
@@ -1518,12 +1374,6 @@ fn decode_on(worker: WorkerId) -> DecodeSide {
     }
 }
 
-/// A gateway row's `leases` counts the gateway's leases on file with a
-/// side in flight. A single counts one, and so does a pair, which the
-/// leases slice tells as two rows of one id. A lease that ended is not
-/// counted, and a gateway with none reads 0. A lease of a gateway with no
-/// row in the table is counted nowhere. Models name no gateway: the count
-/// is of every worker's leases.
 #[test]
 fn a_gateway_row_counts_its_leases_in_flight_and_a_pair_once() {
     let (_elector, store, gateways, t0) = leading(GRACE);
@@ -1534,7 +1384,6 @@ fn a_gateway_row_counts_its_leases_in_flight_and_a_pair_once() {
         seats.iter().all(Result::is_ok),
         "the table takes each Hello"
     );
-    // A single, a single that ended, and a pair.
     let filed = store.issue(lease_on(busy, 1, WorkerId(7), t0));
     filed.expect("filed");
     let filed = store.issue(lease_on(busy, 2, WorkerId(7), t0));
@@ -1559,7 +1408,6 @@ fn a_gateway_row_counts_its_leases_in_flight_and_a_pair_once() {
     assert_eq!((counts(&alone), alone.truncated), (told.to_vec(), false));
     let of_a_model = take(&gateways_alone(&["model-a"], usize::MAX));
     assert_eq!(counts(&of_a_model), told, "a model names no gateway");
-    // Both slices of one answer: the pair is two rows of one id there.
     let both = SnapshotQuery {
         leases: true,
         ..gateways_alone(&[], usize::MAX)
@@ -1569,11 +1417,6 @@ fn a_gateway_row_counts_its_leases_in_flight_and_a_pair_once() {
     assert_eq!(counts(&answer), told);
 }
 
-/// A gateway's count is whole past the bound of one pass, and cuts
-/// nothing: the file keeps it, and no lease is read for it. One lease more
-/// than a pass reads is counted, and the answer says no `truncated`. With
-/// the leases asked too, the answer says `truncated` for them, and the
-/// count is whole all the same.
 #[test]
 fn a_gateways_count_is_whole_past_the_bound_of_a_pass_and_cuts_nothing() {
     let (_elector, store, gateways, t0) = leading(GRACE);
@@ -1599,9 +1442,7 @@ fn a_gateways_count_is_whole_past_the_bound_of_a_pass_and_cuts_nothing() {
     assert_eq!(take(&both), (4_097, true), "the leases alone are cut");
 }
 
-/// Gateway rows at their largest stop short of the slice's bytes, and the
-/// answer says a gateway was left out. A row with a name of 253 bytes, a
-/// zone of 256 and the widest protocol number measures 524 bytes.
+/// A row with a name of 253 bytes, a zone of 256 and the widest protocol number measures 524 bytes.
 #[test]
 fn a_cut_under_the_gateways_bytes_is_said() {
     const WIDEST: usize = 524;
@@ -1630,7 +1471,6 @@ fn a_cut_under_the_gateways_bytes_is_said() {
     );
 }
 
-/// The cache index's summary alone, with `models` named.
 fn kv_index_alone(models: &[&str]) -> SnapshotQuery {
     SnapshotQuery {
         workers: false,
@@ -1643,8 +1483,6 @@ fn kv_index_alone(models: &[&str]) -> SnapshotQuery {
     }
 }
 
-/// The answer to `asked` over `objects`' KV tables. No worker row is read
-/// for it, and the store it is handed holds none.
 fn summed_over(asked: &SnapshotQuery, objects: &Objects<Members>) -> proto::Snapshot {
     let (store, loads) = (Arc::new(MemoryStore::new()), no_report());
     let generations = Generations::new(Arc::clone(&store), Arc::new(StageRegistry::builtin()));
@@ -1662,14 +1500,6 @@ fn summed_over(asked: &SnapshotQuery, objects: &Objects<Members>) -> proto::Snap
     answer.expect("the summary")
 }
 
-/// The cache index's summary tells the indexes of the models asked, and
-/// every index where no model is named. It tells their blocks, the rows
-/// that write them, and which of those rows were heard from. A row that
-/// asks for no cache event is no row of it.
-///
-/// A model that no row writes an index for tells five zeros, as a holder
-/// that was handed no tables does. A call that does not ask the slice is
-/// told no summary, and the summary never says `truncated`.
 #[test]
 fn the_cache_index_is_summed_for_the_models_asked() {
     let tables = Arc::new(KvTables::default());
@@ -1687,8 +1517,6 @@ fn the_cache_index_is_summed_for_the_models_asked() {
         let written = objects.upsert(&store, facts, Registrant::Control);
         written.expect("the store takes the write").id()
     };
-    // Two rows write the index of "m" and one that of "n". A fourth row
-    // serves "m" and asks for no cache event.
     let (first, _unheard, other) = (asking(1, "m"), asking(2, "m"), asking(3, "n"));
     laid(&objects, &store, &url(4), "m");
     let heard = stored_chain(&tables, first, 1, &[1, 2, 3]);
@@ -1719,7 +1547,6 @@ fn the_cache_index_is_summed_for_the_models_asked() {
     let none = proto::KvIndexSummary::default();
     assert_eq!(summed(&["no-such-model"], &objects), none);
     assert_eq!(summed(&[], &holder()), none, "a holder handed no tables");
-    // A call that does not ask the slice is told no summary.
     let unasked = SnapshotQuery {
         workers: false,
         ..ROWS

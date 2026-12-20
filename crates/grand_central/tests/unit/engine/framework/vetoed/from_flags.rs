@@ -1,5 +1,3 @@
-//! Ring picks under the gateway's flags with shedding off.
-
 use super::*;
 use crate::{
     document::{ModeSettings, PolicySettings, RoutingSettings, RoutingSettingsError},
@@ -13,7 +11,6 @@ fn ring_flags() -> RoutingSettings {
     }
 }
 
-/// The worker flags supply the only overload verdict in these cases.
 fn unlimited() -> RoutingSettings {
     RoutingSettings {
         worker_overload_waiting_requests: None,
@@ -56,7 +53,7 @@ bindings:
             .digest()
             .expect("the saved policy's digest")
             .to_string(),
-        "sha256:bebde0be848703143a30d748fc084514815be2aa6ace5e1a623142a0674882da"
+        "sha256:1b0574171cb53ed504bc46539bac535641d43d0ec7a4c0474b85432ef33b8b60"
     );
     let before = active.validate().expect("a bare ring");
     let profile = saved
@@ -164,13 +161,11 @@ fn the_ring_spec_from_flags_places_each_row_of_the_overload_table() {
         client_key: session.session_key.hash,
         ..facts(1)
     };
-    // Each pair gives the pick with the owner alone overloaded, then with every worker over.
     let single = [
         ("R1/R2", session, Owner, Owner),
         ("R3/R4", client, NextFree, Owner),
         ("R5/R6", facts(1), AnyFree, AnyWorker),
     ];
-    // HTTP token counts use the single plan over prefill workers.
     let prefill = [
         ("R7/R8", session, NextFree, Owner),
         ("R9/R10", client, NextFree, Owner),
