@@ -667,18 +667,12 @@ pub struct RouterConfig {
     /// startup futures.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_client_tls: Option<Box<ServerClientTlsConfig>>,
-    /// The peer rules of the HTTPS listener's clients: with them, a client
-    /// passes by its certificate's chain, its serial number and its URI
-    /// name, over TLS 1.3 alone, and loses its connection when it passes no
-    /// more.
+    /// The peer rules of the HTTPS listener's clients: a client passes by its certificate's chain,
+    /// its serial number and its URI name, over TLS 1.3 alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_peer_rules: Option<Box<PeerRules>>,
-    /// Require TLS under the peer rules at both ends, and nothing beside
-    /// it (`--require-peer-tls`). The gateway then starts only with the
-    /// peer rules of its HTTPS listener and of its workers, takes
-    /// `grpcs://` workers and no other, sends no cache-trace header, and
-    /// refuses to start with a feature that carries request text outside
-    /// these connections (`ConfigValidator` names each).
+    /// Require TLS under the peer rules at both ends, and nothing beside it (`--require-peer-tls`):
+    /// `ConfigValidator` names what the gateway then refuses to start with.
     #[serde(default)]
     pub require_peer_tls: bool,
     /// Combined certificate + key in PEM format, loaded from client_cert_path and client_key_path during config creation
@@ -778,49 +772,32 @@ pub struct WorkerTlsSourcePaths {
     pub client_key_path: Option<String>,
     /// File-backed CA certificate sources (`path` + required load-time digest).
     pub ca_certs: Vec<WorkerTlsCaSource>,
-    /// The rules a `grpcs://` worker's certificate passes by
-    /// (`--worker-peer-names`, `--worker-deny-list-path`,
-    /// `--worker-allow-list-path`). No names when `grpcs://` workers are
-    /// off.
+    /// No names when `grpcs://` workers are off.
     pub peer_rules: PeerRules,
 }
 
-/// One end of the gateway under the peer rules: its own certificate and
-/// key, and the rules a peer's certificate passes. The end that dials
-/// `grpcs://` workers has one ([`RouterConfig::worker_peer_tls`]), and the
-/// HTTPS listener has one ([`RouterConfig::listener_peer_tls`]).
+/// One end of the gateway under the peer rules: its own certificate and key, and the rules a peer's
+/// certificate passes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerTlsSettings {
-    /// The files: the certificate chain and its key, the trust roots, and
-    /// the two lists of serial numbers where they are set.
     pub files: PeerTlsFiles,
-    /// The URI names a peer's certificate may carry.
     pub names: Vec<String>,
 }
 
-/// The peer rules of one end of the gateway, beside that end's certificate,
-/// its key and its CA certificates: the HTTPS listener's for its clients
-/// (`--tls-client-peer-names`, `--tls-client-deny-list-path`,
-/// `--tls-client-allow-list-path`), and the dial's for `grpcs://` workers
-/// (`--worker-peer-names`, `--worker-deny-list-path`,
-/// `--worker-allow-list-path`).
+/// The peer rules of one end of the gateway, beside that end's certificate, its key and its CA
+/// certificates: the HTTPS listener's for its clients, and the dial's for `grpcs://` workers.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerRules {
     /// The URI names a peer's certificate may carry: each an exact name, a
     /// name that ends in `*`, or a pattern with `{model}`.
     pub names: Vec<String>,
-    /// The file of the serial numbers no peer may present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deny_list_path: Option<String>,
-    /// The file of the serial numbers a peer presents one of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_list_path: Option<String>,
 }
 
 impl PeerRules {
-    /// The end under these rules, when every part of it is set: its
-    /// certificate chain and key, a trust root, and a name. `None`
-    /// otherwise.
     fn settings<'a>(
         &self,
         cert_chain: Option<&str>,
@@ -2364,10 +2341,8 @@ impl std::str::FromStr for TlsClientAuthMode {
 }
 
 impl RouterConfig {
-    /// What the gateway dials `grpcs://` workers by, when every part of it
-    /// is set: the client certificate and its key, a CA certificate, and a
-    /// name its workers go by. `None` otherwise, and `grpcs://` workers are
-    /// then refused.
+    /// What the gateway dials `grpcs://` workers by, when every part of it is set. `None`
+    /// otherwise, and `grpcs://` workers are then refused.
     pub fn worker_peer_tls(&self) -> Option<PeerTlsSettings> {
         let sources = self.worker_tls_source_paths.as_deref()?;
         sources.peer_rules.settings(
@@ -2386,10 +2361,8 @@ impl RouterConfig {
         }
     }
 
-    /// What the HTTPS listener takes its clients by, when the peer rules
-    /// are set for it: the listener's certificate and key, the client CA
-    /// certificates as the trust roots, and the rules. `None` leaves the
-    /// listener as its other TLS settings make it.
+    /// What the HTTPS listener takes its clients by, when the peer rules are set for it. `None`
+    /// leaves the listener as its other TLS settings make it.
     pub fn listener_peer_tls(&self) -> Option<PeerTlsSettings> {
         self.server_peer_rules.as_deref()?.settings(
             self.server_cert_path.as_deref(),

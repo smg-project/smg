@@ -1932,27 +1932,23 @@ struct IntegrationArgs {
     )]
     tls_client_auth: Option<String>,
 
-    /// URI names an inbound client's certificate may carry: an exact name,
-    /// a name that ends in `*` (any name with that start), or a pattern
-    /// with `{model}`. Several per flag, and the flag repeats. With
-    /// --tls-cert-path, --tls-key-path and --tls-client-ca-paths it puts the
-    /// HTTPS listener under the peer rules: TLS 1.3 alone, a certificate
-    /// from every client, and a client that passes no more loses its
-    /// connection
+    /// URI names an inbound client's certificate may carry: an exact name, a name that ends in `*`
+    /// (any name with that start), or a pattern with `{model}`. Several per flag, and the flag
+    /// repeats. With --tls-cert-path, --tls-key-path and --tls-client-ca-paths it puts the HTTPS
+    /// listener under the peer rules: TLS 1.3 alone, a certificate from every client, and a client
+    /// that passes no more loses its connection
     #[arg(long, num_args = 1.., help_heading = "TLS/mTLS Security")]
     tls_client_peer_names: Vec<String>,
 
-    /// File of certificate serial numbers, one per line in lowercase
-    /// hexadecimal, that no inbound client may present. Read again when it
-    /// changes; a client on it loses its connection. With
+    /// File of certificate serial numbers, one per line in lowercase hexadecimal, that no inbound
+    /// client may present. Read again when it changes; a client on it loses its connection. With
     /// --tls-client-peer-names
     #[arg(long, help_heading = "TLS/mTLS Security")]
     tls_client_deny_list_path: Option<String>,
 
-    /// File of certificate serial numbers, one per line in lowercase
-    /// hexadecimal: an inbound client presents one of them or is refused.
-    /// An empty file admits no client. Read again when it changes. With
-    /// --tls-client-peer-names
+    /// File of certificate serial numbers, one per line in lowercase hexadecimal: an inbound client
+    /// presents one of them or is refused. An empty file admits no client. Read again when it
+    /// changes. With --tls-client-peer-names
     #[arg(long, help_heading = "TLS/mTLS Security")]
     tls_client_allow_list_path: Option<String>,
 
@@ -1970,38 +1966,29 @@ struct IntegrationArgs {
     #[arg(long, num_args = 0.., help_heading = "TLS/mTLS Security")]
     ca_cert_paths: Vec<String>,
 
-    /// Require TLS under the peer rules at both ends, and nothing beside
-    /// it. The gateway starts only with the rules of its HTTPS listener
-    /// (--tls-cert-path, --tls-key-path, --tls-client-ca-paths,
-    /// --tls-client-peer-names) and of its workers (--client-cert-path,
-    /// --client-key-path, --ca-cert-paths, --worker-peer-names). It takes
-    /// grpcs:// workers and no other, sends no cache-trace header, and
-    /// refuses to start with a feature that carries request text outside
-    /// these connections: the mesh, an external provider, MCP servers, a
-    /// history backend other than memory or none, a media transport other
-    /// than inline, a controller's worker list (--grand-central-address),
-    /// the Gateway API listeners (--gateway-api) and the RL proxy
-    /// (--enable-rl)
+    /// Require TLS under the peer rules at both ends, and nothing beside it. The gateway starts
+    /// only with --tls-client-peer-names and --worker-peer-names, takes grpcs:// workers alone,
+    /// sends no cache-trace header, and refuses to start with the mesh, an external provider, MCP
+    /// servers, a history backend other than memory or none, a media transport other than inline, a
+    /// controller's worker list, the Gateway API listeners or the RL proxy
     #[arg(long, default_value_t = false, help_heading = "TLS/mTLS Security")]
     require_peer_tls: bool,
 
-    /// URI names a grpcs:// worker's certificate may carry: an exact name,
-    /// a name that ends in `*` (any name with that start), or a pattern
-    /// with `{model}` (the worker's model at that place). Several per flag,
-    /// and the flag repeats. With --client-cert-path, --client-key-path and
+    /// URI names a grpcs:// worker's certificate may carry: an exact name, a name that ends in `*`
+    /// (any name with that start), or a pattern with `{model}` (the worker's model at that place).
+    /// Several per flag, and the flag repeats. With --client-cert-path, --client-key-path and
     /// --ca-cert-paths it turns on grpcs:// workers
     #[arg(long, num_args = 1.., help_heading = "TLS/mTLS Security")]
     worker_peer_names: Vec<String>,
 
-    /// File of certificate serial numbers, one per line in lowercase
-    /// hexadecimal, that no grpcs:// worker may present. Read again when it
-    /// changes; a worker on it loses its connection
+    /// File of certificate serial numbers, one per line in lowercase hexadecimal, that no grpcs://
+    /// worker may present. Read again when it changes; a worker on it loses its connection
     #[arg(long, help_heading = "TLS/mTLS Security")]
     worker_deny_list_path: Option<String>,
 
-    /// File of certificate serial numbers, one per line in lowercase
-    /// hexadecimal: a grpcs:// worker presents one of them or is refused.
-    /// An empty file admits no worker. Read again when it changes
+    /// File of certificate serial numbers, one per line in lowercase hexadecimal: a grpcs:// worker
+    /// presents one of them or is refused. An empty file admits no worker. Read again when it
+    /// changes
     #[arg(long, help_heading = "TLS/mTLS Security")]
     worker_allow_list_path: Option<String>,
 
@@ -3446,10 +3433,6 @@ mod tests {
         assert!(plain.ca_certificates.is_empty(), "no flags, no CA list");
     }
 
-    /// The rules of `grpcs://` workers reach the config beside the three
-    /// worker TLS files, and with all of them a `grpcs://` worker passes the
-    /// start-up validation. Without a name there is no dial, and a rule
-    /// without what it stands on is refused by the names of what is missing.
     #[test]
     fn worker_peer_rule_flags_reach_the_config() {
         let [ca, cert, key] = worker_tls_files("peer-rules");
@@ -3503,7 +3486,6 @@ mod tests {
             Some(allow.as_str())
         );
 
-        // The three files alone are the HTTP workers' mTLS, as before.
         let plain = with(&[]).to_router_config(vec![], vec![]).unwrap();
         assert!(plain.worker_peer_tls().is_none());
         let err = with(&["--worker-urls", "grpcs://worker:50051"])
@@ -3541,9 +3523,6 @@ mod tests {
         assert!(err.to_string().contains("worker_peer_names"), "{err}");
     }
 
-    /// A peer-names flag with no name is refused where the line is read.
-    /// It would set no rule, and the listener or the worker dial would run
-    /// without the name check its flag asks for.
     #[test]
     fn a_peer_names_flag_with_no_name_is_refused() {
         use clap::error::ErrorKind;
@@ -3562,9 +3541,6 @@ mod tests {
         }
     }
 
-    /// The rules of the HTTPS listener's clients reach the config beside
-    /// the listener's three TLS files, and a rule without what it stands on
-    /// is refused by the names of what is missing.
     #[test]
     fn listener_peer_rule_flags_reach_the_config() {
         let [ca, cert, key] = tls_files(
@@ -3616,7 +3592,6 @@ mod tests {
             Some(allow.as_str())
         );
 
-        // The three files alone are the listener's mTLS as before.
         let plain = with(&[]).to_router_config(vec![], vec![]).unwrap();
         assert!(plain.listener_peer_tls().is_none());
 

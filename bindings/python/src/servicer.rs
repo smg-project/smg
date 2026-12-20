@@ -200,12 +200,10 @@ fn to_py_err(error: ServicerError) -> PyErr {
     }
 }
 
-/// The TLS of a servicer's gRPC listener, as a Python host gives it in the
-/// `tls` keyword: a mapping of the servicer's certificate chain and key, the
-/// trust roots, the deny list and the allow list of serial numbers where
-/// they are set, and the clients the listener serves, each a URI name with
-/// the full names of the methods it may call. The crate checks the names
-/// and the methods before it binds, and reads the files when it starts.
+/// The TLS of a servicer's gRPC listener, as a Python host gives it in the `tls` keyword: the
+/// files, and the clients the listener serves, each a URI name with the full names of the methods
+/// it may call. The crate checks the names and the methods before it binds, and reads the files
+/// when it starts.
 #[derive(FromPyObject)]
 #[pyo3(from_item_all)]
 struct PyServicerTls {
