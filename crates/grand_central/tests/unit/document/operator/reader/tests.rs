@@ -334,12 +334,12 @@ fn a_read_is_the_bound_and_then_the_forms_reader() {
 #[test]
 fn a_refusal_names_its_place_and_what_a_writer_does() {
     const QUOTES: &str = "text that reads as a number, a boolean or a null is written in quotes";
-    const EMPTY: &str =
-        "a key with nothing under it is a null: take the key out, or write [] or {}";
+    const EMPTY_SEQ: &str = "a key with nothing under it is a null: take the key out, or write []";
+    const EMPTY_MAP: &str = "a key with nothing under it is a null: take the key out, or write {}";
     const NO_TEXT: &str =
         "a key with nothing under it is a null: take the key out, or write its text in quotes";
-    const EMPTY_ITEM: &str =
-        "a list item with nothing in it is a null: take the item out, or write [] or {}";
+    const EMPTY_MAP_ITEM: &str =
+        "a list item with nothing in it is a null: take the item out, or write {}";
     const NO_TEXT_ITEM: &str =
         "a list item with nothing in it is a null: take the item out, or write its text in quotes";
     let document = |profile: &str, more: &str| {
@@ -366,11 +366,15 @@ fn a_refusal_names_its_place_and_what_a_writer_does() {
         ),
         (
             document("{pick: random, score: }", ""),
-            format!("profiles.default.score: invalid type: null, expected a sequence: {EMPTY}"),
+            format!("profiles.default.score: invalid type: null, expected a sequence: {EMPTY_SEQ}"),
         ),
         (
             document("{pick: random}", "signals:\n"),
-            format!("signals: invalid type: null, expected a map: {EMPTY}"),
+            format!("signals: invalid type: null, expected a map: {EMPTY_MAP}"),
+        ),
+        (
+            document("{pick: random}", "view:\n"),
+            format!("view: invalid type: null, expected struct ViewSpec: {EMPTY_MAP}"),
         ),
         (
             document("{pick: random}", "view:\n  headers: [~]\n"),
@@ -382,11 +386,11 @@ fn a_refusal_names_its_place_and_what_a_writer_does() {
         ),
         (
             document("{pick: random}", "bindings:\n-\n"),
-            format!("bindings[0]: invalid type: null, expected struct BindingSpec: {EMPTY_ITEM}"),
+            format!("bindings[0]: invalid type: null, expected struct BindingSpec: {EMPTY_MAP_ITEM}"),
         ),
         (
             document("{pick: random}", "bindings:\n- labels:\n"),
-            format!("bindings[0].labels: invalid type: null, expected a sequence: {EMPTY}"),
+            format!("bindings[0].labels: invalid type: null, expected a sequence: {EMPTY_SEQ}"),
         ),
         (
             document("{pick: random}", "view:\n  boundaries: [~]\n"),
@@ -416,7 +420,9 @@ fn a_refusal_names_its_place_and_what_a_writer_does() {
         document("{pick: random}", "more: 1\n").as_bytes(),
     );
     assert!(unknown.starts_with("not a policy spec in yaml: more: unknown field `more`"));
-    assert!(!unknown.contains(QUOTES) && !unknown.contains(EMPTY));
+    assert!(
+        !unknown.contains(QUOTES) && !unknown.contains(EMPTY_SEQ) && !unknown.contains(EMPTY_MAP)
+    );
     let json = br#"{"apiVersion":"smg.policy/v1","profiles":{"default":{"pick":"random"}},"bindings":[{"match":{"model":123},"profile":"default"}]}"#;
     assert_eq!(
         refusal(Format::Json, json),
@@ -1174,4 +1180,30 @@ bindings:
     assert_eq!(from_yaml.view.boundaries, [128, 512]);
     assert_eq!(from_yaml.admissions["held"].rate_limits.len(), 1);
     from_yaml.validate().expect("validates");
+}
+
+#[test]
+fn a_bare_unreported_over_least_reports_the_required_map_shape() {
+    let yaml = "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    score: [{least-cost: {terms: {load.queued: 1}, unreported: over-least}}]\n    pick: best\n";
+    let json = r#"{"apiVersion":"smg.policy/v1","profiles":{"default":{"score":[{"least-cost":{"terms":{"load.queued":1},"unreported":"over-least"}}],"pick":"best"}}}"#;
+    let message = r#"invalid value: string "over-least", expected `missing-as-zero` or `{ over-least: { request_cost } }`"#;
+    for (format, bytes) in [
+        (Format::Yaml, yaml.as_bytes()),
+        (Format::Json, json.as_bytes()),
+    ] {
+        let err = format
+            .read(bytes)
+            .expect_err("bare over-least must be refused");
+        assert_eq!(
+            err.field_path(),
+            "profiles.default.score[0].least-cost.unreported"
+        );
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "not a policy spec in {}: profiles.default.score[0].least-cost.unreported: {message}",
+                format.as_str()
+            )
+        );
+    }
 }

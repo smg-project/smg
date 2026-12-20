@@ -119,8 +119,8 @@ fn cured(message: String, item: bool) -> String {
         .and_then(|(found, expected)| {
             let word = found.split([' ', '`']).next().unwrap_or(found);
             let text = expected == "a string";
-            let holds =
-                ["a sequence", "a map"].contains(&expected) || expected.starts_with("struct ");
+            let seq = expected == "a sequence";
+            let map = expected == "a map" || expected.starts_with("struct ");
             match word {
                 "integer" | "floating" | "boolean" if text => {
                     Some("text that reads as a number, a boolean or a null is written in quotes")
@@ -131,12 +131,18 @@ fn cured(message: String, item: bool) -> String {
                 "null" if text => Some(
                     "a key with nothing under it is a null: take the key out, or write its text in quotes",
                 ),
-                "null" if holds && item => Some(
-                    "a list item with nothing in it is a null: take the item out, or write [] or {}",
+                "null" if seq && item => Some(
+                    "a list item with nothing in it is a null: take the item out, or write []",
                 ),
-                "null" if holds => Some(
-                    "a key with nothing under it is a null: take the key out, or write [] or {}",
+                "null" if seq => {
+                    Some("a key with nothing under it is a null: take the key out, or write []")
+                }
+                "null" if map && item => Some(
+                    "a list item with nothing in it is a null: take the item out, or write {}",
                 ),
+                "null" if map => {
+                    Some("a key with nothing under it is a null: take the key out, or write {}")
+                }
                 _ => None,
             }
         });

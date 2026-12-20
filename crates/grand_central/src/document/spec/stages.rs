@@ -621,7 +621,7 @@ impl<'de> Deserialize<'de> for Unreported {
                 if word == "missing-as-zero" {
                     Ok(Unreported::MissingAsZero)
                 } else {
-                    Err(E::unknown_variant(word, &["missing-as-zero", "over-least"]))
+                    Err(E::invalid_value(de::Unexpected::Str(word), &self))
                 }
             }
 

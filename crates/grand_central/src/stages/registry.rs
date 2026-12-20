@@ -137,7 +137,10 @@ impl<'a> StageBuild<'a> {
 
 impl StageBuild<'_> {
     /// The validator removes a scorer's `weight` from the map. Put `#[serde(deny_unknown_fields)]`
-    /// on `T`, or a misspelled parameter is ignored.
+    /// on `T`, or a misspelled parameter is ignored. A struct in `T` reads from a map alone (lists
+    /// are refused; tuples still read lists). Types buffered through serde's `Content`
+    /// (`#[serde(untagged)]`, `flatten`, internally tagged enums) bypass this rule unless they
+    /// implement a map-only `Deserialize` visitor.
     pub fn params<T: DeserializeOwned>(&self) -> Result<T, StageError> {
         T::deserialize(MapStructs(Value::Object(self.written.clone()))).map_err(StageError::from)
     }

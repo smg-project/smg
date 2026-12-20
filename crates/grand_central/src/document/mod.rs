@@ -83,6 +83,9 @@ impl<T> NamedBuilds<T> {
 
 /// Refuses a sequence where a struct's map is required, delegating every
 /// other serde shape unchanged while keeping nested reads under the same rule.
+/// Built for `serde_json::Value`, which refuses a list for a struct variant itself.
+/// A type read through serde's `Content` (`untagged`, `flatten`, an internally tagged
+/// enum) reads beneath the wrapper and takes a list again: write its `Deserialize` by hand.
 pub(crate) struct MapStructs<D>(pub(crate) D);
 
 struct Wrap<T>(T);
