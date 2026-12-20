@@ -15,7 +15,6 @@ use crate::{
     requests::RequestRegistry,
 };
 
-/// The observation of a request on a servicer that exposes no metrics.
 fn request_metrics() -> Arc<RequestMetrics> {
     let identity = Identity {
         model: "served".to_string(),
@@ -30,10 +29,6 @@ fn request_metrics() -> Arc<RequestMetrics> {
         .request(Instant::now(), None, 0, None, 1)
 }
 
-/// A choice in the shape of the servicers' own: a scripted engine stream
-/// (`None` once ended), which may hold the engine's parked terminal, and
-/// which stays pending once its script ran out (the engine still
-/// generating).
 struct Scripted {
     inner: Option<Script>,
     parked: Option<&'static str>,
@@ -70,8 +65,6 @@ impl Stream for Scripted {
     }
 }
 
-/// An engine stream: the scripted items, then pending for as long as the
-/// choice is open.
 struct Script(VecDeque<Result<&'static str, Status>>);
 
 impl Stream for Script {
@@ -119,8 +112,6 @@ fn request(choices: Vec<Scripted>) -> (Arc<RequestRegistry>, RequestStream<Scrip
     )
 }
 
-/// One choice is polled in place and dropped once it ended, as the merge
-/// drops an ended stream; a second choice makes the merge.
 #[test]
 fn one_choice_is_polled_in_place_and_two_are_merged() {
     let waker = futures::task::noop_waker();
@@ -217,8 +208,6 @@ async fn the_choices_items_pass_through_and_the_stream_ends_with_them() {
     let (registry, mut stream) = request(vec![Scripted::open(&["a", "b"])]);
     assert_eq!(stream.next().await.unwrap().unwrap(), "a");
     assert_eq!(stream.next().await.unwrap().unwrap(), "b");
-    // The script ran out with the choice open: the stream waits on the
-    // engine (and on the cancel), as a live request does.
     assert!(
         tokio::time::timeout(Duration::from_millis(20), stream.next())
             .await
