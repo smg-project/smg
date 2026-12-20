@@ -24,32 +24,36 @@ script:
   # A background response is answered at once, as queued, and runs on its
   # worker behind that answer. An open request that its worker's death ends
   # fails its cell, and no step reads how a background response ended.
-  # 48 passes of 250 ms: each of the four runs 12 seconds. Each leaves when
-  # the gateway counts the one before, so the fewest requests in flight give
-  # each worker two.
+  # Each leaves when the gateway counts the one before, so the fewest requests
+  # in flight give each worker one short (28 passes, 7 s) and one long (48
+  # passes, 12 s); the survivor stays active through the turn's handoff.
   - send:
       as: standing-1
       path: /v1/responses
-      body: &standing { model: mock-model, input: hello, background: true, max_output_tokens: 48 }
+      body: &short { model: mock-model, input: hello, background: true, max_output_tokens: 28 }
   - until:
       metric: { name: smg_worker_requests_active, is: 1 }
-  - send: { as: standing-2, path: /v1/responses, body: *standing }
+  - send: { as: standing-2, path: /v1/responses, body: *short }
   - until:
       metric: { name: smg_worker_requests_active, is: 2 }
-  - send: { as: standing-3, path: /v1/responses, body: *standing }
+  - send:
+      as: standing-3
+      path: /v1/responses
+      body: &long { model: mock-model, input: hello, background: true, max_output_tokens: 48 }
   - until:
       metric: { name: smg_worker_requests_active, is: 3 }
-  - send: { as: standing-4, path: /v1/responses, body: *standing }
+  - send: { as: standing-4, path: /v1/responses, body: *long }
   - until:
       metric: { name: smg_worker_requests_active, labels: { worker: "${a}" }, is: 2 }
   - until:
       metric: { name: smg_worker_requests_active, labels: { worker: "${b}" }, is: 2 }
-  # The controller has read each worker's report of its two. A dead worker's
-  # last report stays, so its places do not come back.
+  # The controller has read each worker's report of its two. Hold `b` at two
+  # running so the turn waits until the script frees a place there.
   - until:
       metric: { of: lead, name: smg_engine_running_requests, labels: { worker: "${a}" }, is: 2 }
   - until:
       metric: { of: lead, name: smg_engine_running_requests, labels: { worker: "${b}" }, is: 2 }
+  - state_load: { worker: b, load: { num_running_reqs: 2 } }
   # The controller's load limit counts both workers, each at its two of two.
   - until:
       metric: { of: lead, name: smg_policy_admission_load_limit_workers, labels: { admission: gate }, is: 2 }
@@ -71,14 +75,39 @@ script:
   # The controller's load limit counts the dead worker no more.
   - until:
       metric: { of: lead, name: smg_policy_admission_load_limit_workers, labels: { admission: gate }, is: 1 }
-  # `waiting` has its turn once the survivor's two end, twelve seconds in.
+  # The first of the survivor's two ends at seven seconds while `b` still
+  # states two running: wait past several load-monitor ticks, then check that
+  # `b` still reads two and `waiting` has no turn yet.
+  - until:
+      metric: { name: smg_worker_requests_active, labels: { worker: "${b}" }, is: 1 }
+      within_ms: 20000
+  - wait: { ms: 1000 }
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "-100", end: turn }
+        is: 0
+  - until:
+      metric: { of: lead, name: smg_engine_running_requests, labels: { worker: "${b}" }, is: 2 }
+  # Free one place on `b` (the reopen mark is under two): `waiting` has its
+  # turn once the first of the survivor's two ends, and ends as `waited` under
+  # the three-second alternative.
+  - state_load: { worker: b, load: { num_running_reqs: 1 } }
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "-100" }
+        is: 1
+      within_ms: 20000
   - until:
       metric: { of: lead, name: smg_policy_admission_held, labels: { admission: gate }, is: 0 }
-      within_ms: 20000
-  # The survivor's three have ended: nothing runs behind the script's end.
+  # The survivor's remaining requests have ended: nothing runs behind the script's end.
   - until:
       metric: { name: smg_worker_requests_active, labels: { worker: "${b}" }, is: 0 }
       within_ms: 30000
+  - state_load: { worker: b, load: { num_running_reqs: 0 } }
   - until:
       metric: { of: lead, name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 0 }
 
@@ -100,13 +129,6 @@ expect:
       name: smg_policy_admission_tickets_total
       labels: { admission: gate, band: "-100", end: turn }
       is: 1
-  # The ticket waited over five seconds: the dead worker's places opened no
-  # room, and its turn came with the survivor's.
-  - metric:
-      of: lead
-      name: smg_policy_admission_wait_seconds_bucket
-      labels: { admission: gate, le: "5" }
-      is: 0
   # Every placement is the controller's answer.
   - metric:
       name: smg_worker_selection_total
