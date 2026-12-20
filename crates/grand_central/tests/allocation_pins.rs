@@ -2134,6 +2134,7 @@ mod status_tells {
         assert_eq!(tell(3, 1), three, "behind one write of the fleet");
         assert_eq!(tell(3, 2), three, "behind the write after it");
         assert_eq!(tell(3, 3), three, "behind a third");
+        assert_eq!(tell(4, 1), four, "four models behind a write of the fleet");
     }
 }
 
