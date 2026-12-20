@@ -1,12 +1,16 @@
 use std::{cell::RefCell, collections::BTreeMap, fmt};
 
+use serde_json::json;
+
 use super::*;
 use crate::{
     document::spec::{
-        BindingSpec, Bounds, CanarySpec, Match, PickSpec, PlanName, ProfileNames, SessionsSpec,
-        ShadowSpec,
+        Admission, BindingSpec, Bounds, CanarySpec, Match, PickSpec, PlanName, ProfileNames,
+        SessionsSpec, ShadowSpec,
     },
-    engine::in_process::pair::BUFFERS,
+    engine::{
+        framework::admission::booked::tests::booked as kept_bookings, in_process::pair::BUFFERS,
+    },
 };
 
 fn unfiltered(decode: DecodePick) -> &'static InProcess {
@@ -36,12 +40,14 @@ fn twelve(engine: &'static InProcess, lists: &Lists, request: &PlaceRequest<'_>)
     (0..12).map(|_| lists.places(&placed()).1).collect()
 }
 
-fn in_turn(taken: &[usize], decodes: usize) -> bool {
-    let turns = (0..taken.len()).map(|turn| (taken[0] + turn) % decodes);
-    turns.eq(taken.iter().copied())
+pub(in super::super) fn in_turn(taken: &[usize], decodes: usize) -> bool {
+    !taken.is_empty()
+        && (0..taken.len())
+            .map(|turn| (taken[0] + turn) % decodes)
+            .eq(taken.iter().copied())
 }
 
-struct Reads<'a>(&'a dyn Fn());
+pub(in super::super) struct Reads<'a>(pub(in super::super) &'a dyn Fn());
 
 impl HeaderRead for Reads<'_> {
     fn header(&self, _: &str) -> Option<&[u8]> {
@@ -50,7 +56,7 @@ impl HeaderRead for Reads<'_> {
     }
 }
 
-struct Gate<'a>(&'a dyn Fn());
+pub(in super::super) struct Gate<'a>(pub(in super::super) &'a dyn Fn());
 
 impl fmt::Debug for Gate<'_> {
     fn fmt(&self, to: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -777,7 +783,19 @@ fn a_nested_round_robin_pair_in_header_read_keeps_its_turn_and_outer_turnless_pr
                 .places(&engine.place(&request).expect("unrestricted"))
                 .1
         };
+        let inner_unrestricted = |key: &str| {
+            let headers = [("x-session-id", key)];
+            let request = PlaceRequest {
+                headers: if delegated { &headers } else { &() },
+                ..PlaceRequest::of(MODEL, WorkerLists::Pair(inner.under(&inner_classes, &Open)))
+            };
+            inner
+                .places(&engine.place(&request).expect("inner unrestricted"))
+                .1
+        };
         let before = unrestricted("bracket-before");
+        let inner_before = inner_unrestricted("inner-before");
+        let mut inner_after = 0;
         let within = RefCell::new(Vec::new());
         let mut outer_taken = [0; 3];
         for i in 0..12 {
@@ -821,11 +839,37 @@ fn a_nested_round_robin_pair_in_header_read_keeps_its_turn_and_outer_turnless_pr
                     (before + 1) % 3,
                     "delegated={delegated}: outer probe advanced A/B/C rotation"
                 );
+                let first = within
+                    .borrow()
+                    .first()
+                    .copied()
+                    .expect("first nested placement");
+                inner_after = inner_unrestricted("inner-after");
+                assert_eq!(
+                    first,
+                    (inner_before + 1) % 4,
+                    "delegated={delegated}: nested pick broke inner rotation"
+                );
+                assert_eq!(
+                    inner_after,
+                    (inner_before + 2) % 4,
+                    "delegated={delegated}: nested pick did not advance inner rotation"
+                );
             }
         }
         let within = within.into_inner();
+        assert_eq!(
+            within.len(),
+            12,
+            "delegated={delegated}: nested placements {within:?}"
+        );
+        assert_eq!(
+            within[1],
+            (inner_after + 1) % 4,
+            "delegated={delegated}: nested turns diverged after bracket {within:?}"
+        );
         assert!(
-            in_turn(&within, 4),
+            in_turn(&within[1..], 4),
             "delegated={delegated}: nested turns {within:?}"
         );
         assert_eq!(outer_taken, [6, 6, 0], "delegated={delegated}");
@@ -885,5 +929,82 @@ fn a_nested_turnless_probe_on_private_scratch_takes_no_rotation_turn() {
         after,
         (before + 1) % 3,
         "private-scratch probe advanced A/B/C rotation"
+    );
+}
+
+#[test]
+fn a_booked_turnless_pair_probe_takes_no_rotation_turn() {
+    let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    document.generation = 1;
+    document.plans.pd_pair.decode = DecodePick::WithPrefill;
+    for profile in document.profiles.values_mut() {
+        profile.filter.clear();
+    }
+    let admission: Admission = serde_json::from_value(json!({
+        "load_limits": {
+            "prefill": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }],
+            "decode": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }],
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+        },
+    }))
+    .expect("valid admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    let catalog = StageRegistry::builtin().holding_requests();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("valid document");
+    let engine = hosted(InProcess::new(applied));
+    let lists = Lists::of(2, 3);
+    let classes = lists.every();
+    let bookings = || {
+        let document = engine.in_force();
+        let admitted = document.spec.engine().admitted().expect("admission");
+        kept_bookings(admitted)
+    };
+    let unrestricted = || {
+        let request = PlaceRequest {
+            priority: -100,
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        };
+        lists
+            .places(&engine.place(&request).expect("unrestricted"))
+            .1
+    };
+    let before = unrestricted();
+    let prefills = [lists.prefills[0].url(), lists.prefills[1].url()];
+    let rejected_decode = lists.decodes[2].url();
+    let checks = Cell::new(0_u32);
+    let rule = |worker: &dyn Worker| {
+        if worker.url() == rejected_decode {
+            return false;
+        }
+        if !prefills.contains(&worker.url()) {
+            return true;
+        }
+        checks.set(checks.get() + 1);
+        checks.get() > 2
+    };
+    let probe = PlaceRequest {
+        priority: -100,
+        admits: Some(&rule),
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+    };
+    let placed = engine.place(&probe).expect("booked pair probe placement");
+    assert_eq!(
+        bookings(),
+        1,
+        "probe kept a booking through decided_holding"
+    );
+    assert_ne!(lists.places(&placed).1, 2);
+    drop(placed);
+    assert_eq!(bookings(), 0, "dropping placement releases booking");
+    let after = unrestricted();
+    assert_eq!(
+        after,
+        (before + 1) % 3,
+        "booked pair probe advanced A/B/C rotation"
     );
 }

@@ -84,7 +84,7 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
         lists: lent,
         named_decode: call.named_decode,
         budget_micros: call.left(request)?,
-        flags: pair::flags_for::<TURNLESS>(engine, request),
+        turnless: pair::turnless_for::<TURNLESS>(engine, request),
         ..Made::asked(engine, request, call)
     };
     let dated = Cell::new(None);

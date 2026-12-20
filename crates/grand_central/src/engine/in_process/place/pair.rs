@@ -23,7 +23,6 @@ use crate::{
         framework::{DecodeOrigin, DecodeTurn, Lent, ShedOver, PAIR_CANARIES},
         in_process::{
             lists::LentList,
-            made::AskFlags,
             pair::{decode_turn, shed_over},
             request::{RuleCell, Taken},
             InProcess, Loaded,
@@ -158,7 +157,7 @@ pub(super) fn ask<'a, const RULE: bool, const TURNLESS: bool>(
         named_decode: call.named_decode,
         budget_micros: call.left(request)?,
         side_trees: side_trees(engine, lists),
-        flags: flags_for::<TURNLESS>(engine, request),
+        turnless: turnless_for::<TURNLESS>(engine, request),
         ..Made::asked(engine, request, call)
     };
     let mut whole = None;
@@ -359,11 +358,11 @@ impl EveryPlace {
 }
 
 #[inline(always)]
-pub(super) fn flags_for<const TURNLESS: bool>(
+pub(super) fn turnless_for<const TURNLESS: bool>(
     engine: Loaded<'_, '_>,
     request: &PlaceRequest<'_>,
-) -> AskFlags {
-    let sides = if TURNLESS {
+) -> [bool; 2] {
+    if TURNLESS {
         engine
             .document
             .spec
@@ -371,8 +370,7 @@ pub(super) fn flags_for<const TURNLESS: bool>(
             .pair_sides_turn_a_set(request.model)
     } else {
         [false; 2]
-    };
-    AskFlags::of(request.passed, sides)
+    }
 }
 
 pub(super) fn unnamed<'a>(

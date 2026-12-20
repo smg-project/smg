@@ -1,9 +1,10 @@
-use std::{cell::RefCell, collections::BTreeMap, fmt};
+use std::{cell::RefCell, collections::BTreeMap};
 
 use serde_json::json;
 
 use super::{
     super::pair::{
+        asked_again::{in_turn, Gate, Reads},
         rows::{partners, stated, Answer, SATURATED},
         turns::{by_size, turn_about, LONG, SHORT},
     },
@@ -11,7 +12,9 @@ use super::{
 };
 use crate::{
     document::spec::{Admission, BindingSpec, Match, PlanName, ProfileNames},
-    engine::in_process::pair::BUFFERS,
+    engine::{
+        framework::admission::booked::tests::booked as kept_bookings, in_process::pair::BUFFERS,
+    },
 };
 
 fn turning() -> &'static InProcess {
@@ -489,39 +492,6 @@ fn a_held_encode_requests_first_shed_and_wait_ask_its_rule_no_more() {
     }
 }
 
-struct Reads<'a>(&'a dyn Fn());
-
-impl HeaderRead for Reads<'_> {
-    fn header(&self, _: &str) -> Option<&[u8]> {
-        (self.0)();
-        None
-    }
-}
-
-struct Gate<'a>(&'a dyn Fn());
-
-impl fmt::Debug for Gate<'_> {
-    fn fmt(&self, to: &mut fmt::Formatter<'_>) -> fmt::Result {
-        to.write_str("Gate")
-    }
-}
-
-impl PairAdmission for Gate<'_> {
-    fn has_capacity(&self, _: usize) -> bool {
-        (self.0)();
-        true
-    }
-
-    fn has_room(&self, _: usize) -> bool {
-        true
-    }
-}
-
-fn in_turn(taken: &[usize], decodes: usize) -> bool {
-    let turns = (0..taken.len()).map(|turn| (taken[0] + turn) % decodes);
-    turns.eq(taken.iter().copied())
-}
-
 #[test]
 fn a_nested_scored_encode_in_header_read_during_a_turnless_probe_keeps_its_scores() {
     let mut scored =
@@ -639,7 +609,19 @@ fn a_nested_round_robin_encode_in_header_read_keeps_its_turn_and_outer_turnless_
             .places(&engine.place(&request).expect("unrestricted"))
             .1
     };
+    let inner_unrestricted = || {
+        let lists = inner.lists((&[PLAIN], &[1]));
+        let request = PlaceRequest {
+            encode: Some(items),
+            ..PlaceRequest::of(MODEL, WorkerLists::Encode(lists))
+        };
+        inner
+            .places(&engine.place(&request).expect("inner unrestricted"))
+            .1
+    };
     let before = unrestricted();
+    let inner_before = inner_unrestricted();
+    let mut inner_after = 0;
     let within = RefCell::new(Vec::new());
     let mut outer_taken = [0; 3];
     for i in 0..12 {
@@ -685,10 +667,32 @@ fn a_nested_round_robin_encode_in_header_read_keeps_its_turn_and_outer_turnless_
                 (before + 1) % 3,
                 "outer encode probe advanced A/B/C rotation"
             );
+            let first = within
+                .borrow()
+                .first()
+                .copied()
+                .expect("first nested encode placement");
+            inner_after = inner_unrestricted();
+            assert_eq!(
+                first,
+                (inner_before + 1) % 4,
+                "nested encode pick broke inner rotation"
+            );
+            assert_eq!(
+                inner_after,
+                (inner_before + 2) % 4,
+                "nested encode pick did not advance inner rotation"
+            );
         }
     }
     let within = within.into_inner();
-    assert!(in_turn(&within, 4), "nested encode turns: {within:?}");
+    assert_eq!(within.len(), 12, "nested encode placements: {within:?}");
+    assert_eq!(
+        within[1],
+        (inner_after + 1) % 4,
+        "nested encode turns diverged after bracket: {within:?}"
+    );
+    assert!(in_turn(&within[1..], 4), "nested encode turns: {within:?}");
     assert_eq!(outer_taken, [6, 6, 0]);
 }
 
@@ -776,6 +780,7 @@ fn a_booked_turnless_encode_probe_takes_no_rotation_turn() {
         PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").expect("presets");
     document.generation = 1;
     let admission: Admission = serde_json::from_value(json!({
+        "share": 0.5,
         "load_limits": {
             "prefill": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }],
             "decode": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }],
@@ -788,12 +793,19 @@ fn a_booked_turnless_encode_probe_takes_no_rotation_turn() {
     .expect("valid admission");
     document.admissions.insert("batch".to_owned(), admission);
     document.bindings[0].admission = Some("batch".to_owned());
-    let engine = hosted(engine_of(&document));
+    let catalog = StageRegistry::builtin().holding_labels();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("valid document");
+    let engine = hosted(InProcess::new(applied));
     let three = Three::of([2, 3, 1], |_, _| false);
     let keys = [Identity::plain("item")];
     let items = EncodeItems {
         keys: &keys,
         ..EncodeItems::default()
+    };
+    let bookings = || {
+        let document = engine.in_force();
+        let admitted = document.spec.engine().admitted().expect("admission");
+        kept_bookings(admitted)
     };
     let unrestricted = || {
         let lists = three.lists((&[PLAIN], &[1, 1]));
@@ -819,7 +831,7 @@ fn a_booked_turnless_encode_probe_takes_no_rotation_turn() {
             return true;
         }
         checks.set(checks.get() + 1);
-        checks.get() > 5
+        checks.get() > 2
     };
     let lists = three.lists((&[PLAIN], &[1, 1]));
     let probe = PlaceRequest {
@@ -829,7 +841,10 @@ fn a_booked_turnless_encode_probe_takes_no_rotation_turn() {
         ..PlaceRequest::of(MODEL, WorkerLists::Encode(lists))
     };
     let placed = engine.place(&probe).expect("booked probe placement");
+    assert_eq!(bookings(), 1, "probe kept a booking through decided_booked");
     assert_ne!(three.places(&placed).1, 2);
+    drop(placed);
+    assert_eq!(bookings(), 0, "dropping placement releases booking");
     let after = unrestricted();
     assert_eq!(
         after,
