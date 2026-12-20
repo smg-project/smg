@@ -4313,14 +4313,40 @@ fn flip_string(s: &mut String) -> bool {
     true
 }
 
-fn mutate_json_leaf(value: &mut JsonValue) -> bool {
+fn call_target_mut(item: &mut JsonValue) -> &mut JsonValue {
+    if item["function"].is_object() {
+        &mut item["function"]
+    } else {
+        item
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LeafMode {
+    All,
+    Strings,
+    NonStrings,
+    One(usize),
+}
+
+fn mutate_json_leaves(value: &mut JsonValue, mode: LeafMode, seen: &mut usize) -> bool {
+    let pick = |is_str: bool, seen: &mut usize| {
+        let idx = *seen;
+        *seen += 1;
+        match mode {
+            LeafMode::All => true,
+            LeafMode::Strings => is_str,
+            LeafMode::NonStrings => !is_str,
+            LeafMode::One(target) => idx == target,
+        }
+    };
     match value {
-        JsonValue::String(s) => flip_string(s),
-        JsonValue::Bool(b) => {
+        JsonValue::String(s) => pick(true, seen) && flip_string(s),
+        JsonValue::Bool(b) if pick(false, seen) => {
             *b = !*b;
             true
         }
-        JsonValue::Number(n) => {
+        JsonValue::Number(n) if pick(false, seen) => {
             let next = if n.as_f64() == Some(1.0) {
                 2
             } else {
@@ -4331,69 +4357,68 @@ fn mutate_json_leaf(value: &mut JsonValue) -> bool {
         }
         JsonValue::Array(items) => items
             .iter_mut()
-            .fold(false, |acc, v| mutate_json_leaf(v) | acc),
+            .fold(false, |acc, v| mutate_json_leaves(v, mode, seen) | acc),
         JsonValue::Object(map) => map
             .values_mut()
-            .fold(false, |acc, v| mutate_json_leaf(v) | acc),
-        JsonValue::Null => false,
+            .fold(false, |acc, v| mutate_json_leaves(v, mode, seen) | acc),
+        _ => false,
     }
 }
 
-/// Perturb every leaf in one tool call's arguments without renaming the tool.
-fn mutate_call_args(call: &mut JsonValue) -> bool {
-    let target = if call.get("function").is_some_and(JsonValue::is_object) {
-        &mut call["function"]
-    } else {
-        call
-    };
-    let Some(args) = target.get_mut("arguments") else {
+/// Perturb leaves matching `mode` in one tool call's arguments without renaming the tool.
+fn mutate_call_args(call: &mut JsonValue, mode: LeafMode) -> bool {
+    let Some(args) = call_target_mut(call).get_mut("arguments") else {
         return false;
     };
+    let mut seen = 0;
+    let str_ok = matches!(mode, LeafMode::All | LeafMode::Strings | LeafMode::One(0));
     match args {
         JsonValue::String(raw) if raw.trim_start().starts_with(['{', '[']) => {
             match serde_json::from_str::<JsonValue>(raw) {
-                Ok(mut parsed) => mutate_json_leaf(&mut parsed)
+                Ok(mut parsed) => mutate_json_leaves(&mut parsed, mode, &mut seen)
                     .then(|| serde_json::to_string(&parsed).ok())
                     .flatten()
                     .is_some_and(|s| {
                         *raw = s;
                         true
                     }),
-                Err(_) => flip_string(raw),
+                Err(_) => str_ok && flip_string(raw),
             }
         }
-        JsonValue::String(raw) => flip_string(raw),
-        other => mutate_json_leaf(other),
+        JsonValue::String(raw) => str_ok && flip_string(raw),
+        other => mutate_json_leaves(other, mode, &mut seen),
     }
 }
 
-/// Perturb one tool call's name (preferring another declared tool name) or id.
-fn mutate_call_name(call: &mut JsonValue, tools: Option<&[JsonValue]>) -> bool {
-    let target = if call.get("function").is_some_and(JsonValue::is_object) {
-        &mut call["function"]
-    } else {
-        &mut *call
-    };
-    if let Some(JsonValue::String(name)) = target.get_mut("name") {
-        let declared = tools.and_then(|list| {
-            list.iter().find_map(|t| {
-                t["function"]["name"]
-                    .as_str()
-                    .or_else(|| t["name"].as_str())
-                    .filter(|&n| !n.is_empty() && n != name.as_str())
-            })
-        });
-        if let Some(other) = declared {
-            name.clear();
-            name.push_str(other);
-            return true;
-        }
-        return flip_string(name);
+/// Flip one tool call's name (or id) in place, returning `(old_name, new_name)`.
+fn rename_call(call: &mut JsonValue) -> Option<(String, String)> {
+    if let Some(JsonValue::String(name)) = call_target_mut(call).get_mut("name") {
+        let old = name.clone();
+        flip_string(name);
+        return Some((old, name.clone()));
     }
     if let Some(JsonValue::String(id)) = call.get_mut("id") {
-        return flip_string(id);
+        flip_string(id);
+        return Some((String::new(), String::new()));
     }
-    false
+    None
+}
+
+fn rename_declared_tools(tools: &[JsonValue], old: &str, new: &str) -> Option<Vec<JsonValue>> {
+    if old.is_empty() || old.len() != new.len() {
+        return None;
+    }
+    let mut copy = tools.to_vec();
+    let mut changed = false;
+    for tool in &mut copy {
+        if let Some(JsonValue::String(name)) = call_target_mut(tool).get_mut("name") {
+            if name == old {
+                new.clone_into(name);
+                changed = true;
+            }
+        }
+    }
+    changed.then_some(copy)
 }
 
 /// Cut at `marker`, or before the whitespace ahead of it when the template
@@ -4530,61 +4555,121 @@ pub(crate) fn continue_final_message(
             let Some(calls_list) = calls else {
                 return Ok(false);
             };
+            let trimmed = text.trim_matches(python_isspace);
+            let mut render_probe = |mut probed: JsonValue,
+                                    tools_override: Option<&[JsonValue]>|
+             -> Result<bool> {
+                tag_final_message(&mut probed, &marker)?;
+                tagged_messages.pop();
+                tagged_messages.push(probed);
+                let probe_params = match tools_override {
+                    Some(tools) => ChatTemplateParams {
+                        tools: Some(tools),
+                        prepared_tools: None,
+                        ..params
+                    },
+                    None => ChatTemplateParams { ..params },
+                };
+                let p2 = render(&tagged_messages, probe_params)?;
+                let (_, cut2) = marker_cut(&p2, &marker)
+                    .ok_or_else(|| anyhow!("continuation verification probe lost the marker"))?;
+                let pb2 = &p2[..cut2];
+                let prefix_ok = if tools_override.is_some() {
+                    pb2.get(..text_end).is_some_and(|h| h.ends_with(trimmed))
+                } else {
+                    pb2.starts_with(&before_cut[..text_end])
+                };
+                Ok(prefix_ok && &pb2[text_end..] != tail)
+            };
             let mut call_changes_tail = |idx: usize| -> Result<bool> {
-                let mut try_probe = |mutate: &dyn Fn(&mut JsonValue) -> bool| -> Result<bool> {
-                    let mut probed_calls = last.clone();
-                    let Some(slot) = probed_calls
-                        .get_mut("tool_calls")
-                        .and_then(JsonValue::as_array_mut)
-                        .and_then(|list| list.get_mut(idx))
+                let mut first_err = None;
+                let record = |slot: &mut Option<anyhow::Error>, res: Result<bool>| match res {
+                    Ok(ok) => ok,
+                    Err(err) => {
+                        slot.get_or_insert(err);
+                        false
+                    }
+                };
+                let mut structural = last.clone();
+                if let Some(list) = structural["tool_calls"].as_array_mut() {
+                    if list.len() == 1 {
+                        list.push(list[0].clone());
+                    } else if idx < list.len() {
+                        list.remove(idx);
+                    }
+                    if record(&mut first_err, render_probe(structural, None)) {
+                        return Ok(true);
+                    }
+                }
+                let mut try_args = |mode: LeafMode| -> Result<bool> {
+                    let mut probed = last.clone();
+                    let Some(slot) = probed["tool_calls"]
+                        .as_array_mut()
+                        .and_then(|l| l.get_mut(idx))
                     else {
                         return Ok(false);
                     };
-                    if !mutate(slot) {
+                    if !mutate_call_args(slot, mode) {
                         return Ok(false);
                     }
-                    tag_final_message(&mut probed_calls, &marker)?;
-                    tagged_messages.pop();
-                    tagged_messages.push(probed_calls);
-                    let p2 = render(&tagged_messages, ChatTemplateParams { ..params })?;
-                    let (_, cut2) = marker_cut(&p2, &marker).ok_or_else(|| {
-                        anyhow!("continuation verification probe lost the marker")
-                    })?;
-                    let pb2 = &p2[..cut2];
-                    Ok(pb2.starts_with(&before_cut[..text_end]) && &pb2[text_end..] != tail)
+                    render_probe(probed, None)
                 };
-                // Probe arguments before renaming so tool-name guards stay satisfied.
-                match try_probe(&mutate_call_args) {
-                    Ok(true) => Ok(true),
-                    Ok(false) => try_probe(&|c| mutate_call_name(c, params.tools)),
-                    Err(arg_err) => match try_probe(&|c| mutate_call_name(c, params.tools)) {
-                        Ok(true) => Ok(true),
-                        _ => Err(arg_err),
-                    },
-                }
-            };
-            if !call_changes_tail(0)? {
-                return Ok(false);
-            }
-            if calls_list.len() > 1 && !call_changes_tail(calls_list.len() - 1)? {
-                return Ok(false);
-            }
-            if calls_list.len() > 2 {
-                fn call_name(c: &JsonValue) -> Option<&str> {
-                    c["function"]["name"]
-                        .as_str()
-                        .or_else(|| c["name"].as_str())
-                        .filter(|n| !n.is_empty())
-                }
-                if call_name(&calls_list[0]).is_some_and(|n| tail.contains(n)) {
-                    let mut rest = tail;
-                    for c in calls_list {
-                        if let Some(name) = call_name(c) {
-                            let Some(at) = rest.find(name) else {
-                                return Ok(false);
-                            };
-                            rest = &rest[at + name.len()..];
+                match try_args(LeafMode::All) {
+                    Ok(true) => return Ok(true),
+                    Ok(false) => {}
+                    Err(err) => {
+                        first_err.get_or_insert(err);
+                        let modes = [LeafMode::Strings, LeafMode::NonStrings]
+                            .into_iter()
+                            .chain((0..8).map(LeafMode::One));
+                        if modes.into_iter().any(|m| matches!(try_args(m), Ok(true))) {
+                            return Ok(true);
                         }
+                    }
+                }
+                let mut named = last.clone();
+                let renamed = named["tool_calls"]
+                    .as_array_mut()
+                    .and_then(|l| l.get_mut(idx))
+                    .and_then(rename_call);
+                if let Some((old, new)) = renamed {
+                    let unique = calls_list.len() == 1
+                        || calls_list
+                            .iter()
+                            .filter(|c| {
+                                c["function"]["name"]
+                                    .as_str()
+                                    .or_else(|| c["name"].as_str())
+                                    == Some(old.as_str())
+                            })
+                            .count()
+                            == 1;
+                    let tools_copy = unique
+                        .then_some(params.tools)
+                        .flatten()
+                        .and_then(|t| rename_declared_tools(t, &old, &new));
+                    if record(&mut first_err, render_probe(named, tools_copy.as_deref())) {
+                        return Ok(true);
+                    }
+                }
+                first_err.map_or(Ok(false), Err)
+            };
+            const MAX_INDIVIDUAL_CALLS: usize = 8;
+            if calls_list.len() <= MAX_INDIVIDUAL_CALLS {
+                for idx in 0..calls_list.len() {
+                    if !call_changes_tail(idx)? {
+                        return Ok(false);
+                    }
+                }
+            } else {
+                if !call_changes_tail(0)? || !call_changes_tail(calls_list.len() - 1)? {
+                    return Ok(false);
+                }
+                let mut middle = last.clone();
+                if let Some(list) = middle["tool_calls"].as_array_mut() {
+                    list.drain(1..list.len() - 1);
+                    if !render_probe(middle, None)? {
+                        return Ok(false);
                     }
                 }
             }

@@ -1029,4 +1029,300 @@ mod tests {
             prompt_then_text(first_and_last_only, &three, "OK")
         );
     }
+
+    #[test]
+    fn renames_sole_declared_tool_with_empty_arguments_and_keeps_disjoint_schemas() {
+        let single_call_guarded = r"
+{%- for m in messages -%}
+{%- if m.role == 'assistant' and m.tool_calls is defined -%}
+{%- for tc in m.tool_calls -%}
+{%- if tc.function.name != tools[0].function.name -%}{{ raise_exception('undeclared tool') }}{%- endif -%}
+{%- endfor -%}
+{%- set _cfm_tag = 'CONTINUE_FINAL_MESSAGE_TAG ' -%}
+{%- set _has_cfm = m.content.endswith(_cfm_tag) -%}
+{{- '<|im_start|>assistant\n' -}}
+{{- m.content[:(m.content | length) - (_cfm_tag | length)] if _has_cfm else m.content -}}
+{{- '<call>' + m.tool_calls[0].function.name + '()</call>' -}}
+{%- if _has_cfm -%}{{- _cfm_tag -}}{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- else -%}
+{{- '<|im_start|>' + m.role + '\n' + m.content + '<|im_end|>\n' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}";
+        let one_tool = [json!({
+            "type": "function",
+            "function": {"name": "lookup", "parameters": {"type": "object"}}
+        })];
+        let lookup_empty = chat(json!({
+            "content": "OK",
+            "tool_calls": [{
+                "id": "c1",
+                "type": "function",
+                "function": {"name": "lookup", "arguments": {}}
+            }]
+        }));
+        let out = ChatTemplateProcessor::new(single_call_guarded.to_string())
+            .unwrap()
+            .apply_chat_template(
+                &lookup_empty,
+                ChatTemplateParams {
+                    add_generation_prompt: false,
+                    continue_final_message: true,
+                    tools: Some(&one_tool),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            out,
+            "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nOK<call>lookup()</call>"
+        );
+
+        let disjoint_schemas = r"
+{%- for m in messages -%}
+{%- if m.role == 'assistant' and m.tool_calls is defined -%}
+{%- for tc in m.tool_calls -%}
+{%- if tc.function.name == 'search' and 'q' not in tc.function.arguments -%}{{ raise_exception('search requires q') }}{%- endif -%}
+{%- endfor -%}
+{%- set _cfm_tag = 'CONTINUE_FINAL_MESSAGE_TAG ' -%}
+{%- set _has_cfm = m.content.endswith(_cfm_tag) -%}
+{{- '<|im_start|>assistant\n' -}}
+{{- m.content[:(m.content | length) - (_cfm_tag | length)] if _has_cfm else m.content -}}
+{{- '<call>' + m.tool_calls[0].function.name + '()</call>' -}}
+{%- if _has_cfm -%}{{- _cfm_tag -}}{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- else -%}
+{{- '<|im_start|>' + m.role + '\n' + m.content + '<|im_end|>\n' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}";
+        let two_tools = [
+            json!({"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}),
+            json!({"type": "function", "function": {"name": "search", "parameters": {"type": "object", "required": ["q"]}}}),
+        ];
+        let ping_empty = chat(json!({
+            "content": "OK",
+            "tool_calls": [{
+                "id": "c1",
+                "type": "function",
+                "function": {"name": "ping", "arguments": {}}
+            }]
+        }));
+        let out = ChatTemplateProcessor::new(disjoint_schemas.to_string())
+            .unwrap()
+            .apply_chat_template(
+                &ping_empty,
+                ChatTemplateParams {
+                    add_generation_prompt: false,
+                    continue_final_message: true,
+                    tools: Some(&two_tools),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            out,
+            "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nOK<call>ping()</call>"
+        );
+    }
+
+    #[test]
+    fn probes_narrower_arguments_when_all_leaf_mutation_trips_guard() {
+        let guarded_limit = r"
+{%- for m in messages -%}
+{%- if m.role == 'assistant' and m.tool_calls is defined -%}
+{%- if m.tool_calls[0].function.arguments.limit > 1 -%}{{ raise_exception('limit exceeded') }}{%- endif -%}
+{%- set _cfm_tag = 'CONTINUE_FINAL_MESSAGE_TAG ' -%}
+{%- set _has_cfm = m.content.endswith(_cfm_tag) -%}
+{{- '<|im_start|>assistant\n' -}}
+{{- m.content[:(m.content | length) - (_cfm_tag | length)] if _has_cfm else m.content -}}
+{{- '<call>' + m.tool_calls[0].function.arguments.q + '</call>' -}}
+{%- if _has_cfm -%}{{- _cfm_tag -}}{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- else -%}
+{{- '<|im_start|>' + m.role + '\n' + m.content + '<|im_end|>\n' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}";
+        for args in [
+            json!({"q": "hi", "limit": 1}),
+            json!({"limit": 1, "q": "hi"}),
+        ] {
+            let messages = chat(json!({
+                "content": "OK",
+                "tool_calls": [{
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "search", "arguments": args}
+                }]
+            }));
+            assert_eq!(
+                continue_final(guarded_limit, &messages),
+                "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nOK<call>hi</call>"
+            );
+        }
+
+        let guarded_string_enum = r"
+{%- for m in messages -%}
+{%- if m.role == 'assistant' and m.tool_calls is defined -%}
+{%- if m.tool_calls[0].function.arguments.unit not in ['c', 'f'] -%}{{ raise_exception('bad unit') }}{%- endif -%}
+{%- set _cfm_tag = 'CONTINUE_FINAL_MESSAGE_TAG ' -%}
+{%- set _has_cfm = m.content.endswith(_cfm_tag) -%}
+{{- '<|im_start|>assistant\n' -}}
+{{- m.content[:(m.content | length) - (_cfm_tag | length)] if _has_cfm else m.content -}}
+{{- '<call>' + m.tool_calls[0].function.arguments.q + '</call>' -}}
+{%- if _has_cfm -%}{{- _cfm_tag -}}{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- else -%}
+{{- '<|im_start|>' + m.role + '\n' + m.content + '<|im_end|>\n' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}";
+        let enum_and_text = chat(json!({
+            "content": "OK",
+            "tool_calls": [{
+                "id": "c1",
+                "type": "function",
+                "function": {"name": "weather", "arguments": {"unit": "c", "q": "Paris"}}
+            }]
+        }));
+        assert_eq!(
+            continue_final(guarded_string_enum, &enum_and_text),
+            "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nOK<call>Paris</call>"
+        );
+    }
+
+    #[test]
+    fn verifies_empty_arg_pairs_and_middle_calls_without_name_substrings() {
+        let args_tojson = r"
+{%- for m in messages -%}
+{%- if m.role == 'assistant' and m.tool_calls is defined -%}
+{%- set _cfm_tag = 'CONTINUE_FINAL_MESSAGE_TAG ' -%}
+{%- set _has_cfm = m.content.endswith(_cfm_tag) -%}
+{{- '<|im_start|>assistant\n' -}}
+{{- m.content[:(m.content | length) - (_cfm_tag | length)] if _has_cfm else m.content -}}
+{%- for tc in m.tool_calls -%}{{- tc.function.arguments | tojson -}}{%- endfor -%}
+{%- if _has_cfm -%}{{- _cfm_tag -}}{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- else -%}
+{{- '<|im_start|>' + m.role + '\n' + m.content + '<|im_end|>\n' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}";
+        let pair_with_empty = chat(json!({
+            "content": "OK",
+            "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "list", "arguments": {"prefix": "x"}}},
+                {"id": "c2", "type": "function", "function": {"name": "list", "arguments": {}}}
+            ]
+        }));
+        assert_eq!(
+            continue_final(args_tojson, &pair_with_empty),
+            "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nOK{\"prefix\": \"x\"}{}"
+        );
+
+        let args_only_all = r"
+{%- for m in messages -%}
+{%- if m.role == 'assistant' and m.tool_calls is defined -%}
+{%- set _cfm_tag = 'CONTINUE_FINAL_MESSAGE_TAG ' -%}
+{%- set _has_cfm = m.content.endswith(_cfm_tag) -%}
+{{- '<|im_start|>assistant\n' -}}
+{{- m.content[:(m.content | length) - (_cfm_tag | length)] if _has_cfm else m.content -}}
+{%- for tc in m.tool_calls -%}{{- '<call>' + tc.function.arguments.q + '</call>' -}}{%- endfor -%}
+{%- if _has_cfm -%}{{- _cfm_tag -}}{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- else -%}
+{{- '<|im_start|>' + m.role + '\n' + m.content + '<|im_end|>\n' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}";
+        let three_search = chat(json!({
+            "content": "OK",
+            "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "search", "arguments": {"q": "search tips"}}},
+                {"id": "c2", "type": "function", "function": {"name": "search", "arguments": {"q": "cats"}}},
+                {"id": "c3", "type": "function", "function": {"name": "search", "arguments": {"q": "dogs"}}}
+            ]
+        }));
+        assert_eq!(
+            continue_final(args_only_all, &three_search),
+            "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nOK<call>search tips</call><call>cats</call><call>dogs</call>"
+        );
+
+        let first_and_last_names = r"
+{%- for m in messages -%}
+{%- if m.role == 'assistant' and m.tool_calls is defined -%}
+{%- set _cfm_tag = 'CONTINUE_FINAL_MESSAGE_TAG ' -%}
+{%- set _has_cfm = m.content.endswith(_cfm_tag) -%}
+{{- '<|im_start|>assistant\n' -}}
+{{- m.content[:(m.content | length) - (_cfm_tag | length)] if _has_cfm else m.content -}}
+{{- '<call>' + m.tool_calls[0].function.name + '(),' + m.tool_calls[-1].function.name + '()</call>' -}}
+{%- if _has_cfm -%}{{- _cfm_tag -}}{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- else -%}
+{{- '<|im_start|>' + m.role + '\n' + m.content + '<|im_end|>\n' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}";
+        let overlapping_names = chat(json!({
+            "content": "OK",
+            "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "call", "arguments": {}}},
+                {"id": "c2", "type": "function", "function": {"name": "all", "arguments": {}}},
+                {"id": "c3", "type": "function", "function": {"name": "fetch", "arguments": {}}}
+            ]
+        }));
+        assert_eq!(
+            continue_final(first_and_last_names, &overlapping_names),
+            prompt_then_text(first_and_last_names, &overlapping_names, "OK")
+        );
+
+        let args_only_first_last = r"
+{%- for m in messages -%}
+{%- if m.role == 'assistant' and m.tool_calls is defined -%}
+{%- set _cfm_tag = 'CONTINUE_FINAL_MESSAGE_TAG ' -%}
+{%- set _has_cfm = m.content.endswith(_cfm_tag) -%}
+{{- '<|im_start|>assistant\n' -}}
+{{- m.content[:(m.content | length) - (_cfm_tag | length)] if _has_cfm else m.content -}}
+{{- '<call>' + m.tool_calls[0].function.arguments.q + ',' + m.tool_calls[-1].function.arguments.q + '</call>' -}}
+{%- if _has_cfm -%}{{- _cfm_tag -}}{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- else -%}
+{{- '<|im_start|>' + m.role + '\n' + m.content + '<|im_end|>\n' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}";
+        let three_echo = chat(json!({
+            "content": "OK",
+            "reasoning_content": "plan",
+            "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "echo", "arguments": {"q": "one"}}},
+                {"id": "c2", "type": "function", "function": {"name": "echo", "arguments": {"q": "two"}}},
+                {"id": "c3", "type": "function", "function": {"name": "echo", "arguments": {"q": "three"}}}
+            ]
+        }));
+        let refused = render(args_only_first_last, &three_echo, false, true, None);
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("reasoning_content")),
+            "{refused:?}"
+        );
+
+        let ten_calls: Vec<Value> = (0..10)
+            .map(|i| {
+                json!({
+                    "id": format!("c{i}"),
+                    "type": "function",
+                    "function": {"name": format!("f{i}"), "arguments": {}}
+                })
+            })
+            .collect();
+        let ten_partial = chat(json!({"content": "OK", "tool_calls": ten_calls}));
+        assert_eq!(
+            continue_final(first_and_last_names, &ten_partial),
+            prompt_then_text(first_and_last_names, &ten_partial, "OK")
+        );
+    }
 }
