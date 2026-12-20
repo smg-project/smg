@@ -1,6 +1,6 @@
 use std::{
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc,
     },
     time::Instant,
@@ -85,10 +85,12 @@ impl InflightHandle {
             .is_ok()
     }
 
-    /// Return `true` only to the first caller, which must decrement the count whether it
-    /// marks the first byte through the permit, preempts or releases.
-    pub(super) fn leave_ahead_count(&self) -> bool {
-        self.counted_ahead.swap(false, Ordering::AcqRel)
+    /// Only the first call decrements the class's count in `ahead_of_first_byte`, whether
+    /// the first byte is marked through the permit, the request is preempted or it is released.
+    pub(super) fn leave_ahead_count(&self, ahead_of_first_byte: &[AtomicU32; 4]) {
+        if self.counted_ahead.swap(false, Ordering::AcqRel) {
+            ahead_of_first_byte[self.class as usize].fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     #[cfg(test)]
