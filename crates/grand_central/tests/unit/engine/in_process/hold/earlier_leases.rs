@@ -2,7 +2,18 @@
 //! lease's own table, while that document lives or still holds a booking. The document in force
 //! never held the booking, and counts none of it.
 
-use std::{cell::Cell, rc::Rc, sync::mpsc, thread, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    future::Future,
+    pin::pin,
+    rc::Rc,
+    sync::mpsc,
+    task::{Context, Poll, Waker},
+    thread,
+    time::Duration,
+};
+
+use smg_worker::identity::basic::WorkerLoadGuard;
 
 use super::*;
 use crate::engine::{
@@ -716,4 +727,76 @@ fn a_release_whose_load_read_drops_the_last_spec_handle_does_not_deadlock() {
     assert_eq!(on(), 0);
     engine.apply(validated(&singles(3))).expect("applies");
     assert_eq!(kept_documents(engine), 2);
+}
+
+#[tokio::test]
+async fn a_dispatch_of_an_older_documents_lease_wakes_a_ticket_filed_under_a_late_mark() {
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let spec = |generation: u64, load_limits: Value| {
+        let document = holding(stock("round_robin"), generation, load_limits, 8);
+        AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates")
+    };
+    let sent_only = json!({
+        "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }]
+    });
+    let both = json!({
+        "single": [{
+            "limit": 2,
+            "metrics": [{ "name": "sent.in_flight" }, { "name": "sent.requests" }]
+        }]
+    });
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec(1, sent_only))));
+    let list = pool(1);
+    let members = Arc::new(PublishedList::new(Arc::clone(&list)));
+    let place = |ticket: Option<Ticket>| {
+        engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+
+    let mut older = place(None).expect("gen 1 issues a lease");
+    engine.apply(spec(2, both)).expect("gen 2 applies");
+    drop(place(None).expect("gen 2 staffs its worker"));
+
+    let guard = WorkerLoadGuard::with_key(Arc::clone(&list[0]), None);
+    assert_eq!(list[0].load(), 1);
+
+    let queued: Arc<parking_lot::Mutex<Option<Ticket>>> = Arc::new(parking_lot::Mutex::new(None));
+    let queued_hook = Arc::clone(&queued);
+    let members_hook = Arc::clone(&members);
+    let guard_slot = RefCell::new(Some(guard));
+    at_the_in_flight_read(move || {
+        drop(guard_slot.borrow_mut().take());
+        at_the_in_flight_read(move || {
+            if let Err(Unplaced::Held(ticket)) = engine.place(&request(
+                -100,
+                0,
+                None,
+                WorkerLists::Single(members_hook.lent()),
+            )) {
+                *queued_hook.lock() = Some(ticket);
+            }
+        });
+    });
+
+    older.sent(Side::Single);
+
+    let ticket = queued
+        .lock()
+        .take()
+        .expect("ticket filed while the late mark stood");
+    let mut turn = pin!(engine.turn(ticket));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert_eq!(
+        turn.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "dispatch under an older document's lease must take the wake owed by its recheck"
+    );
+    drop(place(Some(ticket)).expect("granted turn places"));
+    drop(older);
 }
