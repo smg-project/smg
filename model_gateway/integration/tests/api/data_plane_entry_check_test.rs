@@ -2,7 +2,14 @@
 //! refuse malformed bodies and wrong `Content-Type` headers in SMG's JSON error
 //! envelope with `X-SMG-Error-Code`, never plain text (streamed bodies bypass it).
 
-use std::collections::BTreeSet;
+use std::{
+    collections::BTreeSet,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    task::Poll,
+};
 
 use axum::{
     body::Body,
@@ -11,6 +18,7 @@ use axum::{
         Request, StatusCode,
     },
 };
+use bytes::Bytes;
 use smg::{config::RouterConfig, routers::error::HEADER_X_SMG_ERROR_CODE};
 use tower::ServiceExt;
 
@@ -156,6 +164,10 @@ fn concrete_path(template: &str) -> String {
         .replace("{response_id}", "resp_missing")
 }
 
+fn is_messages_route(template: &str) -> bool {
+    template == "/v1/messages" || template.starts_with("/v1/messages/")
+}
+
 #[expect(
     clippy::expect_used,
     reason = "test helper: request construction and in-process router response reading must succeed"
@@ -173,28 +185,7 @@ async fn send_probe(
         .header(CONTENT_TYPE, content_type)
         .body(Body::from(body))
         .expect("probe request builds");
-    let response = app
-        .clone()
-        .oneshot(request)
-        .await
-        .expect("in-process router answers");
-    let status = response.status();
-    let response_content_type = response
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let error_code = response
-        .headers()
-        .get(HEADER_X_SMG_ERROR_CODE)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("response body reads");
-    let parsed = serde_json::from_slice(&bytes)
-        .unwrap_or_else(|_| serde_json::json!({"not_json": String::from_utf8_lossy(&bytes)}));
+    let (status, response_content_type, _, error_code, parsed) = send_raw_probe(app, request).await;
     (status, response_content_type, error_code, parsed)
 }
 
@@ -313,7 +304,7 @@ async fn every_data_plane_json_route_refuses_malformed_body_and_wrong_content_ty
             );
             assert!(body["error"]["message"].is_string(), "{case}: {body}");
 
-            if matches!(template, "/v1/messages" | "/v1/messages/count_tokens") {
+            if is_messages_route(template) {
                 assert_eq!(body["type"], "error", "{case}: {body}");
                 assert!(body["request_id"].is_string(), "{case}: {body}");
             } else {
@@ -376,8 +367,7 @@ async fn send_raw_probe(
     let accept_encoding = response
         .headers()
         .get(ACCEPT_ENCODING)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
+        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
     let error_code = response
         .headers()
         .get(HEADER_X_SMG_ERROR_CODE)
@@ -397,8 +387,10 @@ async fn send_raw_probe(
     )
 }
 
-/// Every registered data-plane JSON-body route holds all five universal
-/// `ValidatedJson` wire-refusal classes in its JSON error envelope.
+/// Every buffered data-plane JSON-body route holds the five entry-check
+/// refusal classes in its family's JSON error envelope. A declared length
+/// over the limit is refused at the edge before routing; streamed bodies on
+/// streamable routes bypass the extractor.
 #[tokio::test]
 #[expect(
     clippy::print_stderr,
@@ -427,7 +419,15 @@ async fn every_data_plane_json_route_holds_five_entry_check_refusal_classes_in_t
 
     for &(method, template) in DATA_PLANE_JSON_ROUTES {
         let uri = concrete_path(template);
-        let is_messages = matches!(template, "/v1/messages" | "/v1/messages/count_tokens");
+        let is_messages = is_messages_route(template);
+        let cl_polled = Arc::new(AtomicBool::new(false));
+        let cl_polled_flag = Arc::clone(&cl_polled);
+        let unpolled_body = Body::from_stream(futures::stream::poll_fn(move |_| {
+            cl_polled_flag.store(true, Ordering::Relaxed);
+            Poll::Ready(Some(Err::<Bytes, _>(std::io::Error::other(
+                "body polled past declared Content-Length",
+            ))))
+        }));
         let probes = [
             (
                 "malformed_json",
@@ -507,7 +507,7 @@ async fn every_data_plane_json_route_holds_five_entry_check_refusal_classes_in_t
                     .uri(&uri)
                     .header(CONTENT_TYPE, "application/json")
                     .header(CONTENT_LENGTH, oversized.len().to_string())
-                    .body(Body::from(oversized.clone()))
+                    .body(unpolled_body)
                     .expect("probe request builds"),
                 StatusCode::PAYLOAD_TOO_LARGE,
                 None,
@@ -531,13 +531,11 @@ async fn every_data_plane_json_route_holds_five_entry_check_refusal_classes_in_t
                     .is_some_and(|mt| mt.eq_ignore_ascii_case("application/json")),
                 "{case}: expected application/json, got {response_type:?} ({body})"
             );
-            if let Some(ae) = expected_ae {
-                assert_eq!(
-                    accept_encoding.as_deref(),
-                    Some(ae),
-                    "{case}: expected Accept-Encoding={ae}, got {accept_encoding:?}"
-                );
-            }
+            assert_eq!(
+                accept_encoding.as_deref(),
+                expected_ae,
+                "{case}: expected Accept-Encoding={expected_ae:?}, got {accept_encoding:?}"
+            );
             assert_eq!(
                 error_code.as_deref(),
                 Some(expected_code),
@@ -553,6 +551,10 @@ async fn every_data_plane_json_route_holds_five_entry_check_refusal_classes_in_t
                 assert_eq!(body["error"]["code"], expected_code, "{case}: {body}");
             }
         }
+        assert!(
+            !cl_polled.load(Ordering::Relaxed),
+            "{method} {uri} (oversized_body_content_length): body was polled despite oversized Content-Length"
+        );
         verified += 1;
     }
 
