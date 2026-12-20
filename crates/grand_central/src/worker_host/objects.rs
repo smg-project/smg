@@ -19,8 +19,6 @@ use std::{
 
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
-#[cfg(feature = "controller")]
-use smg_worker::worker::ConnectionMode;
 use smg_worker::{
     connection::{engine::EngineConnector, http_client::WorkerHttpClientCache},
     health::{circuit_breaker::CircuitBreakerConfig, overload::OverloadThresholds},
@@ -148,12 +146,10 @@ struct Held {
 }
 
 impl Held {
-    fn state(&mut self, row: &WorkerRow) {
+    fn state(&mut self, row: &WorkerRow) -> Option<u32> {
         self.unrank(row.id);
         self.rank(row.id, &row.facts);
-        if let Some(tables) = &self.tables {
-            tables.member(row);
-        }
+        self.tables.as_ref().and_then(|tables| tables.member(row))
     }
 
     fn rank(&mut self, row: WorkerId, facts: &WorkerFacts) {
@@ -243,6 +239,12 @@ impl Held {
 
 pub(super) fn place_of(object: &Arc<dyn Worker>) -> usize {
     Arc::as_ptr(object).cast::<()>().addr()
+}
+
+fn rank0_streaming(held: &Held, engine: &str) -> Option<ObjectId> {
+    let &(_, r0) = held.ranks.get(engine)?.iter().find(|&&(r, _)| r == 0)?;
+    let (oid, laid) = held.objects.get(&r0)?;
+    laid.remainder.signals.events.then(|| oid.clone())
 }
 
 #[cfg(feature = "controller")]
@@ -523,6 +525,11 @@ impl<G: Generation> Objects<G> {
         self.signals_changed.subscribe()
     }
 
+    #[cfg(feature = "controller")]
+    pub(crate) fn signals_revision(&self) -> u64 {
+        *self.signals_changed.borrow()
+    }
+
     pub(crate) fn take_signals_reset(&self) -> HashSet<ObjectId> {
         std::mem::take(&mut *self.signals_reset.lock())
     }
@@ -531,26 +538,22 @@ impl<G: Generation> Objects<G> {
     /// active spec, without rewriting membership rows or rebuilding registry objects.
     #[cfg(feature = "controller")]
     pub(crate) fn restate_event_signals(&self, store: &MemoryStore) -> usize {
-        use super::{membership_writer::phase_of, object::role};
         use crate::engine::view::WireModes;
-
         let _turn = self.turn.lock();
         let world = store.snapshot();
-        let engine = world.spec().engine();
         let mut changes = Vec::new();
         for (oid, laid) in &self.held.read().rows {
             let (rem, w) = (&laid.remainder, laid.object.as_ref());
             if !matches!(&rem.maker, Registrant::Provider(by) if by.provider() == DISCOVERY)
                 || !rem.wire_modes.contains(WireModes::GRPC)
-                || *w.connection_mode() != ConnectionMode::Grpc
                 || w.status() == ObjectStatus::Draining
             {
                 continue;
             }
-            let phase = phase_of(role(*w.worker_type()));
+            let phase = super::membership_writer::phase_of(super::object::role(*w.worker_type()));
             let mut wanted = false;
             w.any_model(&mut |card| {
-                wanted = engine.needs_for(&card.id, phase).events;
+                wanted = world.spec().engine().needs_for(&card.id, phase).events;
                 true
             });
             if wanted != rem.signals.events {
@@ -560,40 +563,32 @@ impl<G: Generation> Objects<G> {
         if changes.is_empty() {
             return 0;
         }
-        // Disable rank 0 first and enable higher ranks first so every lane stands before rank 0 streams.
+        // Disable first to free index slots, then enable upper ranks before rank 0; one held write lock keeps all lanes ready before the feed wakes.
         changes.sort_unstable_by_key(|&(_, _, r, on)| {
             (u8::from(on), if on { u16::MAX - r } else { r })
         });
-        let mut moved = 0;
-        let mut reset = Vec::new();
+        let (mut moved, mut reset) = (0, Vec::new());
         let mut held = self.held.write();
         for (row_id, oid, rank, wanted) in changes {
-            let Some(standing) = held
-                .rows
-                .get(&oid)
-                .filter(|s| s.object.status() != ObjectStatus::Draining)
-                .cloned()
-            else {
-                continue;
+            let mut laid = match held.rows.get(&oid) {
+                Some(s) if s.object.status() != ObjectStatus::Draining => s.clone(),
+                _ => continue,
             };
-            let mut remainder = (*standing.remainder).clone();
-            remainder.signals.events = wanted;
-            let dialed = self.dials_row(remainder.reachable_from);
-            let laid = Laid {
-                remainder: Arc::new(remainder),
-                ..standing
-            };
-            let updated = dialed.then(|| laid.remainder.row(laid.object.as_ref()));
-            held.objects
-                .entry(row_id)
-                .and_modify(|entry| entry.1 = laid.clone());
+            Arc::make_mut(&mut laid.remainder).signals.events = wanted;
+            let dialed = self.dials_row(laid.remainder.reachable_from);
+            if let Some(e) = held.objects.get_mut(&row_id) {
+                e.1 = laid.clone();
+            }
             if !wanted && rank == 0 {
                 reset.push(oid.clone());
             }
-            held.rows.insert(oid, laid);
-            if let (Some(tables), Some(row)) = (&held.tables, &updated) {
-                tables.member(row);
+            if let Some(t) = held.tables.as_ref().filter(|_| dialed) {
+                let row = laid.remainder.row(laid.object.as_ref());
+                if t.member(&row).is_some() && rank > 0 {
+                    reset.extend(rank0_streaming(&held, engine_of(laid.object.as_ref())));
+                }
             }
+            held.rows.insert(oid, laid);
             moved += 1;
         }
         drop(held);
@@ -1067,10 +1062,13 @@ impl<G: Generation> Objects<G> {
         } else {
             self.registry.get(&id).as_ref().map(host_count::of)
         };
+        let mut restart_r0 = None;
         let standing = {
             let mut entries = self.held.write();
             // The ranks first: a row laid again leaves the rank its standing object dials.
-            entries.state(row);
+            if entries.state(row).is_some() && row.facts.dp_rank > 0 {
+                restart_r0 = rank0_streaming(&entries, dial_address(&row.facts));
+            }
             // The object the registry's write replaces is the one that
             // stands under the id: its count answers until that write.
             let count = entries.rows.get(&id).map(|standing| &standing.count);
@@ -1122,6 +1120,10 @@ impl<G: Generation> Objects<G> {
         self.date_status(&id, object.revision(), Since::follow);
         if standing.is_some() || left.is_some() {
             self.held.write().replace(row.id, Some((id, laid)));
+        }
+        if let Some(r0) = restart_r0 {
+            self.signals_reset.lock().insert(r0);
+            self.signals_changed.send_modify(|n| *n = n.wrapping_add(1));
         }
     }
 

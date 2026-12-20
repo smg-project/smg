@@ -64,12 +64,7 @@ impl<G: Generation> KvFeed<G> {
         loop {
             let event = tokio::select! {
                 _ = stop.wait_for(|stop| *stop) => break,
-                changed = signals.changed() => {
-                    if changed.is_err() {
-                        break;
-                    }
-                    None
-                }
+                changed = signals.changed() => if changed.is_ok() { None } else { break },
                 event = events.recv() => Some(event),
                 Some(ended) = removals.join_next() => {
                     reaped(ended);
@@ -77,7 +72,7 @@ impl<G: Generation> KvFeed<G> {
                 }
             };
             let Some(event) = event else {
-                self.reconcile_signals().await;
+                self.reconcile_signals(&mut told).await;
                 continue;
             };
             match event {
@@ -121,7 +116,7 @@ impl<G: Generation> KvFeed<G> {
         *told = present;
     }
 
-    async fn reconcile_signals(&self) {
+    async fn reconcile_signals(&self, told: &mut HashSet<String>) {
         let reset = self.objects.take_signals_reset();
         let mut workers = self.registry.get_all_with_ids();
         workers.retain(|(_, w)| *w.connection_mode() == ConnectionMode::Grpc);
@@ -133,6 +128,7 @@ impl<G: Generation> KvFeed<G> {
                         self.collector.stop_worker_stream(&worker).await;
                     }
                     self.collector.on_worker_added(&worker, kind).await;
+                    told.insert(worker.url().to_owned());
                 }
                 None => self.collector.stop_worker_stream(&worker).await,
             }

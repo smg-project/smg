@@ -174,8 +174,7 @@ fn states_on(holder: Arc<Objects<Members>>, fence: Option<Arc<Fence>>) -> Entere
         let switch = store.with_snapshot(|world| world.spec().overload_switch());
         let leads = || lead_under(fence.as_deref()).is_some();
         holder.state_overload_switch(store, switch != OverloadSwitch::Off, &leads);
-        let moved = holder.restate_event_signals(store);
-        if moved > 0 {
+        if let moved @ 1.. = holder.restate_event_signals(store) {
             let generation = store.with_snapshot(|world| world.spec().generation());
             tracing::info!(
                 generation,

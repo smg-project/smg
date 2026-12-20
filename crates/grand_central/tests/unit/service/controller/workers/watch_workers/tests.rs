@@ -65,7 +65,7 @@ mod standby_watches;
 
 impl Feed {
     pub(in crate::service::controller) fn kept(&self) -> Option<Arc<StoreCheckpoint>> {
-        self.rows.lock().clone()
+        self.rows.lock().as_ref().map(|(_, cut)| Arc::clone(cut))
     }
 }
 
@@ -1090,7 +1090,7 @@ async fn a_stream_that_waits_on_the_log_is_not_ended_at_the_bound() {
 async fn watches_that_start_at_one_place_share_one_cut_and_a_write_ends_it() {
     let leader = leader();
     leader.register(0, 1, "model-a");
-    let kept = || leader.feed.rows.lock().clone().expect("a cut is kept");
+    let kept = || leader.feed.kept().expect("a cut is kept");
     let mut first = leader.watch(Start::Snapshot, &[]);
     let page = next(&mut first).await;
     let cut = kept();
@@ -1512,4 +1512,49 @@ async fn a_write_that_lands_while_a_snapshot_is_handed_over_is_told_after_it() {
         panic!("the write after the cut: {told:?}");
     };
     assert_eq!(row.id, id.0);
+}
+
+#[tokio::test]
+async fn a_watch_opened_between_generation_and_signal_restatement_does_not_pin_stale_signals() {
+    use crate::{
+        engine::view::WireModes, service::controller::decision_slots::tests::preset,
+        worker_host::DISCOVERY,
+    };
+
+    let leader = leader();
+    let url = key(1);
+    let facts = WorkerFacts {
+        key: url.clone(),
+        engine: url.clone(),
+        models: vec!["model-a".to_owned()],
+        wire_modes: WireModes::GRPC,
+        ..WorkerFacts::default()
+    };
+    let maker = Registrant::provider(DISCOVERY, &url).expect("provider");
+    assert!(leader.objects.upsert(&leader.store, facts, maker).is_some());
+
+    // Advance the journal to a cache_aware generation before restating event signals.
+    let spec = preset("cache_aware", 1);
+    leader.store.apply(spec).expect("apply cache_aware");
+
+    // Open a watch in that window so Feed caches a checkpoint at the new head with old signals.
+    let mut stream = leader.watch(Start::Snapshot, &[]);
+    let first = next(&mut stream).await;
+    assert!(matches!(first.event, Some(Event::Snapshot(_))), "{first:?}");
+
+    assert_eq!(leader.objects.restate_event_signals(&leader.store), 1);
+
+    let cut = leader
+        .readers
+        .cut(true, &leader.objects, &leader.store)
+        .expect("shared cut while watch is open");
+    let row = cut
+        .rows
+        .iter()
+        .find(|row| row.facts.key == url)
+        .expect("worker row");
+    assert!(
+        row.facts.signals.events,
+        "GetSnapshot must observe restated signals instead of stale pinned checkpoint"
+    );
 }

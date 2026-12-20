@@ -286,8 +286,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
     /// Start a worker's stream: its KV events into the host's sink
     /// (`Events`), or its load records alone (`Loads`), on a background task
     /// that subscribes over server-streaming gRPC. Either way the records on
-    /// the stream reach the load sink. A second call for the object already
-    /// streaming is a no-op. A call with another object under an active URL
+    /// the stream reach the load sink. A second call for the same object and
+    /// kind is a no-op; another kind or another object under an active URL
     /// restarts the stream for it: a re-registration replaced the worker in
     /// place (an upsert of a changed spec, a replacement by id, a label
     /// refresh; the host calls this at each, for the object the registry
@@ -337,15 +337,19 @@ impl<H: KvEventHost> KvEventCollector<H> {
             }
             let filed = handles.key_of(&url).map(str::to_owned);
             let again = filed
-                .as_ref()
-                .is_some_and(|key| handles.holds_kind(key, worker, kind));
-            // The member that the registry has replaced leaves as at its
-            // removal, and the object given joins on a later turn.
+                .as_deref()
+                .is_some_and(|k| handles.holds_kind(k, worker, kind));
+            // Another object took the URL or this object switched stream kind; leave and rejoin.
             if let Some(old) = filed.as_ref().filter(|_| !again) {
+                let same = handles.holds(old, worker);
                 handles.leave(old, &url);
                 let left = Self::settle(&mut handles, &self.start(), old, true);
                 drop(handles);
-                info!(worker_url = %Endpoint::redacted_str(&url), "Restarting KV event subscription for a re-registered worker");
+                if same {
+                    info!(worker_url = %Endpoint::redacted_str(&url), ?kind, "Restarting KV event subscription for a worker switching stream kind");
+                } else {
+                    info!(worker_url = %Endpoint::redacted_str(&url), "Restarting KV event subscription for a re-registered worker");
+                }
                 self.finish_removal(old, left).await;
                 continue;
             }
@@ -895,13 +899,10 @@ impl<H: KvEventHost> KvEventCollector<H> {
         let url = worker.url();
         let (key, settled) = {
             let mut handles = self.worker_handles.lock().await;
-            let Some(key) = handles
-                .key_of(url)
-                .filter(|k| handles.holds(k, worker))
-                .map(str::to_owned)
-            else {
+            let Some(k) = handles.key_of(url).filter(|k| handles.holds(k, worker)) else {
                 return;
             };
+            let key = k.to_owned();
             handles.leave(&key, url);
             let settled = Self::settle(&mut handles, &self.start(), &key, true);
             (key, settled)
@@ -1515,6 +1516,7 @@ mod tests {
         collector.stop().await;
     }
 
+    #[traced_test]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn on_worker_added_switches_subscription_kind_for_same_worker_and_stop_ends_it() {
         let collector = Arc::new(new_collector());
@@ -1530,6 +1532,8 @@ mod tests {
             .await;
         let events_id = collector.slot_ids(&url).await.0.expect("events stream");
         assert_ne!(events_id, loads_id, "kind change restarts subscription");
+        assert!(logs_contain("switching stream kind"));
+        assert!(!logs_contain("re-registered worker"));
 
         collector
             .on_worker_added(&worker, SubscriptionKind::Events)

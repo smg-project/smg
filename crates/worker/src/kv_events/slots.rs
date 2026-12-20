@@ -138,27 +138,19 @@ impl<T> Slots<T> {
         live.collect()
     }
 
+    fn held_member(&self, key: &str, worker: &Arc<dyn Worker>) -> Option<&Member> {
+        let member = self.engines.get(key)?.members.get(worker.url())?;
+        std::ptr::addr_eq(member.worker.as_ptr(), Arc::as_ptr(worker)).then_some(member)
+    }
+
     /// Whether the slot's member under `worker`'s URL is this object (the
     /// address alone: the object's vtable is no part of its identity).
     pub(super) fn holds(&self, key: &str, worker: &Arc<dyn Worker>) -> bool {
-        self.engines
-            .get(key)
-            .and_then(|slot| slot.members.get(worker.url()))
-            .is_some_and(|member| std::ptr::addr_eq(member.worker.as_ptr(), Arc::as_ptr(worker)))
+        self.held_member(key, worker).is_some()
     }
 
-    pub(super) fn holds_kind(
-        &self,
-        key: &str,
-        worker: &Arc<dyn Worker>,
-        kind: SubscriptionKind,
-    ) -> bool {
-        self.engines
-            .get(key)
-            .and_then(|slot| slot.members.get(worker.url()))
-            .is_some_and(|m| {
-                m.kind == kind && std::ptr::addr_eq(m.worker.as_ptr(), Arc::as_ptr(worker))
-            })
+    pub(super) fn holds_kind(&self, k: &str, w: &Arc<dyn Worker>, kind: SubscriptionKind) -> bool {
+        self.held_member(k, w).is_some_and(|m| m.kind == kind)
     }
 
     pub(super) fn wants(&self, key: &str, held: Held<'_>) -> Option<Wanted> {

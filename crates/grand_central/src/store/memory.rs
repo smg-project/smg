@@ -14,13 +14,15 @@ use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::FxHashMap;
 
 #[cfg(feature = "worker-host")]
-use crate::engine::view::{fingerprint, WireModes};
+use crate::engine::view::fingerprint;
 #[cfg(feature = "controller")]
 use crate::engine::{
     explain::shadow::{ShadowCount, ShadowsRead},
     sticky_sessions::SessionVerdict,
     CacheIndexes,
 };
+#[cfg(feature = "worker-host")]
+use crate::worker_host::{asks_events, DISCOVERY};
 use crate::{
     document::spec::AppliedSpec,
     engine::{
@@ -40,11 +42,6 @@ use crate::{
         lease::{Dispatch, LeaseId, Membership, Outcome, ReleaseReason, Said, Side, DISPATCH_TTL},
         HostCount,
     },
-};
-#[cfg(feature = "worker-host")]
-use crate::{
-    store::Registrant,
-    worker_host::{asks_events, DISCOVERY},
 };
 
 mod blocks;
@@ -1335,8 +1332,7 @@ impl MemoryStore {
             }
         }
         if let (Some(row), Some(_)) = (row.as_deref_mut(), term) {
-            if matches!(&row.maker, Registrant::Provider(by) if by.provider() == DISCOVERY)
-                && row.facts.wire_modes.contains(WireModes::GRPC)
+            if matches!(&row.maker, super::Registrant::Provider(by) if by.provider() == DISCOVERY)
                 && row.status != WorkerStatus::Draining
             {
                 row.facts.signals.events =

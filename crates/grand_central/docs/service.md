@@ -435,13 +435,15 @@ The stock image holds neither command, so the provider cannot start there: run i
   A new leader passes when its discovery starts.
   A row that a `RegisterWorker` call registered keeps the word its call stated.
 
+- Connected gateway watches keep the prior signal until a full snapshot resyncs and rebuilds differing rows.
+  `GetWorkers`, `GetSnapshot`, and fresh `WatchWorkers` snapshots read the updated signal at once.
+
 - Each discovery pass runs once more one check interval later, and then no more.
   A row the first pass did not read waits that interval.
   The log line says whether one more follows: `once_more`.
 
 - A data-parallel worker stands as one row a rank, and its rank 0 row holds the engine's one stream.
-  The pass enables the rows above rank 0 before the rank 0 row, and disables rank 0 first.
-  So every rank's lane exists in the index before rank 0 starts its cache-event stream.
+  One write lock updates every rank's lane before waking the feed, disabling first to free index slots and enabling upper ranks first.
 
 - Updating the signal in place keeps each worker's existing object, health checks, and latest load report intact.
 

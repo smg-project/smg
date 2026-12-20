@@ -54,6 +54,8 @@ const LOOK: Duration = Duration::from_secs(1);
 
 pub(crate) const WATCHES_MAX: usize = 4;
 
+type KeptCut = (u64, Arc<StoreCheckpoint>);
+
 #[derive(Clone, Debug)]
 pub(crate) struct Feed {
     log: Arc<Log>,
@@ -63,7 +65,7 @@ pub(crate) struct Feed {
     parked: Arc<Mutex<Parked>>,
     teller: Arc<Mutex<JoinSet<()>>>,
     unwired: Arc<Mutex<Position>>,
-    rows: Arc<Mutex<Option<Arc<StoreCheckpoint>>>>,
+    rows: Arc<Mutex<Option<KeptCut>>>,
 }
 
 impl Feed {
@@ -153,7 +155,7 @@ impl Feed {
         let Some(mut kept) = self.rows.try_lock() else {
             return;
         };
-        if kept.as_ref().is_some_and(|cut| cut.at != self.log.head()) {
+        if kept.as_ref().is_some_and(|(_, c)| c.at != self.log.head()) {
             *kept = None;
         }
     }
@@ -174,19 +176,21 @@ impl Feed {
         store: &MemoryStore,
     ) -> Arc<StoreCheckpoint> {
         let mut kept = self.rows.lock();
-        let head = self.log.head();
-        if let Some(cut) = kept.as_ref().filter(|cut| cut.at == head) {
+        let key = (objects.signals_revision(), self.log.head());
+        if let Some((_, cut)) = kept.as_ref().filter(|(rev, cut)| (*rev, cut.at) == key) {
             return Arc::clone(cut);
         }
         let cut = Arc::new(objects.checkpoint(store));
-        *kept = Some(Arc::clone(&cut));
+        *kept = Some((key.0, Arc::clone(&cut)));
         cut
     }
 
-    fn kept_at_head(&self) -> Option<Arc<StoreCheckpoint>> {
+    fn kept_at_head(&self, objects: &Objects<Members>) -> Option<Arc<StoreCheckpoint>> {
+        let key = (objects.signals_revision(), self.log.head());
         let kept = self.rows.lock();
-        let head = self.log.head();
-        kept.as_ref().filter(|cut| cut.at == head).cloned()
+        kept.as_ref()
+            .filter(|(r, c)| (*r, c.at) == key)
+            .map(|(_, c)| Arc::clone(c))
     }
 
     fn floor(&self) -> Position {
@@ -510,7 +514,7 @@ impl Readers {
         objects: &Objects<Members>,
         store: &MemoryStore,
     ) -> Option<Arc<StoreCheckpoint>> {
-        if let Some(cut) = self.feed.kept_at_head() {
+        if let Some(cut) = self.feed.kept_at_head(objects) {
             return Some(cut);
         }
         let shared = every || self.snapshots.let_in() > 1 || self.open();

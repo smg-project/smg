@@ -516,7 +516,7 @@ impl Leave {
 
 #[derive(Debug, Default)]
 struct Kept {
-    head: Mutex<Weak<StoreCheckpoint>>,
+    head: Mutex<(u64, Weak<StoreCheckpoint>)>,
     holds: Mutex<Vec<Arc<Hold>>>,
     freed: watch::Sender<()>,
 }
@@ -612,12 +612,12 @@ impl Kept {
         log: &Log,
     ) -> Arc<StoreCheckpoint> {
         let mut kept = self.head.lock();
-        let head = log.head();
-        if let Some(cut) = kept.upgrade().filter(|cut| cut.at == head) {
+        let (head, rev) = (log.head(), objects.signals_revision());
+        if let Some(cut) = kept.1.upgrade().filter(|c| kept.0 == rev && c.at == head) {
             return cut;
         }
         let cut = Arc::new(objects.checkpoint(store));
-        *kept = Arc::downgrade(&cut);
+        *kept = (rev, Arc::downgrade(&cut));
         cut
     }
 }
