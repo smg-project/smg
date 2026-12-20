@@ -237,12 +237,11 @@ impl Engine {
                     let classes = pools.partners(&class, firsts);
                     let partners = Set::side(decodes, Some(classes), None).ruled(vetoed);
                     if placed {
+                        let stated = with_lent(&decode_facts, lent());
                         #[cfg(feature = "in-process")]
                         {
-                            scratch.decode.partners =
-                                kept(firsts).and_then(|at| at.checked_add(1)).unwrap_or(0);
+                            scratch.decode.kept_turn = kept(firsts);
                         }
-                        let stated = with_lent(&decode_facts, lent());
                         self.placed_side::<true, true>(
                             &entry.binding,
                             index,
@@ -278,7 +277,7 @@ impl Engine {
                         Half::new(profile, index, shown, decodes, decode_cx).placed_by_rule(placed);
                     half.usable(defaulted, steers, &mut scratch.decode);
                     let classes = pools.table.of(&class);
-                    vetoed::paired_decode_with(
+                    vetoed::paired_decode_with::<true>(
                         &half,
                         classes,
                         pool,
