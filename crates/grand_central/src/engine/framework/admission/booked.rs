@@ -18,6 +18,7 @@ use rustc_hash::FxHashMap;
 pub(crate) use self::{DECODE_POOL as DECODES, FIRST_POOL as FIRST};
 #[cfg(feature = "controller")]
 use super::put_out::OfLease;
+pub(crate) use super::worker::RowVerdicts;
 use super::{
     crossed_for, fits, has_room,
     limits::{self, Charged},

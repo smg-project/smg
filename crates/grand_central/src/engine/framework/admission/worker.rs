@@ -22,7 +22,7 @@ use super::{
 use crate::{
     engine::{
         records::{DecisionClock, WorkerVerdict},
-        view::{Role, WorkerId},
+        view::{Candidate, Role, WorkerId},
     },
     load::{ReportSignals, SignalColumn},
 };
@@ -33,6 +33,22 @@ pub(crate) struct Verdicts<'a> {
     limits: &'a Arc<LoadLimits>,
     level: usize,
     pools: u8,
+}
+
+#[derive(Debug)]
+pub(crate) struct RowVerdicts(Arc<Senders>, Box<[Option<Arc<Since>>]>, u64);
+
+impl RowVerdicts {
+    #[inline(always)]
+    pub(crate) fn overloaded_at(&self, pos: usize) -> Option<bool> {
+        let m = self.1.get(pos)?.as_deref()?;
+        if m.memberships.load(SeqCst) == 0 {
+            return None;
+        }
+        let w = m.load.over.load(SeqCst) & !NOT_READY;
+        let w = if w & UNREPORTED != 0 { w & !self.2 } else { w };
+        Some(!has_room(w, 0))
+    }
 }
 
 impl Admitted {
@@ -54,10 +70,39 @@ impl Admitted {
         }
     }
 
+    pub(crate) fn row_verdicts(&self, limits: &Arc<LoadLimits>, rows: &[Candidate]) -> RowVerdicts {
+        let senders = self.senders.load_full();
+        if limits.filtered_pools & 1 == 0 {
+            return RowVerdicts(senders, Box::default(), limits.report_rules);
+        }
+        let row = |r: &Candidate| {
+            let k = (r.id, r.dp_rank);
+            member_among(&senders, limits, 0, k)
+                .filter(|m| m.memberships(k) != 0)
+                .cloned()
+        };
+        let kept = rows.iter().map(row).collect();
+        RowVerdicts(senders, kept, limits.report_rules)
+    }
+
+    #[inline(always)]
+    pub(crate) fn row_verdicts_live<'r>(
+        &self,
+        limits: &LoadLimits,
+        kept: &'r RowVerdicts,
+    ) -> Option<Option<&'r RowVerdicts>> {
+        Arc::ptr_eq(&self.senders.load(), &kept.0)
+            .then(|| (!limits.hears_no_report() || limits.local_pools & 1 != 0).then_some(kept))
+    }
+
     pub(crate) fn refresh(&self, clock: &DecisionClock, now: Instant) -> bool {
+        let through = self.valid_through.load(Acquire);
+        if through == u64::MAX {
+            return false;
+        }
         let at = clock.micros(now);
         let due = |through| through == 0 || at > through;
-        if due(self.valid_through.load(Acquire)) {
+        if due(through) {
             let mut kept = self.kept.lock();
             if due(self.valid_through.load(Relaxed)) {
                 return self.restated(&mut kept, Update::Refresh, clock, now);

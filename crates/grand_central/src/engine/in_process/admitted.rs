@@ -26,8 +26,8 @@ use crate::{
         decision::{Decision, LimitAmount, Shed, ShedReason, Trace, ADMISSION_LIMIT},
         framework::{
             admission::{
-                AdmissionCount, AdmissionLoadLimitUse, Admitted, LoadLimits, Verdicts, DECODES,
-                ENCODERS, FIRST,
+                booked::RowVerdicts, AdmissionCount, AdmissionLoadLimitUse, Admitted, LoadLimits,
+                Verdicts, DECODES, ENCODERS, FIRST,
             },
             limits::{self, Charged, Held, Limit, NoRoom},
             ADMISSIONS,
@@ -39,7 +39,7 @@ use crate::{
 };
 
 /// `None` where no binding of the model names an admission that is on.
-pub(super) type LoadLimitsWord = Option<(Arc<LoadLimits>, bool)>;
+pub(super) type LoadLimitsWord = Option<(Arc<LoadLimits>, bool, Option<RowVerdicts>)>;
 
 #[cold]
 #[inline(never)]
@@ -128,7 +128,7 @@ impl PoolMembers {
         if reopened {
             own.object.tickets.reported(own.document, now);
         }
-        let (load_limits, every) = word.as_ref().filter(|_| **named == *model)?;
+        let (load_limits, every, _) = word.as_ref().filter(|_| **named == *model)?;
         Some((load_limits, *every))
     }
 
@@ -155,11 +155,16 @@ impl PoolMembers {
         let Some(load_limits) = admitted.load_limits(admission, model) else {
             return (None, false);
         };
+        if loads.is_some() {
+            own.object.admitted_reported.store(true, Release);
+        }
         let records = self.records(spec, &own.clock);
         let cut = records.carrying(labels);
         let list = (&self.workers, records.ids(), (labels != 0).then_some(cut));
         let reopened = admitted.staffed(&load_limits, pool, list, loads, &own.clock, now);
-        (Some((load_limits, every)), reopened)
+        let rows = (pool == 0 && !admitted.reads_sends())
+            .then(|| admitted.row_verdicts(&load_limits, records.fixed()));
+        (Some((load_limits, every, rows)), reopened)
     }
 
     /// The byte is of the list's first model: a gateway's list is one model's.
@@ -172,7 +177,7 @@ impl PoolMembers {
             return true;
         };
         word.as_ref()
-            .is_some_and(|(load_limits, _)| load_limits.sized())
+            .is_some_and(|(load_limits, _, _)| load_limits.sized())
     }
 
     /// A yes stands for good, since one list may stand in two pools and be asked first in each.
@@ -181,7 +186,7 @@ impl PoolMembers {
     fn keep_encoders_load_limit(&self, found: &LoadLimitsWord) {
         let load_limited = found
             .as_ref()
-            .is_some_and(|(load_limits, _)| load_limits.reads_encoders());
+            .is_some_and(|(load_limits, _, _)| load_limits.reads_encoders());
         if load_limited {
             self.encoders_load_limit.store(LOAD_LIMITED, Relaxed);
         } else {
@@ -246,6 +251,48 @@ impl<'d> Loaded<'_, 'd> {
     ) -> Option<&'m Arc<LoadLimits>> {
         let (_, limits) = self.worker_limits(facts, pools, loads, now)?;
         limits.holds(facts.priority).then_some(limits)
+    }
+
+    #[inline]
+    pub(super) fn drawn_verdicts<'m>(
+        self,
+        facts: &RequestFacts<'_>,
+        members: &'m PoolMembers,
+        loads: Option<&Arc<LoadSnapshot>>,
+        now: Instant,
+        standing: bool,
+    ) -> Result<Option<&'m RowVerdicts>, Option<Verdicts<'m>>> {
+        let engine = self.document.spec.engine();
+        let Some(admitted) = engine.admitted() else {
+            return Ok(None);
+        };
+        let Some((_, word)) = members.load_limits[0]
+            .get()
+            .filter(|(n, _)| **n == *facts.model)
+        else {
+            return Err(self.worker_verdicts(facts, &[members], loads, now));
+        };
+        let Some((limits, every, rows)) = word.as_ref() else {
+            return Ok(None);
+        };
+        let at = || {
+            engine
+                .binding_position_of(facts, facts.phase)
+                .and_then(|a| admitted.of_binding(a))
+        };
+        let quiet = loads.is_none()
+            && standing
+            && !admitted.reads_sends()
+            && !self.object.admitted_reported.load(Acquire);
+        if quiet || (!*every && at().is_none()) {
+            return Ok(None);
+        }
+        if admitted.refresh(&self.clock, now) {
+            self.object.tickets.reported(self.document, now);
+        }
+        rows.as_ref()
+            .and_then(|r| admitted.row_verdicts_live(limits, r))
+            .ok_or_else(|| Some(admitted.verdicts(limits, Some(facts.priority))))
     }
 
     #[inline]
@@ -908,6 +955,7 @@ impl InProcess {
     /// The engine's task calls it at each snapshot it takes; a host that runs no such task calls it
     /// at each snapshot it reads itself, or its load limits get no report.
     pub(crate) fn admitted_loads(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
+        self.admitted_reported.store(true, Release);
         let document = self.in_force();
         if let Some(admitted) = document.spec.engine().admitted() {
             admitted.reported(loads, &self.clock, now);

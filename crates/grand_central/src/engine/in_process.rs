@@ -185,6 +185,7 @@ pub struct InProcess {
     /// [`Self::apply`] enables `sent.in_flight` with Release before publishing the spec. Guard
     /// paths that test this flag need just one Acquire load to see it's disabled.
     reads_in_flight: AtomicBool,
+    admitted_reported: AtomicBool,
     words: AtomicU8,
     /// Serializes membership notifications with [`Self::apply`] and the first `asks_a_controller`
     /// call so stages hear changes outside replacement. Decisions take no such lock.
@@ -669,6 +670,7 @@ impl InProcess {
         let engine = Self {
             applied: AtomicU64::new(applied),
             reads_in_flight: AtomicBool::new(reads_in_flight),
+            admitted_reported: AtomicBool::new(false),
             words: AtomicU8::new(words),
             tickets,
             in_flight_wake,
@@ -2117,19 +2119,35 @@ impl Loaded<'_, '_> {
         let (workers, rows) = (members.workers(), records.len());
         let kept = self.loads.newest_if(self.document.reads_loads);
         let loads = kept.as_ref().and_then(|newest| newest.as_ref());
+        let standing = rows >= 2
+            && !records.has_ranks()
+            && records.stands(workers, smg_worker::runtime::published_word());
         let live = super::records::Live::of_front(engine, &self.clock, now, loads, None)
             .turning(&members.rotation.0);
         facts.now_micros = live.now_micros();
-        let drawn = rows >= 2
-            && !records.has_ranks()
-            && records.stands(workers, smg_worker::runtime::published_word());
-        if drawn {
-            let target =
-                super::records::pick_drawn(engine, records, profile, workers, &live, facts);
-            if let Some(target) = target {
+        let admits = engine.seat_flags() & super::framework::ADMISSIONS != 0;
+        let judged = if admits {
+            self.drawn_verdicts(facts, members, loads, now, standing)
+        } else {
+            Ok(None)
+        };
+        if standing {
+            let (rv, tv) = match &judged {
+                Ok(r) => (*r, None),
+                Err(v) => (None, v.as_ref()),
+            };
+            let live = live.judged_by(super::view::Role::Single, tv);
+            if let Some(target) =
+                super::records::pick_drawn(engine, records, profile, workers, &live, facts, rv)
+            {
                 return Ok((target, LiftedVeto::None));
             }
         }
+        let fallback = (admits && judged.is_ok())
+            .then(|| self.worker_verdicts(facts, &[members], loads, now))
+            .flatten();
+        let tv = judged.as_ref().err().and_then(Option::as_ref);
+        let live = live.judged_by(super::view::Role::Single, tv.or(fallback.as_ref()));
         self.first_decided(records, workers, live, facts)
     }
 
@@ -2150,7 +2168,11 @@ impl Loaded<'_, '_> {
         }
         let kept = self.loads.newest_if(self.document.reads_loads);
         let loads = kept.as_ref().and_then(|newest| newest.as_ref());
+        let verdicts = (engine.seat_flags() & super::framework::ADMISSIONS != 0)
+            .then(|| self.worker_verdicts(facts, &[members], loads, now))
+            .flatten();
         let live = super::records::Live::of_front(engine, &self.clock, now, loads, None)
+            .judged_by(super::view::Role::Single, verdicts.as_ref())
             .turning(&members.rotation.0);
         facts.now_micros = live.now_micros();
         let workers = members.workers();

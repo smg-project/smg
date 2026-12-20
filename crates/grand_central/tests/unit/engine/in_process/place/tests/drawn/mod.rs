@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+use smg_worker::{load::state::LoadSnapshot, worker::WorkerLoadResponse};
 use tokio::task::AbortHandle;
 
 use super::{
@@ -517,4 +518,216 @@ fn a_stage_that_panics_in_the_draw_costs_its_request_alone() {
         "{refused:?}"
     );
     assert_eq!(engine.faults(), 1);
+}
+
+fn report_only_spec(shed: bool) -> PolicySpec {
+    use crate::document::{PolicySettings, RoutingSettings};
+
+    let settings = RoutingSettings {
+        policy: PolicySettings::of_label("power_of_two").expect("a policy"),
+        worker_overload_protection: true,
+        worker_overload_waiting_requests: Some(8),
+        worker_overload_token_usage: Some(0.8),
+        worker_overload_shed: shed,
+        ..RoutingSettings::default()
+    };
+    let mut document = settings.policy_document().expect("settings build");
+    document.generation = 1;
+    document
+}
+
+fn snapshot_of(reports: &HashMap<String, WorkerLoadResponse>) -> Arc<LoadSnapshot> {
+    let mut channel = None;
+    let feed = TestFeed::attached_to(|loads| channel = loads);
+    feed.publish(reports);
+    Arc::clone(&channel.expect("channel").borrow())
+}
+
+#[test]
+fn a_report_only_load_limit_draws_unleased_and_enforces_verdicts() {
+    use std::cell::Cell;
+
+    use crate::engine::decision::LiftedVeto;
+
+    for n in [8usize, 64] {
+        let engine = hosted(engine_of(&report_only_spec(false)));
+        assert_eq!(first_under(engine), SingleFirst::Drawn);
+        assert!(engine.loaded().document.owes_sends_alone);
+        assert!(!engine.standing_spec().engine().ends_sends());
+
+        let ids = || engine.leases.0.load(atomic::Ordering::Relaxed);
+        let before = ids();
+        let list = pool(n);
+        let members = PublishedList::new(Arc::clone(&list));
+        for _ in 0..32 {
+            let mut placement = engine
+                .place(&stated(&members, Prompt::NONE))
+                .expect("unreported places");
+            assert!(!placement.leased());
+            placement.sent(Side::Single);
+        }
+        assert_eq!(ids(), before, "no lease id taken before reports");
+        let total: u64 = list
+            .iter()
+            .map(|w| counted(engine, worker_id(w.as_ref())).0[0])
+            .sum();
+        assert_eq!(total, 32);
+
+        let overloaded_idx: BTreeSet<usize> = [0, 3].into_iter().collect();
+        let overloaded_ids: BTreeSet<WorkerId> = overloaded_idx
+            .iter()
+            .map(|&i| worker_id(list[i].as_ref()))
+            .collect();
+        let reports: HashMap<_, _> = (0..n)
+            .map(|i| {
+                let kv = if overloaded_idx.contains(&i) {
+                    0.9
+                } else {
+                    0.2
+                };
+                (list[i].url().to_owned(), one_rank_load(0, kv, 1_000.0))
+            })
+            .collect();
+        engine.reported(&snapshot_of(&reports), Instant::now());
+
+        for _ in 0..64 {
+            let mut placement = engine
+                .place(&stated(&members, Prompt::NONE))
+                .expect("healthy workers remain");
+            assert!(!placement.leased());
+            assert!(
+                !overloaded_ids.contains(&placement.id()),
+                "size {n}: overloaded worker picked"
+            );
+            placement.sent(Side::Single);
+        }
+        let admits = |_: &dyn Worker| true;
+        for _ in 0..32 {
+            let ruled = PlaceRequest {
+                admits: Some(&admits),
+                ..stated(&members, Prompt::NONE)
+            };
+            let placement = engine.place(&ruled).expect("ruled avoids overloaded");
+            assert!(!overloaded_ids.contains(&placement.id()));
+        }
+        assert_eq!(ids(), before, "still no lease id taken with reports");
+
+        let all_over: HashMap<_, _> = (0..n)
+            .map(|i| (list[i].url().to_owned(), one_rank_load(0, 0.95, 1_000.0)))
+            .collect();
+        engine.reported(&snapshot_of(&all_over), Instant::now());
+        let lifted = Cell::new(LiftedVeto::None);
+        let mut req = stated(&members, Prompt::NONE);
+        req.lifted_veto_kept = Some(&lifted);
+        let placement = engine.place(&req).expect("steers on all overloaded");
+        assert!(!placement.leased());
+        assert_eq!(lifted.get(), LiftedVeto::Overload);
+    }
+
+    let shed_engine = hosted(engine_of(&report_only_spec(true)));
+    assert_eq!(first_under(shed_engine), SingleFirst::Drawn);
+    let list = pool(8);
+    let members = PublishedList::new(Arc::clone(&list));
+    let _ = shed_engine
+        .place(&stated(&members, Prompt::NONE))
+        .expect("unreported");
+    let all_over: HashMap<_, _> = (0..8)
+        .map(|i| (list[i].url().to_owned(), one_rank_load(0, 0.95, 1_000.0)))
+        .collect();
+    shed_engine.reported(&snapshot_of(&all_over), Instant::now());
+    let err = shed_engine
+        .place(&stated(&members, Prompt::NONE))
+        .expect_err("sheds when all overloaded");
+    assert!(
+        matches!(
+            err,
+            Unplaced::Shed {
+                reason: ShedReason::Saturated,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn a_report_only_load_limit_reload_to_send_reading_counts_only_after_push() {
+    use crate::document::spec::Admission;
+
+    let engine = hosted(engine_of(&report_only_spec(false)));
+    assert_eq!(first_under(engine), SingleFirst::Drawn);
+    let list = pool(8);
+    let members = PublishedList::new(Arc::clone(&list));
+    let mut pre = engine
+        .place(&stated(&members, Prompt::NONE))
+        .expect("gen 1 places unleased");
+    assert!(!pre.leased());
+    pre.sent(Side::Single);
+
+    let mut next = stock();
+    next.generation = 2;
+    let admission: Admission = serde_json::from_value(serde_json::json!({
+        "share": 1.0,
+        "load_limits": { "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] },
+        "scheduler": { "mode": "count-only", "retry_after_s": { "min": 1, "max": 2 }, "queues": [{ "size": 4, "timeout_ms": 1000 }] }
+    }))
+    .expect("valid admission");
+    next.admissions.insert("lim".to_owned(), admission);
+    next.bindings[0].admission = Some("lim".to_owned());
+    let applied = AppliedSpec::validate_in(&next, &StageRegistry::builtin(), &[]).expect("gen 2");
+    engine.apply(applied).expect("apply gen 2");
+    assert!(engine.standing_spec().engine().ends_sends());
+
+    let mut post = engine
+        .place(&stated(&members, Prompt::NONE))
+        .expect("gen 2 places");
+    assert!(post.leased());
+    post.sent(Side::Single);
+    drop(pre);
+    engine.upkeep(Instant::now());
+    let used = |e: &InProcess| {
+        let mut total = 0.0;
+        e.admission_load_limits(|u| total += u.used);
+        total
+    };
+    assert_eq!(used(engine), 1.0, "only gen 2 send counts");
+    post.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    engine.upkeep(Instant::now());
+    assert_eq!(used(engine), 0.0, "gen 2 end clears its send");
+}
+
+#[test]
+fn a_row_verdicts_cache_tracks_membership_change() {
+    let engine = hosted(engine_of(&report_only_spec(false)));
+    assert_eq!(first_under(engine), SingleFirst::Drawn);
+    let list_a = pool(8);
+    let members_a = PublishedList::new(Arc::clone(&list_a));
+    let _ = engine
+        .place(&stated(&members_a, Prompt::NONE))
+        .expect("warms cache");
+
+    let list_b: Arc<[Arc<dyn Worker>]> = Arc::from(list_a[..6].to_vec());
+    let members_b = PublishedList::new(Arc::clone(&list_b));
+    let _ = engine
+        .place(&stated(&members_b, Prompt::NONE))
+        .expect("changes senders");
+
+    let bad = worker_id(list_a[1].as_ref());
+    let reports: HashMap<_, _> = (0..8)
+        .map(|i| {
+            let kv = if i == 1 { 0.95 } else { 0.2 };
+            (list_a[i].url().to_owned(), one_rank_load(0, kv, 1_000.0))
+        })
+        .collect();
+    engine.reported(&snapshot_of(&reports), Instant::now());
+    for _ in 0..48 {
+        let placed = engine
+            .place(&stated(&members_a, Prompt::NONE))
+            .expect("places");
+        assert_ne!(
+            placed.id(),
+            bad,
+            "stale senders cache still enforces verdict"
+        );
+    }
 }

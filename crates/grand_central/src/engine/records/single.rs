@@ -5,7 +5,9 @@ use smg_worker::{identity::basic::Worker, runtime::published_word};
 use super::{keep_left, vetoes, with_buffers, Buffers, Live, PoolRecords, Singly};
 use crate::engine::{
     decision::{Decision, Target},
-    framework::{AloneProfile, Drawn, Engine, RetryDraw, Scratch, DRAW_FROM},
+    framework::{
+        admission::booked::RowVerdicts, AloneProfile, Drawn, Engine, RetryDraw, Scratch, DRAW_FROM,
+    },
     view::{Candidate, Constraints, PoolFacts, RequestFacts},
 };
 
@@ -18,6 +20,7 @@ pub(crate) fn pick_drawn(
     workers: &[Arc<dyn Worker>],
     live: &Live<'_>,
     facts: &mut RequestFacts<'_>,
+    verdicts: Option<&RowVerdicts>,
 ) -> Option<Target> {
     with_buffers(move |buffers: &mut Buffers| {
         let Buffers {
@@ -32,14 +35,19 @@ pub(crate) fn pick_drawn(
         }
         let rows = &mut rows[..pool.len()];
         let singly = Singly::new(pool, workers, live);
-        let mut write = |fixed: &Candidate, row: &mut Candidate| singly.write(fixed, row);
         let target = engine.pick_drawn(
             profile,
             facts,
             &unsaid,
             &pool.fixed,
             rows,
-            &mut write,
+            |fixed, row| {
+                singly.write(fixed, row);
+                if let Some(over) = verdicts.and_then(|v| v.overloaded_at(fixed.position as usize))
+                {
+                    row.health.overloaded = over;
+                }
+            },
             scratch,
             targets,
         );
