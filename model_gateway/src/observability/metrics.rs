@@ -248,8 +248,8 @@ mod handles {
         kept.with_borrow_mut(|slot| use_handle(slot.get_or_insert_with(build)));
     }
 
-    /// Use gateway constants or tuples of them. They are trusted keys for FxHash and form a
-    /// finite set, so the map needs no cap. Reuse handles per key as in [`with_single`].
+    /// Use gateway constants, their addresses or tuples of them: a finite set of trusted keys for
+    /// FxHash, so the map needs no cap. Reuse handles per key as in [`with_single`].
     pub(super) fn with_static<K: Copy + Eq + Hash, H>(
         kept: &'static LocalKey<RefCell<FxHashMap<K, H>>>,
         label: K,
@@ -272,13 +272,13 @@ mod handles {
         pub(super) static STREAMS: RefCell<ByLabels<StreamLabels, StreamHandles>> = RefCell::new(FxHashMap::default());
         pub(super) static WORKER_SELECTIONS: RefCell<SelectionCache> = RefCell::new(SelectionCache::default());
         pub(super) static MM_REQUEST_IMAGES: RefCell<ByLabels<&'static str, Histogram>> = RefCell::new(FxHashMap::default());
-        pub(super) static CACHE_AWARE_BRANCHES: RefCell<FxHashMap<(&'static str, &'static str), Counter>> = RefCell::new(FxHashMap::default());
-        pub(super) static SELECTION_DECISIONS: RefCell<FxHashMap<PickClass, Counter>> = RefCell::new(FxHashMap::default());
+        pub(super) static CACHE_AWARE_BRANCHES: RefCell<FxHashMap<(*const str, *const str), Counter>> = RefCell::new(FxHashMap::default());
+        pub(super) static SELECTION_DECISIONS: RefCell<FxHashMap<(*const str, *const str), Counter>> = RefCell::new(FxHashMap::default());
         pub(super) static SELECTION_TTFTS: RefCell<ByLabels<PickClass, Histogram>> = RefCell::new(FxHashMap::default());
         pub(super) static MANUAL_BRANCHES: RefCell<FxHashMap<&'static str, Counter>> = RefCell::new(FxHashMap::default());
         pub(super) static CONSISTENT_HASHING_BRANCHES: RefCell<FxHashMap<&'static str, Counter>> = RefCell::new(FxHashMap::default());
         pub(super) static PREFIX_HASH_BRANCHES: RefCell<FxHashMap<&'static str, Counter>> = RefCell::new(FxHashMap::default());
-        pub(super) static CACHE_AWARE_MATCH_RATIO: RefCell<FxHashMap<&'static str, Histogram>> = RefCell::new(FxHashMap::default());
+        pub(super) static CACHE_AWARE_MATCH_RATIO: RefCell<FxHashMap<*const str, Histogram>> = RefCell::new(FxHashMap::default());
         pub(super) static KV_INDEX_LOOKUPS: RefCell<FxHashMap<&'static str, Histogram>> = RefCell::new(FxHashMap::default());
         pub(super) static ROUTING_KEY_SOURCES: RefCell<FxHashMap<&'static str, Counter>> = RefCell::new(FxHashMap::default());
         pub(super) static ADMISSION_QUEUE_DEPTH: RefCell<Option<Gauge>> = const { RefCell::new(None) };
@@ -2258,7 +2258,7 @@ impl Metrics {
     pub fn record_worker_cache_aware_policy_branch(selection: &'static str, branch: &'static str) {
         handles::with_static(
             &handles::CACHE_AWARE_BRANCHES,
-            (selection, branch),
+            (selection as *const str, branch as *const str),
             || {
                 counter!(
                     "smg_cache_aware_policy_branch_total",
@@ -2274,7 +2274,7 @@ impl Metrics {
     pub fn record_selection_decision(class: PickClass) {
         handles::with_static(
             &handles::SELECTION_DECISIONS,
-            class,
+            (class.selection as *const str, class.outcome as *const str),
             || {
                 counter!(
                     "smg_selection_decisions_total",
@@ -2332,7 +2332,7 @@ impl Metrics {
     pub fn record_cache_aware_match_ratio(selection: &'static str, ratio: f64) {
         handles::with_static(
             &handles::CACHE_AWARE_MATCH_RATIO,
-            selection,
+            selection as *const str,
             || histogram!("smg_cache_aware_match_ratio", "selection" => selection),
             |ratios| ratios.record(ratio),
         );

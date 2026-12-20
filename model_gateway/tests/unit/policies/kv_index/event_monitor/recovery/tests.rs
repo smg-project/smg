@@ -1,7 +1,5 @@
 use super::*;
 
-mod memory_reclaim;
-
 #[test]
 fn first_batch_sets_the_cursor_wherever_it_is() {
     let mut rank = RankState::default();

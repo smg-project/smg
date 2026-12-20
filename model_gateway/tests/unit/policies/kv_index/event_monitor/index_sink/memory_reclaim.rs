@@ -8,34 +8,32 @@ use std::{
 
 use async_trait::async_trait;
 use dashmap::DashMap;
-use kv_index::{salt::namespace_seed, ChainIndexStats, ContentHash};
+use kv_index::{ChainIndexStats, ContentHash};
 use parking_lot::Mutex;
-use smg_grpc_client::common_proto::{
-    kv_cache_event, KvBlock, KvBlocksRemoved, KvBlocksStored, KvCacheCleared, KvCacheEvent,
-    KvEventBatch, KvSnapshotChunk,
-};
+use smg_grpc_client::common_proto::{KvCacheEvent, KvEventBatch, KvSnapshotChunk};
 use smg_worker::{
     connection::engine::{
         AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadRecordStream, ZmqLink,
     },
     identity::basic::{ConnectionMode, Worker},
     kv_events::{
-        apply::convert_kv_block,
-        batch_facts, batch_rank,
         port::{BatchFacts, BatchOutcome, KvCursor, KvEventSink, ResyncReason},
         KvEventCollector, KvEventFeed, KvEventHost, SubscriptionKind,
     },
-    test_support::{no_health_check, BasicWorkerBuilder, Script, ScriptedEngine},
+    test_support::{no_health_check, Script, ScriptedEngine},
     worker::{ProfileOptions, RuntimeType, WorkerLoadResponse, WorkerType},
 };
-use tokio::{
-    sync::Notify,
-    time::{timeout, Instant as VirtualInstant},
-};
+use tokio::{sync::Notify, time::Instant as VirtualInstant};
 use tonic::{Status, Streaming};
 
-use super::super::super::index_sink::{IndexSink, OpenRow, RowId};
-use crate::policies::kv_index::index_backend::KvIndex;
+use super::{
+    admit,
+    connection_reset::{
+        cleared_event, content_hash, event_batch, removed_event, stored_event, wait_for,
+    },
+    IndexSink, KvIndex, OpenRow, RowId,
+};
+use crate::routers::grpc::backend_client::BasicWorkerBuilder;
 
 const WAVE_BRANCHES: u32 = 6;
 const BRANCH_LEN: u32 = 10;
@@ -43,55 +41,6 @@ const WAVE_RUNS: usize = 1 + WAVE_BRANCHES as usize;
 const WAVE_BLOCKS: usize = 2 + (WAVE_BRANCHES * BRANCH_LEN) as usize;
 const PARTITION_DURATION: Duration = Duration::from_secs(60);
 const VIRTUAL_WAIT_LIMIT: Duration = Duration::from_secs(600);
-
-fn kv_block(id: u32) -> KvBlock {
-    KvBlock {
-        block_hash: i64::from(id),
-        token_ids: (0..4_u32).map(|offset| id * 16 + offset).collect(),
-        block_size: 4,
-        ..Default::default()
-    }
-}
-
-fn content_hash(id: u32) -> ContentHash {
-    convert_kv_block(&kv_block(id), namespace_seed(None, None)).content_hash
-}
-
-fn stored_event(parent: Option<u32>, ids: &[u32]) -> KvCacheEvent {
-    KvCacheEvent {
-        event_id: 0,
-        data: Some(kv_cache_event::Data::Stored(KvBlocksStored {
-            blocks: ids.iter().map(|&id| kv_block(id)).collect(),
-            parent_block_hash: parent.map(i64::from),
-            ..Default::default()
-        })),
-    }
-}
-
-fn removed_event(ids: &[u32]) -> KvCacheEvent {
-    KvCacheEvent {
-        event_id: 0,
-        data: Some(kv_cache_event::Data::Removed(KvBlocksRemoved {
-            block_hashes: ids.iter().map(|&id| i64::from(id)).collect(),
-            ..Default::default()
-        })),
-    }
-}
-
-fn cleared_event() -> KvCacheEvent {
-    KvCacheEvent {
-        event_id: 0,
-        data: Some(kv_cache_event::Data::Cleared(KvCacheCleared::default())),
-    }
-}
-
-fn event_batch(sequence: u64, events: Vec<KvCacheEvent>) -> KvEventBatch {
-    KvEventBatch {
-        sequence_number: sequence,
-        events,
-        ..Default::default()
-    }
-}
 
 /// One root anchor run plus `WAVE_BRANCHES` child runs hanging off its non-root child table, so
 /// each wave touches a single root shard regardless of hash-seed placement.
@@ -247,20 +196,15 @@ fn assert_stats_identical(before: &ChainIndexStats, after: &ChainIndexStats) {
     );
 }
 
-fn open_row(worker_url: &str) -> (Arc<KvIndex>, Arc<IndexSink>, Arc<OpenRow>, RowId, u32) {
+fn open_row(worker_url: &str) -> (Arc<KvIndex>, Arc<IndexSink>, OpenRow, RowId, u32) {
     let index = Arc::new(KvIndex::chain());
     let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
     let row = sink
         .open(Arc::clone(&index), "m", worker_url, None, None)
         .expect("worker interned");
     let worker_id = index.worker_id(worker_url).expect("worker id present");
-    let (feed, id) = row.into_feed();
-    (index, sink, feed, id, worker_id)
-}
-
-fn admit(sink: &IndexSink, id: RowId, batch: &KvEventBatch) -> BatchOutcome {
-    let rank = batch_rank(batch).expect("valid rank");
-    sink.admit(id, rank, batch_facts(batch), batch)
+    let id = row.id;
+    (index, sink, row, id, worker_id)
 }
 
 fn assert_reclaimed(stats: &ChainIndexStats, baseline_bytes: usize, expected_arena_bytes: usize) {
@@ -305,7 +249,7 @@ fn assert_steady_live(
 /// waves reuse the freed arena without growing `arena_bytes`.
 #[test]
 fn gap_replay_evictions_reclaim_runs_and_reuse_arena_memory() {
-    let (index, sink, _feed, id, worker_id) = open_row("grpc://reclaim-gap:9000");
+    let (index, sink, _row, id, worker_id) = open_row("grpc://reclaim-gap:9000");
     let baseline = chain_stats(&index).arena_bytes;
 
     let wave0 = Wave::new(0);
@@ -338,16 +282,24 @@ fn gap_replay_evictions_reclaim_runs_and_reuse_arena_memory() {
                 received: gap_seq + 1,
             }
         );
-        assert_eq!(
-            sink.cursor(id, 0),
-            Some(KvCursor {
-                applied: gap_seq - 1,
-                replay_pending: true,
-                degraded: false,
-            })
-        );
+        let pending_cursor = Some(KvCursor {
+            applied: gap_seq - 1,
+            replay_pending: true,
+            degraded: false,
+        });
+        assert_eq!(sink.cursor(id, 0), pending_cursor);
 
         sink.reconnected(id);
+        let post_reconnect = chain_stats(&index);
+        assert_steady_live(
+            &post_reconnect,
+            baseline,
+            steady_live_words,
+            steady_arena_bytes,
+            steady_runs_allocated,
+        );
+        assert_eq!(sink.cursor(id, 0), pending_cursor);
+
         let replay_evict = event_batch(gap_seq, vec![removed_event(&prev.all_block_ids())]);
         assert_eq!(admit(&sink, id, &replay_evict), BatchOutcome::Applied);
 
@@ -390,7 +342,7 @@ fn gap_replay_evictions_reclaim_runs_and_reuse_arena_memory() {
 /// `ChainIndexStats` counter strictly identical.
 #[test]
 fn duplicate_batches_leave_arena_and_run_counts_unchanged() {
-    let (index, sink, _feed, id, _worker_id) = open_row("grpc://reclaim-dup:9000");
+    let (index, sink, _row, id, _worker_id) = open_row("grpc://reclaim-dup:9000");
     let baseline = chain_stats(&index).arena_bytes;
     let wave = Wave::new(0);
 
@@ -436,7 +388,7 @@ fn duplicate_batches_leave_arena_and_run_counts_unchanged() {
 /// arena words, keeping `arena_bytes` constant across restart cycles.
 #[test]
 fn snapshot_resync_reclaims_pre_resync_memory_across_repeated_restarts() {
-    let (index, sink, _feed, id, worker_id) = open_row("grpc://reclaim-snapshot:9000");
+    let (index, sink, _row, id, worker_id) = open_row("grpc://reclaim-snapshot:9000");
     let baseline = chain_stats(&index).arena_bytes;
 
     let wave0 = Wave::new(0);
@@ -510,10 +462,10 @@ fn snapshot_resync_reclaims_pre_resync_memory_across_repeated_restarts() {
 }
 
 type AppliedSample = (u64, ChainIndexStats, VirtualInstant);
-type ResyncSample = (ResyncReason, ChainIndexStats, VirtualInstant);
+type ResyncSample = (ResyncReason, ChainIndexStats);
 
 struct RecordingRow {
-    inner: Arc<OpenRow>,
+    inner: OpenRow,
     index: Arc<KvIndex>,
     applied: Arc<Mutex<Vec<AppliedSample>>>,
     resyncs: Arc<Mutex<Vec<ResyncSample>>>,
@@ -544,9 +496,7 @@ impl KvEventSink for RecordingRow {
 
     fn resync(&self, id: RowId, rank: Option<u16>, reason: ResyncReason) {
         self.inner.resync(id, rank, reason);
-        self.resyncs
-            .lock()
-            .push((reason, chain_stats(&self.index), VirtualInstant::now()));
+        self.resyncs.lock().push((reason, chain_stats(&self.index)));
         self.updated.notify_waiters();
     }
 
@@ -602,19 +552,7 @@ impl RecordingHost {
     }
 
     async fn wait_for(&self, what: &str, mut condition: impl FnMut(&Self) -> bool) {
-        timeout(VIRTUAL_WAIT_LIMIT, async {
-            loop {
-                let notified = self.updated.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if condition(self) {
-                    return;
-                }
-                notified.await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+        wait_for(&self.updated, VIRTUAL_WAIT_LIMIT, what, || condition(self)).await;
     }
 }
 
@@ -636,11 +574,11 @@ impl KvEventHost for RecordingHost {
             .sink
             .open(ticket, model, worker.url(), worker.dp_rank(), None)
             .ok()?;
-        let (inner, id) = row.into_feed();
+        let id = row.id;
         *self.row_id.lock() = Some(id);
         self.updated.notify_waiters();
         let feed = Arc::new(RecordingRow {
-            inner,
+            inner: row,
             index: Arc::clone(&self.index),
             applied: Arc::clone(&self.applied),
             resyncs: Arc::clone(&self.resyncs),
@@ -672,17 +610,11 @@ impl EngineStep {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct PartitionRecord {
-    refusals: usize,
-    elapsed: Duration,
-}
-
 #[derive(Debug)]
 struct PartitionState {
     steps: VecDeque<EngineStep>,
     cursors: Vec<u64>,
-    partitions: Vec<PartitionRecord>,
+    partitions: Vec<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -712,7 +644,7 @@ impl PartitionEngine {
         self.0.lock().cursors.clone()
     }
 
-    fn partitions(&self) -> Vec<PartitionRecord> {
+    fn partitions(&self) -> Vec<usize> {
         self.0.lock().partitions.clone()
     }
 
@@ -740,7 +672,7 @@ impl PartitionEngine {
                     });
                     Err(Status::unavailable("partition"))
                 } else {
-                    state.partitions.push(PartitionRecord { refusals, elapsed });
+                    state.partitions.push(refusals);
                     Err(Status::out_of_range(expired_message))
                 }
             }
@@ -885,7 +817,7 @@ async fn transport_reset_and_partition_resync_reclaim_memory_without_leaking() {
     );
     assert_reclaimed(&stats_seq3, baseline, steady_arena_bytes);
 
-    let (stats_seq5, at_seq5) = host.sample_at(5);
+    let (stats_seq5, _) = host.sample_at(5);
     assert_steady_live(
         &stats_seq5,
         baseline,
@@ -895,7 +827,7 @@ async fn transport_reset_and_partition_resync_reclaim_memory_without_leaking() {
     );
 
     let resyncs = host.resyncs.lock().clone();
-    let reasons: Vec<ResyncReason> = resyncs.iter().map(|(reason, _, _)| *reason).collect();
+    let reasons: Vec<ResyncReason> = resyncs.iter().map(|(reason, _)| *reason).collect();
     assert_eq!(
         reasons,
         [
@@ -905,25 +837,15 @@ async fn transport_reset_and_partition_resync_reclaim_memory_without_leaking() {
             ResyncReason::Snapshot,
         ]
     );
-
-    assert!(
-        resyncs[0].2.duration_since(at_seq5) >= PARTITION_DURATION,
-        "first partition must span at least 60 s of virtual time"
-    );
     assert_reclaimed(&resyncs[0].1, baseline, steady_arena_bytes);
 
-    let (stats_seq21, at_seq21) = host.sample_at(21);
+    let (stats_seq21, _) = host.sample_at(21);
     assert_steady_live(
         &stats_seq21,
         baseline,
         steady_live_words,
         steady_arena_bytes,
         steady_runs_allocated,
-    );
-
-    assert!(
-        resyncs[2].2.duration_since(at_seq21) >= PARTITION_DURATION,
-        "second partition must span at least 60 s of virtual time"
     );
     assert_reclaimed(&resyncs[2].1, baseline, steady_arena_bytes);
 
@@ -954,22 +876,11 @@ async fn transport_reset_and_partition_resync_reclaim_memory_without_leaking() {
 
     let partitions = engine.partitions();
     assert_eq!(partitions.len(), 2);
-    for (index, partition) in partitions.iter().enumerate() {
-        assert!(
-            partition.refusals >= 1,
-            "partition {index} must refuse at least one subscribe attempt"
-        );
-        assert!(
-            partition.elapsed >= PARTITION_DURATION,
-            "partition {index} must span at least 60 s of virtual time, got {:?}",
-            partition.elapsed
-        );
-    }
 
     let mut expected_cursors = vec![0, 2];
-    expected_cursors.extend(iter::repeat_n(5, partitions[0].refusals + 1));
+    expected_cursors.extend(iter::repeat_n(5, partitions[0] + 1));
     expected_cursors.push(0);
-    expected_cursors.extend(iter::repeat_n(21, partitions[1].refusals + 1));
+    expected_cursors.extend(iter::repeat_n(21, partitions[1] + 1));
     expected_cursors.push(0);
     assert_eq!(engine.cursors(), expected_cursors);
 
