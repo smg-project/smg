@@ -2011,3 +2011,78 @@ async fn anthropic_cursor_pagination_uses_published_positions_without_scanning()
         ["alias-a", "alias-z", "ext-1", "m-a", "m-b", "m-c"]
     );
 }
+
+#[tokio::test]
+async fn external_only_fleet_preserves_sorted_cursor_order_without_self_hosted_models() {
+    let registry = WorkerRegistry::new();
+    let ext: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("https://api.openai.com")
+            .worker_type(WorkerType::Regular)
+            .runtime_type(RuntimeType::External)
+            .models(vec![
+                ModelCard::new("c"),
+                ModelCard::new("b"),
+                ModelCard::new("a"),
+            ])
+            .health_config(no_health_check())
+            .build(),
+    );
+    registry.register(ext).expect("external registers");
+
+    let served = registry.served_models();
+    assert!(served.listed.anthropic.is_empty());
+    let with_external = served.with_external.as_ref().expect("merged inventory");
+    assert_eq!(
+        with_external
+            .anthropic
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "b", "c"]
+    );
+    assert_eq!(with_external.positions.get("a"), Some(&0));
+    assert_eq!(with_external.positions.get("b"), Some(&1));
+    assert_eq!(with_external.positions.get("c"), Some(&2));
+
+    let caller = Caller::new();
+    let after = list_models_with(
+        &registry,
+        &caller.client,
+        &caller.auth,
+        &caller.anthropic,
+        Some("include_external=true&after_id=b&limit=1"),
+        rid(),
+    )
+    .await;
+    assert_eq!(after.status(), StatusCode::OK);
+    let body = json_of(after).await;
+    assert_eq!(listed_ids(&body), ["c"], "{body}");
+    assert_eq!(body["has_more"], false, "{body}");
+    assert_eq!(body["first_id"].as_str(), Some("c"), "{body}");
+    assert_eq!(body["last_id"].as_str(), Some("c"), "{body}");
+
+    let before = list_models_with(
+        &registry,
+        &caller.client,
+        &caller.auth,
+        &caller.anthropic,
+        Some("include_external=true&before_id=b&limit=1"),
+        rid(),
+    )
+    .await;
+    assert_eq!(before.status(), StatusCode::OK);
+    let body = json_of(before).await;
+    assert_eq!(listed_ids(&body), ["a"], "{body}");
+    assert_eq!(body["has_more"], false, "{body}");
+
+    let missing = list_models_with(
+        &registry,
+        &caller.client,
+        &caller.auth,
+        &caller.anthropic,
+        Some("include_external=true&after_id=missing&limit=1"),
+        rid(),
+    )
+    .await;
+    assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+}

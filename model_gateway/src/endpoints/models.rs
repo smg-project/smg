@@ -323,6 +323,7 @@ impl ModelList {
         Self::from_parts(openai, anthropic, positions)
     }
 
+    /// `external` must share no id with `listed`: unlike `of`, rows are not deduplicated.
     fn merged(external: BTreeMap<String, ModelCard>, listed: &Self) -> Self {
         let len = external.len() + listed.anthropic.len();
         let mut openai = Vec::with_capacity(len);
