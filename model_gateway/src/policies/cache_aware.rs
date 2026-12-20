@@ -45,7 +45,9 @@ use super::{
 };
 use crate::{
     config::CacheIndexKind,
-    mesh::adapters::tree_sync::{RepairEntry, TreeDelta, TreeRepairPage, TreeSyncAdapter},
+    mesh::adapters::tree_sync::{
+        RepairEntry, TenantEpochs, TreeDelta, TreeRepairPage, TreeSyncAdapter,
+    },
     observability::{cache_trace, metrics::Metrics},
     policies::kv_index::{event_monitor::KvEventMonitor, index_backend::KvIndex},
 };
@@ -372,6 +374,7 @@ pub struct CacheAwarePolicy {
     pool_table_building: AtomicBool,
     mesh_attached: AtomicBool,
     mesh_tree_sync: RwLock<Option<Arc<TreeSyncAdapter>>>,
+    tenant_epochs: ArcSwap<TenantEpochs>,
     placement_index: Arc<ModelPlacements>,
 }
 
@@ -504,6 +507,7 @@ impl CacheAwarePolicy {
             pool_table_building: AtomicBool::new(false),
             mesh_attached: AtomicBool::new(false),
             mesh_tree_sync: RwLock::new(None),
+            tenant_epochs: ArcSwap::from_pointee(TenantEpochs::default()),
             placement_index,
         }
     }
@@ -595,6 +599,13 @@ impl CacheAwarePolicy {
     pub fn set_mesh_tree_sync(&self, adapter: Option<Arc<TreeSyncAdapter>>) {
         let attached = adapter.is_some();
         let mut guard = self.mesh_tree_sync.write();
+        let next = adapter
+            .as_ref()
+            .map_or_else(Arc::default, |a| Arc::clone(&a.epochs));
+        let prev = self.tenant_epochs.swap(Arc::clone(&next));
+        if !Arc::ptr_eq(&prev, &next) {
+            next.merge_from(&prev);
+        }
         *guard = adapter;
         // Stored under the guard, so a reader holding the lock sees the flag match the adapter.
         self.mesh_attached.store(attached, Ordering::Relaxed);
@@ -716,7 +727,19 @@ impl CacheAwarePolicy {
         self.clear_worker_cache(url);
     }
 
+    fn run_clear(&self, model: Option<&str>, url: &str) {
+        let local = || self.clear_worker(model, url);
+        match self.mesh_tree_sync.read().clone() {
+            Some(a) => a.clear_local(model, url, local),
+            None => self.tenant_epochs.load().advance(model, url, None, local),
+        };
+    }
+
     pub(crate) fn clear_worker_cache(&self, url: &str) {
+        self.run_clear(None, url);
+    }
+
+    fn clear_worker_cache_local(&self, url: &str) {
         let tenant: TenantId = Arc::from(url);
         self.trees.remove_tenant(&tenant);
         self.placement_index.remove_worker(url);
@@ -731,6 +754,12 @@ impl CacheAwarePolicy {
     }
 
     pub(crate) fn remove_workers_from_model(&self, model_id: &str, worker_urls: &HashSet<String>) {
+        for url in worker_urls {
+            self.run_clear(Some(model_id), url);
+        }
+    }
+
+    fn remove_workers_from_model_local(&self, model_id: &str, worker_urls: &HashSet<String>) {
         let model_id = normalize_model_key(model_id);
         let tenants: Vec<TenantId> = worker_urls
             .iter()
@@ -845,6 +874,9 @@ pub trait TreeHandle: Send + Sync + std::fmt::Debug {
     /// Returns the number of entries applied (mismatched variants are skipped); idempotent for the
     /// same page.
     fn apply_repair_page(&self, page: &TreeRepairPage) -> usize;
+
+    /// Purges `worker_url` locally (for `model_id` if `Some`, else all models) without broadcasting.
+    fn clear_worker(&self, _model_id: Option<&str>, _worker_url: &str) {}
 }
 
 impl TreeHandle for CacheAwarePolicy {
@@ -951,6 +983,13 @@ impl TreeHandle for CacheAwarePolicy {
             }
         }
         applied
+    }
+
+    fn clear_worker(&self, model: Option<&str>, url: &str) {
+        match model {
+            None => self.clear_worker_cache_local(url),
+            Some(m) => self.remove_workers_from_model_local(m, &HashSet::from([url.into()])),
+        }
     }
 }
 

@@ -52,6 +52,7 @@ fn delta(hash: u64, worker: &str) -> TreeDelta {
 struct MockTreeHandle {
     known: DashMap<(String, TreeKind, u64), ()>,
     applied: parking_lot::Mutex<Vec<(String, TreeKind, u64, String)>>,
+    cleared: parking_lot::Mutex<Vec<(Option<String>, String, std::thread::ThreadId)>>,
     streams: DashMap<(String, TreeKind), Vec<RepairEntry>>,
     applied_pages: parking_lot::Mutex<Vec<TreeRepairPage>>,
 }
@@ -64,6 +65,10 @@ impl MockTreeHandle {
 
     fn applied_calls(&self) -> Vec<(String, TreeKind, u64, String)> {
         self.applied.lock().clone()
+    }
+
+    fn cleared_calls(&self) -> Vec<(Option<String>, String, std::thread::ThreadId)> {
+        self.cleared.lock().clone()
     }
 
     fn set_repair_stream(&self, model_id: &str, tree_kind: TreeKind, entries: Vec<RepairEntry>) {
@@ -118,6 +123,14 @@ impl TreeHandle for MockTreeHandle {
             .count();
         self.applied_pages.lock().push(page.clone());
         applied
+    }
+
+    fn clear_worker(&self, model_id: Option<&str>, worker_url: &str) {
+        self.cleared.lock().push((
+            model_id.map(str::to_string),
+            worker_url.to_string(),
+            std::thread::current().id(),
+        ));
     }
 }
 
@@ -1787,4 +1800,155 @@ async fn a_replaced_repair_walk_stops_ahead_of_and_inside_its_skip() {
         "a walk replaced inside its skip pulls at most a page budget of entries"
     );
     assert!(drain_page_publishes(&mesh).is_empty());
+}
+
+fn clear_namespace(mesh: &MeshKV) -> Arc<CrdtNamespace> {
+    mesh.configure_crdt_prefix(TREE_CLEAR_PREFIX, MergeStrategy::EpochMaxWins)
+}
+
+fn adapter_with_clears(
+    mesh: &MeshKV,
+    name: &str,
+    tree: Arc<dyn TreeHandle>,
+) -> (Arc<TreeSyncAdapter>, Arc<CrdtNamespace>) {
+    let clear_ns = clear_namespace(mesh);
+    let adapter = TreeSyncAdapter::new(
+        td_namespace(mesh),
+        req_namespace(mesh),
+        page_namespace(mesh),
+        tree,
+        empty_peers(),
+        name.into(),
+    )
+    .with_clear_namespace(clear_ns.clone());
+    (adapter, clear_ns)
+}
+
+#[tokio::test]
+async fn remote_clear_runs_on_spawn_blocking_supports_pool_models_and_skips_local_echo() {
+    let runtime_tid = std::thread::current().id();
+    let mesh = MeshKV::new("node-a".into());
+    let tree = Arc::new(MockTreeHandle::default());
+    let (adapter, clear_ns) = adapter_with_clears(&mesh, "node-a", tree.clone());
+    adapter.start();
+
+    let local_epoch = adapter.on_local_clear(None, "http://w1");
+    assert!(local_epoch > 0);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        tree.cleared_calls().is_empty(),
+        "local put echo must not re-purge"
+    );
+
+    let higher = local_epoch + 5;
+    clear_ns.put(
+        &format!("{TREE_CLEAR_PREFIX}w:http://w1"),
+        encode_epoch_count(higher, 0).to_vec(),
+    );
+    clear_ns.put(
+        &format!("{TREE_CLEAR_PREFIX}m:pool-a{POOL_MODEL_SEPARATOR}llama-3{POOL_MODEL_SEPARATOR}http://w2"),
+        encode_epoch_count(higher, 0).to_vec(),
+    );
+    assert_eq!(count_within(|| tree.cleared_calls().len(), 2).await, 2);
+
+    let calls = tree.cleared_calls();
+    for (_, _, tid) in &calls {
+        assert_ne!(
+            *tid, runtime_tid,
+            "remote clear purge must run on spawn_blocking, not the Tokio worker"
+        );
+    }
+    assert!(calls
+        .iter()
+        .any(|(m, w, _)| m.is_none() && w == "http://w1"));
+    assert!(calls
+        .iter()
+        .any(|(m, w, _)| { m.as_deref() == Some("pool-a\x1fllama-3") && w == "http://w2" }));
+
+    clear_ns.put(
+        &format!("{TREE_CLEAR_PREFIX}w:http://w1"),
+        encode_epoch_count(local_epoch, 0).to_vec(),
+    );
+    clear_ns.put(
+        &format!("{TREE_CLEAR_PREFIX}bad-key"),
+        encode_epoch_count(higher + 1, 0).to_vec(),
+    );
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(tree.cleared_calls().len(), 2);
+}
+
+#[tokio::test]
+async fn simultaneous_cross_gateway_hlc_clears_converge_and_purge_loser() {
+    let mesh_a = MeshKV::new("node-a".into());
+    let mesh_b = MeshKV::new("node-b".into());
+    let tree_a = Arc::new(MockTreeHandle::default());
+    let tree_b = Arc::new(MockTreeHandle::default());
+    let (adapter_a, ns_a) = adapter_with_clears(&mesh_a, "node-a", tree_a.clone());
+    let (adapter_b, ns_b) = adapter_with_clears(&mesh_b, "node-b", tree_b.clone());
+    adapter_a.start();
+    adapter_b.start();
+
+    let ep_a = adapter_a.on_local_clear(None, "http://w1");
+    let ep_b = adapter_b.on_local_clear(None, "http://w1");
+    assert_ne!(
+        ep_a, ep_b,
+        "distinct gateways must emit distinct HLC epochs"
+    );
+
+    let key = format!("{TREE_CLEAR_PREFIX}w:http://w1");
+    let bytes_a = ns_a.get(&key).unwrap();
+    let bytes_b = ns_b.get(&key).unwrap();
+    ns_a.put(&key, bytes_b);
+    ns_b.put(&key, bytes_a);
+
+    let winner = ep_a.max(ep_b);
+    let loser_tree = if ep_a < ep_b { &tree_a } else { &tree_b };
+    let winner_tree = if ep_a < ep_b { &tree_b } else { &tree_a };
+    assert_eq!(
+        count_within(|| loser_tree.cleared_calls().len(), 1).await,
+        1
+    );
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(winner_tree.cleared_calls().is_empty());
+    assert_eq!(adapter_a.epochs.lookup(None, "http://w1", false), winner);
+    assert_eq!(adapter_b.epochs.lookup(None, "http://w1", false), winner);
+}
+
+#[tokio::test]
+async fn restarted_adapter_reconciles_existing_clear_watermarks_on_start() {
+    let mesh = MeshKV::new("node-restarted".into());
+    let tree = Arc::new(MockTreeHandle::default());
+    let (adapter, clear_ns) = adapter_with_clears(&mesh, "node-restarted", tree.clone());
+
+    let seeded = 0x0001_0000_0000_0042u64;
+    clear_ns.put(
+        &format!("{TREE_CLEAR_PREFIX}w:http://w1"),
+        encode_epoch_count(seeded, 0).to_vec(),
+    );
+    adapter.start();
+    assert_eq!(count_within(|| tree.cleared_calls().len(), 1).await, 1);
+    assert_eq!(adapter.epochs.lookup(None, "http://w1", false), seeded);
+}
+
+#[tokio::test]
+async fn clear_subscription_uses_weak_reference_and_self_merge_does_not_deadlock() {
+    let mesh = MeshKV::new("node-a".into());
+    let (adapter, _ns) = adapter_with_clears(&mesh, "node-a", empty_handle());
+    adapter.start();
+
+    let ep = adapter.on_local_clear(None, "http://w1");
+    adapter.epochs.merge_from(&adapter.epochs);
+    assert_eq!(adapter.epochs.lookup(None, "http://w1", false), ep);
+
+    let weak = Arc::downgrade(&adapter);
+    drop(adapter);
+    assert!(weak.upgrade().is_none());
+}
+
+#[tokio::test]
+#[should_panic]
+async fn with_clear_namespace_rejects_wrong_merge_strategy() {
+    let mesh = MeshKV::new("node-a".into());
+    let bad_ns = mesh.configure_crdt_prefix(TREE_CLEAR_PREFIX, MergeStrategy::LastWriterWins);
+    let _ = adapter_with_empty_handle(&mesh).with_clear_namespace(bad_ns);
 }

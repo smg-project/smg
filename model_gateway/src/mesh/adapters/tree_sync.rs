@@ -4,7 +4,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc, OnceLock,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use bytes::Bytes;
@@ -12,16 +12,23 @@ use dashmap::DashMap;
 use kv_index::TenantId;
 use rand::seq::IndexedRandom;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use smg_mesh::{DrainHandle, StreamNamespace, MAX_STREAM_CHUNK_BYTES};
+use smg_mesh::{
+    decode_epoch_count, encode_epoch_count, CrdtNamespace, DrainHandle, MergeStrategy,
+    StreamNamespace, MAX_STREAM_CHUNK_BYTES,
+};
 use smg_worker::identity::endpoint::Endpoint;
 use tracing::{debug, error, trace, warn};
 use uuid::Uuid;
 
-use crate::policies::{TreeHandle, TreeKind};
+use crate::{
+    mesh::adapters::POOL_MODEL_SEPARATOR,
+    policies::{normalize_model_key, TreeHandle, TreeKind},
+};
 
 const PREFIX: &str = "td:";
 pub(crate) const REPAIR_REQUEST_PREFIX: &str = "tree:req:";
 pub(crate) const REPAIR_PAGE_PREFIX: &str = "tree:page:";
+pub(crate) const TREE_CLEAR_PREFIX: &str = "tree:clear:";
 pub(crate) const TENANT_DELTA_PREFIX: &str = PREFIX;
 
 const TREE_REPAIR_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -318,11 +325,99 @@ impl RepairProgress {
     }
 }
 
+type EpochMap = std::collections::HashMap<String, (u64, std::collections::HashMap<String, u64>)>;
+
+fn parse_clear_key(key: &str) -> Option<(Option<&str>, &str)> {
+    let rest = key.strip_prefix(TREE_CLEAR_PREFIX)?;
+    if let Some(w) = rest.strip_prefix("w:") {
+        return (!w.is_empty()).then_some((None, w));
+    }
+    let (m, w) = rest.strip_prefix("m:")?.rsplit_once(POOL_MODEL_SEPARATOR)?;
+    (!m.is_empty() && !w.is_empty()).then_some((Some(m), w))
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct TenantEpochs {
+    salt: u16,
+    // Lock order: `clear_gate` before `maps`. Hot-path reads touch only `maps`.
+    clear_gate: parking_lot::RwLock<()>,
+    maps: parking_lot::RwLock<EpochMap>,
+}
+
+impl TenantEpochs {
+    fn record(maps: &mut EpochMap, m: Option<&str>, w: &str, e: u64) {
+        let (all, per) = maps.entry(w.to_string()).or_default();
+        if let Some(m) = m {
+            if e > *all {
+                let s = per.entry(m.to_string()).or_default();
+                *s = (*s).max(e);
+            }
+        } else {
+            *all = (*all).max(e);
+            per.retain(|_, v| *v > *all);
+        }
+    }
+
+    pub(crate) fn lookup(&self, m: Option<&str>, w: &str, any_model: bool) -> u64 {
+        let m = m.map(normalize_model_key);
+        self.maps.read().get(w).map_or(0, |(all, per)| match m {
+            Some(m) => per.get(m).copied().unwrap_or(0).max(*all),
+            None if any_model => per.values().copied().fold(*all, u64::max),
+            None => *all,
+        })
+    }
+
+    pub(crate) fn advance(
+        &self,
+        m: Option<&str>,
+        w: &str,
+        r: Option<u64>,
+        f: impl FnOnce(),
+    ) -> u64 {
+        if w.is_empty() || (m.is_some() && w.contains(POOL_MODEL_SEPARATOR)) {
+            return 0;
+        }
+        let m = m.map(normalize_model_key);
+        let _gate = self.clear_gate.write();
+        let prev = self.lookup(m, w, r.is_none());
+        let next = match r {
+            Some(e) if e <= prev => return 0,
+            Some(e) => e,
+            None => {
+                let ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis());
+                let wall = ((ms.min((1 << 48) - 1) as u64) << 16) | u64::from(self.salt);
+                prev.saturating_add(1).max(wall)
+            }
+        };
+        f();
+        Self::record(&mut self.maps.write(), m, w, next);
+        next
+    }
+
+    pub(crate) fn merge_from(&self, other: &Self) {
+        if std::ptr::eq(self, other) {
+            return;
+        }
+        let _gate = self.clear_gate.write();
+        let (src, mut dst) = (other.maps.read(), self.maps.write());
+        for (w, (all, per)) in src.iter() {
+            Self::record(&mut dst, None, w, *all);
+            for (m, &e) in per {
+                Self::record(&mut dst, Some(m), w, e);
+            }
+        }
+    }
+}
+
 pub struct TreeSyncAdapter {
     tenant_deltas: Arc<StreamNamespace>,
     tree_repair_requests: Arc<StreamNamespace>,
     tree_repair_pages: Arc<StreamNamespace>,
+    pub(crate) clear_watermarks: OnceLock<Arc<CrdtNamespace>>,
     pending_deltas: DashMap<String, Vec<TreeDelta>>,
+    pub(crate) epochs: Arc<TenantEpochs>,
     tree: Arc<dyn TreeHandle>,
     peers: Arc<dyn PeerList>,
     /// At most one session per `(model_id, tree_kind)`. Further unknown hashes coalesce
@@ -408,7 +503,12 @@ impl TreeSyncAdapter {
             tenant_deltas,
             tree_repair_requests,
             tree_repair_pages,
+            clear_watermarks: OnceLock::new(),
             pending_deltas: DashMap::new(),
+            epochs: Arc::new(TenantEpochs {
+                salt: kv_index::hash_node_path(&node_name) as u16,
+                ..Default::default()
+            }),
             tree,
             peers,
             outstanding_repairs: DashMap::new(),
@@ -417,6 +517,15 @@ impl TreeSyncAdapter {
             node_name,
             drain_handle: OnceLock::new(),
         })
+    }
+
+    /// Attaches the durable `tree:clear:` CRDT namespace; must be called before [`Self::start`].
+    pub fn with_clear_namespace(self: Arc<Self>, clear: Arc<CrdtNamespace>) -> Arc<Self> {
+        assert_eq!(clear.prefix(), TREE_CLEAR_PREFIX);
+        assert_eq!(*clear.merge_strategy(), MergeStrategy::EpochMaxWins);
+        assert!(self.drain_handle.get().is_none(), "call before start");
+        assert!(self.clear_watermarks.set(clear).is_ok(), "already set");
+        self
     }
 
     /// Call once; a second call panics because the mesh allows one drain per prefix.
@@ -457,6 +566,30 @@ impl TreeSyncAdapter {
             |key| key.strip_prefix(REPAIR_PAGE_PREFIX),
             |this, _, fragments| this.handle_incoming_repair_page(fragments),
         );
+
+        if let Some(ns) = self.clear_watermarks.get().cloned() {
+            let (owner, mut sub) = (Arc::downgrade(self), ns.subscribe(""));
+            #[expect(clippy::disallowed_methods, reason = "exits on adapter drop")]
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(5));
+                loop {
+                    tokio::select! {
+                        ev = sub.receiver.recv() => {
+                            let (Some((k, val)), Some(this)) = (ev, owner.upgrade()) else { break; };
+                            if let Some(b) = val.map(|f| f.into_iter().flatten().collect::<Vec<u8>>()) {
+                                this.apply_clear_bytes(&k, &b).await;
+                            }
+                        }
+                        _ = tick.tick() => {
+                            let Some(this) = owner.upgrade() else { break; };
+                            for k in ns.keys("") {
+                                if let Some(b) = ns.get(&k) { this.apply_clear_bytes(&k, &b).await; }
+                            }
+                        }
+                    }
+                }
+            });
+        }
 
         let retry_owner = Arc::downgrade(self);
         #[expect(
@@ -535,6 +668,49 @@ impl TreeSyncAdapter {
             .entry(model_id.to_string())
             .or_default()
             .push(delta);
+    }
+
+    /// Bumps the clear epoch for `worker_url` (or `(model_id, worker_url)`) and publishes it to `tree:clear:`.
+    pub fn on_local_clear(&self, model_id: Option<&str>, worker_url: &str) -> u64 {
+        self.clear_local(model_id, worker_url, || {})
+    }
+
+    pub(crate) fn clear_local(&self, m: Option<&str>, w: &str, f: impl FnOnce()) -> u64 {
+        let m = m.map(normalize_model_key);
+        let epoch = self.epochs.advance(m, w, None, f);
+        if let Some(ns) = self.clear_watermarks.get().filter(|_| epoch > 0) {
+            let key = m.map_or_else(
+                || format!("{TREE_CLEAR_PREFIX}w:{w}"),
+                |m| format!("{TREE_CLEAR_PREFIX}m:{m}{POOL_MODEL_SEPARATOR}{w}"),
+            );
+            ns.put(&key, encode_epoch_count(epoch, 0).to_vec());
+        }
+        epoch
+    }
+
+    async fn apply_clear_bytes(self: &Arc<Self>, key: &str, bytes: &[u8]) {
+        let Some(((m, w), d)) = parse_clear_key(key).zip(decode_epoch_count(bytes)) else {
+            return;
+        };
+        if d.epoch == 0 || d.epoch <= self.epochs.lookup(m, w, false) {
+            return;
+        }
+        let (this, m, w, ep) = (
+            Arc::clone(self),
+            m.map(str::to_string),
+            w.to_string(),
+            d.epoch,
+        );
+        let res = tokio::task::spawn_blocking(move || {
+            let n = this.epochs.advance(m.as_deref(), &w, Some(ep), || {
+                this.tree.clear_worker(m.as_deref(), &w);
+            });
+            debug!(worker_url = %Endpoint::redacted_str(&w), epoch = ep, applied = n > 0, "applied tree:clear:");
+        })
+        .await;
+        if let Err(err) = res {
+            warn!(%err, epoch = ep, "tree:clear: blocking purge failed");
+        }
     }
 
     #[cfg(test)]

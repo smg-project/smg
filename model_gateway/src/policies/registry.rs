@@ -34,7 +34,7 @@ use super::{
     kept_rings::KeptRings,
     manual::{ExecutionBranch, PinState},
     normalize_model_key, DPRankLoadPolicy, LentTrees, LoadBalancingPolicy, ManualConfig,
-    ManualPolicy, PolicyFactory, SelectWorkerInfo, WorkerRole,
+    ManualPolicy, PolicyFactory, SelectWorkerInfo, TreeHandle, WorkerRole,
 };
 use crate::{
     config::types::{
@@ -1461,6 +1461,9 @@ impl PolicyRegistry {
         model_id: &str,
         worker_urls: &HashSet<String>,
     ) {
+        if self.clear_via_mesh(Some(model_id), worker_urls.iter().map(String::as_str)) {
+            return;
+        }
         for policy in self.policies_for_model(model_id) {
             if let Some(cache_aware) = as_cache_aware(policy.as_ref()) {
                 cache_aware.remove_workers_from_model(model_id, worker_urls);
@@ -1483,6 +1486,9 @@ impl PolicyRegistry {
         if !self.classic || worker_urls.is_empty() {
             return;
         }
+        if self.clear_via_mesh(None, worker_urls.iter().map(String::as_str)) {
+            return;
+        }
         let mut policies = Vec::new();
         self.each_policy(|policy| {
             if as_cache_aware(policy.as_ref()).is_some() {
@@ -1493,6 +1499,26 @@ impl PolicyRegistry {
             for url in worker_urls {
                 cache_aware.clear_worker_cache(url);
             }
+        }
+    }
+
+    fn clear_via_mesh<'a>(&self, m: Option<&str>, urls: impl IntoIterator<Item = &'a str>) -> bool {
+        if let Some(a) = self.mesh_tree_sync.read().clone() {
+            for url in urls {
+                a.clear_local(m, url, || self.clear_worker_local(m, url));
+            }
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn clear_worker_local(&self, m: Option<&str>, url: &str) {
+        let mut policies = m.map(|m| self.policies_for_model(m)).unwrap_or_default();
+        if m.is_none() {
+            self.each_policy(|p| policies.push(Arc::clone(p)));
+        }
+        for ca in policies.iter().filter_map(|p| as_cache_aware(p.as_ref())) {
+            ca.clear_worker(m, url);
         }
     }
 

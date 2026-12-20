@@ -345,3 +345,194 @@ async fn bridge_dispatches_through_default_policy() {
     };
     assert_eq!(handle.apply_repair_page(&page), 0);
 }
+
+#[tokio::test]
+async fn flush_and_model_removal_publish_durable_tree_clear_crdt_watermarks() {
+    use std::collections::HashSet;
+
+    let policy_registry = Arc::new(PolicyRegistry::new(cache_aware_policy_config()));
+    let mesh = MeshKV::new("node-a".into());
+    let _adapters = MeshAdapters::start(
+        &mesh,
+        "node-a".into(),
+        Arc::new(WorkerRegistry::new()),
+        empty_cluster_state(),
+        policy_registry.clone(),
+    );
+    assert!(
+        mesh.is_prefix_configured("tree:clear:"),
+        "MeshAdapters::start must register the durable tree:clear: CRDT namespace"
+    );
+
+    policy_registry.clear_cache_for_workers(&["http://w1:8000".to_string()]);
+    let round1 = mesh.collect_round_batch();
+    assert!(
+        round1
+            .crdt_ops
+            .operations()
+            .iter()
+            .any(|op| op.key() == "tree:clear:w:http://w1:8000"),
+        "flush_cache must publish durable worker clear watermark"
+    );
+    let round2 = mesh.collect_round_batch();
+    assert!(
+        round2
+            .crdt_ops
+            .operations()
+            .iter()
+            .any(|op| op.key() == "tree:clear:w:http://w1:8000"),
+        "CRDT clear watermark must persist across rounds"
+    );
+
+    policy_registry.remove_workers_from_cache_aware(
+        "retired-model",
+        &HashSet::from(["http://w2:8000".to_string()]),
+    );
+    let round3 = mesh.collect_round_batch();
+    assert!(
+        round3
+            .crdt_ops
+            .operations()
+            .iter()
+            .any(|op| op.key() == "tree:clear:m:retired-model\x1fhttp://w2:8000"),
+        "production worker removal must publish model-scoped clear watermark"
+    );
+
+    let _ = policy_registry.on_worker_added("unlabeled-new-model", None);
+}
+
+#[tokio::test]
+async fn two_gateways_sync_model_removal_whole_flush_self_attach_and_restart_seeding() {
+    use std::collections::HashSet;
+
+    let setup = |name: &str| {
+        let registry = Arc::new(PolicyRegistry::new(cache_aware_policy_config()));
+        let mesh = MeshKV::new(name.into());
+        let adapters = MeshAdapters::start(
+            &mesh,
+            name.into(),
+            Arc::new(WorkerRegistry::new()),
+            empty_cluster_state(),
+            registry.clone(),
+        );
+        (mesh, registry, adapters)
+    };
+    let (_mesh_a, reg_a, adapters_a) = setup("node-a");
+    let (_mesh_b, reg_b, adapters_b) = setup("node-b");
+
+    let pol_a = reg_a.get_default_policy();
+    let pol_b = reg_b.get_default_policy();
+    let ca_a = as_cache_aware(pol_a.as_ref()).unwrap();
+    let ca_b = as_cache_aware(pol_b.as_ref()).unwrap();
+    let tokens: Vec<u32> = (0..32).collect();
+    for ca in [ca_a, ca_b] {
+        for model in ["retired-model", "active-model"] {
+            let page_s = TreeRepairPage {
+                session_id: uuid::Uuid::now_v7(),
+                model_id: model.into(),
+                tree_kind: TreeKind::String,
+                page_index: 0,
+                entries: vec![RepairEntry::String {
+                    path: "shared prefix".into(),
+                    tenants: vec![
+                        (Arc::from("http://w1:8000"), 1),
+                        (Arc::from("http://w2:8000"), 1),
+                    ],
+                }],
+                next_cursor: None,
+                is_last: true,
+            };
+            let page_t = TreeRepairPage {
+                session_id: uuid::Uuid::now_v7(),
+                model_id: model.into(),
+                tree_kind: TreeKind::Token,
+                page_index: 0,
+                entries: vec![RepairEntry::Token {
+                    tokens: tokens.clone(),
+                    tenants: vec![
+                        (Arc::from("http://w1:8000"), 1),
+                        (Arc::from("http://w2:8000"), 1),
+                    ],
+                }],
+                next_cursor: None,
+                is_last: true,
+            };
+            ca.apply_repair_page(&page_s);
+            ca.apply_repair_page(&page_t);
+        }
+    }
+
+    let sync_clears = |src: &Arc<MeshAdapters>, dst: &Arc<MeshAdapters>| {
+        let src_ns = src.tree().clear_watermarks.get().unwrap();
+        let dst_ns = dst.tree().clear_watermarks.get().unwrap();
+        for key in src_ns.keys("") {
+            if let Some(bytes) = src_ns.get(&key) {
+                dst_ns.put(&key, bytes);
+            }
+        }
+    };
+
+    reg_a.remove_workers_from_cache_aware(
+        "retired-model",
+        &HashSet::from(["http://w1:8000".to_string()]),
+    );
+    sync_clears(&adapters_a, &adapters_b);
+    for _ in 0..100 {
+        if ca_b.tree_tenants_for_test("retired-model") == vec!["http://w2:8000"] {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        ca_b.tree_tenants_for_test("retired-model"),
+        vec!["http://w2:8000"]
+    );
+    assert_eq!(
+        ca_b.tree_tenants_for_test("active-model"),
+        vec!["http://w1:8000", "http://w2:8000"],
+        "model-scoped removal must not clear other models on the same URL"
+    );
+
+    reg_a.clear_cache_for_workers(&["http://w1:8000".to_string()]);
+    sync_clears(&adapters_a, &adapters_b);
+    for _ in 0..100 {
+        if ca_b.tree_tenants_for_test("active-model") == vec!["http://w2:8000"] {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        ca_b.tree_tenants_for_test("active-model"),
+        vec!["http://w2:8000"]
+    );
+
+    let _ = reg_a.on_worker_added("unlabeled-after-flush", None);
+    let _ = reg_b.on_worker_added("unlabeled-after-flush", None);
+
+    let (_mesh_c, _reg_c, adapters_c) = setup("node-c-restarted");
+    sync_clears(&adapters_a, &adapters_c);
+    let expected = adapters_a
+        .tree()
+        .epochs
+        .lookup(None, "http://w1:8000", false);
+    assert!(expected > 0);
+    for _ in 0..100 {
+        if adapters_c
+            .tree()
+            .epochs
+            .lookup(None, "http://w1:8000", false)
+            == expected
+        {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        adapters_c
+            .tree()
+            .epochs
+            .lookup(None, "http://w1:8000", false),
+        expected,
+        "restarted gateway must seed TenantEpochs from synced tree:clear: CRDT watermarks"
+    );
+}
