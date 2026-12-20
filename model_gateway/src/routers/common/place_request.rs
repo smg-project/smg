@@ -269,7 +269,10 @@ pub(crate) fn place_request<'a>(
     request.prompt.entry = Some(inputs);
     request.headers = headers;
     request.request_id = inputs.rid;
-    request.attempt = u8::try_from(inputs.tried.len()).unwrap_or(u8::MAX);
+    request.attempt = u8::try_from(inputs.tried.len())
+        .unwrap_or(u8::MAX)
+        .max(u8::from(inputs.asked_again));
+    request.asked_again = inputs.asked_again;
     request.tried = tried;
     request.admits = inputs
         .candidate_filter

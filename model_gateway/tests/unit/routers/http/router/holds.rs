@@ -1106,6 +1106,451 @@ async fn a_carried_placement_is_consumed_once_and_does_not_repeat_on_retry() {
     .await;
 }
 
+#[tokio::test]
+async fn a_carried_placement_stays_preemptible_across_buffering_and_typed_dispatch() {
+    use axum::{extract::FromRequest, routing::post};
+    use openai_protocol::validated::ValidatedJson;
+    use tokio_stream::wrappers::UnboundedReceiverStream;
+    use tower::ServiceExt;
+
+    use crate::{
+        app_context::testing::app_context_for_tests,
+        config::{RetryConfig, RouterConfig, RoutingMode},
+        middleware::scheduler::HEADER_X_SMG_PREEMPTED,
+        routers::gateway::Gateway,
+        server::ServerConfig,
+    };
+
+    for preempt_during_buffering in [true, false] {
+        let (url, taken, let_go) = holding_worker().await;
+        let mut router_config = RouterConfig::builder()
+            .mode(RoutingMode::Regular {
+                worker_urls: vec![],
+            })
+            .policy(PolicyConfig::RoundRobin)
+            .igw(true)
+            .worker_startup_timeout_secs(1)
+            .build_unchecked();
+        router_config.retry = RetryConfig {
+            max_retries: 1,
+            ..RetryConfig::default()
+        };
+        let registry = Arc::new(WorkerRegistry::new());
+        registry
+            .register(Arc::new(worker_of(&url, "m")))
+            .expect("register m worker");
+        let ctx = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
+        let document: PolicySpec = serde_json::from_value(json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "tenants": { "*": { "max_priority": 100 } },
+            "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+            "admissions": {
+                "gate": {
+                    "load_limits": {
+                        "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+                    },
+                    "scheduler": {
+                        "mode": "enforce",
+                        "retry_after_s": { "min": 1, "max": 1 },
+                        "queues": [
+                            { "priority": 0, "size": 4, "timeout_ms": 20_000, "preemptible": "before_first_byte" },
+                            { "size": 4, "timeout_ms": 20_000, "can_preempt": true }
+                        ]
+                    }
+                }
+            },
+            "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "gate" }]
+        }))
+        .expect("preemption spec");
+        let engine = engine_under(&registry, &document);
+        ctx.policy_registry.set_engine(engine);
+        tokio::task::yield_now().await;
+
+        let gateway = Gateway::from_config(&ServerConfig::minimal(router_config), &ctx)
+            .await
+            .expect("igw gateway");
+        let entered_buffer = Arc::new(Notify::new());
+        let fallback = Arc::clone(&gateway);
+        let ctx_inner = Arc::clone(&ctx);
+        let entered = Arc::clone(&entered_buffer);
+        let app = axum::Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(move |req: Request| {
+                    let fallback = Arc::clone(&fallback);
+                    let ctx_inner = Arc::clone(&ctx_inner);
+                    let entered = Arc::clone(&entered);
+                    async move {
+                        entered.notify_one();
+                        let headers = req.headers().clone();
+                        let caller = req
+                            .extensions()
+                            .get::<TenantRequestMeta>()
+                            .cloned()
+                            .expect("caller");
+                        let ValidatedJson(body) =
+                            ValidatedJson::<ChatCompletionRequest>::from_request(req, &())
+                                .await
+                                .expect("valid chat body");
+                        let model = body.model.clone();
+                        let route =
+                            fallback.route_chat(Some(&headers), &caller, Arc::new(body), &model);
+                        placement::watched(&ctx_inner.policy_registry, route).await
+                    }
+                }),
+            )
+            .route_layer(StreamBodyState::new(gateway, Arc::clone(&ctx)).layer());
+
+        let ahead = placement::OwnPlacer(ctx.policy_registry.engine())
+            .select_single(
+                &ctx.worker_registry,
+                &ctx.policy_registry,
+                "m",
+                RoutingPool::HttpRegular,
+                None,
+                PlacementInputs::default(),
+                placement::Stated::nothing,
+            )
+            .expect("ahead slot");
+
+        let (_keep_tx, low_req) = if preempt_during_buffering {
+            let (tx, rx) = mpsc::unbounded_channel::<Result<Bytes, Infallible>>();
+            tx.send(Ok(Bytes::from_static(br#"{"model":"m","#)))
+                .expect("first body chunk");
+            let mut req = Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(CONTENT_TYPE, "application/json")
+                .header(CONTENT_LENGTH, 64)
+                .body(Body::from_stream(UnboundedReceiverStream::new(rx)))
+                .expect("slow request");
+            req.extensions_mut()
+                .insert(TenantRequestMeta::new(TenantKey::new("auth:low")));
+            (Some(tx), req)
+        } else {
+            let mut req = streamed_chat();
+            req.extensions_mut()
+                .insert(TenantRequestMeta::new(TenantKey::new("auth:low")));
+            (None, req)
+        };
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "concurrent request driven by this test"
+        )]
+        let low = tokio::spawn({
+            let app = app.clone();
+            async move { app.oneshot(low_req).await.expect("low response") }
+        });
+
+        let held_once = || {
+            let mut held = 0;
+            engine.admission_counts(|c| {
+                if c.result == AdmissionResult::Held {
+                    held += c.count;
+                }
+            });
+            held == 1
+        };
+        until("low request held in queue", held_once).await;
+        registry.register_or_replace(Arc::new(worker_of("http://127.0.0.1:10", "other")));
+        drop(ahead);
+
+        if preempt_during_buffering {
+            entered_buffer.notified().await;
+            tokio::task::yield_now().await;
+        } else {
+            until("low request reaches worker via typed path", || {
+                taken.load(Ordering::SeqCst) == 1
+            })
+            .await;
+        }
+
+        let mut high_req = streamed_chat();
+        high_req
+            .headers_mut()
+            .insert("x-smg-priority", HeaderValue::from_static("interactive"));
+        high_req
+            .extensions_mut()
+            .insert(TenantRequestMeta::new(TenantKey::new("auth:high")));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "concurrent request driven by this test"
+        )]
+        let high = tokio::spawn({
+            let app = app.clone();
+            async move { app.oneshot(high_req).await.expect("high response") }
+        });
+
+        let low_answer = tokio::time::timeout(Duration::from_secs(3), low)
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "low request must be preempted (during_buffering={preempt_during_buffering})"
+                )
+            })
+            .expect("low task");
+        assert_eq!(low_answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            low_answer.headers().get(HEADER_X_SMG_PREEMPTED),
+            Some(&HeaderValue::from_static("true"))
+        );
+
+        let expected_hits = if preempt_during_buffering { 1 } else { 2 };
+        until("high request reaches worker", || {
+            taken.load(Ordering::SeqCst) == expected_hits
+        })
+        .await;
+        let_go.notify_waiters();
+        let_go.notify_one();
+
+        let high_answer = tokio::time::timeout(Duration::from_secs(5), high)
+            .await
+            .expect("high request completes")
+            .expect("high task");
+        assert_eq!(high_answer.status(), StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn a_stale_or_unready_carried_worker_is_released_and_reselected_without_double_charging() {
+    use openai_protocol::worker::WorkerStatus;
+
+    let (url_1, seen_1) = capturing_worker(StatusCode::OK).await;
+    let (url_2, seen_2) = capturing_worker(StatusCode::OK).await;
+
+    for (case, mutate_while_buffered, expect_status, expect_second) in [
+        ("removed", 0_u8, StatusCode::OK, true),
+        ("replaced", 1, StatusCode::OK, true),
+        ("unhealthy", 2, StatusCode::OK, true),
+        ("removed_sole", 3, StatusCode::NOT_FOUND, false),
+    ] {
+        seen_1.lock().clear();
+        seen_2.lock().clear();
+        let mut router = streaming_router(
+            PolicyConfig::RoundRobin,
+            1024 * 1024,
+            vec![worker_of(&url_1, "m")],
+        );
+        router.retry_config.max_retries = 1;
+        holding_rpm_on(&router, 1).await;
+
+        let tenant = format!("auth:stale-{case}");
+        let (caller, body, _) = wait_and_hand_back(
+            &router,
+            streamed(&asking("hello", false)),
+            "/v1/chat/completions",
+            &tenant,
+            || {
+                router
+                    .worker_registry
+                    .register_or_replace(Arc::new(worker_of("http://127.0.0.1:10", "other")));
+            },
+        )
+        .await;
+
+        match mutate_while_buffered {
+            0 => {
+                assert!(router.worker_registry.remove_by_url(&url_1).is_some());
+                router
+                    .worker_registry
+                    .register_or_replace(Arc::new(worker_of(&url_2, "m")));
+            }
+            1 => {
+                router
+                    .worker_registry
+                    .register_or_replace(Arc::new(worker_of(&url_1, "other")));
+                router
+                    .worker_registry
+                    .register_or_replace(Arc::new(worker_of(&url_2, "m")));
+            }
+            2 => {
+                router
+                    .worker_registry
+                    .get_by_url(&url_1)
+                    .expect("w1")
+                    .set_status(WorkerStatus::NotReady);
+                router
+                    .worker_registry
+                    .register_or_replace(Arc::new(worker_of(&url_2, "m")));
+            }
+            _ => {
+                assert!(router.worker_registry.remove_by_url(&url_1).is_some());
+            }
+        }
+
+        let chat: ChatCompletionRequest = serde_json::from_slice(&body).expect("chat body");
+        let answer = router.route_chat(None, &caller, Arc::new(chat), "m").await;
+        assert_eq!(answer.status(), expect_status, "{case}");
+        let _ = answer.into_body().collect().await.expect("answer body");
+        assert!(seen_1.lock().is_empty(), "{case}: stale worker got traffic");
+        assert_eq!(
+            seen_2.lock().len(),
+            usize::from(expect_second),
+            "{case}: fresh worker traffic"
+        );
+        if expect_second {
+            let second_caller = TenantRequestMeta::new(TenantKey::new(&tenant));
+            let second = router
+                .route_chat(None, &second_caller, Arc::new(asking("second", false)), "m")
+                .await;
+            assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS, "{case}");
+            assert_eq!(
+                extract_error_code_from_response(&second),
+                placement::POLICY_RATE_LIMIT_CODE,
+                "{case}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn igw_releases_http_handback_before_dispatching_to_another_router_family() {
+    use axum::{extract::FromRequest, routing::post};
+    use openai_protocol::validated::ValidatedJson;
+    use tower::ServiceExt;
+
+    use crate::{
+        app_context::testing::app_context_for_tests,
+        config::{RetryConfig, RouterConfig, RoutingMode},
+        routers::{factory::router_ids, gateway::Gateway, RouterTrait},
+        server::ServerConfig,
+    };
+
+    #[derive(Debug)]
+    struct BlockingGrpcRouter {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl RouterTrait for BlockingGrpcRouter {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn router_type(&self) -> &'static str {
+            "blocking_grpc_stub"
+        }
+
+        async fn route_chat(
+            &self,
+            _headers: Option<&HeaderMap>,
+            _tenant_meta: &TenantRequestMeta,
+            _body: Arc<ChatCompletionRequest>,
+            _model_id: &str,
+        ) -> Response {
+            self.entered.notify_one();
+            self.release.notified().await;
+            (
+                StatusCode::OK,
+                [(CONTENT_TYPE, "application/json")],
+                r#"{"choices":[]}"#,
+            )
+                .into_response()
+        }
+    }
+
+    let mut router_config = RouterConfig::builder()
+        .mode(RoutingMode::Regular {
+            worker_urls: vec![],
+        })
+        .policy(PolicyConfig::RoundRobin)
+        .igw(true)
+        .worker_startup_timeout_secs(1)
+        .build_unchecked();
+    router_config.retry = RetryConfig {
+        max_retries: 1,
+        ..RetryConfig::default()
+    };
+    let registry = Arc::new(WorkerRegistry::new());
+    registry
+        .register(Arc::new(worker_of("http://127.0.0.1:9", "m")))
+        .expect("register http worker");
+    let ctx = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
+    let http_router = Arc::new(Router::new(&ctx).await.expect("http router"));
+    holding_rpm_on(&http_router, 1).await;
+
+    let entered_grpc = Arc::new(Notify::new());
+    let release_grpc = Arc::new(Notify::new());
+    let gateway = Gateway::from_config(&ServerConfig::minimal(router_config), &ctx)
+        .await
+        .expect("igw gateway");
+    gateway.register_router(
+        router_ids::HTTP_REGULAR,
+        Arc::clone(&http_router) as Arc<dyn RouterTrait>,
+    );
+    gateway.register_router(
+        router_ids::GRPC_REGULAR,
+        Arc::new(BlockingGrpcRouter {
+            entered: Arc::clone(&entered_grpc),
+            release: Arc::clone(&release_grpc),
+        }),
+    );
+
+    let fallback = Arc::clone(&gateway);
+    let app = axum::Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(move |req: Request| {
+                let fallback = Arc::clone(&fallback);
+                async move {
+                    let caller = req
+                        .extensions()
+                        .get::<TenantRequestMeta>()
+                        .cloned()
+                        .expect("caller");
+                    let ValidatedJson(body) =
+                        ValidatedJson::<ChatCompletionRequest>::from_request(req, &())
+                            .await
+                            .expect("valid chat body");
+                    let model = body.model.clone();
+                    fallback
+                        .route_chat(None, &caller, Arc::new(body), &model)
+                        .await
+                }
+            }),
+        )
+        .route_layer(StreamBodyState::new(gateway, Arc::clone(&ctx)).layer());
+
+    let ahead = place_ahead_for(&http_router, "auth:ahead");
+    let mut chat = asking("hello", false);
+    chat.model = "grpc-only".to_owned();
+    let mut req = streamed(&chat);
+    req.extensions_mut()
+        .insert(TenantRequestMeta::new(TenantKey::new("auth:cross-family")));
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "concurrent request driven by this test"
+    )]
+    let inflight = tokio::spawn(async move { app.oneshot(req).await.expect("response") });
+
+    until("streamed request held on http model m", || {
+        counted(&http_router) == (1, 1)
+    })
+    .await;
+    let grpc_worker = BasicWorkerBuilder::new("grpc://127.0.0.1:50051")
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .health_config(no_health_check())
+        .models(vec![ModelCard::new("grpc-only")])
+        .build();
+    registry.register_or_replace(Arc::new(grpc_worker));
+    drop(ahead);
+
+    entered_grpc.notified().await;
+    assert_eq!(
+        line(&http_router),
+        [(0.0, 1.0)],
+        "HTTP booking must be released before awaiting another router family"
+    );
+    release_grpc.notify_one();
+    let answer = inflight.await.expect("task");
+    assert_eq!(answer.status(), StatusCode::OK);
+}
+
 pub(super) fn worker_of(url: &str, model: &str) -> BasicWorker {
     let worker = BasicWorkerBuilder::new(url).worker_type(WorkerType::Regular);
     let worker = worker.health_config(no_health_check());
@@ -1597,5 +2042,120 @@ mod under_controller {
             assert!(stands(&app), "the session stood throughout");
         };
         under_a_controller(&text, case).await;
+    }
+
+    #[tokio::test]
+    async fn an_expired_controller_handback_reacquires_a_fresh_lease_without_double_charging() {
+        let mut spec = serde_json::to_value(holding_spec(60_000, false)).expect("spec json");
+        spec["admissions"]["batch"]["share"] = json!(1.0);
+        spec["admissions"]["batch"]["rate_limits"] =
+            json!([{ "by": "tenant", "requests_per_minute": 1, "mode": "enforce" }]);
+        let spec: PolicySpec = serde_json::from_value(spec).expect("valid policy spec");
+        let pushed = spec.digest().expect("spec digest");
+        let spec_text = serde_json::to_string(&spec).expect("spec text");
+
+        let case = |served: Served| async move {
+            let (url, taken, let_go) = holding_worker().await;
+            let row = tell(&served, &url, false);
+            let (app, mut router) = gateway(served.address, 1).await;
+            router.retry_config.max_retries = 1;
+            let engine = app.policy_registry.engine().expect("engine runs");
+            until("controller spec in force", || {
+                engine.spec().digest() == Some(pushed)
+            })
+            .await;
+            let page = Page::of(served.admin);
+
+            let mut ahead_chat = asking("ahead", false);
+            ahead_chat.model = MODEL.to_owned();
+            let ahead_meta = TenantRequestMeta::new(TenantKey::new("auth:ahead-1"));
+            let ahead_fut = router.route_chat(None, &ahead_meta, Arc::new(ahead_chat), MODEL);
+
+            let mut chat = asking("hello", false);
+            chat.model = MODEL.to_owned();
+            let mut req = streamed(&chat);
+            req.extensions_mut()
+                .insert(TenantRequestMeta::new(TenantKey::new("auth:ctrl-expired")));
+            let stream_fut = async {
+                until("ahead reaches worker", || taken.load(Ordering::SeqCst) == 1).await;
+                page.until_reads("ahead on load limit", (1.0, 0.0)).await;
+                router
+                    .route_streaming_request(req, "/v1/chat/completions", false)
+                    .await
+            };
+            let release_fut = async {
+                page.until_reads("streamed chat held", (1.0, 1.0)).await;
+                router
+                    .worker_registry
+                    .register_or_replace(Arc::new(worker_of("http://127.0.0.1:10", "other")));
+                let_go.notify_one();
+            };
+            let (ahead_ans, handed, ()) = tokio::join!(ahead_fut, stream_fut, release_fut);
+            assert_eq!(ahead_ans.status(), StatusCode::OK);
+            let _ = ahead_ans.into_body().collect().await.expect("ahead body");
+            let handed = handed.expect_err("handed back by second model");
+            let caller = handed
+                .extensions()
+                .get::<TenantRequestMeta>()
+                .cloned()
+                .expect("caller");
+            let body = handed
+                .into_body()
+                .collect()
+                .await
+                .expect("unread body")
+                .to_bytes();
+            let chat: ChatCompletionRequest = serde_json::from_slice(&body).expect("chat body");
+            assert_eq!(booked(&served, row), 1, "controller booked the lease");
+
+            // Wait past the controller's 5s DISPATCH_TTL so the undispatched lease expires.
+            tokio::time::sleep(Duration::from_millis(5_200)).await;
+            until("controller expires undispatched lease", || {
+                booked(&served, row) == 0
+            })
+            .await;
+
+            let typed = cache_trace::scope(true, async {
+                let ans = router
+                    .route_chat(None, &caller, Arc::new(chat), MODEL)
+                    .await;
+                (ans, cache_trace::captured_selections())
+            });
+            let observe = async {
+                until("reacquired request reaches worker", || {
+                    taken.load(Ordering::SeqCst) == 2
+                })
+                .await;
+                assert_eq!(
+                    booked(&served, row),
+                    1,
+                    "reacquired placement must hold a live controller booking"
+                );
+                let_go.notify_one();
+            };
+            let ((answer, decisions), ()) = tokio::join!(typed, observe);
+            assert_eq!(answer.status(), StatusCode::OK);
+            assert_eq!(
+                decisions.len(),
+                1,
+                "expired controller lease must be reacquired"
+            );
+            let _ = answer.into_body().collect().await.expect("body");
+            page.until_reads("load limit clears", (0.0, 0.0)).await;
+
+            let second_caller = TenantRequestMeta::new(TenantKey::new("auth:ctrl-expired"));
+            let mut second_chat = asking("second", false);
+            second_chat.model = MODEL.to_owned();
+            let second = router
+                .route_chat(None, &second_caller, Arc::new(second_chat), MODEL)
+                .await;
+            assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(
+                extract_error_code_from_response(&second),
+                placement::POLICY_RATE_LIMIT_CODE
+            );
+            assert!(stands(&app));
+        };
+        Box::pin(under_a_controller(&spec_text, case)).await;
     }
 }
