@@ -971,8 +971,11 @@ struct WorkerLoad {
     /// Set by a recheck that met a restate under way and left the worker
     /// to it ([`Since::rejudged`]): the restate rechecks it at its end.
     rejudge: AtomicBool,
-    /// Set when `worker.load()` panics; only `Held::restate` retries and clears it.
+    /// Set when an admission or restate read of `worker.load()` panics; a usage scrape's panic
+    /// leaves it unset. Only `Held::restate` retries and clears it.
     load_panicked: AtomicBool,
+    /// Bounds the usage-scrape load-panic warning to once per scrape failure episode.
+    usage_panic_warned: AtomicBool,
 }
 
 type DeferredObserverEvent = (Weak<Since>, Option<InFlightWake>, bool);
@@ -1116,7 +1119,11 @@ enum ReadMode {
 }
 
 #[inline(never)]
-fn read_live_load(worker: &dyn Worker, panicked: &AtomicBool, latch: bool) -> Option<i64> {
+fn read_live_load(
+    worker: &dyn Worker,
+    panicked: &AtomicBool,
+    usage_warned: Option<&AtomicBool>,
+) -> Option<i64> {
     match catch_unwind(AssertUnwindSafe(|| {
         #[cfg(test)]
         tests::load_panics::run_the_worker_load_step(worker);
@@ -1124,10 +1131,9 @@ fn read_live_load(worker: &dyn Worker, panicked: &AtomicBool, latch: bool) -> Op
     })) {
         Ok(guards) => Some(i64::try_from(guards).unwrap_or(i64::MAX)),
         Err(panic) => {
-            if latch {
-                worker::unread(worker, panicked, panic);
-            } else {
-                super::release(panic);
+            match usage_warned {
+                Some(warned) => worker::usage_unread(worker, warned, panic),
+                None => worker::unread(worker, panicked, panic),
             }
             None
         }
@@ -1161,7 +1167,8 @@ impl WorkerLoad {
             return self.unsent_in_flight.load(SeqCst);
         };
         let retry = matches!(mode, ReadMode::Restate);
-        let latch = !matches!(mode, ReadMode::Usage);
+        let usage = matches!(mode, ReadMode::Usage);
+        let usage_warned = usage.then_some(&self.usage_panic_warned);
         let mut spins = 0_u32;
         loop {
             let was_panicked = self.load_panicked.load(SeqCst);
@@ -1170,7 +1177,8 @@ impl WorkerLoad {
             }
             let epoch = self.tx_epoch.load(SeqCst);
             if self.tx_active.load(SeqCst) == 0 {
-                let Some(guards) = read_live_load(&*worker, &self.load_panicked, latch) else {
+                let Some(guards) = read_live_load(&*worker, &self.load_panicked, usage_warned)
+                else {
                     return i64::MAX;
                 };
                 #[cfg(test)]
@@ -1185,6 +1193,9 @@ impl WorkerLoad {
                     }
                     if was_panicked {
                         self.load_panicked.store(false, SeqCst);
+                    }
+                    if usage && self.usage_panic_warned.load(Relaxed) {
+                        self.usage_panic_warned.store(false, Relaxed);
                     }
                     return guards.saturating_add(unsent);
                 }
@@ -1770,6 +1781,7 @@ impl Held {
                 tx_epoch: AtomicU64::new(0),
                 rejudge: AtomicBool::new(false),
                 load_panicked: AtomicBool::new(false),
+                usage_panic_warned: AtomicBool::new(false),
             });
             load.near.state((i64::MAX, i64::MAX, i64::MAX));
             load_limits.size_on(pool, (id, first), Some(&load));

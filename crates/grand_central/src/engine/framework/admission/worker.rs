@@ -861,6 +861,23 @@ pub(super) fn unread(worker: &dyn Worker, panicked: &AtomicBool, panic: Box<dyn 
     }
 }
 
+/// Contains a scrape-only [`Worker::load`] panic without latching admission, warning once per
+/// scrape failure episode with the worker's masked address.
+#[cold]
+#[inline(never)]
+pub(super) fn usage_unread(worker: &dyn Worker, warned: &AtomicBool, panic: Box<dyn Any + Send>) {
+    let first = !warned.swap(true, Relaxed);
+    release(panic);
+    if first {
+        contained(|| {
+            warn!(
+                worker = %worker.redacted_url(),
+                "a worker's load read panicked during a usage scrape: it reports ceiling"
+            );
+        });
+    }
+}
+
 #[cold]
 pub(super) fn warn_of_no_window(admission: &str, rule: &LoadLimitRule, worker: &str) {
     let (role, load_limit) = (rule.role, rule.index);

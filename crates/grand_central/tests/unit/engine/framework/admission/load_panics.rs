@@ -541,6 +541,7 @@ fn a_transaction_retry_and_late_panic_honor_the_panic_latch() {
     // Heal on sweep, then test a late panic without a `tx_epoch` change before acceptance.
     room.admitted
         .swept(&room.clock, start + Duration::from_secs(1));
+    let after_sweep = calls.load(SeqCst);
     let member_late = Arc::clone(&member);
     let armed_late = Arc::clone(&armed);
     at_the_in_flight_read(move || {
@@ -553,11 +554,19 @@ fn a_transaction_retry_and_late_panic_honor_the_panic_latch() {
         i64::MAX,
         "non-restate read must reject sample if latch activated before acceptance"
     );
+    assert_eq!(
+        calls.load(SeqCst),
+        after_sweep + 2,
+        "final read ran both outer sample and nested panic"
+    );
 }
 
 #[test]
 fn a_panicking_usage_scrape_caps_at_ceiling_without_latching_admission() {
-    let (room, _, _) = single(COUNT_ONLY, vec![live(0, 10.0)], 0);
+    let w = ready_worker("http://user:secret@10.0.0.1:8000/v1?token=topsecret", MODEL);
+    let redacted = w.redacted_url().to_owned();
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w)]);
+    let (room, _) = room_with(COUNT_ONLY, vec![live(0, 10.0)], workers, &[(0, 0)]);
     for seed in 1..=7 {
         assert!(room.pick(seed, 0, Part::default()));
     }
@@ -573,21 +582,51 @@ fn a_panicking_usage_scrape_caps_at_ceiling_without_latching_admission() {
         }
     });
     let mut told = Vec::new();
-    room.admitted
-        .uses(|limit| told.push((limit.used, limit.ceiling, limit.workers)));
+    let scrape_log = logged(|| {
+        room.admitted
+            .uses(|limit| told.push((limit.used, limit.ceiling, limit.workers)));
+        room.admitted.uses(|_| {});
+    });
     assert_eq!(
         told,
         [(10.0, 10.0, 1)],
         "scrape caps failed read at ceiling"
     );
+    let scrape_warns: Vec<_> = scrape_log
+        .lines()
+        .filter(|l| l.contains("a worker's load read panicked during a usage scrape"))
+        .collect();
+    assert_eq!(
+        scrape_warns.len(),
+        1,
+        "repeated scrape panics warn once: {scrape_log}"
+    );
+    assert!(scrape_warns[0].contains(&redacted));
+    assert!(!scrape_log.contains("secret") && !scrape_log.contains("topsecret"));
     armed.store(false, SeqCst);
     room.admitted.unbook(Key::Seed(7), FIRST);
     assert!(
         !room.overloaded(0) && room.load_limits.open(),
         "scrape panic must not latch admission or trip a healthy release"
     );
-    // When admission itself latches `load_panicked`, a scrape honors it without calling `load()`.
+    // Healthy scrape resets the scrape warning flag so a later scrape-only failure warns again.
+    told.clear();
+    room.admitted
+        .uses(|limit| told.push((limit.used, limit.ceiling, limit.workers)));
+    assert_eq!(told, [(6.0, 10.0, 1)]);
     armed.store(true, SeqCst);
+    let second_scrape_log = logged(|| {
+        room.admitted.uses(|_| {});
+    });
+    assert_eq!(
+        second_scrape_log
+            .lines()
+            .filter(|l| l.contains("a worker's load read panicked during a usage scrape"))
+            .count(),
+        1,
+        "second scrape failure episode warns once: {second_scrape_log}"
+    );
+    // When admission itself latches `load_panicked`, a scrape honors it without calling `load()`.
     assert!(room.pick(8, 0, Part::default()));
     assert!(room.overloaded(0));
     let before_scrape = calls.load(SeqCst);
