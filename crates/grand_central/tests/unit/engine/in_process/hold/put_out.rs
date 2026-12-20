@@ -17,11 +17,15 @@ use smg_worker::load::state::{one_rank_load_reqs_only, LoadSnapshot};
 use super::*;
 use crate::{
     engine::{
-        framework::admission::{edges::tests::logged, put_out::Carried, Part},
+        framework::{
+            admission::{edges::tests::logged, put_out::Carried, Part},
+            Filter,
+        },
         in_process::{
             task::tests::reports,
             tickets::{until_taken, Back, PutBack, Rooms},
         },
+        view::Constraints,
         Preemptible, Refusal, WorkerId,
     },
     tracking::{lease::DISPATCH_TTL, Placement},
@@ -268,8 +272,7 @@ fn an_arrival_puts_nobody_out_whose_end_leaves_the_ceiling_reached() {
             "reopen_at_percent": 100,
         }],
     });
-    let mut document = putting_out(holding(stock("round_robin"), 1, load_limits, 4));
-    document.view.max_report_age_ms = Some(15_000);
+    let document = putting_out(holding(stock("round_robin"), 1, load_limits, 4));
     let engine = hosted(&document);
     let list = pool(1);
     let members = PublishedList::new(Arc::clone(&list));
@@ -365,6 +368,209 @@ async fn a_request_put_out_ahead_of_its_first_byte_is_put_back_first_in_its_queu
         "the earlier ticket waits on behind it"
     );
     drop((first, first_wait, again));
+}
+
+#[derive(Debug)]
+struct PanicOnceFilter(Arc<AtomicBool>);
+
+impl Filter for PanicOnceFilter {
+    fn name(&self) -> &'static str {
+        "panic_once"
+    }
+
+    fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+        assert!(
+            !self.0.swap(false, Ordering::SeqCst),
+            "simulated post-admit filter panic"
+        );
+        true
+    }
+}
+
+fn putting_out_with_panic(
+    queue_size: u16,
+) -> (
+    PolicySpec,
+    Arc<AtomicBool>,
+    StageRegistry,
+    &'static InProcess,
+) {
+    let mut doc = putting_out(holding(
+        stock("round_robin"),
+        1,
+        one_per_worker(),
+        queue_size,
+    ));
+    for profile in doc.profiles.values_mut() {
+        profile
+            .filter
+            .push(FilterSpec::Name("panic_once".to_owned()));
+    }
+    let armed = Arc::new(AtomicBool::new(false));
+    let mut catalog = StageRegistry::builtin().holding_requests();
+    let flag = Arc::clone(&armed);
+    catalog
+        .filter("panic_once", move || {
+            Box::new(PanicOnceFilter(Arc::clone(&flag)))
+        })
+        .expect("free filter name");
+    let applied = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("spec validates");
+    let engine = Box::leak(Box::new(InProcess::new(applied)));
+    (doc, armed, catalog, engine)
+}
+
+#[tokio::test]
+async fn a_put_back_that_unwinds_after_admit_is_not_relisted_on_retry_or_requeue() {
+    let (_, armed, _, engine) = putting_out_with_panic(4);
+    let members = PublishedList::new(pool(2));
+    let place = |priority: i32, ticket: Option<Ticket>| {
+        let request = request(priority, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.preemptible(|| engine.place(&request))
+    };
+
+    let [(first, first_wait), (second, second_wait)] = two_listed(engine, &members);
+    let (arrival, _) = place(-5, None);
+    let arrival = arrival.map(|_| ());
+    let Err(Unplaced::Held(ticket)) = arrival else {
+        panic!("the load limit is full: {arrival:?}");
+    };
+    let Unplaced::Held(back) = put_out(&second_wait).expect("second is put out") else {
+        panic!("put back must be held");
+    };
+    let turn = engine.turn(back);
+    drop((second, second_wait));
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    let placed = single_on(engine, &members, 1, -5, Some(ticket)).expect("turn came");
+    drop(placed);
+    engine.sweep(Instant::now());
+    assert_eq!(turn.await, Turn::Now);
+
+    armed.store(true, Ordering::SeqCst);
+    let (fault, _) = place(-100, Some(back));
+    assert_eq!(
+        fault.err(),
+        Some(Unplaced::Refused(DecisionRefused::Faulted))
+    );
+    let (again, wait) = place(-100, Some(back));
+    let again = again.expect("put-back retry places after unwind");
+    assert!(
+        wait.is_none(),
+        "put-back retry arriving directly after unwind must not be relisted"
+    );
+    drop(again);
+
+    let (second2, second2_wait) = place(-100, None);
+    let second2 = second2.expect("fills second worker");
+    let second2_wait = second2_wait.expect("listed");
+    let (arrival2, _) = place(-5, None);
+    let arrival2 = arrival2.map(|_| ());
+    let Err(Unplaced::Held(ticket2)) = arrival2 else {
+        panic!("the load limit is full: {arrival2:?}");
+    };
+    let Unplaced::Held(back2) = put_out(&second2_wait).expect("second2 is put out") else {
+        panic!("put back must be held");
+    };
+    let turn2 = engine.turn(back2);
+    drop((second2, second2_wait));
+    assert_eq!(engine.turn(ticket2).await, Turn::Now);
+    let placed2 = single_on(engine, &members, 1, -5, Some(ticket2)).expect("turn came");
+    drop(placed2);
+    engine.sweep(Instant::now());
+    assert_eq!(turn2.await, Turn::Now);
+
+    armed.store(true, Ordering::SeqCst);
+    let (fault2, _) = place(-100, Some(back2));
+    assert_eq!(
+        fault2.err(),
+        Some(Unplaced::Refused(DecisionRefused::Faulted))
+    );
+    let (blocker, blocker_wait) = place(-100, None);
+    let blocker = blocker.expect("fills slot before put-back retry");
+    let (requeued, _) = place(-100, Some(back2));
+    let Err(Unplaced::Held(back2_again)) = requeued.map(|_| ()) else {
+        panic!("put-back retry while busy must queue");
+    };
+    assert_eq!(back2_again.id, back2.id);
+    let turn2_again = engine.turn(back2_again);
+    drop((blocker, blocker_wait));
+    engine.sweep(Instant::now());
+    assert_eq!(turn2_again.await, Turn::Now);
+
+    let (again2, wait2) = place(-100, Some(back2_again));
+    let again2 = again2.expect("requeued put-back places");
+    assert!(
+        wait2.is_none(),
+        "put-back requeued after unwind must not be relisted"
+    );
+    drop((first, first_wait, again2));
+}
+
+#[tokio::test]
+async fn a_restored_ticket_offered_for_preemption_keeps_its_wait_and_charge_spec() {
+    let (doc1, armed, catalog, engine) = putting_out_with_panic(4);
+    let members = PublishedList::new(pool(2));
+    let place = |priority: i32, ticket: Option<Ticket>| {
+        let request = request(priority, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.preemptible(|| engine.place(&request))
+    };
+    let gen1 = Rooms::number(&*engine.in_force());
+
+    let [(mut first, first_wait), (second, second_wait)] = two_listed(engine, &members);
+    first.sent(Side::Single);
+    let (third, _) = place(-100, None);
+    let third = third.map(|_| ());
+    let Err(Unplaced::Held(waited)) = third else {
+        panic!("the load limit is full: {third:?}");
+    };
+    let whole = waited.max_wait_micros;
+    assert!(whole > 900_000, "queue timeout: {whole}");
+
+    drop((first, first_wait));
+    engine.sweep(Instant::now() + Duration::from_millis(200));
+    assert_eq!(engine.turn(waited).await, Turn::Now);
+    drop((second, second_wait));
+
+    let mut doc2 = doc1;
+    doc2.generation = 2;
+    let applied2 = AppliedSpec::validate_in(&doc2, &catalog, &[]).expect("gen 2 validates");
+    engine.apply(applied2).expect("apply gen 2");
+    let gen2 = Rooms::number(&*engine.in_force());
+    assert_ne!(gen1, gen2);
+
+    let (filler, filler_wait) = place(-100, None);
+    let filler = filler.expect("fills one worker on gen 2");
+
+    armed.store(true, Ordering::SeqCst);
+    let (fault, _) = place(-100, Some(waited));
+    assert_eq!(
+        fault.err(),
+        Some(Unplaced::Refused(DecisionRefused::Faulted))
+    );
+
+    let (retried, retried_wait) = place(-100, Some(waited));
+    let retried = retried.expect("restored ticket places on gen 2");
+    let retried_wait = retried_wait.expect("restored ticket is listed for preemption");
+
+    let (arrival, _) = place(-5, None);
+    assert!(matches!(arrival.map(|_| ()), Err(Unplaced::Held(_))));
+    let Unplaced::Held(back) = put_out(&retried_wait).expect("restored placement is put out")
+    else {
+        panic!("put back must be held");
+    };
+    assert!(
+        back.max_wait_micros <= whole - 200_000,
+        "restored preemption offer must deduct prior wait: {} of {whole}",
+        back.max_wait_micros
+    );
+    assert_eq!(
+        engine
+            .tickets
+            .own_under(back.id, GatewayId::LOCAL, "batch", MODEL, FIRST)
+            .map(|(under, _)| under),
+        Some(gen1),
+        "restored preemption offer must preserve original charging spec"
+    );
+    drop((filler, filler_wait, retried, retried_wait));
 }
 
 /// The upper queue's four-ticket limit also caps both queues together.
@@ -1415,8 +1621,7 @@ fn an_arrival_is_held_under_no_load_limit_whose_report_its_host_never_hears() {
     let load_limits = json!({
         "single": [{ "limit": 1, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }],
     });
-    let mut document = putting_out(holding(stock("round_robin"), 1, load_limits, 4));
-    document.view.max_report_age_ms = Some(15_000);
+    let document = putting_out(holding(stock("round_robin"), 1, load_limits, 4));
     let engine = hosted(&document);
     engine.asks_a_controller();
     let members = PublishedList::new(pool(2));

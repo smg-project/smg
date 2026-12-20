@@ -4415,6 +4415,58 @@ async fn the_relays_rank_record_is_the_get_loads_entry_of_the_rank() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
+#[tokio::test]
+async fn sglang_lone_nonzero_rank_keeps_configured_running_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let handshake = handshake_address(dir.path());
+    let mut model = model_info();
+    model.data_parallel_size = 1;
+    model.max_running_requests = 64;
+    let mut cfg = config(dir.path(), &handshake, model);
+    cfg.servicer.engine_count = 1;
+    let server = SglangServicerServer::start(cfg).expect("servicer starts");
+    let _engine = connect_to_frontend(
+        &handshake,
+        EngineId::from_engine_index(1),
+        EngineCoreReadyResponse {
+            data_parallel_rank: 1,
+            ..sglang_ready_response()
+        },
+    )
+    .await
+    .expect("rank 1 handshake");
+    wait_until(|| server.engine_ready()).await;
+
+    let mut client = SglangSchedulerClient::new(grpc_channel(server.address()).await);
+    let polled = client
+        .get_loads(sg::GetLoadsRequest::default())
+        .await
+        .expect("polled")
+        .into_inner();
+    assert_eq!(polled.loads.len(), 1);
+    assert_eq!(polled.loads[0].dp_rank, 1);
+    assert_eq!(polled.loads[0].max_running_requests, 64);
+
+    let mut stream = client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest {
+            loads_only: true,
+            ..Default::default()
+        })
+        .await
+        .expect("loads_only subscribes")
+        .into_inner();
+    let batch = tokio::time::timeout(Duration::from_secs(5), stream.message())
+        .await
+        .expect("placeholder batch")
+        .expect("stream ok")
+        .expect("batch item");
+    assert_eq!(batch.dp_rank, Some(1));
+    let load = batch.load.expect("EngineLoad");
+    assert_eq!(load.max_running_requests, 64);
+    assert_eq!(load.dp_rank_mask, Some(0b10));
+    server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_leftover_handshake_endpoint_does_not_fail_the_link() {
