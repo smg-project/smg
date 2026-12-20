@@ -1,10 +1,5 @@
-//! The cases of a frame's key on a hash ring: where a client's key places its request, and
-//! what the prefix ring and the plain ring read of who handed a session key.
-
 use super::*;
 
-/// One client's requests take one worker whatever their seeds; clients
-/// spread over the workers.
 #[tokio::test]
 async fn a_frames_client_key_places_its_request_on_the_ring() {
     let mut bed = bed(Some(preset("consistent_hashing", 1)), true, (2, 8), []);
@@ -36,7 +31,6 @@ async fn a_frames_client_key_places_its_request_on_the_ring() {
     );
 }
 
-/// The worker `frame` takes on `bed`; its lease is released, so it weighs on no later request.
 async fn placed(bed: &mut Bed, frame: proto::DecideRequest) -> WorkerId {
     use crate::service::controller::lifecycle::tests::a_released;
     let answer = bed.ask(frame).await;
@@ -45,8 +39,6 @@ async fn placed(bed: &mut Bed, frame: proto::DecideRequest) -> WorkerId {
     picked(&answer)
 }
 
-/// Under `prefix_hash` with the sticky override, a key the request's own id handed places the
-/// request by its prompt; a key whose frame says nothing of that leads the prompt.
 #[tokio::test]
 async fn the_prefix_ring_places_a_frame_by_its_prompt_where_its_id_handed_the_key() {
     use crate::{
@@ -71,8 +63,6 @@ async fn the_prefix_ring_places_a_frame_by_its_prompt_where_its_id_handed_the_ke
     let mut document = settings.policy_document().expect("the settings' document");
     document.generation = 1;
     let mut bed = bed(Some(applied(&document)), true, (1, 8), []);
-    // Four blocks from `prompt` on, sixteen tokens a block; `by_id` is what the frame says of
-    // `key`.
     let asked = |key: Option<u64>, by_id: bool, prompt: u64, seed: u64| {
         let mut one = match key {
             Some(key) => keyed(key.wrapping_mul(0x9e37_79b9_7f4a_7c15), seed),
@@ -84,7 +74,6 @@ async fn the_prefix_ring_places_a_frame_by_its_prompt_where_its_id_handed_the_ke
         facts.session_key_from_rid = by_id;
         one
     };
-    // Two prompts owned by two workers.
     const NEAR: u64 = 1_000;
     let here = placed(&mut bed, asked(None, false, NEAR, 1)).await;
     let (mut far, mut there) = (NEAR, here);
@@ -93,19 +82,15 @@ async fn the_prefix_ring_places_a_frame_by_its_prompt_where_its_id_handed_the_ke
         assert!(far < 4_000, "every prompt stands on one worker");
         there = placed(&mut bed, asked(None, false, far, far)).await;
     }
-    // Ids handed these keys: each goes where its prompt goes.
     for key in 1..=12 {
         let by_id = placed(&mut bed, asked(Some(key), true, NEAR, 100 + key)).await;
         assert_eq!(by_id, here, "key {key}");
     }
-    // These frames say nothing of their keys: each key leads the prompt.
     let mut led = Vec::new();
     for key in 13..=24 {
         led.push(placed(&mut bed, asked(Some(key), false, NEAR, 100 + key)).await);
     }
     assert!(led.iter().any(|&worker| worker != here), "{led:?}");
-    // An id's key still names the session: dispatched, it pins its worker, and the next request
-    // follows the pin under a prompt the other worker owns.
     let first = bed.ask(asked(Some(25), true, NEAR, 125)).await;
     assert_eq!(picked(&first), here);
     let (hand, at) = (Hand::new(GATEWAY), bed.script.taken);
@@ -118,8 +103,6 @@ async fn the_prefix_ring_places_a_frame_by_its_prompt_where_its_id_handed_the_ke
     assert_eq!(filed.session_verdict, SessionVerdict::Pinned);
 }
 
-/// The plain ring reads no word of who handed a key: under `consistent_hashing` the worker is the
-/// one the key takes with nothing said, and the keys stand on more than one worker.
 #[tokio::test]
 async fn the_plain_ring_places_a_frame_by_its_key_whoever_handed_it() {
     let mut bed = bed(Some(preset("consistent_hashing", 1)), true, (2, 8), []);

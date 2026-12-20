@@ -1,10 +1,3 @@
-//! A video prompt for the Qwen3-VL family is laid out as the family's
-//! reference processor lays it out: the media connector picks the frames its
-//! reference video processor picks, and the spec stamps every temporal group
-//! with those frames' times and wraps it in its own markers. The golden
-//! (`tests/fixtures/golden/qwen3_vl_video_prompt.json`) is written by
-//! `scripts/generate_qwen3_vl_video_prompt_golden.py` from the reference
-//! processors themselves.
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 use llm_multimodal::{
@@ -18,11 +11,8 @@ const VISION_START: u32 = 1;
 const VISION_END: u32 = 2;
 const VIDEO_PAD: u32 = 3;
 const IMAGE_PAD: u32 = 4;
-/// Where the marker tokenizer puts plain text, one id per byte.
 const TEXT_BASE: u32 = 1000;
 
-/// Knows the family's markers; encodes any other text byte by byte, so a
-/// replacement can be rendered back to the text the reference wrote.
 struct MarkerTokenizer;
 
 impl Tokenizer for MarkerTokenizer {
@@ -88,7 +78,6 @@ fn golden() -> Golden {
     .expect("golden JSON")
 }
 
-/// The replacement's text: markers by name, everything else by byte.
 fn render(tokens: &[TokenId]) -> String {
     let mut text = String::new();
     let mut bytes = Vec::new();
@@ -137,8 +126,6 @@ fn a_video_prompt_is_laid_out_as_the_reference_processor_lays_it_out() {
         golden.sampling.temporal_patch_size, golden.sampling.fps
     ))
     .expect("video preprocessor config");
-    // The connector samples the way the spec asks, at the reference's rate
-    // and frame bounds.
     let fetch = VideoFetchConfig {
         min_frames: golden.sampling.min_frames,
         max_frames: golden.sampling.max_frames,
@@ -149,9 +136,8 @@ fn a_video_prompt_is_laid_out_as_the_reference_processor_lays_it_out() {
     };
 
     for case in &golden.cases {
-        // The reference pads its picks to whole temporal groups by repeating
-        // the last frame; the connector leaves that repeat to the processor's
-        // own temporal padding, so the picks match up to that tail.
+        // The reference pads its picks to whole temporal groups by repeating the last frame; the
+        // connector leaves that repeat to the processor's own temporal padding.
         let indices = sampled_frame_indices(case.total_frames, case.fps, fetch);
         let picked = indices.len();
         assert!(
@@ -223,8 +209,6 @@ fn a_video_prompt_is_laid_out_as_the_reference_processor_lays_it_out() {
             "{}: the video placeholder differs from the reference's",
             case.name
         );
-        // The replacement is the placeholder range, as on the reference, with
-        // the chat template's outer markers around it.
         assert_eq!(replacements[0].structural_prefix, 0, "{}", case.name);
     }
 }

@@ -1,12 +1,3 @@
-//! A Responses request that continues a stored turn carries that turn's tool
-//! calls and their outputs to the engine, in order: through `conversation`
-//! and through `previous_response_id`, over the real app with an in-process
-//! scripted engine and the in-memory history backend; a conversation longer
-//! than the history window reaches the engine with its newest items. The
-//! engine receives the rendered prompt as ids; the test's tokenizer renders
-//! the message list as JSON and encodes its bytes, so the prompt the engine
-//! saw is read back.
-
 use std::sync::{Arc, Mutex};
 
 use axum::{
@@ -37,8 +28,6 @@ const MODEL: &str = "history-model";
 /// (from 100) stay below it and decode to nothing.
 const BYTE_BASE: u32 = 1000;
 
-/// Renders the message list as JSON and encodes the text byte by byte, so
-/// the prompt the engine received is read back from its ids.
 struct PromptTokenizer {
     base: MockTokenizer,
 }
@@ -113,8 +102,6 @@ impl Tokenizer for PromptTokenizer {
     }
 }
 
-/// The app over one scripted engine whose requests are kept in `requests`.
-/// The engine's task is aborted when the handle drops.
 #[expect(
     clippy::unwrap_used,
     clippy::disallowed_methods,
@@ -178,7 +165,6 @@ async fn app() -> (
     (app, requests, engine.abort_handle())
 }
 
-/// One call of the app.
 #[expect(clippy::unwrap_used, reason = "test helper: failures should panic")]
 async fn call(app: &Router, method: Method, path: &str, body: Value) -> (StatusCode, Value) {
     let request = Request::builder()
@@ -194,8 +180,6 @@ async fn call(app: &Router, method: Method, path: &str, body: Value) -> (StatusC
     (status, json)
 }
 
-/// The messages of the prompt the engine received last, as the rendered
-/// message list.
 #[expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -213,7 +197,6 @@ fn last_prompt_messages(requests: &Mutex<Vec<ts::GenerateRequest>>) -> Vec<Value
     prompt["messages"].as_array().expect("messages").clone()
 }
 
-/// The text of each message of the prompt the engine received last.
 fn last_prompt_texts(requests: &Mutex<Vec<ts::GenerateRequest>>) -> Vec<String> {
     last_prompt_messages(requests)
         .iter()
@@ -227,8 +210,6 @@ fn last_prompt_texts(requests: &Mutex<Vec<ts::GenerateRequest>>) -> Vec<String> 
         .collect()
 }
 
-/// The turns of the prompt the engine received last: the role of each
-/// message, with the call id of a tool call or a tool result.
 fn last_prompt_turns(requests: &Mutex<Vec<ts::GenerateRequest>>) -> Vec<String> {
     last_prompt_messages(requests)
         .iter()
@@ -249,9 +230,6 @@ fn last_prompt_turns(requests: &Mutex<Vec<ts::GenerateRequest>>) -> Vec<String> 
         .collect()
 }
 
-/// The stored turn asked the client to run `calc` (call_A); the client's
-/// answer in the next request reaches the engine after the question and the
-/// call it answers.
 #[tokio::test]
 async fn a_conversation_turn_reaches_the_engine_with_the_stored_call_before_its_output() {
     let (app, requests, engine) = app().await;
@@ -294,11 +272,6 @@ async fn a_conversation_turn_reaches_the_engine_with_the_stored_call_before_its_
     engine.abort();
 }
 
-/// The input items of a response the route stored page by the query: one to
-/// a page with `limit=1` and `has_more` while items follow, the newest first
-/// by default and the request's order under `order=asc`, the page after the
-/// cursor under `after`; the ids are the ones minted when the response was
-/// stored, so a page read twice is the same page.
 #[tokio::test]
 async fn the_input_items_of_a_stored_response_page_by_the_query() {
     let (app, _requests, engine) = app().await;
@@ -374,8 +347,6 @@ async fn the_input_items_of_a_stored_response_page_by_the_query() {
     engine.abort();
 }
 
-/// A stored response whose input carried a call and its output replays
-/// both, in order, in front of the next request's input.
 #[tokio::test]
 async fn a_previous_response_reaches_the_engine_with_its_call_and_output_in_order() {
     let (app, requests, engine) = app().await;
@@ -420,8 +391,7 @@ async fn a_previous_response_reaches_the_engine_with_its_call_and_output_in_orde
     engine.abort();
 }
 
-/// Adds `items` to the conversation through the conversations API, which
-/// takes 20 items a call.
+/// The conversations API takes 20 items a call.
 async fn add_items(app: &Router, conversation_id: &str, items: &[Value]) {
     for batch in items.chunks(20) {
         let (status, added) = call(
@@ -435,8 +405,6 @@ async fn add_items(app: &Router, conversation_id: &str, items: &[Value]) {
     }
 }
 
-/// Message `n` of a conversation: a user's for an odd `n`, the assistant's
-/// for an even one, its text `item n`.
 fn message_item(n: usize) -> Value {
     json!({
         "type": "message",
@@ -445,8 +413,6 @@ fn message_item(n: usize) -> Value {
     })
 }
 
-/// A conversation of 120 items: the engine receives its newest 100, oldest
-/// first, then the request's input; items 1 to 20 are not in the prompt.
 #[tokio::test]
 async fn a_conversation_longer_than_the_history_window_reaches_the_engine_with_its_newest_items() {
     let (app, requests, engine) = app().await;
@@ -483,11 +449,6 @@ async fn a_conversation_longer_than_the_history_window_reaches_the_engine_with_i
     engine.abort();
 }
 
-/// A conversation one item longer than the window, whose first items are two
-/// calls with their outputs: the window begins at the first output, inside a
-/// turn the engine would not see the start of. The engine receives the window
-/// from its first user message; the output before it and the call with its
-/// output after it go with the turn the cut split.
 #[tokio::test]
 async fn a_history_window_that_begins_inside_a_turn_reaches_the_engine_from_its_user_message() {
     let (app, requests, engine) = app().await;
@@ -533,8 +494,7 @@ async fn a_history_window_that_begins_inside_a_turn_reaches_the_engine_from_its_
             .any(|turn| turn.starts_with("assistant+calls") || turn.starts_with("tool:")),
         "{turns:?}"
     );
-    // the calls and outputs are the tail of the turn the cut split: the
-    // messages reach the engine, then the request
+    // The calls and outputs are the tail of the turn the cut split.
     assert_eq!(turns.len(), 101 - 4 + 1, "{turns:?}");
     assert_eq!(
         last_prompt_texts(&requests).last().map(String::as_str),
@@ -543,9 +503,6 @@ async fn a_history_window_that_begins_inside_a_turn_reaches_the_engine_from_its_
     engine.abort();
 }
 
-/// A conversation of 150 items: the engine receives items 51 to 150, oldest
-/// first, then the request's input; the cut lands on a user message, a turn
-/// boundary, so the window reaches the engine whole.
 #[tokio::test]
 async fn a_conversation_of_150_items_reaches_the_engine_from_item_51() {
     let (app, requests, engine) = app().await;
@@ -577,9 +534,6 @@ async fn a_conversation_of_150_items_reaches_the_engine_from_item_51() {
     engine.abort();
 }
 
-/// The items of a conversation of agent turns, each the user's message, the
-/// model's call, its output and the model's answer: 37 whole turns, then a
-/// user message and an open call, 150 items.
 fn agent_turn_items() -> Vec<Value> {
     let call_item = |turn: usize| {
         json!({"type": "function_call", "call_id": format!("call_{turn}"), "name": "calc",
@@ -598,10 +552,6 @@ fn agent_turn_items() -> Vec<Value> {
     items
 }
 
-/// A window cut inside a turn (item 51 is the output of turn 13's call): the
-/// engine's prompt begins at the next turn boundary, the user's message of
-/// turn 14 (item 53), and ends with the request; the output and the answer
-/// of turn 13 are not in it.
 #[tokio::test]
 async fn a_history_window_cut_inside_a_turn_reaches_the_engine_from_the_next_turn() {
     let (app, requests, engine) = app().await;

@@ -1,26 +1,14 @@
-//! Measure a full sent-prefix predictor. Reads include folding keys into the caller's
-//! buffer for `deepest`. A turn also calls `record` with those keys at a new tick.
-//!
-//! The shared eight-block head counts toward each request's 64 blocks. Replaying in
-//! send order makes each request's path the oldest on its turn. A repeat adds no
-//! blocks. A grown turn adds four new tail blocks and evicts four old ones.
-//!
-//! Cold reads miss on that predictor. Cold turns use a separate full predictor per
-//! request length with no shared blocks. Each new request displaces the oldest.
-
 use std::hint::black_box;
 
 use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
 use smg_grand_central::{engine::WorkerId, tracking::PrefixPredictor};
 
-/// The namespace of every request.
 const SEED: u64 = 0;
 const REQUESTS: usize = 4_096;
 const WORKERS: u64 = 8;
 const BLOCKS: u64 = 64;
 const HEAD: u64 = 8;
 const GROWN: u64 = 4;
-/// The blocks the second predictor holds for each length of a cold turn.
 const COLD_BLOCKS: u64 = 131_072;
 
 fn mix(mut bits: u64) -> u64 {
@@ -72,7 +60,6 @@ fn sent_before() -> PrefixPredictor {
     predictor
 }
 
-/// Return the full predictor and the number of requests already recorded.
 fn cold(blocks: u64) -> (PrefixPredictor, u64) {
     let held = COLD_BLOCKS / blocks;
     let mut predictor = PrefixPredictor::new(usize::MAX);

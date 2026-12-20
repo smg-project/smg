@@ -1,13 +1,8 @@
-//! The synthetic fleet the engine's benches decide over: a per-worker state
-//! the way a host reads its routing state, and the view built from it into a
-//! reused buffer. Shared by the single-threaded `decision` and `epd` benches
-//! and the `contention` bench, so all three measure one fleet.
 use smg_grand_central::{
     document::PolicySpec,
     engine::{Candidate, Engine, LoadRow, SignalSource, WorkerId},
 };
 
-/// What a host reads per worker before it writes a row.
 pub struct WorkerState {
     pub id: u64,
     pub healthy: bool,
@@ -64,8 +59,6 @@ pub fn build_view(fleet: &[WorkerState], out: &mut Vec<Candidate>) {
     }
 }
 
-/// The engine of one preset; a preset that fails to validate is a bug the
-/// unit tests catch.
 pub fn engine_of(preset: &str) -> Engine {
     PolicySpec::preset(preset)
         .expect("a preset of this build")

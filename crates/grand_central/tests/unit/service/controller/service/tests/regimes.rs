@@ -1,9 +1,5 @@
-//! `WatchRegime` on a listener: what the leader's stream tells and when,
-//! where it ends, and the seats its principals hold.
-
 use super::*;
 
-/// A `WatchRegime` call from `by` for `models` at `interval_ms`.
 fn regimes(by: &str, models: &[&str], interval_ms: u32) -> Request<proto::RegimeRequest> {
     from(
         by,
@@ -14,7 +10,6 @@ fn regimes(by: &str, models: &[&str], interval_ms: u32) -> Request<proto::Regime
     )
 }
 
-/// A control listener's service on a replica that leads term 1.
 fn leading() -> (Elector, Service) {
     let (mut elector, _standing, service) = service_alone(&[Scope::Control]);
     elector.lead_at(Instant::now());
@@ -22,10 +17,6 @@ fn leading() -> (Elector, Service) {
     (elector, service)
 }
 
-/// The first frames leave at the open, then one tick's frames an
-/// interval: the load monitor's where the request names none. A tick that
-/// falls due while the reader has not come back is skipped, so a reader
-/// that comes back late is told one tick and then waits for the next.
 #[tokio::test(start_paused = true)]
 async fn a_regime_stream_tells_at_its_open_and_one_tick_an_interval() {
     let (_elector, service) = leading();
@@ -43,7 +34,6 @@ async fn a_regime_stream_tells_at_its_open_and_one_tick_an_interval() {
         }
         (told, opened.elapsed())
     };
-    // Each named model answers, in order, though neither holds a worker.
     let (told, at) = tick().await;
     assert_eq!(told, ["a", "b"]);
     assert_eq!(at, Duration::ZERO);
@@ -54,8 +44,7 @@ async fn a_regime_stream_tells_at_its_open_and_one_tick_an_interval() {
         1,
         "the monitor's interval, a second here: {at:?}"
     );
-    // Three ticks fall due unread: one is told at once, then the next in
-    // its turn.
+    // Three ticks fall due unread: one is told at once, then the next in its turn.
     tokio::time::advance(Duration::from_millis(3_500)).await;
     let (_, at) = tick().await;
     assert_eq!(at.as_millis() / 100, 45, "{at:?}");
@@ -63,10 +52,6 @@ async fn a_regime_stream_tells_at_its_open_and_one_tick_an_interval() {
     assert_eq!(at.as_millis() / 100, 50, "{at:?}");
 }
 
-/// A regime stream hears the role's word from its open on, as a watch
-/// does: the word that nobody leads here, told again, ends it `ABORTED`
-/// whatever the fence reads. Its seat goes back where the stream is let
-/// go.
 #[tokio::test]
 async fn a_regime_stream_ends_at_the_role_told_after_its_open_and_its_seat_goes_back() {
     let mut elector = Elector::alone(IDENTITY, PATIENT).expect("the settings are in order");
@@ -120,15 +105,12 @@ async fn a_regime_stream_ends_at_the_role_told_after_its_open_and_its_seat_goes_
     );
     assert!(next().await.is_none(), "the stream is over");
     assert_eq!(service.shared.leading(Instant::now()), Some(1));
-    // The ended stream holds its seat until the transport lets it go.
     let refused = open().await.err().expect("four seats are held");
     assert_eq!(refused.code(), Code::ResourceExhausted);
     drop(stream);
     open().await.expect("the seat the ended stream gave back");
 }
 
-/// A lead that ends with no word of the role is read at the stream's next
-/// tick: the fence says the term is led no more, and the stream ends.
 #[tokio::test(start_paused = true)]
 async fn a_regime_stream_whose_lead_is_over_ends_at_its_next_tick() {
     let (mut elector, service) = leading();
@@ -152,8 +134,6 @@ async fn a_regime_stream_whose_lead_is_over_ends_at_its_next_tick() {
     assert!(stream.next().await.is_none());
 }
 
-/// A principal's fifth stream is refused by name, and a request refused
-/// by a field takes no seat. Another principal's seats are its own.
 #[tokio::test]
 async fn a_regime_stream_past_its_principals_ceiling_is_refused_by_name() {
     let (_elector, service) = leading();
@@ -193,7 +173,6 @@ async fn a_regime_stream_past_its_principals_ceiling_is_refused_by_name() {
         .watch_regime(regimes("operator-b", &[], 0))
         .await
         .expect("another principal's seat");
-    // A stream its reader lets go gives its seat back.
     held.pop();
     service
         .watch_regime(regimes("operator-a", &[], 0))
@@ -201,8 +180,6 @@ async fn a_regime_stream_past_its_principals_ceiling_is_refused_by_name() {
         .expect("the seat that went back");
 }
 
-/// The stream reads the worker objects a registration lays: a worker
-/// registered and not yet ready makes its pair, and is not counted.
 #[tokio::test]
 async fn a_regime_stream_reads_the_workers_the_door_registered() {
     let (_elector, service) = leading();

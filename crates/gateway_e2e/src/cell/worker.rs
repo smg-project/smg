@@ -1,9 +1,8 @@
-//! A cell's mock worker: its words in the cell file, and their check.
-
 use std::collections::BTreeSet;
 
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
+use serde_json::Value;
 
 use super::{
     expectations::COUNT_WORDS, first_named, first_written, not_supported_yet, HarnessFlag, Step,
@@ -11,37 +10,25 @@ use super::{
 };
 use crate::written::{key_written, Written};
 
-/// One mock worker: a process of its own that speaks HTTP or gRPC to the
-/// gateway.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Worker {
-    /// The cell's own name of the worker: small letters, digits and dashes.
     pub name: String,
-    /// Words added to the mock worker's command line, behind the harness's
-    /// own: how this worker behaves.
     #[serde(default)]
     pub args: Vec<String>,
-    /// The wire the worker speaks. Unwritten, HTTP.
     #[serde(default, deserialize_with = "key_written")]
     pub wire: Written<Wire>,
-    /// The part of a request the worker serves. Unwritten, the whole.
     #[serde(default, deserialize_with = "key_written")]
     pub role: Written<Role>,
-    /// The worker's data-parallel ranks. Unwritten, one.
     #[serde(default, deserialize_with = "key_written")]
     pub ranks: Written<u32>,
-    /// The external provider the worker is registered as.
     #[serde(default, deserialize_with = "key_written")]
     pub provider: Written<Provider>,
-    /// When the worker starts. Unwritten, with the bed.
     #[serde(default, deserialize_with = "key_written")]
     pub joins: Written<Joins>,
 }
 
 impl Worker {
-    /// Checks the worker's name and words, these against the flags `harness`
-    /// sets, and adds its name to `workers`, the names checked before it.
     pub(super) fn check<'a>(
         &'a self,
         workers: &mut BTreeSet<&'a str>,
@@ -106,35 +93,27 @@ impl Worker {
         Ok(())
     }
 
-    /// Whether the worker speaks gRPC to the gateway.
     pub(crate) fn speaks_grpc(&self) -> bool {
         self.wire == Some(Some(Wire::Grpc))
     }
 
-    /// Whether the worker starts at a `join` step rather than with the bed.
     pub(crate) fn starts_later(&self) -> bool {
         self.joins.flatten() == Some(Joins::Later)
     }
 
-    /// The part of a request the worker serves. Unwritten, `single`.
     pub(crate) fn role(&self) -> Role {
         self.role.flatten().unwrap_or(Role::Single)
     }
 
-    /// Whether the worker serves one side of a disaggregated pair.
     pub(crate) fn is_pair_side(&self) -> bool {
         matches!(self.role(), Role::Prefill | Role::Decode)
     }
 
-    /// Whether the worker opens a bootstrap port for KV handoff.
     pub(crate) fn needs_bootstrap_port(&self) -> bool {
         self.role() == Role::Prefill
     }
 }
 
-/// Checks worker roles across the cell: no mixing `single` with pair sides,
-/// at least one `prefill` and one `decode` starting with the bed, and no
-/// disaggregated roles under `controller` yet.
 pub(super) fn check_roles(workers: &[Worker], has_controller: bool) -> Result<()> {
     if !workers.iter().any(Worker::is_pair_side) {
         return Ok(());
@@ -165,9 +144,6 @@ pub(super) fn check_roles(workers: &[Worker], has_controller: bool) -> Result<()
     Ok(())
 }
 
-/// What a cell with a gRPC worker asks that the bed cannot run yet: the
-/// gateway serves one wire, the harness sends HTTP alone, and a gRPC gateway
-/// splits a batch into a worker request each, which an open send's wait counts.
 pub(super) fn unsupported_over_grpc(workers: &[Worker], script: &[Step]) -> Option<&'static str> {
     if !workers.iter().any(Worker::speaks_grpc) {
         return None;
@@ -187,14 +163,46 @@ pub(super) fn unsupported_over_grpc(workers: &[Worker], script: &[Step]) -> Opti
             sends().any(|send| send.to.is_some()),
             "a send `to` a gRPC worker",
         ),
-        (
-            sends().any(|send| send.open && send.body.is_some()),
-            "an open send of a `body` to a gateway of gRPC workers",
-        ),
     ])
+    .or_else(|| {
+        let pair = workers.iter().any(Worker::is_pair_side);
+        sends()
+            .filter(|send| send.open)
+            .find_map(|s| unsupported_open_body(s.path.as_deref(), s.body.as_ref()?, pair))
+    })
 }
 
-/// Small letters, digits and dashes, and at least one of them.
+fn unsupported_open_body(path: Option<&str>, body: &Value, pair: bool) -> Option<&'static str> {
+    if !body.is_object() {
+        return Some("an open send of a non-object `body` to a gateway of gRPC workers");
+    }
+    let route = path.unwrap_or(crate::script::CHAT);
+    let route = route.split(['?', '#']).next()?;
+    let is_id = |x: &Value| x.as_u64().is_some_and(|n| n <= u64::from(u32::MAX));
+    let is_ids =
+        |v: &Value| matches!(v, Value::Array(xs) if !xs.is_empty() && xs.iter().all(is_id));
+    let (ok, err) = match route {
+        "/v1/chat/completions" => (
+            body["messages"].as_array().is_some_and(|m| !m.is_empty()),
+            "an open send of a `body` without `messages` to a gateway of gRPC workers",
+        ),
+        "/v1/completions" => (
+            body["prompt"].is_string() || is_ids(&body["prompt"]),
+            "an open send of a batched or non-single `prompt` to a gateway of gRPC workers",
+        ),
+        _ => {
+            return Some(
+                "an open send of a `body` on a route other than `/v1/chat/completions` or `/v1/completions` to a gateway of gRPC workers",
+            );
+        }
+    };
+    if !ok {
+        return Some(err);
+    }
+    let bad_n = !body["n"].is_null() && body["n"].as_u64() != Some(1);
+    (pair && bad_n).then_some("an open send with `n` other than 1 to disaggregated gRPC workers")
+}
+
 pub(crate) fn is_plain_name(name: &str) -> bool {
     !name.is_empty()
         && name
@@ -202,7 +210,6 @@ pub(crate) fn is_plain_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// The wire between the gateway and a worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Wire {
@@ -210,7 +217,6 @@ pub enum Wire {
     Grpc,
 }
 
-/// The part of a request a worker serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
@@ -221,7 +227,6 @@ pub enum Role {
 }
 
 impl Role {
-    /// The gateway and mock-worker word for this role.
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Single => "regular",
@@ -232,20 +237,15 @@ impl Role {
     }
 }
 
-/// An external provider's API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
-    /// OpenAI's API, which the mock worker's chat route speaks.
     Openai,
 }
 
-/// When a worker starts and is registered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Joins {
-    /// With the bed.
     AtStart,
-    /// At a `join` step.
     Later,
 }

@@ -1,7 +1,3 @@
-//! For plain single requests under the preset without a route rule, the early draw must
-//! match the bare decision at the same seed and instant. The decision answers if the draw
-//! is skipped or finds no worker. See `by_request` for request matches and `ruled` for rules.
-
 use std::collections::BTreeSet;
 
 use tokio::task::AbortHandle;
@@ -23,7 +19,6 @@ use crate::{
 mod by_request;
 mod ruled;
 
-/// The preset draws two rows. Only the send count needs lease events.
 fn stock() -> PolicySpec {
     let mut document = PolicySpec::preset("power_of_two").expect("a built-in preset");
     document.generation = 1;
@@ -34,8 +29,6 @@ fn first_under(engine: &InProcess) -> SingleFirst {
     engine.in_force().single_first
 }
 
-/// The ordinary scorer declares the default request dependency. The panicking one opts out
-/// so the panic occurs in the draw.
 #[derive(Debug)]
 struct Beside {
     panics: bool,
@@ -63,8 +56,6 @@ impl Scorer for Beside {
     }
 }
 
-/// Even if a host picker draws first and needs no request facts, the engine cannot know
-/// which row fields it reads. The picker must receive fully written rows.
 #[derive(Debug)]
 struct HostsDraw;
 
@@ -96,7 +87,6 @@ impl Picker for HostsDraw {
     }
 }
 
-/// Keeping the preset's scorer preserves send accounting.
 fn beside(panics: bool) -> InProcess {
     let mut stages = StageRegistry::builtin();
     let added = stages.scorer("beside", move || Box::new(Beside { panics }));
@@ -111,8 +101,6 @@ fn beside(panics: bool) -> InProcess {
     InProcess::new(spec.expect("the stages hold the scorer"))
 }
 
-/// Every single place must qualify for the built-in two-row draw. A host picker's
-/// `draws_first` alone is insufficient.
 #[test]
 fn a_document_whose_every_single_place_is_drawn_asks_the_draw_first() {
     assert_eq!(first_under(&engine_of(&stock())), SingleFirst::Drawn);
@@ -184,15 +172,11 @@ fn a_document_whose_every_single_place_is_drawn_asks_the_draw_first() {
         "a source of a routing value"
     );
 
-    // `least-requests` needs no request facts. Alone it can place a plain request inside
-    // the decision without building the request. Beside `least-load` it permits an early draw.
     let words = [&["least-requests"][..], &["least-load", "least-requests"]]
         .map(|scorers| first_under(&two_by(scorers)));
     assert_eq!(words, [SingleFirst::Decision, SingleFirst::Drawn]);
 }
 
-/// The draw can replace the decision's second readiness check only if the filters match
-/// the worker's routing checks. Count-first also needs lease events to track in-flight requests.
 #[test]
 fn a_profile_that_leaves_out_a_test_of_health_is_asked_its_decision() {
     let whole = [
@@ -238,17 +222,13 @@ fn a_profile_that_leaves_out_a_test_of_health_is_asked_its_decision() {
 enum Away {
     Over,
     NotReady,
-    /// Healthy, with its circuit breaker open.
     Tripped,
 }
 
 const EVERY: [usize; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
 
-/// A list's size, how workers of it do not stand, and which.
 type Listed = (usize, Away, &'static [usize]);
 
-/// Compare the first target and lifted veto, or the full refusal (reason, filter, hint and
-/// side). Return worker positions and the filters that emptied the list.
 fn held_over(
     engine: &'static InProcess,
     list: &Arc<[Arc<dyn Worker>]>,
@@ -316,8 +296,7 @@ fn held_to_its_decision(engine: &'static InProcess, lists: &[Listed]) -> Vec<&'s
     refused.into_iter().collect()
 }
 
-/// Three queue lengths exercise both seeded ties and unequal loads. The caller must keep
-/// the feed alive and stop the task.
+/// The caller must keep the feed alive and stop the task.
 fn reported(document: &PolicySpec) -> (&'static InProcess, TestFeed, AbortHandle) {
     let engine = hosted(engine_of(document));
     let reports: HashMap<_, _> = (0..64)
@@ -340,7 +319,6 @@ fn reported(document: &PolicySpec) -> (&'static InProcess, TestFeed, AbortHandle
 
 #[tokio::test(start_paused = true)]
 async fn the_place_drawn_is_the_bare_decisions_first_target_at_one_seed() {
-    // Include sizes on either side of the decision's draw threshold and at the threshold.
     let lists: [Listed; 17] = [
         (1, Away::Over, &[]),
         (2, Away::Over, &[]),
@@ -370,20 +348,16 @@ async fn the_place_drawn_is_the_bare_decisions_first_target_at_one_seed() {
     // Each task's first step takes its channel and keeps the snapshot.
     sleep(Duration::from_millis(1)).await;
     assert!(lifting.loads.newest().is_some() && shedding.loads.newest().is_some());
-    // The longest queue loses every pair in this list of three.
     let (placed, _) = held_over(lifting, &pool(3));
     assert_eq!(placed.into_iter().collect::<Vec<_>>(), [0, 1]);
-    // The overload veto lifts where it leaves nobody: a worker is placed.
     assert_eq!(held_to_its_decision(lifting, &lists), ["healthy"]);
     let (ranks, _) = engines(&[4, 4]);
     let (placed, emptied) = held_over(lifting, &ranks);
     assert!(placed.len() > 2 && emptied.is_empty(), "{placed:?}");
-    // Under a binding that sheds there, the veto's lists are refused too.
     let emptied = held_to_its_decision(shedding, &lists);
     assert_eq!(emptied, ["healthy", "not-overloaded"]);
     task.abort();
     task_too.abort();
-    // Distinct in-flight counts leave the busiest worker no pair it can win.
     let list = pool(8);
     for (at, worker) in list.iter().enumerate() {
         (0..at).for_each(|_| worker.increment_load());
@@ -427,8 +401,6 @@ fn a_request_placed_by_its_draw_owes_its_send_and_names_a_worker_that_stands() {
     assert_eq!(ids(), before, "no lease takes an id");
 }
 
-/// When the request lends no loads, the draw uses the task's snapshot. Its lookups count
-/// toward converting the list's reports just as a decision's do.
 #[tokio::test(start_paused = true)]
 async fn a_draw_reads_the_loads_the_engines_task_keeps_and_pays_its_look_ups() {
     let engine = hosted(engine_of(&stock()));
@@ -503,7 +475,6 @@ fn a_request_of_a_model_with_no_place_is_declined_under_its_binding() {
     assert_eq!((reason, emptied_by), (ShedReason::PolicyDeclined, BINDING));
 }
 
-/// Below 16 workers a route rule requires a decision. Retries exclude workers already tried.
 #[test]
 fn a_request_with_a_rule_or_a_retry_is_asked_its_decision() {
     let engine = hosted(engine_of(&stock()));
@@ -534,7 +505,6 @@ fn a_request_with_a_rule_or_a_retry_is_asked_its_decision() {
     }
 }
 
-/// The engine catches stage panics in a draw just as it does in a decision.
 #[test]
 fn a_stage_that_panics_in_the_draw_costs_its_request_alone() {
     let engine = hosted(beside(true));

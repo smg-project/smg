@@ -153,7 +153,6 @@ async fn two_pools_same_model_route_to_their_own_family_and_empty_pool_fails_clo
             Some("ml/pool-grpc"),
         ))
         .unwrap();
-    // Unlabelled worker must never satisfy a scoped pool.
     registry
         .register(pool_worker(
             "http://10.0.0.3:8000",
@@ -164,7 +163,6 @@ async fn two_pools_same_model_route_to_their_own_family_and_empty_pool_fails_clo
 
     let gw = igw_gateway(registry);
 
-    // HTTP pool selects HTTP family only.
     let http_scope = Arc::new(InferencePoolScope::new(
         InferencePoolKey::new("ml", "pool-http").unwrap(),
         None,
@@ -182,7 +180,6 @@ async fn two_pools_same_model_route_to_their_own_family_and_empty_pool_fails_clo
         assert_eq!(body_text(resp).await, "http");
     }
 
-    // gRPC pool selects gRPC family only.
     let grpc_scope = Arc::new(InferencePoolScope::new(
         InferencePoolKey::new("ml", "pool-grpc").unwrap(),
         None,
@@ -200,7 +197,6 @@ async fn two_pools_same_model_route_to_their_own_family_and_empty_pool_fails_clo
         assert_eq!(body_text(resp).await, "grpc");
     }
 
-    // Empty pool -> 503 inference_pool_unavailable (never falls back to default router).
     let empty_scope = Arc::new(InferencePoolScope::new(
         InferencePoolKey::new("ml", "pool-empty").unwrap(),
         None,
@@ -215,12 +211,9 @@ async fn two_pools_same_model_route_to_their_own_family_and_empty_pool_fails_clo
     );
 }
 
-/// A model-less `/generate` in a pool takes the one model that pool serves; a
-/// pool with no worker is unavailable, and its refusal names no model of another pool.
 #[tokio::test]
 async fn pool_generate_without_a_model_takes_the_one_model_of_its_pool() {
     let model_less: GenerateRequest = serde_json::from_value(json!({ "text": "hi" })).unwrap();
-    // (extra worker: its model and its pool, the pool asked, status, answer)
     let rows = [
         (
             Some((Some("outside-model"), None)),
@@ -304,7 +297,6 @@ async fn pool_generate_without_a_model_takes_the_one_model_of_its_pool() {
     }
 }
 
-/// Outside a pool an empty index is a reported 503 and an untagged fleet a 400.
 #[tokio::test]
 async fn generate_without_a_model_outside_a_pool_tells_an_empty_index_from_an_untagged_fleet() {
     let model_less: GenerateRequest = serde_json::from_value(json!({ "text": "hi" })).unwrap();
@@ -440,7 +432,6 @@ async fn tls_scope_rejects_grpc_only_pool_with_502_and_realtime_with_501() {
         "backend_tls_unsupported"
     );
 
-    // Realtime REST + WS + WebRTC all return 501 inference_pool_route_unsupported.
     let session_req: RealtimeSessionCreateRequest =
         serde_json::from_value(json!({ "type": "realtime", "model": MODEL })).unwrap();
     let rt_meta = meta_with_scope(Arc::clone(&tls_scope));
