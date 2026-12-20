@@ -579,7 +579,7 @@ pub const INLINE: &str = r#"{
         {"in_flight": 0, "state": "free", "transport": null}
       ],
       "requests": 1,
-      "outcome": {"counts": {"draws": 6000, "pairs": [[1, 1, 2958], [1, 2, 3042]]}}
+      "outcome": {"counts": {"draws": 6000, "pairs": [[1, 1, 2975], [1, 2, 3025]]}}
     },
     {
       "name": "pair-one-prefill-over-under-a-weighing-policy",
@@ -630,7 +630,7 @@ pub const INLINE: &str = r#"{
         {"in_flight": 5, "state": "free", "transport": null}
       ],
       "requests": 1,
-      "outcome": {"counts": {"draws": 6000, "pairs": [[1, 1, 3003], [1, 2, 2997]]}}
+      "outcome": {"counts": {"draws": 6000, "pairs": [[1, 1, 3004], [1, 2, 2996]]}}
     },
     {
       "name": "pair-every-prefill-over-is-shed-under-shedding",
@@ -698,7 +698,7 @@ pub const INLINE: &str = r#"{
         {"in_flight": 5, "state": "free", "transport": null}
       ],
       "requests": 1,
-      "outcome": {"counts": {"draws": 6000, "pairs": [[0, 0, 2989], [0, 2, 3011]]}}
+      "outcome": {"counts": {"draws": 6000, "pairs": [[0, 0, 3039], [0, 2, 2961]]}}
     },
     {
       "name": "pair-the-default-draws-a-prefill-then-its-tied-partners",
@@ -715,7 +715,7 @@ pub const INLINE: &str = r#"{
         {"in_flight": 0, "state": "free", "transport": null}
       ],
       "requests": 1,
-      "outcome": {"counts": {"draws": 6000, "pairs": [[0, 2, 2981], [1, 1, 1489], [1, 2, 1530]]}}
+      "outcome": {"counts": {"draws": 6000, "pairs": [[0, 2, 2980], [1, 1, 1529], [1, 2, 1491]]}}
     },
     {
       "name": "pair-the-default-reads-no-room",

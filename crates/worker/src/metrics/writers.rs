@@ -3,7 +3,10 @@
 use std::{
     collections::BTreeMap,
     fmt,
-    sync::{Arc, OnceLock, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock, Weak,
+    },
 };
 
 use arc_swap::{ArcSwap, Guard};
@@ -68,6 +71,7 @@ pub fn is_interned(s: &str) -> bool {
 pub struct WorkerHandles {
     url: String,
     kept: ArcSwap<handles::Kept>,
+    pd_window_published: AtomicBool,
 }
 
 impl WorkerHandles {
@@ -77,7 +81,16 @@ impl WorkerHandles {
         Self {
             url: url.into(),
             kept: ArcSwap::new(handles::Kept::none()),
+            pd_window_published: AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn mark_pd_window_published(&self) {
+        self.pd_window_published.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn take_pd_window_published(&self) -> bool {
+        self.pd_window_published.swap(false, Ordering::AcqRel)
     }
 
     /// The worker URL the set's series carry.
@@ -1614,26 +1627,32 @@ impl Metrics {
         STRING_INTERNER.remove(worker_url);
     }
 
-    /// Drops `smg_pd_admission_window` from the per-worker series store, or resets it to zero on a
-    /// plain recorder when `worker` had a positive gRPC-pipeline window.
-    pub(crate) fn clear_pd_admission_window(worker: &dyn Worker) {
-        Self::clear_pd_admission_window_with(worker, series::installed().map(Arc::as_ref));
+    /// Records `smg_pd_admission_window` for `worker` and marks its metric handles so
+    /// plain-recorder cleanup resets only previously published gauges.
+    pub fn set_pd_admission_window(worker: &dyn Worker, window: Option<u16>) {
+        if let Some(handles) = worker.metric_handles() {
+            handles.mark_pd_window_published();
+        }
+        let label = intern_string(worker.url());
+        gauge!(PD_ADMISSION_WINDOW, "worker" => label).set(window.map_or(0.0, f64::from));
     }
 
-    /// Resets `smg_pd_admission_window` on removal only when no per-worker series store is
-    /// installed (`remove_worker_metrics` already retires the series when one is).
-    pub(crate) fn clear_pd_admission_window_on_plain_recorder(worker: &dyn Worker) {
-        if series::installed().is_none() {
-            Self::clear_pd_admission_window_with(worker, None);
+    /// Drops `smg_pd_admission_window` from the per-worker series store, or resets it to zero on a
+    /// plain recorder when `worker` previously published a window gauge.
+    pub(crate) fn clear_pd_admission_window(worker: &dyn Worker, remove_from_series: bool) {
+        let store = series::installed().map(Arc::as_ref);
+        if remove_from_series || store.is_none() {
+            Self::clear_pd_admission_window_with(worker, store);
         }
     }
 
     fn clear_pd_admission_window_with(worker: &dyn Worker, store: Option<&series::WorkerSeries>) {
+        let published = worker
+            .metric_handles()
+            .is_some_and(WorkerHandles::take_pd_window_published);
         if let Some(store) = store {
             store.remove_gauge(PD_ADMISSION_WINDOW, worker.url());
-        } else if worker.connection_mode().uses_grpc_pipeline()
-            && worker.max_running_requests().is_some()
-        {
+        } else if published {
             gauge!(PD_ADMISSION_WINDOW, "worker" => worker.url().to_owned()).set(0.0);
         }
     }

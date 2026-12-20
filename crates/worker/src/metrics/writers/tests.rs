@@ -1072,7 +1072,7 @@ fn clear_pd_admission_window_removes_from_series_and_resets_on_plain_recorder() 
 
     let plain_recorder = PrometheusBuilder::new().build_recorder();
     metrics::with_local_recorder(&plain_recorder, || {
-        gauge!(PD_ADMISSION_WINDOW, "worker" => grpc_decode.url().to_owned()).set(64.0);
+        Metrics::set_pd_admission_window(&grpc_decode, Some(64));
         Metrics::clear_pd_admission_window_with(&grpc_decode, None);
         Metrics::clear_pd_admission_window_with(&http_decode, None);
     });
@@ -1082,6 +1082,36 @@ fn clear_pd_admission_window_removes_from_series_and_resets_on_plain_recorder() 
         "{rendered}"
     );
     assert!(!rendered.contains("http://pd-clear:9002"), "{rendered}");
+}
+
+#[test]
+fn plain_recorder_cleanup_skips_decoder_that_never_published_a_window() {
+    use crate::{
+        identity::{
+            basic::{ConnectionMode, WorkerType},
+            builder::BasicWorkerBuilder,
+        },
+        model_card::ModelCard,
+        test_support::no_health_check,
+    };
+
+    let unpublished = <BasicWorkerBuilder>::new("grpc://pd-never-published:9003")
+        .model(ModelCard::new("m"))
+        .worker_type(WorkerType::Decode)
+        .connection_mode(ConnectionMode::Grpc)
+        .label("max_running_requests", "32")
+        .health_config(no_health_check())
+        .build();
+
+    let plain_recorder = PrometheusBuilder::new().build_recorder();
+    metrics::with_local_recorder(&plain_recorder, || {
+        Metrics::clear_pd_admission_window_with(&unpublished, None);
+    });
+    let rendered = plain_recorder.handle().render();
+    assert!(
+        !rendered.contains("grpc://pd-never-published:9003"),
+        "clearing an unpublished decoder must not mint a zero gauge:\n{rendered}"
+    );
 }
 
 #[test]

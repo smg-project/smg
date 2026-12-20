@@ -5,7 +5,7 @@ use std::{
     collections::HashSet,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
+        Arc, Weak,
     },
     time::Duration,
 };
@@ -15,6 +15,7 @@ use parking_lot::Mutex;
 use smg_grand_central::{engine::WorkerId as RowId, worker_host::Objects};
 use smg_worker::{
     identity::basic::{PdTry, Worker, WorkerType},
+    metrics::writers::Metrics as WorkerMetrics,
     registry::{event::WorkerEvent, WorkerId},
 };
 use tokio::{
@@ -375,16 +376,19 @@ pub(crate) fn has_free_room(decode: &dyn Worker) -> bool {
         .is_none_or(|window| decode.pd_admitted() + decode.pd_waiting_rooms() < usize::from(window))
 }
 
-pub(crate) fn announce_decode_window(worker: &dyn Worker) {
+pub(crate) fn announce_decode_window(registry: &Arc<WorkerRegistry>, worker: &Arc<dyn Worker>) {
     if !matches!(worker.worker_type(), WorkerType::Decode) {
         return;
     }
-    match publish_decode_window(worker) {
+    let Some(window) = publish_decode_window(registry, worker) else {
+        return;
+    };
+    match window {
         Some(window) => debug!(
             worker = worker.redacted_url(),
             window, "PD admission bounds dispatch to this decode worker by its running window"
         ),
-        None if !accepts_admission(worker, is_disabled()) => {}
+        None if !accepts_admission(worker.as_ref(), is_disabled()) => {}
         None => warn!(
             worker = worker.redacted_url(),
             "PD admission is off for this decode worker until a load record states its running \
@@ -396,33 +400,53 @@ pub(crate) fn announce_decode_window(worker: &dyn Worker) {
     }
 }
 
-pub(crate) fn follow_rebuilt_decode_window(worker: &dyn Worker) {
+pub(crate) fn follow_rebuilt_decode_window(
+    registry: &Arc<WorkerRegistry>,
+    worker: &Arc<dyn Worker>,
+) {
     if matches!(worker.worker_type(), WorkerType::Decode) {
-        publish_decode_window(worker);
+        publish_decode_window(registry, worker);
     }
 }
 
-fn publish_decode_window(worker: &dyn Worker) -> Option<u16> {
+fn publish_decode_window(
+    registry: &Arc<WorkerRegistry>,
+    worker: &Arc<dyn Worker>,
+) -> Option<Option<u16>> {
     // Subscribed before the read, so a move made after it is still published.
     let moves = worker.running_window_moves();
-    let window = admission_window(worker);
-    Metrics::set_pd_admission_window(worker.url(), window);
-    if let Some(moves) = moves.filter(|_| accepts_admission(worker, is_disabled())) {
-        publish_window_moves(worker.url(), moves);
+    let window = registry.with_current_worker(worker, || {
+        let window = admission_window(worker.as_ref());
+        WorkerMetrics::set_pd_admission_window(worker.as_ref(), window);
+        window
+    })?;
+    if let Some(moves) = moves.filter(|_| accepts_admission(worker.as_ref(), is_disabled())) {
+        publish_window_moves(Arc::downgrade(registry), Arc::downgrade(worker), moves);
     }
-    window
+    Some(window)
 }
 
-fn publish_window_moves(url: &str, mut moves: watch::Receiver<u16>) {
-    let url = url.to_owned();
+fn publish_window_moves(
+    registry: Weak<WorkerRegistry>,
+    worker: Weak<dyn Worker>,
+    mut moves: watch::Receiver<u16>,
+) {
     #[expect(
         clippy::disallowed_methods,
-        reason = "ends when the worker, which holds the sender, is dropped"
+        reason = "ends when the worker leaves the registry or is dropped"
     )]
     tokio::spawn(async move {
         while moves.changed().await.is_ok() {
+            let (Some(registry), Some(worker)) = (registry.upgrade(), worker.upgrade()) else {
+                break;
+            };
             let window = *moves.borrow_and_update();
-            Metrics::set_pd_admission_window(&url, Some(window));
+            let current = registry.with_current_worker(&worker, || {
+                WorkerMetrics::set_pd_admission_window(worker.as_ref(), Some(window));
+            });
+            if current.is_none() {
+                break;
+            }
         }
     });
 }
@@ -451,7 +475,7 @@ impl FollowedDecodeWindows {
         loop {
             match events.try_recv() {
                 Ok(WorkerEvent::Registered { worker_id, worker }) => {
-                    self.publish_if_standing(objects, &worker_id, &worker);
+                    self.publish_if_standing(registry, objects, &worker_id, &worker);
                 }
                 Ok(WorkerEvent::Replaced {
                     worker_id,
@@ -461,7 +485,7 @@ impl FollowedDecodeWindows {
                     if matches!(old.worker_type(), WorkerType::Decode) {
                         pruned = true;
                     }
-                    self.publish_if_standing(objects, &worker_id, &new);
+                    self.publish_if_standing(registry, objects, &worker_id, &new);
                 }
                 Ok(WorkerEvent::Removed { worker, .. }) => {
                     if matches!(worker.worker_type(), WorkerType::Decode) {
@@ -480,7 +504,7 @@ impl FollowedDecodeWindows {
         if lagged {
             for worker in registry.get_decode_workers().iter() {
                 if let Some(worker_id) = registry.get_id_by_url(worker.url()) {
-                    self.publish_if_standing(objects, &worker_id, worker);
+                    self.publish_if_standing(registry, objects, &worker_id, worker);
                 }
             }
         }
@@ -494,6 +518,7 @@ impl FollowedDecodeWindows {
 
     fn publish_if_standing(
         &self,
+        registry: &WorkerRegistry,
         objects: &Objects<ModelWorkerSnapshot>,
         worker_id: &WorkerId,
         worker: &Arc<dyn Worker>,
@@ -505,7 +530,14 @@ impl FollowedDecodeWindows {
             return;
         };
         let window = window_under(worker.as_ref(), self.disabled);
-        Metrics::set_pd_admission_window(worker.url(), window);
+        if registry
+            .with_current_worker(worker, || {
+                WorkerMetrics::set_pd_admission_window(worker.as_ref(), window);
+            })
+            .is_none()
+        {
+            return;
+        }
         match window {
             Some(window) => debug!(
                 worker = worker.redacted_url(),

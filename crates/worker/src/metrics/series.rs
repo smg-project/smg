@@ -91,16 +91,6 @@ pub fn run_upkeep() {
     }
 }
 
-/// Drops gauge series named `name` keyed to `worker_url` from the installed store, returning
-/// whether a store was installed.
-pub fn remove_gauge(name: &str, worker_url: &str) -> bool {
-    let Some(series) = INSTALLED.get() else {
-        return false;
-    };
-    series.remove_gauge(name, worker_url);
-    true
-}
-
 /// What the store keeps of an address besides its series: the workers that
 /// served it and may still write for it, and whether its registration was
 /// removed.
