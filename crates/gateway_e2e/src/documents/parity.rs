@@ -216,7 +216,7 @@ struct Runner<'a> {
     gateway: &'a Path,
     dir: &'a Path,
     workers: Vec<RunningWorker>,
-    ports: &'a Source,
+    source: &'a Source,
 }
 
 impl Runner<'_> {
@@ -235,7 +235,7 @@ impl Runner<'_> {
         let mut tries = 1;
         let mut failed_ports = Vec::new();
         let (mut proc, gw_url, _ports) = loop {
-            let ports = self.ports.pick(2)?;
+            let ports = self.source.pick(2)?;
             match self
                 .start_gateway_once(label, &ports, flags, spec, worker_procs, deadline)
                 .await
@@ -573,7 +573,7 @@ pub(super) async fn check_from(
     flags: &[String],
     printed_spec: &Path,
     decisions: &Decisions,
-    ports: &Source,
+    source: &Source,
 ) -> Result<()> {
     if decisions.has_loads() {
         if let Some(threads) = runtime_worker_threads_flag(flags) {
@@ -585,13 +585,13 @@ pub(super) async fn check_from(
     }
     let client = http::client()?;
     let mut worker_bed =
-        start_workers(&client, mock_worker, dir, &decisions.workers, ports).await?;
+        start_workers(&client, mock_worker, dir, &decisions.workers, source).await?;
     let runner = Runner {
         client,
         gateway,
         dir,
         workers: worker_bed.workers.clone(),
-        ports,
+        source,
     };
     let outcome = async {
         let from_flags = runner

@@ -57,18 +57,20 @@ fn whole_http_request(request: &[u8]) -> bool {
     request.len() - (end + 4) >= length
 }
 
-fn read_http_request(stream: &mut std::net::TcpStream) -> String {
-    use std::io::Read;
+fn read_http_request(stream: &mut std::net::TcpStream) -> Option<String> {
+    use std::io::{ErrorKind, Read};
 
     let mut request = Vec::new();
     let mut part = [0_u8; 4096];
     while !whole_http_request(&request) {
         match stream.read(&mut part) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => return None,
             Ok(n) => request.extend_from_slice(&part[..n]),
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return None,
         }
     }
-    String::from_utf8_lossy(&request).into_owned()
+    Some(String::from_utf8_lossy(&request).into_owned())
 }
 
 fn http_response(status: &str, extra_headers: &str, body: &str) -> String {
@@ -93,8 +95,10 @@ fn serve_gated_http(
 
     thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
-            let req = read_http_request(&mut stream);
-            if req.is_empty() || !ready.exists() {
+            let Some(req) = read_http_request(&mut stream) else {
+                continue;
+            };
+            if !ready.exists() {
                 continue;
             }
             let response = handler(&req);
@@ -1636,7 +1640,7 @@ async fn wait_load_polls_reports_actual_stall_cause() -> Result<()> {
 
     let client = crate::http::client()?;
     let out = tempfile::tempdir()?;
-    let sleeper = stand_in(out.path(), "sleeper", "exec sleep 60")?;
+    let sleeper = stand_in(out.path(), "sleeper", "exec sleep 120")?;
     let mut gw =
         bed::Program::spawn("flags".to_owned(), Command::new(&sleeper), out.path()).await?;
     let mut worker_procs =
@@ -1867,5 +1871,40 @@ async fn an_invocation_retries_while_the_gateway_file_is_open_for_writing() -> R
         .join_next()
         .await
         .context("writer releaser task missing")??;
+    Ok(())
+}
+
+#[test]
+fn read_http_request_discards_truncated_body_and_keeps_complete_request() -> Result<()> {
+    use std::{io::Write, net::TcpStream};
+
+    let (listener, port) = bind_loopback()?;
+    let addr = ("127.0.0.1", port);
+
+    let truncated = thread::spawn(move || {
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .write_all(b"POST /admin/load/a HTTP/1.1\r\ncontent-length: 22\r\n\r\n{\"num_")
+            .unwrap();
+    });
+    let (mut server, _) = listener.accept()?;
+    assert!(read_http_request(&mut server).is_none());
+    truncated.join().unwrap();
+
+    let body = r#"{"num_running_reqs":5}"#;
+    let complete = thread::spawn(move || {
+        let mut client = TcpStream::connect(addr).unwrap();
+        write!(
+            client,
+            "POST /admin/load/a HTTP/1.1\r\ncontent-length: {}\r\n\r\n",
+            body.len()
+        )
+        .unwrap();
+        client.write_all(body.as_bytes()).unwrap();
+    });
+    let (mut server, _) = listener.accept()?;
+    let req = read_http_request(&mut server).context("complete request must be returned")?;
+    assert!(req.ends_with(body), "{req}");
+    complete.join().unwrap();
     Ok(())
 }
