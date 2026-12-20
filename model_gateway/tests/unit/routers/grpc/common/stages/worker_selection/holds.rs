@@ -1,6 +1,3 @@
-//! In encode mode a request without an item can wait as a pair. An `epd` admission can also
-//! hold a request with an item until its turn.
-
 use axum::http::StatusCode;
 use smg_grand_central::{
     document::{AppliedSpec, PolicySpec},
@@ -21,7 +18,6 @@ use crate::{
 
 const MODEL: &str = "test-model";
 
-/// One prefill send fills the limit. A ticket can wait up to `wait_ms` milliseconds.
 fn holding_stage(
     mode: WorkerSelectionMode,
     wait_ms: u32,
@@ -40,8 +36,6 @@ fn accepted_now(registry: &Arc<WorkerRegistry>) -> RequestContext {
     prepared_ctx_of(Arc::clone(registry), Some(AcceptedAt::clock_now()), body)
 }
 
-/// The first context holds the prefill's send until dropped. The stage advances the second
-/// pair's acceptance time by its ticket wait, excluding that wait from the queue timeout.
 async fn waits_past_the_queue_bound_and_is_placed(mode: WorkerSelectionMode) {
     let (stage, registry) = holding_stage(mode, 60_000);
     let stage = stage.with_queue_timeout(Duration::from_secs(2));
@@ -120,7 +114,6 @@ fn limiting_encode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     (stage, registry)
 }
 
-/// One unit of the `epd` rate limit covers the image's encoder and the pair together.
 #[tokio::test]
 async fn an_encode_request_over_its_bindings_limit_is_answered_429() {
     let (stage, registry) = limiting_encode_stage();
@@ -152,7 +145,6 @@ async fn an_encode_request_over_its_bindings_limit_is_answered_429() {
     assert!(late.state.workers.is_none());
 }
 
-/// The prefill has room for one send and one waiting pair.
 fn limiting_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let registry = Arc::new(WorkerRegistry::new());
     register_pd_workers(&registry, MODEL, 1);
@@ -169,7 +161,6 @@ fn limiting_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     (stage, registry)
 }
 
-/// The pair spends the last unit on arrival. Flag the repeat at the queue head to avoid refusal.
 #[tokio::test]
 async fn a_pair_that_waits_for_a_prefills_slot_is_not_refused_under_enforce() {
     let (stage, registry) = limiting_stage();
@@ -199,8 +190,6 @@ async fn a_pair_that_waits_for_a_prefills_slot_is_not_refused_under_enforce() {
     assert!(late.state.workers.is_none());
 }
 
-/// As in [`holding_engine`], use the gateway's stage table and run upkeep on the test runtime
-/// so held requests get their turn. Each decision asks each side's shadow once.
 fn holding_encode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let registry = tests::ec_registry(
         MODEL,
@@ -242,7 +231,6 @@ fn holding_encode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     (stage, registry)
 }
 
-/// A held `epd` request with an item skips classic selection until its ticket's turn.
 #[tokio::test(start_paused = true)]
 async fn a_held_request_with_an_item_is_asked_once_ahead_of_its_turn() {
     let (stage, registry) = holding_encode_stage();

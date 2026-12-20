@@ -32,8 +32,6 @@ fn view_build(c: &mut Criterion) {
     let mut group = c.benchmark_group("policy_affinity/view_build");
     for &n in &SIZES {
         let fleet = fleet(n);
-        // Both timed buffers stand on a page's start (`placed`), as the
-        // decision bench's view build does.
         let mut rows = page_start_buffer(n);
         let mut held = page_start_buffer(n);
         group.throughput(Throughput::Elements(n as u64));
@@ -73,7 +71,6 @@ fn decide(c: &mut Criterion) {
         let mut pool = PoolFacts::default();
         pool.pool_size = n as u32;
         pool.generation = 1;
-        // Every row of the bench's fleet reports a rate.
         pool.reported = true;
         let cx = Constraints::default();
         // A column of another length is refused before any stage runs: the

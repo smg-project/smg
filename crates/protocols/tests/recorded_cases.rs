@@ -1,12 +1,3 @@
-//! Recorded specification cases for the published API families, with each
-//! difference from the published reference recorded as data alongside its
-//! status and rationale.
-//!
-//! Cases are written from the public API reference pages and stored beside
-//! this test so every run stays offline. Each family's data file lists its
-//! known departures, request cases (driven through `ValidatedJson`), unary
-//! response cases, and stream chunk cases.
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use openai_protocol::{
@@ -115,8 +106,6 @@ fn load_suite(name: &str, data: &str) -> Result<FamilySuite, String> {
     Ok(suite)
 }
 
-/// Checks that every case cites a listed reference page and read date, and that
-/// departures and their backing cases link symmetrically in both directions.
 fn verify_suite_metadata(suite: &FamilySuite) {
     assert!(!suite.family.is_empty(), "suite must name its family");
     assert!(!suite.spec.is_empty(), "suite must name its specification");
@@ -450,8 +439,7 @@ fn build_stream_fixture(name: &str) -> Result<Value, String> {
             .add_choice_finish_reason(0, "stop", None)
             .build(),
         "stream_final_usage" => {
-            // Intermediate chunks carry `"usage": null` when `include_usage` is
-            // enabled; verify the protocol type deserializes that placeholder.
+            // Intermediate chunks carry `"usage": null` when `include_usage` is enabled.
             let intermediate: ChatCompletionStreamResponse = serde_json::from_str(
                 r#"{"id":"chatcmpl-stream-4","object":"chat.completion.chunk","created":1700000000,"model":"m","choices":[],"usage":null}"#,
             )

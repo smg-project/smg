@@ -13,10 +13,8 @@ use crate::service::elector::{ElectionSettings, Elector, TickOutcome};
 
 const S: Duration = Duration::from_secs(1);
 
-/// How far ahead of the clock a case that steps through a wait starts its
-/// instants: the elector dates a first sight at the later of the caller's
-/// instant and its own clock, and an instant the real clock overtakes
-/// moves the wait.
+/// The elector dates a first sight at the later of the caller's instant and its own clock, so
+/// instants start ahead of the real clock.
 const AHEAD: Duration = S.saturating_mul(3_600);
 
 type AtSync = Box<dyn FnOnce() -> io::Result<()>>;
@@ -426,7 +424,6 @@ fn a_local_term_file_error_cannot_keep_a_standby_from_taking_over() -> Result<()
 fn a_standby_behind_the_saved_term_or_unable_to_read_it_is_out_of_sync() -> Result<(), ElectError> {
     use parking_lot::Mutex;
 
-    /// What happens between two looks of a standby that followed term 1.
     #[derive(Clone, Copy, Debug)]
     enum Between {
         Renewal,
@@ -445,7 +442,6 @@ fn a_standby_behind_the_saved_term_or_unable_to_read_it_is_out_of_sync() -> Resu
         holder: "a".to_owned(),
         term: 1,
     };
-    // The look at `later`, the take it tells, and the take that follows the look.
     for (between, look, told_after, takes) in [
         (Between::Renewal, Some(following.clone()), Some(1), None),
         (Between::UnreadableSave, None, None, None),
@@ -545,7 +541,6 @@ fn a_named_release_seen_while_the_saved_term_is_unreadable_is_taken_once_it_read
     let start = Instant::now() + AHEAD;
     let seen = start + settings.renew_deadline;
     let word = seen + settings.renew_period / 2;
-    // The looks that fail run past the word's lapse.
     for failed_looks in [0, 2] {
         let dir = tempfile::tempdir().expect("a lease directory");
         let path = dir.path().join("lease");
@@ -655,10 +650,8 @@ fn the_record_is_one_json_line_and_the_side_files_sit_beside_it() {
     assert_eq!(lease.place(), path.display().to_string());
 }
 
-/// The lock file is opened at every write and never rewritten: a write
-/// of the lease leaves its bytes as they stand, whether the write lands
-/// or finds the record moved. A truncate would change the file at every
-/// renewal, and on a disk under load that waits for the filesystem.
+/// The lock file is opened at every write and never rewritten; a truncate would change the file at
+/// every renewal and wait for the filesystem on a loaded disk.
 #[test]
 fn a_write_of_the_lease_leaves_the_lock_file_as_it_stands() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -671,8 +664,6 @@ fn a_write_of_the_lease_leaves_the_lock_file_as_it_stands() {
         ConditionalWriteOutcome::Done
     );
     assert_eq!(fs::read(&lock).expect("the lock file"), b"", "made empty");
-    // What stands in the lock file is no part of the lease: the mark
-    // shows a write that rewrites it.
     fs::write(&lock, b"kept").expect("the mark");
     let second = record("a@host:1", 1, 6);
     assert_eq!(
@@ -754,7 +745,6 @@ fn two_candidates_over_one_file_elect_one_and_hand_over_on_expiry() {
             TickOutcome::Following { .. }
         ));
     }
-    // a stalls; b's sight of the last renewal is three seconds old.
     assert_eq!(
         b.tick(t0 + 6 * S).expect("take"),
         TickOutcome::Acquired { term: 2 }
@@ -820,9 +810,6 @@ fn concurrent_writers_serialize_on_the_lock_and_one_wins_each_round() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let path = dir.path().join("lease");
     let rounds = 40u64;
-    // Every writer is spawned before any is joined, and all four start
-    // at the barrier: the rounds are contended, never run one after
-    // another.
     let start = Arc::new(Barrier::new(4));
     let writers: Vec<_> = (0..4u64)
         .map(|w| {
@@ -833,9 +820,6 @@ fn concurrent_writers_serialize_on_the_lock_and_one_wins_each_round() {
                 let mut won = 0u64;
                 start.wait();
                 for round in 1..=rounds {
-                    // Every writer reads the round's record and writes
-                    // the next one over it: the lock makes one of them
-                    // first and the others see Moved.
                     loop {
                         let current = lease.read().expect("read");
                         let term = current.as_ref().map_or(0, |r| r.term);

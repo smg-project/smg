@@ -1,9 +1,3 @@
-//! Heap allocation bounds for streaming `GetTokenizer` bundles.
-//!
-//! A separate test binary so it can install a counting global allocator and
-//! prove that streaming and holding large bundles keeps heap use bounded
-//! instead of scaling linearly with bundle size.
-
 #![expect(
     clippy::print_stderr,
     reason = "print measured peak and retained heap bytes for the test plan"
@@ -111,8 +105,6 @@ fn sha256_file(file: &mut File) -> io::Result<(usize, String)> {
     Ok((total, hex_lower(&hasher.finalize())))
 }
 
-/// Builds a valid stored zip archive of `BUNDLE_PAYLOAD_SIZE` bytes in a temp
-/// file so concurrent readers can stream chunks without holding the archive in RAM.
 fn build_source_zip_file() -> io::Result<(NamedTempFile, usize, String, String)> {
     let temp = NamedTempFile::new()?;
     let mut writer = ZipWriter::new(temp.reopen()?);
@@ -166,7 +158,6 @@ fn streaming_and_holding_large_bundles_keeps_heap_bounded() {
     let (source_file, zip_len, zip_sha256, payload_sha256) = build_source_zip_file().unwrap();
     assert!(zip_len >= BUNDLE_PAYLOAD_SIZE);
 
-    // Part 1: single 4 MiB bundle via futures::executor::block_on (no Tokio runtime).
     let mut s = chunk_stream(source_file.reopen().unwrap(), zip_len, zip_sha256.clone()).unwrap();
     let baseline = LIVE_BYTES.load(Ordering::SeqCst);
     PEAK_BYTES.store(baseline, Ordering::SeqCst);
@@ -208,8 +199,6 @@ fn streaming_and_holding_large_bundles_keeps_heap_bounded() {
     assert_eq!(extracted_sha, payload_sha256);
     drop(bundle);
 
-    // Part 2: 4 concurrent 4 MiB bundles (16 MiB total) streamed and held simultaneously
-    // on a multi-thread Tokio runtime, mimicking concurrent AddTokenizer registrations.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

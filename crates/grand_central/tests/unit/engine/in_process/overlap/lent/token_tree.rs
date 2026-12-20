@@ -1,18 +1,10 @@
-//! The host and engine share a token tree whose tenants are worker addresses. For the named
-//! rows here, a nonempty event index takes precedence for token IDs unless the profile reads
-//! holders from the tree alone. Text bypasses the index and can use the token tree when the host
-//! lends no string tree.
-
 use super::*;
 
-/// The prefix stage counts the host's hash blocks, falling back to the spec's size if unhashed.
-/// Classic token scoring divides matched tokens by prompt tokens regardless of tree page size.
 #[test]
 fn a_tree_of_another_page_is_counted_in_the_requests_blocks() {
     let (affinity, _tree) = lending_by(4 * BLOCK as usize, false);
     let bed = Bed::new(affinity, preset("cache_aware"), 4);
     let asked = tokens(1_000, 8);
-    // Hashed by blocks of 16 tokens.
     assert!(bed.keyed(&asked, 0, Some(1)).is_empty());
     assert_eq!(bed.keyed(&asked, 0, None), [(1, 0, 8)]);
     let unhashed = RequestFacts {
@@ -33,14 +25,11 @@ fn a_tree_of_another_page_is_counted_in_the_requests_blocks() {
     assert_eq!(named.expect("rows named").holders, [(1, 0, 4)]);
 }
 
-/// The host sets `page_tokens` for non-token IDs. Both counts use whole pages past the marker
-/// at that many tokens per page and saturate at `u32::MAX`. Zero means one token per ID.
 #[test]
 fn a_key_that_states_a_unit_is_counted_by_its_pages() {
     const PAGE: u32 = 2;
     let (affinity, _tree) = lending_by(PAGE as usize, false);
     let bed = Bed::new(affinity, preset("cache_aware"), 4);
-    // With `unit = BLOCK`, each two-ID page after the marker represents one 16-token block.
     let hashes = prompt(1_000, 8);
     let paged = |first: u32, blocks: u32| -> Vec<u32> {
         let marker = first..first + PAGE;
@@ -58,7 +47,6 @@ fn a_key_that_states_a_unit_is_counted_by_its_pages() {
     let again = named(&whole, marker, BLOCK, None);
     assert_eq!(again.holders, [(1, 0, 8)]);
     assert_eq!(again.tree, Some(TreeMatch::new(8 * BLOCK, 8 * BLOCK)));
-    // Its first five blocks, then three others.
     let turned = [&whole[..12], &paged(100, 11)[18..]].concat();
     let partly = named(&turned, marker, BLOCK, None);
     assert_eq!(partly.holders, [(1, 0, 5)]);
@@ -106,8 +94,6 @@ fn an_entry_whose_ids_do_not_fill_their_last_page_counts_its_whole_pages() {
     assert_eq!(whole.tree, Some(TreeMatch::new(7 * BLOCK, 7 * BLOCK)));
 }
 
-/// Without raw text, the host can use one hash page per window and give its size in tokens.
-/// Both counts convert back to whole windows in bytes for text and stay in tokens for token IDs.
 #[test]
 fn a_text_request_under_a_unit_states_its_match_in_bytes() {
     const PAGE: u32 = 2;
@@ -141,7 +127,6 @@ fn a_text_request_under_a_unit_states_its_match_in_bytes() {
     assert_eq!(tokens.tree, Some(TreeMatch::new(8 * BLOCK, 8 * BLOCK)));
 }
 
-/// With a block in the index and no string tree lent, only the text request here needs a key.
 #[test]
 fn a_text_request_under_a_unit_is_decided_in_the_tree_beside_an_index() {
     const PAGE: u32 = 2;
@@ -243,13 +228,11 @@ fn a_host_that_lends_both_trees_is_asked_for_no_token_tree_beside_an_index() {
     assert_eq!(entries, (0, 1), "a request of text");
     let entries = asks(&request(&tokenized, 7, NOW), &ids, None);
     assert_eq!(entries, (0, 0), "a tokenized request");
-    // One table was read: its host was asked for its index, and no more.
     assert_eq!(host.asked.load(Ordering::Relaxed), 1, "no token tree");
     assert_eq!(bed.worded(&words, 0, None), [(1, 0, 4)]);
     assert_eq!(tree.total_token_size(), 0);
 }
 
-/// The hashed record stops at 4,096 blocks. The tree can match beyond the shared 4,100-block prefix.
 #[test]
 fn conversations_alike_past_the_hashed_blocks_are_named_their_own_workers() {
     let (affinity, _) = lending(false);
@@ -264,8 +247,6 @@ fn conversations_alike_past_the_hashed_blocks_are_named_their_own_workers() {
     assert_eq!(hashes_of(&hashes), hashes_of(&hashed(&turn(800_000, 1))));
 }
 
-/// The host's marker separates partitions from each other and from plain keys. Exclude it from
-/// the block count and both `TreeMatch` counts.
 #[test]
 fn a_hosts_marker_keeps_two_partitions_apart() {
     let (affinity, _) = lending(false);
@@ -288,7 +269,6 @@ fn a_hosts_marker_keeps_two_partitions_apart() {
     assert_eq!(named.tree, Some(TreeMatch::new(0, 64)));
 }
 
-/// Concurrent writes must preserve every block of each caller's previous turn.
 #[test]
 fn every_callers_next_turn_is_named_the_worker_of_its_last() {
     const CALLERS: u32 = 64;
@@ -330,8 +310,6 @@ fn the_host_and_the_engine_read_and_write_one_tree() {
     assert_eq!(&*found.tenant, address(0));
 }
 
-/// Check the full address after hashing and keep matching rows in list order. A former worker
-/// or a worker on another list cannot match by address prefix.
 #[test]
 fn a_tree_names_every_worker_at_an_address_and_nobody_at_a_strangers() {
     let (affinity, tree) = lending(false);
@@ -350,8 +328,6 @@ fn a_tree_names_every_worker_at_an_address_and_nobody_at_a_strangers() {
     }
 }
 
-/// Ask once with the tree's page size only when the profile reads affinity and uses a lent tree.
-/// See `index_word` for the tree-only exception beside a nonempty event index.
 #[test]
 fn the_entry_is_asked_for_once_and_only_where_the_host_lends_a_tree() {
     let hashes = prompt(1_000, 4);
@@ -392,8 +368,6 @@ fn the_entry_is_asked_for_once_and_only_where_the_host_lends_a_tree() {
     assert!(pages(true, false, "least_load").is_empty());
 }
 
-/// Asked for one side alone, a tree-only reader uses that phase's lent tree even beside a
-/// nonempty index. The gateway lends separate prefill and decode trees through `EngineCaches`.
 #[test]
 fn a_reader_of_a_tree_alone_asked_a_sides_phase_is_decided_in_that_phases_tree() {
     struct LendsSide {
@@ -447,7 +421,6 @@ fn a_reader_of_a_tree_alone_asked_a_sides_phase_is_decided_in_that_phases_tree()
         assert_eq!(again.holders, [(1, 0, 4)], "{side:?}: the tree's worker");
         assert!(again.tree.is_some(), "{side:?}: a tree's match");
         for phase in [other, Phase::Single] {
-            // The list's table is read anew, for the phase asked.
             bed.pool = PoolAffinity::default();
             let named = bed.decide_keyed(&at(phase), Some(key()), None);
             assert_eq!(named, Some(Named::default()), "{side:?} at {phase:?}");
@@ -455,8 +428,6 @@ fn a_reader_of_a_tree_alone_asked_a_sides_phase_is_decided_in_that_phases_tree()
     }
 }
 
-/// A list makes its rows at its first table read, not when it is published: a list no affinity
-/// stage reads allocates nothing for them.
 #[test]
 fn a_list_makes_its_rows_at_its_first_table_read() {
     let (affinity, _tree) = lending_by(BLOCK as usize, false);
@@ -472,8 +443,6 @@ fn a_list_makes_its_rows_at_its_first_table_read() {
     );
 }
 
-/// A table read again over an unchanged list builds neither of the list's indexes again: it
-/// shares the rows by address and by id the first table built.
 #[test]
 fn a_table_read_again_over_one_list_shares_its_indexes() {
     let (affinity, _tree) = lending_by(BLOCK as usize, false);

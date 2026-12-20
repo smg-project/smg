@@ -1,11 +1,5 @@
-//! Round robin rotates a narrowed set separately, even if the refused worker is
-//! unready. In classic selection a narrowed list loses its name and takes no turn
-//! of the whole list.
-
 use super::*;
 
-/// A fresh classic policy starts its first set at the first worker. A fresh engine
-/// chooses its own start, which for these pairs matches classic's second turn.
 #[test]
 fn a_ruled_requests_turn_goes_among_the_workers_its_rule_takes() {
     for (road, fresh) in turning() {
@@ -53,8 +47,6 @@ fn a_ruled_request_takes_no_turn_of_the_whole_list() {
     }
 }
 
-/// A hard demand forces a whole decision here. As in classic selection, only workers
-/// on the requested wire that pass the rule share the rotation.
 #[test]
 fn a_request_held_to_a_wire_turns_among_the_workers_its_rule_takes() {
     // The last pool has five consecutive refusals, more than one decision can name.
@@ -123,8 +115,6 @@ fn a_rule_that_refuses_a_worker_not_ready_takes_no_turn_of_the_list() {
     }
 }
 
-/// Before picking, check the list once in order and keep accepted places on both
-/// sides of the first refusal.
 #[test]
 fn the_hold_ahead_asks_the_list_once_and_keeps_each_place_the_rule_takes() {
     for (road, fresh) in turning() {
@@ -147,8 +137,6 @@ fn the_hold_ahead_asks_the_list_once_and_keeps_each_place_the_rule_takes() {
     }
 }
 
-/// An unruled turn that lands on the unready worker falls back to the same set
-/// as a rule that refuses it. Both must follow the same sequence as classic.
 #[test]
 fn a_ruled_request_and_a_refused_turn_turn_one_rotation_of_their_workers() {
     let classic = [0, 2, 0, 2, 0];
@@ -163,8 +151,6 @@ fn a_ruled_request_and_a_refused_turn_turn_one_rotation_of_their_workers() {
     }
 }
 
-/// The preset's pass and a whole retry must key the set by worker ID and DP rank
-/// in list order. Here the shared sequence starts on classic's second turn.
 #[test]
 fn a_ruled_first_attempt_and_a_ruled_retry_turn_one_rotation_of_their_workers() {
     let five = [2, 0, 2, 0, 2];
@@ -191,8 +177,6 @@ fn a_ruled_first_attempt_and_a_ruled_retry_turn_one_rotation_of_their_workers() 
     }
 }
 
-/// Here only a whole decision returns the request ID as the routing key, with
-/// or without a rule (see `turning` for the effect of each scorer).
 #[test]
 fn a_request_held_to_its_rules_workers_is_one_pick_where_its_place_is() {
     fn keyed_by_id(scorer: Option<&str>) -> &'static InProcess {
@@ -246,7 +230,6 @@ fn a_request_held_to_its_rules_workers_is_one_pick_where_its_place_is() {
     }
 }
 
-/// Start the budget before the hold. Expiry there must advance neither rotation.
 #[test]
 fn the_hold_ahead_spends_the_requests_budget() {
     for (road, fresh) in turning() {

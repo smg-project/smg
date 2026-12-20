@@ -1,10 +1,3 @@
-//! For the lists here, `pair::Ahead` checks the route rule before the first decision if
-//! any of the model's possible pair pickers takes turns, including a canary picker.
-//! The hold covers prefill and decode with or without an item. Only items need an encode pass.
-//! If the rule admits workers on both lists, a narrowed list rotates independently among
-//! those workers and an unchanged list shares turns with unruled requests. If the rule
-//! excludes a whole list, neither list spends a regular turn.
-
 use super::{
     super::pair::{
         rows::{partners, stated, Answer, SATURATED},
@@ -49,7 +42,6 @@ fn placed_lending(
     placed_with(engine, three, item, None, refused, cell)
 }
 
-/// Returns prefill and decode positions. The optional rule excludes just `refused`.
 fn placed_with(
     engine: &'static InProcess,
     three: &Three,
@@ -117,7 +109,6 @@ fn a_ruled_encode_request_takes_no_turn_of_the_list_its_rule_narrows() {
     }
 }
 
-/// Both size bindings share all three profiles.
 fn turning_by_size() -> &'static InProcess {
     let preset = "round_robin";
     let mut document = PolicySpec::epd_presets(preset, preset, preset).expect("the presets");
@@ -144,7 +135,6 @@ fn a_ruled_encode_request_is_held_ahead_where_its_facts_choose_its_binding() {
     }
 }
 
-/// Only the canary prefill picker keeps order here.
 #[test]
 fn a_ruled_encode_request_is_held_ahead_where_its_bindings_canary_takes_turns() {
     let stages = StageRegistry::builtin().following_first_decisions();
@@ -224,8 +214,6 @@ fn an_encode_request_whose_rule_takes_no_worker_of_a_list_takes_no_turn_of_eithe
     }
 }
 
-/// The first decision must return its thread buffers and clear its no-turn flag before
-/// the decode picker's issue hook places another request on that thread.
 #[test]
 fn a_request_a_stage_places_at_an_encode_requests_issue_is_decided_under_no_word() {
     use super::super::pair::turns::{
@@ -272,7 +260,6 @@ fn a_request_a_stage_places_at_an_encode_requests_issue_is_decided_under_no_word
     }
 }
 
-/// The cell keeps positions only for the narrowed list.
 #[test]
 fn a_ruled_encode_request_that_lends_a_cell_takes_the_turns_it_took_with_none() {
     let narrowed = ["Some(Some(2))", "Some(None)"];
@@ -302,8 +289,6 @@ fn a_ruled_encode_request_that_lends_a_cell_takes_the_turns_it_took_with_none() 
     }
 }
 
-/// The cell records zero places for whichever list the rule empties. When that list is the
-/// prefills, decode is never checked.
 #[test]
 fn an_encode_request_that_lends_a_cell_takes_no_turn_where_its_rule_takes_no_worker_of_a_list() {
     let words = [
@@ -383,9 +368,6 @@ fn counted_over(
     counted_lending(engine, lists, gates, item, None)
 }
 
-/// Each call rebuilds the row at the same positions so a cell can be reused. The rule takes
-/// workers marked `+` in `pair::rows`, `gates` controls prefill admission, and the count
-/// tracks rule calls.
 fn counted_lending(
     engine: &'static InProcess,
     (prefills, decodes): (&str, &str),
@@ -439,8 +421,6 @@ fn counted_lending(
     (answer, asked.get())
 }
 
-/// The gateway applies its pair rule before judging workers. Both cases must match the
-/// gateway even when the engine checks the rule after the first decision.
 #[test]
 fn a_laid_encode_request_is_judged_among_the_rules_workers_where_it_is_held_ahead() {
     let (turns, keeps) = (shedding("round_robin"), shedding("power_of_two"));
@@ -456,10 +436,6 @@ fn a_laid_encode_request_is_judged_among_the_rules_workers_where_it_is_held_ahea
     };
     let unready = (ShedReason::NoEndpoints, "healthy", Some(PairSide::Prefill));
     let limit = ("o- u+", "o+");
-    // In `doubt`, the idle, unpaired decode blocks fallback to the partner of uncertain
-    // liveness. The unordered policy first sheds, then the rule excludes the idle decode.
-    // In `limit`, that policy checks the rule before waiting on the full first prefill.
-    // The rule excludes it, leaving only the unready prefill.
     let gates = Capacity(|prefill| prefill != 0);
     for engine in [turns, keeps] {
         assert_eq!(laid_over(engine, doubt, &Open), Ok([0, 1]));
@@ -470,8 +446,6 @@ fn a_laid_encode_request_is_judged_among_the_rules_workers_where_it_is_held_ahea
     }
 }
 
-/// A hold on both lists makes the first shed or wait final. If the rule rejects both
-/// prefills here, there is no hold and the shed triggers a second check of both prefills.
 #[test]
 fn a_held_encode_requests_first_shed_and_wait_ask_its_rule_no_more() {
     let engine = shedding("round_robin");

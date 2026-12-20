@@ -1,5 +1,3 @@
-//! Everything an external router may borrow from the gateway.
-
 use std::{
     fmt,
     net::IpAddr,
@@ -14,14 +12,11 @@ use crate::{
     openai_bridge::FormatRegistry, realtime::RealtimeRegistry, worker::WorkerSource, RetryConfig,
 };
 
-/// The gateway, as an external router sees it. The gateway builds one per
-/// router; nothing in it is specific to a provider.
 #[derive(Clone)]
 pub struct ExternalContext {
     pub request_timeout: Duration,
     pub retry: RetryConfig,
     pub workers: Arc<dyn WorkerSource>,
-    /// The MCP orchestrator, once the gateway has one.
     pub mcp: Arc<OnceLock<Arc<McpOrchestrator>>>,
     pub mcp_formats: FormatRegistry,
     pub responses: Arc<dyn ResponseStorage>,
@@ -33,7 +28,6 @@ pub struct ExternalContext {
 }
 
 impl ExternalContext {
-    /// The MCP orchestrator, or the reason a router cannot start without one.
     pub fn mcp_orchestrator(&self, router: &str) -> Result<Arc<McpOrchestrator>, String> {
         self.mcp
             .get()
