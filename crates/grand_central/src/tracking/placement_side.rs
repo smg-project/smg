@@ -18,7 +18,7 @@ use crate::engine::{
     decision_engine::{DecisionRefused, DecodeRefused},
     fingerprint,
     framework::admission::booked,
-    in_process::{GuardHold, InProcess},
+    in_process::{GuardHold, InFlightDrop, InProcess},
     view::WorkerId,
     PlaceRequest, Unplaced,
 };
@@ -32,7 +32,7 @@ use crate::{
 pub struct PlacementSide {
     side: Side,
     recheck_in_flight: bool,
-    pub(super) paired: bool,
+    prefill_door: Option<&'static InProcess>,
     profile: &'static str,
     kept: Kept,
 }
@@ -237,7 +237,7 @@ impl Placement<'static> {
             let whole = PlacementSide {
                 side: Side::Single,
                 recheck_in_flight: false,
-                paired: false,
+                prefill_door: None,
                 profile,
                 kept: Kept::Own(Of::Whole(self)),
             };
@@ -271,26 +271,20 @@ impl Placement<'static> {
             let decode = self.decode.take().map(|worker| PlacementSide {
                 side: Side::Decode,
                 recheck_in_flight: false,
-                paired: false,
+                prefill_door: None,
                 profile: decode_profile,
                 kept: Kept::Own(Of::Whole(Self::alone(worker, decode_profile))),
             });
             let prefill = PlacementSide {
                 side: Side::Prefill,
                 recheck_in_flight: false,
-                paired: false,
+                prefill_door: None,
                 profile,
                 kept: Kept::Own(Of::Whole(self)),
             };
             return (prefill, decode);
         }
-        // A document that reads `sent.in_flight` takes an end: a told pair alone asks.
-        let paired = told
-            && self
-                .held
-                .guard()
-                .and_then(|held| held.door())
-                .is_some_and(|door| door.reads_in_flight());
+        let prefill_door = self.held.guard().and_then(|held| held.door()).copied();
         let pair = Arc::new(Mutex::new(Pair {
             placement: self,
             held_end: None,
@@ -303,21 +297,21 @@ impl Placement<'static> {
                 PlacementSide {
                     side: Side::Prefill,
                     recheck_in_flight: false,
-                    paired: false,
+                    prefill_door,
                     profile,
                     kept: Kept::Own(Of::Shared(shared)),
                 },
                 Some(PlacementSide {
                     side: Side::Decode,
                     recheck_in_flight: false,
-                    paired: false,
+                    prefill_door: None,
                     profile: decode_profile,
                     kept: Kept::Own(Of::Shared(pair)),
                 }),
             );
         }
         let mut prefill = PlacementSide::told(Side::Prefill, profile, Of::Shared(shared));
-        prefill.paired = paired;
+        prefill.prefill_door = prefill_door;
         let decode = PlacementSide::told(Side::Decode, decode_profile, Of::Shared(pair));
         (prefill, Some(decode))
     }
@@ -338,10 +332,15 @@ impl PlacementSide {
         Self {
             side,
             recheck_in_flight: false,
-            paired: false,
+            prefill_door: None,
             profile,
             kept: Kept::Told(handles),
         }
+    }
+
+    #[inline]
+    pub(super) fn reads_in_flight(&self) -> bool {
+        self.prefill_door.is_some_and(InProcess::reads_in_flight)
     }
 
     pub(super) fn recheck_in_flight_on_drop(&mut self) {
@@ -367,7 +366,7 @@ impl PlacementSide {
     pub(super) fn in_flight_target(
         &self,
     ) -> Option<(&'static InProcess, (WorkerId, u16), Option<u64>)> {
-        if self.side != Side::Single && !self.paired {
+        if !matches!(self.side, Side::Single | Side::Prefill) {
             return None;
         }
         match &self.kept {
@@ -376,9 +375,9 @@ impl PlacementSide {
         }
     }
 
-    /// [`Placement::in_flight_booking_key`], for an unsent single placement or paired prefill.
+    /// [`Placement::in_flight_booking_key`], for an unsent single or prefill placement.
     pub(super) fn in_flight_booking_key(&self) -> Option<(&'static InProcess, booked::Key)> {
-        if self.side != Side::Single && !self.paired {
+        if !matches!(self.side, Side::Single | Side::Prefill) {
             return None;
         }
         match &self.kept {
@@ -523,19 +522,30 @@ impl GuardKept for PlacementSide {
 
 impl Drop for PlacementSide {
     fn drop(&mut self) {
+        let recheck = self.recheck_in_flight;
+        let prefill_live = recheck && self.reads_in_flight();
         match &mut self.kept {
             Kept::Own(Of::Whole(placement)) => {
-                if self.recheck_in_flight {
+                if recheck {
                     if let Some((door, (worker, rank))) = placement.in_flight_unreported_target() {
                         InProcess::in_flight_guard_dropped(door, worker, rank);
                     }
                 }
             }
             Kept::Own(Of::Shared(pair)) => {
-                let mut pair = pair.lock();
-                if pair.placement.owes_events() {
-                    let at = Instant::now();
-                    pair.ended(self.side, End { at, outcome: None });
+                let target = {
+                    let mut pair = pair.lock();
+                    let owes = pair.placement.owes_events();
+                    if owes {
+                        let at = Instant::now();
+                        pair.ended(self.side, End { at, outcome: None });
+                    }
+                    (prefill_live && (!owes || pair.held_end.is_some()))
+                        .then(|| pair.placement.in_flight_target())
+                        .flatten()
+                };
+                if let Some((door, (worker, rank), _)) = target {
+                    InProcess::in_flight_guard_dropped(door, worker, rank);
                 }
             }
             Kept::Told(told) => {
@@ -546,9 +556,8 @@ impl Drop for PlacementSide {
                         locked.dropped = Some(Instant::now());
                     }
                     // `Told::drop` rejudges only where it says an end right here: something is owed
-                    // and no other handle holds `told`. A paired prefill can hold its end back.
-                    (self.recheck_in_flight
-                        && (self.paired || !owes || Arc::strong_count(told) > 1))
+                    // and no other handle holds `told`. A prefill can also defer its end for decode.
+                    (prefill_live || (recheck && (!owes || Arc::strong_count(told) > 1)))
                         .then(|| locked.of.in_flight_target())
                         .flatten()
                 };
@@ -721,7 +730,26 @@ impl RequestEnd {
     #[inline(never)]
     pub fn kept_by_replica_of(guard: &WorkerLoadGuard) -> WorkerLoadGuard {
         let end = Self::of(guard);
-        let replica = guard.replicate();
+        let target = end
+            .0
+             .0
+            .as_ref()
+            .and_then(|told| {
+                let locked = told.lock();
+                matches!(locked.side, Side::Single | Side::Prefill)
+                    .then(|| locked.of.in_flight_target())
+                    .flatten()
+            })
+            .or_else(|| guard.kept_ref::<PlacementSide>()?.in_flight_target());
+        let mut replica = guard.replicate();
+        if let Some((door, (worker, rank), lease)) = target {
+            let hook: Box<dyn GuardKept> =
+                match InProcess::in_flight_guard_added(door, worker, rank, lease) {
+                    Some(hold) => Box::new(hold),
+                    None => Box::new(InFlightDrop::new(door, worker, rank)),
+                };
+            replica = replica.keeping_with_release(hook);
+        }
         if end.0.is_empty() {
             replica
         } else {

@@ -68,7 +68,7 @@ fn counting_catalog() -> StageRegistry {
         .counting_worker_load()
 }
 
-fn counting_validated(document: &PolicySpec) -> AppliedSpec {
+pub(super) fn counting_validated(document: &PolicySpec) -> AppliedSpec {
     AppliedSpec::validate_in(document, &counting_catalog(), &[]).expect("document validates")
 }
 

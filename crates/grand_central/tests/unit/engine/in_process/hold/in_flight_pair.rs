@@ -8,10 +8,11 @@ use std::{
 };
 
 use super::{
-    in_flight::{counting_hosted, recording_waker, zero_load_snapshot},
+    in_flight::{counting_hosted, counting_validated, recording_waker, zero_load_snapshot},
+    put_out::putting_out,
     *,
 };
-use crate::tracking::{Placed, PlacedPair, Stated, Unsent};
+use crate::tracking::{Placed, PlacedPair, Placement, RequestEnd, Stated, Unsent};
 
 fn prefill_limit(limit: u32) -> PolicySpec {
     let load_limits = json!({
@@ -176,7 +177,9 @@ async fn no_prefill_worker_takes_a_pair_past_its_limit() {
 /// Unobservable worker with a chosen decode: the guard's own drop must wake without `say`.
 #[tokio::test]
 async fn a_prefill_guard_made_at_its_send_frees_its_place_at_its_drop() {
-    let engine = counting_hosted(&prefill_limit(1));
+    let mut spec = prefill_limit(1);
+    spec.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    let engine = counting_hosted(&spec);
     let observed = side("prefill", WorkerType::Prefill, 1);
     let prefill = smg_worker::test_support::without_runtime_state(Arc::clone(&observed[0]));
     let published = [
@@ -188,6 +191,7 @@ async fn a_prefill_guard_made_at_its_send_frees_its_place_at_its_drop() {
         classes: PartnerClasses::number(1, [&[0_u32][..]]),
     };
     let placement = engine.place(&sides.request(true)).expect("room");
+    assert!(placement.decode_chosen(), "decode stands chosen");
     let pair = PlacedPair::by_engine(placement, Stated::nothing()).expect("a pair's two answers");
     let load = pair.prefill.guard(None);
     assert_eq!((read(engine), prefill.load()), (1.0, 1));
@@ -203,4 +207,171 @@ async fn a_prefill_guard_made_at_its_send_frees_its_place_at_its_drop() {
     );
     assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
     drop(pair.decode);
+}
+
+#[tokio::test]
+async fn an_unsplit_pair_placement_guard_counts_once_and_wakes_on_drop() {
+    let engine = counting_hosted(&prefill_limit(2));
+    let sides = Sides::one_prefill();
+    let prefill = Arc::clone(&sides.published[0].workers()[0]);
+
+    let mut first = engine.place(&sides.request(false)).expect("room for first");
+    let guard1 = first.guard_ahead(None);
+    assert_eq!(
+        (read(engine), prefill.load()),
+        (1.0, 1),
+        "unsplit guard_ahead transfers the prefill booking unit"
+    );
+    let mut second = engine
+        .place(&sides.request(false))
+        .expect("room for second");
+    let guard2 = second.guard(None);
+    assert_eq!((read(engine), prefill.load()), (2.0, 2));
+
+    let ticket = held_pair(engine, &sides);
+    first.sent(Side::Prefill);
+    let mut turn = pin!(engine.turn(ticket));
+    let (woke, waker) = recording_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(turn.as_mut().poll(&mut cx).is_pending());
+    drop(guard1);
+    assert_eq!((read(engine), prefill.load()), (1.0, 1));
+    assert!(
+        woke.0.load(Ordering::SeqCst),
+        "dropping unsplit guard_ahead wakes the held pair"
+    );
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+    drop((guard2, first, second));
+
+    let engine1 = counting_hosted(&prefill_limit(1));
+    let sides1 = Sides::one_prefill();
+    let prefill1 = Arc::clone(&sides1.published[0].workers()[0]);
+    let unsent = engine1.place(&sides1.request(false)).expect("room");
+    let ticket1 = held_pair(engine1, &sides1);
+    drop(unsent.guard_ahead(None));
+    assert_eq!((read(engine1), prefill1.load()), (1.0, 0));
+    let mut turn1 = pin!(engine1.turn(ticket1));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(turn1.as_mut().poll(&mut noop_cx).is_pending());
+    drop(unsent);
+    assert_eq!(turn1.await, Turn::Now);
+}
+
+#[tokio::test]
+async fn a_replicated_prefill_batch_guard_counts_every_replica_for_preemption() {
+    let load_limits = json!({
+        "prefill": [{
+            "limit": 2,
+            "reopen_at_percent": 25,
+            "metrics": [{ "name": "sent.in_flight" }]
+        }]
+    });
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let engine = counting_hosted(&putting_out(holding(presets, 1, load_limits, 4)));
+    let sides = Sides::one_prefill();
+    let prefill = Arc::clone(&sides.published[0].workers()[0]);
+
+    let (victim, preempted) =
+        engine.preemptible(|| engine.place(&sides.request(false)).map(Placement::kept));
+    let preempted = preempted.expect("victim is listed");
+    let pair =
+        PlacedPair::by_engine(victim.expect("victim places"), Stated::nothing()).expect("pair");
+    let (worker, unsent, _) = pair.prefill.unsent();
+    let mut unsent = unsent.expect("owed");
+    let ahead = unsent.ahead(Arc::clone(&worker), None);
+    let primary = unsent.sent(ahead);
+    let replica = RequestEnd::kept_by_replica_of(&primary);
+    assert!(!RequestEnd::of(&replica).is_empty());
+    assert_eq!((read(engine), prefill.load()), (2.0, 2));
+
+    let high = PlaceRequest {
+        priority: -5,
+        ..sides.request(false)
+    };
+    let Err(Unplaced::Held(ticket)) = engine.place(&high) else {
+        panic!("expected high-priority pair to wait at limit 2");
+    };
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(
+        pin!(preempted.preempted()).poll(&mut noop_cx).is_ready(),
+        "both batch guards count toward live_guards so eviction reopens the worker"
+    );
+
+    let mut turn = pin!(engine.turn(ticket));
+    let (woke, waker) = recording_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(turn.as_mut().poll(&mut cx).is_pending());
+    drop(primary);
+    assert_eq!(prefill.load(), 1);
+    assert!(turn.as_mut().poll(&mut cx).is_pending());
+    assert!(!woke.0.load(Ordering::SeqCst));
+    drop(replica);
+    assert_eq!(prefill.load(), 0);
+    assert!(
+        woke.0.load(Ordering::SeqCst),
+        "dropping the last batch replica wakes the evicted turn"
+    );
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+    let placed = engine.place(&PlaceRequest {
+        ticket: Some(ticket),
+        ..high
+    });
+    assert!(placed.is_ok(), "high-priority pair places at its turn");
+    drop(pair.decode);
+}
+
+#[tokio::test]
+async fn a_prefill_split_before_reload_wakes_new_in_flight_ticket_before_decode() {
+    for with_gen1_admission in [true, false] {
+        let mut gen1 = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+        gen1.plans.pd_pair.decode = DecodePick::AfterPrefill;
+        if with_gen1_admission {
+            let sent = json!({
+                "prefill": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }]
+            });
+            gen1 = holding(gen1, 1, sent, 8);
+        }
+        let mut gen2 = prefill_limit(1);
+        gen2.generation = 2;
+        gen2.plans.pd_pair.decode = DecodePick::AfterPrefill;
+
+        let engine = counting_hosted(&gen1);
+        let observed = side("prefill", WorkerType::Prefill, 1);
+        let prefill = smg_worker::test_support::without_runtime_state(Arc::clone(&observed[0]));
+        let published = [
+            Arc::from([Arc::clone(&prefill)]),
+            side("decode", WorkerType::Decode, 1),
+        ];
+        let sides = Sides {
+            published: published.map(PublishedList::new),
+            classes: PartnerClasses::number(1, [&[0_u32][..]]),
+        };
+
+        let placement = engine.place(&sides.request(true)).expect("gen1 room");
+        assert!(placement.decode_chosen(), "decode stands chosen");
+        let pair = PlacedPair::by_engine(placement, Stated::nothing()).expect("pair");
+        let (worker, unsent, _) = pair.prefill.unsent();
+        let mut unsent = unsent.expect("owed");
+        let ahead = unsent.ahead(worker, None);
+        let load = unsent.sent(ahead);
+        assert_eq!(prefill.load(), 1);
+
+        engine
+            .apply(counting_validated(&gen2))
+            .expect("gen2 applies");
+        let ticket = held_pair(engine, &sides);
+        let mut turn = pin!(engine.turn(ticket));
+        let (woke, waker) = recording_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(turn.as_mut().poll(&mut cx).is_pending());
+
+        drop(load);
+        assert_eq!(prefill.load(), 0);
+        assert!(
+            woke.0.load(Ordering::SeqCst),
+            "pre-reload prefill drop wakes gen2 ticket before decode (admitted={with_gen1_admission})"
+        );
+        assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+        drop(pair.decode);
+    }
 }

@@ -1119,7 +1119,7 @@ impl Unsent {
     pub fn ahead(&mut self, worker: Arc<dyn Worker>, key: Option<&str>) -> WorkerLoadGuard {
         if let Some(Kept::Engine(engine)) = self.0.as_deref_mut() {
             let side = engine.side.get_mut().as_unsent();
-            if side.is_some_and(|side| side.paired) {
+            if side.is_some_and(PlacementSide::reads_in_flight) {
                 return engine.ahead(worker, key);
             }
         }

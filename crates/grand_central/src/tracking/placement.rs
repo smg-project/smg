@@ -1003,9 +1003,6 @@ impl Placement<'_> {
     /// (or via [`Self::guard_ahead`]) instead of constructing a raw one.
     #[must_use = "dropping the returned guard releases the worker's in-flight load at once"]
     pub fn guard(&mut self, key: Option<&str>) -> WorkerLoadGuard {
-        if self.decode.is_some() {
-            return WorkerLoadGuard::with_key(Arc::clone(&self.worker), key);
-        }
         let unsent = match self.held.guard() {
             Some(held) => held.is_unsent(),
             None => self.encoders.owes_send(),
@@ -1031,7 +1028,7 @@ impl Placement<'_> {
             let hold = target.and_then(|(door, (worker, rank), lease)| {
                 InProcess::primary_guard_added(door, worker, rank, lease)
             });
-            self.sent(Side::Single);
+            self.sent(self.decode.as_ref().map_or(Side::Single, |_| Side::Prefill));
             if let Some(hold) = hold {
                 return guard.keeping_with_release(Box::new(hold));
             }
@@ -1054,9 +1051,6 @@ impl Placement<'_> {
     /// back to the booking.
     #[must_use = "dropping the returned guard releases the worker's in-flight load at once"]
     pub fn guard_ahead(&self, key: Option<&str>) -> WorkerLoadGuard {
-        if self.decode.is_some() {
-            return WorkerLoadGuard::with_key(Arc::clone(&self.worker), key);
-        }
         let unsent = match self.held.guard() {
             Some(held) => held.is_unsent(),
             None => self.encoders.owes_send(),
