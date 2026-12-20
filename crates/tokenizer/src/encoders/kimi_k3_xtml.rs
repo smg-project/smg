@@ -659,12 +659,6 @@ fn push_static_text(out: &mut Vec<PromptSegment>, text: &'static str) {
     }
 }
 
-fn push_cow_text(out: &mut Vec<PromptSegment>, text: Cow<'static, str>) {
-    if !text.is_empty() {
-        out.push(PromptSegment::cow_text(text));
-    }
-}
-
 fn push_text_owned(out: &mut Vec<PromptSegment>, text: String) {
     if !text.is_empty() {
         out.push(PromptSegment::text(text));
@@ -712,7 +706,7 @@ fn spaced_attr_key(key: &str) -> Cow<'static, str> {
 }
 
 fn push_attr_val(out: &mut Vec<PromptSegment>, key: &str, value: AttrVal<'_>) {
-    push_cow_text(out, spaced_attr_key(key));
+    out.push(PromptSegment::cow_text(spaced_attr_key(key)));
     push_static_text(out, "=\"");
     match value {
         AttrVal::Static(s) => push_static_text(out, s.as_str()),
